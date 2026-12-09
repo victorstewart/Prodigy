@@ -6312,7 +6312,8 @@ private:
       }
 
       auto it = container->advertisements.find(service);
-      if (it == container->advertisements.end())
+      const bool declared = it == container->advertisements.end();
+      if (declared)
       {
         uint16_t port = container->getRandomAdvertisementPort();
         it = container->advertisements.emplace(service, Advertisement(service, startAt, stopAt, port)).first;
@@ -6331,8 +6332,11 @@ private:
       {
         if (publish) thisBrain->mesh->advertise(service, container, it->second.port, false);
       }
-      // A newly declared single-holder advertisement may need its first holder.
-      if (publish && prodigyPlanAdvertisementIsSingleHolder(plan, service)) thisBrain->reconcileSingleHolderService(service, container);
+      // A single-holder advertisement may need its first holder.  Only a
+      // newly declared one is a member change that earns its own notice; a
+      // re-applied declaration (a restored serving decision) already has it.
+      if (publish && prodigyPlanAdvertisementIsSingleHolder(plan, service))
+        thisBrain->reconcileSingleHolderService(service, declared ? container : nullptr);
     };
 
     auto eraseAdvertisement = [&](uint64_t service) -> void {

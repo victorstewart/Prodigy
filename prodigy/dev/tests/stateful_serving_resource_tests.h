@@ -472,6 +472,16 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   suite.require(deployment.reserveWhiteholeAddressPortLease(
                     verticalWhitehole, deployment.routableResourceLeaseOwner()),
                 "serving_resource_fixture_reserves_live_whitehole_binding");
+  // A steady single-writer group already has its durable, announced single
+  // holder: the member that advertises clients.  Without it the first
+  // restore would assign one and leave a pending authority commit.
+  const uint64_t clientService = containers[0].explicitStatefulMeshRoles.client;
+  ProdigySingleHolderRecord holderRecord = {};
+  holderRecord.service = clientService;
+  holderRecord.generation = 1;
+  holderRecord.holderUUID = containers[0].uuid;
+  prodigyUpsertSingleHolderRecord(brain.singleHolderRuntimeState, holderRecord);
+  brain.singleHolderAnnouncedGeneration.insert_or_assign(clientService, holderRecord.generation);
   brain.finishRuntimePersistence(true);
 
   ProdigyStatefulServingAuthority authority = {};
