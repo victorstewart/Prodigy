@@ -2326,6 +2326,96 @@ static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
   havePersistedBrainSnapshot = false;
 }
 
+// An exec that names its approved target first checks the staged bundle's
+// digest on the artifact worker. A full worker queue refuses that submission
+// before it runs. Nothing re-drives a refused prepare on a former coordinator's
+// own exec, so the refusal is backpressure: wait for a slot and resubmit.
+static void testBundleExecDigestWaitsForArtifactSlot(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "runtime_exec_digest_slot_wait_writer_worker_starts");
+  if (!io) return;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
+      [&](auto& backing, auto& request) {
+        if (request.writeSnapshot)
+        {
+          request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+          request.result.durable = request.result.snapshotDurable;
+          if (request.result.snapshotDurable)
+            request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+          return;
+        }
+        if (request.writeLocalState)
+          request.result.durable = backing.saveLocalBrainState(request.localState, &request.result.failure);
+      });
+  persistentLocalBrainState = {};
+  persistentLocalBrainState.uuid = 0xA5540001ULL;
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  const String savedStagedPath = prodigyStagedBundlePathOverrideStorage();
+  String stagedPath = {}, stagedDigest = {}, digestFailure = {};
+  stagedPath.assign(root.path);
+  stagedPath.append("/prodigy.bundle.new.tar.zst"_ctv);
+  const String stagedBytes = "runtime-exec-digest-slot-wait-staged-bundle"_ctv;
+  const bool stagedWritten = Filesystem::openWriteAtClose(-1, stagedPath, stagedBytes) == int(stagedBytes.size()) &&
+                             prodigyComputeFileSHA256Hex(stagedPath, stagedDigest, &digestFailure);
+  suite.expect(stagedWritten, "runtime_exec_digest_slot_wait_fixture_stages_bundle");
+  prodigySetStagedBundlePathOverride(stagedPath);
+  ProdigyHostControlNetwork network;
+  std::atomic<bool> release = false;
+  bool prepareCalled = false, prepareDurable = false;
+  String prepareFailure = {};
+  uint32_t blockersDone = 0;
+  {
+    ProdigyBrain brain(network, writer);
+    brain.brainConfig.clusterUUID = 0xA5540002ULL;
+    brain.bundleExecExpectedSHA256 = stagedDigest;
+    bool filled = brain.ensureArtifactIO();
+    for (uint32_t index = 0; filled && index < ProdigyArtifactIO::maximumJobs; ++index)
+    {
+      filled = brain.artifactIO->submit(0,
+          [&release] { while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+          [&blockersDone] { ++blockersDone; }, [](std::exception_ptr) {});
+    }
+    suite.expect(filled && brain.artifactIO->admission(0) == ProdigyArtifactIO::Admission::jobCapacity,
+                 "runtime_exec_digest_slot_wait_fixture_fills_the_worker");
+    brain.prepareForBundleExecAsync([&](bool durable, String failure) {
+      prepareCalled = true;
+      prepareDurable = durable;
+      prepareFailure = std::move(failure);
+    });
+    suite.expect(!prepareCalled, "runtime_exec_digest_full_worker_waits_instead_of_failing");
+    release = true;
+    ring.tickAction = [&] {
+      if (prepareCalled) { Ring::exit = true; return; }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(3000);
+    Ring::start();
+    suite.expect(!ring.timedOut && blockersDone == ProdigyArtifactIO::maximumJobs && prepareCalled &&
+                     prepareDurable && prepareFailure.empty() && writer->drainForExec(),
+                 "runtime_exec_digest_resubmits_once_a_worker_slot_frees");
+    release = true;
+    brain.stopArtifactIO();
+  }
+  prodigySetStagedBundlePathOverride(savedStagedPath);
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
 // B9-B11 measurement: what one persistent snapshot (B9), one admission
 // answer (B10, the same work) and one authority transition digest (B11) cost
 // on the Ring at a given cluster size. It asserts only that the state was
@@ -4359,6 +4449,7 @@ int main(void)
   {
     testBundleExecPersistsResetRuntimeCoordinator(suite);
     testBundleExecRetriesLocalStateBackpressure(suite);
+    testBundleExecDigestWaitsForArtifactSlot(suite);
     std::printf("BUNDLE_EXEC_RUNTIME_SNAPSHOT_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -4495,5 +4586,6 @@ int main(void)
   testPersistentLateLaunchHealthGrace(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);
   testBundleExecRetriesLocalStateBackpressure(suite);
+  testBundleExecDigestWaitsForArtifactSlot(suite);
   return suite.failed == 0 ? 0 : 1;
 }
