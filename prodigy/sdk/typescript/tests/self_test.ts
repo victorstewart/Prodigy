@@ -408,6 +408,78 @@ function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
    }
 }
 
+const SINGLE_HOLDER_SERVICE = 0x0102010000000001n
+
+function testSingleHolder(startup: sdk.ContainerParameters): void
+{
+   const payload = fixtureBytes("payload.single_holder.holder.bin")
+   const frameBytes = fixtureBytes("frame.single_holder.holder.bin")
+   assert.equal(payload.length, sdk.SINGLE_HOLDER_NOTICE_BYTES)
+   assert.deepEqual(sdk.decodeSingleHolderNotice(payload), { service: SINGLE_HOLDER_SERVICE, generation: 7n, isHolder: true })
+   assert.deepEqual(sdk.encodeSingleHolderNotice({ service: SINGLE_HOLDER_SERVICE, generation: 7n, isHolder: true }), payload)
+   assert.deepEqual(sdk.buildMessageFrame(sdk.ContainerTopic.SingleHolder, payload), frameBytes)
+   const frame = sdk.parseMessageFrame(frameBytes)
+   assert.equal(frame.topic, sdk.ContainerTopic.SingleHolder)
+   assert.equal(frame.topic, 38)
+   assert.deepEqual(frame.payload, payload)
+
+   class Dispatch extends sdk.NeuronHubDispatch
+   {
+      events: Array<{ service: bigint, generation: bigint, isHolder: boolean }> = []
+
+      override singleHolder(_hub: sdk.NeuronHub, service: bigint, generation: bigint, isHolder: boolean): void
+      {
+         this.events.push({ service, generation, isHolder })
+      }
+   }
+
+   const parameters: sdk.ContainerParameters = {
+      ...startup,
+      advertises: [...startup.advertises, { service: SINGLE_HOLDER_SERVICE, port: 24002 }],
+   }
+   const clientsService = startup.advertises[0].service
+   const dispatch = new Dispatch()
+   const fd = fs.openSync("/dev/null", "r")
+   const hub = sdk.NeuronHub.borrowedTransport(dispatch, parameters, fd)
+   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: false, generation: 0n, isHolder: false })
+
+   assert.deepEqual(hub.handleFrame(frame), [])
+   assert.deepEqual(dispatch.events, [{ service: SINGLE_HOLDER_SERVICE, generation: 7n, isHolder: true }])
+   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: true, generation: 7n, isHolder: true })
+   assert.deepEqual(hub.singleHolderState(clientsService), { known: false, generation: 0n, isHolder: false })
+
+   const malformed = (mutate: (bytes: Buffer) => Buffer): Buffer => mutate(Buffer.from(payload))
+   const rejected = [
+      malformed((bytes) => bytes.subarray(0, 17)),
+      malformed((bytes) => Buffer.concat([bytes, Buffer.from([0])])),
+      malformed((bytes) => { bytes[0] = 2; return bytes }),
+      malformed((bytes) => { bytes[17] = 2; return bytes }),
+      malformed((bytes) => { bytes.fill(0, 9, 17); return bytes }),
+      malformed((bytes) => { bytes.fill(0, 1, 9); return bytes }),
+   ]
+   for (const bad of rejected)
+   {
+      assert.throws(() => sdk.decodeSingleHolderNotice(bad), sdk.ProtocolError)
+      assert.throws(() => hub.handleFrame({ topic: sdk.ContainerTopic.SingleHolder, payload: bad }), sdk.ProtocolError)
+   }
+   assert.equal(dispatch.events.length, 1)
+   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: true, generation: 7n, isHolder: true })
+
+   // Latest wins: the ex-holder learns it lost the role.
+   const lost = Buffer.from(payload)
+   lost.writeBigUInt64LE(8n, 9)
+   lost[17] = 0
+   hub.handleFrame({ topic: sdk.ContainerTopic.SingleHolder, payload: lost })
+   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: true, generation: 8n, isHolder: false })
+
+   // A service missing from the advertises table still delivers.
+   const unknown = Buffer.from(payload)
+   unknown.writeBigUInt64LE(SINGLE_HOLDER_SERVICE + 1n, 1)
+   hub.handleFrame({ topic: sdk.ContainerTopic.SingleHolder, payload: unknown })
+   assert.deepEqual(dispatch.events[2], { service: SINGLE_HOLDER_SERVICE + 1n, generation: 7n, isHolder: true })
+   fs.closeSync(fd)
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -474,6 +546,7 @@ async function main(): Promise<void>
    testCollectionLimits()
    testFrameSizeLimit(parameters)
    testStatefulMemberRetired(parameters)
+   testSingleHolder(parameters)
    class Dispatch extends sdk.NeuronHubDispatch
    {
       wormholesPayloads: Buffer[] = []

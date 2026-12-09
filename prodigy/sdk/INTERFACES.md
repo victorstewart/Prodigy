@@ -4,7 +4,7 @@ Canonical SDK contract and implementer guide for writing Prodigy runtimes in any
 
 ## Status
 
-- Document version: `2`
+- Document version: `3`
 - Wire series: `WIRE_V1`
 - Protocol version: `1`
 
@@ -277,6 +277,7 @@ Topic values:
 - `11`: `resourceDeltaAck`
 - `12`: `credentialsRefresh`
 - `37`: `statefulMemberRetired` (topics `30` through `36` are Prodigy-internal and SDK parsing rejects them)
+- `38`: `singleHolder` (Neuron -> container only)
 
 Inbound semantics for the shared frame handler:
 
@@ -343,6 +344,41 @@ Inbound semantics for the shared frame handler:
   - handler behavior: decode and notify the stateful-member-retired callback, which returns whether the retirement is durably applied
   - ack behavior: when the callback returns true the handler emits the 25-byte `statefulMemberRetired` acknowledgement among its automatic responses; when it returns false (or no callback is installed) nothing is emitted and the application acknowledges later through the SDK's explicit ack helper
   - redelivery: until acknowledged, Prodigy redelivers the notice to each new process incarnation, so applications must apply it idempotently
+
+- `singleHolder`
+  - payload: exactly 18 bytes, `{ version: u8 = 1, service: u64, generation: u64, is_holder: u8 }`
+  - handler behavior: decode strictly, store the notice as the latest state for `service`, then notify the single-holder callback with `(service, generation, is_holder)`
+  - a service missing from the startup `advertises` table still delivers
+  - a malformed payload (wrong size, `version != 1`, `is_holder > 1`, `service == 0`, or `generation == 0`) rejects the frame with no callback and no state change
+  - no ack is sent
+
+## Single-Holder Advertisements
+
+A stateful deployment whose `stateful.writerMode` is not `allMasters` (for example `localSingleWriter`) has one holder per shard group. Every member still declares its group's `clients` service with its own port at launch, but Prodigy pairs subscribers of other applications with only one member per shard group, the holder; subscribers of the same application (siblings, cousins, seeding) are paired with every member. Prodigy picks the holder at random among healthy members and moves the role when the holder dies, fails health checks, is updated, or fails over.
+
+Prodigy tells each member its own status per service with the `singleHolder` notice:
+
+- only the holder receives pairings with subscribers of other applications; the other members keep their advertised port but get no such traffic
+- `generation` is never `0` and grows on every holder change, including a revoke that leaves no holder
+- the member that lost the role receives a notice with `is_holder = 0` and the new generation, so an ex-holder learns it no longer holds the role
+- the other members (siblings) also receive the new generation with `is_holder = 0`
+- the application fences its own writes with the generation: it accepts a write only under the generation it currently holds, and treats a larger generation from anywhere as proof that its hold has ended
+- a later notice for the same service replaces the earlier one; SDKs store the latest notice and do not enforce generation order themselves (Prodigy never sends a member a lower generation)
+
+Each SDK exposes the notice as a no-op-by-default event plus a getter by advertised service number. Before the first notice for a service, the getter returns `known = false`, `generation = 0`, `is_holder = false`.
+
+| SDK | Event | Getter |
+| --- | --- | --- |
+| C | `prodigy_neuron_hub_callbacks.single_holder(context, hub, service, generation, is_holder)` | `prodigy_neuron_hub_single_holder_state(hub, service)` returning `prodigy_single_holder_state { known, generation, is_holder }` |
+| C++ | `virtual void Dispatch::singleHolder(NeuronHub&, std::uint64_t service, std::uint64_t generation, bool isHolder)` | `NeuronHub::singleHolderState(std::uint64_t)` returning `SingleHolderState { known, generation, isHolder }` |
+| Rust | `Dispatch::single_holder(&mut self, hub, service: u64, generation: u64, is_holder: bool)` (default no-op) | `NeuronHub::single_holder_state(&self, u64) -> SingleHolderState { known, generation, is_holder }` |
+| Go | optional `SingleHolderDispatch` interface: `SingleHolder(hub *NeuronHub, service uint64, generation uint64, isHolder bool)` (no-op on `DispatchBase`) | `(*NeuronHub).SingleHolderState(service uint64) SingleHolderState { Known, Generation, IsHolder }` |
+| Python | `NeuronHubDispatch.single_holder(self, hub, service, generation, is_holder)` | `NeuronHub.single_holder_state(service) -> SingleHolderState(known, generation, is_holder)` |
+| TypeScript | `NeuronHubDispatch.singleHolder(hub, service: bigint, generation: bigint, isHolder: boolean)` | `NeuronHub.singleHolderState(service: bigint): SingleHolderState { known, generation, isHolder }` (also on `AsyncNeuronHandle`) |
+
+Each SDK also exports a strict decoder for the 18-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
+
+The C SDK's callback table grew, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `7`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 
@@ -440,6 +476,15 @@ SDK surface:
 | Go | `StatefulMemberRetirement` | `Dispatch.StatefulMemberRetired` | `DecodeStatefulMemberRetirementPayload` | `BuildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.AcknowledgeStatefulMemberRetired` |
 | Python | `StatefulMemberRetirement` | `NeuronHubDispatch.stateful_member_retired` | `decode_stateful_member_retirement_payload` | `build_stateful_member_retired_ack_payload` / `_frame` | `NeuronHub.acknowledge_stateful_member_retired` |
 | TypeScript | `StatefulMemberRetirement` | `NeuronHubDispatch.statefulMemberRetired` | `decodeStatefulMemberRetirementPayload` | `buildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.acknowledgeStatefulMemberRetired` |
+
+### `singleHolder`
+
+Field order, exactly 18 bytes:
+
+1. `version: u8` (always `1`)
+2. `service: u64` (the member's own service number for the role)
+3. `generation: u64` (never `0`)
+4. `is_holder: u8` (`1` holds the role, `0` does not)
 
 ## Implementation Recipe
 
@@ -574,6 +619,7 @@ An SDK implementation is conformant when it can:
 - parse and build control frames incrementally
 - handle all current control topics with the semantics in this file
 - maintain cached `datacenter_unique_tag` state from bootstrap and live updates
+- decode `singleHolder` strictly, keep the latest state per advertised service, and expose the event and getter described under Single-Holder Advertisements
 - publish `healthy`, `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, typed `CredentialApplyAck` frames, and legacy typed resumption ACK frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly
 - reject removed compatibility payloads in the in-tree contract

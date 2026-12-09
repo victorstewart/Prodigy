@@ -1,8 +1,8 @@
 {
    "manifestVersion": 1,
    "wireSeries": "WIRE_V1",
-   "wireProtocolVersion": 1,
-   "fixtureCorpusVersion": 2,
+   "wireProtocolVersion": 2,
+   "fixtureCorpusVersion": 3,
    "containerParametersMagic": "PRDPAR01",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -95,6 +95,15 @@
          "topic": "resourceDelta"
       },
       {
+         "description": "Single-holder notice frame: this member holds the role",
+         "file": "frame.single_holder.holder.bin",
+         "kind": "frame",
+         "name": "frame.single_holder.holder",
+         "sha256": "b206cd56256bdc46bd744a446c73dd7d5964da5ef5d0bc7e970cbaebfd8b0992",
+         "size": 32,
+         "topic": "singleHolder"
+      },
+      {
          "description": "Stateful member retirement ack frame for the notice fixture",
          "file": "frame.stateful_member_retired_ack.notice.bin",
          "kind": "frame",
@@ -183,6 +192,15 @@
          "sha256": "b84e6a59adddc0278c200d65bcf8ea4aeb1d41ab56e8c8a47a288d9b01884d52",
          "size": 15,
          "topic": "resourceDelta"
+      },
+      {
+         "description": "Packed single-holder notice payload: this member holds the role",
+         "file": "payload.single_holder.holder.bin",
+         "kind": "payload",
+         "name": "payload.single_holder.holder",
+         "sha256": "51f864bdb0bc8b45a23ca3347e877aec717005ed027bf691376132138f4b514d",
+         "size": 18,
+         "topic": "singleHolder"
       },
       {
          "description": "Packed stateful member retirement ack payload for the notice fixture",

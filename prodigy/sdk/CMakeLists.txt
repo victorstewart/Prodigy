@@ -143,6 +143,25 @@ if (PRODIGY_SDK_ENABLE_TESTS)
       NAME prodigy_sdk_cpp_aegis_example_smoke
       COMMAND prodigy_sdk_cpp_aegis_example_smoke
    )
+
+   add_executable(
+      prodigy_sdk_cpp_single_holder
+      cpp/tests/single_holder.cpp
+   )
+   target_link_libraries(
+      prodigy_sdk_cpp_single_holder
+      PRIVATE
+         Prodigy::SdkCpp
+   )
+   target_compile_definitions(
+      prodigy_sdk_cpp_single_holder
+      PRIVATE
+         PRODIGY_SDK_FIXTURES_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures"
+   )
+   add_test(
+      NAME prodigy_sdk_cpp_single_holder
+      COMMAND prodigy_sdk_cpp_single_holder
+   )
 endif()
 
 if (TARGET basics::basics)

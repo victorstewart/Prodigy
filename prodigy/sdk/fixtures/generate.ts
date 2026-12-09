@@ -13,6 +13,7 @@ import {
    decodeCredentialDelta,
    decodeMetricPairs,
    decodeStatefulMemberRetirementPayload,
+   decodeSingleHolderNotice,
    parseMessageFrame
 } from "../typescript/neuron_hub.ts"
 
@@ -411,6 +412,20 @@ function encodeStatefulMemberRetirementPayload(): Buffer
    return writer.finish()
 }
 
+// The single-holder notice: version 1, the member's own service number for the
+// role (application 0x0102, slot 1, shard group 0), generation 7, holder.
+const SINGLE_HOLDER_FIXTURE_SERVICE = (0x0102n << 48n) | (1n << 40n) | 1n
+
+function encodeSingleHolderPayload(): Buffer
+{
+   const writer = new Writer()
+   writer.u8(1)
+   writer.u64(SINGLE_HOLDER_FIXTURE_SERVICE)
+   writer.u64(7n)
+   writer.boolean(true)
+   return writer.finish()
+}
+
 function encodeStatisticsPayload(): Buffer
 {
    const writer = new Writer()
@@ -527,6 +542,7 @@ function main(): void
    const statefulMemberRetirementPayload = encodeStatefulMemberRetirementPayload()
    const statefulMemberRetirement = decodeStatefulMemberRetirementPayload(statefulMemberRetirementPayload)
    const statefulMemberRetiredAckPayload = buildStatefulMemberRetiredAckPayload(statefulMemberRetirement)
+   const singleHolderPayload = encodeSingleHolderPayload()
 
    const frames = [
       {
@@ -626,6 +642,13 @@ function main(): void
          kind: "frame" as const,
          name: "frame.stateful_member_retired_ack.notice",
          topic: "statefulMemberRetired"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.SingleHolder, singleHolderPayload),
+         description: "Single-holder notice frame: this member holds the role",
+         kind: "frame" as const,
+         name: "frame.single_holder.holder",
+         topic: "singleHolder"
       }
    ]
 
@@ -640,6 +663,7 @@ function main(): void
    writeFixture(entries, "payload.resource_delta_ack.accepted", "payload", "Single-byte accepted ack payload", resourceDeltaAckPayload, "resourceDeltaAck")
    writeFixture(entries, "payload.stateful_member_retired.notice", "payload", "Packed stateful member retirement notice payload", statefulMemberRetirementPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.stateful_member_retired_ack.notice", "payload", "Packed stateful member retirement ack payload for the notice fixture", statefulMemberRetiredAckPayload, "statefulMemberRetired")
+   writeFixture(entries, "payload.single_holder.holder", "payload", "Packed single-holder notice payload: this member holds the role", singleHolderPayload, "singleHolder")
    writeFixture(entries, "payload.credentials_refresh.full", "payload", "Credential refresh payload using CredentialDelta bytes", credentialDeltaBytes, "credentialsRefresh")
 
    for (const frame of frames)
@@ -676,6 +700,12 @@ function main(): void
    assert.equal(statefulMemberRetirement.applicationId, 0x1234)
    assert.equal(statefulMemberRetirement.deploymentId, (0x1234n << 48n) | 9n)
    assert.equal(statefulMemberRetirement.shardGroup, 3)
+   assert.equal(singleHolderPayload.length, 18)
+   assert.deepEqual(decodeSingleHolderNotice(singleHolderPayload), {
+      service: SINGLE_HOLDER_FIXTURE_SERVICE,
+      generation: 7n,
+      isHolder: true
+   })
 
    for (const frame of frames)
    {

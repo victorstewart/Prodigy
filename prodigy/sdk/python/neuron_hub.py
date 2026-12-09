@@ -19,7 +19,7 @@ from pyaegis import Aegis128L
 
 SDK_VERSION = "1.0.0"
 WIRE_SERIES = "WIRE_V1"
-WIRE_PROTOCOL_VERSION = 1
+WIRE_PROTOCOL_VERSION = 2
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -328,6 +328,9 @@ class ContainerTopic(IntEnum):
    RUNTIME_READY = 14
    # 15-36 are not SDK topics (30-36 are Prodigy-internal); parsing rejects them.
    STATEFUL_MEMBER_RETIRED = 37
+   # Neuron -> container only: this member's status for one of its
+   # single-holder advertisements.
+   SINGLE_HOLDER = 38
 
 
 _CONTAINER_PARAMETERS_MAGIC = b"PRDPAR01"
@@ -905,6 +908,56 @@ def _decode_metric_pairs(payload: bytes) -> list[MetricPair]:
    ]
 
 
+# The single-holder notice body: exactly 18 bytes, little-endian, packed:
+# version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
+SINGLE_HOLDER_NOTICE_VERSION = 1
+SINGLE_HOLDER_NOTICE_BYTES = 18
+_SINGLE_HOLDER_NOTICE = struct.Struct("<B Q Q B")
+
+
+@dataclass(frozen=True)
+class SingleHolderNotice:
+   service: int
+   generation: int
+   is_holder: bool
+
+
+@dataclass(frozen=True)
+class SingleHolderState:
+   """This member's latest status for one single-holder advertisement.
+
+   Before the first notice it is unknown, generation 0 and not the holder.
+   """
+
+   known: bool = False
+   generation: int = 0
+   is_holder: bool = False
+
+
+def decode_single_holder_notice(payload: bytes) -> SingleHolderNotice:
+   """Strict: exactly 18 bytes, version 1, a nonzero service and generation,
+   and is_holder 0 or 1."""
+   if len(payload) != SINGLE_HOLDER_NOTICE_BYTES:
+      raise ProtocolError("single holder notice must be exactly 18 bytes")
+   version, service, generation, is_holder = _SINGLE_HOLDER_NOTICE.unpack(bytes(payload))
+   if version != SINGLE_HOLDER_NOTICE_VERSION:
+      raise ProtocolError("unsupported single holder notice version")
+   if is_holder > 1:
+      raise ProtocolError("invalid single holder flag")
+   if service == 0 or generation == 0:
+      raise ProtocolError("single holder notice needs a nonzero service and generation")
+   return SingleHolderNotice(service=service, generation=generation, is_holder=is_holder == 1)
+
+
+def encode_single_holder_notice(notice: SingleHolderNotice) -> bytes:
+   return _SINGLE_HOLDER_NOTICE.pack(
+      SINGLE_HOLDER_NOTICE_VERSION,
+      notice.service,
+      notice.generation,
+      1 if notice.is_holder else 0,
+   )
+
+
 class NeuronHubDispatch(abc.ABC):
    def end_of_dynamic_args(self, hub: "NeuronHub") -> None:
       del hub
@@ -943,6 +996,14 @@ class NeuronHubDispatch(abc.ABC):
       del hub, retirement
       return False
 
+   def single_holder(self, hub: "NeuronHub", service: int, generation: int, is_holder: bool) -> None:
+      """This member's status for its shard group's single-holder `clients` service.
+
+      Prodigy pairs subscribers of other applications only with the holder;
+      the generation grows on every holder change.
+      """
+      del hub, service, generation, is_holder
+
 
 class DefaultDispatch(NeuronHubDispatch):
    def begin_shutdown(self, hub: "NeuronHub") -> None:
@@ -961,6 +1022,8 @@ class NeuronHub:
       self.parameters = parameters
       self.fd = parameters.neuron_fd if fd is None else fd
       self._owns_transport = owns_transport
+      # The latest single-holder notice per advertised service number.
+      self._single_holder_states: dict[int, SingleHolderState] = {}
       if self.fd < 0:
          raise ValueError("invalid neuron fd")
 
@@ -1057,6 +1120,13 @@ class NeuronHub:
          build_stateful_member_retired_ack_payload(retirement),
       )
 
+   def single_holder_state(self, service: int) -> SingleHolderState:
+      """Status of one of this member's advertised services.
+
+      Before the first notice it is unknown (and not the holder).
+      """
+      return self._single_holder_states.get(service, SingleHolderState())
+
    def handle_frame(self, frame: MessageFrame) -> list[MessageFrame]:
       topic = frame.topic
       payload = frame.payload
@@ -1125,6 +1195,14 @@ class NeuronHub:
                   build_stateful_member_retired_ack_payload(retirement),
                )
             )
+      elif topic == ContainerTopic.SINGLE_HOLDER:
+         notice = decode_single_holder_notice(payload)
+         self._single_holder_states[notice.service] = SingleHolderState(
+            known=True,
+            generation=notice.generation,
+            is_holder=notice.is_holder,
+         )
+         self.dispatch.single_holder(self, notice.service, notice.generation, notice.is_holder)
       elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS, ContainerTopic.RESOURCE_DELTA_ACK):
          pass
       else:
@@ -1238,6 +1316,9 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
 
    def stateful_member_retired(self, hub: NeuronHub, retirement: StatefulMemberRetirement) -> bool:
       return self._inner.stateful_member_retired(hub, retirement)
+
+   def single_holder(self, hub: NeuronHub, service: int, generation: int, is_holder: bool) -> None:
+      self._inner.single_holder(hub, service, generation, is_holder)
 
 
 class AsyncioNeuron:

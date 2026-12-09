@@ -52,6 +52,9 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
 - `message`
   - callback: `messageFromProdigy`
   - note: payload stays opaque bytes
+- `singleHolder` (topic 38, Neuron -> container only)
+  - callback: `singleHolder(service, generation, isHolder)`, no-op by default
+  - note: store the latest state per service before the callback and expose it through a `singleHolderState(service)` getter; reject a malformed 18-byte body with no callback and no state change
 
 No callback is required for:
 
@@ -80,6 +83,8 @@ The shared frame handler should behave like this:
   - no-op
 - `datacenterUniqueTag`
   - update cached `parameters.datacenter_unique_tag`
+- `singleHolder`
+  - decode strictly, record `{ known: true, generation, isHolder }` for the service (latest wins), then notify the callback
 - empty inbound `credentialsRefresh`
   - treat as ack or no-op, not as a callback
 - typed inbound `credentialsRefresh`

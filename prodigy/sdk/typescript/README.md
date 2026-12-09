@@ -4,7 +4,7 @@ Transport-neutral TypeScript SDK for the Prodigy neuron/container control protoc
 
 - SDK version: `1.0.0`
 - Wire series: `WIRE_V1`
-- Wire protocol version: `1`
+- Wire protocol version: `2`
 
 The package does not impose a runtime framework. Consumers keep stream ownership and can integrate the decoder and frame builders into their own event loop, worker, or socket abstraction.
 

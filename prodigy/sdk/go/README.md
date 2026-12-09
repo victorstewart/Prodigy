@@ -4,7 +4,7 @@ Transport-neutral Go module for the Prodigy neuron/container control protocol.
 
 - SDK version: `1.0.0`
 - Wire series: `WIRE_V1`
-- Wire protocol version: `1`
+- Wire protocol version: `2`
 
 The module keeps socket ownership external by default so applications can integrate the decoder and frame builders into their own netpoll or goroutine model.
 

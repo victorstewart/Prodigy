@@ -9,7 +9,7 @@ import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "1.0.0"
 export const WIRE_SERIES = "WIRE_V1"
-export const WIRE_PROTOCOL_VERSION = 1
+export const WIRE_PROTOCOL_VERSION = 2
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -366,7 +366,10 @@ export const ContainerTopic =
    WormholesRefresh: 13,
    RuntimeReady: 14,
    // 15-36 are not SDK topics (30-36 are Prodigy-internal); parsing rejects them.
-   StatefulMemberRetired: 37
+   StatefulMemberRetired: 37,
+   // Neuron -> container only: this member's status for one of its
+   // single-holder advertisements.
+   SingleHolder: 38
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -397,6 +400,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.WormholesRefresh:
       case ContainerTopic.RuntimeReady:
       case ContainerTopic.StatefulMemberRetired:
+      case ContainerTopic.SingleHolder:
       {
          return value
       }
@@ -1340,6 +1344,64 @@ function decodeResourceDeltaPayload(payload: Uint8Array): ResourceDelta
    return delta
 }
 
+// The single-holder notice body: exactly 18 bytes, little-endian, packed:
+// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0 or 1).
+export const SINGLE_HOLDER_NOTICE_VERSION = 1
+export const SINGLE_HOLDER_NOTICE_BYTES = 18
+
+export interface SingleHolderNotice
+{
+   service: bigint
+   generation: bigint
+   isHolder: boolean
+}
+
+// This member's latest status for one single-holder advertisement.  Before
+// the first notice it is unknown, generation 0 and not the holder.
+export interface SingleHolderState
+{
+   known: boolean
+   generation: bigint
+   isHolder: boolean
+}
+
+// Strict: exactly 18 bytes, version 1, a nonzero service and generation, and
+// is_holder 0 or 1.
+export function decodeSingleHolderNotice(payload: Uint8Array): SingleHolderNotice
+{
+   if (payload.length !== SINGLE_HOLDER_NOTICE_BYTES)
+   {
+      throw new ProtocolError("single holder notice must be exactly 18 bytes")
+   }
+   const buffer = Buffer.from(payload.buffer, payload.byteOffset, payload.length)
+   if (buffer[0] !== SINGLE_HOLDER_NOTICE_VERSION)
+   {
+      throw new ProtocolError("unsupported single holder notice version")
+   }
+   const isHolder = buffer[17]!
+   if (isHolder > 1)
+   {
+      throw new ProtocolError("invalid single holder flag")
+   }
+   const service = buffer.readBigUInt64LE(1)
+   const generation = buffer.readBigUInt64LE(9)
+   if (service === 0n || generation === 0n)
+   {
+      throw new ProtocolError("single holder notice needs a nonzero service and generation")
+   }
+   return { service, generation, isHolder: isHolder === 1 }
+}
+
+export function encodeSingleHolderNotice(notice: SingleHolderNotice): Buffer
+{
+   const body = Buffer.alloc(SINGLE_HOLDER_NOTICE_BYTES)
+   body[0] = SINGLE_HOLDER_NOTICE_VERSION
+   body.writeBigUInt64LE(BigInt.asUintN(64, notice.service), 1)
+   body.writeBigUInt64LE(BigInt.asUintN(64, notice.generation), 9)
+   body[17] = notice.isHolder ? 1 : 0
+   return body
+}
+
 export class NeuronHubDispatch
 {
    endOfDynamicArgs(_hub: NeuronHub): void
@@ -1386,6 +1448,13 @@ export class NeuronHubDispatch
    {
       return false
    }
+
+   // This member's status for its shard group's single-holder `clients`
+   // service.  Prodigy pairs subscribers of other applications only with the
+   // holder; the generation grows on every holder change.
+   singleHolder(_hub: NeuronHub, _service: bigint, _generation: bigint, _isHolder: boolean): void
+   {
+   }
 }
 
 export class DefaultDispatch extends NeuronHubDispatch
@@ -1398,6 +1467,8 @@ export class NeuronHub
    readonly fd: number
    readonly ownsTransport: boolean
    parameters: ContainerParameters
+   // The latest single-holder notice per advertised service number.
+   private readonly singleHolderStates = new Map<bigint, SingleHolderState>()
 
    constructor(
       dispatch: NeuronHubDispatch,
@@ -1518,6 +1589,14 @@ export class NeuronHub
       this.sendEncoded(buildStatefulMemberRetiredAckFrame(retirement))
    }
 
+   // Status of one of this member's advertised services.  Before the first
+   // notice it is unknown (and not the holder).
+   singleHolderState(service: bigint): SingleHolderState
+   {
+      const state = this.singleHolderStates.get(service)
+      return state === undefined ? { known: false, generation: 0n, isHolder: false } : { ...state }
+   }
+
    handleFrame(frame: MessageFrame): MessageFrame[]
    {
       const outbound: MessageFrame[] = []
@@ -1603,6 +1682,13 @@ export class NeuronHub
                   payload: buildStatefulMemberRetiredAckPayload(retirement)
                })
             }
+            break
+         }
+         case ContainerTopic.SingleHolder:
+         {
+            const notice = decodeSingleHolderNotice(frame.payload)
+            this.singleHolderStates.set(notice.service, { known: true, generation: notice.generation, isHolder: notice.isHolder })
+            this.dispatch.singleHolder(this, notice.service, notice.generation, notice.isHolder)
             break
          }
          default:
@@ -1816,6 +1902,11 @@ class NodeNeuronDispatch extends NeuronHubDispatch
    {
       return this.inner.statefulMemberRetired(hub, retirement)
    }
+
+   override singleHolder(hub: NeuronHub, service: bigint, generation: bigint, isHolder: boolean): void
+   {
+      this.inner.singleHolder(hub, service, generation, isHolder)
+   }
 }
 
 export class AsyncNeuron
@@ -1952,6 +2043,11 @@ export class AsyncNeuronHandle
    private6Addr(): string
    {
       return this.private6Address()
+   }
+
+   singleHolderState(service: bigint): SingleHolderState
+   {
+      return this.hub.singleHolderState(service)
    }
 
    async ready(): Promise<void>

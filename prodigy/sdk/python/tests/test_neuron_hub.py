@@ -241,6 +241,82 @@ def _expect_protocol_error(decode, data: bytes, label: str) -> None:
    raise AssertionError(f"{label}: expected ProtocolError")
 
 
+SINGLE_HOLDER_SERVICE = 0x0102010000000001
+
+
+class _SingleHolderDispatch(prodigy.DefaultDispatch):
+   def __init__(self) -> None:
+      self.events: list[tuple[int, int, bool]] = []
+
+   def single_holder(self, hub: prodigy.NeuronHub, service: int, generation: int, is_holder: bool) -> None:
+      del hub
+      self.events.append((service, generation, is_holder))
+
+
+def test_single_holder(params: prodigy.ContainerParameters) -> None:
+   payload = fixture_bytes("payload.single_holder.holder.bin")
+   frame_bytes = fixture_bytes("frame.single_holder.holder.bin")
+   assert len(payload) == prodigy.SINGLE_HOLDER_NOTICE_BYTES
+   notice = prodigy.decode_single_holder_notice(payload)
+   assert notice == prodigy.SingleHolderNotice(service=SINGLE_HOLDER_SERVICE, generation=7, is_holder=True)
+   assert prodigy.encode_single_holder_notice(notice) == payload
+   assert prodigy.build_message_frame(prodigy.ContainerTopic.SINGLE_HOLDER, payload) == frame_bytes
+   frame = prodigy.parse_message_frame(frame_bytes)
+   assert frame.topic == prodigy.ContainerTopic.SINGLE_HOLDER
+   assert int(frame.topic) == 38
+   assert bytes(frame.payload) == payload
+
+   clients_service = params.advertises[0].service
+   parameters = dataclasses.replace(params, advertises=[*params.advertises, prodigy.AdvertisedPort(SINGLE_HOLDER_SERVICE, 24002)])
+   dispatch = _SingleHolderDispatch()
+   hub = prodigy.NeuronHub.borrowed_transport(dispatch, parameters, fd=0)
+   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == prodigy.SingleHolderState(known=False, generation=0, is_holder=False)
+
+   assert hub.handle_frame(frame) == []
+   assert dispatch.events == [(SINGLE_HOLDER_SERVICE, 7, True)]
+   held = prodigy.SingleHolderState(known=True, generation=7, is_holder=True)
+   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == held
+   assert hub.single_holder_state(clients_service) == prodigy.SingleHolderState()
+
+   # Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0.
+   def mutated(index: int, value: bytes) -> bytes:
+      bad = bytearray(payload)
+      bad[index : index + len(value)] = value
+      return bytes(bad)
+
+   rejected = [
+      payload[:17],
+      payload + b"\x00",
+      mutated(0, b"\x02"),
+      mutated(17, b"\x02"),
+      mutated(9, bytes(8)),
+      mutated(1, bytes(8)),
+   ]
+   for index, bad in enumerate(rejected):
+      _expect_protocol_error(prodigy.decode_single_holder_notice, bad, f"single holder notice {index}")
+      _expect_protocol_error(
+         lambda data: hub.handle_frame(prodigy.MessageFrame(prodigy.ContainerTopic.SINGLE_HOLDER, data)),
+         bad,
+         f"single holder frame {index}",
+      )
+   assert len(dispatch.events) == 1
+   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == held
+
+   # Latest wins: the ex-holder learns it lost the role.
+   lost = bytearray(payload)
+   lost[9] = 8
+   lost[17] = 0
+   hub.handle_frame(prodigy.MessageFrame(prodigy.ContainerTopic.SINGLE_HOLDER, bytes(lost)))
+   lost_state = prodigy.SingleHolderState(known=True, generation=8, is_holder=False)
+   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == lost_state
+
+   # A service missing from the advertises table still delivers.
+   lost[1] = 2
+   hub.handle_frame(prodigy.MessageFrame(prodigy.ContainerTopic.SINGLE_HOLDER, bytes(lost)))
+   assert dispatch.events[2] == (SINGLE_HOLDER_SERVICE + 1, 8, False)
+   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == lost_state
+
+
 def test_collection_limits() -> None:
    limit = prodigy.MAX_WIRE_COLLECTION_ELEMENTS
    assert limit == 16 * 1024
@@ -484,6 +560,7 @@ async def test_reactor(params: prodigy.ContainerParameters) -> None:
 def main() -> None:
    params = test_fixture_decoders()
    test_frame_helpers(params)
+   test_single_holder(params)
    test_collection_limits()
    test_frame_size_limit()
    test_stateful_member_retired(params)

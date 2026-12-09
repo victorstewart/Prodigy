@@ -17,7 +17,7 @@ import (
 const (
 	SDKVersion          = "1.0.0"
 	WireSeries          = "WIRE_V1"
-	WireProtocolVersion = uint32(1)
+	WireProtocolVersion = uint32(2)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -225,6 +225,75 @@ const (
 // rejects them as unsupported.
 const ContainerTopicStatefulMemberRetired ContainerTopic = 37
 
+// ContainerTopicSingleHolder is Neuron -> container only: this member's status
+// for one of its single-holder advertisements.
+const ContainerTopicSingleHolder ContainerTopic = 38
+
+// The single-holder notice body: exactly 18 bytes, little-endian, packed:
+// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
+const (
+	SingleHolderNoticeVersion = 1
+	SingleHolderNoticeBytes   = 18
+)
+
+type SingleHolderNotice struct {
+	Service    uint64
+	Generation uint64
+	IsHolder   bool
+}
+
+// SingleHolderState is this member's latest status for one single-holder
+// advertisement. Before the first notice it is unknown, generation 0 and not
+// the holder.
+type SingleHolderState struct {
+	Known      bool
+	Generation uint64
+	IsHolder   bool
+}
+
+// DecodeSingleHolderNotice is strict: exactly 18 bytes, version 1, a nonzero
+// service and generation, and is_holder 0 or 1.
+func DecodeSingleHolderNotice(payload []byte) (SingleHolderNotice, error) {
+	if len(payload) != SingleHolderNoticeBytes {
+		return SingleHolderNotice{}, fmt.Errorf("prodigy: single holder notice length %d", len(payload))
+	}
+	if payload[0] != SingleHolderNoticeVersion {
+		return SingleHolderNotice{}, fmt.Errorf("prodigy: unsupported single holder notice version %d", payload[0])
+	}
+	if payload[17] > 1 {
+		return SingleHolderNotice{}, fmt.Errorf("prodigy: invalid single holder flag %d", payload[17])
+	}
+	notice := SingleHolderNotice{
+		Service:    binary.LittleEndian.Uint64(payload[1:9]),
+		Generation: binary.LittleEndian.Uint64(payload[9:17]),
+		IsHolder:   payload[17] == 1,
+	}
+	if notice.Service == 0 || notice.Generation == 0 {
+		return SingleHolderNotice{}, errors.New("prodigy: single holder notice needs a nonzero service and generation")
+	}
+	return notice, nil
+}
+
+func EncodeSingleHolderNotice(notice SingleHolderNotice) []byte {
+	payload := make([]byte, SingleHolderNoticeBytes)
+	payload[0] = SingleHolderNoticeVersion
+	binary.LittleEndian.PutUint64(payload[1:9], notice.Service)
+	binary.LittleEndian.PutUint64(payload[9:17], notice.Generation)
+	if notice.IsHolder {
+		payload[17] = 1
+	}
+	return payload
+}
+
+// SingleHolderDispatch is an optional Dispatch extension. When the hub's
+// Dispatch implements it, SingleHolder receives this member's status for its
+// shard group's single-holder `clients` service. Prodigy pairs subscribers of
+// other applications only with the holder; the generation grows on every
+// holder change.
+type SingleHolderDispatch interface {
+	SingleHolder(hub *NeuronHub, service uint64, generation uint64, isHolder bool)
+}
+
 type Dispatch interface {
 	EndOfDynamicArgs(hub *NeuronHub)
 	BeginShutdown(hub *NeuronHub)
@@ -256,6 +325,7 @@ func (DispatchBase) ResourceDelta(*NeuronHub, ResourceDelta)               {}
 func (DispatchBase) CredentialsRefresh(*NeuronHub, CredentialDelta)        {}
 func (DispatchBase) WormholesRefresh(*NeuronHub, []byte)                   {}
 func (DispatchBase) MessageFromProdigy(*NeuronHub, []byte)                 {}
+func (DispatchBase) SingleHolder(*NeuronHub, uint64, uint64, bool)         {}
 
 // StatefulMemberRetired defaults to not acknowledging the retirement.
 func (DispatchBase) StatefulMemberRetired(*NeuronHub, StatefulMemberRetirement) bool { return false }
@@ -268,6 +338,13 @@ type NeuronHub struct {
 	autoResourceDeltaAck      *bool
 	autoCredentialsRefreshAck bool
 	shutdownRequested         bool
+	singleHolderStates        map[uint64]SingleHolderState
+}
+
+// SingleHolderState returns the status of one of this member's advertised
+// services. Before the first notice it is unknown (and not the holder).
+func (hub *NeuronHub) SingleHolderState(service uint64) SingleHolderState {
+	return hub.singleHolderStates[service]
 }
 
 func NewNeuronHub(dispatch Dispatch, args []string) (*NeuronHub, error) {
@@ -533,6 +610,19 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 				Topic:   ContainerTopicStatefulMemberRetired,
 				Payload: payload,
 			})
+		}
+		return outbound, nil
+	case ContainerTopicSingleHolder:
+		notice, err := DecodeSingleHolderNotice(frame.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if hub.singleHolderStates == nil {
+			hub.singleHolderStates = make(map[uint64]SingleHolderState)
+		}
+		hub.singleHolderStates[notice.Service] = SingleHolderState{Known: true, Generation: notice.Generation, IsHolder: notice.IsHolder}
+		if target, ok := hub.Dispatch.(SingleHolderDispatch); ok {
+			target.SingleHolder(hub, notice.Service, notice.Generation, notice.IsHolder)
 		}
 		return outbound, nil
 	default:

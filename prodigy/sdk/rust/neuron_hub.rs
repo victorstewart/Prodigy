@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 
 pub const SDK_VERSION: &str = "1.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V1";
-pub const WIRE_PROTOCOL_VERSION: u32 = 1;
+pub const WIRE_PROTOCOL_VERSION: u32 = 2;
 
 const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR01";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
@@ -896,6 +896,9 @@ pub enum ContainerTopic
    // 28-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
    // them as unknown.
    StatefulMemberRetired = 37,
+   // Neuron -> container only: this member's status for one of its
+   // single-holder advertisements.
+   SingleHolder = 38,
 }
 
 impl ContainerTopic
@@ -925,9 +928,75 @@ impl ContainerTopic
          26 => Ok(Self::NametagSourceBaselineReceipt),
          27 => Ok(Self::NametagSourceBaselineCommand),
          37 => Ok(Self::StatefulMemberRetired),
+         38 => Ok(Self::SingleHolder),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
+}
+
+/// The single-holder notice body: exactly 18 bytes, little-endian, packed:
+/// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
+pub const SINGLE_HOLDER_NOTICE_VERSION: u8 = 1;
+pub const SINGLE_HOLDER_NOTICE_BYTES: usize = 18;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SingleHolderNotice
+{
+   pub service: u64,
+   pub generation: u64,
+   pub is_holder: bool,
+}
+
+impl SingleHolderNotice
+{
+   /// Strict: exactly 18 bytes, version 1, a nonzero service and generation,
+   /// and is_holder 0 or 1.
+   pub fn decode_payload(payload: &[u8]) -> io::Result<Self>
+   {
+      if payload.len() != SINGLE_HOLDER_NOTICE_BYTES
+      {
+         return Err(invalid_data("single holder notice must be exactly 18 bytes"));
+      }
+      if payload[0] != SINGLE_HOLDER_NOTICE_VERSION
+      {
+         return Err(invalid_data("unsupported single holder notice version"));
+      }
+      if payload[17] > 1
+      {
+         return Err(invalid_data("invalid single holder flag"));
+      }
+      let service = u64::from_le_bytes(payload[1..9].try_into().expect("8 bytes"));
+      let generation = u64::from_le_bytes(payload[9..17].try_into().expect("8 bytes"));
+      if service == 0 || generation == 0
+      {
+         return Err(invalid_data("single holder notice needs a nonzero service and generation"));
+      }
+      Ok(Self {
+         service,
+         generation,
+         is_holder: payload[17] == 1,
+      })
+   }
+
+   pub fn encode_payload(&self) -> [u8; SINGLE_HOLDER_NOTICE_BYTES]
+   {
+      let mut payload = [0u8; SINGLE_HOLDER_NOTICE_BYTES];
+      payload[0] = SINGLE_HOLDER_NOTICE_VERSION;
+      payload[1..9].copy_from_slice(&self.service.to_le_bytes());
+      payload[9..17].copy_from_slice(&self.generation.to_le_bytes());
+      payload[17] = u8::from(self.is_holder);
+      payload
+   }
+}
+
+/// This member's latest status for one single-holder advertisement.  Before
+/// the first notice it is unknown, generation 0 and not the holder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SingleHolderState
+{
+   pub known: bool,
+   pub generation: u64,
+   pub is_holder: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -994,6 +1063,19 @@ pub trait Dispatch: Sized
    {
       false
    }
+
+   /// This member's status for its shard group's single-holder `clients`
+   /// service.  Prodigy pairs subscribers of other applications only with the
+   /// holder; the generation grows on every holder change.
+   fn single_holder(
+      &mut self,
+      _hub: &mut NeuronHub<Self>,
+      _service: u64,
+      _generation: u64,
+      _is_holder: bool,
+   )
+   {
+   }
 }
 
 impl Dispatch for DefaultDispatch
@@ -1008,6 +1090,8 @@ pub struct NeuronHub<D: Dispatch>
    control_policy: ControlPolicy,
    queued_outbound: Vec<MessageFrame>,
    shutdown_requested: bool,
+   // The latest single-holder notice per advertised service number.
+   single_holder_states: BTreeMap<u64, SingleHolderState>,
    pub parameters: ContainerParameters,
 }
 
@@ -1026,6 +1110,7 @@ impl<D: Dispatch> NeuronHub<D> {
          control_policy: ControlPolicy::default(),
          queued_outbound: Vec::new(),
          shutdown_requested: false,
+         single_holder_states: BTreeMap::new(),
          parameters,
       })
    }
@@ -1046,6 +1131,7 @@ impl<D: Dispatch> NeuronHub<D> {
          control_policy: ControlPolicy::default(),
          queued_outbound: Vec::new(),
          shutdown_requested: false,
+         single_holder_states: BTreeMap::new(),
          parameters,
       })
    }
@@ -1240,6 +1326,13 @@ impl<D: Dispatch> NeuronHub<D> {
       self.queued_outbound.push(frame);
    }
 
+   /// Status of one of this member's advertised services.  Before the first
+   /// notice it is unknown (and not the holder).
+   pub fn single_holder_state(&self, service: u64) -> SingleHolderState
+   {
+      self.single_holder_states.get(&service).copied().unwrap_or_default()
+   }
+
    pub fn drain_outbound(&mut self) -> Vec<MessageFrame>
    {
       self.drain_queued_outbound()
@@ -1320,6 +1413,25 @@ impl<D: Dispatch> NeuronHub<D> {
             {
                self.queue_stateful_member_retired_ack(&retirement)?;
             }
+         }
+         ContainerTopic::SingleHolder => {
+            let notice = SingleHolderNotice::decode_payload(&frame.payload)?;
+            self.single_holder_states.insert(
+               notice.service,
+               SingleHolderState {
+                  known: true,
+                  generation: notice.generation,
+                  is_holder: notice.is_holder,
+               },
+            );
+            self.with_dispatch(|dispatch, hub| {
+               dispatch.single_holder(
+                  hub,
+                  notice.service,
+                  notice.generation,
+                  notice.is_holder,
+               )
+            });
          }
       }
 
@@ -1888,6 +2000,155 @@ mod tests {
       include_bytes!("../fixtures/payload.stateful_member_retired_ack.notice.bin");
    const FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_FRAME: &[u8] =
       include_bytes!("../fixtures/frame.stateful_member_retired_ack.notice.bin");
+   const FIXTURE_SINGLE_HOLDER_PAYLOAD: &[u8] =
+      include_bytes!("../fixtures/payload.single_holder.holder.bin");
+   const FIXTURE_SINGLE_HOLDER_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.single_holder.holder.bin");
+   const SINGLE_HOLDER_SERVICE: u64 = 0x0102_0100_0000_0001;
+
+   #[derive(Clone, Debug, Eq, PartialEq)]
+   struct SingleHolderEvent
+   {
+      service: u64,
+      generation: u64,
+      is_holder: bool,
+   }
+
+   #[derive(Clone, Default)]
+   struct SingleHolderDispatch
+   {
+      events: Rc<RefCell<Vec<SingleHolderEvent>>>,
+   }
+
+   impl Dispatch for SingleHolderDispatch
+   {
+      fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+      fn single_holder(
+         &mut self,
+         _hub: &mut NeuronHub<Self>,
+         service: u64,
+         generation: u64,
+         is_holder: bool,
+      )
+      {
+         self.events.borrow_mut().push(SingleHolderEvent {
+            service,
+            generation,
+            is_holder,
+         });
+      }
+   }
+
+   #[test]
+   fn fixture_single_holder_notice()
+   {
+      let notice = SingleHolderNotice::decode_payload(FIXTURE_SINGLE_HOLDER_PAYLOAD).unwrap();
+      assert_eq!(
+         notice,
+         SingleHolderNotice {
+            service: SINGLE_HOLDER_SERVICE,
+            generation: 7,
+            is_holder: true,
+         }
+      );
+      assert_eq!(notice.encode_payload().as_slice(), FIXTURE_SINGLE_HOLDER_PAYLOAD);
+      assert_eq!(
+         build_message_frame(ContainerTopic::SingleHolder, FIXTURE_SINGLE_HOLDER_PAYLOAD).unwrap(),
+         FIXTURE_SINGLE_HOLDER_FRAME
+      );
+      let frame = parse_message_frame(FIXTURE_SINGLE_HOLDER_FRAME).unwrap();
+      assert_eq!(frame.topic, ContainerTopic::SingleHolder);
+      assert_eq!(frame.topic as u16, 38);
+      assert_eq!(frame.payload, FIXTURE_SINGLE_HOLDER_PAYLOAD);
+
+      let mut parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
+      parameters.advertises.push(AdvertisedPort {
+         service: SINGLE_HOLDER_SERVICE,
+         port: 24002,
+      });
+      let clients = parameters.advertises[0].service;
+      let dispatch = SingleHolderDispatch::default();
+      let events = dispatch.events.clone();
+      let mut hub = NeuronHub::new_borrowed_transport(parameters, dispatch).unwrap();
+      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), SingleHolderState::default());
+
+      assert!(hub.handle_message_frame(&frame).unwrap().is_empty());
+      assert_eq!(
+         *events.borrow(),
+         vec![SingleHolderEvent {
+            service: SINGLE_HOLDER_SERVICE,
+            generation: 7,
+            is_holder: true,
+         }]
+      );
+      let held = SingleHolderState {
+         known: true,
+         generation: 7,
+         is_holder: true,
+      };
+      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), held);
+      assert_eq!(hub.single_holder_state(clients), SingleHolderState::default());
+
+      // Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0.
+      let mut rejected: Vec<Vec<u8>> = Vec::new();
+      rejected.push(FIXTURE_SINGLE_HOLDER_PAYLOAD[..17].to_vec());
+      let mut long = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
+      long.push(0);
+      rejected.push(long);
+      for (index, value) in [(0usize, 2u8), (17, 2)]
+      {
+         let mut bad = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
+         bad[index] = value;
+         rejected.push(bad);
+      }
+      for range in [9usize..17, 1..9]
+      {
+         let mut bad = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
+         bad[range].fill(0);
+         rejected.push(bad);
+      }
+      for bad in rejected
+      {
+         assert!(SingleHolderNotice::decode_payload(&bad).is_err());
+         let bad_frame = MessageFrame {
+            topic: ContainerTopic::SingleHolder,
+            payload: bad,
+         };
+         assert!(hub.handle_message_frame(&bad_frame).is_err());
+      }
+      assert_eq!(events.borrow().len(), 1);
+      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), held);
+
+      // Latest wins: the ex-holder learns it lost the role.
+      let mut lost = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
+      lost[9] = 8;
+      lost[17] = 0;
+      let mut lost_frame = MessageFrame {
+         topic: ContainerTopic::SingleHolder,
+         payload: lost,
+      };
+      hub.handle_message_frame(&lost_frame).unwrap();
+      let lost_state = SingleHolderState {
+         known: true,
+         generation: 8,
+         is_holder: false,
+      };
+      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), lost_state);
+
+      // A service missing from the advertises table still delivers.
+      lost_frame.payload[1] = 2;
+      hub.handle_message_frame(&lost_frame).unwrap();
+      assert_eq!(
+         events.borrow()[2],
+         SingleHolderEvent {
+            service: SINGLE_HOLDER_SERVICE + 1,
+            generation: 8,
+            is_holder: false,
+         }
+      );
+      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), lost_state);
+   }
 
    struct NoopDispatch;
 

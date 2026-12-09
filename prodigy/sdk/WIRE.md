@@ -1,6 +1,6 @@
 # Prodigy Wire
 
-Document version: `3`
+Document version: `4`
 
 Wire series: `WIRE_V1`
 
@@ -325,6 +325,32 @@ Payload:
 
 Packed payload length: 87 bytes
 
+#### `singleHolder` (topic 38)
+
+Direction: Neuron -> container only. A container never sends it.
+
+This member's status for its shard group's single-holder `clients` service (a stateful deployment whose `stateful.writerMode` is not `allMasters`). The core encoder and decoder live in [`../single.holder.wire.h`](../single.holder.wire.h); Brain relays the same body through the member's Neuron unchanged.
+
+Payload, little-endian, packed:
+
+1. `version: u8`, always `1`
+2. `service: u64`, the member's own service number for the role
+3. `generation: u64`, the holder generation of that service number, never `0`
+4. `is_holder: u8`, `1` when this member holds the role, `0` when it does not
+
+Packed payload length: exactly 18 bytes
+
+Decode is strict. A reader rejects the whole frame, with no event and no state change, when:
+
+- the payload is not exactly 18 bytes
+- `version != 1`
+- `is_holder` is not `0` or `1`
+- `service == 0` or `generation == 0`
+
+A later notice for the same `service` replaces the earlier one. Readers store the latest notice as delivered and do not enforce generation order themselves; Prodigy never sends a member a lower generation for a service.
+
+Fixtures: `payload.single_holder.holder.bin` and `frame.single_holder.holder.bin` (service `0x0102010000000001`, generation `7`, holder).
+
 ### Container -> Neuron
 
 #### `ping`
@@ -380,6 +406,7 @@ These checks should be enforced even in high-performance implementations.
 - frames above 256 MiB and collection counts above 16384 (or above what the remaining bytes can
   encode) must be rejected before buffering or allocating
 - `datacenterUniqueTag` payload length must be exactly 1 byte
+- `singleHolder` payload length must be exactly 18 bytes, with `version == 1`, `is_holder` of `0` or `1`, and a nonzero `service` and `generation`
 - `resourceDeltaAck` payload length must be exactly 1 byte
 - `statefulMemberRetired` notices must be exactly 87 bytes with `version == 1`, `sequence` neither `0`
   nor `2^64 - 1`, non-zero `application_id`, `deployment_id >> 48 == application_id`, non-zero

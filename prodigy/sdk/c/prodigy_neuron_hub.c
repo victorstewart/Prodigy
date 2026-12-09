@@ -18,6 +18,9 @@ struct prodigy_neuron_hub {
   void *context;
   prodigy_neuron_hub_callbacks callbacks;
   prodigy_container_parameters parameters;
+  /* The latest single-holder notice per advertised service, parallel to
+   * parameters.advertises (allocated on the first notice). */
+  prodigy_single_holder_state *single_holder_states;
   uint8_t preserve_fd;
   uint8_t stop_requested;
 };
@@ -1802,7 +1805,54 @@ static void prodigy_write_u16_le(uint8_t *buffer, uint16_t value)
 static int prodigy_valid_topic(uint16_t topic)
 {
   return topic <= (uint16_t)PRODIGY_CONTAINER_TOPIC_RUNTIME_READY ||
-         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED;
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER;
+}
+
+prodigy_result prodigy_decode_single_holder_notice(
+    const uint8_t *data,
+    size_t size,
+    prodigy_single_holder_notice *notice)
+{
+  size_t index = 0;
+
+  if (notice == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  memset(notice, 0, sizeof(*notice));
+  if (data == NULL || size != PRODIGY_SINGLE_HOLDER_NOTICE_BYTES ||
+      data[0] != PRODIGY_SINGLE_HOLDER_NOTICE_VERSION || data[17] > 1u)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+  for (index = 0; index < 8u; index += 1)
+  {
+    notice->service |= (uint64_t)data[1u + index] << (8u * index);
+    notice->generation |= (uint64_t)data[9u + index] << (8u * index);
+  }
+  notice->is_holder = data[17];
+  if (notice->service == 0 || notice->generation == 0)
+  {
+    memset(notice, 0, sizeof(*notice));
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+  return PRODIGY_RESULT_OK;
+}
+
+/* The first advertises index carrying `service`, or advertise_count. */
+static size_t prodigy_advertise_index_for_service(const prodigy_container_parameters *parameters, uint64_t service)
+{
+  size_t index = 0;
+
+  for (index = 0; index < parameters->advertise_count; index += 1)
+  {
+    if (parameters->advertises[index].service == service)
+    {
+      break;
+    }
+  }
+  return index;
 }
 
 prodigy_result prodigy_build_message_frame(
@@ -2570,6 +2620,44 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
         }
         return PRODIGY_RESULT_OK;
       }
+    case PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER:
+      {
+        prodigy_single_holder_notice notice;
+        size_t index = 0;
+
+        result = prodigy_decode_single_holder_notice(payload, payload_size, &notice);
+        if (result != PRODIGY_RESULT_OK)
+        {
+          return result;
+        }
+        index = prodigy_advertise_index_for_service(&hub->parameters, notice.service);
+        if (index < hub->parameters.advertise_count)
+        {
+          if (hub->single_holder_states == NULL)
+          {
+            hub->single_holder_states = (prodigy_single_holder_state *)calloc(
+                hub->parameters.advertise_count,
+                sizeof(*hub->single_holder_states));
+            if (hub->single_holder_states == NULL)
+            {
+              return PRODIGY_RESULT_MEMORY;
+            }
+          }
+          hub->single_holder_states[index].known = 1u;
+          hub->single_holder_states[index].generation = notice.generation;
+          hub->single_holder_states[index].is_holder = notice.is_holder;
+        }
+        if (hub->callbacks.single_holder != NULL)
+        {
+          hub->callbacks.single_holder(
+              hub->context,
+              hub,
+              notice.service,
+              notice.generation,
+              notice.is_holder);
+        }
+        return PRODIGY_RESULT_OK;
+      }
     default:
       {
         return PRODIGY_RESULT_PROTOCOL;
@@ -2650,6 +2738,8 @@ void prodigy_neuron_hub_destroy(prodigy_neuron_hub *hub)
     prodigy_close_fd(hub->fd);
   }
   hub->fd = -1;
+  free(hub->single_holder_states);
+  hub->single_holder_states = NULL;
   prodigy_container_parameters_free(&hub->parameters);
   free(hub);
 }
@@ -2662,6 +2752,26 @@ int prodigy_neuron_hub_fd(const prodigy_neuron_hub *hub)
 const prodigy_container_parameters *prodigy_neuron_hub_parameters(const prodigy_neuron_hub *hub)
 {
   return (hub == NULL) ? NULL : &hub->parameters;
+}
+
+prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
+    const prodigy_neuron_hub *hub,
+    uint64_t service)
+{
+  prodigy_single_holder_state state;
+  size_t index = 0;
+
+  memset(&state, 0, sizeof(state));
+  if (hub == NULL || service == 0 || hub->single_holder_states == NULL)
+  {
+    return state;
+  }
+  index = prodigy_advertise_index_for_service(&hub->parameters, service);
+  if (index < hub->parameters.advertise_count)
+  {
+    state = hub->single_holder_states[index];
+  }
+  return state;
 }
 
 prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)

@@ -5,6 +5,7 @@
 
 #include "prodigy_neuron_hub.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,10 @@ typedef struct callback_state {
   int stateful_member_retired_count;
   uint8_t stateful_member_retired_acknowledge;
   prodigy_stateful_member_retirement last_stateful_member_retirement;
+  int single_holder_count;
+  uint64_t last_single_holder_service;
+  uint64_t last_single_holder_generation;
+  uint8_t last_single_holder_is_holder;
 } callback_state;
 
 static void fail_message(const char *message)
@@ -301,6 +306,21 @@ static uint8_t stateful_member_retired(
   state->stateful_member_retired_count += 1;
   state->last_stateful_member_retirement = *retirement;
   return state->stateful_member_retired_acknowledge;
+}
+
+static void single_holder(
+    void *context,
+    prodigy_neuron_hub *hub,
+    uint64_t service,
+    uint64_t generation,
+    uint8_t is_holder)
+{
+  callback_state *state = (callback_state *)context;
+  (void)hub;
+  state->single_holder_count += 1;
+  state->last_single_holder_service = service;
+  state->last_single_holder_generation = generation;
+  state->last_single_holder_is_holder = is_holder;
 }
 
 static void write_all(int fd, const uint8_t *bytes, size_t size)
@@ -825,6 +845,196 @@ static void test_frame_size_limit(void)
   free(stream.bytes);
 }
 
+static void expect_single_holder_state(
+    const prodigy_neuron_hub *hub,
+    uint64_t service,
+    uint8_t known,
+    uint64_t generation,
+    uint8_t is_holder,
+    const char *message)
+{
+  prodigy_single_holder_state state = prodigy_neuron_hub_single_holder_state(hub, service);
+  expect_true(state.known == known && state.generation == generation && state.is_holder == is_holder, message);
+}
+
+static void handle_single_holder_payload(
+    prodigy_neuron_hub *hub,
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_result expected,
+    const char *message)
+{
+  prodigy_message_frame frame;
+
+  memset(&frame, 0, sizeof(frame));
+  frame.topic = PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER;
+  frame.payload.data = (uint8_t *)payload;
+  frame.payload.size = payload_size;
+  expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == expected, message);
+}
+
+/* The single-holder notice: fixture decode, the callback and getter, latest
+ * wins, an unlisted service, and strict rejection with no callback or state
+ * change. */
+static void test_single_holder(void)
+{
+  static const uint64_t store_service = 0x0102010000000001ULL;
+  static const uint64_t clients_service = 0x1122334455667788ULL;
+  static const uint8_t private6[16] = {0xfdu};
+  size_t fixture_payload_size = 0;
+  size_t fixture_frame_size = 0;
+  uint8_t *fixture_payload = read_fixture_named("payload.single_holder.holder.bin", &fixture_payload_size);
+  uint8_t *fixture_frame = read_fixture_named("frame.single_holder.holder.bin", &fixture_frame_size);
+  test_buffer parameters = {{0}, 0};
+  test_buffer bad = {{0}, 0};
+  prodigy_single_holder_notice notice;
+  prodigy_message_frame frame;
+  prodigy_bytes built = {0};
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub_options options;
+  callback_state state;
+  prodigy_neuron_hub *hub = NULL;
+  int bootstrap_pipe[2] = {-1, -1};
+  int neuron_fd = -1;
+  char fd_text[32];
+  char *argv[] = {(char *)"prodigy_neuron_hub_selftest", NULL};
+  size_t index = 0;
+
+  expect_true(fixture_payload_size == PRODIGY_SINGLE_HOLDER_NOTICE_BYTES, "single holder payload fixture size");
+  expect_true(
+      prodigy_decode_single_holder_notice(fixture_payload, fixture_payload_size, &notice) == PRODIGY_RESULT_OK,
+      "single holder payload fixture rejected");
+  expect_true(
+      notice.service == store_service && notice.generation == 7u && notice.is_holder == 1u,
+      "unexpected single holder fixture notice");
+  expect_true(
+      prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER, fixture_payload, fixture_payload_size, &built) ==
+          PRODIGY_RESULT_OK,
+      "build single holder frame failed");
+  expect_bytes_equal(built.data, built.size, fixture_frame, fixture_frame_size, "built single holder frame fixture mismatch");
+  prodigy_bytes_free(&built);
+  memset(&frame, 0, sizeof(frame));
+  expect_true(
+      prodigy_parse_message_frame(fixture_frame, fixture_frame_size, &frame) == PRODIGY_RESULT_OK,
+      "single holder frame fixture rejected");
+  expect_true(frame.topic == PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER && frame.topic == 38, "unexpected single holder topic");
+  expect_bytes_equal(
+      frame.payload.data,
+      frame.payload.size,
+      fixture_payload,
+      fixture_payload_size,
+      "single holder frame payload mismatch");
+
+  /* PRDPAR01 startup parameters advertising `clients` and `store`. */
+  append_magic(&parameters, "PRDPAR01");
+  append_sequence(&parameters, 0);
+  append_u32(&parameters, 1024);
+  append_u32(&parameters, 2048);
+  append_u16(&parameters, 3);
+  append_i32(&parameters, 9);
+  append_i32(&parameters, 1);
+  append_i32(&parameters, 3);
+  append_u32(&parameters, 2); /* advertises */
+  append_u64(&parameters, clients_service);
+  append_u16(&parameters, 19111);
+  append_u64(&parameters, store_service);
+  append_u16(&parameters, 19112);
+  append_u32(&parameters, 0); /* subscription pairings */
+  append_u32(&parameters, 0); /* advertisement pairings */
+  append_ip_prefix(&parameters, private6, 64);
+  append_u8(&parameters, 0);
+  append_u8(&parameters, 17);
+  append_u32(&parameters, 0); /* flags */
+  append_u8(&parameters, 0); /* no credential bundle */
+  expect_true(pipe(bootstrap_pipe) == 0, "single holder pipe failed");
+  write_all(bootstrap_pipe[1], parameters.bytes, parameters.size);
+  expect_true(close(bootstrap_pipe[1]) == 0, "close single holder bootstrap pipe failed");
+  snprintf(fd_text, sizeof(fd_text), "%d", bootstrap_pipe[0]);
+  expect_true(setenv("PRODIGY_PARAMS_FD", fd_text, 1) == 0, "single holder setenv failed");
+  neuron_fd = open("/dev/null", O_RDWR);
+  expect_true(neuron_fd >= 0, "open /dev/null failed");
+
+  memset(&callbacks, 0, sizeof(callbacks));
+  memset(&options, 0, sizeof(options));
+  memset(&state, 0, sizeof(state));
+  callbacks.single_holder = single_holder;
+  options.abi_version = PRODIGY_NEURON_HUB_ABI_VERSION;
+  options.argc = 1;
+  options.argv = argv;
+  options.neuron_fd_override = neuron_fd;
+  options.preserve_neuron_fd = 1;
+  hub = prodigy_neuron_hub_create(&callbacks, &state, &options);
+  expect_true(hub != NULL, "single holder hub creation failed");
+  expect_true(unsetenv("PRODIGY_PARAMS_FD") == 0, "single holder unsetenv failed");
+
+  expect_single_holder_state(hub, store_service, 0u, 0u, 0u, "single holder state known before any notice");
+  expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == PRODIGY_RESULT_OK, "single holder frame rejected");
+  expect_true(state.single_holder_count == 1, "single holder callback missing");
+  expect_true(state.last_single_holder_service == store_service, "unexpected single holder service");
+  expect_true(state.last_single_holder_generation == 7u, "unexpected single holder generation");
+  expect_true(state.last_single_holder_is_holder == 1u, "single holder should hold");
+  expect_single_holder_state(hub, store_service, 1u, 7u, 1u, "unexpected single holder state");
+  expect_single_holder_state(hub, clients_service, 0u, 0u, 0u, "clients should have no single holder state");
+
+  /* Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0. */
+  for (index = 0; index < 6u; index += 1)
+  {
+    bad.size = 0;
+    append_bytes(&bad, fixture_payload, fixture_payload_size);
+    if (index == 0u)
+    {
+      bad.size = 17u;
+    }
+    else if (index == 1u)
+    {
+      append_u8(&bad, 0u);
+    }
+    else if (index == 2u)
+    {
+      bad.bytes[0] = 2u;
+    }
+    else if (index == 3u)
+    {
+      bad.bytes[17] = 2u;
+    }
+    else if (index == 4u)
+    {
+      memset(bad.bytes + 9u, 0, 8u);
+    }
+    else
+    {
+      memset(bad.bytes + 1u, 0, 8u);
+    }
+    expect_true(
+        prodigy_decode_single_holder_notice(bad.bytes, bad.size, &notice) == PRODIGY_RESULT_PROTOCOL,
+        "malformed single holder notice decoded");
+    handle_single_holder_payload(hub, bad.bytes, bad.size, PRODIGY_RESULT_PROTOCOL, "malformed single holder frame accepted");
+  }
+  expect_true(state.single_holder_count == 1, "malformed single holder notice dispatched");
+  expect_single_holder_state(hub, store_service, 1u, 7u, 1u, "malformed single holder notice changed state");
+
+  /* Latest wins: the ex-holder learns it lost the role. */
+  bad.size = 0;
+  append_bytes(&bad, fixture_payload, fixture_payload_size);
+  bad.bytes[9] = 8u;
+  bad.bytes[17] = 0u;
+  handle_single_holder_payload(hub, bad.bytes, bad.size, PRODIGY_RESULT_OK, "lost single holder notice rejected");
+  expect_single_holder_state(hub, store_service, 1u, 8u, 0u, "latest single holder notice should win");
+
+  /* A service missing from the advertises table still delivers. */
+  bad.bytes[1] = 2u;
+  handle_single_holder_payload(hub, bad.bytes, bad.size, PRODIGY_RESULT_OK, "unlisted single holder notice rejected");
+  expect_true(state.single_holder_count == 3, "unlisted single holder notice not dispatched");
+  expect_true(state.last_single_holder_service == store_service + 1u, "unexpected unlisted single holder service");
+  expect_single_holder_state(hub, store_service, 1u, 8u, 0u, "unlisted notice changed the store state");
+
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(neuron_fd) == 0, "close single holder neuron fd failed");
+  prodigy_message_frame_free(&frame);
+  free(fixture_payload);
+  free(fixture_frame);
+}
+
 int main(void)
 {
   static const uint8_t private6[16] = {0xfdu};
@@ -1158,6 +1368,7 @@ int main(void)
 
   test_collection_limits();
   test_frame_size_limit();
+  test_single_holder();
 
   expect_true(pipe(bootstrap_pipe) == 0, "pipe failed");
   expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");

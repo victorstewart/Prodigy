@@ -319,6 +319,64 @@ print("sdk metadata versions are aligned")
 PY
 }
 
+# Every SDK must define each control topic below with the same number and load
+# its shared fixtures from its own test suite, so a topic cannot be added to
+# one SDK and silently skipped by another.
+check_topic_fixture_coverage()
+{
+   python3 - "${SDK_DIR}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+sdk = pathlib.Path(sys.argv[1])
+manifest = json.loads((sdk / "fixtures" / "manifest.json").read_text(encoding="utf-8"))
+fixtures = {entry["file"]: entry for entry in manifest["fixtures"]}
+
+# topic name -> (number, per-SDK topic definition pattern)
+topics = {
+   "singleHolder": (
+      38,
+      {
+         "c": (sdk / "c" / "prodigy_neuron_hub.h", r"PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER\s*=\s*([0-9]+)"),
+         "cpp": (sdk / "cpp" / "neuron_hub.h", r"^\s*singleHolder\s*=\s*([0-9]+),"),
+         "rust": (sdk / "rust" / "neuron_hub.rs", r"^\s*SingleHolder\s*=\s*([0-9]+),"),
+         "go": (sdk / "go" / "neuron_hub.go", r"^const ContainerTopicSingleHolder ContainerTopic = ([0-9]+)$"),
+         "python": (sdk / "python" / "neuron_hub.py", r"^\s*SINGLE_HOLDER = ([0-9]+)$"),
+         "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*SingleHolder: ([0-9]+)$"),
+      },
+   ),
+}
+
+tests = {
+   "c": [sdk / "c" / "prodigy_neuron_hub_selftest.c"],
+   "cpp": [sdk / "cpp" / "tests" / "single_holder.cpp"],
+   "rust": [sdk / "rust" / "neuron_hub.rs"],
+   "go": [sdk / "go" / "neuron_hub_test.go"],
+   "python": [sdk / "python" / "tests" / "test_neuron_hub.py"],
+   "typescript": [sdk / "typescript" / "tests" / "self_test.ts"],
+}
+
+for topic, (number, definitions) in topics.items():
+   topic_fixtures = sorted(name for name, entry in fixtures.items() if entry.get("topic") == topic)
+   if not topic_fixtures:
+      raise SystemExit(f"{topic}: no fixtures in manifest")
+   for language, (path, pattern) in definitions.items():
+      match = re.search(pattern, path.read_text(encoding="utf-8"), re.MULTILINE)
+      if not match:
+         raise SystemExit(f"{language} {topic}: topic definition not found in {path}")
+      if int(match.group(1)) != number:
+         raise SystemExit(f"{language} {topic}: expected topic {number}, got {match.group(1)}")
+      text = "".join(test.read_text(encoding="utf-8") for test in tests[language])
+      for fixture in topic_fixtures:
+         if fixture not in text:
+            raise SystemExit(f"{language} {topic}: tests do not load fixture {fixture}")
+
+print("sdk topic fixtures are covered by every language")
+PY
+}
+
 run_check manifest-version \
    python3 \
    -c \
@@ -343,6 +401,9 @@ assert isinstance(manifest.get("fixtures"), list) and manifest["fixtures"]
 
 run_check metadata-consistency \
    check_metadata_consistency
+
+run_check topic-fixture-coverage \
+   check_topic_fixture_coverage
 
 run_check consumer-cmake \
    bash \

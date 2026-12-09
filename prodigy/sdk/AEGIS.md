@@ -9,7 +9,7 @@ Use this file together with [`INTERFACES.md`](./INTERFACES.md), [`WIRE.md`](./WI
 - Document version: `1`
 - Wire series: `WIRE_V1`
 - Protocol version: `1`
-- Fixture corpus version: `2`
+- Fixture corpus version: `3`
 
 ## Scope
 

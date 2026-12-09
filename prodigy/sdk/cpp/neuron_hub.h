@@ -17,7 +17,7 @@
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "1.0.0";
 constexpr inline char WireSeries[] = "WIRE_V1";
-constexpr inline std::uint32_t WireProtocolVersion = 1;
+constexpr inline std::uint32_t WireProtocolVersion = 2;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -306,7 +306,75 @@ enum class ContainerTopic : std::uint16_t {
   reserved29 = 29,
   // 30-36 are Prodigy-internal topics no SDK container receives.
   statefulMemberRetired = 37,
+  // Neuron -> container only: this member's status for one of its
+  // single-holder advertisements.
+  singleHolder = 38,
 };
+
+// The single-holder notice body: exactly 18 bytes, little-endian, packed:
+// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
+constexpr inline std::uint8_t SingleHolderNoticeVersion = 1;
+constexpr inline std::size_t SingleHolderNoticeBytes = 18;
+
+struct SingleHolderNotice {
+  std::uint64_t service = 0;
+  std::uint64_t generation = 0;
+  bool isHolder = false;
+
+  bool operator==(const SingleHolderNotice&) const = default;
+};
+
+// This member's latest status for one single-holder advertisement.  Before
+// the first notice it is unknown, generation 0 and not the holder.
+struct SingleHolderState {
+  bool known = false;
+  std::uint64_t generation = 0;
+  bool isHolder = false;
+
+  bool operator==(const SingleHolderState&) const = default;
+};
+
+// Strict: exactly 18 bytes, version 1, a nonzero service and generation, and
+// is_holder 0 or 1.
+inline Result decodeSingleHolderNotice(const std::uint8_t *payload, std::size_t payloadSize, SingleHolderNotice& notice)
+{
+  notice = {};
+  if (payload == nullptr || payloadSize != SingleHolderNoticeBytes || payload[0] != SingleHolderNoticeVersion || payload[17] > 1)
+  {
+    return Result::protocol;
+  }
+
+  for (std::size_t index = 0; index < 8; ++index)
+  {
+    notice.service |= std::uint64_t(payload[1 + index]) << (8 * index);
+    notice.generation |= std::uint64_t(payload[9 + index]) << (8 * index);
+  }
+  notice.isHolder = payload[17] == 1;
+  if (notice.service == 0 || notice.generation == 0)
+  {
+    notice = {};
+    return Result::protocol;
+  }
+
+  return Result::ok;
+}
+
+inline Result decodeSingleHolderNotice(const Bytes& payload, SingleHolderNotice& notice)
+{
+  return decodeSingleHolderNotice(payload.data(), payload.size(), notice);
+}
+
+inline void encodeSingleHolderNotice(const SingleHolderNotice& notice, Bytes& output)
+{
+  output.assign(SingleHolderNoticeBytes, 0);
+  output[0] = SingleHolderNoticeVersion;
+  for (std::size_t index = 0; index < 8; ++index)
+  {
+    output[1 + index] = std::uint8_t(notice.service >> (8 * index));
+    output[9 + index] = std::uint8_t(notice.generation >> (8 * index));
+  }
+  output[17] = notice.isHolder ? 1 : 0;
+}
 
 struct MessageFrame {
   ContainerTopic topic = ContainerTopic::none;
@@ -378,6 +446,17 @@ public:
     (void)hub;
     (void)retirement;
     return false;
+  }
+
+  // This member's status for its shard group's single-holder `clients`
+  // service.  Prodigy pairs subscribers of other applications only with the
+  // holder; the generation grows on every holder change.
+  virtual void singleHolder(NeuronHub& hub, std::uint64_t service, std::uint64_t generation, bool isHolder)
+  {
+    (void)hub;
+    (void)service;
+    (void)generation;
+    (void)isHolder;
   }
 };
 
@@ -1131,7 +1210,8 @@ static inline bool decodeStatefulMemberRetirementPayload(Reader& reader, Statefu
 static inline bool validTopic(std::uint16_t rawTopic)
 {
   return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::statefulStoreProofRecovery) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder);
 }
 } // namespace Detail
 
@@ -1842,10 +1922,24 @@ private:
   ControlPolicy controlPolicy;
   bool shutdown = false;
   std::vector<MessageFrame> queuedResponses;
+  // The latest single-holder notice per advertised service number.
+  std::map<std::uint64_t, SingleHolderState> singleHolderStates;
 
 public:
 
   ContainerParameters parameters;
+
+  // Status of one of this member's advertised services.  Before the first
+  // notice it is unknown (and not the holder).
+  SingleHolderState singleHolderState(std::uint64_t service) const
+  {
+    if (auto it = singleHolderStates.find(service); it != singleHolderStates.end())
+    {
+      return it->second;
+    }
+
+    return {};
+  }
 
   explicit NeuronHub(Dispatch *target, ContainerParameters startupParameters)
       : dispatch(target),
@@ -2194,6 +2288,23 @@ public:
               return result;
             }
             automaticResponses.push_back(MessageFrame {ContainerTopic::statefulMemberRetired, std::move(payload)});
+          }
+
+          return Result::ok;
+        }
+      case ContainerTopic::singleHolder:
+        {
+          SingleHolderNotice notice;
+          Result result = decodeSingleHolderNotice(frame.payload, notice);
+          if (result != Result::ok)
+          {
+            return result;
+          }
+
+          singleHolderStates[notice.service] = SingleHolderState {true, notice.generation, notice.isHolder};
+          if (dispatch != nullptr)
+          {
+            dispatch->singleHolder(*this, notice.service, notice.generation, notice.isHolder);
           }
 
           return Result::ok;

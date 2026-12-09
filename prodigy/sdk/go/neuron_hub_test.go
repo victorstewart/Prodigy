@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"syscall"
 	"testing"
@@ -413,4 +414,163 @@ func TestStatefulMemberRetired(t *testing.T) {
 	if err != nil || !bytes.Equal(received[:n], ackFrame) {
 		t.Fatalf("explicit ack = %x, %v", received[:max(n, 0)], err)
 	}
+}
+
+type singleHolderEvent struct {
+	service    uint64
+	generation uint64
+	isHolder   bool
+}
+
+type singleHolderRecorder struct {
+	DispatchBase
+	events []singleHolderEvent
+}
+
+func (recorder *singleHolderRecorder) SingleHolder(_ *NeuronHub, service uint64, generation uint64, isHolder bool) {
+	recorder.events = append(recorder.events, singleHolderEvent{service, generation, isHolder})
+}
+
+func TestFixtureSingleHolder(t *testing.T) {
+	const storeService = uint64(0x0102010000000001)
+	payload := fixtureBytes(t, "payload.single_holder.holder.bin")
+	frameBytes := fixtureBytes(t, "frame.single_holder.holder.bin")
+
+	notice, err := DecodeSingleHolderNotice(payload)
+	if err != nil {
+		t.Fatalf("DecodeSingleHolderNotice: %v", err)
+	}
+	if notice != (SingleHolderNotice{Service: storeService, Generation: 7, IsHolder: true}) {
+		t.Fatalf("unexpected notice: %#v", notice)
+	}
+	if !bytes.Equal(EncodeSingleHolderNotice(notice), payload) {
+		t.Fatal("single holder notice encode mismatch")
+	}
+	if !bytes.Equal(BuildMessageFrame(ContainerTopicSingleHolder, payload), frameBytes) {
+		t.Fatal("built single holder frame fixture mismatch")
+	}
+	frame, err := ParseMessageFrame(frameBytes)
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+	if frame.Topic != ContainerTopicSingleHolder || uint16(frame.Topic) != 38 || !bytes.Equal(frame.Payload, payload) {
+		t.Fatalf("unexpected single holder frame: %#v", frame)
+	}
+
+	params, err := DecodeContainerParameters(fixtureBytes(t, "startup.container_parameters.full.bin"))
+	if err != nil {
+		t.Fatalf("DecodeContainerParameters: %v", err)
+	}
+	clientsService := params.Advertises[0].Service
+	params.Advertises = append(params.Advertises, AdvertisedPort{Service: storeService, Port: 24002})
+	recorder := &singleHolderRecorder{}
+	hub, err := NewBorrowedNeuronHubFromParameters(recorder, params)
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	if state := hub.SingleHolderState(storeService); state != (SingleHolderState{}) {
+		t.Fatalf("state before any notice = %#v", state)
+	}
+
+	if outbound, err := hub.HandleFrame(frame); err != nil || len(outbound) != 0 {
+		t.Fatalf("HandleFrame = %#v, %v", outbound, err)
+	}
+	want := []singleHolderEvent{{storeService, 7, true}}
+	if !reflect.DeepEqual(recorder.events, want) {
+		t.Fatalf("events = %#v, want %#v", recorder.events, want)
+	}
+	held := SingleHolderState{Known: true, Generation: 7, IsHolder: true}
+	if state := hub.SingleHolderState(storeService); state != held {
+		t.Fatalf("store state = %#v, want %#v", state, held)
+	}
+	if state := hub.SingleHolderState(clientsService); state != (SingleHolderState{}) {
+		t.Fatalf("clients state = %#v", state)
+	}
+
+	// Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0.
+	withByte := func(index int, value byte) []byte {
+		bad := append([]byte(nil), payload...)
+		bad[index] = value
+		return bad
+	}
+	withZeroU64 := func(offset int) []byte {
+		bad := append([]byte(nil), payload...)
+		copy(bad[offset:offset+8], make([]byte, 8))
+		return bad
+	}
+	rejected := [][]byte{
+		append([]byte(nil), payload[:17]...),
+		append(append([]byte(nil), payload...), 0),
+		withByte(0, 2),
+		withByte(17, 2),
+		withZeroU64(9),
+		withZeroU64(1),
+	}
+	for index, bad := range rejected {
+		if _, err := DecodeSingleHolderNotice(bad); err == nil {
+			t.Fatalf("malformed notice %d decoded", index)
+		}
+		if _, err := hub.HandleFrame(MessageFrame{Topic: ContainerTopicSingleHolder, Payload: bad}); err == nil {
+			t.Fatalf("malformed notice %d handled", index)
+		}
+	}
+	if len(recorder.events) != 1 {
+		t.Fatalf("malformed notices dispatched: %#v", recorder.events)
+	}
+	if state := hub.SingleHolderState(storeService); state != held {
+		t.Fatalf("malformed notices changed state: %#v", state)
+	}
+
+	// Latest wins: the ex-holder learns it lost the role.
+	lost := append([]byte(nil), payload...)
+	lost[9] = 8
+	lost[17] = 0
+	if _, err := hub.HandleFrame(MessageFrame{Topic: ContainerTopicSingleHolder, Payload: lost}); err != nil {
+		t.Fatalf("lost notice: %v", err)
+	}
+	lostState := SingleHolderState{Known: true, Generation: 8, IsHolder: false}
+	if state := hub.SingleHolderState(storeService); state != lostState {
+		t.Fatalf("store state = %#v, want %#v", state, lostState)
+	}
+
+	// A service missing from the advertises table still delivers.
+	lost[1] = 2
+	if _, err := hub.HandleFrame(MessageFrame{Topic: ContainerTopicSingleHolder, Payload: lost}); err != nil {
+		t.Fatalf("unlisted notice: %v", err)
+	}
+	if len(recorder.events) != 3 || recorder.events[2] != (singleHolderEvent{storeService + 1, 8, false}) {
+		t.Fatalf("unlisted notice events = %#v", recorder.events)
+	}
+	if state := hub.SingleHolderState(storeService); state != lostState {
+		t.Fatalf("unlisted notice changed the store state: %#v", state)
+	}
+
+	// A Dispatch without the optional SingleHolder method still tracks state.
+	plain, err := NewBorrowedNeuronHubFromParameters(plainDispatch{}, params)
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	if _, err := plain.HandleFrame(frame); err != nil {
+		t.Fatalf("plain HandleFrame: %v", err)
+	}
+	if state := plain.SingleHolderState(storeService); state != held {
+		t.Fatalf("plain store state = %#v", state)
+	}
+}
+
+// plainDispatch implements only Dispatch, as an application written before
+// the single-holder notice existed would.
+type plainDispatch struct{}
+
+func (plainDispatch) EndOfDynamicArgs(*NeuronHub)                           {}
+func (plainDispatch) BeginShutdown(*NeuronHub)                              {}
+func (plainDispatch) AdvertisementPairing(*NeuronHub, AdvertisementPairing) {}
+func (plainDispatch) SubscriptionPairing(*NeuronHub, SubscriptionPairing)   {}
+func (plainDispatch) ResourceDelta(*NeuronHub, ResourceDelta)               {}
+func (plainDispatch) CredentialsRefresh(*NeuronHub, CredentialDelta)        {}
+func (plainDispatch) WormholesRefresh(*NeuronHub, []byte)                   {}
+func (plainDispatch) MessageFromProdigy(*NeuronHub, []byte)                 {}
+
+func (plainDispatch) StatefulMemberRetired(*NeuronHub, StatefulMemberRetirement) bool {
+	return false
 }

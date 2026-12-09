@@ -16,8 +16,8 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "1.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V1"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 1u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 6u
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 2u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 7u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -25,6 +25,10 @@ extern "C" {
  * when the remaining payload is too short to encode that many elements. */
 #define PRODIGY_MAX_MESSAGE_FRAME_BYTES (256u * 1024u * 1024u)
 #define PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS (16u * 1024u)
+/* The single-holder notice body: exactly 18 bytes, little-endian, packed:
+ * version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1). */
+#define PRODIGY_SINGLE_HOLDER_NOTICE_VERSION 1u
+#define PRODIGY_SINGLE_HOLDER_NOTICE_BYTES 18u
 #define PRODIGY_AEGIS_ALIGNMENT 16u
 #define PRODIGY_AEGIS_HEADER_BYTES 24u
 #define PRODIGY_AEGIS_MAX_FRAME_BYTES (2u * 1024u * 1024u)
@@ -61,7 +65,10 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_RUNTIME_READY = 14,
   /* 15-36 are not SDK topics (30-36 are Prodigy-internal); frame parsing
    * rejects them. */
-  PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED = 37
+  PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED = 37,
+  /* Neuron -> container only: this member's status for one of its
+   * single-holder advertisements. */
+  PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER = 38
 } prodigy_container_topic;
 
 typedef struct prodigy_neuron_hub prodigy_neuron_hub;
@@ -246,6 +253,21 @@ typedef struct prodigy_container_parameters {
   prodigy_credential_bundle credential_bundle;
 } prodigy_container_parameters;
 
+/* One decoded single-holder notice. */
+typedef struct prodigy_single_holder_notice {
+  uint64_t service;
+  uint64_t generation;
+  uint8_t is_holder;
+} prodigy_single_holder_notice;
+
+/* This member's latest status for one single-holder advertisement. Before the
+ * first notice it is unknown: known 0, generation 0, is_holder 0. */
+typedef struct prodigy_single_holder_state {
+  uint8_t known;
+  uint64_t generation;
+  uint8_t is_holder;
+} prodigy_single_holder_state;
+
 typedef struct prodigy_neuron_hub_callbacks {
   void (*end_of_dynamic_args)(void *context, prodigy_neuron_hub *hub);
   void (*begin_shutdown)(void *context, prodigy_neuron_hub *hub);
@@ -289,6 +311,15 @@ typedef struct prodigy_neuron_hub_callbacks {
       void *context,
       prodigy_neuron_hub *hub,
       const prodigy_stateful_member_retirement *retirement);
+  /* This member's status for its shard group's single-holder `clients`
+   * service. Prodigy pairs subscribers of other applications only with the
+   * holder; the generation grows on every holder change. */
+  void (*single_holder)(
+      void *context,
+      prodigy_neuron_hub *hub,
+      uint64_t service,
+      uint64_t generation,
+      uint8_t is_holder);
 } prodigy_neuron_hub_callbacks;
 
 typedef struct prodigy_neuron_hub_options {
@@ -418,6 +449,14 @@ prodigy_result prodigy_decode_credential_bundle(
     size_t size,
     prodigy_credential_bundle *bundle);
 
+/* Strict: exactly PRODIGY_SINGLE_HOLDER_NOTICE_BYTES, version 1, a nonzero
+ * service and generation, and is_holder 0 or 1; otherwise
+ * PRODIGY_RESULT_PROTOCOL and `notice` is zeroed. */
+prodigy_result prodigy_decode_single_holder_notice(
+    const uint8_t *data,
+    size_t size,
+    prodigy_single_holder_notice *notice);
+
 prodigy_neuron_hub *prodigy_neuron_hub_create(
     const prodigy_neuron_hub_callbacks *callbacks,
     void *context,
@@ -435,6 +474,12 @@ int prodigy_neuron_hub_fd(const prodigy_neuron_hub *hub);
 
 const prodigy_container_parameters *prodigy_neuron_hub_parameters(
     const prodigy_neuron_hub *hub);
+
+/* The latest single-holder status of this member's advertised `service`;
+ * unknown before the first notice for it. */
+prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
+    const prodigy_neuron_hub *hub,
+    uint64_t service);
 
 prodigy_result prodigy_neuron_hub_handle_message_frame(
     prodigy_neuron_hub *hub,
