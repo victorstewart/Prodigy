@@ -128,10 +128,12 @@ run_machine()
       )
    fi
    # Only the provider's typed record configures a machine's OS identity and
-   # update timing; an inherited value never reaches Prodigy.
+   # update timing; an inherited value never reaches Prodigy. The host's
+   # TMPDIR names a host path, not one inside this machine, so the machine
+   # starts without one, as prodigy.service does, and Prodigy uses /tmp.
    exec ip netns exec "${child_ns}" env -u PRODIGY_DEV_OS_RELEASE_PATH -u PRODIGY_DEV_OS_UPDATE_CADENCE_MS \
       -u PRODIGY_DEV_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS -u PRODIGY_VDC_MACHINE_REBOOT_REQUEST_PATH \
-      -u PRODIGY_VDC_MACHINE_OS_UPDATE "${environment[@]}" bash -c '
+      -u PRODIGY_VDC_MACHINE_OS_UPDATE -u TMPDIR "${environment[@]}" bash -c '
       set -euo pipefail
       mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
       umount /sys/fs/cgroup >/dev/null 2>&1 || true
