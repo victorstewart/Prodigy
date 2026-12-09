@@ -109,6 +109,10 @@ deploy_task_report_expect=
 deploy_task_report_attempts=240
 deploy_second_rogue_drain=0
 deploy_second_wrong_port=0
+# With the in-place observation: the application's writerMode is
+# localSingleWriter.  The relay must be paired with at most one member
+# in every round and must follow the role as it moves.
+deploy_single_holder=0
 # A stateless relay subscribed to the in-place application's client service,
 # deployed after the primary and served on the public endpoint: clients reach
 # the stateful members only through it.
@@ -234,7 +238,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*|--deploy-single-holder=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -1348,6 +1352,60 @@ relay_probe()
 # predecessor and successor deployments while both are listed), then two
 # client probes through the relay on the public endpoint, one requiring any
 # member to answer and one requiring all but at most one.
+# Single-holder rounds: whether the relay is paired with exactly one member
+# that answers, whether it is paired with two or three (a violation), and the
+# member that answered.
+single_holder_probe_loop()
+{
+   local stop="$1" out="$2" one two three holder uuid round=0
+   while [[ ! -e "${stop}" ]]
+   do
+      # Refresh the member list now and then: a member Prodigy replaces
+      # gets a new container UUID.
+      round=$((round + 1))
+      if (( round % 5 == 0 )) && application_report "${in_place_application}" "${tmpdir}/single-holder-report.log"
+      then
+         in_place_report_uuids "${tmpdir}/single-holder-report.log" >"${tmpdir}/single-holder-uuids.next"
+         [[ -s "${tmpdir}/single-holder-uuids.next" ]] && mv "${tmpdir}/single-holder-uuids.next" "${tmpdir}/single-holder-uuids"
+      fi
+      one=0 two=0 three=0 holder=none
+      relay_probe "contains:relay paired=1 answered=1 " && one=1
+      relay_probe "contains:relay paired=2 " && two=1
+      relay_probe "contains:relay paired=3 " && three=1
+      if [[ "${one}" == 1 ]]
+      then
+         while read -r uuid
+         do
+            relay_probe "contains:relay paired=1 answered=1 |member=${uuid}@" && { holder="${uuid}"; break; }
+         done <"${tmpdir}/single-holder-uuids"
+      fi
+      echo "$(date +%s%N) ${one} ${two} ${three} ${holder}" >>"${out}"
+      sleep 0.2
+   done
+}
+
+# Starts the single-holder rounds before the pre-update wait, so they cover
+# the first holder's exit as well as the in-place update.
+single_holder_start_probe()
+{
+   local attempt
+   [[ -n "${in_place_application}" && -n "${relay_application}" ]] || fail "single-holder observation needs a deployed application and its relay"
+   for attempt in $(seq 1 90)
+   do
+      if application_report "${in_place_application}" "${tmpdir}/single-holder-report.log"
+      then
+         in_place_report_uuids "${tmpdir}/single-holder-report.log" >"${tmpdir}/single-holder-uuids"
+         [[ "$(wc -l <"${tmpdir}/single-holder-uuids")" -ge 2 ]] && break
+      fi
+      sleep 1
+   done
+   [[ "$(wc -l <"${tmpdir}/single-holder-uuids")" -ge 2 ]] || fail "single-holder observation could not list the members"
+   rm -f "${tmpdir}/inplace-probe.stop" "${tmpdir}/single-holder-probe.log"
+   single_holder_probe_loop "${tmpdir}/inplace-probe.stop" "${tmpdir}/single-holder-probe.log" &
+   in_place_probe_pid=$!
+   echo "SINGLE_HOLDER_PROBE_STARTED members=$(wc -l <"${tmpdir}/single-holder-uuids")"
+}
+
 in_place_probe_loop()
 {
    local stop="$1" out="$2" members="$3" sample="${2}.report" healthy any most all
@@ -1402,6 +1460,19 @@ in_place_capture_before()
       fail "in-place observation could not read every member's identity before the update"
    rg -q "^[[:space:]]*nHealthy: ${members}\$" "${tmpdir}/inplace-before-report.log" ||
       fail "in-place observation: not every member was healthy before the update"
+   if [[ "${deploy_single_holder}" == 1 ]]
+   then
+      for attempt in $(seq 1 90)
+      do
+         relay_probe "contains:relay paired=1 answered=1 " && break
+         sleep 1
+      done
+      relay_probe "contains:relay paired=1 answered=1 " ||
+         fail "single-holder observation: the relay was not paired with exactly one answering member"
+      echo "SINGLE_HOLDER_BEFORE members=${members} relay=${relay_application} relayPairedWithOne=1"
+      date +%s%N >"${tmpdir}/single-holder-update-start"
+      return 0
+   fi
    expected="$(in_place_members_expected "$(( (in_place_application_id << 48) | in_place_primary_version ))")"
    for attempt in $(seq 1 90)
    do
@@ -1414,6 +1485,76 @@ in_place_capture_before()
    rm -f "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log"
    in_place_probe_loop "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log" "${members}" &
    in_place_probe_pid=$!
+}
+
+single_holder_assert_after()
+{
+   local members="$1" log="${tmpdir}/single-holder-probe.log" rounds twoHolders holders crashed updateStart firstRound
+   local movesBeforeUpdate movesDuringUpdate
+   rounds="$(wc -l <"${log}")"
+   twoHolders="$(awk '$3 == 1 || $4 == 1' "${log}" | wc -l)"
+   holders="$(awk '$5 != "none" { print $5 }' "${log}" | sort -u | wc -l)"
+   updateStart="$(<"${tmpdir}/single-holder-update-start")"
+   firstRound="$(awk 'NR == 1 { print $1 }' "${log}")"
+   # A move is a round naming a different holder than the last named one.
+   movesBeforeUpdate="$(awk -v cut="${updateStart}" '$5 != "none" { if (last != "" && $5 != last && $1 < cut) moves++; last = $5 } END { print moves + 0 }' "${log}")"
+   movesDuringUpdate="$(awk -v cut="${updateStart}" '$5 != "none" { if (last != "" && $5 != last && $1 >= cut) moves++; last = $5 } END { print moves + 0 }' "${log}")"
+   crashed=0
+   if container_logs "${in_place_application}" "${tmpdir}/single-holder-logs.log"
+   then
+      crashed="$(rg -c 'pingpong single-holder crash generation=1' "${tmpdir}/single-holder-logs.log" || true)"
+      rg -o 'pingpong single-holder .*' "${tmpdir}/single-holder-logs.log" | sed 's/^/SINGLE_HOLDER_NOTICE /' || true
+   fi
+   echo "SINGLE_HOLDER_PROBE rounds=${rounds} pairedWithMore=${twoHolders} distinctHolders=${holders} firstRoundNs=${firstRound} updateStartNs=${updateStart} movesBeforeUpdate=${movesBeforeUpdate} movesDuringUpdate=${movesDuringUpdate} crashLinesStillLogged=${crashed:-0}"
+   [[ "${rounds}" -ge 5 ]] || fail "single-holder observation: too few probe rounds (${rounds})"
+   [[ "${twoHolders}" == 0 ]] || fail "single-holder observation: ${twoHolders} rounds found the relay paired with more than one member"
+   echo "SINGLE_HOLDER_ASSERT never_more_than_one_holder rounds=${rounds}"
+   # The first holder exits on its own while the client is already probing:
+   # the client must see the role move before the update starts.
+   [[ "${movesBeforeUpdate}" -ge 1 ]] ||
+      fail "single-holder observation: the client did not see the role move after the holder exited"
+   echo "SINGLE_HOLDER_ASSERT client_follows_the_move_after_the_holder_exits moves=${movesBeforeUpdate}"
+   # The update stops every member in turn, so the role must move during it.
+   [[ "${movesDuringUpdate}" -ge 1 ]] ||
+      fail "single-holder observation: the client did not see the role move during the in-place update"
+   echo "SINGLE_HOLDER_ASSERT client_follows_the_move_during_the_update moves=${movesDuringUpdate}"
+   local attempt
+   for attempt in $(seq 1 60)
+   do
+      relay_probe "contains:relay paired=1 answered=1 " && break
+      sleep 1
+   done
+   relay_probe "contains:relay paired=1 answered=1 " ||
+      fail "single-holder observation: the relay was not paired with exactly one member after the update"
+   echo "SINGLE_HOLDER_ASSERT one_holder_after_update members=${members}"
+}
+
+# Single-holder mode asserts behaviour, not identity: a member that exited
+# may come back in place or as a replacement, so only the update's version,
+# the healthy count and the client's view are checked.
+single_holder_wait_for_update()
+{
+   local version="${deploy_assigned_version}" members attempt finished=0
+   [[ "${version}" =~ ^[0-9]+$ ]] || fail "single-holder observation: Mothership did not report the update's assigned version"
+   members="$(wc -l <"${tmpdir}/inplace-before-uuids")"
+   for attempt in $(seq 1 300)
+   do
+      if application_report "${in_place_application}" "${tmpdir}/single-holder-after-report.log" &&
+         [[ "$(rg -c '^[[:space:]]*versionID:' "${tmpdir}/single-holder-after-report.log")" == 1 ]] &&
+         rg -q "^[[:space:]]*versionID: ${version}\$" "${tmpdir}/single-holder-after-report.log" &&
+         rg -q "^[[:space:]]*nHealthy: ${members}\$" "${tmpdir}/single-holder-after-report.log"
+      then
+         finished=1
+         break
+      fi
+      sleep 1
+   done
+   sleep 3
+   touch "${tmpdir}/inplace-probe.stop"
+   wait "${in_place_probe_pid}" 2>/dev/null || true
+   [[ "${finished}" == 1 ]] || fail "single-holder observation: the update did not finish with ${members} healthy members at version ${version}"
+   echo "SINGLE_HOLDER_ASSERT update_finished members=${members} version=${version}"
+   single_holder_assert_after "${members}"
 }
 
 in_place_assert_after()
@@ -1733,11 +1874,18 @@ wrong_port_assert_after()
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]
 then
    [[ -n "${deploy_second_plan_json}" && -n "${deploy_second_container_zstd}" ]] || fail "second deployment requires both plan and container"
+   [[ "${deploy_single_holder}" != 1 ]] || single_holder_start_probe
    sleep "${deploy_second_start}"
    [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_capture_before
    [[ "${deploy_second_rogue_drain}" != 1 ]] || rogue_drain_capture_before
    deploy_one second "${deploy_second_plan_json}" "${deploy_second_container_zstd}" "${deploy_second_expect_accept}" "${deploy_second_expect_text}"
-   [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_assert_after
+   if [[ "${deploy_single_holder}" == 1 ]]
+   then
+      single_holder_wait_for_update
+   elif [[ "${deploy_second_expect_in_place}" == 1 ]]
+   then
+      in_place_assert_after
+   fi
    [[ "${deploy_second_rogue_drain}" != 1 ]] || rogue_drain_assert_after
    [[ "${deploy_second_wrong_port}" != 1 ]] || wrong_port_assert_after
 fi

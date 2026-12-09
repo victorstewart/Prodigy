@@ -2630,6 +2630,19 @@ public:
   }
 };
 
+// Names `holder` the durable single holder of `service` in a test brain.
+static void seedTestSingleHolderRecord(BrainBase& brain, uint64_t service, ContainerView *holder)
+{
+  brain.containers.insert_or_assign(holder->uuid, holder);
+  ProdigySingleHolderRecord record = {};
+  record.service = service;
+  record.generation = 1;
+  if (const ProdigySingleHolderRecord *existing = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service))
+    record.generation = existing->generation + 1;
+  record.holderUUID = holder->uuid;
+  prodigyUpsertSingleHolderRecord(brain.singleHolderRuntimeState, record);
+}
+
 static bool quiesceArtifactIOForTest(ProdigyArtifactIO *artifactIO)
 {
   if (artifactIO == nullptr) return true;
@@ -23110,6 +23123,98 @@ static void testMothershipReserveServiceTopic(TestSuite& suite)
   suite.expect(response.service != 0, "mothership_service_topic_returns_service_value");
 }
 
+// spinApplication answers okay at admission, but the deployment joins
+// deploymentsByApp only once replication and DNS are acknowledged.  A
+// subscriber reserving ${service:App/clients} (no kind stated) in that window
+// resolves it from the newest admitted plan, which decides the encoding
+// whatever kind the requester states.
+static ApplicationServiceReserveResponse reserveServiceThroughMothershipTopic(TestBrain& brain, Mothership& mothership,
+                                                                             uint16_t applicationID, const String& serviceName,
+                                                                             ApplicationServiceIdentity::Kind kind)
+{
+  mothership.wBuffer.clear();
+  ApplicationServiceReserveRequest request;
+  request.applicationID = applicationID;
+  request.serviceName = serviceName;
+  request.kind = kind;
+  String requestBuffer;
+  String serializedRequest;
+  BitseryEngine::serialize(serializedRequest, request);
+  Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::reserveServiceID, serializedRequest);
+  brain.mothershipHandler(&mothership, message);
+
+  ApplicationServiceReserveResponse response;
+  response.success = false;
+  if (mothership.wBuffer.size() >= sizeof(Message))
+  {
+    Message *reply = reinterpret_cast<Message *>(mothership.wBuffer.data());
+    String serializedResponse;
+    uint8_t *args = reply->args;
+    Message::extractToStringView(args, serializedResponse);
+    (void)BitseryEngine::deserializeSafe(serializedResponse, response);
+  }
+  return response;
+}
+
+static void testMothershipReserveDerivedNameForAdmittedDeployment(TestSuite& suite)
+{
+  TestBrain brain;
+  brain.weAreMaster = true;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  const uint16_t applicationID = 52'010;
+  String failure;
+  suite.expect(brain.reserveApplicationIDMapping("AdmittedStore"_ctv, applicationID, &failure),
+               "admitted_derived_name_seed_application");
+
+  Mothership mothership;
+  mothership.isFixedFile = true;
+  mothership.fslot = 1;
+  (void)brain.activateMothershipConnection(&mothership);
+  const String clients = "clients"_ctv;
+  const String sharding = "sharding"_ctv;
+  ApplicationServiceReserveResponse response =
+      reserveServiceThroughMothershipTopic(brain, mothership, applicationID, clients, ApplicationServiceIdentity::Kind::unspecified);
+  const String needsDeployment = "serviceName not available: a derived name needs the application's live deployment"_ctv;
+  suite.expect(response.success == false && response.failure.equal(needsDeployment),
+               "admitted_derived_name_without_any_deployment_needs_a_stated_kind");
+
+  DeploymentPlan plan = {};
+  seedStatefulDeployRequestPlan(plan, applicationID);
+  plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  ApplicationDeployment admitted = {};
+  admitted.plan = plan;
+  admitted.state = DeploymentState::waitingToDeploy;
+  brain.deployments.insert_or_assign(plan.config.deploymentID(), &admitted);
+
+  const uint64_t statefulClients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
+  response = reserveServiceThroughMothershipTopic(brain, mothership, applicationID, clients, ApplicationServiceIdentity::Kind::unspecified);
+  suite.expect(brain.deploymentsByApp.find(applicationID) == brain.deploymentsByApp.end() && response.success &&
+                   response.service == statefulClients && response.kind == ApplicationServiceIdentity::Kind::stateful,
+               "admitted_derived_clients_resolves_before_the_deployment_spins");
+  response = reserveServiceThroughMothershipTopic(brain, mothership, applicationID, clients, ApplicationServiceIdentity::Kind::stateless);
+  suite.expect(response.success && response.service == statefulClients,
+               "admitted_plan_decides_the_derived_encoding_over_the_stated_kind");
+
+  // The newest admitted version decides: a neverShard successor has no
+  // sharding role.
+  ApplicationDeployment successor = {};
+  successor.plan = plan;
+  successor.plan.config.versionID += 1;
+  successor.plan.stateful.neverShard = true;
+  successor.state = DeploymentState::waitingToDeploy;
+  brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+  response = reserveServiceThroughMothershipTopic(brain, mothership, applicationID, sharding, ApplicationServiceIdentity::Kind::unspecified);
+  suite.expect(response.success == false && response.failure.equal(needsDeployment),
+               "admitted_derived_name_follows_the_newest_admitted_version");
+
+  brain.deployments.erase(successor.plan.config.deploymentID());
+  brain.deployments.erase(plan.config.deploymentID());
+  brain.activeMotherships.erase(&mothership);
+  thisBrain = savedBrain;
+}
+
 static void testNeuronInitialFramesDoNotRequireHardwareProfile(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -31926,7 +32031,6 @@ static void testPersistedInventoryAbsentOwnerRace(TestSuite& suite)
       roles.client,
       Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 46'062));
   persisted[2]->advertisingOnPorts.insert(46'062);
-  deployment.masterForShardGroup.insert_or_assign(0, persisted[2]);
 
   // Reproduce the native chronology: this promoted Brain accepted C's
   // inventory before that controller lost the Neuron. The later missing
@@ -32080,22 +32184,11 @@ static void testPersistedInventoryAbsentOwnerRace(TestSuite& suite)
   suite.expect(brain.containers.contains(persistedUUIDs[2]) == false &&
                    deployment.containers.contains(persisted[2]) == false,
                "persisted_inventory_absent_owner_ignores_terminal_stale_presence");
-  auto recoveredMaster = deployment.masterForShardGroup.find(0);
-  uint32_t clientAdvertisers = 0;
-  ContainerView *clientAdvertiser = nullptr;
-  for (ContainerView *container : deployment.containers)
-  {
-    if (container != nullptr && container->advertisements.contains(roles.client))
-    {
-      clientAdvertisers += 1;
-      clientAdvertiser = container;
-    }
-  }
-  suite.expect(recoveredMaster != deployment.masterForShardGroup.end() &&
-                   recoveredMaster->second != nullptr && recoveredMaster->second != persisted[2] &&
-                   deployment.containers.contains(recoveredMaster->second) &&
-                   clientAdvertisers == 1 && clientAdvertiser == recoveredMaster->second,
-               "persisted_inventory_absent_client_master_promotes_exactly_one_live_replica");
+  // No single-holder record may still name the absent member: Brain moves
+  // the role (break-before-make) instead of promoting a replica itself.
+  const ProdigySingleHolderRecord *absentHolder = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, roles.client);
+  suite.expect(absentHolder == nullptr || absentHolder->holderUUID != persistedUUIDs[2],
+               "persisted_inventory_absent_client_member_holds_no_single_holder_role");
 
   Vector<ContainerView *> recoveredContainers = {};
   for (ContainerView *container : deployment.containers) recoveredContainers.push_back(container);
@@ -32160,7 +32253,7 @@ static void testPersistedInventoryAbsentOwnerRace(TestSuite& suite)
 
   Vector<ContainerView *> cleanup = {};
   for (ContainerView *container : deployment.containers) cleanup.push_back(container);
-  deployment.masterForShardGroup.clear();
+  brain.singleHolderRuntimeState.clear();
   for (ContainerView *container : cleanup)
   {
     if (container == nullptr) continue;
@@ -34709,7 +34802,7 @@ static void testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAut
 
   sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 19'131));
   sourceA.advertisingOnPorts.insert(19'131);
-  deployment.masterForShardGroup.insert_or_assign(0, &sourceA);
+  seedTestSingleHolderRecord(brain, roles.client, &sourceA);
 
   for (ContainerView *target : targets)
   {
@@ -34761,7 +34854,7 @@ static void testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAut
     brain.containers.erase(container->uuid);
   }
 
-  deployment.masterForShardGroup.erase(0);
+  brain.singleHolderRuntimeState.clear();
   brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
   brain.deployments.erase(deployment.plan.config.deploymentID());
   brain.neurons.erase(&machine.neuron);
@@ -35567,7 +35660,7 @@ static void testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutove
 
   sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 19'141));
   sourceA.advertisingOnPorts.insert(19'141);
-  deployment.masterForShardGroup.insert_or_assign(0, &sourceA);
+  seedTestSingleHolderRecord(brain, roles.client, &sourceA);
 
   for (ContainerView *target : targets)
   {
@@ -35636,7 +35729,7 @@ static void testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutove
     brain.containers.erase(container->uuid);
   }
 
-  deployment.masterForShardGroup.erase(0);
+  brain.singleHolderRuntimeState.clear();
   brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
   brain.deployments.erase(deployment.plan.config.deploymentID());
   thisBrain = previousBrain;
@@ -36043,7 +36136,6 @@ static void testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceStic
   deployment.containers.insert(&standby);
   deployment.containersByShardGroup.insert(0, &failedMaster);
   deployment.containersByShardGroup.insert(0, &standby);
-  deployment.masterForShardGroup.insert_or_assign(0, &failedMaster);
   deployment.countPerMachine[&machine] = 2;
   deployment.countPerRack[&rack] = 2;
   deployment.nHealthyBase = 2;
@@ -36052,6 +36144,9 @@ static void testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceStic
   machine.upsertContainerIndexEntry(failedMaster.deploymentID, &failedMaster);
   machine.upsertContainerIndexEntry(standby.deploymentID, &standby);
 
+  // The failed member is the durable single holder, so the subscriber of
+  // another application is paired with it.
+  seedTestSingleHolderRecord(brain, roles.client, &failedMaster);
   brain.mesh->advertise(roles.client, &failedMaster, clientPort, false);
   brain.mesh->subscribe(roles.client, &subscriber, SubscriptionNature::any, false);
   subscriber.subscriptionActivateCalls = 0;
@@ -36065,8 +36160,8 @@ static void testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceStic
       true);
 
   suite.expect(
-      deployment.masterForShardGroup[0] == &failedMaster,
-      "brain_neuron_stateful_restart_keeps_client_master_sticky");
+      failedMaster.advertisements.contains(roles.client),
+      "brain_neuron_stateful_restart_keeps_the_failed_members_client_declaration");
   suite.expect(
       standby.advertisements.find(roles.client) == standby.advertisements.end(),
       "brain_neuron_stateful_restart_does_not_assign_unopened_client_port");
@@ -36084,7 +36179,7 @@ static void testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceStic
   machine.removeContainerIndexEntry(standby.deploymentID, &standby);
   brain.containers.erase(failedMaster.uuid);
   brain.containers.erase(standby.uuid);
-  deployment.masterForShardGroup.erase(0);
+  brain.singleHolderRuntimeState.clear();
   while (deployment.containersByShardGroup.eraseEntry(0, &failedMaster))
   {
   }
@@ -48757,6 +48852,13 @@ int main(void)
     std::printf("MACHINE_LOSS_REMEDIATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "admitted-derived-name") == 0)
+  {
+    TestSuite suite = {};
+    testMothershipReserveDerivedNameForAdmittedDeployment(suite);
+    std::printf("ADMITTED_DERIVED_NAME_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
   {
     TestSuite suite = {};
@@ -50069,6 +50171,7 @@ int main(void)
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);
   testMothershipReserveServiceTopic(suite);
+  testMothershipReserveDerivedNameForAdmittedDeployment(suite);
   testNeuronBaseInitializesLocalContainerSubnet(suite);
   testNeuronInitialFramesDoNotRequireHardwareProfile(suite);
   testNeuronRegistrationBootTimeUsesEpochMs(suite);

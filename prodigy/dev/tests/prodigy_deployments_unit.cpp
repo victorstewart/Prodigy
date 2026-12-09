@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <atomic>
 #include <deque>
+#include <random>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -396,6 +397,26 @@ public:
     auto completion = std::move(pendingRuntimePersistence.front());
     pendingRuntimePersistence.pop_front();
     completion(durable);
+  }
+
+  // Single-holder fixtures: whether this Brain may decide holders, and the
+  // records as of the last durable single-holder commit (what a successor
+  // master would load).
+  bool singleHolderAuthority = true;
+  Vector<ProdigySingleHolderRecord> durableSingleHolders;
+
+  bool singleHolderAuthorityActive(void) const override
+  {
+    return singleHolderAuthority && canControlNeurons();
+  }
+
+  void commitSingleHolderRuntimeStateAsync(PersistenceCompletion completion) override
+  {
+    Vector<ProdigySingleHolderRecord> snapshot = singleHolderRuntimeState;
+    persistLocalRuntimeStateAsync([this, snapshot = std::move(snapshot), completion = std::move(completion)](bool durable) mutable {
+      if (durable) durableSingleHolders = snapshot;
+      if (completion) completion(durable);
+    });
   }
 };
 
@@ -1882,9 +1903,8 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
                    (!allMasters || replacement->subscriptions[roles.seeding].nature == SubscriptionNature::all) &&
                    (!allMasters || !prodigyStatefulTopologyIsAllMastersSeedBootstrap(
                        replacement->effectiveStatefulTopology(successor.plan))) &&
-                   replacement->advertisements.contains(roles.client) == allMasters &&
-                   (allMasters || successor.masterForShardGroup[0] == &retained[0]),
-               "recovered_stateful_target_preserves_client_master_assignment");
+                   replacement->advertisements.contains(roles.client),
+               "recovered_stateful_target_declares_the_client_role_on_every_member");
   suite.expect(predecessor->containers.empty() && predecessor->nShardGroups == 0 && predecessor->next == &successor &&
                    successor.previous == predecessor && retained[0].state == ContainerState::healthy && retained[1].state == ContainerState::scheduled,
                "recovered_stateful_target_preserves_empty_predecessor_and_canonical_replicas");
@@ -2720,6 +2740,19 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
   thisBrain = savedBrain;
 }
 
+// Names `holder` the durable single holder of `service` in the test brain.
+static void seedTestSingleHolder(TestBrain& brain, uint64_t service, ContainerView *holder)
+{
+  brain.containers.insert_or_assign(holder->uuid, holder);
+  ProdigySingleHolderRecord record = {};
+  record.service = service;
+  record.generation = 1;
+  if (const ProdigySingleHolderRecord *existing = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service))
+    record.generation = existing->generation + 1;
+  record.holderUUID = holder->uuid;
+  prodigyUpsertSingleHolderRecord(brain.singleHolderRuntimeState, record);
+}
+
 static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
 {
   ApplicationDeployment deployment = {};
@@ -2728,36 +2761,61 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
   deployment.plan.config.versionID = 1;
   deployment.plan.config.type = ApplicationType::stateful;
   deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, deployment.plan.config.applicationID);
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
 
-  ContainerView master = {};
-  master.deploymentID = deployment.plan.config.deploymentID();
-  master.isStateful = true;
-  master.lifetime = ApplicationLifetime::base;
-  master.shardGroup = 0;
-  master.state = ContainerState::healthy;
-  master.runtimeReady = true;
-  deployment.containers.insert(&master);
-  deployment.masterForShardGroup.insert_or_assign(0, &master);
+  // The live durable single holder authorizes a seed; nothing else does.
+  ContainerView holder = {};
+  holder.uuid = uint128_t(0x19210001);
+  holder.deploymentID = deployment.plan.config.deploymentID();
+  holder.isStateful = true;
+  holder.lifetime = ApplicationLifetime::base;
+  holder.shardGroup = 0;
+  holder.state = ContainerState::healthy;
+  holder.runtimeReady = true;
+  deployment.containers.insert(&holder);
+  brain.containers.insert_or_assign(holder.uuid, &holder);
+  const uint64_t clients = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).client;
+  auto record = [&](uint64_t generation, uint128_t uuid) {
+    ProdigySingleHolderRecord value = {};
+    value.service = clients;
+    value.generation = generation;
+    value.holderUUID = uuid;
+    prodigyUpsertSingleHolderRecord(brain.singleHolderRuntimeState, value);
+  };
+  holder.runtimeReady = false;
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
+               "fresh_stateful_deployment_without_a_live_member_remains_genesis");
+  holder.runtimeReady = true;
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
-               "recovered_stateful_quorum_uses_live_canonical_master_for_seeding");
-
-  deployment.masterForShardGroup.clear();
+               "recovered_stateful_group_without_a_holder_yet_seeds_from_a_live_member");
+  record(1, holder.uuid);
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "recovered_stateful_group_seeds_from_its_live_durable_holder");
+  brain.singleHolderUndurable.insert(clients);
+  holder.runtimeReady = false;
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "fresh_stateful_deployment_without_master_remains_genesis");
-
-  deployment.masterForShardGroup.insert_or_assign(0, nullptr);
+               "an_undurable_record_without_a_live_member_remains_genesis");
+  holder.runtimeReady = true;
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "an_undurable_record_still_seeds_from_a_live_member");
+  brain.singleHolderUndurable.clear();
+  record(2, 0);
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "a_no_holder_generation_seeds_from_a_live_member");
+  record(3, holder.uuid);
+  holder.deploymentID += 1;
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "null_recovered_stateful_master_remains_genesis");
-
-  master.deploymentID += 1;
-  deployment.masterForShardGroup.insert_or_assign(0, &master);
-  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "stale_recovered_stateful_master_remains_genesis");
-  master.deploymentID = deployment.plan.config.deploymentID();
+               "a_holder_of_another_deployment_remains_genesis");
+  holder.deploymentID = deployment.plan.config.deploymentID();
   deployment.containers.clear();
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "removed_recovered_stateful_master_remains_genesis");
-  deployment.masterForShardGroup.clear();
+               "a_removed_holder_remains_genesis");
+  brain.singleHolderRuntimeState.clear();
+  brain.containers.clear();
+  thisBrain = savedBrain;
 
   for (const uint16_t app : {uint16_t(2), uint16_t(5)})
   {
@@ -2770,18 +2828,18 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
                      deployment.topologyUpgradeConstructionDataStrategy(0) == DataStrategy::genesis,
                  "initial_all_masters_graph_uses_genesis_without_a_prior_replica");
 
-    master.deploymentID = deployment.plan.config.deploymentID();
-    master.runtimeReady = true;
-    deployment.containers.insert(&master);
+    holder.deploymentID = deployment.plan.config.deploymentID();
+    holder.runtimeReady = true;
+    deployment.containers.insert(&holder);
     suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding &&
                      deployment.topologyUpgradeConstructionDataStrategy(0) == DataStrategy::seeding,
                  "missing_all_masters_graph_replica_uses_existing_live_seed");
     deployment.state = DeploymentState::running;
-    master.runtimeReady = false;
+    holder.runtimeReady = false;
     suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding &&
                      deployment.canonicalGraphSeedSourceAvailable(0) == false,
                  "running_all_masters_graph_without_ready_seed_never_authorizes_genesis");
-    master.runtimeReady = true;
+    holder.runtimeReady = true;
     suite.expect(deployment.canonicalGraphSeedSourceAvailable(0),
                  "running_all_masters_graph_repair_requires_a_live_seed_source");
     deployment.containers.clear();
@@ -2883,123 +2941,6 @@ static void testProtectedCousinServiceDefinitions(TestSuite& suite)
   suite.expect(prodigyBuildContainerServiceDefinitions(
                    duplicateWormholeTarget, unprotectedContext, duplicateWormholeTargetDefinitions) == false,
                "protected_cousin_service_definitions_rejects_duplicate_wormhole_target");
-}
-
-static void testRecoveredStatefulMasterAdvertisementFence(TestSuite& suite)
-{
-  auto initializePlan = [](ApplicationDeployment& deployment) {
-    seedCommonPlan(deployment, true);
-    deployment.plan.config.applicationID = 19'211;
-    deployment.plan.config.versionID = 1;
-    deployment.plan.config.type = ApplicationType::stateful;
-    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 19'211);
-    deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  };
-  auto generatedClientAdvertisement = [](const DeploymentPlan& plan, Advertisement& clientAdvertisement) {
-    const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(
-        plan.stateful, plan.config.applicationID, 0);
-    StatefulTopology topology = {};
-    prodigyPopulateDefaultStatefulTopology(topology, 0, plan.config);
-    ProdigyContainerServiceDefinitionContext context = {};
-    context.isStateful = true;
-    context.roles = roles;
-    context.topology = topology;
-    context.advertiseClient = true;
-    context.nShardGroups = 1;
-    ProdigyContainerServiceDefinitions definitions = {};
-    if (prodigyBuildContainerServiceDefinitions(plan, context, definitions) == false)
-    {
-      return false;
-    }
-    for (const Advertisement& definition : definitions.advertisements)
-    {
-      if (definition.service == roles.client)
-      {
-        clientAdvertisement = definition;
-        return true;
-      }
-    }
-    return false;
-  };
-  auto seedCanonicalReplica = [](ApplicationDeployment& deployment, ContainerView& container, uint128_t uuid) {
-    container.uuid = uuid;
-    container.deploymentID = deployment.plan.config.deploymentID();
-    container.applicationID = deployment.plan.config.applicationID;
-    container.lifetime = ApplicationLifetime::base;
-    container.isStateful = true;
-    container.shardGroup = 0;
-    container.state = ContainerState::healthy;
-    deployment.containers.insert(&container);
-  };
-
-  ApplicationDeployment deployment = {};
-  initializePlan(deployment);
-  Advertisement clientAdvertisement = {};
-  const bool generated = generatedClientAdvertisement(deployment.plan, clientAdvertisement);
-  suite.expect(generated, "recovered_stateful_master_fixture_generates_actual_client_advertisement");
-  if (generated == false) return;
-
-  ContainerView replicas[3] = {};
-  seedCanonicalReplica(deployment, replicas[0], uint128_t(0x1921101));
-  seedCanonicalReplica(deployment, replicas[1], uint128_t(0x1921102));
-  seedCanonicalReplica(deployment, replicas[2], uint128_t(0x1921103));
-  // All three retained views deliberately use canonical fallback roles.  The
-  // generated service definition is the evidence that only this replica was
-  // serving the client role when the inventory was persisted.
-  replicas[0].advertisements.emplace(clientAdvertisement.service, clientAdvertisement);
-  suite.expect(deployment.rebuildRecoveredStatefulShardMasters() &&
-                   deployment.masterForShardGroup.contains(0) &&
-                   deployment.masterForShardGroup[0] == &replicas[0],
-               "recovered_stateful_master_uses_actual_client_advertisement_not_canonical_role_default");
-
-  ContainerPlan generatedPlans[3] = {
-      replicas[0].generatePlan(deployment.plan, 1),
-      replicas[1].generatePlan(deployment.plan, 1),
-      replicas[2].generatePlan(deployment.plan, 1)};
-  ContainerPlan restoredPlans[3] = {};
-  bool restoredPlansDecoded = true;
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    String serializedContainerPlan = {};
-    BitseryEngine::serialize(serializedContainerPlan, generatedPlans[index]);
-    restoredPlansDecoded = BitseryEngine::deserializeSafe(serializedContainerPlan, restoredPlans[index]) && restoredPlansDecoded;
-  }
-  suite.expect(restoredPlansDecoded,
-               "recovered_stateful_master_container_plan_roundtrip_decodes_roles_and_advertisements");
-  if (restoredPlansDecoded)
-  {
-    ApplicationDeployment restored = {};
-    restored.plan = deployment.plan;
-    ContainerView restoredReplicas[3] = {};
-    for (uint32_t index = 0; index < 3; ++index)
-    {
-      const ContainerPlan& plan = restoredPlans[index];
-      restoredReplicas[index].uuid = plan.uuid;
-      restoredReplicas[index].deploymentID = plan.config.deploymentID();
-      restoredReplicas[index].applicationID = plan.config.applicationID;
-      restoredReplicas[index].lifetime = plan.lifetime;
-      restoredReplicas[index].isStateful = plan.isStateful;
-      restoredReplicas[index].shardGroup = plan.shardGroup;
-      restoredReplicas[index].state = plan.state;
-      restoredReplicas[index].runtimeReady = plan.runtimeReady;
-      restoredReplicas[index].explicitStatefulMeshRoles = plan.statefulMeshRoles;
-      restoredReplicas[index].explicitStatefulTopology = plan.statefulTopology;
-      restoredReplicas[index].subscriptions = plan.subscriptions;
-      restoredReplicas[index].advertisements = plan.advertisements;
-      restored.containers.insert(&restoredReplicas[index]);
-    }
-    suite.expect(restoredReplicas[0].advertisements.contains(clientAdvertisement.service) &&
-                     restoredReplicas[1].advertisements.contains(clientAdvertisement.service) == false &&
-                     restoredReplicas[2].advertisements.contains(clientAdvertisement.service) == false &&
-                     restored.rebuildRecoveredStatefulShardMasters() &&
-                     restored.masterForShardGroup.contains(0) &&
-                     restored.masterForShardGroup[0] == &restoredReplicas[0],
-                 "recovered_stateful_master_roundtripped_container_plans_select_actual_client_advertiser");
-  }
-
-  replicas[1].advertisements.emplace(clientAdvertisement.service, clientAdvertisement);
-  suite.expect(deployment.rebuildRecoveredStatefulShardMasters() == false,
-               "recovered_stateful_master_rejects_two_actual_client_advertisements");
 }
 
 static void testPartialGreenRecoveryScheduling(TestSuite& suite)
@@ -4484,7 +4425,6 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
       existing[index].applicationID = deployment.plan.config.applicationID; existing[index].machine = &machines[index];
       existing[index].isStateful = true; existing[index].shardGroup = 0; existing[index].lifetime = ApplicationLifetime::base;
       existing[index].state = ContainerState::healthy; existing[index].runtimeReady = true;
-      existing[index].explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
       deployment.containers.insert(&existing[index]); deployment.containersByShardGroup.insert(0, &existing[index]);
       deployment.countPerMachine[&machines[index]] += 1; deployment.countPerRack[&racks[index]] += 1;
       deployment.racksByShardGroup[0].insert(&racks[index]); brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
@@ -5943,12 +5883,15 @@ struct RoutineStatefulVersionFixture {
     }
     if (writerMode != StatefulWriterMode::allMasters)
     {
-      // The first member is the predecessor's selected client owner.
-      const uint16_t clientPort = 32'200;
-      members[0]->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, clientPort));
-      members[0]->advertisingOnPorts.insert(clientPort);
-      brain.mesh->advertise(roles.client, members[0], clientPort, false);
-      source->masterForShardGroup.insert_or_assign(0, members[0]);
+      // Every member declares its clients role (as at launch); the single
+      // holder is chosen by Brain, not by the fixture.
+      for (uint32_t index = 0; index < 3; ++index)
+      {
+        const uint16_t clientPort = uint16_t(32'200 + index);
+        members[index]->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, clientPort));
+        members[index]->advertisingOnPorts.insert(clientPort);
+        brain.mesh->advertise(roles.client, members[index], clientPort, false);
+      }
     }
 
     successor = new ApplicationDeployment();
@@ -6398,7 +6341,7 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
                        fixture.livePredecessors() == 3 && successor->containers.empty() &&
                        fixture.brain.mesh->isAdvertising(fixture.roles.seeding, member) &&
                        fixture.source->nHealthyBase == 3 &&
-                       (!wasWriter || fixture.source->masterForShardGroup[0] == member),
+                       (!wasWriter || member->advertisements.contains(fixture.roles.client)),
                    "routine_inplace_refusal_returns_the_serving_member_to_its_predecessor");
     }
     else if (outcome == ContainerInPlaceUpdateResult::rolledBack)
@@ -7868,126 +7811,6 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
   fixture.source = nullptr;
 }
 
-// Truth (local single writer) with Nametag's flags, replaced constructively
-// because the resized successor cannot update in place: each successor seeds
-// from the writer and its peers while the writer keeps serving; the client
-// role moves to a ready successor only when the writer retires, so there is
-// exactly one client owner for the shard at every step.
-static void testRoutineStatefulConstructiveSingleWriterHandsOffClient(TestSuite& suite)
-{
-  ScopedFreshRing ring;
-  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::localSingleWriter, true, true, 3);
-  ApplicationDeployment *successor = fixture.successor;
-  ContainerView *writer = fixture.members[0];
-  suite.expect(fixture.ready, "routine_single_writer_fixture_ready");
-  if (!fixture.ready) return;
-  fixture.fillPredecessorMachines();
-  successor->plan.config.memoryMB *= 2;
-
-  successor->deploy();
-  ContainerView *firstLaunched = fixture.launchedSuccessor();
-  suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
-                   firstLaunched != nullptr &&
-                   firstLaunched->subscribedTo.hasEntryFor(fixture.roles.seeding, writer) &&
-                   !firstLaunched->advertisements.contains(fixture.roles.client) &&
-                   successor->masterForShardGroup.empty() &&
-                   fixture.clientDeclarations() == 1 && fixture.brain.mesh->isAdvertising(fixture.roles.client, writer),
-               "routine_single_writer_successor_seeds_from_writer_without_declaring_a_second_client");
-
-  bool singleClientOwner = true;
-  bool writerRetiredBehindReadySuccessor = false;
-  ContainerView *launched[3] = {};
-  for (uint32_t round = 0; round < 3; ++round)
-  {
-    launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr,
-                                                round > 1 ? launched[round - 2] : nullptr);
-    ContainerView *held = fixture.heldRetirement();
-    if (launched[round] == nullptr || held == nullptr)
-    {
-      singleClientOwner = false;
-      break;
-    }
-    successor->containerIsHealthy(launched[round]);
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
-    const bool heldWriter = held == writer;
-    successor->containerIsRuntimeReady(launched[round]);
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
-    if (heldWriter)
-    {
-      auto owner = successor->masterForShardGroup.find(0);
-      writerRetiredBehindReadySuccessor = writer->state == ContainerState::destroying &&
-          owner != successor->masterForShardGroup.end() && owner->second != nullptr &&
-          owner->second->state == ContainerState::healthy && owner->second->runtimeReady &&
-          fixture.brain.mesh->isAdvertising(fixture.roles.client, owner->second) &&
-          !fixture.source->masterForShardGroup.contains(0);
-    }
-    fixture.acknowledgeRetired(held);
-  }
-  suite.expect(writerRetiredBehindReadySuccessor,
-               "routine_single_writer_hands_client_to_a_ready_successor_when_the_writer_retires");
-  suite.expect(singleClientOwner, "routine_single_writer_keeps_exactly_one_client_owner_at_every_step");
-  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
-                   successor->masterForShardGroup.size() == 1,
-               "routine_single_writer_completes_with_one_successor_writer");
-  fixture.source = nullptr;
-}
-
-// Truth with Nametag's flags, updated in place: the writer keeps its own
-// container and its client role, so the shard has exactly one client owner at
-// every step and the owner is never handed to another predecessor member.
-static void testRoutineStatefulInPlaceSingleWriterHandsOffClient(TestSuite& suite)
-{
-  ScopedFreshRing ring;
-  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::localSingleWriter, true, true);
-  ApplicationDeployment *successor = fixture.successor;
-  ContainerView *writer = fixture.members[0];
-  suite.expect(fixture.ready, "routine_single_writer_inplace_fixture_ready");
-  if (!fixture.ready) return;
-
-  successor->deploy();
-  bool singleClientOwner = true;
-  bool oneMemberDown = true;
-  bool writerKeptClient = false;
-  for (uint32_t round = 0; round < 3; ++round)
-  {
-    ContainerView *updating = routineStatefulPendingInPlaceMember(successor);
-    if (updating == nullptr)
-    {
-      oneMemberDown = false;
-      break;
-    }
-    // The member serves until its Neuron stops it, then it is the one down.
-    oneMemberDown = oneMemberDown && fixture.livePredecessors() == 2 - round && fixture.healthyMembers() == 3 &&
-        fixture.destroyingPredecessor() == nullptr;
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
-    successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::stopping, String());
-    oneMemberDown = oneMemberDown && fixture.healthyMembers() == 2;
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 &&
-        fixture.clientAdvertisers() == (updating == writer ? 0u : 1u);
-    successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::applied, String());
-    successor->containerIsHealthy(updating);
-    successor->containerIsRuntimeReady(updating);
-    if (updating == writer)
-    {
-      // When the writer is the last member, the completed successor has
-      // already deleted its predecessor deployment.
-      auto owner = successor->masterForShardGroup.find(0);
-      writerKeptClient = owner != successor->masterForShardGroup.end() && owner->second == writer &&
-          fixture.brain.mesh->isAdvertising(fixture.roles.client, writer) &&
-          (!fixture.sourceLive() || !fixture.source->masterForShardGroup.contains(0));
-    }
-    // One declared owner always, serving: the next member has not stopped.
-    singleClientOwner = singleClientOwner && fixture.clientDeclarations() == 1 && fixture.clientAdvertisers() == 1;
-  }
-  suite.expect(oneMemberDown, "routine_single_writer_inplace_takes_one_member_down_at_a_time");
-  suite.expect(writerKeptClient, "routine_single_writer_inplace_writer_keeps_its_client_role_in_its_own_container");
-  suite.expect(singleClientOwner, "routine_single_writer_inplace_keeps_exactly_one_client_owner");
-  suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
-                   successor->masterForShardGroup.size() == 1 && successor->masterForShardGroup[0] == writer,
-               "routine_single_writer_inplace_completes_with_the_same_writer");
-  fixture.source = nullptr;
-}
-
 // Neither replacement mode, an in-place-only plan that cannot update a member
 // in place, and a queue that would retire members ahead of their successors
 // (a whole-set replacement) are all refused without retiring anything.
@@ -8196,6 +8019,1334 @@ static void testAllSubscriberFollowsInPlaceUpdate(TestSuite& suite)
                "all_probe_in_place_ends_paired_with_every_member");
   fixture.brain.mesh->stopSubscription(prefix, &probe, SubscriptionNature::all, false);
   fixture.source = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Single holder per shard group, derived from writerMode.  A stateful
+// localSingleWriter store: every member declares its clients role, Brain
+// picks one holder at random among the healthy members and the mesh pairs
+// subscribers of other applications only with that holder.  The probe below records every
+// subscription-pairing notification exactly as the subscriber's Neuron would
+// receive them, and fails the moment it holds two live pairings under the
+// prefix.
+
+class SingleHolderProbe final : public MeshNode {
+public:
+
+  uint64_t prefix = 0;
+  std::map<std::pair<uint64_t, uint128_t>, uint128_t> live;
+  uint32_t maxLive = 0;
+  uint32_t activations = 0;
+  uint32_t revocations = 0;
+
+  void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool) override {}
+
+  void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t, uint16_t, bool activate) override
+  {
+    if (activate)
+    {
+      ++activations;
+      live[{service, address}] = secret;
+    }
+    else
+    {
+      ++revocations;
+      live.erase({service, address});
+    }
+    maxLive = std::max(maxLive, liveUnderPrefix());
+  }
+
+  uint32_t liveUnderPrefix(void) const
+  {
+    uint32_t count = 0;
+    for (const auto& [key, secret] : live)
+    {
+      (void)secret;
+      if (key.first == prefix || MeshServices::prefixContainsShard(prefix, key.first)) ++count;
+    }
+    return count;
+  }
+
+  bool pairedWith(uint64_t service, const ContainerView *member) const
+  {
+    return member != nullptr && live.contains({service, member->pairingAddress()});
+  }
+};
+
+struct SingleHolderMachineEvent {
+  bool update = false;
+  uint128_t uuid = 0;
+  ProdigySingleHolderNotice notice = {};
+};
+
+// The single-holder notices and in-place update commands queued for one
+// machine's Neuron, in send order.  Every notice frame must pass the Neuron's
+// own ingress validation.
+static std::vector<SingleHolderMachineEvent> singleHolderMachineEvents(Machine& machine, bool *framesValid = nullptr)
+{
+  std::vector<SingleHolderMachineEvent> events;
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    const NeuronTopic topic = NeuronTopic(message->topic);
+    if (topic == NeuronTopic::singleHolder || topic == NeuronTopic::updateContainerInPlace)
+    {
+      uint8_t *args = message->args;
+      SingleHolderMachineEvent event = {};
+      if (topic == NeuronTopic::singleHolder &&
+          ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) == false &&
+          framesValid != nullptr)
+      {
+        *framesValid = false;
+      }
+      Message::extractArg<ArgumentNature::fixed>(args, event.uuid);
+      if (topic == NeuronTopic::singleHolder)
+      {
+        String body = {};
+        Message::extractToStringView(args, body);
+        if (prodigyDecodeSingleHolderNotice(body.data(), body.size(), event.notice)) events.push_back(event);
+        else if (framesValid != nullptr) *framesValid = false;
+      }
+      else
+      {
+        event.update = true;
+        events.push_back(event);
+      }
+    }
+    cursor += message->size;
+  }
+  return events;
+}
+
+// The latest notice queued for one member, or none.
+static bool singleHolderLastNotice(Machine& machine, uint128_t uuid, ProdigySingleHolderNotice& notice)
+{
+  bool found = false;
+  for (const SingleHolderMachineEvent& event : singleHolderMachineEvents(machine))
+  {
+    if (!event.update && event.uuid == uuid)
+    {
+      notice = event.notice;
+      found = true;
+    }
+  }
+  return found;
+}
+
+static ContainerView *singleHolderOf(TestBrain& brain, uint64_t service)
+{
+  const ProdigySingleHolderRecord *record = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service);
+  if (record == nullptr || record->holderUUID == 0) return nullptr;
+  auto it = brain.containers.find(record->holderUUID);
+  return it == brain.containers.end() ? nullptr : it->second;
+}
+
+static uint64_t singleHolderGenerationOf(TestBrain& brain, uint64_t service)
+{
+  const ProdigySingleHolderRecord *record = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service);
+  return record == nullptr ? 0 : record->generation;
+}
+
+// True while `member` advertises `service` to other applications: it is in
+// the mesh's advertiser set and not gated from a subscriber of another
+// application (the durable holder).
+static bool singleHolderServes(TestBrain& brain, uint64_t service, ContainerView *member)
+{
+  static MeshNode *const foreign = [] {
+    struct Foreign final : MeshNode {
+      void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool) override {}
+      void subscriptionPairing(uint128_t, uint128_t, uint64_t, uint16_t, uint16_t, bool) override {}
+    };
+    Foreign *node = new Foreign();
+    node->applicationID = 0xFFFE;
+    return node;
+  }();
+  return member != nullptr && brain.mesh->isAdvertising(service, member) && member->advertisementGatedTo(foreign) == false;
+}
+
+static uint32_t singleHolderAdvertisers(TestBrain& brain, uint64_t service)
+{
+  uint32_t advertisers = 0;
+  for (const auto& [uuid, container] : brain.containers)
+  {
+    (void)uuid;
+    if (container != nullptr && singleHolderServes(brain, service, container)) ++advertisers;
+  }
+  return advertisers;
+}
+
+// Across every machine's queued notices: a member's generations never go
+// back, and no generation names two holders.
+static bool singleHolderNoticesConsistent(Machine *machines, uint32_t nMachines, uint64_t service)
+{
+  std::map<uint128_t, uint64_t> lastGeneration;
+  std::map<uint64_t, uint128_t> holderOfGeneration;
+  for (uint32_t index = 0; index < nMachines; ++index)
+  {
+    bool framesValid = true;
+    for (const SingleHolderMachineEvent& event : singleHolderMachineEvents(machines[index], &framesValid))
+    {
+      if (event.update || event.notice.service != service) continue;
+      auto [last, inserted] = lastGeneration.try_emplace(event.uuid, event.notice.generation);
+      if (!inserted)
+      {
+        if (event.notice.generation < last->second) return false;
+        last->second = event.notice.generation;
+      }
+      if (event.notice.isHolder)
+      {
+        auto [holder, first] = holderOfGeneration.try_emplace(event.notice.generation, event.uuid);
+        if (!first && holder->second != event.uuid) return false;
+      }
+    }
+    if (!framesValid) return false;
+  }
+  return true;
+}
+
+struct SingleHolderFixture {
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture f;
+  SingleHolderProbe probe;
+  uint64_t client = 0;
+  uint64_t prefix = 0;
+  uint128_t nextUUID = 0x19870401;
+  uint8_t nextFragment = 40;
+
+  SingleHolderFixture(TestSuite& suite, uint64_t seed, uint32_t spareMachines = 1)
+      : ring(), f(suite, StatefulWriterMode::localSingleWriter, true, true, spareMachines)
+  {
+    if (!f.ready) return;
+    client = f.roles.client;
+    prefix = MeshServices::convertShardToPrefix(client);
+    f.brain.singleHolderRandomState = seed;
+    probe.prefix = prefix;
+    probe.applicationID = 996;
+    probe.meshAddress = 0x19870300;
+    probe.remainingSubscriberCapacity = 64;
+    probe.subscriptions.insert_or_assign(prefix,
+        Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+    f.brain.mesh->subscribe(prefix, &probe, SubscriptionNature::all, true);
+    // Declare every member's clients role before any holder is chosen, as at
+    // launch; then let the master decide.
+    f.brain.singleHolderAuthority = false;
+    for (ContainerView *member : f.members)
+      ProdigyDeploymentTargetTestAccess::reconcileLiveStatefulServices(*f.source, member);
+    f.brain.singleHolderAuthority = true;
+    f.brain.reconcileAllSingleHolderServices();
+  }
+
+  // A fresh healthy member of `deployment` on `machine`, its clients role
+  // declared through Brain's own reconciliation.
+  ContainerView *addMember(ApplicationDeployment *deployment, uint32_t machineIndex)
+  {
+    ContainerView *container = new ContainerView();
+    container->uuid = nextUUID++;
+    container->deploymentID = deployment->plan.config.deploymentID();
+    container->applicationID = deployment->plan.config.applicationID;
+    container->isStateful = true;
+    container->lifetime = ApplicationLifetime::base;
+    container->shardGroup = 0;
+    container->fragment = nextFragment++;
+    container->machine = &f.machines[machineIndex];
+    container->meshAddress = container->uuid;
+    container->state = ContainerState::healthy;
+    container->runtimeReady = true;
+    f.machines[machineIndex].usedContainerFragments.insert(container->fragment);
+    f.machines[machineIndex].upsertContainerIndexEntry(container->deploymentID, container);
+    deployment->containers.insert(container);
+    deployment->containersByShardGroup.insert(0, container);
+    f.brain.containers.insert_or_assign(container->uuid, container);
+    ProdigyDeploymentTargetTestAccess::reconcileLiveStatefulServices(*deployment, container);
+    return container;
+  }
+
+  // The master stops before a pending commit lands; its successor loads the
+  // last durable records, re-logs the uploaded advertisements (gated) and,
+  // once recovered inventory settles, reconciles.
+  void failover(void)
+  {
+    f.brain.pendingRuntimePersistence.clear();
+    f.brain.singleHolderAuthority = false;
+    f.brain.loadSingleHolderRuntimeState(f.brain.durableSingleHolders);
+    for (const auto& [uuid, container] : f.brain.containers)
+    {
+      (void)uuid;
+      if (container == nullptr) continue;
+      auto advertisement = container->advertisements.find(client);
+      if (advertisement != container->advertisements.end() &&
+          serviceBlueprintActiveAtContainerState(advertisement->second, container->state))
+      {
+        f.brain.mesh->logAdvertisement(container, client, true);
+      }
+    }
+    f.brain.singleHolderAuthority = true;
+    f.brain.reconcileAllSingleHolderServices();
+  }
+
+  bool consistent(void)
+  {
+    return probe.maxLive <= 1 && singleHolderAdvertisers(f.brain, client) <= 1 &&
+        singleHolderNoticesConsistent(f.machines, f.nMachines, client);
+  }
+
+  ~SingleHolderFixture()
+  {
+    if (f.ready) f.brain.mesh->stopSubscription(prefix, &probe, SubscriptionNature::all, false);
+    f.source = nullptr;
+  }
+};
+
+static void testSingleHolderChoosesAtRandomAmongHealthyMembers(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x5eedULL);
+  suite.expect(fx.f.ready, "single_holder_fixture_ready");
+  if (!fx.f.ready) return;
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  suite.expect(holder != nullptr && singleHolderGenerationOf(brain, fx.client) == 1 &&
+                   singleHolderAdvertisers(brain, fx.client) == 1 && singleHolderServes(brain, fx.client, holder) &&
+                   fx.probe.liveUnderPrefix() == 1 && fx.probe.pairedWith(fx.client, holder),
+               "single_holder_first_assignment_pairs_the_subscriber_with_exactly_one_member");
+  bool allPortsDeclared = true;
+  for (ContainerView *member : fx.f.members)
+    allPortsDeclared = allPortsDeclared && member->advertisements.contains(fx.client) &&
+        member->advertisingOnPorts.contains(member->advertisements.find(fx.client)->second.port);
+  suite.expect(allPortsDeclared, "single_holder_every_member_declares_the_role_and_its_port_at_launch");
+  bool toldEveryMember = true;
+  for (ContainerView *member : fx.f.members)
+  {
+    ProdigySingleHolderNotice notice = {};
+    toldEveryMember = toldEveryMember && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
+        notice.service == fx.client && notice.generation == 1 && notice.isHolder == (member == holder);
+  }
+  suite.expect(toldEveryMember, "single_holder_first_assignment_tells_every_member_its_status_and_generation");
+
+  ContainerView *unhealthy = fx.f.members[1];
+  unhealthy->state = ContainerState::crashedRestarting;
+  fx.f.source->handleContainerStateChange(unhealthy, false);
+  std::set<ContainerView *> chosen;
+  bool neverUnhealthy = true;
+  for (uint64_t seed = 1; seed <= 64; ++seed)
+  {
+    brain.singleHolderRandomState = seed * 0x9e3779b97f4a7c15ULL;
+    brain.loadSingleHolderRuntimeState(Vector<ProdigySingleHolderRecord>());
+    brain.reconcileSingleHolderService(fx.client);
+    ContainerView *next = singleHolderOf(brain, fx.client);
+    neverUnhealthy = neverUnhealthy && next != nullptr && next != unhealthy && singleHolderServes(brain, fx.client, next);
+    chosen.insert(next);
+  }
+  suite.expect(neverUnhealthy, "single_holder_never_chooses_an_unhealthy_member");
+  suite.expect(chosen.size() == 2, "single_holder_chooses_at_random_among_the_healthy_members");
+  suite.expect(fx.probe.maxLive <= 1 && singleHolderAdvertisers(brain, fx.client) == 1,
+               "single_holder_reassignment_never_pairs_two_members");
+}
+
+static void testSingleHolderMovesWhenItsHolderDies(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0xdeadULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_death_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  std::vector<ContainerView *> candidates;
+  for (ContainerView *member : fx.f.members)
+    if (member != holder) candidates.push_back(member);
+  fx.f.source->destructContainer(holder);
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  suite.expect(holder != nullptr && candidates.size() == 2 && next != nullptr && next != holder &&
+                   std::find(candidates.begin(), candidates.end(), next) != candidates.end() &&
+                   singleHolderGenerationOf(brain, fx.client) == generation + 1,
+               "single_holder_death_moves_the_role_to_one_of_the_two_remaining_members");
+  suite.expect(fx.probe.maxLive <= 1 && fx.probe.liveUnderPrefix() == 1 && fx.probe.pairedWith(fx.client, next) &&
+                   fx.probe.pairedWith(fx.client, holder) == false && singleHolderAdvertisers(brain, fx.client) == 1,
+               "single_holder_death_subscriber_follows_the_move_and_never_sees_two_holders");
+  bool told = true;
+  for (ContainerView *member : candidates)
+  {
+    ProdigySingleHolderNotice notice = {};
+    told = told && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
+        notice.generation == generation + 1 && notice.isHolder == (member == next);
+  }
+  suite.expect(told && fx.consistent(), "single_holder_death_tells_every_member_the_new_generation");
+}
+
+// The new holder is paired and announced only once its generation is durable:
+// while the write is held, re-running every path that advertises the member
+// (its mesh reconcile and a full single-holder reconcile) pairs nothing and
+// tells no member it holds the new generation.
+static void testSingleHolderWaitsForItsDurableRecord(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0xd0beULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_durable_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  brain.holdRuntimePersistence = true;
+  fx.f.source->destructContainer(holder);
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  auto announcedNewGeneration = [&](void) {
+    for (ContainerView *member : fx.f.members)
+    {
+      if (member == holder) continue;
+      ProdigySingleHolderNotice notice = {};
+      if (singleHolderLastNotice(*member->machine, member->uuid, notice) && notice.generation == generation + 1 && notice.isHolder)
+        return true;
+    }
+    return false;
+  };
+  bool quietWhileHeld = next != nullptr && next != holder && !brain.pendingRuntimePersistence.empty();
+  for (uint32_t attempt = 0; attempt < 3 && quietWhileHeld; ++attempt)
+  {
+    for (ContainerView *member : fx.f.members)
+      if (member != holder) member->reconcileMeshAgainstState(false);
+    brain.reconcileAllSingleHolderServices();
+    quietWhileHeld = fx.probe.liveUnderPrefix() == 0 && singleHolderAdvertisers(brain, fx.client) == 0 &&
+        singleHolderServes(brain, fx.client, next) == false && announcedNewGeneration() == false;
+  }
+  suite.expect(quietWhileHeld, "single_holder_pairs_and_announces_nothing_until_its_record_is_durable");
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  suite.expect(singleHolderOf(brain, fx.client) == next && fx.probe.pairedWith(fx.client, next) &&
+                   fx.probe.liveUnderPrefix() == 1 && announcedNewGeneration() && fx.consistent(),
+               "single_holder_pairs_and_announces_the_holder_once_its_record_is_durable");
+}
+
+static void testSingleHolderMovesOnHealthFailure(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0xbadULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_health_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  holder->state = ContainerState::crashedRestarting;
+  fx.f.source->handleContainerStateChange(holder, true);
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  ProdigySingleHolderNotice exHolder = {};
+  suite.expect(next != nullptr && next != holder && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   fx.probe.pairedWith(fx.client, next) && fx.probe.liveUnderPrefix() == 1,
+               "single_holder_failed_health_moves_the_role");
+  suite.expect(singleHolderLastNotice(*holder->machine, holder->uuid, exHolder) &&
+                   exHolder.generation == generation + 1 && exHolder.isHolder == false,
+               "single_holder_failed_health_tells_the_reachable_ex_holder_it_lost_the_role");
+  // Recovery does not move it back: the role moves only when it must.
+  holder->state = ContainerState::healthy;
+  fx.f.source->handleContainerStateChange(holder, true);
+  suite.expect(singleHolderOf(brain, fx.client) == next && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   fx.consistent(),
+               "single_holder_recovered_member_does_not_take_the_role_back");
+}
+
+// The holder's process exits and its Neuron restarts it in the same
+// container: the failure report alone moves the role, and the restarted
+// member does not take it back when it is healthy again.
+static void testSingleHolderMovesWhenItsHolderCrashRestarts(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0xc0deULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_crash_restart_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  fx.f.source->containerFailed(holder, Time::now<TimeResolution::ms>(), 0, String("exit 86"_ctv), true);
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  suite.expect(holder != nullptr && holder->state == ContainerState::crashedRestarting &&
+                   next != nullptr && next != holder && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   fx.probe.pairedWith(fx.client, next) && fx.probe.pairedWith(fx.client, holder) == false &&
+                   fx.probe.liveUnderPrefix() == 1 && singleHolderAdvertisers(brain, fx.client) == 1,
+               "single_holder_crash_restart_report_moves_the_role");
+  ProdigySingleHolderNotice exHolder = {};
+  suite.expect(singleHolderLastNotice(*holder->machine, holder->uuid, exHolder) &&
+                   exHolder.generation == generation + 1 && exHolder.isHolder == false,
+               "single_holder_crash_restart_tells_the_restarting_member_it_lost_the_role");
+  holder->state = ContainerState::healthy;
+  holder->runtimeReady = true;
+  fx.f.source->handleContainerStateChange(holder, true);
+  suite.expect(singleHolderOf(brain, fx.client) == next && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   singleHolderServes(brain, fx.client, holder) == false && fx.consistent(),
+               "single_holder_restarted_member_does_not_take_the_role_back");
+}
+
+static void testSingleHolderMovesOnRetirementAndReplacement(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x7e7eULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_retirement_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  // A replacement member of the next version becomes healthy: no move.
+  ContainerView *replacement = fx.addMember(fx.f.successor, 3);
+  suite.expect(singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation &&
+                   singleHolderServes(brain, fx.client, replacement) == false,
+               "single_holder_a_new_healthy_member_does_not_take_the_role");
+  ProdigySingleHolderNotice replacementNotice = {};
+  suite.expect(singleHolderLastNotice(*replacement->machine, replacement->uuid, replacementNotice) &&
+                   replacementNotice.generation == generation && replacementNotice.isHolder == false,
+               "single_holder_a_new_member_learns_the_current_generation");
+  // Retiring a non-holder moves nothing.
+  ContainerView *other = nullptr;
+  for (ContainerView *member : fx.f.members)
+    if (member != holder) other = member;
+  fx.f.source->destructContainer(other);
+  suite.expect(singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation,
+               "single_holder_retiring_a_non_holder_keeps_the_role");
+  // Retiring the holder moves the role once, to the newest version.
+  fx.f.source->destructContainer(holder);
+  suite.expect(singleHolderOf(brain, fx.client) == replacement && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   fx.probe.pairedWith(fx.client, replacement) && fx.probe.liveUnderPrefix() == 1 && fx.consistent(),
+               "single_holder_retiring_the_holder_moves_the_role_to_its_replacement");
+}
+
+// A planned in-place update moves the role first: the new holder is paired
+// (and the old one told) before the member's Neuron is told to stop it.
+// Persistence is held so each durable receipt can be released in order.
+static void testSingleHolderMovesBeforeAnInPlaceUpdate(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x1a1aULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_inplace_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ApplicationDeployment *successor = fx.f.successor;
+  auto updates = [&](ContainerView *member) -> uint32_t {
+    uint32_t sent = 0;
+    for (const SingleHolderMachineEvent& event : singleHolderMachineEvents(*member->machine))
+      if (event.update && event.uuid == member->uuid) ++sent;
+    return sent;
+  };
+  bool updateNeverReachedAHolder = true;
+  bool movedFirst = true;
+  uint32_t holderUpdates = 0;
+  // Once an update is queued for a pending member, that member is not the
+  // holder, was told so, and the subscriber is paired with another member.
+  auto check = [&](void) {
+    for (const auto& [uuid, member] : brain.containers)
+    {
+      (void)uuid;
+      if (member == nullptr || member->inPlaceUpdateReceiptPending == false || updates(member) == 0) continue;
+      ProdigySingleHolderNotice notice = {};
+      const bool toldNotHolder = !singleHolderLastNotice(*member->machine, member->uuid, notice) || notice.isHolder == false;
+      updateNeverReachedAHolder = updateNeverReachedAHolder && singleHolderOf(brain, fx.client) != member && toldNotHolder &&
+          fx.probe.pairedWith(fx.client, member) == false && fx.probe.liveUnderPrefix() == 1;
+    }
+  };
+  auto drain = [&](void) {
+    while (!brain.pendingRuntimePersistence.empty())
+    {
+      brain.finishRuntimePersistence(true);
+      check();
+    }
+  };
+
+  brain.holdRuntimePersistence = true;
+  ContainerView *holderBefore = singleHolderOf(brain, fx.client);
+  successor->deploy();
+  uint32_t rounds = 0;
+  for (ContainerView *current = routineStatefulPendingInPlaceMember(successor); current != nullptr && rounds < 3; ++rounds)
+  {
+    if (current == holderBefore)
+    {
+      // The move's own commit is first in line: until it is durable no
+      // member is paired and the update has not been sent.
+      ++holderUpdates;
+      movedFirst = movedFirst && updates(current) == 0 && fx.probe.liveUnderPrefix() == 0 &&
+          singleHolderServes(brain, fx.client, current) == false && brain.singleHolderUndurable.contains(fx.client);
+      while (brain.singleHolderUndurable.contains(fx.client) && !brain.pendingRuntimePersistence.empty())
+      {
+        movedFirst = movedFirst && updates(current) == 0;
+        brain.finishRuntimePersistence(true);
+      }
+      ContainerView *next = singleHolderOf(brain, fx.client);
+      movedFirst = movedFirst && next != nullptr && next != current && fx.probe.pairedWith(fx.client, next) &&
+          updates(current) == 0;
+    }
+    drain();
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::stopping, String());
+    drain();
+    successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::applied, String());
+    drain();
+    successor->containerIsHealthy(current);
+    drain();
+    holderBefore = singleHolderOf(brain, fx.client);
+    // Readiness queues the next member's update; its commits stay held so
+    // the next round sees the move's commit ahead of the update's.
+    successor->containerIsRuntimeReady(current);
+    ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+    if (next == current) break;
+    current = next;
+  }
+  drain();
+  brain.holdRuntimePersistence = false;
+  suite.expect(rounds == 3 && successor->state == DeploymentState::running, "single_holder_inplace_rollout_completes");
+  suite.expect(holderUpdates >= 1 && movedFirst, "single_holder_inplace_moves_the_role_before_the_holder_is_stopped");
+  suite.expect(updateNeverReachedAHolder, "single_holder_inplace_never_sends_an_update_to_the_holder");
+  suite.expect(fx.consistent() && fx.probe.liveUnderPrefix() == 1 && singleHolderAdvertisers(brain, fx.client) == 1,
+               "single_holder_inplace_subscriber_sees_at_most_one_holder_and_ends_with_one");
+}
+
+static void testSingleHolderFailoverKeepsOneHolder(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0xfa11ULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_failover_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  suite.expect(brain.durableSingleHolders == brain.singleHolderRuntimeState,
+               "single_holder_assignment_is_durable_before_it_is_announced");
+
+  // A failover with a healthy holder keeps it and its generation, and a
+  // replayed advertisement of any other member stays gated.
+  fx.failover();
+  ContainerView *other = fx.f.members[0] == holder ? fx.f.members[1] : fx.f.members[0];
+  brain.mesh->logAdvertisement(other, fx.client, false);
+  suite.expect(singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation &&
+                   singleHolderServes(brain, fx.client, holder) && singleHolderServes(brain, fx.client, other) == false &&
+                   fx.probe.liveUnderPrefix() == 1,
+               "single_holder_failover_keeps_a_healthy_reachable_holder");
+
+  // Mid-move: the holder fails, its pairings are revoked and the new record
+  // is still being committed when the master stops.
+  brain.holdRuntimePersistence = true;
+  holder->state = ContainerState::crashedRestarting;
+  fx.f.source->handleContainerStateChange(holder, false);
+  suite.expect(fx.probe.liveUnderPrefix() == 0 && singleHolderAdvertisers(brain, fx.client) == 0 &&
+                   brain.pendingRuntimePersistence.size() >= 1,
+               "single_holder_move_breaks_every_pairing_before_its_record_is_durable");
+  fx.failover();
+  ContainerView *afterFailover = singleHolderOf(brain, fx.client);
+  // The successor master decided from the durable record: the old holder is
+  // ineligible, so it moves with the next generation once that is durable.
+  suite.expect(afterFailover != nullptr && afterFailover != holder && fx.probe.liveUnderPrefix() == 0 &&
+                   singleHolderAdvertisers(brain, fx.client) == 0,
+               "single_holder_failover_mid_move_assigns_no_holder_until_its_record_is_durable");
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  suite.expect(singleHolderOf(brain, fx.client) == afterFailover && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   brain.durableSingleHolders == brain.singleHolderRuntimeState && fx.probe.pairedWith(fx.client, afterFailover) &&
+                   fx.probe.liveUnderPrefix() == 1 && fx.consistent(),
+               "single_holder_failover_mid_move_persists_a_monotonic_generation_and_one_holder");
+}
+
+static void testSingleHolderPartitionedHolderLosesTheRole(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x9a9aULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_partition_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  Machine *partitioned = holder->machine;
+  partitioned->neuron.connected = false;
+  brain.noteSingleHolderMachineStreamLost(partitioned);
+  brain.reconcileAllSingleHolderServices();
+  suite.expect(singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation,
+               "single_holder_a_short_control_stream_loss_keeps_the_holder");
+  brain.singleHolderStreamLostAtMs.insert_or_assign(partitioned->uuid,
+      brain.singleHolderNowMs() - int64_t(prodigyBrainSingleHolderStreamLossGraceMs) - 1);
+  const uint32_t holderFramesBefore = uint32_t(singleHolderMachineEvents(*partitioned).size());
+  brain.reconcileAllSingleHolderServices();
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  bool siblingsTold = true;
+  for (ContainerView *member : fx.f.members)
+  {
+    if (member == holder) continue;
+    ProdigySingleHolderNotice notice = {};
+    siblingsTold = siblingsTold && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
+        notice.generation == generation + 1 && notice.isHolder == (member == next);
+  }
+  suite.expect(next != nullptr && next != holder && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   fx.probe.pairedWith(fx.client, next) && fx.probe.pairedWith(fx.client, holder) == false &&
+                   fx.probe.liveUnderPrefix() == 1,
+               "single_holder_partitioned_holder_loses_the_role_after_the_grace");
+  suite.expect(siblingsTold && singleHolderMachineEvents(*partitioned).size() == holderFramesBefore,
+               "single_holder_partition_delivers_the_new_generation_to_the_reachable_siblings");
+  partitioned->neuron.connected = true;
+  brain.resendSingleHolderNoticesToMachine(partitioned);
+  ProdigySingleHolderNotice exHolder = {};
+  suite.expect(singleHolderLastNotice(*partitioned, holder->uuid, exHolder) && exHolder.generation == generation + 1 &&
+                   exHolder.isHolder == false && singleHolderOf(brain, fx.client) == next && fx.consistent(),
+               "single_holder_reconnected_ex_holder_learns_it_lost_the_role");
+}
+
+// A healed machine's state upload is accepted: each member demoted for the
+// stream loss reports no pairing (they were all withdrawn), then Brain
+// resends the machine's notices and re-pairs those members.
+static void singleHolderMachineUploadAccepted(TestBrain& brain, Machine& machine)
+{
+  for (const auto& [uuid, container] : brain.containers)
+  {
+    (void)uuid;
+    if (container != nullptr && container->machine == &machine && container->singleHolderStreamDemoted)
+    {
+      ContainerPlan reported = {};
+      container->holdPlanPairings(reported);
+      brain.revokeSingleHolderStreamDemotedUpload(container);
+    }
+  }
+  brain.noteSingleHolderMachineStateUploaded(&machine);
+}
+
+// Random sequences of death, health, update, partition and failover events:
+// from the subscriber's view no two members ever hold the role at once, and
+// the notices never name two holders for a generation or go back.
+static void testSingleHolderRandomizedEventsKeepOneHolder(TestSuite& suite)
+{
+  bool everConsistent = true;
+  bool everHeld = true;
+  uint32_t moves = 0;
+  uint32_t failovers = 0;
+  for (uint32_t run = 0; run < 6 && everConsistent; ++run)
+  {
+    SingleHolderFixture fx(suite, 0x51e0ULL + run, 3);
+    if (!fx.f.ready) { suite.expect(false, "single_holder_property_fixture_ready"); return; }
+    TestBrain& brain = fx.f.brain;
+    std::mt19937_64 random(0xc0ffeeULL + run);
+    std::vector<ContainerView *> members(fx.f.members, fx.f.members + 3);
+    uint64_t lastGeneration = singleHolderGenerationOf(brain, fx.client);
+    for (uint32_t step = 0; step < 160 && everConsistent; ++step)
+    {
+      std::vector<ContainerView *> live;
+      for (ContainerView *member : members)
+        if (member != nullptr && member->state != ContainerState::destroying) live.push_back(member);
+      ContainerView *target = live.empty() ? nullptr : live[random() % live.size()];
+      ApplicationDeployment *owner = target == nullptr ? nullptr :
+          (target->deploymentID == fx.f.source->plan.config.deploymentID() ? fx.f.source : fx.f.successor);
+      switch (random() % 9)
+      {
+        case 0: // death or retirement, with a replacement
+          if (target != nullptr && live.size() > 1)
+          {
+            owner->destructContainer(target);
+            members.push_back(fx.addMember((random() & 1) ? fx.f.successor : fx.f.source, uint32_t(random() % fx.f.nMachines)));
+          }
+          break;
+        case 1: // failed health
+          if (target != nullptr && target->state == ContainerState::healthy)
+          {
+            target->state = ContainerState::crashedRestarting;
+            owner->handleContainerStateChange(target, true);
+          }
+          break;
+        case 2: // recovered health
+          for (ContainerView *member : live)
+          {
+            if (member->state != ContainerState::crashedRestarting) continue;
+            member->state = ContainerState::healthy;
+            owner = member->deploymentID == fx.f.source->plan.config.deploymentID() ? fx.f.source : fx.f.successor;
+            owner->handleContainerStateChange(member, true);
+            break;
+          }
+          break;
+        case 3: // an in-place update is sent to, or completes for, a member
+          if (target != nullptr)
+          {
+            target->inPlaceUpdateReceiptPending = !target->inPlaceUpdateReceiptPending;
+            brain.noteSingleHolderMemberChanged(target);
+          }
+          break;
+        case 4: // master failover
+          ++failovers;
+          fx.failover();
+          break;
+        case 5: // hold or release persistence
+          brain.holdRuntimePersistence = !brain.holdRuntimePersistence;
+          break;
+        case 6:
+        case 7: // one durable receipt lands
+          brain.finishRuntimePersistence(true);
+          break;
+        case 8: // a control-stream partition, past its grace, or its healing
+        {
+          Machine& machine = fx.f.machines[random() % fx.f.nMachines];
+          if (machine.neuron.connected)
+          {
+            machine.neuron.connected = false;
+            brain.singleHolderStreamLostAtMs.insert_or_assign(machine.uuid,
+                brain.singleHolderNowMs() - int64_t(prodigyBrainSingleHolderStreamLossGraceMs) - 1);
+          }
+          else
+          {
+            machine.neuron.connected = true;
+            singleHolderMachineUploadAccepted(brain, machine);
+          }
+          brain.reconcileAllSingleHolderServices();
+          break;
+        }
+      }
+      const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+      if (generation > lastGeneration) moves += uint32_t(generation - lastGeneration);
+      lastGeneration = std::max(lastGeneration, generation);
+      everConsistent = everConsistent && fx.consistent();
+    }
+    // Quiesce: every connection healed, every member healthy, every receipt in.
+    brain.holdRuntimePersistence = false;
+    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    for (uint32_t index = 0; index < fx.f.nMachines; ++index)
+    {
+      fx.f.machines[index].neuron.connected = true;
+      singleHolderMachineUploadAccepted(brain, fx.f.machines[index]);
+    }
+    for (ContainerView *member : members)
+    {
+      if (member == nullptr || member->state == ContainerState::destroying) continue;
+      member->inPlaceUpdateReceiptPending = false;
+      if (member->state == ContainerState::crashedRestarting) member->state = ContainerState::healthy;
+      brain.noteSingleHolderMemberChanged(member);
+    }
+    brain.reconcileAllSingleHolderServices();
+    ContainerView *holder = singleHolderOf(brain, fx.client);
+    everHeld = everHeld && holder != nullptr && fx.probe.liveUnderPrefix() == 1 && fx.probe.pairedWith(fx.client, holder);
+    everConsistent = everConsistent && fx.consistent();
+  }
+  suite.expect(moves > 20 && failovers > 5, "single_holder_property_exercised_moves_and_failovers");
+  suite.expect(everConsistent, "single_holder_property_no_subscriber_ever_sees_two_holders");
+  suite.expect(everHeld, "single_holder_property_settles_on_exactly_one_holder");
+}
+
+// Truth's two guarantees (its section 6) over the frames each machine's Neuron
+// receives, in send order: a departed member's sibling pairings are revoked
+// on the new holder's machine (both halves) before that machine sees the new
+// generation, and every remaining member is told every generation, including
+// one with no holder.
+
+struct SingleHolderWireEvent {
+  NeuronTopic topic = NeuronTopic(0);
+  uint128_t uuid = 0;
+  uint64_t service = 0;
+  uint128_t address = 0;
+  bool activate = false;
+  ProdigySingleHolderNotice notice = {};
+};
+
+// Pairing frames and single-holder notices queued for one machine's Neuron
+// from byte offset `from`, in send order.
+static std::vector<SingleHolderWireEvent> singleHolderWireEvents(Machine& machine, uint64_t from)
+{
+  std::vector<SingleHolderWireEvent> events;
+  uint8_t *cursor = machine.neuron.wBuffer.data() + from;
+  uint8_t *terminal = machine.neuron.wBuffer.data() + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    const NeuronTopic topic = NeuronTopic(message->topic);
+    uint8_t *args = message->args;
+    uint8_t *end = message->terminal();
+    SingleHolderWireEvent event = {};
+    event.topic = topic;
+    if (topic == NeuronTopic::singleHolder)
+    {
+      Message::extractArg<ArgumentNature::fixed>(args, event.uuid);
+      String body = {};
+      Message::extractToStringView(args, body);
+      if (prodigyDecodeSingleHolderNotice(body.data(), body.size(), event.notice)) events.push_back(event);
+    }
+    else if (topic == NeuronTopic::advertisementPairing || topic == NeuronTopic::subscriptionPairing)
+    {
+      Message::extractArg<ArgumentNature::fixed>(args, event.uuid);
+      bool replayRuntime = false;
+      bool decoded = false;
+      if (topic == NeuronTopic::advertisementPairing)
+      {
+        uint128_t secret = 0;
+        uint16_t applicationID = 0;
+        decoded = ProdigyWire::deserializeAdvertisementPairingControlPayload(args, uint64_t(end - args), secret, event.address,
+                                                                            event.service, applicationID, event.activate, replayRuntime);
+      }
+      else
+      {
+        uint128_t secret = 0;
+        uint16_t port = 0;
+        uint16_t applicationID = 0;
+        decoded = ProdigyWire::deserializeSubscriptionPairingControlPayload(args, uint64_t(end - args), secret, event.address,
+                                                                           event.service, port, applicationID, event.activate, replayRuntime);
+      }
+      if (decoded) events.push_back(event);
+    }
+    cursor += message->size;
+  }
+  return events;
+}
+
+// Every member subscribes to and advertises its shard group's siblings role,
+// as a stateful plan declares it (stop at destroying), so each pair of
+// members holds two sibling pairings, one per direction.
+static void singleHolderDeclareSiblings(SingleHolderFixture& fx)
+{
+  const uint64_t sibling = fx.f.roles.sibling;
+  uint16_t port = 32'300;
+  for (ContainerView *member : fx.f.members)
+  {
+    member->subscriptions.emplace(sibling, Subscription(sibling, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+    member->advertisements.emplace(sibling, Advertisement(sibling, ContainerState::scheduled, ContainerState::destroying, port));
+    member->advertisingOnPorts.insert(port);
+    fx.f.brain.mesh->advertise(sibling, member, port, true);
+    ++port;
+  }
+  for (ContainerView *member : fx.f.members) fx.f.brain.mesh->subscribe(sibling, member, SubscriptionNature::all, true);
+}
+
+static std::vector<uint64_t> singleHolderWireMarks(SingleHolderFixture& fx)
+{
+  std::vector<uint64_t> marks;
+  for (uint32_t index = 0; index < fx.f.nMachines; ++index) marks.push_back(fx.f.machines[index].neuron.wBuffer.size());
+  return marks;
+}
+
+struct SingleHolderPromotionOrder {
+  bool revokedFirst = true;     // on every survivor's machine
+  bool everySurvivorTold = true;
+  bool newHolderTold = false;
+};
+
+// Since `marks`: on each survivor's machine, the survivor's subscriber half
+// (and, when `advertiserHalf`, its advertiser half) of its sibling pairing
+// with `departedAddress` is revoked before any notice of `generation`; every
+// survivor is told `generation`, and only `newHolder` is told it holds it.
+static SingleHolderPromotionOrder singleHolderPromotionOrder(SingleHolderFixture& fx, const std::vector<uint64_t>& marks,
+                                                             uint128_t departedAddress, const std::vector<ContainerView *>& survivors,
+                                                             uint64_t generation, ContainerView *newHolder, bool advertiserHalf)
+{
+  SingleHolderPromotionOrder order = {};
+  const uint64_t sibling = fx.f.roles.sibling;
+  for (ContainerView *survivor : survivors)
+  {
+    uint32_t index = 0;
+    while (index < fx.f.nMachines && &fx.f.machines[index] != survivor->machine) ++index;
+    if (index == fx.f.nMachines) { order.revokedFirst = false; continue; }
+    bool subscriberHalf = false;
+    bool advertiserHalfRevoked = false;
+    bool told = false;
+    for (const SingleHolderWireEvent& event : singleHolderWireEvents(fx.f.machines[index], marks[index]))
+    {
+      if (event.topic == NeuronTopic::singleHolder)
+      {
+        if (event.notice.service != fx.client || event.notice.generation < generation) continue;
+        if (!subscriberHalf || (advertiserHalf && !advertiserHalfRevoked)) order.revokedFirst = false;
+        if (event.uuid == survivor->uuid && event.notice.generation == generation)
+        {
+          told = true;
+          if (event.notice.isHolder != (survivor == newHolder)) order.everySurvivorTold = false;
+          if (survivor == newHolder && event.notice.isHolder) order.newHolderTold = true;
+        }
+        continue;
+      }
+      if (event.uuid != survivor->uuid || event.service != sibling || event.address != departedAddress || event.activate) continue;
+      if (event.topic == NeuronTopic::subscriptionPairing) subscriberHalf = true;
+      else advertiserHalfRevoked = true;
+    }
+    if (!subscriberHalf || (advertiserHalf && !advertiserHalfRevoked)) order.revokedFirst = false;
+    if (!told) order.everySurvivorTold = false;
+  }
+  return order;
+}
+
+enum class SingleHolderRemoval : uint8_t { exit, destruct, machineLoss, crashRestart };
+
+static void runSingleHolderRevocationBeforePromotion(TestSuite& suite, SingleHolderRemoval removal, const char *name)
+{
+  // No spare machine: a lost member's replacement cannot be placed, so its
+  // view stays until capacity appears.
+  SingleHolderFixture fx(suite, 0x5151ULL + uint64_t(removal), 0);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_revocation_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  singleHolderDeclareSiblings(fx);
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  const uint128_t departedAddress = holder ? holder->pairingAddress() : 0;
+  const uint128_t holderUUID = holder ? holder->uuid : 0;
+  std::vector<ContainerView *> survivors;
+  bool siblingsPaired = holder != nullptr;
+  for (ContainerView *member : fx.f.members)
+  {
+    if (member == holder) continue;
+    survivors.push_back(member);
+    siblingsPaired = siblingsPaired && brain.mesh->pairingSecretFor(holder, member, fx.f.roles.sibling) != 0 &&
+        brain.mesh->pairingSecretFor(member, holder, fx.f.roles.sibling) != 0;
+  }
+  const std::vector<uint64_t> marks = singleHolderWireMarks(fx);
+  switch (removal)
+  {
+    case SingleHolderRemoval::exit:
+      fx.f.source->containerFailed(holder, Time::now<TimeResolution::ms>(), 0, String("exit 1"_ctv), false);
+      break;
+    case SingleHolderRemoval::destruct:
+      fx.f.source->destructContainer(holder);
+      break;
+    case SingleHolderRemoval::machineLoss:
+    {
+      // The standing deployment (no successor rolling out, which would
+      // destroy a decommissioning member at once) loses the machine, and no
+      // surviving machine can take the replacement yet, so the lost view
+      // waits on a new-machine ticket.
+      ApplicationDeployment *rollout = fx.f.source->next;
+      fx.f.source->next = nullptr;
+      for (ContainerView *survivor : survivors) survivor->machine->state = MachineState::unknown;
+      holder->machine->neuron.connected = false;
+      holder->machine->state = MachineState::hardwareFailure;
+      fx.f.source->drainMachine(holder->machine, true);
+      for (ContainerView *survivor : survivors) survivor->machine->state = MachineState::healthy;
+      fx.f.source->next = rollout;
+      break;
+    }
+    case SingleHolderRemoval::crashRestart:
+      fx.f.source->containerFailed(holder, Time::now<TimeResolution::ms>(), 0, String("exit 86"_ctv), true);
+      break;
+  }
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  // A restarting member keeps the pairings it subscribes through, so it can
+  // catch up from its siblings; only its peers' subscriptions to it stop.
+  const bool advertiserHalf = removal != SingleHolderRemoval::crashRestart;
+  SingleHolderPromotionOrder order = singleHolderPromotionOrder(fx, marks, departedAddress, survivors, generation + 1, next, advertiserHalf);
+  const std::string revoked = std::string("single_holder_") + name + "_revokes_sibling_pairings_before_promotion";
+  suite.expect(siblingsPaired && next != nullptr && next != holder && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   order.revokedFirst && order.newHolderTold, revoked.c_str());
+  const std::string told = std::string("single_holder_") + name + "_tells_every_remaining_member_the_new_generation";
+  suite.expect(order.everySurvivorTold && fx.consistent(), told.c_str());
+  if (removal == SingleHolderRemoval::machineLoss)
+  {
+    // No machine can take the replacement, so the lost view remains.
+    auto lost = brain.containers.find(holderUUID);
+    const bool viewRemains = lost != brain.containers.end() && lost->second == holder;
+    suite.expect(viewRemains, "single_holder_machine_loss_keeps_the_lost_view_until_a_replacement_exists");
+    suite.expect(viewRemains && holder->processLost && brain.mesh->pairingSecretFor(holder, survivors[0], fx.f.roles.sibling) == 0 &&
+                     brain.mesh->pairingSecretFor(survivors[0], holder, fx.f.roles.sibling) == 0 &&
+                     singleHolderServes(brain, fx.client, holder) == false,
+                 "single_holder_machine_loss_withdraws_the_lost_member_before_its_replacement_exists");
+  }
+}
+
+static void testSingleHolderRevokesSiblingPairingsBeforePromotion(TestSuite& suite)
+{
+  runSingleHolderRevocationBeforePromotion(suite, SingleHolderRemoval::exit, "exit");
+  // Retirement, scale-down and rollout replacement all execute their planned
+  // destruction through destructContainer.
+  runSingleHolderRevocationBeforePromotion(suite, SingleHolderRemoval::destruct, "destruction");
+  runSingleHolderRevocationBeforePromotion(suite, SingleHolderRemoval::machineLoss, "machine_loss");
+  runSingleHolderRevocationBeforePromotion(suite, SingleHolderRemoval::crashRestart, "crash_restart");
+}
+
+// With no eligible member left, the move to "no holder" is still a new
+// generation, and every member is told it; so is the later move to a holder.
+static void testSingleHolderAnnouncesANoHolderGenerationToEveryMember(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x0b0bULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_no_holder_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  std::vector<ContainerView *> others;
+  for (ContainerView *member : fx.f.members)
+    if (member != holder) others.push_back(member);
+  for (ContainerView *member : others)
+  {
+    member->state = ContainerState::crashedRestarting;
+    fx.f.source->handleContainerStateChange(member, false);
+  }
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  holder->state = ContainerState::crashedRestarting;
+  fx.f.source->handleContainerStateChange(holder, false);
+  const ProdigySingleHolderRecord *record = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, fx.client);
+  bool everyMemberTold = record != nullptr && record->holderUUID == 0 && record->generation == generation + 1;
+  for (ContainerView *member : fx.f.members)
+  {
+    ProdigySingleHolderNotice notice = {};
+    everyMemberTold = everyMemberTold && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
+        notice.generation == generation + 1 && notice.isHolder == false;
+  }
+  suite.expect(everyMemberTold && fx.probe.liveUnderPrefix() == 0 && singleHolderAdvertisers(brain, fx.client) == 0,
+               "single_holder_a_no_holder_generation_is_announced_to_every_member");
+  ContainerView *recovered = others[0];
+  recovered->state = ContainerState::healthy;
+  fx.f.source->handleContainerStateChange(recovered, false);
+  bool toldAgain = singleHolderOf(brain, fx.client) == recovered && singleHolderGenerationOf(brain, fx.client) == generation + 2;
+  for (ContainerView *member : fx.f.members)
+  {
+    ProdigySingleHolderNotice notice = {};
+    toldAgain = toldAgain && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
+        notice.generation == generation + 2 && notice.isHolder == (member == recovered);
+  }
+  suite.expect(toldAgain && fx.probe.pairedWith(fx.client, recovered) && fx.consistent(),
+               "single_holder_the_next_holder_generation_is_announced_to_every_member");
+}
+
+// A holder whose machine's control stream stays lost past the grace is
+// demoted, and its sibling pairings are revoked in the same step, before the
+// move is recorded: on the new holder's machine both halves of its pairings
+// with the demoted member precede is_holder=1, and every reachable member is
+// told the new generation.  A blip inside the grace changes nothing.  When
+// the machine is back and its upload is accepted, the demoted member's Neuron
+// gets the revocation of every pairing it still reports, then its notice,
+// and only then is it re-paired as an ordinary (non-holder) sibling.
+static void testSingleHolderStreamLossDemotionRevokesSiblingPairings(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x5717ULL, 0);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_stream_demotion_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  singleHolderDeclareSiblings(fx);
+  const uint64_t sibling = fx.f.roles.sibling;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  if (holder == nullptr) { suite.expect(false, "single_holder_stream_demotion_has_a_holder"); return; }
+  const uint128_t departedAddress = holder->pairingAddress();
+  Machine *partitioned = holder->machine;
+  std::vector<ContainerView *> survivors;
+  // The pairings the demoted member's own Neuron still holds while away.
+  ContainerPlan uploaded = {};
+  bool siblingsPaired = true;
+  for (ContainerView *member : fx.f.members)
+  {
+    if (member == holder) continue;
+    survivors.push_back(member);
+    const uint128_t advertised = brain.mesh->pairingSecretFor(holder, member, sibling);
+    const uint128_t subscribed = brain.mesh->pairingSecretFor(member, holder, sibling);
+    siblingsPaired = siblingsPaired && advertised != 0 && subscribed != 0;
+    uploaded.advertisementPairings.insert(sibling, AdvertisementPairing(advertised, member->pairingAddress(), sibling));
+    uploaded.subscriptionPairings.insert(sibling, SubscriptionPairing(subscribed, member->pairingAddress(), sibling,
+        member->advertisements.find(sibling)->second.port));
+  }
+  const auto pairedWithSurvivors = [&](void) {
+    bool paired = true;
+    for (ContainerView *survivor : survivors)
+      paired = paired && brain.mesh->pairingSecretFor(holder, survivor, sibling) != 0 &&
+          brain.mesh->pairingSecretFor(survivor, holder, sibling) != 0;
+    return paired;
+  };
+  const auto unpairedFromSurvivors = [&](void) {
+    bool unpaired = true;
+    for (ContainerView *survivor : survivors)
+      unpaired = unpaired && brain.mesh->pairingSecretFor(holder, survivor, sibling) == 0 &&
+          brain.mesh->pairingSecretFor(survivor, holder, sibling) == 0;
+    return unpaired;
+  };
+
+  const std::vector<uint64_t> marks = singleHolderWireMarks(fx);
+  partitioned->neuron.connected = false;
+  brain.noteSingleHolderMachineStreamLost(partitioned);
+  brain.reconcileAllSingleHolderServices();
+  suite.expect(siblingsPaired && singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation &&
+                   holder->singleHolderStreamDemoted == false && pairedWithSurvivors(),
+               "single_holder_stream_blip_inside_the_grace_keeps_the_holder_and_its_sibling_pairings");
+
+  brain.singleHolderStreamLostAtMs.insert_or_assign(partitioned->uuid,
+      brain.singleHolderNowMs() - int64_t(prodigyBrainSingleHolderStreamLossGraceMs) - 1);
+  brain.reconcileAllSingleHolderServices();
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  SingleHolderPromotionOrder order = singleHolderPromotionOrder(fx, marks, departedAddress, survivors, generation + 1, next, true);
+  suite.expect(next != nullptr && next != holder && singleHolderGenerationOf(brain, fx.client) == generation + 1 &&
+                   order.revokedFirst && order.newHolderTold,
+               "single_holder_stream_loss_demotion_revokes_sibling_pairings_before_promotion");
+  suite.expect(order.everySurvivorTold && fx.consistent(),
+               "single_holder_stream_loss_demotion_tells_every_reachable_member_the_new_generation");
+  suite.expect(holder->singleHolderStreamDemoted && unpairedFromSurvivors() && singleHolderServes(brain, fx.client, holder) == false &&
+                   brain.mesh->isAdvertising(sibling, holder) == false,
+               "single_holder_stream_loss_demotion_withdraws_every_pairing_of_the_demoted_member");
+
+  // Back, but no upload accepted yet: it stays withdrawn.
+  partitioned->neuron.connected = true;
+  brain.restoreSingleHolderStreamDemotedMembers(partitioned);
+  brain.reconcileAllSingleHolderServices();
+  suite.expect(holder->singleHolderStreamDemoted && unpairedFromSurvivors(),
+               "single_holder_stream_demoted_member_stays_unpaired_until_its_upload");
+
+  uint32_t index = 0;
+  while (index < fx.f.nMachines && &fx.f.machines[index] != partitioned) ++index;
+  const uint64_t reconnectMark = partitioned->neuron.wBuffer.size();
+  holder->holdPlanPairings(uploaded);
+  brain.revokeSingleHolderStreamDemotedUpload(holder);
+  brain.noteSingleHolderMachineStateUploaded(partitioned);
+
+  // On its Neuron: every stale pairing revoked, then its notice, then the
+  // fresh sibling pairings in both directions.
+  uint32_t staleRevoked = 0;
+  uint32_t subscriberHalves = 0;
+  uint32_t advertiserHalves = 0;
+  bool noticed = false;
+  bool ordered = index < fx.f.nMachines;
+  for (const SingleHolderWireEvent& event : singleHolderWireEvents(*partitioned, reconnectMark))
+  {
+    if (event.uuid != holder->uuid) continue;
+    if (event.topic == NeuronTopic::singleHolder)
+    {
+      if (event.notice.service != fx.client) continue;
+      if (noticed || event.notice.generation != generation + 1 || event.notice.isHolder) ordered = false;
+      if (subscriberHalves || advertiserHalves || staleRevoked != 2 * survivors.size()) ordered = false;
+      noticed = true;
+      continue;
+    }
+    if (event.service != sibling) continue;
+    if (event.activate == false)
+    {
+      if (noticed) ordered = false;
+      ++staleRevoked;
+      continue;
+    }
+    if (!noticed) ordered = false;
+    if (event.topic == NeuronTopic::subscriptionPairing) ++subscriberHalves;
+    else ++advertiserHalves;
+  }
+  suite.expect(noticed && ordered && staleRevoked == 2 * survivors.size(),
+               "single_holder_reconnected_demoted_member_gets_its_revocations_then_its_notice");
+  suite.expect(noticed && ordered && subscriberHalves == survivors.size() && advertiserHalves == survivors.size() &&
+                   holder->singleHolderStreamDemoted == false && pairedWithSurvivors() &&
+                   singleHolderOf(brain, fx.client) == next && singleHolderServes(brain, fx.client, holder) == false &&
+                   fx.probe.pairedWith(fx.client, holder) == false && fx.probe.liveUnderPrefix() == 1 && fx.consistent(),
+               "single_holder_reconnected_demoted_member_is_repaired_as_a_non_holder_sibling");
+}
+
+// writerMode allMasters: no single holder.  Every member declares its clients
+// role and a subscriber of another application is paired with every member.
+static void testSingleHolderAllMastersPairsEveryMember(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture f(suite, StatefulWriterMode::allMasters, true, true);
+  suite.expect(f.ready, "single_holder_all_masters_fixture_ready");
+  if (!f.ready) return;
+  const uint64_t prefix = MeshServices::convertShardToPrefix(f.roles.client);
+  SingleHolderProbe probe;
+  probe.prefix = prefix;
+  probe.applicationID = 996;
+  probe.meshAddress = 0x19870311;
+  probe.remainingSubscriberCapacity = 64;
+  probe.subscriptions.insert_or_assign(prefix,
+      Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  f.brain.mesh->subscribe(prefix, &probe, SubscriptionNature::all, true);
+  for (ContainerView *member : f.members)
+    ProdigyDeploymentTargetTestAccess::reconcileLiveStatefulServices(*f.source, member);
+  f.brain.reconcileAllSingleHolderServices();
+  bool everyMember = true;
+  for (ContainerView *member : f.members)
+    everyMember = everyMember && probe.pairedWith(f.roles.client, member) && !member->advertisementGatedTo(&probe);
+  suite.expect(everyMember && probe.liveUnderPrefix() == 3 && f.brain.singleHolderRuntimeState.empty() &&
+                   !prodigyPlanHasSingleHolder(f.source->plan),
+               "single_holder_all_masters_pairs_other_applications_with_every_member");
+  f.brain.mesh->stopSubscription(prefix, &probe, SubscriptionNature::all, false);
+}
+
+// writerMode localSingleWriter: only the durable holder is paired with a
+// subscriber of another application, while a subscriber of the same
+// application (a sibling) is paired with every member, on the clients role and
+// on the siblings role alike.  The rule follows the subscriber's application,
+// not the service.
+static void testSingleHolderGatesOnlyOtherApplications(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x51b1ULL);
+  suite.expect(fx.f.ready, "single_holder_application_gate_fixture_ready");
+  if (!fx.f.ready) return;
+  TestBrain& brain = fx.f.brain;
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  const uint16_t app = fx.f.source->plan.config.applicationID;
+  SingleHolderProbe sameClients;
+  sameClients.prefix = fx.prefix;
+  sameClients.applicationID = app;
+  sameClients.meshAddress = 0x19870312;
+  sameClients.remainingSubscriberCapacity = 64;
+  sameClients.subscriptions.insert_or_assign(fx.prefix,
+      Subscription(fx.prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->subscribe(fx.prefix, &sameClients, SubscriptionNature::all, true);
+  // Every member advertises its siblings role, as at launch.
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *member = fx.f.members[index];
+    const uint16_t siblingPort = uint16_t(32'300 + index);
+    member->advertisements.emplace(fx.f.roles.sibling, Advertisement(fx.f.roles.sibling, ContainerState::scheduled, ContainerState::destroying, siblingPort));
+    member->advertisingOnPorts.insert(siblingPort);
+    brain.mesh->advertise(fx.f.roles.sibling, member, siblingPort, false);
+  }
+  const uint64_t siblings = MeshServices::convertShardToPrefix(fx.f.roles.sibling);
+  SingleHolderProbe sameSiblings;
+  sameSiblings.prefix = siblings;
+  sameSiblings.applicationID = app;
+  sameSiblings.meshAddress = 0x19870313;
+  sameSiblings.remainingSubscriberCapacity = 64;
+  sameSiblings.subscriptions.insert_or_assign(siblings,
+      Subscription(siblings, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->subscribe(siblings, &sameSiblings, SubscriptionNature::all, true);
+  SingleHolderProbe otherSiblings;
+  otherSiblings.prefix = siblings;
+  otherSiblings.applicationID = 997;
+  otherSiblings.meshAddress = 0x19870314;
+  otherSiblings.remainingSubscriberCapacity = 64;
+  otherSiblings.subscriptions.insert_or_assign(siblings,
+      Subscription(siblings, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->subscribe(siblings, &otherSiblings, SubscriptionNature::all, true);
+
+  uint32_t siblingAdvertisers = 0;
+  for (ContainerView *member : fx.f.members)
+    siblingAdvertisers += brain.mesh->isAdvertising(fx.f.roles.sibling, member) ? 1 : 0;
+  bool onlyHolder = holder != nullptr;
+  bool sameEverywhere = true;
+  for (ContainerView *member : fx.f.members)
+  {
+    onlyHolder = onlyHolder && fx.probe.pairedWith(fx.client, member) == (member == holder) &&
+        otherSiblings.pairedWith(fx.f.roles.sibling, member) == (member == holder && siblingAdvertisers > 0);
+    sameEverywhere = sameEverywhere && sameClients.pairedWith(fx.client, member) &&
+        (siblingAdvertisers == 0 || sameSiblings.pairedWith(fx.f.roles.sibling, member));
+  }
+  suite.expect(prodigyPlanHasSingleHolder(fx.f.source->plan) && onlyHolder && fx.probe.liveUnderPrefix() == 1,
+               "single_holder_local_single_writer_pairs_other_applications_only_with_the_holder");
+  suite.expect(sameEverywhere && sameClients.liveUnderPrefix() == 3 && siblingAdvertisers == 3 &&
+                   sameSiblings.liveUnderPrefix() == 3,
+               "single_holder_local_single_writer_pairs_its_own_application_with_every_member");
+
+  // A move: the same-application pairings stay with every survivor, the other
+  // applications follow the new holder.
+  holder->state = ContainerState::crashedRestarting;
+  fx.f.source->handleContainerStateChange(holder, false);
+  brain.reconcileAllSingleHolderServices();
+  ContainerView *next = singleHolderOf(brain, fx.client);
+  bool siblingsKept = true;
+  for (ContainerView *member : fx.f.members)
+    if (member != holder) siblingsKept = siblingsKept && sameClients.pairedWith(fx.client, member);
+  suite.expect(next != nullptr && next != holder && fx.probe.liveUnderPrefix() == 1 && fx.probe.pairedWith(fx.client, next) &&
+                   siblingsKept && fx.consistent(),
+               "single_holder_move_keeps_same_application_pairings_and_moves_other_applications");
+  brain.mesh->stopSubscription(fx.prefix, &sameClients, SubscriptionNature::all, false);
+  brain.mesh->stopSubscription(siblings, &sameSiblings, SubscriptionNature::all, false);
+  brain.mesh->stopSubscription(siblings, &otherSiblings, SubscriptionNature::all, false);
+}
+
+// A stored plan that carries writerMode (Brain persists the plan bytes) comes
+// back with the same mode, so a recovered localSingleWriter deployment comes
+// up under the single holder.
+static void testSingleHolderStoredPlanKeepsWriterMode(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x5707ULL);
+  suite.expect(fx.f.ready, "single_holder_stored_plan_fixture_ready");
+  if (!fx.f.ready) return;
+  TestBrain& brain = fx.f.brain;
+  String stored = {};
+  BitseryEngine::serialize(stored, fx.f.source->plan);
+  DeploymentPlan restored = {};
+  const bool decoded = BitseryEngine::deserializeSafe(stored, restored);
+  suite.expect(decoded && restored.stateful.writerMode == StatefulWriterMode::localSingleWriter &&
+                   prodigyPlanHasSingleHolder(restored),
+               "single_holder_stored_plan_decodes_with_its_writer_mode");
+  if (!decoded) return;
+  fx.f.source->plan = restored;
+  fx.failover();
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  suite.expect(holder != nullptr && fx.probe.liveUnderPrefix() == 1 && fx.probe.pairedWith(fx.client, holder) &&
+                   fx.consistent(),
+               "single_holder_stored_local_single_writer_plan_recovers_under_one_holder");
+}
+
+static void testSingleHolderSuite(TestSuite& suite)
+{
+  testSingleHolderAllMastersPairsEveryMember(suite);
+  testSingleHolderGatesOnlyOtherApplications(suite);
+  testSingleHolderStoredPlanKeepsWriterMode(suite);
+  testSingleHolderChoosesAtRandomAmongHealthyMembers(suite);
+  testSingleHolderMovesWhenItsHolderDies(suite);
+  testSingleHolderWaitsForItsDurableRecord(suite);
+  testSingleHolderMovesOnHealthFailure(suite);
+  testSingleHolderMovesWhenItsHolderCrashRestarts(suite);
+  testSingleHolderMovesOnRetirementAndReplacement(suite);
+  testSingleHolderMovesBeforeAnInPlaceUpdate(suite);
+  testSingleHolderFailoverKeepsOneHolder(suite);
+  testSingleHolderPartitionedHolderLosesTheRole(suite);
+  testSingleHolderRandomizedEventsKeepOneHolder(suite);
+  testSingleHolderRevokesSiblingPairingsBeforePromotion(suite);
+  testSingleHolderAnnouncesANoHolderGenerationToEveryMember(suite);
+  testSingleHolderStreamLossDemotionRevokesSiblingPairings(suite);
 }
 
 // Enters a private mount namespace whose /containers is a fresh tmpfs, so the
@@ -9796,12 +10947,16 @@ int main(void)
     testRoutineStatefulInPlaceOutcomeDeadline(suite);
     testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
-    testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
-    testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
     testRoutineStatefulUnsafeReplacementsRefused(suite);
     testAllSubscriberFollowsInPlaceUpdate(suite);
     testInplacePairingOrder(suite);
     dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "single-holder") == 0)
+  {
+    testSingleHolderSuite(suite);
+    dprintf(STDOUT_FILENO, "single_holder passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "storage-parent-traversal") == 0)
@@ -9989,7 +11144,6 @@ int main(void)
   }
   if (std::getenv("PRODIGY_TEST_RECOVERED_STATEFUL_MASTER_ADVERTISEMENT_ONLY") != nullptr)
   {
-    testRecoveredStatefulMasterAdvertisementFence(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_PROTECTED_COUSIN_SERVICE_DEFINITIONS_ONLY") != nullptr)
@@ -10451,7 +11605,6 @@ int main(void)
 
   testReplacementWaitLifetime(suite);
   testFreshStatefulFloor(suite);
-  testRecoveredStatefulMasterAdvertisementFence(suite);
   testProtectedCousinServiceDefinitions(suite);
 
   // Exercise the CLI's parser directly; this path needs no runtime resources.
@@ -16182,7 +17335,7 @@ int main(void)
 
     sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 4301));
     sourceA.advertisingOnPorts.insert(4301);
-    deployment.masterForShardGroup.insert_or_assign(0, &sourceA);
+    seedTestSingleHolder(brain, roles.client, &sourceA);
 
     for (ContainerView *target : targets)
     {
@@ -16277,9 +17430,11 @@ int main(void)
     }
     suite.expect(targetPlansRoundTrip,
                  "stateful_worker_topology_upgrade_cutover_target_runtime_plans_roundtrip");
-    suite.expect(targetPlansRoundTrip && recovered.rebuildRecoveredStatefulShardMasters() &&
-                     recovered.masterForShardGroup.size() == 1,
-                 "stateful_worker_topology_upgrade_cutover_roundtripped_targets_recover_one_client_master");
+    uint32_t recoveredClients = 0;
+    for (const ContainerView& restoredTarget : restoredTargets)
+      recoveredClients += restoredTarget.advertisements.contains(roles.client) ? 1 : 0;
+    suite.expect(targetPlansRoundTrip && recoveredClients == targetClientAdvertisements,
+                 "stateful_worker_topology_upgrade_cutover_roundtripped_targets_keep_their_client_declarations");
     suite.expect(targetA.statefulTopologyCutoverReady == false, "stateful_worker_topology_upgrade_cutover_clears_target_barrier_after_cutover");
     suite.expect(deployment.statefulWorkerTopologyUpgradeRollbackDeadlineMs() > 0, "stateful_worker_topology_upgrade_cutover_arms_rollback_deadline");
     suite.expect(
@@ -16308,7 +17463,7 @@ int main(void)
       }
     }
 
-    deployment.masterForShardGroup.erase(0);
+    brain.singleHolderRuntimeState.clear();
     thisBrain = savedBrain;
   }
 
@@ -16374,7 +17529,7 @@ int main(void)
 
       sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 5301));
       sourceA.advertisingOnPorts.insert(5301);
-      deployment.masterForShardGroup.insert_or_assign(0, &sourceA);
+      seedTestSingleHolder(brain, roles.client, &sourceA);
 
       for (ContainerView *target : targets)
       {
@@ -16492,7 +17647,7 @@ int main(void)
 
     sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 6301));
     sourceA.advertisingOnPorts.insert(6301);
-    deployment.masterForShardGroup.insert_or_assign(0, &sourceA);
+    seedTestSingleHolder(brain, roles.client, &sourceA);
 
     for (ContainerView *target : targets)
     {
@@ -16574,7 +17729,7 @@ int main(void)
       }
     }
 
-    deployment.masterForShardGroup.erase(0);
+    brain.singleHolderRuntimeState.clear();
     thisBrain = savedBrain;
   }
 
@@ -16653,7 +17808,7 @@ int main(void)
 
     sourceA->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 7301));
     sourceA->advertisingOnPorts.insert(7301);
-    deployment.masterForShardGroup.insert_or_assign(0, sourceA);
+    seedTestSingleHolder(brain, roles.client, sourceA);
 
     for (ContainerView *target : targets)
     {
@@ -16725,7 +17880,7 @@ int main(void)
       }
     }
 
-    deployment.masterForShardGroup.erase(0);
+    brain.singleHolderRuntimeState.clear();
     thisBrain = savedBrain;
   }
 
@@ -16796,7 +17951,7 @@ int main(void)
     while (deployment.containersByShardGroup.eraseEntry(0, &target))
     {
     }
-    deployment.masterForShardGroup.erase(0);
+    brain.singleHolderRuntimeState.clear();
     thisBrain = savedBrain;
   }
 
@@ -16877,7 +18032,7 @@ int main(void)
     while (deployment.containersByShardGroup.eraseEntry(0, &target))
     {
     }
-    deployment.masterForShardGroup.erase(0);
+    brain.singleHolderRuntimeState.clear();
     thisBrain = savedBrain;
   }
 
@@ -21620,8 +22775,6 @@ int main(void)
   testRoutineStatefulInPlaceOutcomeDeadline(suite);
   testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
-  testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
-  testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
   testRoutineStatefulUnsafeReplacementsRefused(suite);
   testAllSubscriberFollowsInPlaceUpdate(suite);
 

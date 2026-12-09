@@ -1649,6 +1649,127 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                      !BitseryEngine::deserializeSafe(incompleteBytes, rejected),
                  "master_authority_runtime_state_v31_rejects_duplicate_or_incomplete_in_place_updates");
   }
+  {
+    // v35 is cumulative through v34 and appends the single-holder records.
+    // It is written only while a record exists; otherwise the writer keeps
+    // the lowest version that holds the state.
+    auto withVersion = [](const String& bytes, uint64_t version) {
+      String patched = {};
+      patched.assign(bytes);
+      memcpy(patched.data() + sizeof(uint64_t), &version, sizeof(version));
+      return patched;
+    };
+    auto singleHolderTail = [](const Vector<ProdigySingleHolderRecord>& records) {
+      String tail = {};
+      const uint8_t count = uint8_t(records.size());
+      tail.append(&count, 1);
+      for (const ProdigySingleHolderRecord& record : records)
+      {
+        tail.append(reinterpret_cast<const uint8_t *>(&record.service), sizeof(record.service));
+        tail.append(reinterpret_cast<const uint8_t *>(&record.generation), sizeof(record.generation));
+        tail.append(reinterpret_cast<const uint8_t *>(&record.holderUUID), sizeof(record.holderUUID));
+      }
+      return tail;
+    };
+    ProdigyMasterAuthorityRuntimeState held = singleClusterState;
+    ProdigySingleHolderRecord shardHolder = {};
+    shardHolder.service = MeshServices::constrainPrefixToGroup(MeshServices::generateStatefulService(0x3501, 1), 0);
+    shardHolder.generation = 7;
+    shardHolder.holderUUID = uint128_t(0x35A1);
+    ProdigySingleHolderRecord unheldGroup = {};
+    unheldGroup.service = MeshServices::constrainPrefixToGroup(MeshServices::generateStatefulService(0x3502, 1), 1);
+    unheldGroup.generation = 3;
+    unheldGroup.holderUUID = 0; // revoked with no eligible member
+    prodigyUpsertSingleHolderRecord(held.singleHolders, shardHolder);
+    prodigyUpsertSingleHolderRecord(held.singleHolders, unheldGroup);
+    shardHolder.generation = 8;
+    prodigyUpsertSingleHolderRecord(held.singleHolders, shardHolder);
+    suite.expect(held.singleHolders.size() == 2 && held.singleHolders[0].service < held.singleHolders[1].service &&
+                     prodigyFindSingleHolderRecord(held.singleHolders, shardHolder.service)->generation == 8 &&
+                     prodigySingleHolderRecordsValid(held.singleHolders),
+                 "single_holder_records_stay_canonical_by_service");
+    String bytes = {};
+    BitseryEngine::serialize(bytes, held);
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    suite.expect(encodedVersion(bytes) == 35 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == held &&
+                     decoded != singleClusterState,
+                 "master_authority_runtime_state_v35_roundtrips_single_holder_records");
+
+    // With every lower tail in use, v35 is the exact v34 record (version
+    // field aside) followed by the records.
+    ProdigyMasterAuthorityRuntimeState lower = singleClusterState;
+    ProdigyStatelessAutoscaleState autoscale = {};
+    autoscale.deploymentID = 0x7a5c000000000001ULL; autoscale.applicationID = 0x7a5c;
+    autoscale.targetBase = 4; autoscale.targetSurge = 2;
+    autoscale.observationStartMs = 1'000'000; autoscale.downscaleSinceMs = 1'003'600;
+    autoscale.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'000'000, 3});
+    lower.statelessAutoscaleStates.push_back(autoscale);
+    ProdigyStatefulMemberRetirement retired = {};
+    retired.sequence = 4; retired.recordedGeneration = 3; retired.applicationID = 0x2BCD;
+    retired.deploymentID = (uint64_t(0x2BCD) << 48) | 2; retired.containerUUID = 0x31A1;
+    retired.address = uint128_t(0xFD00) << 112; retired.shardGroup = 1;
+    retired.acknowledgedBy = {uint128_t(0x31B1)};
+    lower.nextStatefulMemberRetirementSequence = 5;
+    lower.statefulMemberRetirements.push_back(retired);
+    auto& coordinator = lower.upgradeRolloutCoordinator;
+    coordinator.operationID = (uint128_t(0x5e1a) << 64) | 0x10e0;
+    coordinator.sourceBundleSHA256.assign("dd6421368fd9b3bb1e7adfb55214e84e0f84c34ff056bd065f47480a7340c028"_ctv);
+    coordinator.targetBundleSHA256.assign("24e9546c28f187f70ea3f52440c7d0578ae431b8ba97dc4daea0546209416266"_ctv);
+    coordinator.coordinatorUUID = 0x34C0;
+    coordinator.coordinatorBootNs = 1'796'792'628'043'114'932LL;
+    coordinator.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::followers);
+    coordinator.followerBrainUUIDs = {uint128_t(0x34A1), uint128_t(0x34A2)};
+    coordinator.readyFollowerBrainUUIDs = {uint128_t(0x34A1)};
+    coordinator.workerMachineUUIDs = {uint128_t(0x34B1), uint128_t(0x34B2)};
+    coordinator.workerStateUploadedMachineUUIDs = {uint128_t(0x34B1), uint128_t(0x34B2)};
+    String lowerBytes = {};
+    BitseryEngine::serialize(lowerBytes, lower);
+    ProdigyMasterAuthorityRuntimeState all = lower;
+    all.singleHolders = held.singleHolders;
+    String allBytes = {};
+    BitseryEngine::serialize(allBytes, all);
+    String expectedAll = withVersion(lowerBytes, 35);
+    expectedAll.append(singleHolderTail(all.singleHolders));
+    ProdigyMasterAuthorityRuntimeState allDecoded = {};
+    suite.expect(encodedVersion(lowerBytes) == 34 && encodedVersion(allBytes) == 35 && allBytes.equals(expectedAll) &&
+                     BitseryEngine::deserializeSafe(allBytes, allDecoded) && allDecoded == all,
+                 "master_authority_runtime_state_v35_is_the_v34_record_plus_the_single_holder_records");
+
+    // No record: the writer keeps the lowest version that holds the state.
+    ProdigyMasterAuthorityRuntimeState released = decoded;
+    released.singleHolders.clear();
+    String releasedBytes = {};
+    BitseryEngine::serialize(releasedBytes, released);
+    suite.expect(encodedVersion(releasedBytes) == 30 && releasedBytes.equals(singleClusterBytes),
+                 "master_authority_runtime_state_without_single_holder_records_stays_v30");
+
+    // The tail exists only at v35: relabelled v34 it is left unread and fails
+    // closed; an empty v35 tail and malformed records are refused.
+    ProdigyMasterAuthorityRuntimeState rejected = {};
+    suite.expect(!BitseryEngine::deserializeSafe(withVersion(allBytes, 34), rejected),
+                 "master_authority_runtime_state_v35_tail_is_read_only_at_v35");
+    String emptyTail = withVersion(lowerBytes, 35);
+    const uint8_t noRecords = 0;
+    emptyTail.append(&noRecords, 1);
+    rejected = {};
+    suite.expect(!BitseryEngine::deserializeSafe(emptyTail, rejected),
+                 "master_authority_runtime_state_v35_refuses_an_empty_single_holder_tail");
+    ProdigyMasterAuthorityRuntimeState zeroGeneration = held;
+    zeroGeneration.singleHolders[0].generation = 0;
+    String zeroGenerationBytes = {};
+    BitseryEngine::serialize(zeroGenerationBytes, zeroGeneration);
+    ProdigyMasterAuthorityRuntimeState unsorted = held;
+    std::swap(unsorted.singleHolders[0], unsorted.singleHolders[1]);
+    String unsortedBytes = {};
+    BitseryEngine::serialize(unsortedBytes, unsorted);
+    String truncated = bytes;
+    truncated.resize(truncated.size() - 1);
+    rejected = {};
+    suite.expect(!BitseryEngine::deserializeSafe(zeroGenerationBytes, rejected) &&
+                     !BitseryEngine::deserializeSafe(unsortedBytes, rejected) &&
+                     !BitseryEngine::deserializeSafe(truncated, rejected),
+                 "master_authority_runtime_state_v35_rejects_malformed_records");
+  }
 
   ProdigyPersistentMasterAuthorityPackage v5Package = {};
   v5Package.runtimeState.generation = 23;
@@ -2383,10 +2504,9 @@ static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
 }
 
 // The deployment version high-water marks are the v36 tail. v36 is cumulative
-// through v35: the v34 bytes, one canonical empty placeholder for the
-// reserved v35 slot, then the reservations. A writer emits v36 only
-// when a reservation exists, otherwise the earlier selection. A record
-// claiming a placeholder version, a non-empty placeholder, or a v36 record
+// through v35: the v34 bytes, the v35 single-holder records (one zero count
+// byte when there are none), then the reservations. A writer emits v36 only
+// when a reservation exists, otherwise the earlier selection. A v36 record
 // whose tail is empty or not canonical fails closed.
 static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
 {
@@ -2406,7 +2526,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   second.artifactSHA256 = digest('c');
   second.planSHA256 = digest('d');
   constexpr uint32_t encodedReservationBytes = 2 + 8 + (1 + 64) + (1 + 64);
-  constexpr uint32_t placeholderBytes = 1;
+  constexpr uint32_t emptySingleHolderSlotBytes = 1;
 
   // A real v34 record: non-empty autoscale (v32), retirement (v33) and
   // rollout coordinator (v34) state.
@@ -2457,7 +2577,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     return patched;
   };
 
-  // Over v34: the v34 bytes, one zero placeholder byte, then the tail.
+  // Over v34: the v34 bytes, one zero single-holder count byte, then the tail.
   ProdigyMasterAuthorityRuntimeState v33State = {};
   v33State.generation = 360;
   v33State.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
@@ -2485,14 +2605,14 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   }
   suite.expect(masterAuthorityRecordVersion(v33Bytes) == 33 && masterAuthorityRecordVersion(v34Bytes) == 34 &&
                    masterAuthorityRecordVersion(v36Bytes) == 36 &&
-                   v36Bytes.size() == v34Bytes.size() + placeholderBytes + 1 + 2 * encodedReservationBytes &&
+                   v36Bytes.size() == v34Bytes.size() + emptySingleHolderSlotBytes + 1 + 2 * encodedReservationBytes &&
                    std::memcmp(v36Bytes.data(), v34Bytes.data(), 8) == 0 &&
                    std::memcmp(v36Bytes.data() + 16, v34Bytes.data() + 16, v34Bytes.size() - 16) == 0 &&
                    uint8_t(v36Bytes[v34Bytes.size()]) == 0 &&
                    expectedTail.size() == 1 + 2 * encodedReservationBytes &&
-                   std::memcmp(v36Bytes.data() + v34Bytes.size() + placeholderBytes, expectedTail.data(), expectedTail.size()) == 0 &&
+                   std::memcmp(v36Bytes.data() + v34Bytes.size() + emptySingleHolderSlotBytes, expectedTail.data(), expectedTail.size()) == 0 &&
                    decodes(v36Bytes, &v36State) && decodes(v34Bytes, &v34State),
-               "deployment_version_v36_is_the_v34_bytes_one_empty_placeholder_and_the_tail");
+               "deployment_version_v36_is_the_v34_bytes_an_empty_single_holder_slot_and_the_tail");
 
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
@@ -2561,7 +2681,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
 
   // Over v30: the v30 bytes, the empty v31 and v32 slots, the empty v33
   // retirement tail (next sequence 1, no records), the empty v34 coordinator
-  // record, the v35 placeholder, then the tail.
+  // record, the empty v35 single-holder records, then the tail.
   ProdigyMasterAuthorityRuntimeState v30State = {};
   v30State.generation = 361;
   v30State.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
@@ -2577,8 +2697,8 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     String noneBytes = {};
     BitseryEngine::serialize(noneBytes, none);
     expectedEarlierSlots.append(noneBytes);
-    uint8_t placeholder = 0;
-    expectedEarlierSlots.append(&placeholder, 1);
+    uint8_t noSingleHolders = 0;
+    expectedEarlierSlots.append(&noSingleHolders, 1);
   }
   const uint32_t earlierEmptySlotBytes = expectedEarlierSlots.size();
   suite.expect(masterAuthorityRecordVersion(v30Bytes) == 30 && masterAuthorityRecordVersion(reservationOnlyBytes) == 36 &&
@@ -2598,22 +2718,37 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                    masterAuthorityRecordVersion(v34Bytes) == 34,
                "deployment_version_absent_keeps_the_lowest_sufficient_version");
 
-  // Version 35 has no layout yet and is refused, whatever the bytes that
-  // follow. A v36 record relabelled v34 leaves its tail unread.
-  const bool placeholderVersionsRefused = !decodes(withVersion(v36Bytes, 35)) && !decodes(withVersion(v34Bytes, 35));
-  suite.expect(placeholderVersionsRefused && !decodes(withVersion(v36Bytes, 37)) &&
+  // A v36 record relabelled v35 carries an empty single-holder tail and
+  // trailing bytes, and v34 bytes relabelled v35 lack the tail: both fail
+  // closed, as do a future version and a v36 record relabelled v34.
+  const bool relabelledV35Refused = !decodes(withVersion(v36Bytes, 35)) && !decodes(withVersion(v34Bytes, 35));
+  suite.expect(relabelledV35Refused && !decodes(withVersion(v36Bytes, 37)) &&
                    !decodes(withVersion(v36Bytes, 34)),
-               "deployment_version_placeholder_and_future_versions_fail_closed");
+               "deployment_version_relabelled_and_future_versions_fail_closed");
 
-  bool nonEmptyPlaceholderRefused = true;
-  for (uint32_t index = 0; index < placeholderBytes; ++index)
+  // v36 carries the v35 single-holder records at the v35 slot: the v34 bytes,
+  // the records, then the reservations.
+  ProdigyMasterAuthorityRuntimeState heldV36 = v36State;
+  ProdigySingleHolderRecord holder = {};
+  holder.service = MeshServices::constrainPrefixToGroup(MeshServices::generateStatefulService(0x36a3, 1), 0);
+  holder.generation = 4;
+  holder.holderUUID = uint128_t(0x36A3);
+  prodigyUpsertSingleHolderRecord(heldV36.singleHolders, holder);
+  const String heldV36Bytes = encode(heldV36);
+  constexpr uint32_t encodedHolderBytes = 8 + 8 + 16;
+  String expectedHolderSlot = {};
   {
-    String patched = {};
-    patched.assign(v36Bytes.data(), v36Bytes.size());
-    patched.data()[v34Bytes.size() + index] = 1;
-    nonEmptyPlaceholderRefused = nonEmptyPlaceholderRefused && !decodes(patched);
+    uint8_t count = 1;
+    expectedHolderSlot.append(&count, 1);
+    expectedHolderSlot.append(reinterpret_cast<const uint8_t *>(&holder.service), sizeof(holder.service));
+    expectedHolderSlot.append(reinterpret_cast<const uint8_t *>(&holder.generation), sizeof(holder.generation));
+    expectedHolderSlot.append(reinterpret_cast<const uint8_t *>(&holder.holderUUID), sizeof(holder.holderUUID));
   }
-  suite.expect(nonEmptyPlaceholderRefused, "deployment_version_v36_rejects_a_non_empty_placeholder");
+  suite.expect(masterAuthorityRecordVersion(heldV36Bytes) == 36 &&
+                   heldV36Bytes.size() == v36Bytes.size() + encodedHolderBytes &&
+                   std::memcmp(heldV36Bytes.data() + v34Bytes.size(), expectedHolderSlot.data(), expectedHolderSlot.size()) == 0 &&
+                   decodes(heldV36Bytes, &heldV36),
+               "deployment_version_v36_carries_the_v35_single_holder_records");
 
   String emptyTail = {};
   emptyTail.assign(reservationOnlyBytes.data(), reservationOnlyBytes.size() - encodedReservationBytes - 1);

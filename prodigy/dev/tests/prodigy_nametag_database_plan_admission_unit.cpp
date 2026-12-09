@@ -288,6 +288,54 @@ int main(void)
     }
   }
 
+  // The single holder is derived from stateful.writerMode: there is no plan
+  // key for it.  Truth's localSingleWriter has one holder per shard group of
+  // its `clients` role; allMasters has none.  A stored plan keeps writerMode
+  // through the plan codec, so a persisted localSingleWriter deployment comes
+  // back up under the single holder.
+  {
+    const std::string truth = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");
+    auto prepare = [&](const std::string& json, DeploymentPlan& plan) {
+      String failure = {};
+      return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+    };
+    DeploymentPlan single = {};
+    String admission = {};
+    const bool parsed = prepare(truth, single);
+    suite.expect(parsed && single.stateful.writerMode == StatefulWriterMode::localSingleWriter &&
+                     prodigyPlanHasSingleHolder(single) &&
+                     prodigyValidateDeploymentPlanAdmission(single, admission) && admission.empty(),
+                 "truth_local_single_writer_plan_has_a_single_holder_and_is_admitted");
+    std::string keyed = truth;
+    replaceOnce(keyed, "\"name\": \"Truth\",", "\"name\": \"Truth\",\n  \"singleHolderAdvertisements\": [\"clients\"],");
+    DeploymentPlan refusedKey = {};
+    suite.expect(!prepare(keyed, refusedKey), "the_retired_single_holder_advertisements_key_is_refused_as_unknown");
+    std::string masters = truth;
+    replaceOnce(masters, "\"writerMode\": \"localSingleWriter\"", "\"writerMode\": \"allMasters\"");
+    DeploymentPlan allMasters = {};
+    suite.expect(prepare(masters, allMasters) && !prodigyPlanHasSingleHolder(allMasters) &&
+                     !prodigyPlanAdvertisementIsSingleHolder(allMasters, MeshServices::constrainPrefixToGroup(allMasters.stateful.clientPrefix, 0)),
+                 "an_all_masters_plan_has_no_single_holder");
+    if (parsed)
+    {
+      suite.expect(prodigyPlanAdvertisementIsSingleHolder(single, MeshServices::constrainPrefixToGroup(single.stateful.clientPrefix, 0)) &&
+                       prodigyPlanAdvertisementIsSingleHolder(single, MeshServices::constrainPrefixToGroup(single.stateful.clientPrefix, 3)) &&
+                       !prodigyPlanAdvertisementIsSingleHolder(single, MeshServices::constrainPrefixToGroup(single.stateful.siblingPrefix, 0)) &&
+                       !prodigyPlanAdvertisementIsSingleHolder(single, MeshServices::constrainPrefixToGroup(single.stateful.seedingPrefix, 0)),
+                   "single_holder_keys_every_shard_group_of_the_clients_role_and_no_lifecycle_role");
+      // A stored plan (the bytes Brain persists) keeps localSingleWriter and
+      // decodes under the single holder; nothing refuses it.
+      String stored = {};
+      BitseryEngine::serialize(stored, single);
+      DeploymentPlan restored = {};
+      suite.expect(BitseryEngine::deserializeSafe(stored, restored) &&
+                       restored.stateful.writerMode == StatefulWriterMode::localSingleWriter &&
+                       prodigyPlanHasSingleHolder(restored) &&
+                       prodigyValidateDeploymentPlanAdmission(restored, admission) && admission.empty(),
+                   "a_stored_local_single_writer_plan_decodes_and_is_admitted_under_the_single_holder");
+    }
+  }
+
   // Every plan field Mothership now derives is rejected when a plan carries it.
   {
     const std::string truth = nametagFixtureWithArchitecture("truth.deployment.plan.v1.json");

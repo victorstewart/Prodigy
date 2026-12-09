@@ -645,6 +645,74 @@ then
    exit 0
 fi
 
+# Single holder: the same three-member store with writerMode localSingleWriter.
+# Prodigy pairs the relay (another application) with one member, chosen at
+# random; the first holder's workload exits once (fault injection from the
+# Discombobulator-built artifact itself), so the role must move, and the
+# in-place update moves it again before each holder is stopped.  The relay is
+# the client: it must never be paired with two members and must follow every
+# move.
+write_single_holder_stateful_plan()
+{
+   write_inplace_stateful_plan "$1"
+   sed -i -e 's/"writerMode": "allMasters"/"writerMode": "localSingleWriter"/' "$1"
+   grep -q '"writerMode": "localSingleWriter"' "$1"
+}
+
+run_single_holder_case()
+{
+   matrix_case_selected stateful_single_holder_kill_and_in_place || return 0
+   local v1 v2 relay plan_v1 plan_v2 plan_relay blob_v1 blob_v2 blob_relay
+   v1="$(next_version_id)"
+   v2="$(next_version_id)"
+   relay="$(next_version_id)"
+   plan_v1="${tmpdir}/single-holder.v1.plan.json"
+   plan_v2="${tmpdir}/single-holder.v2.plan.json"
+   plan_relay="${tmpdir}/single-holder.relay.plan.json"
+   blob_v1="${tmpdir}/single-holder.v1.container.zst"
+   blob_v2="${tmpdir}/single-holder.v2.container.zst"
+   blob_relay="${tmpdir}/single-holder.relay.container.zst"
+   write_single_holder_stateful_plan "${plan_v1}"
+   write_single_holder_stateful_plan "${plan_v2}"
+   write_inplace_relay_plan "${plan_relay}"
+   build_blob_with_binary "${blob_v1}" "${stateful_app_id}" "${v1}" "${PINGPONG_BIN}" \
+      "$(printf 'ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1\nENV PINGPONG_SINGLE_HOLDER_CRASH_AFTER_MS=45000')"
+   build_blob_with_binary "${blob_v2}" "${stateful_app_id}" "${v2}" "${PINGPONG_ALT_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
+   build_blob_with_binary "${blob_relay}" "${secondary_app_id}" "${relay}" "${PINGPONG_BIN}" "ENV PINGPONG_RELAY=1"
+   run_harness_case "stateful_single_holder_kill_and_in_place" 600 \
+      --deploy-plan-json="${plan_v1}" \
+      --deploy-container-zstd="${blob_v1}" \
+      --deploy-relay-plan-json="${plan_relay}" \
+      --deploy-relay-container-zstd="${blob_relay}" \
+      --deploy-second-plan-json="${plan_v2}" \
+      --deploy-second-container-zstd="${blob_v2}" \
+      --deploy-second-start=100 \
+      --deploy-second-expect-in-place=1 \
+      --deploy-single-holder=1 \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-report-application="${stateful_app}" \
+      --deploy-report-min-healthy=3 \
+      --deploy-report-final-healthy-min=3 \
+      --deploy-report-min-target=3 \
+      --deploy-report-max-target-min=3
+   rg '^(SINGLE_HOLDER_|INPLACE_|MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/stateful_single_holder_kill_and_in_place.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == stateful_single_holder_kill_and_in_place ]]
+then
+   run_single_holder_case
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
 if [[ -n "${ONLY_CASE}" && "${ONLY_CASE}" != stateful_upgrade_in_place_same_containers &&
       "${ONLY_CASE}" != stateful_upgrade_in_place_never_healthy_rolls_back ]]
 then

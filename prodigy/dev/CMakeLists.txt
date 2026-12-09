@@ -2043,6 +2043,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
+      NAME prodigy_dev_single_holder_matrix
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke --only-case=stateful_single_holder_kill_and_in_place
+   )
+
+   add_test(
       NAME prodigy_dev_deployments_matrix_ci
       COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=ci
    )
@@ -2156,6 +2161,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_deployments_matrix_smoke
       prodigy_dev_deployments_matrix_ci
       prodigy_dev_deployments_matrix_task_run_once
+      prodigy_dev_single_holder_matrix
    )
    set(_prodigy_optional_skip_tests)
    foreach(_prodigy_test_name IN LISTS _prodigy_optional_skip_test_candidates)
@@ -2205,6 +2211,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_deployments_matrix_smoke
       prodigy_dev_deployments_matrix_ci
       prodigy_dev_deployments_matrix_task_run_once
+      prodigy_dev_single_holder_matrix
       prodigy_host_egress_bpf_load_smoke
    )
    set(_prodigy_runtime_harness_tests)
@@ -2242,6 +2249,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    add_test(NAME prodigy_dev_stateful_rollout_guard_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routine-stateful-rollout $<TARGET_FILE:prodigy_deployments_unit>)
+   add_test(NAME prodigy_dev_single_holder_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=single-holder $<TARGET_FILE:prodigy_deployments_unit>)
 
    add_test(
       NAME prodigy_brain_config_ssh_replication_unit
@@ -2399,6 +2408,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_deployments_matrix_case_selection_contract
       COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_deployments_matrix_case_selection_contract.cmake
+   )
+   add_test(
+      NAME prodigy_single_holder_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_single_holder_contract.cmake
    )
    add_test(
       NAME prodigy_stateful_role_prefix_contract

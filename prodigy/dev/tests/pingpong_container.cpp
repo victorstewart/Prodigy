@@ -1592,6 +1592,34 @@ public:
     applyRelayPairing(secret, address, port, activate);
   }
 
+  void singleHolder(uint64_t service, uint64_t generation, bool isHolder) override
+  {
+    basics_log("pingpong single-holder service=%llu generation=%llu holder=%d\n",
+               (unsigned long long)service, (unsigned long long)generation, int(isHolder));
+    // Fault workload for the deployments matrix: the first holder of the
+    // first generation exits once, after the configured delay, so Prodigy
+    // must move the role.  The marker on its storage keeps the restarted
+    // process from exiting again.
+    const char *crashAfter = getenv("PINGPONG_SINGLE_HOLDER_CRASH_AFTER_MS");
+    if (isHolder && generation == 1 && crashAfter != nullptr && *crashAfter != '\0' &&
+        access("/storage/.pingpong-single-holder-crashed", F_OK) != 0)
+    {
+      const int marker = open("/storage/.pingpong-single-holder-crashed", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, S_IRUSR | S_IWUSR);
+      if (marker >= 0)
+      {
+        (void)fsync(marker);
+        close(marker);
+        const uint64_t delayMs = std::strtoull(crashAfter, nullptr, 10);
+        std::thread([delayMs] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+          std::fprintf(stderr, "pingpong single-holder crash generation=1\n");
+          std::fflush(stderr);
+          _exit(86);
+        }).detach();
+      }
+    }
+  }
+
   void beginShutdown(void) override
   {
 #if PRODIGY_PINGPONG_IGNORE_SHUTDOWN == 1
