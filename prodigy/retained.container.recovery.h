@@ -240,8 +240,11 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   ProdigyContainerServiceDefinitions definitions = {};
   StatefulMeshRoles expectedRetainedRoles = {};
   const bool advertiseClient = deployment.isStateful && parameters.statefulMeshRoles.client != 0 && parameters.advertisesOnPorts.contains(expectedRoles.client);
-  if (deployment.isStateful && deployment.stateful.writerMode == StatefulWriterMode::allMasters && !advertiseClient)
-    return prodigyRetainedRecoveryFail(failure, "retained all-master replica is missing its client service");
+  // Every member declares its group's clients service under every writer
+  // mode; a single holder only gates which member other applications pair
+  // with.  A graph replica deployment has no client role at all.
+  if (deployment.isStateful && !graphReplica && !advertiseClient)
+    return prodigyRetainedRecoveryFail(failure, "retained stateful member is missing its client service");
   if (prodigyRetainedRecoveryGeneratedStatefulRoles(
           deployment, parameters.statefulTopology, advertiseClient,
           parameters.subscriptionPairings.map.contains(expectedRoles.seeding),

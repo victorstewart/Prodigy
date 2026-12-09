@@ -237,14 +237,18 @@ static void expectReplicaAndShardableRecovery()
   DeploymentPlan plan=deployment(true);plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;plan.stateful.neverShard=false;
   auto parameters=parametersFor(plan);
   const auto roles=StatefulMeshRoles::forShardGroup(plan.stateful,plan.config.applicationID,0);
-  parameters.statefulMeshRoles=roles;parameters.statefulMeshRoles.client=0;parameters.statefulMeshRoles.topologyBridge=0;
-  parameters.advertisesOnPorts.erase(roles.client);
+  parameters.statefulMeshRoles=roles;parameters.statefulMeshRoles.topologyBridge=0;
   parameters.advertisesOnPorts[roles.cousin]=12004;parameters.advertisesOnPorts[roles.sharding]=12005;
   NeuronContainerBootstrap bootstrap;String failure;
+  // Under a single holder every member still declares the clients service.
   const bool okay=prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure);
   if (!okay) std::fprintf(stderr,"replica reconstruction: %s\n",failure.c_str());
   assert(okay);
-  assert(bootstrap.plan.statefulMeshRoles.client==0 && bootstrap.plan.advertisements.size()==4);
+  assert(bootstrap.plan.statefulMeshRoles.client==roles.client && bootstrap.plan.advertisements.contains(roles.client) &&
+      bootstrap.plan.advertisements.size()==5);
+  auto clientless=parameters;clientless.statefulMeshRoles.client=0;clientless.advertisesOnPorts.erase(roles.client);
+  assert(!prodigyBuildRetainedContainerBootstrap(plan,clientless,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
+  assert(failure=="retained stateful member is missing its client service"_ctv);
   parameters.statefulTopology.operationID=99;
   assert(!prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
 }

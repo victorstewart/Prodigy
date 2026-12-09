@@ -325,6 +325,74 @@ static void assertGraphReplicaSnapshotRecovery()
   }
 }
 
+// Under a single holder (writerMode other than allMasters) every member still
+// declares its group's clients service: Brain gates pairings with other
+// applications to the durable holder instead.  Retained recovery accepts the
+// complete cohort declaring clients and refuses a member that lacks it.
+static void assertSingleHolderCohortSnapshotRecovery()
+{
+  const uint16_t app = 0x5e1;
+  DeploymentPlan plan = {};
+  plan.config.type = ApplicationType::stateful; plan.config.applicationID = app;
+  plan.config.versionID = 1; plan.config.nLogicalCores = 1;
+  plan.config.memoryMB = 128; plan.config.storageMB = 64;
+  plan.isStateful = true; plan.stateful.neverShard = true;
+  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, app);
+  assert(!prodigyGraphDeploymentPlanCanonical(plan, true));
+  ProdigyPersistentBrainSnapshot source = {};
+  source.brainConfig.clusterUUID = 0x32; source.brainConfig.datacenterFragment = 7;
+  source.masterAuthority.deploymentPlans[plan.config.deploymentID()] = plan;
+  Vector<MothershipRetainedRecoveryMachineInput> machines;
+  const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(plan.stateful, app, 0);
+  for (uint32_t index = 1; index <= 3; ++index) {
+    ClusterMachine topology = {}; topology.uuid = index; source.topology.machines.push_back(topology);
+    MothershipRetainedRecoveryMachineInput machine = {}; machine.machineUUID = index; machine.machineFragment = index;
+    ContainerParameters parameters = {};
+    parameters.uuid = 0x3000 + index; parameters.deploymentID = plan.config.deploymentID();
+    parameters.nLogicalCores = 1; parameters.memoryMB = 128; parameters.storageMB = 64;
+    parameters.cpuMode = plan.config.cpuMode;
+    parameters.requestedCPUMillis = applicationRequestedCPUMillis(plan.config);
+    parameters.private6.network.is6 = true; parameters.private6.cidr = 128;
+    std::memcpy(parameters.private6.network.v6, container_network_subnet6.value, 11);
+    parameters.private6.network.v6[11] = 7; parameters.private6.network.v6[14] = index;
+    parameters.private6.network.v6[15] = 1;
+    parameters.statefulMeshRoles.client = roles.client;
+    parameters.statefulMeshRoles.sibling = roles.sibling;
+    parameters.statefulMeshRoles.seeding = roles.seeding;
+    parameters.advertisesOnPorts[roles.client] = 12000;
+    parameters.advertisesOnPorts[roles.sibling] = 12001;
+    parameters.advertisesOnPorts[roles.seeding] = 12002;
+    prodigyPopulateDefaultStatefulTopology(parameters.statefulTopology, 0, plan.config);
+    machine.parameters.push_back(parameters); machine.observedCreatedAtMs.push_back(1791000000000LL + index);
+    NeuronContainerBootstrap bootstrap; String failure;
+    const bool built = prodigyBuildRetainedContainerBootstrap(plan, parameters, index, 7, 1791000000000LL + index, bootstrap, &failure);
+    if (!built) std::fprintf(stderr, "single-holder cohort bootstrap: %s\n", failure.c_str());
+    assert(built);
+    BrainReplicatedContainerRuntimeState runtime = {}; runtime.machineUUID = index; runtime.plan = bootstrap.plan;
+    source.masterAuthority.containerRuntimeStates.push_back(runtime);
+    machines.push_back(std::move(machine));
+  }
+  const String bundle = MothershipTidesMigration::text(std::string(64, 'e'));
+  auto prepared = source; String failure;
+  const bool accepted = mothershipPrepareRetainedRecoverySnapshot(prepared, source.masterAuthority.deploymentPlans, machines, bundle, &failure);
+  if (!accepted) std::fprintf(stderr, "single-holder cohort recovery: %s\n", failure.c_str());
+  assert(accepted);
+  uint32_t clientMembers = 0;
+  for (const auto& witness : prepared.masterAuthority.runtimeState.updateSelf.machineRecoveryWitnesses) {
+    assert(witness.containerBootstraps.size() == 1);
+    NeuronContainerBootstrap bootstrap;
+    assert(BitseryEngine::deserializeSafe(witness.containerBootstraps[0], bootstrap));
+    if (bootstrap.plan.statefulMeshRoles.client == roles.client && bootstrap.plan.advertisements.contains(roles.client)) ++clientMembers;
+  }
+  assert(clientMembers == 3);
+  auto clientless = machines;
+  clientless[1].parameters[0].statefulMeshRoles.client = 0;
+  clientless[1].parameters[0].advertisesOnPorts.erase(roles.client);
+  auto refused = source;
+  assert(!mothershipPrepareRetainedRecoverySnapshot(refused, source.masterAuthority.deploymentPlans, clientless, bundle, &failure));
+}
+
 struct LegacyInlineRuntimeStartupCapturedSource {
   ProdigyPersistentLocalBrainState local;
   String snapshotBytes, privateStatePath;
@@ -947,6 +1015,7 @@ int main()
     assert(!mothershipRuntimeRecoverySnapshotValid(local,snapshot,cluster,member,topology,&failure));
   }
   assertGraphReplicaSnapshotRecovery();
+  assertSingleHolderCohortSnapshotRecovery();
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "retained-graph") == 0) {
     std::puts("RETAINED_GRAPH_RESULT failed_assertions=0"); return 0;
   }

@@ -382,7 +382,7 @@ static inline bool mothershipPrepareRetainedRecoverySnapshot(
   bytell_hash_set<uint128_t> seenMachines = {};
   bytell_hash_set<uint128_t> seenContainers = {};
   bytell_hash_set<uint32_t> seenFragments = {};
-  bytell_hash_map<uint64_t,uint32_t> statefulReplicas, statefulClientMasters;
+  bytell_hash_map<uint64_t,uint32_t> statefulReplicas, statefulClientMembers;
   for (const MothershipRetainedRecoveryMachineInput& machine : machines)
   {
     if (machine.machineUUID == 0 || machine.machineFragment == 0 || machine.machineFragment > 0xffffff ||
@@ -445,7 +445,7 @@ static inline bool mothershipPrepareRetainedRecoverySnapshot(
       }
       if (existing->second.isStateful) {
         ++statefulReplicas[parameters.deploymentID];
-        if (bootstrap.plan.statefulMeshRoles.client != 0) ++statefulClientMasters[parameters.deploymentID];
+        if (bootstrap.plan.statefulMeshRoles.client != 0) ++statefulClientMembers[parameters.deploymentID];
       }
       String serialized = {};
       BitseryEngine::serialize(serialized, bootstrap);
@@ -455,10 +455,13 @@ static inline bool mothershipPrepareRetainedRecoverySnapshot(
   }
   for (const auto& [id, count] : statefulReplicas) {
     const auto& deployment = approvedPlans.find(id)->second;
-    const uint32_t expected = prodigyGraphDeploymentPlanCanonical(deployment, true) ? 0 :
-        (deployment.stateful.writerMode == StatefulWriterMode::allMasters ? count : 1);
-    if (statefulClientMasters[id] != expected) {
-      if (failure) failure->assign("retained stateful inventory has missing or conflicting client masters"_ctv);
+    // Every member declares its shard group's clients service, whatever the
+    // writer mode: under a single holder Brain gates pairings with other
+    // applications to the durable holder, it does not withdraw the
+    // declaration from the other members.
+    const uint32_t expected = prodigyGraphDeploymentPlanCanonical(deployment, true) ? 0 : count;
+    if (statefulClientMembers[id] != expected) {
+      if (failure) failure->assign("retained stateful inventory has a member missing its clients service"_ctv);
       return false;
     }
   }
