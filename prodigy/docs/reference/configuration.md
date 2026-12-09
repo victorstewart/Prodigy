@@ -20,4 +20,4 @@ Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is re
 
 `canariesMustLiveForMinutes` must be positive when `canaryCount` is positive. With no canaries it has no effect: omit it, state `0` (the default), or state any positive value.
 
-Runtime paths, TCP Fast Open, capacity reservation, Btrfs quotas, OS-update policy, and tunnel-provider mode are documented in [Runtime](../runtime.md). Provider fields belong in the [cloud runbooks](../run-clusters/cloud.md), not generic cluster templates.
+Runtime paths, TCP Fast Open, capacity reservation, Btrfs quotas, and OS-update policy are documented in [Runtime](../runtime.md). Provider fields belong in the [cloud runbooks](../run-clusters/cloud.md), not generic cluster templates.
