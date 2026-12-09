@@ -67,6 +67,23 @@ public:
     return false;
   }
 
+  // True while this node declares `service` but may not advertise it at all
+  // (a single-holder member demoted for a lost control stream).
+  virtual bool advertisementGated(uint64_t service) const
+  {
+    (void)service;
+    return false;
+  }
+
+  // True when this advertiser may not be paired with `subscriber`: a member
+  // of a single-holder deployment that is not its shard group's durable
+  // holder is never paired with a subscriber of another application.
+  virtual bool advertisementGatedTo(const MeshNode *subscriber) const
+  {
+    (void)subscriber;
+    return false;
+  }
+
 
   virtual void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) = 0; // sent to advertiser
   virtual void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) = 0; // sent to subscriber

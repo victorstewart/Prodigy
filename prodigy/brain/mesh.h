@@ -143,7 +143,8 @@ private:
   bool pairingExcludedByReplacementWaiter(MeshNode *advertiser, MeshNode *subscriber) const
   {
     return advertiser != nullptr && subscriber != nullptr &&
-           (advertiser->excludesPairingWith(subscriber) || subscriber->excludesPairingWith(advertiser));
+           (advertiser->excludesPairingWith(subscriber) || subscriber->excludesPairingWith(advertiser) ||
+            advertiser->advertisementGatedTo(subscriber));
   }
 
   static bool vectorHasNode(const Vector<MeshNode *>& nodes, MeshNode *node)
@@ -1198,7 +1199,7 @@ public:
 
   void logAdvertisement(MeshNode *advertiser, uint64_t service, bool deferPairing = false)
   {
-    if (advertising.hasEntryFor(service, advertiser))
+    if (advertising.hasEntryFor(service, advertiser) || advertiser->advertisementGated(service))
     {
       return;
     }
@@ -1523,7 +1524,9 @@ public:
   void advertise(uint64_t service, MeshNode *advertiser, uint16_t port, bool notifyAdvertiser)
   {
     (void)port;
-    if (advertising.hasEntryFor(service, advertiser))
+    // A stream-demoted single-holder member keeps its declaration and port
+    // but is never paired while it is away.
+    if (advertising.hasEntryFor(service, advertiser) || advertiser->advertisementGated(service))
     {
       return;
     }
@@ -1535,6 +1538,19 @@ public:
 
     advertising.emplace(service, advertiser);
     noteAnyCapacity(service, advertiser);
+    offerAdvertisement(service, advertiser, notifyAdvertiser);
+  }
+
+  // Pairs an advertiser that is already advertising `service` with the
+  // subscribers it may now serve: a member that has just become the durable
+  // single holder of its shard group, which every subscriber of another
+  // application was gated from until now.  Existing pairings are untouched.
+  void offerAdvertisement(uint64_t service, MeshNode *advertiser, bool notifyAdvertiser)
+  {
+    if (advertising.hasEntryFor(service, advertiser) == false)
+    {
+      return;
+    }
     pairUnpairedAnySubscribers(service);
 
     if (MeshServices::isShard(service))
@@ -1600,6 +1616,39 @@ public:
           break;
       }
     });
+  }
+
+  // Withdraws every pairing this advertiser holds with a subscriber it is now
+  // gated from (advertisementGatedTo), on every service, notifying both
+  // sides.  Each `any` / `exclusiveSome` subscriber that loses its pairing
+  // asks again and can only be paired with an advertiser that is not gated.
+  void revokeGatedPairings(MeshNode *advertiser)
+  {
+    Vector<std::pair<uint64_t, MeshNode *>> gated = {};
+    for (const auto& [service, subscribers] : advertiser->advertisingTo)
+    {
+      for (MeshNode *subscriber : subscribers)
+      {
+        if (subscriber != nullptr && advertiser->advertisementGatedTo(subscriber))
+        {
+          gated.emplace_back(service, subscriber);
+        }
+      }
+    }
+    for (const auto& [service, subscriber] : gated)
+    {
+      destroyPairing("singleHolderGate", advertiser, subscriber, service, true /* notifyAdvertiser */, true /* notifySubscriber */, true /* eraseFromAdvertiser */, true /* eraseFromSubscriber */);
+      const uint64_t subscriptionService = subscriptionServiceForPairing(subscriber, service);
+      if (subscriptionService == 0)
+      {
+        continue;
+      }
+      const SubscriptionNature nature = subscriber->subscriptions.find(subscriptionService)->second.nature;
+      if (nature == SubscriptionNature::any || nature == SubscriptionNature::exclusiveSome)
+      {
+        subscribe(subscriptionService, subscriber, nature, true);
+      }
+    }
   }
 
   void stopAllAdvertisments(MeshNode *advertiser) // either machine died or container was destroyed

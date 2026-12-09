@@ -4,6 +4,7 @@
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
+#include <prodigy/single.holder.wire.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
 // recovery and the Nametag source baseline) relayed over control streams.
@@ -1432,6 +1433,16 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
                consumeVariable(cursor, terminal) && cursor == terminal;
       }
+    case NeuronTopic::singleHolder:
+      {
+        // containerUUID(16) body{4}: the exact 18-byte single-holder notice
+        uint128_t containerUUID = 0;
+        String body = {};
+        ProdigySingleHolderNotice notice = {};
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractVariableStringView(cursor, terminal, body) && cursor == terminal &&
+               prodigyDecodeSingleHolderNotice(body.data(), body.size(), notice);
+      }
     case NeuronTopic::stopDrainedReplacement:
       {
         uint128_t containerUUID = 0;
@@ -1759,6 +1770,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::stop:
       {
         return (cursor == terminal);
+      }
+    case ContainerTopic::singleHolder:
+      {
+        ProdigySingleHolderNotice notice = {};
+        return prodigyDecodeSingleHolderNotice(args, uint64_t(terminal - args), notice);
       }
     case ContainerTopic::resourceDelta:
       {

@@ -671,6 +671,56 @@ protected:
   bytell_hash_map<uint128_t, Vector<String>> pendingAdvertisementPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingSubscriptionPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingCredentialRefreshes;
+  // The latest single-holder notice per (container, service).  Brain owns the
+  // decision; the Neuron only relays it and replays it to the container's
+  // control stream whenever that stream (re)connects.
+  bytell_hash_map<uint128_t, Vector<ProdigySingleHolderNotice>> singleHolderNotices;
+
+  static bool sendSingleHolderNotice(Container *container, const ProdigySingleHolderNotice& notice)
+  {
+    String payload = {};
+    prodigyEncodeSingleHolderNotice(notice, payload);
+    return ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::singleHolder, payload);
+  }
+
+  void recordSingleHolderNotice(uint128_t containerUUID, const ProdigySingleHolderNotice& notice)
+  {
+    Vector<ProdigySingleHolderNotice>& notices = singleHolderNotices[containerUUID];
+    for (ProdigySingleHolderNotice& existing : notices)
+    {
+      if (existing.service == notice.service)
+      {
+        existing = notice;
+        return;
+      }
+    }
+    notices.push_back(notice);
+  }
+
+  // A restarted process starts as a non-holder; Brain moves the role off a
+  // member whose process exits and tells it again if it is chosen later.
+  void clearSingleHolderStatus(uint128_t containerUUID)
+  {
+    if (auto it = singleHolderNotices.find(containerUUID); it != singleHolderNotices.end())
+    {
+      for (ProdigySingleHolderNotice& notice : it->second) notice.isHolder = false;
+    }
+  }
+
+  // Current status first, so a holder learns it holds the role before the
+  // pairings its assignment caused.
+  void replaySingleHolderNotices(Container *container)
+  {
+    if (container == nullptr) return;
+    auto it = singleHolderNotices.find(container->plan.uuid);
+    if (it == singleHolderNotices.end()) return;
+    bool queued = false;
+    for (const ProdigySingleHolderNotice& notice : it->second)
+    {
+      queued = sendSingleHolderNotice(container, notice) || queued;
+    }
+    if (queued && streamIsActive(container)) Ring::queueSend(container);
+  }
   bytell_hash_map<uint128_t, TaskAttemptJournalRecord> taskAttemptJournal;
   constexpr static uint32_t pendingPairingLimitPerContainer = 128;
   constexpr static uint32_t pendingCredentialRefreshLimitPerContainer = 128;
@@ -10134,6 +10184,23 @@ public:
           container->stopDrainedReplacement();
           break;
         }
+      case NeuronTopic::singleHolder:
+        {
+          // containerUUID(16) body{4}: relayed unchanged to that container.
+          if (!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, args, terminal)) break;
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          String body;
+          Message::extractToStringView(args, body);
+          ProdigySingleHolderNotice notice = {};
+          if (prodigyDecodeSingleHolderNotice(body.data(), body.size(), notice) == false) break;
+          auto live = containers.find(containerUUID);
+          if (live == containers.end() || live->second == nullptr || live->second->pendingDestroy) break;
+          recordSingleHolderNotice(containerUUID, notice);
+          Container *container = live->second;
+          if (streamIsActive(container) && sendSingleHolderNotice(container, notice)) Ring::queueSend(container);
+          break;
+        }
       case NeuronTopic::updateContainerInPlace:
         {
           // containerUUID(16) bootstrap{4}
@@ -11873,6 +11940,7 @@ public:
       std::abort();
     }
 
+    replaySingleHolderNotices(container);
     applyPendingPairings(container);
     applyPendingCredentialRefreshes(container);
     ensureMetricsTickQueued();
@@ -11886,6 +11954,7 @@ public:
     // local endpoint admits no new flows.
     refreshLocalIngressAdmission(container);
     forgetContainerProcessIDs(container);
+    singleHolderNotices.erase(container->plan.uuid);
     pendingAdvertisementPairings.erase(container->plan.uuid);
     pendingSubscriptionPairings.erase(container->plan.uuid);
     pendingCredentialRefreshes.erase(container->plan.uuid);
@@ -11900,6 +11969,7 @@ public:
 
   void reportContainerFailed(uint128_t containerUUID, int64_t failureTimeMs, int terminalSignal, const String& crashReport, bool restart) override
   {
+    clearSingleHolderStatus(containerUUID);
     if (brain == nullptr)
     {
       return;

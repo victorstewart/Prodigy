@@ -4876,8 +4876,8 @@ public:
           container->lifetime == ApplicationLifetime::base &&
           container->state == ContainerState::healthy && container->runtimeReady;
     };
-    // All-masters graphs never populate masterForShardGroup. A missing slot in
-    // an established graph must subscribe to its surviving same-deployment
+    // All-masters graphs have no single holder. A missing slot in an
+    // established graph must subscribe to its surviving same-deployment
     // seeders before receiving the ordinary client role at health.
     if (plan.stateful.writerMode == StatefulWriterMode::allMasters &&
         prodigyGraphDeploymentPlanCanonical(plan, false) &&
@@ -4886,10 +4886,12 @@ public:
       return DataStrategy::seeding;
     }
 
-    // Single-writer recovery can reconstruct a canonical client after the
-    // predecessor was culled. A null or stale master cannot authorize a seed.
-    auto master = masterForShardGroup.find(shardGroup);
-    if (master != masterForShardGroup.end() && canSeed(master->second))
+    // A recovered group reconstructs a missing member from a live member of
+    // its own deployment: the durable single holder when there is one,
+    // otherwise any healthy member (every member declares the client role,
+    // and a holder may not be chosen yet while recovery schedules).
+    if (canSeed(singleHolderForShardGroup(shardGroup)) ||
+        std::any_of(containers.begin(), containers.end(), [&](ContainerView *container) { return canSeed(container); }))
     {
       return DataStrategy::seeding;
     }
@@ -5175,6 +5177,45 @@ private:
     return epoch;
   }
 
+  // The durable single holder of a shard group (writerMode not allMasters),
+  // or null.  Only the single-holder controller in Brain assigns it.
+  ContainerView *singleHolderForShardGroup(uint32_t shardGroup) const
+  {
+    if (thisBrain == nullptr || prodigyPlanHasSingleHolder(plan) == false)
+    {
+      return nullptr;
+    }
+    const uint64_t service = statefulMeshRolesForShardGroup(shardGroup).client;
+    if (service == 0 || thisBrain->singleHolderUndurable.contains(service))
+    {
+      return nullptr;
+    }
+    const ProdigySingleHolderRecord *record = prodigyFindSingleHolderRecord(thisBrain->singleHolderRuntimeState, service);
+    if (record == nullptr || record->holderUUID == 0)
+    {
+      return nullptr;
+    }
+    auto it = thisBrain->containers.find(record->holderUUID);
+    return it == thisBrain->containers.end() ? nullptr : it->second;
+  }
+
+  // A member that declared its group's client role is leaving.  While a
+  // durable serving decision owns the group's projection, that decision
+  // selects the next declaring member; the single holder then moves onto it.
+  void noteStatefulClientMemberLeaving(ContainerView *container)
+  {
+    if (thisBrain == nullptr || container == nullptr || prodigyPlanHasSingleHolder(plan) == false ||
+        thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) == false)
+    {
+      return;
+    }
+    const uint64_t clientService = statefulMeshRolesForShardGroup(container->shardGroup).client;
+    if (clientService != 0 && container->advertisements.contains(clientService))
+    {
+      (void)thisBrain->prepareStatefulClientChange(this, container->shardGroup, container->uuid);
+    }
+  }
+
   StatefulMeshRoles statefulMeshRolesForShardGroup(uint32_t shardGroup) const
   {
     return StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, shardGroup);
@@ -5275,15 +5316,13 @@ public:
     {
       const auto& candidate = state.plan;
       if (!prodigyStatefulTopologyServesClients(candidate.statefulTopology)) continue;
-      auto existing = masterForShardGroup.find(candidate.shardGroup);
-      const bool selected = existing != masterForShardGroup.end() && existing->second != nullptr &&
-                            existing->second->uuid == candidate.uuid;
+      const ContainerView *holder = singleHolderForShardGroup(candidate.shardGroup);
+      const bool selected = holder != nullptr && holder->uuid == candidate.uuid;
       auto choice = clients.find(candidate.shardGroup);
       if (selected || choice == clients.end()) clients[candidate.shardGroup] = candidate.uuid;
       else
       {
-        const bool preserve = existing != masterForShardGroup.end() && existing->second != nullptr &&
-                              existing->second->uuid == choice->second;
+        const bool preserve = holder != nullptr && holder->uuid == choice->second;
         if (!preserve && candidate.uuid < choice->second) choice->second = candidate.uuid;
       }
     }
@@ -5352,8 +5391,6 @@ public:
       statefulWorkerTopologyUpgradePhase = authority.phase;
       statefulWorkerTopologyUpgradePhaseChangedAtMs = Time::now<TimeResolution::ms>();
     }
-    if (!memberRepair)
-      for (const auto& member : authority.members) masterForShardGroup.erase(member.shardGroup);
     for (const auto& desired : states)
     {
       if (desired.plan.config.deploymentID() != authority.deploymentID) continue;
@@ -5382,7 +5419,6 @@ public:
       for (const auto& [service, advertisement] : container->advertisements)
         container->advertisingOnPorts.insert(advertisement.port);
       const bool client = candidate.advertisements.contains(candidate.statefulMeshRoles.client);
-      if (client && plan.stateful.writerMode != StatefulWriterMode::allMasters) masterForShardGroup[container->shardGroup] = container;
       reconcileLiveStatefulTopologyServices(container, true, client ? 1 : 0);
       if (phaseChanged) clearStatefulWorkerTopologyCutoverBarrier(container);
     }
@@ -6291,6 +6327,8 @@ private:
       {
         if (publish) thisBrain->mesh->advertise(service, container, it->second.port, false);
       }
+      // A newly declared single-holder advertisement may need its first holder.
+      if (publish && prodigyPlanAdvertisementIsSingleHolder(plan, service)) thisBrain->reconcileSingleHolderService(service, container);
     };
 
     auto eraseAdvertisement = [&](uint64_t service) -> void {
@@ -6306,8 +6344,11 @@ private:
       }
 
       container->advertisingOnPorts.erase(it->second.port);
+      const bool singleHolder = prodigyPlanAdvertisementIsSingleHolder(plan, service);
       if (publish) thisBrain->mesh->stopAdvertisement(service, container, false);
       container->advertisements.erase(it);
+      // A member that no longer declares the role cannot keep holding it.
+      if (publish && singleHolder) thisBrain->reconcileSingleHolderService(service);
       if (publish && service == roles.client) traceStatefulClientDeclaration("reconcile-remove", container);
     };
 
@@ -6369,31 +6410,14 @@ private:
     if (prodigyStatefulTopologyServesClients(topology) == false)
     {
       eraseAdvertisement(roles.client);
-      if (publish && clientSelection < 0 && plan.stateful.writerMode != StatefulWriterMode::allMasters)
-      {
-        auto masterIt = masterForShardGroup.find(container->shardGroup);
-        if (masterIt != masterForShardGroup.end() && masterIt->second == container)
-        {
-          masterForShardGroup.erase(masterIt);
-        }
-      }
     }
     else if (roles.client != 0)
     {
-      bool shouldAdvertiseClient = clientSelection >= 0 ? clientSelection != 0 : (plan.stateful.writerMode == StatefulWriterMode::allMasters);
-      if (clientSelection < 0 && plan.stateful.writerMode != StatefulWriterMode::allMasters)
-      {
-        auto masterIt = masterForShardGroup.find(container->shardGroup);
-        if (masterIt == masterForShardGroup.end() || masterIt->second == nullptr || masterIt->second->state == ContainerState::destroyed)
-        {
-          masterForShardGroup.insert_or_assign(container->shardGroup, container);
-          shouldAdvertiseClient = true;
-        }
-        else
-        {
-          shouldAdvertiseClient = (masterIt->second == container);
-        }
-      }
+      // Every serving member declares its group's client role.  Under a
+      // single holder (writerMode not allMasters) the mesh pairs only the
+      // durable holder with other applications; a durable serving decision
+      // may still restrict the declaration (clientSelection).
+      const bool shouldAdvertiseClient = clientSelection >= 0 ? clientSelection != 0 : true;
 
       if (shouldAdvertiseClient)
       {
@@ -6416,14 +6440,6 @@ private:
     if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false)
     {
       return;
-    }
-
-    if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-    {
-      for (uint32_t shardGroup : statefulWorkerTopologyLockedShardGroups)
-      {
-        masterForShardGroup.erase(shardGroup);
-      }
     }
 
     for (ContainerView *container : containers)
@@ -8556,61 +8572,6 @@ public:
                    unsigned(container->state));
   }
 
-  // The master map is transient. Reconstruct its exact state from the
-  // recovered canonical containers before the ordinary deficit scheduler can
-  // create another replica. A recovered non-all-masters shard with one client
-  // must retain that client; otherwise scheduling a missing peer advertises a
-  // second client service.
-  bool rebuildRecoveredStatefulShardMasters(void)
-  {
-    if (plan.isStateful == false || (plan.stateful.writerMode == StatefulWriterMode::allMasters))
-    {
-      return true;
-    }
-
-    masterForShardGroup.clear();
-    for (ContainerView *container : containers)
-    {
-      if (container == nullptr || container->deploymentID != plan.config.deploymentID() ||
-          container->isStateful == false)
-      {
-        autoscaleTrace("deployment recoverAfterReboot cannot reconstruct stateful master deploymentID=%llu appID=%u\n",
-                   (unsigned long long)plan.config.deploymentID(), unsigned(plan.config.applicationID));
-        return false;
-      }
-      switch (container->state)
-      {
-        case ContainerState::scheduled:
-        case ContainerState::healthy:
-        case ContainerState::crashedRestarting:
-          break;
-        default:
-          continue;
-      }
-
-      // Canonical role sets name every service, including client, on every
-      // replica. Only its selected advertiser owns that shard's client role.
-      // This also handles a restored plan whose empty pruned role set falls
-      // back to the canonical names. Preserve the duplicate-advertiser fence.
-      const uint64_t clientService = container->effectiveStatefulMeshRoles(plan).client;
-      traceStatefulClientDeclaration("recover-inspect", container);
-      if (clientService == 0 || container->advertisements.contains(clientService) == false)
-      {
-        continue;
-      }
-      if (masterForShardGroup.contains(container->shardGroup))
-      {
-        autoscaleTrace("deployment recoverAfterReboot found conflicting stateful client masters deploymentID=%llu appID=%u shardGroup=%u\n",
-                   (unsigned long long)plan.config.deploymentID(), unsigned(plan.config.applicationID),
-                   unsigned(container->shardGroup));
-        return false;
-      }
-      masterForShardGroup.insert_or_assign(container->shardGroup, container);
-    }
-
-    return true;
-  }
-
   void rebuildRecoveredContainerCounts(void)
   {
     // Rebuild deployed/healthy counters from recovered runtime state so
@@ -8757,14 +8718,6 @@ public:
       PRODIGY_DEBUG_FLUSH();
 #endif
       nSuspended = 0;
-    }
-
-    // This must precede resuming an already-queued work item: that path skips
-    // the recovered-count rebuild below and otherwise constructs a client role
-    // from an empty transient master map.
-    if (rebuildRecoveredStatefulShardMasters() == false)
-    {
-      return;
     }
 
     // Resolve an in-place update a former master left in flight before any
@@ -10507,7 +10460,6 @@ public:
   struct InPlaceAdoption {
     uint64_t predecessorDeploymentID = 0;
     ApplicationConfig predecessorConfig;
-    bool predecessorMaster = false;
     bool runtimeReady = false;
     InPlaceServingSide predecessor;
     InPlaceServingSide successor;
@@ -10567,7 +10519,6 @@ public:
   static constexpr int64_t inPlaceHealthGraceMs = 60'000;
   static inline int64_t inPlaceHealthDeadlineOverrideMs = 0;
 
-  bytell_hash_map<uint32_t, ContainerView *> masterForShardGroup; // only for stateful + !allMasters
 
   DeploymentPlan plan;
 
@@ -11158,6 +11109,24 @@ public:
       }
     }
 
+    if (failed)
+    {
+      // These processes died with their machine; their views wait for a
+      // replacement.  Withdraw every pairing now, rather than when the
+      // replacement destroys the view, so no surviving member (and no
+      // single-holder promotion) sees a dead member as still paired.
+      for (ContainerView *container : containersToRedeploy)
+      {
+        container->processLost = true;
+        if (thisBrain->mesh != nullptr)
+        {
+          thisBrain->mesh->stopAllSubscriptions(container);
+          thisBrain->mesh->stopAllAdvertisments(container);
+        }
+      }
+      for (ContainerView *container : containersToRedeploy) thisBrain->noteSingleHolderMemberChanged(container);
+    }
+
     if (containersToRedeploy.size() > 0)
     {
       class DrainStack final : public CoroutineStack
@@ -11233,6 +11202,7 @@ public:
     {
       thisBrain->mesh->stopAllSubscriptions(container);
       thisBrain->mesh->stopAllAdvertisments(container);
+      thisBrain->noteSingleHolderMemberChanged(container);
     }
     else
     {
@@ -11565,10 +11535,7 @@ public:
       {
       }
 
-      if (plan.stateful.writerMode != StatefulWriterMode::allMasters && masterForShardGroup[container->shardGroup] == container)
-      {
-        changeShardGroupMaster(container->shardGroup);
-      }
+      noteStatefulClientMemberLeaving(container);
     }
     else
     {
@@ -11820,22 +11787,11 @@ public:
         }
       }
 
-      auto master = masterForShardGroup.find(shardGroup);
-      if (plan.stateful.writerMode != StatefulWriterMode::allMasters &&
-          master != masterForShardGroup.end() && master->second == container)
-      {
-        // This is the same client-owner transition as ordinary destruction,
-        // except the absent process has no lifecycle acknowledgement to wait
-        // for.  Select and publish a live replica before releasing the stale
-        // view; durable serving authority, when present, owns the async change.
-        changeShardGroupMaster(shardGroup);
-      }
-
-      master = masterForShardGroup.find(shardGroup);
-      if (master != masterForShardGroup.end() && master->second == container)
-      {
-        masterForShardGroup.erase(master);
-      }
+      // The same client transition as ordinary destruction, except the
+      // absent process has no lifecycle acknowledgement to wait for.  A
+      // durable serving decision, when present, owns the async change; the
+      // single holder itself moves when Brain notes the member gone.
+      noteStatefulClientMemberLeaving(container);
     }
     machine->removeContainerIndexEntry(container->deploymentID, container);
     auto canonical = thisBrain->containers.find(container->uuid);
@@ -11897,73 +11853,6 @@ public:
     if (waitingOnContainers.empty() && schedulingStack.execution)
     {
       consumeSchedulingExecution();
-    }
-  }
-
-  void changeShardGroupMaster(uint32_t shardGroup)
-  {
-    if (thisBrain != nullptr && thisBrain->statefulServingDecisionExists(plan.config.deploymentID()))
-    {
-      auto selected = masterForShardGroup.find(shardGroup);
-      if (selected != masterForShardGroup.end() && selected->second != nullptr)
-        (void)thisBrain->prepareStatefulClientChange(this, shardGroup, selected->second->uuid);
-      return;
-    }
-    StatefulMeshRoles roles = statefulMeshRolesForShardGroup(shardGroup);
-
-    ContainerView *master = masterForShardGroup[shardGroup];
-
-    master->advertisements.erase(roles.client);
-    traceStatefulClientDeclaration("change-master-remove", master);
-    thisBrain->mesh->stopAdvertisement(roles.client, master, false);
-
-    // During a routine version change the successor deployment owns the
-    // next writer. Promoting another predecessor member here would leave two
-    // client owners once the successor's members take the role.
-    if (next != nullptr && next->previous == this && next->adoptRoutineStatefulPredecessorClient(shardGroup))
-    {
-      masterForShardGroup.erase(shardGroup);
-      return;
-    }
-
-    for (ContainerView *other : containersByShardGroup[shardGroup])
-    {
-      if (other == master)
-      {
-        continue;
-      }
-
-      switch (other->state)
-      {
-        case ContainerState::planned:
-        case ContainerState::scheduled:
-        case ContainerState::healthy:
-          {
-            break;
-          }
-        default:
-          continue;
-      }
-
-      if (prodigyStatefulTopologyServesClients(other->effectiveStatefulTopology(plan)) == false)
-      {
-        continue;
-      }
-
-      master = other;
-      masterForShardGroup[shardGroup] = master;
-
-      uint16_t port = master->getRandomAdvertisementPort();
-
-      master->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, port));
-      traceStatefulClientDeclaration("change-master-add", master);
-
-      if (master->state == ContainerState::healthy)
-      {
-        thisBrain->mesh->advertise(roles.client, master, port, false);
-      }
-
-      break;
     }
   }
 
@@ -12225,6 +12114,9 @@ public:
       container->replayActivePairingsToSelf();
       container->runtimeReady = false;
       container->clearStatefulTopologyCutoverBarrier();
+      // A restarting member is not healthy, so it cannot keep a single-holder
+      // role: move it now rather than waiting for the same member to recover.
+      thisBrain->noteSingleHolderMemberChanged(container);
     }
 
     if (failedCanary)
@@ -13385,10 +13277,9 @@ public:
     {
       definitionContext.roles = container->effectiveStatefulMeshRoles(plan);
       definitionContext.topology = container->effectiveStatefulTopology(plan);
-      definitionContext.advertiseClient = definitionContext.roles.client != 0 &&
-          ((plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
-           (!masterForShardGroup.contains(container->shardGroup) &&
-            !routineStatefulPredecessorOwnsClient(container->shardGroup)));
+      // Every member declares its group's client role and gets its port at
+      // launch; a single holder is enforced by the mesh gate.
+      definitionContext.advertiseClient = definitionContext.roles.client != 0;
       definitionContext.dataStrategy = data;
       definitionContext.nShardGroups = nShardGroups;
       if (data == DataStrategy::sharding)
@@ -13397,10 +13288,6 @@ public:
         {
           definitionContext.priorShardRoles.push_back(statefulMeshRolesForShardGroup(shardGroup));
         }
-      }
-      if (definitionContext.advertiseClient && prodigyStatefulTopologyServesClients(definitionContext.topology) && plan.stateful.writerMode != StatefulWriterMode::allMasters)
-      {
-        masterForShardGroup.insert_or_assign(container->shardGroup, container);
       }
     }
 
@@ -13446,8 +13333,6 @@ public:
     InPlaceAdoption record = {};
     record.predecessorDeploymentID = source->plan.config.deploymentID();
     record.predecessorConfig = source->resourceConfigForContainer(container);
-    auto master = source->masterForShardGroup.find(shardGroup);
-    record.predecessorMaster = master != source->masterForShardGroup.end() && master->second == container;
     record.runtimeReady = container->runtimeReady;
     record.predecessor.capture(container);
 
@@ -13476,10 +13361,6 @@ public:
     source->containers.erase(container);
     while (source->containersByShardGroup.eraseEntry(shardGroup, container))
     {
-    }
-    if (record.predecessorMaster)
-    {
-      source->masterForShardGroup.erase(shardGroup);
     }
     prodigyCreditMachineScalarResources(machine, record.predecessorConfig, 1);
 
@@ -13611,11 +13492,6 @@ public:
     while (containersByShardGroup.eraseEntry(shardGroup, container))
     {
     }
-    if (auto master = masterForShardGroup.find(shardGroup);
-        master != masterForShardGroup.end() && master->second == container)
-    {
-      masterForShardGroup.erase(master);
-    }
     prodigyCreditMachineScalarResources(machine, plan.config, 1);
     if (nDeployedBase > 0) nDeployedBase -= 1;
     prodigyDebitMachineScalarResources(machine, record.predecessorConfig, 1);
@@ -13652,10 +13528,6 @@ public:
         break;
       }
     }
-    if (record.predecessorMaster)
-    {
-      source->masterForShardGroup.insert_or_assign(shardGroup, container);
-    }
 
     if (record.servicesSwapped == false)
     {
@@ -13670,6 +13542,7 @@ public:
           case ApplicationLifetime::surge: source->nHealthySurge += 1; break;
         }
       }
+      if (thisBrain != nullptr) thisBrain->noteSingleHolderMemberChanged(container);
       return true;
     }
 
@@ -13778,6 +13651,7 @@ public:
     container->inPlaceUpdateReceiptPending = false;
     container->statefulInPlaceUpdateOpen = false;
     clearPersistedInPlaceUpdate(container->uuid);
+    if (thisBrain != nullptr) thisBrain->noteSingleHolderMemberChanged(container);
   }
 
   // A rollback that cannot return the member to serving fails the deployment
@@ -14099,8 +13973,6 @@ public:
     if (source != nullptr && source->plan.config.deploymentID() == operation.predecessorDeploymentID)
     {
       record.predecessorConfig = source->resourceConfigForContainer(member);
-      const uint32_t shardGroup = member->shardGroup;
-      const bool hadMaster = source->masterForShardGroup.contains(shardGroup);
       member->subscriptions.clear();
       member->advertisements.clear();
       member->advertisingOnPorts.clear();
@@ -14113,15 +13985,6 @@ public:
       source->declareContainerServices(member, true, DataStrategy::changelog, false, inherited);
       member->advertisingOnPorts.clear();
       for (const auto& [service, advertisement] : member->advertisements) member->advertisingOnPorts.insert(advertisement.port);
-      if (hadMaster == false)
-      {
-        auto master = source->masterForShardGroup.find(shardGroup);
-        if (master != source->masterForShardGroup.end() && master->second == member)
-        {
-          record.predecessorMaster = true;
-          source->masterForShardGroup.erase(master);
-        }
-      }
       record.predecessor.capture(member);
       record.successor.apply(member);
     }
@@ -14237,6 +14100,10 @@ public:
     adoption->second.bootstrap = bootstrap;
     adoption->second.lastIssuedAtMs = Time::now<TimeResolution::ms>();
     recordPersistedInPlaceUpdate(container, adoption->second);
+    // A member awaiting its update receipt cannot hold a single-holder
+    // advertisement.  Its move commits before the update's own record on the
+    // ordered writer, so the new holder is paired before this member stops.
+    brain->noteSingleHolderMemberChanged(container);
     const uint64_t deploymentID = plan.config.deploymentID();
     const uint128_t uuid = container->uuid;
     const std::weak_ptr<uint8_t> lifetime = brain->persistenceLifetime;
@@ -14566,61 +14433,6 @@ public:
       }
     }
     return nullptr;
-  }
-
-  // Single-writer client ownership follows the version change instead of
-  // forking it.  While the predecessor's selected client owner is still live,
-  // a successor member must not advertise a second client service for the
-  // same shard group.
-  bool routineStatefulPredecessorOwnsClient(uint32_t shardGroup) const
-  {
-    if (plan.stateful.writerMode == StatefulWriterMode::allMasters || !routineStatefulVersionLineage()) return false;
-    auto master = previous->masterForShardGroup.find(shardGroup);
-    return master != previous->masterForShardGroup.end() && master->second != nullptr &&
-        previous->containers.contains(master->second) &&
-        master->second->state != ContainerState::destroying && master->second->state != ContainerState::destroyed;
-  }
-
-  // Called by the predecessor when its client owner retires during a routine
-  // version change: the client role moves to a live successor member, never
-  // to another predecessor member, so exactly one writer owns the shard.
-  bool adoptRoutineStatefulPredecessorClient(uint32_t shardGroup)
-  {
-    if (plan.stateful.writerMode == StatefulWriterMode::allMasters || !routineStatefulVersionLineage()) return false;
-    if (auto existing = masterForShardGroup.find(shardGroup);
-        existing != masterForShardGroup.end() && existing->second != nullptr &&
-        containers.contains(existing->second) && !routineStatefulMemberRetiring(existing->second))
-      return true;
-
-    ContainerView *selected = nullptr;
-    uint32_t selectedRank = 0;
-    for (ContainerView *candidate : containers)
-    {
-      if (candidate == nullptr || !candidate->isStateful || candidate->shardGroup != shardGroup ||
-          candidate->deploymentID != plan.config.deploymentID() ||
-          !prodigyStatefulTopologyServesClients(candidate->effectiveStatefulTopology(plan))) continue;
-      uint32_t rank = 0;
-      if (candidate->state == ContainerState::healthy) rank = candidate->runtimeReady ? 3 : 2;
-      else if (candidate->state == ContainerState::scheduled) rank = 1;
-      if (rank > selectedRank)
-      {
-        selected = candidate;
-        selectedRank = rank;
-      }
-    }
-    if (selected == nullptr) return false;
-
-    StatefulMeshRoles roles = statefulMeshRolesForShardGroup(shardGroup);
-    if (roles.client == 0) return false;
-    masterForShardGroup.insert_or_assign(shardGroup, selected);
-    uint16_t port = selected->getRandomAdvertisementPort();
-    selected->advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, port));
-    traceStatefulClientDeclaration("version-change-adopt", selected);
-    if (selected->state == ContainerState::healthy)
-    {
-      thisBrain->mesh->advertise(roles.client, selected, port, false);
-    }
-    return true;
   }
 
   // map over machines, including potential compactions
@@ -15980,7 +15792,6 @@ public:
     auto originalWaitingOnContainers = waitingOnContainers;
     auto originalCountPerMachine = countPerMachine;
     auto originalCountPerRack = countPerRack;
-    auto originalMasterForShardGroup = masterForShardGroup;
     auto originalRacksByShardGroup = racksByShardGroup;
     bool originalDeployingNewShardGroup = deployingNewShardGroup;
     bool originalWaitingOnCompactions = waitingOnCompactions;
@@ -16087,7 +15898,6 @@ public:
       }
     }
 
-    masterForShardGroup = originalMasterForShardGroup;
     waitingOnContainers = originalWaitingOnContainers;
     countPerMachine = originalCountPerMachine;
     countPerRack = originalCountPerRack;
@@ -16546,3 +16356,5 @@ inline void BrainBase::resumeInPlaceRolloutsHeldForNeuronVersions(void)
     }
   }
 }
+
+#include <prodigy/brain/single.holder.h>

@@ -467,8 +467,9 @@ enum class NeuronTopic : uint16_t {
   // retired. Neuron -> Brain: recipientUUID(16) ack(variable) relays that
   // member's acknowledgement.
   statefulMemberRetired = 82,
-  // 83 is claimed by in-flight work (singleHolder). Never reuse it for
-  // anything else.
+  // Brain -> Neuron only: containerUUID(16) then the 18-byte
+  // ContainerTopic::singleHolder body, relayed to that container.
+  singleHolder = 83,
   // Brain -> Neuron (empty): this Brain records inventory failures. Sent only
   // to a Neuron attesting the Brain's own bundle.
   // Neuron -> Brain: an incomplete MachineHardwareProfile naming why the
@@ -541,7 +542,11 @@ enum class ContainerTopic : uint16_t {
   // Neuron -> container: the fixed retirement notice of another member of the
   // container's stateful application. Container -> Neuron: the fixed
   // acknowledgement of one notice.
-  statefulMemberRetired = 37
+  statefulMemberRetired = 37,
+  // Neuron -> Container only: the member's status for one of its
+  // single-holder advertisements, { version=1 u8, service u64,
+  // generation u64, is_holder u8 } (18 bytes).  prodigy/single.holder.wire.h
+  singleHolder = 38
 };
 
 enum class PulseTopic : uint16_t {

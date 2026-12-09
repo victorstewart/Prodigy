@@ -29,6 +29,17 @@ public:
   // NeuronHub::acknowledgeStatefulMemberRetirement later.
   virtual bool statefulMemberRetired(const ProdigyStatefulMemberRetirementNotice&) { return false; }
   virtual void messageFromProdigy(Message *message) {}
+  // This member's status for its shard group's single-holder `clients`
+  // service.  Prodigy pairs subscribers of other applications only with the
+  // holder; the generation grows on every holder change.
+  virtual void singleHolder(uint64_t service, uint64_t generation, bool isHolder) {}
+};
+
+class NeuronHubSingleHolderState {
+public:
+  bool known = false;
+  uint64_t generation = 0;
+  bool isHolder = false;
 };
 
 static inline bool prodigyNeuronHubCanQueueToNeuron(bool isClosing, bool isFixedFile, int fslot)
@@ -306,6 +317,16 @@ public:
   ContainerParameters parameters;
   Statistics statistics;
   ProdigyResumptionRegistry tlsResumptionRegistry;
+  // The latest single-holder notice per advertised service.
+  bytell_hash_map<uint64_t, NeuronHubSingleHolderState> singleHolderStates;
+
+  // Status of one of this member's advertised services.  Before the first
+  // notice it is unknown (and not the holder).
+  NeuronHubSingleHolderState singleHolderState(uint64_t service) const
+  {
+    if (auto it = singleHolderStates.find(service); it != singleHolderStates.end()) return it->second;
+    return {};
+  }
 
   void queueSendToNeuron(void)
   {
@@ -826,6 +847,20 @@ public:
                      (unsigned long long)hash);
 
           target->subscriptionPairing(secret, address, service, port, applicationID, activate);
+          break;
+        }
+      case ContainerTopic::singleHolder:
+        {
+          ProdigySingleHolderNotice notice = {};
+          if (prodigyDecodeSingleHolderNotice(args, uint64_t(terminal - args), notice) == false)
+          {
+            break;
+          }
+          NeuronHubSingleHolderState& state = singleHolderStates[notice.service];
+          state.known = true;
+          state.generation = notice.generation;
+          state.isHolder = notice.isHolder;
+          target->singleHolder(notice.service, notice.generation, notice.isHolder);
           break;
         }
       case ContainerTopic::datacenterUniqueTag:

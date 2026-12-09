@@ -5177,6 +5177,82 @@ static void serialize(S&& serializer, ProdigyStatefulInPlaceUpdateOperation& ope
   serializer.value8b(operation.issuedAtMs);
 }
 
+// The holder of one shard group's `clients` number in a deployment whose
+// stateful.writerMode is not allMasters.
+// The generation grows on every holder change, including a revoke that
+// leaves no holder (holderUUID 0).  It is persisted before any member is told
+// or paired, so it is monotonic across master failover.
+class ProdigySingleHolderRecord {
+public:
+
+  uint64_t service = 0;
+  uint64_t generation = 0;
+  uint128_t holderUUID = 0;
+
+  bool operator==(const ProdigySingleHolderRecord& other) const
+  {
+    return service == other.service && generation == other.generation && holderUUID == other.holderUUID;
+  }
+
+  bool valid(void) const
+  {
+    // A record names one shard group's clients service of an application.
+    return (service >> 48) != 0 && MeshServices::isShard(service) && generation != 0;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigySingleHolderRecord& record)
+{
+  serializer.value8b(record.service);
+  serializer.value8b(record.generation);
+  serializer.value16b(record.holderUUID);
+}
+
+// Canonical order is strictly increasing service: one record per service number.
+static inline bool prodigySingleHolderRecordsValid(const Vector<ProdigySingleHolderRecord>& records)
+{
+  for (uint32_t index = 0; index < records.size(); ++index)
+  {
+    if (records[index].valid() == false || (index > 0 && records[index - 1].service >= records[index].service))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static inline ProdigySingleHolderRecord *prodigyFindSingleHolderRecord(Vector<ProdigySingleHolderRecord>& records, uint64_t service)
+{
+  for (ProdigySingleHolderRecord& record : records)
+  {
+    if (record.service == service) return &record;
+  }
+  return nullptr;
+}
+
+static inline const ProdigySingleHolderRecord *prodigyFindSingleHolderRecord(const Vector<ProdigySingleHolderRecord>& records,
+                                                                             uint64_t service)
+{
+  for (const ProdigySingleHolderRecord& record : records)
+  {
+    if (record.service == service) return &record;
+  }
+  return nullptr;
+}
+
+static inline void prodigyUpsertSingleHolderRecord(Vector<ProdigySingleHolderRecord>& records, const ProdigySingleHolderRecord& record)
+{
+  uint32_t index = 0;
+  while (index < records.size() && records[index].service < record.service) ++index;
+  if (index < records.size() && records[index].service == record.service)
+  {
+    records[index] = record;
+    return;
+  }
+  records.insert(records.begin() + index, record);
+}
+
 // Canonical order is strictly increasing container UUID: one update per member.
 static inline bool prodigyStatefulInPlaceUpdateOperationsValid(const Vector<ProdigyStatefulInPlaceUpdateOperation>& operations)
 {
@@ -10676,6 +10752,9 @@ public:
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdates;
   // Version-32 tail: autoscaled stateless targets and promotion clocks.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleStates;
+  // Version-35 tail: the holder and generation of every single-holder service
+  // number, canonical by service.
+  Vector<ProdigySingleHolderRecord> singleHolders;
   // Version-36 tail: per-application deployment version high-water marks,
   // canonical by application ID.
   Vector<ProdigyDeploymentVersionReservation> deploymentVersionReservations;
@@ -10803,6 +10882,7 @@ public:
     {
       if (statelessAutoscaleStates[index] != other.statelessAutoscaleStates[index]) return false;
     }
+    if (singleHolders != other.singleHolders) return false;
     for (uint32_t index = 0; index < statefulServingAuthorities.size(); ++index)
     {
       if (statefulServingAuthorities[index] != other.statefulServingAuthorities[index]) return false;
@@ -11918,11 +11998,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // encoding of the same state followed by this tail. A pre-v34 binary fails
   // closed on it.
   //
-  // Version 35 is reserved for the single-holder table, still being written
-  // elsewhere. Until it lands, a record claiming v35 is refused, and a later
-  // version carries its slot as the canonical empty container (one zero count
-  // byte) that a reader accepts only empty. The owner that lands replaces the
-  // placeholder with its tail.
+  // Version 35 is cumulative through v34 and appends the single-holder
+  // records (holder and generation per service number, canonical by service).
+  // A writer emits v35 only while a record exists, so every other record keeps
+  // its earlier bytes. A pre-v35 binary fails closed on it.
   //
   // Version 36 is cumulative through v35 and appends the per-application
   // deployment version high-water marks. A writer emits v36 only when that
@@ -11939,8 +12018,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t statelessAutoscaleVersion = 32;
   constexpr uint64_t statefulMemberRetirementVersion = 33;
   constexpr uint64_t upgradeRolloutCoordinatorVersion = 34;
-  constexpr uint64_t firstReservedPlaceholderVersion = 35;
-  constexpr uint64_t lastReservedPlaceholderVersion = 35;
+  constexpr uint64_t singleHolderVersion = 35;
   constexpr uint64_t deploymentVersionReservationVersion = 36;
   constexpr uint64_t managementEndpointVersion = 37;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
@@ -11979,7 +12057,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasStatefulInPlaceUpdates = false;
   bool hasStatefulMemberRetirements = false;
   bool hasUpgradeRolloutCoordinator = false;
-  bool hasReservedPlaceholderSlots = false;
+  bool hasSingleHolders = false;
   bool hasDeploymentVersionReservations = false;
   bool hasManagementEndpoint = false;
 
@@ -12020,7 +12098,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasStatelessAutoscaleStates = layoutVersion >= statelessAutoscaleVersion;
     hasStatefulMemberRetirements = layoutVersion >= statefulMemberRetirementVersion;
     hasUpgradeRolloutCoordinator = layoutVersion >= upgradeRolloutCoordinatorVersion;
-    hasReservedPlaceholderSlots = layoutVersion > lastReservedPlaceholderVersion;
+    hasSingleHolders = layoutVersion >= singleHolderVersion;
     hasDeploymentVersionReservations = layoutVersion >= deploymentVersionReservationVersion;
     hasManagementEndpoint = layoutVersion >= managementEndpointVersion;
   };
@@ -12066,6 +12144,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     else if (!state.deploymentVersionReservations.empty())
     {
       version = deploymentVersionReservationVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.singleHolders.empty())
+    {
+      version = singleHolderVersion;
       applyVersionLayout(version);
     }
     else if (!state.upgradeRolloutCoordinator.empty())
@@ -12142,12 +12225,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       // merged reader must not guess. P6's active admission records use v8;
       // a retained v6 record requires an explicit migration before upgrade.
       if (version == 6)
-      {
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-        return;
-      }
-      // No layout exists yet for a reserved placeholder version.
-      if (version >= firstReservedPlaceholderVersion && version <= lastReservedPlaceholderVersion)
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
@@ -12465,22 +12542,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.upgradeRolloutCoordinator = {};
   }
-  // The v35 slot: a canonical empty placeholder.
-  if (hasReservedPlaceholderSlots)
+  if (hasSingleHolders)
   {
-    for (uint64_t placeholder = firstReservedPlaceholderVersion; placeholder <= lastReservedPlaceholderVersion; ++placeholder)
+    serializer.container(state.singleHolders, 65536);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      uint8_t countPrefix = 0;
-      serializer.value1b(countPrefix);
-      if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v35 record exists only to carry this tail.
+      if ((version == singleHolderVersion && state.singleHolders.empty()) ||
+          !prodigySingleHolderRecordsValid(state.singleHolders))
       {
-        if (countPrefix != 0)
-        {
-          serializer.adapter().error(bitsery::ReaderError::InvalidData);
-          return;
-        }
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
       }
     }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.singleHolders.clear();
   }
   if (hasDeploymentVersionReservations)
   {
@@ -12614,6 +12692,30 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.tlsIssuancePolicy);
   serializer.value1b(plan.hasApiCredentialPolicy);
   serializer.object(plan.apiCredentialPolicy);
+}
+
+// stateful.writerMode is the single-holder signal.  Under allMasters every
+// member is paired with every subscriber.  Under any other writer mode
+// (localSingleWriter) Prodigy chooses one holder per shard group, and only
+// that holder is paired with subscribers of other applications; pairings
+// with members of the same application (siblings) still reach every member.
+static inline bool prodigyPlanHasSingleHolder(const DeploymentPlan& plan)
+{
+  return plan.isStateful && plan.config.type == ApplicationType::stateful &&
+         plan.stateful.writerMode != StatefulWriterMode::allMasters && plan.stateful.clientPrefix != 0;
+}
+
+// True when `service` is the plan's derived `clients` role of one shard group
+// (or its whole-service prefix): the number a holder record is keyed by.
+static inline bool prodigyPlanAdvertisementIsSingleHolder(const DeploymentPlan& plan, uint64_t service)
+{
+  if (prodigyPlanHasSingleHolder(plan) == false || service == 0)
+  {
+    return false;
+  }
+  const uint64_t clients = plan.stateful.clientPrefix;
+  return service == clients ||
+         (MeshServices::isShard(service) && MeshServices::isPrefix(clients) && MeshServices::prefixContainsShard(clients, service));
 }
 
 // Cold reconstruction of a recovered in-place stateful successor admits only

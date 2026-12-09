@@ -278,3 +278,11 @@ static_assert(
 static_assert(
     prodigyBrainOSUpdateReconnectWindowMs < prodigyBrainOSUpdateRebootWatchdogMs,
     "OS update reconnect window must expire before the OS update reboot watchdog");
+
+// A single-holder advertisement stays with its holder through a Neuron
+// control-stream loss shorter than this; longer, Prodigy moves the role.
+#ifndef PRODIGY_BRAIN_SINGLE_HOLDER_STREAM_LOSS_GRACE_MS
+#define PRODIGY_BRAIN_SINGLE_HOLDER_STREAM_LOSS_GRACE_MS 5000u
+#endif
+
+static constexpr uint32_t prodigyBrainSingleHolderStreamLossGraceMs = PRODIGY_BRAIN_SINGLE_HOLDER_STREAM_LOSS_GRACE_MS;

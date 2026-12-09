@@ -20,6 +20,21 @@ Scalers have no plan bounds. `horizontalScalers[]` and `verticalScalers[]` entri
 
 Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is removed, and Mothership rejects it as an unknown field. `config.isolatedChildMemoryMB` gives each isolated child cgroup its memory limit. `config.isolatedChildCgroups` is how many such children Neuron creates beside the main process. Set it between 1 and 64 when `isolatedChildMemoryMB` is positive, and leave it at 0 (or omit it) otherwise. Mothership and Brain admission reject any other combination.
 
+## Single holder per shard group
+
+`stateful.writerMode` decides who other applications are paired with. There is no other plan key for it.
+
+- **`allMasters`.** Every member is paired with every subscriber.
+- **`localSingleWriter`** (the default when `writerMode` is omitted). Every member declares its shard group's `clients` role and gets its port at launch. Prodigy chooses one holder per shard group at random among healthy members:
+  - Only the holder is paired with subscribers of other applications.
+  - Pairings with members of the same application (`siblings`, `seeding`, and any other subscriber of the same application) still reach every member.
+- **Moves.** When the holder dies, fails health, is retired, replaced or drained, is updated in place, or loses its machine's control stream for about 5 s, Prodigy moves the role:
+  1. It revokes every pairing between the old holder and other applications.
+  2. It bumps the group's generation and persists it with the master authority.
+  3. It pairs the new holder.
+- **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)).
+- **Versions.** A successor must keep `allMasters` (or not) like every live version of its application.
+
 `canariesMustLiveForMinutes` must be positive when `canaryCount` is positive. With no canaries it has no effect: omit it, state `0` (the default), or state any positive value.
 
 Runtime paths, TCP Fast Open, capacity reservation, Btrfs quotas, and OS-update policy are documented in [Runtime](../runtime.md). Provider fields belong in the [cloud runbooks](../run-clusters/cloud.md), not generic cluster templates.

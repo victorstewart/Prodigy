@@ -604,6 +604,49 @@ public:
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;
 
+  // Single-holder advertisements (prodigy/brain/single.holder.h).  The
+  // records are the latest assignment per service number; a service in
+  // singleHolderUndurable has a record not yet durably committed, and its
+  // advertisement stays gated for every member until it is.
+  Vector<ProdigySingleHolderRecord> singleHolderRuntimeState;
+  bytell_hash_set<uint64_t> singleHolderUndurable;
+  bytell_hash_set<uint64_t> singleHolderCommitting;
+  bytell_hash_set<uint64_t> singleHolderReconcileAgain;
+  bytell_hash_map<uint64_t, uint64_t> singleHolderAnnouncedGeneration;
+  bytell_hash_map<uint128_t, int64_t> singleHolderStreamLostAtMs; // by machine UUID
+  uint64_t singleHolderRandomState = 0;
+
+  virtual bool singleHolderAuthorityActive(void) const
+  {
+    return canControlNeurons();
+  }
+  // Persists (and on a master, replicates) the single-holder records; the
+  // completion is the durable receipt.
+  virtual void commitSingleHolderRuntimeStateAsync(std::function<void(bool)> completion)
+  {
+    persistLocalRuntimeStateAsync(std::move(completion));
+  }
+  virtual void armSingleHolderRecheck(uint32_t delayMs)
+  {
+    (void)delayMs;
+  }
+  virtual int64_t singleHolderNowMs(void) const { return Time::now<TimeResolution::ms>(); }
+  uint64_t singleHolderRandom(void);
+  bool singleHolderDeclared(const ContainerView *container, uint64_t service) const;
+  bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
+  bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
+  void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
+  void noteSingleHolderMemberChanged(ContainerView *container);
+  void reconcileSingleHolderService(uint64_t service, ContainerView *changedMember = nullptr);
+  void reconcileAllSingleHolderServices(void);
+  void noteSingleHolderMachineStreamLost(const Machine *machine);
+  void resendSingleHolderNoticesToMachine(const Machine *machine);
+  void demoteSingleHolderForStreamLoss(ContainerView *holder);
+  void revokeSingleHolderStreamDemotedUpload(ContainerView *container);
+  void restoreSingleHolderStreamDemotedMembers(const Machine *machine);
+  void noteSingleHolderMachineStateUploaded(const Machine *machine);
+  void loadSingleHolderRuntimeState(const Vector<ProdigySingleHolderRecord>& records);
+
   virtual void noteStatefulWorkerTopologyUpgradeRuntimeStateChanged(void)
   {
   }

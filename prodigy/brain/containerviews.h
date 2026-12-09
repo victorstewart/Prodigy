@@ -55,7 +55,11 @@ public:
   void noteStatefulInPlaceUpdateSettled(void)
   {
     if (statefulInPlaceUpdateOpen && !inPlaceUpdateReceiptPending && state == ContainerState::healthy && runtimeReady)
+    {
       statefulInPlaceUpdateOpen = false;
+      // It serves again and may hold its group's single-holder role.
+      if (thisBrain != nullptr) thisBrain->noteSingleHolderMemberChanged(this);
+    }
   }
 
   DeploymentWork *plannedWork = nullptr;
@@ -75,6 +79,18 @@ public:
   // A same-container binary update was sent and its Neuron receipt has not
   // arrived.  Health from the old process must not count for the new plan.
   bool inPlaceUpdateReceiptPending = false;
+  // Its machine failed and its view only awaits a replacement: its pairings
+  // are withdrawn and it can never hold a single-holder advertisement.
+  // Brain-local only.
+  bool processLost = false;
+  // It held a single-holder advertisement and was demoted because its
+  // machine's control stream stayed lost past the grace: every pairing was
+  // withdrawn and it pairs with nothing until its machine's next accepted
+  // state upload (`singleHolderStreamDemotedUploaded`) and the durable
+  // generation it was told, when it is re-paired as an ordinary member.
+  // Brain-local only.
+  bool singleHolderStreamDemoted = false;
+  bool singleHolderStreamDemotedUploaded = false;
   // An authenticated current-stream readiness event can identify a process
   // started after the worker's last full inventory. Never use it for absence.
   uint64_t workerReadinessIOGeneration = 0;
@@ -443,8 +459,23 @@ public:
     return machine;
   }
 
+  bool advertisementGated(uint64_t service) const override
+  {
+    (void)service;
+    return singleHolderStreamDemoted;
+  }
+
+  bool advertisementGatedTo(const MeshNode *subscriber) const override
+  {
+    return thisBrain != nullptr && thisBrain->singleHolderPairingGated(this, subscriber);
+  }
+
   bool excludesPairingWith(const MeshNode *peer) const override
   {
+    if (peer != nullptr && singleHolderStreamDemoted)
+    {
+      return true;
+    }
     return peer != nullptr && machine != nullptr && destructionWaiterDeploymentID != 0 &&
            destructionWaiterDeploymentID == peer->pairingDeploymentID() &&
            machine == peer->pairingMachineIdentity();
@@ -517,6 +548,8 @@ public:
         thisBrain->mesh->stopAdvertisement(service, this, notifySelf);
       }
     }
+
+    thisBrain->noteSingleHolderMemberChanged(this);
   }
 
   void replayActivePairingsToSelf(bool replayRuntime = false)
