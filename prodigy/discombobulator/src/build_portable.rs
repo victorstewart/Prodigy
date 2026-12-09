@@ -485,7 +485,6 @@ fn output_kind_name(kind: OutputKindArg) -> &'static str {
     match kind {
         OutputKindArg::App => "app",
         OutputKindArg::Base => "base",
-        OutputKindArg::MothershipTunnelProvider => "mothership-tunnel-provider",
     }
 }
 

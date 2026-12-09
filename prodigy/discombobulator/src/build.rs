@@ -222,7 +222,6 @@ pub fn run(command: BuildCommand) -> Result<()> {
     let output_kind = match command.kind {
         OutputKindArg::App => OutputKind::App,
         OutputKindArg::Base => OutputKind::Base,
-        OutputKindArg::MothershipTunnelProvider => OutputKind::MothershipTunnelProvider,
     };
     let resolved = resolve_build_spec(&spec, output_kind, &build_args)?;
 
@@ -445,7 +444,7 @@ fn execute_supported_subset(
                 contexts,
             )?;
             let artifact_root = match output_kind {
-                OutputKind::App | OutputKind::MothershipTunnelProvider => {
+                OutputKind::App => {
                     let projected_root = session.work_root().join("final");
                     assemble_app_tree(&workspace_root, &projected_root, resolved)?;
 
@@ -511,7 +510,6 @@ fn output_kind_name(output_kind: OutputKind) -> &'static str {
     match output_kind {
         OutputKind::App => "app",
         OutputKind::Base => "base",
-        OutputKind::MothershipTunnelProvider => "mothership-tunnel-provider",
     }
 }
 
@@ -601,7 +599,7 @@ fn remove_stale_unreferenced_artifacts(
     storage: &StorageRoot,
     referenced_artifacts: &BTreeSet<PathBuf>,
 ) -> Result<()> {
-    for kind in ["apps", "bases", "mothership-tunnel-providers"] {
+    for kind in ["apps", "bases"] {
         let kind_root = storage.root().join("artifacts").join(kind);
         remove_stale_unreferenced_leaf_entries(&kind_root, referenced_artifacts)?;
     }
@@ -697,15 +695,9 @@ fn copy_bundle_container_artifacts(stage_root: &Path, artifacts: &[PathBuf]) -> 
 
         let mut prefix = Vec::new();
         fs::File::open(&source)?
-            .take(
-                discombobulator_blob_header()
-                    .len()
-                    .max(mothership_tunnel_provider_blob_header().len()) as u64,
-            )
+            .take(discombobulator_blob_header().len() as u64)
             .read_to_end(&mut prefix)?;
-        if prefix.starts_with(discombobulator_blob_header()) == false
-            && prefix.starts_with(mothership_tunnel_provider_blob_header()) == false
-        {
+        if prefix.starts_with(discombobulator_blob_header()) == false {
             bail!(
                 "bundle container artifact is not a supported Discombobulator-built blob: {}",
                 artifact.display()
@@ -3198,14 +3190,9 @@ fn discombobulator_blob_header() -> &'static [u8] {
     b"PRODIGY-DISCOMBOBULATOR-APP-CONTAINER\ncontract=prodigy-container-artifact\ncontract_version=1\n\n"
 }
 
-fn mothership_tunnel_provider_blob_header() -> &'static [u8] {
-    b"PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\ncontainer_kind=mothershipTunnelProvider\nrequires_standard_neuron_socket=false\nrequires_mothership_tunnel_gateway=true\nnetwork_policy=tcpEgressOnly\n\n"
-}
-
 fn output_blob_header(output_kind: OutputKind) -> Option<&'static [u8]> {
     match output_kind {
         OutputKind::App => Some(discombobulator_blob_header()),
-        OutputKind::MothershipTunnelProvider => Some(mothership_tunnel_provider_blob_header()),
         OutputKind::Base => None,
     }
 }

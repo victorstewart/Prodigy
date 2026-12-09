@@ -10,7 +10,6 @@ use std::path::{Component, Path, PathBuf};
 pub enum OutputKind {
     App,
     Base,
-    MothershipTunnelProvider,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -242,7 +241,6 @@ pub fn resolve_build_spec(
 
     if let Some(label) = match output_kind {
         OutputKind::App => Some("app"),
-        OutputKind::MothershipTunnelProvider => Some("mothership tunnel provider"),
         OutputKind::Base => None,
     } {
         if execute.is_none() {

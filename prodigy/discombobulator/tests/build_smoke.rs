@@ -25,17 +25,10 @@ fn discombobulator_blob_header() -> &'static [u8] {
     b"PRODIGY-DISCOMBOBULATOR-APP-CONTAINER\ncontract=prodigy-container-artifact\ncontract_version=1\n\n"
 }
 
-fn mothership_tunnel_provider_blob_header() -> &'static [u8] {
-    b"PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\ncontainer_kind=mothershipTunnelProvider\nrequires_standard_neuron_socket=false\nrequires_mothership_tunnel_gateway=true\nnetwork_policy=tcpEgressOnly\n\n"
-}
-
 fn blob_contract_header(bytes: &[u8]) -> Option<&'static [u8]> {
-    [
-        discombobulator_blob_header(),
-        mothership_tunnel_provider_blob_header(),
-    ]
-    .into_iter()
-    .find(|header| bytes.starts_with(*header))
+    [discombobulator_blob_header()]
+        .into_iter()
+        .find(|header| bytes.starts_with(*header))
 }
 
 fn assert_discombobulator_blob_header(output_blob: &Path) {
@@ -47,19 +40,9 @@ fn assert_discombobulator_blob_header(output_blob: &Path) {
     );
 }
 
-fn assert_mothership_tunnel_provider_blob_header(output_blob: &Path) {
-    let bytes = fs::read(output_blob).unwrap();
-    assert!(
-        bytes.starts_with(mothership_tunnel_provider_blob_header()),
-        "{} is missing Discombobulator mothership tunnel-provider blob header",
-        output_blob.display()
-    );
-}
-
 fn assert_output_contract_header(kind: &str, output_blob: &Path) {
     match kind {
         "app" => assert_discombobulator_blob_header(output_blob),
-        "mothership-tunnel-provider" => assert_mothership_tunnel_provider_blob_header(output_blob),
         _ => {}
     }
 }
@@ -441,58 +424,40 @@ fn app_survive_projection_excludes_undeclared_files_and_keeps_private_metadata_o
 }
 
 #[test]
-fn mothership_tunnel_provider_build_emits_system_contract_header() {
+fn retired_mothership_tunnel_provider_kind_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
-    let source_dir = project.join("srcctx");
-    fs::create_dir_all(&source_dir).unwrap();
-    fs::copy(
-        if Path::new("/bin/true").exists() {
-            "/bin/true"
-        } else {
-            "/usr/bin/true"
-        },
-        source_dir.join("provider"),
-    )
-    .unwrap();
-
     let discombobulator_file = project.join("TunnelProvider.DiscombobuFile");
-    let runtime =
-        stage_host_runtime_closure_for_scratch(&source_dir.join("provider"), &source_dir, "src");
     fs::write(
         &discombobulator_file,
-        recipe_with_runtime_closure(
-            r#"
-      FROM scratch for x86_64
-      COPY {src} ./provider /tunnel/provider
-      SURVIVE /tunnel/provider
-      EXECUTE ["/tunnel/provider"]
-      "#,
-            &runtime,
-        ),
+        "FROM scratch for x86_64\nEXECUTE [\"/tunnel/provider\"]\n",
     )
     .unwrap();
-
     let output_blob = project.join("tunnel-provider.blob.zst");
-    build_blob_with_contexts(
-        project,
-        &discombobulator_file,
-        &output_blob,
-        "mothership-tunnel-provider",
-        &[format!("src={}", source_dir.display())],
+    let binary = env!("CARGO_BIN_EXE_discombobulator");
+    let build = Command::new(binary)
+        .current_dir(project)
+        .args([
+            "build",
+            "--file",
+            discombobulator_file.to_str().unwrap(),
+            "--output",
+            output_blob.to_str().unwrap(),
+            "--kind",
+            "mothership-tunnel-provider",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !build.status.success(),
+        "the retired mothership-tunnel-provider kind must be rejected"
     );
-
-    let connection = open_registry(project);
-    let rows = query_artifacts_by_kind(&connection, "mothership-tunnel-provider");
-    assert_eq!(rows.len(), 1);
-    let cached_path = PathBuf::from(&rows[0].path);
-    assert!(cached_path.starts_with(
-        project.join(".discombobulator/artifacts/mothership-tunnel-providers/x86_64")
-    ));
-    assert_eq!(
-        blob_payload_bytes(&output_blob),
-        fs::read(cached_path).unwrap()
+    assert!(
+        String::from_utf8_lossy(&build.stderr).contains("invalid value 'mothership-tunnel-provider'"),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
     );
+    assert!(!output_blob.exists());
 }
 
 #[test]
@@ -5436,9 +5401,6 @@ fn count_cached_artifacts(project: &Path, kind: &str, arch: &str) -> usize {
     let directory = match kind {
         "app" => project.join(format!(".discombobulator/artifacts/apps/{arch}")),
         "base" => project.join(format!(".discombobulator/artifacts/bases/{arch}")),
-        "mothership-tunnel-provider" => project.join(format!(
-            ".discombobulator/artifacts/mothership-tunnel-providers/{arch}"
-        )),
         other => panic!("unsupported artifact kind {other}"),
     };
     if directory.exists() == false {

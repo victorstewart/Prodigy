@@ -15,7 +15,8 @@ fn app_container_blob(payload: &[u8]) -> Vec<u8> {
     blob
 }
 
-fn tunnel_provider_blob(payload: &[u8]) -> Vec<u8> {
+// The retired Mothership tunnel-provider contract header. Bundles must reject it.
+fn retired_tunnel_provider_blob(payload: &[u8]) -> Vec<u8> {
     let mut blob = b"PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\ncontainer_kind=mothershipTunnelProvider\nrequires_standard_neuron_socket=false\nrequires_mothership_tunnel_gateway=true\nnetwork_policy=tcpEgressOnly\n\n".to_vec();
     blob.extend_from_slice(payload);
     blob
@@ -57,9 +58,9 @@ fn flat_bundle_packages_binary_tools_ebpf_and_exact_container_artifacts() {
     let app_artifact_bytes = app_container_blob(b"app-payload");
     fs::write(&app_artifact, &app_artifact_bytes).unwrap();
     fs::set_permissions(&app_artifact, fs::Permissions::from_mode(0o755)).unwrap();
-    let tunnel_artifact = build_dir.join("tunnel.container.zst");
-    let tunnel_artifact_bytes = tunnel_provider_blob(b"tunnel-payload");
-    fs::write(&tunnel_artifact, &tunnel_artifact_bytes).unwrap();
+    let worker_artifact = build_dir.join("worker.container.zst");
+    let worker_artifact_bytes = app_container_blob(b"worker-payload");
+    fs::write(&worker_artifact, &worker_artifact_bytes).unwrap();
     fs::write(
         project.join("libresolver-neighbor.so"),
         b"must-not-be-chased",
@@ -78,7 +79,7 @@ fn flat_bundle_packages_binary_tools_ebpf_and_exact_container_artifacts() {
             .arg("--container-artifact")
             .arg("./resolver.container.zst")
             .arg("--container-artifact")
-            .arg(&tunnel_artifact)
+            .arg(&worker_artifact)
             .arg("--container-plan")
             .arg(&resolver_plan),
         "build flat bundle",
@@ -95,8 +96,8 @@ fn flat_bundle_packages_binary_tools_ebpf_and_exact_container_artifacts() {
         app_artifact_bytes
     );
     assert_eq!(
-        fs::read(inspect_dir.join("containers/tunnel.container.zst")).unwrap(),
-        tunnel_artifact_bytes
+        fs::read(inspect_dir.join("containers/worker.container.zst")).unwrap(),
+        worker_artifact_bytes
     );
     assert_eq!(
         fs::read(inspect_dir.join("containers/plans/resolver.deployment.plan.v1.json")).unwrap(),
@@ -111,7 +112,7 @@ fn flat_bundle_packages_binary_tools_ebpf_and_exact_container_artifacts() {
         0o644
     );
     assert_eq!(
-        fs::metadata(inspect_dir.join("containers/tunnel.container.zst"))
+        fs::metadata(inspect_dir.join("containers/worker.container.zst"))
             .unwrap()
             .permissions()
             .mode()
@@ -142,7 +143,7 @@ fn flat_bundle_packages_binary_tools_ebpf_and_exact_container_artifacts() {
         container_entries,
         vec![
             std::ffi::OsString::from("resolver.container.zst"),
-            std::ffi::OsString::from("tunnel.container.zst"),
+            std::ffi::OsString::from("worker.container.zst"),
         ]
     );
     let plan_entries = fs::read_dir(inspect_dir.join("containers/plans"))
@@ -446,4 +447,50 @@ fn run_checked(command: &mut Command, description: &str) -> Output {
         );
     }
     output
+}
+
+#[test]
+fn flat_bundle_rejects_retired_tunnel_provider_artifact() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path();
+    let build_dir = project.join("build");
+    fs::create_dir_all(&build_dir).unwrap();
+
+    let source = build_dir.join("hello.c");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let binary = build_dir.join("hello");
+    run_checked(
+        Command::new("clang")
+            .arg(&source)
+            .arg("-O2")
+            .arg("-o")
+            .arg(&binary),
+        "compile hello bundle binary",
+    );
+
+    let retired_artifact = project.join("tunnel.container.zst");
+    fs::write(
+        &retired_artifact,
+        retired_tunnel_provider_blob(b"tunnel-payload"),
+    )
+    .unwrap();
+
+    let output = project.join("prodigy.bundle.tar.zst");
+    let result = bundle_command(&binary, &build_dir, &output)
+        .current_dir(project)
+        .arg("--container-artifact")
+        .arg(&retired_artifact)
+        .output()
+        .unwrap();
+    assert!(
+        !result.status.success(),
+        "bundle accepted a retired tunnel-provider artifact"
+    );
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("bundle container artifact is not a supported Discombobulator-built blob"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!output.exists());
 }
