@@ -132,60 +132,57 @@ static inline uint64_t prodigyManagementGet64(const uint8_t *in)
   return value;
 }
 
-// Derive the Noise PSK and canonical context for one connection. `initiator`
-// is true for Mothership. The context orders the keys Mothership-then-cluster
-// on both sides, so both sides derive identical bytes only when each side's
-// pinned peer key is the other side's real public key.
-static inline bool prodigyManagementDerive(const ProdigyManagementBinding& binding, bool initiator, uint64_t timestampMs,
-                                           std::array<uint8_t, 32>& noisePSK, String& context)
+// X25519 agreement between a local static private key and a pinned peer
+// static public key. Only the holder of either private half can compute it.
+static inline bool prodigyManagementStaticAgreement(const uint8_t localPrivateKey[32], const uint8_t peerPublicKey[32],
+                                                    std::array<uint8_t, 32>& shared)
+{
+  shared.fill(0);
+  EVP_PKEY *local = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, localPrivateKey, 32);
+  EVP_PKEY *peer = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, nullptr, peerPublicKey, 32);
+  EVP_PKEY_CTX *ctx = local != nullptr ? EVP_PKEY_CTX_new(local, nullptr) : nullptr;
+  size_t bytes = shared.size();
+  const bool ok = local != nullptr && peer != nullptr && ctx != nullptr && EVP_PKEY_derive_init(ctx) > 0 &&
+                  EVP_PKEY_derive_set_peer(ctx, peer) > 0 && EVP_PKEY_derive(ctx, shared.data(), &bytes) > 0 &&
+                  bytes == shared.size() && prodigyManagementNonZero(shared.data(), 32);
+  if (ctx != nullptr) EVP_PKEY_CTX_free(ctx);
+  if (peer != nullptr) EVP_PKEY_free(peer);
+  if (local != nullptr) EVP_PKEY_free(local);
+  if (!ok) OPENSSL_cleanse(shared.data(), shared.size());
+  return ok;
+}
+
+// Derive the Noise PSK and canonical context from the static agreement, the
+// pinned PSK and the public identities. The context orders the keys
+// Mothership-then-cluster on both sides. The public keys alone never
+// authenticate: without the static agreement a claimed key derives another
+// PSK and the Noise read fails.
+static inline bool prodigyManagementDeriveFromAgreement(uint128_t clusterUUID, const std::array<uint8_t, 32>& shared,
+    const uint8_t psk[32], const uint8_t mothershipPublic[32], const uint8_t clusterPublic[32], uint64_t timestampMs,
+    std::array<uint8_t, 32>& noisePSK, String& context)
 {
   noisePSK.fill(0);
   context.clear();
-  if (!binding.configured()) return false;
-  std::array<uint8_t, 32> localPublic = {};
-  if (!prodigyManagementPublicFromPrivate(binding.localPrivateKey.data(), localPublic.data())) return false;
-
-  std::array<uint8_t, 32> shared = {};
-  bool ok = false;
-  {
-    EVP_PKEY *local = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, nullptr, binding.localPrivateKey.data(), 32);
-    EVP_PKEY *peer = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, nullptr, binding.peerPublicKey.data(), 32);
-    EVP_PKEY_CTX *ctx = local != nullptr ? EVP_PKEY_CTX_new(local, nullptr) : nullptr;
-    size_t bytes = shared.size();
-    ok = local != nullptr && peer != nullptr && ctx != nullptr && EVP_PKEY_derive_init(ctx) > 0 &&
-         EVP_PKEY_derive_set_peer(ctx, peer) > 0 && EVP_PKEY_derive(ctx, shared.data(), &bytes) > 0 &&
-         bytes == shared.size() && prodigyManagementNonZero(shared.data(), 32);
-    if (ctx != nullptr) EVP_PKEY_CTX_free(ctx);
-    if (peer != nullptr) EVP_PKEY_free(peer);
-    if (local != nullptr) EVP_PKEY_free(local);
-  }
-
-  const uint8_t *mothershipPublic = initiator ? localPublic.data() : binding.peerPublicKey.data();
-  const uint8_t *clusterPublic = initiator ? binding.peerPublicKey.data() : localPublic.data();
   uint8_t cluster[16] = {};
-  for (unsigned i = 0; i < 16; ++i) cluster[i] = uint8_t(binding.clusterUUID >> (120 - 8 * i));
+  for (unsigned i = 0; i < 16; ++i) cluster[i] = uint8_t(clusterUUID >> (120 - 8 * i));
   uint8_t timestamp[8] = {};
   prodigyManagementPut64(timestamp, timestampMs);
 
-  if (ok)
-  {
-    constexpr uint8_t salt[] = "prodigy/mothership-management/psk-v1";
-    std::array<uint8_t, 64> ikm = {};
-    std::memcpy(ikm.data(), shared.data(), 32);
-    std::memcpy(ikm.data() + 32, binding.psk.data(), 32);
-    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
-    size_t bytes = noisePSK.size();
-    ok = ctx != nullptr && EVP_PKEY_derive_init(ctx) > 0 && EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) > 0 &&
-         EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, sizeof(salt)) > 0 &&
-         EVP_PKEY_CTX_set1_hkdf_key(ctx, ikm.data(), int(ikm.size())) > 0 &&
-         EVP_PKEY_CTX_add1_hkdf_info(ctx, cluster, sizeof(cluster)) > 0 &&
-         EVP_PKEY_CTX_add1_hkdf_info(ctx, mothershipPublic, 32) > 0 &&
-         EVP_PKEY_CTX_add1_hkdf_info(ctx, clusterPublic, 32) > 0 &&
-         EVP_PKEY_derive(ctx, noisePSK.data(), &bytes) > 0 && bytes == noisePSK.size();
-    if (ctx != nullptr) EVP_PKEY_CTX_free(ctx);
-    OPENSSL_cleanse(ikm.data(), ikm.size());
-  }
-  OPENSSL_cleanse(shared.data(), shared.size());
+  constexpr uint8_t salt[] = "prodigy/mothership-management/psk-v1";
+  std::array<uint8_t, 64> ikm = {};
+  std::memcpy(ikm.data(), shared.data(), 32);
+  std::memcpy(ikm.data() + 32, psk, 32);
+  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, nullptr);
+  size_t bytes = noisePSK.size();
+  bool ok = ctx != nullptr && EVP_PKEY_derive_init(ctx) > 0 && EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha256()) > 0 &&
+            EVP_PKEY_CTX_set1_hkdf_salt(ctx, salt, sizeof(salt)) > 0 &&
+            EVP_PKEY_CTX_set1_hkdf_key(ctx, ikm.data(), int(ikm.size())) > 0 &&
+            EVP_PKEY_CTX_add1_hkdf_info(ctx, cluster, sizeof(cluster)) > 0 &&
+            EVP_PKEY_CTX_add1_hkdf_info(ctx, mothershipPublic, 32) > 0 &&
+            EVP_PKEY_CTX_add1_hkdf_info(ctx, clusterPublic, 32) > 0 &&
+            EVP_PKEY_derive(ctx, noisePSK.data(), &bytes) > 0 && bytes == noisePSK.size();
+  if (ctx != nullptr) EVP_PKEY_CTX_free(ctx);
+  OPENSSL_cleanse(ikm.data(), ikm.size());
 
   if (ok)
   {
@@ -205,6 +202,26 @@ static inline bool prodigyManagementDerive(const ProdigyManagementBinding& bindi
     OPENSSL_cleanse(noisePSK.data(), noisePSK.size());
     context.clear();
   }
+  return ok;
+}
+
+// Derive the Noise PSK and canonical context for one connection from one
+// side's pinned binding. `initiator` is true for Mothership.
+static inline bool prodigyManagementDerive(const ProdigyManagementBinding& binding, bool initiator, uint64_t timestampMs,
+                                           std::array<uint8_t, 32>& noisePSK, String& context)
+{
+  noisePSK.fill(0);
+  context.clear();
+  if (!binding.configured()) return false;
+  std::array<uint8_t, 32> localPublic = {};
+  std::array<uint8_t, 32> shared = {};
+  if (!prodigyManagementPublicFromPrivate(binding.localPrivateKey.data(), localPublic.data()) ||
+      !prodigyManagementStaticAgreement(binding.localPrivateKey.data(), binding.peerPublicKey.data(), shared)) return false;
+  const uint8_t *mothershipPublic = initiator ? localPublic.data() : binding.peerPublicKey.data();
+  const uint8_t *clusterPublic = initiator ? binding.peerPublicKey.data() : localPublic.data();
+  const bool ok = prodigyManagementDeriveFromAgreement(binding.clusterUUID, shared, binding.psk.data(), mothershipPublic,
+                                                       clusterPublic, timestampMs, noisePSK, context);
+  OPENSSL_cleanse(shared.data(), shared.size());
   return ok;
 }
 
@@ -229,6 +246,20 @@ static inline const char *prodigyManagementRejectName(ProdigyManagementReject re
   return "unknown";
 }
 
+// Mothership: start a session from derived material and produce the hello.
+static inline bool prodigyManagementClientHelloFromDerived(ProdigyAegisSession& session, const std::array<uint8_t, 32>& noisePSK,
+    const String& context, uint64_t timestampMs, std::array<uint8_t, prodigyManagementHelloBytes>& hello)
+{
+  hello.fill(0);
+  std::array<uint8_t, PRODIGY_NOISE_HANDSHAKE_BYTES> first = {};
+  if (!session.begin(noisePSK.data(), context, true) || !session.writeHandshake(first)) return false;
+  std::memcpy(hello.data(), prodigyManagementHelloMagic, 4);
+  hello[4] = prodigyManagementProtocolVersion;
+  prodigyManagementPut64(hello.data() + 8, timestampMs);
+  std::memcpy(hello.data() + 16, first.data(), first.size());
+  return true;
+}
+
 // Mothership: start a session and produce the 64-byte hello.
 static inline bool prodigyManagementClientHello(ProdigyAegisSession& session, const ProdigyManagementBinding& binding,
                                                 uint64_t nowMs, std::array<uint8_t, prodigyManagementHelloBytes>& hello)
@@ -236,17 +267,10 @@ static inline bool prodigyManagementClientHello(ProdigyAegisSession& session, co
   hello.fill(0);
   std::array<uint8_t, 32> noisePSK = {};
   String context = {};
-  bool ok = prodigyManagementDerive(binding, true, nowMs, noisePSK, context) &&
-            session.begin(noisePSK.data(), context, true);
+  const bool ok = prodigyManagementDerive(binding, true, nowMs, noisePSK, context) &&
+                  prodigyManagementClientHelloFromDerived(session, noisePSK, context, nowMs, hello);
   OPENSSL_cleanse(noisePSK.data(), noisePSK.size());
-  std::array<uint8_t, PRODIGY_NOISE_HANDSHAKE_BYTES> first = {};
-  ok = ok && session.writeHandshake(first);
-  if (!ok) return false;
-  std::memcpy(hello.data(), prodigyManagementHelloMagic, 4);
-  hello[4] = prodigyManagementProtocolVersion;
-  prodigyManagementPut64(hello.data() + 8, nowMs);
-  std::memcpy(hello.data() + 16, first.data(), first.size());
-  return true;
+  return ok;
 }
 
 // Mothership: consume the cluster's Noise reply and produce the client

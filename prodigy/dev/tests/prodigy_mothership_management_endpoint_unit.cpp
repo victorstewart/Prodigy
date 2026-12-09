@@ -222,6 +222,39 @@ int main(void)
     wrongServer.localPrivateKey = impostor.privateKey;
     expect(memoryHandshake(pins.client(), wrongServer, now, now) == ProdigyManagementReject::authentication,
            "wrong cluster static key rejected");
+    // An impostor that knows the PSK and both pinned public keys, and claims
+    // Mothership's real public key, but lacks its private half.
+    {
+      std::array<uint8_t, 32> shared = {}, noisePSK = {};
+      String context = {};
+      ProdigyAegisSession c, s;
+      std::array<uint8_t, prodigyManagementHelloBytes> hello = {};
+      std::array<uint8_t, prodigyManagementReplyBytes> reply = {};
+      const bool built = prodigyManagementStaticAgreement(impostor.privateKey.data(), pins.cluster.publicKey.data(), shared) &&
+          prodigyManagementDeriveFromAgreement(pins.clusterUUID, shared, pins.psk.data(), pins.mothership.publicKey.data(),
+                                               pins.cluster.publicKey.data(), now, noisePSK, context) &&
+          prodigyManagementClientHelloFromDerived(c, noisePSK, context, now, hello);
+      expect(built && prodigyManagementServerAccept(s, pins.server(), hello.data(), hello.size(), now, reply) ==
+                          ProdigyManagementReject::authentication,
+             "claimed Mothership public key without its private key rejected");
+    }
+    // An impostor cluster that claims the cluster's real public key.
+    {
+      std::array<uint8_t, 32> shared = {}, noisePSK = {};
+      String context = {};
+      ProdigyAegisSession c, s;
+      std::array<uint8_t, prodigyManagementHelloBytes> hello = {};
+      std::array<uint8_t, prodigyManagementReplyBytes> reply = {};
+      String confirmation = {};
+      bool built = prodigyManagementClientHello(c, pins.client(), now, hello) &&
+          prodigyManagementStaticAgreement(impostor.privateKey.data(), pins.mothership.publicKey.data(), shared) &&
+          prodigyManagementDeriveFromAgreement(pins.clusterUUID, shared, pins.psk.data(), pins.mothership.publicKey.data(),
+                                               pins.cluster.publicKey.data(), now, noisePSK, context) &&
+          s.begin(noisePSK.data(), context, false);
+      const bool impostorRead = built && s.readHandshake(hello.data() + 16, PRODIGY_NOISE_HANDSHAKE_BYTES);
+      expect(built && !impostorRead && !prodigyManagementClientFinish(c, reply.data(), reply.size(), confirmation),
+             "claimed cluster public key without its private key rejected");
+    }
     ProdigyManagementBinding wrongCluster = pins.server();
     wrongCluster.clusterUUID += 1;
     expect(memoryHandshake(pins.client(), wrongCluster, now, now) == ProdigyManagementReject::authentication,
