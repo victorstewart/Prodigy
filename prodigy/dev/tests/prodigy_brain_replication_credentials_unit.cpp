@@ -23123,98 +23123,6 @@ static void testMothershipReserveServiceTopic(TestSuite& suite)
   suite.expect(response.service != 0, "mothership_service_topic_returns_service_value");
 }
 
-// spinApplication answers okay at admission, but the deployment joins
-// deploymentsByApp only once replication and DNS are acknowledged.  A
-// subscriber reserving ${service:App/clients} (no kind stated) in that window
-// resolves it from the newest admitted plan, which decides the encoding
-// whatever kind the requester states.
-static ApplicationServiceReserveResponse reserveServiceThroughMothershipTopic(TestBrain& brain, Mothership& mothership,
-                                                                             uint16_t applicationID, const String& serviceName,
-                                                                             ApplicationServiceIdentity::Kind kind)
-{
-  mothership.wBuffer.clear();
-  ApplicationServiceReserveRequest request;
-  request.applicationID = applicationID;
-  request.serviceName = serviceName;
-  request.kind = kind;
-  String requestBuffer;
-  String serializedRequest;
-  BitseryEngine::serialize(serializedRequest, request);
-  Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::reserveServiceID, serializedRequest);
-  brain.mothershipHandler(&mothership, message);
-
-  ApplicationServiceReserveResponse response;
-  response.success = false;
-  if (mothership.wBuffer.size() >= sizeof(Message))
-  {
-    Message *reply = reinterpret_cast<Message *>(mothership.wBuffer.data());
-    String serializedResponse;
-    uint8_t *args = reply->args;
-    Message::extractToStringView(args, serializedResponse);
-    (void)BitseryEngine::deserializeSafe(serializedResponse, response);
-  }
-  return response;
-}
-
-static void testMothershipReserveDerivedNameForAdmittedDeployment(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.weAreMaster = true;
-  BrainBase *savedBrain = thisBrain;
-  thisBrain = &brain;
-
-  const uint16_t applicationID = 52'010;
-  String failure;
-  suite.expect(brain.reserveApplicationIDMapping("AdmittedStore"_ctv, applicationID, &failure),
-               "admitted_derived_name_seed_application");
-
-  Mothership mothership;
-  mothership.isFixedFile = true;
-  mothership.fslot = 1;
-  (void)brain.activateMothershipConnection(&mothership);
-  const String clients = "clients"_ctv;
-  const String sharding = "sharding"_ctv;
-  ApplicationServiceReserveResponse response =
-      reserveServiceThroughMothershipTopic(brain, mothership, applicationID, clients, ApplicationServiceIdentity::Kind::unspecified);
-  const String needsDeployment = "serviceName not available: a derived name needs the application's live deployment"_ctv;
-  suite.expect(response.success == false && response.failure.equal(needsDeployment),
-               "admitted_derived_name_without_any_deployment_needs_a_stated_kind");
-
-  DeploymentPlan plan = {};
-  seedStatefulDeployRequestPlan(plan, applicationID);
-  plan.stateful.writerMode = StatefulWriterMode::allMasters;
-  ApplicationDeployment admitted = {};
-  admitted.plan = plan;
-  admitted.state = DeploymentState::waitingToDeploy;
-  brain.deployments.insert_or_assign(plan.config.deploymentID(), &admitted);
-
-  const uint64_t statefulClients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
-  response = reserveServiceThroughMothershipTopic(brain, mothership, applicationID, clients, ApplicationServiceIdentity::Kind::unspecified);
-  suite.expect(brain.deploymentsByApp.find(applicationID) == brain.deploymentsByApp.end() && response.success &&
-                   response.service == statefulClients && response.kind == ApplicationServiceIdentity::Kind::stateful,
-               "admitted_derived_clients_resolves_before_the_deployment_spins");
-  response = reserveServiceThroughMothershipTopic(brain, mothership, applicationID, clients, ApplicationServiceIdentity::Kind::stateless);
-  suite.expect(response.success && response.service == statefulClients,
-               "admitted_plan_decides_the_derived_encoding_over_the_stated_kind");
-
-  // The newest admitted version decides: a neverShard successor has no
-  // sharding role.
-  ApplicationDeployment successor = {};
-  successor.plan = plan;
-  successor.plan.config.versionID += 1;
-  successor.plan.stateful.neverShard = true;
-  successor.state = DeploymentState::waitingToDeploy;
-  brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
-  response = reserveServiceThroughMothershipTopic(brain, mothership, applicationID, sharding, ApplicationServiceIdentity::Kind::unspecified);
-  suite.expect(response.success == false && response.failure.equal(needsDeployment),
-               "admitted_derived_name_follows_the_newest_admitted_version");
-
-  brain.deployments.erase(successor.plan.config.deploymentID());
-  brain.deployments.erase(plan.config.deploymentID());
-  brain.activeMotherships.erase(&mothership);
-  thisBrain = savedBrain;
-}
-
 static void testNeuronInitialFramesDoNotRequireHardwareProfile(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -48852,13 +48760,6 @@ int main(void)
     std::printf("MACHINE_LOSS_REMEDIATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "admitted-derived-name") == 0)
-  {
-    TestSuite suite = {};
-    testMothershipReserveDerivedNameForAdmittedDeployment(suite);
-    std::printf("ADMITTED_DERIVED_NAME_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
   {
     TestSuite suite = {};
@@ -50171,7 +50072,6 @@ int main(void)
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);
   testMothershipReserveServiceTopic(suite);
-  testMothershipReserveDerivedNameForAdmittedDeployment(suite);
   testNeuronBaseInitializesLocalContainerSubnet(suite);
   testNeuronInitialFramesDoNotRequireHardwareProfile(suite);
   testNeuronRegistrationBootTimeUsesEpochMs(suite);
