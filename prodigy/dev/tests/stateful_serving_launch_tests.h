@@ -131,6 +131,183 @@ static void testStatefulServingLaunchAdmission(TestSuite& suite)
   testStatefulServingSnapshotFiltersOnlyUnsentReservations(suite);
 }
 
+// When a stateful serving decision's client member leaves, the decision's
+// next client member is the durable single holder while that member is
+// eligible; otherwise a random eligible member (as the single-holder
+// controller chooses), never the lowest UUID by rule.
+static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
+{
+  constexpr uint128_t failedUUID = 0x77114001;
+  constexpr uint128_t lowUUID = 0x77114002;
+  constexpr uint128_t highUUID = 0x77114003;
+  // Runs one client change of `failedUUID`'s group and returns the member the
+  // committed decision advertises clients on (0 when none was chosen).
+  auto change = [&](uint128_t holderUUID, uint128_t unhealthyUUID, bool holderUndurable, uint64_t seed,
+                    uint128_t *durableHolder = nullptr) -> uint128_t {
+    ScopedFreshRing ring = {};
+    TestNeuron local = {};
+    local.uuid = 0x77114101;
+    NeuronBase *previousNeuron = thisNeuron;
+    BrainBase *previousBrain = thisBrain;
+    thisNeuron = &local;
+    StreamingTestBrain brain = {};
+    thisBrain = &brain;
+    brain.weAreMaster = true;
+    brain.nBrains = 1;
+    brain.hasAuthoritativeTopology = true;
+    ClusterMachine self = {}; self.uuid = local.uuid; self.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(self);
+    brain.masterAuthorityRuntimeState.generation = 40;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 40;
+    brain.holdRuntimePersistence = true;
+    brain.singleHolderRandomState = seed;
+
+    ApplicationDeployment deployment = {};
+    deployment.plan = makeDeploymentPlan(7, 9);
+    deployment.plan.isStateful = true;
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(7, MeshStatefulRole::clients);
+    deployment.nShardGroups = 1;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    const uint64_t client = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, 7, 0).client;
+    Machine machine = {}; machine.uuid = local.uuid;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+    ProdigyStatefulServingAuthority authority = {};
+    authority.deploymentID = deployment.plan.config.deploymentID();
+    authority.applicationID = 7;
+    authority.operationID = 77;
+    authority.revision = 40;
+    authority.phase = StatefulWorkerTopologyUpgradePhase::none;
+    authority.sourceEpoch = 22;
+    authority.targetEpoch = 22;
+    authority.targetConfig = deployment.plan.config;
+    const uint128_t uuids[3] = {failedUUID, lowUUID, highUUID};
+    ContainerView members[3];
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      BrainReplicatedContainerRuntimeState state = servingAuthorityTestState(uuids[index], machine.uuid, false);
+      state.plan.config = deployment.plan.config;
+      state.plan.statefulMeshRoles.client = client;
+      if (uuids[index] == failedUUID)
+        state.plan.advertisements.emplace(client, Advertisement(client, ContainerState::healthy, ContainerState::destroying, 4100));
+      ProdigyStatefulServingAuthorityMember member = {};
+      member.containerUUID = state.plan.uuid;
+      member.machineUUID = machine.uuid;
+      member.shardGroup = 0;
+      member.advertiseClient = uuids[index] == failedUUID;
+      prodigyStatefulServingRuntimeDigest(state, member.planSHA256);
+      authority.members.push_back(member);
+      brain.statefulServingRuntimeStates.push_back(state);
+
+      ContainerView& view = members[index];
+      view.uuid = uuids[index];
+      view.deploymentID = authority.deploymentID;
+      view.applicationID = 7;
+      view.machine = &machine;
+      view.isStateful = true;
+      view.shardGroup = 0;
+      view.lifetime = ApplicationLifetime::base;
+      view.state = uuids[index] == unhealthyUUID ? ContainerState::crashedRestarting : ContainerState::healthy;
+      view.runtimeReady = true;
+      view.explicitStatefulTopology = state.plan.statefulTopology;
+      const uint16_t port = uint16_t(4100 + index);
+      view.advertisements.emplace(client, Advertisement(client, ContainerState::healthy, ContainerState::destroying, port));
+      view.advertisingOnPorts.insert(port);
+      brain.containers.insert_or_assign(view.uuid, &view);
+      deployment.containers.insert(&view);
+      deployment.containersByShardGroup.insert(0, &view);
+    }
+    brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+    if (holderUUID != 0)
+    {
+      ProdigySingleHolderRecord record = {};
+      record.service = client;
+      record.generation = 3;
+      record.holderUUID = holderUUID;
+      prodigyUpsertSingleHolderRecord(brain.singleHolderRuntimeState, record);
+      if (holderUndurable) brain.singleHolderUndurable.insert(client);
+    }
+    if (durableHolder != nullptr)
+    {
+      ContainerView *holder = deployment.singleHolderForShardGroup(0);
+      *durableHolder = holder == nullptr ? 0 : holder->uuid;
+    }
+
+    (void)brain.prepareStatefulClientChange(&deployment, 0, failedUUID);
+    uint128_t selected = 0;
+    uint32_t clients = 0;
+    for (const auto& decided : brain.masterAuthorityRuntimeState.statefulServingAuthorities)
+    {
+      if (decided.deploymentID != authority.deploymentID || decided.revision != 41) continue;
+      for (const auto& member : decided.members)
+        if (member.advertiseClient)
+        {
+          selected = member.containerUUID;
+          ++clients;
+        }
+    }
+    if (clients != 1) selected = 0;
+
+    for (ContainerView& view : members)
+    {
+      deployment.containers.erase(&view);
+      while (deployment.containersByShardGroup.eraseEntry(0, &view)) {}
+      brain.containers.erase(view.uuid);
+    }
+    brain.deployments.erase(authority.deploymentID);
+    brain.machines.erase(&machine);
+    brain.machinesByUUID.erase(machine.uuid);
+    thisBrain = previousBrain;
+    thisNeuron = previousNeuron;
+    return selected;
+  };
+
+  // An eligible durable holder is kept, whatever the random state, even
+  // though it is not the lowest UUID; it is exactly the member the
+  // single-holder controller's durable record names.
+  bool keptHolder = true;
+  bool agrees = true;
+  for (uint64_t seed = 1; seed <= 16; ++seed)
+  {
+    uint128_t durableHolder = 0;
+    const uint128_t selected = change(highUUID, 0, false, seed, &durableHolder);
+    keptHolder = keptHolder && selected == highUUID;
+    agrees = agrees && durableHolder == highUUID && selected == durableHolder;
+  }
+  suite.expect(keptHolder, "stateful_client_change_keeps_the_eligible_durable_holder");
+  suite.expect(agrees, "stateful_client_change_agrees_with_the_controllers_durable_holder");
+
+  // An ineligible holder (not healthy) is replaced by the eligible member.
+  bool replaced = true;
+  for (uint64_t seed = 1; seed <= 16; ++seed)
+    replaced = replaced && change(highUUID, highUUID, false, seed) == lowUUID;
+  suite.expect(replaced, "stateful_client_change_replaces_an_ineligible_holder_with_an_eligible_member");
+
+  // The leaving member was the holder, or the holder record is not durable:
+  // the next client member is a random eligible one, never the leaving
+  // member, and not always the lowest UUID.
+  for (bool undurable : {false, true})
+  {
+    bool eligibleOnly = true;
+    bool pickedLow = false;
+    bool pickedHigh = false;
+    for (uint64_t seed = 1; seed <= 32; ++seed)
+    {
+      const uint128_t selected = undurable ? change(highUUID, 0, true, seed) : change(failedUUID, 0, false, seed);
+      eligibleOnly = eligibleOnly && (selected == lowUUID || selected == highUUID);
+      pickedLow = pickedLow || selected == lowUUID;
+      pickedHigh = pickedHigh || selected == highUUID;
+    }
+    suite.expect(eligibleOnly && pickedLow && pickedHigh,
+                 undurable ? "stateful_client_change_ignores_an_undurable_holder_and_picks_at_random"
+                           : "stateful_client_change_replaces_a_leaving_holder_at_random_among_eligible_members");
+  }
+}
+
 // Snapshot filtering is deliberately driven by the same canonical runtime
 // Snapshot filtering is deliberately driven by the same canonical runtime
 // record used in production.  A planned covered-green reservation has not

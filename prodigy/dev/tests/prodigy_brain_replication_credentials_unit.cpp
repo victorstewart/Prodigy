@@ -48914,6 +48914,7 @@ int main(void)
     testStatefulServingAuthorityFanoutCapability(suite);
     testRestoredRuntimeRequiresFreshInventory(suite);
     testStatefulServingLaunchAdmission(suite);
+    testStatefulClientChangeFollowsTheSingleHolder(suite);
     testStatefulServingResourceAdjustment(suite);
     // Nametag's stores take the same generic vertical path as any other.
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
