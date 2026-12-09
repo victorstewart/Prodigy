@@ -40,6 +40,16 @@ public:
   }
 };
 
+// Drives the retired system-container launch-plan slot that every ContainerPlan
+// still carries, without the rest of the plan around it.
+struct RetiredSystemContainerPlanProbe {};
+
+template <typename S>
+static void serialize(S&& serializer, RetiredSystemContainerPlanProbe&)
+{
+  (void)prodigySerializeRetiredSystemContainerPlan(serializer);
+}
+
 static bool equalStringVector(const Vector<String>& lhs, const Vector<String>& rhs)
 {
   if (lhs.size() != rhs.size())
@@ -1616,6 +1626,28 @@ int main(int argc, char **argv)
   }
 
   {
+    // The Mothership tunnel provider left. Its configuration topic and the
+    // system-container artifact replication topic stay reserved and every
+    // payload is rejected.
+    static_assert(uint16_t(MothershipTopic::reserved27) == 27);
+    static_assert(uint16_t(BrainTopic::reserved25) == 25);
+    String encoded;
+    encoded.assign("payload"_ctv);
+    String frame;
+    Message::construct(frame, MothershipTopic::reserved27, encoded);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool mothershipRejected =
+        !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, BrainTopic::reserved25, uint8_t(1), String("sha"_ctv), uint64_t(1), encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    const bool brainRejected =
+        !ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal());
+    suite.expect(mothershipRejected && brainRejected && String(prodigyMothershipTopicName(MothershipTopic::reserved27)).equal("reserved27"_ctv),
+                 "retired_tunnel_provider_topics_rejected");
+  }
+
+  {
     // Materialized stateful recovery and retained stateful re-arm left; their
     // positional Mothership topics stay reserved and every payload is rejected.
     // A spinContainer frame no longer carries a retained storage source.
@@ -2000,30 +2032,75 @@ int main(int argc, char **argv)
     suite.expect(!ProdigyWire::deserializeContainerParameters(tailed, decoded),
                  "container_params_reject_any_trailing_bytes");
 
-    SystemContainerRuntimePlan system = {};
-    system.kind = SystemContainerKind::mothershipTunnelProvider;
-    system.artifact.sha256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-    system.artifact.bytes = 1;
+    // No system-container kind is valid. The ContainerPlan slot keeps its byte
+    // layout: writers emit kind none and empty slots; readers reject content.
+    RetiredSystemContainerPlanProbe system = {};
     String systemBytes = {};
     BitseryEngine::serialize(systemBytes, system);
-    SystemContainerRuntimePlan systemDecoded = {};
-    // Nine empty retired strings (one length byte each), three zero UUIDs and
-    // three zero generations end the record.
-    constexpr uint64_t retiredSystemBytes = 9 + 3 * 16 + 3 * 8;
-    bool retiredSystemZero = systemBytes.size() > retiredSystemBytes;
-    for (uint64_t index = systemBytes.size() - retiredSystemBytes; retiredSystemZero && index < systemBytes.size(); ++index)
-      retiredSystemZero = systemBytes[index] == 0;
-    suite.expect(retiredSystemZero && BitseryEngine::deserializeSafe(systemBytes, systemDecoded) &&
-                     systemDecoded.kind == SystemContainerKind::mothershipTunnelProvider,
-                 "system_container_plan_writes_retired_gateway_slots_empty");
+    RetiredSystemContainerPlanProbe systemDecoded = {};
+    // kind(1) digest(1) bytes(8) policy version(4) IPv4(4) IPv6(16) port(2)
+    // protocol(1) flags(2), nine empty strings, three UUIDs, three generations.
+    constexpr uint64_t retiredSystemPlanBytes = 1 + 1 + 8 + 4 + 4 + 16 + 2 + 1 + 2 + 9 + 3 * 16 + 3 * 8;
+    suite.expect(systemBytes.size() == retiredSystemPlanBytes && systemBytes[0] == 0 &&
+                     BitseryEngine::deserializeSafe(systemBytes, systemDecoded),
+                 "system_container_plan_writes_retired_slot_empty");
     String liveSystem = systemBytes;
     liveSystem[liveSystem.size() - 1] = 1;
     suite.expect(!BitseryEngine::deserializeSafe(liveSystem, systemDecoded),
                  "system_container_plan_rejects_live_retired_gateway_slot");
+    bool everyKindRejected = true;
+    for (SystemContainerKind kind : {SystemContainerKind::reserved1, SystemContainerKind::reserved2})
+    {
+      liveSystem = systemBytes;
+      liveSystem[0] = char(kind);
+      everyKindRejected = everyKindRejected && !BitseryEngine::deserializeSafe(liveSystem, systemDecoded);
+    }
+    suite.expect(everyKindRejected, "system_container_plan_rejects_retired_tunnel_provider_and_gateway_kinds");
     liveSystem = systemBytes;
-    liveSystem[0] = char(SystemContainerKind::reserved2);
+    liveSystem[1 + 1 + 8 + 4] = 1; // IPv4 egress peer
     suite.expect(!BitseryEngine::deserializeSafe(liveSystem, systemDecoded),
-                 "system_container_plan_rejects_retired_gateway_kind");
+                 "system_container_plan_rejects_retired_egress_peer");
+    liveSystem = systemBytes;
+    liveSystem[1 + 1 + 8] = 1;                          // policy version
+    liveSystem[1 + 1 + 8 + 4 + 4 + 16 + 2] = 17;        // protocol
+    suite.expect(BitseryEngine::deserializeSafe(liveSystem, systemDecoded),
+                 "system_container_plan_ignores_default_policy_version_and_protocol");
+
+    // The tunnel-provider connectivity kind and its payload are retired.
+    MothershipConnectivity connectivity = {};
+    String connectivityBytes = {};
+    BitseryEngine::serialize(connectivityBytes, connectivity);
+    MothershipConnectivity connectivityDecoded = {};
+    prodigyRetiredTunnelProviderConnectivityDecoded = false;
+    suite.expect(connectivityBytes.size() > 1 && connectivityBytes[0] == 0 &&
+                     BitseryEngine::deserializeSafe(connectivityBytes, connectivityDecoded) &&
+                     connectivityDecoded.kind == MothershipConnectivityKind::ssh &&
+                     prodigyRetiredTunnelProviderConnectivityDecoded == false,
+                 "mothership_connectivity_ssh_roundtrips_with_empty_retired_payload");
+    String liveConnectivity = connectivityBytes;
+    liveConnectivity[0] = char(MothershipConnectivityKind::reserved1);
+    suite.expect(!BitseryEngine::deserializeSafe(liveConnectivity, connectivityDecoded) &&
+                     prodigyRetiredTunnelProviderConnectivityDecoded,
+                 "mothership_connectivity_rejects_retired_tunnel_provider_kind");
+    prodigyRetiredTunnelProviderConnectivityDecoded = false;
+    liveConnectivity = connectivityBytes;
+    liveConnectivity[liveConnectivity.size() - 1] = 1; // last client-auth text: one byte
+    liveConnectivity.append('k');
+    suite.expect(!BitseryEngine::deserializeSafe(liveConnectivity, connectivityDecoded),
+                 "mothership_connectivity_rejects_retired_tunnel_provider_payload");
+
+    MothershipConnectivityStatusReport connectivityReport = {};
+    connectivityReport.kind.assign("ssh"_ctv);
+    String connectivityReportBytes = {};
+    BitseryEngine::serialize(connectivityReportBytes, connectivityReport);
+    MothershipConnectivityStatusReport connectivityReportDecoded = {};
+    // kind text (1 + 3), then the retired tunnel-provider phase byte.
+    String livePhase = connectivityReportBytes;
+    livePhase[4] = 3;
+    suite.expect(connectivityReportBytes.size() > 4 && connectivityReportBytes[4] == 0 &&
+                     BitseryEngine::deserializeSafe(connectivityReportBytes, connectivityReportDecoded) &&
+                     !BitseryEngine::deserializeSafe(livePhase, connectivityReportDecoded),
+                 "mothership_connectivity_report_rejects_retired_tunnel_provider_phase");
 
     SwitchboardOverlayMachineRoute route = {};
     route.machineFragment = 0x123456;
@@ -2048,6 +2125,13 @@ int main(int argc, char **argv)
                      BitseryEngine::deserializeSafe(reconcileBytes, reconcileDecoded) &&
                      !BitseryEngine::deserializeSafe(liveReconcile, reconcileDecoded),
                  "reconcile_state_request_rejects_retired_gateway_artifacts");
+    // deploymentIDs (count 1 + 8), then the retired system artifact: digest
+    // text length and eight artifact byte-count bytes.
+    String liveSystemArtifact = reconcileBytes;
+    if (liveSystemArtifact.size() > 10) liveSystemArtifact[10 + 1] = 1;
+    suite.expect(reconcileBytes.size() == 1 + 8 + 1 + 8 + 1 &&
+                     !BitseryEngine::deserializeSafe(liveSystemArtifact, reconcileDecoded),
+                 "reconcile_state_request_rejects_retired_system_artifact");
 
     // Version 8 drops the retired app6 Truth mesh receipt container. Version
     // 7 still writes it as one zero count byte and rejects a receipt.

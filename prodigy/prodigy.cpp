@@ -11,8 +11,6 @@
 #include <prodigy/persistent.state.h>
 #include <prodigy/persistent.writer.h>
 #include <prodigy/iaas/runtime/runtime.h>
-#include <prodigy/mothership/mothership.tunnel.gateway.h>
-#include <prodigy/mothership/mothership.tunnel.policy.h>
 
 #include <arpa/inet.h>
 #include <algorithm>
@@ -987,8 +985,6 @@ class ProdigyBrain : public Brain {
 
 public:
 
-  MothershipTunnelGatewayRuntime mothershipTunnelGateway;
-
   bool claimLocalClusterOwnership(uint128_t clusterUUID, String *failure = nullptr) override
   {
     // Live callers must use the asynchronous hook below. This compatibility
@@ -1370,127 +1366,6 @@ public:
            UpdateSelfPersistenceAdmission::admitted;
   }
 
-  static void noteMothershipTunnelGatewayFailure(void *, uint64_t failures, String& failure)
-  {
-    basics_log("ProdigyBrain mothership tunnel gateway session failed count=%llu reason=%s\n",
-               (unsigned long long)failures,
-               failure.size() > 0 ? failure.c_str() : "unspecified");
-  }
-
-  static void noteMothershipTunnelGatewaySession(void *context)
-  {
-    static_cast<ProdigyBrain *>(context)->noteMothershipTunnelProviderControlSession();
-  }
-
-  bool startMothershipTunnelProviderRuntime(const MothershipTunnelProviderSpec& spec, const MothershipTunnelGatewayAuth& gatewayAuth, uint128_t& containerUUID, String *failure = nullptr) override
-  {
-    containerUUID = 0;
-    if (mothershipTunnelProviderSpecValid(spec, failure) == false)
-    {
-      return false;
-    }
-    if (mothershipUnixSocketPath.size() == 0)
-    {
-      configureMothershipUnixSocketPath(mothershipUnixSocketPath);
-    }
-    if (mothershipUnixSocketPath.size() == 0 || mothershipUnixSocketPathHasLiveListener(mothershipUnixSocketPath) == false)
-    {
-      if (failure)
-      {
-        failure->assign("mothership tunnel gateway control socket missing"_ctv);
-      }
-      return false;
-    }
-    if (mothershipUnixSocketPath.equal(mothershipTunnelProviderHostGatewaySocketPath))
-    {
-      if (failure)
-      {
-        failure->assign("mothership tunnel gateway must not expose raw control socket"_ctv);
-      }
-      return false;
-    }
-    mothershipTunnelGateway.stop();
-    if (mothershipTunnelGatewayCreateUnixListener(mothershipTunnelProviderHostGatewaySocketPath, mothershipTunnelGateway.listener, failure) == false)
-    {
-      return false;
-    }
-
-    if (thisNeuron == nullptr)
-    {
-      if (failure)
-      {
-        failure->assign("mothership tunnel provider launch requires local neuron"_ctv);
-      }
-      stopMothershipTunnelProviderRuntime(containerUUID);
-      return false;
-    }
-
-    ContainerPlan containerPlan = {};
-    containerUUID = Random::generateNumberWithNBits<128, uint128_t>();
-    containerPlan.uuid = containerUUID;
-    containerPlan.createdAtMs = Time::now<TimeResolution::ms>();
-    containerPlan.restartOnFailure = true;
-    containerPlan.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
-    containerPlan.system.kind = SystemContainerKind::mothershipTunnelProvider;
-    containerPlan.system.artifact.sha256.assign(spec.artifactSha256);
-    containerPlan.system.artifact.bytes = spec.artifactBytes;
-    containerPlan.system.egress = spec.egress;
-    containerPlan.state = ContainerState::scheduled;
-
-    ContainerManager::spinContainer(containerPlan, 0, NeuronContainerMetricPolicy {});
-    auto containerIt = thisNeuron->containers.find(containerUUID);
-    if (containerIt == thisNeuron->containers.end() || containerIt->second == nullptr || containerIt->second->cgroup < 0)
-    {
-      if (failure)
-      {
-        failure->assign("mothership tunnel provider cgroup unavailable"_ctv);
-      }
-      stopMothershipTunnelProviderRuntime(containerUUID);
-      containerUUID = 0;
-      return false;
-    }
-
-    String providerCgroup = {};
-    prodigyContainerCgroupProcLeafSuffix(containerIt->second->name, providerCgroup);
-    if (mothershipTunnelGateway.start(
-            mothershipUnixSocketPath,
-            gatewayAuth,
-            providerCgroup,
-            this,
-            noteMothershipTunnelGatewaySession,
-            noteMothershipTunnelGatewayFailure,
-            failure))
-    {
-      if (failure)
-      {
-        failure->clear();
-      }
-      return true;
-    }
-
-    if (failure && failure->size() == 0)
-    {
-      failure->assign("mothership tunnel provider launch failed"_ctv);
-    }
-    stopMothershipTunnelProviderRuntime(containerUUID);
-    containerUUID = 0;
-    return false;
-  }
-
-  void stopMothershipTunnelProviderRuntime(uint128_t containerUUID) override
-  {
-    if (thisNeuron != nullptr)
-    {
-      if (auto it = thisNeuron->containers.find(containerUUID); it != thisNeuron->containers.end())
-      {
-        it->second->killedOnPurpose = true;
-        it->second->pendingKillAckToBrain = false;
-        ContainerManager::killContainer(it->second);
-      }
-    }
-    mothershipTunnelGateway.stop();
-  }
-
   void respinApplication(ApplicationDeployment *deployment) override
   {
     Brain::respinApplication(deployment);
@@ -1645,7 +1520,6 @@ public:
 
   bool prepareForBundleExec(String& failure) override
   {
-    stopMothershipTunnelProviderRuntime(mothershipTunnelProviderRuntimeState.localContainerUUID);
     if (persistentWriter || !livePersistentWriter.expired())
     {
       failure.assign("bundle exec requires receipt-driven persistence drain"_ctv);
@@ -1726,7 +1600,6 @@ public:
       }
     };
     auto persistForExec = [this, finish]() mutable {
-      stopMothershipTunnelProviderRuntime(mothershipTunnelProviderRuntimeState.localContainerUUID);
       if (execPersistence->prepared)
       {
         finish(execPersistence->durable, execPersistence->failure);
@@ -1986,7 +1859,6 @@ public:
   ~ProdigyBrain()
   {
     persistenceLifetime.reset();
-    stopMothershipTunnelProviderRuntime(mothershipTunnelProviderRuntimeState.localContainerUUID);
   }
 
   bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override

@@ -35,10 +35,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#ifndef PRODIGY_TEST_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT
-#define PRODIGY_TEST_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT ""
-#endif
-
 class TestSuite {
 public:
 
@@ -139,22 +135,7 @@ public:
   bool rejectClusterOwnership = false;
   String rejectClusterOwnershipFailure = {};
   uint32_t transitionToNewBundleCalls = 0;
-  uint32_t systemContainerStoreCalls = 0;
-  bool rejectSystemContainerLoad = false;
-  uint32_t systemContainerPresentCalls = 0;
-  uint32_t systemContainerLoadCalls = 0;
-  uint32_t mothershipTunnelRuntimeStartCalls = 0;
-  uint32_t mothershipTunnelRuntimeStopCalls = 0;
   uint32_t wormholeRuntimeAckDeadlineArmCalls = 0;
-  bool mothershipTunnelRuntimeStartSucceeds = false;
-  SystemContainerKind lastStoredSystemContainerKind = SystemContainerKind::none;
-  String lastStoredSystemContainerSha256 = {};
-  uint64_t lastStoredSystemContainerBytes = 0;
-  String lastStoredSystemContainerBlob = {};
-  MothershipTunnelProviderSpec lastMothershipTunnelProviderSpec = {};
-  MothershipTunnelGatewayAuth lastMothershipTunnelProviderGatewayAuth = {};
-  uint128_t nextMothershipTunnelProviderContainerUUID = 0x77070001;
-  uint128_t lastStoppedMothershipTunnelProviderContainerUUID = 0;
   bool allowLocalStateRefreshBeforeIgnition = false;
   String testMothershipStagedBundlePath = {};
   bool testUpgradeAdmissionCapacityProbeSucceeds = true;
@@ -344,97 +325,6 @@ public:
     mothershipTransportCloseRequests += 1;
   }
 
-  bool storeSystemContainerArtifact(const String& sha256, uint64_t bytes, const String& blob, String *failure = nullptr) override
-  {
-    return storeSystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failure);
-  }
-
-  bool storeSystemContainerArtifact(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failure = nullptr) override
-  {
-    systemContainerStoreCalls += 1;
-    lastStoredSystemContainerKind = kind;
-    lastStoredSystemContainerSha256 = sha256;
-    lastStoredSystemContainerBytes = bytes;
-    lastStoredSystemContainerBlob = blob;
-    if (failure)
-    {
-      failure->clear();
-    }
-    return true;
-  }
-
-  bool systemContainerArtifactPresent(const String& sha256, uint64_t bytes) override
-  {
-    return systemContainerArtifactPresent(SystemContainerKind::mothershipTunnelProvider, sha256, bytes);
-  }
-
-  bool systemContainerArtifactPresent(SystemContainerKind kind, const String& sha256, uint64_t bytes) override
-  {
-    systemContainerPresentCalls += 1;
-    return lastStoredSystemContainerKind == kind && lastStoredSystemContainerSha256.equal(sha256) && lastStoredSystemContainerBytes == bytes;
-  }
-
-  bool loadSystemContainerArtifact(const String& sha256, uint64_t bytes, String& blob, String *failure = nullptr) override
-  {
-    return loadSystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failure);
-  }
-
-  bool loadSystemContainerArtifact(SystemContainerKind kind, const String& sha256, uint64_t bytes, String& blob, String *failure = nullptr) override
-  {
-    systemContainerLoadCalls += 1;
-    if (rejectSystemContainerLoad)
-    {
-      blob.clear();
-      if (failure) failure->assign("system artifact verification failed"_ctv);
-      return false;
-    }
-    if (systemContainerArtifactPresent(kind, sha256, bytes) == false)
-    {
-      blob.clear();
-      if (failure)
-      {
-        failure->assign("tunnel provider artifact missing from system store"_ctv);
-      }
-      return false;
-    }
-
-    blob = lastStoredSystemContainerBlob;
-    if (failure)
-    {
-      failure->clear();
-    }
-    return true;
-  }
-
-  bool startMothershipTunnelProviderRuntime(const MothershipTunnelProviderSpec& spec, const MothershipTunnelGatewayAuth& gatewayAuth, uint128_t& containerUUID, String *failure = nullptr) override
-  {
-    mothershipTunnelRuntimeStartCalls += 1;
-    lastMothershipTunnelProviderSpec = spec;
-    lastMothershipTunnelProviderGatewayAuth = gatewayAuth;
-    if (mothershipTunnelRuntimeStartSucceeds == false)
-    {
-      containerUUID = 0;
-      if (failure)
-      {
-        failure->assign("injected tunnel runtime launch failure"_ctv);
-      }
-      return false;
-    }
-
-    containerUUID = nextMothershipTunnelProviderContainerUUID;
-    if (failure)
-    {
-      failure->clear();
-    }
-    return true;
-  }
-
-  void stopMothershipTunnelProviderRuntime(uint128_t containerUUID) override
-  {
-    mothershipTunnelRuntimeStopCalls += 1;
-    lastStoppedMothershipTunnelProviderContainerUUID = containerUUID;
-  }
-
   void transitionToNewBundle(void) override
   {
     transitionToNewBundleCalls += 1;
@@ -536,11 +426,6 @@ public:
   void queueBrainDeploymentReplicationForTest(const String& serializedPlan, const String& containerBlob)
   {
     queueBrainDeploymentReplication(serializedPlan, containerBlob);
-  }
-
-  void queueBrainSystemContainerArtifactReplicationForTest(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob)
-  {
-    queueBrainSystemContainerArtifactReplication(kind, sha256, bytes, blob);
   }
 
   bool selfElectAsMasterForTest(const char *reason)
@@ -4724,8 +4609,6 @@ static void testContainerStoreRootIsHonoured(TestSuite& suite)
   ScopedContainerStoreRoot roots(String(app.c_str()), String(system.c_str()));
 
   suite.expect(pathIsWithin(ContainerStore::pathForContainerImage(62'040), app), "store_root_app_artifact_path_follows_root");
-  suite.expect(pathIsWithin(ContainerStore::systemPathForArtifact(String(std::string(64, 'a').c_str())), system),
-               "store_root_system_artifact_path_follows_root");
 
   // Spin: a Mothership spinApplication stages its artifact in the root.
   {
@@ -8462,145 +8345,6 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
   suite.expect(unchanged, "reconcile_state_wide_metrics_rejects_truncated_payload_without_mutation");
 }
 
-static void testPreStagedSystemArtifactReplication(TestSuite& suite)
-{
-  TestBrain brain;
-  BrainView follower;
-  follower.connected = true;
-  follower.version = ProdigyBinaryVersion;
-  follower.weConnectToIt = true;
-  follower.isFixedFile = true;
-  follower.fslot = 18;
-  brain.brains.insert(&follower);
-  const String digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-  const String stored = "verified-prestaged-artifact"_ctv;
-  const String untrusted = "malformed-caller-blob"_ctv;
-  String failure = {};
-  const auto kind = SystemContainerKind::mothershipTunnelProvider;
-  brain.storeSystemContainerArtifact(kind, digest, stored.size(), stored, &failure);
-  const uint32_t storesBefore = brain.systemContainerStoreCalls;
-  const uint32_t loadsBefore = brain.systemContainerLoadCalls;
-  const bool applied = brain.applySystemContainerArtifact(kind, digest, stored.size(), untrusted, true, &failure);
-  bool exactFrame = false;
-  forEachMessageInBuffer(follower.wBuffer, [&](Message *message) {
-    if (BrainTopic(message->topic) != BrainTopic::replicateSystemContainerArtifact) return;
-    uint8_t *args = message->args;
-    uint8_t rawKind = 0;
-    String queuedDigest = {}, queuedBlob = {};
-    uint64_t bytes = 0;
-    Message::extractArg<ArgumentNature::fixed>(args, rawKind);
-    Message::extractToStringView(args, queuedDigest);
-    Message::extractArg<ArgumentNature::fixed>(args, bytes);
-    Message::extractToStringView(args, queuedBlob);
-    exactFrame = rawKind == uint8_t(kind) && queuedDigest.equal(digest) && bytes == stored.size() && queuedBlob.equal(stored);
-  });
-  suite.expect(applied && exactFrame && brain.systemContainerStoreCalls == storesBefore &&
-                   brain.systemContainerLoadCalls == loadsBefore + 1,
-               "prestaged_system_artifact_replicates_verified_stored_bytes");
-  follower.wBuffer.clear();
-  brain.rejectSystemContainerLoad = true;
-  suite.expect(!brain.applySystemContainerArtifact(kind, digest, stored.size(), untrusted, true, &failure) &&
-                   follower.wBuffer.size() == 0,
-               "prestaged_system_artifact_failed_verification_does_not_replicate");
-  brain.rejectSystemContainerLoad = false;
-  const uint32_t noEchoLoads = brain.systemContainerLoadCalls;
-  suite.expect(brain.applySystemContainerArtifact(kind, digest, stored.size(), untrusted, false, &failure) &&
-                   follower.wBuffer.size() == 0 && brain.systemContainerLoadCalls == noEchoLoads,
-               "prestaged_system_artifact_replication_disabled_does_not_echo");
-}
-
-static void testSystemContainerArtifactKindAwareIO(TestSuite& suite)
-{
-  TestBrain brain;
-  const String digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-  const String blob = "mothership-tunnel-provider-artifact"_ctv;
-  String loaded = {};
-  String failure = {};
-  const uint64_t bytes = blob.size();
-  suite.expect(brain.applySystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, digest, bytes, blob, false, &failure) &&
-                   brain.systemContainerArtifactPresent(SystemContainerKind::mothershipTunnelProvider, digest, bytes) &&
-                   brain.loadSystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, digest, bytes, loaded, &failure) &&
-                   loaded.equals(blob),
-               "brain_system_artifact_io_binds_tunnel_provider_kind");
-  suite.expect(brain.systemContainerArtifactPresent(digest, bytes),
-               "brain_system_artifact_io_preserves_tunnel_provider_overload");
-  suite.expect(brain.applySystemContainerArtifact(SystemContainerKind::none, digest, bytes, blob, false, &failure) == false &&
-                   failure.equal("invalid system container artifact kind"_ctv),
-               "brain_system_artifact_apply_rejects_untyped_kind");
-  // Kind 2 carried the retired cross-cluster MASQUE gateway and is never reused.
-  suite.expect(brain.applySystemContainerArtifact(SystemContainerKind(2), digest, bytes, blob, false, &failure) == false &&
-                   failure.equal("invalid system container artifact kind"_ctv),
-               "brain_system_artifact_apply_rejects_retired_gateway_kind");
-}
-
-static void testSystemContainerArtifactReplicationQueuesTypedBlob(TestSuite& suite)
-{
-  TestBrain brain;
-  BrainView follower;
-  follower.connected = true;
-  follower.version = ProdigyBinaryVersion;
-  follower.weConnectToIt = true;
-  follower.isFixedFile = true;
-  follower.fslot = 18;
-  brain.brains.insert(&follower);
-
-  String blob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-  blob.append("payload"_ctv);
-  const String sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-
-  brain.queueBrainSystemContainerArtifactReplicationForTest(SystemContainerKind::mothershipTunnelProvider, sha256, blob.size(), blob);
-
-  bool sawArtifact = false;
-  forEachMessageInBuffer(follower.wBuffer, [&](Message *message) {
-    if (BrainTopic(message->topic) != BrainTopic::replicateSystemContainerArtifact)
-    {
-      return;
-    }
-
-    uint8_t *args = message->args;
-    uint8_t rawKind = 0;
-    String queuedSha256;
-    uint64_t bytes = 0;
-    String queuedBlob;
-    Message::extractArg<ArgumentNature::fixed>(args, rawKind);
-    Message::extractToStringView(args, queuedSha256);
-    Message::extractArg<ArgumentNature::fixed>(args, bytes);
-    Message::extractToStringView(args, queuedBlob);
-
-    sawArtifact = rawKind == uint8_t(SystemContainerKind::mothershipTunnelProvider) &&
-                  queuedSha256.equal(sha256) && bytes == blob.size() && queuedBlob.equal(blob);
-  });
-
-  suite.expect(sawArtifact, "system_container_artifact_replication_queues_typed_blob");
-
-  String legacyFrame = {};
-  Message::construct(legacyFrame, BrainTopic::replicateSystemContainerArtifact, sha256, uint64_t(blob.size()), blob);
-  Message *legacyMessage = reinterpret_cast<Message *>(legacyFrame.data());
-  suite.expect(ProdigyIngressValidation::validateBrainPayload(
-                   legacyMessage->topic, legacyMessage->args, legacyMessage->terminal()) == false,
-               "system_container_artifact_replication_rejects_legacy_untyped_frame");
-
-  String invalidKindFrame = {};
-  Message::construct(invalidKindFrame, BrainTopic::replicateSystemContainerArtifact, uint8_t(SystemContainerKind::none), sha256, uint64_t(blob.size()), blob);
-  Message *invalidKindMessage = reinterpret_cast<Message *>(invalidKindFrame.data());
-  suite.expect(ProdigyIngressValidation::validateBrainPayload(
-                   invalidKindMessage->topic, invalidKindMessage->args, invalidKindMessage->terminal()) == false,
-               "system_container_artifact_replication_rejects_invalid_kind_frame");
-
-  // Kind 2 carried the retired cross-cluster MASQUE gateway artifact.
-  String retiredKindFrame = {};
-  Message::construct(retiredKindFrame, BrainTopic::replicateSystemContainerArtifact, uint8_t(2), sha256, uint64_t(blob.size()), blob);
-  Message *retiredKindMessage = reinterpret_cast<Message *>(retiredKindFrame.data());
-  suite.expect(ProdigyIngressValidation::validateBrainPayload(
-                   retiredKindMessage->topic, retiredKindMessage->args, retiredKindMessage->terminal()) == false,
-               "system_container_artifact_replication_rejects_retired_gateway_kind_frame");
-
-  follower.wBuffer.clear();
-  follower.version = 0;
-  brain.queueBrainSystemContainerArtifactReplicationForTest(SystemContainerKind::mothershipTunnelProvider, sha256, blob.size(), blob);
-  suite.expect(follower.wBuffer.size() == 0, "system_container_artifact_replication_skips_old_peer");
-}
-
 // Topic values that carried the retired multi-cluster protocols (cluster
 // pairs, COUSIN sessions/routes/permissions, MASQUE gateways, private BGP
 // secrets, cross-cluster path faults, app6 Truth receipts and global
@@ -8637,656 +8381,31 @@ static void testRetiredMultiClusterTopicsRejectedAtIngress(TestSuite& suite)
   suite.expect(containerRejected, "ingress_rejects_retired_multi_cluster_container_topics");
 }
 
-static MothershipConnectivity makeTunnelRuntimeConnectivityConfig(void)
+// The Mothership tunnel provider left. Its configuration topic (Mothership
+// 27) and system-container artifact replication topic (Brain 25) stay
+// reserved; every ingress boundary rejects them, empty or with a payload.
+static void testRetiredTunnelProviderTopicsRejectedAtIngress(TestSuite& suite)
 {
-  MothershipConnectivity config = {};
-  config.kind = MothershipConnectivityKind::tunnelProvider;
-  config.tunnelProvider.artifactSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-  config.tunnelProvider.artifactBytes = 512;
-  config.tunnelProvider.dialEndpoint = "control.example.net:443"_ctv;
-  config.tunnelProvider.egress.address4 = 0x01010101;
-  config.tunnelProvider.egress.port = 443;
-  return config;
-}
-
-static MothershipTunnelGatewayAuth makeTunnelGatewayAuth(void)
-{
-  MothershipTunnelGatewayClientAuth clientAuth = {};
-  MothershipTunnelGatewayAuth auth = {};
-  String failure = {};
-  (void)mothershipGenerateTunnelGatewayAuth(clientAuth, auth, &failure);
-  return auth;
-}
-
-static MothershipTunnelProviderDesiredState makeTunnelProviderDesiredState(const MothershipConnectivity& config, const MothershipTunnelGatewayAuth& auth)
-{
-  MothershipTunnelProviderDesiredState desired = {};
-  desired.connectivity = config;
-  desired.gatewayAuth = auth;
-  return desired;
-}
-
-static MothershipTunnelProviderConfigureRequest makeTunnelProviderConfigureRequest(const MothershipConnectivity& config, const MothershipTunnelGatewayAuth& auth, const String& blob)
-{
-  MothershipTunnelProviderConfigureRequest request = {};
-  request.desired = makeTunnelProviderDesiredState(config, auth);
-  request.artifactBlob = blob;
-  return request;
-}
-
-static void testMothershipTunnelProviderRuntimeSpecIsStrict(TestSuite& suite)
-{
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  String failure = {};
-  suite.expect(mothershipConnectivityRuntimeConfigValid(config, &failure), "mothership_tunnel_runtime_spec_valid");
-  config.tunnelProvider.egress.port = 0;
-  suite.expect(mothershipConnectivityRuntimeConfigValid(config, &failure) == false && failure.equal("mothership tunnel-provider egress endpoint invalid"_ctv), "mothership_tunnel_runtime_spec_rejects_empty_egress");
-}
-
-static void testMothershipTunnelProviderConfigureAppliesAtomicallyAndReplicates(TestSuite& suite)
-{
-  TestBrain brain;
-  Mothership mothership;
-  BrainView follower;
-  String blob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-  blob.append("payload"_ctv);
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  String artifactSha256 = {};
-  suite.require(prodigyComputeSHA256Hex(blob, artifactSha256), "mothership_tunnel_provider_configure_blob_sha");
-  config.tunnelProvider.artifactSha256 = artifactSha256;
-  config.tunnelProvider.artifactBytes = blob.size();
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  suite.require(auth.configured(), "mothership_tunnel_provider_configure_auth_fixture_configured");
-  brain.weAreMaster = true;
-  brain.nBrains = 2;
-  brain.brainConfig.clusterUUID = 0x7707;
-  follower.registrationFresh = true;
-  follower.uuid = 0x7708;
-  follower.boottimens = 7708;
-  follower.connected = true;
-  follower.version = ProdigyBinaryVersion;
-  follower.weConnectToIt = true;
-  follower.isFixedFile = true;
-  follower.fslot = 18;
-  brain.brains.insert(&follower);
-
-  MothershipTunnelProviderConfigureRequest request = makeTunnelProviderConfigureRequest(config, auth, blob);
-  String serialized = {};
-  BitseryEngine::serialize(serialized, request);
-
-  String messageBuffer;
-  Message *message = buildMothershipMessage(messageBuffer, MothershipTopic::configureMothershipTunnelProvider, serialized);
-  brain.mothershipHandler(&mothership, message);
-
-  suite.expect(brain.systemContainerStoreCalls == 1, "mothership_tunnel_provider_configure_stores_artifact_once");
-  suite.expect(brain.lastStoredSystemContainerSha256.equal(config.tunnelProvider.artifactSha256), "mothership_tunnel_provider_configure_stores_sha256");
-  suite.expect(brain.lastStoredSystemContainerBytes == blob.size(), "mothership_tunnel_provider_configure_stores_bytes");
-  suite.expect(brain.lastStoredSystemContainerBlob.equal(blob), "mothership_tunnel_provider_configure_stores_blob");
-  suite.expect(equalSerializedObjects(brain.mothershipConnectivity, config), "mothership_tunnel_provider_configure_applies_runtime_config");
-  suite.expect(equalSerializedObjects(brain.mothershipTunnelGatewayAuth, auth), "mothership_tunnel_provider_configure_applies_gateway_auth");
-  suite.expect(brain.persistCalls == 1, "mothership_tunnel_provider_configure_persists_master_snapshot");
-
-  Message *responseMessage = reinterpret_cast<Message *>(mothership.wBuffer.data());
-  String serializedResponse = {};
-  uint8_t *responseArgs = responseMessage->args;
-  Message::extractToStringView(responseArgs, serializedResponse);
-  MothershipResponse response = {};
-  suite.expect(MothershipTopic(responseMessage->topic) == MothershipTopic::configureMothershipTunnelProvider, "mothership_tunnel_provider_configure_response_topic");
-  suite.expect(BitseryEngine::deserializeSafe(serializedResponse, response) && response.success, "mothership_tunnel_provider_configure_response_success");
-
-  TestBrain malformedAuthBrain;
-  malformedAuthBrain.brainConfig.clusterUUID = 0x7707;
-  MothershipTunnelProviderDesiredState malformedDesired = makeTunnelProviderDesiredState(config, auth);
-  malformedDesired.gatewayAuth.serverKeyPem.assign("not-a-key"_ctv);
-  String malformedAuthFailure = {};
-  suite.expect(malformedAuthBrain.applyMothershipTunnelProviderDesiredState(malformedDesired, false, &malformedAuthFailure) == false && malformedAuthFailure.equal("mothership tunnel gateway auth certificate material invalid"_ctv), "mothership_tunnel_provider_rejects_malformed_material");
-  suite.expect(malformedAuthBrain.persistCalls == 0, "mothership_tunnel_provider_rejects_malformed_before_persist");
-
-  bool sawArtifact = false;
-  bool sawMasterAuthority = false;
-  forEachMessageInBuffer(follower.wBuffer, [&](Message *queued) {
-    uint8_t *args = queued->args;
-    if (BrainTopic(queued->topic) == BrainTopic::replicateSystemContainerArtifact)
+  static_assert(uint16_t(MothershipTopic::reserved27) == 27);
+  static_assert(uint16_t(BrainTopic::reserved25) == 25);
+  const String payload = "retired"_ctv;
+  auto rejected = [&](auto topic, auto&& validate) {
+    String empty = {}, withPayload = {}, artifactShaped = {};
+    Message::construct(empty, topic);
+    Message::construct(withPayload, topic, uint128_t(0x5100), payload);
+    Message::construct(artifactShaped, topic, uint8_t(1), String("sha"_ctv), uint64_t(payload.size()), payload);
+    bool refused = true;
+    for (String *frame : {&empty, &withPayload, &artifactShaped})
     {
-      uint8_t rawKind = 0;
-      String queuedSha256 = {};
-      uint64_t queuedBytes = 0;
-      String queuedBlob = {};
-      Message::extractArg<ArgumentNature::fixed>(args, rawKind);
-      Message::extractToStringView(args, queuedSha256);
-      Message::extractArg<ArgumentNature::fixed>(args, queuedBytes);
-      Message::extractToStringView(args, queuedBlob);
-      sawArtifact = rawKind == uint8_t(SystemContainerKind::mothershipTunnelProvider) &&
-                    queuedSha256.equal(config.tunnelProvider.artifactSha256) && queuedBytes == blob.size() && queuedBlob.equal(blob);
-      return;
+      Message *message = reinterpret_cast<Message *>(frame->data());
+      refused = refused && !validate(message->topic, message->args, message->terminal());
     }
-    if (BrainTopic(queued->topic) == BrainTopic::replicateMasterAuthorityState)
-    {
-      String replicatedSerialized = {};
-      Message::extractToStringView(args, replicatedSerialized);
-      ProdigyMasterAuthorityRuntimeState replicated = {};
-      sawMasterAuthority = deserializeMasterAuthorityTransition(replicatedSerialized, replicated) &&
-                           equalSerializedObjects(replicated.mothershipTunnelProviderDesiredState.connectivity, config) &&
-                           equalSerializedObjects(replicated.mothershipTunnelProviderDesiredState.gatewayAuth, auth);
-    }
-  });
-  suite.expect(sawArtifact, "mothership_tunnel_provider_configure_replicates_artifact");
-  suite.expect(sawMasterAuthority, "mothership_tunnel_provider_configure_replicates_master_authority_desired_state");
-
-  TestBrain oldPeerBrain;
-  BrainView oldPeer;
-  oldPeer.connected = true;
-  oldPeerBrain.brains.insert(&oldPeer);
-  String oldPeerFailure = {};
-  suite.expect(oldPeerBrain.applyMothershipTunnelProviderConfigureRequest(request, true, &oldPeerFailure) == false && oldPeerFailure.equal("mothership tunnel provider requires current brain peer binary"_ctv), "mothership_tunnel_provider_configure_rejects_old_brain_peer");
-  suite.expect(oldPeerBrain.systemContainerStoreCalls == 0, "mothership_tunnel_provider_configure_rejects_old_peer_before_store");
-}
-
-static bool loadMothershipTunnelProviderArtifactFixture(String& blob, String& failure)
-{
-  blob.clear();
-  failure.clear();
-  const char *path = getenv("PRODIGY_TEST_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT");
-  if (path == nullptr || path[0] == '\0')
-  {
-    path = PRODIGY_TEST_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT;
-  }
-  if (path == nullptr || path[0] == '\0')
-  {
-    failure.assign("missing mothership tunnel-provider artifact built by Discombobulator"_ctv);
-    return false;
-  }
-  Filesystem::openReadAtClose(-1, String(path), blob);
-  if (blob.size() == 0)
-  {
-    failure.snprintf<"failed to read mothership tunnel-provider artifact fixture {}"_ctv>(String(path));
-    return false;
-  }
-  String header = {};
-  String headerText = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-  if (blob.size() <= headerText.size())
-  {
-    failure.assign("truncated mothership tunnel-provider artifact fixture"_ctv);
-    return false;
-  }
-  header.assign(blob.substr(0, headerText.size(), Copy::yes));
-  if (prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, &failure) == false)
-  {
-    return false;
-  }
-  return true;
-}
-
-static void testMothershipTunnelProviderReconcileBackfillsDesiredStateAndArtifact(TestSuite& suite)
-{
-  ScopedAsyncMothershipRing scopedRing = {};
-  auto pumpUntil = [&](auto&& ready, const char *name) {
-    for (uint32_t attempt = 0; attempt < 200 && !ready(); ++attempt) scopedRing.runFor(10);
-    suite.expect(ready(), name);
+    return refused;
   };
-  TestBrain brain;
-  BrainView peer;
-  peer.connected = true;
-  peer.version = ProdigyBinaryVersion;
-  peer.weConnectToIt = true;
-  peer.isFixedFile = true;
-  peer.fslot = 18;
-  peer.pendingSend = true; // Preserve the async artifact completion in the fixture outbox.
-  peer.uuid = uint128_t(0x7708);
-  brain.brains.insert(&peer);
-  brain.weAreMaster = true;
-  brain.brainConfig.clusterUUID = 0x7707;
-
-  String blob = {};
-  String failure = {};
-  const bool fixtureLoaded = loadMothershipTunnelProviderArtifactFixture(blob, failure);
-  suite.require(fixtureLoaded, "mothership_tunnel_provider_reconcile_loads_real_discombobulator_fixture");
-  if (fixtureLoaded == false)
-  {
-    dprintf(STDERR_FILENO, "mothership_tunnel_provider_reconcile fixture failure: %s\n", failure.c_str());
-    brain.brains.erase(&peer);
-    return;
-  }
-
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  String artifactSha256 = {};
-  suite.require(prodigyComputeSHA256Hex(blob, artifactSha256), "mothership_tunnel_provider_reconcile_blob_sha");
-  config.tunnelProvider.artifactSha256 = artifactSha256;
-  config.tunnelProvider.artifactBytes = blob.size();
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  suite.require(auth.configured(), "mothership_tunnel_provider_reconcile_auth_fixture_configured");
-
-  ScopedTempDir freshSystemStore = {};
-  suite.require(freshSystemStore.valid(), "mothership_tunnel_provider_reconcile_creates_fresh_system_store_fixture");
-  if (freshSystemStore.valid())
-  {
-    std::filesystem::path rootPath = freshSystemStore.path / "fresh" / "nested" / "system-store";
-    String freshStoreRoot = {};
-    freshStoreRoot.assign(rootPath.c_str());
-    ScopedContainerStoreRoot freshRoots(ContainerStoreRoot::app(), freshStoreRoot);
-    String freshStoreFailure = {};
-    suite.expect(ContainerStore::systemStore(artifactSha256, blob.size(), blob, &freshStoreFailure),
-                 "mothership_tunnel_provider_reconcile_stores_real_fixture_in_fresh_nested_store");
-    String freshLoadedBlob = {};
-    suite.expect(ContainerStore::systemLoadVerified(artifactSha256, blob.size(), freshLoadedBlob, &freshStoreFailure) &&
-                     freshLoadedBlob.equal(blob),
-                 "mothership_tunnel_provider_reconcile_loads_real_fixture_from_fresh_nested_store");
-  }
-
-  String storeFailure = {};
-  const bool stored = ContainerStore::systemStore(artifactSha256, blob.size(), blob, &storeFailure);
-  suite.require(stored, "mothership_tunnel_provider_reconcile_stores_real_fixture");
-  if (stored == false)
-  {
-    dprintf(STDERR_FILENO, "mothership_tunnel_provider_reconcile store failure: %s\n", storeFailure.c_str());
-  }
-  MothershipTunnelProviderDesiredState desired = makeTunnelProviderDesiredState(config, auth);
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(desired, false, &failure),
-                "mothership_tunnel_provider_reconcile_configure");
-
-  BrainReconcileStateRequest request = {};
-  String serializedRequest = {};
-  BitseryEngine::serialize(serializedRequest, request);
-  String messageBuffer;
-  Message *message = buildBrainMessage(messageBuffer, BrainTopic::reconcileState, serializedRequest);
-  brain.brainHandler(&peer, message);
-  auto hasQueuedTopic = [&](BrainTopic topic) {
-    bool found = false;
-    forEachMessageInBuffer(peer.wBuffer, [&](Message *queued) { found = found || BrainTopic(queued->topic) == topic; });
-    return found;
-  };
-  pumpUntil([&] { return hasQueuedTopic(BrainTopic::replicateSystemContainerArtifact); },
-            "mothership_tunnel_provider_reconcile_waits_for_artifact_publication");
-  suite.require(brain.artifactIO != nullptr && quiesceArtifactIOForTest(brain.artifactIO.get()),
-                "mothership_tunnel_provider_reconcile_waits_for_artifact_completion");
-
-  bool sawArtifact = false;
-  bool sawMasterAuthority = false;
-  int artifactIndex = -1;
-  int masterAuthorityIndex = -1;
-  int index = 0;
-  forEachMessageInBuffer(peer.wBuffer, [&](Message *queued) {
-    uint8_t *args = queued->args;
-    if (BrainTopic(queued->topic) == BrainTopic::replicateSystemContainerArtifact)
-    {
-      uint8_t rawKind = 0;
-      String queuedSha256 = {};
-      uint64_t queuedBytes = 0;
-      String queuedBlob = {};
-      Message::extractArg<ArgumentNature::fixed>(args, rawKind);
-      Message::extractToStringView(args, queuedSha256);
-      Message::extractArg<ArgumentNature::fixed>(args, queuedBytes);
-      Message::extractToStringView(args, queuedBlob);
-      sawArtifact = rawKind == uint8_t(SystemContainerKind::mothershipTunnelProvider) &&
-                    queuedSha256.equal(config.tunnelProvider.artifactSha256) && queuedBytes == blob.size() && queuedBlob.equal(blob);
-      artifactIndex = index;
-    }
-    else if (BrainTopic(queued->topic) == BrainTopic::replicateMasterAuthorityState)
-    {
-      String serializedState = {};
-      ProdigyMasterAuthorityRuntimeState state = {};
-      Message::extractToStringView(args, serializedState);
-      sawMasterAuthority = deserializeMasterAuthorityTransition(serializedState, state) &&
-                           equalSerializedObjects(state.mothershipTunnelProviderDesiredState.connectivity, config) &&
-                           equalSerializedObjects(state.mothershipTunnelProviderDesiredState.gatewayAuth, auth);
-      masterAuthorityIndex = index;
-    }
-    index += 1;
-  });
-  suite.expect(sawArtifact, "mothership_tunnel_provider_reconcile_sends_missing_artifact");
-  suite.expect(sawMasterAuthority, "mothership_tunnel_provider_reconcile_sends_master_authority_state");
-  // Artifact loading is asynchronous. The authority state is delivered first;
-  // the receiver remains in awaitingMaterial until this later verified blob arrives.
-  suite.expect(artifactIndex >= 0 && masterAuthorityIndex >= 0 && masterAuthorityIndex < artifactIndex,
-               "mothership_tunnel_provider_reconcile_sends_state_before_async_artifact");
-
-  peer.wBuffer.clear();
-  SystemContainerArtifactRef ref = {};
-  ref.sha256 = config.tunnelProvider.artifactSha256;
-  ref.bytes = config.tunnelProvider.artifactBytes;
-  request.systemArtifact = ref;
-  serializedRequest.clear();
-  messageBuffer.clear();
-  BitseryEngine::serialize(serializedRequest, request);
-  message = buildBrainMessage(messageBuffer, BrainTopic::reconcileState, serializedRequest);
-  brain.brainHandler(&peer, message);
-
-  sawArtifact = false;
-  sawMasterAuthority = false;
-  forEachMessageInBuffer(peer.wBuffer, [&](Message *queued) {
-    if (BrainTopic(queued->topic) == BrainTopic::replicateSystemContainerArtifact)
-    {
-      sawArtifact = true;
-    }
-    else if (BrainTopic(queued->topic) == BrainTopic::replicateMasterAuthorityState)
-    {
-      sawMasterAuthority = true;
-    }
-  });
-  suite.expect(sawArtifact == false, "mothership_tunnel_provider_reconcile_skips_present_artifact");
-  suite.expect(sawMasterAuthority, "mothership_tunnel_provider_reconcile_still_sends_master_authority_state");
-
-  if (brain.artifactIO)
-  {
-    brain.artifactIO.reset();
-  }
-  String storedPath = ContainerStore::systemPathForArtifact(artifactSha256);
-  unlink(storedPath.c_str());
-  brain.brains.erase(&peer);
-}
-
-static void testMothershipTunnelGatewayClientCertificateAdmission(TestSuite& suite)
-{
-  MothershipTunnelGatewayClientAuth clientAuth = {};
-  MothershipTunnelGatewayAuth auth = {};
-  MothershipTunnelGatewayTLSContext context = {};
-  String failure = {};
-  suite.require(mothershipGenerateTunnelGatewayAuth(clientAuth, auth, &failure), "mothership_tunnel_gateway_admission_fixture_generated");
-  suite.require(context.configure(auth, &failure), "mothership_tunnel_gateway_admission_context_configured");
-  MothershipTunnelX509Ptr clientCert(VaultPem::x509FromPem(clientAuth.clientCertPem), X509_free);
-  MothershipTunnelX509Ptr serverCert(VaultPem::x509FromPem(auth.serverCertPem), X509_free);
-  suite.expect(context.authorizeClientCertificate(clientCert.get(), &failure), "mothership_tunnel_gateway_admits_authorized_client");
-  suite.expect(failure.size() == 0, "mothership_tunnel_gateway_admit_clears_failure");
-  suite.expect(context.authorizeClientCertificate(nullptr, &failure) == false && failure.equal("mothership tunnel gateway client certificate invalid"_ctv), "mothership_tunnel_gateway_rejects_missing_client_cert");
-  suite.expect(context.authorizeClientCertificate(serverCert.get(), &failure) == false && failure.equal("mothership tunnel gateway client certificate invalid"_ctv), "mothership_tunnel_gateway_rejects_server_cert_as_client");
-}
-
-static void testMothershipTunnelProviderDesiredStateMasterAuthorityReplicationApplies(TestSuite& suite)
-{
-  TestBrain brain;
-  BrainView peer;
-  authorizeMasterPeerForTest(brain, peer, 62, uint128_t(0x6201), 6201);
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  suite.require(auth.configured(), "mothership_tunnel_provider_master_authority_replication_fixture_configured");
-  brain.brainConfig.clusterUUID = 0x7707;
-  MothershipTunnelProviderDesiredState desired = makeTunnelProviderDesiredState(config, auth);
-  ProdigyMasterAuthorityRuntimeState runtimeState = {};
-  runtimeState.generation = 1;
-  runtimeState.mothershipTunnelProviderDesiredState = desired;
-  String serialized = {};
-  serializeMasterAuthorityTransition(serialized, runtimeState, brain.brainConfig);
-
-  String messageBuffer;
-  Message *message = buildBrainMessage(messageBuffer, BrainTopic::replicateMasterAuthorityState, serialized);
-  brain.brainHandler(&peer, message);
-
-  suite.expect(equalSerializedObjects(brain.mothershipConnectivity, config), "mothership_tunnel_provider_master_authority_replication_applies_config");
-  suite.expect(equalSerializedObjects(brain.mothershipTunnelGatewayAuth, auth), "mothership_tunnel_provider_master_authority_replication_applies_auth");
-  suite.expect(brain.masterAuthorityApplyCalls == 1 && brain.persistCalls == 1, "mothership_tunnel_provider_master_authority_replication_persists_master_snapshot");
-
-  TestBrain deniedBrain;
-  MothershipConnectivity denied = makeTunnelRuntimeConnectivityConfig();
-  denied.tunnelProvider.egress.address4 = 0xa9fea9fe;
-  MothershipTunnelProviderDesiredState deniedDesired = makeTunnelProviderDesiredState(denied, auth);
-  ProdigyMasterAuthorityRuntimeState deniedRuntimeState = {};
-  deniedRuntimeState.generation = 1;
-  deniedRuntimeState.mothershipTunnelProviderDesiredState = deniedDesired;
-  suite.expect(deniedBrain.applyReplicatedMasterAuthorityRuntimeState(deniedRuntimeState, false), "mothership_connectivity_rejects_metadata_runtime_egress_master_state_applies");
-  suite.expect(deniedBrain.mothershipConnectivity.kind == MothershipConnectivityKind::ssh, "mothership_connectivity_rejects_metadata_runtime_egress_clears_local_config");
-  suite.expect(deniedBrain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::awaitingMaterial, "mothership_connectivity_rejects_metadata_runtime_egress_phase");
-  suite.expect(deniedBrain.mothershipTunnelProviderRuntimeState.lastFailure.equal("mothership tunnel-provider egress literal denied"_ctv), "mothership_connectivity_rejects_metadata_runtime_egress_reason");
-}
-
-static void testMothershipTunnelProviderRuntimeStateConfigChanges(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.weAreMaster = true;
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  suite.require(auth.configured(), "mothership_tunnel_runtime_auth_fixture_configured");
-  brain.brainConfig.clusterUUID = 0x7707;
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  String failure = {};
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_initial_apply");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.localContainerUUID == 0, "mothership_tunnel_runtime_not_running_without_launcher");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::awaitingMaterial, "mothership_tunnel_runtime_requires_artifact_phase");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.equal("tunnel provider artifact missing from system store"_ctv), "mothership_tunnel_runtime_requires_artifact");
-
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_repeat_apply");
-  suite.expect(brain.mothershipTunnelRuntimeStopCalls == 0, "mothership_tunnel_runtime_repeat_apply_idempotent");
-
-  config.tunnelProvider.dialEndpoint = "control2.example.net:443"_ctv;
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_spec_changed_apply");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.equal("tunnel provider artifact missing from system store"_ctv), "mothership_tunnel_runtime_spec_change_rechecks_store");
-
-  config.tunnelProvider.artifactSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"_ctv;
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_artifact_changed_apply");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.equal("tunnel provider artifact missing from system store"_ctv), "mothership_tunnel_runtime_artifact_change_rechecks_store");
-}
-
-static void testMothershipTunnelProviderRuntimeStateRequiresActiveMaster(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.mothershipTunnelProviderRuntimeState.localContainerUUID = 123;
-
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  String failure = {};
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_non_master_apply");
-  const auto& state = brain.mothershipTunnelProviderRuntimeState;
-  suite.expect(state.localContainerUUID == 0, "mothership_tunnel_runtime_non_master_stopped");
-  suite.expect(state.phase == TunnelProviderPhase::disabled, "mothership_tunnel_runtime_non_master_phase");
-  suite.expect(state.lastFailure.equal("not active master"_ctv), "mothership_tunnel_runtime_non_master_failure");
-  suite.expect(brain.mothershipTunnelRuntimeStopCalls == 1 && brain.lastStoppedMothershipTunnelProviderContainerUUID == 123, "mothership_tunnel_runtime_non_master_stops_local_instance");
-
-  TestBrain relinquishingBrain;
-  relinquishingBrain.weAreMaster = true;
-  suite.require(relinquishingBrain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_relinquish_apply");
-  relinquishingBrain.mothershipTunnelProviderRuntimeState.localContainerUUID = 456;
-  relinquishingBrain.forfeitMasterStatus();
-  const auto& relinquishedState = relinquishingBrain.mothershipTunnelProviderRuntimeState;
-  suite.expect(relinquishedState.localContainerUUID == 0, "mothership_tunnel_runtime_relinquish_stopped");
-  suite.expect(relinquishedState.phase == TunnelProviderPhase::disabled, "mothership_tunnel_runtime_relinquish_phase");
-  suite.expect(relinquishedState.lastFailure.equal("not active master"_ctv), "mothership_tunnel_runtime_relinquish_failure");
-  suite.expect(relinquishingBrain.mothershipTunnelRuntimeStopCalls == 1 && relinquishingBrain.lastStoppedMothershipTunnelProviderContainerUUID == 456, "mothership_tunnel_runtime_relinquish_stops_local_instance");
-}
-
-static void testMothershipTunnelProviderRuntimeLaunchBoundary(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.weAreMaster = true;
-  brain.mothershipTunnelRuntimeStartSucceeds = true;
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  suite.require(auth.configured(), "mothership_tunnel_runtime_launch_auth_fixture_configured");
-  brain.brainConfig.clusterUUID = 0x7707;
-
-  String blob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-  blob.append("payload"_ctv);
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  String artifactSha256 = {};
-  suite.require(prodigyComputeSHA256Hex(blob, artifactSha256), "mothership_tunnel_runtime_launch_blob_sha");
-  config.tunnelProvider.artifactSha256 = artifactSha256;
-  config.tunnelProvider.artifactBytes = blob.size();
-
-  String failure = {};
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_launch_desired_apply");
-  suite.require(brain.applySystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, config.tunnelProvider.artifactSha256, config.tunnelProvider.artifactBytes, blob, false, &failure), "mothership_tunnel_runtime_launch_artifact_apply");
-
-  const auto& state = brain.mothershipTunnelProviderRuntimeState;
-  suite.expect(state.localContainerUUID == brain.nextMothershipTunnelProviderContainerUUID, "mothership_tunnel_runtime_launch_marks_running");
-  suite.expect(state.phase == TunnelProviderPhase::awaitingSession, "mothership_tunnel_runtime_launch_phase");
-  suite.expect(state.lastFailure.equal("waiting for authenticated tunnel session"_ctv), "mothership_tunnel_runtime_launch_waits_for_gateway_session");
-  suite.expect(brain.mothershipTunnelRuntimeStartCalls == 1, "mothership_tunnel_runtime_launch_starts_once");
-  suite.expect(brain.systemContainerLoadCalls == 0, "mothership_tunnel_runtime_launch_does_not_load_artifact_blob");
-  suite.expect(equalSerializedObjects(brain.lastMothershipTunnelProviderGatewayAuth, auth), "mothership_tunnel_runtime_launch_carries_gateway_auth");
-  suite.expect(equalSerializedObjects(brain.lastMothershipTunnelProviderSpec, config.tunnelProvider), "mothership_tunnel_runtime_launch_carries_spec");
-
-  uint32_t presentCallsAfterLaunch = brain.systemContainerPresentCalls;
-  uint32_t loadCallsAfterLaunch = brain.systemContainerLoadCalls;
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_launch_repeat_config_apply");
-  suite.expect(brain.mothershipTunnelRuntimeStartCalls == 1, "mothership_tunnel_runtime_launch_repeat_does_not_restart");
-  suite.expect(brain.systemContainerPresentCalls == presentCallsAfterLaunch && brain.systemContainerLoadCalls == loadCallsAfterLaunch, "mothership_tunnel_runtime_launch_repeat_is_artifact_o1");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.equal("waiting for authenticated tunnel session"_ctv), "mothership_tunnel_runtime_launch_repeat_keeps_pending_health");
-  ClusterStatusReport runningReport = {};
-  suite.require(pullClusterStatusReportForTest(brain, runningReport), "mothership_tunnel_runtime_running_report_deserializes");
-  suite.expect(runningReport.mothershipConnectivity.tunnelProviderPhase == TunnelProviderPhase::awaitingSession, "mothership_tunnel_runtime_running_report_phase");
-  suite.expect(brain.systemContainerPresentCalls == presentCallsAfterLaunch && brain.systemContainerLoadCalls == loadCallsAfterLaunch, "mothership_tunnel_runtime_running_report_is_artifact_o1");
-
-  config.tunnelProvider.dialEndpoint = "control-restarted.example.net:443"_ctv;
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_launch_spec_change_apply");
-  suite.expect(brain.mothershipTunnelRuntimeStopCalls == 1 && brain.lastStoppedMothershipTunnelProviderContainerUUID == brain.nextMothershipTunnelProviderContainerUUID, "mothership_tunnel_runtime_launch_spec_change_stops_old");
-  suite.expect(brain.mothershipTunnelRuntimeStartCalls == 2 && brain.mothershipTunnelProviderRuntimeState.localContainerUUID == brain.nextMothershipTunnelProviderContainerUUID, "mothership_tunnel_runtime_launch_spec_change_restarts");
-
-  MothershipConnectivity sshConfig = {};
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(sshConfig, {}), false, &failure), "mothership_tunnel_runtime_launch_ssh_cutover_apply");
-  suite.expect(brain.mothershipTunnelRuntimeStopCalls == 2, "mothership_tunnel_runtime_launch_ssh_cutover_stops_runtime");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.localContainerUUID == 0, "mothership_tunnel_runtime_launch_ssh_cutover_clears_runtime");
-
-  TestBrain gatewayFailureBrain;
-  gatewayFailureBrain.weAreMaster = true;
-  gatewayFailureBrain.brainConfig.clusterUUID = 0x7707;
-  suite.require(gatewayFailureBrain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_gateway_failure_desired_apply");
-  suite.require(gatewayFailureBrain.applySystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, config.tunnelProvider.artifactSha256, config.tunnelProvider.artifactBytes, blob, false, &failure), "mothership_tunnel_runtime_gateway_failure_artifact_apply");
-  suite.expect(gatewayFailureBrain.mothershipTunnelRuntimeStartCalls == 1, "mothership_tunnel_runtime_gateway_failure_attempts_runtime");
-  suite.expect(gatewayFailureBrain.mothershipTunnelProviderRuntimeState.localContainerUUID == 0 && gatewayFailureBrain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::backoff && gatewayFailureBrain.mothershipTunnelProviderRuntimeState.lastFailure.equal("injected tunnel runtime launch failure"_ctv), "mothership_tunnel_runtime_gateway_failure_stops_runtime");
-}
-
-static void testMothershipTunnelProviderGatewaySessionMarksHealthy(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.weAreMaster = true;
-  brain.mothershipConnectivity.kind = MothershipConnectivityKind::tunnelProvider;
-  brain.mothershipTunnelGatewayAuth = makeTunnelGatewayAuth();
-  brain.mothershipTunnelProviderRuntimeState.localContainerUUID = 123;
-  brain.mothershipTunnelProviderRuntimeState.phase = TunnelProviderPhase::awaitingSession;
-  brain.mothershipTunnelProviderRuntimeState.lastFailure.assign("waiting for gateway session"_ctv);
-
-  brain.noteMothershipTunnelProviderControlSession();
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::healthy, "mothership_tunnel_runtime_gateway_session_marks_healthy");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastHealthyAtMs > 0, "mothership_tunnel_runtime_gateway_session_records_health_time");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.size() == 0, "mothership_tunnel_runtime_gateway_session_clears_failure");
-  brain.mothershipTunnelProviderRuntimeState.lastHealthyAtMs = Time::now<TimeResolution::ms>() - TestBrain::mothershipTunnelProviderSessionHealthTtlMs - 1;
-  brain.reconcileMothershipTunnelProviderRuntimeState();
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.localContainerUUID == 123 && brain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::awaitingSession, "mothership_tunnel_runtime_gateway_session_health_ages_out");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.equal("waiting for authenticated tunnel session"_ctv), "mothership_tunnel_runtime_gateway_session_age_out_waits_for_live_session");
-
-  TestBrain notRunning;
-  notRunning.mothershipConnectivity.kind = MothershipConnectivityKind::tunnelProvider;
-  notRunning.mothershipTunnelProviderRuntimeState.lastFailure.assign("waiting for gateway session"_ctv);
-  notRunning.noteMothershipTunnelProviderControlSession();
-  suite.expect(notRunning.mothershipTunnelProviderRuntimeState.lastFailure.size() > 0, "mothership_tunnel_runtime_session_requires_running_provider");
-}
-
-static void testMothershipTunnelProviderContainerFailureStopsRuntime(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.weAreMaster = true;
-  brain.mothershipTunnelRuntimeStartSucceeds = true;
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  suite.require(auth.configured(), "mothership_tunnel_runtime_failure_auth_fixture_configured");
-  brain.brainConfig.clusterUUID = 0x7707;
-
-  String blob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-  blob.append("payload"_ctv);
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  String artifactSha256 = {};
-  suite.require(prodigyComputeSHA256Hex(blob, artifactSha256), "mothership_tunnel_runtime_failure_blob_sha");
-  config.tunnelProvider.artifactSha256 = artifactSha256;
-  config.tunnelProvider.artifactBytes = blob.size();
-
-  String failure = {};
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "mothership_tunnel_runtime_failure_desired_apply");
-  suite.require(brain.applySystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, config.tunnelProvider.artifactSha256, config.tunnelProvider.artifactBytes, blob, false, &failure), "mothership_tunnel_runtime_failure_artifact_apply");
-
-  uint128_t providerUUID = brain.mothershipTunnelProviderRuntimeState.localContainerUUID;
-  Machine machine = {};
-  machine.neuron.machine = &machine;
-  String messageBuffer;
-  brain.neuronHandler(
-      &machine.neuron,
-      buildNeuronMessage(messageBuffer, NeuronTopic::containerFailed, providerUUID, int64_t(0), int(125), "startup failed before exec"_ctv, false));
-
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.localContainerUUID == 0, "mothership_tunnel_runtime_failure_stops_runtime");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::backoff, "mothership_tunnel_runtime_failure_enters_backoff");
-  suite.expect(brain.mothershipTunnelProviderRuntimeState.lastFailure.equal("mothership tunnel provider exited: startup failed before exec"_ctv), "mothership_tunnel_runtime_failure_reports_exit");
-  suite.expect(brain.mothershipTunnelRuntimeStopCalls == 1, "mothership_tunnel_runtime_failure_stops_runtime_hook");
-
-  brain.reconcileMothershipTunnelProviderRuntimeState();
-  suite.expect(brain.mothershipTunnelRuntimeStartCalls == 1, "mothership_tunnel_runtime_failure_waits_for_backoff");
-  brain.mothershipTunnelProviderRuntimeState.nextRetryMs = 0;
-  brain.reconcileMothershipTunnelProviderRuntimeState();
-  suite.expect(brain.mothershipTunnelRuntimeStartCalls == 2 && brain.mothershipTunnelProviderRuntimeState.phase == TunnelProviderPhase::awaitingSession, "mothership_tunnel_runtime_failure_retries_after_backoff");
-}
-
-static void testMothershipTunnelProviderStateUploadKillsStaleProvider(TestSuite& suite)
-{
-  TestBrain brain = {};
-  brain.brainConfig.datacenterFragment = 1; // the uploads below report datacenter fragment 1
-  brain.weAreMaster = true;
-  brain.mothershipConnectivity = makeTunnelRuntimeConnectivityConfig();
-  brain.mothershipTunnelProviderRuntimeState.localContainerUUID = 0x77070001;
-
-  Machine machine = {};
-  machine.uuid = uint128_t(0x77070002);
-  machine.fragment = 0x7707;
-  machine.neuron.machine = &machine;
-  machine.neuron.connected = true;
-  machine.neuron.isFixedFile = true;
-  machine.neuron.fslot = 23;
-
-  auto uploadProviderPlan = [&](uint128_t containerUUID, SystemContainerKind kind = SystemContainerKind::mothershipTunnelProvider) {
-    ContainerPlan plan = {};
-    plan.uuid = containerUUID;
-    plan.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
-    plan.system.kind = kind;
-    plan.state = ContainerState::healthy;
-    String serializedPlan = {};
-    BitseryEngine::serialize(serializedPlan, plan);
-
-    String uploadBuffer = {};
-    uint32_t headerOffset = Message::appendHeader(uploadBuffer, NeuronTopic::stateUpload);
-    local_container_subnet6 fragment = {};
-    fragment.dpfx = 1;
-    fragment.mpfx[0] = 0x00;
-    fragment.mpfx[1] = 0x77;
-    fragment.mpfx[2] = 0x07;
-    Message::appendAlignedBuffer<Alignment::one>(uploadBuffer, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
-    Message::appendValue(uploadBuffer, serializedPlan);
-    Message::finish(uploadBuffer, headerOffset);
-    brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(uploadBuffer.data()));
-  };
-
-  uploadProviderPlan(0x77070003);
-
-  uint32_t killFrames = 0;
-  uint128_t killedContainerUUID = 0;
-  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
-    if (NeuronTopic(queued->topic) != NeuronTopic::killContainer)
-    {
-      return;
-    }
-    uint8_t *args = queued->args;
-    Message::extractArg<ArgumentNature::fixed>(args, killedContainerUUID);
-    killFrames += 1;
-  });
-  suite.expect(killFrames == 1 && killedContainerUUID == uint128_t(0x77070003), "mothership_tunnel_state_upload_kills_stale_provider");
-
-  machine.neuron.wBuffer.clear();
-  uploadProviderPlan(0x77070001);
-  killFrames = 0;
-  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
-    if (NeuronTopic(queued->topic) == NeuronTopic::killContainer)
-    {
-      killFrames += 1;
-    }
-  });
-  suite.expect(killFrames == 0, "mothership_tunnel_state_upload_keeps_current_provider");
-  suite.expect(brain.containers.contains(uint128_t(0x77070003)) == false && brain.containers.contains(uint128_t(0x77070001)) == false, "mothership_tunnel_state_upload_skips_app_container_index");
-
-  machine.neuron.wBuffer.clear();
-  uploadProviderPlan(0x77070004, SystemContainerKind::none);
-  killFrames = 0;
-  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
-    if (NeuronTopic(queued->topic) == NeuronTopic::killContainer)
-    {
-      killFrames += 1;
-    }
-  });
-  suite.expect(killFrames == 0, "mothership_tunnel_state_upload_fragment_only_does_not_kill");
-  ContainerPlan fragmentOnlyPlan = {};
-  fragmentOnlyPlan.uuid = 0x77070005;
-  fragmentOnlyPlan.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
-  suite.expect(brain.handleUploadedMothershipTunnelProviderContainer(&machine.neuron, fragmentOnlyPlan) == false, "mothership_tunnel_state_upload_fragment_only_is_not_provider");
+  suite.expect(rejected(MothershipTopic::reserved27, ProdigyIngressValidation::validateMothershipPayload),
+               "ingress_rejects_retired_tunnel_provider_configure_topic");
+  suite.expect(rejected(BrainTopic::reserved25, ProdigyIngressValidation::validateBrainPayload),
+               "ingress_rejects_retired_system_container_artifact_topic");
 }
 
 static void testClusterReportIncludesMothershipConnectivityStatus(TestSuite& suite)
@@ -9297,20 +8416,7 @@ static void testClusterReportIncludesMothershipConnectivityStatus(TestSuite& sui
   ClusterStatusReport defaultReport = {};
   suite.require(pullClusterStatusReportForTest(brain, defaultReport), "cluster_report_default_mothership_connectivity_deserializes");
   suite.expect(defaultReport.mothershipConnectivity.kind.equal("ssh"_ctv), "cluster_report_default_mothership_connectivity_kind");
-  suite.expect(defaultReport.mothershipConnectivity.lastFailure.size() == 0, "cluster_report_default_mothership_connectivity_tunnel_status_empty");
-
-  MothershipConnectivity config = makeTunnelRuntimeConnectivityConfig();
-  MothershipTunnelGatewayAuth auth = makeTunnelGatewayAuth();
-  String failure = {};
-  suite.require(brain.applyMothershipTunnelProviderDesiredState(makeTunnelProviderDesiredState(config, auth), false, &failure), "cluster_report_mothership_connectivity_setup");
-
-  ClusterStatusReport report = {};
-  suite.require(pullClusterStatusReportForTest(brain, report), "cluster_report_mothership_connectivity_deserializes");
-  suite.expect(report.mothershipConnectivity.kind.equal("tunnelProvider"_ctv), "cluster_report_mothership_connectivity_kind");
-  suite.expect(report.mothershipConnectivity.tunnelProviderPhase == TunnelProviderPhase::awaitingMaterial, "cluster_report_mothership_connectivity_phase");
-  suite.expect(
-      report.mothershipConnectivity.lastFailure.equal("tunnel provider artifact missing from system store"_ctv),
-      "cluster_report_mothership_connectivity_missing_artifact_failure");
+  suite.expect(defaultReport.mothershipConnectivity.lastFailure.size() == 0, "cluster_report_default_mothership_connectivity_failure_empty");
 }
 
 static void testClusterReportUsesCurrentInstallAndLocalUpdateAuthority(TestSuite& suite)
@@ -49782,13 +48888,6 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only && strcmp(only, "prestaged-system-artifact") == 0)
-  {
-    TestSuite suite;
-    testPreStagedSystemArtifactReplication(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only && strcmp(only, "machine-inventory-topology-reconciliation") == 0)
   {
     TestSuite suite;
@@ -49977,7 +49076,6 @@ int main(void)
     testBrainHandlerReplicationPaths(suite);
     testReconcileStateReplicatesCredentialAndTlsState(suite);
     testReconcileStateReplicatesWideMetricsSnapshot(suite);
-    testMothershipTunnelProviderReconcileBackfillsDesiredStateAndArtifact(suite);
     testMothershipConfigureAppliesClusterUUID(suite);
     testMothershipConfigureRetriesPersistenceBackpressure(suite);
     testMothershipConfigureOwnsMachineConfigsForManagedSchemas(suite);
@@ -50824,21 +49922,8 @@ int main(void)
   testBrainHandlerReplicationPaths(suite);
   testReconcileStateReplicatesCredentialAndTlsState(suite);
   testReconcileStateReplicatesWideMetricsSnapshot(suite);
-  testPreStagedSystemArtifactReplication(suite);
-  testSystemContainerArtifactKindAwareIO(suite);
-  testSystemContainerArtifactReplicationQueuesTypedBlob(suite);
   testRetiredMultiClusterTopicsRejectedAtIngress(suite);
-  testMothershipTunnelProviderRuntimeSpecIsStrict(suite);
-  testMothershipTunnelProviderConfigureAppliesAtomicallyAndReplicates(suite);
-  testMothershipTunnelProviderReconcileBackfillsDesiredStateAndArtifact(suite);
-  testMothershipTunnelGatewayClientCertificateAdmission(suite);
-  testMothershipTunnelProviderDesiredStateMasterAuthorityReplicationApplies(suite);
-  testMothershipTunnelProviderRuntimeStateConfigChanges(suite);
-  testMothershipTunnelProviderRuntimeStateRequiresActiveMaster(suite);
-  testMothershipTunnelProviderRuntimeLaunchBoundary(suite);
-  testMothershipTunnelProviderGatewaySessionMarksHealthy(suite);
-  testMothershipTunnelProviderContainerFailureStopsRuntime(suite);
-  testMothershipTunnelProviderStateUploadKillsStaleProvider(suite);
+  testRetiredTunnelProviderTopicsRejectedAtIngress(suite);
   testClusterReportIncludesMothershipConnectivityStatus(suite);
   testClusterReportUsesCurrentInstallAndLocalUpdateAuthority(suite);
   testDeploymentReplicationBackpressureRejectsOversizedPeer(suite);

@@ -1109,28 +1109,6 @@ static void testContainerPeerRuntimeSyncPopulatesAndClearsWormholeEgressBindings
   peerProgram.close();
 }
 
-static void testSystemEgressPolicyConstrainsIPv4(TestSuite& suite)
-{
-  OverlayTestNeuron neuron = {};
-  NeuronBase *previousNeuron = thisNeuron;
-  thisNeuron = &neuron;
-  neuron.private4 = IPAddress("10.8.0.44", false);
-  neuron.eth.mtu = 9040;
-
-  Container container = {};
-  container.plan.system.kind = SystemContainerKind::mothershipTunnelProvider;
-  container.plan.system.egress.address4 = 0x5db8d822u;
-  container.plan.system.egress.port = 443;
-  container.plan.fragment = 0x4e;
-
-  container_network_policy policy = {};
-  suite.expect(container.buildContainerNetworkPolicy(policy), "system_egress_policy_builds");
-  suite.expect(policy.mode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST, "system_egress_policy_constrains_egress");
-  suite.expect(policy.requiresPublic4 == 1, "system_egress_policy_requires_ipv4");
-
-  thisNeuron = previousNeuron;
-}
-
 static void testContainerNetworkPolicySeparatesWormholePrivateAndPublicBudgets(TestSuite& suite)
 {
   OverlayTestNeuron neuron = {};
@@ -3113,7 +3091,6 @@ static int runOverlaySyncUnit(void)
     testAdoptedHostIngressOverlaySync(suite);
   testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntries(suite);
   testContainerPeerRuntimeSyncPopulatesAndClearsWormholeEgressBindings(suite);
-  testSystemEgressPolicyConstrainsIPv4(suite);
   testContainerNetworkPolicySeparatesWormholePrivateAndPublicBudgets(suite);
   testContainerNetworkPolicyKeepsPrivateAndPublicStandardUnderlayBudgetsDistinct(suite);
   testContainerPeerEgressRouterLoadsAfterWormholeSourceRewrite(suite);

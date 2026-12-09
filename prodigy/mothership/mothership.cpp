@@ -64,8 +64,6 @@
 #include <prodigy/mothership/mothership.ssh.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/mothership/mothership.gcp.managed.template.plan.h>
-#include <prodigy/mothership/mothership.tunnel.auth.h>
-#include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/mothership/mothership.pricing.command.helpers.h>
 #include <prodigy/mothership/mothership.pricing.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
@@ -231,46 +229,6 @@ static bool parseCIDRPrefix(const char *text, IPPrefix& prefix)
   }
 
   return false;
-}
-
-static bool mothershipParseEndpointHostPort(const String& endpoint, String& host, uint16_t& port, String *failure = nullptr)
-{
-  host.clear();
-  port = 0;
-
-  auto fail = [&](auto&& text) -> bool {
-    if (failure)
-    {
-      failure->assign(text);
-    }
-    return false;
-  };
-
-  String endpointText = {};
-  endpointText.assign(endpoint);
-  const char *text = endpointText.c_str();
-  const char *colon = std::strrchr(text, ':');
-  if (colon == nullptr || colon == text || colon[1] == '\0' || std::strchr(text, ':') != colon)
-  {
-    return fail("endpoint must be host:port"_ctv);
-  }
-  host.append(text, uint32_t(colon - text));
-
-  char *endPort = nullptr;
-  errno = 0;
-  unsigned long parsedPort = std::strtoul(colon + 1, &endPort, 10);
-  if (endPort == colon + 1 || *endPort != '\0' || errno != 0 || parsedPort == 0 || parsedPort > UINT16_MAX)
-  {
-    host.clear();
-    return fail("endpoint port invalid"_ctv);
-  }
-
-  port = uint16_t(parsedPort);
-  if (failure)
-  {
-    failure->clear();
-  }
-  return true;
 }
 
 static bool parseExternalAddressTransport(const String& value, ExternalAddressTransport& transport)
@@ -1995,7 +1953,7 @@ static bool parseMothershipClusterMachinesJSON(simdjson::dom::element value, Vec
   return true;
 }
 
-static bool parseMothershipConnectivityJSON(simdjson::dom::element value, MothershipConnectivity& connectivity, String& providerContainerBlobPath, const char *context)
+static bool parseMothershipConnectivityJSON(simdjson::dom::element value, MothershipConnectivity& connectivity, const char *context)
 {
   if (value.type() != simdjson::dom::element_type::OBJECT)
   {
@@ -2005,110 +1963,44 @@ static bool parseMothershipConnectivityJSON(simdjson::dom::element value, Mother
 
   MothershipConnectivity parsed = {};
   bool sawKind = false;
-  bool sawTunnelField = false;
-  String egressHost = {};
-  providerContainerBlobPath.clear();
   for (auto field : value.get_object())
   {
     String key = {};
     key.setInvariant(field.key.data(), field.key.size());
-
-    if (key.equal("kind"_ctv))
+    if (key.equal("kind"_ctv) == false)
     {
-      if (field.value.type() != simdjson::dom::element_type::STRING)
-      {
-        basics_log("%s.kind requires string\n", context);
-        return false;
-      }
-
-      String kind = {};
-      kind.setInvariant(field.value.get_c_str());
-      if (kind.equal("ssh"_ctv))
-      {
-        parsed.kind = MothershipConnectivityKind::ssh;
-      }
-      else if (kind.equal("tunnelProvider"_ctv))
-      {
-        parsed.kind = MothershipConnectivityKind::tunnelProvider;
-      }
-      else
-      {
-        basics_log("%s.kind invalid\n", context);
-        return false;
-      }
-      sawKind = true;
+      basics_log("%s invalid field\n", context);
+      return false;
     }
-    else if (key.equal("egressPort"_ctv))
+    if (field.value.type() != simdjson::dom::element_type::STRING)
     {
-      uint64_t port = 0;
-      if ((field.value.type() != simdjson::dom::element_type::INT64 && field.value.type() != simdjson::dom::element_type::UINT64) ||
-          field.value.get(port) != simdjson::SUCCESS ||
-          port == 0 ||
-          port > UINT16_MAX)
-      {
-        basics_log("%s.egressPort invalid\n", context);
-        return false;
-      }
-      parsed.tunnelProvider.egress.port = uint16_t(port);
-      sawTunnelField = true;
+      basics_log("%s.kind requires string\n", context);
+      return false;
+    }
+
+    String kind = {};
+    kind.setInvariant(field.value.get_c_str());
+    if (kind.equal("ssh"_ctv))
+    {
+      parsed.kind = MothershipConnectivityKind::ssh;
+    }
+    else if (kind.equal("tunnelProvider"_ctv))
+    {
+      basics_log("%s.kind tunnelProvider was removed; use ssh\n", context);
+      return false;
     }
     else
     {
-      String *target = nullptr;
-      if (key.equal("providerContainerBlobPath"_ctv))
-      {
-        target = &providerContainerBlobPath;
-      }
-      else if (key.equal("dialEndpoint"_ctv))
-      {
-        target = &parsed.tunnelProvider.dialEndpoint;
-      }
-      else if (key.equal("egressHost"_ctv))
-      {
-        target = &egressHost;
-      }
-      else
-      {
-        basics_log("%s invalid field\n", context);
-        return false;
-      }
-      if (field.value.type() != simdjson::dom::element_type::STRING)
-      {
-        basics_log("%s tunnelProvider field requires string\n", context);
-        return false;
-      }
-      target->assign(field.value.get_c_str());
-      sawTunnelField = true;
+      basics_log("%s.kind invalid\n", context);
+      return false;
     }
+    sawKind = true;
   }
 
   if (sawKind == false)
   {
     basics_log("%s.kind required\n", context);
     return false;
-  }
-
-  if (parsed.kind == MothershipConnectivityKind::ssh && sawTunnelField)
-  {
-    basics_log("%s kind=ssh must not include tunnelProvider fields\n", context);
-    return false;
-  }
-
-  if (parsed.kind == MothershipConnectivityKind::tunnelProvider)
-  {
-    if (providerContainerBlobPath.size() == 0 ||
-        parsed.tunnelProvider.dialEndpoint.size() == 0 ||
-        egressHost.size() == 0 ||
-        parsed.tunnelProvider.egress.port == 0)
-    {
-      basics_log("%s tunnelProvider requires artifact path, dial endpoint, and TCP egress endpoint\n", context);
-      return false;
-    }
-    if (prodigySystemEgressPublicIPv4Literal(egressHost, parsed.tunnelProvider.egress.address4) == false)
-    {
-      basics_log("%s tunnelProvider egress host must be a public IPv4 literal\n", context);
-      return false;
-    }
   }
 
   connectivity = std::move(parsed);
@@ -2439,21 +2331,6 @@ static void printManagedCluster(const MothershipProdigyCluster& cluster)
   }
 
   basics_log("    mothershipConnectivity kind=%s\n", mothershipConnectivityKindName(cluster.mothershipConnectivity.kind));
-  if (cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
-  {
-    const MothershipTunnelProviderSpec& spec = cluster.mothershipConnectivity.tunnelProvider;
-    String endpoint = spec.dialEndpoint;
-    String egressHost = {};
-    (void)prodigySystemEgressIPv4Text(spec.egress.address4, egressHost);
-    String artifactSha256 = spec.artifactSha256;
-    basics_log("    tunnelProvider endpoint=%s egress=%s:%u artifactSha256=%s artifactBytes=%llu\n",
-               endpoint.c_str(),
-               egressHost.c_str(),
-               unsigned(spec.egress.port),
-               artifactSha256.c_str(),
-               (unsigned long long)spec.artifactBytes);
-  }
-
   if ((cluster.deploymentMode == MothershipClusterDeploymentMode::remote) || (cluster.deploymentMode == MothershipClusterDeploymentMode::local && cluster.machines.empty() == false))
   {
     String bootstrapSshUser = cluster.bootstrapSshUser;
@@ -7835,8 +7712,7 @@ public:
   enum class TransportMode : uint8_t {
     none = 0,
     localUnix = 2,
-    remoteSshUnix = 3,
-    tunnelGateway = 4
+    remoteSshUnix = 3
   };
 
   String rBuffer;
@@ -7859,9 +7735,6 @@ private:
   // last authenticated control candidate for the next poll, while retaining
   // the complete registered fallback set if that endpoint goes away.
   uint32_t preferredRemoteMachineIndex = UINT32_MAX;
-  String tunnelGatewayEndpoint;
-  String tunnelGatewayAddress;
-  MothershipTunnelGatewayTLSContext tunnelGatewayClientTLS;
   Vault::SSHKeyPackage clusterBootstrapSshKeyPackage;
   String clusterBootstrapSshPrivateKeyPath;
   String matchedFrameBuffer;
@@ -7877,7 +7750,6 @@ private:
   uint32_t unitTestLocalUnixConnectAttempts = 0;
 #endif
   int transportFD = -1;
-  std::unique_ptr<SSL, decltype(&SSL_free)> tunnelGatewayTLS {nullptr, SSL_free};
   LIBSSH2_SESSION *sshSession = nullptr;
   LIBSSH2_CHANNEL *sshChannel = nullptr;
   int sshFD = -1;
@@ -7900,8 +7772,6 @@ private:
         return "localUnix";
       case TransportMode::remoteSshUnix:
         return "remoteSshUnix";
-      case TransportMode::tunnelGateway:
-        return "tunnelGateway";
     }
 
     return "unknown";
@@ -7918,9 +7788,6 @@ private:
     controlPaths.clear();
     remoteMachines.clear();
     preferredRemoteMachineIndex = UINT32_MAX;
-    tunnelGatewayEndpoint.clear();
-    tunnelGatewayAddress.clear();
-    tunnelGatewayClientTLS.clear();
     clusterBootstrapSshKeyPackage.clear();
     clusterBootstrapSshPrivateKeyPath.clear();
     sshTunnelKnownHostsPath.clear();
@@ -8059,81 +7926,6 @@ private:
         return false;
       }
     }
-  }
-
-  void disconnectTunnelGateway(void)
-  {
-    if (tunnelGatewayTLS != nullptr)
-    {
-      (void)SSL_shutdown(tunnelGatewayTLS.get());
-      tunnelGatewayTLS.reset();
-    }
-  }
-
-  bool connectTunnelGateway(void)
-  {
-    String host = {};
-    uint16_t port = 0;
-    String failure = {};
-    if (mothershipParseEndpointHostPort(tunnelGatewayEndpoint, host, port, &failure) == false)
-    {
-      lastConnectFailure.snprintf<"tunnelProvider gateway endpoint invalid: {}"_ctv>(failure);
-      printConnectFailure();
-      return false;
-    }
-
-    int fd = -1;
-    if (mothershipOpenNumericConnectedSocket(tunnelGatewayAddress, port, fd) == false)
-    {
-      lastConnectFailure.snprintf<"failed to connect tunnelProvider gateway {}:{itoa}: {}"_ctv>(host, unsigned(port), String(std::strerror(errno)));
-      printConnectFailure();
-      return false;
-    }
-
-    std::unique_ptr<int, void (*)(int *)> closeFD(&fd, [](int *value) {
-      if (*value >= 0)
-      {
-        ::close(*value);
-      }
-    });
-    applyRequestIOSocketTimeouts(fd, true);
-    std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
-    MothershipTunnelX509Ptr peerCert(nullptr, X509_free);
-
-    auto fail = [&](auto&& text) -> bool {
-      lastConnectFailure.assign(text);
-      printConnectFailure();
-      return false;
-    };
-
-    if (tunnelGatewayClientTLS.configured() == false)
-    {
-      return fail("tunnelProvider gateway TLS context missing"_ctv);
-    }
-
-    tls.reset(SSL_new(tunnelGatewayClientTLS.context.get()));
-    if (tls == nullptr || SSL_set_fd(tls.get(), fd) != 1)
-    {
-      return fail("tunnelProvider gateway TLS session setup failed"_ctv);
-    }
-    SSL_set_mode(tls.get(), SSL_MODE_AUTO_RETRY);
-    if (SSL_connect(tls.get()) != 1 || SSL_get_verify_result(tls.get()) != X509_V_OK)
-    {
-      return fail("tunnelProvider gateway TLS handshake failed"_ctv);
-    }
-
-    peerCert.reset(SSL_get1_peer_certificate(tls.get()));
-    if (tunnelGatewayClientTLS.authorizeServerCertificate(peerCert.get(), &lastConnectFailure) == false)
-    {
-      printConnectFailure();
-      return false;
-    }
-
-    tunnelGatewayTLS = std::move(tls);
-    transportFD = fd;
-    fd = -1;
-    lastConnectFailure.clear();
-    return true;
   }
 
   bool connectLocalUnixSocket(const String& path)
@@ -8551,21 +8343,6 @@ private:
       }
     }
 
-    if (transportMode == TransportMode::tunnelGateway && tunnelGatewayTLS != nullptr)
-    {
-      int rc = SSL_read(tunnelGatewayTLS.get(), buffer, int(std::min<size_t>(len, INT_MAX)));
-      if (rc > 0)
-      {
-        return rc;
-      }
-      if (SSL_get_error(tunnelGatewayTLS.get(), rc) == SSL_ERROR_ZERO_RETURN)
-      {
-        return 0;
-      }
-      errno = EIO;
-      return -1;
-    }
-
     // A local Brain can accept a request and never answer it. Without this
     // wait, a blocking read outlives the caller's request deadline forever.
     if (transportMode == TransportMode::localUnix && requestIOTimeoutConfigured)
@@ -8649,22 +8426,6 @@ private:
                  transportModeName(),
                  targetLabel.c_str(),
                  len);
-      return true;
-    }
-
-    if (transportMode == TransportMode::tunnelGateway && tunnelGatewayTLS != nullptr)
-    {
-      size_t sent = 0;
-      while (sent < len)
-      {
-        int chunk = int(std::min<size_t>(len - sent, INT_MAX));
-        int rc = SSL_write(tunnelGatewayTLS.get(), buffer + sent, chunk);
-        if (rc <= 0)
-        {
-          return false;
-        }
-        sent += size_t(rc);
-      }
       return true;
     }
 
@@ -8866,16 +8627,6 @@ public:
     return remoteMachines;
   }
 
-  const String& unitTestTunnelGatewayAddress(void) const
-  {
-    return tunnelGatewayAddress;
-  }
-
-  void unitTestOverrideTunnelGatewayAddress(const String& address)
-  {
-    tunnelGatewayAddress = address;
-  }
-
   void unitTestAdoptLocalTransportFD(int fd)
   {
     disconnect();
@@ -8956,38 +8707,20 @@ public:
     targetLabel = cluster.name;
     expectedClusterUUID = cluster.clusterUUID;
 
-    if (cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
+    if (cluster.mothershipConnectivity.kind != MothershipConnectivityKind::ssh)
     {
-      const MothershipTunnelProviderSpec& spec = cluster.mothershipConnectivity.tunnelProvider;
-      if (mothershipTunnelProviderSpecValid(spec, failure) == false)
-      {
-        return false;
-      }
-      String dialHost = {};
-      String dialAddress = {};
-      uint16_t dialPort = 0;
-      if (mothershipParseEndpointHostPort(spec.dialEndpoint, dialHost, dialPort, failure) == false ||
-          dialPort != spec.egress.port ||
-          prodigySystemEgressIPv4Text(spec.egress.address4, dialAddress) == false)
-      {
-        if (failure && failure->size() == 0)
-        {
-          failure->assign("mothership tunnel-provider dial and egress endpoints disagree"_ctv);
-        }
-        return false;
-      }
-      if (tunnelGatewayClientTLS.configure(spec.clientAuth, failure) == false)
-      {
-        return false;
-      }
-      tunnelGatewayEndpoint = spec.dialEndpoint;
-      tunnelGatewayAddress = dialAddress;
-      transportMode = TransportMode::tunnelGateway;
       if (failure)
       {
-        failure->clear();
+        if (cluster.mothershipConnectivity.kind == MothershipConnectivityKind::reserved1)
+        {
+          mothershipRetiredTunnelProviderClusterFailure(cluster.name, *failure);
+        }
+        else
+        {
+          failure->assign("mothershipConnectivity.kind invalid"_ctv);
+        }
       }
-      return true;
+      return false;
     }
 
     clusterBootstrapSshKeyPackage = cluster.bootstrapSshKeyPackage;
@@ -9178,10 +8911,6 @@ public:
       case TransportMode::remoteSshUnix:
         {
           return connectCluster() ? 0 : -1;
-        }
-      case TransportMode::tunnelGateway:
-        {
-          return connectTunnelGateway() ? 0 : -1;
         }
       case TransportMode::none:
         {
@@ -9656,10 +9385,6 @@ public:
         return connect() == 0;
       }
     }
-    else if (transportMode == TransportMode::tunnelGateway && (tunnelGatewayTLS == nullptr || transportFD < 0))
-    {
-      return connect() == 0;
-    }
     else if (transportFD < 0)
     {
       return connect() == 0;
@@ -9968,7 +9693,6 @@ public:
 
   void disconnect(void)
   {
-    disconnectTunnelGateway();
     disconnectLocal();
     disconnectSSH();
   }
@@ -10276,70 +10000,6 @@ private:
     printTimingAttributionLine("createCluster timing", nullptr, summary.total);
   }
 #endif
-
-  static bool prepareTunnelProviderArtifactForCreate(
-      MothershipTunnelProviderSpec& spec,
-      const String& providerContainerBlobPath,
-      String *failure)
-  {
-    if (failure)
-    {
-      failure->clear();
-    }
-
-    String blob = {};
-    Filesystem::openReadAtClose(-1, providerContainerBlobPath, blob);
-    if (blob.size() == 0)
-    {
-      if (failure)
-      {
-        failure->assign("tunnelProvider.providerContainerBlobPath unreadable or empty"_ctv);
-      }
-      return false;
-    }
-
-    String storeFailure = {};
-    String artifactSha256 = {};
-    uint64_t artifactBytes = 0;
-    const bool stored = ContainerStore::systemStore(
-        blob,
-        artifactSha256,
-        artifactBytes,
-        &storeFailure);
-
-    if (stored == false)
-    {
-      if (failure)
-      {
-        failure->snprintf<"tunnelProvider artifact store failed: {}"_ctv>(storeFailure);
-      }
-      return false;
-    }
-
-    spec.artifactSha256 = std::move(artifactSha256);
-    spec.artifactBytes = artifactBytes;
-    return true;
-  }
-
-  static void ensureClusterUUIDForCreate(MothershipProdigyCluster& cluster)
-  {
-    if (cluster.clusterUUID != 0)
-    {
-      return;
-    }
-
-    do
-    {
-      cluster.clusterUUID = Random::generateNumberWithNBits<128, uint128_t>();
-    } while (cluster.clusterUUID == 0);
-  }
-
-  static bool prepareTunnelProviderGatewayAuthForCreate(MothershipTunnelProviderSpec& spec, MothershipTunnelGatewayAuth& gatewayAuth, String *failure)
-  {
-    spec.clientAuth = {};
-    gatewayAuth = {};
-    return mothershipGenerateTunnelGatewayAuth(spec.clientAuth, gatewayAuth, failure);
-  }
 
   bool configureControlTarget(const char *arg, String *failureOut = nullptr)
   {
@@ -12386,7 +12046,6 @@ private:
 
     Mothership *owner = nullptr;
     String recoveryExpectedSeedID;
-    MothershipTunnelGatewayAuth tunnelProviderGatewayAuth;
     // This is command-scoped test input, deliberately not cluster state.  A
     // persisted cluster always resolves its normal release sibling on later
     // reconciliation.
@@ -12621,10 +12280,9 @@ private:
       return true;
     }
 
-    explicit ClusterCreateHooks(Mothership *mothership, MothershipTunnelGatewayAuth tunnelProviderGatewayAuth = {},
+    explicit ClusterCreateHooks(Mothership *mothership,
                                 String initialTestBundlePath = {}, String initialTestBundleSHA256 = {})
         : owner(mothership),
-          tunnelProviderGatewayAuth(std::move(tunnelProviderGatewayAuth)),
           testInitialBundlePath(std::move(initialTestBundlePath)),
           testInitialBundleSHA256(std::move(initialTestBundleSHA256))
     {}
@@ -13507,94 +13165,6 @@ private:
                    int(cluster.name.size()),
                    reinterpret_cast<const char *>(cluster.name.data()),
                    unsigned(response->size));
-
-        auto recvMothershipResponse = [&](MothershipTopic topic, const auto& timeoutFailure, const auto& rejectedFailure) -> bool {
-          Message *responseMessage = owner->socket.recvExpectedTopic(topic);
-          if (responseMessage == nullptr)
-          {
-            if (owner->socket.ioFailureDetail().size() > 0)
-            {
-              requestFailure = owner->socket.ioFailureDetail();
-            }
-            else
-            {
-              requestFailure.assign(timeoutFailure);
-            }
-            return false;
-          }
-
-          uint8_t *responseArgs = responseMessage->args;
-          String serializedResponse = {};
-          Message::extractToStringView(responseArgs, serializedResponse);
-          MothershipResponse decodedResponse = {};
-          if (BitseryEngine::deserializeSafe(serializedResponse, decodedResponse) == false || decodedResponse.success == false)
-          {
-            if (decodedResponse.failure.size() > 0)
-            {
-              requestFailure = decodedResponse.failure;
-            }
-            else
-            {
-              requestFailure.assign(rejectedFailure);
-            }
-            return false;
-          }
-
-          return true;
-        };
-
-        if (cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
-        {
-          const MothershipTunnelProviderSpec& providerSpec = cluster.mothershipConnectivity.tunnelProvider;
-          String artifactBlob = {};
-          String artifactFailure = {};
-          if (ContainerStore::systemLoadVerified(providerSpec.artifactSha256, providerSpec.artifactBytes, artifactBlob, &artifactFailure) == false)
-          {
-            if (artifactFailure.size() > 0)
-            {
-              requestFailure.snprintf<"tunnelProvider artifact load failed: {}"_ctv>(artifactFailure);
-            }
-            else
-            {
-              requestFailure.assign("tunnelProvider artifact load failed"_ctv);
-            }
-            return false;
-          }
-
-          if (tunnelProviderGatewayAuth.configured() == false)
-          {
-            requestFailure.assign("tunnelProvider gateway auth missing from create context"_ctv);
-            return false;
-          }
-
-          MothershipTunnelProviderConfigureRequest request = {};
-          request.artifactBlob = std::move(artifactBlob);
-          request.desired.gatewayAuth = tunnelProviderGatewayAuth;
-          request.desired.connectivity = cluster.mothershipConnectivity;
-          mothershipStripMothershipOnlyConnectivityFields(request.desired.connectivity);
-          if (mothershipConnectivityRuntimeConfigValid(request.desired.connectivity, &requestFailure) == false)
-          {
-            return false;
-          }
-
-          String serializedRequest = {};
-          BitseryEngine::serialize(serializedRequest, request);
-          Message::construct(owner->socket.wBuffer, MothershipTopic::configureMothershipTunnelProvider, serializedRequest);
-          Vault::secureClearString(serializedRequest);
-          Vault::secureClearString(request.artifactBlob);
-          if (owner->socket.send() == false)
-          {
-            requestFailure.assign("failed to send mothership tunnel provider request"_ctv);
-            return false;
-          }
-          if (recvMothershipResponse(
-                  MothershipTopic::configureMothershipTunnelProvider,
-                  "timed out waiting for mothership tunnel provider acknowledgement"_ctv,
-                  "mothership tunnel provider configuration rejected"_ctv) == false)
-          {
-            return false;
-          }
-        }
 
         return true;
       },
@@ -28276,8 +27846,6 @@ LOCAL_RUNTIME
     }
 
     MothershipProdigyCluster request = {};
-    String tunnelProviderBlobPath = {};
-    MothershipTunnelGatewayAuth tunnelProviderGatewayAuth = {};
     MothershipProviderCredential providerCredentialOverride = {};
     MothershipProviderCredential dnsProviderCredentialOverride = {};
     bool hasProviderCredentialOverride = false;
@@ -28594,7 +28162,7 @@ LOCAL_RUNTIME
       }
       else if (key.equal("mothershipConnectivity"_ctv))
       {
-        if (parseMothershipConnectivityJSON(field.value, request.mothershipConnectivity, tunnelProviderBlobPath, "createCluster.mothershipConnectivity") == false)
+        if (parseMothershipConnectivityJSON(field.value, request.mothershipConnectivity, "createCluster.mothershipConnectivity") == false)
         {
           exit(EXIT_FAILURE);
         }
@@ -28982,7 +28550,7 @@ LOCAL_RUNTIME
     }
     // The production path: the contact comes from the Mothership-owned named
     // account, never from the request itself.  Resolve before any inline
-    // credential or tunnel side effect.
+    // credential side effect.
     if (checkProviderPlan == false && request.acmeAccountName.size() > 0 &&
         resolveClusterACMEAccountReference(request, hasInlineACME, failure) == false)
     {
@@ -28992,10 +28560,9 @@ LOCAL_RUNTIME
     if (checkProviderPlan)
     {
       if (hasProviderCredentialOverride || hasDNSProviderCredentialOverride ||
-          request.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider ||
           request.test.specified || hasTestInitialBundleInput)
       {
-        basics_log("checkClusterProviderPlan success=0 failure=inline credentials, tunnel connectivity, and test inputs are not supported\n");
+        basics_log("checkClusterProviderPlan success=0 failure=inline credentials and test inputs are not supported\n");
         exit(EXIT_FAILURE);
       }
       if (request.deploymentMode != MothershipClusterDeploymentMode::remote ||
@@ -29018,7 +28585,7 @@ LOCAL_RUNTIME
     // A test fixture may select an exact, independently built initial runtime.
     // Keep it transient: neither the request nor the registry record gains a
     // release path, and non-test clusters cannot use it.  This admission must
-    // precede tunnel preparation and inline-credential persistence.  Require an
+    // precede inline-credential persistence.  Require an
     // explicit archive: a caller-selected input must never fall through to the
     // Mothership's installed-bundle resolver.
     String testInitialBundlePath = {};
@@ -29035,21 +28602,6 @@ LOCAL_RUNTIME
         exit(EXIT_FAILURE);
       }
       testInitialBundlePath = testInitialBundleInput;
-    }
-
-    if (request.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
-    {
-      ensureClusterUUIDForCreate(request);
-      if (prepareTunnelProviderArtifactForCreate(request.mothershipConnectivity.tunnelProvider, tunnelProviderBlobPath, &failure) == false)
-      {
-        basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
-        exit(EXIT_FAILURE);
-      }
-      if (prepareTunnelProviderGatewayAuthForCreate(request.mothershipConnectivity.tunnelProvider, tunnelProviderGatewayAuth, &failure) == false)
-      {
-        basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
-        exit(EXIT_FAILURE);
-      }
     }
 
     if (hasProviderCredentialOverride)
@@ -29128,7 +28680,7 @@ LOCAL_RUNTIME
       }
     }
 
-    ClusterCreateHooks hooks(this, std::move(tunnelProviderGatewayAuth), std::move(testInitialBundlePath), std::move(testInitialBundleSHA256));
+    ClusterCreateHooks hooks(this, std::move(testInitialBundlePath), std::move(testInitialBundleSHA256));
     MothershipClusterCreateTimingSummary timingSummary = {};
     if (mothershipStandUpCluster(stored, credentialPtr, hooks, &timingSummary, &failure, dnsCredentialPtr) == false)
     {
@@ -29230,7 +28782,7 @@ LOCAL_RUNTIME
         basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
       }
-      ClusterCreateHooks hooks(this, {}, std::move(bundlePath), std::move(bundleDigest));
+      ClusterCreateHooks hooks(this, std::move(bundlePath), std::move(bundleDigest));
       MothershipClusterCreateTimingSummary timing;
       const auto *dns = cluster.dnsProvider == MothershipClusterProvider::unknown ? nullptr : &dnsCredential;
       if (!mothershipStandUpCluster(cluster, nullptr, hooks, &timing, &failure, dns)) {
@@ -32789,15 +32341,6 @@ public:
     return ok;
   }
 
-  bool unitTestPrepareTunnelProviderArtifact(MothershipTunnelProviderSpec& spec, const String& providerContainerBlobPath, String *failure = nullptr)
-  {
-    return prepareTunnelProviderArtifactForCreate(spec, providerContainerBlobPath, failure);
-  }
-
-  bool unitTestPrepareTunnelProviderGatewayAuth(MothershipTunnelProviderSpec& spec, MothershipTunnelGatewayAuth& gatewayAuth, String *failure = nullptr)
-  {
-    return prepareTunnelProviderGatewayAuthForCreate(spec, gatewayAuth, failure);
-  }
 #endif
 
 private:

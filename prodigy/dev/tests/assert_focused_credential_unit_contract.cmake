@@ -6,7 +6,6 @@ file(READ "${PRODIGY_ROOT}/prodigy/dev/CMakeLists.txt" _prodigy_cmake)
 foreach(_prodigy_forbidden_dependency IN ITEMS
    host_ingress_router
    host_egress_router
-   prodigy_mothership_tunnel_provider_artifact
    prodigy_pingpong_container_artifact
 )
    if (_prodigy_cmake MATCHES
@@ -23,12 +22,10 @@ if (NOT _prodigy_cmake MATCHES
    message(FATAL_ERROR
       "prodigy_brain_replication_credentials_unit must depend on prodigy_bundle and prodigy_bundle_sha256.")
 endif()
-# The unit must not build the tunnel-provider artifact itself, so the default
-# build must: the configuration replication tests load it at runtime.
-if (NOT _prodigy_cmake MATCHES
-   "add_custom_target\\(prodigy_mothership_tunnel_provider_artifact ALL DEPENDS")
-   message(FATAL_ERROR
-      "The default build must produce the Mothership tunnel-provider artifact.")
+# The Mothership tunnel provider is retired: no build target may produce its
+# artifact or fixture again.
+if (_prodigy_cmake MATCHES "mothership_tunnel_provider")
+   message(FATAL_ERROR "The retired Mothership tunnel-provider artifact must not be built.")
 endif()
 string(FIND "${_prodigy_cmake}"
    "PRODIGY_TEST_ONLY=async-recovery" _prodigy_async_recovery_ctest_index)

@@ -2236,13 +2236,10 @@ static void testVolatileStatelessPlannerReservationRecoveryBarrier(TestSuite& su
   scheduledReservation.plan.fragment = 1;
   BrainReplicatedContainerRuntimeState hostReservation = reservation;
   hostReservation.plan.useHostNetworkNamespace = true;
-  BrainReplicatedContainerRuntimeState systemReservation = reservation;
-  systemReservation.plan.system.kind = SystemContainerKind::mothershipTunnelProvider;
   suite.expect(!brain.isVolatileStatelessPlannerReservation(statefulReservation) &&
                    !brain.isVolatileStatelessPlannerReservation(scheduledReservation) &&
-                   !brain.isVolatileStatelessPlannerReservation(hostReservation) &&
-                   !brain.isVolatileStatelessPlannerReservation(systemReservation),
-               "runtime_recovery_stateful_scheduled_system_and_host_plans_remain_normal_pending_runtime");
+                   !brain.isVolatileStatelessPlannerReservation(hostReservation),
+               "runtime_recovery_stateful_scheduled_and_host_plans_remain_normal_pending_runtime");
 
   BrainReplicatedContainerRuntimeState wrongBlobReservation = reservation;
   wrongBlobReservation.plan.config.containerBlobBytes = 1;
@@ -2253,10 +2250,8 @@ static void testVolatileStatelessPlannerReservationRecoveryBarrier(TestSuite& su
                "runtime_recovery_malformed_legacy_blob_identity_remains_deferred_without_materialization");
   suite.expect(brain.applyReplicatedContainerRuntimeStateNow(hostReservation) ==
                        ProdigyBrain::ReplicatedContainerRuntimeStateApplyResult::deferred &&
-                   brain.applyReplicatedContainerRuntimeStateNow(systemReservation) ==
-                       ProdigyBrain::ReplicatedContainerRuntimeStateApplyResult::deferred &&
                    !brain.containers.contains(reservation.plan.uuid),
-               "runtime_recovery_malformed_legacy_host_and_system_rows_remain_deferred_without_materialization");
+               "runtime_recovery_malformed_legacy_host_rows_remain_deferred_without_materialization");
 
   brain.pendingReplicatedContainerRuntimeStates[deploymentID] = {reservation};
   brain.applyPendingReplicatedContainerRuntimeStates(deploymentID);

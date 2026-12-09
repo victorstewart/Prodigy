@@ -11,8 +11,7 @@ foreach(_file IN ITEMS
    "${PRODIGY_ROOT}/switchboard/kernel/whitehole.routing.h"
    "${PRODIGY_ROOT}/prodigy/declared.network.policy.h"
    "${PRODIGY_ROOT}/prodigy/neuron/containers.h"
-   "${PRODIGY_ROOT}/prodigy/neuron/neuron.h"
-   "${PRODIGY_ROOT}/prodigy/system.container.policy.h")
+   "${PRODIGY_ROOT}/prodigy/neuron/neuron.h")
    file(READ "${_file}" _text)
    string(APPEND _all "\n${_text}")
 endforeach()
@@ -37,7 +36,6 @@ foreach(_required IN ITEMS
    "denyDeclaredNetwork"
    "container.egress.router.declared.ebpf.o"
    "container.ingress.router.declared.ebpf.o"
-   "switchboardPublicDestinationIPv4(htonl(address))"
    "whitehole_reply_binding_lookup"
    "expiresAtNs <= now"
    "whitehole_binding_matches(current, &reply->binding)")

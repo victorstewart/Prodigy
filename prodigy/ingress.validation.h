@@ -310,7 +310,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::presentACMEDNS01Challenge:
     case MothershipTopic::cleanupACMEDNS01Challenge:
     case MothershipTopic::importACMELineage:
-    case MothershipTopic::configureMothershipTunnelProvider:
     case MothershipTopic::pullContainerLogs:
       {
         return consumeVariable(cursor, terminal) && cursor == terminal;
@@ -385,6 +384,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved38:
     case MothershipTopic::reserved39:
     case MothershipTopic::reserved40:
+    // Retired Mothership tunnel-provider configuration.
+    case MothershipTopic::reserved27:
     // Retired materialized stateful recovery and retained stateful re-arm.
     case MothershipTopic::reserved31:
     case MothershipTopic::reserved68:
@@ -530,28 +531,11 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         }
         return (cursor == terminal);
       }
-    case BrainTopic::replicateSystemContainerArtifact:
+    // Retired system-container artifact replication. The slot stays
+    // reserved; every payload is rejected.
+    case BrainTopic::reserved25:
       {
-        uint8_t rawKind = 0;
-        uint64_t bytes = 0;
-        if (extractFixed(cursor, terminal, rawKind) == false ||
-            rawKind != uint8_t(SystemContainerKind::mothershipTunnelProvider))
-        {
-          return false;
-        }
-        if (consumeVariable(cursor, terminal) == false)
-        {
-          return false;
-        }
-        if (extractFixed(cursor, terminal, bytes) == false)
-        {
-          return false;
-        }
-        if (consumeVariable(cursor, terminal) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        return false;
       }
     case BrainTopic::cullDeployment:
       {

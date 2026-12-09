@@ -46,8 +46,8 @@
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/declared.network.policy.h>
+#include <switchboard/common/public.destination.h>
 #include <prodigy/machine.hardware.h>
-#include <prodigy/system.container.policy.h>
 #include <prodigy/wire.h>
 #include <prodigy/container.retirement.h>
 #include <prodigy/child.process.signal.h>
@@ -1466,16 +1466,6 @@ public:
   String neuronListenerPath;
   Vector<StorageLoopDevice> storageLoopDevices;
 
-  bool isSystemContainer(void) const
-  {
-    return plan.isSystemContainer();
-  }
-
-  bool exposesNeuronSocket(void) const
-  {
-    return isSystemContainer() == false;
-  }
-
   void assignNeuronListenerPath(void)
   {
     String runtimeName = {};
@@ -1485,87 +1475,6 @@ public:
     runtimePath.append(runtimeName);
     neuronListenerPath.assign(runtimePath);
     neuronListenerPath.append("/neuron.soc"_ctv);
-  }
-
-  bool systemEgressConstrained(void) const
-  {
-    return isSystemContainer() && plan.system.egress.configured();
-  }
-
-  bool syncSystemEgressAllowlist(String *failureReport = nullptr)
-  {
-    if (systemEgressConstrained() == false)
-    {
-      return true;
-    }
-    if (peer_program == nullptr)
-    {
-      if (failureReport)
-      {
-        failureReport->assign("system egress allowlist unavailable"_ctv);
-      }
-      return false;
-    }
-
-    bool ok = false;
-    const auto sync = [&](String mapName, const auto& key) {
-    peer_program->openMap(mapName, [&](int mapFD) -> void {
-      if (mapFD < 0)
-      {
-        return;
-      }
-      __u8 value = 1;
-      ok = true;
-      ok = bpf_map_update_elem(mapFD, &key, &value, BPF_ANY) == 0;
-    });
-    };
-    if (plan.system.egress.peerIsIPv6)
-    {
-      container_egress_allow6_key key = {};
-      std::memcpy(key.addr, plan.system.egress.address6, sizeof(key.addr));
-      key.proto = plan.system.egress.protocol;
-      key.port = htons(plan.system.egress.port);
-      sync("ct_egr_allow6"_ctv, key);
-    }
-    else
-    {
-      container_egress_allow_key key = {};
-      key.addr = htonl(plan.system.egress.address4);
-      key.proto = plan.system.egress.protocol;
-      key.port = htons(plan.system.egress.port);
-      sync("ct_egress_allow"_ctv, key);
-    }
-    if (ok == false && failureReport)
-    {
-      failureReport->assign("failed to sync system egress allowlist"_ctv);
-    }
-    return ok;
-  }
-
-  bool syncSystemIngressAllowlist(String *failureReport = nullptr)
-  {
-    if (!systemEgressConstrained()) return true;
-    if (primary_program == nullptr) { if (failureReport) failureReport->assign("system ingress allowlist unavailable"_ctv); return false; }
-    bool ok = false;
-    const auto sync = [&](String mapName, const auto& key) {
-      primary_program->openMap(mapName, [&](int mapFD) -> void {
-        if (mapFD < 0) return;
-        __u8 value = plan.system.egress.allowIngressFromPeer ? 2 : 1;
-        ok = bpf_map_update_elem(mapFD, &key, &value, BPF_ANY) == 0;
-      });
-    };
-    if (plan.system.egress.peerIsIPv6) {
-      container_egress_allow6_key key = {};
-      if (!plan.system.egress.allowIngressFromPeer)
-        std::memcpy(key.addr, plan.system.egress.address6, sizeof(key.addr));
-      key.proto = plan.system.egress.protocol; key.port = htons(plan.system.egress.port); sync("ct_ing_allow6"_ctv, key);
-    } else {
-      container_egress_allow_key key = {};
-      if (!plan.system.egress.allowIngressFromPeer) key.addr = htonl(plan.system.egress.address4);
-      key.proto = plan.system.egress.protocol; key.port = htons(plan.system.egress.port); sync("ct_ing_allow"_ctv, key);
-    }
-    if (!ok && failureReport) failureReport->assign("failed to sync system ingress allowlist"_ctv);
-    return ok;
   }
 
   BPFProgram *peer_program = nullptr;
@@ -2402,14 +2311,11 @@ public:
       return false;
     }
     networkPolicy = {};
-    networkPolicy.requiresPublic4 = (needsAnyExternalAddressFamily(plan, ExternalAddressFamily::ipv4) ||
-                                     (systemEgressConstrained() && !plan.system.egress.peerIsIPv6)) ? 1 : 0;
-    networkPolicy.requiresPublic6 = (needsAnyExternalAddressFamily(plan, ExternalAddressFamily::ipv6) ||
-                                     (systemEgressConstrained() && plan.system.egress.peerIsIPv6)) ? 1 : 0;
+    networkPolicy.requiresPublic4 = needsAnyExternalAddressFamily(plan, ExternalAddressFamily::ipv4) ? 1 : 0;
+    networkPolicy.requiresPublic6 = needsAnyExternalAddressFamily(plan, ExternalAddressFamily::ipv6) ? 1 : 0;
     networkPolicy.mode = plan.networkAccess == ContainerNetworkAccess::declaredOnly
                              ? CONTAINER_NETWORK_DECLARED_ONLY
-                             : (systemEgressConstrained() ? CONTAINER_NETWORK_DESTINATION_ALLOWLIST
-                                                          : CONTAINER_NETWORK_UNRESTRICTED);
+                             : CONTAINER_NETWORK_UNRESTRICTED;
     networkPolicy.containerFragment = plan.fragment;
     networkPolicy.interContainerMTU = desiredInterContainerMTU(failureReport);
     return networkPolicy.interContainerMTU != 0;
@@ -2833,14 +2739,9 @@ public:
     peer_program->setArrayElement("mac_map"_ctv, 0, thisNeuron->eth.mac);
     peer_program->setArrayElement("gw_mac_map"_ctv, 0, thisNeuron->eth.gateway_mac);
     peer_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
-    if (syncSystemEgressAllowlist(failureReport) == false)
-    {
-      return abandonRepairedPrimary();
-    }
     thisNeuron->syncWhiteholeBindingsForContainerPeer(this);
 
     primary_program->setArrayElement("lc_subnet"_ctv, 0, thisNeuron->lcsubnet6);
-    if (syncSystemIngressAllowlist(failureReport) == false) return abandonRepairedPrimary();
     if (!primaryRepaired) primary_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
     if (plan.networkAccess == ContainerNetworkAccess::declaredOnly &&
@@ -3332,19 +3233,6 @@ public:
       return false;
     }
 
-    if (syncSystemEgressAllowlist(failureReport) == false)
-    {
-      (void)containerBPFDetached(host, netkit_ingress_program, BPF_TCX_INGRESS);
-      if (peernetnsfd >= 0)
-      {
-        ::close(peernetnsfd);
-      }
-      if (hostnetnsfd >= 0)
-      {
-        ::close(hostnetnsfd);
-      }
-      return false;
-    }
     thisNeuron->syncWhiteholeBindingsForContainerPeer(this);
 
     if (plan.networkAccess == ContainerNetworkAccess::declaredOnly &&
@@ -3403,12 +3291,6 @@ public:
     }
     prodigyTraceContainerStage("neuron-ingress-attached", plan.config.deploymentID(), plan.uuid);
     primary_program->setArrayElement("lc_subnet"_ctv, 0, thisNeuron->lcsubnet6);
-    if (syncSystemIngressAllowlist(failureReport) == false)
-    {
-      if (peernetnsfd >= 0) ::close(peernetnsfd);
-      if (hostnetnsfd >= 0) ::close(hostnetnsfd);
-      return false;
-    }
     primary_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
     if (plan.networkAccess == ContainerNetworkAccess::declaredOnly &&
@@ -3803,11 +3685,6 @@ public:
 
   static void pop(Container *container)
   {
-    if (container->isSystemContainer())
-    {
-      return;
-    }
-
     release(container->plan.config.deploymentID());
   }
 
@@ -3942,8 +3819,8 @@ private:
     containerUUID.assignItoh(plan.uuid);
     // Always compiled: this is the machine log's record of a launch failure.
     std::fprintf(stderr,
-                 "neuron container launch failed uuid=%s systemKind=%u reason=%s\n",
-                 containerUUID.c_str(), unsigned(plan.system.kind), report.c_str());
+                 "neuron container launch failed uuid=%s reason=%s\n",
+                 containerUUID.c_str(), report.c_str());
     std::fflush(stderr);
     if (thisNeuron)
     {
@@ -7841,7 +7718,7 @@ private:
   static bool prepareContainerNeuronListener(Container *container, int& listenerFD, String *failureReport = nullptr)
   {
     listenerFD = -1;
-    if (container == nullptr || container->exposesNeuronSocket() == false)
+    if (container == nullptr)
     {
       return true;
     }
@@ -7987,7 +7864,7 @@ private:
 
   static void cleanupContainerNeuronListener(Container *container)
   {
-    if (container == nullptr || container->exposesNeuronSocket() == false)
+    if (container == nullptr)
     {
       return;
     }
@@ -8797,63 +8674,6 @@ private:
       {
         failureReport->snprintf<"failed to bind mount host device {}"_ctv>(sourcePath);
       }
-      return false;
-    }
-
-    return true;
-  }
-
-  static bool bindMountSystemSocketIntoRootFS(int rootfd, const String& sourcePath, const String& absoluteTargetPath, const String& containerRoot, String *failureReport = nullptr)
-  {
-    String relativeTargetPath = {};
-    if (containerAbsolutePathToRelative(absoluteTargetPath, relativeTargetPath, "system container socket"_ctv, false, failureReport) == false)
-    {
-      return false;
-    }
-
-    struct stat sourceStat = {};
-    if (sourcePath.size() == 0 || sourcePath[0] != '/' || pathStat(sourcePath, sourceStat) == false || S_ISSOCK(sourceStat.st_mode) == 0)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"system container socket source {} is invalid"_ctv>(sourcePath);
-      }
-      return false;
-    }
-
-    if (createContainerFileAtNoSymlinks(rootfd, relativeTargetPath, S_IRUSR | S_IWUSR, failureReport) == false)
-    {
-      return false;
-    }
-
-    String targetPath = {};
-    targetPath.assign(containerRoot);
-    targetPath.append(absoluteTargetPath);
-    String sourcePathText = {};
-
-    sourcePathText.assign(sourcePath);
-    if (mount(sourcePathText.c_str(), targetPath.c_str(), nullptr, MS_BIND, nullptr) != 0 ||
-        mount(nullptr, targetPath.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) != 0)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"failed to bind mount system container socket {} to {} errno={itoa}({})"_ctv>(sourcePath, absoluteTargetPath, errno, String(strerror(errno)));
-      }
-      return false;
-    }
-
-    return true;
-  }
-
-  static bool materializeSystemContainerRootFSMounts(Container *container, int rootfd, const String& containerRoot, String *failureReport = nullptr)
-  {
-    if (container->plan.system.kind != SystemContainerKind::mothershipTunnelProvider)
-
-    {
-      return true;
-    }
-    if (bindMountSystemSocketIntoRootFS(rootfd, mothershipTunnelProviderHostGatewaySocketPath, mothershipTunnelProviderMothershipSocketPath, containerRoot, failureReport) == false)
-    {
       return false;
     }
 
@@ -12082,26 +11902,7 @@ public:
     } extractionLock;
 
     String artifactKey = {};
-    if (container->isSystemContainer())
-    {
-      const char *kind = prodigySystemContainerArtifactLabel(plan.system.kind);
-      if (kind == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("invalid system container artifact kind"_ctv);
-        }
-        return false;
-      }
-      artifactKey.assign("system."_ctv);
-      artifactKey.append(kind);
-      artifactKey.append("."_ctv);
-      artifactKey.append(plan.system.artifact.sha256);
-    }
-    else
-    {
-      artifactKey.assignItoa(plan.config.deploymentID());
-    }
+    artifactKey.assignItoa(plan.config.deploymentID());
 
     String extractionLockPath = containerExtractionLockPath(artifactKey);
     extractionLock.fd = open(extractionLockPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
@@ -12162,9 +11963,7 @@ public:
     {
       int compressedPayloadFD = -1;
       String contractFailure = {};
-      bool contractOK = container->isSystemContainer()
-                            ? prodigyOpenSystemContainerBlobPayloadAfterContractHeader(container->plan.system.kind, compressedContainerPath, compressedPayloadFD, &contractFailure)
-                            : prodigyOpenContainerBlobPayloadAfterContractHeader(compressedContainerPath, compressedPayloadFD, &contractFailure);
+      bool contractOK = prodigyOpenContainerBlobPayloadAfterContractHeader(compressedContainerPath, compressedPayloadFD, &contractFailure);
       if (contractOK == false)
       {
         if (failure)
@@ -13159,17 +12958,6 @@ public:
       return fail(ContainerStartupStep::rootfs, "validate launch targets", launchTargetErrno, &launchTargetFailure);
     }
 
-    String systemMountFailure = {};
-    if (materializeSystemContainerRootFSMounts(container, rootfd, containerRoot, &systemMountFailure) == false)
-    {
-      const int systemMountErrno = (errno != 0) ? errno : EINVAL;
-      basics_log("mountRootFS system container mounts failed uuid=%llu root=%s reason=%s\n",
-                 (unsigned long long)container->plan.uuid,
-                 containerRoot.c_str(),
-                 systemMountFailure.c_str());
-      close(rootfd);
-      return fail(ContainerStartupStep::mount, "system container mounts", systemMountErrno, &systemMountFailure);
-    }
 
     close(rootfd);
 
@@ -14124,7 +13912,6 @@ public:
       return false;
     }
 
-    bool exposeNeuronSocket = container->exposesNeuronSocket();
     int neuronListenerFD = -1;
     StartupNeuronListenerCleanup neuronListenerCleanup;
     neuronListenerCleanup.container = container;
@@ -14149,7 +13936,7 @@ public:
       }
     };
 
-    if (exposeNeuronSocket && socketpair(AF_UNIX, SOCK_STREAM, 0, socs) != 0)
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, socs) != 0)
     {
       if (failureReport)
       {
@@ -14506,17 +14293,17 @@ public:
         failStartup(ContainerStartupStep::environment, environmentErrno, "clear inherited environment");
       }
 
-      int execNeuronFD = exposeNeuronSocket ? socs[1] : -1;
-      int execNeuronListenerFD = exposeNeuronSocket ? neuronListenerFD : -1;
+      int execNeuronFD = socs[1];
+      int execNeuronListenerFD = neuronListenerFD;
       String execDescriptorFailure = {};
-      if (exposeNeuronSocket && moveContainerExecDescriptorAboveMinimum(execNeuronFD, &execDescriptorFailure) == false)
+      if (moveContainerExecDescriptorAboveMinimum(execNeuronFD, &execDescriptorFailure) == false)
       {
         basics_log("startContainer failed to move inherited neuron fd uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    execDescriptorFailure.c_str());
         failStartup(ContainerStartupStep::descriptors, EBADF, "move neuron fd", &execDescriptorFailure);
       }
-      if (exposeNeuronSocket && moveContainerExecDescriptorAboveMinimum(execNeuronListenerFD, &execDescriptorFailure) == false)
+      if (moveContainerExecDescriptorAboveMinimum(execNeuronListenerFD, &execDescriptorFailure) == false)
       {
         basics_log("startContainer failed to move inherited neuron listener fd uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
@@ -14536,130 +14323,127 @@ public:
         }
         execIsolatedChildCgroups.push_back(execFD);
       }
-      if (exposeNeuronSocket)
+      String listenerFDText = {};
+      listenerFDText.assignItoa(uint64_t(execNeuronListenerFD));
+      if (setenv("PRODIGY_NEURON_LISTENER_FD", listenerFDText.c_str(), 1) != 0)
       {
-        String listenerFDText = {};
-        listenerFDText.assignItoa(uint64_t(execNeuronListenerFD));
-        if (setenv("PRODIGY_NEURON_LISTENER_FD", listenerFDText.c_str(), 1) != 0)
+        const int listenerEnvironmentErrno = errno;
+        failStartup(ContainerStartupStep::environment, listenerEnvironmentErrno, "PRODIGY_NEURON_LISTENER_FD");
+      }
+
+      ContainerParameters parameters;
+      parameters.uuid = container->plan.uuid;
+      parameters.deploymentID = container->plan.config.deploymentID();
+      parameters.taskAttemptNumber = container->plan.taskAttemptNumber;
+      parameters.neuronFD = execNeuronFD;
+      parameters.justCrashed = isRestart;
+
+      parameters.memoryMB = container->plan.config.memoryMB;
+      parameters.storageMB = container->plan.config.storageMB;
+      parameters.nLogicalCores = uint16_t(applicationSharedCPUCoreHint(container->plan.config));
+      parameters.isolatedChildCgroups = execIsolatedChildCgroups;
+      parameters.cpuMode = container->plan.config.cpuMode;
+      parameters.requestedCPUMillis = applicationRequestedCPUMillis(container->plan.config);
+      if (container->plan.usesIsolatedCPUs())
+      {
+        parameters.lowCPU = container->lcores[0];
+        parameters.highCPU = container->lcores[container->plan.config.nLogicalCores - 1];
+      }
+      else
+      {
+        parameters.lowCPU = -1;
+        parameters.highCPU = -1;
+      }
+
+      for (const auto& [service, advertisement] : container->plan.advertisements)
+      {
+        parameters.advertisesOnPorts[service] = advertisement.port;
+      }
+
+      if (startupPayload.initialPairingsReady)
+      {
+        parameters.subscriptionPairings = container->plan.subscriptionPairings;
+        parameters.advertisementPairings = container->plan.advertisementPairings;
+      }
+      parameters.wormholes = container->plan.wormholes;
+      parameters.whiteholes = container->plan.whiteholes;
+      parameters.statefulMeshRoles = container->plan.statefulMeshRoles;
+      parameters.statefulTopology = container->plan.statefulTopology;
+      for (const IPPrefix& address : container->plan.addresses)
+      {
+        if (address.network.is6)
         {
-          const int listenerEnvironmentErrno = errno;
-          failStartup(ContainerStartupStep::environment, listenerEnvironmentErrno, "PRODIGY_NEURON_LISTENER_FD");
+          parameters.private6 = address;
+          break;
+        }
+      }
+
+      prodigyBuildContainerStartupFlags(container->plan, parameters.flags);
+
+      parameters.hasCredentialBundle = container->plan.hasCredentialBundle;
+      if (parameters.hasCredentialBundle)
+      {
+        parameters.credentialBundle = container->plan.credentialBundle;
+      }
+
+      if (parameters.hasCredentialBundle || container->plan.wormholes.empty() == false)
+      {
+        basics_log(
+            "startContainer params appID=%u uuid=%llu hasCredentialBundle=%u tlsIdentities=%u apiCredentials=%u wormholes=%u whiteholes=%u\n",
+            unsigned(container->plan.config.applicationID),
+            (unsigned long long)container->plan.uuid,
+            unsigned(parameters.hasCredentialBundle),
+            unsigned(parameters.credentialBundle.tlsIdentities.size()),
+            unsigned(parameters.credentialBundle.apiCredentials.size()),
+            unsigned(parameters.wormholes.size()),
+            unsigned(parameters.whiteholes.size()));
+      }
+
+      if (container->plan.useHostNetworkNamespace == false && container->plan.whiteholes.empty() == false)
+      {
+        enableWhiteholeNonlocalBind(container->plan);
+      }
+
+      bool needsFullStatefulPayload = (parameters.statefulMeshRoles.client != 0 ||
+                                       parameters.statefulMeshRoles.sibling != 0 ||
+                                       parameters.statefulMeshRoles.cousin != 0 ||
+                                       parameters.statefulMeshRoles.seeding != 0 ||
+                                       parameters.statefulMeshRoles.sharding != 0 ||
+                                       parameters.statefulMeshRoles.topologyBridge != 0 ||
+                                       parameters.statefulTopology.configured());
+
+      // ProdigyWire covers the compact stateless startup path. Wormhole and
+      // whitehole startup data plus stateful mesh and topology metadata use
+      // the full container-parameter serializer.
+      String serializedParameters;
+      if (parameters.wormholes.empty() == false || parameters.whiteholes.empty() == false || needsFullStatefulPayload)
+      {
+        BitseryEngine::serialize(serializedParameters, parameters);
+      }
+      else if (ProdigyWire::serializeContainerParameters(serializedParameters, parameters) == false)
+      {
+        failStartup(ContainerStartupStep::parameters, EINVAL, "serialize compact container params");
+      }
+
+      int pfd = Memfd::create("container.params"_ctv);
+      if (pfd >= 0)
+      {
+        Memfd::writeAll(pfd, serializedParameters);
+        // Move the inherited params memfd above the normal low-fd range so
+        // the child can close everything else before exec without relying
+        // on a fragile fixed descriptor number.
+        execParamsFD = pfd;
+        if (moveContainerExecDescriptorAboveMinimum(execParamsFD, &execDescriptorFailure) == false)
+        {
+          basics_log("startContainer failed to move inherited params fd uuid=%llu reason=%s\n",
+                     (unsigned long long)container->plan.uuid,
+                     execDescriptorFailure.c_str());
+          failStartup(ContainerStartupStep::descriptors, EBADF, "move params fd", &execDescriptorFailure);
         }
 
-        ContainerParameters parameters;
-        parameters.uuid = container->plan.uuid;
-        parameters.deploymentID = container->plan.config.deploymentID();
-        parameters.taskAttemptNumber = container->plan.taskAttemptNumber;
-        parameters.neuronFD = execNeuronFD;
-        parameters.justCrashed = isRestart;
-
-        parameters.memoryMB = container->plan.config.memoryMB;
-        parameters.storageMB = container->plan.config.storageMB;
-        parameters.nLogicalCores = uint16_t(applicationSharedCPUCoreHint(container->plan.config));
-        parameters.isolatedChildCgroups = execIsolatedChildCgroups;
-        parameters.cpuMode = container->plan.config.cpuMode;
-        parameters.requestedCPUMillis = applicationRequestedCPUMillis(container->plan.config);
-        if (container->plan.usesIsolatedCPUs())
-        {
-          parameters.lowCPU = container->lcores[0];
-          parameters.highCPU = container->lcores[container->plan.config.nLogicalCores - 1];
-        }
-        else
-        {
-          parameters.lowCPU = -1;
-          parameters.highCPU = -1;
-        }
-
-        for (const auto& [service, advertisement] : container->plan.advertisements)
-        {
-          parameters.advertisesOnPorts[service] = advertisement.port;
-        }
-
-        if (startupPayload.initialPairingsReady)
-        {
-          parameters.subscriptionPairings = container->plan.subscriptionPairings;
-          parameters.advertisementPairings = container->plan.advertisementPairings;
-        }
-        parameters.wormholes = container->plan.wormholes;
-        parameters.whiteholes = container->plan.whiteholes;
-        parameters.statefulMeshRoles = container->plan.statefulMeshRoles;
-        parameters.statefulTopology = container->plan.statefulTopology;
-        for (const IPPrefix& address : container->plan.addresses)
-        {
-          if (address.network.is6)
-          {
-            parameters.private6 = address;
-            break;
-          }
-        }
-
-        prodigyBuildContainerStartupFlags(container->plan, parameters.flags);
-
-        parameters.hasCredentialBundle = container->plan.hasCredentialBundle;
-        if (parameters.hasCredentialBundle)
-        {
-          parameters.credentialBundle = container->plan.credentialBundle;
-        }
-
-        if (parameters.hasCredentialBundle || container->plan.wormholes.empty() == false)
-        {
-          basics_log(
-              "startContainer params appID=%u uuid=%llu hasCredentialBundle=%u tlsIdentities=%u apiCredentials=%u wormholes=%u whiteholes=%u\n",
-              unsigned(container->plan.config.applicationID),
-              (unsigned long long)container->plan.uuid,
-              unsigned(parameters.hasCredentialBundle),
-              unsigned(parameters.credentialBundle.tlsIdentities.size()),
-              unsigned(parameters.credentialBundle.apiCredentials.size()),
-              unsigned(parameters.wormholes.size()),
-              unsigned(parameters.whiteholes.size()));
-        }
-
-        if (container->plan.useHostNetworkNamespace == false && container->plan.whiteholes.empty() == false)
-        {
-          enableWhiteholeNonlocalBind(container->plan);
-        }
-
-        bool needsFullStatefulPayload = (parameters.statefulMeshRoles.client != 0 ||
-                                         parameters.statefulMeshRoles.sibling != 0 ||
-                                         parameters.statefulMeshRoles.cousin != 0 ||
-                                         parameters.statefulMeshRoles.seeding != 0 ||
-                                         parameters.statefulMeshRoles.sharding != 0 ||
-                                         parameters.statefulMeshRoles.topologyBridge != 0 ||
-                                         parameters.statefulTopology.configured());
-
-        // ProdigyWire covers the compact stateless startup path. Wormhole and
-        // whitehole startup data plus stateful mesh and topology metadata use
-        // the full container-parameter serializer.
-        String serializedParameters;
-        if (parameters.wormholes.empty() == false || parameters.whiteholes.empty() == false || needsFullStatefulPayload)
-        {
-          BitseryEngine::serialize(serializedParameters, parameters);
-        }
-        else if (ProdigyWire::serializeContainerParameters(serializedParameters, parameters) == false)
-        {
-          failStartup(ContainerStartupStep::parameters, EINVAL, "serialize compact container params");
-        }
-
-        int pfd = Memfd::create("container.params"_ctv);
-        if (pfd >= 0)
-        {
-          Memfd::writeAll(pfd, serializedParameters);
-          // Move the inherited params memfd above the normal low-fd range so
-          // the child can close everything else before exec without relying
-          // on a fragile fixed descriptor number.
-          execParamsFD = pfd;
-          if (moveContainerExecDescriptorAboveMinimum(execParamsFD, &execDescriptorFailure) == false)
-          {
-            basics_log("startContainer failed to move inherited params fd uuid=%llu reason=%s\n",
-                       (unsigned long long)container->plan.uuid,
-                       execDescriptorFailure.c_str());
-            failStartup(ContainerStartupStep::descriptors, EBADF, "move params fd", &execDescriptorFailure);
-          }
-
-          String paramsFDText = {};
-          paramsFDText.assignItoa(uint64_t(execParamsFD));
-          setenv("PRODIGY_PARAMS_FD", paramsFDText.c_str(), 1);
-        }
+        String paramsFDText = {};
+        paramsFDText.assignItoa(uint64_t(execParamsFD));
+        setenv("PRODIGY_PARAMS_FD", paramsFDText.c_str(), 1);
       }
       else
       {
@@ -14673,26 +14457,6 @@ public:
       unsetenv("_STDBUF_I");
       unsetenv("_STDBUF_O");
       unsetenv("_STDBUF_E");
-
-      if (container->plan.system.kind == SystemContainerKind::mothershipTunnelProvider)
-      {
-        String host = {};
-        if (prodigySystemEgressIPv4Text(container->plan.system.egress.address4, host) == false)
-        {
-          failStartup(ContainerStartupStep::parameters, EINVAL, "format system egress host");
-        }
-        String port = {};
-        port.assignItoa(container->plan.system.egress.port);
-        auto pushSystemEnv = [&](StringType auto&& key, const String& value) {
-          String assignment = {};
-          assignment.assign(key);
-          assignment.append(value);
-          container->executeEnv.push_back(std::move(assignment));
-        };
-        pushSystemEnv("PRODIGY_MOTHERSHIP_SOCKET="_ctv, mothershipTunnelProviderMothershipSocketPath);
-        pushSystemEnv("PRODIGY_TUNNEL_EGRESS_HOST="_ctv, host);
-        pushSystemEnv("PRODIGY_TUNNEL_EGRESS_PORT="_ctv, port);
-      }
 
       for (const String& assignment : container->executeEnv)
 
@@ -14934,20 +14698,14 @@ public:
       }
 
       prodigyTraceContainerStage("neuron-identity-prepared", container->plan.config.deploymentID(), container->plan.uuid);
-      if (exposeNeuronSocket)
-      {
-        container->setUnixPairHalf(socs[0]);
-      }
+      container->setUnixPairHalf(socs[0]);
 
-      if (exposeNeuronSocket && container->plan.requiresDatacenterUniqueTag)
+      if (container->plan.requiresDatacenterUniqueTag)
       {
         Message::construct(container->wBuffer, ContainerTopic::datacenterUniqueTag, thisNeuron->datacenterUniqueTag());
       }
 
-      if (container->isSystemContainer() && container->systemEgressConstrained() == false)
-      {
-      }
-      else if (container->plan.useHostNetworkNamespace == false)
+      if (container->plan.useHostNetworkNamespace == false)
       {
         step = ContainerStartupStep::network;
         if (container->setupNetwork(failureReport) == false)
@@ -14962,7 +14720,7 @@ public:
           // The container still names this now-closed process fd as its unfixed
           // pair half. A later destroyContainer would read that union as a live
           // fixed-file slot and abort the whole Neuron.
-          if (exposeNeuronSocket && container->isFixedFile == false && container->fd == socs[0])
+          if (container->isFixedFile == false && container->fd == socs[0])
           {
             container->fd = -1;
             container->isPair = false;
@@ -15074,29 +14832,23 @@ public:
         return false;
       }
 
-      if (exposeNeuronSocket)
-      {
-        appendContainerTrace(container,
-                             "startContainer after-push pendingSend=%d pendingRecv=%d outstanding=%llu isFixed=%d fslot=%d registeredFD=%d fd=%d\n",
-                             int(container->pendingSend),
-                             int(container->pendingRecv),
-                             (unsigned long long)container->queuedSendOutstandingBytes(),
-                             int(container->isFixedFile),
-                             container->fslot,
-                             (container->isFixedFile && container->fslot >= 0 ? Ring::getFDFromFixedFileSlot(container->fslot) : container->fd),
-                             container->fd);
-        Ring::queueRecv(container);
-        appendContainerTrace(container,
-                             "startContainer after-queueRecv pendingSend=%d pendingRecv=%d outstanding=%llu\n",
-                             int(container->pendingSend),
-                             int(container->pendingRecv),
-                             (unsigned long long)container->queuedSendOutstandingBytes());
-      }
+      appendContainerTrace(container,
+                           "startContainer after-push pendingSend=%d pendingRecv=%d outstanding=%llu isFixed=%d fslot=%d registeredFD=%d fd=%d\n",
+                           int(container->pendingSend),
+                           int(container->pendingRecv),
+                           (unsigned long long)container->queuedSendOutstandingBytes(),
+                           int(container->isFixedFile),
+                           container->fslot,
+                           (container->isFixedFile && container->fslot >= 0 ? Ring::getFDFromFixedFileSlot(container->fslot) : container->fd),
+                           container->fd);
+      Ring::queueRecv(container);
+      appendContainerTrace(container,
+                           "startContainer after-queueRecv pendingSend=%d pendingRecv=%d outstanding=%llu\n",
+                           int(container->pendingSend),
+                           int(container->pendingRecv),
+                           (unsigned long long)container->queuedSendOutstandingBytes());
       queueContainerWaitid(container);
-      if (exposeNeuronSocket)
-      {
-        seedDynamicData(container);
-      }
+      seedDynamicData(container);
 
       String pendingMarkerFailure = {};
       if (clearContainerCreatePendingMarker(container->artifactRootPath, &pendingMarkerFailure) == false)
@@ -15112,21 +14864,18 @@ public:
         Filesystem::openWriteAtClose(container->cgroup, "cgroup.freeze"_ctv, "0"_ctv);
       }
 
-      if (exposeNeuronSocket)
-      {
-        // The control stream's receive is already pending, so a receive
-        // timeout here could never arm: the deadline has its own timer.
-        container->armHealthDeadline();
-        appendContainerTrace(container,
-                             "startContainer after-health-deadline pendingSend=%d pendingRecv=%d pendingSendBytes=%u outstanding=%llu isFixed=%d fslot=%d registeredFD=%d\n",
-                             int(container->pendingSend),
-                             int(container->pendingRecv),
-                             unsigned(container->pendingSendBytes),
-                             (unsigned long long)container->queuedSendOutstandingBytes(),
-                             int(container->isFixedFile),
-                             container->fslot,
-                             (container->isFixedFile && container->fslot >= 0 ? Ring::getFDFromFixedFileSlot(container->fslot) : container->fd));
-      }
+      // The control stream's receive is already pending, so a receive
+      // timeout here could never arm: the deadline has its own timer.
+      container->armHealthDeadline();
+      appendContainerTrace(container,
+                           "startContainer after-health-deadline pendingSend=%d pendingRecv=%d pendingSendBytes=%u outstanding=%llu isFixed=%d fslot=%d registeredFD=%d\n",
+                           int(container->pendingSend),
+                           int(container->pendingRecv),
+                           unsigned(container->pendingSendBytes),
+                           (unsigned long long)container->queuedSendOutstandingBytes(),
+                           int(container->isFixedFile),
+                           container->fslot,
+                           (container->isFixedFile && container->fslot >= 0 ? Ring::getFDFromFixedFileSlot(container->fslot) : container->fd));
       neuronListenerCleanup.released = true;
       return true;
     }
@@ -15195,24 +14944,8 @@ public:
     }
 
     uint64_t deploymentID = plan.config.deploymentID();
-    bool systemContainer = plan.isSystemContainer();
-    String compressedContainerPath = systemContainer
-                                         ? ContainerStore::systemPathForArtifact(plan.system.kind, plan.system.artifact.sha256)
-                                         : ContainerStore::pathForContainerImage(deploymentID);
-    if (systemContainer)
-    {
-      String systemVerificationFailure = {};
-      if (ContainerStore::systemVerify(plan.system.kind, plan.system.artifact.sha256, plan.system.artifact.bytes, nullptr, nullptr, &systemVerificationFailure) == false)
-      {
-        if (systemVerificationFailure.size() == 0)
-        {
-          systemVerificationFailure.assign("system container artifact verification failed"_ctv);
-        }
-        reportSpinContainerFailure(plan, systemVerificationFailure, ContainerStartupStep::artifactReceive, EINVAL);
-        co_return;
-      }
-    }
-    else if (ContainerStore::contains(deploymentID) == false)
+    String compressedContainerPath = ContainerStore::pathForContainerImage(deploymentID);
+    if (ContainerStore::contains(deploymentID) == false)
     {
       CoroutineStack pullWaiter;
       uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
@@ -15237,34 +14970,31 @@ public:
       co_return;
     }
 
-    if (systemContainer == false)
+    String blobVerificationFailure = {};
+    if (co_await verifyCompressedContainerBlobAsync(
+            compressedContainerPath,
+            plan.config.containerBlobSHA256,
+            plan.config.containerBlobBytes,
+            plan.uuid,
+            launchAdmissionGeneration,
+            &blobVerificationFailure) == false)
     {
-      String blobVerificationFailure = {};
-      if (co_await verifyCompressedContainerBlobAsync(
-              compressedContainerPath,
-              plan.config.containerBlobSHA256,
-              plan.config.containerBlobBytes,
-              plan.uuid,
-              launchAdmissionGeneration,
-              &blobVerificationFailure) == false)
+      // A terminal kill or newer control generation can retire this launch
+      // while its worker owns the verifier.  That obsolete completion must
+      // not report a failure against the newer owner.
+      if (thisNeuron != nullptr &&
+          thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
       {
-        // A terminal kill or newer control generation can retire this launch
-        // while its worker owns the verifier.  That obsolete completion must
-        // not report a failure against the newer owner.
-        if (thisNeuron != nullptr &&
-            thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
-        {
-          co_return;
-        }
-        if (blobVerificationFailure.size() == 0)
-        {
-          blobVerificationFailure.assign("container image verification failed"_ctv);
-        }
-        reportSpinContainerFailure(plan, blobVerificationFailure);
         co_return;
       }
-      ContainerRegistry::retain(deploymentID);
+      if (blobVerificationFailure.size() == 0)
+      {
+        blobVerificationFailure.assign("container image verification failed"_ctv);
+      }
+      reportSpinContainerFailure(plan, blobVerificationFailure);
+      co_return;
     }
+    ContainerRegistry::retain(deploymentID);
     prodigyTraceContainerStage("neuron-artifact-verified", deploymentID, plan.uuid);
 
     // Declared storage must be quota-backed. Refuse before stopping any
@@ -16816,11 +16546,7 @@ public:
 
     bool waitingForCloseEvent = false;
 
-    if (container->exposesNeuronSocket() == false)
-    {
-      waitingForCloseEvent = false;
-    }
-    else if (Ring::socketIsClosing(container) == false)
+    if (Ring::socketIsClosing(container) == false)
     {
       if (container->isFixedFile == false)
       {
@@ -16874,8 +16600,7 @@ public:
   // in the future we can provide a way to dynamically update the allowed capabilities, but these should rarely change
   static bool approveCapabilities(const ContainerPlan& plan)
   {
-    return plan.isSystemContainer() ||
-           prodigyApplicationContainerPrivilegesAllowed(
+    return prodigyApplicationContainerPrivilegesAllowed(
                plan.useHostNetworkNamespace,
                plan.config);
   }

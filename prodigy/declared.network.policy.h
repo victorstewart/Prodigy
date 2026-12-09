@@ -117,10 +117,6 @@ static inline const char *declaredNetworkAccessFailure(const ContainerPlan& plan
   {
     return "invalid container declaredOnly host network namespace";
   }
-  if (plan.isSystemContainer())
-  {
-    return "invalid container declaredOnly system container";
-  }
   if (plan.config.capabilities.contains(CAP_NET_RAW) ||
       plan.config.capabilities.contains(CAP_NET_ADMIN) ||
       plan.config.capabilities.contains(CAP_SYS_ADMIN) ||

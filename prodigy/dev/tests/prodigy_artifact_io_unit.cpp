@@ -147,7 +147,7 @@ int main()
     suite.expect(prepared.prepared == false, "artifact_io_rejection_has_no_prepared_metadata");
 
     // Malformed on purpose: the exact contract header with no payload. It
-    // must be rejected like a header-only system artifact.
+    // must be rejected.
     String headerOnly = prodigyDiscombobulatorBlobHeaderText();
     String headerOnlyDigest = {};
     String headerOnlyFailure = {};
@@ -161,45 +161,20 @@ int main()
                      headerOnlyPrepared.prepared == false,
                  "artifact_io_rejects_header_only_app_artifact");
 
-    String tunnelProviderBlob = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-    tunnelProviderBlob.append("tunnel provider payload"_ctv);
-    String tunnelProviderDigest = {};
-    uint64_t tunnelProviderBytes = 0;
-    String loadedTunnelProviderBlob = {};
-    suite.expect(ContainerStore::systemStore(
-                     SystemContainerKind::mothershipTunnelProvider,
-                     tunnelProviderBlob,
-                     tunnelProviderDigest,
-                     tunnelProviderBytes,
-                     &failure) &&
-                     ContainerStore::systemVerify(
-                         SystemContainerKind::mothershipTunnelProvider,
-                         tunnelProviderDigest,
-                         tunnelProviderBytes,
-                         nullptr,
-                         nullptr,
-                         &failure) &&
-                     ContainerStore::systemLoadVerified(
-                         SystemContainerKind::mothershipTunnelProvider,
-                         tunnelProviderDigest,
-                         tunnelProviderBytes,
-                         loadedTunnelProviderBlob,
-                         &failure) &&
-                     loadedTunnelProviderBlob.equals(tunnelProviderBlob),
-                 "artifact_io_stores_and_verifies_mothership_tunnel_provider_contract");
-
-    // Malformed on purpose: an app-contract header is not a system artifact.
-    String appHeaderAsSystemBlob = prodigyDiscombobulatorBlobHeaderText();
-    appHeaderAsSystemBlob.append("app payload"_ctv);
-    String appHeaderAsSystemDigest = {};
-    uint64_t appHeaderAsSystemBytes = 0;
-    suite.expect(ContainerStore::systemStore(
-                     SystemContainerKind::mothershipTunnelProvider,
-                     appHeaderAsSystemBlob,
-                     appHeaderAsSystemDigest,
-                     appHeaderAsSystemBytes,
-                     &failure) == false,
-                 "artifact_io_rejects_app_contract_as_mothership_control_tunnel_artifact");
+    // The retired Mothership tunnel-provider contract header is not an app
+    // artifact. Malformed on purpose to prove the rejection.
+    String retiredTunnelBlob = {};
+    retiredTunnelBlob.assign("PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\n\npayload"_ctv);
+    String retiredTunnelDigest = {};
+    String retiredTunnelFailure = {};
+    (void)prodigyComputeSHA256Hex(retiredTunnelBlob, retiredTunnelDigest, &retiredTunnelFailure);
+    ContainerStore::PreparedAppArtifact retiredTunnelPrepared = {};
+    String retiredTunnelStage = storeRoot.path;
+    retiredTunnelStage.append("/.artifact-io-retired-tunnel.stage"_ctv);
+    suite.expect(ContainerStore::prepareAppArtifactAtPath(retiredTunnelPrepared, deploymentID, retiredTunnelStage, retiredTunnelBlob,
+                                                          retiredTunnelDigest, retiredTunnelBlob.size(), &retiredTunnelFailure) == false &&
+                     retiredTunnelPrepared.prepared == false,
+                 "artifact_io_rejects_retired_tunnel_provider_contract");
 
     // Positive storage proof requires the packaged Discombobulator artifact,
     // never a hand-assembled header or synthetic rootfs. Missing positive

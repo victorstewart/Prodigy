@@ -1682,51 +1682,6 @@ public:
     }
   }
 
-  bool queueBrainSystemContainerArtifactReplicationToPeer(SystemContainerKind kind, BrainView *brain, const String& sha256, uint64_t bytes, const String& blob)
-  {
-    if (kind != SystemContainerKind::mothershipTunnelProvider)
-    {
-      return false;
-    }
-    const uint64_t appendBytes = (uint64_t(sizeof(uint8_t)) + uint64_t(sha256.size()) + uint64_t(blob.size()) + brainPeerReplicationFrameHeadroomBytes);
-    if (brain != nullptr && brain->version < ProdigyBinaryVersion)
-    {
-      return false;
-    }
-    if (allowBrainPeerReplicationAppend(brain, appendBytes, "replicateSystemContainerArtifact"_ctv) == false)
-    {
-      return false;
-    }
-
-    if (blob.size() > 0)
-    {
-      queueBrainPeerLargePayloadKeepalive(brain);
-    }
-
-    String frame;
-    Message::construct(frame, BrainTopic::replicateSystemContainerArtifact, uint8_t(kind), sha256, bytes, blob);
-    String failure;
-    if (brain->queueArtifactMessage(std::move(frame), &failure) == false)
-    {
-      std::fprintf(stderr, "brain system artifact queue rejected: %s\n", failure.c_str());
-      return false;
-    }
-    Ring::queueSend(brain);
-    return true;
-  }
-
-  void queueBrainSystemContainerArtifactReplication(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob)
-  {
-    for (BrainView *brain : brains)
-    {
-      if (brain == nullptr)
-      {
-        continue;
-      }
-      (void)queueBrainSystemContainerArtifactReplicationToPeer(kind, brain, sha256, bytes, blob);
-    }
-  }
-
   template <typename... Args>
   void queueBrainReplication(BrainTopic topic, Args&&...args)
   {

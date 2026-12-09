@@ -40,7 +40,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       BrainTopic::replicateContainerHealthy,
       BrainTopic::replicateContainerRuntimeReady,
       BrainTopic::replicateContainerRuntimeState,
-      BrainTopic::replicateSystemContainerArtifact,
+      BrainTopic::reserved25,
       BrainTopic::replicateDeploymentCancellation,
       BrainTopic::acknowledgeDeploymentCancellation,
   };

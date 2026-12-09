@@ -31,8 +31,5 @@ static inline bool prodigyValidateContainerPlanMeshIdentity(
     ownsMeshAddress = true;
   }
 
-  return ownsMeshAddress ||
-         (plan.addresses.empty() &&
-          plan.system.kind == SystemContainerKind::mothershipTunnelProvider &&
-          plan.fragment == prodigyMothershipTunnelProviderRuntimeFragment);
+  return ownsMeshAddress;
 }

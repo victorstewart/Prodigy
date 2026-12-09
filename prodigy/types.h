@@ -363,215 +363,212 @@ static void serialize(S&& serializer, SSHKeyPackage& package)
 
 } // namespace Vault
 
+// Value 1 was the retired Mothership tunnel provider. It stays reserved (never
+// reuse or renumber); a record or plan carrying it fails closed.
 enum class MothershipConnectivityKind : uint8_t {
   ssh = 0,
-  tunnelProvider = 1
+  reserved1 = 1
 };
 
-enum class TunnelProviderPhase : uint8_t {
-  disabled,
-  awaitingMaterial,
-  awaitingSession,
-  healthy,
-  backoff
-};
-
-static inline const char *tunnelProviderPhaseName(TunnelProviderPhase phase)
-{
-  switch (phase)
-  {
-    case TunnelProviderPhase::disabled:
-      return "disabled";
-    case TunnelProviderPhase::awaitingMaterial:
-      return "awaitingMaterial";
-    case TunnelProviderPhase::awaitingSession:
-      return "awaitingSession";
-    case TunnelProviderPhase::healthy:
-      return "healthy";
-    case TunnelProviderPhase::backoff:
-      return "backoff";
-  }
-  return "unknown";
-}
-
-struct MothershipTunnelGatewayClientAuth {
-  String rootCertPem;
-  String clientCertPem;
-  String clientKeyPem;
-
-  bool configured(void) const
-  {
-    return rootCertPem.size() > 0 && clientCertPem.size() > 0 && clientKeyPem.size() > 0;
-  }
-};
-
+// Retired Mothership tunnel-provider payload, kept only for its byte layout:
+// artifact digest (text, 64), artifact bytes (u64), dial endpoint (text), the
+// version-2 egress policy (u32 version, u32 IPv4, 16 IPv6 bytes, u16 port, u8
+// protocol, u8 family, u8 ingress) and three client certificate/key texts.
+// Writers emit the canonical empty payload. A reader accepts only an empty
+// payload; it ignores the policy version and protocol bytes, which earlier
+// writers always filled with their defaults, and rejects any other content.
 template <typename S>
-static void serialize(S&& serializer, MothershipTunnelGatewayClientAuth& auth)
+static bool prodigySerializeRetiredMothershipTunnelProviderSpec(S&& serializer)
 {
-  serializer.text1b(auth.rootCertPem, UINT32_MAX);
-  serializer.text1b(auth.clientCertPem, UINT32_MAX);
-  serializer.text1b(auth.clientKeyPem, UINT32_MAX);
-}
-
-static inline bool operator==(const MothershipTunnelGatewayClientAuth& lhs, const MothershipTunnelGatewayClientAuth& rhs)
-{
-  return lhs.rootCertPem.equal(rhs.rootCertPem) &&
-         lhs.clientCertPem.equal(rhs.clientCertPem) &&
-         lhs.clientKeyPem.equal(rhs.clientKeyPem);
-}
-
-struct MothershipTunnelGatewayAuth {
-  String rootCertPem;
-  String serverCertPem;
-  String serverKeyPem;
-
-  bool configured(void) const
-  {
-    return rootCertPem.size() > 0 && serverCertPem.size() > 0 && serverKeyPem.size() > 0;
-  }
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipTunnelGatewayAuth& auth)
-{
-  serializer.text1b(auth.rootCertPem, UINT32_MAX);
-  serializer.text1b(auth.serverCertPem, UINT32_MAX);
-  serializer.text1b(auth.serverKeyPem, UINT32_MAX);
-}
-
-static inline bool operator==(const MothershipTunnelGatewayAuth& lhs, const MothershipTunnelGatewayAuth& rhs)
-{
-  return lhs.rootCertPem.equal(rhs.rootCertPem) &&
-         lhs.serverCertPem.equal(rhs.serverCertPem) &&
-         lhs.serverKeyPem.equal(rhs.serverKeyPem);
-}
-
-struct MothershipTunnelProviderSpec {
-  String artifactSha256;
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  bool present = false;
+  String text = {};
+  serializer.text1b(text, 64);
+  present |= !text.empty();
   uint64_t artifactBytes = 0;
-  String dialEndpoint;
-  SystemContainerEgressPolicy egress;
-  MothershipTunnelGatewayClientAuth clientAuth;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipTunnelProviderSpec& spec)
-{
-  serializer.text1b(spec.artifactSha256, 64);
-  serializer.value8b(spec.artifactBytes);
-  serializer.text1b(spec.dialEndpoint, UINT32_MAX);
-  serializer.object(spec.egress);
-  serializer.object(spec.clientAuth);
-}
-
-static inline bool operator==(const MothershipTunnelProviderSpec& lhs, const MothershipTunnelProviderSpec& rhs)
-{
-  return lhs.artifactSha256.equal(rhs.artifactSha256) &&
-         lhs.artifactBytes == rhs.artifactBytes &&
-         lhs.dialEndpoint.equal(rhs.dialEndpoint) &&
-         lhs.egress.address4 == rhs.egress.address4 &&
-         lhs.egress.port == rhs.egress.port &&
-         lhs.clientAuth == rhs.clientAuth;
+  serializer.value8b(artifactBytes);
+  present |= artifactBytes != 0;
+  text.clear();
+  serializer.text1b(text, UINT32_MAX);
+  present |= !text.empty();
+  uint32_t policyVersion = 2;
+  serializer.value4b(policyVersion);
+  uint32_t address4 = 0;
+  serializer.value4b(address4);
+  present |= address4 != 0;
+  for (uint32_t index = 0; index < 16; ++index)
+  {
+    uint8_t byte = 0;
+    serializer.value1b(byte);
+    present |= byte != 0;
+  }
+  uint16_t port = 0;
+  serializer.value2b(port);
+  present |= port != 0;
+  uint8_t protocol = 6;
+  serializer.value1b(protocol);
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    uint8_t flag = 0;
+    serializer.value1b(flag);
+    present |= flag != 0;
+  }
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    text.clear();
+    serializer.text1b(text, UINT32_MAX);
+    present |= !text.empty();
+  }
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (present)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return false;
+      }
+  return true;
 }
 
 struct MothershipConnectivity {
   MothershipConnectivityKind kind = MothershipConnectivityKind::ssh;
-  MothershipTunnelProviderSpec tunnelProvider;
 };
+
+// Set by a reader that met the retired tunnel-provider connectivity kind, so
+// a record owner can name the removed feature instead of a generic decode
+// failure. Readers clear it before decoding.
+inline thread_local bool prodigyRetiredTunnelProviderConnectivityDecoded = false;
 
 template <typename S>
 static void serialize(S&& serializer, MothershipConnectivity& connectivity)
 {
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   serializer.value1b(connectivity.kind);
-  serializer.object(connectivity.tunnelProvider);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (connectivity.kind != MothershipConnectivityKind::ssh)
+      {
+        prodigyRetiredTunnelProviderConnectivityDecoded =
+            connectivity.kind == MothershipConnectivityKind::reserved1;
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  (void)prodigySerializeRetiredMothershipTunnelProviderSpec(serializer);
 }
 
 static inline bool operator==(const MothershipConnectivity& lhs, const MothershipConnectivity& rhs)
 {
-  return lhs.kind == rhs.kind &&
-         (lhs.kind != MothershipConnectivityKind::tunnelProvider || lhs.tunnelProvider == rhs.tunnelProvider);
+  return lhs.kind == rhs.kind;
 }
 
-struct MothershipTunnelProviderDesiredState {
-  MothershipConnectivity connectivity;
-  MothershipTunnelGatewayAuth gatewayAuth;
-};
-
+// Retired Mothership tunnel-provider desired state in the master authority:
+// a connectivity record followed by three gateway certificate/key texts.
+// Writers emit ssh with empty retired payloads; readers reject anything else.
 template <typename S>
-static void serialize(S&& serializer, MothershipTunnelProviderDesiredState& state)
-{
-  serializer.object(state.connectivity);
-  serializer.object(state.gatewayAuth);
-}
-
-static inline bool operator==(const MothershipTunnelProviderDesiredState& lhs, const MothershipTunnelProviderDesiredState& rhs)
-{
-  return lhs.connectivity == rhs.connectivity && lhs.gatewayAuth == rhs.gatewayAuth;
-}
-
-struct SystemContainerArtifactRef {
-  String sha256;
-  uint64_t bytes = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, SystemContainerArtifactRef& ref)
-{
-  serializer.text1b(ref.sha256, 64);
-  serializer.value8b(ref.bytes);
-}
-
-struct SystemContainerRuntimePlan {
-  SystemContainerKind kind = SystemContainerKind::none;
-  SystemContainerArtifactRef artifact;
-  SystemContainerEgressPolicy egress;
-
-  bool configured(void) const
-  {
-    return kind != SystemContainerKind::none;
-  }
-};
-
-template <typename S>
-static void serialize(S&& serializer, SystemContainerRuntimePlan& plan)
+static bool prodigySerializeRetiredMothershipTunnelProviderDesiredState(S&& serializer)
 {
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
-  serializer.value1b(plan.kind);
-  serializer.object(plan.artifact);
-  serializer.object(plan.egress);
-  // Retired cross-cluster MASQUE gateway launch slots: nine strings, then
-  // three UUIDs and three generations. Writers emit them empty and zero; a
-  // reader rejects any other value. The byte layout stays unchanged.
-  bool retiredGatewayValuePresent = false;
+  uint8_t kind = 0;
+  serializer.value1b(kind);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (kind != 0)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return false;
+      }
+  if (!prodigySerializeRetiredMothershipTunnelProviderSpec(serializer)) return false;
+  bool present = false;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    String text = {};
+    serializer.text1b(text, UINT32_MAX);
+    present |= !text.empty();
+  }
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (present)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return false;
+      }
+  return true;
+}
+
+// Retired system-container launch plan carried in every ContainerPlan: kind
+// (u8), artifact digest (text, 64) and bytes (u64), the version-2 egress
+// policy, then the retired cross-cluster MASQUE gateway slots (nine strings,
+// three UUIDs, three generations). No system container kind is valid any
+// more. Writers emit kind none and empty slots; a reader rejects any other
+// content. It ignores the egress policy version and protocol bytes, which
+// earlier writers always filled with their defaults. The layout is unchanged.
+template <typename S>
+static bool prodigySerializeRetiredSystemContainerPlan(S&& serializer)
+{
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  bool present = false;
+  uint8_t kind = 0;
+  serializer.value1b(kind);
+  present |= kind != 0;
+  String text = {};
+  serializer.text1b(text, 64);
+  present |= !text.empty();
+  uint64_t artifactBytes = 0;
+  serializer.value8b(artifactBytes);
+  present |= artifactBytes != 0;
+  uint32_t policyVersion = 2;
+  serializer.value4b(policyVersion);
+  uint32_t address4 = 0;
+  serializer.value4b(address4);
+  present |= address4 != 0;
+  for (uint32_t index = 0; index < 16; ++index)
+  {
+    uint8_t byte = 0;
+    serializer.value1b(byte);
+    present |= byte != 0;
+  }
+  uint16_t port = 0;
+  serializer.value2b(port);
+  present |= port != 0;
+  uint8_t protocol = 6;
+  serializer.value1b(protocol);
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    uint8_t flag = 0;
+    serializer.value1b(flag);
+    present |= flag != 0;
+  }
   for (uint32_t limit : {255u, 128u, 16u, 512u, 128u, 64u, 64u, 64u, 15u})
   {
     String retired = {};
     serializer.text1b(retired, limit);
-    retiredGatewayValuePresent |= !retired.empty();
+    present |= !retired.empty();
   }
   for (uint32_t index = 0; index < 3; ++index)
   {
     uint128_t retired = 0;
     serializer.value16b(retired);
-    retiredGatewayValuePresent |= retired != 0;
+    present |= retired != 0;
   }
   for (uint32_t index = 0; index < 3; ++index)
   {
     uint64_t retired = 0;
     serializer.value8b(retired);
-    retiredGatewayValuePresent |= retired != 0;
+    present |= retired != 0;
   }
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
-      if (retiredGatewayValuePresent || (plan.kind != SystemContainerKind::none && !prodigySystemContainerKindValid(plan.kind)))
+      if (present)
+      {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return false;
+      }
+  return true;
 }
 
 class BrainReconcileStateRequest {
 public:
 
   Vector<uint64_t> deploymentIDs;
-  SystemContainerArtifactRef systemArtifact;
 };
 
 template <typename S>
@@ -579,7 +576,16 @@ static void serialize(S&& serializer, BrainReconcileStateRequest& request)
 {
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   serializer.object(request.deploymentIDs);
-  serializer.object(request.systemArtifact);
+  // Retired system-container artifact reference (digest text, 64; bytes u64).
+  // Writers emit it empty; a reader rejects any other content.
+  String retiredSystemArtifactSha256 = {};
+  serializer.text1b(retiredSystemArtifactSha256, 64);
+  uint64_t retiredSystemArtifactBytes = 0;
+  serializer.value8b(retiredSystemArtifactBytes);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (!retiredSystemArtifactSha256.empty() || retiredSystemArtifactBytes != 0)
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
   // Retired cross-cluster MASQUE gateway artifact inventory. Writers emit the
   // canonical empty container (one zero count byte); readers accept only it.
   uint8_t retiredGatewayArtifactCount = 0;
@@ -6943,14 +6949,13 @@ static void serialize(S&& serializer, MachineStatusReport& report)
 
 struct MothershipConnectivityStatusReport {
   String kind;
-  TunnelProviderPhase tunnelProviderPhase = TunnelProviderPhase::disabled;
   String lastFailure;
 
   void stringify(String& string) const
   {
     if (kind.size() > 0)
     {
-      string.snprintf_add<"mothershipConnectivity kind={} phase={} lastFailure={}\n"_ctv>(kind, String(tunnelProviderPhaseName(tunnelProviderPhase)), lastFailure);
+      string.snprintf_add<"mothershipConnectivity kind={} lastFailure={}\n"_ctv>(kind, lastFailure);
     }
   }
 };
@@ -6958,8 +6963,16 @@ struct MothershipConnectivityStatusReport {
 template <typename S>
 static void serialize(S&& serializer, MothershipConnectivityStatusReport& report)
 {
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   serializer.text1b(report.kind, UINT32_MAX);
-  serializer.value1b(report.tunnelProviderPhase);
+  // Retired tunnel-provider phase byte. Writers emit zero; a reader rejects
+  // any other value. The byte layout is unchanged.
+  uint8_t retiredTunnelProviderPhase = 0;
+  serializer.value1b(retiredTunnelProviderPhase);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (retiredTunnelProviderPhase != 0)
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
   serializer.text1b(report.lastFailure, UINT32_MAX);
 }
 
@@ -10524,7 +10537,6 @@ public:
   Vector<PublicTlsCertificateState> publicTlsCertificates;
   Vector<PrivateTlsVaultLifecycleState> privateTlsVaultLifecycles;
   bytell_hash_map<uint64_t, TaskExecutionRecord> taskExecutions;
-  MothershipTunnelProviderDesiredState mothershipTunnelProviderDesiredState;
   ProdigyPersistentUpdateSelfState updateSelf;
   // Version-six master-authority tail.  This registry is deliberately separate
   // from positional DeploymentPlan bytes.
@@ -10552,7 +10564,7 @@ public:
 
   bool operator==(const ProdigyMasterAuthorityRuntimeState& other) const
   {
-    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
+    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
         machineFragmentAssignments != other.machineFragmentAssignments ||
         statelessAutoscaleStates.size() != other.statelessAutoscaleStates.size() ||
@@ -11260,7 +11272,6 @@ public:
   uint32_t taskAttemptNumber = 0;
 
   uint8_t fragment;
-  SystemContainerRuntimePlan system;
   Vector<Wormhole> wormholes;
   Vector<Whitehole> whiteholes;
   ContainerNetworkAccess networkAccess = ContainerNetworkAccess::unrestricted;
@@ -11484,13 +11495,9 @@ public:
     state = ContainerState::scheduled;
   }
 
-  bool isSystemContainer(void) const
-  {
-    return system.configured();
-  }
   bool usesSharedCPUs(void) const
   {
-    return isSystemContainer() == false && applicationUsesSharedCPUs(config);
+    return applicationUsesSharedCPUs(config);
   }
   bool usesIsolatedCPUs(void) const
   {
@@ -11498,19 +11505,18 @@ public:
   }
   uint32_t logicalCores(void) const
   {
-    return isSystemContainer() ? 1 : config.nLogicalCores;
+    return config.nLogicalCores;
   }
   uint32_t memoryMB(void) const
   {
-    return isSystemContainer() ? 128 : config.memoryMB;
+    return config.memoryMB;
   }
   uint32_t filesystemMB(void) const
   {
-    return isSystemContainer() ? 128 : config.filesystemMB;
+    return config.filesystemMB;
   }
   uint32_t stopTimeoutSeconds(void) const
   {
-    if (isSystemContainer()) return 30;
     if (config.type == ApplicationType::stateless && isStateful == false)
     {
       return (config.sTilKillable == 0 || config.sTilKillable > prodigyStatelessStopTimeoutSeconds)
@@ -11550,7 +11556,7 @@ static void serialize(S&& serializer, ContainerPlan& plan)
   serializer.value1b(plan.restartOnFailure);
   serializer.value4b(plan.taskAttemptNumber);
   serializer.value1b(plan.fragment);
-  serializer.object(plan.system);
+  (void)prodigySerializeRetiredSystemContainerPlan(serializer);
   serializer.object(plan.wormholes);
   serializer.object(plan.whiteholes);
   serializer.value1b(plan.networkAccess);
@@ -11684,6 +11690,9 @@ constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredLocalTopol
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure =
     "persistent brain runtime state carries a live materialized stateful recovery operation or retry; "
     "this Prodigy no longer runs them. Let the recovery finish (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure =
+    "persistent brain runtime state carries a Mothership tunnel-provider configuration; "
+    "this Prodigy no longer supports the tunnel provider. Reconfigure the cluster for ssh connectivity (or downgrade) before upgrading";
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure =
     "persistent brain runtime state carries a live retained stateful re-arm proof; "
     "this Prodigy no longer runs retained re-arm. Let the re-arm finish (or downgrade) before upgrading";
@@ -12033,7 +12042,14 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   serializer.object(state.publicTlsCertificates);
   serializer.object(state.privateTlsVaultLifecycles);
   serializer.object(state.taskExecutions);
-  serializer.object(state.mothershipTunnelProviderDesiredState);
+  // Retired Mothership tunnel-provider desired state. Writers emit the empty
+  // ssh form; a reader rejects any tunnel-provider content.
+  if (!prodigySerializeRetiredMothershipTunnelProviderDesiredState(serializer))
+  {
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure;
+    return;
+  }
   serializer.object(state.updateSelf);
   if (hasAllMachineRecoveryWitnesses)
   {

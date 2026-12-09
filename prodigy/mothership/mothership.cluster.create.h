@@ -11,7 +11,6 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
-#include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/remote.bootstrap.h>
 
@@ -1036,7 +1035,7 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
   if (requestedUUID == 0 || cluster.clusterUUID != requestedUUID ||
       cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
       cluster.provider != MothershipClusterProvider::vultr || cluster.environmentConfigured ||
-      cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
+      cluster.mothershipConnectivity.kind != MothershipConnectivityKind::ssh)
   {
     return false;
   }
@@ -1101,7 +1100,7 @@ static inline bool mothershipCanResumeEmptyTestCreation(const MothershipProdigyC
       cluster.includeLocalMachine || cluster.environmentConfigured ||
       !cluster.topology.machines.empty() || !cluster.machines.empty() ||
       cluster.lastRefreshFailure.empty() ||
-      cluster.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider) return false;
+      cluster.mothershipConnectivity.kind != MothershipConnectivityKind::ssh) return false;
   // The record has already passed MothershipClusterRegistry normalization.  Do
   // not duplicate its configuration policy here; stand-up reuses its builders.
   return mothershipTestClusterWorkspaceRootOwned(cluster);

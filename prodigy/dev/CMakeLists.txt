@@ -484,8 +484,6 @@ set(PRODIGY_PINGPONG_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-pingpong.Discom
 set(PRODIGY_PINGPONG_CONTAINER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-pingpong.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
 set(PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-pingpong-isolation.DiscombobuFile")
 set(PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-pingpong-isolation.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
-set(PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-mothership-tunnel-provider.DiscombobuFile")
-set(PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-mothership-tunnel-provider.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
 # The ping-pong probe is dynamically linked, so its app artifact layers it on a
 # digest-pinned runtime base that supplies the loader and shared libraries.
 set(PRODIGY_TEST_APP_RUNTIME_BASE "" CACHE STRING "Pinned Discombobulator FROM source for a non-x86_64 ping-pong test app runtime")
@@ -524,11 +522,6 @@ configure_file(
    "${PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE}"
    @ONLY
 )
-configure_file(
-   "${CMAKE_CURRENT_SOURCE_DIR}/tests/mothership_tunnel_provider.DiscombobuFile.in"
-   "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_DISCOMBOBUFILE}"
-   @ONLY
-)
 set(PRODIGY_PINGPONG_PROBE_BINARY prodigy_pingpong_container_unready)
 configure_file(
    "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
@@ -552,7 +545,6 @@ set(PRODIGY_ACME_HOOK_SCRIPTS
 )
 install(PROGRAMS ${PRODIGY_ACME_HOOK_SCRIPTS} DESTINATION lib/prodigy)
 
-set(PRODIGY_MOTHERSHIP_TUNNEL_GATEWAY_SOURCE "${PRODIGY_ROOT}/prodigy/mothership/mothership.tunnel.gateway.cpp")
 set(PRODIGY_IAAS_AWS_HTTP_SOURCES
    "${PRODIGY_ROOT}/prodigy/iaas/aws/aws.http.cpp"
    "${PRODIGY_ROOT}/prodigy/iaas/aws/aws.transport.cpp")
@@ -596,7 +588,7 @@ set_source_files_properties(
    PROPERTIES GENERATED TRUE
 )
 
-add_executable(prodigy ${PRODIGY_ROOT}/prodigy/prodigy.cpp ${PRODIGY_MOTHERSHIP_TUNNEL_GATEWAY_SOURCE} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
+add_executable(prodigy ${PRODIGY_ROOT}/prodigy/prodigy.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(mothership
    ${PRODIGY_ROOT}/prodigy/mothership/mothership.cpp
    ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER}
@@ -618,8 +610,6 @@ target_link_libraries(prodigy_tidesdb10_import PRIVATE tidesdb::tidesdb openssl 
 target_link_libraries(prodigy_tidesdb9_fixture PRIVATE tidesdb9::tidesdb9)
 target_link_libraries(prodigy_tidesdb9_lock_compat_unit PRIVATE tidesdb9::tidesdb9)
 set_target_properties(prodigy_dns_resolver PROPERTIES OUTPUT_NAME prodigy-dns-resolver)
-add_executable(prodigy_mothership_tunnel_provider ${CMAKE_CURRENT_SOURCE_DIR}/tests/mothership_tunnel_provider_fixture.cpp)
-set_target_properties(prodigy_mothership_tunnel_provider PROPERTIES OUTPUT_NAME mothership-tunnel-provider)
 add_executable(prodigy_ready_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/ready_container.cpp)
 add_executable(prodigy_task_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/task_probe_container.cpp)
 add_executable(prodigy_pingpong_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
@@ -677,7 +667,7 @@ add_executable(prodigy_stateful_serving_authority_unit ${CMAKE_CURRENT_SOURCE_DI
 add_executable(prodigy_async_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_async_persistence_unit.cpp)
 add_executable(prodigy_brain_async_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_async_authority_unit.cpp)
 add_executable(prodigy_brain_retirement_authority_ack_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_retirement_authority_ack_unit.cpp)
-add_executable(prodigy_runtime_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_persistence_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES} ${PRODIGY_MOTHERSHIP_TUNNEL_GATEWAY_SOURCE})
+add_executable(prodigy_runtime_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_persistence_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_runtime_environment_bgp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_environment_bgp_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_transport_tls_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_tls_unit.cpp)
 add_executable(prodigy_transport_bulk_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_bulk_unit.cpp)
@@ -775,7 +765,7 @@ add_executable(prodigy_stateful_reseed_encode EXCLUDE_FROM_ALL ${CMAKE_CURRENT_S
 add_executable(prodigy_mothership_nametag_qualification_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_nametag_qualification_unit.cpp)
 add_executable(prodigy_mothership_g6_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_g6_registry_unit.cpp)
 add_executable(prodigy_mothership_addmachines_progress_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_addmachines_progress_unit.cpp)
-add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_unix_connect_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_MOTHERSHIP_TUNNEL_GATEWAY_SOURCE} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
+add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_unix_connect_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_mothership_provider_capture_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_capture_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 target_include_directories(prodigy_mothership_provider_capture_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_include_directories(prodigy_mothership_pricing_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -1093,7 +1083,6 @@ target_compile_definitions(prodigy_brain_config_ssh_replication_unit PUBLIC PROD
 target_compile_definitions(prodigy_brain_replication_credentials_unit PUBLIC
    PRODIGY_DEBUG=1
    PRODIGY_TEST_APP_ARTIFACT="${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}"
-   PRODIGY_TEST_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT="${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}"
    PRODIGY_TEST_CLUSTER_BOUNDARY_CHECKER="${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster.sh"
    PRODIGY_TEST_UPGRADE_BUNDLE="${PRODIGY_BUNDLE_OUTPUT}"
 )
@@ -1111,9 +1100,6 @@ endif()
 
 target_compile_options(prodigy PUBLIC -O2) # -g -flto
 target_compile_options(mothership PUBLIC -O2) # -g -flto
-if (NOT CMAKE_EXE_LINKER_FLAGS MATCHES "sanitize")
-   target_link_options(prodigy_mothership_tunnel_provider PRIVATE -static)
-endif()
 target_compile_options(prodigy_ready_container PUBLIC -O2)
 target_compile_options(prodigy_dns_resolver PUBLIC -O2)
 target_compile_options(prodigy_task_probe_container PUBLIC -O2)
@@ -1532,27 +1518,6 @@ add_custom_command(
 add_custom_target(prodigy_pingpong_isolation_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}")
 
 add_custom_command(
-   OUTPUT "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}"
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           build
-           --file "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_DISCOMBOBUFILE}"
-           --context "provider=$<TARGET_FILE_DIR:prodigy_mothership_tunnel_provider>"
-           --output "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}"
-           --kind mothership-tunnel-provider
-   DEPENDS prodigy_mothership_tunnel_provider
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/mothership_tunnel_provider.DiscombobuFile.in"
-           "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_DISCOMBOBUFILE}"
-           "${DISCOMBOBULATOR_MANIFEST}"
-           "${DISCOMBOBULATOR_CARGO_LOCK}"
-           ${DISCOMBOBULATOR_SOURCE_FILES}
-   COMMENT "Building Prodigy Mothership tunnel-provider system container"
-   VERBATIM
-)
-add_custom_target(prodigy_mothership_tunnel_provider_artifact ALL DEPENDS "${PRODIGY_MOTHERSHIP_TUNNEL_PROVIDER_ARTIFACT}")
-
-add_custom_command(
    OUTPUT "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}"
    COMMAND "${CMAKE_COMMAND}"
            "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
@@ -1693,7 +1658,6 @@ foreach(_prodigy_artifact_test IN ITEMS
    prodigy_neuron_artifact_unit)
    add_dependencies(${_prodigy_artifact_test} prodigy_pingpong_container_artifact)
 endforeach()
-add_dependencies(prodigy_mothership_unix_connect_unit prodigy_mothership_tunnel_provider)
 add_dependencies(prodigy_mothership_cluster_report_unit mothership prodigy_bundle prodigy_bundle_sha256)
 add_dependencies(prodigy_mothership_restart_persistence_unit mothership prodigy_bundle prodigy_bundle_sha256)
 # PRODIGY_TEST_UPGRADE_BUNDLE is read at runtime with its sidecar digest; a

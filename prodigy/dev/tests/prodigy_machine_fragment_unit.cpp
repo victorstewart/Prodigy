@@ -27,7 +27,7 @@ int main(void)
   machine.usedContainerFragments.insert(used);
 
   suite.expect(machine.containerFragmentAvailable(0) == false, "fragment_zero_is_unavailable");
-  suite.expect(machine.containerFragmentAvailable(prodigyMothershipTunnelProviderRuntimeFragment) == false, "fragment_reserved_is_unavailable");
+  suite.expect(machine.containerFragmentAvailable(prodigyRetiredSystemContainerFragment) == false, "fragment_reserved_is_unavailable");
   // Fragments 252 and 253 were reserved for the retired cross-cluster MASQUE
   // gateway. They are ordinary application fragments again.
   suite.expect(machine.containerFragmentAvailable(252) && machine.containerFragmentAvailable(253),
@@ -46,7 +46,7 @@ int main(void)
   for (uint32_t fragment = 1; fragment <= UINT8_MAX; ++fragment)
   {
     if (fragment != finalFragment &&
-        fragment != prodigyMothershipTunnelProviderRuntimeFragment)
+        fragment != prodigyRetiredSystemContainerFragment)
     {
       machine.usedContainerFragments.insert(fragment);
     }
@@ -97,29 +97,14 @@ int main(void)
   suite.expect(!prodigyValidateContainerPlanMeshIdentity(nonMeshOnly, machineSubnet),
                "container_mesh_identity_requires_reserved_address");
 
-  ContainerPlan tunnelProvider = {};
-  tunnelProvider.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
-  tunnelProvider.system.kind = SystemContainerKind::mothershipTunnelProvider;
-  suite.expect(prodigyValidateContainerPlanMeshIdentity(tunnelProvider, machineSubnet),
-               "container_mesh_identity_allows_empty_tunnel_provider");
-  tunnelProvider.fragment = 17;
-  suite.expect(!prodigyValidateContainerPlanMeshIdentity(tunnelProvider, machineSubnet),
-               "container_mesh_identity_rejects_empty_tunnel_provider_without_reserved_fragment");
-  tunnelProvider.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
-  tunnelProvider.addresses.push_back(externalAddress);
-  suite.expect(!prodigyValidateContainerPlanMeshIdentity(tunnelProvider, machineSubnet),
-               "container_mesh_identity_rejects_nonempty_tunnel_provider_without_reserved_address");
+  // The retired tunnel-provider reserved fragment no longer admits an
+  // addressless plan: every plan must own its reserved mesh address.
+  ContainerPlan addressless = {};
+  addressless.fragment = prodigyRetiredSystemContainerFragment;
+  suite.expect(!prodigyValidateContainerPlanMeshIdentity(addressless, machineSubnet),
+               "container_mesh_identity_rejects_addressless_plan_on_retired_tunnel_provider_fragment");
   suite.expect(!prodigyValidateContainerPlanMeshIdentity(ContainerPlan {}, machineSubnet),
                "container_mesh_identity_rejects_empty_application_plan");
-
-  // Kind 2 was the retired cross-cluster MASQUE gateway. An addressless plan
-  // carrying that reserved kind is never a valid system container.
-  ContainerPlan retiredGateway = {};
-  retiredGateway.fragment = prodigyMothershipTunnelProviderRuntimeFragment;
-  retiredGateway.system.kind = SystemContainerKind::reserved2;
-  suite.expect(!prodigySystemContainerKindValid(SystemContainerKind::reserved2) &&
-                   !prodigyValidateContainerPlanMeshIdentity(retiredGateway, machineSubnet),
-               "container_mesh_identity_rejects_retired_gateway_kind");
 
   ContainerPlan forged = {};
   Container *container = reinterpret_cast<Container *>(uintptr_t(1));

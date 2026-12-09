@@ -19,8 +19,6 @@
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/mothership/mothership.upgrade.contract.h>
-#include <prodigy/mothership/mothership.tunnel.auth.h>
-#include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.nametag.all.masters.h>
 #include <prodigy/mothership/mothership.stateful.reseed.h>
@@ -101,51 +99,52 @@ static inline bool mothershipIPPrefixesOverlap(const IPPrefix& left, const IPPre
 }
 
 // Keep the V2 wire shape explicit instead of attempting to decode it through
-// the evolving runtime cluster codec. In particular, V2's tunnel egress
-// policy predated the versioned IPv6-capable policy used today.
-class MothershipProdigyClusterRecordV2EgressPolicy {
-public:
-  uint32_t address4 = 0;
-  uint16_t port = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV2EgressPolicy& policy)
-{
-  serializer.value4b(policy.address4);
-  serializer.value2b(policy.port);
-}
-
-class MothershipProdigyClusterRecordV2TunnelProvider {
-public:
-  String artifactSHA256;
-  uint64_t artifactBytes = 0;
-  String dialEndpoint;
-  MothershipProdigyClusterRecordV2EgressPolicy egress;
-  MothershipTunnelGatewayClientAuth clientAuth;
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterRecordV2TunnelProvider& provider)
-{
-  serializer.text1b(provider.artifactSHA256, 64);
-  serializer.value8b(provider.artifactBytes);
-  serializer.text1b(provider.dialEndpoint, UINT32_MAX);
-  serializer.object(provider.egress);
-  serializer.object(provider.clientAuth);
-}
-
+// the evolving runtime cluster codec. V2 carried a tunnel-provider payload
+// (artifact digest and bytes, dial endpoint, a two-field IPv4 egress policy
+// and three client certificate/key texts) after the connectivity kind. The
+// tunnel provider is retired: only an ssh record with an empty payload
+// decodes; a tunnel-provider record fails closed.
 class MothershipProdigyClusterRecordV2Connectivity {
 public:
   MothershipConnectivityKind kind = MothershipConnectivityKind::ssh;
-  MothershipProdigyClusterRecordV2TunnelProvider tunnelProvider;
 };
 
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV2Connectivity& connectivity)
 {
   serializer.value1b(connectivity.kind);
-  serializer.object(connectivity.tunnelProvider);
+  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+    if (connectivity.kind != MothershipConnectivityKind::ssh)
+    {
+      prodigyRetiredTunnelProviderConnectivityDecoded =
+          connectivity.kind == MothershipConnectivityKind::reserved1;
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+  bool present = false;
+  String text = {};
+  serializer.text1b(text, 64);
+  present |= !text.empty();
+  uint64_t artifactBytes = 0;
+  serializer.value8b(artifactBytes);
+  present |= artifactBytes != 0;
+  text.clear();
+  serializer.text1b(text, UINT32_MAX);
+  present |= !text.empty();
+  uint32_t address4 = 0;
+  serializer.value4b(address4);
+  present |= address4 != 0;
+  uint16_t port = 0;
+  serializer.value2b(port);
+  present |= port != 0;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    text.clear();
+    serializer.text1b(text, UINT32_MAX);
+    present |= !text.empty();
+  }
+  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+    if (present) serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 class MothershipProdigyClusterRecordV2 {
@@ -159,6 +158,7 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV2& record)
 {
   MothershipProdigyCluster& cluster = record.cluster;
   serializer.text1b(cluster.name, UINT32_MAX);
+  mothershipClusterRecordDecodingName.assign(cluster.name);
   serializer.value16b(cluster.clusterUUID);
   serializer.value1b(cluster.deploymentMode);
   serializer.value1b(cluster.includeLocalMachine);
@@ -1180,7 +1180,29 @@ private:
     return true;
   }
 
-  static bool deserializeClusterValue(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster)
+  // Decode one stored cluster record. A record that names the removed
+  // tunnel-provider connectivity fails closed with a message naming it.
+  static bool deserializeClusterValue(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster, String *failure = nullptr)
+  {
+    prodigyRetiredTunnelProviderConnectivityDecoded = false;
+    mothershipClusterRecordDecodingName.clear();
+    if (deserializeClusterValueRecord(value, valueSize, cluster)) return true;
+    if (failure)
+    {
+      if (prodigyRetiredTunnelProviderConnectivityDecoded)
+      {
+        mothershipRetiredTunnelProviderClusterFailure(mothershipClusterRecordDecodingName, *failure);
+      }
+      else
+      {
+        failure->assign("cluster record decode failed"_ctv);
+      }
+    }
+    cluster = {};
+    return false;
+  }
+
+  static bool deserializeClusterValueRecord(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster)
   {
     cluster = {};
     String serialized;
@@ -1480,18 +1502,6 @@ private:
       // decode therefore retains the default zero rack/UUID semantics.
       cluster = std::move(record.cluster);
       cluster.mothershipConnectivity.kind = record.connectivity.kind;
-      cluster.mothershipConnectivity.tunnelProvider.artifactSha256 =
-          std::move(record.connectivity.tunnelProvider.artifactSHA256);
-      cluster.mothershipConnectivity.tunnelProvider.artifactBytes =
-          record.connectivity.tunnelProvider.artifactBytes;
-      cluster.mothershipConnectivity.tunnelProvider.dialEndpoint =
-          std::move(record.connectivity.tunnelProvider.dialEndpoint);
-      cluster.mothershipConnectivity.tunnelProvider.egress.address4 =
-          record.connectivity.tunnelProvider.egress.address4;
-      cluster.mothershipConnectivity.tunnelProvider.egress.port =
-          record.connectivity.tunnelProvider.egress.port;
-      cluster.mothershipConnectivity.tunnelProvider.clientAuth =
-          std::move(record.connectivity.tunnelProvider.clientAuth);
       cluster.providerManagedBGP = false;
       return true;
     }
@@ -1561,9 +1571,10 @@ private:
     for (const String& serialized : serializedClusters)
     {
       MothershipProdigyCluster existing = {};
-      if (deserializeClusterValue(reinterpret_cast<const uint8_t *>(serialized.data()), serialized.size(), existing) == false)
+      String decodeFailure = {};
+      if (deserializeClusterValue(reinterpret_cast<const uint8_t *>(serialized.data()), serialized.size(), existing, &decodeFailure) == false)
       {
-        if (failure) failure->assign("cluster record decode failed while allocating datacenter fragment"_ctv);
+        if (failure) failure->snprintf<"{} while allocating datacenter fragment"_ctv>(decodeFailure);
         return false;
       }
       if (existing.clusterUUID == cluster.clusterUUID) continue;
@@ -2702,36 +2713,20 @@ private:
   {
     if (cluster.mothershipConnectivity.kind == MothershipConnectivityKind::ssh)
     {
-      cluster.mothershipConnectivity.tunnelProvider = {};
       return true;
     }
-
-    if (cluster.mothershipConnectivity.kind != MothershipConnectivityKind::tunnelProvider)
+    if (failure)
     {
-      if (failure)
+      if (cluster.mothershipConnectivity.kind == MothershipConnectivityKind::reserved1)
+      {
+        mothershipRetiredTunnelProviderClusterFailure(cluster.name, *failure);
+      }
+      else
       {
         failure->assign("mothershipConnectivity.kind invalid");
       }
-      return false;
     }
-
-    MothershipTunnelProviderSpec& spec = cluster.mothershipConnectivity.tunnelProvider;
-    if (mothershipTunnelProviderSpecValid(spec, failure) == false)
-    {
-      return false;
-    }
-
-    MothershipTunnelGatewayTLSContext clientTLS = {};
-    if (clientTLS.configure(spec.clientAuth) == false)
-    {
-      if (failure)
-      {
-        failure->assign("tunnelProvider.clientAuth certificate material invalid");
-      }
-      return false;
-    }
-
-    return true;
+    return false;
   }
 
   static bool normalizeClusterForStorage(MothershipProdigyCluster& cluster, String *failure)
@@ -6506,12 +6501,8 @@ public:
       return false;
     }
 
-    if (deserializeClusterValue(reinterpret_cast<const uint8_t *>(serialized.data()), serialized.size(), cluster) == false)
+    if (deserializeClusterValue(reinterpret_cast<const uint8_t *>(serialized.data()), serialized.size(), cluster, failure) == false)
     {
-      if (failure)
-      {
-        failure->assign("cluster record decode failed");
-      }
       return false;
     }
 
@@ -6645,12 +6636,8 @@ public:
     for (const String& serialized : serializedClusters)
     {
       MothershipProdigyCluster cluster = {};
-      if (deserializeClusterValue(reinterpret_cast<const uint8_t *>(serialized.data()), serialized.size(), cluster) == false)
+      if (deserializeClusterValue(reinterpret_cast<const uint8_t *>(serialized.data()), serialized.size(), cluster, failure) == false)
       {
-        if (failure)
-        {
-          failure->assign("cluster record decode failed");
-        }
         return false;
       }
 

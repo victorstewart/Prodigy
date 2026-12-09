@@ -874,7 +874,7 @@ int main(void)
     cluster.includeLocalMachine = true;
     if (mothershipCanResumeEmptyTestCreation(cluster, 0x123)) return 1;
     cluster.includeLocalMachine = false;
-    cluster.mothershipConnectivity.kind = MothershipConnectivityKind::tunnelProvider;
+    cluster.mothershipConnectivity.kind = MothershipConnectivityKind::reserved1;
     if (mothershipCanResumeEmptyTestCreation(cluster, 0x123)) return 1;
     cluster.mothershipConnectivity.kind = MothershipConnectivityKind::ssh;
     cluster.test.specified = false;

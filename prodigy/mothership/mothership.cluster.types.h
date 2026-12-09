@@ -414,10 +414,21 @@ public:
   String lastRefreshFailure;
 };
 
+// The cluster name a reader decoded before it met the retired tunnel-provider
+// connectivity kind; the registry names it in the fail-closed message.
+inline thread_local String mothershipClusterRecordDecodingName = {};
+
+static inline void mothershipRetiredTunnelProviderClusterFailure(const String& name, String& failure)
+{
+  failure.snprintf<"cluster {} uses the removed tunnelProvider Mothership connectivity; "
+                   "this Mothership no longer supports it. Remove the cluster and recreate it with ssh connectivity"_ctv>(name);
+}
+
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyCluster& cluster)
 {
   serializer.text1b(cluster.name, UINT32_MAX);
+  mothershipClusterRecordDecodingName.assign(cluster.name);
   serializer.value16b(cluster.clusterUUID);
   serializer.value1b(cluster.deploymentMode);
   serializer.value1b(cluster.includeLocalMachine);
@@ -944,10 +955,8 @@ static inline const char *mothershipConnectivityKindName(MothershipConnectivityK
       {
         return "ssh";
       }
-    case MothershipConnectivityKind::tunnelProvider:
-      {
-        return "tunnelProvider";
-      }
+    case MothershipConnectivityKind::reserved1:
+      break;
   }
 
   return "unknown";

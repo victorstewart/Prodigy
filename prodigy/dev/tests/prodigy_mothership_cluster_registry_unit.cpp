@@ -354,21 +354,7 @@ static bool equalControls(const Vector<MothershipProdigyClusterControl>& lhs, co
 
 static bool equalMothershipConnectivity(const MothershipConnectivity& lhs, const MothershipConnectivity& rhs)
 {
-  const MothershipTunnelProviderSpec& lt = lhs.tunnelProvider;
-  const MothershipTunnelProviderSpec& rt = rhs.tunnelProvider;
-  if (lhs.kind != rhs.kind || lt.artifactSha256.equals(rt.artifactSha256) == false || lt.artifactBytes != rt.artifactBytes || lt.dialEndpoint.equals(rt.dialEndpoint) == false || lt.egress.address4 != rt.egress.address4 || lt.egress.port != rt.egress.port)
-  {
-    return false;
-  }
-
-  const MothershipTunnelGatewayClientAuth& la = lt.clientAuth;
-  const MothershipTunnelGatewayClientAuth& ra = rt.clientAuth;
-  if (la.rootCertPem.equals(ra.rootCertPem) == false || la.clientCertPem.equals(ra.clientCertPem) == false || la.clientKeyPem.equals(ra.clientKeyPem) == false)
-  {
-    return false;
-  }
-
-  return true;
+  return lhs.kind == rhs.kind;
 }
 
 static bool equalMachineSchemas(const Vector<MothershipProdigyClusterMachineSchema>& lhs, const Vector<MothershipProdigyClusterMachineSchema>& rhs)
@@ -1358,7 +1344,6 @@ int main(void)
     suite.expect(createLocal, "create_local");
     suite.expect(createdCluster.clusterUUID != 0, "create_local_cluster_uuid_generated");
     suite.expect(createdCluster.mothershipConnectivity.kind == MothershipConnectivityKind::ssh, "create_local_defaults_ssh_connectivity");
-    suite.expect(createdCluster.mothershipConnectivity.tunnelProvider.artifactSha256.size() == 0, "create_local_default_ssh_has_no_tunnel_artifact");
     storedLocal.clusterUUID = createdCluster.clusterUUID;
     storedLocal.datacenterFragment = createdCluster.datacenterFragment;
     suite.expect(equalClusters(storedLocal, createdCluster), "create_local_normalized");
@@ -2944,95 +2929,97 @@ int main(void)
   }
 
   {
+    // The tunnel-provider connectivity was removed. Mothership refuses to
+    // create one, and a stored record that still names it fails closed with
+    // a message naming the removed connectivity.
     String tunnelDbPath = {};
     tunnelDbPath.snprintf<"{}/tunnel"_ctv>(dbPath);
-    MothershipClusterRegistry registry(tunnelDbPath);
     String failure = {};
+    const String expectedFailure =
+        "cluster local-tunnel uses the removed tunnelProvider Mothership connectivity; "
+        "this Mothership no longer supports it. Remove the cluster and recreate it with ssh connectivity"_ctv;
 
     MothershipProdigyCluster tunnel = local;
     tunnel.name = "local-tunnel"_ctv;
     tunnel.clusterUUID = 0x7001;
-    tunnel.mothershipConnectivity.kind = MothershipConnectivityKind::tunnelProvider;
-    tunnel.mothershipConnectivity.tunnelProvider.artifactSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-    tunnel.mothershipConnectivity.tunnelProvider.artifactBytes = 256;
-    tunnel.mothershipConnectivity.tunnelProvider.dialEndpoint = "control.example.net:443"_ctv;
-    tunnel.mothershipConnectivity.tunnelProvider.egress.address4 = 0x01010101;
-    tunnel.mothershipConnectivity.tunnelProvider.egress.port = 443;
-    auto reissueTunnelClientAuth = [&](MothershipProdigyCluster& candidate, uint128_t clusterUUID, const char *testName) {
-      MothershipTunnelGatewayAuth ignored = {};
-      candidate.clusterUUID = clusterUUID;
-      candidate.mothershipConnectivity.tunnelProvider.clientAuth = {};
-      suite.expect(mothershipGenerateTunnelGatewayAuth(candidate.mothershipConnectivity.tunnelProvider.clientAuth, ignored, &failure), testName);
-    };
-    reissueTunnelClientAuth(tunnel, tunnel.clusterUUID, "create_tunnel_provider_generates_client_auth");
-
-    MothershipProdigyCluster storedTunnel = {};
-    bool createTunnel = registry.createCluster(tunnel, &storedTunnel, &failure);
-    suite.expect(createTunnel, "create_tunnel_provider_connectivity");
-    suite.expect(storedTunnel.mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider, "create_tunnel_provider_kind_preserved");
-    suite.expect(storedTunnel.mothershipConnectivity.tunnelProvider.clientAuth.configured(), "create_tunnel_provider_client_auth_persisted");
-    MothershipProdigyCluster loadedTunnel = {};
-    suite.expect(registry.getCluster("local-tunnel"_ctv, loadedTunnel, &failure), "load_tunnel_provider_connectivity");
-    suite.expect(equalMothershipConnectivity(storedTunnel.mothershipConnectivity, loadedTunnel.mothershipConnectivity), "load_tunnel_provider_connectivity_matches");
-
-    MothershipProdigyCluster invalidClientAuth = tunnel;
-    invalidClientAuth.name = "local-tunnel-invalid-client-auth"_ctv;
-    invalidClientAuth.mothershipConnectivity.tunnelProvider.clientAuth.clientKeyPem.assign("not-a-key"_ctv);
-    bool createInvalidClientAuth = registry.createCluster(invalidClientAuth, nullptr, &failure);
-    suite.expect(createInvalidClientAuth == false, "create_tunnel_provider_invalid_client_auth_rejected");
-    suite.expect(failure.equals("tunnelProvider.clientAuth certificate material invalid"_ctv), "create_tunnel_provider_invalid_client_auth_reason");
-
-    MothershipProdigyCluster missingEndpoint = tunnel;
-    missingEndpoint.name = "local-tunnel-missing-endpoint"_ctv;
-    missingEndpoint.mothershipConnectivity.tunnelProvider.dialEndpoint.clear();
-    bool createMissingEndpoint = registry.createCluster(missingEndpoint, nullptr, &failure);
-    suite.expect(createMissingEndpoint == false, "create_tunnel_provider_missing_endpoint_rejected");
-    suite.expect(failure.equals("mothership tunnel-provider dial config invalid"_ctv), "create_tunnel_provider_missing_endpoint_reason");
-
-    MothershipProdigyCluster missingEgress = tunnel;
-    missingEgress.name = "local-tunnel-missing-egress"_ctv;
-    missingEgress.mothershipConnectivity.tunnelProvider.egress.address4 = 0;
-    bool createMissingEgress = registry.createCluster(missingEgress, nullptr, &failure);
-    suite.expect(createMissingEgress == false, "create_tunnel_provider_missing_egress_rejected");
-    suite.expect(failure.equals("mothership tunnel-provider egress endpoint invalid"_ctv), "create_tunnel_provider_missing_egress_reason");
-
-    MothershipProdigyCluster zeroPort = tunnel;
-    zeroPort.name = "local-tunnel-zero-port"_ctv;
-    zeroPort.mothershipConnectivity.tunnelProvider.egress.port = 0;
-    bool createZeroPort = registry.createCluster(zeroPort, nullptr, &failure);
-    suite.expect(createZeroPort == false, "create_tunnel_provider_zero_port_rejected");
-
-    const char *deniedEgressHosts[] = {
-        "10.0.0.1",
-        "100.64.0.1",
-        "127.0.0.1",
-        "169.254.169.254",
-        "172.16.0.1",
-        "192.0.2.1",
-        "192.88.99.1",
-        "192.168.0.1",
-        "198.18.0.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "224.0.0.1"};
-    for (uint32_t index = 0; index < sizeof(deniedEgressHosts) / sizeof(deniedEgressHosts[0]); ++index)
+    tunnel.mothershipConnectivity.kind = MothershipConnectivityKind::reserved1;
     {
-      MothershipProdigyCluster deniedEgress = tunnel;
-      deniedEgress.name = String();
-      deniedEgress.name.snprintf<"local-tunnel-denied-egress-{itoa}"_ctv>(uint64_t(index));
-      (void)prodigySystemEgressIPv4Literal(String(deniedEgressHosts[index]), deniedEgress.mothershipConnectivity.tunnelProvider.egress.address4);
-      bool createDeniedEgress = registry.createCluster(deniedEgress, nullptr, &failure);
-      suite.expect(createDeniedEgress == false, "create_tunnel_provider_denied_literal_egress_rejected");
-      suite.expect(failure.equals("mothership tunnel-provider egress literal denied"_ctv), "create_tunnel_provider_denied_literal_egress_reason");
+      MothershipClusterRegistry registry(tunnelDbPath);
+      suite.expect(registry.createCluster(tunnel, nullptr, &failure) == false &&
+                       failure.equals(expectedFailure),
+                   "create_tunnel_provider_connectivity_rejected");
     }
 
-    MothershipProdigyCluster missingAuth = tunnel;
-    missingAuth.name = "local-tunnel-missing-auth"_ctv;
-    missingAuth.mothershipConnectivity.tunnelProvider.clientAuth = {};
-    bool createMissingAuth = registry.createCluster(missingAuth, nullptr, &failure);
-    suite.expect(createMissingAuth == false, "create_tunnel_provider_missing_auth_rejected");
-    suite.expect(failure.equals("tunnelProvider.clientAuth certificate material invalid"_ctv), "create_tunnel_provider_missing_auth_reason");
+    tunnel.mothershipConnectivity.kind = MothershipConnectivityKind::ssh;
+    MothershipProdigyCluster storedTunnel = {};
+    {
+      MothershipClusterRegistry registry(tunnelDbPath);
+      suite.expect(registry.createCluster(tunnel, &storedTunnel, &failure), "create_ssh_cluster_for_stored_tunnel_record");
+    }
+    String encoded = {};
+    {
+      TidesDB database(tunnelDbPath);
+      suite.expect(database.read("clusters"_ctv, tunnel.name, encoded, &failure), "stored_tunnel_record_read");
+    }
+    MothershipConnectivity sshConnectivity = {};
+    String connectivityBytes = {};
+    BitseryEngine::serialize(connectivityBytes, sshConnectivity);
+    const char *found = static_cast<const char *>(memmem(encoded.data(), encoded.size(),
+                                                         connectivityBytes.data(), connectivityBytes.size()));
+    suite.expect(found != nullptr, "stored_tunnel_record_has_empty_retired_connectivity_payload");
+    if (found != nullptr)
+    {
+      const uint64_t offset = uint64_t(found - reinterpret_cast<const char *>(encoded.data()));
+      String live = encoded;
+      live[offset] = char(MothershipConnectivityKind::reserved1);
+      {
+        TidesDB database(tunnelDbPath);
+        suite.expect(database.write("clusters"_ctv, tunnel.name, live, &failure), "stored_tunnel_record_written");
+      }
+      MothershipProdigyCluster loaded = {};
+      failure.clear();
+      suite.expect(MothershipClusterRegistry(tunnelDbPath).getCluster(tunnel.name, loaded, &failure) == false &&
+                       failure.equals(expectedFailure),
+                   "stored_tunnel_provider_cluster_fails_closed_with_message");
+      Vector<MothershipProdigyCluster> listed = {};
+      failure.clear();
+      suite.expect(MothershipClusterRegistry(tunnelDbPath).listClusters(listed, &failure) == false &&
+                       failure.equals(expectedFailure),
+                   "stored_tunnel_provider_cluster_fails_list_closed_with_message");
 
+      // A stored ssh record whose retired tunnel-provider payload is not
+      // empty is rejected as well.
+      live = encoded;
+      live[offset + 1 + 1 + 8 + 1 + 4] = 1; // IPv4 egress peer
+      {
+        TidesDB database(tunnelDbPath);
+        suite.expect(database.write("clusters"_ctv, tunnel.name, live, &failure), "stored_tunnel_payload_record_written");
+      }
+      failure.clear();
+      suite.expect(MothershipClusterRegistry(tunnelDbPath).getCluster(tunnel.name, loaded, &failure) == false &&
+                       failure.equals("cluster record decode failed"_ctv),
+                   "stored_ssh_cluster_with_retired_tunnel_payload_rejected");
+    }
+
+    // A version 2 record carries the tunnel-provider kind in its own layout.
+    constexpr auto v2Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n"_ctv;
+    MothershipProdigyClusterRecordV2 v2Record = {};
+    v2Record.cluster = storedTunnel;
+    v2Record.connectivity.kind = MothershipConnectivityKind::reserved1;
+    String v2Payload = {};
+    BitseryEngine::serialize(v2Payload, v2Record);
+    String v2Encoded = {};
+    v2Encoded.append(v2Header);
+    v2Encoded.append(v2Payload);
+    {
+      TidesDB database(tunnelDbPath);
+      suite.expect(database.write("clusters"_ctv, tunnel.name, v2Encoded, &failure), "stored_v2_tunnel_record_written");
+    }
+    MothershipProdigyCluster loadedV2 = {};
+    failure.clear();
+    suite.expect(MothershipClusterRegistry(tunnelDbPath).getCluster(tunnel.name, loadedV2, &failure) == false &&
+                     failure.equals(expectedFailure),
+                 "stored_v2_tunnel_provider_cluster_fails_closed_with_message");
   }
 
   {

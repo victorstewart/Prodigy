@@ -357,41 +357,6 @@ private:
     return true;
   }
 
-  static bool storeSystemBlobWithKey(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failureReport)
-  {
-    String root = {};
-    root.assign(ContainerStoreRoot::system());
-    std::error_code createError = {};
-    std::filesystem::create_directories(std::filesystem::path(root.c_str()), createError);
-    if (createError)
-    {
-      if (failureReport)
-      {
-        String errorText = {};
-        errorText.assign(createError.message().c_str());
-        failureReport->snprintf<"failed to create system container store {} error={}"_ctv>(root, errorText);
-      }
-      return false;
-    }
-
-    String path = pathForSystemArtifactWithinRoot(root, kind, sha256);
-    String parent = {};
-    prodigyDirname(path, parent);
-    createError.clear();
-    std::filesystem::create_directories(std::filesystem::path(parent.c_str()), createError);
-    if (createError)
-    {
-      if (failureReport)
-      {
-        String errorText = {};
-        errorText.assign(createError.message().c_str());
-        failureReport->snprintf<"failed to create system container artifact directory {} error={}"_ctv>(parent, errorText);
-      }
-      return false;
-    }
-    return atomicWriteFile(path, blob, failureReport);
-  }
-
   static bool validateAppContainerArtifactContract(const String& containerBlob, String *failureReport = nullptr)
   {
     String headerText = prodigyDiscombobulatorBlobHeaderText();
@@ -402,7 +367,7 @@ private:
       return false;
     }
     // A blob that is exactly the contract header carries no zstd/Btrfs
-    // payload; system artifacts already reject this shape.
+    // payload.
     if (containerBlob.size() <= headerText.size())
     {
       if (failureReport)
@@ -464,76 +429,6 @@ private:
     }
 
     return false;
-  }
-
-  static String pathForSystemArtifactWithinRoot(const String& storeRoot, SystemContainerKind kind, const String& sha256)
-  {
-    String path = {};
-    path.assign(storeRoot);
-    if (path.size() == 0 || path[path.size() - 1] != '/')
-    {
-      path.append('/');
-    }
-    switch (kind)
-    {
-      case SystemContainerKind::mothershipTunnelProvider: path.append("mothership-tunnel-provider/"_ctv); break;
-      default: return {};
-    }
-    path.append(sha256);
-    path.append(".blob"_ctv);
-    return path;
-  }
-
-  static bool validateSystemArtifactKey(const String& sha256, uint64_t bytes, String *failureReport = nullptr)
-  {
-    if (prodigyIsSHA256HexDigest(sha256) == false)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"system container sha256 is invalid: {}"_ctv>(sha256);
-      }
-      return false;
-    }
-    if (bytes == 0)
-    {
-      if (failureReport)
-      {
-        failureReport->assign("system container artifact bytes required"_ctv);
-      }
-      return false;
-    }
-    return true;
-  }
-
-  static bool validateSystemArtifactKind(SystemContainerKind kind, String *failureReport = nullptr)
-  {
-    if (prodigySystemContainerKindValid(kind))
-    {
-      return true;
-    }
-    if (failureReport) failureReport->assign("unsupported system container artifact kind"_ctv);
-    return false;
-  }
-
-  static bool validateSystemArtifactContract(SystemContainerKind kind, const String& blob, String *failureReport = nullptr)
-  {
-    if (validateSystemArtifactKind(kind, failureReport) == false) return false;
-    String headerText = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-    String header = {};
-    header.assign(blob.substr(0, headerText.size(), Copy::yes));
-    if (prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport) == false)
-    {
-      return false;
-    }
-    if (blob.size() <= headerText.size())
-    {
-      if (failureReport)
-      {
-        failureReport->assign("system container artifact payload required"_ctv);
-      }
-      return false;
-    }
-    return true;
   }
 
 public:
@@ -886,123 +781,6 @@ public:
     return adopted != adoptedAppArtifactIdentities.end() && adopted->second.path == path &&
         adopted->second.sha256 == *expectedDigest && adopted->second.bytes == expectedBytes &&
         adopted->second.device == metadata.st_dev && adopted->second.inode == metadata.st_ino;
-  }
-
-  static String systemPathForArtifact(SystemContainerKind kind, const String& sha256)
-  {
-    return pathForSystemArtifactWithinRoot(ContainerStoreRoot::system(), kind, sha256);
-  }
-
-  static String systemPathForArtifact(const String& sha256)
-  {
-    return systemPathForArtifact(SystemContainerKind::mothershipTunnelProvider, sha256);
-  }
-
-  static bool systemStore(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failureReport = nullptr)
-  {
-    if (validateSystemArtifactKey(sha256, bytes, failureReport) == false || validateSystemArtifactContract(kind, blob, failureReport) == false)
-    {
-      return false;
-    }
-    String computedDigest = {};
-    if (prodigyComputeSHA256Hex(blob, computedDigest, failureReport) == false)
-    {
-      return false;
-    }
-    if (computedDigest != sha256)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"container blob sha256 mismatch expected={} actual={}"_ctv>(sha256, computedDigest);
-      }
-      return false;
-    }
-    if (blob.size() != bytes)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"container blob size mismatch expected={itoa} actual={itoa}"_ctv>(bytes, blob.size());
-      }
-      return false;
-    }
-
-    return storeSystemBlobWithKey(kind, sha256, bytes, blob, failureReport);
-  }
-
-  static bool systemStore(const String& sha256, uint64_t bytes, const String& blob, String *failureReport = nullptr)
-  {
-    return systemStore(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failureReport);
-  }
-
-  static bool systemStore(SystemContainerKind kind, const String& blob, String& sha256, uint64_t& bytes, String *failureReport = nullptr)
-  {
-    sha256.clear();
-    bytes = 0;
-    if (validateSystemArtifactContract(kind, blob, failureReport) == false || prodigyComputeSHA256Hex(blob, sha256, failureReport) == false)
-    {
-      return false;
-    }
-
-    bytes = blob.size();
-    return storeSystemBlobWithKey(kind, sha256, bytes, blob, failureReport);
-  }
-
-  static bool systemStore(const String& blob, String& sha256, uint64_t& bytes, String *failureReport = nullptr)
-  {
-    return systemStore(SystemContainerKind::mothershipTunnelProvider, blob, sha256, bytes, failureReport);
-  }
-
-  static bool systemVerify(SystemContainerKind kind, const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr)
-  {
-    String path = systemPathForArtifact(kind, sha256);
-    if (validateSystemArtifactKey(sha256, bytes, failureReport) == false ||
-        validateSystemArtifactKind(kind, failureReport) == false ||
-        verifyStoredBlobAtPath(path, sha256, bytes, actualDigest, actualBytes, failureReport) == false)
-    {
-      return false;
-    }
-
-    String headerText = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-    if (bytes <= headerText.size())
-    {
-      if (failureReport)
-      {
-        failureReport->assign("system container artifact payload required"_ctv);
-      }
-      return false;
-    }
-    String header = {};
-    Filesystem::openReadAtClose(-1, path, header, headerText.size());
-    return prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(header, failureReport);
-  }
-
-  static bool systemVerify(const String& sha256, uint64_t bytes, String *actualDigest = nullptr, uint64_t *actualBytes = nullptr, String *failureReport = nullptr)
-  {
-    return systemVerify(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, actualDigest, actualBytes, failureReport);
-  }
-
-  static bool systemLoadVerified(SystemContainerKind kind, const String& sha256, uint64_t bytes, String& blob, String *failureReport = nullptr)
-  {
-    blob.clear();
-    if (systemVerify(kind, sha256, bytes, nullptr, nullptr, failureReport) == false)
-    {
-      return false;
-    }
-    Filesystem::openReadAtClose(-1, systemPathForArtifact(kind, sha256), blob);
-    if (blob.size() != bytes)
-    {
-      if (failureReport)
-      {
-        failureReport->assign("system container artifact unreadable after verification"_ctv);
-      }
-      return false;
-    }
-    return true;
-  }
-
-  static bool systemLoadVerified(const String& sha256, uint64_t bytes, String& blob, String *failureReport = nullptr)
-  {
-    return systemLoadVerified(SystemContainerKind::mothershipTunnelProvider, sha256, bytes, blob, failureReport);
   }
 
   static void destroy(uint64_t deploymentID)

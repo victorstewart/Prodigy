@@ -59,8 +59,8 @@ struct container_egress_allow_key {
   __be32 addr;
 };
 
-// Separate map preserves the existing IPv4 tunnel-provider ABI while adding
-// an exact IPv6 peer tuple for system-container egress providers.
+// Separate map keeps the IPv4 allowlist key layout unchanged while adding an
+// exact IPv6 peer tuple for destination-allowlist egress.
 struct container_egress_allow6_key {
   __u8 proto;
   __u8 reserved;

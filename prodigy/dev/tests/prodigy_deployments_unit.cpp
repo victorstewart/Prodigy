@@ -439,17 +439,6 @@ public:
   }
 };
 
-static bool tunnelProviderHeaderValid(const String& blobPath, String *failureReport)
-{
-  int fd = -1;
-  bool ok = prodigyOpenMothershipTunnelProviderBlobPayloadAfterContractHeader(blobPath, fd, failureReport);
-  if (fd >= 0)
-  {
-    close(fd);
-  }
-  return ok;
-}
-
 class PairingCountingContainerView : public ContainerView {
 public:
 
@@ -12124,85 +12113,26 @@ int main(void)
           stringContains(verificationFailure, "Discombobulator app-container contract header"),
           "container_blob_digest_verifier_reports_missing_contract_header");
 
-      std::filesystem::path tunnelBlobPath = filesystemPathFromString(workspace.path) / "mothership-tunnel-provider.blob";
-      String tunnelPayload = {};
-      tunnelPayload.assign(prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText());
-      tunnelPayload.append("tunnel-provider-payload"_ctv);
+      // Malformed on purpose: the retired Mothership tunnel-provider contract
+      // header is not an app-container artifact and must be rejected.
+      std::filesystem::path retiredTunnelBlobPath = filesystemPathFromString(workspace.path) / "retired-tunnel-provider.blob";
+      String retiredTunnelPayload = {};
+      retiredTunnelPayload.assign("PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\ncontainer_kind=mothershipTunnelProvider\nrequires_standard_neuron_socket=false\nrequires_mothership_tunnel_gateway=true\nnetwork_policy=tcpEgressOnly\n\npayload"_ctv);
       suite.expect(
-          Filesystem::openWriteAtClose(-1, stringFromFilesystemPath(tunnelBlobPath), tunnelPayload) >= 0,
-          "mothership_tunnel_provider_blob_fixture_written");
+          Filesystem::openWriteAtClose(-1, stringFromFilesystemPath(retiredTunnelBlobPath), retiredTunnelPayload) >= 0,
+          "retired_tunnel_provider_blob_fixture_written");
+      String retiredTunnelDigest = {};
       suite.expect(
-          tunnelProviderHeaderValid(stringFromFilesystemPath(tunnelBlobPath), &verificationFailure),
-          "mothership_tunnel_provider_header_accepts_tunnel_blob");
-      suite.expect(
-          tunnelProviderHeaderValid(stringFromFilesystemPath(blobPath), &verificationFailure) == false,
-          "mothership_tunnel_provider_header_rejects_app_blob");
-
-      std::filesystem::path unknownTunnelBlobPath = filesystemPathFromString(workspace.path) / "mothership-tunnel-provider-v2.blob";
-      String unknownTunnelPayload = {};
-      unknownTunnelPayload.assign("PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=2\ncontainer_kind=mothershipTunnelProvider\nrequires_standard_neuron_socket=false\nrequires_mothership_tunnel_gateway=true\nnetwork_policy=tcpEgressOnly\n\npayload"_ctv);
-      suite.expect(
-          Filesystem::openWriteAtClose(-1, stringFromFilesystemPath(unknownTunnelBlobPath), unknownTunnelPayload) >= 0,
-          "mothership_tunnel_provider_unknown_contract_fixture_written");
-      suite.expect(
-          tunnelProviderHeaderValid(stringFromFilesystemPath(unknownTunnelBlobPath), &verificationFailure) == false,
-          "mothership_tunnel_provider_header_rejects_unknown_contract_version");
-
-      String tunnelDigest = {};
-      suite.expect(
-          prodigyComputeSHA256Hex(tunnelPayload, tunnelDigest, &digestFailure),
-          "mothership_tunnel_provider_blob_sha256_computed");
-      TemporaryDirectory systemStoreRoot;
-      suite.expect(systemStoreRoot.create(), "system_container_store_fixture_mkdtemp_created");
-      if (systemStoreRoot.path.size() > 0)
-      {
-        ScopedContainerStoreRoot systemRoots(ContainerStoreRoot::app(), systemStoreRoot.path);
-        bool stored = ContainerStore::systemStore(tunnelDigest,
-                                                  tunnelPayload.size(),
-                                                  tunnelPayload,
-                                                  &verificationFailure);
-        suite.expect(stored, "system_container_store_stores_tunnel_provider_blob");
-        suite.expect(
-            ContainerStore::systemVerify(tunnelDigest, tunnelPayload.size(), nullptr, nullptr, &verificationFailure),
-            "system_container_store_verifies_tunnel_provider_blob");
-        String loadedSystemBlob = {};
-        suite.expect(
-            ContainerStore::systemLoadVerified(tunnelDigest, tunnelPayload.size(), loadedSystemBlob, &verificationFailure),
-            "system_container_store_loads_verified_tunnel_provider_blob");
-        suite.expect(loadedSystemBlob.equals(tunnelPayload), "system_container_store_loads_original_tunnel_provider_blob");
-        String wrongTunnelDigest = {};
-        wrongTunnelDigest.assign("0000000000000000000000000000000000000000000000000000000000000000"_ctv);
-        suite.expect(
-            ContainerStore::systemStore(wrongTunnelDigest, tunnelPayload.size(), tunnelPayload, &verificationFailure) == false,
-            "system_container_store_rejects_digest_mismatch");
-        suite.expect(
-            stringContains(verificationFailure, "sha256 mismatch"),
-            "system_container_store_reports_digest_mismatch");
-        suite.expect(
-            ContainerStore::systemStore(expectedDigest, payload.size(), payload, &verificationFailure) == false,
-            "system_container_store_rejects_app_blob_for_tunnel_provider_kind");
-        suite.expect(
-            stringContains(verificationFailure, "mothership tunnel-provider contract header"),
-            "system_container_store_reports_app_blob_contract_mismatch");
-
-        std::filesystem::path nonDirectoryParent = filesystemPathFromString(systemStoreRoot.path) / "not-a-directory";
-        const bool nonDirectoryFixtureWritten = writeFileFixture(nonDirectoryParent, "not-a-directory");
-        suite.expect(nonDirectoryFixtureWritten, "system_container_store_nondirectory_parent_fixture_written");
-        if (nonDirectoryFixtureWritten)
-        {
-          String nonDirectoryStoreRoot = stringFromFilesystemPath(nonDirectoryParent / "system-store");
-          ScopedContainerStoreRoot nonDirectoryRoots(ContainerStoreRoot::app(), nonDirectoryStoreRoot);
-          suite.expect(
-              ContainerStore::systemStore(tunnelDigest,
-                                          tunnelPayload.size(),
-                                          tunnelPayload,
-                                          &verificationFailure) == false,
-              "system_container_store_rejects_nondirectory_parent");
-          suite.expect(
-              stringContains(verificationFailure, "failed to create system container store"),
-              "system_container_store_reports_nondirectory_parent");
-        }
-      }
+          prodigyComputeSHA256Hex(retiredTunnelPayload, retiredTunnelDigest, &digestFailure),
+          "retired_tunnel_provider_blob_sha256_computed");
+      verified = ContainerManager::debugVerifyCompressedContainerBlob(
+          stringFromFilesystemPath(retiredTunnelBlobPath),
+          retiredTunnelDigest,
+          retiredTunnelPayload.size(),
+          &verificationFailure);
+      suite.expect(verified == false &&
+                       stringContains(verificationFailure, "Discombobulator app-container contract header"),
+                   "container_blob_digest_verifier_rejects_retired_tunnel_provider_contract");
     }
   }
 
@@ -12304,8 +12234,8 @@ int main(void)
       suite.expect(verified == false, "container_store_debug_verify_rejects_mismatched_size");
       suite.expect(stringContains(failure, "blob size mismatch"), "container_store_debug_verify_reports_mismatched_size");
 
-      String tunnelPayload = prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText();
-      tunnelPayload.append("tunnel-provider-payload"_ctv);
+      String tunnelPayload = {};
+      tunnelPayload.assign("PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\ncontract=prodigy-mothership-tunnel-provider\ncontract_version=1\n\ntunnel-provider-payload"_ctv);
       stored = ContainerStore::store(deploymentID + 1, tunnelPayload, nullptr, nullptr, nullptr, nullptr, &failure);
       suite.expect(stored == false, "container_store_rejects_tunnel_provider_blob_as_app");
       suite.expect(stringContains(failure, "app-container contract header"), "container_store_reports_tunnel_provider_app_contract_mismatch");
@@ -22802,9 +22732,6 @@ int main(void)
                  "declared_network_runtime_validation_rejects_concrete_shard_outside_declared_prefix");
     plan.subscriptionPairings.clear();
 
-    plan.system.kind = SystemContainerKind::mothershipTunnelProvider;
-    suite.expect(declaredNetworkAccessValid(plan) == false, "declared_network_runtime_validation_rejects_system_mode");
-
     Vector<Whitehole> capacity = {};
     capacity.reserve(MAX_WHITEHOLE_BINDINGS + 1);
     for (uint32_t index = 1; index <= MAX_WHITEHOLE_BINDINGS; ++index)
@@ -22821,7 +22748,6 @@ int main(void)
     capacity.push_back(overflow);
     suite.expect(resolvedWhiteholesValid(capacity) == false, "whitehole_only_runtime_validation_rejects_map_capacity_overflow");
 
-    plan.system.kind = SystemContainerKind::none;
     plan.whiteholes = capacity;
     suite.expect(declaredNetworkAccessValid(plan) == false, "declared_network_runtime_validation_rejects_map_capacity_overflow");
   }
@@ -22909,11 +22835,6 @@ int main(void)
         Brain::validateApplicationContainerPrivileges(deployment, failure) == false &&
             ContainerManager::approveCapabilities(runtime) == false,
         "brain_and_neuron_privilege_admission_reject_unsupported_capability");
-
-    runtime.system.kind = SystemContainerKind::mothershipTunnelProvider;
-    suite.expect(
-        ContainerManager::approveCapabilities(runtime),
-        "neuron_privilege_admission_preserves_system_container_policy_boundary");
   }
 
   return (suite.failed == 0) ? 0 : 1;

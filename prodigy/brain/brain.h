@@ -54,8 +54,6 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/machine.hardware.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/mothership/mothership.nametag.qualification.h>
-#include <prodigy/mothership/mothership.tunnel.auth.h>
-#include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -2032,9 +2030,6 @@ public:
   constexpr static int64_t publicTlsCertbotTimeoutMs = 60 * 60 * 1000;
   constexpr static int64_t publicTlsACMEAccountContactTimeoutMs = 10 * 60 * 1000;
   constexpr static int64_t publicTlsACMEAccountContactBaseRetryDelayMs = 60 * 1000;
-  constexpr static int64_t mothershipTunnelProviderBaseRetryDelayMs = 5 * 1000;
-  constexpr static int64_t mothershipTunnelProviderMaxRetryDelayMs = 5 * 60 * 1000;
-  constexpr static int64_t mothershipTunnelProviderSessionHealthTtlMs = 60 * 1000;
   bytell_hash_map<uint64_t, int64_t> connectFailureNextLogMsByKey;
 
   // not master brain
@@ -2491,16 +2486,6 @@ public:
   bytell_hash_map<uint64_t, ApplicationServiceIdentity> reservedApplicationServicesByID;
   bytell_hash_map<uint32_t, String> reservedApplicationServiceNamesBySlotKey;
   bytell_hash_map<uint16_t, uint8_t> nextReservableServiceSlotByApplication;
-  MothershipConnectivity mothershipConnectivity;
-  MothershipTunnelGatewayAuth mothershipTunnelGatewayAuth;
-  struct {
-    TunnelProviderPhase phase = TunnelProviderPhase::disabled;
-    uint128_t localContainerUUID = 0;
-    uint32_t failureCount = 0;
-    int64_t nextRetryMs = 0;
-    int64_t lastHealthyAtMs = 0;
-    String lastFailure;
-  } mothershipTunnelProviderRuntimeState;
   uint16_t nextReservableApplicationID = 1;
   uint64_t nextMintedClientTlsGeneration = 1;
   uint64_t nextTlsResumptionGeneration = 1;
@@ -4189,9 +4174,7 @@ public:
         malformedStateUpload = true;
         return false;
       }
-      if (plan.fragment == 0 ||
-          (plan.fragment != prodigyMothershipTunnelProviderRuntimeFragment &&
-           reportedMachineContainerFragments.contains(plan.fragment)))
+      if (plan.fragment == 0 || reportedMachineContainerFragments.contains(plan.fragment))
       {
         malformedStateUpload = true;
         return false;
@@ -4207,12 +4190,6 @@ public:
           malformedStateUpload = true;
           return false;
         }
-        validated.plan = std::move(plan);
-        validatedPlans.push_back(std::move(validated));
-        continue;
-      }
-      if (plan.system.kind == SystemContainerKind::mothershipTunnelProvider)
-      {
         validated.plan = std::move(plan);
         validatedPlans.push_back(std::move(validated));
         continue;
@@ -4261,7 +4238,6 @@ public:
     masterAuthorityRuntimeState.nextMintedClientTlsGeneration = nextMintedClientTlsGeneration;
     masterAuthorityRuntimeState.nextTlsResumptionGeneration = nextTlsResumptionGeneration;
     masterAuthorityRuntimeState.tlsResumptionSnapshotsByWormhole = captureTlsResumptionSnapshotsByWormhole();
-    masterAuthorityRuntimeState.mothershipTunnelProviderDesiredState = {mothershipConnectivity, mothershipTunnelGatewayAuth};
     masterAuthorityRuntimeState.updateSelf = capturePersistentUpdateSelfState();
     masterAuthorityRuntimeState.upgradeRolloutCoordinator = captureUpgradeRolloutCoordinatorRecord();
     masterAuthorityRuntimeState.updateSelfFollowerConcurrency = updateSelfFollowerConcurrency;
@@ -11463,7 +11439,6 @@ public:
     const DeploymentPlan *authoritative = prodigyWormholeDeploymentPlan(*this, deploymentID);
     return state.plan.uuid != 0 && state.machineUUID != 0 &&
            isStatelessPlannerReservationShape(state) &&
-           state.plan.system.kind == SystemContainerKind::none &&
            !state.plan.useHostNetworkNamespace &&
            authoritative != nullptr && authoritative->config.deploymentID() == deploymentID && !authoritative->isStateful &&
            authoritative->config.applicationID == state.plan.config.applicationID &&
@@ -11775,7 +11750,6 @@ public:
     restoreTlsResumptionSnapshotsByWormhole(masterAuthorityRuntimeState.tlsResumptionSnapshotsByWormhole, false);
     restorePersistentUpdateSelfState(masterAuthorityRuntimeState.updateSelf);
     restoreUpdateSelfFollowerConcurrencyState(masterAuthorityRuntimeState);
-    restoreMothershipTunnelProviderDesiredStateFromMasterAuthority();
     (void)quarantinePendingElasticAddressReleasePrefixes(masterAuthorityRuntimeState);
     reconcileAuthoritativeDNSState();
     if (masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() &&
@@ -12279,7 +12253,6 @@ public:
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
-    restoreMothershipTunnelProviderDesiredStateFromMasterAuthority();
     if (projectMachineSchemaConfigs)
       syncManagedMachineSchemaConfigs(previousSchemas, masterAuthorityRuntimeState.machineSchemas);
     (void)quarantinePendingElasticAddressReleasePrefixes(masterAuthorityRuntimeState);
@@ -18765,7 +18738,7 @@ public:
     }
     if (!hasLocalInventory)
     {
-      // A tunnel-only Brain legitimately captured zero application plans.
+      // A Brain with no application containers legitimately captured zero plans.
       // The matching local registration and its accepted upload distinguish
       // that observation from a missing checkpoint or an unexpected runtime.
       const auto upload = persistedMachineStateUploadPlansByMachine.find(updateSelfLocalMachineUUID);
@@ -27655,535 +27628,6 @@ public:
     }
   }
 
-  virtual bool storeSystemContainerArtifact(const String& sha256, uint64_t bytes, const String& blob, String *failure = nullptr)
-  {
-    return ContainerStore::systemStore(sha256, bytes, blob, failure);
-  }
-
-  virtual bool storeSystemContainerArtifact(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, String *failure = nullptr)
-  {
-    return ContainerStore::systemStore(kind, sha256, bytes, blob, failure);
-  }
-
-  virtual bool systemContainerArtifactPresent(const String& sha256, uint64_t bytes)
-  {
-    String failure = {};
-    return ContainerStore::systemVerify(sha256, bytes, nullptr, nullptr, &failure);
-  }
-
-  virtual bool systemContainerArtifactPresent(SystemContainerKind kind, const String& sha256, uint64_t bytes)
-  {
-    String failure = {};
-    return ContainerStore::systemVerify(kind, sha256, bytes, nullptr, nullptr, &failure);
-  }
-
-  virtual bool loadSystemContainerArtifact(const String& sha256, uint64_t bytes, String& blob, String *failure = nullptr)
-  {
-    return ContainerStore::systemLoadVerified(sha256, bytes, blob, failure);
-  }
-
-  virtual bool loadSystemContainerArtifact(SystemContainerKind kind, const String& sha256, uint64_t bytes, String& blob, String *failure = nullptr)
-  {
-    return ContainerStore::systemLoadVerified(kind, sha256, bytes, blob, failure);
-  }
-
-  virtual bool startMothershipTunnelProviderRuntime(const MothershipTunnelProviderSpec& spec, const MothershipTunnelGatewayAuth& gatewayAuth, uint128_t& containerUUID, String *failure = nullptr)
-  {
-    (void)spec;
-    (void)gatewayAuth;
-    containerUUID = 0;
-    if (failure)
-    {
-      failure->assign("mothership tunnel provider launch hook missing"_ctv);
-    }
-    return false;
-  }
-
-  virtual void stopMothershipTunnelProviderRuntime(uint128_t containerUUID)
-  {
-    (void)containerUUID;
-  }
-
-  static int64_t mothershipTunnelProviderRetryDelayMs(uint32_t failureCount)
-  {
-    uint32_t shifts = failureCount > 1 ? std::min<uint32_t>(failureCount - 1, 6) : 0;
-    return std::min<int64_t>(mothershipTunnelProviderBaseRetryDelayMs << shifts, mothershipTunnelProviderMaxRetryDelayMs);
-  }
-
-  template <typename Diagnostic>
-  void noteMothershipTunnelProviderPhase(TunnelProviderPhase phase, Diagnostic&& diagnostic)
-  {
-    mothershipTunnelProviderRuntimeState.phase = phase;
-    mothershipTunnelProviderRuntimeState.lastFailure.assign(diagnostic);
-  }
-
-  void stopMothershipTunnelProviderLocalInstance(void)
-  {
-    if (mothershipTunnelProviderRuntimeState.localContainerUUID != 0)
-    {
-      stopMothershipTunnelProviderRuntime(mothershipTunnelProviderRuntimeState.localContainerUUID);
-    }
-    mothershipTunnelProviderRuntimeState.localContainerUUID = 0;
-  }
-
-  void noteMothershipTunnelProviderControlSession(void)
-  {
-    if (mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider &&
-        mothershipTunnelProviderRuntimeState.localContainerUUID != 0)
-    {
-      mothershipTunnelProviderRuntimeState.phase = TunnelProviderPhase::healthy;
-      mothershipTunnelProviderRuntimeState.failureCount = 0;
-      mothershipTunnelProviderRuntimeState.nextRetryMs = 0;
-      mothershipTunnelProviderRuntimeState.lastHealthyAtMs = Time::now<TimeResolution::ms>();
-      mothershipTunnelProviderRuntimeState.lastFailure.clear();
-    }
-  }
-
-  bool noteMothershipTunnelProviderInstanceFailed(uint128_t containerUUID, const String& report, bool restarted)
-  {
-    if (mothershipConnectivity.kind != MothershipConnectivityKind::tunnelProvider ||
-        mothershipTunnelProviderRuntimeState.localContainerUUID != containerUUID)
-    {
-      return false;
-    }
-
-    if (restarted)
-    {
-      mothershipTunnelProviderRuntimeState.phase = TunnelProviderPhase::awaitingSession;
-      mothershipTunnelProviderRuntimeState.lastFailure.assign("mothership tunnel provider restarted: "_ctv);
-    }
-    else
-    {
-      mothershipTunnelProviderRuntimeState.phase = TunnelProviderPhase::backoff;
-      mothershipTunnelProviderRuntimeState.failureCount += 1;
-      mothershipTunnelProviderRuntimeState.nextRetryMs = Time::now<TimeResolution::ms>() + mothershipTunnelProviderRetryDelayMs(mothershipTunnelProviderRuntimeState.failureCount);
-      mothershipTunnelProviderRuntimeState.lastFailure.assign("mothership tunnel provider exited: "_ctv);
-    }
-    if (report.size() > 0)
-    {
-      mothershipTunnelProviderRuntimeState.lastFailure.append(report);
-    }
-    else
-    {
-      mothershipTunnelProviderRuntimeState.lastFailure.append("unknown"_ctv);
-    }
-    if (restarted == false)
-    {
-      mothershipTunnelProviderRuntimeState.localContainerUUID = 0;
-      stopMothershipTunnelProviderRuntime(containerUUID);
-    }
-    return true;
-  }
-
-  bool handleUploadedMothershipTunnelProviderContainer(NeuronView *neuron, const ContainerPlan& plan)
-  {
-    if (plan.system.kind != SystemContainerKind::mothershipTunnelProvider)
-    {
-      return false;
-    }
-    if (weAreMaster && neuron != nullptr && neuron->machine != nullptr)
-    {
-      bool currentLocal = mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider &&
-                          plan.uuid == mothershipTunnelProviderRuntimeState.localContainerUUID;
-      if (currentLocal == false)
-      {
-        neuron->machine->queueSend(NeuronTopic::killContainer, plan.uuid);
-      }
-    }
-    return true;
-  }
-
-  bool applySystemContainerArtifact(SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob, bool replicateToPeers, String *failure = nullptr)
-  {
-    if (kind != SystemContainerKind::mothershipTunnelProvider)
-    {
-      if (failure)
-      {
-        failure->assign("invalid system container artifact kind"_ctv);
-      }
-      return false;
-    }
-
-    bool alreadyStored = systemContainerArtifactPresent(kind, sha256, bytes);
-    if (alreadyStored == false && storeSystemContainerArtifact(kind, sha256, bytes, blob, failure) == false)
-    {
-      return false;
-    }
-
-    if (replicateToPeers)
-    {
-      if (alreadyStored)
-      {
-        // The caller's bytes need not be present or valid when the local
-        // artifact already exists. Replicate the verified stored artifact.
-        String verifiedBlob = {};
-        if (!loadSystemContainerArtifact(kind, sha256, bytes, verifiedBlob, failure))
-          return false;
-        queueBrainSystemContainerArtifactReplication(kind, sha256, bytes, verifiedBlob);
-      }
-      else
-      {
-        queueBrainSystemContainerArtifactReplication(kind, sha256, bytes, blob);
-      }
-    }
-    reconcileMothershipTunnelProviderRuntimeState();
-
-    if (failure)
-    {
-      failure->clear();
-    }
-    return true;
-  }
-
-  struct PeerSystemArtifactStore {
-    BrainView *peer = nullptr;
-    uint64_t transportGeneration = 0;
-    uint128_t peerUUID = 0;
-    uint128_t selectedMasterUUID = 0;
-    SystemContainerKind kind = SystemContainerKind::none;
-    String sha256;
-    uint64_t bytes = 0;
-    String blob;
-    String failure;
-    bool success = false;
-  };
-
-  bool peerSystemArtifactStillCurrent(const PeerSystemArtifactStore& operation)
-  {
-    return operation.peer != nullptr && brains.contains(operation.peer) &&
-           operation.peer->ioGeneration == operation.transportGeneration &&
-           operation.peer->uuid == operation.peerUUID && operation.peer->canQueueSend() &&
-           getExistingMasterUUID() == operation.selectedMasterUUID;
-  }
-
-  bool queueSystemContainerArtifactApplyForPeer(BrainView *peer, SystemContainerKind kind, const String& sha256, uint64_t bytes, const String& blob)
-  {
-    if (peer == nullptr || ensureArtifactIO() == false ||
-        kind != SystemContainerKind::mothershipTunnelProvider) return false;
-    auto operation = std::make_shared<PeerSystemArtifactStore>();
-    operation->peer = peer;
-    operation->transportGeneration = peer->ioGeneration;
-    operation->peerUUID = peer->uuid;
-    operation->selectedMasterUUID = getExistingMasterUUID();
-    operation->kind = kind;
-    operation->sha256.assign(sha256);
-    operation->bytes = bytes;
-    operation->blob.append(blob.data(), blob.size());
-    return artifactIO->submit(operation->blob.size(),
-        [operation] {
-          String verificationFailure = {};
-          operation->success = ContainerStore::systemVerify(operation->kind, operation->sha256, operation->bytes, nullptr, nullptr, &verificationFailure);
-          if (operation->success == false)
-          {
-            operation->success = ContainerStore::systemStore(operation->kind, operation->sha256, operation->bytes, operation->blob, &operation->failure);
-          }
-          operation->blob.reset();
-        },
-        [this, operation] {
-          if (peerSystemArtifactStillCurrent(*operation) == false) return;
-          if (operation->success == false)
-          {
-            std::fprintf(stderr, "replicateSystemContainerArtifact store failed sha256=%s bytes=%llu reason=%s\n",
-                       operation->sha256.c_str(), (unsigned long long)operation->bytes,
-                       operation->failure.size() > 0 ? operation->failure.c_str() : "unknown");
-            queueBrainCloseIfActive(operation->peer, "system-artifact-store-failed", -EIO);
-            return;
-          }
-          reconcileMothershipTunnelProviderRuntimeState();
-        },
-        [this, operation](std::exception_ptr) {
-          if (peerSystemArtifactStillCurrent(*operation))
-          {
-            std::fprintf(stderr, "replicateSystemContainerArtifact worker failed\n");
-            queueBrainCloseIfActive(operation->peer, "system-artifact-store-failed", -EIO);
-          }
-        });
-  }
-
-  static bool systemArtifactRefMatches(const SystemContainerArtifactRef& left,
-                                       const SystemContainerArtifactRef& right)
-  {
-    return left.bytes == right.bytes && left.sha256.equal(right.sha256);
-  }
-
-  void capturePresentSystemArtifacts(BrainReconcileStateRequest& request)
-  {
-    request.systemArtifact = {};
-    if (mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
-    {
-      const MothershipTunnelProviderSpec& spec = mothershipConnectivity.tunnelProvider;
-      if (systemContainerArtifactPresent(SystemContainerKind::mothershipTunnelProvider, spec.artifactSha256, spec.artifactBytes))
-      {
-        request.systemArtifact.sha256 = spec.artifactSha256;
-        request.systemArtifact.bytes = spec.artifactBytes;
-      }
-    }
-  }
-
-  bool systemContainerArtifactStillRequired(SystemContainerKind kind,
-                                             const SystemContainerArtifactRef& artifact) const
-  {
-    if (kind != SystemContainerKind::mothershipTunnelProvider) return false;
-    const MothershipConnectivity& connectivity = masterAuthorityRuntimeState.mothershipTunnelProviderDesiredState.connectivity;
-    return connectivity.kind == MothershipConnectivityKind::tunnelProvider &&
-        artifact.bytes == connectivity.tunnelProvider.artifactBytes &&
-        artifact.sha256.equal(connectivity.tunnelProvider.artifactSha256);
-  }
-
-  void queueMissingSystemContainerArtifactForPeer(BrainView *peer, SystemContainerKind kind,
-                                                  const SystemContainerArtifactRef& artifact,
-                                                  bool peerHasArtifact)
-  {
-    if (peer == nullptr || peerHasArtifact || !systemContainerArtifactStillRequired(kind, artifact)) return;
-    if (ensureArtifactIO() == false) return;
-    auto operation = std::make_shared<PeerSystemArtifactStore>();
-    operation->peer = peer;
-    operation->transportGeneration = peer->ioGeneration;
-    operation->peerUUID = peer->uuid;
-    operation->selectedMasterUUID = getExistingMasterUUID();
-    operation->kind = kind;
-    operation->sha256.assign(artifact.sha256);
-    operation->bytes = artifact.bytes;
-    (void)artifactIO->submit(artifact.bytes,
-        [operation] { operation->success = ContainerStore::systemLoadVerified(operation->kind, operation->sha256, operation->bytes, operation->blob, &operation->failure); },
-        [this, operation] {
-          if (peerSystemArtifactStillCurrent(*operation) == false || operation->success == false) return;
-          SystemContainerArtifactRef artifact = {};
-          artifact.sha256 = operation->sha256;
-          artifact.bytes = operation->bytes;
-          if (!systemContainerArtifactStillRequired(operation->kind, artifact)) return;
-          (void)queueBrainSystemContainerArtifactReplicationToPeer(operation->kind, operation->peer, operation->sha256, operation->bytes, operation->blob);
-        },
-        [](std::exception_ptr) { std::fprintf(stderr, "system artifact load worker failed\n"); });
-  }
-
-  void queueMissingSystemContainerArtifactsForPeer(BrainView *peer,
-                                                    const BrainReconcileStateRequest& request)
-  {
-    const MothershipConnectivity& connectivity = masterAuthorityRuntimeState.mothershipTunnelProviderDesiredState.connectivity;
-    if (connectivity.kind == MothershipConnectivityKind::tunnelProvider)
-    {
-      SystemContainerArtifactRef artifact = {};
-      artifact.sha256 = connectivity.tunnelProvider.artifactSha256;
-      artifact.bytes = connectivity.tunnelProvider.artifactBytes;
-      queueMissingSystemContainerArtifactForPeer(peer, SystemContainerKind::mothershipTunnelProvider,
-          artifact, systemArtifactRefMatches(request.systemArtifact, artifact));
-    }
-  }
-
-  void reconcileMothershipTunnelProviderRuntimeState(void)
-  {
-    if (mothershipConnectivity.kind != MothershipConnectivityKind::tunnelProvider)
-    {
-      stopMothershipTunnelProviderLocalInstance();
-      mothershipTunnelProviderRuntimeState = {};
-      return;
-    }
-
-    const MothershipTunnelProviderSpec& spec = mothershipConnectivity.tunnelProvider;
-    auto& state = mothershipTunnelProviderRuntimeState;
-    auto failStopped = [&](TunnelProviderPhase phase, auto&& failureText) -> void {
-      stopMothershipTunnelProviderLocalInstance();
-      noteMothershipTunnelProviderPhase(phase, failureText);
-    };
-
-    if (isActiveMaster() == false)
-    {
-      failStopped(TunnelProviderPhase::disabled, "not active master"_ctv);
-      return;
-    }
-
-    if (mothershipTunnelGatewayAuth.configured() == false)
-    {
-      failStopped(TunnelProviderPhase::awaitingMaterial, "mothership tunnel gateway auth missing"_ctv);
-      return;
-    }
-
-    if (state.localContainerUUID != 0)
-    {
-      if (state.phase == TunnelProviderPhase::healthy &&
-          state.lastHealthyAtMs + mothershipTunnelProviderSessionHealthTtlMs < Time::now<TimeResolution::ms>())
-      {
-        state.phase = TunnelProviderPhase::awaitingSession;
-        state.lastFailure.assign("waiting for authenticated tunnel session"_ctv);
-      }
-      return;
-    }
-
-    if (systemContainerArtifactPresent(SystemContainerKind::mothershipTunnelProvider, spec.artifactSha256, spec.artifactBytes) == false)
-    {
-      failStopped(TunnelProviderPhase::awaitingMaterial, "tunnel provider artifact missing from system store"_ctv);
-      return;
-    }
-
-    if (state.phase == TunnelProviderPhase::backoff && Time::now<TimeResolution::ms>() < state.nextRetryMs)
-    {
-      return;
-    }
-
-    String launchFailure = {};
-    if (mothershipTunnelProviderSpecValid(spec, &launchFailure) == false)
-    {
-      failStopped(TunnelProviderPhase::awaitingMaterial, launchFailure);
-      return;
-    }
-
-    uint128_t containerUUID = 0;
-    if (startMothershipTunnelProviderRuntime(spec, mothershipTunnelGatewayAuth, containerUUID, &launchFailure) == false)
-    {
-      if (launchFailure.size() == 0)
-      {
-        launchFailure.assign("mothership tunnel provider runtime launch failed"_ctv);
-      }
-      state.failureCount += 1;
-      state.nextRetryMs = Time::now<TimeResolution::ms>() + mothershipTunnelProviderRetryDelayMs(state.failureCount);
-      failStopped(TunnelProviderPhase::backoff, launchFailure);
-      return;
-    }
-    if (containerUUID == 0)
-    {
-      state.failureCount += 1;
-      state.nextRetryMs = Time::now<TimeResolution::ms>() + mothershipTunnelProviderRetryDelayMs(state.failureCount);
-      failStopped(TunnelProviderPhase::backoff, "mothership tunnel provider launch returned empty container uuid"_ctv);
-      return;
-    }
-
-    state.localContainerUUID = containerUUID;
-    state.phase = TunnelProviderPhase::awaitingSession;
-    state.nextRetryMs = 0;
-    state.lastFailure.assign("waiting for authenticated tunnel session"_ctv);
-  }
-
-  bool prepareMothershipTunnelProviderDesiredState(const MothershipTunnelProviderDesiredState& incoming, MothershipTunnelProviderDesiredState& desired, String *failure = nullptr)
-  {
-    desired = {};
-    desired.connectivity = incoming.connectivity;
-    mothershipStripMothershipOnlyConnectivityFields(desired.connectivity);
-    if (mothershipConnectivityRuntimeConfigValid(desired.connectivity, failure) == false)
-    {
-      return false;
-    }
-
-    if (desired.connectivity.kind == MothershipConnectivityKind::tunnelProvider)
-    {
-      MothershipTunnelGatewayTLSContext gatewayTLS = {};
-      if (gatewayTLS.configure(incoming.gatewayAuth, failure) == false)
-      {
-        return false;
-      }
-      desired.gatewayAuth = incoming.gatewayAuth;
-    }
-    return true;
-  }
-
-  void commitMothershipTunnelProviderDesiredState(const MothershipTunnelProviderDesiredState& desired, bool replicateToPeers, bool persistAuthority, String *failure = nullptr)
-  {
-    bool changed = mothershipConnectivity != desired.connectivity ||
-                   (mothershipTunnelGatewayAuth == desired.gatewayAuth) == false;
-    mothershipConnectivity = desired.connectivity;
-    mothershipTunnelGatewayAuth = desired.gatewayAuth;
-    if (changed)
-    {
-      stopMothershipTunnelProviderLocalInstance();
-      mothershipTunnelProviderRuntimeState = {};
-    }
-    reconcileMothershipTunnelProviderRuntimeState();
-    if (persistAuthority && (changed || (masterAuthorityRuntimeState.mothershipTunnelProviderDesiredState == desired) == false))
-    {
-      noteMasterAuthorityRuntimeStateChanged(replicateToPeers, true);
-    }
-    if (failure)
-    {
-      failure->clear();
-    }
-  }
-
-  void restoreMothershipTunnelProviderDesiredStateFromMasterAuthority(void)
-  {
-    MothershipTunnelProviderDesiredState desired = {};
-    String failure = {};
-    if (prepareMothershipTunnelProviderDesiredState(masterAuthorityRuntimeState.mothershipTunnelProviderDesiredState, desired, &failure))
-    {
-      commitMothershipTunnelProviderDesiredState(desired, false, false);
-      return;
-    }
-
-    mothershipConnectivity = {};
-    mothershipTunnelGatewayAuth = {};
-    stopMothershipTunnelProviderLocalInstance();
-    mothershipTunnelProviderRuntimeState = {};
-    if (failure.size() > 0)
-    {
-      noteMothershipTunnelProviderPhase(TunnelProviderPhase::awaitingMaterial, failure);
-    }
-  }
-
-  bool applyMothershipTunnelProviderDesiredState(const MothershipTunnelProviderDesiredState& incoming, bool replicateToPeers, String *failure = nullptr)
-  {
-    MothershipTunnelProviderDesiredState desired = {};
-    if (prepareMothershipTunnelProviderDesiredState(incoming, desired, failure) == false)
-    {
-      return false;
-    }
-    commitMothershipTunnelProviderDesiredState(desired, replicateToPeers, true, failure);
-    return true;
-  }
-
-  bool applyMothershipTunnelProviderConfigureRequest(const MothershipTunnelProviderConfigureRequest& request, bool replicateToPeers, String *failure = nullptr)
-  {
-    MothershipTunnelProviderDesiredState desired = {};
-    if (prepareMothershipTunnelProviderDesiredState(request.desired, desired, failure) == false)
-    {
-      return false;
-    }
-
-    if (desired.connectivity.kind == MothershipConnectivityKind::tunnelProvider)
-    {
-      const MothershipTunnelProviderSpec& spec = desired.connectivity.tunnelProvider;
-      for (BrainView *brain : brains)
-      {
-        if (replicateToPeers && brain != nullptr && brain->connected && brain->version < ProdigyBinaryVersion)
-        {
-          if (failure)
-          {
-            failure->assign("mothership tunnel provider requires current brain peer binary"_ctv);
-          }
-          return false;
-        }
-      }
-      bool alreadyStored = systemContainerArtifactPresent(SystemContainerKind::mothershipTunnelProvider, spec.artifactSha256, spec.artifactBytes);
-      if (alreadyStored == false && request.artifactBlob.size() == 0)
-      {
-        if (failure)
-        {
-          failure->assign("mothership tunnel provider artifact missing"_ctv);
-        }
-        return false;
-      }
-      if (alreadyStored == false && storeSystemContainerArtifact(SystemContainerKind::mothershipTunnelProvider, spec.artifactSha256, spec.artifactBytes, request.artifactBlob, failure) == false)
-      {
-        return false;
-      }
-      commitMothershipTunnelProviderDesiredState(desired, false, true, failure);
-      if (replicateToPeers)
-      {
-        if (alreadyStored == false)
-        {
-          queueBrainSystemContainerArtifactReplication(SystemContainerKind::mothershipTunnelProvider, spec.artifactSha256, spec.artifactBytes, request.artifactBlob);
-        }
-        queueMasterAuthorityRuntimeStateReplication();
-      }
-      if (failure)
-      {
-        failure->clear();
-      }
-      return true;
-    }
-
-    commitMothershipTunnelProviderDesiredState(desired, replicateToPeers, true, failure);
-    return true;
-  }
-
   void configureMothershipUnixSocketPath(String& mothershipSocketPath)
   {
     resolveProdigyControlSocketPathFromProcess(mothershipSocketPath);
@@ -28520,7 +27964,6 @@ public:
     masterAuthorityReplicationByPeer.clear();
     (void)configurePendingElasticAddressReleaseFence(masterAuthorityRuntimeState);
     noMasterYet = true;
-    reconcileMothershipTunnelProviderRuntimeState();
     mothershipUnixAcceptArmed = false;
 
     unlinkMothershipUnixSocketPath("forfeit-master");
@@ -28638,7 +28081,6 @@ public:
     pendingDesignatedMasterPeerKey = 0;
     masterQuorumDegraded = false;
     hasCompletedInitialMasterElection = true;
-    reconcileMothershipTunnelProviderRuntimeState();
     noteMasterAuthorityRuntimeStateChanged();
 
     if (deploymentPlans.empty() == false)
@@ -28944,7 +28386,6 @@ public:
       bool missingArtifact = peerArtifactReconciliationDefers(brain, plan.config.deploymentID());
       if (missingArtifact == false) request.deploymentIDs.push_back(plan.config.deploymentID());
     }
-    capturePresentSystemArtifacts(request);
 
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
@@ -29099,7 +28540,6 @@ public:
     pendingDesignatedMasterPeerKey = 0;
     brain->isMasterBrain = true;
     hasCompletedInitialMasterElection = true;
-    reconcileMothershipTunnelProviderRuntimeState();
     String masterUUIDText = {};
     masterUUIDText.snprintf<"{itoa}"_ctv>(brain->uuid);
     basics_log("electBrainToMaster uuid=%s\n", masterUUIDText.c_str());
@@ -33718,7 +33158,6 @@ public:
             Message *artifact = reinterpret_cast<Message *>(frame.data());
             const BrainTopic topic = BrainTopic(artifact->topic);
             if (topic != BrainTopic::replicateDeployment &&
-                topic != BrainTopic::replicateSystemContainerArtifact &&
                 topic != BrainTopic::updateBundle)
             {
               failure.assign("peer bulk transfer wrapped a non-artifact topic"_ctv);
@@ -36256,10 +35695,8 @@ public:
         if (failure) failure->assign("bootstrap recovery checkpoint has invalid or duplicate container identities"_ctv);
         return false;
       }
-      // The tunnel provider has its own existing lifecycle/restore owner.
-      if (plan.system.kind == SystemContainerKind::mothershipTunnelProvider) continue;
       auto deployment = deploymentPlans.find(plan.config.deploymentID());
-      if (plan.isSystemContainer() || deployment == deploymentPlans.end() ||
+      if (deployment == deploymentPlans.end() ||
           plan.config.containerBlobSHA256.equals(deployment->second.config.containerBlobSHA256) == false)
       {
         if (failure) failure->assign("bootstrap recovery checkpoint deployment does not match durable authority"_ctv);
@@ -40340,10 +39777,8 @@ public:
     {
       return false;
     }
-    // The local Neuron may also own lifecycle infrastructure (for example the
-    // Mothership tunnel provider) that is not part of application deployment
-    // replay. Require every captured application identity without rejecting
-    // those independently owned live runtimes.
+    // Require every captured application identity; live runtimes outside the
+    // captured set are not rejected here.
     for (const String& serializedBootstrap : bootstraps)
     {
       NeuronContainerBootstrap bootstrap = {};
@@ -40825,7 +40260,6 @@ public:
           return false;
         }
         bool canonicalOwner = false;
-        if (bootstrap.plan.system.kind == SystemContainerKind::none)
         {
           const auto owner = containers.find(bootstrap.plan.uuid);
           canonicalOwner = owner != containers.end() && owner->second != nullptr &&
@@ -42489,7 +41923,7 @@ public:
     }
     uint8_t *args = message->args;
     if ((incomingTopic == BrainTopic::replicateDeployment ||
-         incomingTopic == BrainTopic::replicateSystemContainerArtifact ||
+         incomingTopic == BrainTopic::reserved25 ||
          incomingTopic == BrainTopic::updateBundle) &&
         !ProdigyIngressValidation::validateBrainPayload(message->topic, args, message->terminal()))
     {
@@ -42951,27 +42385,6 @@ public:
 
           break;
         }
-      case BrainTopic::replicateSystemContainerArtifact:
-        {
-          uint8_t rawKind = 0;
-          String sha256;
-          uint64_t bytes = 0;
-          String blob;
-          Message::extractArg<ArgumentNature::fixed>(args, rawKind);
-          Message::extractToStringView(args, sha256);
-          Message::extractArg<ArgumentNature::fixed>(args, bytes);
-          Message::extractToStringView(args, blob);
-          const SystemContainerKind kind = SystemContainerKind(rawKind);
-
-          if (queueSystemContainerArtifactApplyForPeer(bv, kind, sha256, bytes, blob) == false)
-          {
-            std::fprintf(stderr, "replicateSystemContainerArtifact I/O queue rejected sha256=%s bytes=%llu\n",
-                       sha256.c_str(), (unsigned long long)bytes);
-            queueBrainCloseIfActive(bv, "system-artifact-io-backpressure", -ENOBUFS);
-          }
-
-          break;
-        }
       // we're done with this.... either it failed and we're erasing it... or we replaced it and fully transitioned to the new deployment
       case BrainTopic::cullDeployment:
         {
@@ -43056,7 +42469,6 @@ public:
             Message::construct(bv->wBuffer, BrainTopic::cullDeployment, deploymentID);
           }
           refreshMasterAuthorityRuntimeStateFromLiveFields();
-          queueMissingSystemContainerArtifactsForPeer(bv, request);
           for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)
           {
             Message::construct(bv->wBuffer, BrainTopic::replicateApplicationIDReservation, applicationID, applicationName);
@@ -48820,27 +48232,6 @@ public:
 
           break;
         }
-      case MothershipTopic::configureMothershipTunnelProvider:
-        {
-          String serialized;
-          Message::extractToStringView(args, serialized);
-
-          MothershipResponse response = {};
-          MothershipTunnelProviderConfigureRequest incoming = {};
-          if (BitseryEngine::deserializeSafe(serialized, incoming))
-          {
-            response.success = applyMothershipTunnelProviderConfigureRequest(incoming, true, &response.failure);
-          }
-          else
-          {
-            response.failure.assign("invalid mothership tunnel provider payload"_ctv);
-          }
-
-          String serializedResponse;
-          BitseryEngine::serialize(serializedResponse, response);
-          Message::construct(mothership->wBuffer, MothershipTopic::configureMothershipTunnelProvider, serializedResponse);
-          break;
-        }
       case MothershipTopic::upsertMachineSchemas:
         {
           String serializedRequest = {};
@@ -49203,13 +48594,7 @@ public:
           ClusterStatusReport report {};
           report.hasTopology = loadOrPersistAuthoritativeClusterTopology(report.topology);
           report.nMachines = machines.size();
-          report.mothershipConnectivity.kind.assign(mothershipConnectivityKindName(mothershipConnectivity.kind));
-          if (mothershipConnectivity.kind == MothershipConnectivityKind::tunnelProvider)
-          {
-            reconcileMothershipTunnelProviderRuntimeState();
-            report.mothershipConnectivity.tunnelProviderPhase = mothershipTunnelProviderRuntimeState.phase;
-            report.mothershipConnectivity.lastFailure.assign(mothershipTunnelProviderRuntimeState.lastFailure);
-          }
+          report.mothershipConnectivity.kind.assign(mothershipConnectivityKindName(MothershipConnectivityKind::ssh));
           int64_t nowMs = Time::now<TimeResolution::ms>();
           BrainView *masterPeer = currentMasterPeer();
           const char *clusterProviderName = nullptr;
@@ -54051,8 +53436,7 @@ public:
             for (const ValidatedStateUploadPlan& validated : validatedStateUploadPlans)
             {
               const ContainerPlan& plan = validated.plan;
-              if (plan.system.kind != SystemContainerKind::none ||
-                  prodigyFindContainerRetirementIntentInValidatedJournal(uploadRetirements, plan.uuid) != nullptr)
+              if (prodigyFindContainerRetirementIntentInValidatedJournal(uploadRetirements, plan.uuid) != nullptr)
               {
                 continue;
               }
@@ -54088,8 +53472,7 @@ public:
               validatedStateUploadPlans.begin(), validatedStateUploadPlans.end(),
               [&](const ValidatedStateUploadPlan& validated) {
                 const ContainerPlan& plan = validated.plan;
-                return plan.system.kind == SystemContainerKind::none &&
-                    prodigyFindContainerRetirementIntentInValidatedJournal(
+                return prodigyFindContainerRetirementIntentInValidatedJournal(
                         uploadRetirements, plan.uuid) == nullptr &&
                     (deployments.find(plan.config.deploymentID()) == deployments.end() ||
                      deployments.find(plan.config.deploymentID())->second == nullptr);
@@ -54121,10 +53504,6 @@ public:
                     uploadRetirements, plan.uuid) != nullptr)
             {
               // Observed only: never re-advertise or schedule a journaled UUID.
-              continue;
-            }
-            if (handleUploadedMothershipTunnelProviderContainer(neuron, plan))
-            {
               continue;
             }
             const auto deploymentIt = deployments.find(plan.config.deploymentID());
@@ -54392,10 +53771,7 @@ public:
           neuron->machine->usedContainerFragments.clear();
           for (uint32_t containerFragment : reportedMachineContainerFragments)
           {
-            if (containerFragment != prodigyMothershipTunnelProviderRuntimeFragment)
-            {
-              neuron->machine->usedContainerFragments.insert(containerFragment);
-            }
+            neuron->machine->usedContainerFragments.insert(containerFragment);
           }
 
           const bool awaitingPostCloseInventory =
@@ -55260,11 +54636,6 @@ public:
           bool restarted;
           Message::extractArg<ArgumentNature::fixed>(args, restarted);
           noteContainerLaunchSettled(containerUUID, neuron);
-
-          if (noteMothershipTunnelProviderInstanceFailed(containerUUID, report, restarted))
-          {
-            break;
-          }
 
           if (auto it = containers.find(containerUUID); it != containers.end())
           {

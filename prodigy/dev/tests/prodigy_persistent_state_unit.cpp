@@ -860,8 +860,17 @@ static void serializeLegacyRuntimeStateFields(S&& serializer, ProdigyMasterAutho
   serializer.object(state.publicTlsCertificates);
   serializer.object(state.privateTlsVaultLifecycles);
   serializer.object(state.taskExecutions);
-  serializer.object(state.mothershipTunnelProviderDesiredState);
+  (void)prodigySerializeRetiredMothershipTunnelProviderDesiredState(serializer);
   serializer.object(state.updateSelf);
+}
+
+// Drives the retired tunnel-provider desired-state slot on its own.
+struct RetiredTunnelProviderDesiredStateProbe {};
+
+template <typename S>
+static void serialize(S&& serializer, RetiredTunnelProviderDesiredStateProbe&)
+{
+  (void)prodigySerializeRetiredMothershipTunnelProviderDesiredState(serializer);
 }
 
 template <typename S>
@@ -892,7 +901,7 @@ static void serializeVersionFourRuntimeStateFields(S&& serializer, ProdigyMaster
   serializer.object(state.publicTlsCertificates);
   serializer.object(state.privateTlsVaultLifecycles);
   serializer.object(state.taskExecutions);
-  serializer.object(state.mothershipTunnelProviderDesiredState);
+  (void)prodigySerializeRetiredMothershipTunnelProviderDesiredState(serializer);
   serializer.object(state.updateSelf);
   serializer.object(state.updateSelf.machineRecoveryWitnesses);
 }
@@ -1063,6 +1072,48 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                        prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure,
                "master_authority_runtime_state_rejects_live_retired_materialized_recovery_operation_slot");
   prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+
+  {
+    // The retired Mothership tunnel-provider desired state keeps its byte
+    // layout in every runtime-state record. It is written as the empty ssh
+    // form; a stored tunnel-provider configuration fails closed.
+    String desiredBytes = {};
+    RetiredTunnelProviderDesiredStateProbe desiredProbe = {};
+    BitseryEngine::serialize(desiredBytes, desiredProbe);
+    String stateBytes = {};
+    BitseryEngine::serialize(stateBytes, legacy.state);
+    const char *found = desiredBytes.size() ? static_cast<const char *>(memmem(stateBytes.data(), stateBytes.size(),
+                                                                            desiredBytes.data(), desiredBytes.size()))
+                                            : nullptr;
+    suite.expect(found != nullptr && desiredBytes[0] == 0,
+                 "master_authority_runtime_state_writes_empty_retired_tunnel_provider_state");
+    if (found != nullptr)
+    {
+      const uint64_t offset = uint64_t(found - reinterpret_cast<const char *>(stateBytes.data()));
+      String live = stateBytes;
+      live[offset] = char(MothershipConnectivityKind::reserved1);
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      suite.expect(BitseryEngine::deserializeSafe(live, rejected) == false &&
+                       prodigyMasterAuthorityRuntimeStateRetiredStateFailure ==
+                           prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure,
+                   "master_authority_runtime_state_rejects_stored_tunnel_provider_desired_state");
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      // The dial endpoint text follows the kind byte, artifact digest and
+      // artifact byte count.
+      const uint64_t dialOffset = offset + 1 + 1 + 8;
+      live.clear();
+      live.append(stateBytes.data(), dialOffset);
+      live.append(char(1));
+      live.append('x');
+      live.append(stateBytes.data() + dialOffset + 1, stateBytes.size() - dialOffset - 1);
+      suite.expect(BitseryEngine::deserializeSafe(live, rejected) == false &&
+                       prodigyMasterAuthorityRuntimeStateRetiredStateFailure ==
+                           prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure,
+                   "master_authority_runtime_state_rejects_live_retired_tunnel_provider_dial_endpoint");
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    }
+  }
 
   ProdigyMasterAuthorityRuntimeState noticeOnly = legacy.state;
   noticeOnly.apiCredentialExpiryNotices.push_back(notice);
@@ -2458,7 +2509,8 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   // Both records carry them at the same offsets, since v36 only appends to
   // the v34 bytes. Setting a zero byte to one elsewhere can shift the parse
   // onto a slot, so the scan matches the slots by their layout, and any other
-  // refusal must name one of the same three retired reasons.
+  // refusal must name one of the same three retired reasons or the retired
+  // Mothership tunnel-provider desired state, whose live bytes also refuse.
   auto retiredRefusals = [](const String& bytes) {
     Vector<std::pair<uint32_t, const char *>> found = {};
     for (uint32_t offset = 16; offset < bytes.size(); ++offset)
@@ -2480,6 +2532,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   const char *const recovery = prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure;
   const char *const rearm = prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure;
   const char *const topology = prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure;
+  const char *const tunnelProvider = prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure;
   auto refusedAs = [&](uint32_t offset, const char *reason) {
     for (const auto& refusal : v36Refusals)
       if (refusal.first == offset) return refusal.second == reason;
@@ -2490,7 +2543,8 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   {
     const auto& refusal = v36Refusals[index];
     onlyRetiredReasons = refusal == v34Refusals[index] &&
-        (refusal.second == recovery || refusal.second == rearm || refusal.second == topology);
+        (refusal.second == recovery || refusal.second == rearm || refusal.second == topology ||
+         refusal.second == tunnelProvider);
   }
   bool recoveryPair = false, rearmTriple = false;
   for (const auto& refusal : v36Refusals)
@@ -3459,23 +3513,6 @@ int main(void)
   metricB.value = 64.0f;
   storedSnapshot.metricSamples.push_back(metricB);
 
-  MothershipTunnelGatewayClientAuth storedTunnelClientAuth = {};
-  MothershipTunnelGatewayAuth storedTunnelGatewayAuth = {};
-  suite.expect(
-      mothershipGenerateTunnelGatewayAuth(storedTunnelClientAuth, storedTunnelGatewayAuth, &parseFailure),
-      "generate_mothership_tunnel_gateway_auth");
-  suite.expect(storedTunnelGatewayAuth.configured(), "generate_mothership_tunnel_gateway_auth_configured");
-
-  MothershipConnectivity storedMothershipConnectivity = {};
-  storedMothershipConnectivity.kind = MothershipConnectivityKind::tunnelProvider;
-  storedMothershipConnectivity.tunnelProvider.artifactSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-  storedMothershipConnectivity.tunnelProvider.artifactBytes = 512;
-  storedMothershipConnectivity.tunnelProvider.dialEndpoint = "control.example.net:443"_ctv;
-  storedMothershipConnectivity.tunnelProvider.egress.address4 = 0x01010101;
-  storedMothershipConnectivity.tunnelProvider.egress.port = 443;
-  storedSnapshot.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.connectivity = storedMothershipConnectivity;
-  storedSnapshot.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.gatewayAuth = storedTunnelGatewayAuth;
-
   ProdigyPersistentBrainSnapshot expectedManagedSnapshot = storedSnapshot;
   prodigyStripManagedCloudBootstrapCredentials(expectedManagedSnapshot.brainConfig.runtimeEnvironment);
 
@@ -3663,6 +3700,32 @@ int main(void)
     suite.expect(
         cachedSnapshot.masterAuthority.deploymentPlans.contains(storedPlan.config.deploymentID()) == false,
         "cached_snapshot_replace_drops_previous_deployment_plan");
+  }
+
+  {
+    // The retired tunnel-gateway server key slot follows the transport root
+    // key in the secret sidecar. It is written empty and rejected when set.
+    ProdigyPersistentBrainSnapshotSecrets secrets = {};
+    secrets.transportTLSAuthorityClusterRootKeyPem.assign("retired-slot-root-key-needle"_ctv);
+    String secretBytes = {};
+    BitseryEngine::serialize(secretBytes, secrets);
+    const char *needle = static_cast<const char *>(memmem(secretBytes.data(), secretBytes.size(),
+                                                          "retired-slot-root-key-needle", 28));
+    ProdigyPersistentBrainSnapshotSecrets decodedSecrets = {};
+    suite.expect(needle != nullptr && BitseryEngine::deserializeSafe(secretBytes, decodedSecrets),
+                 "snapshot_secrets_write_empty_retired_tunnel_gateway_key");
+    if (needle != nullptr)
+    {
+      const uint64_t offset = uint64_t(needle - reinterpret_cast<const char *>(secretBytes.data())) + 28;
+      suite.expect(secretBytes[offset] == 0, "snapshot_secrets_retired_tunnel_gateway_key_slot_is_empty");
+      String live = {};
+      live.append(secretBytes.data(), offset);
+      live.append(char(1));
+      live.append('k');
+      live.append(secretBytes.data() + offset + 1, secretBytes.size() - offset - 1);
+      suite.expect(BitseryEngine::deserializeSafe(live, decodedSecrets) == false,
+                   "snapshot_secrets_reject_live_retired_tunnel_gateway_key");
+    }
   }
 
   {
@@ -4129,12 +4192,6 @@ int main(void)
             extractedSecrets.publicTlsCertificateSecrets[0].identityName.equals(storedPublicTls.identity.name) &&
             extractedSecrets.publicTlsCertificateSecrets[0].keyPem.equals(publicTlsPrivateKeyNeedle),
         "extract_snapshot_secrets_captures_public_tls_key");
-    suite.expect(
-        publicSnapshot.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.gatewayAuth.serverKeyPem.size() == 0,
-        "extract_snapshot_secrets_scrubs_tunnel_gateway_server_key");
-    suite.expect(
-        extractedSecrets.mothershipTunnelGatewayServerKeyPem.equals(storedTunnelGatewayAuth.serverKeyPem),
-        "extract_snapshot_secrets_captures_tunnel_gateway_server_key");
 
     {
       // This carries the ordinary snapshot's existing TLS and private state
@@ -4818,13 +4875,6 @@ int main(void)
         storedSnapshotRecord.state.masterAuthority.runtimeState.publicTlsCertificates.size() == 1 &&
             storedSnapshotRecord.state.masterAuthority.runtimeState.publicTlsCertificates[0].identity.keyPem.size() == 0,
         "raw_public_snapshot_record_zeroes_public_tls_private_key");
-    suite.expect(
-        equalSerializedObjects(storedSnapshotRecord.state.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.connectivity, storedMothershipConnectivity),
-        "raw_public_snapshot_record_keeps_tunnel_connectivity");
-    suite.expect(
-        storedSnapshotRecord.state.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.gatewayAuth.serverKeyPem.size() == 0 &&
-            stringContains(rawPublicSnapshotRecord, storedTunnelGatewayAuth.serverKeyPem) == false,
-        "raw_public_snapshot_record_scrubs_tunnel_gateway_server_key");
 
     String snapshotSecretKey = {};
     prodigyBuildPersistentSecretRecordKey("snapshot", storedSnapshotRecord.secretVersion, snapshotSecretKey);
@@ -4849,7 +4899,6 @@ int main(void)
     suite.expect(stringContains(rawSnapshotSecretRecord, pendingAddMachinesOperation.request.bootstrapSshKeyPackage.privateKeyOpenSSH), "raw_snapshot_secret_record_keeps_pending_bootstrap_private_key");
     suite.expect(stringContains(rawSnapshotSecretRecord, resumptionMasterSecretNeedle), "raw_snapshot_secret_record_keeps_tls_resumption_master_secret");
     suite.expect(stringContains(rawSnapshotSecretRecord, publicTlsPrivateKeyNeedle), "raw_snapshot_secret_record_keeps_public_tls_private_key");
-    suite.expect(stringContains(rawSnapshotSecretRecord, storedTunnelGatewayAuth.serverKeyPem), "raw_snapshot_secret_record_keeps_tunnel_gateway_server_key");
 
     auto expectZeroSecretVersionSnapshotLoad =
         [&](const ProdigyPersistentStoredBrainSnapshot& stored,

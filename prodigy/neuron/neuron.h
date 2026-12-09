@@ -3919,7 +3919,6 @@ protected:
       (void)uuid;
       if (container == nullptr || generateLocalContainerID(container->plan.fragment) != containerID) continue;
       if (container->pendingDestroy) { stopping = true; continue; }
-      if (container->exposesNeuronSocket() == false) return Switchboard::IngressAdmission::admit;
       return (container->pid > 0 && container->ingressAdmittedPid == container->pid) ?
           Switchboard::IngressAdmission::admit : Switchboard::IngressAdmission::withhold;
     }
@@ -4118,8 +4117,7 @@ protected:
       const WorkerExecSnapshot *observation = nullptr)
   {
     if (!brain || !streamIsActive(brain) || !container || container->pendingDestroy ||
-        container->pid <= 0 || container->pidfd < 0 || !container->plan.uuid || !container->plan.fragment ||
-        container->plan.system.kind != SystemContainerKind::none) return {};
+        container->pid <= 0 || container->pidfd < 0 || !container->plan.uuid || !container->plan.fragment) return {};
     if (isBrain)
     {
       if (brain->transportEncryptionEnabled() && (!brain->isTransportNegotiated() ||
@@ -7181,7 +7179,7 @@ public:
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
-      if (container == nullptr || container->exposesNeuronSocket() == false)
+      if (container == nullptr)
       {
         continue;
       }
@@ -7222,7 +7220,7 @@ public:
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
-      if (container && container->pid > 0 && !container->pendingDestroy && container->exposesNeuronSocket() &&
+      if (container && container->pid > 0 && !container->pendingDestroy &&
           (!streamIsActive(container) || !container->pendingRecv)) return false;
     }
     return true;
@@ -8563,7 +8561,7 @@ protected:
     // admission. `pushContainer` remains the sole publication owner.
     restoreLocalIngressAdmission(container);
     pushContainer(container); noteTaskAttemptRunning(container->plan); noteContainerLaunched(containerUUID); queueRestoredStateUploadContainerWaitid(container);
-    if (container->exposesNeuronSocket()) Ring::queueConnect(container);
+    Ring::queueConnect(container);
     operation.settled = true;
     if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() && epoch == stateUploadRestoreEpoch)
     {
@@ -11722,11 +11720,6 @@ public:
     if (container->plan.wormholes.empty())
     {
       syncContainerSwitchboardRuntime(container);
-    }
-
-    if (container->exposesNeuronSocket() == false)
-    {
-      return;
     }
 
 

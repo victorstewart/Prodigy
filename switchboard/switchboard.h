@@ -4205,7 +4205,7 @@ public:
       if (!container || !row.containerUUID || row.containerUUID != container->plan.uuid ||
           id.value[4] != container->plan.fragment || container->pidfd < 0 || container->pid <= 0 ||
           container->pendingDestroy || !container->netdevs.areActive() || container->plan.useHostNetworkNamespace ||
-          container->plan.system.kind != SystemContainerKind::none || container->plan.wormholes.empty() ||
+          container->plan.wormholes.empty() ||
           container->replacementTCPDrainPublished ||
           (row.protocol == IPPROTO_TCP && !container->wormholeFlowMapsShared())) return false;
     }

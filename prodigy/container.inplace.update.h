@@ -229,8 +229,6 @@ static inline bool prodigyContainerInPlaceUpdateAdmissible(const ContainerPlan& 
   if (requested.config.type != ApplicationType::stateful || running.config.type != ApplicationType::stateful ||
       requested.isStateful == false || running.isStateful == false)
     return refuse("in-place update is only defined for stateful members");
-  if (requested.isSystemContainer() || running.isSystemContainer())
-    return refuse("system containers are not updated in place");
   if (requested.shardGroup != running.shardGroup) return refuse("in-place update would move the member to another shard group");
   if (requested.config.runAsID != running.config.runAsID)
     return refuse("in-place update would change the execution identity that owns the member's storage");

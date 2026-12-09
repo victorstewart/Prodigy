@@ -1669,16 +1669,6 @@ int main()
     failedRestore.releasePublishedContainersAfterRingShutdownForTest();
   }
   {
-    // System plans intentionally leave application config CPU fields at
-    // zero; the plan owns the one-core system-container rule used at both
-    // launch and retained stateUpload recovery.
-    ContainerPlan systemPlan = {};
-    systemPlan.system.kind = SystemContainerKind::mothershipTunnelProvider;
-    suite.expect(systemPlan.config.nLogicalCores == 0 &&
-                     systemPlan.usesIsolatedCPUs() && systemPlan.logicalCores() == 1,
-                 "neuron_state_upload_system_plan_uses_plan_cpu_semantics_not_application_config");
-  }
-  {
     TestNeuron replacementNeuron = {};
     replacementNeuron.replaceBrainWithoutClosing();
     auto candidate = std::make_unique<Container>();

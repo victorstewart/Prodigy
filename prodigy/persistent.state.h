@@ -12,8 +12,6 @@
 #include <prodigy/private.tidesdb.h>
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
-#include <prodigy/mothership/mothership.tunnel.auth.h>
-#include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/runtime.environment.h>
 #include <prodigy/transport.tls.h>
 #include <prodigy/types.h>
@@ -3162,7 +3160,6 @@ public:
   Vector<ProdigyPersistentTlsResumptionEpochSecret> tlsResumptionEpochSecrets;
   Vector<ProdigyPersistentPublicTlsCertificateSecret> publicTlsCertificateSecrets;
   String transportTLSAuthorityClusterRootKeyPem;
-  String mothershipTunnelGatewayServerKeyPem;
   Vector<ProdigyPersistentPendingAddMachinesOperationSecrets> pendingAddMachinesOperationSecrets;
   // Container bootstraps contain credential bundles and transport identities.
   // Keep the exact replay payload in the existing private snapshot sidecar.
@@ -3178,7 +3175,7 @@ public:
 
   bool empty(void) const
   {
-    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && mothershipTunnelGatewayServerKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty();
+    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty();
   }
 
   void clear(void)
@@ -3187,7 +3184,6 @@ public:
     prodigyClearPersistentSecretString(bootstrapSshHostPrivateKeyOpenSSH);
     prodigyClearPersistentSecretString(dnsCredentialMaterial);
     prodigyClearPersistentSecretString(transportTLSAuthorityClusterRootKeyPem);
-    prodigyClearPersistentSecretString(mothershipTunnelGatewayServerKeyPem);
 
     for (auto& [applicationID, factorySecrets] : tlsVaultFactorySecretsByApp)
     {
@@ -3270,7 +3266,22 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   serializer.object(secrets.tlsResumptionEpochSecrets);
   serializer.object(secrets.publicTlsCertificateSecrets);
   serializer.text1b(secrets.transportTLSAuthorityClusterRootKeyPem, UINT32_MAX);
-  serializer.text1b(secrets.mothershipTunnelGatewayServerKeyPem, UINT32_MAX);
+  {
+    // Retired Mothership tunnel-gateway server key. Writers emit it empty; a
+    // reader rejects any other content. The byte layout is unchanged.
+    using RetiredSecretSerializer = std::remove_cv_t<std::remove_reference_t<S>>;
+    String retiredTunnelGatewayServerKeyPem = {};
+    serializer.text1b(retiredTunnelGatewayServerKeyPem, UINT32_MAX);
+    const bool retiredPresent = !retiredTunnelGatewayServerKeyPem.empty();
+    prodigyClearPersistentSecretString(retiredTunnelGatewayServerKeyPem);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<RetiredSecretSerializer>::value)
+      if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+        if (retiredPresent)
+        {
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+  }
   serializer.object(secrets.pendingAddMachinesOperationSecrets);
   // This sidecar is a top-level record. Older records end at the preceding
   // field; their bootstraps remain in the public snapshot until the next save.
@@ -4002,9 +4013,6 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
   secrets.transportTLSAuthorityClusterRootKeyPem = publicSnapshot.masterAuthority.runtimeState.transportTLSAuthority.clusterRootKeyPem;
   prodigyClearPersistentSecretString(publicSnapshot.masterAuthority.runtimeState.transportTLSAuthority.clusterRootKeyPem);
 
-  secrets.mothershipTunnelGatewayServerKeyPem = publicSnapshot.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.gatewayAuth.serverKeyPem;
-  prodigyClearPersistentSecretString(publicSnapshot.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.gatewayAuth.serverKeyPem);
-
   for (auto& operation : publicSnapshot.masterAuthority.runtimeState.pendingAddMachinesOperations)
   {
     ProdigyPersistentPendingAddMachinesOperationSecrets operationSecrets = {};
@@ -4382,7 +4390,6 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
   }
 
   snapshot.masterAuthority.runtimeState.transportTLSAuthority.clusterRootKeyPem = secrets.transportTLSAuthorityClusterRootKeyPem;
-  snapshot.masterAuthority.runtimeState.mothershipTunnelProviderDesiredState.gatewayAuth.serverKeyPem = secrets.mothershipTunnelGatewayServerKeyPem;
 
   for (const auto& operationSecrets : secrets.pendingAddMachinesOperationSecrets)
   {

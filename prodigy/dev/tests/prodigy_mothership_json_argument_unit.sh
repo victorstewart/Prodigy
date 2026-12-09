@@ -331,15 +331,14 @@ cases = []
 for field in ('providerCredentialOverride', 'dnsProviderCredentialOverride'):
     candidate = copy.deepcopy(base)
     candidate[field] = {'material': 'must-not-persist'}
-    cases.append((field, candidate, 'inline credentials, tunnel connectivity, and test inputs are not supported', []))
+    cases.append((field, candidate, 'inline credentials and test inputs are not supported', []))
 candidate = copy.deepcopy(base)
-candidate['mothershipConnectivity'] = {'kind': 'tunnelProvider',
-    'providerContainerBlobPath': '/must-not-read', 'dialEndpoint': 'example.com:443',
-    'egressHost': '1.1.1.1', 'egressPort': 443}
-cases.append(('tunnel', candidate, 'inline credentials, tunnel connectivity, and test inputs are not supported', []))
+# The retired tunnel-provider connectivity fails at parse, before any side effect.
+candidate['mothershipConnectivity'] = {'kind': 'tunnelProvider'}
+cases.append(('tunnel', candidate, 'mothershipConnectivity.kind tunnelProvider was removed; use ssh', []))
 candidate = copy.deepcopy(base)
 candidate['test'] = {}
-cases.append(('test', candidate, 'inline credentials, tunnel connectivity, and test inputs are not supported', []))
+cases.append(('test', candidate, 'inline credentials and test inputs are not supported', []))
 for mode, provider, schemas in [('local', 'vultr', base['machineSchemas']),
                                  ('remote', 'aws', base['machineSchemas']),
                                  ('remote', 'vultr', [])]:

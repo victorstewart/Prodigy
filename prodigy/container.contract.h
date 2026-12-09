@@ -14,65 +14,20 @@
 
 #include <services/filesystem.h>
 
-// Value 2 was the retired cross-cluster MASQUE gateway. It stays reserved
-// (never reuse); a plan or artifact carrying it is invalid.
+// System container kinds. Value 1 was the retired Mothership tunnel provider
+// and value 2 the retired cross-cluster MASQUE gateway. Both stay reserved
+// (never reuse); no system container kind is valid, so a plan or artifact
+// carrying any nonzero kind is invalid.
 enum class SystemContainerKind : uint8_t {
   none = 0,
-  mothershipTunnelProvider = 1,
+  reserved1 = 1,
   reserved2 = 2
 };
 
-static inline bool prodigySystemContainerKindValid(SystemContainerKind kind)
-{
-  return kind == SystemContainerKind::mothershipTunnelProvider;
-}
-
-static inline const char *prodigySystemContainerArtifactLabel(SystemContainerKind kind)
-{
-  switch (kind)
-  {
-    case SystemContainerKind::mothershipTunnelProvider:
-      return "mothership-tunnel-provider";
-    case SystemContainerKind::reserved2:
-    case SystemContainerKind::none:
-      break;
-  }
-  return nullptr;
-}
-
-struct SystemContainerEgressPolicy {
-  static constexpr uint32_t version = 2;
-  uint32_t policyVersion = version;
-  uint32_t address4 = 0;
-  uint8_t address6[16] = {};
-  uint16_t port = 0;
-  uint8_t protocol = 6; // TCP is retained for mothership-tunnel-provider.
-  bool peerIsIPv6 = false;
-  bool allowIngressFromPeer = false;
-
-  bool configured(void) const
-  {
-    if (policyVersion != version || port == 0 || (protocol != 6 && protocol != 17)) return false;
-    if (!peerIsIPv6) return address4 != 0;
-    for (uint8_t byte : address6) if (byte != 0) return true;
-    return false;
-  }
-};
-
-template <typename S>
-static void serialize(S&& serializer, SystemContainerEgressPolicy& policy)
-{
-  serializer.value4b(policy.policyVersion);
-  serializer.value4b(policy.address4);
-  for (uint8_t& byte : policy.address6) serializer.value1b(byte);
-  serializer.value2b(policy.port);
-  serializer.value1b(policy.protocol);
-  serializer.value1b(policy.peerIsIPv6);
-  serializer.value1b(policy.allowIngressFromPeer);
-}
-
-constexpr static uint8_t prodigyMothershipTunnelProviderRuntimeFragment = 254;
-constexpr static uint32_t prodigyMothershipTunnelProviderRuntimeUID = 65'535u * uint32_t(prodigyMothershipTunnelProviderRuntimeFragment);
+// Fragment 254 was reserved for the retired Mothership tunnel provider. It is
+// never allocated, so a container from an older release cannot collide with
+// an ordinary allocation during an in-place upgrade.
+constexpr static uint8_t prodigyRetiredSystemContainerFragment = 254;
 
 inline constexpr uint64_t prodigySecureContainerResolveFlags =
     RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
@@ -193,7 +148,6 @@ static inline String prodigyContainerErrnoString(int err)
 }
 
 constexpr static uint32_t prodigyDiscombobulatorAppContractVersion = 1;
-constexpr static uint32_t prodigyDiscombobulatorMothershipTunnelProviderContractVersion = 1;
 
 static inline String prodigyDiscombobulatorBlobHeaderText(void)
 {
@@ -201,20 +155,6 @@ static inline String prodigyDiscombobulatorBlobHeaderText(void)
   text.assign("PRODIGY-DISCOMBOBULATOR-APP-CONTAINER\n"_ctv);
   text.append("contract=prodigy-container-artifact\n"_ctv);
   text.append("contract_version=1\n"_ctv);
-  text.append("\n"_ctv);
-  return text;
-}
-
-static inline String prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText(void)
-{
-  String text = {};
-  text.assign("PRODIGY-DISCOMBOBULATOR-MOTHERSHIP-TUNNEL-PROVIDER\n"_ctv);
-  text.append("contract=prodigy-mothership-tunnel-provider\n"_ctv);
-  text.append("contract_version=1\n"_ctv);
-  text.append("container_kind=mothershipTunnelProvider\n"_ctv);
-  text.append("requires_standard_neuron_socket=false\n"_ctv);
-  text.append("requires_mothership_tunnel_gateway=true\n"_ctv);
-  text.append("network_policy=tcpEgressOnly\n"_ctv);
   text.append("\n"_ctv);
   return text;
 }
@@ -228,22 +168,6 @@ static inline bool prodigyValidateDiscombobulatorBlobHeaderText(
     if (failureReport)
     {
       failureReport->assign("container blob is missing the supported Discombobulator app-container contract header"_ctv);
-    }
-    return false;
-  }
-
-  return true;
-}
-
-static inline bool prodigyValidateDiscombobulatorMothershipTunnelProviderBlobHeaderText(
-    const String& header,
-    String *failureReport = nullptr)
-{
-  if (header.equal(prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText()) == false)
-  {
-    if (failureReport)
-    {
-      failureReport->assign("container blob is missing the supported Discombobulator mothership tunnel-provider contract header"_ctv);
     }
     return false;
   }
@@ -338,42 +262,6 @@ static inline bool prodigyOpenContainerBlobPayloadAfterContractHeader(
       "app-container",
       fd,
       failureReport);
-}
-
-static inline bool prodigyOpenMothershipTunnelProviderBlobPayloadAfterContractHeader(
-    const String& blobPath,
-    int& fd,
-    String *failureReport = nullptr)
-{
-  return prodigyOpenBlobPayloadAfterContractHeaderText(
-      blobPath,
-      prodigyDiscombobulatorMothershipTunnelProviderBlobHeaderText(),
-      "mothership tunnel-provider",
-      fd,
-      failureReport);
-}
-
-// System artifacts remain a typed Discombobulator boundary.  Callers must
-// never accept one system kind's payload under another kind's launch plan.
-static inline bool prodigyOpenSystemContainerBlobPayloadAfterContractHeader(
-    SystemContainerKind kind, const String& blobPath, int& fd,
-    String *failureReport = nullptr)
-{
-  switch (kind)
-  {
-    case SystemContainerKind::mothershipTunnelProvider:
-      return prodigyOpenMothershipTunnelProviderBlobPayloadAfterContractHeader(
-          blobPath, fd, failureReport);
-    case SystemContainerKind::reserved2:
-    case SystemContainerKind::none:
-      break;
-  }
-  fd = -1;
-  if (failureReport)
-  {
-    failureReport->assign("invalid system container artifact kind"_ctv);
-  }
-  return false;
 }
 
 static inline bool prodigyValidateDiscombobulatorContainerBlobHeader(

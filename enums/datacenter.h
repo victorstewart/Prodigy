@@ -43,7 +43,9 @@ enum class MothershipTopic : uint16_t {
   presentACMEDNS01Challenge,
   cleanupACMEDNS01Challenge,
   importACMELineage,
-  configureMothershipTunnelProvider,
+  // 27 carried the retired Mothership tunnel-provider configuration. The
+  // slot stays reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved27,
   pullTaskReport,
   pullContainerLogs,
   // Version-scoped recovery for a non-serving stateless rollout head.  Keep
@@ -199,8 +201,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "cleanupACMEDNS01Challenge";
     case MothershipTopic::importACMELineage:
       return "importACMELineage";
-    case MothershipTopic::configureMothershipTunnelProvider:
-      return "configureMothershipTunnelProvider";
+    case MothershipTopic::reserved27:
+      return "reserved27";
     case MothershipTopic::pullTaskReport:
       return "pullTaskReport";
     case MothershipTopic::pullContainerLogs:
@@ -328,7 +330,10 @@ enum class BrainTopic : uint16_t {
   replicateContainerHealthy,
   replicateContainerRuntimeReady,
   replicateContainerRuntimeState,
-  replicateSystemContainerArtifact,
+  // 25 carried the retired system-container (Mothership tunnel-provider)
+  // artifact replication. The slot stays reserved (never reuse or renumber);
+  // Brain ingress rejects it.
+  reserved25,
   // Append-only durable operator-cancellation replication and acknowledgement.
   replicateDeploymentCancellation,
   acknowledgeDeploymentCancellation,

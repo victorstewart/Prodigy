@@ -495,7 +495,7 @@ public:
 
   bool containerFragmentAvailable(uint8_t fragment, const std::bitset<256>& reserved = {}) const
   {
-    return fragment != 0 && fragment != prodigyMothershipTunnelProviderRuntimeFragment &&
+    return fragment != 0 && fragment != prodigyRetiredSystemContainerFragment &&
         !usedContainerFragments.contains(fragment) && !reserved.test(fragment);
   }
 
