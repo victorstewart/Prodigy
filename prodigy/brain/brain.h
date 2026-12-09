@@ -10904,6 +10904,7 @@ public:
         });
     if (current == masterAuthorityRuntimeState.statefulServingAuthorities.end()) return false;
     ContainerView *selected = nullptr;
+    Vector<ContainerView *> eligible = {};
     for (const auto& member : current->members)
     {
       if (member.shardGroup != shardGroup || member.containerUUID == failedUUID) continue;
@@ -10911,8 +10912,14 @@ public:
       if (live == containers.end() || live->second == nullptr || live->second->state != ContainerState::healthy ||
           !live->second->runtimeReady || live->second->machine == nullptr || live->second->machine->uuid != member.machineUUID ||
           !prodigyStatefulTopologyServesClients(live->second->explicitStatefulTopology)) continue;
-      if (selected == nullptr || live->second->uuid < selected->uuid) selected = live->second;
+      eligible.push_back(live->second);
     }
+    // The durable single holder is the only chooser: keep it when it is an
+    // eligible member; otherwise pick at random among the eligible members,
+    // as the single-holder controller does, and the holder follows onto it.
+    ContainerView *holder = deployment->singleHolderForShardGroup(shardGroup);
+    if (holder != nullptr && std::find(eligible.begin(), eligible.end(), holder) != eligible.end()) selected = holder;
+    else if (!eligible.empty()) selected = eligible[singleHolderRandom() % eligible.size()];
     if (selected == nullptr) return false;
     ProdigyStatefulServingAuthority authority = *current;
     authority.revision = masterAuthorityRuntimeState.generation + 1;
