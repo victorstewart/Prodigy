@@ -5837,11 +5837,11 @@ struct RoutineStatefulVersionFixture {
     source->plan.config.msTilHealthy = 10'000;
     source->plan.config.sTilHealthcheck = 15;
     source->plan.config.sTilKillable = 30;
-    source->plan.stateful.clientPrefix = (uint64_t(app) << 48) | (uint64_t(1) << 40);
-    source->plan.stateful.siblingPrefix = (uint64_t(app) << 48) | (uint64_t(2) << 40);
-    source->plan.stateful.cousinPrefix = (uint64_t(app) << 48) | (uint64_t(3) << 40);
-    source->plan.stateful.seedingPrefix = (uint64_t(app) << 48) | (uint64_t(4) << 40);
-    source->plan.stateful.shardingPrefix = (uint64_t(app) << 48) | (uint64_t(5) << 40);
+    source->plan.stateful.clientPrefix = MeshServices::generateStatefulService(app, 1);
+    source->plan.stateful.siblingPrefix = MeshServices::generateStatefulService(app, 2);
+    source->plan.stateful.cousinPrefix = MeshServices::generateStatefulService(app, 3);
+    source->plan.stateful.seedingPrefix = MeshServices::generateStatefulService(app, 4);
+    source->plan.stateful.shardingPrefix = MeshServices::generateStatefulService(app, 5);
     source->plan.stateful.writerMode = writerMode;
     source->plan.stateful.neverShard = true;
     source->plan.stateful.allowUpdateInPlace = allowUpdateInPlace;
