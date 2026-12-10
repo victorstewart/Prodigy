@@ -2445,6 +2445,11 @@ public:
   };
 
   Vector<PendingDeploymentVersionReservationReply> pendingDeploymentVersionReservationReplies;
+  struct PendingLateLaunchHealthGraceProgress {
+    uint64_t deploymentID;
+    uint64_t generation;
+  };
+  bytell_hash_map<uint128_t, PendingLateLaunchHealthGraceProgress> pendingLateLaunchHealthGraceProgress;
 
   // Ephemeral evidence is deliberately lost on Brain restart or master change.
   // A retained application cut is usable only through this exact incarnation.
@@ -4287,6 +4292,7 @@ public:
     masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations = statefulWorkerTopologyUpgradeRuntimeState;
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
+    masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
     masterAuthorityRuntimeState.statelessAutoscaleStates = statelessAutoscaleRuntimeState;
     masterAuthorityRuntimeState.singleHolders = singleHolderRuntimeState;
     masterAuthorityRuntimeState.routableResourceLeases = routableResourceLeaseRuntimeState;
@@ -4310,6 +4316,20 @@ public:
   void noteStatefulWorkerTopologyUpgradeRuntimeStateChanged(void) override
   {
     noteMasterAuthorityRuntimeStateChanged();
+  }
+
+  void noteLateLaunchHealthGraceChanged(ApplicationDeployment *held, uint128_t uuid) override
+  {
+    if (!weAreMaster) return;
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t deploymentID = held != nullptr ? held->plan.config.deploymentID() : 0;
+    commitMasterAuthorityStateChangeAsync({});
+    if (deploymentID != 0 && weAreMaster && epoch == masterAuthorityEpoch)
+    {
+      pendingLateLaunchHealthGraceProgress.insert_or_assign(
+          uuid, PendingLateLaunchHealthGraceProgress{deploymentID, masterAuthorityRuntimeState.generation});
+    }
+    flushLateLaunchHealthGraceProgress();
   }
 
   void noteDeferredStatefulScaleIntentRuntimeStateChanged(void) override
@@ -11823,6 +11843,7 @@ public:
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
+    lateLaunchHealthGraces = masterAuthorityRuntimeState.lateLaunchHealthGraces;
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     loadSingleHolderRuntimeState(masterAuthorityRuntimeState.singleHolders);
     reconcileMothershipManagementEndpoint();
@@ -12349,6 +12370,7 @@ public:
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
+    lateLaunchHealthGraces = masterAuthorityRuntimeState.lateLaunchHealthGraces;
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     loadSingleHolderRuntimeState(masterAuthorityRuntimeState.singleHolders);
     reconcileMothershipManagementEndpoint();
@@ -14293,6 +14315,30 @@ public:
           tracking->second.acknowledgedGeneration < generation) return false;
     }
     return true;
+  }
+
+  // A progress notice promises a hold that a successor can recover. Wait for
+  // the same durable authority receipts as deployment version reservations.
+  void flushLateLaunchHealthGraceProgress(void)
+  {
+    if (!isActiveMaster()) return;
+    for (auto it = pendingLateLaunchHealthGraceProgress.begin(); it != pendingLateLaunchHealthGraceProgress.end();)
+    {
+      auto deployment = deployments.find(it->second.deploymentID);
+      if (deployment == deployments.end() || deployment->second == nullptr ||
+          deployment->second->lateLaunchHealthGrace(it->first) == nullptr)
+      {
+        it = pendingLateLaunchHealthGraceProgress.erase(it);
+        continue;
+      }
+      if (!masterAuthorityGenerationAcknowledgedByTopologyPeers(it->second.generation))
+      {
+        ++it;
+        continue;
+      }
+      deployment->second->reportLateLaunchHealthGrace(it->first);
+      it = pendingLateLaunchHealthGraceProgress.erase(it);
+    }
   }
 
   void sendDeploymentVersionReservationReply(PendingDeploymentVersionReservationReply& pending)
@@ -21174,6 +21220,7 @@ public:
     driveStatefulMemberRetirements();
     flushDeploymentVersionReservationReplies();
     reconcileMothershipManagementEndpoint();
+    flushLateLaunchHealthGraceProgress();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       return;
@@ -28326,6 +28373,7 @@ public:
       masterAuthorityEpoch = 1;
     }
     pendingPeerMasterElectionPersistence = {};
+    pendingLateLaunchHealthGraceProgress.clear();
     // Detached fragment candidates belong to the exact authority epoch that
     // admitted them. Invalidate their singleton before a promotion refresh;
     // a late receipt keeps only its weak candidate and cannot clear or block
@@ -43757,6 +43805,7 @@ public:
             if (BitseryEngine::deserializeSafe(serialized, acknowledgement))
             {
               acknowledgeMasterAuthorityTransition(bv, acknowledgement);
+              flushLateLaunchHealthGraceProgress();
               // A follower's ready checkpoint is fenced by this exact
               // authority receipt.  Once it arrives, wake the serial update
               // scheduler immediately so its durable slot can release the

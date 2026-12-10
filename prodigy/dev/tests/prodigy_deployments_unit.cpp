@@ -6031,6 +6031,7 @@ struct RoutineStatefulNeuronFrames {
   uint32_t spins = 0;
   uint32_t kills = 0;
   uint32_t inPlaceUpdates = 0;
+  uint128_t lastKilledUUID = 0;
   bool updatedMember = false;
 };
 
@@ -6046,7 +6047,13 @@ static RoutineStatefulNeuronFrames routineStatefulNeuronFrames(Machine& machine,
     switch (NeuronTopic(message->topic))
     {
       case NeuronTopic::spinContainer: frames.spins += 1; break;
-      case NeuronTopic::killContainer: frames.kills += 1; break;
+      case NeuronTopic::killContainer:
+      {
+        uint8_t *args = message->args;
+        Message::extractArg<ArgumentNature::fixed>(args, frames.lastKilledUUID);
+        frames.kills += 1;
+        break;
+      }
       case NeuronTopic::updateContainerInPlace:
       {
         frames.inPlaceUpdates += 1;
@@ -7236,7 +7243,7 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
         // testLateHealthAfterDeadline.
         suite.expect(brain.containers.contains(slowUUID) && replicas[0]->state == ContainerState::crashedRestarting &&
                          deployment.waitingOnContainers.contains(replicas[0]) &&
-                         deployment.lateLaunchHealthDueMs.contains(slowUUID) &&
+                         deployment.lateLaunchHealthGrace(slowUUID) != nullptr &&
                          deployment.state == DeploymentState::deploying && brain.failureCount == 0 &&
                          others == 0 && deployment.toSchedule.empty(),
                      "health_deadline_fresh_spin_is_held_for_the_grace_and_relaunches_nothing");
@@ -7293,7 +7300,7 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
       // Still not healthy when the grace ends.
       if (held != nullptr)
       {
-        successor->lateLaunchHealthDueMs.insert_or_assign(launchedUUID, 0);
+        if (auto *grace = successor->lateLaunchHealthGrace(launchedUUID)) grace->dueAtMs = 0;
         successor->lateLaunchHealthDeadlineExpired();
       }
       suite.expect(launched != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
@@ -7424,7 +7431,7 @@ struct LateHealthHarness
     deployment.containersByShardGroup.clear();
     deployment.toSchedule.clear();
     deployment.waitingOnContainers.clear();
-    deployment.lateLaunchHealthDueMs.clear();
+    brain.lateLaunchHealthGraces.clear();
     brain.deployments.erase(deployment.plan.config.deploymentID());
     rack.machines.erase(&host);
     brain.machines.erase(&host);
@@ -7462,7 +7469,7 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
     {
       ContainerView *member = h.member(index);
       held = held && member != nullptr && member->state == ContainerState::crashedRestarting &&
-          h.deployment.waitingOnContainers.contains(member) && h.deployment.lateLaunchHealthDueMs.contains(member->uuid);
+          h.deployment.waitingOnContainers.contains(member) && h.deployment.lateLaunchHealthGrace(member->uuid) != nullptr;
     }
     suite.expect(held && h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 &&
                      h.deployment.nHealthy() == 0 && routineStatefulNeuronFrames(h.host, nullptr, 0).kills == killsBefore &&
@@ -7477,7 +7484,7 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
                      h.member(1)->state == ContainerState::healthy &&
                      h.deployment.nHealthyBase == 2 && h.deployment.state == DeploymentState::deploying &&
                      h.deployment.waitingOnContainers.contains(first) == false &&
-                     h.deployment.lateLaunchHealthDueMs.contains(first->uuid) == false &&
+                     h.deployment.lateLaunchHealthGrace(first->uuid) == nullptr &&
                      h.deployment.containers.contains(first),
                  name("late_healthy_member_is_counted_and_kept").c_str());
 
@@ -7487,7 +7494,8 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
                  name("grace_timer_spares_a_member_inside_its_grace").c_str());
 
     // The last is still not healthy when its grace ends.
-    if (ContainerView *last = h.member(2)) h.deployment.lateLaunchHealthDueMs.insert_or_assign(last->uuid, 0);
+    if (ContainerView *last = h.member(2))
+      if (auto *grace = h.deployment.lateLaunchHealthGrace(last->uuid)) grace->dueAtMs = 0;
     h.deployment.lateLaunchHealthDeadlineExpired();
     suite.expect(h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
                      routineStatefulTextContains(h.brain.lastFailureMessage, "nor in the 60000 ms grace") &&
@@ -7509,11 +7517,12 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
     for (uint32_t index = 0; index < 3; ++index)
       if (ContainerView *member = h.member(index)) h.deployment.containerIsHealthy(member);
     for (uint32_t index = 0; index < 3; ++index)
-      if (ContainerView *member = h.member(index)) h.deployment.lateLaunchHealthDueMs.insert_or_assign(member->uuid, 0);
+      if (ContainerView *member = h.member(index))
+        if (auto *grace = h.deployment.lateLaunchHealthGrace(member->uuid)) grace->dueAtMs = 0;
     h.deployment.lateLaunchHealthDeadlineExpired();
     suite.expect(h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 &&
                      h.deployment.nHealthy() == 3 && h.deployment.waitingOnContainers.empty() &&
-                     h.deployment.lateLaunchHealthDueMs.empty(),
+                     h.brain.lateLaunchHealthGraces.empty(),
                  stateful ? "late_health_stateful_all_late_members_healthy_never_fail_the_deployment"
                           : "late_health_stateless_all_late_members_healthy_never_fail_the_deployment");
   }
@@ -7531,8 +7540,97 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
       if (ContainerView *still = h.member(0))
         h.deployment.containerFailed(still, Time::now<TimeResolution::ms>(), SIGKILL, "termination=signal 9"_ctv, false);
       suite.expect(heldFirst && h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
-                       h.brain.containers.contains(uuid) == false && h.deployment.lateLaunchHealthDueMs.empty(),
+                       h.brain.containers.contains(uuid) == false && h.brain.lateLaunchHealthGraces.empty(),
                    "late_health_held_member_that_dies_fails_the_deployment_at_once");
+    }
+  }
+}
+
+static void testLateHealthGraceSurvivesPromotion(TestSuite& suite)
+{
+  enum class Outcome { healthy, expired, exit, healthyInventory };
+  for (Outcome outcome : {Outcome::healthy, Outcome::expired, Outcome::exit, Outcome::healthyInventory})
+  {
+    const uint32_t seed = 19'704'000 + uint32_t(outcome);
+    const bool stateful = outcome == Outcome::exit || outcome == Outcome::healthyInventory;
+    const uint128_t uuid = uint128_t(seed) + 1;
+    const String missed = "container missed its first health deadline"_ctv;
+    String handoff = {};
+    int64_t expectedDueAtMs = 0;
+    {
+      ScopedFreshRing ring;
+      LateHealthHarness former(suite, stateful, 1, seed);
+      if (!former.machineReady) continue;
+      former.deployment.containerFailed(former.member(0), Time::now<TimeResolution::ms>(),
+          prodigyContainerHealthDeadlineSignal, missed, false);
+      ProdigyMasterAuthorityRuntimeState authority = {};
+      authority.lateLaunchHealthGraces = former.brain.lateLaunchHealthGraces;
+      const bool held = authority.lateLaunchHealthGraces.size() == 1 &&
+          authority.lateLaunchHealthGraces[0].containerUUID == uuid;
+      suite.expect(held, "late_health_promotion_former_master_records_held_launch");
+      if (!held) continue;
+      const int64_t nowMs = Time::now<TimeResolution::ms>();
+      authority.lateLaunchHealthGraces[0].dueAtMs = nowMs + (outcome == Outcome::expired ? -1 : 30000);
+      expectedDueAtMs = authority.lateLaunchHealthGraces[0].dueAtMs;
+      BitseryEngine::serialize(handoff, authority);
+    }
+    {
+      ScopedFreshRing ring;
+      LateHealthHarness promoted(suite, stateful, 1, seed);
+      if (!promoted.machineReady) continue;
+      ProdigyMasterAuthorityRuntimeState authority = {};
+      const bool decoded = BitseryEngine::deserializeSafe(handoff, authority) &&
+          authority.lateLaunchHealthGraces.size() == 1 && authority.lateLaunchHealthGraces[0].dueAtMs == expectedDueAtMs;
+      suite.expect(decoded, "late_health_promotion_recovers_original_wall_clock_expiry");
+      if (!decoded) continue;
+      promoted.brain.lateLaunchHealthGraces = std::move(authority.lateLaunchHealthGraces);
+      promoted.deployment.state = DeploymentState::none;
+      promoted.deployment.waitingOnContainers.clear();
+      ContainerView *member = promoted.member(0);
+      if (outcome == Outcome::healthyInventory) member->state = ContainerState::healthy;
+      promoted.deployment.recoverAfterReboot();
+
+      if (outcome == Outcome::healthy || outcome == Outcome::exit)
+      {
+        const auto *grace = promoted.deployment.lateLaunchHealthGrace(uuid);
+        suite.expect(grace != nullptr && grace->dueAtMs == expectedDueAtMs &&
+                         promoted.deployment.lateLaunchHealthTimer.isLive() &&
+                         promoted.deployment.lateLaunchHealthTimer.timeoutMs() <= 30000 &&
+                         promoted.deployment.waitingOnContainers.contains(member) &&
+                         promoted.brain.failureCount == 0,
+                     "late_health_promotion_rearms_original_grace_and_restores_waiter");
+      }
+      if (outcome == Outcome::healthy)
+      {
+        promoted.deployment.containerIsHealthy(member);
+        promoted.deployment.lateLaunchHealthDeadlineExpired();
+        suite.expect(promoted.member(0) == member && member->state == ContainerState::healthy &&
+                         promoted.deployment.nHealthy() == 1 && promoted.deployment.waitingOnContainers.empty() &&
+                         promoted.brain.lateLaunchHealthGraces.empty() && promoted.brain.failureCount == 0 &&
+                         routineStatefulNeuronFrames(promoted.host, nullptr, 0).kills == 0,
+                     "late_health_promotion_late_healthy_member_is_admitted");
+      }
+      else if (outcome == Outcome::healthyInventory)
+      {
+        suite.expect(promoted.member(0) == member && promoted.deployment.nHealthy() == 1 &&
+                         promoted.brain.lateLaunchHealthGraces.empty() && promoted.brain.failureCount == 0 &&
+                         !promoted.deployment.lateLaunchHealthTimer.isLive(),
+                     "late_health_promotion_healthy_inventory_discards_stale_hold");
+      }
+      else
+      {
+        if (outcome == Outcome::exit)
+          promoted.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), SIGKILL, "termination=signal 9"_ctv, false);
+        String name = {};
+        name.assignItoh(uuid);
+        const auto frames = routineStatefulNeuronFrames(promoted.host, nullptr, 0);
+        suite.expect(promoted.deployment.state == DeploymentState::failed && promoted.brain.failureCount == 1 &&
+                         routineStatefulTextContains(promoted.brain.lastFailureMessage, name.c_str()) &&
+                         frames.kills == 1 && frames.lastKilledUUID == uuid &&
+                         promoted.member(0) == nullptr && promoted.brain.lateLaunchHealthGraces.empty(),
+                     outcome == Outcome::expired ? "late_health_promotion_expired_member_fails_by_name_and_is_killed"
+                                                 : "late_health_promotion_member_exit_fails_immediately_by_name");
+      }
     }
   }
 }
@@ -11139,6 +11237,12 @@ int main(void)
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
   }
+  if (selector != nullptr && std::strcmp(selector, "late-health-promotion") == 0)
+  {
+    testLateHealthGraceSurvivesPromotion(suite);
+    dprintf(STDOUT_FILENO, "late_health_promotion passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector != nullptr && std::strcmp(selector, "routine-stateful-rollout") == 0)
   {
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
@@ -11153,6 +11257,7 @@ int main(void)
     testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
     testContainerHealthDeadlineFailureByKind(suite);
     testLateHealthAfterDeadline(suite);
+    testLateHealthGraceSurvivesPromotion(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -22982,6 +23087,7 @@ int main(void)
   testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
   testContainerHealthDeadlineFailureByKind(suite);
   testLateHealthAfterDeadline(suite);
+  testLateHealthGraceSurvivesPromotion(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);

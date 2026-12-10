@@ -3206,6 +3206,40 @@ static void testPersistentMachineFragmentRegistry(TestSuite& suite)
                "runtime_persistence_machine_fragment_registry_roundtrip_and_validation");
 }
 
+static void testPersistentLateLaunchHealthGrace(TestSuite& suite)
+{
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  snapshot.brainConfig.clusterUUID = uint128_t(0x74c1);
+  auto& state = snapshot.masterAuthority.runtimeState;
+  state.generation = 13;
+  state.lateLaunchHealthGraces.push_back({uint128_t(0x74c2), 0x74c3000000000001, 1'800'000'000'000});
+  ScopedPersistentRoot root = {};
+  String failure = {};
+  ProdigyPersistentStateStore store(root.path);
+  const bool saved = store.saveBrainSnapshot(snapshot, &failure);
+  store.close();
+  ProdigyPersistentStateStore reopened(root.path);
+  ProdigyPersistentBrainSnapshot restored = {};
+  suite.expect(saved && reopened.loadBrainSnapshot(restored, &failure) &&
+                   restored.masterAuthority.runtimeState.lateLaunchHealthGraces == state.lateLaunchHealthGraces,
+               "runtime_persistence_restores_held_launch_with_original_expiry");
+  reopened.close();
+
+  ProdigyMasterAuthorityRuntimeState olderState = {};
+  olderState.generation = state.generation + 1;
+  String bytes = {};
+  BitseryEngine::serialize(bytes, olderState);
+  auto decoded = state;
+  suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == olderState && decoded.lateLaunchHealthGraces.empty(),
+               "runtime_persistence_old_authority_layout_clears_held_launches");
+
+  auto invalid = state;
+  invalid.lateLaunchHealthGraces.push_back(invalid.lateLaunchHealthGraces[0]);
+  BitseryEngine::serialize(bytes, invalid);
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded),
+               "runtime_persistence_rejects_duplicate_held_launch_UUIDs");
+}
+
 // A worker that exec'd under one master holds that master's carrier binding.
 // When that master fails, its successor reaches the worker over a fresh,
 // authenticated control stream. Without a re-bind, every reset and route
@@ -3675,6 +3709,7 @@ int main(void)
   testBrainMachineExecCarrierAuthority(suite);
   testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandidateFence(suite);
   testPersistentMachineFragmentRegistry(suite);
+  testPersistentLateLaunchHealthGrace(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);
   testBundleExecRetriesLocalStateBackpressure(suite);
   return suite.failed == 0 ? 0 : 1;

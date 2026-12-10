@@ -600,6 +600,8 @@ public:
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
+  Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
+  virtual void noteLateLaunchHealthGraceChanged(ApplicationDeployment *held = nullptr, uint128_t uuid = 0);
   // Canonical (ascending deploymentID) replicated stateless autoscale state.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;

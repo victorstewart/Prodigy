@@ -10728,6 +10728,26 @@ static inline bool prodigyUpgradeRolloutCoordinatorRecordValid(const ProdigyUpgr
       subset(record.workerStateUploadedMachineUUIDs, record.workerMachineUUIDs);
 }
 
+// An awaited launch already received a missed-health report. The absolute
+// wall-clock expiry survives a Brain takeover on a different machine.
+struct ProdigyLateLaunchHealthGrace {
+  uint128_t containerUUID = 0;
+  uint64_t deploymentID = 0;
+  int64_t dueAtMs = 0;
+
+  bool operator==(const ProdigyLateLaunchHealthGrace&) const = default;
+};
+
+inline constexpr size_t prodigyLateLaunchHealthGraceMaximumRecords = 65536;
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyLateLaunchHealthGrace& grace)
+{
+  serializer.value16b(grace.containerUUID);
+  serializer.value8b(grace.deploymentID);
+  serializer.value8b(grace.dueAtMs);
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -10758,10 +10778,12 @@ public:
   // Version-36 tail: per-application deployment version high-water marks,
   // canonical by application ID.
   Vector<ProdigyDeploymentVersionReservation> deploymentVersionReservations;
-  // Version-37 tail: the cluster half of the Mothership management endpoint.
+  // Version-38 tail: the cluster half of the Mothership management endpoint.
   // Replicated to every Brain with this record; persistence moves its two
   // secrets (cluster static private key, PSK) into the snapshot sidecar.
   MothershipManagementEndpointConfig mothershipManagementEndpoint;
+  // Held launches follow the endpoint in v38, canonical by container UUID.
+  Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -10804,6 +10826,7 @@ public:
         upgradeRolloutCoordinator != other.upgradeRolloutCoordinator ||
         deploymentVersionReservations != other.deploymentVersionReservations ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
+        lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -11882,9 +11905,9 @@ static void serialize(S&& serializer, BrainReplicatedContainerRuntimeState& stat
   serializer.value1b(state.wormholeRuntimeFailureSuppressedReady);
 }
 
-// Decode-time reason for a runtime-state record that still carries live state
-// for a retired multi-cluster feature. The reader sets it immediately before
-// failing closed; persistent loaders surface it to the operator.
+// Decode-time reason for an unsupported runtime-state record or retired
+// feature. The reader sets it before failing closed and the persistent loader
+// reports it to the operator.
 inline thread_local const char *prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
 
 // Compatibility-test hook only. When non-zero (8-29, never 6), a writer emits
@@ -11923,6 +11946,8 @@ constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredLocalTopol
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure =
     "persistent brain runtime state carries a live materialized stateful recovery operation or retry; "
     "this Prodigy no longer runs them. Let the recovery finish (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateAmbiguousV37Failure =
+    "persistent brain runtime state version 37 is ambiguous between the management endpoint and held launch deadlines";
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure =
     "persistent brain runtime state carries a Mothership tunnel-provider configuration; "
     "this Prodigy no longer supports the tunnel provider. Reconfigure the cluster for ssh connectivity (or downgrade) before upgrading";
@@ -12008,11 +12033,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // slot is non-empty, so a record without reservations keeps its earlier
   // bytes. A pre-v36 binary cannot read v36 and fails closed.
   //
-  // Version 37 is cumulative through v36 and appends the Mothership
-  // management endpoint config. A writer emits v37 only while an endpoint is
-  // configured, so every other record keeps its earlier bytes. A pre-v37
-  // binary cannot read v37 and fails closed.
-  constexpr uint64_t explicitVersion = 37;
+  // Version 37 had two incompatible experimental layouts, with no producer
+  // discriminator. Version 38 appends both slots to v36, endpoint first.
+  // Without either feature the writer retains the earlier layout.
   constexpr uint64_t singleClusterVersion = 30;
   constexpr uint64_t statefulInPlaceUpdateVersion = 31;
   constexpr uint64_t statelessAutoscaleVersion = 32;
@@ -12020,7 +12043,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t upgradeRolloutCoordinatorVersion = 34;
   constexpr uint64_t singleHolderVersion = 35;
   constexpr uint64_t deploymentVersionReservationVersion = 36;
-  constexpr uint64_t managementEndpointVersion = 37;
+  constexpr uint64_t endpointAndGraceVersion = 38;
+  constexpr uint64_t explicitVersion = endpointAndGraceVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12059,7 +12083,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasUpgradeRolloutCoordinator = false;
   bool hasSingleHolders = false;
   bool hasDeploymentVersionReservations = false;
-  bool hasManagementEndpoint = false;
+  bool hasEndpointAndGrace = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
   // every explicit version). Retired multi-cluster slots exist only before v30.
@@ -12100,7 +12124,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasUpgradeRolloutCoordinator = layoutVersion >= upgradeRolloutCoordinatorVersion;
     hasSingleHolders = layoutVersion >= singleHolderVersion;
     hasDeploymentVersionReservations = layoutVersion >= deploymentVersionReservationVersion;
-    hasManagementEndpoint = layoutVersion >= managementEndpointVersion;
+    hasEndpointAndGrace = layoutVersion >= endpointAndGraceVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -12136,9 +12160,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       version = legacyWriteVersion;
       applyVersionLayout(version);
     }
-    else if (!state.mothershipManagementEndpoint.empty())
+    else if (!state.mothershipManagementEndpoint.empty() || !state.lateLaunchHealthGraces.empty())
     {
-      version = managementEndpointVersion;
+      version = endpointAndGraceVersion;
       applyVersionLayout(version);
     }
     else if (!state.deploymentVersionReservations.empty())
@@ -12217,6 +12241,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
           (version == 5 && containerRuntimeStates == nullptr) ||
           state.generation == versionMarker)
       {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+      if (version == 37)
+      {
+        prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateAmbiguousV37Failure;
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
       }
@@ -12579,7 +12609,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.deploymentVersionReservations.clear();
   }
-  if (hasManagementEndpoint)
+  if (hasEndpointAndGrace)
   {
     // Field by field: the public persisted snapshot carries this tail with
     // its two secrets zeroed (they live in the snapshot sidecar), so the
@@ -12590,20 +12620,31 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     for (uint8_t& byte : endpoint.clusterStaticPrivateKey) serializer.value1b(byte);
     for (uint8_t& byte : endpoint.mothershipStaticPublicKey) serializer.value1b(byte);
     for (uint8_t& byte : endpoint.psk) serializer.value1b(byte);
+    serializer.container(state.lateLaunchHealthGraces, prodigyLateLaunchHealthGraceMaximumRecords);
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      // A v37 record exists only to carry this tail, and its public parts
-      // are always complete.
-      if (!prodigyMothershipManagementEndpointPublicPartsValid(endpoint))
+      if (endpoint.empty() ? state.lateLaunchHealthGraces.empty()
+                           : !prodigyMothershipManagementEndpointPublicPartsValid(endpoint))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
+      }
+      uint128_t previousUUID = 0;
+      for (const auto& grace : state.lateLaunchHealthGraces)
+      {
+        if (grace.containerUUID <= previousUUID || grace.deploymentID == 0 || grace.dueAtMs <= 0)
+        {
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+        previousUUID = grace.containerUUID;
       }
     }
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     state.mothershipManagementEndpoint = {};
+    state.lateLaunchHealthGraces.clear();
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {

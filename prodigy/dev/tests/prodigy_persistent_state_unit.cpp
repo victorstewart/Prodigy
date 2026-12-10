@@ -2773,7 +2773,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                "deployment_version_v36_rejects_non_canonical_reservations");
 }
 
-// The Mothership management endpoint is the v37 tail of the master authority
+// The Mothership management endpoint is part of the v38 tail of the master authority
 // runtime state. Its two secrets move to a trailing sidecar field.
 static MothershipManagementEndpointConfig managementEndpointFixture(void)
 {
@@ -2807,9 +2807,9 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
   withEndpoint.mothershipManagementEndpoint = managementEndpointFixture();
   const String baseBytes = encode(base);
   const String endpointBytes = encode(withEndpoint);
-  suite.expect(masterAuthorityRecordVersion(baseBytes) < 37 && masterAuthorityRecordVersion(endpointBytes) == 37 &&
+  suite.expect(masterAuthorityRecordVersion(baseBytes) < 37 && masterAuthorityRecordVersion(endpointBytes) == 38 &&
                    decodes(endpointBytes, &withEndpoint) && decodes(baseBytes, &base),
-               "management_endpoint_v37_roundtrips_and_is_written_only_when_present");
+               "management_endpoint_v38_roundtrips_and_preserves_older_layouts");
 
   ProdigyMasterAuthorityRuntimeState olderDecoded = {};
   olderDecoded.mothershipManagementEndpoint = managementEndpointFixture();

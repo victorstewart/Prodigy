@@ -2965,7 +2965,7 @@ static void serialize(S&& serializer, ProdigyPersistentTransportCredentialAuthor
 }
 
 // The two secrets of the Mothership management endpoint. The public snapshot
-// keeps the address, port and Mothership public key in the v37 authority tail.
+// keeps the address, port and Mothership public key in the v38 authority tail.
 class ProdigyPersistentManagementEndpointSecret {
 public:
   std::array<uint8_t, 32> clusterStaticPrivateKey = {};
