@@ -1406,6 +1406,72 @@ int main(void)
                  "seed_provision_snapshot_count_mismatch_destroys_every_provider_machine");
   }
 
+  // Creation interrupted after the seed was configured and before the Brain
+  // acknowledged the endpoint: resume resends exactly the pinned cluster half.
+  for (bool refuseOnResume : {false, true})
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "local-dev-mgmt-resume"_ctv;
+    cluster.clusterUUID = 0x1003;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/local.sock"_ctv));
+    appendClusterMachineConfig(cluster, makeMachineConfig("local-dev"_ctv, MachineConfig::MachineKind::bareMetal, 8, 16'384, 131'072));
+    cluster.bgp.specified = true;
+    cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    cluster.bootstrapSshUser = "root"_ctv;
+    cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+    String failure;
+    (void)prodigyReadSSHKeyPackageFromPrivateKeyPath(cluster.bootstrapSshPrivateKeyPath, cluster.bootstrapSshKeyPackage, &failure);
+    (void)prodigyReadSSHKeyPackageFromPrivateKeyPath(prodigyTestSSHDHostPrivateKeyPath(), cluster.bootstrapSshHostKeyPackage, &failure);
+    (void)mothershipManagementEndpointParseAddress("2602:fac0::9"_ctv, cluster.managementEndpoint.address);
+    cluster.managementEndpoint.port = 4440;
+    suite.expect(mothershipPinManagementEndpoint(cluster.managementEndpoint, &failure), "resume_management_endpoint_pins");
+    const MothershipManagementEndpoint pinned = cluster.managementEndpoint;
+    suite.expect(!mothershipCanResumeManagementEndpointDelivery(cluster, cluster.clusterUUID),
+                 "resume_management_endpoint_unconfigured_seed_belongs_to_stand_up");
+
+    FakeClusterCreateHooks interrupted;
+    interrupted.failConfigureManagementEndpoint = true;
+    interrupted.fetchedTopology.machines.push_back(makeTopologyMachine("local-dev"_ctv, "10.0.0.10"_ctv, true, ClusterMachineSource::adopted));
+    failure.clear();
+    suite.expect(!mothershipStandUpCluster(cluster, nullptr, interrupted, nullptr, &failure) &&
+                     cluster.environmentConfigured && cluster.managementEndpoint == pinned &&
+                     mothershipCanResumeManagementEndpointDelivery(cluster, cluster.clusterUUID) &&
+                     !mothershipCanResumeManagementEndpointDelivery(cluster, cluster.clusterUUID + 1),
+                 "resume_management_endpoint_interrupted_create_keeps_cluster_private_key");
+
+    FakeClusterCreateHooks resumed;
+    resumed.failConfigureManagementEndpoint = refuseOnResume;
+    failure.clear();
+    const bool ok = mothershipResumeManagementEndpointDelivery(cluster, cluster.clusterUUID, resumed, &failure);
+    std::array<uint8_t, 32> mothershipPublic = {};
+    (void)prodigyManagementPublicFromPrivate(pinned.mothershipStaticPrivateKey.data(), mothershipPublic.data());
+    const MothershipManagementEndpointConfig& sent = resumed.lastManagementEndpointConfig;
+    suite.expect(resumed.configureManagementEndpointCalls == 1 && resumed.configureCalls == 0 &&
+                     sent.address == pinned.address && sent.port == pinned.port &&
+                     sent.clusterStaticPrivateKey == pinned.pendingClusterStaticPrivateKey &&
+                     sent.mothershipStaticPublicKey == mothershipPublic && sent.psk == pinned.psk,
+                 refuseOnResume ? "resume_management_endpoint_resent_before_refusal" : "resume_management_endpoint_resends_pinned_config");
+    if (refuseOnResume)
+    {
+      suite.expect(!ok && failure.size() > 0 && cluster.managementEndpoint == pinned &&
+                       mothershipCanResumeManagementEndpointDelivery(cluster, cluster.clusterUUID),
+                   "resume_management_endpoint_refusal_fails_resume");
+    }
+    else
+    {
+      suite.expect(ok && cluster.managementEndpoint.configured() && !cluster.managementEndpoint.clusterHalfPending() &&
+                       cluster.managementEndpoint.clusterStaticPublicKey == pinned.clusterStaticPublicKey &&
+                       cluster.managementEndpoint.psk == pinned.psk &&
+                       !mothershipCanResumeManagementEndpointDelivery(cluster, cluster.clusterUUID),
+                   "resume_management_endpoint_wipes_cluster_private_key_after_acceptance");
+      failure.clear();
+      suite.expect(!mothershipResumeManagementEndpointDelivery(cluster, cluster.clusterUUID, resumed, &failure) &&
+                       resumed.configureManagementEndpointCalls == 1 && failure.size() > 0,
+                   "resume_management_endpoint_confirmed_endpoint_is_not_resent");
+    }
+  }
+
   for (bool refuse : {false, true})
   {
     MothershipProdigyCluster cluster = {};

@@ -1011,6 +1011,30 @@ static inline bool mothershipDeliverManagementEndpoint(MothershipProdigyCluster&
   return true;
 }
 
+// A configured cluster whose stored endpoint still holds the cluster private
+// key was never confirmed by its Brain: creation stopped after the seed was
+// configured and before configureManagementEndpoint was acknowledged.  Fresh
+// stand-up is no longer eligible, so resume exactly that delivery.
+static inline bool mothershipCanResumeManagementEndpointDelivery(const MothershipProdigyCluster& cluster,
+                                                                uint128_t requestedUUID)
+{
+  return requestedUUID != 0 && cluster.clusterUUID == requestedUUID && cluster.environmentConfigured &&
+      cluster.managementEndpoint.configured() && cluster.managementEndpoint.clusterHalfPending();
+}
+
+static inline bool mothershipResumeManagementEndpointDelivery(MothershipProdigyCluster& cluster, uint128_t requestedUUID,
+                                                             MothershipClusterCreateHooks& hooks, String *failure = nullptr)
+{
+  if (!mothershipCanResumeManagementEndpointDelivery(cluster, requestedUUID))
+  {
+    if (failure) failure->assign("cluster has no unconfirmed management endpoint to resume"_ctv);
+    return false;
+  }
+  if (mothershipDeliverManagementEndpoint(cluster, hooks, failure)) return true;
+  if (failure && failure->empty()) failure->assign("cluster refused the management endpoint"_ctv);
+  return false;
+}
+
 // AEGIS starts with exactly one Brain.  Resolve that Brain's stable
 // bootstrap identity before minting its one-time credential projection; later
 // members are admitted by the configured Brain through the ordinary lifecycle.

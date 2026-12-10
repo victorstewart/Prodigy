@@ -29102,9 +29102,48 @@ LOCAL_RUNTIME
                identity.c_str(), static_cast<unsigned long long>(machines.size()));
   }
 
+  // Resend a configured cluster's unconfirmed management endpoint.  Persist
+  // the wiped cluster private key only after the Brain accepts, and only onto
+  // a record whose pinned endpoint is unchanged.
+  void resumeManagementEndpointDelivery(const String& identity, uint128_t requestedUUID, MothershipProdigyCluster& cluster)
+  {
+    String failure = {};
+    MothershipManagementEndpoint pinned = cluster.managementEndpoint;
+    ClusterCreateHooks hooks(this);
+    const bool delivered = mothershipResumeManagementEndpointDelivery(cluster, requestedUUID, hooks, &failure);
+    bool persisted = false;
+    if (delivered)
+    {
+      MothershipProdigyCluster current = {};
+      auto registry = openClusterRegistry();
+      if (!registry.getClusterByIdentity(identity, current, &failure) || current.clusterUUID != requestedUUID ||
+          !(current.managementEndpoint == pinned))
+      {
+        if (failure.empty()) failure.assign("management endpoint record changed during resume"_ctv);
+      }
+      else
+      {
+        OPENSSL_cleanse(current.managementEndpoint.pendingClusterStaticPrivateKey.data(), 32);
+        current.lastRefreshMs = Time::now<TimeResolution::ms>();
+        current.lastRefreshFailure.clear();
+        persisted = registry.upsertCluster(current, &cluster, &failure);
+      }
+      current.managementEndpoint.clear();
+    }
+    pinned.clear();
+    if (!delivered) persistClusterRefreshFailure(cluster, failure, ClusterPersistScope::observation);
+    if (!delivered || !persisted)
+    {
+      basics_log("resumeClusterCreation success=0 managementEndpoint=1 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("resumeClusterCreation success=1 managementEndpoint=1\n");
+    printManagedCluster(cluster);
+  }
+
   void runResumeClusterCreation(int argc, char *argv[])
   {
-    if (argc != 2 || std::strlen(argv[0]) != 34 || std::strncmp(argv[0], "0x", 2) != 0)
+    if ((argc != 1 && argc != 2) || std::strlen(argv[0]) != 34 || std::strncmp(argv[0], "0x", 2) != 0)
     { basics_log("usage: resumeClusterCreation [exact 0x cluster UUID] [expected seed cloud UUID|approved test bundle.zst]\n"); exit(EXIT_FAILURE); }
     for (unsigned i = 2; i < 34; ++i)
       if (!((argv[0][i] >= '0' && argv[0][i] <= '9') || (argv[0][i] >= 'a' && argv[0][i] <= 'f')))
@@ -29114,6 +29153,14 @@ LOCAL_RUNTIME
     uint128_t requestedUUID = 0;
     bool found = false;
     { auto registry = openClusterRegistry(); found = registry.getClusterByIdentity(identity, cluster, &failure); }
+    if (prodigyParseCanonicalHex128(identity, requestedUUID) && found &&
+        mothershipCanResumeManagementEndpointDelivery(cluster, requestedUUID))
+    {
+      resumeManagementEndpointDelivery(identity, requestedUUID, cluster);
+      return;
+    }
+    if (argc != 2)
+    { basics_log("resumeClusterCreation success=0 failure=only an unconfirmed management endpoint resumes without a seed cloud UUID or approved test bundle\n"); exit(EXIT_FAILURE); }
     if (prodigyParseCanonicalHex128(identity, requestedUUID) && found &&
         cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {
