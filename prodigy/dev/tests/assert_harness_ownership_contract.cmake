@@ -166,6 +166,33 @@ foreach(_required IN ITEMS
    endif()
 endforeach()
 
+# The provider, not a harness, supplies what a site's routers and a machine's
+# provisioning would: routable addresses are off-link at every machine and the
+# VDC router carries them to the cluster; machine public addresses stay direct
+# routes; a machine's own IPv4 stack can leave the site; and each fake machine
+# is provisioned for low-port binds and a wide client port range.
+foreach(_required IN ITEMS
+   "ip netns exec \"\${child_ns}\" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via \"\${private6_prefix}::1\" dev bond0"
+   "\"2602:fac0:0:12ab:34cd::\$(printf '%x' \"\${host_octet}\")/128\" via \"\${private6_prefix}::\$(printf '%x' \"\${host_octet}\")\" dev vdcbr0"
+   "ip netns exec \"\${parent_ns}\" iptables -t nat -A POSTROUTING -s \"\${private4_subnet}\" -o \"\${parent_edge}\" -j SNAT --to-source 172.31.0.2:61000-65535"
+   "ip netns exec \"\${child_ns}\" sysctl -q -w net.ipv4.ip_unprivileged_port_start=0"
+   "ip netns exec \"\${child_ns}\" sysctl -q -w net.ipv4.ip_local_port_range=\"1024 65535\"")
+   string(FIND "${_provider_source}" "${_required}" _position)
+   if(_position EQUAL -1)
+      message(FATAL_ERROR "virtual datacenter machine provisioning contract missing: ${_required}")
+   endif()
+endforeach()
+# Socket buffer ceilings are not per network namespace: writing them from a
+# fake machine would change the host.
+if(_provider_source MATCHES "sysctl (-q )?-w[^\n]*net\\.core\\.[rw]mem_max")
+   message(FATAL_ERROR "virtual datacenter must not write host-wide net.core socket buffer ceilings")
+endif()
+# A harness never writes addresses, routes, links or sysctls into fake machines
+# or the VDC parent; the provider owns that plumbing.
+if(_source MATCHES "(nsenter|ip netns exec)[^\n]*(ip (-[46] )?(addr|address|route|link|neigh|rule) (add|replace|change|del|delete|flush|set)|sysctl -[a-z]*w)")
+   message(FATAL_ERROR "the harness writes fake-machine networking that belongs to the provider")
+endif()
+
 foreach(_required IN ITEMS
    "Darwin)"
    "container exec"

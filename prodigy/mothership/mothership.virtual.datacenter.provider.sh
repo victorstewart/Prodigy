@@ -2919,7 +2919,7 @@ then
    exit 2
 fi
 [[ "$spare_machine_count" == 0 || ( "$storage_device_count" == 0 && "$fake_boundary" == 0 ) ]]
-required=(btrfs find findmnt flock install ip mkfs.btrfs mount mountpoint mv python3 realpath rm rmdir seq setsid stat tr truncate umount unshare xargs)
+required=(btrfs find findmnt flock install ip mkfs.btrfs mount mountpoint mv python3 realpath rm rmdir seq setsid stat sysctl tr truncate umount unshare xargs)
 [[ "$spare_machine_count" == 0 ]] || required+=(awk cp du mknod pivot_root ss touch)
 [[ "${storage_device_count}" -eq 0 ]] || required+=(mkfs.ext4)
 if [[ "${fake_boundary}" == "1" ]]
@@ -3488,6 +3488,14 @@ do
    child_names+=("${child_ns}")
    ip netns add "${child_ns}"
    ip netns exec "${child_ns}" ip link set lo up
+   # Machine provisioning: a fake machine's host-network workloads bind low
+   # ports and open many client connections, as on a provisioned production
+   # host. Both sysctls are per network namespace. net.core.rmem_max and
+   # wmem_max are not (Linux 7.x exposes them read-only outside init_net), so
+   # a fake machine inherits the host's socket buffer ceilings and the
+   # provider never writes them.
+   ip netns exec "${child_ns}" sysctl -q -w net.ipv4.ip_unprivileged_port_start=0
+   ip netns exec "${child_ns}" sysctl -q -w net.ipv4.ip_local_port_range="1024 65535"
    ip netns exec "${parent_ns}" ip link add "${parent_if}" type veth peer name "${child_if}"
    ip netns exec "${parent_ns}" ip link set "${parent_if}" mtu "${underlay_mtu}" gso_max_size "${underlay_mtu}" gso_max_segs 1 gro_max_size "${underlay_mtu}" gso_ipv4_max_size "${underlay_mtu}" gro_ipv4_max_size "${underlay_mtu}"
    ip netns exec "${parent_ns}" ip link set "${parent_if}" master vdcbr0
@@ -3501,6 +3509,12 @@ do
    if [[ "${fake_boundary}" == "1" ]]
    then
       ip netns exec "${child_ns}" ip -6 addr add "2602:fac0:0:12ab:34cd::$(printf '%x' "${host_octet}")/64" nodad dev bond0
+      # Registered routable addresses come from this range. A real site's
+      # routers carry them; they are never on-link at a machine. Send them to
+      # the VDC router like any other off-site destination, so a machine's
+      # own stack reaches a routable address through the Switchboard path the
+      # router feeds instead of soliciting a neighbor nobody answers.
+      ip netns exec "${child_ns}" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via "${private6_prefix}::1" dev bond0
    else
       ip netns exec "${child_ns}" ip -6 addr add "2001:db8:100::$(printf '%x' "${host_octet}")/64" nodad dev bond0
    fi
@@ -3567,9 +3581,22 @@ then
          src "${private4_prefix}.1" mtu "${public_ingress_mtu}"
    done
    ip netns exec "${parent_ns}" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via "${private6_prefix}::a" dev vdcbr0
+   # Each machine's own public address stays a direct route, so the /88 above
+   # carries only registered routable addresses to the cluster's Switchboard.
+   for index in $(seq 1 "${machine_count}")
+   do
+      host_octet=$((9 + index))
+      ip netns exec "${parent_ns}" ip -6 route replace \
+         "2602:fac0:0:12ab:34cd::$(printf '%x' "${host_octet}")/128" via "${private6_prefix}::$(printf '%x' "${host_octet}")" dev vdcbr0
+   done
    ip netns exec "${parent_ns}" sysctl -q -w net.ipv4.ip_forward=1
    ip netns exec "${parent_ns}" sysctl -q -w net.ipv6.conf.all.forwarding=1
    ip netns exec "${parent_ns}" ip6tables -t nat -A POSTROUTING -s 2602:fac0:0:12ab:34cd::/88 -o "${parent_edge}" -j SNAT --to-source fd00:31::2
+   # Outbound IPv4 from a machine's own stack (ACME issuance, DNS cleanup)
+   # leaves the site like the host-public sources the boundary NAT already
+   # translates. Its ports stay above that NAT's 20000-60999 bindings, so a
+   # reply can never match one of them at the parent edge.
+   ip netns exec "${parent_ns}" iptables -t nat -A POSTROUTING -s "${private4_subnet}" -o "${parent_edge}" -j SNAT --to-source 172.31.0.2:61000-65535
 
    host_ipv4_forward="$(sysctl -n net.ipv4.ip_forward)"
    host_ipv6_forward="$(sysctl -n net.ipv6.conf.all.forwarding)"
