@@ -827,6 +827,42 @@ protected:
     }
     Brain::reconcileManagedMachineSchemasOnSelfElectionAsync(std::move(completion));
   }
+
+public:
+  // Management endpoint runtime hooks: record, never bind a real port.
+  uint32_t managementEndpointStarts = 0;
+  uint32_t managementEndpointStops = 0;
+  uint32_t managementEndpointUpdates = 0;
+  uint16_t managementEndpointStartedPort = 0;
+  String managementEndpointControlPath = {};
+  bool managementEndpointLastMaster = false;
+  IPAddress managementEndpointLastRelayTarget = {};
+  uint16_t managementEndpointLastRelayPort = 0;
+  Vector<IPAddress> managementEndpointLastRelayPeers = {};
+
+  bool startManagementEndpointRuntime(const ProdigyManagementEndpointRuntime::Config& config, String *failure) override
+  {
+    (void)failure;
+    managementEndpointStarts += 1;
+    managementEndpointStartedPort = config.port;
+    managementEndpointControlPath.assign(config.controlSocketPath);
+    return true;
+  }
+
+  void stopManagementEndpointRuntime(void) override
+  {
+    managementEndpointStops += 1;
+  }
+
+  void updateManagementEndpointRuntime(bool master, const IPAddress& relayTarget, uint16_t relayPort,
+                                       const Vector<IPAddress>& relayPeers) override
+  {
+    managementEndpointUpdates += 1;
+    managementEndpointLastMaster = master;
+    managementEndpointLastRelayTarget = relayTarget;
+    managementEndpointLastRelayPort = relayPort;
+    managementEndpointLastRelayPeers = relayPeers;
+  }
 };
 
 class NoopBrainIaaS : public BrainIaaS {
@@ -1027,6 +1063,15 @@ public:
     uploadPlan(plan);
   }
 };
+
+static bool stringContainsText(const String& haystack, const char *needle)
+{
+  const uint64_t length = std::strlen(needle);
+  if (length > haystack.size()) return false;
+  for (uint64_t offset = 0; offset + length <= haystack.size(); ++offset)
+    if (std::memcmp(haystack.data() + offset, needle, length) == 0) return true;
+  return false;
+}
 
 static BrainView *makePeer(uint128_t uuid, int64_t boottimens, uint32_t private4 = 0, const char *peerAddressText = nullptr)
 {
@@ -2178,6 +2223,182 @@ static bool queuedRegistrationAdvertisesMaster(String& buffer, uint128_t& advert
     }
   });
   return found;
+}
+
+// The Mothership management endpoint: configured only through the master,
+// replicated as authority state, served on every Brain. The master serves
+// locally; a follower relays to the current master.
+static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  char socketDirectoryTemplate[] = "/tmp/prodigy-brain-mgmt-XXXXXX";
+  char *socketDirectory = ::mkdtemp(socketDirectoryTemplate);
+  suite.expect(socketDirectory != nullptr, "management_endpoint_socket_dir_created");
+  if (socketDirectory == nullptr) return;
+  String socketPath = {};
+  socketPath.assign(socketDirectory);
+  socketPath.append("/mothership.sock"_ctv);
+  const char *previousSocketPath = ::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+  String previousSocketPathText = {};
+  if (previousSocketPath != nullptr) previousSocketPathText.assign(previousSocketPath);
+  ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath.c_str(), 1);
+
+  MothershipManagementEndpointConfig endpoint = {};
+  endpoint.address[0] = 0x20;
+  endpoint.address[1] = 0x01;
+  endpoint.address[2] = 0x0d;
+  endpoint.address[3] = 0xb8;
+  endpoint.address[15] = 0x42;
+  endpoint.port = 8443;
+  endpoint.clusterStaticPrivateKey.fill(0xA5);
+  endpoint.mothershipStaticPublicKey.fill(0x5C);
+  endpoint.psk.fill(0x3E);
+
+  {
+    TestBrain brain = {};
+    NoopBrainIaaS provider = {};
+    brain.iaas = &provider;
+    brain.brainConfig.clusterUUID = uint128_t(0x77);
+    brain.weAreMaster = false;
+
+    // Only the master accepts configuration.
+    MothershipManagementEndpointConfigureRequest request = {};
+    request.config = endpoint;
+    String failure = {};
+    suite.expect(!brain.applyMothershipManagementEndpointConfigure(request, failure) && failure.size() > 0,
+                 "management_endpoint_configure_is_refused_on_a_follower");
+
+    // A replicated config starts the runtime on a follower, relaying to the
+    // live master's peer address.
+    BrainView *first = makePeer(uint128_t(0x201), 20, 0, "10.0.0.12");
+    first->isMasterBrain = true;
+    first->connected = true;
+    first->isFixedFile = true;
+    first->fslot = 71;
+    BrainView *second = makePeer(uint128_t(0x202), 21, 0, "fd00:10::13");
+    second->connected = true;
+    second->isFixedFile = true;
+    second->fslot = 72;
+    brain.brains.insert(first);
+    brain.brains.insert(second);
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = endpoint;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 1 && brain.managementEndpointStartedPort == 8443 &&
+                     brain.managementEndpointControlPath.equals(socketPath),
+                 "management_endpoint_replicated_config_starts_the_runtime_on_a_follower");
+    suite.expect(brain.managementEndpointUpdates == 1 && brain.managementEndpointLastMaster == false &&
+                     brain.managementEndpointLastRelayTarget.equals(first->peerAddress) &&
+                     brain.managementEndpointLastRelayPort == 8443 && brain.managementEndpointLastRelayPeers.size() == 2,
+                 "management_endpoint_follower_relays_to_the_current_master");
+
+    const in6_addr mapped = TestBrain::managementEndpointRelayPeerAddress(first->peerAddress);
+    const uint8_t expectedMapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 12};
+    const in6_addr native = TestBrain::managementEndpointRelayPeerAddress(second->peerAddress);
+    suite.expect(std::memcmp(mapped.s6_addr, expectedMapped, 16) == 0 &&
+                     std::memcmp(native.s6_addr, second->peerAddress.v6, 16) == 0,
+                 "management_endpoint_relay_peers_map_ipv4_to_v4_mapped_ipv6");
+
+    // Nothing changed: no restart, no update.
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 1 && brain.managementEndpointUpdates == 1,
+                 "management_endpoint_reconcile_is_idle_when_nothing_changed");
+
+    // The relay target follows a master change.
+    first->isMasterBrain = false;
+    second->isMasterBrain = true;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointUpdates == 2 && brain.managementEndpointLastRelayTarget.equals(second->peerAddress) &&
+                     brain.managementEndpointStarts == 1,
+                 "management_endpoint_relay_target_follows_the_master");
+
+    MothershipConnectivityStatusReport followerReport = {};
+    brain.describeMothershipManagementEndpoint(followerReport);
+    String followerLine = {};
+    followerReport.stringify(followerLine);
+    suite.expect(stringContainsText(followerLine, "managementEndpoint+ssh [2001:db8::42]:8443") &&
+                     stringContainsText(followerLine, "role=relay->fd00:10::13") &&
+                     stringContainsText(followerLine, "outside every registered switchboardFleet prefix"),
+                 "management_endpoint_status_line_reports_relay_and_unavailable_steering");
+
+    // With no live master the follower still listens but cannot relay.
+    second->isMasterBrain = false;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointLastRelayPort == 0 && brain.managementEndpointLastRelayTarget.isNull(),
+                 "management_endpoint_follower_without_master_clears_the_relay_target");
+
+    brain.brains.erase(first);
+    brain.brains.erase(second);
+    delete first;
+    delete second;
+
+    // A rotated config restarts the runtime with the new port.
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.port = 9443;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStops == 1 && brain.managementEndpointStarts == 2 &&
+                     brain.managementEndpointStartedPort == 9443,
+                 "management_endpoint_config_change_restarts_the_runtime");
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.port = 8443;
+    brain.reconcileMothershipManagementEndpoint();
+
+    // Election makes the runtime serve locally and the master accept
+    // configuration; forfeit returns it to relaying.
+    Machine self = {};
+    self.uuid = thisNeuron ? thisNeuron->uuid : uint128_t(0);
+    self.fragment = 0x11;
+    Machine sibling = {};
+    sibling.uuid = uint128_t(0x9902);
+    sibling.fragment = 0x12;
+    brain.machines.insert(&self);
+    brain.machines.insert(&sibling);
+    brain.machinesByUUID.insert_or_assign(self.uuid, &self);
+    brain.machinesByUUID.insert_or_assign(sibling.uuid, &sibling);
+    const bool elected = brain.testSelfElectAsMaster("management-endpoint");
+    suite.expect(elected && brain.weAreMaster && brain.managementEndpointLastMaster,
+                 "management_endpoint_master_flag_follows_election");
+    suite.expect(brain.applyMothershipManagementEndpointConfigure(request, failure),
+                 "management_endpoint_configure_is_accepted_on_the_master");
+    MothershipManagementEndpointConfigureRequest partial = request;
+    partial.config.psk = {};
+    MothershipManagementEndpointConfigureRequest removal = {};
+    suite.expect(!brain.applyMothershipManagementEndpointConfigure(partial, failure) &&
+                     brain.applyMothershipManagementEndpointConfigure(removal, failure),
+                 "management_endpoint_configure_rejects_partial_and_accepts_removal");
+
+    SwitchboardManagementEndpointDelivery selfDelivery = {};
+    SwitchboardManagementEndpointDelivery siblingDelivery = {};
+    IPPrefix hosted = {};
+    Machine *owner = nullptr;
+    suite.expect(brain.managementEndpointDeliveryFor(&self, selfDelivery) && selfDelivery.configured() &&
+                     selfDelivery.port == 8443 && selfDelivery.address == endpoint.address &&
+                     brain.managementEndpointDeliveryFor(&sibling, siblingDelivery) && !siblingDelivery.configured() &&
+                     siblingDelivery.address == endpoint.address && siblingDelivery.port == 0 &&
+                     brain.managementEndpointHostedIngress(hosted, owner) && owner == &self && hosted.cidr == 128 &&
+                     std::memcmp(hosted.network.v6, endpoint.address.data(), 16) == 0,
+                 "management_endpoint_master_delivers_locally_and_steers_siblings_to_itself");
+
+    brain.forfeitMasterStatus();
+    SwitchboardManagementEndpointDelivery afterForfeit = {};
+    suite.expect(!brain.weAreMaster && !brain.managementEndpointLastMaster && brain.managementEndpointLastRelayPort == 0 &&
+                     !brain.managementEndpointDeliveryFor(&self, afterForfeit) &&
+                     !brain.managementEndpointHostedIngress(hosted, owner),
+                 "management_endpoint_master_flag_follows_forfeit");
+
+    // Clearing the config stops the runtime.
+    const uint32_t stopsBefore = brain.managementEndpointStops;
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = {};
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStops == stopsBefore + 1, "management_endpoint_removed_config_stops_the_runtime");
+
+    brain.machines.erase(&self);
+    brain.machines.erase(&sibling);
+    brain.machinesByUUID.erase(self.uuid);
+    brain.machinesByUUID.erase(sibling.uuid);
+  }
+
+  if (previousSocketPath != nullptr) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", previousSocketPathText.c_str(), 1);
+  else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  ::unlink(socketPath.c_str());
+  ::rmdir(socketDirectory);
 }
 
 static void runGhostMasterRegistrationFixtures(TestSuite& suite)
@@ -4517,6 +4738,11 @@ int main(void)
       runPendingDesignatedMasterRecoveryFixtures(suite);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (std::strcmp(testOnly, "management-endpoint") == 0)
+    {
+      runManagementEndpointLifecycleFixtures(suite);
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (std::strcmp(testOnly, "ghost-master-registration") == 0)
     {
       runGhostMasterRegistrationFixtures(suite);
@@ -4551,6 +4777,7 @@ int main(void)
   runInitialConnectFailureRetryFixture(suite);
   runPromotedCanonicalConnectorRecoveryFixture(suite, neuron);
   runGhostMasterRegistrationFixtures(suite);
+  runManagementEndpointLifecycleFixtures(suite);
   runMachineClaimResumeMutationFixture(suite);
   runRestoredInventoryReplayProgressFixture();
   withUniqueMothershipSocket("direct_master_claim_reconciliation_socket_dir_created", [&] {

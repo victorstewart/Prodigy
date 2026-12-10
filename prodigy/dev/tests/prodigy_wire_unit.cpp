@@ -4,6 +4,7 @@
 #include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/startup.failure.h>
 #include <services/debug.h>
+#include <switchboard/common/structs.h>
 
 #include <fcntl.h>
 #include <linux/fs.h>
@@ -1071,6 +1072,86 @@ static void testContainerLaunchedWire(TestSuite& suite)
                "container_launched_wire_rejects_missing_identity_or_trailing_bytes");
 }
 
+// The master tells its own machine's Neuron which management endpoint to
+// deliver locally. The topic is appended, Neuron-bound only, and its payload
+// is empty, an address alone (not on this machine) or address and port.
+static void testManagementEndpointDeliveryWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  static_assert(uint16_t(NeuronTopic::configureManagementEndpointDelivery) == 86);
+  auto frameFor = [](const String& payload) {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::configureManagementEndpointDelivery, payload);
+    return frame;
+  };
+  SwitchboardManagementEndpointDelivery delivery = {};
+  delivery.address[0] = 0x20;
+  delivery.address[15] = 0x01;
+  delivery.port = 8443;
+  String payload = {};
+  BitseryEngine::serialize(payload, delivery);
+  String frame = frameFor(payload);
+  auto *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+                   !validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+               "management_endpoint_delivery_is_neuron_bound_only");
+
+  SwitchboardManagementEndpointDelivery decoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(payload, decoded) && decoded == delivery && decoded.configured(),
+               "management_endpoint_delivery_roundtrips");
+
+  SwitchboardManagementEndpointDelivery removal = {};
+  String removalPayload = {};
+  BitseryEngine::serialize(removalPayload, removal);
+  SwitchboardManagementEndpointDelivery decodedRemoval = delivery;
+  suite.expect(BitseryEngine::deserializeSafe(removalPayload, decodedRemoval) && decodedRemoval.empty(),
+               "management_endpoint_delivery_empty_payload_removes");
+
+  SwitchboardManagementEndpointDelivery absent = delivery;
+  absent.port = 0;
+  String absentPayload = {};
+  BitseryEngine::serialize(absentPayload, absent);
+  SwitchboardManagementEndpointDelivery decodedAbsent = {};
+  suite.expect(BitseryEngine::deserializeSafe(absentPayload, decodedAbsent) && decodedAbsent == absent &&
+                   !decodedAbsent.configured() && !decodedAbsent.empty(),
+               "management_endpoint_delivery_address_alone_means_not_on_this_machine");
+  static_assert(sizeof(switchboard_host_management6_key) == 20);
+
+  SwitchboardManagementEndpointDelivery partial = {};
+  partial.port = 8443;
+  String partialPayload = {};
+  BitseryEngine::serialize(partialPayload, partial);
+  SwitchboardManagementEndpointDelivery decodedPartial = {};
+  String oversize = {};
+  oversize.assign(payload.data(), payload.size());
+  for (int index = 0; index < 64; ++index) oversize.append("x"_ctv);
+  String oversizeFrame = frameFor(oversize);
+  auto *oversizeMessage = reinterpret_cast<Message *>(oversizeFrame.data());
+  suite.expect(!BitseryEngine::deserializeSafe(partialPayload, decodedPartial) &&
+                   !validateNeuronPayloadForNeuron(oversizeMessage->topic, oversizeMessage->args, oversizeMessage->terminal()),
+               "management_endpoint_delivery_rejects_partial_or_oversize_payloads");
+
+  // The configure request carries the whole config; the response is bounded.
+  MothershipManagementEndpointConfigureRequest request = {};
+  request.config.address = delivery.address;
+  request.config.port = delivery.port;
+  request.config.clusterStaticPrivateKey.fill(1);
+  request.config.mothershipStaticPublicKey.fill(2);
+  request.config.psk.fill(3);
+  String requestBytes = {};
+  BitseryEngine::serialize(requestBytes, request);
+  MothershipManagementEndpointConfigureRequest decodedRequest = {};
+  MothershipManagementEndpointConfigureResponse response = {};
+  response.failure.assign("only the master configures the management endpoint"_ctv);
+  String responseBytes = {};
+  BitseryEngine::serialize(responseBytes, response);
+  MothershipManagementEndpointConfigureResponse decodedResponse = {};
+  suite.expect(BitseryEngine::deserializeSafe(requestBytes, decodedRequest) && decodedRequest.config == request.config &&
+                   BitseryEngine::deserializeSafe(responseBytes, decodedResponse) && !decodedResponse.success &&
+                   decodedResponse.failure.equals(response.failure),
+               "management_endpoint_configure_request_and_response_roundtrip");
+}
+
 // The cloned child's startup failure packet (step, errno, bounded text) is
 // refused whole unless every field is valid; the reason it becomes keeps the
 // container failure report's 256-byte bound and passes Brain's ingress.
@@ -1554,6 +1635,7 @@ int main(int argc, char **argv)
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
   testContainerLaunchedWire(suite);
+  testManagementEndpointDeliveryWire(suite);
   testContainerStartupFailureWire(suite);
   testContainerInPlaceStartPlan(suite);
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);

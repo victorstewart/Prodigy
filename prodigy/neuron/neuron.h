@@ -253,6 +253,10 @@ protected:
   ProdigyOverlayValueMirror<switchboard_overlay_prefix6_key, switchboard_overlay_hosted_ingress_route6> installedIngressHostedIngressRouteKeys6;
   ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer4_key> installedIngressOverlayPeers4;
   ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer6_key> installedIngressOverlayPeers6;
+  // Mothership management endpoint delivered on this host (master only).
+  SwitchboardManagementEndpointDelivery managementEndpointDelivery;
+  SwitchboardManagementEndpointDelivery installedManagementEndpointAddress;
+  ProdigyOverlayPresenceMirror<switchboard_host_management6_key> installedHostManagementKeys;
   ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key,
                             switchboard_overlay_egress_device6_value> installedIngressOverlayEgressDevices;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedEgressOverlayPrefixes4;
@@ -1304,6 +1308,67 @@ protected:
                                                   installedBalancerHostedIngressRouteKeys6);
   }
 
+  static bool hostManagementKeyLess(const switchboard_host_management6_key& lhs, const switchboard_host_management6_key& rhs)
+  {
+    return std::memcmp(&lhs, &rhs, sizeof(lhs)) < 0;
+  }
+
+  // Install the master's endpoint address on lo (deprecated, no DAD, so it is
+  // never a default source) and admit sibling-encapsulated TCP to it. Only
+  // the host netns and its own ingress map are touched; no service restarts.
+  bool syncManagementEndpointDelivery(void)
+  {
+    Vector<switchboard_host_management6_key> keys = {};
+    if (managementEndpointDelivery.configured())
+    {
+      switchboard_host_management6_key key = {};
+      std::memcpy(key.address, managementEndpointDelivery.address.data(), sizeof(key.address));
+      key.port = htons(managementEndpointDelivery.port);
+      keys.push_back(key);
+    }
+    bool converged = prodigySyncOverlayPresenceMap(tcx_ingress_program, "host_mgmt6"_ctv, installedHostManagementKeys,
+                                                   keys, hostManagementKeyLess);
+    if ((installedManagementEndpointAddress == managementEndpointDelivery) == false)
+    {
+      NetDevice loopback;
+      loopback.name.assign("lo"_ctv);
+      loopback.getInfo();
+      if (loopback.ifidx == 0) return false;
+      auto prefixFor = [](const SwitchboardManagementEndpointDelivery& delivery) -> IPPrefix {
+        IPPrefix prefix = {};
+        prefix.network.is6 = true;
+        std::memcpy(prefix.network.v6, delivery.address.data(), 16);
+        prefix.cidr = 128;
+        return prefix;
+      };
+      // Remove what this Neuron installed, and the address the master says
+      // this machine must not hold (a former master's address survives a
+      // Neuron restart on lo).
+      if (installedManagementEndpointAddress.configured() &&
+          installedManagementEndpointAddress.address != managementEndpointDelivery.address)
+        removeAddressFromDevice(loopback, prefixFor(installedManagementEndpointAddress));
+      if (!managementEndpointDelivery.empty() && !managementEndpointDelivery.configured())
+        removeAddressFromDevice(loopback, prefixFor(managementEndpointDelivery));
+      bool installed = true;
+      if (managementEndpointDelivery.configured())
+      {
+        const IPPrefix prefix = prefixFor(managementEndpointDelivery);
+        bool deprecated = false;
+        installed = loopback.generateRequest([&](NetlinkMessage *request) {
+          loopback.socket.addIPtoInterface(request, 0, prefix, loopback.ifidx);
+          deprecated = appendContainerWhiteholeIPv6AddressLifetime(request);
+          if (deprecated == false) reinterpret_cast<nlmsghdr *>(request->data)->nlmsg_type = NLMSG_NOOP;
+        }) && loopback.flushDiscardChecked() && deprecated;
+      }
+      if (installed) installedManagementEndpointAddress = managementEndpointDelivery;
+      converged = installed && converged;
+      basics_log("neuron management endpoint delivery %s port=%u installed=%d\n",
+                 managementEndpointDelivery.configured() ? "local" : "absent",
+                 unsigned(managementEndpointDelivery.port), int(installed));
+    }
+    return converged;
+  }
+
   bool syncOverlayRoutingPrograms(void)
   {
     if (!overlayRoutingConfigReceived)
@@ -1336,6 +1401,7 @@ protected:
 
     converged = syncSwitchboardBalancerOverlayRoutingProgram() && converged;
     converged = syncContainerOverlayRoutingPrograms() && converged;
+    converged = syncManagementEndpointDelivery() && converged;
     publishOrdinaryPublicForwardingPrefixes();
     return converged;
   }
@@ -10221,6 +10287,20 @@ public:
           overlayRoutingConfig = config;
           overlayRoutingConfigReceived = true;
           (void)syncOverlayRoutingPrograms();
+          break;
+        }
+      case NeuronTopic::configureManagementEndpointDelivery:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          SwitchboardManagementEndpointDelivery delivery = {};
+          if (BitseryEngine::deserializeSafe(serialized, delivery) == false)
+          {
+            basics_log("neuron configureManagementEndpointDelivery deserialize failed\n");
+            break;
+          }
+          managementEndpointDelivery = delivery;
+          (void)syncManagementEndpointDelivery();
           break;
         }
       case NeuronTopic::openSwitchboardWormholes:

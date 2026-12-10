@@ -268,6 +268,14 @@ struct switchboard_overlay_ingress_peer6_key {
   __u8 destination[16];
 };
 
+// Mothership management endpoint on this host (host_mgmt6). Only the master
+// Brain's machine holds an entry; port is network order.
+struct switchboard_host_management6_key {
+  __u8 address[16];
+  __be16 port;
+  __u8 pad[2];
+};
+
 struct switchboard_overlay_config {
   __u8 container_network_enabled;
   __u8 reserved[3];

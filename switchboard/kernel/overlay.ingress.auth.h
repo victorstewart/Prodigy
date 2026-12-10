@@ -17,6 +17,22 @@ struct {
   __uint(max_entries, 1024);
 } ovl_peer6 SEC(".maps");
 
+// The Mothership management endpoint this machine serves (master only).
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct switchboard_host_management6_key);
+  __type(value, __u8);
+  __uint(max_entries, 4);
+} host_mgmt6 SEC(".maps");
+
+__attribute__((__always_inline__)) static inline bool hostManagementEndpointIPv6(const void *address, __be16 port)
+{
+  struct switchboard_host_management6_key key = {};
+  bpf_memcpy(key.address, address, sizeof(key.address));
+  key.port = port;
+  return bpf_map_lookup_elem(&host_mgmt6, &key) != NULL;
+}
+
 __attribute__((__always_inline__)) static inline bool overlayIngressPeerAuthorizedIPv4(__be32 source, __be32 destination)
 {
   struct switchboard_overlay_ingress_peer4_key key = {

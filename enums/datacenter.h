@@ -478,7 +478,12 @@ enum class NeuronTopic : uint16_t {
   // starts (sent only to a Neuron registered at the Brain's binary version).
   // Neuron -> Brain: the process started. A launch that fails answers through
   // containerFailed or taskAttemptTerminal instead. Brain bounds the wait.
-  containerLaunched = 85
+  containerLaunched = 85,
+  // Brain -> Neuron: SwitchboardManagementEndpointDelivery. Sent by the
+  // master to its own machine's Neuron only: install the Mothership
+  // management endpoint address on lo and admit sibling-encapsulated TCP to
+  // it; an empty payload removes both. Appended; an older Neuron rejects it.
+  configureManagementEndpointDelivery = 86
 };
 
 enum class ContainerTopic : uint16_t {

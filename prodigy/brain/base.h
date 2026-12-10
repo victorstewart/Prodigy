@@ -1749,6 +1749,27 @@ public:
   void buildHostedSwitchboardIngressPrefixes(Machine *machine, Vector<IPPrefix>& prefixes) const;
   bool whiteholeTargetsNeuronMachine(ContainerView *container, Machine *targetMachine, const Whitehole& whitehole) const;
   void collectWhiteholesForNeuronMachine(ContainerView *container, Machine *targetMachine, const Vector<Whitehole>& sourceWhiteholes, Vector<Whitehole>& whiteholes) const;
+  // The Mothership management endpoint the master steers to itself: the
+  // endpoint /128 and the master's machine. False when none is configured or
+  // this Brain is not the master (only the master programs Switchboard).
+  // What the master tells one machine's Neuron about local endpoint delivery
+  // (the endpoint for its own machine, empty for every other). False when
+  // there is nothing to send, so clusters without an endpoint never see the
+  // topic.
+  virtual bool managementEndpointDeliveryFor(Machine *machine, SwitchboardManagementEndpointDelivery& delivery) const
+  {
+    (void)machine;
+    delivery = {};
+    return false;
+  }
+
+  virtual bool managementEndpointHostedIngress(IPPrefix& prefix, Machine *&owner) const
+  {
+    (void)prefix;
+    owner = nullptr;
+    return false;
+  }
+
   bool buildSwitchboardOverlayRoutingConfig(Machine *machine, SwitchboardOverlayRoutingConfig& config,
                                             Machine *onlyPeer = nullptr) const;
   bool hasSwitchboardWormholeForwardingPath(Machine *owner, Machine *backend) const;

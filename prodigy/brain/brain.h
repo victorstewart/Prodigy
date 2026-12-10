@@ -62,6 +62,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/machine.lifecycle.h>
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
+#include <prodigy/brain/mothership.management.runtime.h>
 #include <switchboard/common/local_container_subnet.h>
 #include <switchboard/overlay.route.h>
 
@@ -630,6 +631,18 @@ inline bool BrainBase::buildSwitchboardOverlayRoutingConfig(Machine *machine, Sw
     appendHostedIngressRouteIfMissing(distributableExternalSubnetSwitchboardSubnet(subnet).canonicalized(), overlayMachineIdentity(owner->fragment));
   }
 
+  // Mothership management endpoint: every machine but the master's sends the
+  // endpoint /128 to the master's machine. The /128 outranks the fleet prefix
+  // in the LPM hosted-ingress map; the master's own machine gets no route and
+  // delivers locally.
+  IPPrefix managementPrefix = {};
+  Machine *managementOwner = nullptr;
+  if (managementEndpointHostedIngress(managementPrefix, managementOwner) && managementOwner != nullptr &&
+      managementOwner->fragment != 0 && prodigyMachinesShareIdentity(*managementOwner, *machine) == false)
+  {
+    appendHostedIngressRouteIfMissing(managementPrefix, overlayMachineIdentity(managementOwner->fragment));
+  }
+
   return true;
 }
 
@@ -674,6 +687,13 @@ inline void BrainBase::sendNeuronSwitchboardOverlayRoutes(Machine *machine)
   if (!BitseryEngine::serialize(serializedConfig, config)) return;
   Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardOverlayRoutes, serializedConfig);
   machine->pairingOverlayStreamGeneration = machine->neuron.ioGeneration;
+  SwitchboardManagementEndpointDelivery delivery = {};
+  if (managementEndpointDeliveryFor(machine, delivery))
+  {
+    String serializedDelivery = {};
+    if (BitseryEngine::serialize(serializedDelivery, delivery))
+      Message::construct(machine->neuron.wBuffer, NeuronTopic::configureManagementEndpointDelivery, serializedDelivery);
+  }
   Ring::queueSend(&machine->neuron);
 }
 
@@ -2345,6 +2365,24 @@ public:
   UnixSocket mothershipUnixSocket;
   bool mothershipUnixAcceptArmed = false;
   String mothershipUnixSocketPath;
+  // Mothership management endpoint (prodigy/mothership.management.h). Every
+  // Brain of a cluster with a registered endpoint runs the listener; the
+  // master serves, any other Brain relays to the master it knows.
+  struct ManagementEndpointRuntimeView {
+    bool running = false;
+    bool master = false;
+    IPAddress relayTarget = {};
+    uint16_t relayPort = 0;
+    Vector<IPAddress> relayPeers;
+    MothershipManagementEndpointConfig config;
+    String lastFailure;
+    // Steering this master last published, and a one-shot removal broadcast.
+    bool steeringPublished = false;
+    MothershipManagementEndpointConfig publishedConfig;
+    bool removalPending = false;
+    std::array<uint8_t, 16> retiredAddress = {};
+  } managementEndpointView;
+  std::unique_ptr<ProdigyManagementEndpointRuntime> managementEndpointRuntime;
   bool mothershipUnixSocketPathInodeRecorded = false;
   dev_t mothershipUnixSocketPathDevice = 0;
   ino_t mothershipUnixSocketPathInode = 0;
@@ -11727,6 +11765,7 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
+    reconcileMothershipManagementEndpoint();
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     if (masterAuthorityRuntimeState.nextPendingAddMachinesOperationID == 0)
@@ -12251,6 +12290,7 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
+    reconcileMothershipManagementEndpoint();
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     if (projectMachineSchemaConfigs)
@@ -21055,6 +21095,7 @@ public:
     // heartbeats are configured.
     driveStatefulMemberRetirements();
     flushDeploymentVersionReservationReplies();
+    reconcileMothershipManagementEndpoint();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       return;
@@ -27713,6 +27754,270 @@ public:
     return pathStat.st_dev == mothershipUnixSocketPathDevice && pathStat.st_ino == mothershipUnixSocketPathInode;
   }
 
+  // Overridable for units: start/stop/update the management endpoint runtime.
+  virtual bool startManagementEndpointRuntime(const ProdigyManagementEndpointRuntime::Config& config, String *failure)
+  {
+    managementEndpointRuntime = std::make_unique<ProdigyManagementEndpointRuntime>();
+    if (managementEndpointRuntime->start(config, failure)) return true;
+    managementEndpointRuntime.reset();
+    return false;
+  }
+
+  virtual void stopManagementEndpointRuntime(void)
+  {
+    if (managementEndpointRuntime) managementEndpointRuntime->stop();
+    managementEndpointRuntime.reset();
+  }
+
+  virtual void updateManagementEndpointRuntime(bool master, const IPAddress& relayTarget, uint16_t relayPort,
+                                               const Vector<IPAddress>& relayPeers)
+  {
+    if (!managementEndpointRuntime) return;
+    managementEndpointRuntime->setMaster(master);
+    if (relayPort == 0 || relayTarget.isNull())
+    {
+      managementEndpointRuntime->clearRelayTarget();
+    }
+    else
+    {
+      sockaddr_storage storage = {};
+      socklen_t length = 0;
+      if (relayTarget.is6)
+      {
+        auto& address = reinterpret_cast<sockaddr_in6&>(storage);
+        address.sin6_family = AF_INET6;
+        address.sin6_port = htons(relayPort);
+        std::memcpy(address.sin6_addr.s6_addr, relayTarget.v6, 16);
+        length = sizeof(sockaddr_in6);
+      }
+      else
+      {
+        auto& address = reinterpret_cast<sockaddr_in&>(storage);
+        address.sin_family = AF_INET;
+        address.sin_port = htons(relayPort);
+        std::memcpy(&address.sin_addr.s_addr, relayTarget.dummy4, 4);
+        length = sizeof(sockaddr_in);
+      }
+      managementEndpointRuntime->setRelayTarget(storage, length);
+    }
+    std::vector<in6_addr> peers;
+    peers.reserve(relayPeers.size());
+    for (const IPAddress& peer : relayPeers) peers.push_back(managementEndpointRelayPeerAddress(peer));
+    managementEndpointRuntime->setRelayPeers(peers);
+  }
+
+  // The runtime compares accepted relay sources as IPv6; IPv4 Brain peers
+  // arrive on a dual-stack socket as ::ffff:a.b.c.d.
+  static in6_addr managementEndpointRelayPeerAddress(const IPAddress& peer)
+  {
+    in6_addr address = {};
+    if (peer.is6) std::memcpy(address.s6_addr, peer.v6, 16);
+    else
+    {
+      address.s6_addr[10] = 0xff;
+      address.s6_addr[11] = 0xff;
+      std::memcpy(address.s6_addr + 12, peer.dummy4, 4);
+    }
+    return address;
+  }
+
+  // Bring the endpoint runtime in line with the replicated config, the local
+  // master flag, the known master and the Brain peer set. Cheap when nothing
+  // changed; called on election, forfeit, authority apply and every tick.
+  void reconcileMothershipManagementEndpoint(void)
+  {
+    auto& view = managementEndpointView;
+    const MothershipManagementEndpointConfig& desired = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+    if (!desired.configured() || brainConfig.clusterUUID == 0)
+    {
+      if (view.running) stopManagementEndpointRuntime();
+      const bool wasPublished = view.steeringPublished && weAreMaster;
+      const std::array<uint8_t, 16> retired = view.publishedConfig.address;
+      view = {};
+      if (wasPublished)
+      {
+        // Withdraw the hosted route and the local delivery cluster-wide.
+        view.removalPending = true;
+        view.retiredAddress = retired;
+        sendNeuronSwitchboardOverlayRoutes();
+        view.removalPending = false;
+        view.retiredAddress = {};
+      }
+      return;
+    }
+    if (!view.running || (view.config == desired) == false)
+    {
+      if (view.running) stopManagementEndpointRuntime();
+      view = {};
+      if (mothershipUnixSocketPath.size() == 0) configureMothershipUnixSocketPath(mothershipUnixSocketPath);
+      ProdigyManagementEndpointRuntime::Config config = {};
+      config.port = desired.port;
+      config.binding.clusterUUID = brainConfig.clusterUUID;
+      config.binding.localPrivateKey = desired.clusterStaticPrivateKey;
+      config.binding.peerPublicKey = desired.mothershipStaticPublicKey;
+      config.binding.psk = desired.psk;
+      config.controlSocketPath.assign(mothershipUnixSocketPath);
+      String failure = {};
+      const bool started = startManagementEndpointRuntime(config, &failure);
+      config.binding.clear();
+      view.config = desired;
+      if (!started)
+      {
+        view.lastFailure = std::move(failure);
+        basics_log("management endpoint start failed port=%u reason=%s\n", unsigned(desired.port), view.lastFailure.c_str());
+        return;
+      }
+      view.running = true;
+      view.relayPort = 0;
+    }
+    const bool master = weAreMaster;
+    // A master (re)publishes the hosted routes and the local delivery when it
+    // takes over or the endpoint changes. A non-master never programs
+    // Switchboard: the next master republishes.
+    if (master && (!view.steeringPublished || (view.publishedConfig == desired) == false))
+    {
+      view.steeringPublished = true;
+      view.publishedConfig = desired;
+      sendNeuronSwitchboardOverlayRoutes();
+    }
+    else if (!master)
+    {
+      view.steeringPublished = false;
+      view.publishedConfig = {};
+    }
+    IPAddress relayTarget = {};
+    uint16_t relayPort = 0;
+    if (!master)
+    {
+      if (BrainView *peer = currentMasterPeer(); peer != nullptr && peer->peerAddress.isNull() == false)
+      {
+        relayTarget = peer->peerAddress;
+        relayPort = desired.port;
+      }
+    }
+    Vector<IPAddress> relayPeers;
+    for (BrainView *peer : brains)
+    {
+      if (peer != nullptr && peer->peerAddress.isNull() == false) relayPeers.push_back(peer->peerAddress);
+    }
+    bool peersChanged = relayPeers.size() != view.relayPeers.size();
+    for (uint32_t index = 0; !peersChanged && index < relayPeers.size(); ++index)
+      peersChanged = relayPeers[index].equals(view.relayPeers[index]) == false;
+    if (master == view.master && relayPort == view.relayPort && relayTarget.equals(view.relayTarget) && !peersChanged) return;
+    view.master = master;
+    view.relayTarget = relayTarget;
+    view.relayPort = relayPort;
+    view.relayPeers = relayPeers;
+    updateManagementEndpointRuntime(master, relayTarget, relayPort, relayPeers);
+  }
+
+  bool managementEndpointDeliveryFor(Machine *machine, SwitchboardManagementEndpointDelivery& delivery) const override
+  {
+    delivery = {};
+    if (!weAreMaster || machine == nullptr) return false;
+    const MothershipManagementEndpointConfig& config = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+    if (!config.configured())
+    {
+      // Withdrawal: no machine may keep the retired address.
+      delivery.address = managementEndpointView.retiredAddress;
+      return managementEndpointView.removalPending;
+    }
+    delivery.address = config.address;
+    if (machine->uuid == selfBrainUUID()) delivery.port = config.port;
+    return true;
+  }
+
+  bool managementEndpointHostedIngress(IPPrefix& prefix, Machine *&owner) const override
+  {
+    owner = nullptr;
+    prefix = {};
+    const MothershipManagementEndpointConfig& config = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+    if (!weAreMaster || !config.configured()) return false;
+    owner = findMachineByUUID(selfBrainUUID());
+    if (owner == nullptr) return false;
+    prefix.network.is6 = true;
+    std::memcpy(prefix.network.v6, config.address.data(), 16);
+    prefix.cidr = 128;
+    return true;
+  }
+
+  // Switchboard steers the endpoint only inside a registered fleet prefix:
+  // every machine announces those, so any machine can take the packet and
+  // hand it to the master.
+  bool managementEndpointSteeringAvailable(void) const
+  {
+    const MothershipManagementEndpointConfig& config = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+    IPAddress address = {};
+    address.is6 = true;
+    std::memcpy(address.v6, config.address.data(), 16);
+    for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
+      if (subnet.ingressScope == RoutableIngressScope::switchboardFleet && subnet.subnet.containsAddress(address)) return true;
+    return false;
+  }
+
+  // Cluster report line. The report keeps its byte layout: `kind` names the
+  // path (ssh, or the endpoint and its live state) and `lastFailure` carries
+  // the endpoint's last start failure or steering limitation.
+  void describeMothershipManagementEndpoint(MothershipConnectivityStatusReport& report)
+  {
+    const auto& view = managementEndpointView;
+    const MothershipManagementEndpointConfig& config = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+    if (!config.configured())
+    {
+      report.kind.assign(mothershipConnectivityKindName(MothershipConnectivityKind::ssh));
+      report.lastFailure.clear();
+      return;
+    }
+    char address[INET6_ADDRSTRLEN] = {};
+    (void)inet_ntop(AF_INET6, config.address.data(), address, sizeof(address));
+    String role = {};
+    if (view.master) role.assign("master"_ctv);
+    else if (view.relayPort != 0)
+    {
+      String target = {};
+      (void)ClusterMachine::renderIPAddressLiteral(view.relayTarget, target);
+      role.snprintf<"relay->{}"_ctv>(target);
+    }
+    else role.assign("relay-no-master"_ctv);
+    uint64_t authenticated = 0, rejected = 0, relayed = 0;
+    if (managementEndpointRuntime)
+    {
+      const auto& counters = managementEndpointRuntime->counters;
+      authenticated = counters.authenticated.load();
+      rejected = counters.rejectedMalformed.load() + counters.rejectedStale.load() + counters.rejectedAuthentication.load() +
+                 counters.rejectedTimeout.load() + counters.rejectedRate.load() + counters.relayRefused.load();
+      relayed = counters.relayed.load();
+    }
+    report.kind.snprintf<"managementEndpoint+ssh [{}]:{itoa} listening={itoa} role={} authenticated={itoa} rejected={itoa} relayed={itoa}"_ctv>(
+        String(address), uint64_t(config.port), uint64_t(view.running ? 1 : 0), role, authenticated, rejected, relayed);
+    report.lastFailure.assign(view.lastFailure);
+    if (report.lastFailure.size() == 0 && !managementEndpointSteeringAvailable())
+      report.lastFailure.assign("endpoint address is outside every registered switchboardFleet prefix; Switchboard cannot steer it"_ctv);
+  }
+
+  // MothershipTopic::configureManagementEndpoint. Master only. The config is
+  // master-authority state: it persists and replicates to every Brain.
+  bool applyMothershipManagementEndpointConfigure(const MothershipManagementEndpointConfigureRequest& request, String& failure)
+  {
+    if (!weAreMaster)
+    {
+      failure.assign("management endpoint configuration requires the master Brain"_ctv);
+      return false;
+    }
+    if (!request.config.empty() && !request.config.configured())
+    {
+      failure.assign("management endpoint configuration is incomplete"_ctv);
+      return false;
+    }
+    if (masterAuthorityRuntimeState.generation >= UINT64_MAX - 1)
+    {
+      failure.assign("master authority generation is exhausted"_ctv);
+      return false;
+    }
+    failure.clear();
+    return true;
+  }
+
   bool armMothershipUnixListener(bool replaceLiveListener = false)
   {
     mothershipUnixAcceptArmed = false;
@@ -28023,6 +28328,7 @@ public:
     // Keep live peers from retaining our previous self-claim while ordinary
     // heartbeat acknowledgements continue after we relinquish authority.
     publishLocalMasterIdentity();
+    reconcileMothershipManagementEndpoint();
   }
 
   bool selfElectAsMaster(const char *reason = "unspecified", bool replaceLiveMothershipListener = false)
@@ -28082,6 +28388,8 @@ public:
     masterQuorumDegraded = false;
     hasCompletedInitialMasterElection = true;
     noteMasterAuthorityRuntimeStateChanged();
+    // The unix control socket is armed above: the endpoint can now serve.
+    reconcileMothershipManagementEndpoint();
 
     if (deploymentPlans.empty() == false)
     {
@@ -48594,7 +48902,7 @@ public:
           ClusterStatusReport report {};
           report.hasTopology = loadOrPersistAuthoritativeClusterTopology(report.topology);
           report.nMachines = machines.size();
-          report.mothershipConnectivity.kind.assign(mothershipConnectivityKindName(MothershipConnectivityKind::ssh));
+          describeMothershipManagementEndpoint(report.mothershipConnectivity);
           int64_t nowMs = Time::now<TimeResolution::ms>();
           BrainView *masterPeer = currentMasterPeer();
           const char *clusterProviderName = nullptr;
@@ -50253,6 +50561,62 @@ public:
           String serializedResponse;
           BitseryEngine::serialize(serializedResponse, response);
           Message::construct(mothership->wBuffer, MothershipTopic::reserveDeploymentVersionID, serializedResponse);
+          break;
+        }
+      case MothershipTopic::configureManagementEndpoint:
+        {
+          // request{4}
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+          MothershipManagementEndpointConfigureRequest request = {};
+          MothershipManagementEndpointConfigureResponse response = {};
+          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
+          {
+            response.failure.assign("invalid management endpoint payload"_ctv);
+          }
+          else if (applyMothershipManagementEndpointConfigure(request, response.failure))
+          {
+            if (masterAuthorityRuntimeState.mothershipManagementEndpoint == request.config)
+            {
+              response.success = true;
+            }
+            else
+            {
+              // Answer once the new authority generation is durable locally;
+              // it replicates to every Brain with the authority state.
+              MothershipManagementEndpointConfig previous = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+              masterAuthorityRuntimeState.mothershipManagementEndpoint = request.config;
+              request.config.clear();
+              Mothership *stream = mothership;
+              const uint64_t incarnation = mothership->connectionIncarnation;
+              const uint64_t epoch = masterAuthorityEpoch;
+              const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+              commitMasterAuthorityStateChangeAsync([this, lifetime, stream, incarnation, epoch,
+                                                     previous = std::move(previous)](bool durable) mutable {
+                if (lifetime.expired()) return;
+                MothershipManagementEndpointConfigureResponse reply = {};
+                reply.success = durable && weAreMaster && masterAuthorityEpoch == epoch;
+                if (!reply.success)
+                {
+                  if (weAreMaster && masterAuthorityEpoch == epoch)
+                    masterAuthorityRuntimeState.mothershipManagementEndpoint = previous;
+                  reply.failure.assign("management endpoint configuration did not persist"_ctv);
+                }
+                previous.clear();
+                reconcileMothershipManagementEndpoint();
+                if (activeMotherships.contains(stream) == false || stream->connectionIncarnation != incarnation ||
+                    streamIsActive(stream) == false || Ring::socketIsClosing(stream)) return;
+                String serializedReply = {};
+                BitseryEngine::serialize(serializedReply, reply);
+                Message::construct(stream->wBuffer, MothershipTopic::configureManagementEndpoint, serializedReply);
+                (void)flushActiveMothershipSendBuffer(stream, "management-endpoint-configured");
+              });
+              break;
+            }
+          }
+          String serializedResponse;
+          BitseryEngine::serialize(serializedResponse, response);
+          Message::construct(mothership->wBuffer, MothershipTopic::configureManagementEndpoint, serializedResponse);
           break;
         }
       case MothershipTopic::reserveServiceID:

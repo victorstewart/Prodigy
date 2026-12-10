@@ -1522,6 +1522,10 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       {
         return consumeVariable(cursor, terminal) && cursor == terminal;
       }
+    case NeuronTopic::configureManagementEndpointDelivery:
+      {
+        return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
+      }
     case NeuronTopic::openSwitchboardWormholes:
       {
         return consumeVariable(cursor, terminal) && cursor == terminal;

@@ -144,6 +144,14 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_ipv6_matches
     return true;
   }
 
+  // A sibling's hosted-ingress route carries the Mothership management
+  // endpoint to the master's machine. Only that machine lists it, and only
+  // for TCP to its one port; the host stack then delivers to the Brain.
+  if (portal.proto == IPPROTO_TCP && hostManagementEndpointIPv6(inner6->daddr.s6_addr, l4.dest))
+  {
+    return true;
+  }
+
   struct switchboard_whitehole_binding binding = {};
   return whitehole_binding_lookup(portal.proto, true, portal.addr6, portal.port, &binding);
 }
