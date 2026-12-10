@@ -1261,6 +1261,93 @@ static void testNeuronStatefulMemberRetirementRelay(TestSuite& suite)
   ::close(brain.fd); brain.fd = -1;
 }
 
+// lo is never touched: every netlink and address-list step is a hook.
+class TestManagementEndpointNeuron final : public Neuron {
+public:
+  bool deleteAcknowledged = false;
+  bool addressPresent = true;
+  bool hookSyncRemoval = false;
+  bool syncRemovalSucceeds = false;
+  uint32_t deleteCalls = 0;
+  uint32_t removeCalls = 0;
+  uint32_t installCalls = 0;
+
+  bool deleteManagementEndpointLoopbackAddress(const IPPrefix&) override
+  {
+    deleteCalls += 1;
+    return deleteAcknowledged;
+  }
+
+  bool managementEndpointLoopbackAddressPresent(const IPPrefix&) override
+  {
+    return addressPresent;
+  }
+
+  bool installManagementEndpointLoopbackAddress(const IPPrefix&) override
+  {
+    installCalls += 1;
+    return true;
+  }
+
+  using Neuron::installedManagementEndpointAddress;
+  using Neuron::managementEndpointDelivery;
+  using Neuron::removeManagementEndpointLoopbackAddress;
+  using Neuron::syncManagementEndpointDelivery;
+};
+
+static void testNeuronManagementEndpointLoopbackRemovalIsChecked(TestSuite& suite)
+{
+  IPPrefix prefix = {};
+  prefix.network.is6 = true;
+  prefix.network.v6[0] = 0x20; prefix.network.v6[1] = 0x01; prefix.network.v6[2] = 0x0d; prefix.network.v6[3] = 0xb8;
+  prefix.network.v6[15] = 0x01;
+  prefix.cidr = 128;
+
+  {
+    TestManagementEndpointNeuron neuron = {};
+    neuron.deleteAcknowledged = true;
+    suite.expect(neuron.removeManagementEndpointLoopbackAddress(prefix), "neuron_management_endpoint_acknowledged_delete_is_done");
+    neuron.deleteAcknowledged = false;
+    neuron.addressPresent = false;
+    suite.expect(neuron.removeManagementEndpointLoopbackAddress(prefix), "neuron_management_endpoint_refused_delete_of_absent_address_is_done");
+    neuron.addressPresent = true;
+    suite.expect(neuron.removeManagementEndpointLoopbackAddress(prefix) == false,
+                 "neuron_management_endpoint_failed_delete_with_address_present_is_not_done");
+  }
+
+  // A non-master told to drop its former address: a failed delete must leave
+  // the delivery unapplied so the next sync retries it.
+  TestManagementEndpointNeuron neuron = {};
+  std::memcpy(neuron.managementEndpointDelivery.address.data(), prefix.network.v6, 16);
+  neuron.managementEndpointDelivery.port = 0;
+  neuron.deleteAcknowledged = false;
+  neuron.addressPresent = true;
+  (void)neuron.syncManagementEndpointDelivery();
+  suite.expect((neuron.installedManagementEndpointAddress == neuron.managementEndpointDelivery) == false,
+               "neuron_management_endpoint_failed_delete_leaves_delivery_unapplied");
+  (void)neuron.syncManagementEndpointDelivery();
+  suite.expect(neuron.deleteCalls == 2, "neuron_management_endpoint_failed_delete_retries_on_next_sync");
+  neuron.deleteAcknowledged = true;
+  (void)neuron.syncManagementEndpointDelivery();
+  suite.expect(neuron.installedManagementEndpointAddress == neuron.managementEndpointDelivery && neuron.deleteCalls == 3,
+               "neuron_management_endpoint_retried_delete_marks_delivery_applied");
+  (void)neuron.syncManagementEndpointDelivery();
+  suite.expect(neuron.deleteCalls == 3, "neuron_management_endpoint_applied_delivery_is_not_redone");
+
+  // A former master moving to another address must not install the new one
+  // while the old /128 is still on lo.
+  TestManagementEndpointNeuron mover = {};
+  std::memcpy(mover.installedManagementEndpointAddress.address.data(), prefix.network.v6, 16);
+  mover.installedManagementEndpointAddress.port = 7443;
+  mover.managementEndpointDelivery = mover.installedManagementEndpointAddress;
+  mover.managementEndpointDelivery.address[15] = 0x02;
+  mover.deleteAcknowledged = false;
+  mover.addressPresent = true;
+  (void)mover.syncManagementEndpointDelivery();
+  suite.expect(mover.installCalls == 0 && mover.installedManagementEndpointAddress.address[15] == 0x01,
+               "neuron_management_endpoint_failed_delete_blocks_new_address_install");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -1271,6 +1358,7 @@ int main(void)
   testSignalLiveContainerProcessRequiresOwnedProcess(suite);
   testReleaseUnpublishedContainerSocketClosesDescriptor(suite);
   testRetainedNonChildPidfdLiveness(suite);
+  testNeuronManagementEndpointLoopbackRemovalIsChecked(suite);
 
   {
     ScopedRing ring = {};

@@ -1313,6 +1313,65 @@ protected:
     return std::memcmp(&lhs, &rhs, sizeof(lhs)) < 0;
   }
 
+  // Whether lo currently holds this exact IPv6 address. An unreadable
+  // address list is not proof of absence.
+  virtual bool managementEndpointLoopbackAddressPresent(const IPPrefix& prefix)
+  {
+    struct ifaddrs *addresses = nullptr;
+    if (getifaddrs(&addresses) != 0) return true;
+    bool present = false;
+    for (struct ifaddrs *entry = addresses; entry != nullptr && present == false; entry = entry->ifa_next)
+    {
+      if (entry->ifa_addr == nullptr || entry->ifa_addr->sa_family != AF_INET6 ||
+          entry->ifa_name == nullptr || std::strcmp(entry->ifa_name, "lo") != 0) continue;
+      const auto *address = reinterpret_cast<const struct sockaddr_in6 *>(entry->ifa_addr);
+      present = std::memcmp(address->sin6_addr.s6_addr, prefix.network.v6, 16) == 0;
+    }
+    freeifaddrs(addresses);
+    return present;
+  }
+
+  // Delete the /128 from lo. Done when the kernel acknowledges the delete, or
+  // when the delete is refused because the address is already gone (verified
+  // by reading lo back, since the netlink layer does not surface the errno).
+  // Any other failure leaves the delivery unapplied for the next sync.
+  virtual bool deleteManagementEndpointLoopbackAddress(const IPPrefix& prefix)
+  {
+    NetDevice loopback;
+    loopback.name.assign("lo"_ctv);
+    loopback.getInfo();
+    if (loopback.ifidx == 0) return false;
+    char addressText[INET6_ADDRSTRLEN] = {0};
+    if (inet_ntop(AF_INET6, prefix.network.v6, addressText, sizeof(addressText)) == nullptr) return false;
+    String address;
+    address.assign(addressText);
+    return loopback.generateRequest([&](NetlinkMessage *request) {
+      loopback.socket.removeIPFromInterface(request, 0, address, prefix.cidr, true, loopback.ifidx);
+    }) && loopback.flushDiscardChecked();
+  }
+
+  bool removeManagementEndpointLoopbackAddress(const IPPrefix& prefix)
+  {
+    if (deleteManagementEndpointLoopbackAddress(prefix)) return true;
+    const bool absent = managementEndpointLoopbackAddressPresent(prefix) == false;
+    if (absent == false) basics_log("neuron management endpoint lo delete failed; retrying on next sync\n");
+    return absent;
+  }
+
+  virtual bool installManagementEndpointLoopbackAddress(const IPPrefix& prefix)
+  {
+    NetDevice loopback;
+    loopback.name.assign("lo"_ctv);
+    loopback.getInfo();
+    if (loopback.ifidx == 0) return false;
+    bool deprecated = false;
+    return loopback.generateRequest([&](NetlinkMessage *request) {
+      loopback.socket.addIPtoInterface(request, 0, prefix, loopback.ifidx);
+      deprecated = appendContainerWhiteholeIPv6AddressLifetime(request);
+      if (deprecated == false) reinterpret_cast<nlmsghdr *>(request->data)->nlmsg_type = NLMSG_NOOP;
+    }) && loopback.flushDiscardChecked() && deprecated;
+  }
+
   // Install the master's endpoint address on lo (deprecated, no DAD, so it is
   // never a default source) and admit sibling-encapsulated TCP to it. Only
   // the host netns and its own ingress map are touched; no service restarts.
@@ -1330,10 +1389,6 @@ protected:
                                                    keys, hostManagementKeyLess);
     if ((installedManagementEndpointAddress == managementEndpointDelivery) == false)
     {
-      NetDevice loopback;
-      loopback.name.assign("lo"_ctv);
-      loopback.getInfo();
-      if (loopback.ifidx == 0) return false;
       auto prefixFor = [](const SwitchboardManagementEndpointDelivery& delivery) -> IPPrefix {
         IPPrefix prefix = {};
         prefix.network.is6 = true;
@@ -1343,28 +1398,23 @@ protected:
       };
       // Remove what this Neuron installed, and the address the master says
       // this machine must not hold (a former master's address survives a
-      // Neuron restart on lo).
+      // Neuron restart on lo). A removal counts as done only when lo verifiably
+      // no longer holds the address; otherwise the delivery stays unapplied and
+      // the next state sync or delivery retries it.
+      bool removed = true;
       if (installedManagementEndpointAddress.configured() &&
           installedManagementEndpointAddress.address != managementEndpointDelivery.address)
-        removeAddressFromDevice(loopback, prefixFor(installedManagementEndpointAddress));
+        removed = removeManagementEndpointLoopbackAddress(prefixFor(installedManagementEndpointAddress)) && removed;
       if (!managementEndpointDelivery.empty() && !managementEndpointDelivery.configured())
-        removeAddressFromDevice(loopback, prefixFor(managementEndpointDelivery));
-      bool installed = true;
-      if (managementEndpointDelivery.configured())
-      {
-        const IPPrefix prefix = prefixFor(managementEndpointDelivery);
-        bool deprecated = false;
-        installed = loopback.generateRequest([&](NetlinkMessage *request) {
-          loopback.socket.addIPtoInterface(request, 0, prefix, loopback.ifidx);
-          deprecated = appendContainerWhiteholeIPv6AddressLifetime(request);
-          if (deprecated == false) reinterpret_cast<nlmsghdr *>(request->data)->nlmsg_type = NLMSG_NOOP;
-        }) && loopback.flushDiscardChecked() && deprecated;
-      }
+        removed = removeManagementEndpointLoopbackAddress(prefixFor(managementEndpointDelivery)) && removed;
+      bool installed = removed;
+      if (removed && managementEndpointDelivery.configured())
+        installed = installManagementEndpointLoopbackAddress(prefixFor(managementEndpointDelivery));
       if (installed) installedManagementEndpointAddress = managementEndpointDelivery;
       converged = installed && converged;
-      basics_log("neuron management endpoint delivery %s port=%u installed=%d\n",
+      basics_log("neuron management endpoint delivery %s port=%u removed=%d installed=%d\n",
                  managementEndpointDelivery.configured() ? "local" : "absent",
-                 unsigned(managementEndpointDelivery.port), int(installed));
+                 unsigned(managementEndpointDelivery.port), int(removed), int(installed));
     }
     return converged;
   }
