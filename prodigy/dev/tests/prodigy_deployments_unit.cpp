@@ -6910,7 +6910,7 @@ static void testRoutineStatefulInPlaceHealthDeadlineRollsBack(TestSuite& suite)
     const int64_t appliedAtMs = Time::now<TimeResolution::ms>();
     successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
     auto adoption = successor->inPlaceAdoptions.find(uuid);
-    const int64_t deadlineMs = int64_t(successor->plan.config.msTilHealthy) + ApplicationDeployment::inPlaceHealthGraceMs;
+    const int64_t deadlineMs = int64_t(successor->plan.config.msTilHealthy) + ApplicationDeployment::healthGraceMs;
     suite.expect(adoption != successor->inPlaceAdoptions.end() &&
                      adoption->second.phase == ApplicationDeployment::InPlaceAdoption::Phase::applied &&
                      adoption->second.healthDueMs >= appliedAtMs + deadlineMs &&
@@ -7161,10 +7161,11 @@ static void testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(TestSuite& 
 
 // A Neuron reports a process that missed msTilHealthy through the ordinary
 // failure path, with the process still running.  What Brain does next, for
-// each kind of start, never loops: a fresh spin and a routine successor fail
-// by name with nothing relaunched, an updated member is rolled back in its
-// own container, a rolled-back one fails its rollback by name, and a running
-// member's slow restart is held out of service rather than replaced.
+// each kind of start, never loops: a fresh spin and a routine successor are
+// held for the grace and then fail by name with nothing relaunched, an
+// updated member is rolled back in its own container, a rolled-back one fails
+// its rollback by name, and a running member's slow restart is held out of
+// service rather than replaced.
 static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
 {
   const String missed = "container did not report healthy within 2000 ms of starting deployment 1"_ctv;
@@ -7231,10 +7232,14 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
         if (container->uuid != slowUUID && container != replicas[1] && container != replicas[2]) others += 1;
       if (fresh)
       {
-        suite.expect(deployment.state == DeploymentState::failed && brain.failureCount == 1 &&
-                         routineStatefulTextContains(brain.lastFailureMessage, "did not report healthy within 2000 ms") &&
+        // Held, still awaited, for the grace; the grace's end is covered by
+        // testLateHealthAfterDeadline.
+        suite.expect(brain.containers.contains(slowUUID) && replicas[0]->state == ContainerState::crashedRestarting &&
+                         deployment.waitingOnContainers.contains(replicas[0]) &&
+                         deployment.lateLaunchHealthDueMs.contains(slowUUID) &&
+                         deployment.state == DeploymentState::deploying && brain.failureCount == 0 &&
                          others == 0 && deployment.toSchedule.empty(),
-                     "health_deadline_fresh_spin_fails_the_deployment_by_name_and_relaunches_nothing");
+                     "health_deadline_fresh_spin_is_held_for_the_grace_and_relaunches_nothing");
       }
       else
       {
@@ -7276,9 +7281,23 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
       successor->plan.config.memoryMB *= 2;
       successor->deploy();
       ContainerView *launched = fixture.launchedSuccessor(nullptr, nullptr);
+      const uint128_t launchedUUID = launched ? launched->uuid : 0;
       if (launched != nullptr)
         successor->containerFailed(launched, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+      auto heldIt = fixture.brain.containers.find(launchedUUID);
+      ContainerView *held = heldIt != fixture.brain.containers.end() ? heldIt->second : nullptr;
+      suite.expect(held != nullptr && successor->state != DeploymentState::failed && fixture.brain.failureCount == 0 &&
+                       fixture.livePredecessors() == 3 && successor->containers.contains(held) &&
+                       held->state == ContainerState::crashedRestarting,
+                   "health_deadline_routine_successor_is_held_for_the_grace");
+      // Still not healthy when the grace ends.
+      if (held != nullptr)
+      {
+        successor->lateLaunchHealthDueMs.insert_or_assign(launchedUUID, 0);
+        successor->lateLaunchHealthDeadlineExpired();
+      }
       suite.expect(launched != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       routineStatefulTextContains(fixture.brain.lastFailureMessage, "nor in the 60000 ms grace") &&
                        fixture.livePredecessors() == 3 &&
                        fixture.launchedSuccessor(nullptr, nullptr) == nullptr,
                    "health_deadline_routine_successor_halts_with_every_predecessor_serving");
@@ -7322,6 +7341,199 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
       }
     }
     fixture.source = nullptr;
+  }
+}
+
+// A fresh launch that misses msTilHealthy with its process still running is
+// held, still awaited, for the grace.  One that reports healthy late is
+// counted, admitted and kept, and the deployment never fails; one still not
+// healthy at the end of the grace fails the deployment by name and its live
+// process is stopped, never orphaned; one whose process dies fails it at once.
+struct LateHealthHarness
+{
+  TestBrain brain;
+  BrainBase *savedBrain = nullptr;
+  Rack rack {};
+  ScopedSocketPair socket = {};
+  Machine host {};
+  ApplicationDeployment deployment;
+  bool machineReady = false;
+
+  LateHealthHarness(TestSuite& suite, bool stateful, uint32_t members, uint32_t seed)
+  {
+    savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.brainConfig.runtimeEnvironment.test.enabled = true;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    rack.uuid = seed;
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+    machineReady = socket.create(suite, "late_health_socket") &&
+        seedSchedulableMachine(brain, rack, host, uint128_t(seed), 0x0a000300 + (seed & 0xff), "late-health-host"_ctv, socket);
+    host.fragment = uint8_t(seed & 0x7f);
+
+    seedCommonPlan(deployment, stateful);
+    deployment.plan.config.applicationID = uint16_t(seed % 60'000);
+    deployment.plan.config.versionID = 1;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.nLogicalCores = 1;
+    deployment.plan.config.msTilHealthy = 2000;
+    deployment.plan.stateless.nBase = members;
+    deployment.state = DeploymentState::deploying;
+    deployment.nTargetBase = members;
+    deployment.nDeployedBase = members;
+    if (stateful) deployment.nShardGroups = 1;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+    for (uint32_t index = 0; index < members; ++index)
+    {
+      ContainerView *member = new ContainerView();
+      member->uuid = uint128_t(seed) + 1 + index;
+      member->deploymentID = deployment.plan.config.deploymentID();
+      member->applicationID = deployment.plan.config.applicationID;
+      member->machine = &host;
+      member->lifetime = ApplicationLifetime::base;
+      member->isStateful = stateful;
+      member->shardGroup = 0;
+      member->state = ContainerState::scheduled;
+      deployment.containers.insert(member);
+      if (stateful) deployment.containersByShardGroup.insert(0, member);
+      deployment.countPerMachine[&host] += 1;
+      deployment.countPerRack[&rack] += 1;
+      brain.containers.insert_or_assign(member->uuid, member);
+      host.upsertContainerIndexEntry(member->deploymentID, member);
+      deployment.waitingOnContainers.insert_or_assign(member, ContainerState::healthy);
+    }
+  }
+
+  ContainerView *member(uint32_t index)
+  {
+    auto it = brain.containers.find(uint128_t(rack.uuid) + 1 + index);
+    return it == brain.containers.end() ? nullptr : it->second;
+  }
+
+  ~LateHealthHarness()
+  {
+    Vector<ContainerView *> owned = {};
+    for (ContainerView *container : deployment.containers) owned.push_back(container);
+    for (ContainerView *container : owned)
+    {
+      host.removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+    }
+    deployment.containers.clear();
+    deployment.containersByShardGroup.clear();
+    deployment.toSchedule.clear();
+    deployment.waitingOnContainers.clear();
+    deployment.lateLaunchHealthDueMs.clear();
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    rack.machines.erase(&host);
+    brain.machines.erase(&host);
+    brain.racks.erase(rack.uuid);
+    thisBrain = savedBrain;
+  }
+};
+
+static void testLateHealthAfterDeadline(TestSuite& suite)
+{
+  const String missed = "container did not report healthy within 2000 ms of starting deployment 1"_ctv;
+  for (bool stateful : {false, true})
+  {
+    auto name = [&](const char *what) {
+      return std::string("late_health_") + (stateful ? "stateful_" : "stateless_") + what;
+    };
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, stateful, 3, stateful ? 19'703'100 : 19'703'000);
+    suite.expect(h.machineReady, name("seeds_machine").c_str());
+    if (!h.machineReady) continue;
+    // Every lookup goes through the Brain's container table, as a Neuron
+    // report does: a member the Brain no longer knows cannot be reported.
+    auto healthy = [&](uint32_t index) {
+      if (ContainerView *member = h.member(index)) h.deployment.containerIsHealthy(member);
+    };
+    const uint32_t killsBefore = routineStatefulNeuronFrames(h.host, nullptr, 0).kills;
+
+    // Every member misses the deadline with its process running, as
+    // Truth's three did.
+    for (uint32_t index = 0; index < 3; ++index)
+      if (ContainerView *member = h.member(index))
+        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+    bool held = true;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      ContainerView *member = h.member(index);
+      held = held && member != nullptr && member->state == ContainerState::crashedRestarting &&
+          h.deployment.waitingOnContainers.contains(member) && h.deployment.lateLaunchHealthDueMs.contains(member->uuid);
+    }
+    suite.expect(held && h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 &&
+                     h.deployment.nHealthy() == 0 && routineStatefulNeuronFrames(h.host, nullptr, 0).kills == killsBefore &&
+                     routineStatefulTextContains(h.brain.lastProgressMessage, "holding it out of service"),
+                 name("deadline_holds_every_live_member_without_failing").c_str());
+
+    // Two report healthy after the deadline: counted and kept.
+    healthy(0);
+    healthy(1);
+    ContainerView *first = h.member(0);
+    suite.expect(first != nullptr && first->state == ContainerState::healthy && h.member(1) != nullptr &&
+                     h.member(1)->state == ContainerState::healthy &&
+                     h.deployment.nHealthyBase == 2 && h.deployment.state == DeploymentState::deploying &&
+                     h.deployment.waitingOnContainers.contains(first) == false &&
+                     h.deployment.lateLaunchHealthDueMs.contains(first->uuid) == false &&
+                     h.deployment.containers.contains(first),
+                 name("late_healthy_member_is_counted_and_kept").c_str());
+
+    // The grace timer does not judge a member still inside its grace.
+    h.deployment.lateLaunchHealthDeadlineExpired();
+    suite.expect(h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 && h.member(2) != nullptr,
+                 name("grace_timer_spares_a_member_inside_its_grace").c_str());
+
+    // The last is still not healthy when its grace ends.
+    if (ContainerView *last = h.member(2)) h.deployment.lateLaunchHealthDueMs.insert_or_assign(last->uuid, 0);
+    h.deployment.lateLaunchHealthDeadlineExpired();
+    suite.expect(h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
+                     routineStatefulTextContains(h.brain.lastFailureMessage, "nor in the 60000 ms grace") &&
+                     h.member(2) == nullptr &&
+                     routineStatefulNeuronFrames(h.host, nullptr, 0).kills == killsBefore + 1 &&
+                     h.deployment.nHealthyBase == 2 && h.member(0) != nullptr && h.member(1) != nullptr,
+                 name("member_never_healthy_by_the_grace_end_fails_by_name_and_is_stopped").c_str());
+  }
+
+  for (bool stateful : {false, true})
+  {
+    // All late, all healthy within the grace: the deployment never fails.
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, stateful, 3, stateful ? 19'703'300 : 19'703'200);
+    if (!h.machineReady) continue;
+    for (uint32_t index = 0; index < 3; ++index)
+      if (ContainerView *member = h.member(index))
+        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+    for (uint32_t index = 0; index < 3; ++index)
+      if (ContainerView *member = h.member(index)) h.deployment.containerIsHealthy(member);
+    for (uint32_t index = 0; index < 3; ++index)
+      if (ContainerView *member = h.member(index)) h.deployment.lateLaunchHealthDueMs.insert_or_assign(member->uuid, 0);
+    h.deployment.lateLaunchHealthDeadlineExpired();
+    suite.expect(h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 &&
+                     h.deployment.nHealthy() == 3 && h.deployment.waitingOnContainers.empty() &&
+                     h.deployment.lateLaunchHealthDueMs.empty(),
+                 stateful ? "late_health_stateful_all_late_members_healthy_never_fail_the_deployment"
+                          : "late_health_stateless_all_late_members_healthy_never_fail_the_deployment");
+  }
+
+  {
+    // A held member whose process dies fails the deployment at once.
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, false, 1, 19'703'400);
+    if (h.machineReady)
+    {
+      ContainerView *member = h.member(0);
+      const uint128_t uuid = member->uuid;
+      h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+      const bool heldFirst = h.member(0) != nullptr && h.deployment.state == DeploymentState::deploying;
+      if (ContainerView *still = h.member(0))
+        h.deployment.containerFailed(still, Time::now<TimeResolution::ms>(), SIGKILL, "termination=signal 9"_ctv, false);
+      suite.expect(heldFirst && h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
+                       h.brain.containers.contains(uuid) == false && h.deployment.lateLaunchHealthDueMs.empty(),
+                   "late_health_held_member_that_dies_fails_the_deployment_at_once");
+    }
   }
 }
 
@@ -10940,6 +11152,7 @@ int main(void)
     testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
     testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
     testContainerHealthDeadlineFailureByKind(suite);
+    testLateHealthAfterDeadline(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -22768,6 +22981,7 @@ int main(void)
   testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
   testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
   testContainerHealthDeadlineFailureByKind(suite);
+  testLateHealthAfterDeadline(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);

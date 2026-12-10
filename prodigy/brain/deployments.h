@@ -1297,7 +1297,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   shardGroupReady,
   statefulTopologyRollbackWindow,
   inPlaceUpdateOutcomeDeadline,
-  inPlaceHealthDeadline
+  inPlaceHealthDeadline,
+  lateLaunchHealthDeadline
 };
 
 enum class LifecycleOp {
@@ -10524,8 +10525,15 @@ public:
   // Bounds the wait for an updated member, and for a rolled-back one, to be
   // healthy and runtime ready; see inPlaceHealthDeadlineExpired.
   TimeoutPacket inPlaceHealthTimer;
-  static constexpr int64_t inPlaceHealthGraceMs = 60'000;
+  // How long past msTilHealthy the Brain waits for a live process before it
+  // judges it: an updated or rolled-back member, or a launch it awaits.
+  static constexpr int64_t healthGraceMs = 60'000;
   static inline int64_t inPlaceHealthDeadlineOverrideMs = 0;
+  // A launch this deployment awaits that missed msTilHealthy but still runs:
+  // the time by which it must report healthy before the deployment fails;
+  // see holdLateAwaitedLaunch and lateLaunchHealthDeadlineExpired.
+  bytell_hash_map<uint128_t, int64_t> lateLaunchHealthDueMs;
+  TimeoutPacket lateLaunchHealthTimer;
 
 
   DeploymentPlan plan;
@@ -10724,6 +10732,12 @@ public:
         {
           inPlaceHealthTimer.clear();
           inPlaceHealthDeadlineExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::lateLaunchHealthDeadline:
+        {
+          lateLaunchHealthTimer.clear();
+          lateLaunchHealthDeadlineExpired();
           break;
         }
     }
@@ -11303,6 +11317,8 @@ public:
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    // A launch held past msTilHealthy is no longer judged.
+    lateLaunchHealthDueMs.erase(container->uuid);
     noteInPlaceMemberProgress(container);
     container->noteStatefulInPlaceUpdateSettled();
     prodigyTraceContainerStage("brain-healthy", container->deploymentID, container->uuid);
@@ -11565,6 +11581,7 @@ public:
     retainedStatefulWhiteholeTransfers.erase(container);
     rejectedStatefulWhiteholeTransfers.erase(container);
     releaseInPlaceUpdateForPermanentDestruction(container);
+    lateLaunchHealthDueMs.erase(container->uuid);
     inPlaceUpdatedMembers.erase(container->uuid);
     RoutableResourceLeaseOwner owner = {};
     owner.applicationID = container->applicationID;
@@ -11899,9 +11916,11 @@ public:
     // A Neuron reports a process that missed its msTilHealthy with the
     // process still running.  An updated member is rolled back in its own
     // container and a rolled-back one fails its rollback by name.  A launch
-    // this deployment waits on fails like any launch that never became
-    // healthy, so a fresh spin or a routine successor fails by name and
-    // nothing is relaunched.  Any other member is held out of service, not
+    // this deployment waits on is held out of service, still awaited, for
+    // healthGraceMs: a late health report counts it like any other, and only
+    // a launch still not healthy at the end of the grace fails the deployment
+    // by name, with its process killed and nothing relaunched.  A canary is
+    // judged at the deadline.  Any other member is held out of service, not
     // replaced: a slow restart never becomes a replacement loop.
     if (signal == prodigyContainerHealthDeadlineSignal)
     {
@@ -11932,9 +11951,14 @@ public:
       const bool awaitedLaunch = container->deploymentID == plan.config.deploymentID() &&
           waitingOnContainers.contains(container) &&
           (state == DeploymentState::deploying || state == DeploymentState::canaries);
-      if (awaitedLaunch == false && container->lifetime != ApplicationLifetime::canary)
+      if (container->lifetime != ApplicationLifetime::canary &&
+          (awaitedLaunch == false || holdLateAwaitedLaunch(container)))
       {
         restarted = true;
+      }
+      if (awaitedLaunch == false)
+      {
+        lateLaunchHealthDueMs.erase(container->uuid);
       }
     }
 
@@ -12070,6 +12094,14 @@ public:
       if (plan.isStateful)
       {
         racksByShardGroup[container->shardGroup].erase(container->machine->rack);
+      }
+
+      // A health-deadline report leaves the process running.  Retiring the
+      // view alone would orphan a live process whose later reports name a
+      // container this Brain no longer knows, so the Neuron stops it.
+      if (signal == prodigyContainerHealthDeadlineSignal && container->machine != nullptr)
+      {
+        queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
       }
 
       // let it play "destroying" so that the states line up
@@ -13598,7 +13630,7 @@ public:
   int64_t inPlaceHealthDeadlineMs(const ApplicationConfig& config) const
   {
     if (inPlaceHealthDeadlineOverrideMs > 0) return inPlaceHealthDeadlineOverrideMs;
-    return int64_t(config.msTilHealthy) + inPlaceHealthGraceMs;
+    return int64_t(config.msTilHealthy) + healthGraceMs;
   }
 
   void armInPlaceHealthDeadline(void)
@@ -13922,6 +13954,80 @@ public:
   // Neither wait after `applied` is open-ended: an updated member not
   // serving by its deadline is rolled back, and a rolled-back one not
   // serving by its own deadline fails the deployment by name.
+  // A launch this deployment awaits missed msTilHealthy with its process
+  // still running.  The first report holds it for healthGraceMs and says so;
+  // a later one (the process restarted) inside that grace holds it again.
+  // Returns false once the grace has passed: the launch fails like any that
+  // never became healthy.
+  bool holdLateAwaitedLaunch(ContainerView *container)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    auto due = lateLaunchHealthDueMs.find(container->uuid);
+    if (due != lateLaunchHealthDueMs.end())
+    {
+      if (nowMs < due->second) return true;
+      lateLaunchHealthDueMs.erase(due);
+      return false;
+    }
+    lateLaunchHealthDueMs.insert_or_assign(container->uuid, nowMs + healthGraceMs);
+    String uuid = {};
+    uuid.assignItoh(container->uuid);
+    String message = {};
+    message.snprintf<"container {} did not report healthy within {itoa} ms; holding it out of service for up to {itoa} ms more"_ctv>(
+        uuid, uint64_t(plan.config.msTilHealthy), uint64_t(healthGraceMs));
+    if (thisBrain != nullptr) thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    armLateLaunchHealthDeadline();
+    return true;
+  }
+
+  void armLateLaunchHealthDeadline(void)
+  {
+    if (Ring::getRingFD() <= 0) return;
+    int64_t soonest = INT64_MAX;
+    for (const auto& [uuid, dueMs] : lateLaunchHealthDueMs) soonest = std::min(soonest, dueMs);
+    if (soonest == INT64_MAX) return;
+    const int64_t delayMs = std::max<int64_t>(1, soonest - Time::now<TimeResolution::ms>());
+    const bool queued = lateLaunchHealthTimer.isLive();
+    lateLaunchHealthTimer.setTimeoutMs(uint64_t(delayMs));
+    lateLaunchHealthTimer.dispatcher = this;
+    lateLaunchHealthTimer.flags = uint64_t(DeploymentTimeoutFlags::lateLaunchHealthDeadline);
+    if (queued) Ring::queueUpdateTimeout(&lateLaunchHealthTimer);
+    else Ring::queueTimeout(&lateLaunchHealthTimer);
+  }
+
+  // A held launch still not healthy at the end of its grace fails through the
+  // ordinary health-deadline report; one this deployment no longer awaits (it
+  // failed or was cancelled meanwhile) stays held like any other member.
+  void lateLaunchHealthDeadlineExpired(void)
+  {
+    if (thisBrain == nullptr) return;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    Vector<uint128_t> overdue = {};
+    for (auto it = lateLaunchHealthDueMs.begin(); it != lateLaunchHealthDueMs.end();)
+    {
+      auto found = thisBrain->containers.find(it->first);
+      ContainerView *member = (found != thisBrain->containers.end()) ? found->second : nullptr;
+      if (member == nullptr || containers.contains(member) == false || member->state == ContainerState::healthy)
+      {
+        it = lateLaunchHealthDueMs.erase(it);
+        continue;
+      }
+      if (nowMs >= it->second) overdue.push_back(it->first);
+      ++it;
+    }
+    for (uint128_t uuid : overdue)
+    {
+      auto found = thisBrain->containers.find(uuid);
+      if (found == thisBrain->containers.end() || found->second == nullptr ||
+          containers.contains(found->second) == false || lateLaunchHealthDueMs.contains(uuid) == false) continue;
+      String report = {};
+      report.snprintf<"container did not report healthy within {itoa} ms of starting deployment {itoa}, nor in the {itoa} ms grace after it"_ctv>(
+          uint64_t(plan.config.msTilHealthy), plan.config.deploymentID(), uint64_t(healthGraceMs));
+      containerFailed(found->second, nowMs, prodigyContainerHealthDeadlineSignal, report, false);
+    }
+    armLateLaunchHealthDeadline();
+  }
+
   void inPlaceHealthDeadlineExpired(void)
   {
     if (thisBrain == nullptr) return;
