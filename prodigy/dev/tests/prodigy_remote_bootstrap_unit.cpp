@@ -396,6 +396,34 @@ static bool waitForLoopbackPort(uint16_t port, int timeoutMs)
   return false;
 }
 
+// The authentication methods sshd offers root before any authentication.
+static bool sshdOfferedAuthMethods(uint16_t port, String& methods)
+{
+  methods.clear();
+  if (prodigyEnsureLibssh2() == false) return false;
+  int fd = -1;
+  if (prodigyOpenNumericConnectedSocket("127.0.0.1"_ctv, port, fd) == false) return false;
+  LIBSSH2_SESSION *session = libssh2_session_init();
+  bool ok = false;
+  if (session != nullptr)
+  {
+    libssh2_session_set_blocking(session, 1);
+    if (libssh2_session_handshake(session, fd) == 0)
+    {
+      const char *list = libssh2_userauth_list(session, "root", 4);
+      if (list != nullptr)
+      {
+        methods.assign(list);
+        ok = true;
+      }
+    }
+    libssh2_session_disconnect(session, "done");
+    libssh2_session_free(session);
+  }
+  ::close(fd);
+  return ok;
+}
+
 class ScopedSSHD {
 public:
 
@@ -405,7 +433,7 @@ public:
   uint16_t port = 0;
   pid_t pid = -1;
 
-  ScopedSSHD()
+  ScopedSSHD(const char *configPrefix = "")
   {
     char scratch[] = "/tmp/prodigy-remote-bootstrap-sshd-XXXXXX";
     char *created = ::mkdtemp(scratch);
@@ -457,6 +485,12 @@ public:
         hostKeyPath,
         pidPath,
         authorizedKeysPath);
+    // A prefix models a drop-in included ahead of the main settings: sshd
+    // keeps the first value it reads for each keyword.
+    String prefixed = {};
+    prefixed.assign(configPrefix);
+    prefixed.append(config);
+    config = std::move(prefixed);
     if (writeFileWithMode(configPath, config, 0644) == false)
     {
       failure.assign("failed to write sshd config"_ctv);
@@ -826,6 +860,60 @@ int main(void)
   suite.expect(stringContains(nonRootBootstrapCloudConfig, "name: ubuntu"), "bootstrap_cloud_config_uses_configured_non_root_user");
   suite.expect(stringContains(nonRootBootstrapCloudConfig, "sudo: ALL=(ALL) NOPASSWD:ALL") == false, "bootstrap_cloud_config_omits_non_root_sudo");
   suite.expect(stringContains(nonRootBootstrapCloudConfig, "groups: [adm, sudo]") == false, "bootstrap_cloud_config_omits_non_root_sudo_groups");
+
+  // Key-only sshd: both bootstrap forms carry the same directives, validate
+  // the configuration before restarting, and harden non-root users too.
+  {
+    for (const String *rendered : {&bootstrapUserData, &bootstrapCloudConfig})
+    {
+      suite.expect(stringContains(*rendered, "AuthenticationMethods publickey") &&
+                       stringContains(*rendered, "KbdInteractiveAuthentication no") &&
+                       stringContains(*rendered, "PasswordAuthentication no") &&
+                       stringContains(*rendered, "PermitRootLogin prohibit-password"),
+                   "bootstrap_ssh_config_is_key_only");
+      suite.expect(stringContains(*rendered, "\"$SSHD\" -t && (systemctl restart sshd"), "bootstrap_ssh_config_validates_before_restart");
+    }
+    suite.expect(stringContains(bootstrapUserData, "/etc/ssh/sshd_config.d/99-prodigy-bootstrap.conf") &&
+                     stringContains(bootstrapUserData, "1i Include /etc/ssh/sshd_config.d/*.conf"),
+                 "bootstrap_user_data_writes_included_drop_in");
+    for (const String *rendered : {&nonRootBootstrapUserData, &nonRootBootstrapCloudConfig})
+    {
+      suite.expect(stringContains(*rendered, "PermitRootLogin no") && stringContains(*rendered, "AuthenticationMethods publickey"),
+                   "bootstrap_ssh_config_non_root_is_key_only_without_root_login");
+    }
+
+    // Real sshd: a permissive base offers password and keyboard-interactive;
+    // the bootstrap directives ahead of the same base leave only publickey,
+    // and the cluster key still logs in.
+    String hardening = {};
+    prodigyBuildBootstrapSSHHardeningDirectives(true, hardening);
+    String hardenedPrefix = {};
+    hardenedPrefix.assign(hardening);
+    hardenedPrefix.append("PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n"_ctv);
+    ScopedSSHD permissive("PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n");
+    ScopedSSHD hardened(hardenedPrefix.c_str());
+    suite.expect(permissive.ready() && hardened.ready(), "bootstrap_ssh_hardening_fixtures_ready");
+    if (permissive.ready() && hardened.ready())
+    {
+      String permissiveMethods = {};
+      String hardenedMethods = {};
+      suite.expect(sshdOfferedAuthMethods(permissive.port, permissiveMethods) && stringContains(permissiveMethods, "password"),
+                   "bootstrap_ssh_permissive_base_offers_password");
+      suite.expect(sshdOfferedAuthMethods(hardened.port, hardenedMethods) && hardenedMethods.equals("publickey"_ctv),
+                   "bootstrap_ssh_hardened_sshd_offers_only_publickey");
+      if (hardenedMethods.equals("publickey"_ctv) == false)
+      {
+        std::fprintf(stderr, "DETAIL: hardened_methods='%s' permissive_methods='%s'\n", hardenedMethods.c_str(), permissiveMethods.c_str());
+      }
+      LIBSSH2_SESSION *session = nullptr;
+      int fd = -1;
+      String loginFailure = {};
+      suite.expect(prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, hardened.port, hardened.hostPublicKeyOpenSSH, "root"_ctv,
+                                                    prodigyTestClientSSHPrivateKeyPath(), session, fd, &loginFailure),
+                   "bootstrap_ssh_hardened_sshd_accepts_key_login");
+      prodigyCloseBlockingSSHSession(session, fd);
+    }
+  }
 
   String defaultPortKnownHost = {};
   suite.expect(renderOpenSSHKnownHostLine("127.0.0.1"_ctv, 22, bootstrapHostKeyPackage.publicKeyOpenSSH, defaultPortKnownHost, &failure), "openssh_known_host_renders_default_port");

@@ -215,6 +215,34 @@ static inline void prodigyResolveBootstrapSSHUser(const String& configuredUser, 
   }
 }
 
+static inline auto prodigyBootstrapSSHDropInPath(void)
+{
+  return "/etc/ssh/sshd_config.d/99-prodigy-bootstrap.conf"_ctv;
+}
+
+// Key-only sshd. The drop-in sorts before the distribution's main settings
+// (sshd keeps the first value it reads), so these win. Root may log in only
+// with a key, and only when root is the bootstrap user.
+static inline void prodigyBuildBootstrapSSHHardeningDirectives(bool rootUser, String& directives)
+{
+  directives.clear();
+  if (rootUser) directives.append("PermitRootLogin prohibit-password\n"_ctv);
+  else directives.append("PermitRootLogin no\n"_ctv);
+  directives.append("PasswordAuthentication no\n"
+                    "KbdInteractiveAuthentication no\n"
+                    "PermitEmptyPasswords no\n"
+                    "PubkeyAuthentication yes\n"
+                    "AuthenticationMethods publickey\n"_ctv);
+}
+
+// Restart sshd only after the full configuration validates; an invalid
+// configuration fails the bootstrap instead of being loaded.
+static inline auto prodigyBootstrapSSHValidatedRestartCommand(void)
+{
+  return "SSHD=$(command -v sshd || echo /usr/sbin/sshd); \"$SSHD\" -t && "
+         "(systemctl restart sshd || systemctl restart ssh || service sshd restart || service ssh restart)"_ctv;
+}
+
 static inline void prodigyBuildBootstrapSSHUserData(const String& configuredUser, const String& publicKey, const Vault::SSHKeyPackage& hostKeyPackage, String& script)
 {
   script.clear();
@@ -302,21 +330,23 @@ static inline void prodigyBuildBootstrapSSHUserData(const String& configuredUser
       "mkdir -p \"$BOOTSTRAP_HOME\"\n"
       "install_key \"$BOOTSTRAP_USER\" \"$BOOTSTRAP_HOME\"\n"
       "install_host_key\n"_ctv);
-  script.append("if [ \"$BOOTSTRAP_USER\" = root ]; then\n"_ctv);
-  script.append(
-      "  if command -v usermod >/dev/null 2>&1; then\n"
-      "    usermod -s /bin/sh root >/dev/null 2>&1 || true\n"
-      "  fi\n"
-      "  if [ -f /etc/ssh/sshd_config ]; then\n"
-      "    sed -i 's/^#\\?PermitRootLogin .*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config || true\n"
-      "    if ! grep -q '^PermitRootLogin prohibit-password$' /etc/ssh/sshd_config; then printf '%s\\n' 'PermitRootLogin prohibit-password' >> /etc/ssh/sshd_config; fi\n"
-      "    sed -i 's/^#\\?PasswordAuthentication .*/PasswordAuthentication no/' /etc/ssh/sshd_config || true\n"
-      "    if ! grep -q '^PasswordAuthentication no$' /etc/ssh/sshd_config; then printf '%s\\n' 'PasswordAuthentication no' >> /etc/ssh/sshd_config; fi\n"
-      "    sed -i 's/^#\\?PubkeyAuthentication .*/PubkeyAuthentication yes/' /etc/ssh/sshd_config || true\n"
-      "    if ! grep -q '^PubkeyAuthentication yes$' /etc/ssh/sshd_config; then printf '%s\\n' 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config; fi\n"
-      "  fi\n"
-      "fi\n"_ctv);
-  script.append("(systemctl restart sshd || systemctl restart ssh || service ssh restart || service sshd restart || true)\n"_ctv);
+  script.append("if [ \"$BOOTSTRAP_USER\" = root ] && command -v usermod >/dev/null 2>&1; then\n"
+                "  usermod -s /bin/sh root >/dev/null 2>&1 || true\n"
+                "fi\n"_ctv);
+  String directives = {};
+  prodigyBuildBootstrapSSHHardeningDirectives(sshUser == "root"_ctv, directives);
+  script.append("mkdir -p /etc/ssh/sshd_config.d\n"
+                "umask 022\n"
+                "cat > "_ctv);
+  script.append(prodigyBootstrapSSHDropInPath());
+  script.append(" <<'PRODIGY_SSHD_EOF'\n"_ctv);
+  script.append(directives);
+  script.append("PRODIGY_SSHD_EOF\n"
+                "if [ -f /etc/ssh/sshd_config ] && ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/\\*\\.conf' /etc/ssh/sshd_config; then\n"
+                "  sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config\n"
+                "fi\n"_ctv);
+  script.append(prodigyBootstrapSSHValidatedRestartCommand());
+  script.append("\n"_ctv);
 }
 
 static inline void prodigyBuildBootstrapSSHCloudConfig(const String& configuredUser, const String& publicKey, const Vault::SSHKeyPackage& hostKeyPackage, String& config)
@@ -355,12 +385,18 @@ static inline void prodigyBuildBootstrapSSHCloudConfig(const String& configuredU
   config.append("    owner: root:root\n"_ctv);
   config.append("    permissions: '0644'\n"_ctv);
   config.append("    content: |\n"_ctv);
-  if (rootUser)
+  String directives = {};
+  prodigyBuildBootstrapSSHHardeningDirectives(rootUser, directives);
+  for (uint64_t index = 0; index < directives.size();)
   {
-    config.append("      PermitRootLogin prohibit-password\n"_ctv);
+    config.append("      "_ctv);
+    while (index < directives.size())
+    {
+      const uint8_t ch = directives[index++];
+      config.append(ch);
+      if (ch == '\n') break;
+    }
   }
-  config.append("      PasswordAuthentication no\n"_ctv);
-  config.append("      PubkeyAuthentication yes\n"_ctv);
   if (configureHostKey)
   {
     config.append("  - path: /etc/prodigy-bootstrap-ssh_host_ed25519_key\n"_ctv);
@@ -427,5 +463,7 @@ static inline void prodigyBuildBootstrapSSHCloudConfig(const String& configuredU
   {
     config.append("  - sh -c 'mkdir -p /etc/ssh && cp /etc/prodigy-bootstrap-ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key && cp /etc/prodigy-bootstrap-ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub && chown 0:0 /etc/ssh/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key.pub && chmod 600 /etc/ssh/ssh_host_ed25519_key && chmod 644 /etc/ssh/ssh_host_ed25519_key.pub && rm -f /etc/prodigy-bootstrap-ssh_host_ed25519_key /etc/prodigy-bootstrap-ssh_host_ed25519_key.pub'\n"_ctv);
   }
-  config.append("  - sh -c 'systemctl restart sshd || systemctl restart ssh || service sshd restart || service ssh restart'\n"_ctv);
+  config.append("  - sh -c '"_ctv);
+  config.append(prodigyBootstrapSSHValidatedRestartCommand());
+  config.append("'\n"_ctv);
 }
