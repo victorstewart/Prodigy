@@ -17563,11 +17563,54 @@ REMOTE_RUNTIME
                mothershipTestContainerKillSignalName(request.signal));
   }
 
+  void runFaultTestClusterManagementEndpoint(int argc, char *argv[])
+  {
+    uint64_t durationMs = 0;
+    if (argc != 3 || !mothershipParseUnsignedArgument(argv[2], 60'000, durationMs) || durationMs == 0)
+    {
+      basics_log("usage: faultTestCluster [name|clusterUUID] management-endpoint [durationMs: 1..60000]\n");
+      exit(EXIT_FAILURE);
+    }
+    String identity(argv[0]), failure = {};
+    MothershipProdigyCluster cluster = {};
+    char address[INET6_ADDRSTRLEN] = {};
+    if (!loadClusterForScopedMutation("faultTestCluster", identity, cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test || !cluster.test.enableFakeIpv4Boundary ||
+        !cluster.managementEndpoint.configured() ||
+        !inet_ntop(AF_INET6, cluster.managementEndpoint.address.data(), address, sizeof(address)))
+    {
+      basics_log("faultTestCluster success=0 identity=%s mode=management-endpoint failure=%s\n", identity.c_str(),
+                 failure.empty() ? "requires deploymentMode=test with a simulated public boundary and configured management endpoint" : failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    Vector<String> arguments = {};
+    arguments.emplace_back("--fault-management-endpoint"_ctv);
+    arguments.push_back(cluster.test.workspaceRoot);
+    arguments.emplace_back(address);
+    arguments.emplace_back();
+    arguments.back().assignItoa(cluster.managementEndpoint.port);
+    arguments.emplace_back();
+    arguments.back().assignItoa(durationMs);
+    String providerOutput = {};
+    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &providerOutput, &failure, 4096, durationMs + 15'000, true))
+    {
+      basics_log("faultTestCluster success=0 identity=%s mode=management-endpoint failure=%s\n", identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("faultTestCluster success=1 identity=%s mode=management-endpoint endpoint=[%s]:%u\n",
+               identity.c_str(), address, unsigned(cluster.managementEndpoint.port));
+  }
+
   void runFaultTestCluster(int argc, char *argv[])
   {
     if (argc >= 2 && std::string_view(argv[1]) == "kill")
     {
       runFaultTestClusterContainerKill(argc, argv);
+      return;
+    }
+    if (argc >= 2 && std::string_view(argv[1]) == "management-endpoint")
+    {
+      runFaultTestClusterManagementEndpoint(argc, argv);
       return;
     }
     if (argc != 7)
@@ -33184,6 +33227,7 @@ int main(int argc, char *argv[])
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
     message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
     message.append("faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
+    message.append("faultTestCluster [name|clusterUUID] management-endpoint [durationMs: 1..60000]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");
     message.append("armTestWorkerExecFault CLUSTER MACHINE_UUID MACHINE_INDEX OPERATION_UUID SOURCE_SHA256 TARGET_SHA256 late-revocation|target-exec-failed\n");
     message.append("\ttest-VDC-only one-shot worker transition fault, bound to one admitted machine and exact protected transition\n");

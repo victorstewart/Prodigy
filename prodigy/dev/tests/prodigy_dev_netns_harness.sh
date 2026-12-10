@@ -27,6 +27,8 @@ mkdir -p "${repo_root}/.run"
 
 runner_mode=oneshot
 runtime_qualification=
+management_endpoint_address=
+management_endpoint_port=43143
 ordinary_observer_mothership=
 two_cluster_coexistence=0
 workspace_root=
@@ -252,6 +254,24 @@ do
    shift
 done
 
+if [[ "${runtime_qualification}" == management-endpoint || "${runtime_qualification}" == management-endpoint-fallback ]]
+then
+   [[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" == apple-container && -n "${PRODIGY_DEV_APPLE_CONTAINER_ID:-}" &&
+      "${PRODIGY_BPF_AUTHORIZATION:-}" == guest-only && "$(uname -r)" == *-appledev &&
+      "$(systemd-detect-virt --container)" == container-other ]] ||
+      fail "management endpoint qualification requires the launcher-verified Apple Container"
+   [[ "${runner_mode}" == oneshot && -z "${existing_cluster_name}" && "${two_cluster_coexistence}" == 0 &&
+      -z "${fault_targets}" && -z "${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-}${PRODIGY_MOTHERSHIP_DAEMON_DIR:-}" ]] ||
+      fail "management endpoint qualification owns its cluster, registry and faults"
+   [[ ( "${machines}" == 3 && "${brains}" == 3 ) ||
+      ( "${runtime_qualification}" == management-endpoint-fallback && "${machines}" == 1 && "${brains}" == 1 ) ]] ||
+      fail "management endpoint qualification requires three Brains or a single-Brain fallback-only cluster"
+   [[ -r "${deploy_plan_json}" && -r "${deploy_container_zstd}" ]] ||
+      fail "management endpoint qualification needs the build-generated resolver plan and app artifact"
+   enable_fake_ipv4_boundary=1
+   management_endpoint_address=2602:fac0:0:12ab:34cd::42
+fi
+
 for command in jq mktemp rg sed timeout
 do
    command -v "${command}" >/dev/null || {
@@ -442,6 +462,7 @@ then
    export PRODIGY_DEV_TEST_MACHINE_MEMORY_MB="${test_machine_memory_mb}"
    export PRODIGY_DEV_TEST_MACHINE_STORAGE_MB="${test_machine_storage_mb}"
    case "${runtime_qualification}" in
+      management-endpoint|management-endpoint-fallback) ;;
       ordinary)
          [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
          ordinary_args=()
@@ -494,7 +515,15 @@ else
    if [[ -z "${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-}" ]]
    then
       # This run owns its Mothership state, and with it the daemon serving it.
-      export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${tmpdir}/mothership.tidesdb"
+      if [[ -n "${management_endpoint_address}" ]]
+      then
+         # Keep Mothership's Unix socket on the guest filesystem.
+         # The disposable guest owns its registry and local sockets.
+         management_state_dir="$(mktemp -d /run/prodigy-management-endpoint.XXXXXX)"
+         export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${management_state_dir}/mothership.tidesdb"
+      else
+         export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${tmpdir}/mothership.tidesdb"
+      fi
       owned_mothership_state=1
    fi
    create_log="${tmpdir}/create.log"
@@ -510,6 +539,10 @@ upgrade_public_address=
 
 copy_observation_logs()
 {
+   if [[ -n "${management_state_dir:-}" && -r "${PRODIGY_MOTHERSHIP_TIDESDB_PATH}/daemon/daemon.log" ]]
+   then
+      cp -p "${PRODIGY_MOTHERSHIP_TIDESDB_PATH}/daemon/daemon.log" "${tmpdir}/mothership-daemon.log"
+   fi
    [[ -s "${provider_manifest}" ]] || return 0
    mkdir -p "${tmpdir}/logs"
    while IFS=$'\t' read -r index role log_path
@@ -529,6 +562,10 @@ cleanup()
    local observation_logs_copied=0
    trap - EXIT HUP INT TERM
    set +e
+   if [[ -n "${management_fault_pid:-}" ]]
+   then
+      wait "${management_fault_pid}" || status=1
+   fi
    [[ "${status}" -eq 0 ]] || preserve_tmp=1
    if [[ -n "${update_command_pid}" ]] && kill -0 "${update_command_pid}" >/dev/null 2>&1
    then
@@ -575,6 +612,9 @@ cleanup()
       elif ! rg -q '(^|[[:space:]])removeCluster success=1([[:space:]]|$)' "${tmpdir}/remove.log"
       then
          cleanup_failure="removeCluster did not report exact success receipt"
+      elif [[ -n "${management_endpoint_address}" && -e "${workspace_root}" ]]
+      then
+         cleanup_failure="test provider workspace remains after removeCluster"
       elif [[ -n "${cleanup_receipt_path}" ]] && ! cp "${tmpdir}/remove.log" "${cleanup_receipt_path}"
       then
          cleanup_failure="could not preserve exact removeCluster receipt"
@@ -640,6 +680,8 @@ create_request="$(jq -nc \
    --arg name "${cluster_name}" \
    --arg family "${brain_bootstrap_family}" \
    --arg transport "${internal_transport_profile}" \
+   --arg managementAddress "${management_endpoint_address}" \
+   --argjson managementPort "${management_endpoint_port}" \
    --arg fake "${enable_fake_ipv4_boundary}" \
    --arg enabled "${PRODIGY_DEV_CONFIGURE_OS_UPDATES_ENABLED:-0}" \
    --argjson machines "${machines}" \
@@ -676,7 +718,9 @@ create_request="$(jq -nc \
       osUpdatesEnabled:($enabled == "1"),
       maxOSDrains:$drains,
       machineUpdateCadenceMins:$cadence
-   }')"
+   } + (if $managementAddress == "" then {} else {
+      managementEndpoint:{address:$managementAddress,port:$managementPort}
+   } end)')"
 
 cluster_create_attempted=1
 if ! "${mothership_bin}" createCluster "${create_request}" >"${create_log}" 2>&1
@@ -709,6 +753,19 @@ do
    sleep 0.1
 done
 [[ -s "${provider_manifest}" ]] || fail "Mothership did not publish the test-cluster manifest"
+if [[ -n "${management_endpoint_address}" ]]
+then
+   runtime_identity="$(<"${workspace_root}/virtual-datacenter.identity")"
+   [[ "${runtime_identity}" =~ ^[1-9][0-9]*$ ]] || fail "management endpoint provider identity is absent"
+   interface_suffix="${runtime_identity}"
+   [[ "${#interface_suffix}" -le 8 ]] || interface_suffix="${interface_suffix: -8}"
+   ip -j -6 route get "${management_endpoint_address}" >"${tmpdir}/management-endpoint-route.json"
+   jq -e --arg device "vdh${interface_suffix}" \
+      'length == 1 and .[0].dev == $device and .[0].gateway == "fd00:31::2"' \
+      "${tmpdir}/management-endpoint-route.json" >/dev/null ||
+      fail "management endpoint route does not cross the test provider edge"
+   printf 'MANAGEMENT_ENDPOINT_BOUNDARY netns=%s edge=vdh%s\n' "$(readlink /proc/self/ns/net)" "${interface_suffix}"
+fi
 if [[ "${manifest_path}" != "${provider_manifest}" ]]
 then
    mkdir -p "$(dirname "${manifest_path}")"
@@ -819,9 +876,19 @@ wait_cluster_formed()
 if [[ -n "${test_os_release_id}" ]]
 then
    wait_cluster_formed || fail "test cluster did not form"
+elif [[ -n "${management_endpoint_address}" ]]
+then
+   wait_cluster_healthy 20 || fail "management endpoint test cluster did not become healthy"
 else
    wait_cluster_healthy || fail "test cluster did not become healthy"
 fi
+if [[ -n "${management_endpoint_address}" ]]
+then
+   source "${script_dir}/prodigy_dev_management_endpoint_qualification.sh"
+   qualify_management_endpoint
+   exit 0
+fi
+
 initial_report="${tmpdir}/cluster-initial.log"
 cluster_report "${initial_report}" || fail "initial cluster report failed"
 

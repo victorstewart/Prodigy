@@ -271,34 +271,48 @@ case "$(uname -s)" in
          [[ "${#translated[@]}" -eq 0 ]] || command+=("${translated[@]}")
       fi
       # Darwin alone owns the temporary route into the Apple guest; Linux and production paths never touch the macOS route table.
-      verify_no_more_specific_apple_routes
-      route_state="$(/sbin/route -n get "${apple_route_probe}" 2>/dev/null || true)"
-      route_destination="$(awk '$1 == "destination:" { print $2; exit }' <<< "${route_state}")"
-      route_mask="$(awk '$1 == "mask:" { print $2; exit }' <<< "${route_state}")"
-      route_gateway="$(awk '$1 == "gateway:" { print $2; exit }' <<< "${route_state}")"
-      route_mtu="$(route_metric_mtu <<< "${route_state}")"
-      if [[ "${route_destination}" == "${apple_route_destination}" && "${route_mask}" == "${apple_route_mask}" ]]
+      # This scenario issues every client request inside the verified guest.
+      qualification=
+      if [[ "${launcher_mode}" == test-cluster ]]
       then
-         [[ "${route_gateway}" == "${apple_guest_ipv4}" ]] ||
-            fail "${apple_route_prefix} already uses a different gateway: ${route_gateway:-unknown}"
-         [[ "${route_mtu}" == "${apple_route_mtu}" ]] ||
-            fail "${apple_route_prefix} already uses a different MTU: ${route_mtu:-unknown}"
+         for argument in "$@"
+         do
+            [[ "${argument}" != --runtime-qualification=* ]] || qualification="${argument#*=}"
+         done
+      fi
+      if [[ "${qualification}" == management-endpoint || "${qualification}" == management-endpoint-fallback ]]
+      then
+         echo "APPLE_GUEST_ONLY: guest=${container_name} scenario=${qualification}"
       else
-         [[ -z "${route_destination}" || "${route_destination}" == default ]] ||
-            fail "${apple_route_probe} already uses a non-default route through ${route_gateway:-an unknown gateway}"
-         /usr/bin/sudo /sbin/route -n add -net "${apple_route_prefix}" "${apple_guest_ipv4}" -mtu "${apple_route_mtu}"
-         apple_route_owned=1
-         route_state="$(/sbin/route -n get "${apple_route_probe}")"
+         verify_no_more_specific_apple_routes
+         route_state="$(/sbin/route -n get "${apple_route_probe}" 2>/dev/null || true)"
          route_destination="$(awk '$1 == "destination:" { print $2; exit }' <<< "${route_state}")"
          route_mask="$(awk '$1 == "mask:" { print $2; exit }' <<< "${route_state}")"
          route_gateway="$(awk '$1 == "gateway:" { print $2; exit }' <<< "${route_state}")"
          route_mtu="$(route_metric_mtu <<< "${route_state}")"
-         [[ "${route_destination}" == "${apple_route_destination}" &&
-            "${route_mask}" == "${apple_route_mask}" &&
-            "${route_gateway}" == "${apple_guest_ipv4}" &&
-            "${route_mtu}" == "${apple_route_mtu}" ]] || fail "failed to verify the Apple Container host route"
+         if [[ "${route_destination}" == "${apple_route_destination}" && "${route_mask}" == "${apple_route_mask}" ]]
+         then
+            [[ "${route_gateway}" == "${apple_guest_ipv4}" ]] ||
+               fail "${apple_route_prefix} already uses a different gateway: ${route_gateway:-unknown}"
+            [[ "${route_mtu}" == "${apple_route_mtu}" ]] ||
+               fail "${apple_route_prefix} already uses a different MTU: ${route_mtu:-unknown}"
+         else
+            [[ -z "${route_destination}" || "${route_destination}" == default ]] ||
+               fail "${apple_route_probe} already uses a non-default route through ${route_gateway:-an unknown gateway}"
+            /usr/bin/sudo /sbin/route -n add -net "${apple_route_prefix}" "${apple_guest_ipv4}" -mtu "${apple_route_mtu}"
+            apple_route_owned=1
+            route_state="$(/sbin/route -n get "${apple_route_probe}")"
+            route_destination="$(awk '$1 == "destination:" { print $2; exit }' <<< "${route_state}")"
+            route_mask="$(awk '$1 == "mask:" { print $2; exit }' <<< "${route_state}")"
+            route_gateway="$(awk '$1 == "gateway:" { print $2; exit }' <<< "${route_state}")"
+            route_mtu="$(route_metric_mtu <<< "${route_state}")"
+            [[ "${route_destination}" == "${apple_route_destination}" &&
+               "${route_mask}" == "${apple_route_mask}" &&
+               "${route_gateway}" == "${apple_guest_ipv4}" &&
+               "${route_mtu}" == "${apple_route_mtu}" ]] || fail "failed to verify the Apple Container host route"
+         fi
+         verify_no_more_specific_apple_routes
       fi
-      verify_no_more_specific_apple_routes
       if [[ "${launcher_mode}" == apple-route-owner ]]
       then
          echo "APPLE_ROUTE_OWNER: guest=${container_name} gateway=${apple_guest_ipv4} prefix=${apple_route_prefix} mtu=${apple_route_mtu}"

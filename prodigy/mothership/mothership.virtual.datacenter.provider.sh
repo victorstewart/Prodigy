@@ -937,6 +937,91 @@ fault_datacenter()
    return 1
 }
 
+fault_management_endpoint()
+{
+   [[ "$#" -eq 4 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" address="$2" port="$3" duration_ms="$4"
+   local provider_pid runtime parent_edge caller_netns lock_fd
+   valid_workspace "${workspace}" || return 2
+   [[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" == apple-container && -n "${PRODIGY_DEV_APPLE_CONTAINER_ID:-}" &&
+      "$(uname -r)" == *-appledev && "$(systemd-detect-virt --container)" == container-other ]] || return 2
+   [[ -f "${workspace}/virtual-datacenter.pid" && ! -L "${workspace}/virtual-datacenter.pid" ]] || return 1
+   provider_pid="$(<"${workspace}/virtual-datacenter.pid")"
+   provider_process "${provider_pid}" "${workspace}" || return 1
+   runtime="$(runtime_identity_for_workspace "${workspace}" "${provider_pid}")" || return 1
+   caller_netns="$(readlink /proc/self/ns/net)" || return 1
+   [[ "$(readlink "/proc/${provider_pid}/ns/net")" == "${caller_netns}" ]] || return 1
+   parent_edge="$({ declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary
+      printf '%s\n' 'set -euo pipefail' 'vdc_resolve_owned_boundary "$1" host_edge parent_edge' 'printf "%s\n" "${parent_edge}"'; } |
+      nsenter -t "${provider_pid}" -m -- bash -s -- "${runtime}")" || return 1
+   [[ "${parent_edge}" =~ ^vdp[0-9]{0,8}$ ]] || return 1
+   command -v nft >/dev/null || return 1
+   exec {lock_fd}>"${workspace}/virtual-datacenter.management-endpoint-fault.lock"
+   flock -n "${lock_fd}" || return 1
+   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime}" \
+      python3 - "${workspace}" "${runtime}" "${parent_edge}" "${caller_netns}" "${address}" "${port}" "${duration_ms}" <<'ENDPOINT_FAULT'
+import ipaddress
+import os
+import signal
+import subprocess
+import sys
+import time
+
+workspace, runtime, edge, caller_netns, address, port, duration = sys.argv[1:]
+ip = ipaddress.IPv6Address(address)
+port, duration = int(port), int(duration)
+if (os.readlink('/proc/self/ns/net') == caller_netns
+        or ip not in ipaddress.IPv6Network('2602:fac0:0:12ab:34cd::/88')
+        or not 1 <= port <= 65535 or not 1 <= duration <= 60000):
+    raise SystemExit('management endpoint fault requires the owned synthetic IPv6 ingress')
+
+# The table is private to this invocation and the parent namespace. The
+# kernel expires its only match even if the provider is killed before cleanup.
+table = f'prodigy_management_fault_{os.getpid()}'
+ttl = duration + 5000
+rules = f'''create table ip6 {table} {{
+    set active {{ type ipv6_addr; flags timeout; elements = {{ {ip} timeout {ttl}ms }}; }}
+    chain ingress {{
+        type filter hook prerouting priority -150; policy accept;
+        iifname "{edge}" ip6 daddr @active tcp dport {port} counter drop
+    }}
+}}
+'''
+signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+
+def boottime_ms():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+
+def receipt(state, monotonic_ms):
+    with open(f'{workspace}/fault-events.log', 'a') as events:
+        print(f'fault-management-endpoint runtime={runtime} endpoint=[{ip}]:{port} state={state} '
+              f'atMs={time.time_ns() // 1_000_000} monotonicMs={monotonic_ms}', file=events)
+
+for signum in signals:
+    signal.signal(signum, interrupted)
+installed = False
+try:
+    signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    earliest_expiry = boottime_ms() + ttl
+    subprocess.run(['nft', '-f', '-'], input=rules, text=True, check=True)
+    installed = True
+    receipt('down', boottime_ms())
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+    time.sleep(duration / 1000)
+finally:
+    if installed:
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        # Never include time after either deletion or kernel expiry in the
+        # guaranteed outage interval.
+        up_at = min(boottime_ms(), earliest_expiry)
+        subprocess.run(['nft', 'delete', 'table', 'ip6', table], check=True)
+        receipt('up', up_at)
+ENDPOINT_FAULT
+}
+
 arm_worker_exec_fault()
 {
    [[ "$#" -eq 8 && "${EUID}" -eq 0 ]] || return 2
@@ -2642,6 +2727,11 @@ case "${1:-}" in
    --fault)
       shift
       fault_datacenter "$@"
+      exit
+      ;;
+   --fault-management-endpoint)
+      shift
+      fault_management_endpoint "$@"
       exit
       ;;
    --arm-worker-exec-fault)

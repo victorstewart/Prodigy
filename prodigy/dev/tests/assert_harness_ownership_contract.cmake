@@ -256,6 +256,10 @@ function(_scenario_provider_violation _out _scenario_source)
          "mkfs.ext4"
          "losetup"
          "ip netns add"
+         "nft -f"
+         "nft add"
+         "nft create"
+         "nft delete"
          "bpftool map update"
          "bpftool map delete")
          string(FIND "${_scenario_source}" "${_forbidden}" _position)
@@ -282,7 +286,7 @@ endif()
 file(GLOB _scenario_scripts "${PRODIGY_ROOT}/prodigy/dev/tests/*.sh")
 foreach(_scenario IN LISTS _scenario_scripts)
    file(READ "${_scenario}" _scenario_source)
-   if(_scenario_source MATCHES "createCluster|prodigy_dev_netns_harness\\.sh")
+   if(_scenario_source MATCHES "createCluster|prodigy_dev_netns_harness\\.sh|faultTestCluster")
       _scenario_provider_violation(_violation "${_scenario_source}")
       if(NOT _violation STREQUAL "")
          message(FATAL_ERROR "${_scenario}: test-cluster scenario assumes provider ownership: ${_violation}")

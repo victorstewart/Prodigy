@@ -237,6 +237,20 @@ expect 0 'launcher run,launcher verify,netstat,route get,route add,route get,net
 run_case default 37
 expect 37 'launcher run,launcher verify,netstat,route get,route add,route get,netstat,launcher exec,route delete,launcher destroy'
 
+for qualification in management-endpoint management-endpoint-fallback
+do
+   : > "${event_log}"
+   set +e
+   env "${base_env[@]}" ROUTE_SCENARIO=default "${subject}" "${fixture_repo}/build/prodigy" \
+      --runtime-qualification="${qualification}" > "${output}" 2>&1
+   status=$?
+   set -e
+   expect 0 'launcher run,launcher verify,launcher exec,launcher destroy'
+   grep -Fq "APPLE_GUEST_ONLY: guest=nametag-prodigy scenario=${qualification}" "${output}" ||
+      fail "missing route-free guest selection"
+   [[ ! -e "${route_state_file}" ]] || fail "guest-only scenario added a host route"
+done
+
 run_case exact-conflict
 expect 1 'launcher run,launcher verify,netstat,route get,launcher destroy'
 grep -Fq 'already uses a different gateway: 192.168.64.99' "${output}" || fail "missing exact-route conflict diagnostic"
