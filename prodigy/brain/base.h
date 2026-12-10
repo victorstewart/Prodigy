@@ -1728,6 +1728,7 @@ public:
   void sendNeuronSwitchboardHostedIngressPrefixes(Machine *machine);
   void sendNeuronSwitchboardOverlayRoutes(void);
   void sendNeuronSwitchboardOverlayRoutes(Machine *machine);
+  void appendNeuronManagementEndpointDelivery(Machine *machine);
   // An overlay config replaces the Neuron's whole route and peer set. Publish
   // one only from an authoritative view of every machine identity.
   virtual bool switchboardOverlayIdentitiesAuthoritative(void) const { return true; }

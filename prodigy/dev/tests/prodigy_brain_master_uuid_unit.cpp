@@ -2357,6 +2357,36 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
                  "management_endpoint_master_flag_follows_election");
     suite.expect(brain.applyMothershipManagementEndpointConfigure(request, failure),
                  "management_endpoint_configure_is_accepted_on_the_master");
+
+    // A crashed former master's Neuron re-registers with no memory of the
+    // /128 it left on lo. The registration sync itself must carry the
+    // master's "address, no port" verdict so that Neuron removes it.
+    {
+      sibling.neuron.machine = &sibling;
+      sibling.neuron.isFixedFile = true;
+      sibling.neuron.fslot = 9;
+      sibling.neuron.connected = true;
+      sibling.neuron.pendingSend = true;
+      sibling.neuron.ioGeneration = 3;
+      sibling.neuron.wBuffer.clear();
+      brain.sendNeuronSwitchboardStateSync(&sibling, false);
+      uint32_t deliveries = 0;
+      SwitchboardManagementEndpointDelivery reregistered = {};
+      forEachMessageInBuffer(sibling.neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::configureManagementEndpointDelivery) return;
+        deliveries += 1;
+        uint8_t *args = message->args;
+        String serialized = {};
+        Message::extractToStringView(args, serialized);
+        (void)BitseryEngine::deserializeSafe(serialized, reregistered);
+      });
+      suite.expect(deliveries == 1 && reregistered.address == endpoint.address && reregistered.port == 0,
+                   "management_endpoint_neuron_reregistration_tells_a_non_master_to_drop_the_address");
+      sibling.neuron.wBuffer.clear();
+      sibling.neuron.connected = false;
+      sibling.neuron.isFixedFile = false;
+      sibling.neuron.fslot = -1;
+    }
     MothershipManagementEndpointConfigureRequest partial = request;
     partial.config.psk = {};
     MothershipManagementEndpointConfigureRequest removal = {};

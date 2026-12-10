@@ -687,14 +687,17 @@ inline void BrainBase::sendNeuronSwitchboardOverlayRoutes(Machine *machine)
   if (!BitseryEngine::serialize(serializedConfig, config)) return;
   Message::construct(machine->neuron.wBuffer, NeuronTopic::configureSwitchboardOverlayRoutes, serializedConfig);
   machine->pairingOverlayStreamGeneration = machine->neuron.ioGeneration;
-  SwitchboardManagementEndpointDelivery delivery = {};
-  if (managementEndpointDeliveryFor(machine, delivery))
-  {
-    String serializedDelivery = {};
-    if (BitseryEngine::serialize(serializedDelivery, delivery))
-      Message::construct(machine->neuron.wBuffer, NeuronTopic::configureManagementEndpointDelivery, serializedDelivery);
-  }
+  appendNeuronManagementEndpointDelivery(machine);
   Ring::queueSend(&machine->neuron);
+}
+
+inline void BrainBase::appendNeuronManagementEndpointDelivery(Machine *machine)
+{
+  SwitchboardManagementEndpointDelivery delivery = {};
+  if (managementEndpointDeliveryFor(machine, delivery) == false) return;
+  String serializedDelivery = {};
+  if (BitseryEngine::serialize(serializedDelivery, delivery))
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::configureManagementEndpointDelivery, serializedDelivery);
 }
 
 inline bool BrainBase::prepareNeuronPairingOverlay(Machine *machine, const uint8_t *peer)
@@ -1041,6 +1044,10 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
       machine->pairingOverlayStreamGeneration = machine->neuron.ioGeneration;
     }
   }
+  // A restarted Neuron forgets the endpoint it delivered, but a former
+  // master's /128 survives on lo. Every (re)registration must carry the
+  // master's verdict so a non-master removes it by exact address.
+  appendNeuronManagementEndpointDelivery(machine);
 
   if (replayContainerRoutes == false)
   {
