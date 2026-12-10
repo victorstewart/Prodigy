@@ -4688,7 +4688,13 @@ protected:
       tcx_egress_program = eth.loadPreattachedProgram(BPF_TCX_EGRESS, hostEgressPath);
       if (tcx_egress_program)
       {
-        if ((reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
+        // A host egress from before portal resolution has no portal maps.
+        bool hasPortalMaps = false;
+        tcx_egress_program->openMap("ext_portals"_ctv, [&](int mapFD) -> void {
+          hasPortalMaps = mapFD >= 0;
+        });
+        if (hasPortalMaps == false ||
+            (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
             switchboardProgramHasCompatibleWormholeFlowMaps(tcx_egress_program) == false ||
             (reuseWormholeFlowMaps &&
              switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx) == false))
@@ -4890,6 +4896,9 @@ protected:
 
     if (tcx_egress_program)
     {
+      // Host egress resolves wormhole portals and must tell a container on
+      // this machine from one on another.
+      tcx_egress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
       tcx_egress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
       tcx_egress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
       (void)switchboardPinWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx);

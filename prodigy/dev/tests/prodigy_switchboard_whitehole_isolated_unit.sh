@@ -61,6 +61,8 @@ cleanup()
 {
    ip link delete pwhsyn0 >/dev/null 2>&1 || true
    ip link delete pwhgso0 >/dev/null 2>&1 || true
+   ip link delete pwhrly0 >/dev/null 2>&1 || true
+   ip link delete pwhhst0 >/dev/null 2>&1 || true
    ip link delete pwhnk0 >/dev/null 2>&1 || true
    umount /sys/fs/bpf >/dev/null 2>&1 || true
 }
@@ -98,6 +100,51 @@ ip link set pwhgso1 addrgenmode none
 ip link set pwhgso1 gso_max_segs 1
 ip link set pwhgso0 up
 ip link set pwhgso1 up
+
+# Prefix-owner GRO coverage: a burst of wire packets, plain or IPv6-in-IPv6,
+# crosses into pwhrly1, whose GRO merges it into one super-packet (the flush
+# timeout keeps the merge open across NAPI polls; pwhrly0 has TSO off, or veth
+# would bypass GRO). Host ingress either relays
+# it back out of pwhrly1 once as a GRE wormhole tunnel or refuses it; the
+# single-segment GSO budget with transmit checksumming off makes the kernel
+# segment and checksum any relayed output in software before pwhrly0 reads it.
+#
+# Host-stack coverage: a TCP socket on pwhhst1 sends to the routable through a
+# route whose 1448-byte MTU fills the public budget. Transmit checksumming off
+# also turns off every segmentation offload, so host egress's GRE output is
+# segmented in software before pwhhst0 reads it. Neither pair carries anything
+# else: no link-local addresses, a no-DAD source and a permanent neighbour.
+if command -v ethtool >/dev/null 2>&1
+then
+   ip link add pwhrly0 type veth peer name pwhrly1
+   ip link set pwhrly0 addrgenmode none
+   ip link set pwhrly1 addrgenmode none
+   ip link set pwhrly1 gso_max_segs 1
+   ip link set pwhrly0 up
+   ip link set pwhrly1 up
+   ethtool -K pwhrly1 gro on tx off >/dev/null
+   # veth hands a frame to the peer's GRO only when the sending end cannot
+   # emit TSO itself (veth_skb_is_eligible_for_gro()).
+   ethtool -K pwhrly0 tso off >/dev/null
+   # /sys belongs to the parent namespace; read this one's links privately.
+   relay_sysfs="$(mktemp -d)"
+   mount -t sysfs sysfs "${relay_sysfs}"
+   echo 20000000 > "${relay_sysfs}/class/net/pwhrly1/gro_flush_timeout"
+   umount "${relay_sysfs}"
+   rmdir "${relay_sysfs}"
+
+   ip link add pwhhst0 type veth peer name pwhhst1
+   ip link set pwhhst0 addrgenmode none
+   ip link set pwhhst1 addrgenmode none
+   ip link set pwhhst0 up
+   ip link set pwhhst1 up
+   ethtool -K pwhhst1 tx off >/dev/null
+   ip -6 addr add 2602:fac0:0:12ab:34cd::b/128 dev pwhhst1 nodad
+   ip -6 route add 2602:fac0:0:12ab:34cd::3/128 dev pwhhst1 mtu 1448
+   ip -6 neigh replace 2602:fac0:0:12ab:34cd::3 lladdr "$(ip -br link show pwhhst0 | awk '{print $3}')" dev pwhhst1 nud permanent
+else
+   echo "SKIP: owner relay and host-stack GRO coverage needs ethtool"
+fi
 
 # Container egress segment-train coverage: an L3 netkit pair shaped like
 # Neuron's container pair (9000-byte MTU, single-segment GSO budget on the

@@ -1330,6 +1330,7 @@ private:
     };
     add(bpf_router);
     add(host_ingress);
+    add(host_egress);
     forEachActivePeerProgram([&add](BPFProgram *program) { add(program); });
   }
 
@@ -1714,9 +1715,11 @@ private:
     };
     // A reopened program exposes only maps referenced by its BPF instructions.
     // The balancer selects ingress targets; egress bindings belong to routers.
+    // Host egress also resolves portals, so this machine's own sockets reach a
+    // wormhole served elsewhere straight from here.
     add(bpf_router, RuntimeProgram::ingress);
     add(host_ingress, RuntimeProgram::ingress | RuntimeProgram::egress);
-    add(host_egress, RuntimeProgram::egress);
+    add(host_egress, RuntimeProgram::ingress | RuntimeProgram::egress);
     if (!thisNeuron) return;
     for (const auto& [id, container] : thisNeuron->containers)
     {

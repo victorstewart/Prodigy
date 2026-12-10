@@ -384,6 +384,34 @@ __attribute__((__always_inline__)) static inline bool switchboardParsePortalPack
   return false;
 }
 
+// Packets this machine decapsulated and then refused to send on to a wormhole
+// served by another machine. One per-CPU counter.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u64);
+} ovl_relay_drop SEC(".maps");
+
+// A machine never wraps a packet it has just decapsulated in the wormhole
+// tunnel to another machine. Below Linux 7.3 decapsulation leaves the outer
+// tunnel's state on the skb (skb->encapsulation, inner offsets, the IPXIP GSO
+// type), so bpf_skb_adjust_room() refuses the second encapsulation, and a
+// GRO super-packet forced through it would carry the wrong GSO type into
+// segmentation. Senders resolve the portal themselves and encapsulate once,
+// straight to the serving machine, so such a packet comes only from a sender
+// whose wormhole state lags this machine's. It is dropped and counted.
+__attribute__((__always_inline__)) static inline int switchboardRefuseTunnelledWormholeRelay(void)
+{
+  __u32 zero = 0;
+  __u64 *dropped = bpf_map_lookup_elem(&ovl_relay_drop, &zero);
+  if (dropped != NULL)
+  {
+    *dropped += 1;
+  }
+  return TC_ACT_SHOT;
+}
+
 __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWormhole(struct __sk_buff *skb,
                                                                                        const struct container_id *containerID,
                                                                                        bool isIPv6)
@@ -450,6 +478,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
                                                                                        struct ethhdr *eth,
                                                                                        void *data_end,
                                                                                        struct packet_description *packet,
+                                                                                       bool decapsulated,
                                                                                        bool *handled)
 {
   if (packet == NULL || handled == NULL)
@@ -492,7 +521,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
   struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
   if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet) == false)
   {
-    return switchboardRouteSelectedWormhole(skb, &containerID, false);
+    return decapsulated ? switchboardRefuseTunnelledWormholeRelay() : switchboardRouteSelectedWormhole(skb, &containerID, false);
   }
 
   __u16 targetPort = 0;
@@ -522,6 +551,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
                                                                                        struct ethhdr *eth,
                                                                                        void *data_end,
                                                                                        struct packet_description *packet,
+                                                                                       bool decapsulated,
                                                                                        bool *handled)
 {
   if (packet == NULL || handled == NULL)
@@ -564,7 +594,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
   struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
   if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet) == false)
   {
-    return switchboardRouteSelectedWormhole(skb, &containerID, true);
+    return decapsulated ? switchboardRefuseTunnelledWormholeRelay() : switchboardRouteSelectedWormhole(skb, &containerID, true);
   }
 
   __u16 targetPort = 0;
@@ -851,10 +881,11 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
     // The overlay path only decapsulates packets that already target this
     // machine or a declared local endpoint, whatever their transport. A
     // sibling's hosted-ingress route carries public traffic for this
-    // machine's host prefix here: a bound whitehole receives it, and a
-    // wormhole served elsewhere continues through its portal to the serving
-    // machine. Every other public destination is refused, never handed to
-    // the host stack.
+    // machine's host prefix here: a bound whitehole or a wormhole served on
+    // this machine receives it. A wormhole served elsewhere is refused after
+    // decapsulation (switchboardRefuseTunnelledWormholeRelay); its senders
+    // encapsulate straight to the serving machine. Every other public
+    // destination is refused, never handed to the host stack.
     if (overlay_inner_targets_local(ipv6h->nexthdr, inner_l3, data_end) == false)
     {
       return false;
@@ -1274,14 +1305,14 @@ int host_ingress(struct __sk_buff *skb)
   }
 
   bool handledIPv4Portal = false;
-  int ipv4PortalAction = maybe_redirect_ipv4_portal_packet(skb, eth, data_end, &portalPacket, &handledIPv4Portal);
+  int ipv4PortalAction = maybe_redirect_ipv4_portal_packet(skb, eth, data_end, &portalPacket, false, &handledIPv4Portal);
   if (handledIPv4Portal)
   {
     return ipv4PortalAction;
   }
 
   bool handledIPv6Portal = false;
-  int ipv6PortalAction = maybe_redirect_ipv6_portal_packet(skb, eth, data_end, &portalPacket, &handledIPv6Portal);
+  int ipv6PortalAction = maybe_redirect_ipv6_portal_packet(skb, eth, data_end, &portalPacket, false, &handledIPv6Portal);
   if (handledIPv6Portal)
   {
     return ipv6PortalAction;
@@ -1366,6 +1397,7 @@ int host_ingress(struct __sk_buff *skb)
                                                                        eth,
                                                                        data_end,
                                                                        &portalPacket,
+                                                                       true,
                                                                        &handledDecappedIPv6Portal);
       if (handledDecappedIPv6Portal)
       {
@@ -1441,6 +1473,7 @@ int host_ingress(struct __sk_buff *skb)
                                                                      eth,
                                                                      data_end,
                                                                      &portalPacket,
+                                                                     decapped,
                                                                      &handledDecappedIPv4Portal);
     if (handledDecappedIPv4Portal)
     {

@@ -35,6 +35,7 @@
 #include <linux/if_packet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <ifaddrs.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
@@ -3712,6 +3713,8 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
 // client container by its exact whitehole binding and learned reply flow.
 // What one UDP_SEGMENT send through the real container netkit produced on the
 // host side of the pair.
+static uint64_t linkTxDropped(const char *name);
+
 struct NetkitSegmentCapture
 {
   bool sent = false;
@@ -3741,7 +3744,8 @@ static NetkitSegmentCapture sendUDPSegmentsThroughContainerNetkit(BPFProgram& pr
                                                                   uint16_t destinationPort,
                                                                   uint16_t segmentBytes,
                                                                   const std::vector<uint8_t>& payload,
-                                                                  Matches&& matches)
+                                                                  Matches&& matches,
+                                                                  bool segmentOffload = true)
 {
   NetkitSegmentCapture captured = {};
   const unsigned primaryIfindex = if_nametoindex("pwhnk0");
@@ -3776,11 +3780,25 @@ static NetkitSegmentCapture sendUDPSegmentsThroughContainerNetkit(BPFProgram& pr
   ready = ready && capture >= 0 && sender >= 0 &&
           bind(capture, reinterpret_cast<struct sockaddr *>(&captureAddress), sizeof(captureAddress)) == 0 &&
           bind(sender, reinterpret_cast<struct sockaddr *>(&local), sizeof(local)) == 0 &&
-          setsockopt(sender, SOL_UDP, UDP_SEGMENT, &segment, sizeof(segment)) == 0;
+          (segmentOffload == false || setsockopt(sender, SOL_UDP, UDP_SEGMENT, &segment, sizeof(segment)) == 0);
 
-  captured.sent = ready &&
-                  sendto(sender, payload.data(), payload.size(), 0, reinterpret_cast<struct sockaddr *>(&remote),
-                         sizeof(remote)) == ssize_t(payload.size());
+  if (segmentOffload)
+  {
+    captured.sent = ready &&
+                    sendto(sender, payload.data(), payload.size(), 0, reinterpret_cast<struct sockaddr *>(&remote),
+                           sizeof(remote)) == ssize_t(payload.size());
+  }
+  else
+  {
+    // One datagram per send, as a stack without UDP_SEGMENT emits a flight.
+    captured.sent = ready && segmentBytes > 0;
+    for (size_t offset = 0; captured.sent && offset < payload.size(); offset += segmentBytes)
+    {
+      const size_t bytes = std::min<size_t>(segmentBytes, payload.size() - offset);
+      captured.sent = sendto(sender, payload.data() + offset, bytes, 0, reinterpret_cast<struct sockaddr *>(&remote),
+                             sizeof(remote)) == ssize_t(bytes);
+    }
+  }
   std::vector<uint8_t> buffer(65'536);
   while (captured.sent)
   {
@@ -3945,6 +3963,75 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
   expectNamed(reply.sent, "segment_train_reply_sends_udp_segment_train");
   expectNamed(reply.matched == segmentCount && reply.frames == segmentCount,
               "segment_train_reply_leaves_every_datagram_encapsulated_to_client");
+
+  // A large QUIC upload: flights at datagram sizes around and above the
+  // 1448-byte public budget, with and without UDP_SEGMENT, repeated. The
+  // client's QUIC connection ID routes every datagram straight to the serving
+  // machine in one GRE tunnel; nothing may be lost or altered on the way, and
+  // the netkit pair must not drop any of it. A private client's packets ride
+  // the jumbo private overlay, so a datagram above 1448 bytes is still
+  // carried rather than silently dropped.
+  const uint16_t l3Sizes[] = {1200, 1280, 1350, 1447, 1448, 1449, 1500};
+  const uint32_t flightDatagrams = 8;
+  uint32_t flights = 0, deliveredFlights = 0, flightFrames = 0, flightMatched = 0;
+  const uint64_t droppedBefore = linkTxDropped("pwhnk0") + linkTxDropped("pwhnk1");
+  for (uint32_t iteration = 0; iteration < 8; ++iteration)
+  {
+    for (uint16_t l3 : l3Sizes)
+    {
+      const bool offload = (iteration % 2) == 0;
+      const uint16_t datagramBytes = uint16_t(l3 - sizeof(struct ipv6hdr) - sizeof(struct udphdr));
+      std::vector<uint8_t> flight(size_t(datagramBytes) * flightDatagrams);
+      for (size_t index = 0; index < flight.size(); ++index)
+      {
+        flight[index] = uint8_t((index * 131u + iteration * 17u + l3) ^ (index >> 8));
+      }
+      for (uint32_t datagram = 0; datagram < flightDatagrams; ++datagram)
+      {
+        uint8_t *bytes = flight.data() + size_t(datagram) * datagramBytes;
+        bytes[0] = 0x40;
+        std::memcpy(bytes + 1, cid.id, QUIC_CID_LEN);
+      }
+      uint32_t ordinal = 0;
+      NetkitSegmentCapture sent = sendUDPSegmentsThroughContainerNetkit(
+          clientEgress, clientAddress, uint16_t(clientPort + 1 + iteration), routable, 443, datagramBytes, flight,
+          [&](const uint8_t *l3Bytes, size_t bytes) -> bool {
+            const uint8_t *end = l3Bytes + bytes;
+            const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(l3Bytes);
+            const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
+            const struct ipv6hdr *inner = reinterpret_cast<const struct ipv6hdr *>(provenance + 1);
+            const struct udphdr *udp = reinterpret_cast<const struct udphdr *>(inner + 1);
+            const uint8_t *datagram = reinterpret_cast<const uint8_t *>(udp + 1);
+            const uint32_t index = ordinal++;
+            return datagram + datagramBytes == end && index < flightDatagrams && (l3Bytes[0] >> 4) == 6 &&
+                   outer->nexthdr == IPPROTO_GRE &&
+                   std::memcmp(outer->saddr.s6_addr, clientUnderlay, 16) == 0 &&
+                   std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0 &&
+                   switchboardWormholeOverlayHeaderValid(provenance) && inner->nexthdr == IPPROTO_UDP &&
+                   std::memcmp(inner->daddr.s6_addr, routable, 16) == 0 && ntohs(udp->dest) == 443 &&
+                   ntohs(udp->len) == sizeof(struct udphdr) + datagramBytes &&
+                   std::memcmp(datagram, flight.data() + size_t(index) * datagramBytes, datagramBytes) == 0;
+          },
+          offload);
+      flights += 1;
+      flightFrames += sent.frames;
+      flightMatched += sent.matched;
+      if (sent.sent && sent.frames == flightDatagrams && sent.matched == flightDatagrams)
+      {
+        deliveredFlights += 1;
+      }
+      else
+      {
+        std::fprintf(stderr, "%s: upload flight iteration=%u l3=%u offload=%d sent=%d frames=%u matched=%u\n",
+                     label, iteration, unsigned(l3), int(offload), int(sent.sent), sent.frames, sent.matched);
+      }
+    }
+  }
+  const uint64_t droppedAfter = linkTxDropped("pwhnk0") + linkTxDropped("pwhnk1");
+  std::fprintf(stderr, "%s: upload flights=%u delivered=%u frames=%u matched=%u txDropped=%llu\n", label, flights,
+               deliveredFlights, flightFrames, flightMatched, (unsigned long long)(droppedAfter - droppedBefore));
+  expectNamed(deliveredFlights == flights, "quic_upload_every_flight_reaches_server_byte_exact_in_one_gre");
+  expectNamed(droppedAfter == droppedBefore, "quic_upload_netkit_tx_dropped_zero");
 }
 
 // declaredBehindPrefixOwner reproduces the live victor16h shape: a
@@ -4840,20 +4927,15 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
   closeAll();
 }
 
-// A sibling's host routing carries a packet for a single-machine host prefix
-// in plain IPv6-in-IPv6 to the prefix owner. The owner decapsulates it only
-// for a declared endpoint and then treats TCP and UDP alike: a wormhole it
-// serves through a container elsewhere goes on through its portal, with the
-// provenance header, straight to the serving machine. An undeclared public
-// destination stays refused for both transports.
-// A sibling's hosted-ingress packet reaches the prefix owner still marked as
-// encapsulated: veth forwarding keeps the sender's skb, and GRO marks merged
-// tunnel packets on a physical NIC. Decapsulation leaves that mark, so the
-// owner's portal relay must still add its own tunnel to the serving machine.
-static void exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(TestSuite& suite, uint8_t proto)
+// Below Linux 7.3 a decapsulated skb keeps its sender's tunnel state, so the
+// kernel refuses to add a second tunnel to it. The fixture chains a sibling's
+// hosted-ingress encapsulation, the owner's decapsulation and a would-be
+// portal relay in one run; the relay must fail at the kernel, which is why the
+// owner drops such a packet and senders encapsulate straight to the server.
+static void exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(TestSuite& suite, uint8_t proto)
 {
   char label[128] = {};
-  std::snprintf(label, sizeof(label), "switchboard_owner_portal_relay_reencapsulates_tunnelled_skb_%s",
+  std::snprintf(label, sizeof(label), "switchboard_kernel_refuses_reencapsulating_decapsulated_tunnel_%s",
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4873,9 +4955,6 @@ static void exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(TestSuite& suite,
 
   const uint8_t senderPublic[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 0, 0, 0x12, 0xab, 0x34, 0xcd, 0, 0, 0, 0, 0x0a};
   const uint8_t routable[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 0, 0, 0x12, 0xab, 0x34, 0xcd, 0, 0, 0, 0, 0x03};
-  const uint8_t ownerUnderlay[16] = {0xfd, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
-  const uint8_t serverUnderlay[16] = {0xfd, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c};
-  const uint8_t server[5] = {0x01, 0x00, 0x00, 0x0c, 0x07};
   std::vector<uint8_t> frame = makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 19'090, 64);
   std::vector<uint8_t> output(frame.size() + 256);
   LIBBPF_OPTS(bpf_test_run_opts, opts,
@@ -4883,40 +4962,46 @@ static void exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(TestSuite& suite,
               .data_size_in = static_cast<__u32>(frame.size()),
               .data_size_out = static_cast<__u32>(output.size()), .repeat = 1, );
   expectNamed(bpf_prog_test_run_opts(relay.prog_fd, &opts) == 0, "test_run_succeeds");
-  // 1 delivered; 10 sibling encapsulation, 11 owner decapsulation, 12 owner relay failed.
-  expectNamed(opts.retval == 1, "relays_after_sibling_tunnel_decapsulation");
-  if (opts.retval != 1)
+  // 1 relayed; 10 sibling encapsulation, 11 owner decapsulation, 12 owner relay refused.
+  expectNamed(opts.retval == 12, "refuses_the_relay_after_decapsulation");
+  if (opts.retval != 12)
   {
     std::fprintf(stderr, "%s stage=%u\n", label, opts.retval);
-    return;
   }
-
-  output.resize(opts.data_size_out);
-  const size_t provenanceOffset = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
-  const size_t innerOffset = provenanceOffset + sizeof(struct switchboard_wormhole_overlay_header);
-  expectNamed(output.size() == frame.size() + sizeof(struct ipv6hdr) + sizeof(struct switchboard_wormhole_overlay_header),
-              "adds_exactly_one_outer_header_and_provenance");
-  if (output.size() < innerOffset + sizeof(struct ipv6hdr))
-  {
-    return;
-  }
-  const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
-  const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(output.data() + provenanceOffset);
-  expectNamed(outer->nexthdr == IPPROTO_GRE && std::memcmp(outer->saddr.s6_addr, ownerUnderlay, 16) == 0 &&
-                  std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0,
-              "leaves_as_gre_from_owner_to_serving_machine");
-  expectNamed(switchboardWormholeOverlayHeaderValid(provenance) && std::memcmp(provenance->container, server, sizeof(server)) == 0,
-              "carries_serving_container_provenance");
-  expectNamed(std::memcmp(output.data() + innerOffset,
-                          frame.data() + sizeof(struct ethhdr),
-                          frame.size() - sizeof(struct ethhdr)) == 0,
-              "keeps_original_packet_unchanged");
 }
 
-static void exerciseHostedIngressOwnerRelaysThroughPortal(TestSuite& suite, uint8_t proto)
+static uint64_t sumPerCPUCounter(BPFProgram& program, StringType auto&& mapName, bool& found)
+{
+  uint64_t total = 0;
+  found = false;
+  const int cpus = libbpf_num_possible_cpus();
+  if (cpus <= 0)
+  {
+    return 0;
+  }
+  std::vector<uint64_t> values(size_t(cpus), 0);
+  uint32_t zero = 0;
+  program.openMap(mapName, [&](int mapFD) -> void {
+    found = mapFD >= 0 && bpf_map_lookup_elem(mapFD, &zero, values.data()) == 0;
+  });
+  for (uint64_t value : values)
+  {
+    total += value;
+  }
+  return total;
+}
+
+// A sibling's host routing carries a packet for a single-machine host prefix
+// in plain IPv6-in-IPv6 to the prefix owner. The owner decapsulates it only
+// for a declared endpoint. A wormhole served by another machine is never
+// relayed from there: the decapsulated skb keeps the sibling's tunnel state,
+// so the owner drops it and counts it. Senders resolve the portal themselves.
+// The same flow reaching the owner plain, as public ingress does, still goes
+// on once, as GRE with the provenance header, straight to the serving machine.
+static void exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(TestSuite& suite, uint8_t proto)
 {
   char label[128] = {};
-  std::snprintf(label, sizeof(label), "switchboard_hosted_ingress_owner_relays_portal_%s",
+  std::snprintf(label, sizeof(label), "switchboard_hosted_ingress_owner_refuses_tunnelled_relay_%s",
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -5012,8 +5097,16 @@ static void exerciseHostedIngressOwnerRelaysThroughPortal(TestSuite& suite, uint
   };
 
   std::vector<uint8_t> output = {};
-  std::vector<uint8_t> relayed = overlay(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 443));
-  expectNamed(run(relayed, output) == TC_ACT_REDIRECT, "owner_decapsulates_and_forwards_portal_flow");
+  bool counted = false;
+  const uint64_t droppedBefore = sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted);
+  const std::vector<uint8_t> publicPacket = makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 443);
+  expectNamed(run(overlay(publicPacket), output) == TC_ACT_SHOT, "owner_drops_decapsulated_packet_for_remote_wormhole");
+  const uint64_t droppedAfter = sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted);
+  expectNamed(counted && droppedAfter == droppedBefore + 1, "owner_counts_the_refused_relay");
+
+  // Public ingress that reaches the owner plain keeps exactly one
+  // encapsulation, from the owner straight to the serving machine.
+  expectNamed(run(publicPacket, output) == TC_ACT_REDIRECT, "owner_forwards_plain_portal_flow");
   const size_t provenanceOffset = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
   const size_t innerOffset = provenanceOffset + sizeof(struct switchboard_wormhole_overlay_header);
   const struct ipv6hdr *outer = output.size() >= innerOffset + sizeof(struct ipv6hdr)
@@ -5022,25 +5115,828 @@ static void exerciseHostedIngressOwnerRelaysThroughPortal(TestSuite& suite, uint
   const struct switchboard_wormhole_overlay_header *provenance =
       outer != nullptr ? reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(output.data() + provenanceOffset)
                        : nullptr;
-  const struct ipv6hdr *inner = outer != nullptr ? reinterpret_cast<const struct ipv6hdr *>(output.data() + innerOffset) : nullptr;
-  expectNamed(outer != nullptr && outer->nexthdr == IPPROTO_GRE &&
+  expectNamed(outer != nullptr && output.size() == publicPacket.size() + sizeof(struct ipv6hdr) +
+                                                       sizeof(struct switchboard_wormhole_overlay_header) &&
+                  outer->nexthdr == IPPROTO_GRE &&
                   std::memcmp(outer->saddr.s6_addr, ownerUnderlay, 16) == 0 &&
                   std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0,
-              "portal_flow_leaves_as_gre_to_serving_machine");
+              "plain_portal_flow_leaves_once_as_gre_to_serving_machine");
   expectNamed(provenance != nullptr && switchboardWormholeOverlayHeaderValid(provenance) &&
-                  std::memcmp(provenance->container, server, sizeof(server)) == 0,
-              "portal_flow_carries_selected_server_provenance");
-  expectNamed(inner != nullptr && inner->nexthdr == proto &&
-                  std::memcmp(inner->saddr.s6_addr, senderPublic, 16) == 0 &&
-                  std::memcmp(inner->daddr.s6_addr, routable, 16) == 0,
-              "portal_flow_keeps_inner_public_tuple");
+                  std::memcmp(provenance->container, server, sizeof(server)) == 0 &&
+                  std::memcmp(output.data() + innerOffset, publicPacket.data() + sizeof(struct ethhdr),
+                              publicPacket.size() - sizeof(struct ethhdr)) == 0,
+              "plain_portal_flow_carries_server_provenance_and_unchanged_packet");
+  expectNamed(sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted) == droppedAfter, "plain_portal_flow_is_not_counted");
 
   // Public-to-public transit to no declared endpoint stays refused for both
   // transports: the owner never hands it to its host stack.
   std::vector<uint8_t> undeclared = overlay(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 179));
   expectNamed(run(undeclared, output) == TC_ACT_SHOT, "owner_refuses_undeclared_public_transit");
 
+  // A machine that is not the prefix owner, such as the one a delegated public
+  // relay's site router hands the slice to, receives public traffic plain. It
+  // resolves the portal itself and sends the packet once, straight to the
+  // serving machine; only a destination without a portal takes the hosted-
+  // ingress route to the owner.
+  const uint8_t otherOwner[4] = {0x01, 0x07, 0x7c, 0x2e};
+  uint8_t otherOwnerUnderlay[16] = {};
+  parseIPv6Bytes("fd00:10::e", otherOwnerUnderlay);
+  switchboard_overlay_machine_route toOtherOwner = toServer;
+  std::memcpy(toOtherOwner.next_hop6, otherOwnerUnderlay, sizeof(toOtherOwner.next_hop6));
+  const uint32_t otherOwnerIdentity = switchboardMakeOverlayMachineIdentity(otherOwner[0],
+      (uint32_t(otherOwner[1]) << 16) | (uint32_t(otherOwner[2]) << 8) | uint32_t(otherOwner[3]));
+  switchboard_overlay_prefix6_key hostedKey = {};
+  hostedKey.prefixlen = 128;
+  std::memcpy(hostedKey.addr, routable, sizeof(hostedKey.addr));
+  switchboard_overlay_hosted_ingress_route6 hosted = {};
+  hosted.machine_fragment = otherOwnerIdentity;
+  expectNamed(updateProgramMapElement(owner, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(otherOwnerIdentity), toOtherOwner) &&
+                  updateProgramMapElement(owner, "ovl_host6"_ctv, hostedKey, hosted),
+              "installs_hosted_ingress_route_to_another_owner");
+  outer = nullptr;
+  if (run(publicPacket, output) == TC_ACT_REDIRECT && output.size() >= innerOffset + sizeof(struct ipv6hdr))
+  {
+    outer = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
+  }
+  expectNamed(outer != nullptr && outer->nexthdr == IPPROTO_GRE && std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0,
+              "non_owner_sends_plain_public_wormhole_flow_straight_to_server");
+  outer = nullptr;
+  const std::vector<uint8_t> noPortal = makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 80);
+  if (run(noPortal, output) == TC_ACT_REDIRECT && output.size() == noPortal.size() + sizeof(struct ipv6hdr))
+  {
+    outer = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
+  }
+  expectNamed(outer != nullptr && outer->nexthdr == IPPROTO_IPV6 && std::memcmp(outer->daddr.s6_addr, otherOwnerUnderlay, 16) == 0,
+              "non_owner_routes_non_portal_destination_to_prefix_owner");
+
   owner.close();
+}
+
+// A machine's own sockets reach a wormhole the way container clients do. Its
+// host egress resolves the portal and sends the unchanged packet once, as GRE
+// with the serving container's provenance, straight to the serving machine,
+// never through the address's prefix owner. A wormhole this machine serves
+// is handed to host ingress for local delivery, a portal that cannot be
+// resolved drops, and a hosted-ingress destination with no portal keeps its
+// route to the prefix owner.
+static void exerciseHostEgressEncapsulatesWormholeOnce(TestSuite& suite, uint8_t proto)
+{
+  char label[128] = {};
+  std::snprintf(label, sizeof(label), "switchboard_host_egress_encapsulates_wormhole_once_%s",
+                proto == IPPROTO_TCP ? "tcp" : "udp");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  String hostPath = {};
+  hostPath.assign(PRODIGY_TEST_BINARY_DIR);
+  hostPath.append("/host.egress.router.ebpf.o"_ctv);
+  BPFProgram sender = {};
+  expectNamed(sender.load(hostPath, "host_egress"_ctv), "loads_sender_host_egress");
+  if (sender.prog_fd < 0)
+  {
+    return;
+  }
+
+  const uint8_t senderMachine[4] = {0x01, 0x07, 0x7c, 0x04};
+  const uint8_t ownerMachine[4] = {0x01, 0x07, 0x7c, 0x1d};
+  const uint8_t server[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  const uint8_t localServer[5] = {0x01, 0x07, 0x7c, 0x04, 0x09};
+  local_container_subnet6 senderSubnet = {};
+  senderSubnet.dpfx = senderMachine[0];
+  std::memcpy(senderSubnet.mpfx, senderMachine + 1, sizeof(senderSubnet.mpfx));
+  sender.setArrayElement("lc_subnet"_ctv, 0, senderSubnet);
+
+  uint8_t senderUnderlay[16] = {};
+  uint8_t ownerUnderlay[16] = {};
+  uint8_t serverUnderlay[16] = {};
+  uint8_t routable[16] = {};
+  uint8_t senderPublic[16] = {};
+  parseIPv6Bytes("fd00:10::4", senderUnderlay);
+  parseIPv6Bytes("fd00:10::c", ownerUnderlay);
+  parseIPv6Bytes("fd00:10::1", serverUnderlay);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::3", routable);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::b", senderPublic);
+
+  auto machineRoute = [&](const uint8_t nextHop[16]) -> switchboard_overlay_machine_route {
+    switchboard_overlay_machine_route route = {};
+    route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+    route.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+    std::memcpy(route.source6, senderUnderlay, sizeof(route.source6));
+    std::memcpy(route.next_hop6, nextHop, sizeof(route.next_hop6));
+    return route;
+  };
+  const uint32_t serverIdentity = switchboardMakeOverlayMachineIdentity(server[0],
+      (uint32_t(server[1]) << 16) | (uint32_t(server[2]) << 8) | uint32_t(server[3]));
+  const uint32_t ownerIdentity = switchboardMakeOverlayMachineIdentity(ownerMachine[0],
+      (uint32_t(ownerMachine[1]) << 16) | (uint32_t(ownerMachine[2]) << 8) | uint32_t(ownerMachine[3]));
+  // The routable's prefix owner is a third machine; hosted ingress names it.
+  switchboard_overlay_prefix6_key hostedKey = {};
+  hostedKey.prefixlen = 128;
+  std::memcpy(hostedKey.addr, routable, sizeof(hostedKey.addr));
+  switchboard_overlay_hosted_ingress_route6 hosted = {};
+  hosted.machine_fragment = ownerIdentity;
+  expectNamed(updateProgramMapElement(sender, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(serverIdentity), machineRoute(serverUnderlay)) &&
+                  updateProgramMapElement(sender, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(ownerIdentity), machineRoute(ownerUnderlay)) &&
+                  updateProgramMapElement(sender, "ovl_host6"_ctv, hostedKey, hosted),
+              "installs_machine_routes_and_hosted_ingress_owner");
+
+  auto installPortal = [&](uint16_t port, uint32_t slot, const uint8_t container[5]) -> bool {
+    portal_definition portal = {};
+    std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
+    portal.port = htons(port);
+    portal.proto = proto;
+    portal_meta meta = {};
+    meta.slot = slot;
+    switchboard_wormhole_target_key target = {};
+    target.slot = slot;
+    std::memcpy(target.container, container, sizeof(target.container));
+    __be16 targetPort = htons(8443);
+    return updateProgramMapElement(sender, "ext_portals"_ctv, portal, meta) &&
+           (container == nullptr || (installSingleContainerPortalRing(sender, slot, container) &&
+                                     updateProgramMapElement(sender, "wh_targets"_ctv, target, targetPort)));
+  };
+  expectNamed(installPortal(443, 70u, server) && installPortal(444, 71u, localServer),
+              "installs_remote_and_local_portals");
+  {
+    // A portal whose ring has no member: nothing can be selected.
+    portal_definition empty = {};
+    std::memcpy(empty.addr6, routable, sizeof(empty.addr6));
+    empty.port = htons(445);
+    empty.proto = proto;
+    portal_meta emptyMeta = {};
+    emptyMeta.slot = 72u;
+    expectNamed(updateProgramMapElement(sender, "ext_portals"_ctv, empty, emptyMeta), "installs_unresolvable_portal");
+  }
+
+  auto run = [&](const std::vector<uint8_t>& frame, std::vector<uint8_t>& output) -> uint32_t {
+    output.resize(frame.size() + 128u);
+    struct __sk_buff context = {};
+    context.ifindex = 1;
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+                .data_in = frame.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(output.size()),
+                .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+    if (bpf_prog_test_run_opts(sender.prog_fd, &opts) != 0)
+    {
+      return UINT32_MAX;
+    }
+    output.resize(opts.data_size_out);
+    return opts.retval;
+  };
+
+  std::vector<uint8_t> output = {};
+  const std::vector<uint8_t> request = makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 443, 32);
+  expectNamed(run(request, output) == TC_ACT_OK, "remote_wormhole_leaves_from_host_egress");
+  const size_t provenanceOffset = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+  const size_t innerOffset = provenanceOffset + sizeof(struct switchboard_wormhole_overlay_header);
+  const struct ipv6hdr *outer = output.size() >= innerOffset + sizeof(struct ipv6hdr)
+                                    ? reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr))
+                                    : nullptr;
+  const auto *provenance = outer != nullptr
+                               ? reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(output.data() + provenanceOffset)
+                               : nullptr;
+  expectNamed(outer != nullptr &&
+                  output.size() == request.size() + sizeof(struct ipv6hdr) + sizeof(struct switchboard_wormhole_overlay_header) &&
+                  outer->nexthdr == IPPROTO_GRE && std::memcmp(outer->saddr.s6_addr, senderUnderlay, 16) == 0 &&
+                  std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0,
+              "remote_wormhole_is_encapsulated_once_straight_to_serving_machine");
+  expectNamed(provenance != nullptr && switchboardWormholeOverlayHeaderValid(provenance) &&
+                  std::memcmp(provenance->container, server, sizeof(server)) == 0,
+              "remote_wormhole_carries_serving_container_provenance");
+  expectNamed(outer != nullptr && std::memcmp(output.data() + innerOffset, request.data() + sizeof(struct ethhdr),
+                                              request.size() - sizeof(struct ethhdr)) == 0,
+              "remote_wormhole_keeps_original_packet_unchanged");
+
+  expectNamed(run(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 444, 32), output) == TC_ACT_REDIRECT,
+              "local_wormhole_is_handed_to_host_ingress");
+  expectNamed(run(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 445, 32), output) == TC_ACT_SHOT,
+              "unresolvable_portal_drops");
+
+  // No portal: the hosted-ingress route still carries it to the prefix owner.
+  const std::vector<uint8_t> plain = makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 80, 32);
+  const struct ipv6hdr *hostedOuter = nullptr;
+  if (run(plain, output) == TC_ACT_OK && output.size() == plain.size() + sizeof(struct ipv6hdr))
+  {
+    hostedOuter = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
+  }
+  expectNamed(hostedOuter != nullptr && hostedOuter->nexthdr == IPPROTO_IPV6 &&
+                  std::memcmp(hostedOuter->daddr.s6_addr, ownerUnderlay, 16) == 0,
+              "non_portal_destination_keeps_hosted_ingress_route_to_owner");
+
+  sender.close();
+}
+
+// The kernel's tunnel state for one skb, as overlay_relay_reencap_fixture's
+// relay_gso_obs reads it (struct relay_gso_observation there).
+struct RelayTunnelState
+{
+  uint32_t encapsulation;
+  uint32_t gsoType;
+  int32_t macToNetwork;
+  int32_t networkToTransport;
+  int32_t transportToInnerMac;
+  int32_t innerMacToInnerNetwork;
+};
+struct RelayGSOObservation
+{
+  uint32_t superPackets;
+  uint32_t gsoSize;
+  uint32_t len;
+  RelayTunnelState state;
+};
+// include/linux/skbuff.h
+static constexpr uint32_t relaySKBGSOTCPv6 = 1u << 4;
+static constexpr uint32_t relaySKBGSOGRE = 1u << 6;
+static constexpr uint32_t relaySKBGSOTunnelMask = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
+
+// Packets the kernel refuses to segment are counted as transmit drops.
+static uint64_t linkTxDropped(const char *name)
+{
+  uint64_t dropped = UINT64_MAX;
+  struct ifaddrs *links = nullptr;
+  if (getifaddrs(&links) != 0)
+  {
+    return UINT64_MAX;
+  }
+  for (struct ifaddrs *link = links; link != nullptr; link = link->ifa_next)
+  {
+    if (link->ifa_addr != nullptr && link->ifa_addr->sa_family == AF_PACKET && link->ifa_data != nullptr &&
+        std::strcmp(link->ifa_name, name) == 0)
+    {
+      dropped = static_cast<const struct rtnl_link_stats *>(link->ifa_data)->tx_dropped;
+    }
+  }
+  freeifaddrs(links);
+  return dropped;
+}
+
+// What arrived as wormhole GRE segments on a capture link.
+struct WormholeSegmentCapture
+{
+  uint32_t dataSegments = 0;
+  uint32_t foreignFrames = 0;
+  bool allTunnels = true;
+  bool allChecksums = true;
+  bool allFit = true;
+  bool everyByte = false;
+};
+
+static WormholeSegmentCapture captureWormholeSegments(int capture,
+                                                      const uint8_t outerSource[16],
+                                                      const uint8_t outerDestination[16],
+                                                      const uint8_t server[5],
+                                                      const uint8_t innerSource[16],
+                                                      const uint8_t innerDestination[16],
+                                                      uint32_t firstSeq,
+                                                      uint32_t segmentCount,
+                                                      uint16_t segmentPayload,
+                                                      uint8_t (*payloadByte)(uint32_t))
+{
+  WormholeSegmentCapture result = {};
+  std::vector<uint8_t> received(uint64_t(segmentCount) * segmentPayload, 0);
+  // Byte coverage, not segment slots: a stack may cut the stream at a size
+  // other than segmentPayload (its own MSS, TCP options).
+  std::vector<bool> filled(received.size(), false);
+  std::vector<uint8_t> buffer(65'536);
+  for (;;)
+  {
+    struct pollfd ready = {.fd = capture, .events = POLLIN, .revents = 0};
+    if (poll(&ready, 1, 500) <= 0)
+    {
+      break;
+    }
+    struct sockaddr_ll from = {};
+    socklen_t fromLength = sizeof(from);
+    ssize_t bytes = recvfrom(capture, buffer.data(), buffer.size(), 0, reinterpret_cast<struct sockaddr *>(&from), &fromLength);
+    if (bytes <= 0 || from.sll_pkttype == PACKET_OUTGOING)
+    {
+      continue;
+    }
+    const struct ethhdr *eth = reinterpret_cast<const struct ethhdr *>(buffer.data());
+    const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(eth + 1);
+    const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
+    const struct ipv6hdr *inner = reinterpret_cast<const struct ipv6hdr *>(provenance + 1);
+    const struct tcphdr *tcp = reinterpret_cast<const struct tcphdr *>(inner + 1);
+    const size_t headerBytes = sizeof(*eth) + sizeof(*outer) + sizeof(*provenance) + sizeof(*inner) + sizeof(*tcp);
+    if (size_t(bytes) < headerBytes || eth->h_proto != htons(ETH_P_IPV6) || outer->nexthdr != IPPROTO_GRE)
+    {
+      result.foreignFrames += 1;
+      continue;
+    }
+    if (std::memcmp(outer->saddr.s6_addr, outerSource, 16) != 0 || std::memcmp(outer->daddr.s6_addr, outerDestination, 16) != 0 ||
+        switchboardWormholeOverlayHeaderValid(provenance) == false ||
+        std::memcmp(provenance->container, server, 5) != 0 || inner->nexthdr != IPPROTO_TCP ||
+        std::memcmp(inner->saddr.s6_addr, innerSource, 16) != 0 || std::memcmp(inner->daddr.s6_addr, innerDestination, 16) != 0 ||
+        ntohs(outer->payload_len) != size_t(bytes) - sizeof(*eth) - sizeof(*outer) ||
+        ntohs(inner->payload_len) != size_t(bytes) - sizeof(*eth) - sizeof(*outer) - sizeof(*provenance) - sizeof(*inner))
+    {
+      result.allTunnels = false;
+      continue;
+    }
+    const size_t l4Bytes = ntohs(inner->payload_len);
+    const size_t payloadBytes = l4Bytes - size_t(tcp->doff) * 4u;
+    if (payloadBytes == 0)
+    {
+      continue;
+    }
+    result.dataSegments += 1;
+    result.allFit = result.allFit && sizeof(*inner) + l4Bytes <= WORMHOLE_PUBLIC_INGRESS_L3_MTU;
+    std::vector<uint8_t> l4(reinterpret_cast<const uint8_t *>(tcp), reinterpret_cast<const uint8_t *>(tcp) + l4Bytes);
+    const uint16_t carried = reinterpret_cast<struct tcphdr *>(l4.data())->check;
+    reinterpret_cast<struct tcphdr *>(l4.data())->check = 0;
+    result.allChecksums = result.allChecksums &&
+                          carried == htons(checksumIPv6Transport(inner->saddr.s6_addr, inner->daddr.s6_addr, IPPROTO_TCP, l4.data(), l4Bytes));
+    const uint32_t offset = ntohl(tcp->seq) - firstSeq;
+    if (uint64_t(offset) + payloadBytes > received.size())
+    {
+      result.allTunnels = false;
+      continue;
+    }
+    std::memcpy(received.data() + offset, reinterpret_cast<const uint8_t *>(tcp) + size_t(tcp->doff) * 4u, payloadBytes);
+    std::fill(filled.begin() + offset, filled.begin() + offset + payloadBytes, true);
+  }
+
+  result.everyByte = true;
+  for (uint32_t offset = 0; offset < received.size(); ++offset)
+  {
+    result.everyByte = result.everyByte && received[offset] == payloadByte(offset);
+  }
+  for (bool segment : filled)
+  {
+    result.everyByte = result.everyByte && segment;
+  }
+  return result;
+}
+
+static uint8_t relayPayloadByte(uint32_t offset)
+{
+  return uint8_t((offset * 131u) ^ (offset >> 8));
+}
+
+// Public TCP reaches a prefix owner as a run of wire packets that GRO on the
+// owner's link merges into one super-packet before host ingress sees it. When
+// they arrive plain (public ingress), the owner resolves the portal and sends
+// the whole super-packet once, as a GRE wormhole tunnel, to the serving
+// machine; the kernel's software segmenter then cuts it from the GSO type and
+// inner offsets that single encapsulation recorded, and every segment arrives
+// byte-exact. When they arrive tunnelled from a sibling (IPv6-in-IPv6 hosted
+// ingress), the owner decapsulates the super-packet and must not relay it: the
+// skb keeps the sibling's tunnel state below Linux 7.3, so a relay would hand
+// the segmenter TCPv6 over IPXIP6 with GRE inner offsets. It is dropped and
+// counted instead, and nothing reaches segmentation. The production host
+// ingress program runs on pwhrly1, whose GRO merges the burst; the relayed
+// output leaves pwhrly1 through a single-segment GSO budget with transmit
+// checksumming off, so the kernel segments and checksums it in software.
+static void exerciseOwnerRelayGROSuperPacket(TestSuite& suite, bool tunnelled)
+{
+  const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
+  if (isolated == nullptr || std::strcmp(isolated, "1") != 0)
+  {
+    std::printf("SKIP: owner relay GRO segmentation needs the isolated whitehole wrapper\n");
+    return;
+  }
+  char label[128] = {};
+  std::snprintf(label, sizeof(label), "switchboard_owner_relay_gro_%s", tunnelled ? "tunnelled_refused" : "plain_once");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  const unsigned senderIfindex = if_nametoindex("pwhrly0");
+  const unsigned ownerIfindex = if_nametoindex("pwhrly1");
+  if (!suite.require(senderIfindex != 0 && ownerIfindex != 0, "switchboard_owner_relay_gro_links_exist"))
+  {
+    return;
+  }
+
+  String hostPath = {};
+  hostPath.assign(PRODIGY_TEST_BINARY_DIR);
+  hostPath.append("/host.ingress.router.ebpf.o"_ctv);
+  BPFProgram owner = {};
+  String fixturePath = {};
+  fixturePath.assign(PRODIGY_TEST_BINARY_DIR);
+  fixturePath.append("/test-fixtures/overlay_relay_reencap_fixture.ebpf.o"_ctv);
+  BPFProgram observer = {};
+  BPFProgram arrival = {};
+  if (!suite.require(owner.load(hostPath, "host_ingress"_ctv) && owner.prog_fd >= 0 &&
+                         observer.load(fixturePath, "relay_gso_obs"_ctv) && observer.prog_fd >= 0 &&
+                         arrival.load(fixturePath, "relay_gso_obs"_ctv) && arrival.prog_fd >= 0,
+                     "switchboard_owner_relay_gro_loads_programs"))
+  {
+    return;
+  }
+
+  const uint8_t ownerMachine[4] = {0x01, 0x07, 0x7c, 0x1d};
+  const uint8_t server[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  local_container_subnet6 ownerSubnet = {};
+  ownerSubnet.dpfx = ownerMachine[0];
+  std::memcpy(ownerSubnet.mpfx, ownerMachine + 1, sizeof(ownerSubnet.mpfx));
+  owner.setArrayElement("lc_subnet"_ctv, 0, ownerSubnet);
+
+  uint8_t senderUnderlay[16] = {};
+  uint8_t ownerUnderlay[16] = {};
+  uint8_t serverUnderlay[16] = {};
+  uint8_t routable[16] = {};
+  uint8_t senderPublic[16] = {};
+  parseIPv6Bytes("fd00:10::4", senderUnderlay);
+  parseIPv6Bytes("fd00:10::c", ownerUnderlay);
+  parseIPv6Bytes("fd00:10::1", serverUnderlay);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::3", routable);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::b", senderPublic);
+
+  switchboard_overlay_machine_route toServer = {};
+  toServer.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  toServer.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+  std::memcpy(toServer.source6, ownerUnderlay, sizeof(toServer.source6));
+  std::memcpy(toServer.next_hop6, serverUnderlay, sizeof(toServer.next_hop6));
+  const uint32_t serverIdentity = switchboardMakeOverlayMachineIdentity(server[0],
+      (uint32_t(server[1]) << 16) | (uint32_t(server[2]) << 8) | uint32_t(server[3]));
+  portal_definition portal = {};
+  std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
+  portal.port = htons(443);
+  portal.proto = IPPROTO_TCP;
+  portal_meta meta = {};
+  meta.slot = 66u;
+  switchboard_wormhole_target_key target = {};
+  target.slot = meta.slot;
+  std::memcpy(target.container, server, sizeof(target.container));
+  __be16 targetPort = htons(8443);
+  if (!suite.require(updateProgramMapElement(owner, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(serverIdentity), toServer) &&
+                         installOverlayIngressPeerIPv6(owner, senderUnderlay, ownerUnderlay) &&
+                         updateProgramMapElement(owner, "ext_portals"_ctv, portal, meta) &&
+                         installSingleContainerPortalRing(owner, meta.slot, server) &&
+                         updateProgramMapElement(owner, "wh_targets"_ctv, target, targetPort),
+                     "switchboard_owner_relay_gro_installs_owner_portal"))
+  {
+    return;
+  }
+
+  // A second observer ahead of host_ingress records what GRO handed the owner.
+  LIBBPF_OPTS(bpf_prog_attach_opts, beforeOwner, .flags = BPF_F_BEFORE);
+  if (!suite.require(bpf_prog_attach_opts(owner.prog_fd, int(ownerIfindex), BPF_TCX_INGRESS, nullptr) == 0 &&
+                         bpf_prog_attach_opts(arrival.prog_fd, int(ownerIfindex), BPF_TCX_INGRESS, &beforeOwner) == 0 &&
+                         bpf_prog_attach_opts(observer.prog_fd, int(ownerIfindex), BPF_TCX_EGRESS, nullptr) == 0,
+                     "switchboard_owner_relay_gro_attaches_tcx"))
+  {
+    (void)bpf_prog_detach_opts(owner.prog_fd, int(ownerIfindex), BPF_TCX_INGRESS, nullptr);
+    (void)bpf_prog_detach_opts(arrival.prog_fd, int(ownerIfindex), BPF_TCX_INGRESS, nullptr);
+    return;
+  }
+
+  const uint64_t txDroppedBefore = linkTxDropped("pwhrly1");
+  bool counted = false;
+  const uint64_t refusedBefore = sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted);
+
+  int sender = socket(AF_PACKET, SOCK_RAW, 0);
+  int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+  struct sockaddr_ll senderAddress = {};
+  senderAddress.sll_family = AF_PACKET;
+  senderAddress.sll_ifindex = int(senderIfindex);
+  senderAddress.sll_protocol = htons(ETH_P_ALL);
+  bool sockets = sender >= 0 && capture >= 0 &&
+                 bind(capture, reinterpret_cast<struct sockaddr *>(&senderAddress), sizeof(senderAddress)) == 0;
+  uint8_t ownerMAC[ETH_ALEN] = {};
+  struct ifreq request = {};
+  std::snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", "pwhrly1");
+  sockets = sockets && ioctl(capture, SIOCGIFHWADDR, &request) == 0;
+  std::memcpy(ownerMAC, request.ifr_hwaddr.sa_data, sizeof(ownerMAC));
+
+  // 40 + 20 + 1388 = 1448: every inner packet exactly fills the public budget.
+  const uint32_t segmentCount = 16;
+  const uint16_t segmentPayload = 1'388;
+  const uint32_t firstSeq = tunnelled ? 7'000 : 9'000;
+
+  if (suite.require(sockets, "switchboard_owner_relay_gro_opens_packet_sockets"))
+  {
+    // Send the burst back to back so GRO holds and merges it; pwhrly1's flush
+    // timeout keeps the merge open across NAPI polls.
+    const size_t outerBytes = tunnelled ? sizeof(struct ipv6hdr) : 0;
+    for (uint32_t index = 0; index < segmentCount; ++index)
+    {
+      const size_t innerBytes = sizeof(struct ipv6hdr) + sizeof(struct tcphdr) + segmentPayload;
+      std::vector<uint8_t> frame(sizeof(struct ethhdr) + outerBytes + innerBytes, 0);
+      struct ethhdr *eth = reinterpret_cast<struct ethhdr *>(frame.data());
+      std::memcpy(eth->h_dest, ownerMAC, sizeof(ownerMAC));
+      eth->h_source[0] = 0x02;
+      eth->h_source[5] = 0x04;
+      eth->h_proto = htons(ETH_P_IPV6);
+      if (tunnelled)
+      {
+        struct ipv6hdr *outer = reinterpret_cast<struct ipv6hdr *>(eth + 1);
+        outer->version = 6;
+        outer->nexthdr = IPPROTO_IPV6;
+        outer->hop_limit = 64;
+        outer->payload_len = htons(uint16_t(innerBytes));
+        std::memcpy(outer->saddr.s6_addr, senderUnderlay, 16);
+        std::memcpy(outer->daddr.s6_addr, ownerUnderlay, 16);
+      }
+      struct ipv6hdr *inner = reinterpret_cast<struct ipv6hdr *>(frame.data() + sizeof(struct ethhdr) + outerBytes);
+      inner->version = 6;
+      inner->nexthdr = IPPROTO_TCP;
+      inner->hop_limit = 64;
+      inner->payload_len = htons(uint16_t(sizeof(struct tcphdr) + segmentPayload));
+      std::memcpy(inner->saddr.s6_addr, senderPublic, 16);
+      std::memcpy(inner->daddr.s6_addr, routable, 16);
+      struct tcphdr *tcp = reinterpret_cast<struct tcphdr *>(inner + 1);
+      tcp->source = htons(tunnelled ? 49'400 : 49'401);
+      tcp->dest = htons(443);
+      tcp->seq = htonl(firstSeq + index * segmentPayload);
+      tcp->ack_seq = htonl(1);
+      tcp->doff = 5;
+      tcp->ack = 1;
+      tcp->window = htons(1'024);
+      uint8_t *payload = reinterpret_cast<uint8_t *>(tcp + 1);
+      for (uint32_t byte = 0; byte < segmentPayload; ++byte)
+      {
+        payload[byte] = relayPayloadByte(index * segmentPayload + byte);
+      }
+      tcp->check = htons(checksumIPv6Transport(inner->saddr.s6_addr, inner->daddr.s6_addr, IPPROTO_TCP, tcp, sizeof(*tcp) + segmentPayload));
+      if (sendto(sender, frame.data(), frame.size(), 0, reinterpret_cast<struct sockaddr *>(&senderAddress),
+                 sizeof(senderAddress)) != ssize_t(frame.size()))
+      {
+        sockets = false;
+      }
+    }
+    expectNamed(sockets, "sends_burst");
+
+    const WormholeSegmentCapture seenOnWire = captureWormholeSegments(capture, ownerUnderlay, serverUnderlay, server, senderPublic,
+                                                                      routable, firstSeq, segmentCount, segmentPayload,
+                                                                      relayPayloadByte);
+    RelayGSOObservation seen = {};
+    const bool observed = lookupProgramMapElement(observer, "relay_gso_seen"_ctv, uint32_t(0), seen);
+    RelayGSOObservation arrived = {};
+    (void)lookupProgramMapElement(arrival, "relay_gso_seen"_ctv, uint32_t(0), arrived);
+    const uint64_t txDropped = linkTxDropped("pwhrly1") - txDroppedBefore;
+    const uint64_t refused = sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted) - refusedBefore;
+    std::fprintf(stderr,
+                 "%s: arrivedSuperPackets=%u arrivedGsoSize=%u dataSegments=%u/%u foreign=%u everyByte=%d txDropped=%llu refused=%llu relayedSuperPackets=%u gsoSize=%u "
+                 "len=%u gsoType=%#x encapsulation=%u mac->net=%d net->transport=%d transport->innerMac=%d innerMac->innerNet=%d\n",
+                 label, arrived.superPackets, arrived.gsoSize, seenOnWire.dataSegments, segmentCount, seenOnWire.foreignFrames,
+                 int(seenOnWire.everyByte), (unsigned long long)txDropped, (unsigned long long)refused, seen.superPackets, seen.gsoSize, seen.len,
+                 seen.state.gsoType, seen.state.encapsulation, seen.state.macToNetwork, seen.state.networkToTransport,
+                 seen.state.transportToInnerMac, seen.state.innerMacToInnerNetwork);
+
+    expectNamed(txDropped == 0, "drops_nothing_at_segmentation");
+    // GRO really merged the burst before host ingress ran.
+    expectNamed(arrived.superPackets >= 1 && arrived.gsoSize == segmentPayload, "gro_merges_burst_before_host_ingress");
+    if (tunnelled)
+    {
+      // GRO merged the tunnelled burst; the owner refused it rather than
+      // relaying, so nothing left pwhrly1 and nothing was cut.
+      expectNamed(counted && refused >= 1, "owner_counts_refused_super_packet");
+      expectNamed(observed && seen.superPackets == 0, "owner_relays_no_super_packet");
+      expectNamed(seenOnWire.dataSegments == 0 && seenOnWire.foreignFrames == 0, "nothing_leaves_for_the_server");
+    }
+    else
+    {
+      // GRO really merged the burst, so the relay handled a super-packet.
+      expectNamed(observed && seen.superPackets >= 1 && seen.gsoSize == segmentPayload &&
+                      seen.len > sizeof(struct ethhdr) + WORMHOLE_PUBLIC_INGRESS_L3_MTU + sizeof(struct ipv6hdr) +
+                                     sizeof(struct switchboard_wormhole_overlay_header),
+                  "relays_merged_super_packet");
+      // What a TSO NIC and the software segmenter read: a TCPv6-in-GRE tunnel.
+      expectNamed((seen.state.gsoType & relaySKBGSOTCPv6) != 0 && (seen.state.gsoType & relaySKBGSOTunnelMask) == relaySKBGSOGRE,
+                  "super_packet_gso_type_is_gre_only");
+      expectNamed(seen.state.encapsulation == 1 && seen.state.macToNetwork == int32_t(sizeof(struct ethhdr)) &&
+                      seen.state.networkToTransport == int32_t(sizeof(struct ipv6hdr)) &&
+                      seen.state.transportToInnerMac == int32_t(sizeof(struct switchboard_wormhole_overlay_header)) &&
+                      seen.state.innerMacToInnerNetwork == 0,
+                  "super_packet_offsets_describe_gre_tunnel");
+      expectNamed(counted && refused == 0, "plain_relay_is_not_refused");
+      expectNamed(seenOnWire.dataSegments == segmentCount, "delivers_every_segment");
+      expectNamed(seenOnWire.allTunnels && seenOnWire.foreignFrames == 0, "segments_are_valid_wormhole_tunnels");
+      expectNamed(seenOnWire.allFit, "segments_fit_public_budget");
+      expectNamed(seenOnWire.allChecksums, "segments_carry_valid_tcp_checksums");
+      expectNamed(seenOnWire.everyByte, "delivers_payload_byte_exact");
+    }
+  }
+
+  if (sender >= 0) close(sender);
+  if (capture >= 0) close(capture);
+  (void)bpf_prog_detach_opts(observer.prog_fd, int(ownerIfindex), BPF_TCX_EGRESS, nullptr);
+  (void)bpf_prog_detach_opts(arrival.prog_fd, int(ownerIfindex), BPF_TCX_INGRESS, nullptr);
+  (void)bpf_prog_detach_opts(owner.prog_fd, int(ownerIfindex), BPF_TCX_INGRESS, nullptr);
+}
+
+// A machine's own TCP socket sends to a routable wormhole served by a
+// container on another machine. The stack hands host egress TSO super-packets;
+// host egress resolves the portal and encapsulates each one once, as GRE, to
+// the serving machine. pwhhst1 has transmit checksumming and with it every
+// segmentation offload off, so the kernel segments the GRE super-packet in
+// software (gre_gso_segment) from the state that one encapsulation recorded,
+// and every segment arrives on pwhhst0 byte-exact with a valid TCP checksum.
+// TCP_REPAIR puts the socket straight into ESTABLISHED with a known sequence
+// and window, so no handshake with the absent server is needed.
+static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
+{
+  const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
+  if (isolated == nullptr || std::strcmp(isolated, "1") != 0)
+  {
+    std::printf("SKIP: host-stack wormhole segmentation needs the isolated whitehole wrapper\n");
+    return;
+  }
+  const char *label = "switchboard_host_stack_tcp_wormhole_once";
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  const unsigned captureIfindex = if_nametoindex("pwhhst0");
+  const unsigned senderIfindex = if_nametoindex("pwhhst1");
+  if (!suite.require(captureIfindex != 0 && senderIfindex != 0, "switchboard_host_stack_wormhole_links_exist"))
+  {
+    return;
+  }
+
+  String hostPath = {};
+  hostPath.assign(PRODIGY_TEST_BINARY_DIR);
+  hostPath.append("/host.egress.router.ebpf.o"_ctv);
+  BPFProgram egress = {};
+  String fixturePath = {};
+  fixturePath.assign(PRODIGY_TEST_BINARY_DIR);
+  fixturePath.append("/test-fixtures/overlay_relay_reencap_fixture.ebpf.o"_ctv);
+  BPFProgram observer = {};
+  if (!suite.require(egress.load(hostPath, "host_egress"_ctv) && egress.prog_fd >= 0 &&
+                         observer.load(fixturePath, "relay_gso_obs"_ctv) && observer.prog_fd >= 0,
+                     "switchboard_host_stack_wormhole_loads_programs"))
+  {
+    return;
+  }
+
+  const uint8_t senderMachine[4] = {0x01, 0x07, 0x7c, 0x04};
+  const uint8_t server[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  local_container_subnet6 senderSubnet = {};
+  senderSubnet.dpfx = senderMachine[0];
+  std::memcpy(senderSubnet.mpfx, senderMachine + 1, sizeof(senderSubnet.mpfx));
+  egress.setArrayElement("lc_subnet"_ctv, 0, senderSubnet);
+
+  uint8_t senderUnderlay[16] = {};
+  uint8_t serverUnderlay[16] = {};
+  uint8_t routable[16] = {};
+  uint8_t senderPublic[16] = {};
+  parseIPv6Bytes("fd00:10::4", senderUnderlay);
+  parseIPv6Bytes("fd00:10::1", serverUnderlay);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::3", routable);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::b", senderPublic);
+
+  int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+  struct sockaddr_ll captureAddress = {};
+  captureAddress.sll_family = AF_PACKET;
+  captureAddress.sll_ifindex = int(captureIfindex);
+  captureAddress.sll_protocol = htons(ETH_P_ALL);
+  uint8_t captureMAC[ETH_ALEN] = {};
+  struct ifreq request = {};
+  std::snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", "pwhhst0");
+  bool ready = capture >= 0 && bind(capture, reinterpret_cast<struct sockaddr *>(&captureAddress), sizeof(captureAddress)) == 0 &&
+               ioctl(capture, SIOCGIFHWADDR, &request) == 0;
+  std::memcpy(captureMAC, request.ifr_hwaddr.sa_data, sizeof(captureMAC));
+
+  switchboard_overlay_machine_route toServer = {};
+  toServer.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  toServer.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
+  std::memcpy(toServer.next_hop_mac, captureMAC, sizeof(toServer.next_hop_mac));
+  std::memcpy(toServer.source6, senderUnderlay, sizeof(toServer.source6));
+  std::memcpy(toServer.next_hop6, serverUnderlay, sizeof(toServer.next_hop6));
+  const uint32_t serverIdentity = switchboardMakeOverlayMachineIdentity(server[0],
+      (uint32_t(server[1]) << 16) | (uint32_t(server[2]) << 8) | uint32_t(server[3]));
+  portal_definition portal = {};
+  std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
+  portal.port = htons(443);
+  portal.proto = IPPROTO_TCP;
+  portal_meta meta = {};
+  meta.slot = 67u;
+  switchboard_wormhole_target_key target = {};
+  target.slot = meta.slot;
+  std::memcpy(target.container, server, sizeof(target.container));
+  __be16 targetPort = htons(8443);
+  ready = ready && updateProgramMapElement(egress, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(serverIdentity), toServer) &&
+          updateProgramMapElement(egress, "ext_portals"_ctv, portal, meta) &&
+          installSingleContainerPortalRing(egress, meta.slot, server) &&
+          updateProgramMapElement(egress, "wh_targets"_ctv, target, targetPort);
+  if (!suite.require(ready, "switchboard_host_stack_wormhole_installs_sender_portal"))
+  {
+    if (capture >= 0) close(capture);
+    return;
+  }
+
+  // The observer runs first and records the stack's super-packet as host
+  // egress receives it.
+  if (!suite.require(bpf_prog_attach_opts(observer.prog_fd, int(senderIfindex), BPF_TCX_EGRESS, nullptr) == 0 &&
+                         bpf_prog_attach_opts(egress.prog_fd, int(senderIfindex), BPF_TCX_EGRESS, nullptr) == 0,
+                     "switchboard_host_stack_wormhole_attaches_tcx"))
+  {
+    (void)bpf_prog_detach_opts(observer.prog_fd, int(senderIfindex), BPF_TCX_EGRESS, nullptr);
+    close(capture);
+    return;
+  }
+
+  const uint64_t txDroppedBefore = linkTxDropped("pwhhst1");
+  // pwhhst1's 1448-byte route MTU bounds every segment by the public budget;
+  // the socket's own MSS is read back once it is established. Ten segments
+  // fit the initial congestion window.
+  const uint32_t segmentCount = 10;
+  uint16_t segmentPayload = 1'388;
+  const uint32_t firstSeq = 11'000;
+  const uint16_t sourcePort = 49'402;
+
+  int stream = socket(AF_INET6, SOCK_STREAM, 0);
+  auto option = [&](int name, const void *value, socklen_t length) -> bool {
+    return setsockopt(stream, IPPROTO_TCP, name, value, length) == 0;
+  };
+  const int repairOn = TCP_REPAIR_ON;
+  const int repairOffNoProbe = TCP_REPAIR_OFF_NO_WP;
+  const int sendQueue = TCP_SEND_QUEUE;
+  const int receiveQueue = TCP_RECV_QUEUE;
+  const uint32_t sendSeq = firstSeq;
+  const uint32_t receiveSeq = 1;
+  struct sockaddr_in6 local = {};
+  local.sin6_family = AF_INET6;
+  local.sin6_port = htons(sourcePort);
+  std::memcpy(local.sin6_addr.s6_addr, senderPublic, 16);
+  struct sockaddr_in6 remote = {};
+  remote.sin6_family = AF_INET6;
+  remote.sin6_port = htons(443);
+  std::memcpy(remote.sin6_addr.s6_addr, routable, 16);
+  struct tcp_repair_opt mss = {.opt_code = TCPOPT_MAXSEG, .opt_val = 1'388};
+  struct tcp_repair_window window = {.snd_wl1 = receiveSeq, .snd_wnd = 65'535, .max_window = 65'535,
+                                     .rcv_wnd = 65'535, .rcv_wup = receiveSeq};
+  bool established = stream >= 0 && option(TCP_REPAIR, &repairOn, sizeof(repairOn)) &&
+                     bind(stream, reinterpret_cast<struct sockaddr *>(&local), sizeof(local)) == 0 &&
+                     option(TCP_REPAIR_QUEUE, &sendQueue, sizeof(sendQueue)) &&
+                     option(TCP_QUEUE_SEQ, &sendSeq, sizeof(sendSeq)) &&
+                     option(TCP_REPAIR_QUEUE, &receiveQueue, sizeof(receiveQueue)) &&
+                     option(TCP_QUEUE_SEQ, &receiveSeq, sizeof(receiveSeq)) &&
+                     connect(stream, reinterpret_cast<struct sockaddr *>(&remote), sizeof(remote)) == 0 &&
+                     option(TCP_REPAIR_OPTIONS, &mss, sizeof(mss)) &&
+                     option(TCP_REPAIR_WINDOW, &window, sizeof(window)) &&
+                     option(TCP_REPAIR, &repairOffNoProbe, sizeof(repairOffNoProbe));
+  int socketMSS = 0;
+  socklen_t socketMSSLength = sizeof(socketMSS);
+  established = established && getsockopt(stream, IPPROTO_TCP, TCP_MAXSEG, &socketMSS, &socketMSSLength) == 0 &&
+                socketMSS > 0 && socketMSS <= 1'388;
+  if (established)
+  {
+    segmentPayload = uint16_t(socketMSS);
+  }
+  else
+  {
+    std::fprintf(stderr, "%s: repair setup failed errno=%d mss=%d\n", label, errno, socketMSS);
+  }
+  expectNamed(established, "establishes_repaired_socket");
+
+  if (established)
+  {
+    std::vector<uint8_t> payload(size_t(segmentCount) * segmentPayload);
+    for (uint32_t offset = 0; offset < payload.size(); ++offset)
+    {
+      payload[offset] = relayPayloadByte(offset);
+    }
+    expectNamed(send(stream, payload.data(), payload.size(), 0) == ssize_t(payload.size()), "sends_payload");
+
+    const WormholeSegmentCapture seenOnWire = captureWormholeSegments(capture, senderUnderlay, serverUnderlay, server, senderPublic,
+                                                                      routable, firstSeq, segmentCount, segmentPayload,
+                                                                      relayPayloadByte);
+    RelayGSOObservation seen = {};
+    const bool observed = lookupProgramMapElement(observer, "relay_gso_seen"_ctv, uint32_t(0), seen);
+    const uint64_t txDropped = linkTxDropped("pwhhst1") - txDroppedBefore;
+    std::fprintf(stderr,
+                 "%s: mss=%u dataSegments=%u/%u foreign=%u tunnels=%d everyByte=%d checksums=%d txDropped=%llu "
+                 "stackSuperPackets=%u gsoSize=%u len=%u gsoType=%#x encapsulation=%u\n",
+                 label, unsigned(segmentPayload), seenOnWire.dataSegments, segmentCount, seenOnWire.foreignFrames, int(seenOnWire.allTunnels),
+                 int(seenOnWire.everyByte), int(seenOnWire.allChecksums), (unsigned long long)txDropped, seen.superPackets, seen.gsoSize, seen.len,
+                 seen.state.gsoType, seen.state.encapsulation);
+
+    // The stack really handed host egress a plain TCPv6 super-packet.
+    // Its gso_size is the stack's own segment size (MSS less TCP options),
+    // bounded by the route's public budget.
+    expectNamed(observed && seen.superPackets >= 1 && seen.gsoSize > 0 &&
+                    seen.gsoSize <= WORMHOLE_PUBLIC_INGRESS_L3_MTU - sizeof(struct ipv6hdr) - sizeof(struct tcphdr) &&
+                    seen.state.encapsulation == 0 && (seen.state.gsoType & relaySKBGSOTCPv6) != 0 &&
+                    (seen.state.gsoType & relaySKBGSOTunnelMask) == 0,
+                "host_egress_receives_plain_tcp_super_packet");
+    expectNamed(txDropped == 0, "drops_nothing_at_segmentation");
+    expectNamed(seenOnWire.dataSegments >= segmentCount, "delivers_every_segment");
+    expectNamed(seenOnWire.allTunnels && seenOnWire.foreignFrames == 0, "segments_are_single_gre_tunnels_to_the_server");
+    expectNamed(seenOnWire.allFit, "segments_fit_public_budget");
+    expectNamed(seenOnWire.allChecksums, "segments_carry_valid_tcp_checksums");
+    expectNamed(seenOnWire.everyByte, "delivers_payload_byte_exact");
+  }
+
+  if (stream >= 0)
+  {
+    // Back into repair so closing sends neither FIN nor RST.
+    (void)option(TCP_REPAIR, &repairOn, sizeof(repairOn));
+    close(stream);
+  }
+  close(capture);
+  (void)bpf_prog_detach_opts(egress.prog_fd, int(senderIfindex), BPF_TCX_EGRESS, nullptr);
+  (void)bpf_prog_detach_opts(observer.prog_fd, int(senderIfindex), BPF_TCX_EGRESS, nullptr);
 }
 
 static void exerciseWormholeTCPPromotionMapFull(TestSuite& suite)
@@ -5742,12 +6638,29 @@ int main(int argc, char **argv)
     return suite.failed == 0 ? 0 : 1;
   }
 
+  if (argc == 2 && std::strcmp(argv[1], "--wormhole-gro-only") == 0)
+  {
+    TestSuite suite = {};
+    libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
+    exerciseOwnerRelayGROSuperPacket(suite, false);
+    exerciseOwnerRelayGROSuperPacket(suite, true);
+    exerciseHostStackTCPReachesRemoteWormholeOnce(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
   if (argc == 2 && std::strcmp(argv[1], "--owner-relay-reencap-only") == 0)
   {
     TestSuite suite = {};
     libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
-    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_UDP);
-    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_TCP);
+    exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_UDP);
+    exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_TCP);
+    exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(suite, IPPROTO_UDP);
+    exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(suite, IPPROTO_TCP);
+    exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_UDP);
+    exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_TCP);
+    exerciseOwnerRelayGROSuperPacket(suite, false);
+    exerciseOwnerRelayGROSuperPacket(suite, true);
+    exerciseHostStackTCPReachesRemoteWormholeOnce(suite);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -5773,10 +6686,12 @@ int main(int argc, char **argv)
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
-    exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
-    exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
-    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_UDP);
-    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_TCP);
+    exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(suite, IPPROTO_UDP);
+    exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(suite, IPPROTO_TCP);
+    exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_UDP);
+    exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_TCP);
+    exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_UDP);
+    exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_TCP);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -6255,10 +7170,15 @@ int main(int argc, char **argv)
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
-  exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
-  exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
-  exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_UDP);
-  exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_TCP);
+  exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(suite, IPPROTO_UDP);
+  exerciseHostedIngressOwnerRefusesTunnelledWormholeRelay(suite, IPPROTO_TCP);
+  exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_UDP);
+  exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_TCP);
+  exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_UDP);
+  exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_TCP);
+  exerciseOwnerRelayGROSuperPacket(suite, false);
+  exerciseOwnerRelayGROSuperPacket(suite, true);
+  exerciseHostStackTCPReachesRemoteWormholeOnce(suite);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);
