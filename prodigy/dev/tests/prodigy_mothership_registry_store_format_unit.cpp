@@ -510,13 +510,13 @@ void testPreAccountClusterRecordsLoad(TestSuite& suite, const std::string& root)
     MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, MothershipClusterRegistry::registryColumnFamilies());
     (void)db.read("clusters"_ctv, v10.cluster.name, raw, &failure);
   }
-  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n";
+  const std::string header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n";
   MothershipProdigyCluster reloaded = {};
   MothershipClusterRegistry registry(dbPath);
   suite.expect(upserted && raw.size() > header.size() && std::memcmp(raw.data(), header.data(), header.size()) == 0 &&
                    registry.getCluster(v10.cluster.name, reloaded, &failure) && reloaded.acme == cluster.acme &&
                    reloaded.acmeAccountName.empty() && reloaded.lastRefreshMs == 77,
-               "rewriting a V10 cluster record upgrades it to V14 and keeps its inline contact");
+               "rewriting a V10 cluster record upgrades it to V15 and keeps its inline contact");
 }
 
 // V10, V11 and V12 cluster records carried the retired cross-cluster mode
@@ -533,7 +533,7 @@ void testRetiredCrossClusterModeRecords(TestSuite& suite, const std::string& roo
     encoded.append(payload);
     return encoded;
   };
-  const std::string v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n";
+  const std::string v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n";
   for (uint32_t version : {10u, 11u, 12u})
   {
     for (uint8_t mode : {uint8_t(0), uint8_t(1), uint8_t(2)})
@@ -601,7 +601,7 @@ void testRetiredCrossClusterModeRecords(TestSuite& suite, const std::string& roo
         MothershipClusterRegistry registry(dbPath);
         reread = registry.getCluster(cluster.name, reloaded, &failure);
       }
-      std::string name = label + " disabled cluster record decodes and round-trips as V14";
+      std::string name = label + " disabled cluster record decodes and round-trips as V15";
       suite.expect(written && decoded && upserted && reread && loaded.clusterUUID == cluster.clusterUUID &&
                        raw.size() > v14Header.size() && std::memcmp(raw.data(), v14Header.data(), v14Header.size()) == 0 &&
                        reloaded.name.equals(cluster.name) && reloaded.clusterUUID == cluster.clusterUUID &&
@@ -645,7 +645,7 @@ void testOSUpdateClusterRecordVersions(TestSuite& suite, const std::string& root
   osUpdate.osVersionID.assign("26.04"_ctv);
   osUpdate.cadenceMs = 2'000;
   osUpdate.commandRebootDeadlineMs = 90'000;
-  const std::string v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n";
+  const std::string v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n";
 
   {
     MothershipProdigyCluster cluster = largeCluster(14);
@@ -670,7 +670,7 @@ void testOSUpdateClusterRecordVersions(TestSuite& suite, const std::string& root
     suite.expect(decoded && !loaded.test.osUpdate.configured() && loaded.test.osUpdate == MothershipTestOSUpdateConfig{} &&
                      upserted && reread && reloaded.lastRefreshMs == 141 && reloaded.lastRefreshFailure.equals(cluster.lastRefreshFailure) &&
                      raw.size() > v14Header.size() && std::memcmp(raw.data(), v14Header.data(), v14Header.size()) == 0,
-                 "a V13 cluster record decodes with osUpdate unconfigured and rewrites as V14");
+                 "a V13 cluster record decodes with osUpdate unconfigured and rewrites as V15");
   }
 
   MothershipProdigyCluster testCluster = largeCluster(15);
@@ -723,7 +723,7 @@ void testOSUpdateClusterRecordVersions(TestSuite& suite, const std::string& root
   {
     MothershipProdigyClusterRecordV14 record = {};
     record.prior = v13Record(testCluster);
-    String dbPath = store("v15", testCluster, encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n", record));
+    String dbPath = store("v16", testCluster, encode("PRODIGY-MOTHERSHIP-CLUSTER\nversion=16\n\n", record));
     MothershipProdigyCluster loaded = {};
     suite.expect(!MothershipClusterRegistry(dbPath).getCluster(testCluster.name, loaded),
                  "an unknown future cluster record version is refused");

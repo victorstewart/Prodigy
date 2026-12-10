@@ -2,6 +2,10 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <array>
+#include <arpa/inet.h>
+#include <openssl/crypto.h>
+#include <prodigy/mothership.management.h>
 
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/enums/datacenter.h>
@@ -352,6 +356,175 @@ static inline bool parseMothershipInternalTransportProfile(
   return false;
 }
 
+// Mothership's pinned half of a cluster's management endpoint (see
+// prodigy/mothership.management.h). Generated at createCluster; the cluster
+// half travels to the Brain with MothershipTopic::configureManagementEndpoint.
+// Persisted only by the versioned registry wrapper (V15), outside the base
+// cluster codec. All-zero means no endpoint; a partial endpoint is invalid.
+struct MothershipManagementEndpoint {
+  std::array<uint8_t, 16> address = {};
+  uint16_t port = 0;
+  std::array<uint8_t, 32> mothershipStaticPrivateKey = {};
+  std::array<uint8_t, 32> clusterStaticPublicKey = {};
+  std::array<uint8_t, 32> psk = {};
+  // The cluster's static private key, held only from pinning until the
+  // cluster's Brain acknowledges configureManagementEndpoint, then wiped.
+  std::array<uint8_t, 32> pendingClusterStaticPrivateKey = {};
+
+  static bool nonZero(const uint8_t *bytes, uint32_t size)
+  {
+    uint8_t bits = 0;
+    for (uint32_t i = 0; i < size; ++i) bits |= bytes[i];
+    return bits != 0;
+  }
+
+  bool empty(void) const
+  {
+    return port == 0 && !nonZero(address.data(), 16) && !nonZero(mothershipStaticPrivateKey.data(), 32) &&
+           !nonZero(clusterStaticPublicKey.data(), 32) && !nonZero(psk.data(), 32) &&
+           !nonZero(pendingClusterStaticPrivateKey.data(), 32);
+  }
+
+  bool clusterHalfPending(void) const { return nonZero(pendingClusterStaticPrivateKey.data(), 32); }
+
+  bool configured(void) const
+  {
+    return port != 0 && nonZero(address.data(), 16) && nonZero(mothershipStaticPrivateKey.data(), 32) &&
+           nonZero(clusterStaticPublicKey.data(), 32) && nonZero(psk.data(), 32);
+  }
+
+  void clear(void)
+  {
+    address.fill(0);
+    port = 0;
+    OPENSSL_cleanse(mothershipStaticPrivateKey.data(), mothershipStaticPrivateKey.size());
+    clusterStaticPublicKey.fill(0);
+    OPENSSL_cleanse(psk.data(), psk.size());
+    OPENSSL_cleanse(pendingClusterStaticPrivateKey.data(), pendingClusterStaticPrivateKey.size());
+  }
+
+  bool operator==(const MothershipManagementEndpoint& other) const
+  {
+    return address == other.address && port == other.port &&
+           CRYPTO_memcmp(mothershipStaticPrivateKey.data(), other.mothershipStaticPrivateKey.data(), 32) == 0 &&
+           clusterStaticPublicKey == other.clusterStaticPublicKey &&
+           CRYPTO_memcmp(psk.data(), other.psk.data(), 32) == 0 &&
+           CRYPTO_memcmp(pendingClusterStaticPrivateKey.data(), other.pendingClusterStaticPrivateKey.data(), 32) == 0;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipManagementEndpoint& endpoint)
+{
+  for (uint8_t& byte : endpoint.address) serializer.value1b(byte);
+  serializer.value2b(endpoint.port);
+  for (uint8_t& byte : endpoint.mothershipStaticPrivateKey) serializer.value1b(byte);
+  for (uint8_t& byte : endpoint.clusterStaticPublicKey) serializer.value1b(byte);
+  for (uint8_t& byte : endpoint.psk) serializer.value1b(byte);
+  for (uint8_t& byte : endpoint.pendingClusterStaticPrivateKey) serializer.value1b(byte);
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (!endpoint.empty() && !endpoint.configured())
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+}
+
+// A stored endpoint is empty, or complete with a global unicast address and
+// a pending cluster key (if any) that matches the pinned cluster public key.
+static inline bool mothershipManagementEndpointValid(const MothershipManagementEndpoint& endpoint)
+{
+  if (endpoint.empty()) return true;
+  if (!endpoint.configured() || (endpoint.address[0] & 0xE0) != 0x20) return false;
+  if (!endpoint.clusterHalfPending()) return true;
+  std::array<uint8_t, 32> derived = {};
+  return prodigyManagementPublicFromPrivate(endpoint.pendingClusterStaticPrivateKey.data(), derived.data()) &&
+         derived == endpoint.clusterStaticPublicKey;
+}
+
+// Pin a requested endpoint (address and port already set): generate
+// Mothership's static key, the cluster's static key and the PSK.
+static inline bool mothershipPinManagementEndpoint(MothershipManagementEndpoint& endpoint, String *failure = nullptr)
+{
+  const std::array<uint8_t, 16> address = endpoint.address;
+  const uint16_t port = endpoint.port;
+  endpoint.clear();
+  endpoint.address = address;
+  endpoint.port = port;
+  ProdigyManagementStaticKey mothership = {}, cluster = {};
+  const bool ok = port != 0 && (address[0] & 0xE0) == 0x20 &&
+                  prodigyManagementGenerateStaticKey(mothership) && prodigyManagementGenerateStaticKey(cluster) &&
+                  prodigyManagementGeneratePSK(endpoint.psk);
+  if (ok)
+  {
+    endpoint.mothershipStaticPrivateKey = mothership.privateKey;
+    endpoint.clusterStaticPublicKey = cluster.publicKey;
+    endpoint.pendingClusterStaticPrivateKey = cluster.privateKey;
+  }
+  mothership.clear();
+  cluster.clear();
+  if (!ok || !mothershipManagementEndpointValid(endpoint))
+  {
+    endpoint.clear();
+    if (failure) failure->assign("managementEndpoint requires a global unicast IPv6 address and a nonzero port, and key generation must succeed"_ctv);
+    return false;
+  }
+  return true;
+}
+
+// The cluster half sent with MothershipTopic::configureManagementEndpoint.
+static inline bool mothershipManagementEndpointClusterHalf(const MothershipManagementEndpoint& endpoint,
+                                                           MothershipManagementEndpointConfig& config)
+{
+  config.clear();
+  if (!endpoint.configured() || !endpoint.clusterHalfPending()) return false;
+  config.address = endpoint.address;
+  config.port = endpoint.port;
+  config.clusterStaticPrivateKey = endpoint.pendingClusterStaticPrivateKey;
+  if (!prodigyManagementPublicFromPrivate(endpoint.mothershipStaticPrivateKey.data(), config.mothershipStaticPublicKey.data()))
+  {
+    config.clear();
+    return false;
+  }
+  config.psk = endpoint.psk;
+  return config.configured();
+}
+
+// Mothership's binding for the handshake.
+static inline bool mothershipManagementEndpointBinding(const MothershipManagementEndpoint& endpoint, uint128_t clusterUUID,
+                                                       ProdigyManagementBinding& binding)
+{
+  binding.clear();
+  if (!endpoint.configured() || clusterUUID == 0) return false;
+  binding.clusterUUID = clusterUUID;
+  binding.localPrivateKey = endpoint.mothershipStaticPrivateKey;
+  binding.peerPublicKey = endpoint.clusterStaticPublicKey;
+  binding.psk = endpoint.psk;
+  return binding.configured();
+}
+
+// Numeric "[v6]:port" text of a configured endpoint (no secrets).
+static inline void mothershipManagementEndpointText(const MothershipManagementEndpoint& endpoint, String& text)
+{
+  char buffer[INET6_ADDRSTRLEN] = {};
+  in6_addr address = {};
+  std::memcpy(address.s6_addr, endpoint.address.data(), 16);
+  if (inet_ntop(AF_INET6, &address, buffer, sizeof(buffer)) == nullptr) buffer[0] = '\0';
+  text.snprintf<"[{}]:{itoa}"_ctv>(String(buffer), uint64_t(endpoint.port));
+}
+
+// A global unicast IPv6 address (2000::/3) parsed from a literal.
+static inline bool mothershipManagementEndpointParseAddress(const String& literal, std::array<uint8_t, 16>& address)
+{
+  address.fill(0);
+  String owned = {};
+  owned.assign(literal);
+  in6_addr parsed = {};
+  if (owned.size() == 0 || inet_pton(AF_INET6, owned.c_str(), &parsed) != 1) return false;
+  if ((parsed.s6_addr[0] & 0xE0) != 0x20) return false;
+  std::memcpy(address.data(), parsed.s6_addr, 16);
+  return true;
+}
+
 class MothershipProdigyCluster {
 public:
 
@@ -406,6 +579,8 @@ public:
   // codec so BrainConfig and runtime-environment bytes stay unchanged.
   Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
   MothershipProdigyClusterTestConfig test;
+  // Registry-wrapper only (V15); never part of the base cluster codec.
+  MothershipManagementEndpoint managementEndpoint;
 
   ProdigyEnvironmentKind desiredEnvironment = ProdigyEnvironmentKind::unknown;
   bool environmentConfigured = false;

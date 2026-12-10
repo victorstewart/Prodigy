@@ -390,6 +390,21 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV14& record)
   serializer.object(record.osUpdate);
 }
 
+// V15 is V14 plus Mothership's pinned management endpoint. Every write emits
+// V15; V14 and older records decode with no endpoint. A partial endpoint
+// fails to decode.
+struct MothershipProdigyClusterRecordV15 {
+  MothershipProdigyClusterRecordV14 prior;
+  MothershipManagementEndpoint managementEndpoint;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipProdigyClusterRecordV15& record)
+{
+  serializer.object(record.prior);
+  serializer.object(record.managementEndpoint);
+}
+
 template <typename S>
 static void serialize(S&& serializer, MothershipProdigyClusterRecordV9& record)
 {
@@ -991,6 +1006,7 @@ private:
   constexpr static auto clusterRecordV12Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=12\n\n"_ctv;
   constexpr static auto clusterRecordV13Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=13\n\n"_ctv;
   constexpr static auto clusterRecordV14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+  constexpr static auto clusterRecordV15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
   {
@@ -1208,25 +1224,31 @@ private:
     String serialized;
     serialized.append(value, valueSize);
 
-    const bool isV14 = recordHasHeader(serialized, clusterRecordV14Header);
+    const bool isV15 = recordHasHeader(serialized, clusterRecordV15Header);
+    const bool isV14 = isV15 || recordHasHeader(serialized, clusterRecordV14Header);
     const bool isV13 = isV14 || recordHasHeader(serialized, clusterRecordV13Header);
     const bool hasIngressBindings = recordHasHeader(serialized, clusterRecordV12Header);
     if (isV13 || hasIngressBindings || recordHasHeader(serialized, clusterRecordV11Header))
     {
       String payload = {};
-      const size_t headerSize = isV14 ? clusterRecordV14Header.size() : isV13 ? clusterRecordV13Header.size() :
+      const size_t headerSize = isV15 ? clusterRecordV15Header.size() : isV14 ? clusterRecordV14Header.size() : isV13 ? clusterRecordV13Header.size() :
           (hasIngressBindings ? clusterRecordV12Header.size() : clusterRecordV11Header.size());
       payload.assign(serialized.substr(headerSize, serialized.size() - headerSize, Copy::yes));
       MothershipProdigyClusterRecordV12 decoded = {};
       auto& record = decoded.prior;
       MothershipTestOSUpdateConfig osUpdate = {};
+      MothershipManagementEndpoint managementEndpoint = {};
       bool valid = false;
       if (isV13)
       {
-        MothershipProdigyClusterRecordV14 versioned = {};
+        MothershipProdigyClusterRecordV15 latest = {};
+        MothershipProdigyClusterRecordV14& versioned = latest.prior;
         auto& current = versioned.prior;
-        valid = isV14 ? BitseryEngine::deserializeSafe(payload, versioned) : BitseryEngine::deserializeSafe(payload, current);
+        valid = isV15 ? BitseryEngine::deserializeSafe(payload, latest) :
+                isV14 ? BitseryEngine::deserializeSafe(payload, versioned) : BitseryEngine::deserializeSafe(payload, current);
         osUpdate = std::move(versioned.osUpdate);
+        managementEndpoint = latest.managementEndpoint;
+        latest.managementEndpoint.clear();
         record.cluster = std::move(current.cluster);
         record.adoptedMachineRackUUIDs = std::move(current.adoptedMachineRackUUIDs);
         record.adoptedMachineUUIDs = std::move(current.adoptedMachineUUIDs);
@@ -1243,6 +1265,7 @@ private:
       // An enabled (or unknown) retired cross-cluster mode fails closed. A
       // disabled mode may carry a non-zero generation from an earlier toggle.
       if (!valid || record.retiredCrossClusterMode != 0 ||
+          !mothershipManagementEndpointValid(managementEndpoint) ||
           !mothershipTestOSUpdateConfigValid(osUpdate) ||
           (osUpdate.configured() && record.cluster.deploymentMode != MothershipClusterDeploymentMode::test) ||
           !mothershipTestPublicIngressBindingsValid(record.cluster, decoded.publicIngressBindings) ||
@@ -1263,6 +1286,8 @@ private:
       record.cluster.test.fakePublicIngressSourcePreservingIPv4 = std::move(record.fakePublicIngressSourcePreservingIPv4);
       record.cluster.test.fakePublicIngressBindings = std::move(decoded.publicIngressBindings);
       record.cluster.test.osUpdate = std::move(osUpdate);
+      record.cluster.managementEndpoint = managementEndpoint;
+      managementEndpoint.clear();
       record.cluster.providerManagedBGP = record.providerManagedBGP;
       record.cluster.bgpAuthorizedOriginPrefixes = std::move(record.bgpAuthorizedOriginPrefixes);
       record.cluster.acmeAccountName = std::move(record.acmeAccountName);
@@ -1511,9 +1536,11 @@ private:
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    // Every write upgrades to V14. Older decoders remain supported above, but
+    // Every write upgrades to V15. Older decoders remain supported above, but
     // only for records whose retired cross-cluster mode was disabled.
-    MothershipProdigyClusterRecordV14 versioned = {};
+    MothershipProdigyClusterRecordV15 latest = {};
+    latest.managementEndpoint = cluster.managementEndpoint;
+    MothershipProdigyClusterRecordV14& versioned = latest.prior;
     versioned.osUpdate = cluster.test.osUpdate;
     MothershipProdigyClusterRecordV13& record = versioned.prior;
     record.cluster = cluster;
@@ -1532,8 +1559,9 @@ private:
     record.acmeAccountName = cluster.acmeAccountName;
     record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    BitseryEngine::serialize(payload, versioned);
-    serialized.assign(clusterRecordV14Header);
+    BitseryEngine::serialize(payload, latest);
+    latest.managementEndpoint.clear();
+    serialized.assign(clusterRecordV15Header);
     serialized.append(payload);
   }
 
@@ -5903,6 +5931,11 @@ public:
         cluster.internalTransportProfile != MothershipInternalTransportProfile::aegisX25519V1)
     {
       if (failure) failure->assign("invalid internal transport profile"_ctv);
+      return false;
+    }
+    if (!mothershipManagementEndpointValid(cluster.managementEndpoint))
+    {
+      if (failure) failure->assign("managementEndpoint must be empty or a complete pinned global unicast IPv6 endpoint"_ctv);
       return false;
     }
     MothershipProdigyCluster candidate = cluster;

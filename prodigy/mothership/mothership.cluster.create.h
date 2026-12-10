@@ -980,7 +980,36 @@ public:
   virtual bool fetchSeedTopology(const MothershipProdigyCluster& cluster, ClusterTopology& topology, String *failure = nullptr) = 0;
   virtual bool applyAddMachines(const MothershipProdigyCluster& cluster, const AddMachines& request, ClusterTopology& topology, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
   virtual bool upsertMachineSchemas(const MothershipProdigyCluster& cluster, const Vector<ProdigyManagedMachineSchemaPatch>& patches, ClusterTopology& topology, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
+  // Send the cluster half of the pinned management endpoint to the master
+  // over the ordinary bootstrap control path. Fails closed unless overridden.
+  virtual bool configureManagementEndpoint(const MothershipProdigyCluster& cluster, const MothershipManagementEndpointConfig& config, String *failure = nullptr)
+  {
+    (void)cluster;
+    (void)config;
+    if (failure) failure->assign("management endpoint configuration is not supported by these create hooks"_ctv);
+    return false;
+  }
 };
+
+// Deliver a pinned management endpoint's cluster half, then wipe Mothership's
+// copy of the cluster private key. A cluster without an endpoint, or whose
+// cluster half was already delivered, is left unchanged.
+static inline bool mothershipDeliverManagementEndpoint(MothershipProdigyCluster& cluster, MothershipClusterCreateHooks& hooks, String *failure = nullptr)
+{
+  if (cluster.managementEndpoint.empty() || !cluster.managementEndpoint.clusterHalfPending()) return true;
+  MothershipManagementEndpointConfig config = {};
+  if (!mothershipManagementEndpointValid(cluster.managementEndpoint) ||
+      !mothershipManagementEndpointClusterHalf(cluster.managementEndpoint, config))
+  {
+    if (failure) failure->assign("pinned management endpoint is invalid"_ctv);
+    return false;
+  }
+  const bool ok = hooks.configureManagementEndpoint(cluster, config, failure);
+  config.clear();
+  if (!ok) return false;
+  OPENSSL_cleanse(cluster.managementEndpoint.pendingClusterStaticPrivateKey.data(), 32);
+  return true;
+}
 
 // AEGIS starts with exactly one Brain.  Resolve that Brain's stable
 // bootstrap identity before minting its one-time credential projection; later
@@ -1532,6 +1561,15 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
 
     cluster.topology = finalTopology;
     mothershipAccumulateClusterCreateTimingStage(timingSummary, &MothershipClusterCreateTimingSummary::upsertMachineSchemas, stageTiming);
+  }
+
+  {
+    String localFailure;
+    if (mothershipDeliverManagementEndpoint(cluster, hooks, &localFailure) == false)
+    {
+      if (localFailure.empty()) localFailure.assign("cluster refused the management endpoint"_ctv);
+      return failWithCleanup(localFailure);
+    }
   }
 
   return true;

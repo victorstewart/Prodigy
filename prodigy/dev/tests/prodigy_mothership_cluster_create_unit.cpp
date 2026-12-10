@@ -460,6 +460,23 @@ public:
     return true;
   }
 
+  uint32_t configureManagementEndpointCalls = 0;
+  bool failConfigureManagementEndpoint = false;
+  MothershipManagementEndpointConfig lastManagementEndpointConfig = {};
+
+  bool configureManagementEndpoint(const MothershipProdigyCluster& cluster, const MothershipManagementEndpointConfig& config, String *failure = nullptr) override
+  {
+    (void)cluster;
+    configureManagementEndpointCalls += 1;
+    lastManagementEndpointConfig = config;
+    if (failConfigureManagementEndpoint)
+    {
+      if (failure) failure->assign("brain refused management endpoint"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   bool configureSeedCluster(const MothershipProdigyCluster& cluster, const BrainConfig& config, String *failure = nullptr) override
   {
     (void)cluster;
@@ -1387,6 +1404,63 @@ int main(void)
                      iaas.destroyCalls == 2 &&
                      failure == "provider returned 2 created machines but 1 was requested"_ctv,
                  "seed_provision_snapshot_count_mismatch_destroys_every_provider_machine");
+  }
+
+  for (bool refuse : {false, true})
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "local-dev-mgmt"_ctv;
+    cluster.clusterUUID = 0x1002;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/local.sock"_ctv));
+    appendClusterMachineConfig(cluster, makeMachineConfig("local-dev"_ctv, MachineConfig::MachineKind::bareMetal, 8, 16'384, 131'072));
+    cluster.bgp.specified = true;
+    cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    cluster.bootstrapSshUser = "root"_ctv;
+    cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+    String failure;
+    (void)prodigyReadSSHKeyPackageFromPrivateKeyPath(cluster.bootstrapSshPrivateKeyPath, cluster.bootstrapSshKeyPackage, &failure);
+    (void)prodigyReadSSHKeyPackageFromPrivateKeyPath(prodigyTestSSHDHostPrivateKeyPath(), cluster.bootstrapSshHostKeyPackage, &failure);
+    (void)mothershipManagementEndpointParseAddress("2602:fac0::9"_ctv, cluster.managementEndpoint.address);
+    cluster.managementEndpoint.port = 4440;
+    suite.expect(mothershipPinManagementEndpoint(cluster.managementEndpoint, &failure), "create_management_endpoint_pins");
+    const MothershipManagementEndpoint pinned = cluster.managementEndpoint;
+
+    FakeClusterCreateHooks hooks;
+    hooks.failConfigureManagementEndpoint = refuse;
+    hooks.fetchedTopology.machines.push_back(makeTopologyMachine("local-dev"_ctv, "10.0.0.10"_ctv, true, ClusterMachineSource::adopted));
+    failure.clear();
+    const bool ok = mothershipStandUpCluster(cluster, nullptr, hooks, nullptr, &failure);
+    std::array<uint8_t, 32> mothershipPublic = {};
+    (void)prodigyManagementPublicFromPrivate(pinned.mothershipStaticPrivateKey.data(), mothershipPublic.data());
+    const MothershipManagementEndpointConfig& sent = hooks.lastManagementEndpointConfig;
+    suite.expect(hooks.configureManagementEndpointCalls == 1 && hooks.configureCalls == 1 &&
+                     sent.address == pinned.address && sent.port == 4440 &&
+                     sent.clusterStaticPrivateKey == pinned.pendingClusterStaticPrivateKey &&
+                     sent.mothershipStaticPublicKey == mothershipPublic && sent.psk == pinned.psk,
+                 refuse ? "create_management_endpoint_sent_before_refusal" : "create_management_endpoint_sends_cluster_half");
+    if (refuse)
+    {
+      suite.expect(!ok && failure.size() > 0 && cluster.managementEndpoint.clusterHalfPending(),
+                   "create_management_endpoint_refusal_fails_create");
+    }
+    else
+    {
+      suite.expect(ok && cluster.managementEndpoint.configured() && !cluster.managementEndpoint.clusterHalfPending() &&
+                       cluster.managementEndpoint.clusterStaticPublicKey == pinned.clusterStaticPublicKey,
+                   "create_management_endpoint_wipes_cluster_private_key");
+      ProdigyManagementBinding binding = {};
+      suite.expect(mothershipManagementEndpointBinding(cluster.managementEndpoint, cluster.clusterUUID, binding),
+                   "create_management_endpoint_binding_available");
+    }
+  }
+
+  {
+    FakeClusterCreateHooks hooks;
+    MothershipProdigyCluster cluster = {};
+    String failure;
+    suite.expect(mothershipDeliverManagementEndpoint(cluster, hooks, &failure) && hooks.configureManagementEndpointCalls == 0,
+                 "create_without_management_endpoint_sends_nothing");
   }
 
   {

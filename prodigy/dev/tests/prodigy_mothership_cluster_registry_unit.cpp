@@ -2221,7 +2221,7 @@ int main(void)
 
   {
     constexpr auto v8Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=8\n\n"_ctv;
-    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
     String encoded = {};
     String failure = {};
     {
@@ -2231,7 +2231,7 @@ int main(void)
     }
     const bool hasV14Header = encoded.size() >= v14Header.size() &&
         std::memcmp(encoded.data(), v14Header.data(), v14Header.size()) == 0;
-    suite.expect(hasV14Header, "provider_managed_bgp_v14_header");
+    suite.expect(hasV14Header, "provider_managed_bgp_v15_header");
 
     MothershipProdigyCluster loaded = {};
     suite.expect(MothershipClusterRegistry(dbPath).getCluster(remoteVultrBGP.name, loaded, &failure) &&
@@ -2251,6 +2251,90 @@ int main(void)
                      mothershipClusterAuthorizesBGPOriginPrefix(
                          loaded, IPPrefix("2602:fac0::", true, 40)),
                  "provider_managed_bgp_authorizes_effective_origin");
+
+    // Management endpoint: V15 round trip (secrets included), V14 decodes
+    // with no endpoint, a partial or mismatched endpoint fails closed.
+    {
+      MothershipProdigyCluster withEndpoint = loaded;
+      withEndpoint.name.assign("mgmt-endpoint"_ctv);
+      withEndpoint.clusterUUID = 0;
+      std::array<uint8_t, 16> address = {};
+      suite.expect(mothershipManagementEndpointParseAddress("2602:fac0::7"_ctv, address), "management_endpoint_global_address_parses");
+      suite.expect(!mothershipManagementEndpointParseAddress("fd00::7"_ctv, address) &&
+                       !mothershipManagementEndpointParseAddress("::1"_ctv, address) &&
+                       !mothershipManagementEndpointParseAddress("192.0.2.1"_ctv, address),
+                   "management_endpoint_rejects_non_global_addresses");
+      (void)mothershipManagementEndpointParseAddress("2602:fac0::7"_ctv, withEndpoint.managementEndpoint.address);
+      withEndpoint.managementEndpoint.port = 4440;
+      suite.expect(mothershipPinManagementEndpoint(withEndpoint.managementEndpoint, &failure) &&
+                       withEndpoint.managementEndpoint.configured() && withEndpoint.managementEndpoint.clusterHalfPending(),
+                   "management_endpoint_pins_keys");
+      MothershipManagementEndpoint zeroPort = withEndpoint.managementEndpoint;
+      zeroPort.port = 0;
+      suite.expect(!mothershipPinManagementEndpoint(zeroPort, nullptr), "management_endpoint_rejects_port_zero");
+      MothershipProdigyCluster storedEndpoint = {};
+      String endpointDbPath = {};
+      endpointDbPath.snprintf<"{}/management-endpoint"_ctv>(dbPath);
+
+      const bool endpointCreated = MothershipClusterRegistry(endpointDbPath).createCluster(withEndpoint, &storedEndpoint, &failure);
+      if (!endpointCreated) std::fprintf(stderr, "management endpoint create: %s\n", failure.c_str());
+      suite.expect(endpointCreated, "management_endpoint_cluster_created");
+      MothershipProdigyCluster reloaded = {};
+      suite.expect(MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, reloaded, &failure) &&
+                       reloaded.managementEndpoint == withEndpoint.managementEndpoint,
+                   "management_endpoint_v15_roundtrip_with_secrets");
+      // Deliver: the cluster half wipes Mothership's copy of the cluster key.
+      MothershipManagementEndpointConfig half = {};
+      suite.expect(mothershipManagementEndpointClusterHalf(reloaded.managementEndpoint, half) &&
+                       half.clusterStaticPrivateKey == reloaded.managementEndpoint.pendingClusterStaticPrivateKey &&
+                       half.psk == reloaded.managementEndpoint.psk,
+                   "management_endpoint_cluster_half_matches_pins");
+      String encodedEndpoint = {};
+      {
+        TidesDB database(endpointDbPath);
+        suite.expect(database.read("clusters"_ctv, "mgmt-endpoint"_ctv, encodedEndpoint, &failure), "management_endpoint_record_read");
+      }
+      constexpr auto v15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
+      constexpr auto v14HeaderText = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+      constexpr uint64_t endpointBytes = 16 + 2 + 32 * 4;
+      suite.expect(encodedEndpoint.size() > v15Header.size() + endpointBytes &&
+                       std::memcmp(encodedEndpoint.data(), v15Header.data(), v15Header.size()) == 0,
+                   "management_endpoint_record_is_v15");
+      auto writeRaw = [&](const String& key, const String& value) -> bool {
+        TidesDB database(endpointDbPath);
+        return database.write("clusters"_ctv, key, value, &failure);
+      };
+      // Partial: zero the PSK.
+      String partial = {};
+      partial.assign(encodedEndpoint);
+      std::memset(partial.data() + partial.size() - 64, 0, 32);
+      MothershipProdigyCluster rejected = {};
+      suite.expect(writeRaw("mgmt-endpoint"_ctv, partial) &&
+                       !MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, rejected, &failure),
+                   "management_endpoint_partial_record_rejected");
+      // A pending cluster key that does not match the pinned public key.
+      String mismatched = {};
+      mismatched.assign(encodedEndpoint);
+      mismatched.data()[mismatched.size() - 1] ^= 0x01;
+      suite.expect(writeRaw("mgmt-endpoint"_ctv, mismatched) &&
+                       !MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, rejected, &failure),
+                   "management_endpoint_mismatched_pending_key_rejected");
+      // V14: the same bytes without the trailing endpoint decode with none.
+      String v14 = {};
+      v14.assign(v14HeaderText);
+      v14.append(encodedEndpoint.data() + v15Header.size(), encodedEndpoint.size() - v15Header.size() - endpointBytes);
+      MothershipProdigyCluster fromV14 = {};
+      suite.expect(writeRaw("mgmt-endpoint"_ctv, v14) &&
+                       MothershipClusterRegistry(endpointDbPath).getCluster("mgmt-endpoint"_ctv, fromV14, &failure) &&
+                       fromV14.managementEndpoint.empty(),
+                   "management_endpoint_v14_record_decodes_without_endpoint");
+      // Upsert refuses a partial endpoint.
+      MothershipProdigyCluster partialCluster = reloaded;
+      partialCluster.managementEndpoint.psk.fill(0);
+      suite.expect(!MothershipClusterRegistry(endpointDbPath).upsertCluster(partialCluster, nullptr, &failure),
+                   "management_endpoint_partial_upsert_rejected");
+      (void)MothershipClusterRegistry(endpointDbPath).removeCluster("mgmt-endpoint"_ctv, &failure);
+    }
 
     String malformedDbPath = {};
     malformedDbPath.snprintf<"{}/malformed-v8"_ctv>(dbPath);
@@ -2480,9 +2564,9 @@ int main(void)
       TidesDB database(spareDbPath);
       suite.expect(database.read("clusters"_ctv, spare.name, encoded, &failure), "test_spare_v6_record_read");
     }
-    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
     const bool hasV14Header = encoded.size() >= v14Header.size() && std::memcmp(encoded.data(), v14Header.data(), v14Header.size()) == 0;
-    suite.expect(hasV14Header, "test_spare_v14_header");
+    suite.expect(hasV14Header, "test_spare_v15_header");
     MothershipProdigyCluster loadedSpare = {};
     suite.expect(MothershipClusterRegistry(spareDbPath).getCluster(spare.name, loadedSpare, &failure) && equalClusters(storedSpare, loadedSpare), "test_spare_v6_roundtrip");
     suite.expect(loadedSpare.bgpAuthorizedOriginPrefixes.empty(), "test_spare_v6_defaults_empty_bgp_origin_policy");
@@ -2555,10 +2639,10 @@ int main(void)
     }
     constexpr auto v5Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=5\n\n"_ctv;
     constexpr auto v4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
-    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=14\n\n"_ctv;
+    constexpr auto v14Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
     bool hasV14Header = encodedOriginal.size() >= v14Header.size() &&
                         std::memcmp(encodedOriginal.data(), v14Header.data(), v14Header.size()) == 0;
-    suite.expect(hasV14Header, "tls_profile_migrates_to_v14_record_header");
+    suite.expect(hasV14Header, "tls_profile_migrates_to_v15_record_header");
 
     MothershipProdigyClusterRecordV5 aegisRecord = {};
     aegisRecord.cluster = storedLocalAdopted;
