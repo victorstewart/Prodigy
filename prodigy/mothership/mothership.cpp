@@ -36,6 +36,7 @@
 #include <prodigy/additional.ingress.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/bundle.upgrade.h>
+#include <prodigy/mothership.management.io.h>
 #include <prodigy/mothership/mothership.upgrade.workload.h>
 #include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/upgrade.qualification.h>
@@ -1953,6 +1954,64 @@ static bool parseMothershipClusterMachinesJSON(simdjson::dom::element value, Vec
   return true;
 }
 
+// createCluster.managementEndpoint: {"address": "<global unicast IPv6>", "port": 1-65535}.
+// Only the address and port come from JSON; Mothership pins the keys.
+static bool parseMothershipManagementEndpointJSON(simdjson::dom::element value, MothershipManagementEndpoint& endpoint, const char *context)
+{
+  endpoint.clear();
+  if (value.type() != simdjson::dom::element_type::OBJECT)
+  {
+    basics_log("%s requires object\n", context);
+    return false;
+  }
+  bool sawAddress = false, sawPort = false;
+  for (auto field : value.get_object())
+  {
+    String key = {};
+    key.setInvariant(field.key.data(), field.key.size());
+    if (key.equal("address"_ctv))
+    {
+      if (field.value.type() != simdjson::dom::element_type::STRING)
+      {
+        basics_log("%s.address requires string\n", context);
+        return false;
+      }
+      String literal = {};
+      literal.assign(field.value.get_c_str());
+      if (mothershipManagementEndpointParseAddress(literal, endpoint.address) == false)
+      {
+        basics_log("%s.address must be a global unicast IPv6 literal\n", context);
+        return false;
+      }
+      sawAddress = true;
+    }
+    else if (key.equal("port"_ctv))
+    {
+      int64_t port = 0;
+      if (field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(port) != simdjson::SUCCESS ||
+          port < 1 || port > 65535)
+      {
+        basics_log("%s.port must be an integer 1-65535\n", context);
+        return false;
+      }
+      endpoint.port = uint16_t(port);
+      sawPort = true;
+    }
+    else
+    {
+      basics_log("%s invalid field\n", context);
+      return false;
+    }
+  }
+  if (!sawAddress || !sawPort)
+  {
+    basics_log("%s requires address and port\n", context);
+    endpoint.clear();
+    return false;
+  }
+  return true;
+}
+
 static bool parseMothershipConnectivityJSON(simdjson::dom::element value, MothershipConnectivity& connectivity, const char *context)
 {
   if (value.type() != simdjson::dom::element_type::OBJECT)
@@ -2331,6 +2390,12 @@ static void printManagedCluster(const MothershipProdigyCluster& cluster)
   }
 
   basics_log("    mothershipConnectivity kind=%s\n", mothershipConnectivityKindName(cluster.mothershipConnectivity.kind));
+  if (cluster.managementEndpoint.configured())
+  {
+    String endpointText = {};
+    mothershipManagementEndpointText(cluster.managementEndpoint, endpointText);
+    basics_log("    managementEndpoint %s\n", endpointText.c_str());
+  }
   if ((cluster.deploymentMode == MothershipClusterDeploymentMode::remote) || (cluster.deploymentMode == MothershipClusterDeploymentMode::local && cluster.machines.empty() == false))
   {
     String bootstrapSshUser = cluster.bootstrapSshUser;
@@ -7712,7 +7777,11 @@ public:
   enum class TransportMode : uint8_t {
     none = 0,
     localUnix = 2,
-    remoteSshUnix = 3
+    remoteSshUnix = 3,
+    // AEGIS session to the cluster's registered management endpoint. Tried
+    // first when the cluster registered one; any failure falls back to the
+    // cluster's SSH or local unix control path.
+    managementEndpoint = 5
   };
 
   String rBuffer;
@@ -7750,6 +7819,20 @@ private:
   uint32_t unitTestLocalUnixConnectAttempts = 0;
 #endif
   int transportFD = -1;
+  bool managementEndpointConfigured = false;
+  TransportMode managementFallbackMode = TransportMode::none;
+  ProdigyManagementBinding managementBinding;
+  sockaddr_storage managementAddress = {};
+  socklen_t managementAddressLength = 0;
+  String managementEndpointLabel;
+  ProdigyAegisSession managementSession;
+  ProdigyManagementRecordReader managementReader;
+  String managementPlaintext;
+  uint64_t managementPlaintextHead = 0;
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+  uint32_t unitTestManagementEndpointConnects = 0;
+  uint32_t unitTestManagementEndpointFallbacks = 0;
+#endif
   LIBSSH2_SESSION *sshSession = nullptr;
   LIBSSH2_CHANNEL *sshChannel = nullptr;
   int sshFD = -1;
@@ -7772,6 +7855,8 @@ private:
         return "localUnix";
       case TransportMode::remoteSshUnix:
         return "remoteSshUnix";
+      case TransportMode::managementEndpoint:
+        return "managementEndpoint";
     }
 
     return "unknown";
@@ -7790,6 +7875,12 @@ private:
     preferredRemoteMachineIndex = UINT32_MAX;
     clusterBootstrapSshKeyPackage.clear();
     clusterBootstrapSshPrivateKeyPath.clear();
+    managementEndpointConfigured = false;
+    managementFallbackMode = TransportMode::none;
+    managementBinding.clear();
+    managementAddress = {};
+    managementAddressLength = 0;
+    managementEndpointLabel.clear();
     sshTunnelKnownHostsPath.clear();
     matchedFrameBuffer.clear();
     expectedClusterUUID = 0;
@@ -7872,9 +7963,122 @@ private:
   {
     if (transportFD >= 0)
     {
+      if (transportMode == TransportMode::managementEndpoint && managementSession.authenticated())
+      {
+        String closeRecord = {};
+        if (managementSession.encrypt(ProdigyAegisSession::Record::close, nullptr, 0, closeRecord))
+          (void)prodigyManagementWriteAll(transportFD, closeRecord.data(), closeRecord.size(), prodigyManagementSteadyMs() + 1000);
+      }
       ::close(transportFD);
       transportFD = -1;
     }
+    managementSession.reset();
+    managementReader.clear();
+    managementPlaintext.clear();
+    managementPlaintextHead = 0;
+  }
+
+  // Dial the registered management endpoint and authenticate. Bounded by the
+  // handshake timeout and by a caller's request budget when one is set.
+  bool connectManagementEndpoint(String& reason)
+  {
+    reason.clear();
+    int64_t budgetMs = prodigyManagementHandshakeTimeoutMs;
+    if (requestIOTimeoutConfigured) budgetMs = std::min<int64_t>(budgetMs, sshTransportIOTimeoutMs);
+    const int64_t deadlineMs = prodigyManagementSteadyMs() + std::max<int64_t>(budgetMs, 1);
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    ++unitTestManagementEndpointConnects;
+#endif
+    const int fd = prodigyManagementConnectTCP(reinterpret_cast<const sockaddr *>(&managementAddress), managementAddressLength, deadlineMs);
+    if (fd < 0)
+    {
+      reason.snprintf<"connect failed: {}"_ctv>(String(std::strerror(errno)));
+      return false;
+    }
+    if (prodigyManagementClientHandshake(fd, managementSession, managementBinding, deadlineMs, &reason) == false)
+    {
+      ::close(fd);
+      managementSession.reset();
+      return false;
+    }
+    transportFD = fd;
+    managementReader.clear();
+    managementPlaintext.clear();
+    managementPlaintextHead = 0;
+    return true;
+  }
+
+  ssize_t recvManagementEndpointTransport(uint8_t *buffer, size_t len)
+  {
+    const int64_t deadlineMs = prodigyManagementSteadyMs() + sshTransportIOTimeoutMs;
+    for (;;)
+    {
+      if (managementPlaintextHead < managementPlaintext.size())
+      {
+        const size_t available = size_t(managementPlaintext.size() - managementPlaintextHead);
+        const size_t copied = std::min(len, available);
+        std::memcpy(buffer, managementPlaintext.data() + managementPlaintextHead, copied);
+        managementPlaintextHead += copied;
+        if (managementPlaintextHead == managementPlaintext.size())
+        {
+          managementPlaintext.clear();
+          managementPlaintextHead = 0;
+        }
+        return ssize_t(copied);
+      }
+      String plaintext = {};
+      const auto result = managementReader.next(managementSession, plaintext);
+      if (result == ProdigyManagementRecordReader::Result::application)
+      {
+        managementPlaintext = std::move(plaintext);
+        managementPlaintextHead = 0;
+        continue;
+      }
+      if (result == ProdigyManagementRecordReader::Result::close) return 0;
+      if (result == ProdigyManagementRecordReader::Result::failed)
+      {
+        errno = EPROTO;
+        return -1;
+      }
+      if (transportFD < 0 || prodigyManagementWait(transportFD, POLLIN, deadlineMs) == false)
+      {
+        if (errno == 0) errno = ETIMEDOUT;
+        return -1;
+      }
+      uint8_t chunk[16 * 1024];
+      const ssize_t got = ::recv(transportFD, chunk, sizeof(chunk), MSG_DONTWAIT);
+      if (got == 0) return 0;
+      if (got < 0)
+      {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        return -1;
+      }
+      managementReader.inbound.append(chunk, uint64_t(got));
+      if (managementReader.inbound.size() > 2 * ProdigyAegisSession::maximumRecordBytes)
+      {
+        errno = EPROTO;
+        return -1;
+      }
+    }
+  }
+
+  bool sendManagementEndpointTransport(const uint8_t *buffer, size_t len)
+  {
+    const int64_t deadlineMs = prodigyManagementSteadyMs() + sshTransportIOTimeoutMs;
+    size_t sent = 0;
+    String record = {};
+    while (sent < len)
+    {
+      const uint32_t chunk = uint32_t(std::min<size_t>(len - sent, ProdigyAegisSession::maximumPayloadBytes));
+      if (transportFD < 0 ||
+          managementSession.encrypt(ProdigyAegisSession::Record::application, buffer + sent, chunk, record) == false ||
+          prodigyManagementWriteAll(transportFD, record.data(), record.size(), deadlineMs) == false)
+      {
+        return false;
+      }
+      sent += chunk;
+    }
+    return true;
   }
 
   // Kernel-side bound for blocking calls that cannot be split around poll:
@@ -8234,6 +8438,11 @@ private:
 
   ssize_t recvTransport(uint8_t *buffer, size_t len)
   {
+    if (transportMode == TransportMode::managementEndpoint)
+    {
+      return recvManagementEndpointTransport(buffer, len);
+    }
+
     if (transportMode == TransportMode::remoteSshUnix && sshChannel == nullptr)
     {
       return recvRemoteSshUnixTransport(buffer, len);
@@ -8367,6 +8576,11 @@ private:
 
   bool sendTransport(const uint8_t *buffer, size_t len)
   {
+    if (transportMode == TransportMode::managementEndpoint)
+    {
+      return sendManagementEndpointTransport(buffer, len);
+    }
+
     if (transportMode == TransportMode::remoteSshUnix && sshChannel == nullptr)
     {
       return sendRemoteSshUnixTransport(buffer, len);
@@ -8655,6 +8869,34 @@ public:
     return preferredRemoteMachineIndex;
   }
 
+  const char *unitTestTransportModeName(void) const
+  {
+    return transportModeName();
+  }
+
+  // The registered endpoint is a public address; tests dial [::1]:port.
+  void unitTestOverrideManagementEndpointLoopbackPort(uint16_t port)
+  {
+    sockaddr_in6 address = {};
+    address.sin6_family = AF_INET6;
+    address.sin6_addr = in6addr_loopback;
+    address.sin6_port = htons(port);
+    managementAddress = {};
+    std::memcpy(&managementAddress, &address, sizeof(address));
+    managementAddressLength = sizeof(address);
+  }
+
+  uint32_t unitTestManagementEndpointConnectAttempts(void) const
+  {
+    return unitTestManagementEndpointConnects;
+  }
+
+  uint32_t unitTestManagementEndpointFallbackCount(void) const
+  {
+    return unitTestManagementEndpointFallbacks;
+  }
+
+
   bool unitTestAdoptRemoteSshUnixTransportFD(int fd)
   {
     disconnect();
@@ -8746,6 +8988,7 @@ public:
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {
       transportMode = TransportMode::localUnix;
+      configureManagementEndpointTarget(cluster);
       if (failure)
       {
         failure->clear();
@@ -8821,6 +9064,7 @@ public:
       transportMode = TransportMode::remoteSshUnix;
     }
 
+    configureManagementEndpointTarget(cluster);
     if (failure)
     {
       failure->clear();
@@ -8828,10 +9072,35 @@ public:
     return true;
   }
 
+  // Use a registered endpoint first and keep the path chosen above as the
+  // automatic fallback. An endpoint that cannot be addressed is ignored.
+  void configureManagementEndpointTarget(const MothershipProdigyCluster& cluster)
+  {
+    managementEndpointConfigured = false;
+    managementBinding.clear();
+    if (!cluster.managementEndpoint.configured() ||
+        !mothershipManagementEndpointBinding(cluster.managementEndpoint, cluster.clusterUUID, managementBinding))
+    {
+      managementBinding.clear();
+      return;
+    }
+    sockaddr_in6 address = {};
+    address.sin6_family = AF_INET6;
+    address.sin6_port = htons(cluster.managementEndpoint.port);
+    std::memcpy(address.sin6_addr.s6_addr, cluster.managementEndpoint.address.data(), 16);
+    managementAddress = {};
+    std::memcpy(&managementAddress, &address, sizeof(address));
+    managementAddressLength = sizeof(address);
+    mothershipManagementEndpointText(cluster.managementEndpoint, managementEndpointLabel);
+    managementFallbackMode = transportMode;
+    managementEndpointConfigured = true;
+  }
+
   bool configureClusterBootstrapControl(const MothershipProdigyCluster& cluster, String *failure = nullptr)
   {
     MothershipProdigyCluster bootstrapCluster = cluster;
     bootstrapCluster.mothershipConnectivity = {};
+    bootstrapCluster.managementEndpoint.clear();
     return configureCluster(bootstrapCluster, failure);
   }
 
@@ -8898,6 +9167,28 @@ public:
     matchedFrameBuffer.clear();
     credentialExpirySubscriptionAttempted = false;
 
+    // A registered management endpoint is always tried first, including on
+    // every reconnect. Any failure falls back to the cluster's own path.
+    if (managementEndpointConfigured)
+    {
+      transportMode = TransportMode::managementEndpoint;
+      String reason = {};
+      if (connectManagementEndpoint(reason))
+      {
+        lastConnectFailure.clear();
+        basics_log("mothership control connected mode=managementEndpoint target=%s endpoint=%s\n",
+                   targetLabel.c_str(), managementEndpointLabel.c_str());
+        return 0;
+      }
+      transportMode = managementFallbackMode;
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+      ++unitTestManagementEndpointFallbacks;
+#endif
+      basics_log("mothership control management endpoint %s unavailable: %s; falling back to %s\n",
+                 managementEndpointLabel.c_str(), reason.c_str(),
+                 localUnixFirstWithRemoteSshFallback ? "localUnix" : transportModeName());
+    }
+
     // After a successful SSH fallback, reconnects must retry the local socket
     // first so control returns locally when this Brain regains mastership.
     if (localUnixFirstWithRemoteSshFallback)
@@ -8911,6 +9202,10 @@ public:
       case TransportMode::remoteSshUnix:
         {
           return connectCluster() ? 0 : -1;
+        }
+      case TransportMode::managementEndpoint:
+        {
+          return -1;
         }
       case TransportMode::none:
         {
@@ -13169,6 +13464,57 @@ private:
         return true;
       },
                                    failure);
+    }
+
+    bool configureManagementEndpoint(const MothershipProdigyCluster& cluster, const MothershipManagementEndpointConfig& config, String *failure = nullptr) override
+    {
+      MothershipManagementEndpointConfigureRequest request = {};
+      request.config = config;
+      String serialized = {};
+      BitseryEngine::serialize(serialized, request);
+      request.config.clear();
+      String endpointText = {};
+      mothershipManagementEndpointText(cluster.managementEndpoint, endpointText);
+      basics_log("mothership control request-configureManagementEndpoint cluster=%.*s endpoint=%s\n", int(cluster.name.size()), reinterpret_cast<const char *>(cluster.name.data()),
+                 endpointText.c_str());
+      const bool ok = waitForClusterRequest(cluster, [&](String& requestFailure) -> bool {
+        if (owner->socket.connect() != 0)
+        {
+          requestFailure = owner->socket.connectFailureDetail();
+          if (requestFailure.size() == 0) requestFailure.assign("failed to connect to cluster control socket"_ctv);
+          return false;
+        }
+        Message::construct(owner->socket.wBuffer, MothershipTopic::configureManagementEndpoint, serialized);
+        if (owner->socket.send() == false)
+        {
+          requestFailure.assign("failed to send configureManagementEndpoint request"_ctv);
+          return false;
+        }
+        Message *message = owner->socket.recvExpectedTopic(MothershipTopic::configureManagementEndpoint);
+        if (message == nullptr)
+        {
+          requestFailure = owner->socket.ioFailureDetail();
+          if (requestFailure.size() == 0) requestFailure.assign("timed out waiting for configureManagementEndpoint acknowledgement"_ctv);
+          return false;
+        }
+        uint8_t *args = message->args;
+        String payload = {};
+        Message::extractToStringView(args, payload);
+        MothershipManagementEndpointConfigureResponse response = {};
+        if (BitseryEngine::deserializeSafe(payload, response) == false)
+        {
+          requestFailure.assign("invalid configureManagementEndpoint response"_ctv);
+          return false;
+        }
+        if (response.success == false)
+        {
+          requestFailure.snprintf<"cluster refused the management endpoint: {}"_ctv>(response.failure);
+          return false;
+        }
+        return true;
+      }, failure);
+      OPENSSL_cleanse(serialized.data(), serialized.size());
+      return ok;
     }
 
     bool fetchSeedTopology(const MothershipProdigyCluster& cluster, ClusterTopology& topology, String *failure = nullptr) override
@@ -28164,6 +28510,16 @@ LOCAL_RUNTIME
       {
         if (parseMothershipConnectivityJSON(field.value, request.mothershipConnectivity, "createCluster.mothershipConnectivity") == false)
         {
+          exit(EXIT_FAILURE);
+        }
+      }
+      else if (key.equal("managementEndpoint"_ctv))
+      {
+        String pinFailure = {};
+        if (parseMothershipManagementEndpointJSON(field.value, request.managementEndpoint, "createCluster.managementEndpoint") == false ||
+            mothershipPinManagementEndpoint(request.managementEndpoint, &pinFailure) == false)
+        {
+          if (pinFailure.size() > 0) basics_log("createCluster.managementEndpoint %s\n", pinFailure.c_str());
           exit(EXIT_FAILURE);
         }
       }

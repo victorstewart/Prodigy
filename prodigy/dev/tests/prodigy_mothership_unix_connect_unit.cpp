@@ -27,6 +27,7 @@
 #include <prodigy/mothership/mothership.cpp>
 #undef main
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
+#include <prodigy/brain/mothership.management.runtime.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 
 class TestSuite {
@@ -759,6 +760,132 @@ int main(void)
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   Mothership mothership = {};
+
+  // Management endpoint (local/test cluster): reachable endpoint carries the
+  // control stream; a closed port or wrong pins fall back to the local unix
+  // control socket automatically.
+  {
+    String failure = {};
+    ScopedUnixListener control = {};
+    suite.expect(createUnixListener(control, failure), "management_endpoint_control_listener");
+    MothershipProdigyCluster cluster = {};
+    cluster.name.assign("management-endpoint-local"_ctv);
+    cluster.clusterUUID = 0x5151;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+    cluster.controls.push_back(makeUnixControl(control.path));
+    (void)mothershipManagementEndpointParseAddress("2602:fac0::9"_ctv, cluster.managementEndpoint.address);
+    cluster.managementEndpoint.port = 4440;
+    suite.expect(mothershipPinManagementEndpoint(cluster.managementEndpoint, &failure), "management_endpoint_pinned");
+    MothershipManagementEndpointConfig half = {};
+    suite.expect(mothershipManagementEndpointClusterHalf(cluster.managementEndpoint, half), "management_endpoint_cluster_half");
+    OPENSSL_cleanse(cluster.managementEndpoint.pendingClusterStaticPrivateKey.data(), 32);
+
+    auto runtimeConfig = [&](const std::array<uint8_t, 32>& psk) {
+      ProdigyManagementEndpointRuntime::Config config = {};
+      config.binding.clusterUUID = cluster.clusterUUID;
+      config.binding.localPrivateKey = half.clusterStaticPrivateKey;
+      config.binding.peerPublicKey = half.mothershipStaticPublicKey;
+      config.binding.psk = psk;
+      config.controlSocketPath.assign(control.path);
+      config.handshakeTimeoutMs = 2'000;
+      return config;
+    };
+    auto echoOnce = [&](ControlServerState& state, String& echoFailure) {
+      int peer = -1;
+      if (acceptNextClient(control.fd, state, peer))
+      {
+        String frame = {};
+        if (recvOneMessageFrame(peer, frame, echoFailure)) (void)sendAll(peer, frame, echoFailure);
+        ::close(peer);
+      }
+    };
+    auto roundTrip = [&](MothershipSocket& socket) -> bool {
+      ControlServerState state = {};
+      String echoFailure = {};
+      std::thread echo([&]() { echoOnce(state, echoFailure); });
+      Message::construct(socket.wBuffer, MothershipTopic::pullClusterReport);
+      const bool echoed = socket.send() && socket.recvExpectedTopic(MothershipTopic::pullClusterReport) != nullptr;
+      socket.close();
+      state.stopRequested = true;
+      echo.join();
+      return echoed && echoFailure.size() == 0;
+    };
+
+    ProdigyManagementEndpointRuntime runtime;
+    suite.expect(runtime.start(runtimeConfig(half.psk), &failure), "management_endpoint_runtime_starts");
+    runtime.setMaster(true);
+    {
+      MothershipSocket socket = {};
+      suite.expect(socket.configureCluster(cluster, &failure), "management_endpoint_cluster_configures");
+      // The echo fixture answers one frame; skip the expiry subscription.
+      socket.unitTestSetExpectedClusterUUID(0);
+      socket.unitTestOverrideManagementEndpointLoopbackPort(runtime.boundPort());
+      socket.setRemoteIOTimeoutMs(3'000);
+      const bool connected = socket.connect() == 0;
+      suite.expect(connected && std::strcmp(socket.unitTestTransportModeName(), "managementEndpoint") == 0 &&
+                       socket.unitTestManagementEndpointFallbackCount() == 0,
+                   "management_endpoint_connects_through_endpoint");
+      suite.expect(connected && roundTrip(socket) && runtime.counters.authenticated.load() == 1,
+                   "management_endpoint_request_round_trips");
+    }
+    {
+      MothershipSocket socket = {};
+      (void)socket.configureCluster(cluster, &failure);
+      // The echo fixture answers one frame; skip the expiry subscription.
+      socket.unitTestSetExpectedClusterUUID(0);
+      socket.unitTestOverrideManagementEndpointLoopbackPort(reserveLoopbackPort());
+      socket.setRemoteIOTimeoutMs(3'000);
+      const bool connected = socket.connect() == 0;
+      suite.expect(connected && std::strcmp(socket.unitTestTransportModeName(), "localUnix") == 0 &&
+                       socket.unitTestManagementEndpointFallbackCount() == 1,
+                   "management_endpoint_blocked_falls_back_to_local_unix");
+      suite.expect(connected && roundTrip(socket), "management_endpoint_fallback_round_trips");
+      // A reconnect tries the endpoint first again.
+      const uint32_t attempts = socket.unitTestManagementEndpointConnectAttempts();
+      ControlServerState state = {};
+      std::thread accept([&]() { int peer = -1; if (acceptNextClient(control.fd, state, peer)) ::close(peer); });
+      const bool reconnected = socket.connect() == 0;
+      for (int spin = 0; spin < 200 && reconnected && state.acceptCount == 0; ++spin)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      socket.close();
+      state.stopRequested = true;
+      accept.join();
+      suite.expect(reconnected && socket.unitTestManagementEndpointConnectAttempts() == attempts + 1,
+                   "management_endpoint_reconnect_retries_endpoint_first");
+    }
+    {
+      std::array<uint8_t, 32> wrongPSK = half.psk;
+      wrongPSK[0] ^= 0x55;
+      ProdigyManagementEndpointRuntime wrong;
+      suite.expect(wrong.start(runtimeConfig(wrongPSK), &failure), "management_endpoint_wrong_pin_runtime_starts");
+      wrong.setMaster(true);
+      MothershipSocket socket = {};
+      (void)socket.configureCluster(cluster, &failure);
+      // The echo fixture answers one frame; skip the expiry subscription.
+      socket.unitTestSetExpectedClusterUUID(0);
+      socket.unitTestOverrideManagementEndpointLoopbackPort(wrong.boundPort());
+      socket.setRemoteIOTimeoutMs(3'000);
+      const bool connected = socket.connect() == 0;
+      for (int spin = 0; spin < 200 && wrong.counters.rejectedAuthentication.load() == 0; ++spin)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      suite.expect(connected && std::strcmp(socket.unitTestTransportModeName(), "localUnix") == 0 &&
+                       wrong.counters.rejectedAuthentication.load() == 1,
+                   "management_endpoint_wrong_pins_fall_back_to_local_unix");
+      suite.expect(connected && roundTrip(socket), "management_endpoint_wrong_pins_fallback_round_trips");
+      wrong.stop();
+    }
+    {
+      // The bootstrap control path never uses the endpoint.
+      MothershipSocket socket = {};
+      suite.expect(socket.configureClusterBootstrapControl(cluster, &failure) && socket.connect() == 0 &&
+                       socket.unitTestManagementEndpointConnectAttempts() == 0 &&
+                       std::strcmp(socket.unitTestTransportModeName(), "localUnix") == 0,
+                   "management_endpoint_not_used_for_bootstrap_control");
+      socket.close();
+    }
+    runtime.stop();
+    half.clear();
+  }
 
   {
     constexpr std::string_view dropIn =
@@ -1515,6 +1642,47 @@ int main(void)
           fallbackSocket.close();
           reconnectState.stopRequested = true;
           reconnectAccept.join();
+        }
+
+        // A remote cluster whose management endpoint is blocked falls back to
+        // SSH into a cluster machine and the master's unix control socket.
+        {
+          MothershipProdigyCluster endpointCluster = fallbackCluster;
+          endpointCluster.name.assign("remote-ssh-unix-management-endpoint-fallback"_ctv);
+          endpointCluster.clusterUUID = 0x5252;
+          (void)mothershipManagementEndpointParseAddress("2602:fac0::9"_ctv, endpointCluster.managementEndpoint.address);
+          endpointCluster.managementEndpoint.port = 4440;
+          const bool pinned = mothershipPinManagementEndpoint(endpointCluster.managementEndpoint, &failure);
+          MothershipSocket endpointSocket = {};
+          const bool configured = pinned && endpointSocket.configureCluster(endpointCluster, &failure);
+          endpointSocket.unitTestSetExpectedClusterUUID(0);
+          endpointSocket.unitTestOverrideManagementEndpointLoopbackPort(reserveLoopbackPort());
+          endpointSocket.setRemoteIOTimeoutMs(2'000);
+          const bool connected = configured && endpointSocket.connect() == 0;
+          suite.expect(connected && std::strcmp(endpointSocket.unitTestTransportModeName(), "remoteSshUnix") == 0 &&
+                           endpointSocket.unitTestManagementEndpointFallbackCount() == 1,
+                       "management_endpoint_blocked_falls_back_to_remote_ssh");
+          if (connected)
+          {
+            ControlServerState state = {};
+            String echoFailure = {};
+            std::thread echo([&]() {
+              int peer = -1;
+              if (acceptNextClient(remoteListener.fd, state, peer))
+              {
+                String frame = {};
+                if (recvOneMessageFrame(peer, frame, echoFailure)) (void)sendAll(peer, frame, echoFailure);
+                ::close(peer);
+              }
+            });
+            Message::construct(endpointSocket.wBuffer, MothershipTopic::pullClusterReport);
+            const bool echoed = endpointSocket.send() && endpointSocket.recvExpectedTopic(MothershipTopic::pullClusterReport) != nullptr;
+            endpointSocket.close();
+            state.stopRequested = true;
+            echo.join();
+            suite.expect(echoed && echoFailure.size() == 0, "management_endpoint_remote_ssh_fallback_round_trips");
+          }
+          endpointCluster.managementEndpoint.clear();
         }
 
         // Local clusters keep the local Unix socket as their preferred control
