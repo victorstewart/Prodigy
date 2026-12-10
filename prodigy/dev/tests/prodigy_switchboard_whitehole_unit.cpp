@@ -4846,6 +4846,73 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
 // serves through a container elsewhere goes on through its portal, with the
 // provenance header, straight to the serving machine. An undeclared public
 // destination stays refused for both transports.
+// A sibling's hosted-ingress packet reaches the prefix owner still marked as
+// encapsulated: veth forwarding keeps the sender's skb, and GRO marks merged
+// tunnel packets on a physical NIC. Decapsulation leaves that mark, so the
+// owner's portal relay must still add its own tunnel to the serving machine.
+static void exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(TestSuite& suite, uint8_t proto)
+{
+  char label[128] = {};
+  std::snprintf(label, sizeof(label), "switchboard_owner_portal_relay_reencapsulates_tunnelled_skb_%s",
+                proto == IPPROTO_TCP ? "tcp" : "udp");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  String fixturePath = {};
+  fixturePath.assign(PRODIGY_TEST_BINARY_DIR);
+  fixturePath.append("/test-fixtures/overlay_relay_reencap_fixture.ebpf.o"_ctv);
+  BPFProgram relay = {};
+  expectNamed(relay.load(fixturePath, "relay_reencap"_ctv), "loads_fixture");
+  if (relay.prog_fd < 0)
+  {
+    return;
+  }
+
+  const uint8_t senderPublic[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 0, 0, 0x12, 0xab, 0x34, 0xcd, 0, 0, 0, 0, 0x0a};
+  const uint8_t routable[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 0, 0, 0x12, 0xab, 0x34, 0xcd, 0, 0, 0, 0, 0x03};
+  const uint8_t ownerUnderlay[16] = {0xfd, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
+  const uint8_t serverUnderlay[16] = {0xfd, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c};
+  const uint8_t server[5] = {0x01, 0x00, 0x00, 0x0c, 0x07};
+  std::vector<uint8_t> frame = makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 19'090, 64);
+  std::vector<uint8_t> output(frame.size() + 256);
+  LIBBPF_OPTS(bpf_test_run_opts, opts,
+              .data_in = frame.data(), .data_out = output.data(),
+              .data_size_in = static_cast<__u32>(frame.size()),
+              .data_size_out = static_cast<__u32>(output.size()), .repeat = 1, );
+  expectNamed(bpf_prog_test_run_opts(relay.prog_fd, &opts) == 0, "test_run_succeeds");
+  // 1 delivered; 10 sibling encapsulation, 11 owner decapsulation, 12 owner relay failed.
+  expectNamed(opts.retval == 1, "relays_after_sibling_tunnel_decapsulation");
+  if (opts.retval != 1)
+  {
+    std::fprintf(stderr, "%s stage=%u\n", label, opts.retval);
+    return;
+  }
+
+  output.resize(opts.data_size_out);
+  const size_t provenanceOffset = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+  const size_t innerOffset = provenanceOffset + sizeof(struct switchboard_wormhole_overlay_header);
+  expectNamed(output.size() == frame.size() + sizeof(struct ipv6hdr) + sizeof(struct switchboard_wormhole_overlay_header),
+              "adds_exactly_one_outer_header_and_provenance");
+  if (output.size() < innerOffset + sizeof(struct ipv6hdr))
+  {
+    return;
+  }
+  const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
+  const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(output.data() + provenanceOffset);
+  expectNamed(outer->nexthdr == IPPROTO_GRE && std::memcmp(outer->saddr.s6_addr, ownerUnderlay, 16) == 0 &&
+                  std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0,
+              "leaves_as_gre_from_owner_to_serving_machine");
+  expectNamed(switchboardWormholeOverlayHeaderValid(provenance) && std::memcmp(provenance->container, server, sizeof(server)) == 0,
+              "carries_serving_container_provenance");
+  expectNamed(std::memcmp(output.data() + innerOffset,
+                          frame.data() + sizeof(struct ethhdr),
+                          frame.size() - sizeof(struct ethhdr)) == 0,
+              "keeps_original_packet_unchanged");
+}
+
 static void exerciseHostedIngressOwnerRelaysThroughPortal(TestSuite& suite, uint8_t proto)
 {
   char label[128] = {};
@@ -5675,6 +5742,15 @@ int main(int argc, char **argv)
     return suite.failed == 0 ? 0 : 1;
   }
 
+  if (argc == 2 && std::strcmp(argv[1], "--owner-relay-reencap-only") == 0)
+  {
+    TestSuite suite = {};
+    libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
+    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_UDP);
+    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_TCP);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
   if (argc == 2 && std::strcmp(argv[1], "--wormhole-shared-flow-only") == 0)
   {
     TestSuite suite = {};
@@ -5699,6 +5775,8 @@ int main(int argc, char **argv)
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
     exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
     exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
+    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_UDP);
+    exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_TCP);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -6179,6 +6257,8 @@ int main(int argc, char **argv)
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
   exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
   exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
+  exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_UDP);
+  exerciseOwnerPortalRelayReencapsulatesTunnelledSKB(suite, IPPROTO_TCP);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);

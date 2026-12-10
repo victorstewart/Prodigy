@@ -1273,6 +1273,16 @@ add_custom_command(OUTPUT host.ingress.router.ebpf.o
 
 add_custom_target(host_ingress_router ALL DEPENDS host.ingress.router.ebpf.o)
 
+# Chains a sibling's hosted-ingress encapsulation, the owner's decapsulation and
+# the owner's portal relay in one program run, so the skb keeps the kernel
+# encapsulation state a single BPF_PROG_TEST_RUN of host_ingress cannot have.
+add_custom_command(OUTPUT test-fixtures/overlay_relay_reencap_fixture.ebpf.o
+                   COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
+                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -MMD -MF test-fixtures/overlay_relay_reencap_fixture.ebpf.o.d -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/overlay_relay_reencap_fixture.ebpf.c -o test-fixtures/overlay_relay_reencap_fixture.ebpf.o
+                   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/overlay_relay_reencap_fixture.ebpf.c
+                   DEPFILE test-fixtures/overlay_relay_reencap_fixture.ebpf.o.d)
+add_custom_target(overlay_relay_reencap_fixture DEPENDS test-fixtures/overlay_relay_reencap_fixture.ebpf.o)
+
 add_custom_command(OUTPUT host.ingress.router.dev.ebpf.o
                    COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DNAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE=1 -MMD -MF host.ingress.router.dev.ebpf.o.d -c ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c -o host.ingress.router.dev.ebpf.o
                    DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c
@@ -1333,6 +1343,7 @@ add_dependencies(prodigy_switchboard_overlay_route_unit host_egress_router)
 
 add_dependencies(prodigy_switchboard_whitehole_unit
    balancer_router
+   overlay_relay_reencap_fixture
    container_egress_router
    container_ingress_router
    container_ingress_wormhole_full_router

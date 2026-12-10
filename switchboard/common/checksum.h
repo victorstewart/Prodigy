@@ -105,6 +105,21 @@ __attribute__((__always_inline__)) static inline __u64 switchboardOverlayEncapOf
   return flags;
 }
 
+// bpf_skb_adjust_room() refuses a second encapsulation with -EALREADY while
+// skb->encapsulation is set, and decapsulation never clears that bit. A prefix
+// owner relaying a sibling's hosted-ingress packet to a portal's serving
+// machine meets exactly that skb: the sibling's tunnel metadata survives veth
+// forwarding, and GRO sets it for merged tunnel packets on a physical NIC. The
+// relay puts the inner packet back at the same offsets the sibling's
+// encapsulation recorded, so that metadata still describes it; repeat the
+// growth without the encapsulation flags, keeping the offload flags.
+enum { SWITCHBOARD_ADJUST_ROOM_EALREADY = 114 };
+
+__attribute__((__always_inline__)) static inline __u64 switchboardOverlayRelayAdjustRoomFlags(__u64 encapFlags)
+{
+  return encapFlags & (BPF_F_ADJ_ROOM_NO_CSUM_RESET | BPF_F_ADJ_ROOM_FIXED_GSO);
+}
+
 __attribute__((__always_inline__)) static inline __u16 fold_l4_checksum_sum16(__u64 csum)
 {
   // Keep the fold verifier-friendly for eBPF callers by using a bounded
