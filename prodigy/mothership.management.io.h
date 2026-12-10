@@ -8,7 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
-#include <netdb.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -129,22 +129,34 @@ static inline bool prodigyManagementParseEndpoint(const String& text, sockaddr_s
     host.assign(text.data(), uint64_t(colon));
     port.assign(text.data() + colon + 1, text.size() - uint64_t(colon) - 1);
   }
-  addrinfo hints = {};
-  hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo *result = nullptr;
-  if (host.size() == 0 || port.size() == 0 || ::getaddrinfo(host.c_str(), port.c_str(), &hints, &result) != 0 || result == nullptr)
+  if (host.size() == 0 || port.size() == 0 || port.size() > 5) return false;
+  uint32_t portNumber = 0;
+  for (uint64_t i = 0; i < port.size(); ++i)
   {
-    if (result) ::freeaddrinfo(result);
-    return false;
+    if (port[i] < '0' || port[i] > '9') return false;
+    portNumber = portNumber * 10 + uint32_t(port[i] - '0');
   }
-  const bool ok = result->ai_addrlen <= sizeof(address);
-  if (ok) { std::memcpy(&address, result->ai_addr, result->ai_addrlen); length = socklen_t(result->ai_addrlen); }
-  ::freeaddrinfo(result);
-  uint16_t portNumber = 0;
-  if (ok) portNumber = ntohs(address.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6&>(address).sin6_port
-                                                           : reinterpret_cast<sockaddr_in&>(address).sin_port);
-  return ok && portNumber != 0;
+  if (portNumber == 0 || portNumber > 65535) return false;
+  // Numeric literals only: Mothership never resolves names synchronously.
+  sockaddr_in6 v6 = {};
+  sockaddr_in v4 = {};
+  if (::inet_pton(AF_INET6, host.c_str(), &v6.sin6_addr) == 1)
+  {
+    v6.sin6_family = AF_INET6;
+    v6.sin6_port = htons(uint16_t(portNumber));
+    std::memcpy(&address, &v6, sizeof(v6));
+    length = sizeof(v6);
+    return true;
+  }
+  if (::inet_pton(AF_INET, host.c_str(), &v4.sin_addr) == 1)
+  {
+    v4.sin_family = AF_INET;
+    v4.sin_port = htons(uint16_t(portNumber));
+    std::memcpy(&address, &v4, sizeof(v4));
+    length = sizeof(v4);
+    return true;
+  }
+  return false;
 }
 
 // Mothership side of the handshake over a connected socket. On success the
