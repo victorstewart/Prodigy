@@ -286,6 +286,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case MothershipTopic::configureManagementEndpoint:
+      return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case MothershipTopic::applyNametagAllMastersSeedAuthority:

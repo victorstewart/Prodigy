@@ -460,6 +460,100 @@ static inline bool operator==(const MothershipConnectivity& lhs, const Mothershi
   return lhs.kind == rhs.kind;
 }
 
+// The cluster's half of the Mothership management endpoint (see
+// prodigy/mothership.management.h), pinned by Mothership at createCluster and
+// delivered with MothershipTopic::configureManagementEndpoint. Every Brain
+// holds it: any Brain may become master, and a non-master relays. The cluster
+// static private key and the PSK are secrets; persistence splits them out.
+// An all-zero config means no endpoint is registered.
+struct MothershipManagementEndpointConfig {
+  // Public IPv6 address and TCP port Switchboard steers to the master Brain.
+  std::array<uint8_t, 16> address = {};
+  uint16_t port = 0;
+  std::array<uint8_t, 32> clusterStaticPrivateKey = {};
+  std::array<uint8_t, 32> mothershipStaticPublicKey = {};
+  std::array<uint8_t, 32> psk = {};
+
+  bool empty(void) const
+  {
+    uint8_t bits = 0;
+    for (uint8_t byte : address) bits |= byte;
+    for (uint8_t byte : clusterStaticPrivateKey) bits |= byte;
+    for (uint8_t byte : mothershipStaticPublicKey) bits |= byte;
+    for (uint8_t byte : psk) bits |= byte;
+    return bits == 0 && port == 0;
+  }
+
+  // Every part present. A partial config is invalid, never "half on".
+  bool configured(void) const
+  {
+    auto nonZero = [](const auto& bytes) -> bool {
+      uint8_t bits = 0;
+      for (uint8_t byte : bytes) bits |= byte;
+      return bits != 0;
+    };
+    return port != 0 && nonZero(address) && nonZero(clusterStaticPrivateKey) &&
+           nonZero(mothershipStaticPublicKey) && nonZero(psk);
+  }
+
+  void clear(void)
+  {
+    address.fill(0);
+    port = 0;
+    OPENSSL_cleanse(clusterStaticPrivateKey.data(), clusterStaticPrivateKey.size());
+    mothershipStaticPublicKey.fill(0);
+    OPENSSL_cleanse(psk.data(), psk.size());
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipManagementEndpointConfig& config)
+{
+  for (uint8_t& byte : config.address) serializer.value1b(byte);
+  serializer.value2b(config.port);
+  for (uint8_t& byte : config.clusterStaticPrivateKey) serializer.value1b(byte);
+  for (uint8_t& byte : config.mothershipStaticPublicKey) serializer.value1b(byte);
+  for (uint8_t& byte : config.psk) serializer.value1b(byte);
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (!config.empty() && !config.configured())
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+}
+
+static inline bool operator==(const MothershipManagementEndpointConfig& lhs, const MothershipManagementEndpointConfig& rhs)
+{
+  return lhs.address == rhs.address && lhs.port == rhs.port &&
+         CRYPTO_memcmp(lhs.clusterStaticPrivateKey.data(), rhs.clusterStaticPrivateKey.data(), 32) == 0 &&
+         lhs.mothershipStaticPublicKey == rhs.mothershipStaticPublicKey &&
+         CRYPTO_memcmp(lhs.psk.data(), rhs.psk.data(), 32) == 0;
+}
+
+// MothershipTopic::configureManagementEndpoint request. An empty config
+// removes the endpoint. The response is a MothershipTopic frame carrying
+// MothershipManagementEndpointConfigureResponse.
+struct MothershipManagementEndpointConfigureRequest {
+  MothershipManagementEndpointConfig config;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipManagementEndpointConfigureRequest& request)
+{
+  serializer.object(request.config);
+}
+
+struct MothershipManagementEndpointConfigureResponse {
+  bool success = false;
+  String failure;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipManagementEndpointConfigureResponse& response)
+{
+  serializer.value1b(response.success);
+  serializer.text1b(response.failure, 4096);
+}
+
 // Retired Mothership tunnel-provider desired state in the master authority:
 // a connectivity record followed by three gateway certificate/key texts.
 // Writers emit ssh with empty retired payloads; readers reject anything else.

@@ -140,7 +140,11 @@ enum class MothershipTopic : uint16_t {
   // The master assigns a release's deployment version ID and answers once
   // the reservation is durable on every Brain. Appended so an older Brain
   // rejects the request instead of decoding it.
-  reserveDeploymentVersionID
+  reserveDeploymentVersionID,
+  // Install (or, with an empty config, remove) the cluster half of the
+  // Mothership management endpoint pinned at createCluster. Appended so an
+  // older Brain rejects the request instead of decoding it.
+  configureManagementEndpoint
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -219,6 +223,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "pullUpgradeRolloutReport";
     case MothershipTopic::reserveDeploymentVersionID:
       return "reserveDeploymentVersionID";
+    case MothershipTopic::configureManagementEndpoint:
+      return "configureManagementEndpoint";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:
