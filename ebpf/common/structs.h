@@ -46,26 +46,10 @@ struct container_network_policy {
 enum {
   CONTAINER_NETWORK_DENY = 0,
   CONTAINER_NETWORK_UNRESTRICTED = 1,
-  CONTAINER_NETWORK_DESTINATION_ALLOWLIST = 2,
+  // 2 was the retired destination-allowlist mode (the Mothership tunnel
+  // provider's). Reserved, never reused; every hook drops a container in it.
+  CONTAINER_NETWORK_RESERVED_2 = 2,
   CONTAINER_NETWORK_DECLARED_ONLY = 3,
-};
-
-#define CONTAINER_EGRESS_ALLOWLIST_MAX_ENTRIES 1
-
-struct container_egress_allow_key {
-  __u8 proto;
-  __u8 reserved;
-  __be16 port;
-  __be32 addr;
-};
-
-// Separate map keeps the IPv4 allowlist key layout unchanged while adding an
-// exact IPv6 peer tuple for destination-allowlist egress.
-struct container_egress_allow6_key {
-  __u8 proto;
-  __u8 reserved;
-  __be16 port;
-  __u8 addr[16];
 };
 
 #define CONTAINER_SERVICE_PAIRINGS_MAX_ENTRIES (16 * 1024)

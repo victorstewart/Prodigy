@@ -2141,7 +2141,7 @@ public:
     }
 
     // A zero policy has no container fragment, so the kernel router rejects
-    // packets until the caller has installed allowlists and a final policy.
+    // packets until the caller has installed its final policy.
     container_network_policy denied = {};
     attached->setArrayElement("ct_net_policy"_ctv, 0, denied);
     primary_program = attached;

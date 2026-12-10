@@ -119,36 +119,10 @@ int ct_ingress(struct __sk_buff *skb)
     return NETKIT_DROP;
   }
   __u8 networkMode = containerNetworkMode();
-  if (networkMode == CONTAINER_NETWORK_DENY || networkMode > CONTAINER_NETWORK_DECLARED_ONLY)
+  if (networkMode == CONTAINER_NETWORK_DENY || networkMode == CONTAINER_NETWORK_RESERVED_2 ||
+      networkMode > CONTAINER_NETWORK_DECLARED_ONLY)
   {
     return NETKIT_DROP;
-  }
-  if (networkMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
-  {
-    struct switchboard_l4_ports l4 = {};
-    if (protocol == BE_ETH_P_IP)
-    {
-      struct iphdr *iph = (struct iphdr *)l3_data;
-      if (switchboard_unfragmented_ipv4(iph, data_end) == false ||
-          (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP) ||
-          switchboard_parse_l4_ports((void *)(iph + 1), data_end, iph->protocol,
-                                     0, &l4) == false ||
-          !(containerSystemIngressAllow4(iph->saddr, iph->protocol, l4.source, 1) ||
-            (publicWormholeIngress && containerSystemIngressAllow4(0, iph->protocol, l4.dest, 2))))
-        return NETKIT_DROP;
-    }
-    else if (protocol == BE_ETH_P_IPV6)
-    {
-      struct ipv6hdr *ip6h = (struct ipv6hdr *)l3_data;
-      if ((void *)(ip6h + 1) > data_end ||
-          (ip6h->nexthdr != IPPROTO_TCP && ip6h->nexthdr != IPPROTO_UDP) ||
-          switchboard_parse_l4_ports((void *)(ip6h + 1), data_end, ip6h->nexthdr,
-                                     0, &l4) == false ||
-          !(containerSystemIngressAllow6(ip6h->saddr.s6_addr, ip6h->nexthdr, l4.source, 1) ||
-            (publicWormholeIngress && containerSystemIngressAllow6((const __u8[16]){}, ip6h->nexthdr, l4.dest, 2))))
-        return NETKIT_DROP;
-    }
-    else return NETKIT_DROP;
   }
   if (protocol == BE_ETH_P_IPV6)
   {

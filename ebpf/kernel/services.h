@@ -132,24 +132,6 @@ __attribute__((__always_inline__)) static inline bool containerNetworkAddressMat
          address[15] == policy->containerFragment;
 }
 
-__attribute__((__always_inline__)) static inline bool containerEgressAllow4(__be32 daddr, __u8 proto, __be16 port)
-{
-  struct container_egress_allow_key key = {};
-  key.proto = proto;
-  key.port = port;
-  key.addr = daddr;
-  return bpf_map_lookup_elem(&ct_egress_allow, &key) != NULL;
-}
-
-__attribute__((__always_inline__)) static inline bool containerEgressAllow6(const __u8 daddr[16], __u8 proto, __be16 port)
-{
-  struct container_egress_allow6_key key = {};
-  key.proto = proto;
-  key.port = port;
-  bpf_memcpy(key.addr, daddr, sizeof(key.addr));
-  return bpf_map_lookup_elem(&ct_egr_allow6, &key) != NULL;
-}
-
 __attribute__((__always_inline__)) static inline __u32 containerInterContainerMTU(void)
 {
   __u32 zeroidx = 0;

@@ -323,15 +323,6 @@ static switchboard_wormhole_egress4_key makeWormholeEgress4Key(const char *sourc
   return key;
 }
 
-static container_egress_allow_key makeContainerEgressAllowKey(const char *address, uint16_t port, uint8_t proto)
-{
-  container_egress_allow_key key = {};
-  key.proto = proto;
-  key.port = htons(port);
-  key.addr = parseIPv4Address(address).s_addr;
-  return key;
-}
-
 static Vector<uint8_t> makeIPv4L4FrameWithPayload(const char *srcIPv4,
                                                   const char *dstIPv4,
                                                   uint8_t proto,
@@ -1252,7 +1243,7 @@ static void testContainerPeerEgressRouterDropsPacketsOverConfiguredMTU(TestSuite
   peerProgram.close();
 }
 
-static void testContainerPeerEgressRouterEnforcesSystemAllowlist(TestSuite& suite)
+static void testContainerPeerEgressRouterDropsRetiredNetworkMode(TestSuite& suite)
 {
   String objectPath = {};
   objectPath.assign(PRODIGY_TEST_BINARY_DIR);
@@ -1260,13 +1251,17 @@ static void testContainerPeerEgressRouterEnforcesSystemAllowlist(TestSuite& suit
 
   BPFProgram peerProgram = {};
   suite.expect(peerProgram.load(objectPath, "ct_egress"_ctv),
-               "container_peer_egress_router_system_allowlist_loads_program");
+               "container_peer_egress_router_retired_mode_loads_program");
 
   if (peerProgram.prog_fd >= 0)
   {
+    // Mode 2 was the retired destination allowlist. A policy that still
+    // carries it must fail closed rather than fall through to another mode.
     container_network_policy networkPolicy = {};
-    networkPolicy.mode = CONTAINER_NETWORK_DESTINATION_ALLOWLIST;
+    networkPolicy.mode = CONTAINER_NETWORK_RESERVED_2;
     networkPolicy.interContainerMTU = 9000;
+    networkPolicy.requiresPublic4 = 1;
+    networkPolicy.requiresPublic6 = 1;
     peerProgram.setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
     __u32 nicIfidx = 77;
@@ -1280,14 +1275,9 @@ static void testContainerPeerEgressRouterEnforcesSystemAllowlist(TestSuite& suit
     gatewayMAC.mac[5] = 0x01;
     peerProgram.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
 
-    __u8 allowed = 1;
-    container_egress_allow_key allow4 = makeContainerEgressAllowKey("93.184.216.34", 443, IPPROTO_UDP);
-    suite.expect(updateProgramMapElement(peerProgram, "ct_egress_allow"_ctv, allow4, allowed),
-                 "container_peer_egress_router_system_allowlist_sets_ipv4_rule");
-
     Vector<uint8_t> payload = {};
     payload.resize(16);
-    auto runFrame = [&](const Vector<uint8_t>& frame, const char *name, Vector<uint8_t> *observed) -> int {
+    auto runFrame = [&](const Vector<uint8_t>& frame, const char *name) -> int {
       Vector<uint8_t> output = {};
       output.resize(frame.size() + 64u);
       LIBBPF_OPTS(bpf_test_run_opts, opts,
@@ -1298,48 +1288,15 @@ static void testContainerPeerEgressRouterEnforcesSystemAllowlist(TestSuite& suit
                   .repeat = 1, );
       int runResult = bpf_prog_test_run_opts(peerProgram.prog_fd, &opts);
       suite.expect(runResult == 0, name);
-      if (runResult == 0 && observed)
-      {
-        *observed = output;
-      }
       return runResult == 0 ? int(opts.retval) : -1;
     };
 
     suite.expect(runFrame(makeIPv4L4FrameWithPayload("198.51.100.10", "93.184.216.34", IPPROTO_UDP, 49'152, 443, payload),
-                          "container_peer_egress_router_system_allowlist_ipv4_allowed_runs",
-                          nullptr) == NETKIT_PASS,
-                 "container_peer_egress_router_system_allowlist_ipv4_allowed_passes_to_host");
-    suite.expect(runFrame(makeIPv4L4FrameWithPayload("198.51.100.10", "93.184.216.34", IPPROTO_UDP, 49'152, 53, payload),
-                          "container_peer_egress_router_system_allowlist_dns_denied_runs",
-                          nullptr) == NETKIT_DROP,
-                 "container_peer_egress_router_system_allowlist_dns_denied_drops");
-    suite.expect(runFrame(makeIPv4L4FrameWithPayload("198.51.100.10", "93.184.216.34", IPPROTO_TCP, 49'152, 443, payload),
-                          "container_peer_egress_router_system_allowlist_proto_denied_runs",
-                          nullptr) == NETKIT_DROP,
-                 "container_peer_egress_router_system_allowlist_proto_denied_drops");
-
-    container_egress_allow6_key allow6 = {};
-    allow6.proto = IPPROTO_UDP;
-    allow6.port = htons(8443);
-    parseIPv6Bytes("2606:4700:4700::100", allow6.addr);
-    suite.expect(updateProgramMapElement(peerProgram, "ct_egr_allow6"_ctv, allow6, allowed),
-                 "container_peer_egress_router_system_allowlist_sets_ipv6_udp_rule");
+                          "container_peer_egress_router_retired_mode_ipv4_runs") == NETKIT_DROP,
+                 "container_peer_egress_router_retired_mode_ipv4_drops");
     suite.expect(runFrame(makeIPv6L4FrameWithPayload("fd00::2", "2606:4700:4700::100", IPPROTO_UDP, 49'152, 8443, payload, true),
-                          "container_peer_egress_router_system_allowlist_ipv6_allowed_runs",
-                          nullptr) == NETKIT_PASS,
-                 "container_peer_egress_router_system_allowlist_ipv6_udp_exact_peer_passes");
-    suite.expect(runFrame(makeIPv6L4FrameWithPayload("fd00::2", "2606:4700:4700::101", IPPROTO_UDP, 49'152, 8443, payload, true),
-                          "container_peer_egress_router_system_allowlist_ipv6_wrong_peer_runs",
-                          nullptr) == NETKIT_DROP,
-                 "container_peer_egress_router_system_allowlist_ipv6_wrong_peer_drops");
-    suite.expect(runFrame(makeIPv6L4FrameWithPayload("fd00::2", "2606:4700:4700::100", IPPROTO_TCP, 49'152, 8443, payload, true),
-                          "container_peer_egress_router_system_allowlist_ipv6_wrong_protocol_runs",
-                          nullptr) == NETKIT_DROP,
-                 "container_peer_egress_router_system_allowlist_ipv6_wrong_protocol_drops");
-    suite.expect(runFrame(makeIPv6L4FrameWithPayload("fd00::2", "2606:4700:4700::100", IPPROTO_UDP, 49'152, 53, payload, true),
-                          "container_peer_egress_router_system_allowlist_ipv6_wrong_port_runs",
-                          nullptr) == NETKIT_DROP,
-                 "container_peer_egress_router_system_allowlist_ipv6_wrong_port_drops");
+                          "container_peer_egress_router_retired_mode_ipv6_runs") == NETKIT_DROP,
+                 "container_peer_egress_router_retired_mode_ipv6_drops");
   }
 
   peerProgram.close();
@@ -3095,7 +3052,7 @@ static int runOverlaySyncUnit(void)
   testContainerNetworkPolicyKeepsPrivateAndPublicStandardUnderlayBudgetsDistinct(suite);
   testContainerPeerEgressRouterLoadsAfterWormholeSourceRewrite(suite);
   testContainerPeerEgressRouterDropsPacketsOverConfiguredMTU(suite);
-  testContainerPeerEgressRouterEnforcesSystemAllowlist(suite);
+  testContainerPeerEgressRouterDropsRetiredNetworkMode(suite);
   testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(suite);
   testWormholeEgressBindingReconcilePreservesDesiredKeysDuringStaleRemoval(suite);
   testWormholeRewriteLayoutResolvesEthernetAndL3Frames(suite);

@@ -2860,38 +2860,6 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
               "public_first_claims_pending_reverse_tuple");
   expectNamed(runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS,
               "same_public_binding_refreshes_through_container_ingress");
-  container_network_policy allowlistPolicy = policy;
-  allowlistPolicy.mode = CONTAINER_NETWORK_DESTINATION_ALLOWLIST;
-  ingress.setArrayElement("ct_net_policy"_ctv, 0, allowlistPolicy);
-  container_egress_allow6_key listenerAllow6 = {};
-  listenerAllow6.proto = IPPROTO_UDP;
-  listenerAllow6.port = htons(8443);
-  __u8 listenerValue = 2;
-  expectNamed(updateProgramMapElement(ingress, "ct_ing_allow6"_ctv, listenerAllow6, listenerValue),
-              "system_listener_ipv6_installs_marked_destination_policy");
-  expectNamed(runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS &&
-                  runNetkit(ingress, hostOutput, 0, packetOutput) == NETKIT_DROP,
-              "system_listener_ipv6_admits_nat_source_only_on_marked_ingress");
-  std::vector<uint8_t> otherPublicInner6 = makeIPv6L4EthernetFrame(client, external2, IPPROTO_UDP, 49'152, 4443);
-  std::vector<uint8_t> otherPublicOverlay6 = makeWormholeIPv6OverlayFrame(otherPublicInner6, selected);
-  std::vector<uint8_t> otherHostOutput6 = {};
-  expectNamed(runHost(otherPublicOverlay6, otherHostOutput6) == TC_ACT_REDIRECT &&
-                  runNetkit(ingress, otherHostOutput6, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_DROP,
-              "system_listener_ipv6_rejects_wrong_marked_destination_port");
-  clearProgramMap<container_egress_allow6_key>(ingress, "ct_ing_allow6"_ctv);
-  container_egress_allow6_key connectorAllow6 = {};
-  connectorAllow6.proto = IPPROTO_UDP;
-  connectorAllow6.port = htons(443);
-  std::memcpy(connectorAllow6.addr, client, sizeof(connectorAllow6.addr));
-  __u8 connectorValue = 1;
-  expectNamed(updateProgramMapElement(ingress, "ct_ing_allow6"_ctv, connectorAllow6, connectorValue),
-              "system_connector_ipv6_installs_exact_peer_policy");
-  auto connectorReply6 = makeIPv6L4EthernetFrame(client, server, IPPROTO_UDP, 443, 7777);
-  auto wrongConnectorReply6 = makeIPv6L4EthernetFrame(client, server, IPPROTO_UDP, 444, 7777);
-  expectNamed(runNetkit(ingress, connectorReply6, 0, packetOutput) == NETKIT_PASS &&
-                  runNetkit(ingress, wrongConnectorReply6, 0, packetOutput) == NETKIT_DROP,
-              "system_connector_ipv6_requires_exact_peer_source_port");
-  ingress.setArrayElement("ct_net_policy"_ctv, 0, policy);
   switchboard_wormhole_flow refreshed = {};
   expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey, refreshed) &&
                   refreshed.phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING &&
@@ -3580,31 +3548,6 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&
                   runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS,
               "ipv4_public_first_is_admitted_across_shared_map");
-  ingress.setArrayElement("ct_net_policy"_ctv, 0, allowlistPolicy);
-  container_egress_allow_key listenerAllow4 = {};
-  listenerAllow4.proto = IPPROTO_UDP;
-  listenerAllow4.port = htons(8443);
-  expectNamed(updateProgramMapElement(ingress, "ct_ing_allow"_ctv, listenerAllow4, listenerValue),
-              "system_listener_ipv4_installs_marked_destination_policy");
-  expectNamed(runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS &&
-                  runNetkit(ingress, hostOutput, 0, packetOutput) == NETKIT_DROP,
-              "system_listener_ipv4_admits_nat_source_only_on_marked_ingress");
-  auto wrongDestination4 = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_UDP, 49'154, 8444);
-  expectNamed(runNetkit(ingress, wrongDestination4, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_DROP,
-              "system_listener_ipv4_rejects_wrong_marked_destination_port");
-  clearProgramMap<container_egress_allow_key>(ingress, "ct_ing_allow"_ctv);
-  container_egress_allow_key connectorAllow4 = {};
-  connectorAllow4.proto = IPPROTO_UDP;
-  connectorAllow4.port = htons(443);
-  connectorAllow4.addr = client4.s_addr;
-  expectNamed(updateProgramMapElement(ingress, "ct_ing_allow"_ctv, connectorAllow4, connectorValue),
-              "system_connector_ipv4_installs_exact_peer_policy");
-  auto connectorReply4 = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_UDP, 443, 7777);
-  auto wrongConnectorReply4 = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_UDP, 444, 7777);
-  expectNamed(runNetkit(ingress, connectorReply4, 0, packetOutput) == NETKIT_PASS &&
-                  runNetkit(ingress, wrongConnectorReply4, 0, packetOutput) == NETKIT_DROP,
-              "system_connector_ipv4_requires_exact_peer_source_port");
-  ingress.setArrayElement("ct_net_policy"_ctv, 0, policy);
   switchboard_wormhole_flow public4 = {};
   expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, public4) &&
                   public4.disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
@@ -4009,23 +3952,19 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
 // address whose single-machine host prefix a third machine c owns, while the
 // serving container runs on machine a. Same-site delivery must encapsulate
 // straight to a; c's hosted-ingress route must never carry the request.
-// allowlistClient runs the whitehole client under the system container's
-// destinationAllowlist policy with the wormhole's tuple allowlisted.
 // hostedWhitehole places the client's whitehole address in a single-machine
 // host prefix its own machine owns, so the server machine's hosted-ingress
 // route carries the reply in plain IPv6-in-IPv6 to the client machine, which
 // must decapsulate it for the bound whitehole whatever its transport.
 static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t proto, bool whiteholeClient,
                                                   bool declaredBehindPrefixOwner = false,
-                                                  bool allowlistClient = false,
                                                   bool hostedWhitehole = false)
 {
   char label[160] = {};
   std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_%s_client_%s",
                 declaredBehindPrefixOwner ? "declared_whitehole_behind_prefix_owner"
-                                          : (allowlistClient ? "allowlisted_whitehole"
-                                                             : (hostedWhitehole ? "hosted_whitehole"
-                                                                                : (whiteholeClient ? "whitehole" : "private"))),
+                                          : (hostedWhitehole ? "hosted_whitehole"
+                                                             : (whiteholeClient ? "whitehole" : "private")),
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4052,7 +3991,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
     return;
   }
   uint32_t testIfindex = uint32_t(::getpid()) ^ (proto == IPPROTO_TCP ? 0x50525654u : 0x50525655u) ^
-                         (declaredBehindPrefixOwner ? 0x00000100u : 0u) ^ (allowlistClient ? 0x00000400u : 0u) ^
+                         (declaredBehindPrefixOwner ? 0x00000100u : 0u) ^
                          (hostedWhitehole ? 0x00001000u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
@@ -4161,21 +4100,6 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
   if (declaredBehindPrefixOwner)
   {
     clientPolicy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
-  }
-  if (allowlistClient)
-  {
-    // The system container may dial only the wormhole's exact tuple, and
-    // accepts replies only from it.
-    clientPolicy.mode = CONTAINER_NETWORK_DESTINATION_ALLOWLIST;
-    container_egress_allow6_key allow = {};
-    std::memcpy(allow.addr, routable, sizeof(allow.addr));
-    allow.proto = proto;
-    allow.port = htons(443);
-    const __u8 egressAllowed = 1;
-    const __u8 exactPeer = 1;
-    expectNamed(updateProgramMapElement(clientEgress, "ct_egr_allow6"_ctv, allow, egressAllowed) &&
-                    updateProgramMapElement(clientIngress, "ct_ing_allow6"_ctv, allow, exactPeer),
-                "installs_allowlisted_wormhole_tuple");
   }
   serverIngress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
   serverEgress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
@@ -4573,9 +4497,7 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
 {
   char label[160] = {};
   std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_ipv4_%s_whitehole_client_%s",
-                clientMode == CONTAINER_NETWORK_DECLARED_ONLY
-                    ? "declared"
-                    : (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST ? "allowlisted" : "unrestricted"),
+                clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? "declared" : "unrestricted",
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4600,8 +4522,7 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
     return;
   }
   uint32_t testIfindex = uint32_t(::getpid()) ^ (proto == IPPROTO_TCP ? 0x50525644u : 0x50525645u) ^
-                         (clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? 0x00000200u : 0u) ^
-                         (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST ? 0x00000800u : 0u);
+                         (clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? 0x00000200u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
@@ -4694,19 +4615,6 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
   container_network_policy clientPolicy = serverPolicy;
   clientPolicy.containerFragment = client[4];
   clientPolicy.mode = clientMode;
-  if (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
-  {
-    // The system container may dial only the wormhole's exact tuple, and
-    // accepts replies only from it.
-    const __u8 allowed = 1;
-    container_egress_allow_key allowWormhole = {};
-    allowWormhole.addr = routable.s_addr;
-    allowWormhole.proto = proto;
-    allowWormhole.port = htons(443);
-    expectNamed(updateProgramMapElement(clientEgress, "ct_egress_allow"_ctv, allowWormhole, allowed) &&
-                    updateProgramMapElement(clientIngress, "ct_ing_allow"_ctv, allowWormhole, allowed),
-                "installs_allowlisted_tuples");
-  }
   serverIngress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
   serverEgress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
   clientIngress.setArrayElement("ct_net_policy"_ctv, 0, clientPolicy);
@@ -4919,32 +4827,16 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
   }
 
   // The same whitehole tuple dialing a public destination that is no cluster
-  // wormhole still leaves unencapsulated through host routing, unless the
-  // allowlist refuses it.
+  // wormhole still leaves unencapsulated through host routing.
   std::vector<uint8_t> publicRequest = makeIPv4L4EthernetFrame(clientSource, otherPublic, proto, clientPort, 443);
   const uint32_t publicAction = run(clientEgress, publicRequest, 0, clientOutput, nullptr);
   const struct iphdr *publicOut = inner4At(clientOutput, sizeof(struct ethhdr));
-  if (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
-  {
-    expectNamed(publicAction == NETKIT_DROP, "allowlist_drops_unlisted_public_destination");
-  }
-  else
-  {
-    expectNamed(publicAction == NETKIT_PASS && publicOut != nullptr && publicOut->daddr == otherPublic.s_addr,
-                "non_wormhole_destination_leaves_through_host_routing");
-  }
+  expectNamed(publicAction == NETKIT_PASS && publicOut != nullptr && publicOut->daddr == otherPublic.s_addr,
+              "non_wormhole_destination_leaves_through_host_routing");
   // An unbound source port has no eligible mapping, wormhole or not.
   std::vector<uint8_t> unboundRequest = makeIPv4L4EthernetFrame(clientSource, routable, proto, 57'601, 443);
   expectNamed(run(clientEgress, unboundRequest, 0, clientOutput, nullptr) == NETKIT_DROP,
               "client_egress_drops_unbound_whitehole_source");
-  if (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
-  {
-    // The allowlist still refuses every other destination port.
-    std::vector<uint8_t> otherPort = makeIPv4L4EthernetFrame(clientSource, routable, proto, clientPort, 444);
-    expectNamed(run(clientEgress, otherPort, 0, clientOutput, nullptr) == NETKIT_DROP,
-                "allowlist_drops_unlisted_wormhole_port");
-  }
-
   closeAll();
 }
 
@@ -5665,7 +5557,7 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
   ingress.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
 
   container_network_policy policy = {};
-  policy.mode = CONTAINER_NETWORK_DESTINATION_ALLOWLIST;
+  policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
   policy.containerFragment = 0x4e;
   ingress.setArrayElement("ct_net_policy"_ctv, 0, policy);
 
@@ -5703,7 +5595,7 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
   };
 
   // The retired cross-cluster gateway bypass is gone: after decapsulation an
-  // overlay TCP frame toward another site gets no allowlist exemption.
+  // overlay TCP frame toward another site gets no policy exemption.
   std::vector<uint8_t> inner = makeIPv6L4EthernetFrame(localSource, remoteDestination, IPPROTO_TCP, 49'152, 60379);
   std::vector<uint8_t> transit(sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + inner.size() - sizeof(struct ethhdr));
   std::memcpy(transit.data(), inner.data(), sizeof(struct ethhdr));
@@ -5718,7 +5610,19 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
 
   std::vector<uint8_t> output = {};
   suite.expect(runIngress(transit, 0, output) == NETKIT_DROP,
-               "switchboard_container_ingress_allowlist_denies_decapsulated_tcp_transit");
+               "switchboard_container_ingress_denies_decapsulated_tcp_transit");
+
+  // Mode 2 was the retired destination allowlist. A policy still carrying it
+  // fails closed even for traffic an unrestricted container would accept.
+  std::vector<uint8_t> udpReply = makeIPv6L4EthernetFrame(localSource, localDestination, IPPROTO_UDP, 443, 49'152);
+  policy.mode = CONTAINER_NETWORK_UNRESTRICTED;
+  ingress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+  suite.expect(runIngress(udpReply, 0, output) == NETKIT_PASS,
+               "switchboard_container_ingress_unrestricted_admits_udp_reply");
+  policy.mode = CONTAINER_NETWORK_RESERVED_2;
+  ingress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+  suite.expect(runIngress(udpReply, 0, output) == NETKIT_DROP,
+               "switchboard_container_ingress_retired_mode_drops_udp_reply");
 
   policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
   ingress.setArrayElement("ct_net_policy"_ctv, 0, policy);
@@ -5791,12 +5695,8 @@ int main(int argc, char **argv)
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_UNRESTRICTED);
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DECLARED_ONLY);
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
-    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
-    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
-    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, false, true);
-    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, false, true);
     exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
     exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
     return suite.failed == 0 ? 0 : 1;
@@ -6275,12 +6175,8 @@ int main(int argc, char **argv)
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_UNRESTRICTED);
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DECLARED_ONLY);
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
-  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
-  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
-  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, false, true);
-  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, false, true);
   exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
   exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
   exerciseContainerIngressHasNoGatewayBypass(suite);
