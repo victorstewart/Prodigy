@@ -59,6 +59,7 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+trap 'echo "FAIL: line $LINENO: $BASH_COMMAND" >&2' ERR
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -120,13 +121,17 @@ for index in 1 2 3 4; do
     observe "$index" ip -6 route show 2602:fac0:0:12ab:34cd::/88
   } >>"$ROOT/provisioning.txt"
   [[ $(observe "$index" sysctl -n net.ipv4.ip_unprivileged_port_start) == 0 ]]
-  [[ $(observe "$index" sysctl -n net.ipv4.ip_local_port_range | tr -s '[:space:]' ' ') == "1024 65535" ]]
-  observe "$index" ip -6 route show 2602:fac0:0:12ab:34cd::/88 | rg -q 'via fd00:10'
+  range=$(observe "$index" sysctl -n net.ipv4.ip_local_port_range)
+  [[ $(echo $range) == "1024 65535" ]]
+  routes=$(observe "$index" ip -6 route show 2602:fac0:0:12ab:34cd::/88)
+  rg -q 'via fd00:10' <<<"$routes"
   # A routable address is off-link at every machine: no machine holds it.
-  ! observe "$index" ip -6 -o addr show | rg -qF "$ROUTABLE/"
+  addresses=$(observe "$index" ip -6 -o addr show)
+  ! rg -qF "$ROUTABLE/" <<<"$addresses"
 done
 observe 0 ip -6 route >"$ROOT/parent-routes.txt"
 observe 0 iptables -t nat -S POSTROUTING >"$ROOT/parent-nat.txt"
+observe 0 ip -6 route >"$ROOT/parent-routes.txt"
 rg -q -- '-p tcp .*SNAT --to-source 172.31.0.2:61000-65535' "$ROOT/parent-nat.txt"
 
 # A pingpong application built by Discombobulator with an IPv6 listener.
@@ -159,17 +164,39 @@ m prefix 30 registerRoutableSubnet "$CLUSTER" "$(jq -nc --arg n "$PREFIX_NAME" -
 rg -q 'registerRoutableSubnet success=1 .*ingressScope=singleMachine ' "$ROOT/prefix.log"
 PREFIX_UUID=$(rg -m1 -o 'uuid=(0x)?[0-9a-fA-F]+' "$ROOT/prefix.log" | cut -d= -f2)
 [[ $PREFIX_UUID =~ ^(0x)?[0-9a-fA-F]{1,32}$ ]]
-POLICY=$(jq -nc --arg operation "$(python3 -c 'import uuid; print(uuid.uuid4())')" --arg server "$SERVER_UUID" --argjson app "$APPID" '{applicationID:$app,versionID:1,operationID:$operation,eligibleMachineUUIDs:[$server]}')
+BASE_PLAN=$(jq -nc --arg application "$APP" --arg arch "$ARCH" \
+  '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:64,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}')
+wait_app() {
+  local version=$1 deadline=$(( $(date +%s) + 180 ))
+  while (( $(date +%s) < deadline )); do
+    if m "app-report-v$version" 8 applicationReport "$CLUSTER" "$APP" && python3 - "$ROOT/app-report-v$version.log" "$version" <<'PY'
+import pathlib,re,sys
+blocks=[b for b in re.split(r'(?m)^\s*versionID:\s*',pathlib.Path(sys.argv[1]).read_text())[1:] if re.match(sys.argv[2]+r'\s',b)]
+if len(blocks)!=1 or not re.search(r'(?m)^\s*state:\s*DeploymentState::running\s*$',blocks[0]): raise SystemExit(1)
+for key in ('nTarget','nDeployed','nHealthy'):
+    if re.findall(r'(?m)(?:^|[ \t])'+key+r':[ \t]*(\d+)(?=\s|$)',blocks[0])!=['1']: raise SystemExit(1)
+PY
+    then return 0; fi
+    sleep .5
+  done
+  return 1
+}
+# Version 1 has no endpoint; the placement policy pins its constructive
+# successor, which serves the routable address, to machine 3.
+m deploy-v1 180 deploy "$CLUSTER" "$BASE_PLAN" "$BLOB"
+rg -q 'SpinApplicationResponseCode::okay' "$ROOT/deploy-v1.log"
+wait_app 1
+POLICY=$(jq -nc --arg operation "$(python3 -c 'import uuid; print(uuid.uuid4())')" --arg server "$SERVER_UUID" --argjson app "$APPID" '{applicationID:$app,versionID:2,operationID:$operation,eligibleMachineUUIDs:[$server]}')
 m policy 30 placementPolicy "$CLUSTER" "$POLICY"
 rg -q 'placementPolicy success=1 ' "$ROOT/policy.log"
-jq -nc --arg application "$APP" --arg arch "$ARCH" --arg prefix "$PREFIX_UUID" --argjson port "$PORT" \
-  '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:64,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false,wormholes:[{name:"routable-ping",source:"registeredRoutablePrefix",routablePrefixUUID:$prefix,externalPort:$port,containerPort:$port,layer4:"TCP",isQuic:false}]}' >"$ROOT/plan.json"
-m deploy 180 deploy "$CLUSTER" "$(<"$ROOT/plan.json")" "$BLOB"
-rg -q 'SpinApplicationResponseCode::okay' "$ROOT/deploy.log"
+jq --arg prefix "$PREFIX_UUID" --argjson port "$PORT" '.wormholes=[{name:"routable-ping",source:"registeredRoutablePrefix",routablePrefixUUID:$prefix,externalPort:$port,containerPort:$port,layer4:"TCP",isQuic:false}]' <<<"$BASE_PLAN" >"$ROOT/plan.json"
+m deploy-v2 180 deploy "$CLUSTER" "$(<"$ROOT/plan.json")" "$BLOB"
+rg -q 'SpinApplicationResponseCode::okay' "$ROOT/deploy-v2.log"
+wait_app 2
 m placement 10 clusterReport "$CLUSTER"
 python3 - "$ROOT/placement.log" "$SERVER_UUID" "$APPID" <<'PY'
 import pathlib,re,sys
-text=pathlib.Path(sys.argv[1]).read_text(); target=int(sys.argv[2],16); deployment=str((int(sys.argv[3])<<48)|1)
+text=pathlib.Path(sys.argv[1]).read_text(); target=int(sys.argv[2],16); deployment=str((int(sys.argv[3])<<48)|2)
 found=[int(i[1],16) for b in re.findall(r'(?ms)^[ \t]*Machine:.*?(?=^[ \t]*Machine:|\Z)',text)
        for i,p in [(re.search(r'\bidentity uuid=(\S+)',b),re.search(r'\bdeploymentIDs=([^\s]*)',b))] if i and p and deployment in p[1].split(',')]
 assert found==[target],('server not placed only on machine 3',found,target)
@@ -177,24 +204,62 @@ PY
 
 # Every source must reach the routable address: 0 is the VDC parent, the
 # others are each fake machine's own stack.
+FAILED_SOURCES=()
+# Plain probe packets, any GRE wormhole relay, and IPv6-in-IPv6 carrying the
+# probe port in either direction.
+CAPTURE_FILTER='(ip6 and tcp port 19090) or (ip6[6]==47) or (ip6[6]==41 and ip6[46]==6 and (ip6[80:2]==19090 or ip6[82:2]==19090))'
 probe_all() {
-  local phase=$1 source deadline
+  local phase=$1 source deadline reached n
   for source in 0 1 2 3 4; do
-    deadline=$(( $(date +%s) + 60 ))
-    until m "$phase-probe-$source" 8 probeTestCluster "$CLUSTER" "$ROUTABLE" "$PORT" ping pong 3000 "$source" &&
-          rg -q 'probeTestCluster success=1 ' "$ROOT/$phase-probe-$source.log"; do
-      if (( $(date +%s) >= deadline )); then
-        echo "FAIL: $phase: source $source cannot reach $ROUTABLE:$PORT" >&2
-        m "$phase-container-logs" 10 containerLogs "$CLUSTER" "$APP" 65536 || true
-        return 1
-      fi
+    deadline=$(( $(date +%s) + 45 ))
+    reached=0
+    while (( $(date +%s) < deadline )); do
+      if m "$phase-probe-$source" 8 probeTestCluster "$CLUSTER" "$ROUTABLE" "$PORT" ping pong 3000 "$source" &&
+         rg -q 'probeTestCluster success=1 ' "$ROOT/$phase-probe-$source.log"; then reached=1; break; fi
       sleep .5
     done
-    for n in 1 2 3; do
-      m "$phase-probe-$source-$n" 8 probeTestCluster "$CLUSTER" "$ROUTABLE" "$PORT" ping pong 3000 "$source"
-      rg -q 'probeTestCluster success=1 ' "$ROOT/$phase-probe-$source-$n.log"
-    done
-    echo "REACHABLE phase=$phase source=$source address=$ROUTABLE"
+    if (( reached )); then
+      for n in 1 2 3; do
+        m "$phase-probe-$source-$n" 8 probeTestCluster "$CLUSTER" "$ROUTABLE" "$PORT" ping pong 3000 "$source" &&
+          rg -q 'probeTestCluster success=1 ' "$ROOT/$phase-probe-$source-$n.log" || reached=0
+      done
+    fi
+    if (( reached )); then
+      echo "REACHABLE phase=$phase source=$source address=$ROUTABLE"
+      continue
+    fi
+    echo "UNREACHABLE phase=$phase source=$source address=$ROUTABLE"
+    FAILED_SOURCES+=("$phase:$source")
+    # Read-only evidence: where the packets go while one more probe runs.
+    {
+      echo "== source $source route"; (( source == 0 )) || observe "$source" ip -6 route get "$ROUTABLE"
+      for index in 0 1 2 3 4; do
+        if (( index == 0 )); then observe 0 timeout 6 tcpdump -lvni any -c 40 "$CAPTURE_FILTER" >"$ROOT/$phase-capture-$source-parent.txt" 2>&1 &
+        else observe "$index" timeout 6 tcpdump -lvni bond0 -c 40 "$CAPTURE_FILTER" >"$ROOT/$phase-capture-$source-m$index.txt" 2>&1 & fi
+      done
+      sleep 1
+      m "$phase-probe-$source-diag" 8 probeTestCluster "$CLUSTER" "$ROUTABLE" "$PORT" ping pong 3000 "$source" || true
+      wait
+      for index in 1 2 3 4; do
+        echo "== machine $index bond0 programs and overlay maps"
+        local ids id
+        ids=$(observe "$index" bpftool -j net show dev bond0 2>/dev/null | jq -r '..|objects|(.prog_id? // .id? // empty)' | sort -u)
+        for id in $ids; do
+          bpftool prog show id "$id" 2>&1 | head -3
+          for map in $(bpftool -j prog show id "$id" | jq -r '.map_ids[]?'); do
+            case $(bpftool -j map show id "$map" | jq -r .name) in
+              ovl_peer6|ovl_host6|ovl_mach_full|ovl_pfx6|ext_portals) echo "-- map $map"; bpftool map show id "$map" | head -1; bpftool -j map dump id "$map" | jq -c '.[]' | head -20;;
+            esac
+          done
+        done
+      done
+      if [[ -n ${PRODIGY_RR_HOLD_ON_FAIL:-} ]]; then
+        touch "$PRODIGY_RR_HOLD_ON_FAIL"; echo "HOLD file=$PRODIGY_RR_HOLD_ON_FAIL" >&2
+        for (( n = 0; n < 1800; n++ )); do [[ -e $PRODIGY_RR_HOLD_ON_FAIL ]] || break; sleep 1; done
+        PRODIGY_RR_HOLD_ON_FAIL=
+      fi
+      for index in 1 2 3 4; do echo "== machine $index sysctl"; observe "$index" sysctl net.ipv6.conf.all.forwarding net.ipv6.conf.bond0.accept_redirects net.ipv6.conf.all.accept_local 2>&1 || true; done
+    } >"$ROOT/$phase-diag-$source.txt" 2>&1
   done
 }
 probe_all owner2-server3
@@ -212,4 +277,5 @@ if timeout 3 bash -c 'exec 3<>/dev/tcp/1.1.1.1/53' 2>/dev/null; then
 else
   echo "OUTBOUND_IPV4 skipped=host-has-no-ipv4-egress"
 fi
+if (( ${#FAILED_SOURCES[@]} )); then echo "FAIL: unreachable sources: ${FAILED_SOURCES[*]}" >&2; exit 1; fi
 printf 'PASS: routable IPv6 served off its owner is reachable from the parent and every machine, before and after a rebind\n'
