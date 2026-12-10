@@ -55,7 +55,6 @@ export AWS_PROFILE="${AWS_PROFILE:-prodigy}"
 export AWS_REGION="${AWS_REGION:-us-east-1}"
 export AWS_ACCOUNT_ID="REPLACE_AWS_ACCOUNT_ID"
 export AWS_AMI_ID="REPLACE_UBUNTU_24_04_AMI_ID"
-export BOOTSTRAP_SSH_KEY="REPLACE_PATH_TO_BOOTSTRAP_PRIVATE_KEY"
 
 aws configure sso --profile "${AWS_PROFILE}"
 aws sso login --profile "${AWS_PROFILE}"
@@ -133,7 +132,6 @@ cat > aws.cluster.json <<JSON
     }
   ],
   "bootstrapSshUser": "root",
-  "bootstrapSshPrivateKeyPath": "${BOOTSTRAP_SSH_KEY}",
   "remoteProdigyPath": "/root/prodigy",
   "desiredEnvironment": "aws"
 }

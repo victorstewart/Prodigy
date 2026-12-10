@@ -67,7 +67,6 @@ export RUN_RG="prodigy-${RUN_ID}"
 export AZURE_MANAGED_IDENTITY_NAME="prodigy-${RUN_ID}-controller"
 export AZURE_MANAGED_IDENTITY_ID="/subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${RUN_RG}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${AZURE_MANAGED_IDENTITY_NAME}"
 export AZURE_PROVIDER_SCOPE="subscriptions/${AZURE_SUBSCRIPTION_ID}/resourceGroups/${RUN_RG}/locations/${AZURE_LOCATION}"
-export BOOTSTRAP_SSH_KEY="REPLACE_PATH_TO_BOOTSTRAP_PRIVATE_KEY"
 
 az login
 az account set --subscription "${AZURE_SUBSCRIPTION_ID}"
@@ -114,7 +113,6 @@ cat > azure.cluster.json <<JSON
     }
   ],
   "bootstrapSshUser": "root",
-  "bootstrapSshPrivateKeyPath": "${BOOTSTRAP_SSH_KEY}",
   "remoteProdigyPath": "/root/prodigy",
   "desiredEnvironment": "azure"
 }

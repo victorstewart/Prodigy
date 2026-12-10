@@ -36,7 +36,6 @@ account metadata required by the provider adapter
 ```bash
 export MOTHERSHIP="${MOTHERSHIP:-./mothership}"
 export RUN_ID="${RUN_ID:-$(date -u +%Y%m%d-%H%M%S)}"
-export BOOTSTRAP_SSH_KEY="REPLACE_PATH_TO_BOOTSTRAP_PRIVATE_KEY"
 
 cat > .env.vultr <<'EOF_VULTR'
 export VULTR_API_KEY='REPLACE_ME'
@@ -90,7 +89,6 @@ cat > vultr.cluster.json <<JSON
     }
   ],
   "bootstrapSshUser": "root",
-  "bootstrapSshPrivateKeyPath": "${BOOTSTRAP_SSH_KEY}",
   "remoteProdigyPath": "/root/prodigy",
   "desiredEnvironment": "vultr"
 }

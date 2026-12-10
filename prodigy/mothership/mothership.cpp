@@ -63,6 +63,7 @@
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
 #include <prodigy/mothership/mothership.ssh.h>
+#include <prodigy/mothership/mothership.cluster.bootstrap.key.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/mothership/mothership.gcp.managed.template.plan.h>
 #include <prodigy/mothership/mothership.pricing.command.helpers.h>
@@ -15278,6 +15279,7 @@ private:
     }
 
     MothershipProdigyCluster desiredCluster = controlCluster;
+    String operatorKeyPath = {};
     bool sawIncludeLocalMachine = false;
     bool sawMachines = false;
     for (auto field : doc.get_object())
@@ -15330,14 +15332,14 @@ private:
           exit(EXIT_FAILURE);
         }
 
-        desiredCluster.bootstrapSshPrivateKeyPath.assign(field.value.get_c_str());
+        // The operator key only installs the cluster's own bootstrap key on
+        // newly adopted machines; it is never stored or sent to the cluster.
+        operatorKeyPath.assign(field.value.get_c_str());
       }
       else if (key.equal("bootstrapSshKeyPackage"_ctv))
       {
-        if (parseSSHKeyPackageJSON(field.value, desiredCluster.bootstrapSshKeyPackage, "setLocalClusterMembership.bootstrapSshKeyPackage") == false)
-        {
-          exit(EXIT_FAILURE);
-        }
+        basics_log("setLocalClusterMembership.bootstrapSshKeyPackage is not accepted: each cluster uses its own generated bootstrap SSH key\n");
+        exit(EXIT_FAILURE);
       }
       else if (key.equal("nBrains"_ctv))
       {
@@ -15369,6 +15371,14 @@ private:
     if (sawMachines == false)
     {
       basics_log("setLocalClusterMembership.machines required\n");
+      exit(EXIT_FAILURE);
+    }
+
+    Vector<MothershipFirstContactKey> firstContacts = {};
+    if (mothershipPrepareLocalMembershipBootstrapSSHKey(controlCluster, desiredCluster, operatorKeyPath, firstContacts, &failure) == false ||
+        mothershipInstallClusterBootstrapKeys(firstContacts, desiredCluster.bootstrapSshKeyPackage, &failure) == false)
+    {
+      basics_log("setLocalClusterMembership success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
     }
 
@@ -29020,7 +29030,22 @@ LOCAL_RUNTIME
       dnsCredentialPtr = &referencedDNSCredential;
     }
 
+    // Every SSH-reached cluster gets its own bootstrap key; adopted machines'
+    // operator keys are used once below to install it and are never stored.
+    Vector<MothershipFirstContactKey> firstContacts = {};
+    if (mothershipPrepareClusterBootstrapSSHKey(request, firstContacts, &failure) == false)
+    {
+      basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
+      exit(EXIT_FAILURE);
+    }
+
     if (validateClusterCreate(request, credentialPtr, failure) == false)
+    {
+      basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
+      exit(EXIT_FAILURE);
+    }
+
+    if (mothershipInstallClusterBootstrapKeys(firstContacts, request.bootstrapSshKeyPackage, &failure) == false)
     {
       basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);

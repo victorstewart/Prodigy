@@ -7,7 +7,7 @@ The canonical inventory shape is the checked-in [adopted AWS machine template](.
 For every adopted machine, Mothership requires:
 
 - `source: "adopted"` and an SSH address. If `ssh.address` is omitted, the first listed private address is used, then the first public address.
-- An SSH user and private-key path, either per machine or through `bootstrapSshUser` and `bootstrapSshPrivateKeyPath`. Remote bootstrap currently requires the `root` user.
+- An SSH user, and an operator private-key path that this machine already accepts, either per machine or through `bootstrapSshUser` and `bootstrapSshPrivateKeyPath`. Mothership uses the operator key once, only to install the cluster's own generated bootstrap key, and does not store it; every later connection uses the cluster key. Remote bootstrap currently requires the `root` user.
 - `ssh.hostPublicKeyOpenSSH`, pinned for that exact machine. Add it to the checked-in template before use; current source validation rejects an adopted machine without it.
 - Accurate `addresses.private` and/or `addresses.public` entries when they are the cluster's reachable addresses. Each entry supplies `address`, `cidr`, and `gateway`.
 

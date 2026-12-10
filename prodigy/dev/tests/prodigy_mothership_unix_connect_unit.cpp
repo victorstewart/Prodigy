@@ -755,10 +755,166 @@ static bool createUnixListener(ScopedUnixListener& listener, String& failure)
   return true;
 }
 
+static bool fileContainsLine(const String& path, const String& line)
+{
+  String contents = {};
+  Filesystem::openReadAtClose(-1, path, contents);
+  std::string text(reinterpret_cast<const char *>(contents.data()), contents.size());
+  std::string needle(reinterpret_cast<const char *>(line.data()), line.size());
+  while (needle.size() > 0 && (needle.back() == '\n' || needle.back() == '\r')) needle.pop_back();
+  size_t start = 0;
+  while (start <= text.size())
+  {
+    size_t end = text.find('\n', start);
+    if (end == std::string::npos) end = text.size();
+    if (text.compare(start, end - start, needle) == 0) return true;
+    start = end + 1;
+  }
+  return false;
+}
+
+static void testPerClusterBootstrapSSHKey(TestSuite& suite)
+{
+  // Provider clusters: each createCluster generates its own key and accepts
+  // no caller-supplied client key.
+  MothershipProdigyCluster remoteA = {};
+  remoteA.name.assign("bootstrap-key-a"_ctv);
+  remoteA.deploymentMode = MothershipClusterDeploymentMode::remote;
+  MothershipProdigyCluster remoteB = remoteA;
+  remoteB.name.assign("bootstrap-key-b"_ctv);
+  Vector<MothershipFirstContactKey> contacts = {};
+  String failure = {};
+  const bool preparedA = mothershipPrepareClusterBootstrapSSHKey(remoteA, contacts, &failure);
+  const bool preparedB = mothershipPrepareClusterBootstrapSSHKey(remoteB, contacts, &failure);
+  suite.expect(preparedA && preparedB && prodigyBootstrapSSHKeyPackageConfigured(remoteA.bootstrapSshKeyPackage) &&
+                   Vault::validateSSHKeyPackageEd25519(remoteA.bootstrapSshKeyPackage, &failure),
+               "bootstrap_key_create_generates_an_ed25519_cluster_key");
+  suite.expect(remoteA.bootstrapSshKeyPackage.publicKeyOpenSSH.equals(remoteB.bootstrapSshKeyPackage.publicKeyOpenSSH) == false &&
+                   remoteA.bootstrapSshKeyPackage.privateKeyOpenSSH.equals(remoteB.bootstrapSshKeyPackage.privateKeyOpenSSH) == false,
+               "bootstrap_key_each_cluster_gets_a_distinct_key");
+  suite.expect(remoteA.bootstrapSshPrivateKeyPath.equals(prodigyDefaultBootstrapSSHPrivateKeyPath()),
+               "bootstrap_key_install_path_is_the_cluster_default");
+
+  MothershipProdigyCluster supplied = {};
+  supplied.name.assign("bootstrap-key-supplied"_ctv);
+  supplied.deploymentMode = MothershipClusterDeploymentMode::remote;
+  supplied.bootstrapSshKeyPackage = remoteA.bootstrapSshKeyPackage;
+  suite.expect(mothershipPrepareClusterBootstrapSSHKey(supplied, contacts, &failure) == false &&
+                   std::string(failure.c_str()).find("bootstrapSshKeyPackage is not accepted") != std::string::npos,
+               "bootstrap_key_create_rejects_a_supplied_key_package");
+  MothershipProdigyCluster suppliedPath = {};
+  suppliedPath.name.assign("bootstrap-key-supplied-path"_ctv);
+  suppliedPath.deploymentMode = MothershipClusterDeploymentMode::remote;
+  suppliedPath.bootstrapSshPrivateKeyPath = prodigyTestClientSSHPrivateKeyPath();
+  suite.expect(mothershipPrepareClusterBootstrapSSHKey(suppliedPath, contacts, &failure) == false &&
+                   prodigyBootstrapSSHKeyPackageConfigured(suppliedPath.bootstrapSshKeyPackage) == false,
+               "bootstrap_key_create_rejects_an_operator_key_for_a_provider_cluster");
+
+  MothershipProdigyCluster testNoSSH = {};
+  testNoSSH.name.assign("bootstrap-key-test"_ctv);
+  testNoSSH.deploymentMode = MothershipClusterDeploymentMode::test;
+  suite.expect(mothershipPrepareClusterBootstrapSSHKey(testNoSSH, contacts, &failure) &&
+                   prodigyBootstrapSSHKeyPackageConfigured(testNoSSH.bootstrapSshKeyPackage) == false &&
+                   testNoSSH.bootstrapSshPrivateKeyPath.size() == 0,
+               "bootstrap_key_test_cluster_without_ssh_is_unaffected");
+  MothershipProdigyCluster testSpare = testNoSSH;
+  testSpare.test.spareMachineCount = 1;
+  suite.expect(mothershipPrepareClusterBootstrapSSHKey(testSpare, contacts, &failure) &&
+                   prodigyBootstrapSSHKeyPackageConfigured(testSpare.bootstrapSshKeyPackage),
+               "bootstrap_key_test_cluster_with_ssh_spares_gets_its_own_key");
+
+  // Local clusters: the operator key leaves the record and is kept only as
+  // the first-contact key for each adopted machine.
+  ScopedControlSSHD sshd = {};
+  suite.expect(sshd.ready(), "bootstrap_key_sshd_fixture_ready");
+  if (sshd.ready() == false) return;
+  String authorizedKeysPath = {};
+  authorizedKeysPath.snprintf<"{}/authorized_keys"_ctv>(sshd.root);
+
+  MothershipProdigyCluster local = {};
+  local.name.assign("bootstrap-key-local"_ctv);
+  local.deploymentMode = MothershipClusterDeploymentMode::local;
+  local.bootstrapSshUser.assign("root"_ctv);
+  local.bootstrapSshPrivateKeyPath = prodigyTestClientSSHPrivateKeyPath();
+  MothershipProdigyClusterMachine adopted = {};
+  adopted.ssh.address.assign("127.0.0.1"_ctv);
+  adopted.ssh.port = sshd.port;
+  adopted.ssh.hostPublicKeyOpenSSH = sshd.hostPublicKeyOpenSSH;
+  local.machines.push_back(adopted);
+  suite.expect(mothershipPrepareClusterBootstrapSSHKey(local, contacts, &failure) && contacts.size() == 1 &&
+                   contacts[0].operatorKeyPath.equals(prodigyTestClientSSHPrivateKeyPath()) &&
+                   local.bootstrapSshPrivateKeyPath.equals(prodigyDefaultBootstrapSSHPrivateKeyPath()) &&
+                   local.machines[0].ssh.privateKeyPath.equals(prodigyDefaultBootstrapSSHPrivateKeyPath()) &&
+                   prodigyBootstrapSSHKeyPackageConfigured(local.bootstrapSshKeyPackage),
+               "bootstrap_key_local_operator_key_is_first_contact_only");
+  if (contacts.size() != 1) return;
+
+  // Real sshd: the operator key is used once to install the cluster key; the
+  // cluster key then logs in on its own.
+  bool usedOperatorKey = false;
+  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure) &&
+                   usedOperatorKey,
+               "bootstrap_key_first_contact_installs_the_cluster_key");
+  if (failure.size() > 0) std::fprintf(stderr, "DETAIL: bootstrap_key_install_failure='%s'\n", failure.c_str());
+  suite.expect(fileContainsLine(authorizedKeysPath, local.bootstrapSshKeyPackage.publicKeyOpenSSH),
+               "bootstrap_key_cluster_public_key_is_authorized");
+  usedOperatorKey = true;
+  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure) &&
+                   usedOperatorKey == false,
+               "bootstrap_key_installed_cluster_key_needs_no_operator_key");
+
+  // Withdraw the operator key: the cluster key alone still reaches the
+  // machine through the cluster's normal connect path.
+  (void)Filesystem::openWriteAtClose(-1, authorizedKeysPath, local.bootstrapSshKeyPackage.publicKeyOpenSSH);
+  MothershipProdigyClusterMachine stored = local.machines[0];
+  stored.ssh.user.assign("root"_ctv);
+  LIBSSH2_SESSION *session = nullptr;
+  int fd = -1;
+  suite.expect(mothershipConnectSSHSession(stored, session, fd, &failure, &local.bootstrapSshKeyPackage, &local.bootstrapSshPrivateKeyPath),
+               "bootstrap_key_cluster_connect_uses_only_the_cluster_key");
+  mothershipCloseSSHSession(session, fd);
+  MothershipProdigyClusterMachine operatorOnly = stored;
+  operatorOnly.ssh.privateKeyPath = prodigyTestClientSSHPrivateKeyPath();
+  suite.expect(mothershipConnectSSHSession(operatorOnly, session, fd, &failure) == false,
+               "bootstrap_key_operator_key_no_longer_authorized");
+  mothershipCloseSSHSession(session, fd);
+
+  // Another cluster's key cannot reach this cluster's machine.
+  MothershipFirstContactKey foreign = contacts[0];
+  foreign.operatorKeyPath = prodigyTestClientSSHPrivateKeyPath();
+  suite.expect(mothershipInstallClusterBootstrapKey(foreign, remoteB.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure) == false,
+               "bootstrap_key_foreign_cluster_key_and_revoked_operator_key_are_refused");
+
+  // setLocalClusterMembership: declared machines keep their stored path; a
+  // new machine is installed with the operator key named in the request.
+  MothershipProdigyCluster current = local;
+  MothershipProdigyCluster desired = local;
+  MothershipProdigyClusterMachine added = adopted;
+  added.ssh.address.assign("127.0.0.2"_ctv);
+  desired.machines.push_back(added);
+  desired.bootstrapSshKeyPackage.clear();
+  suite.expect(mothershipPrepareLocalMembershipBootstrapSSHKey(current, desired, prodigyTestClientSSHPrivateKeyPath(), contacts, &failure) &&
+                   contacts.size() == 1 && contacts[0].ssh.address.equals("127.0.0.2"_ctv) &&
+                   desired.bootstrapSshKeyPackage.publicKeyOpenSSH.equals(local.bootstrapSshKeyPackage.publicKeyOpenSSH) &&
+                   desired.machines[1].ssh.privateKeyPath.equals(prodigyDefaultBootstrapSSHPrivateKeyPath()),
+               "bootstrap_key_membership_installs_only_new_machines_with_the_cluster_key");
+  MothershipProdigyCluster seedOnly = local;
+  seedOnly.machines.clear();
+  seedOnly.bootstrapSshKeyPackage.clear();
+  seedOnly.bootstrapSshPrivateKeyPath.clear();
+  MothershipProdigyCluster grown = seedOnly;
+  grown.machines.push_back(added);
+  suite.expect(mothershipPrepareLocalMembershipBootstrapSSHKey(seedOnly, grown, prodigyTestClientSSHPrivateKeyPath(), contacts, &failure) &&
+                   prodigyBootstrapSSHKeyPackageConfigured(grown.bootstrapSshKeyPackage) &&
+                   grown.bootstrapSshKeyPackage.publicKeyOpenSSH.equals(local.bootstrapSshKeyPackage.publicKeyOpenSSH) == false,
+               "bootstrap_key_membership_generates_a_key_for_a_cluster_without_one");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
+  testPerClusterBootstrapSSHKey(suite);
   Mothership mothership = {};
 
   // Management endpoint (local/test cluster): reachable endpoint carries the

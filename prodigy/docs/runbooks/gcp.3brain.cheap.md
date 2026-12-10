@@ -71,7 +71,6 @@ export GCP_PROJECT="REPLACE_GCP_PROJECT"
 export GCP_ZONE="${GCP_ZONE:-us-central1-a}"
 export GCP_RUNTIME_SERVICE_ACCOUNT="REPLACE_RUNTIME_SERVICE_ACCOUNT@${GCP_PROJECT}.iam.gserviceaccount.com"
 export GCP_PROVIDER_SCOPE="projects/${GCP_PROJECT}/zones/${GCP_ZONE}"
-export BOOTSTRAP_SSH_KEY="REPLACE_PATH_TO_BOOTSTRAP_PRIVATE_KEY"
 
 gcloud auth login
 gcloud config set project "${GCP_PROJECT}"
@@ -121,7 +120,6 @@ cat > gcp.cluster.json <<JSON
     }
   ],
   "bootstrapSshUser": "root",
-  "bootstrapSshPrivateKeyPath": "${BOOTSTRAP_SSH_KEY}",
   "remoteProdigyPath": "/root/prodigy",
   "desiredEnvironment": "gcp"
 }
