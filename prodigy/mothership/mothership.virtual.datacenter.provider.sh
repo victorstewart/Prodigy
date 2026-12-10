@@ -2936,6 +2936,7 @@ vdc_owned_resources_absent()
       ip6tables -t nat -C POSTROUTING -s fd00:31::2/128 -j MASQUERADE >/dev/null 2>&1 && return 1
       ip -o route show exact 198.18.0.0/16 2>/dev/null | grep -F "via 172.31.0.2 dev ${host_edge}" >/dev/null && return 1
       ip -o -6 route show exact 2602:fac0:0:12ab:34cd::/88 2>/dev/null | grep -F "via fd00:31::2 dev ${host_edge}" >/dev/null && return 1
+      ip -6 rule show priority 32700 2>/dev/null | grep -F "to 2602:fac0:0:12ab:34cd::/88 lookup main" >/dev/null && return 1
       ip -o route show exact "${private4_subnet}" 2>/dev/null | grep -F "via 172.31.0.2 dev ${host_edge}" >/dev/null && return 1
       if [[ -n "${host_ipv4_forward}" ]]
       then
@@ -2992,6 +2993,7 @@ cleanup()
       iptables -t nat -D POSTROUTING -s 172.31.0.2/32 ! -o "${host_edge}" -j MASQUERADE >/dev/null 2>&1 || true
       ip route del 198.18.0.0/16 via 172.31.0.2 dev "${host_edge}" >/dev/null 2>&1 || true
       ip -6 route del 2602:fac0:0:12ab:34cd::/88 via fd00:31::2 dev "${host_edge}" >/dev/null 2>&1 || true
+      ip -6 rule del priority 32700 to 2602:fac0:0:12ab:34cd::/88 lookup main >/dev/null 2>&1 || true
       ip route del "${private4_subnet}" via 172.31.0.2 dev "${host_edge}" >/dev/null 2>&1 || true
       ip6tables -D FORWARD -i "${host_edge}" ! -o "${host_edge}" -j ACCEPT >/dev/null 2>&1 || true
       ip6tables -D FORWARD ! -i "${host_edge}" -o "${host_edge}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || true
@@ -3243,6 +3245,10 @@ then
    # this boundary, so Mothership can dial a cluster's public endpoints (for
    # example its management endpoint) the way an outside client would.
    ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via fd00:31::2 dev "${host_edge}"
+   # A host may steer global IPv6 into a policy table (a VPN, for example)
+   # ahead of main; this synthetic range must never leave the host that way.
+   ip -6 rule del priority 32700 to 2602:fac0:0:12ab:34cd::/88 lookup main >/dev/null 2>&1 || true
+   ip -6 rule add priority 32700 to 2602:fac0:0:12ab:34cd::/88 lookup main
    ip netns exec "${parent_ns}" ip link set "${parent_edge}" up
    disable_owned_boundary_host_tx_checksum "${runtime_identity}" "${parent_ns}"
    ip netns exec "${parent_ns}" ip addr add 172.31.0.2/30 dev "${parent_edge}"
