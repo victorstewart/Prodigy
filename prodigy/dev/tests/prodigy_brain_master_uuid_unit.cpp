@@ -840,12 +840,24 @@ public:
   uint16_t managementEndpointLastRelayPort = 0;
   Vector<IPAddress> managementEndpointLastRelayPeers = {};
 
+  bool failManagementEndpointStart = false;
+  int64_t managementEndpointClockMs = 0;
+
+  int64_t managementEndpointNowMs(void) const override
+  {
+    return managementEndpointClockMs;
+  }
+
   bool startManagementEndpointRuntime(const ProdigyManagementEndpointRuntime::Config& config, String *failure) override
   {
-    (void)failure;
     managementEndpointStarts += 1;
     managementEndpointStartedPort = config.port;
     managementEndpointControlPath.assign(config.controlSocketPath);
+    if (failManagementEndpointStart)
+    {
+      if (failure) failure->assign("bind failed"_ctv);
+      return false;
+    }
     return true;
   }
 
@@ -2423,6 +2435,60 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
     brain.machines.erase(&sibling);
     brain.machinesByUUID.erase(self.uuid);
     brain.machinesByUUID.erase(sibling.uuid);
+  }
+
+  // A failed start retries with bounded exponential backoff, not on every
+  // heartbeat: 1s, 2s, 4s ... capped at 60s; a config change or a success
+  // resets it.
+  {
+    TestBrain brain = {};
+    NoopBrainIaaS provider = {};
+    brain.iaas = &provider;
+    brain.brainConfig.clusterUUID = uint128_t(0x78);
+    brain.weAreMaster = false;
+    brain.failManagementEndpointStart = true;
+    brain.managementEndpointClockMs = 100'000;
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = endpoint;
+    brain.reconcileMothershipManagementEndpoint();
+    brain.reconcileMothershipManagementEndpoint();
+    brain.managementEndpointClockMs += 999;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 1, "management_endpoint_failed_start_waits_one_second");
+    brain.managementEndpointClockMs += 1;
+    brain.reconcileMothershipManagementEndpoint();
+    brain.managementEndpointClockMs += 1'999;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 2, "management_endpoint_failed_start_backoff_doubles");
+    brain.managementEndpointClockMs += 1;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 3, "management_endpoint_failed_start_retries_when_backoff_expires");
+
+    // Drive the delay to its cap: 4s, 8s, 16s, 32s, then 60s from then on.
+    for (uint32_t attempt = 0; attempt < 6; ++attempt)
+    {
+      brain.managementEndpointClockMs = brain.managementEndpointStartBackoff.retryAtMs;
+      brain.reconcileMothershipManagementEndpoint();
+    }
+    const int64_t cappedDelay = brain.managementEndpointStartBackoff.retryAtMs - brain.managementEndpointClockMs;
+    suite.expect(brain.managementEndpointStarts == 9 && cappedDelay == 60'000,
+                 "management_endpoint_failed_start_backoff_caps_at_sixty_seconds");
+
+    // A config change retries at once and restarts the schedule.
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.port = 9443;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 10 && brain.managementEndpointStartBackoff.failures == 1 &&
+                     brain.managementEndpointStartBackoff.retryAtMs == brain.managementEndpointClockMs + 1'000,
+                 "management_endpoint_config_change_resets_the_start_backoff");
+
+    // A success clears the backoff.
+    brain.failManagementEndpointStart = false;
+    brain.managementEndpointClockMs += 1'000;
+    brain.reconcileMothershipManagementEndpoint();
+    suite.expect(brain.managementEndpointStarts == 11 && brain.managementEndpointStartBackoff.failures == 0 &&
+                     brain.managementEndpointView.running,
+                 "management_endpoint_successful_start_clears_the_backoff");
+    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = {};
+    brain.reconcileMothershipManagementEndpoint();
   }
 
   if (previousSocketPath != nullptr) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", previousSocketPathText.c_str(), 1);

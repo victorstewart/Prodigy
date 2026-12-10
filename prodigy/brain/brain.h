@@ -2389,6 +2389,15 @@ public:
     bool removalPending = false;
     std::array<uint8_t, 16> retiredAddress = {};
   } managementEndpointView;
+  // Start retries back off 1s, 2s, 4s ... capped at 60s. A success or a
+  // config change resets it. Kept outside the view, which a failure clears.
+  struct ManagementEndpointStartBackoff {
+    static constexpr int64_t initialDelayMs = 1'000;
+    static constexpr int64_t maximumDelayMs = 60'000;
+    uint32_t failures = 0;
+    int64_t retryAtMs = 0;
+    MothershipManagementEndpointConfig config;
+  } managementEndpointStartBackoff;
   std::unique_ptr<ProdigyManagementEndpointRuntime> managementEndpointRuntime;
   bool mothershipUnixSocketPathInodeRecorded = false;
   dev_t mothershipUnixSocketPathDevice = 0;
@@ -27761,7 +27770,13 @@ public:
     return pathStat.st_dev == mothershipUnixSocketPathDevice && pathStat.st_ino == mothershipUnixSocketPathInode;
   }
 
-  // Overridable for units: start/stop/update the management endpoint runtime.
+  // Overridable for units: the clock, and start/stop/update of the
+  // management endpoint runtime.
+  virtual int64_t managementEndpointNowMs(void) const
+  {
+    return Time::now<TimeResolution::ms>();
+  }
+
   virtual bool startManagementEndpointRuntime(const ProdigyManagementEndpointRuntime::Config& config, String *failure)
   {
     managementEndpointRuntime = std::make_unique<ProdigyManagementEndpointRuntime>();
@@ -27835,8 +27850,10 @@ public:
   {
     auto& view = managementEndpointView;
     const MothershipManagementEndpointConfig& desired = masterAuthorityRuntimeState.mothershipManagementEndpoint;
+    auto& backoff = managementEndpointStartBackoff;
     if (!desired.configured() || brainConfig.clusterUUID == 0)
     {
+      backoff = {};
       if (view.running) stopManagementEndpointRuntime();
       const bool wasPublished = view.steeringPublished && weAreMaster;
       const std::array<uint8_t, 16> retired = view.publishedConfig.address;
@@ -27854,6 +27871,9 @@ public:
     }
     if (!view.running || (view.config == desired) == false)
     {
+      if ((backoff.config == desired) == false) backoff = {};
+      const int64_t now = managementEndpointNowMs();
+      if (backoff.failures > 0 && now < backoff.retryAtMs) return;
       if (view.running) stopManagementEndpointRuntime();
       view = {};
       if (mothershipUnixSocketPath.size() == 0) configureMothershipUnixSocketPath(mothershipUnixSocketPath);
@@ -27871,9 +27891,17 @@ public:
       if (!started)
       {
         view.lastFailure = std::move(failure);
-        basics_log("management endpoint start failed port=%u reason=%s\n", unsigned(desired.port), view.lastFailure.c_str());
+        int64_t delay = ManagementEndpointStartBackoff::initialDelayMs;
+        for (uint32_t step = 0; step < backoff.failures && delay < ManagementEndpointStartBackoff::maximumDelayMs; ++step) delay *= 2;
+        if (delay > ManagementEndpointStartBackoff::maximumDelayMs) delay = ManagementEndpointStartBackoff::maximumDelayMs;
+        backoff.failures += 1;
+        backoff.retryAtMs = now + delay;
+        backoff.config = desired;
+        basics_log("management endpoint start failed port=%u attempt=%u retryInMs=%lld reason=%s\n", unsigned(desired.port),
+                   backoff.failures, (long long)delay, view.lastFailure.c_str());
         return;
       }
+      backoff = {};
       view.running = true;
       view.relayPort = 0;
     }
