@@ -2,6 +2,8 @@
 
 A test-cluster request needs a name, `deploymentMode: "test"`, a Brain count, a machine schema, and a `test` object with an absolute workspace root and machine count. The count must be at least the Brain count, and local/test architecture must match Mothership. The maintained [test template](../../dev/tests/manual/test/create_cluster.test.local.template.json) is canonical.
 
+Any `createCluster` request may add `"managementEndpoint": {"address": "<IPv6>", "port": <1-65535>}`. The address must be a global unicast IPv6 literal (2000::/3) and both fields are required. Mothership generates and pins the keys; the request carries none. Once the seed is reachable over the bootstrap path, Mothership sends the cluster's half to the master Brain, and `createCluster` fails if the Brain refuses it. Without the field, control stays on the existing SSH or local socket path. The cluster listing shows the endpoint address and port, never its keys.
+
 Application plans are separate from cluster configuration. They describe the deployment and pair with a Discombobulator app artifact. Every deployed application must implement the Neuron/container protocol; SDKs are optional language implementations. Use the checked-in SDK mesh plans as references, and use [Discombobulator](../discombobulator.md) for artifact requirements.
 
 Mothership derives every numeric identity in a plan:

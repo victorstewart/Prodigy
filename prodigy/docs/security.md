@@ -75,6 +75,8 @@ Managed remote cluster control is SSH key-only today. Production hardening paths
 
 Cluster records support only `mothershipConnectivity.kind=ssh`; omitted connectivity is SSH. The tunnel-provider connectivity kind, its gateway and its system container were removed. A stored cluster record that still names `tunnelProvider` fails closed when Mothership loads it, with a message naming the removed connectivity; recreate that cluster with SSH connectivity. Brain state that carries a tunnel-provider configuration is rejected at load, and the retired wire topics are refused.
 
+A cluster created with a `managementEndpoint` is controlled through that public IPv6 address and port first. The connection runs the existing AEGIS transport (Noise with a PSK, then AEGIS-128L records) and additionally proves both static keys, so only the Mothership that created the cluster and that cluster's Brain can complete it. At `createCluster` Mothership generates its own static key, the cluster's static key and the PSK, keeps its half in the registry with the same care as bootstrap SSH private keys, and delivers the cluster's half to the master Brain over the bootstrap path; Mothership wipes its copy of the cluster's private key once the Brain accepts it. If the endpoint is unreachable, times out or fails authentication, Mothership logs one line and falls back automatically to SSH and the master's unix control socket. Bootstrap control never uses the endpoint, and dev and test clusters keep SSH or the local socket unless created with one.
+
 ## Cleanup and residual resources
 
 Provider cleanup should remove or account for:
