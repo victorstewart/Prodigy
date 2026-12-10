@@ -601,7 +601,10 @@ public:
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
-  virtual void noteLateLaunchHealthGraceChanged(ApplicationDeployment *held = nullptr, uint128_t uuid = 0);
+  virtual void noteLateLaunchHealthGraceChanged(ApplicationDeployment * = nullptr, uint128_t = 0)
+  {
+    persistLocalRuntimeStateAsync();
+  }
   // Canonical (ascending deploymentID) replicated stateless autoscale state.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;

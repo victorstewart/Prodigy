@@ -16595,12 +16595,6 @@ inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
   return uint32_t(expiredDeploymentIDs.size());
 }
 
-inline void BrainBase::noteLateLaunchHealthGraceChanged(ApplicationDeployment *held, uint128_t uuid)
-{
-  persistLocalRuntimeStateAsync();
-  if (held != nullptr) held->reportLateLaunchHealthGrace(uuid);
-}
-
 inline void BrainBase::resumeInPlaceRolloutsHeldForNeuronVersions(void)
 {
   Vector<uint64_t> held = {};

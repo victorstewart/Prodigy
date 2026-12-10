@@ -410,6 +410,12 @@ public:
     return singleHolderAuthority && canControlNeurons();
   }
 
+  void noteLateLaunchHealthGraceChanged(ApplicationDeployment *held, uint128_t uuid) override
+  {
+    BrainBase::noteLateLaunchHealthGraceChanged();
+    if (held != nullptr) held->reportLateLaunchHealthGrace(uuid);
+  }
+
   void commitSingleHolderRuntimeStateAsync(PersistenceCompletion completion) override
   {
     Vector<ProdigySingleHolderRecord> snapshot = singleHolderRuntimeState;
