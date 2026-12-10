@@ -9696,7 +9696,7 @@ public:
     return true;
   }
 
-  bool memberSeedBootstrapPeersCapable() const
+  bool memberSeedBootstrapPeersCapable(bool singleHolder = false) const
   {
     if (!statefulServingPeersCapable()) return false;
     ClusterTopology topology;
@@ -9704,7 +9704,8 @@ public:
     for (const auto& member : topology.machines) {
       if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
       const auto *peer = brainPeerForTopologyMember(member);
-      if (!peer || !peer->memberSeedBootstrapCapabilityAcknowledged) return false;
+      if (!peer || !peer->memberSeedBootstrapCapabilityAcknowledged ||
+          (singleHolder && !peer->singleHolderSeedBootstrapCapabilityAcknowledged)) return false;
     }
     return true;
   }
@@ -9985,7 +9986,8 @@ public:
     auto replacement = containers.find(record.replacementContainerUUID);
     // A replacement that no longer exists orders nothing.
     return replacement == containers.end() || replacement->second == nullptr ||
-        (replacement->second->state == ContainerState::healthy && replacement->second->runtimeReady);
+        (replacement->second->state == ContainerState::healthy && replacement->second->runtimeReady &&
+         !singleHolderReseedFenced(replacement->second));
   }
 
   void sendStatefulMemberRetirement(ContainerView *member, const ProdigyStatefulMemberRetirement& record, int64_t nowMs)
@@ -10031,7 +10033,14 @@ public:
         else if (!heldRecipients.contains(member) && (onlyRecipient == nullptr || onlyRecipient == member))
           sendStatefulMemberRetirement(member, record, nowMs);
       }
-      if (!pending && !recoveringPersistedNeuronInventory)
+      const bool provesTruthReseedRetirement = std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+          masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& repair) {
+        return repair.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap && !repair.allMasters &&
+            repair.deploymentID == record.deploymentID &&
+            (repair.replacementContainerUUID == record.containerUUID ||
+             repair.allMastersSeedBootstrap.qualificationRunUUID == record.containerUUID);
+      });
+      if (!pending && !recoveringPersistedNeuronInventory && !provesTruthReseedRetirement)
       {
         records.erase(records.begin() + index);
         changed = true;
@@ -10150,6 +10159,80 @@ public:
     });
   }
 
+  bytell_hash_map<uint128_t, uint64_t> singleHolderReseedRetirementPending;
+  bytell_hash_map<uint128_t, uint64_t> truthReseedAbandonmentPending;
+
+  bool singleHolderReseedFenced(const ContainerView *container) const override
+  {
+    if (!container || container->applicationID != MeshRegistry::Truth::applicationID) return false;
+    const auto retiring = singleHolderReseedRetirementPending.find(container->uuid);
+    return statefulReseedRequired(container) ||
+        (retiring != singleHolderReseedRetirementPending.end() && retiring->second > durableMasterAuthorityRuntimeStateGeneration) ||
+        std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+            masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& repair) {
+          return repair.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap && !repair.allMasters &&
+              repair.replacementContainerUUID == container->uuid;
+        });
+  }
+
+  bool truthReseedSourceCurrent(uint64_t deploymentID, uint32_t shard, uint128_t sourceUUID, uint64_t generation) const
+  {
+    if (!weAreMaster || !masterAuthorityEpoch || !generation || !sourceUUID) return false;
+    const auto deployment = deployments.find(deploymentID);
+    const auto found = containers.find(sourceUUID);
+    if (deployment == deployments.end() || !deployment->second || found == containers.end() || !found->second) return false;
+    const auto& plan = deployment->second->plan;
+    auto *source = found->second;
+    if (!plan.isStateful || plan.config.applicationID != MeshRegistry::Truth::applicationID ||
+        plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
+        source->deploymentID != deploymentID || source->shardGroup != shard ||
+        !deployment->second->containers.contains(source) ||
+        source->state != ContainerState::healthy || !source->runtimeReady || !source->machine ||
+        !machines.contains(source->machine) || source->processLost ||
+        source->inPlaceUpdateReceiptPending || source->statefulInPlaceUpdateOpen || source->singleHolderStreamDemoted ||
+        !neuronControlStreamActive(source->machine) || !statefulServingResourceObservationSupported(source->machine) ||
+        statefulReseedPredecessorExcluded(source) || singleHolderReseedFenced(source)) return false;
+    const auto service = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, shard).client;
+    if (!service || !singleHolderDeclared(source, service) || singleHolderUndurable.contains(service)) return false;
+    const auto *holder = prodigyFindSingleHolderRecord(singleHolderRuntimeState, service);
+    const auto announced = singleHolderAnnouncedGeneration.find(service);
+    return holder && holder->holderUUID == sourceUUID && holder->generation == generation &&
+        announced != singleHolderAnnouncedGeneration.end() && announced->second == generation;
+  }
+
+  const ProdigyStatefulServingAuthority *truthReseedBinding(uint64_t deployment, uint32_t shard,
+      uint128_t stale, uint128_t source, uint64_t holderGeneration, uint128_t operation) const
+  {
+    const auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
+    const auto repair = std::find_if(authorities.begin(), authorities.end(), [&](const auto& authority) {
+      const auto& binding = authority.allMastersSeedBootstrap;
+      return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap && !authority.allMasters &&
+          authority.deploymentID == deployment && binding.shardGroup == shard &&
+          binding.qualificationRunUUID == stale && binding.sourceContainerUUID == source &&
+          binding.sourceHolderGeneration == holderGeneration && binding.successorOperationUUID == operation;
+    });
+    return repair == authorities.end() ? nullptr : &*repair;
+  }
+
+  bool truthReseedSeedAuthorityCurrent(const ProdigyStatefulStoreSeedAuthority& seed) const
+  {
+    if (seed.protocolVersion != ProdigyStatefulStoreSeedAuthority::singleHolderVersion) return true;
+    const auto *repair = truthReseedBinding(seed.targetDeploymentID, seed.shardGroup, seed.staleContainerUUID,
+        seed.sourceContainerUUID, seed.sourceHolderGeneration, seed.operationUUID);
+    return repair && repair->replacementContainerUUID == seed.targetContainerUUID && repair->members.size() == 1 &&
+        repair->allMastersSeedBootstrap.expectedSeedGeneration == seed.seedGeneration &&
+        truthReseedSourceCurrent(seed.sourceDeploymentID, seed.shardGroup, seed.sourceContainerUUID, seed.sourceHolderGeneration);
+  }
+
+  static bool truthReseedQueryMatchesBinding(const ProdigyStatefulStoreReseed& request,
+      const ProdigyAllMastersSeedBootstrap& binding)
+  {
+    return request.storeKind != DeploymentIdentityStoreKind::truth ||
+        (request.staleContainerUUID == binding.qualificationRunUUID &&
+         request.bootstrapSourceContainerUUID == binding.sourceContainerUUID &&
+         request.sourceHolderGeneration == binding.sourceHolderGeneration);
+  }
+
   bool statefulReseedReplacementVerified(const ContainerView *replacement,
                                          const ProdigyStatefulStoreReceipt& receipt,
                                          bool requireRepairAuthority = true) const
@@ -10168,9 +10251,12 @@ public:
     const auto seed = std::find_if(statefulStoreSeedAuthorityCaches.begin(), statefulStoreSeedAuthorityCaches.end(),
         [&](const auto& cached) { return cached.authority.targetContainerUUID == replacement->uuid; });
     return seed != statefulStoreSeedAuthorityCaches.end() &&
+        (!requireRepairAuthority || truthReseedSeedAuthorityCurrent(seed->authority)) &&
         seed->authorityEpoch == masterAuthorityEpoch && seed->neuronMachineUUID == replacement->machine->uuid &&
         seed->neuronIOGeneration == replacement->machine->neuron.ioGeneration &&
-        (seed->recoveryRequest.nonce != 0 ? seed->recoveryCrashCount : seed->qualificationCrashCount) == replacement->nCrashes &&
+        (seed->recoveryRequest.nonce != 0
+            ? seed->recoveryAcknowledged && seed->recoveryCrashCount == replacement->nCrashes
+            : seed->qualificationCrashCount == replacement->nCrashes) &&
         prodigyStatefulStoreReceiptMatchesSourceCutAuthority(receipt, seed->authority);
   }
 
@@ -10187,33 +10273,109 @@ public:
           report.shardGroup, authority.allMastersSeedBootstrap.qualificationRunUUID, report.targetContainerUUID) &&
           authority.allMastersSeedBootstrap.sourceClusterUUID == report.bootstrapSourceClusterUUID &&
           authority.allMastersSeedBootstrap.successorOperationUUID == report.bootstrapOperationUUID &&
-          authority.allMastersSeedBootstrap.expectedSeedGeneration == report.bootstrapSeedGeneration;
+          authority.allMastersSeedBootstrap.expectedSeedGeneration == report.bootstrapSeedGeneration &&
+          truthReseedQueryMatchesBinding(report, authority.allMastersSeedBootstrap);
     });
     auto receipt = std::find_if(statefulStoreReceiptCaches.begin(), statefulStoreReceiptCaches.end(),
         [&](const auto& cached) { return cached.receipt.localContainerUUID == report.targetContainerUUID; });
     auto owner = deployments.find(report.targetDeploymentID);
-    if (receipt == statefulStoreReceiptCaches.end() || owner == deployments.end() || !owner->second) return false;
+    if (owner == deployments.end() || !owner->second) return false;
+    const bool singleHolder = report.storeKind == DeploymentIdentityStoreKind::truth;
+    if (!singleHolder && receipt == statefulStoreReceiptCaches.end()) return false;
     if (repair == masterAuthorityRuntimeState.statefulServingAuthorities.end()) {
       BrainReplicatedContainerRuntimeState runtime = {};
-      if (masterAuthorityPersistencePending || !captureReplicatedContainerRuntimeState(replacement->second, runtime) ||
+      if (masterAuthorityPersistencePending || !masterAuthorityRuntimeStateDurable ||
+          !captureReplicatedContainerRuntimeState(replacement->second, runtime) ||
           !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(runtime.plan.statefulTopology)) return false;
       const auto& binding = runtime.plan.statefulTopology.allMastersSeedBootstrap;
       if (binding.sourceClusterUUID != report.bootstrapSourceClusterUUID ||
           binding.targetClusterUUID != report.targetClusterUUID ||
           binding.successorOperationUUID != report.bootstrapOperationUUID ||
-          binding.expectedSeedGeneration != report.bootstrapSeedGeneration ||
+          binding.expectedSeedGeneration != report.bootstrapSeedGeneration || !truthReseedQueryMatchesBinding(report, binding) ||
           binding.shardGroup != report.shardGroup || binding.targetDeploymentID != report.targetDeploymentID ||
           containers.contains(binding.qualificationRunUUID) || owner->second->containers.size() != 3 ||
-          !owner->second->waitingOnContainers.empty() ||
-          !statefulReseedReplacementVerified(replacement->second, receipt->receipt, false)) return false;
+          !owner->second->waitingOnContainers.empty()) return false;
+      if (!singleHolder) return statefulReseedReplacementVerified(replacement->second, receipt->receipt, false);
+      // Once the stale process was durably retired, its exact replacement
+      // receipt already passed admission. Recovery need not reauthorize the
+      // historical donor after a later holder election.
+      if (!replacement->second->runtimeReady || replacement->second->state != ContainerState::healthy ||
+          singleHolderReseedFenced(replacement->second)) return false;
+      resumeTruthReseedReplacementMesh(replacement->second);
       return true;
     }
     auto stale = containers.find(repair->allMastersSeedBootstrap.qualificationRunUUID);
-    if (stale == containers.end() || !stale->second ||
+    if (stale == containers.end()) {
+      if (singleHolder) completeStatefulReseedPredecessorRetirement(report.staleContainerUUID);
+      return false;
+    }
+    if (!stale->second || receipt == statefulStoreReceiptCaches.end() ||
         !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return false;
     if (statefulReseedRequired(stale->second))
       (void)owner->second->retireStatefulReseedPredecessor(stale->second, replacement->second);
     return false; // Neuron's kill acknowledgement is still pending.
+  }
+
+  bool abandonSupersededTruthReseed(const ProdigyStatefulStoreReseed& request)
+  {
+    if (!weAreMaster || !statefulServingRecoveryReady() || masterAuthorityPersistencePending ||
+        !masterAuthorityRuntimeStateDurable || !memberSeedBootstrapPeersCapable(true) ||
+        !containerRetirementAuthorityAcknowledged() || request.targetClusterUUID != brainConfig.clusterUUID) return false;
+    const auto owner = deployments.find(request.targetDeploymentID);
+    const auto stale = containers.find(request.staleContainerUUID);
+    if (owner == deployments.end() || !owner->second || stale == containers.end() || !stale->second ||
+        !owner->second->containers.contains(stale->second) || !statefulReseedRequired(stale->second) ||
+        stale->second->shardGroup != request.shardGroup || owner->second->nShardGroups != request.nShardGroups) return false;
+    const auto service = StatefulMeshRoles::forShardGroup(owner->second->plan.stateful, request.applicationID, request.shardGroup).client;
+    const auto *current = prodigyFindSingleHolderRecord(singleHolderRuntimeState, service);
+    if (!current || singleHolderUndurable.contains(service) || current->generation <= request.sourceHolderGeneration)
+      return false;
+
+    const auto *repair = truthReseedBinding(request.targetDeploymentID, request.shardGroup, request.staleContainerUUID,
+        request.bootstrapSourceContainerUUID, request.sourceHolderGeneration, request.bootstrapOperationUUID);
+    if (!repair) {
+      auto pending = truthReseedAbandonmentPending.find(request.bootstrapOperationUUID);
+      if (pending != truthReseedAbandonmentPending.end()) {
+        if (!statefulMemberRetirementDurableOnQuorum(pending->second)) return false;
+        truthReseedAbandonmentPending.erase(pending);
+      }
+      return request.targetContainerUUID == request.staleContainerUUID || !containers.contains(request.targetContainerUUID);
+    }
+    const auto replacementUUID = repair->replacementContainerUUID;
+    if ((request.targetContainerUUID != request.staleContainerUUID && request.targetContainerUUID != replacementUUID) ||
+        repair->allMastersSeedBootstrap.expectedSeedGeneration != request.bootstrapSeedGeneration) return false;
+    if (auto live = containers.find(replacementUUID); live != containers.end()) {
+      if (live->second && neuronControlStreamActive(live->second->machine))
+        (void)owner->second->discardSupersededTruthReseedReplacement(live->second);
+      return false;
+    }
+    if (!repair->members.empty() && !truthReseedMemberRetirementObserved(masterAuthorityRuntimeState, *repair, true))
+      return false;
+    std::erase_if(masterAuthorityRuntimeState.statefulServingAuthorities,
+        [replacementUUID](const auto& authority) { return authority.replacementContainerUUID == replacementUUID; });
+    std::erase_if(statefulServingRuntimeStates, [replacementUUID](const auto& state) { return state.plan.uuid == replacementUUID; });
+    truthReseedAbandonmentPending.insert_or_assign(request.bootstrapOperationUUID, masterAuthorityRuntimeState.generation + 1);
+    commitMasterAuthorityStateChangeAsync({});
+    return false;
+  }
+
+  static bool truthReseedMemberRetirementObserved(const ProdigyMasterAuthorityRuntimeState& state,
+      const ProdigyStatefulServingAuthority& repair, bool abandoned)
+  {
+    const auto& binding = repair.allMastersSeedBootstrap;
+    return std::any_of(state.statefulMemberRetirements.begin(), state.statefulMemberRetirements.end(), [&](const auto& notice) {
+      return notice.deploymentID == repair.deploymentID && notice.shardGroup == binding.shardGroup &&
+          (abandoned ? notice.containerUUID == repair.replacementContainerUUID && !notice.replacementContainerUUID :
+                       notice.containerUUID == binding.qualificationRunUUID && notice.replacementContainerUUID == repair.replacementContainerUUID);
+    });
+  }
+
+  void resumeTruthReseedReplacementMesh(ContainerView *replacement)
+  {
+    if (!replacement || !mesh || singleHolderReseedFenced(replacement)) return;
+    singleHolderReseedRetirementPending.erase(replacement->uuid);
+    replacement->reconcileMeshAgainstState(true);
+    driveStatefulMemberRetirements();
   }
 
   void completeStatefulReseedPredecessorRetirement(uint128_t staleContainerUUID)
@@ -10229,15 +10391,30 @@ public:
     auto replacement = containers.find(replacementUUID);
     auto receipt = std::find_if(statefulStoreReceiptCaches.begin(), statefulStoreReceiptCaches.end(),
         [&](const auto& cached) { return cached.receipt.localContainerUUID == replacementUUID; });
-    if (replacement == containers.end() || !replacement->second || receipt == statefulStoreReceiptCaches.end() ||
+    if (replacement == containers.end() || !replacement->second) return;
+    const bool singleHolder = !repair->allMasters;
+    if (singleHolder) {
+      if (!truthReseedMemberRetirementObserved(masterAuthorityRuntimeState, *repair, false)) return;
+    } else if (receipt == statefulStoreReceiptCaches.end() ||
         !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
+    if (singleHolder) singleHolderReseedRetirementPending.insert_or_assign(
+        replacementUUID, masterAuthorityRuntimeState.generation + 1);
     authorities.erase(repair);
     std::erase_if(statefulServingRuntimeStates, [&](const auto& state) {
       return state.plan.config.deploymentID() == deploymentID && state.plan.uuid == replacementUUID;
     });
     // The predecessor's normal kill ACK is the physical-retirement boundary.
     // Only now may a retry stop fencing this exact stale incarnation.
-    commitMasterAuthorityStateChangeAsync({});
+    const auto epoch = masterAuthorityEpoch;
+    commitMasterAuthorityStateChangeAsync([this, singleHolder, replacementUUID, epoch](bool durable) {
+      if (!singleHolder || !weAreMaster || epoch != masterAuthorityEpoch) return;
+      if (!durable) {
+        armSingleHolderRecheck(prodigyBrainSingleHolderStreamLossGraceMs);
+        return;
+      }
+      if (auto live = containers.find(replacementUUID); live != containers.end())
+        resumeTruthReseedReplacementMesh(live->second);
+    });
   }
 
   // A held member can accept the seed authority as soon as its Neuron
@@ -10276,7 +10453,7 @@ public:
     return binding.sourceClusterUUID == query.bootstrapSourceClusterUUID &&
         binding.targetClusterUUID == query.targetClusterUUID && binding.targetDeploymentID == query.targetDeploymentID &&
         binding.shardGroup == query.shardGroup && binding.successorOperationUUID == query.bootstrapOperationUUID &&
-        binding.expectedSeedGeneration == query.bootstrapSeedGeneration;
+        binding.expectedSeedGeneration == query.bootstrapSeedGeneration && truthReseedQueryMatchesBinding(query, binding);
   }
 
   // The repair shares the existing replicated serving authority and exact
@@ -10284,15 +10461,19 @@ public:
   // incarnation. A normal deployment rollout would affect its healthy siblings.
   void stageStatefulReseedMember(ProdigyStatefulStoreReseed& request, ContainerView *stale)
   {
+    const bool singleHolder = request.storeKind == DeploymentIdentityStoreKind::truth;
     if (!weAreMaster || !statefulServingRecoveryReady() || masterAuthorityPersistencePending ||
-        !containerRetirementAuthorityAcknowledged() || !memberSeedBootstrapPeersCapable() ||
+        !containerRetirementAuthorityAcknowledged() || !memberSeedBootstrapPeersCapable(singleHolder) ||
         request.targetClusterUUID != brainConfig.clusterUUID ||
         request.bootstrapSourceClusterUUID != brainConfig.clusterUUID) return;
     auto deployed = deployments.find(request.targetDeploymentID);
     if (deployed == deployments.end() || !deployed->second) return;
     auto *owner = deployed->second;
-    if (!owner->plan.isStateful || owner->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
-        owner->plan.useHostNetworkNamespace || owner->nShardGroups != request.nShardGroups || owner->next || owner->previous) return;
+    const auto writerMode = singleHolder ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
+    if (!owner->plan.isStateful || owner->plan.stateful.writerMode != writerMode ||
+        owner->plan.useHostNetworkNamespace || owner->nShardGroups != request.nShardGroups || owner->next || owner->previous ||
+        (singleHolder && !truthReseedSourceCurrent(request.targetDeploymentID, request.shardGroup,
+            request.bootstrapSourceContainerUUID, request.sourceHolderGeneration))) return;
     ProdigyAllMastersSeedBootstrap binding;
     binding.targetClusterUUID = request.targetClusterUUID;
     binding.sourceClusterUUID = request.bootstrapSourceClusterUUID;
@@ -10301,6 +10482,8 @@ public:
     binding.qualificationRunUUID = request.targetContainerUUID;
     binding.successorOperationUUID = request.bootstrapOperationUUID;
     binding.expectedSeedGeneration = request.bootstrapSeedGeneration;
+    binding.sourceContainerUUID = request.bootstrapSourceContainerUUID;
+    binding.sourceHolderGeneration = request.sourceHolderGeneration;
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities) {
       if (authority.deploymentID != request.targetDeploymentID) continue;
       if (authority.phase != StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
@@ -10326,7 +10509,7 @@ public:
     authority.deploymentID = request.targetDeploymentID;
     authority.applicationID = request.applicationID;
     authority.targetConfig = owner->plan.config;
-    authority.allMasters = true;
+    authority.allMasters = !singleHolder;
     authority.allMastersSeedBootstrap = binding;
     authority.revision = masterAuthorityRuntimeState.generation + 1;
     authority.replacementContainerUUID = Random::generateNumberWithNBits<128, uint128_t>();
@@ -10351,9 +10534,14 @@ public:
         !statefulServingResourceObservationSupported(container->machine) ||
         container->deploymentID != cut.sourceDeploymentID || container->state != ContainerState::healthy ||
         !container->runtimeReady || statefulReseedRequired(container) || statefulReseedPredecessorExcluded(container) || !owner->plan.isStateful ||
-        owner->plan.config.applicationID != cut.applicationID || cut.applicationID < 2 || cut.applicationID > 5 ||
+        owner->plan.config.applicationID != cut.applicationID ||
         owner->nShardGroups != cut.nShardGroups || container->shardGroup != cut.shardGroup ||
         std::find(owner->containers.begin(), owner->containers.end(), container) == owner->containers.end()) return false;
+    if (cut.protocolVersion == ProdigyStatefulStoreSourceCut::singleHolderVersion &&
+        (!truthReseedSourceCurrent(cut.sourceDeploymentID, cut.shardGroup, cut.sourceContainerUUID, cut.sourceHolderGeneration) ||
+         (cut.action != ProdigyStatefulStoreSourceCutAction::release &&
+          !truthReseedBinding(cut.sourceDeploymentID, cut.shardGroup, cut.staleContainerUUID, cut.sourceContainerUUID,
+                              cut.sourceHolderGeneration, cut.operationUUID)))) return false;
     BrainReplicatedContainerRuntimeState state;
     return captureReplicatedContainerRuntimeState(container, state) &&
         state.plan.nShardGroups == cut.nShardGroups && prodigyStatefulSourceCutIncarnationDigest(state, digest);
@@ -10377,7 +10565,9 @@ public:
       auto& cached = found->second;
       if (cached.challenge.retainUntilMilliseconds <= now || cached.planSHA256 != digest ||
           cached.ioGeneration != container->machine->neuron.ioGeneration ||
-          cached.authorityEpoch != masterAuthorityEpoch || cached.crashCount != container->nCrashes) {
+          cached.authorityEpoch != masterAuthorityEpoch || cached.crashCount != container->nCrashes ||
+          (cached.challenge.protocolVersion == ProdigyStatefulStoreSourceCut::singleHolderVersion &&
+           cached.challenge.sourceHolderGeneration != request.sourceHolderGeneration)) {
         if (cached.challenge.operationUUID == request.operationUUID && cached.challenge.requestUUID == request.requestUUID)
           return reject("source cut incarnation changed or expired");
         statefulSourceCuts.erase(found);
@@ -10415,15 +10605,10 @@ public:
       if (found == statefulSourceCuts.end()) return reject("source cut challenge is no longer retained");
       auto& cache = found->second;
       const auto& cut = cache.receipt;
+      auto challenge = cache.challenge;
+      challenge.action = request.action;
       if (!cut.response || !cut.ready || cut.released ||
-          request.operationUUID != cache.challenge.operationUUID || request.requestUUID != cache.challenge.requestUUID ||
-          request.memberRequestUUID != cache.challenge.memberRequestUUID ||
-          request.sourceClusterUUID != cache.challenge.sourceClusterUUID ||
-          request.sourceDeploymentID != cache.challenge.sourceDeploymentID ||
-          request.sourceContainerUUID != cache.challenge.sourceContainerUUID ||
-          request.applicationID != cache.challenge.applicationID || request.storeKind != cache.challenge.storeKind ||
-          request.shardGroup != cache.challenge.shardGroup || request.nShardGroups != cache.challenge.nShardGroups ||
-          request.scope != cache.challenge.scope || request.retainUntilMilliseconds != cache.challenge.retainUntilMilliseconds ||
+          !prodigyStatefulStoreSourceCutContextEqual(request, challenge) ||
           request.cutUUID != cut.cutUUID || request.cutGeneration != cut.cutGeneration)
         return reject("source cut request does not bind the retained challenge and cut");
       if (cache.releaseReceipt.response) {
@@ -10782,7 +10967,8 @@ public:
           return prodigyStatefulServingAuthorityCoversLaunch(value, launchPlan.config.deploymentID(), launchPlan.shardGroup, launchPlan.uuid);
         });
     if (current == masterAuthorityRuntimeState.statefulServingAuthorities.end())
-      return launchPlan.statefulTopology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap
+      return (launchPlan.statefulTopology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap ||
+              launchPlan.statefulTopology.servingMode == StatefulTopologyServingMode::singleHolderSeedBootstrap)
           ? StatefulServingLaunchAdmission::rejected : StatefulServingLaunchAdmission::ready;
     if (current->phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
       const auto& binding = current->allMastersSeedBootstrap;
@@ -10805,8 +10991,10 @@ public:
         if (!prodigyStatefulServingRuntimeDigest(observed, digest) || !digest.equals(member->planSHA256))
           return StatefulServingLaunchAdmission::rejected;
       }
-      if (!statefulServingRecoveryReady() || !memberSeedBootstrapPeersCapable() ||
-          !containerRetirementAuthorityAcknowledged()) return StatefulServingLaunchAdmission::pending;
+      if (!statefulServingRecoveryReady() || !memberSeedBootstrapPeersCapable(!current->allMasters) ||
+          !containerRetirementAuthorityAcknowledged() ||
+          (!current->allMasters && !truthReseedSourceCurrent(binding.targetDeploymentID, binding.shardGroup,
+              binding.sourceContainerUUID, binding.sourceHolderGeneration))) return StatefulServingLaunchAdmission::pending;
       if (member != current->members.end()) return StatefulServingLaunchAdmission::ready;
       BrainReplicatedContainerRuntimeState admitted;
       if (!captureReplicatedContainerRuntimeState(container, admitted)) return StatefulServingLaunchAdmission::rejected;
@@ -11076,7 +11264,8 @@ public:
              prepareStatefulServingTransition(deployment, StatefulWorkerTopologyUpgradePhase::greenBootstrap);
     }
     if (!statefulServingPeersCapable() || !containerRetirementAuthorityAcknowledged()) return false;
-    if (!authority->allMasters && !recoveringPersistedNeuronInventory &&
+    if (!authority->allMasters && authority->phase != StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+        !recoveringPersistedNeuronInventory &&
         !pendingReplicatedContainerRuntimeStates.contains(authority->deploymentID))
       for (const auto& member : authority->members)
       {
@@ -12511,8 +12700,27 @@ public:
           incoming.runtimeState.statefulServingAuthorities.end(), [&](const auto& authority) {
             return prodigyStatefulServingAuthoritySameScope(authority, previous);
           });
-      if (next == incoming.runtimeState.statefulServingAuthorities.end() || next->revision < previous.revision ||
-          (next->revision == previous.revision && *next != previous)) return false;
+      const bool truthReseed = previous.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap && !previous.allMasters;
+      const bool abandoned = truthReseed &&
+          (truthReseedMemberRetirementObserved(incoming.runtimeState, previous, true) ||
+           truthReseedMemberRetirementObserved(masterAuthorityRuntimeState, previous, true));
+      bool supersededUnlaunched = false;
+      if (truthReseed && previous.members.empty()) {
+        const auto plan = deploymentPlans.find(previous.deploymentID);
+        if (plan != deploymentPlans.end()) {
+          const auto& binding = previous.allMastersSeedBootstrap;
+          const auto service = StatefulMeshRoles::forShardGroup(plan->second.stateful, previous.applicationID, binding.shardGroup).client;
+          const auto *holder = prodigyFindSingleHolderRecord(incoming.runtimeState.singleHolders, service);
+          supersededUnlaunched = holder && holder->generation > binding.sourceHolderGeneration;
+        }
+      }
+      if (next == incoming.runtimeState.statefulServingAuthorities.end()) {
+        if (abandoned || supersededUnlaunched ||
+            (truthReseed && (truthReseedMemberRetirementObserved(incoming.runtimeState, previous, false) ||
+                            truthReseedMemberRetirementObserved(masterAuthorityRuntimeState, previous, false)))) continue;
+        return false;
+      }
+      if (next->revision < previous.revision || (next->revision == previous.revision && *next != previous)) return false;
       if (prodigyMemberRelocationPhase(previous.phase))
       {
         if (prodigyMemberRelocationPhase(next->phase) && previous.operationID == next->operationID)
@@ -12541,10 +12749,16 @@ public:
         }
       }
       if (previous.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
-        if (next->phase != previous.phase || next->replacementContainerUUID != previous.replacementContainerUUID ||
-            !(next->allMastersSeedBootstrap == previous.allMastersSeedBootstrap) ||
-            !prodigyStatefulServingApplicationConfigEqual(next->targetConfig, previous.targetConfig) ||
-            (!previous.members.empty() && next->members != previous.members)) return false;
+        if (next->phase != previous.phase ||
+            !prodigyStatefulServingApplicationConfigEqual(next->targetConfig, previous.targetConfig)) return false;
+        const auto& oldBinding = previous.allMastersSeedBootstrap;
+        const auto& newBinding = next->allMastersSeedBootstrap;
+        if (next->replacementContainerUUID != previous.replacementContainerUUID) {
+          if ((!abandoned && !supersededUnlaunched) || next->allMasters ||
+              newBinding.successorOperationUUID == oldBinding.successorOperationUUID ||
+              newBinding.expectedSeedGeneration <= oldBinding.expectedSeedGeneration ||
+              newBinding.sourceHolderGeneration <= oldBinding.sourceHolderGeneration) return false;
+        } else if (!(newBinding == oldBinding) || (!previous.members.empty() && next->members != previous.members)) return false;
       }
     }
     if (!prepareReplicatedMasterAuthorityRuntimeState(incoming.runtimeState, prepared.runtime, &ownedIncoming)) return false;
@@ -12918,6 +13132,11 @@ public:
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [](const auto& authority) { return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap; }) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->memberSeedBootstrapCapabilityAcknowledged)) &&
+           (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
+              [](const auto& authority) {
+                return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap && !authority.allMasters;
+              }) ||
+            (containerRetirementPeerCapabilityCurrent(peer) && peer->singleHolderSeedBootstrapCapabilityAcknowledged)) &&
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [](const auto& authority) { return prodigyMemberRelocationPhase(authority.phase); }) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->memberRelocationCapabilityAcknowledged)) &&
@@ -28374,6 +28593,8 @@ public:
     }
     pendingPeerMasterElectionPersistence = {};
     pendingLateLaunchHealthGraceProgress.clear();
+    singleHolderReseedRetirementPending.clear();
+    truthReseedAbandonmentPending.clear();
     // Detached fragment candidates belong to the exact authority epoch that
     // admitted them. Invalidate their singleton before a promotion refresh;
     // a late receipt keeps only its weak candidate and cannot clear or block
@@ -37601,7 +37822,8 @@ public:
         (applicationID == MeshRegistry::Hot::applicationID || applicationID == MeshRegistry::Cold::applicationID)
             ? DeploymentIdentityStoreKind::kv
             : ((applicationID == MeshRegistry::Pulse::applicationID || applicationID == MeshRegistry::Radar::applicationID)
-                ? DeploymentIdentityStoreKind::graph : DeploymentIdentityStoreKind::unknown);
+                ? DeploymentIdentityStoreKind::graph : (applicationID == MeshRegistry::Truth::applicationID
+                    ? DeploymentIdentityStoreKind::truth : DeploymentIdentityStoreKind::unknown));
     const auto deployment = deployments.find(receipt.deploymentID);
     if (expected == DeploymentIdentityStoreKind::unknown || receipt.storeKind != expected ||
         receipt.shardGroup != container->second->shardGroup || receipt.nShardGroups == 0 ||
@@ -37611,14 +37833,15 @@ public:
       return value.receipt.localContainerUUID == receipt.localContainerUUID;
     });
     const bool sourceCutReceipt = receipt.protocolVersion == ProdigyStatefulStoreReceipt::sourceCutVersion ||
-        receipt.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion;
+        receipt.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion ||
+        receipt.protocolVersion == ProdigyStatefulStoreReceipt::singleHolderVersion;
     if (sourceCutReceipt) {
       auto authority = std::find_if(statefulStoreSeedAuthorityCaches.begin(), statefulStoreSeedAuthorityCaches.end(),
           [&](const auto& value) { return value.authority.targetContainerUUID == receipt.localContainerUUID; });
       // Local bootstrap can publish its durable receipt as it opens the
       // client path, before its healthy signal reaches Brain. Serving and
       // retirement still require the observed healthy state.
-      const bool runtimeReady = receipt.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion
+      const bool runtimeReady = receipt.usesLocalSeedPairing()
           ? statefulReseedBootstrapRuntimeReady(container->second)
           : container->second->runtimeReady && container->second->state == ContainerState::healthy;
       if (masterAuthorityEpoch == 0 || !runtimeReady ||
@@ -37638,7 +37861,8 @@ public:
             Time::now<TimeResolution::ms>())) return;
         // Source-cut proof travels only over this cluster's local seed pairing.
         if (!statefulSeedAuthorityUsesOnlyLocalTransport(authority->authority) ||
-            !localStatefulStoreReceiptPairingCurrent(authority->authority, receipt)) return;
+            !localStatefulStoreReceiptPairingCurrent(authority->authority, receipt) ||
+            !truthReseedSeedAuthorityCurrent(authority->authority)) return;
       }
     }
     if (receipt.state == ProdigyStatefulStoreReceiptState::withdrawn) {
@@ -37742,7 +37966,8 @@ public:
         !prodigyStatefulStoreProofRecoveryValid(request) || request.authority.targetClusterUUID != brainConfig.clusterUUID) return false;
     const auto& authority = request.authority;
     // Only a seed cut by a donor in this cluster is admitted.
-    if (!prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion)) return false;
+    if (!prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion) ||
+        !truthReseedSeedAuthorityCurrent(authority)) return false;
     auto live = containers.find(authority.targetContainerUUID);
     auto deployment = deployments.find(authority.targetDeploymentID);
     if (live == containers.end() || !live->second || !live->second->machine || !live->second->runtimeReady ||
@@ -37828,10 +38053,8 @@ public:
         auto source = containers.find(candidate.sourceContainerUUID);
         if (source == containers.end() || !source->second || !source->second->machine) continue;
         auto local = authority;
-        local.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
         local.sourceClusterUUID = candidate.sourceClusterUUID; local.sourceDeploymentID = candidate.sourceDeploymentID;
         local.sourceContainerUUID = candidate.sourceContainerUUID; local.seedRouteUUID = 0;
-        local.candidateAuthorizations.clear(); local.manifestSHA256.clear();
         uint128_t commitment = 0;
         String encoded; auto donorAuthority = authority;
         if (!establishLocalStatefulSeedPairing(local, commitment) || commitment != candidate.pairingID ||
@@ -37857,7 +38080,8 @@ public:
       return false;
     if (authority.targetClusterUUID != brainConfig.clusterUUID) return false;
     // Only a seed cut by a donor in this cluster is admitted.
-    if (!prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion)) return false;
+    if (!prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion) ||
+        !truthReseedSeedAuthorityCurrent(authority)) return false;
     auto live = containers.find(authority.targetContainerUUID);
     const auto deployment = deployments.find(authority.targetDeploymentID);
     if (live == containers.end() || !live->second || !live->second->machine ||
@@ -37871,6 +38095,25 @@ public:
          (prodigyStatefulStoreSeedAuthorityUsesLocalSourceCut(authority.protocolVersion)
               ? !statefulReseedBootstrapRuntimeReady(live->second)
               : !live->second->runtimeReady || live->second->state != ContainerState::healthy))) return false;
+    if (authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::singleHolderVersion) {
+      const auto cached = statefulSourceCuts.find(authority.sourceContainerUUID);
+      if (cached == statefulSourceCuts.end()) return false;
+      const auto& held = cached->second;
+      const auto& cut = held.receipt;
+      ContainerView *source = nullptr;
+      String digest;
+      if (held.releasing || !cut.ready || cut.released ||
+          !statefulSourceCutIncarnation(held.challenge, source, digest) ||
+          digest != held.planSHA256 || held.authorityEpoch != masterAuthorityEpoch ||
+          held.ioGeneration != source->machine->neuron.ioGeneration || held.crashCount != source->nCrashes ||
+          cut.operationUUID != authority.operationUUID || cut.requestUUID != authority.sourceRequestUUID ||
+          cut.memberRequestUUID != authority.sourceMemberRequestUUID || cut.cutUUID != authority.cutUUID ||
+          cut.cutGeneration != authority.cutGeneration || cut.sourceHolderGeneration != authority.sourceHolderGeneration ||
+          cut.staleContainerUUID != authority.staleContainerUUID || cut.manifestSHA256 != authority.manifestSHA256 ||
+          cut.retainUntilMilliseconds != authority.retainUntilMilliseconds ||
+          cut.contentSHA256 != authority.sourceContentWatermarkSHA256 ||
+          cut.headsSHA256 != authority.sourceCatchupWatermarkSHA256) return false;
+    }
     if (!ensureLocalStatefulStoreSeedPairing(authority)) return false;
     String encoded = {}; auto copy = authority;
     if (!BitseryEngine::serialize(encoded, copy)) return false;
@@ -42348,6 +42591,7 @@ public:
   {
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
+        ProdigySingleHolderSeedBootstrapCapability |
         ProdigyMemberRelocationCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
@@ -43013,6 +43257,7 @@ public:
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
+          bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
@@ -43752,6 +43997,7 @@ public:
           uint64_t capabilities = 0;
           Message::extractArg<ArgumentNature::fixed>(args, capabilities);
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
+          bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
@@ -43769,6 +44015,8 @@ public:
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberSeedBootstrapCapability) != 0;
+            bv->singleHolderSeedBootstrapCapabilityAcknowledged =
+                bv->transportAEGISEnabled() && (capabilities & ProdigySingleHolderSeedBootstrapCapability) != 0;
             bv->transportCredentialLifecycleCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & uint64_t(2048)) != 0;
             bv->authorityElectionCapabilityAcknowledged =
@@ -49624,7 +49872,8 @@ public:
           if (size_t(message->terminal() - args) == sizeof(uint32_t))
             Message::extractArg<ArgumentNature::fixed>(args, requestedVersion);
           if (args != message->terminal() || deploymentID == 0 ||
-              (requestedVersion != 6 && requestedVersion != 7))
+              (requestedVersion != 6 && requestedVersion != 7 &&
+               requestedVersion != ProdigyDeploymentIdentitySingleHolderVersion))
           {
             String serialized = {};
             BitseryEngine::serialize(serialized, report);
@@ -49762,6 +50011,13 @@ public:
                   // cross-site store receipt exists.
                   member.clientServing = runtime.plan.statefulMeshRoles.client != 0 &&
                       runtime.plan.advertisements.contains(runtime.plan.statefulMeshRoles.client);
+                  if (member.storeKind == DeploymentIdentityStoreKind::truth &&
+                      requestedVersion == ProdigyDeploymentIdentitySingleHolderVersion) {
+                    const auto *holder = prodigyFindSingleHolderRecord(singleHolderRuntimeState, runtime.plan.statefulMeshRoles.client);
+                    member.clientServing = member.clientServing && holder &&
+                        truthReseedSourceCurrent(deploymentID, container->shardGroup, container->uuid, holder->generation);
+                    if (member.clientServing) member.singleHolderGeneration = holder->generation;
+                  }
                   if (requestedVersion >= 7 && member.clientServing) member.clientMeshAddress = container->meshAddress;
                   // Do not reconstruct seed/session evidence from desired
                   // topology.  Only an authenticated store receipt from this
@@ -49787,14 +50043,17 @@ public:
                   }
                   const auto& receipt = cached->receipt;
                   const bool sourceCutReceipt = receipt.protocolVersion == ProdigyStatefulStoreReceipt::sourceCutVersion ||
-                      receipt.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion;
+                      receipt.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion ||
+                      (requestedVersion == ProdigyDeploymentIdentitySingleHolderVersion &&
+                       receipt.protocolVersion == ProdigyStatefulStoreReceipt::singleHolderVersion);
                   if (sourceCutReceipt) {
                     auto authority = std::find_if(statefulStoreSeedAuthorityCaches.begin(), statefulStoreSeedAuthorityCaches.end(),
                         [&](const auto& value) { return value.authority.targetContainerUUID == container->uuid; });
                     const bool currentAuthority = authority != statefulStoreSeedAuthorityCaches.end() &&
                         authority->authorityEpoch == masterAuthorityEpoch && authority->neuronMachineUUID == container->machine->uuid &&
                         authority->neuronIOGeneration == container->machine->neuron.ioGeneration &&
-                        prodigyStatefulStoreReceiptMatchesSourceCutAuthority(receipt, authority->authority);
+                        prodigyStatefulStoreReceiptMatchesSourceCutAuthority(receipt, authority->authority) &&
+                        truthReseedSeedAuthorityCurrent(authority->authority);
                     // Only a source cut served over local transport can join
                     // the native cohort.
                     if (!currentAuthority || !statefulSeedAuthorityUsesOnlyLocalTransport(authority->authority) ||
@@ -51581,6 +51840,7 @@ public:
           auto *target = statefulReseedTarget(report, &targetFailure);
           if (report.stagesMember()) stageStatefulReseedMember(report, target);
           else if (report.retiresMember()) report.completed = completeVerifiedStatefulReseedRetirement(report);
+          else if (report.abandonsMember()) report.completed = abandonSupersededTruthReseed(report);
           else if (report.checksBootstrap()) report.staged = statefulReseedReplacementStaged(target, report);
           else
           {
@@ -51641,7 +51901,9 @@ public:
           const bool valid = args == message->terminal() && BitseryEngine::deserializeSafe(encoded, frame) &&
               weAreMaster && masterAuthorityEpoch && !frame.response && !frame.accepted &&
               frame.failure.empty() && frame.pairingIDs.empty() && frame.protocolVersion == frame.version &&
-              frame.authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::donorPoolVersion &&
+              (frame.authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::donorPoolVersion ||
+               (frame.authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::singleHolderVersion &&
+                frame.authority.candidateAuthorizations.size() == 1)) &&
               frame.authority.targetClusterUUID == brainConfig.clusterUUID &&
               !frame.authority.candidateAuthorizations.empty();
           if (valid) {
@@ -51659,7 +51921,8 @@ public:
               local.sourceContainerUUID = candidate.sourceContainerUUID;
               local.sourceDeploymentID = candidate.sourceDeploymentID;
               uint128_t commitment = 0;
-              if (candidate.pairingID || candidate.leaseGeneration || !establishLocalStatefulSeedPairing(local, commitment)) {
+              if (candidate.pairingID || candidate.leaseGeneration || !truthReseedSeedAuthorityCurrent(local) ||
+                  !establishLocalStatefulSeedPairing(local, commitment)) {
                 frame.failure.assign("exact local seeding pair unavailable"_ctv); break;
               }
               candidate.pairingID = commitment; frame.pairingIDs.push_back(commitment);
@@ -54880,7 +55143,7 @@ public:
           if (!BitseryEngine::deserializeSafe(encoded, reply) ||
               !prodigyStatefulStoreSourceCutResponseMatches(cache.outstanding, reply) ||
               reply.sourceContainerUUID != uuid || reply.retainUntilMilliseconds <= Time::now<TimeResolution::ms>() ||
-              !statefulSourceCutIncarnation(cache.challenge, current, digest) || current != live->second ||
+              !statefulSourceCutIncarnation(cache.outstanding, current, digest) || current != live->second ||
               cache.planSHA256 != digest || cache.ioGeneration != neuron->ioGeneration ||
               cache.authorityEpoch != masterAuthorityEpoch || cache.crashCount != current->nCrashes) break;
           if (reply.action == ProdigyStatefulStoreSourceCutAction::prepare) {
@@ -55129,6 +55392,7 @@ public:
           target->statefulReseedCrashCount = target->nCrashes;
           if (!refreshed)
           {
+            if (target->applicationID == MeshRegistry::Truth::applicationID) noteSingleHolderMemberChanged(target);
             std::fprintf(stderr,
                 "brain statefulStoreReseed quarantine recorded container=%s deploymentID=%llu shardGroup=%u/%u "
                 "neuronGeneration=%llu authorityEpoch=%llu crashes=%u\n",

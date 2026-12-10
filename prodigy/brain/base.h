@@ -107,6 +107,7 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
+  bool singleHolderSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
@@ -203,6 +204,7 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
+    singleHolderSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
@@ -989,6 +991,7 @@ public:
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
+  virtual bool singleHolderReseedFenced(const ContainerView *) const { return false; }
   // The master records a stateful member's permanent retirement when its
   // view is finally destroyed, and delivers outstanding notices to a member
   // once it is runtime ready.

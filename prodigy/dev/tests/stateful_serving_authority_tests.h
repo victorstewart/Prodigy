@@ -83,6 +83,35 @@ static void testAllMastersSeedBootstrapSchema(TestSuite& suite)
   topology.allMastersSeedBootstrap.expectedSeedGeneration = 0;
   suite.expect(!prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology) && !prodigyStatefulTopologyServesClients(topology),
       "bootstrap_missing_generation_rejected");
+
+  auto truth = repair;
+  truth.targetConfig = makeDeploymentPlan(MeshRegistry::Truth::applicationID, 113).config;
+  truth.deploymentID = truth.targetConfig.deploymentID();
+  truth.applicationID = MeshRegistry::Truth::applicationID;
+  truth.allMasters = false;
+  auto& binding = truth.allMastersSeedBootstrap;
+  binding.targetDeploymentID = truth.deploymentID;
+  binding.sourceContainerUUID = 0x71;
+  binding.sourceHolderGeneration = 9;
+  String truthReservation;
+  ProdigyStatefulServingAuthority decodedTruth;
+  suite.expect(prodigyValidateStatefulServingAuthority(truth, states, 1) &&
+      BitseryEngine::serialize(truthReservation, truth) && BitseryEngine::deserializeSafe(truthReservation, decodedTruth) &&
+      decodedTruth == truth && prodigyValidateStatefulServingAuthority(decodedTruth, states, 1),
+      "truth_reseed_reservation_roundtrips_exact_donor_generation");
+  topology.servingMode = StatefulTopologyServingMode::singleHolderSeedBootstrap;
+  topology.allMastersSeedBootstrap = binding;
+  topologyBytes.clear();
+  suite.expect(prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) &&
+      BitseryEngine::serialize(topologyBytes, topology) && BitseryEngine::deserializeSafe(topologyBytes, topologyDecoded) &&
+      topologyDecoded.allMastersSeedBootstrap == binding,
+      "truth_reseed_launch_preserves_exact_donor_generation");
+  binding.sourceHolderGeneration = 0;
+  suite.expect(!prodigyValidateStatefulServingAuthority(truth, states, 1), "truth_reseed_requires_holder_generation");
+  binding.sourceHolderGeneration = 9;
+  binding.sourceContainerUUID = truth.replacementContainerUUID;
+  suite.expect(!prodigyValidateStatefulServingAuthority(truth, states, 1), "truth_reseed_replacement_cannot_be_its_donor");
+
 }
 
 static void testRestoredRuntimeRequiresFreshInventory(TestSuite& suite)

@@ -189,20 +189,15 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // Bootstrap starts with an empty store, then pulls its authorized source cut
   // after ordinary readiness. Keep that direct source route available without
   // creating local legacy-seeding fan-out among bootstrap replicas.
-  const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
-  const bool seedingRequired = allMastersBootstrap;
-  const bool holdForExactSeedPair = localMemberBootstrap ||
-      (allMastersBootstrap && context.dataStrategy == DataStrategy::genesis);
-  const SubscriptionNature seedingNature = holdForExactSeedPair ? SubscriptionNature::none : SubscriptionNature::all;
-  if (seedingRequired)
-    addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, seedingNature);
+  if (localMemberBootstrap)
+    addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::none);
   switch (context.dataStrategy) {
     case DataStrategy::genesis:
     case DataStrategy::none:
       break;
     case DataStrategy::changelog: // Keep seeding available for a full recovery.
     case DataStrategy::seeding:
-      if (!seedingRequired)
+      if (!localMemberBootstrap)
         addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying);
       break;
     case DataStrategy::sharding:

@@ -121,7 +121,7 @@ inline bool BrainBase::singleHolderPairingGated(const ContainerView *advertiser,
     return false;
   }
   const uint64_t service = StatefulMeshRoles::forShardGroup(plan->stateful, plan->config.applicationID, advertiser->shardGroup).client;
-  if (service == 0 || singleHolderUndurable.contains(service))
+  if (service == 0 || singleHolderUndurable.contains(service) || singleHolderReseedFenced(advertiser))
   {
     return true;
   }
@@ -163,6 +163,7 @@ inline bool BrainBase::singleHolderEligible(ContainerView *container, uint64_t s
       container->processLost ||
       container->singleHolderStreamDemoted ||
       statefulReseedPredecessorExcluded(container) ||
+      singleHolderReseedFenced(container) ||
       singleHolderDeclared(container, service) == false)
   {
     return false;
@@ -465,7 +466,7 @@ inline void BrainBase::restoreSingleHolderStreamDemotedMembers(const Machine *ma
     (void)uuid;
     if (container == nullptr || container->singleHolderStreamDemoted == false ||
         container->singleHolderStreamDemotedUploaded == false || container->processLost ||
-        statefulReseedPredecessorExcluded(container) ||
+        statefulReseedPredecessorExcluded(container) || singleHolderReseedFenced(container) ||
         container->machine == nullptr || (machine != nullptr && container->machine != machine) ||
         neuronControlStreamActive(container->machine) == false)
     {
