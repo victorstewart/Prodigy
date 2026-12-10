@@ -3596,7 +3596,11 @@ then
    # leaves the site like the host-public sources the boundary NAT already
    # translates. Its ports stay above that NAT's 20000-60999 bindings, so a
    # reply can never match one of them at the parent edge.
-   ip netns exec "${parent_ns}" iptables -t nat -A POSTROUTING -s "${private4_subnet}" -o "${parent_edge}" -j SNAT --to-source 172.31.0.2:61000-65535
+   for protocol in tcp udp
+   do
+      ip netns exec "${parent_ns}" iptables -t nat -A POSTROUTING -s "${private4_subnet}" -o "${parent_edge}" -p "${protocol}" -j SNAT --to-source 172.31.0.2:61000-65535
+   done
+   ip netns exec "${parent_ns}" iptables -t nat -A POSTROUTING -s "${private4_subnet}" -o "${parent_edge}" -p icmp -j SNAT --to-source 172.31.0.2
 
    host_ipv4_forward="$(sysctl -n net.ipv4.ip_forward)"
    host_ipv6_forward="$(sysctl -n net.ipv6.conf.all.forwarding)"

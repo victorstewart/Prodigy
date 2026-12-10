@@ -174,7 +174,8 @@ endforeach()
 foreach(_required IN ITEMS
    "ip netns exec \"\${child_ns}\" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via \"\${private6_prefix}::1\" dev bond0"
    "\"2602:fac0:0:12ab:34cd::\$(printf '%x' \"\${host_octet}\")/128\" via \"\${private6_prefix}::\$(printf '%x' \"\${host_octet}\")\" dev vdcbr0"
-   "ip netns exec \"\${parent_ns}\" iptables -t nat -A POSTROUTING -s \"\${private4_subnet}\" -o \"\${parent_edge}\" -j SNAT --to-source 172.31.0.2:61000-65535"
+   "ip netns exec \"\${parent_ns}\" iptables -t nat -A POSTROUTING -s \"\${private4_subnet}\" -o \"\${parent_edge}\" -p \"\${protocol}\" -j SNAT --to-source 172.31.0.2:61000-65535"
+   "ip netns exec \"\${parent_ns}\" iptables -t nat -A POSTROUTING -s \"\${private4_subnet}\" -o \"\${parent_edge}\" -p icmp -j SNAT --to-source 172.31.0.2"
    "ip netns exec \"\${child_ns}\" sysctl -q -w net.ipv4.ip_unprivileged_port_start=0"
    "ip netns exec \"\${child_ns}\" sysctl -q -w net.ipv4.ip_local_port_range=\"1024 65535\"")
    string(FIND "${_provider_source}" "${_required}" _position)

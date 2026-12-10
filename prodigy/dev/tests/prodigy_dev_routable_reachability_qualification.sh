@@ -127,7 +127,7 @@ for index in 1 2 3 4; do
 done
 observe 0 ip -6 route >"$ROOT/parent-routes.txt"
 observe 0 iptables -t nat -S POSTROUTING >"$ROOT/parent-nat.txt"
-rg -q 'SNAT --to-source 172.31.0.2:61000-65535' "$ROOT/parent-nat.txt"
+rg -q -- '-p tcp .*SNAT --to-source 172.31.0.2:61000-65535' "$ROOT/parent-nat.txt"
 
 # A pingpong application built by Discombobulator with an IPv6 listener.
 BLOB="$ROOT/pingpong-ipv6.container.zst"
