@@ -27976,9 +27976,10 @@ public:
     return true;
   }
 
-  // Switchboard steers the endpoint only inside a registered fleet prefix:
-  // every machine announces those, so any machine can take the packet and
-  // hand it to the master.
+  // Packets for the endpoint reach the cluster only inside a registered fleet
+  // prefix: every machine announces those, so any machine can take the packet
+  // and its hosted /128 route hands it to the master. The route is installed
+  // either way; outside a fleet prefix nothing announces the address.
   bool managementEndpointSteeringAvailable(void) const
   {
     const MothershipManagementEndpointConfig& config = masterAuthorityRuntimeState.mothershipManagementEndpoint;
@@ -28027,7 +28028,7 @@ public:
         String(address), uint64_t(config.port), uint64_t(view.running ? 1 : 0), role, authenticated, rejected, relayed);
     report.lastFailure.assign(view.lastFailure);
     if (report.lastFailure.size() == 0 && !managementEndpointSteeringAvailable())
-      report.lastFailure.assign("endpoint address is outside every registered switchboardFleet prefix; Switchboard cannot steer it"_ctv);
+      report.lastFailure.assign("endpoint address is outside every registered switchboardFleet prefix, so no machine BGP-announces it; the hosted /128 route to the master is still installed"_ctv);
   }
 
   // MothershipTopic::configureManagementEndpoint. Master only. The config is

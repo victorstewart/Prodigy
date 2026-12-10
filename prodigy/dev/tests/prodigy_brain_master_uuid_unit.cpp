@@ -2329,7 +2329,9 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
     followerReport.stringify(followerLine);
     suite.expect(stringContainsText(followerLine, "managementEndpoint+ssh [2001:db8::42]:8443") &&
                      stringContainsText(followerLine, "role=relay->fd00:10::13") &&
-                     stringContainsText(followerLine, "outside every registered switchboardFleet prefix"),
+                     stringContainsText(followerLine, "outside every registered switchboardFleet prefix") &&
+                     stringContainsText(followerLine, "no machine BGP-announces it") &&
+                     !stringContainsText(followerLine, "cannot steer"),
                  "management_endpoint_status_line_reports_relay_and_unavailable_steering");
 
     // With no live master the follower still listens but cannot relay.
