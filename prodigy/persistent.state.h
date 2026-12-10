@@ -2964,6 +2964,27 @@ static void serialize(S&& serializer, ProdigyPersistentTransportCredentialAuthor
   for (uint8_t& byte : secret.root.root) serializer.value1b(byte);
 }
 
+// The two secrets of the Mothership management endpoint. The public snapshot
+// keeps the address, port and Mothership public key in the v37 authority tail.
+class ProdigyPersistentManagementEndpointSecret {
+public:
+  std::array<uint8_t, 32> clusterStaticPrivateKey = {};
+  std::array<uint8_t, 32> psk = {};
+
+  void clear(void)
+  {
+    OPENSSL_cleanse(clusterStaticPrivateKey.data(), clusterStaticPrivateKey.size());
+    OPENSSL_cleanse(psk.data(), psk.size());
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyPersistentManagementEndpointSecret& secret)
+{
+  for (uint8_t& byte : secret.clusterStaticPrivateKey) serializer.value1b(byte);
+  for (uint8_t& byte : secret.psk) serializer.value1b(byte);
+}
+
 template <typename S>
 static void serialize(S&& serializer, ProdigyPersistentTlsResumptionEpochSecret& secret)
 {
@@ -3172,10 +3193,12 @@ public:
   Vector<ProdigyPersistentContainerRetirementBootstrapSecrets> containerRetirementBootstrapSecrets;
   Vector<ProdigyPersistentContainerRetirementBootstrapSecretsV2> containerRetirementBootstrapSecretsV2;
   Vector<ProdigyPersistentTransportCredentialAuthorityRootSecret> transportCredentialAuthorityRootSecrets;
+  // Zero or one entry; trailing sidecar field written only when present.
+  Vector<ProdigyPersistentManagementEndpointSecret> managementEndpointSecrets;
 
   bool empty(void) const
   {
-    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty();
+    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty() && managementEndpointSecrets.empty();
   }
 
   void clear(void)
@@ -3252,6 +3275,8 @@ public:
     containerRetirementBootstrapSecretsV2.clear();
     for (auto& authorityRoot : transportCredentialAuthorityRootSecrets) authorityRoot.clear();
     transportCredentialAuthorityRootSecrets.clear();
+    for (auto& endpointSecret : managementEndpointSecrets) endpointSecret.clear();
+    managementEndpointSecrets.clear();
   }
 };
 
@@ -3314,7 +3339,8 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   {
     // Preserve the established sidecar bytes until a new feature is active.
     if (!secrets.servingRuntimeStateSecrets.empty() || !secrets.containerRetirementBootstrapSecrets.empty() ||
-        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
+        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty() ||
+        !secrets.managementEndpointSecrets.empty())
       serializer.object(secrets.servingRuntimeStateSecrets);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3324,7 +3350,8 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     if (!secrets.servingRuntimeStateSecrets.empty() || !secrets.containerRetirementBootstrapSecrets.empty() ||
-        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
+        !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty() ||
+        !secrets.managementEndpointSecrets.empty())
       serializer.object(secrets.containerRetirementBootstrapSecrets);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3333,7 +3360,8 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty())
+    if (!secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty() ||
+        !secrets.managementEndpointSecrets.empty())
       serializer.object(secrets.containerRetirementBootstrapSecretsV2);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3345,7 +3373,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   // byte) whenever a later field follows; readers reject any other count.
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.transportCredentialAuthorityRootSecrets.empty())
+    if (!secrets.transportCredentialAuthorityRootSecrets.empty() || !secrets.managementEndpointSecrets.empty())
     {
       uint8_t retiredClusterPairRootCount = 0;
       serializer.value1b(retiredClusterPairRootCount);
@@ -3363,7 +3391,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.transportCredentialAuthorityRootSecrets.empty())
+    if (!secrets.transportCredentialAuthorityRootSecrets.empty() || !secrets.managementEndpointSecrets.empty())
       serializer.container(secrets.transportCredentialAuthorityRootSecrets, 1,
         [](auto& nested, ProdigyPersistentTransportCredentialAuthorityRootSecret& secret) { nested.object(secret); });
   }
@@ -3371,6 +3399,24 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   {
     serializer.container(secrets.transportCredentialAuthorityRootSecrets, 1,
       [](auto& nested, ProdigyPersistentTransportCredentialAuthorityRootSecret& secret) { nested.object(secret); });
+  }
+  // Mothership management endpoint secrets (zero or one entry).
+  if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    if (!secrets.managementEndpointSecrets.empty())
+      serializer.container(secrets.managementEndpointSecrets, 1,
+        [](auto& nested, ProdigyPersistentManagementEndpointSecret& secret) { nested.object(secret); });
+  }
+  else if (serializer.adapter().isCompletedSuccessfully() == false)
+  {
+    serializer.container(secrets.managementEndpointSecrets, 1,
+      [](auto& nested, ProdigyPersistentManagementEndpointSecret& secret) { nested.object(secret); });
+    if (secrets.managementEndpointSecrets.empty())
+    {
+      // A present trailer exists only to carry one entry.
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
   }
 }
 
@@ -3890,6 +3936,25 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
   }
   publicSnapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot = {};
 
+  {
+    MothershipManagementEndpointConfig& endpoint = publicSnapshot.masterAuthority.runtimeState.mothershipManagementEndpoint;
+    if (!endpoint.empty())
+    {
+      if (!endpoint.configured())
+      {
+        if (failure) failure->assign("persistent brain snapshot management endpoint is incomplete"_ctv);
+        return false;
+      }
+      ProdigyPersistentManagementEndpointSecret endpointSecret = {};
+      endpointSecret.clusterStaticPrivateKey = endpoint.clusterStaticPrivateKey;
+      endpointSecret.psk = endpoint.psk;
+      secrets.managementEndpointSecrets.push_back(endpointSecret);
+      endpointSecret.clear();
+    }
+    OPENSSL_cleanse(endpoint.clusterStaticPrivateKey.data(), endpoint.clusterStaticPrivateKey.size());
+    OPENSSL_cleanse(endpoint.psk.data(), endpoint.psk.size());
+  }
+
   secrets.localContainerBootstraps =
       std::move(publicSnapshot.masterAuthority.runtimeState.updateSelf.localContainerBootstraps);
   publicSnapshot.masterAuthority.runtimeState.updateSelf.localContainerBootstraps.clear();
@@ -4132,6 +4197,26 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     snapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot = *transportAuthorityRoot;
   else
     snapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot = {};
+
+  {
+    // The public tail and the sidecar secret exist together or not at all.
+    MothershipManagementEndpointConfig& endpoint = snapshot.masterAuthority.runtimeState.mothershipManagementEndpoint;
+    if (secrets.managementEndpointSecrets.size() > 1 || endpoint.empty() != secrets.managementEndpointSecrets.empty())
+    {
+      if (failure) failure->assign("persistent brain snapshot management endpoint secret does not match its public record"_ctv);
+      return false;
+    }
+    if (!secrets.managementEndpointSecrets.empty())
+    {
+      endpoint.clusterStaticPrivateKey = secrets.managementEndpointSecrets[0].clusterStaticPrivateKey;
+      endpoint.psk = secrets.managementEndpointSecrets[0].psk;
+      if (!endpoint.configured())
+      {
+        if (failure) failure->assign("persistent brain snapshot management endpoint is incomplete"_ctv);
+        return false;
+      }
+    }
+  }
 
   snapshot.brainConfig.bootstrapSshKeyPackage.privateKeyOpenSSH = secrets.bootstrapSshPrivateKeyOpenSSH;
   snapshot.brainConfig.bootstrapSshHostKeyPackage.privateKeyOpenSSH = secrets.bootstrapSshHostPrivateKeyOpenSSH;

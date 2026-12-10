@@ -566,6 +566,50 @@ static void testPersistentWriterPreservesTransportLifecycleSchema(TestSuite& sui
   reopened.close();
 }
 
+// The management endpoint survives a store round trip with its secrets
+// split into the sidecar, and a snapshot without one restores none.
+static void testManagementEndpointStoreRoundTrip(TestSuite& suite)
+{
+  ScopedPersistentRoot root;
+  MothershipManagementEndpointConfig endpoint = {};
+  endpoint.address[0] = 0x20;
+  endpoint.address[15] = 0x09;
+  endpoint.port = 8443;
+  endpoint.clusterStaticPrivateKey.fill(0xC3);
+  endpoint.mothershipStaticPublicKey.fill(0x4D);
+  endpoint.psk.fill(0x71);
+  {
+    ProdigyPersistentStateStore store(root.path);
+    ProdigyPersistentBrainSnapshot snapshot = {};
+    snapshot.brainConfig.clusterUUID = uint128_t(0x5151);
+    snapshot.masterAuthority.runtimeState.generation = 9;
+    snapshot.masterAuthority.runtimeState.mothershipManagementEndpoint = endpoint;
+    String failure = {};
+    suite.expect(store.saveBrainSnapshot(snapshot, &failure), "management_endpoint_store_saves_the_snapshot");
+    store.close();
+  }
+  {
+    ProdigyPersistentStateStore reopened(root.path);
+    ProdigyPersistentBrainSnapshot loaded = {};
+    String failure = {};
+    suite.expect(reopened.loadBrainSnapshot(loaded, &failure) &&
+                     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint == endpoint,
+                 "management_endpoint_store_restores_the_endpoint_with_its_secrets");
+    loaded.masterAuthority.runtimeState.mothershipManagementEndpoint = {};
+    suite.expect(reopened.saveBrainSnapshot(loaded, &failure), "management_endpoint_store_saves_a_removed_endpoint");
+    reopened.close();
+  }
+  {
+    ProdigyPersistentStateStore reopened(root.path);
+    ProdigyPersistentBrainSnapshot loaded = {};
+    String failure = {};
+    suite.expect(reopened.loadBrainSnapshot(loaded, &failure) &&
+                     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint.empty(),
+                 "management_endpoint_store_restores_no_endpoint_after_removal");
+    reopened.close();
+  }
+}
+
 static void testTerminalLocalBrainFenceOverridesOlderSnapshot(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -3590,6 +3634,12 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "management-endpoint") == 0)
+  {
+    testManagementEndpointStoreRoundTrip(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "metric-checkpoint") == 0)
   {
     testMetricCheckpointPersistence(suite);
@@ -3606,6 +3656,7 @@ int main(void)
   testMetricCheckpointPersistence(suite);
   testProductionPersistenceAPI(suite);
   testPersistentWriterPreservesTransportLifecycleSchema(suite);
+  testManagementEndpointStoreRoundTrip(suite);
   testTerminalLocalBrainFenceOverridesOlderSnapshot(suite);
   testProductionPersistenceAdmissionFromArtifactCompletion(suite);
   testProductionOrdinarySnapshotBackpressureCoalesces(suite);

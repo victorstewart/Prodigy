@@ -529,6 +529,46 @@ static inline bool operator==(const MothershipManagementEndpointConfig& lhs, con
          CRYPTO_memcmp(lhs.psk.data(), rhs.psk.data(), 32) == 0;
 }
 
+// NeuronTopic::configureManagementEndpointDelivery payload. Address and port:
+// this machine delivers the endpoint to its host stack (the master's own
+// machine). Address alone: this machine must not hold it, which also clears
+// what a restarted Neuron cannot remember. All-zero: nothing is configured.
+struct SwitchboardManagementEndpointDelivery {
+  std::array<uint8_t, 16> address = {};
+  uint16_t port = 0;
+
+  bool empty(void) const
+  {
+    uint8_t bits = 0;
+    for (uint8_t byte : address) bits |= byte;
+    return bits == 0 && port == 0;
+  }
+
+  bool configured(void) const
+  {
+    uint8_t bits = 0;
+    for (uint8_t byte : address) bits |= byte;
+    return bits != 0 && port != 0;
+  }
+
+  bool operator==(const SwitchboardManagementEndpointDelivery& other) const
+  {
+    return address == other.address && port == other.port;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, SwitchboardManagementEndpointDelivery& delivery)
+{
+  for (uint8_t& byte : delivery.address) serializer.value1b(byte);
+  serializer.value2b(delivery.port);
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+      if (delivery.port != 0 && !delivery.configured())
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+}
+
 // MothershipTopic::configureManagementEndpoint request. An empty config
 // removes the endpoint. The response is a MothershipTopic frame carrying
 // MothershipManagementEndpointConfigureResponse.
@@ -552,6 +592,20 @@ static void serialize(S&& serializer, MothershipManagementEndpointConfigureRespo
 {
   serializer.value1b(response.success);
   serializer.text1b(response.failure, 4096);
+}
+
+// The non-secret parts of a configured endpoint: address, port and the
+// Mothership static public key. Each secret is either fully present or (in a
+// public persisted snapshot) fully absent.
+static inline bool prodigyMothershipManagementEndpointPublicPartsValid(const MothershipManagementEndpointConfig& config)
+{
+  auto nonZero = [](const auto& bytes) -> bool {
+    uint8_t bits = 0;
+    for (uint8_t byte : bytes) bits |= byte;
+    return bits != 0;
+  };
+  return config.port != 0 && nonZero(config.address) && nonZero(config.mothershipStaticPublicKey) &&
+         nonZero(config.clusterStaticPrivateKey) == nonZero(config.psk);
 }
 
 // Retired Mothership tunnel-provider desired state in the master authority:
@@ -10625,6 +10679,10 @@ public:
   // Version-36 tail: per-application deployment version high-water marks,
   // canonical by application ID.
   Vector<ProdigyDeploymentVersionReservation> deploymentVersionReservations;
+  // Version-37 tail: the cluster half of the Mothership management endpoint.
+  // Replicated to every Brain with this record; persistence moves its two
+  // secrets (cluster static private key, PSK) into the snapshot sidecar.
+  MothershipManagementEndpointConfig mothershipManagementEndpoint;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -10666,6 +10724,7 @@ public:
         statefulMemberRetirements != other.statefulMemberRetirements ||
         upgradeRolloutCoordinator != other.upgradeRolloutCoordinator ||
         deploymentVersionReservations != other.deploymentVersionReservations ||
+        (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -11869,7 +11928,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // deployment version high-water marks. A writer emits v36 only when that
   // slot is non-empty, so a record without reservations keeps its earlier
   // bytes. A pre-v36 binary cannot read v36 and fails closed.
-  constexpr uint64_t explicitVersion = 36;
+  //
+  // Version 37 is cumulative through v36 and appends the Mothership
+  // management endpoint config. A writer emits v37 only while an endpoint is
+  // configured, so every other record keeps its earlier bytes. A pre-v37
+  // binary cannot read v37 and fails closed.
+  constexpr uint64_t explicitVersion = 37;
   constexpr uint64_t singleClusterVersion = 30;
   constexpr uint64_t statefulInPlaceUpdateVersion = 31;
   constexpr uint64_t statelessAutoscaleVersion = 32;
@@ -11878,6 +11942,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t firstReservedPlaceholderVersion = 35;
   constexpr uint64_t lastReservedPlaceholderVersion = 35;
   constexpr uint64_t deploymentVersionReservationVersion = 36;
+  constexpr uint64_t managementEndpointVersion = 37;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -11916,6 +11981,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasUpgradeRolloutCoordinator = false;
   bool hasReservedPlaceholderSlots = false;
   bool hasDeploymentVersionReservations = false;
+  bool hasManagementEndpoint = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
   // every explicit version). Retired multi-cluster slots exist only before v30.
@@ -11956,6 +12022,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasUpgradeRolloutCoordinator = layoutVersion >= upgradeRolloutCoordinatorVersion;
     hasReservedPlaceholderSlots = layoutVersion > lastReservedPlaceholderVersion;
     hasDeploymentVersionReservations = layoutVersion >= deploymentVersionReservationVersion;
+    hasManagementEndpoint = layoutVersion >= managementEndpointVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -11989,6 +12056,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.mothershipManagementEndpoint.empty())
+    {
+      version = managementEndpointVersion;
       applyVersionLayout(version);
     }
     else if (!state.deploymentVersionReservations.empty())
@@ -12428,6 +12500,32 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     state.deploymentVersionReservations.clear();
+  }
+  if (hasManagementEndpoint)
+  {
+    // Field by field: the public persisted snapshot carries this tail with
+    // its two secrets zeroed (they live in the snapshot sidecar), so the
+    // config codec's all-or-nothing check runs after the sidecar merge.
+    MothershipManagementEndpointConfig& endpoint = state.mothershipManagementEndpoint;
+    for (uint8_t& byte : endpoint.address) serializer.value1b(byte);
+    serializer.value2b(endpoint.port);
+    for (uint8_t& byte : endpoint.clusterStaticPrivateKey) serializer.value1b(byte);
+    for (uint8_t& byte : endpoint.mothershipStaticPublicKey) serializer.value1b(byte);
+    for (uint8_t& byte : endpoint.psk) serializer.value1b(byte);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      // A v37 record exists only to carry this tail, and its public parts
+      // are always complete.
+      if (!prodigyMothershipManagementEndpointPublicPartsValid(endpoint))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.mothershipManagementEndpoint = {};
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {

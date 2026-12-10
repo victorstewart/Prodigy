@@ -2638,6 +2638,125 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                "deployment_version_v36_rejects_non_canonical_reservations");
 }
 
+// The Mothership management endpoint is the v37 tail of the master authority
+// runtime state. Its two secrets move to a trailing sidecar field.
+static MothershipManagementEndpointConfig managementEndpointFixture(void)
+{
+  MothershipManagementEndpointConfig config = {};
+  config.address[0] = 0x20;
+  config.address[1] = 0x01;
+  config.address[15] = 0x42;
+  config.port = 8443;
+  config.clusterStaticPrivateKey.fill(0xA5);
+  config.mothershipStaticPublicKey.fill(0x5C);
+  config.psk.fill(0x3E);
+  return config;
+}
+
+static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
+{
+  auto encode = [](ProdigyMasterAuthorityRuntimeState state) {
+    String bytes = {};
+    BitseryEngine::serialize(bytes, state);
+    return bytes;
+  };
+  auto decodes = [](const String& bytes, const ProdigyMasterAuthorityRuntimeState *expected = nullptr) {
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    return BitseryEngine::deserializeSafe(bytes, decoded) && (expected == nullptr || decoded == *expected);
+  };
+
+  ProdigyMasterAuthorityRuntimeState base = {};
+  base.generation = 370;
+  base.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  ProdigyMasterAuthorityRuntimeState withEndpoint = base;
+  withEndpoint.mothershipManagementEndpoint = managementEndpointFixture();
+  const String baseBytes = encode(base);
+  const String endpointBytes = encode(withEndpoint);
+  suite.expect(masterAuthorityRecordVersion(baseBytes) < 37 && masterAuthorityRecordVersion(endpointBytes) == 37 &&
+                   decodes(endpointBytes, &withEndpoint) && decodes(baseBytes, &base),
+               "management_endpoint_v37_roundtrips_and_is_written_only_when_present");
+
+  ProdigyMasterAuthorityRuntimeState olderDecoded = {};
+  olderDecoded.mothershipManagementEndpoint = managementEndpointFixture();
+  suite.expect(BitseryEngine::deserializeSafe(baseBytes, olderDecoded) && olderDecoded.mothershipManagementEndpoint.empty(),
+               "management_endpoint_older_records_decode_with_no_endpoint");
+
+  ProdigyMasterAuthorityRuntimeState cleared = {};
+  suite.expect(BitseryEngine::deserializeSafe(endpointBytes, cleared) &&
+                   [&] { cleared.mothershipManagementEndpoint = {}; return encode(cleared).equals(baseBytes); }(),
+               "management_endpoint_cleared_gives_the_exact_older_bytes");
+
+  auto rejects = [&](auto mutate) {
+    ProdigyMasterAuthorityRuntimeState invalid = withEndpoint;
+    mutate(invalid.mothershipManagementEndpoint);
+    return !decodes(encode(invalid));
+  };
+  suite.expect(rejects([](auto& config) { config.port = 0; }) &&
+                   rejects([](auto& config) { config.address = {}; }) &&
+                   rejects([](auto& config) { config.mothershipStaticPublicKey = {}; }) &&
+                   rejects([](auto& config) { config.psk = {}; }) &&
+                   rejects([](auto& config) { config.clusterStaticPrivateKey = {}; }),
+               "management_endpoint_partial_config_is_rejected");
+
+  String truncated = {};
+  truncated.assign(endpointBytes.data(), endpointBytes.size() - 1);
+  suite.expect(!decodes(truncated), "management_endpoint_truncated_tail_is_rejected");
+
+  // Snapshot split: the public bytes never carry the private key or the PSK.
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  snapshot.masterAuthority.runtimeState = withEndpoint;
+  ProdigyPersistentBrainSnapshot publicSnapshot = {};
+  ProdigyPersistentBrainSnapshotSecrets secrets = {};
+  String failure = {};
+  const bool extracted = prodigyExtractPersistentBrainSnapshotSecrets(snapshot, publicSnapshot, secrets, &failure);
+  String publicBytes = {};
+  String secretBytes = {};
+  BitseryEngine::serialize(publicBytes, publicSnapshot);
+  BitseryEngine::serialize(secretBytes, secrets);
+  String privateNeedle = {};
+  privateNeedle.assign(reinterpret_cast<const char *>(withEndpoint.mothershipManagementEndpoint.clusterStaticPrivateKey.data()), 32);
+  String pskNeedle = {};
+  pskNeedle.assign(reinterpret_cast<const char *>(withEndpoint.mothershipManagementEndpoint.psk.data()), 32);
+  String publicKeyNeedle = {};
+  publicKeyNeedle.assign(reinterpret_cast<const char *>(withEndpoint.mothershipManagementEndpoint.mothershipStaticPublicKey.data()), 32);
+  suite.expect(extracted && secrets.managementEndpointSecrets.size() == 1 &&
+                   !stringContains(publicBytes, privateNeedle) && !stringContains(publicBytes, pskNeedle) &&
+                   stringContains(publicBytes, publicKeyNeedle) &&
+                   stringContains(secretBytes, privateNeedle) && stringContains(secretBytes, pskNeedle),
+               "management_endpoint_secrets_are_absent_from_the_public_snapshot");
+
+  ProdigyPersistentBrainSnapshot restoredPublic = {};
+  ProdigyPersistentBrainSnapshotSecrets restoredSecrets = {};
+  const bool decodedSplit = BitseryEngine::deserializeSafe(publicBytes, restoredPublic) &&
+                            BitseryEngine::deserializeSafe(secretBytes, restoredSecrets);
+  ProdigyPersistentBrainSnapshot merged = restoredPublic;
+  suite.expect(decodedSplit && prodigyApplyPersistentBrainSnapshotSecrets(merged, restoredSecrets, &failure) &&
+                   merged.masterAuthority.runtimeState.mothershipManagementEndpoint == withEndpoint.mothershipManagementEndpoint,
+               "management_endpoint_secrets_merge_back_into_the_runtime_state");
+
+  ProdigyPersistentBrainSnapshot missingSecret = restoredPublic;
+  ProdigyPersistentBrainSnapshotSecrets noSecrets = restoredSecrets;
+  noSecrets.managementEndpointSecrets.clear();
+  ProdigyPersistentBrainSnapshot orphanSecret = {};
+  suite.expect(decodedSplit && !prodigyApplyPersistentBrainSnapshotSecrets(missingSecret, noSecrets, &failure) &&
+                   !prodigyApplyPersistentBrainSnapshotSecrets(orphanSecret, restoredSecrets, &failure),
+               "management_endpoint_secret_must_match_its_public_record");
+
+  // A snapshot without an endpoint writes no sidecar trailer: its secrets
+  // bytes equal the ones written before this field existed.
+  ProdigyPersistentBrainSnapshot plain = {};
+  ProdigyPersistentBrainSnapshot plainPublic = {};
+  ProdigyPersistentBrainSnapshotSecrets plainSecrets = {};
+  String plainSecretBytes = {};
+  const bool plainExtracted = prodigyExtractPersistentBrainSnapshotSecrets(plain, plainPublic, plainSecrets, &failure);
+  BitseryEngine::serialize(plainSecretBytes, plainSecrets);
+  ProdigyPersistentBrainSnapshotSecrets plainDecoded = {};
+  suite.expect(plainExtracted && plainSecrets.managementEndpointSecrets.empty() &&
+                   BitseryEngine::deserializeSafe(plainSecretBytes, plainDecoded) &&
+                   plainDecoded.managementEndpointSecrets.empty() && plainSecretBytes.size() < secretBytes.size(),
+               "management_endpoint_absent_writes_no_secret_trailer");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -2646,6 +2765,12 @@ int main(void)
   {
     testDeploymentVersionReservationRuntimeStateCodec(suite);
     std::printf("DEPLOYMENT_VERSION_CODEC failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "management-endpoint") == 0)
+  {
+    testManagementEndpointRuntimeStateCodec(suite);
+    std::printf("MANAGEMENT_ENDPOINT_CODEC failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "stateless-autoscale") == 0)
@@ -2680,6 +2805,7 @@ int main(void)
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
   testStatelessAutoscaleRuntimeStateCodec(suite);
   testDeploymentVersionReservationRuntimeStateCodec(suite);
+  testManagementEndpointRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);
