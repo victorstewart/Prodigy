@@ -12283,9 +12283,10 @@ public:
 
   uint32_t minimumSubscriberCapacity = 0; // UINT32_MAX for something like application server which load balancers subscribe to them then push traffic to, where capacity does not depend on stress because only a handful of load balancers
 
-  // applications only use one or the other, not both. if both were given only the horizontal would be followed
+  // Stateful applications may combine shard-group and resource scalers.
+  // StatefulDeploymentPlan::neverShard controls whether groups can grow.
   Vector<HorizontalScaler> horizontalScalers;
-  Vector<VerticalScaler> verticalScalers; // implies stateful.neverShard
+  Vector<VerticalScaler> verticalScalers;
 
   bool isStateful = false; // we can't use unions of objects so this is easiest. and even if we subclassed, we'd still have to check the type then cast.. so this is ths same process and cleaner
   StatefulDeploymentPlan stateful;

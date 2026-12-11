@@ -220,6 +220,16 @@ public:
     return servingLaunchAdmission;
   }
 
+  StatefulServingResourceAdjustmentAdmission servingResourceAdmission = StatefulServingResourceAdjustmentAdmission::ready;
+  uint32_t servingResourceCalls = 0;
+
+  StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
+      ApplicationDeployment *, const ApplicationConfig&) override
+  {
+    ++servingResourceCalls;
+    return servingResourceAdmission;
+  }
+
   ProdigyStatefulServingAuthority servingDecision;
   Vector<BrainReplicatedContainerRuntimeState> servingPlans;
   Machine servingFixtureMachine = {};
@@ -3739,6 +3749,152 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     }
     brain.deployments.erase(deployment.plan.config.deploymentID());
     thisBrain = savedBrain;
+}
+
+static void testStatefulCombinedScalerArbitration(TestSuite& suite)
+{
+  using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
+  struct Scenario {
+    const char *name;
+    bool storageMetric;
+    uint32_t latencyBucket;
+    ScalingDimension resource;
+    uint32_t increment;
+    Admission admission;
+    uint32_t groups;
+    uint32_t memoryMB;
+    uint32_t deferredCores;
+    uint32_t authorityCalls;
+    double verticalThreshold = 5000.;
+  };
+  const Scenario scenarios[] = {
+    {"combined_storage_grows_independently_of_latency", true, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
+    {"combined_topology_deferral_takes_precedence_over_storage", true, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
+    {"combined_topology_deferral_is_not_same_metric_refusal", false, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
+    {"combined_pending_authority_is_not_same_metric_refusal", false, 14, ScalingDimension::memory, 128, Admission::pending, 1, 512, 0, 1},
+    {"combined_accepted_vertical_step_takes_precedence", true, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
+    {"combined_confirmed_capacity_refusal_allows_same_metric_growth", false, 14, ScalingDimension::memory, 9000, Admission::ready, 2, 512, 0, 0},
+    {"combined_same_metric_growth_requires_a_fired_vertical_step", false, 14, ScalingDimension::memory, 9000, Admission::ready, 1, 512, 0, 0, 20000.},
+  };
+
+  for (const Scenario& scenario : scenarios)
+  {
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.servingResourceAdmission = scenario.admission;
+    Rack racks[3];
+    Machine machines[3];
+    ScopedSocketPair sockets[3];
+    bool ready = true;
+
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, deployment.plan.config.applicationID);
+    deployment.state = DeploymentState::running;
+    deployment.nShardGroups = 1;
+    deployment.recomputeStatefulBaseTargetFromShardGroups();
+    const uint64_t deploymentID = deployment.plan.config.deploymentID();
+    brain.deployments.insert_or_assign(deploymentID, &deployment);
+
+    ContainerView members[3];
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      racks[index].uuid = 0x1960a000 + index;
+      const bool machineReady = sockets[index].create(suite, "combined_scaler_socket") &&
+          seedSchedulableMachine(brain, racks[index], machines[index], 0x1960a100 + index,
+              0x0a000901 + index, "combined-stateful-scalers"_ctv, sockets[index]);
+      ready &= machineReady;
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+
+      ContainerView& member = members[index];
+      member.uuid = 0x1960a200 + index;
+      member.deploymentID = deploymentID;
+      member.applicationID = deployment.plan.config.applicationID;
+      member.machine = &machines[index];
+      member.isStateful = true;
+      member.shardGroup = 0;
+      member.lifetime = ApplicationLifetime::base;
+      member.state = ContainerState::healthy;
+      member.runtimeReady = true;
+      member.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, member.applicationID, 0);
+      deployment.containers.insert(&member);
+      deployment.containersByShardGroup.insert(0, &member);
+      deployment.countPerMachine[&machines[index]] += 1;
+      deployment.countPerRack[&racks[index]] += 1;
+      deployment.racksByShardGroup[0].insert(&racks[index]);
+      brain.containers.insert_or_assign(member.uuid, &member);
+      machines[index].upsertContainerIndexEntry(deploymentID, &member);
+    }
+
+    HorizontalScaler horizontal = {};
+    horizontal.name.assign(scenario.storageMetric ? ProdigyMetrics::runtimeContainerStorageUtilPctName
+                                                  : ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+    horizontal.percentile = 95.;
+    horizontal.lookbackSeconds = 60;
+    horizontal.threshold = scenario.storageMetric ? .5 : 5000.;
+    horizontal.direction = Scaler::Direction::upscale;
+    horizontal.lifetime = ApplicationLifetime::base;
+    deployment.plan.horizontalScalers.push_back(horizontal);
+
+    VerticalScaler vertical = {};
+    vertical.name.assign(ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+    vertical.percentile = 95.;
+    vertical.lookbackSeconds = 60;
+    vertical.threshold = scenario.verticalThreshold;
+    vertical.direction = Scaler::Direction::upscale;
+    vertical.resource = scenario.resource;
+    vertical.increment = scenario.increment;
+    deployment.plan.verticalScalers.push_back(vertical);
+
+    String latencyMetric = {};
+    latencyMetric.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
+    const std::string bucket = std::to_string(scenario.latencyBucket);
+    latencyMetric.append(bucket.data(), bucket.size());
+    const int64_t now = Time::now<TimeResolution::ms>();
+    brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::metricKeyForName(latencyMetric), now, 100.);
+    brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now, .95);
+
+    TimeoutPacket autoscale = {};
+    autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&autoscale);
+    suite.expect(ready && deployment.nShardGroups == scenario.groups && deployment.nTargetBase == 3 * scenario.groups &&
+                     deployment.deployingNewShardGroup == (scenario.groups == 2) &&
+                     deployment.plan.config.memoryMB == scenario.memoryMB && deployment.plan.config.nLogicalCores == 2 &&
+                     deployment.deferredStatefulTargetLogicalCores == scenario.deferredCores &&
+                     brain.servingResourceCalls == scenario.authorityCalls,
+                 scenario.name);
+
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    Vector<ContainerView *> created;
+    for (ContainerView *member : deployment.containers)
+      if (member->shardGroup != 0) created.push_back(member);
+    for (ContainerView *member : created)
+    {
+      deployment.waitingOnContainers.erase(member);
+      deployment.containers.erase(member);
+      while (deployment.containersByShardGroup.eraseEntry(member->shardGroup, member)) {}
+      if (member->machine) member->machine->removeContainerIndexEntry(deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    deployment.toSchedule.clear();
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      deployment.containers.erase(&members[index]);
+      while (deployment.containersByShardGroup.eraseEntry(0, &members[index])) {}
+      machines[index].removeContainerIndexEntry(deploymentID, &members[index]);
+      brain.containers.erase(members[index].uuid);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    brain.deployments.erase(deploymentID);
+    thisBrain = savedBrain;
+  }
 }
 
 // Each adjustContainerResources command a machine's Neuron was sent: the
@@ -9307,6 +9463,15 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
+  if (selector == nullptr || std::strcmp(selector, "stateful-combined-scalers") == 0)
+  {
+    testStatefulCombinedScalerArbitration(suite);
+    if (selector != nullptr)
+    {
+      dprintf(STDOUT_FILENO, "stateful_combined_scalers passed=%d failed=%d\n", suite.passed, suite.failed);
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+  }
   if (selector == nullptr || std::strcmp(selector, "stateless-autoscale") == 0)
   {
     testStatelessAutoscale(suite);

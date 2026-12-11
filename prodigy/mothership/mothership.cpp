@@ -25156,10 +25156,9 @@ LOCAL_RUNTIME
       plan.config.sTilHealthcheck = 0;
     }
 
-    // Either scaler list may be stated empty; only populating both is rejected.
-    if (plan.horizontalScalers.empty() == false && plan.verticalScalers.empty() == false)
+    if (!plan.isStateful && !plan.horizontalScalers.empty() && !plan.verticalScalers.empty())
     {
-      basics_log("can't submit both horizontal and vertical scalers\n");
+      basics_log("stateless deployments can't submit both horizontal and vertical scalers\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
     }

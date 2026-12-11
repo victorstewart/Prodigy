@@ -6754,14 +6754,12 @@ private:
       }
     };
 
-    if (plan.horizontalScalers.size() > 0)
-    {
-      countScalers(plan.horizontalScalers);
-    }
-    else
-    {
-      countScalers(plan.verticalScalers);
-    }
+    const bool hasHorizontalScalers = !plan.horizontalScalers.empty();
+    const bool hasVerticalScalers = !plan.verticalScalers.empty();
+    const bool combinesStatefulScalers = plan.isStateful && hasHorizontalScalers && hasVerticalScalers;
+    const bool evaluateVertical = hasVerticalScalers && (!hasHorizontalScalers || plan.isStateful);
+    countScalers(plan.horizontalScalers);
+    if (evaluateVertical) countScalers(plan.verticalScalers);
 
     auto percentileToBits = [](double percentile) -> uint64_t {
       uint64_t bits = 0;
@@ -7035,8 +7033,12 @@ private:
       }
     };
 
-    if (plan.horizontalScalers.size() > 0)
-    {
+    bool verticalOwnsTick = combinesStatefulScalers &&
+        (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || statefulDeferredScaleIntentPending());
+    uint64_t refusedVerticalResources = 0;
+    bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
+
+    auto applyHorizontalScalers = [&]() {
       bool baseUp = false;
       bool baseDown = false;
 
@@ -7046,6 +7048,19 @@ private:
       reapResponses(plan.horizontalScalers, [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
         if (scaleUp)
         {
+          if (combinesStatefulScalers)
+          {
+            if (verticalOwnsTick) return;
+            const uint64_t metric = thisBrain->metricKeyFromName(scaler.name);
+            const bool sharesVerticalMetric = std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(),
+                [&](const VerticalScaler& vertical) { return thisBrain->metricKeyFromName(vertical.name) == metric; });
+            if (sharesVerticalMetric)
+            {
+              const auto fired = firedVerticalResourcesByMetric.find(metric);
+              if (fired == firedVerticalResourcesByMetric.end() ||
+                  !(fired->second & refusedVerticalResources)) return;
+            }
+          }
           switch (scaler.lifetime)
           {
             case ApplicationLifetime::base:
@@ -7097,7 +7112,7 @@ private:
         // Stateless scaling owns its own targets, promotion clocks and the
         // reconciliation of live instances toward them.
         applyStatelessAutoscaleDecision(baseUp, baseDown, surgeUp, surgeDown);
-        co_return;
+        return;
       }
 
       // A stateful base step adds a whole shard group; refuse it once the
@@ -7167,7 +7182,7 @@ private:
           }
           else if (!baseUp && !baseDown && !surgeUp)
           {
-            co_return;
+            return;
           }
         }
 
@@ -7186,14 +7201,18 @@ private:
       {
         rollForward(); // there's a new deployment version waiting to be deployed
       }
-    }
-    else
+    };
+
+    if (evaluateVertical)
     {
       int32_t cpuDiff = 0;
       int32_t memoryDiff = 0;
       int32_t storageDiff = 0;
 
       reapResponses(plan.verticalScalers, [&](const VerticalScaler& scaler, bool scaleUp) -> void {
+        if (combinesStatefulScalers && scaleUp)
+          firedVerticalResourcesByMetric[thisBrain->metricKeyFromName(scaler.name)] |=
+              ProdigyMetrics::maskForScalingDimension(scaler.resource);
         switch (scaler.resource)
         {
           case ScalingDimension::cpu:
@@ -7368,6 +7387,9 @@ private:
 
         if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(plan.isStateful, oldCores, nextCores))
         {
+          // Topology owns the grow step even when it defers or must provision.
+          // Neither condition is an immediate capacity refusal.
+          verticalOwnsTick = true;
           if (deployingNewShardGroup)
           {
             requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
@@ -7401,9 +7423,8 @@ private:
                            unsigned(statefulWorkerTopologyUpgradePending));
           }
         }
-        else
+        else if (!combinesStatefulScalers || (!deployingNewShardGroup && !verticalOwnsTick))
         {
-
           bytell_hash_map<Machine *, uint32_t> containersPerMachine;
           for (ContainerView *container : containers)
           {
@@ -7434,12 +7455,17 @@ private:
 
             // A shared step that does not fit its machine's shared pool is
             // refused whole, as a dedicated step that does not fit is.
-            if (requiredCores > machine->nLogicalCores_available || requiredSharedCPUMillis > machine->sharedCPUMillis_available ||
-                requiredMemoryMB > machine->memoryMB_available || requiredStorageMB > machine->storageMB_available)
-            {
-              hasHeadroom = false;
-              break;
-            }
+            const bool coresFit = requiredCores <= machine->nLogicalCores_available &&
+                                  requiredSharedCPUMillis <= machine->sharedCPUMillis_available;
+            const bool memoryFits = requiredMemoryMB <= machine->memoryMB_available;
+            const bool storageFits = requiredStorageMB <= machine->storageMB_available;
+            if (!coresFit && (requiredCores > 0 || requiredSharedCPUMillis > 0))
+              refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+            if (!memoryFits && requiredMemoryMB > 0)
+              refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
+            if (!storageFits && requiredStorageMB > 0)
+              refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
+            hasHeadroom = hasHeadroom && coresFit && memoryFits && storageFits;
           }
 
           bool authorityPending = false;
@@ -7449,6 +7475,7 @@ private:
             const auto admission = thisBrain->prepareStatefulServingResourceAdjustment(this, nextConfig);
             authorityPending = admission == BrainBase::StatefulServingResourceAdjustmentAdmission::pending;
             authorityRejected = admission == BrainBase::StatefulServingResourceAdjustmentAdmission::rejected;
+            verticalOwnsTick |= authorityPending;
             if (authorityPending || authorityRejected)
             {
               // The exact desired plans are either retained by the existing
@@ -7465,6 +7492,7 @@ private:
 
           if (hasHeadroom)
           {
+            verticalOwnsTick = true;
             for (const auto& [machine, count] : containersPerMachine)
             {
               if (machine == nullptr || count == 0)
@@ -7557,6 +7585,7 @@ private:
         rollForward(); // there's a new deployment version waiting to be deployed
       }
     }
+    if (hasHorizontalScalers) applyHorizontalScalers();
   }
 
 public:
