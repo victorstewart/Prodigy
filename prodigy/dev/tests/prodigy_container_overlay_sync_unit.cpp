@@ -323,6 +323,28 @@ static switchboard_wormhole_egress4_key makeWormholeEgress4Key(const char *sourc
   return key;
 }
 
+// These synthetic frames have no Neuron to install their exact source binding.
+static bool bindFixtureWhiteholeSource(BPFProgram& program, const char *address, bool ipv6, uint8_t proto, uint16_t port)
+{
+  portal_definition source = {};
+  if (ipv6)
+  {
+    parseIPv6Bytes(address, reinterpret_cast<uint8_t *>(source.addr6));
+  }
+  else
+  {
+    source.addr4 = parseIPv4Address(address).s_addr;
+  }
+  source.proto = proto;
+  source.port = htons(port);
+  switchboard_whitehole_binding binding = {};
+  binding.container.hasID = true;
+  constexpr uint8_t owner[] = {1, 0, 0, 1, 2};
+  std::memcpy(binding.container.value, owner, sizeof(owner));
+  binding.nonce = 1;
+  return updateProgramMapElement(program, "whiteholes"_ctv, source, binding);
+}
+
 static Vector<uint8_t> makeIPv4L4FrameWithPayload(const char *srcIPv4,
                                                   const char *dstIPv4,
                                                   uint8_t proto,
@@ -1275,6 +1297,10 @@ static void testContainerPeerEgressRouterDropsRetiredNetworkMode(TestSuite& suit
     gatewayMAC.mac[5] = 0x01;
     peerProgram.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
 
+    suite.expect(bindFixtureWhiteholeSource(peerProgram, "198.51.100.10", false, IPPROTO_UDP, 49'152) &&
+                     bindFixtureWhiteholeSource(peerProgram, "fd00::2", true, IPPROTO_UDP, 49'152),
+                 "container_peer_egress_router_retired_mode_binds_exact_sources");
+
     Vector<uint8_t> payload = {};
     payload.resize(16);
     auto runFrame = [&](const Vector<uint8_t>& frame, const char *name) -> int {
@@ -1320,6 +1346,7 @@ static void testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(TestSuit
     container_network_policy networkPolicy = {};
     networkPolicy.mode = CONTAINER_NETWORK_UNRESTRICTED;
     networkPolicy.interContainerMTU = 9000;
+    networkPolicy.containerFragment = 0xee;
     peerProgram.setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
     local_container_subnet6 localSubnet = {};
@@ -1883,9 +1910,11 @@ static void testContainerPeerEgressRouterEncapsulatesHostedIngress(TestSuite& su
       payload[index] = static_cast<uint8_t>((index * 17u + 9u) & 0xffu);
     }
 
+    const char *source = ipv6 ? "2001:db8::77" : "198.18.0.77";
+    expectNamed(bindFixtureWhiteholeSource(peerProgram, source, ipv6, proto, 49'152), "binds_exact_source");
     Vector<uint8_t> frame = ipv6
-                                ? makeIPv6L4FrameWithPayload("2001:db8::77", "2001:db8::1", proto, 49'152, 443, payload, true)
-                                : makeIPv4L4FrameWithPayload("198.18.0.77", "198.18.0.1", proto, 49'152, 443, payload);
+                                ? makeIPv6L4FrameWithPayload(source, "2001:db8::1", proto, 49'152, 443, payload, true)
+                                : makeIPv4L4FrameWithPayload(source, "198.18.0.1", proto, 49'152, 443, payload);
     Vector<uint8_t> output = {};
     output.resize(frame.size() + sizeof(struct ipv6hdr) + 64u);
 
@@ -2171,6 +2200,7 @@ static void testContainerPeerEgressRouterRoutesIPv6QuicHighSlotPortal(TestSuite&
   container_network_policy networkPolicy = {};
   networkPolicy.mode = CONTAINER_NETWORK_UNRESTRICTED;
   networkPolicy.interContainerMTU = 9000u;
+  networkPolicy.containerFragment = 0x7e;
   peerProgram.setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
   __u32 nicIfidx = 77;
