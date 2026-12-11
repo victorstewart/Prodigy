@@ -1646,7 +1646,7 @@ public:
       success = false;
     }
 
-    if (success && !applyMemoryTarget(memoryMB))
+    if (success && memoryMB != currentMemoryMB && !applyMemoryTarget(memoryMB))
     {
       success = false;
     }
