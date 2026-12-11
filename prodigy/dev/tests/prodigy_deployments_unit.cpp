@@ -8,6 +8,7 @@
 #include <prodigy/dns.providers.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/neuron/containers.h>
+#include <prodigy/persistent.state.h>
 
 #include <cstdlib>
 #include <cstdio>
@@ -3751,6 +3752,89 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     thisBrain = savedBrain;
 }
 
+static void checkStatefulCombinedScalerAuthorityRecovery(
+    TestSuite& suite, const DeploymentPlan& plan, const TestBrain& runtime)
+{
+  const uint64_t deploymentID = plan.config.deploymentID();
+  const auto& intents = runtime.deferredStatefulScaleIntentRuntimeState;
+  const bool capturedIntent = intents.size() == 1 &&
+      intents.front().deploymentID == deploymentID && intents.front().applicationID == plan.config.applicationID &&
+      intents.front().targetShardGroups == 1 && intents.front().targetLogicalCores == 4 &&
+      intents.front().targetMemoryMB == 512 && intents.front().targetStorageMB == 64 &&
+      intents.front().updatedAtMs > 0;
+  suite.expect(capturedIntent, "combined_authority_captures_only_the_deferred_topology_target");
+  if (!capturedIntent) return;
+
+  // Allow the local controller to arm a topology change while holding the
+  // inventory barrier. Peer admission and actual member launch are separate.
+  class AuthorityBrain final : public Brain {
+  public:
+    void pushSpinApplicationProgressToMothership(ApplicationDeployment *, const String&) override {}
+    void spinApplicationFailed(ApplicationDeployment *, const String&) override {}
+    bool statefulTopologyRetirementActivationEnabled() const override { return true; }
+    bool statefulServingRecoveryReady() const override { return false; }
+  };
+
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  {
+    AuthorityBrain source;
+    source.deploymentPlans.insert_or_assign(deploymentID, plan);
+    source.deferredStatefulScaleIntentRuntimeState = intents;
+    source.noteMasterAuthorityRuntimeStateChanged(false, false);
+    snapshot.brainConfig = source.brainConfig;
+    source.capturePersistentMasterAuthorityPackage(snapshot.masterAuthority);
+  }
+
+  const String path((ContainerStoreTestRoot::path() + "/combined-authority").c_str());
+  String failure;
+  ProdigyPersistentStateStore store(path);
+  const bool saved = store.saveBrainSnapshot(snapshot, &failure);
+  store.close();
+  ProdigyPersistentStateStore reopened(path);
+  ProdigyPersistentBrainSnapshot loaded = {};
+  const bool loadedSnapshot = saved && reopened.loadBrainSnapshot(loaded, &failure);
+  reopened.close();
+  if (!loadedSnapshot) std::fprintf(stderr, "Combined authority store: %s\n", failure.c_str());
+  suite.expect(loadedSnapshot, "combined_authority_reopens_the_persisted_snapshot");
+  if (!loadedSnapshot) return;
+  suite.expect(loaded.masterAuthority.runtimeState.deferredStatefulScaleIntents == intents,
+               "combined_authority_reopens_the_exact_deferred_target");
+
+  AuthorityBrain recovered;
+  recovered.brainConfig = loaded.brainConfig;
+  const bool applied = recovered.applyPersistentMasterAuthorityPackage(loaded.masterAuthority);
+  const auto planIt = recovered.deploymentPlans.find(deploymentID);
+  const bool restoredPlan = applied && planIt != recovered.deploymentPlans.end();
+  suite.expect(restoredPlan, "combined_authority_restores_the_stateful_deployment_identity");
+  if (!restoredPlan) return;
+
+  const DeploymentPlan& recoveredPlan = planIt->second;
+  String expectedPlan, actualPlan;
+  BitseryEngine::serialize(expectedPlan, plan);
+  BitseryEngine::serialize(actualPlan, recoveredPlan);
+  suite.expect(recoveredPlan.isStateful && recoveredPlan.horizontalScalers.size() == 1 &&
+                   recoveredPlan.verticalScalers.size() == 1 && actualPlan == expectedPlan,
+               "combined_authority_restores_both_complete_scaler_lists_and_plan_resources");
+
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &recovered;
+  ApplicationDeployment deployment = {};
+  deployment.plan = recoveredPlan;
+  const bool restoredIntent = deployment.restorePersistedDeferredStatefulScaleIntent();
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  const bool dispatched = deployment.dispatchDeferredStatefulScaleIntent();
+  thisBrain = savedBrain;
+
+  const ApplicationConfig target = deployment.statefulWorkerTopologyUpgradeTargetConfig();
+  suite.expect(restoredIntent && dispatched && deployment.statefulWorkerTopologyUpgradeLocksShardGroup(0) &&
+                   target.deploymentID() == deploymentID && target.nLogicalCores == 4 &&
+                   target.memoryMB == 512 && target.storageMB == 64 &&
+                   deployment.nShardGroups == 1 && deployment.nTargetBase == 3 && !deployment.deployingNewShardGroup,
+               "combined_authority_replays_topology_first_without_stale_shard_growth");
+}
+
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
@@ -3766,10 +3850,11 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     uint32_t deferredCores;
     uint32_t authorityCalls;
     double verticalThreshold = 5000.;
+    bool checkAuthorityRecovery = false;
   };
   const Scenario scenarios[] = {
     {"combined_storage_grows_independently_of_latency", true, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
-    {"combined_topology_deferral_takes_precedence_over_storage", true, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
+    {"combined_topology_deferral_takes_precedence_over_storage", true, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0, 5000., true},
     {"combined_topology_deferral_is_not_same_metric_refusal", false, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
     {"combined_pending_authority_is_not_same_metric_refusal", false, 14, ScalingDimension::memory, 128, Admission::pending, 1, 512, 0, 1},
     {"combined_accepted_vertical_step_takes_precedence", true, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
@@ -3868,6 +3953,11 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                      deployment.deferredStatefulTargetLogicalCores == scenario.deferredCores &&
                      brain.servingResourceCalls == scenario.authorityCalls,
                  scenario.name);
+
+    if (scenario.checkAuthorityRecovery)
+    {
+      checkStatefulCombinedScalerAuthorityRecovery(suite, deployment.plan, brain);
+    }
 
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
     Vector<ContainerView *> created;
