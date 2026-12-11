@@ -701,7 +701,9 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
     Message::extractArg<ArgumentNature::fixed>(args, storageMB);
     Message::extractArg<ArgumentNature::fixed>(args, isDownscale);
     Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
-    if (uuid != containers[0].uuid || isDownscale || args != message->terminal()) return;
+    // This fixture proves every Neuron runs the current bundle. A resize
+    // must request the corresponding versioned runtime observation.
+    if (uuid != containers[0].uuid || isDownscale || message->terminal() - args != 1 || args[0] != 1) return;
     memberFrame = deliverResourceDeltaToContainerHub(cores, memoryMB, storageMB, isDownscale, graceSeconds,
                                                      memberAcknowledged, memberAppliedMemoryMB);
     memberFrameMemoryMB = memoryMB;
