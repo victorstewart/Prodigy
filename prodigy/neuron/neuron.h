@@ -55,6 +55,7 @@
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/bundle.upgrade.h>
 #include <prodigy/artifact.io.h>
+#include <prodigy/storage.usage.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/machine.hardware.h>
 #include <prodigy/netdev.detect.h>
@@ -3163,60 +3164,7 @@ protected:
   static bool approximateDirectoryUsageBytes(const String& path, uint64_t& usageBytes,
                                              const std::atomic<bool> *stop = nullptr)
   {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-
-    fs::path root = prodigyFilesystemPathFromString(path);
-    if (fs::exists(root, ec) == false || ec)
-    {
-      return false;
-    }
-
-    uint64_t totalBytes = 0;
-    if (fs::is_regular_file(root, ec))
-    {
-      uint64_t fileBytes = fs::file_size(root, ec);
-      if (ec)
-      {
-        return false;
-      }
-
-      usageBytes = fileBytes;
-      return true;
-    }
-    ec.clear();
-
-    fs::recursive_directory_iterator iterator(root, fs::directory_options::skip_permission_denied, ec);
-    fs::recursive_directory_iterator end;
-    if (ec)
-    {
-      return false;
-    }
-
-    while (iterator != end)
-    {
-      if (stop && stop->load(std::memory_order_relaxed)) return false;
-      const fs::directory_entry& entry = *iterator;
-      std::error_code entryError;
-      fs::file_status status = entry.symlink_status(entryError);
-      if (!entryError && fs::is_regular_file(status))
-      {
-        uint64_t entryBytes = entry.file_size(entryError);
-        if (!entryError)
-        {
-          totalBytes += entryBytes;
-        }
-      }
-
-      iterator.increment(entryError);
-      if (entryError)
-      {
-        entryError.clear();
-      }
-    }
-
-    usageBytes = totalBytes;
-    return true;
+    return prodigyApproximateAllocatedStorageBytes(prodigyFilesystemPathFromString(path), usageBytes, stop);
   }
 
   static bool sampleContainerCpuUtilPct(Container *container, ContainerMetricSampleState& sampleState, uint64_t sampleTimeNs, uint64_t& utilPct)

@@ -2242,9 +2242,10 @@ public:
     return extractCpuUsageUsec(cpuStat, usageUsec);
   }
 
-  static bool approximateDirectoryUsageBytesForTest(const String& path, uint64_t& usageBytes)
+  static bool approximateDirectoryUsageBytesForTest(const String& path, uint64_t& usageBytes,
+                                                   const std::atomic<bool> *stop = nullptr)
   {
-    return approximateDirectoryUsageBytes(path, usageBytes);
+    return approximateDirectoryUsageBytes(path, usageBytes, stop);
   }
 
   static bool readContainerCpuUsageUsecForTest(const Container *container, uint64_t& usageUsec)
@@ -24275,13 +24276,57 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
   missingPath.assign((temp.path / "missing").c_str());
   suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(missingPath, value) == false, "neuron_metric_helpers_directory_usage_rejects_missing_path");
 
+  struct stat payloadStat = {};
+  suite.expect(::stat(payloadFile.c_str(), &payloadStat) == 0 && payloadStat.st_blocks > 0,
+               "neuron_metric_helpers_writes_allocated_storage_payload");
+  const uint64_t payloadBytes = uint64_t(payloadStat.st_blocks) * 512;
   String payloadPath = {};
   payloadPath.assign(payloadFile.c_str());
-  suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(payloadPath, value) && value == 524'288, "neuron_metric_helpers_directory_usage_counts_regular_file");
+  suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(payloadPath, value) && value == payloadBytes,
+               "neuron_metric_helpers_directory_usage_counts_regular_file");
 
   String storagePathString = {};
   storagePathString.assign(storagePath.c_str());
-  suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(storagePathString, value) && value == 524'288, "neuron_metric_helpers_directory_usage_counts_directory_tree");
+  suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(storagePathString, value) && value == payloadBytes,
+               "neuron_metric_helpers_directory_usage_counts_directory_tree");
+
+  const auto nested = storagePath / "nested";
+  suite.expect(std::filesystem::create_directories(nested), "neuron_metric_helpers_creates_nested_storage_dir");
+  const auto sparseFile = nested / "sparse.bin";
+  constexpr off_t sparseLength = off_t(1) << 41;
+  const int sparseFD = ::open(sparseFile.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  struct stat sparseStat = {};
+  const bool sparseCreated = sparseFD >= 0 && ::ftruncate(sparseFD, sparseLength) == 0 &&
+      ::pwrite(sparseFD, "x", 1, off_t(1) << 30) == 1 && ::fsync(sparseFD) == 0 &&
+      ::fstat(sparseFD, &sparseStat) == 0 && sparseStat.st_size == sparseLength &&
+      sparseStat.st_blocks > 0 && sparseStat.st_blocks * 512 < 1024 * 1024;
+  if (sparseFD >= 0) ::close(sparseFD);
+  suite.expect(sparseCreated, "neuron_metric_helpers_creates_sparse_file_with_allocated_extent");
+  if (sparseCreated)
+  {
+    std::error_code symlinkError;
+    std::filesystem::create_symlink(payloadFile, nested / "payload-link", symlinkError);
+    suite.expect(!symlinkError, "neuron_metric_helpers_creates_storage_symlink");
+    const uint64_t sparseBytes = uint64_t(sparseStat.st_blocks) * 512;
+    String sparsePath = {};
+    sparsePath.assign(sparseFile.c_str());
+    uint64_t observedSparse = 0;
+    uint64_t observedTree = 0;
+    suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(sparsePath, observedSparse) && observedSparse == sparseBytes,
+                 "neuron_metric_helpers_directory_usage_counts_sparse_file_blocks");
+    suite.expect(TestNeuron::approximateDirectoryUsageBytesForTest(storagePathString, observedTree) &&
+                     observedTree == payloadBytes + sparseBytes,
+                 "neuron_metric_helpers_directory_usage_counts_nested_sparse_blocks_without_symlinks");
+    std::printf("NEURON_STORAGE_SPARSE_RESULT apparent=%llu sparse_allocated=%llu observed_sparse=%llu tree_allocated=%llu observed_tree=%llu\n",
+                static_cast<unsigned long long>(sparseStat.st_size), static_cast<unsigned long long>(sparseBytes),
+                static_cast<unsigned long long>(observedSparse), static_cast<unsigned long long>(payloadBytes + sparseBytes),
+                static_cast<unsigned long long>(observedTree));
+
+    const std::atomic<bool> stop {true};
+    value = 42;
+    suite.expect(!TestNeuron::approximateDirectoryUsageBytesForTest(storagePathString, value, &stop) && value == 42,
+                 "neuron_metric_helpers_cancelled_scan_preserves_output");
+  }
 
   int cgroupFD = ::open(cgroupPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   suite.expect(cgroupFD >= 0, "neuron_metric_helpers_opens_synthetic_cgroup");
