@@ -3,6 +3,7 @@
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/management_endpoint_fixture.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
@@ -2501,21 +2502,6 @@ static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
   ProdigyMasterAuthorityRuntimeState unorderedDecoded = {};
   suite.expect(BitseryEngine::deserializeSafe(unorderedBytes, unorderedDecoded) == false,
                "stateless_autoscale_v32_rejects_unordered_samples");
-}
-
-// The Mothership management endpoint is part of the v38 tail of the master authority
-// runtime state. Its two secrets move to a trailing sidecar field.
-static MothershipManagementEndpointConfig managementEndpointFixture(void)
-{
-  MothershipManagementEndpointConfig config = {};
-  config.address[0] = 0x20;
-  config.address[1] = 0x01;
-  config.address[15] = 0x42;
-  config.port = 8443;
-  config.clusterStaticPrivateKey.fill(0xA5);
-  config.mothershipStaticPublicKey.fill(0x5C);
-  config.psk.fill(0x3E);
-  return config;
 }
 
 // The deployment version high-water marks are the v36 tail. v36 is cumulative

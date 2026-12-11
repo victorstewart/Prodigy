@@ -456,11 +456,24 @@ static void testStatefulServingAuthorityFanoutCapability(TestSuite& suite)
     auto& phase = master.masterAuthorityRuntimeState.statefulServingAuthorities.front().phase;
     const auto originalPhase = phase;
     phase = StatefulWorkerTopologyUpgradePhase::relocatingMember;
+    peer.memberSeedBootstrapCapabilityAcknowledged = true;
+    peer.singleHolderSeedBootstrapCapabilityAcknowledged = true;
     suite.expect(!master.peerCanReceiveMasterAuthorityState(&peer),
                  "serving_authority_relocation_requires_separate_capability");
+    peer.singleHolderSeedBootstrapCapabilityAcknowledged = false;
     peer.memberRelocationCapabilityAcknowledged = true;
     suite.expect(master.peerCanReceiveMasterAuthorityState(&peer),
                  "serving_authority_relocation_accepts_current_capability");
+    auto& modes = master.masterAuthorityRuntimeState.statefulServingAuthorities;
+    const bool originalMode = modes.front().allMasters;
+    phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+    modes.front().allMasters = false;
+    suite.expect(!master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_relocation_receipt_cannot_authorize_single_holder_reseed");
+    peer.singleHolderSeedBootstrapCapabilityAcknowledged = true;
+    suite.expect(master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_single_holder_accepts_current_reseed_receipt");
+    modes.front().allMasters = originalMode;
     phase = originalPhase;
     peer.clearQueuedSendBytes(); peer.pendingSend = true; peer.pendingSendBytes = 0;
     master.masterAuthorityReplicationByPeer.erase(&peer);

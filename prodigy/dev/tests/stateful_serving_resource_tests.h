@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sys/un.h>
+#include <prodigy/dev/tests/management_endpoint_fixture.h>
 
 // Container half of the in-place vertical round trip: the resourceDelta frame
 // Neuron forwards after it resizes the container, and the container's
@@ -169,6 +170,14 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                "relocation_reserves_capacity_before_ack_without_launching");
 
   previous.finishRuntimePersistence(true);
+  // Carry an independent held launch and configured endpoint in the same
+  // v38 package as the relocation. A zero cluster UUID keeps this a passive
+  // controller test. The election unit exercises the endpoint publisher.
+  if (!suite.require(previous.brainConfig.clusterUUID == 0, "relocation_passive_authority_fixture")) return;
+  const auto endpoint = managementEndpointFixture();
+  previous.masterAuthorityRuntimeState.mothershipManagementEndpoint = endpoint;
+  previous.masterAuthorityRuntimeState.lateLaunchHealthGraces.push_back(
+      {uint128_t(0x38A1), 0x38A2000000000001, Time::now<TimeResolution::ms>() + 30'000});
   ProdigyPersistentMasterAuthorityPackage saved;
   previous.capturePersistentMasterAuthorityPackage(saved);
   String bytes;
@@ -191,6 +200,10 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                      brain.applyPersistentMasterAuthorityPackage(saved) && brain.memberRelocation(id) &&
                      *brain.memberRelocation(id) == *move && brain.memberRelocation(id)->replacementContainerUUID == replacement,
                      "relocation_promotion_retains_reservation_and_source_identity")) return;
+  suite.expect(brain.masterAuthorityRuntimeState.mothershipManagementEndpoint == endpoint &&
+                   brain.lateLaunchHealthGraces == previous.masterAuthorityRuntimeState.lateLaunchHealthGraces &&
+                   brain.masterAuthorityRuntimeState.lateLaunchHealthGraces == brain.lateLaunchHealthGraces,
+               "relocation_promotion_retains_v38_endpoint_and_original_held_deadline");
   brain.deployments = previous.deployments;
   brain.deploymentsByApp = previous.deploymentsByApp;
   brain.containers = previous.containers;
