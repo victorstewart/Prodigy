@@ -35485,24 +35485,26 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
   brain.containers.insert_or_assign(container->uuid, container);
   machine.upsertContainerIndexEntry(container->deploymentID, container);
 
-  uint64_t cpuMetricKey = ProdigyMetrics::runtimeContainerCpuUtilPctKey();
-  uint64_t memoryMetricKey = ProdigyMetrics::runtimeContainerMemoryUtilPctKey();
-  int64_t beforeMs = Time::now<TimeResolution::ms>();
+  const uint64_t cpuMetricKey = ProdigyMetrics::runtimeContainerCpuUtilPctKey();
+  const uint64_t memoryMetricKey = ProdigyMetrics::runtimeContainerMemoryUtilPctKey();
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  const int64_t measuredAtMs = nowMs - 2'000;
 
-  String buffer = {};
-  Message *message = buildNeuronMessage(
-      buffer,
-      NeuronTopic::containerStatistics,
-      deployment.plan.config.deploymentID(),
-      container->uuid,
-      beforeMs + 60'000,
-      cpuMetricKey,
-      uint64_t(55),
-      memoryMetricKey,
-      uint64_t(66));
-  brain.neuronHandler(&machine.neuron, message);
-
-  int64_t afterMs = Time::now<TimeResolution::ms>();
+  auto reportMetrics = [&](int64_t sampleTimeMs) {
+    String buffer = {};
+    Message *message = buildNeuronMessage(
+        buffer,
+        NeuronTopic::containerStatistics,
+        deployment.plan.config.deploymentID(),
+        container->uuid,
+        sampleTimeMs,
+        cpuMetricKey,
+        uint64_t(55),
+        memoryMetricKey,
+        uint64_t(66));
+    brain.neuronHandler(&machine.neuron, message);
+  };
+  reportMetrics(measuredAtMs);
 
   Vector<ProdigyMetricSample> exportedMetrics = {};
   brain.metrics.exportSamples(exportedMetrics);
@@ -35513,12 +35515,12 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
   {
     if (sample.metricKey == cpuMetricKey && sample.value == 55.0f)
     {
-      sawCpuMetric = sample.ms >= beforeMs && sample.ms <= afterMs;
+      sawCpuMetric = sample.ms == measuredAtMs;
     }
 
     if (sample.metricKey == memoryMetricKey && sample.value == 66.0f)
     {
-      sawMemoryMetric = sample.ms >= beforeMs && sample.ms <= afterMs;
+      sawMemoryMetric = sample.ms == measuredAtMs;
     }
   }
 
@@ -35526,6 +35528,17 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
   suite.expect(sawCpuMetric, "brain_neuron_container_statistics_records_cpu_metric");
   suite.expect(sawMemoryMetric, "brain_neuron_container_statistics_records_memory_metric");
   suite.expect(brain.persistCalls >= 1, "brain_neuron_container_statistics_persists_runtime_state");
+
+  auto rejectTimestamp = [&](int64_t invalidMs, const char *check) {
+    reportMetrics(invalidMs);
+    brain.metrics.exportSamples(exportedMetrics);
+    suite.expect(exportedMetrics.size() == 2, check);
+  };
+  rejectTimestamp(0, "brain_neuron_container_statistics_rejects_zero_time");
+  rejectTimestamp(-1, "brain_neuron_container_statistics_rejects_negative_time");
+  rejectTimestamp(nowMs + 60'000, "brain_neuron_container_statistics_rejects_far_future_time");
+  rejectTimestamp(nowMs - BrainBase::metricRetentionMs - 60'000,
+                  "brain_neuron_container_statistics_rejects_expired_time");
 
   deployment.containers.erase(container);
   machine.removeContainerIndexEntry(container->deploymentID, container);
@@ -36032,6 +36045,10 @@ static uint32_t countQueuedNeuronFrames(NeuronView& neuron, NeuronTopic topic)
   return count;
 }
 
+struct ProdigyDeploymentTargetTestAccess {
+  static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
+};
+
 // Item I: the ingress queue-wait composite drives a stateless deployment end
 // to end through the Brain. Neuron containerStatistics frames feed the
 // metric; the autoscale tick decides; nothing fits, so the Brain claims a new
@@ -36128,7 +36145,10 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
   prodigyDebitMachineScalarResources(&durable, deployment.plan.config, 1);
 
   // The Neuron's ingress histogram: every sample in one fine bucket.
-  auto feedQueueWait = [&](uint32_t bucket) -> void {
+  const int64_t intervalMs = int64_t(up.minEvaluationIntervalSeconds) * 1000;
+  const int64_t firstTickMs = Time::now<TimeResolution::ms>() - 3 * intervalMs;
+  const int64_t downscaleTickMs = firstTickMs + intervalMs;
+  auto feedQueueWait = [&](uint32_t bucket, int64_t sampleMs) {
     brain.metrics.clear();
     String metricName = {};
     metricName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
@@ -36137,14 +36157,9 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
     String buffer = {};
     Message *frame = buildNeuronMessage(buffer, NeuronTopic::containerStatistics,
                                         deployment.plan.config.deploymentID(), base->uuid,
-                                        int64_t(Time::now<TimeResolution::ms>()),
+                                        sampleMs,
                                         ProdigyMetrics::metricKeyForName(metricName), uint64_t(100));
     brain.neuronHandler(&durable.neuron, frame);
-  };
-  auto tick = [&](void) -> void {
-    TimeoutPacket autoscale = {};
-    autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&autoscale);
   };
   auto surgeOn = [&](Machine& machine) -> ContainerView * {
     for (ContainerView *container : deployment.containers)
@@ -36159,11 +36174,11 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
 
   // ~16ms p99 queue wait: scale up. Nothing fits, so the Brain claims the
   // spot machine for the new surge instance.
-  feedQueueWait(14);
+  feedQueueWait(14, firstTickMs);
   Vector<ProdigyMetricSample> fedSamples = {};
   brain.metrics.exportSamples(fedSamples);
   suite.expect(fedSamples.size() == 1, "stateless_e2e_neuron_queue_wait_reaches_brain_metrics");
-  tick();
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, firstTickMs);
   suite.expect(deployment.nTargetSurge == 1 && spot.claims.size() == 1 && spot.claims[0].nFit == 1 &&
                    deployment.containers.size() == 1 && deployment.statelessAutoscaleSpinOutstanding,
                "stateless_e2e_upscale_claims_new_machine");
@@ -36188,8 +36203,12 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
 
   // 3us p99 queue wait: scale down. The surge instance drains: it leaves
   // service, Neuron is told to stop it, and the kill acknowledgement retires it.
-  feedQueueWait(2);
-  tick();
+  feedQueueWait(2, downscaleTickMs - 1);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, downscaleTickMs - 1);
+  suite.expect(deployment.nTargetSurge == 1 && surge != nullptr && surge->state == ContainerState::healthy &&
+                   countQueuedNeuronFrames(spot.neuron, NeuronTopic::killContainer) == 0,
+               "stateless_e2e_downscale_waits_for_evaluation_interval");
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, downscaleTickMs);
   suite.expect(deployment.nTargetSurge == 0 && brain.containers.contains(surgeUUID) &&
                    surge != nullptr && surge->state == ContainerState::destroying &&
                    countQueuedNeuronFrames(spot.neuron, NeuronTopic::killContainer) == 1 &&
@@ -36202,7 +36221,9 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
                    deployment.containers.contains(base),
                "stateless_e2e_kill_ack_removes_the_instance");
 
-  tick();
+  const int64_t finalTickMs = downscaleTickMs + intervalMs;
+  feedQueueWait(2, finalTickMs);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, finalTickMs);
   suite.expect(deployment.containers.size() == 1 && countQueuedNeuronFrames(spot.neuron, NeuronTopic::spinContainer) == 1 &&
                    countQueuedNeuronFrames(durable.neuron, NeuronTopic::spinContainer) == 0,
                "stateless_e2e_low_load_is_stable_at_base");
@@ -36330,24 +36351,25 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
   prodigyDebitMachineScalarResources(&durable, deployment.plan.config, 1);
 
   // ~16ms p99 queue wait from the Neuron, then an autoscale tick.
-  auto highLoadTick = [&](void) -> void {
+  const int64_t intervalMs = int64_t(up.minEvaluationIntervalSeconds) * 1000;
+  const int64_t firstTickMs = Time::now<TimeResolution::ms>() - 2 * intervalMs;
+  const int64_t retryTickMs = firstTickMs + intervalMs;
+  auto highLoadTick = [&](int64_t sampleMs) {
     brain.metrics.clear();
     String metricName = {};
     metricName.assign("runtime.ingress.queue_wait_us.fine.bucket.14"_ctv);
     String buffer = {};
     Message *frame = buildNeuronMessage(buffer, NeuronTopic::containerStatistics,
                                         deployment.plan.config.deploymentID(), base->uuid,
-                                        int64_t(Time::now<TimeResolution::ms>()),
+                                        sampleMs,
                                         ProdigyMetrics::metricKeyForName(metricName), uint64_t(100));
     brain.neuronHandler(&durable.neuron, frame);
-    TimeoutPacket autoscale = {};
-    autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&autoscale);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, sampleMs);
   };
 
   // Nothing fits and no machine is coming up: the Brain asks the provider,
   // whose launch is in flight.
-  highLoadTick();
+  highLoadTick(firstTickMs);
   suite.expect(deployment.nTargetSurge == 1 && iaas.spinCalls == 1 && iaas.suspendedSpinStack != nullptr &&
                    deployment.statelessAutoscaleSpinOutstanding && deployment.nSuspended > 0,
                "stateless_provider_failure_upscale_waits_on_provider");
@@ -36360,14 +36382,21 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
                    brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty(),
                "stateless_provider_failure_resumes_ticket_and_reports_shortfall");
 
-  // The next tick asks again. This time the provider answers at once with no
-  // machines; that failure resolves the ticket before the scheduler waits.
+  // A scheduler tick retries placement for the existing target during
+  // the rule's wait. The provider returns no machines and the ticket ends.
   iaas.suspendSpinWithFailure = false;
-  highLoadTick();
-  suite.expect(iaas.spinCalls == 2 && deployment.statelessAutoscaleSpinOutstanding == false &&
-                   deployment.nSuspended == 0 && deployment.statelessAutoscalePlacementShortfalls == 2 &&
-                   deployment.containers.size() == 1,
-               "stateless_provider_failure_next_tick_retries");
+  highLoadTick(retryTickMs - 1);
+  suite.expect(iaas.spinCalls == 2 && deployment.statelessAutoscalePlacementShortfalls == 2 &&
+                   deployment.nTargetSurge == 1 && deployment.nSuspended == 0 &&
+                   !deployment.statelessAutoscaleSpinOutstanding,
+               "stateless_provider_failure_next_tick_retries_existing_target");
+
+  // At the evaluation boundary, fresh load can increase the target again.
+  highLoadTick(retryTickMs);
+  suite.expect(iaas.spinCalls == 3 && deployment.statelessAutoscalePlacementShortfalls == 3 &&
+                   deployment.nTargetSurge == 2 && deployment.nSuspended == 0 &&
+                   !deployment.statelessAutoscaleSpinOutstanding && deployment.containers.size() == 1,
+               "stateless_provider_failure_eligible_tick_can_scale_again");
 
   Vector<ContainerView *> remaining = {};
   for (ContainerView *container : deployment.containers) remaining.push_back(container);
@@ -49690,6 +49719,7 @@ int main(void)
     TestSuite suite;
     testNeuronMetricSamplingHelpers(suite);
     testNeuronCollectsContainerMetricsAndForwardsToBrain(suite);
+    testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);

@@ -54646,10 +54646,11 @@ public:
             break;
           }
 
-          int64_t nowMs = Time::now<TimeResolution::ms>();
+          const int64_t nowMs = Time::now<TimeResolution::ms>();
           if (sampleTimeMs <= 0 || sampleTimeMs > nowMs + 10'000 || sampleTimeMs < nowMs - BrainBase::metricRetentionMs)
           {
-            sampleTimeMs = nowMs;
+            // Restamping a late report can make pre-resize telemetry appear fresh.
+            break;
           }
 
           while (args < terminal)

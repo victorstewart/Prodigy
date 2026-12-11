@@ -4103,7 +4103,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       if (productionMemoryRule)
       {
         newSampleAt = nextEligibleAt - 1;
-        newSample = scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh ? 81 : 70;
+        newSample = scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh ? 80 : 70;
         brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, newSampleAt, newSample);
         if (scenario.freshnessCheck == FreshnessCheck::freshMemoryLow)
           brain.metrics.record(deploymentID, members[2].uuid, verticalSampleKey, effectiveAt - 1, 100.);
