@@ -168,6 +168,9 @@ int main(void)
   Mothership mothership = {};
   FakeBrainIdentity brainIdentity;
   brainIdentity.install(mothership);
+  const std::string memoryScalerField =
+      R"("verticalScalers": [{"name": "ScalingDimension::memory", "resource": "ScalingDimension::memory", )"
+      R"("percentile": 90.0, "lookbackSeconds": 300, "threshold": 80.0, "direction": "upscale", "increment": 256}],)";
   for (const NametagDatabasePlanFixture& fixture : fixtures)
   {
     // The checked-in plan is fixture-verbatim.  Mothership requires every
@@ -388,8 +391,7 @@ int main(void)
                      unboundedTruth.verticalScalers.size() == 1,
                  "unbounded_scalers_are_accepted");
 
-    // An empty scaler list may accompany a populated one in either order;
-    // only populating both is rejected.
+    // Stateful plans accept empty or populated scaler lists in either family.
     auto accepts = [&](const std::string& json, DeploymentPlan& plan) {
       String failure = {};
       return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
@@ -417,10 +419,18 @@ int main(void)
                      emptyVerticalBefore.horizontalScalers.size() == 1,
                  "empty_vertical_scalers_accompany_populated_horizontal_scalers");
     std::string bothScalers = hot;
-    replaceOnce(bothScalers, "\"verticalScalers\": [],",
-                "\"verticalScalers\": [{\"name\": \"ScalingDimension::memory\", \"resource\": \"ScalingDimension::memory\", "
-                "\"percentile\": 90.0, \"lookbackSeconds\": 300, \"threshold\": 80.0, \"direction\": \"upscale\", \"increment\": 256}],");
-    suite.expect(bothScalers != hot && rejects(bothScalers), "populated_horizontal_and_vertical_scalers_are_rejected");
+    replaceOnce(bothScalers, "\"verticalScalers\": [],", memoryScalerField);
+    DeploymentPlan combined = {};
+    suite.expect(bothScalers != hot && accepts(bothScalers, combined) && combined.isStateful &&
+                     combined.horizontalScalers.size() == 1 && combined.verticalScalers.size() == 1 &&
+                     combined.horizontalScalers[0].name.equal("runtime.container.cpu_util_pct"_ctv) &&
+                     combined.horizontalScalers[0].lifetime == ApplicationLifetime::base &&
+                     combined.horizontalScalers[0].direction == Scaler::Direction::upscale &&
+                     combined.verticalScalers[0].name.equal("runtime.container.memory_util_pct"_ctv) &&
+                     combined.verticalScalers[0].resource == ScalingDimension::memory &&
+                     combined.verticalScalers[0].direction == Scaler::Direction::upscale &&
+                     combined.verticalScalers[0].increment == 256,
+                 "stateful_plan_keeps_both_scaler_families");
 
     // canariesMustLiveForMinutes 0 restates the default: accepted without
     // canaries, rejected with them, and a graph plan that states it is the
@@ -606,6 +616,32 @@ int main(void)
     suite.expect(parsed && prodigyValidateDeploymentPlanAdmission(plan, admission) && admission.empty(),
                  "brain_admits_an_all_subscription_to_each_nametag_database_client_prefix");
     if (!admission.empty()) basics_log("all-probe plan: brain admission failure: %s\n", admission.c_str());
+
+    const std::string cpuScalerField =
+        R"("horizontalScalers": [{"name": "runtime.container.cpu_util_pct", "percentile": 95.0, )"
+        R"("lookbackSeconds": 60, "threshold": 80.0, "direction": "upscale", "lifetime": "ApplicationLifetime::base"}],)";
+    auto withScalers = [&](const std::string& scalerFields) {
+      std::string input = json;
+      replaceOnce(input, "\"advertisements\":", scalerFields + "\n  \"advertisements\":");
+      return input;
+    };
+    DeploymentPlan horizontal = {}, vertical = {}, combined = {};
+    const bool horizontalParsed = mothership.unitTestPrepareDeploymentPlan(
+        "local", withScalers(cpuScalerField).c_str(), horizontal, failure);
+    const bool verticalParsed = mothership.unitTestPrepareDeploymentPlan(
+        "local", withScalers(memoryScalerField).c_str(), vertical, failure);
+    suite.expect(horizontalParsed && !horizontal.isStateful && horizontal.horizontalScalers.size() == 1 &&
+                     horizontal.verticalScalers.empty(), "stateless_plan_accepts_horizontal_scalers_alone");
+    suite.expect(verticalParsed && !vertical.isStateful && vertical.verticalScalers.size() == 1 &&
+                     vertical.horizontalScalers.empty(), "stateless_plan_accepts_vertical_scalers_alone");
+
+    const uint32_t applicationRequests = brainIdentity.reserveRequests;
+    const uint32_t versionRequests = brainIdentity.versionRequests;
+    const bool combinedParsed = mothership.unitTestPrepareDeploymentPlan(
+        "local", withScalers(cpuScalerField + memoryScalerField).c_str(), combined, failure);
+    suite.expect(!combinedParsed && failure.equal("deployment request rejected"_ctv) &&
+                     brainIdentity.reserveRequests == applicationRequests && brainIdentity.versionRequests == versionRequests,
+                 "stateless_plan_rejects_both_scaler_families_before_identity_reservation");
   }
 
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
