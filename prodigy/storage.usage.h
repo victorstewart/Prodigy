@@ -9,9 +9,10 @@
 
 // Estimate the allocated bytes of regular files, excluding holes. Shared or
 // hard-linked extents may count more than once. A live tree walk may miss files
-// that disappear or cannot be read.
+// that disappear or cannot be read. Admission control requires a complete
+// walk and discards a sample if an entry cannot be inspected.
 inline bool prodigyApproximateAllocatedStorageBytes(const std::filesystem::path& path, uint64_t& usageBytes,
-                                                    const std::atomic<bool> *stop = nullptr)
+                                                    const std::atomic<bool> *stop = nullptr, bool requireComplete = false)
 {
   const auto stopped = [stop] { return stop && stop->load(std::memory_order_relaxed); };
   if (stopped())
@@ -46,22 +47,29 @@ inline bool prodigyApproximateAllocatedStorageBytes(const std::filesystem::path&
 
     namespace fs = std::filesystem;
     std::error_code error;
-    fs::recursive_directory_iterator entry(path, fs::directory_options::skip_permission_denied, error);
+    const auto options = requireComplete ? fs::directory_options::none : fs::directory_options::skip_permission_denied;
+    fs::recursive_directory_iterator entry(path, options, error);
     if (error)
     {
       return false;
     }
 
-    for (; entry != fs::recursive_directory_iterator(); entry.increment(error))
+    while (entry != fs::recursive_directory_iterator())
     {
       if (stopped())
       {
         return false;
       }
-      if (::lstat(entry->path().c_str(), &status) == 0 && S_ISREG(status.st_mode))
+      if (::lstat(entry->path().c_str(), &status) == 0)
       {
-        addAllocation(status);
+        if (S_ISREG(status.st_mode)) addAllocation(status);
       }
+      else if (requireComplete)
+      {
+        return false;
+      }
+      entry.increment(error);
+      if (error && requireComplete) return false;
     }
   }
 

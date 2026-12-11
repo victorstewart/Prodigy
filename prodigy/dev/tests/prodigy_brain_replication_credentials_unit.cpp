@@ -24326,6 +24326,22 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
     value = 42;
     suite.expect(!TestNeuron::approximateDirectoryUsageBytesForTest(storagePathString, value, &stop) && value == 42,
                  "neuron_metric_helpers_cancelled_scan_preserves_output");
+
+    struct stat before = {};
+    if (::stat(nested.c_str(), &before) == 0 && ::chmod(nested.c_str(), 0) == 0)
+    {
+      int probe = ::open(nested.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (probe < 0 && errno == EACCES)
+      {
+        uint64_t strict = 42;
+        suite.expect(!prodigyApproximateAllocatedStorageBytes(storagePath, strict, nullptr, true) && strict == 42,
+                     "storage_admission_requires_complete_directory_observation");
+        suite.expect(prodigyApproximateAllocatedStorageBytes(storagePath, strict) && strict == payloadBytes,
+                     "storage_telemetry_keeps_best_effort_directory_observation");
+      }
+      if (probe >= 0) ::close(probe);
+      suite.expect(::chmod(nested.c_str(), before.st_mode & 07777) == 0, "storage_observer_restores_fixture_permissions");
+    }
   }
 
   int cgroupFD = ::open(cgroupPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
