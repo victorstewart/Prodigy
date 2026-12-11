@@ -424,6 +424,15 @@ static void testStatefulServingAuthorityFanoutCapability(TestSuite& suite)
     master.queueMasterAuthorityRuntimeStateReplication(false);
     suite.expect(count() == 1 && master.masterAuthorityReplicationByPeer.contains(&peer),
                  "serving_authority_normal_fanout_sends_to_fresh_tls_capable_peer");
+    auto& phase = master.masterAuthorityRuntimeState.statefulServingAuthorities.front().phase;
+    const auto originalPhase = phase;
+    phase = StatefulWorkerTopologyUpgradePhase::relocatingMember;
+    suite.expect(!master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_relocation_requires_separate_capability");
+    peer.memberRelocationCapabilityAcknowledged = true;
+    suite.expect(master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_relocation_accepts_current_capability");
+    phase = originalPhase;
     peer.clearQueuedSendBytes(); peer.pendingSend = true; peer.pendingSendBytes = 0;
     master.masterAuthorityReplicationByPeer.erase(&peer);
     ++peer.ioGeneration;

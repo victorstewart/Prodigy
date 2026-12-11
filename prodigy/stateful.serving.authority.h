@@ -92,7 +92,7 @@ static inline bool prodigyValidateStatefulServingAuthority(
   if (authority.deploymentID == 0 || authority.applicationID == 0 || authority.revision == 0 ||
       authority.revision > generation || authority.targetConfig.deploymentID() != authority.deploymentID ||
       authority.targetConfig.applicationID != authority.applicationID ||
-      uint8_t(authority.phase) > uint8_t(StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) ||
+      uint8_t(authority.phase) > uint8_t(StatefulWorkerTopologyUpgradePhase::retiringMember) ||
       authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3 ||
       authority.phase == StatefulWorkerTopologyUpgradePhase::reserved4 ||
       authority.phase == StatefulWorkerTopologyUpgradePhase::reserved5) return false;
@@ -118,6 +118,20 @@ static inline bool prodigyValidateStatefulServingAuthority(
   if (payload.size() != authority.members.size()) return false;
   if (authority.members.empty()) return bootstrap;
 
+  const bool relocating = prodigyMemberRelocationPhase(authority.phase);
+  const bool retiring = authority.phase == StatefulWorkerTopologyUpgradePhase::retiringMember;
+  uint32_t movingShard = UINT32_MAX;
+  if (relocating)
+  {
+    auto source = std::find_if(authority.members.begin(), authority.members.end(), [&](const auto& member) {
+      return member.containerUUID == authority.relocationSourceUUID;
+    });
+    if (!authority.allMasters || !authority.replacementContainerUUID || !authority.relocationMachineUUID ||
+        authority.replacementContainerUUID == authority.relocationSourceUUID || source == authority.members.end())
+      return false;
+    movingShard = source->shardGroup;
+  }
+  bytell_hash_set<uint128_t> shardMachines;
   const ProdigyStatefulServingAuthorityMember *previous = nullptr;
   bytell_hash_set<uint128_t> memberUUIDs = {};
   bytell_hash_set<uint128_t> payloadUUIDs = {};
@@ -135,6 +149,18 @@ static inline bool prodigyValidateStatefulServingAuthority(
           (member.shardGroup == previous->shardGroup &&
            (member.isSource < previous->isSource ||
             (member.isSource == previous->isSource && member.containerUUID <= previous->containerUUID)))))) return false;
+    if (relocating)
+    {
+      if (!previous || previous->shardGroup != member.shardGroup) shardMachines.clear();
+      if (!shardMachines.insert(member.machineUUID).second) return false;
+      const bool destination = member.containerUUID == authority.replacementContainerUUID;
+      const bool predecessor = member.containerUUID == authority.relocationSourceUUID;
+      if (member.isSource != (retiring ? predecessor : !destination) ||
+          member.advertiseClient != (retiring ? !predecessor : !destination) ||
+          (destination && member.shardGroup != movingShard) ||
+          (member.shardGroup == movingShard && destination != (member.machineUUID == authority.relocationMachineUUID)))
+        return false;
+    }
     previous = &member;
     auto& count = member.isSource ? sourceCounts[member.shardGroup] : targetCounts[member.shardGroup];
     ++count;
@@ -156,11 +182,48 @@ static inline bool prodigyValidateStatefulServingAuthority(
     if (!prodigyStatefulServingRuntimeDigest(state, digest) || digest.equals(member->planSHA256) == false) return false;
     const bool advertised = plan.statefulMeshRoles.client != 0 &&
                             plan.advertisements.find(plan.statefulMeshRoles.client) != plan.advertisements.end();
-    if (advertised != member->advertiseClient) return false;
+    // The destination must bind its real client listener at startup. A
+    // dormant start state keeps the service out of the mesh until cutover.
+    const bool heldListener = relocating && !retiring && plan.uuid == authority.replacementContainerUUID;
+    if (advertised != (member->advertiseClient || heldListener)) return false;
+    if (relocating && advertised &&
+        (plan.advertisements.at(plan.statefulMeshRoles.client).startAt !=
+             (heldListener ? ContainerState::none : ContainerState::healthy) ||
+         plan.advertisements.at(plan.statefulMeshRoles.client).port < 1024)) return false;
     if (member->isSource == false &&
         prodigyStatefulServingApplicationConfigEqual(plan.config, authority.targetConfig) == false) return false;
     const StatefulTopology& topology = plan.statefulTopology;
     if (topology.shardGroup != member->shardGroup) return false;
+    if (relocating)
+    {
+      // Placement changes, but neither worker count nor the application's
+      // serving epoch changes. The distinct target epoch fences retirement.
+      if (topology.operationID || topology.topologyEpoch != authority.sourceEpoch ||
+          topology.sourceEpoch != authority.sourceEpoch || topology.targetEpoch != authority.sourceEpoch ||
+          topology.servingMode != StatefulTopologyServingMode::serve ||
+          topology.bridgeMode != StatefulTopologyBridgeMode::none ||
+          topology.workerCount != prodigyStatefulWorkerCountForLogicalCores(authority.targetConfig.nLogicalCores))
+        return false;
+      if (member->isSource)
+      {
+        ApplicationConfig permitted = plan.config;
+        permitted.memoryMB = authority.targetConfig.memoryMB;
+        permitted.storageMB = authority.targetConfig.storageMB;
+        applicationApplyCPUCoreTarget(permitted, authority.targetConfig.nLogicalCores);
+        if (!prodigyStatefulServingApplicationConfigEqual(permitted, authority.targetConfig)) return false;
+      }
+      if (heldListener)
+      {
+        const auto service = plan.statefulMeshRoles.seeding;
+        auto subscription = plan.subscriptions.find(service);
+        auto donors = plan.subscriptionPairings.map.find(service);
+        if (!service || subscription == plan.subscriptions.end() ||
+            subscription->second.nature != SubscriptionNature::all ||
+            subscription->second.startAt != ContainerState::scheduled ||
+            donors == plan.subscriptionPairings.map.end() || donors->second.empty()) return false;
+      }
+      continue;
+    }
     if (bootstrap) {
       const auto& binding = authority.allMastersSeedBootstrap;
       // Bootstrap listeners use their serialized client advertisement.
@@ -198,7 +261,17 @@ static inline bool prodigyValidateStatefulServingAuthority(
   {
     const uint32_t sources = sourceCounts[shard], targets = targetCounts[shard];
     const uint32_t clients = authority.allMasters ? 3u : 1u;
-    if (bootstrap) {
+    if (relocating)
+    {
+      if (retiring)
+      {
+        if (!memberUUIDs.contains(authority.replacementContainerUUID) ||
+            sources != (shard == movingShard ? 1u : 0u) || targets != 3 || targetClients[shard] != 3) return false;
+      }
+      else if (sources != 3 || sourceClients[shard] != 3 || targets > (shard == movingShard ? 1u : 0u))
+        return false;
+    }
+    else if (bootstrap) {
       if (sources != 0 || targets > 3) return false;
     }
     else if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)

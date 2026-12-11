@@ -107,6 +107,7 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
+  bool memberRelocationCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -202,6 +203,7 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
+    memberRelocationCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -901,6 +903,11 @@ public:
   enum class StatefulServingLaunchAdmission : uint8_t { ready, pending, rejected };
   enum class StatefulServingResourceAdjustmentAdmission : uint8_t { ready, pending, rejected };
   virtual bool statefulServingDecisionExists(uint64_t) const { return false; }
+  virtual const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const { return nullptr; }
+  virtual bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&)
+  {
+    return false;
+  }
   virtual bool statefulServingRecoveryReady() const { return true; }
   // A topology upgrade may reuse the ordinary sibling service for its
   // one-way local replay only after the concrete authority owner has

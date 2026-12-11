@@ -80,12 +80,227 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
   return delivered;
 }
 
+static auto servingResourceReplySender(TestSuite& suite, StreamingTestBrain& brain, Machine *machines)
+{
+  // This is Neuron's authenticated resource receipt, not an inventory
+  // substitute.  Its resource fields are the base config values on the wire.
+  return [&suite, &brain, machines](uint32_t machineIndex, uint128_t uuid, uint16_t cores,
+                               uint32_t memoryMB, uint32_t storageMB, bool success,
+                               uint8_t observationVersion = 1) -> void {
+    String reply = {};
+    const uint32_t header = Message::appendHeader(reply, NeuronTopic::adjustContainerResources);
+    Message::append(reply, observationVersion);
+    Message::append(reply, uuid);
+    Message::append(reply, cores);
+    Message::append(reply, memoryMB);
+    Message::append(reply, storageMB);
+    Message::append(reply, success);
+    Message::finish(reply, header);
+    Message *message = reinterpret_cast<Message *>(reply.data());
+    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(
+                     message->topic, message->args, message->terminal()) == (observationVersion == 1),
+                 observationVersion == 1 ? "serving_resource_reply_validator_accepts_v1"
+                                         : "serving_resource_reply_validator_rejects_unknown_version");
+    brain.neuronHandler(&machines[machineIndex].neuron, message);
+  };
+}
+
+static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& previous, ApplicationDeployment& deployment,
+                                        Machine *machines, ContainerView *source)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const auto sourceUUID = source->uuid;
+  const auto client = source->explicitStatefulMeshRoles.client;
+  const auto seed = source->explicitStatefulMeshRoles.seeding;
+  deployment.state = DeploymentState::running;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  VerticalScaler memory = {};
+  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+  memory.percentile = 90.;
+  memory.lookbackSeconds = 60;
+  memory.threshold = 80.;
+  memory.direction = Scaler::Direction::upscale;
+  memory.resource = ScalingDimension::memory;
+  memory.increment = 256;
+  deployment.plan.verticalScalers.push_back(memory);
+  previous.deploymentPlans.insert_or_assign(id, deployment.plan);
+  previous.finishRuntimePersistence(true);
+
+  const auto tick = [&](int64_t now) {
+    previous.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now, 95.);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+  };
+  const int64_t now = Time::now<TimeResolution::ms>() - 240'002;
+  machines[0].totalMemoryMB = machines[0].ownedMemoryMB = 640;
+  machines[0].memoryMB_available = 128;
+  ApplicationConfig growth = deployment.plan.config;
+  growth.memoryMB = 768;
+  machines[3].memoryMB_available = 900;
+  deployment.countPerMachine[&machines[3]] = 1;
+  suite.expect(!deployment.memberRelocationFits(source, &machines[3], growth),
+               "relocation_spare_also_reserves_growth_of_other_shards");
+  deployment.countPerMachine.erase(&machines[3]);
+  machines[3].memoryMB_available = 767;
+  tick(now);
+  suite.expect(!previous.memberRelocation(id) && deployment.containers.size() == 3 &&
+                   deployment.plan.config.memoryMB == 512, "relocation_requires_full_target_on_spare");
+  machines[3].memoryMB_available = 16'384;
+  machines[1].memoryMB_available = 128;
+  tick(now + 120'001);
+  suite.expect(!previous.memberRelocation(id) && deployment.containers.size() == 3,
+               "relocation_two_constrained_members_cannot_use_one_spare");
+  machines[1].memoryMB_available = 16'384 - 512;
+  tick(now + 240'002);
+  const auto *move = previous.memberRelocation(id);
+  if (!suite.require(move && move->relocationSourceUUID == sourceUUID &&
+      move->relocationMachineUUID == machines[3].uuid && move->targetConfig.memoryMB == 768 &&
+      move->members.size() == 3 && move->replacementContainerUUID != 0,
+      "relocation_reserves_one_separated_member_for_the_vertical_step")) return;
+  const auto replacement = move->replacementContainerUUID;
+  const auto operation = move->operationID;
+  auto wrongHost = *move;
+  wrongHost.relocationMachineUUID = machines[1].uuid;
+  suite.expect(!prodigyValidateStatefulServingAuthority(wrongHost, previous.statefulServingRuntimeStates, move->revision),
+               "relocation_replay_rejects_an_existing_member_host");
+  (void)previous.restoreStatefulServingDecision(&deployment);
+  suite.expect(!previous.containers.contains(replacement) && machines[3].neuron.wBuffer.empty() &&
+                   machines[3].memoryMB_available == 16'384 - 768 && machines[1].memoryMB_available == 16'384 - 768,
+               "relocation_reserves_capacity_before_ack_without_launching");
+
+  previous.finishRuntimePersistence(true);
+  ProdigyPersistentMasterAuthorityPackage saved;
+  previous.capturePersistentMasterAuthorityPackage(saved);
+  String bytes;
+  BitseryEngine::serialize(bytes, saved);
+  saved = {};
+  // Promote a different controller from the serialized package. Its only
+  // additional inputs are the commissioned topology and live inventory.
+  StreamingTestBrain brain;
+  brain.iaas = previous.iaas;
+  brain.brainConfig = previous.brainConfig;
+  brain.hasAuthoritativeTopology = true;
+  brain.authoritativeTopology = previous.authoritativeTopology;
+  brain.masterAuthorityEpoch = previous.masterAuthorityEpoch + 1;
+  brain.nBrains = 1;
+  brain.weAreMaster = true;
+  brain.holdRuntimePersistence = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  thisBrain = &brain;
+  if (!suite.require(BitseryEngine::deserializeSafe(bytes, saved) &&
+                     brain.applyPersistentMasterAuthorityPackage(saved) && brain.memberRelocation(id) &&
+                     *brain.memberRelocation(id) == *move && brain.memberRelocation(id)->replacementContainerUUID == replacement,
+                     "relocation_promotion_retains_reservation_and_source_identity")) return;
+  brain.deployments = previous.deployments;
+  brain.deploymentsByApp = previous.deploymentsByApp;
+  brain.containers = previous.containers;
+  brain.machines = previous.machines;
+  brain.machinesByUUID = previous.machinesByUUID;
+  brain.neurons = previous.neurons;
+  brain.racks = previous.racks;
+  for (auto *machine : brain.machines)
+    machine->neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  auto advance = [&] { deployment.resumeStatefulTopologyRetirement(); };
+  advance();
+  suite.expect(!brain.containers.contains(replacement), "relocation_waits_for_inventory_on_promotion");
+  brain.applyPendingReplicatedContainerRuntimeStates(id);
+  if (!suite.require(brain.pendingReplicatedContainerRuntimeStates.empty() && brain.containers.size() == 3,
+                     "relocation_restores_the_three_original_members")) return;
+  for (auto *member : deployment.containers) deployment.containerIsRuntimeReady(member);
+  brain.recoveringPersistedNeuronInventory = false;
+  ContainerView observer;
+  observer.uuid = 0x7a519000;
+  observer.applicationID = 6;
+  observer.machine = &machines[3];
+  observer.fragment = 100;
+  observer.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment,
+                          observer.machine->fragment, observer.fragment);
+  observer.addresses.emplace_back(observer.meshAddress, uint8_t(128));
+  observer.subscriptions.emplace(client, Subscription(client, ContainerState::scheduled,
+                                                     ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->subscribe(client, &observer, SubscriptionNature::all, false);
+  advance();
+  if (!suite.require(brain.containers.contains(replacement) && deployment.containers.size() == 4,
+                     "relocation_stages_exactly_one_candidate")) return;
+  auto *target = brain.containers.at(replacement);
+  suite.expect(target->machine == &machines[3] && target->shardGroup == source->shardGroup &&
+                   target->subscriptions.contains(seed) && target->subscribedTo.hasEntryFor(seed, source) &&
+                   target->advertisements.contains(client) &&
+                   target->advertisements.at(client).startAt == ContainerState::none &&
+                   target->runtime_memoryMB == 768 && source->advertisements.contains(client) &&
+                   countQueuedNeuronFrames(machines[3].neuron, NeuronTopic::spinContainer) == 0,
+               "relocation_candidate_subscribes_to_seed_but_client_is_held");
+  brain.finishRuntimePersistence(true);
+  advance();
+  brain.finishRuntimePersistence(true);
+  advance();
+  if (!suite.require(countQueuedNeuronFrames(machines[3].neuron, NeuronTopic::spinContainer) == 1 &&
+                     deployment.containers.size() == 4,
+                     "relocation_dispatches_one_durable_seed_launch")) return;
+  deployment.containerIsHealthy(target);
+  advance();
+  suite.expect(brain.memberRelocation(id) &&
+                   brain.memberRelocation(id)->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
+                   !brain.statefulReseedPredecessorExcluded(source), "relocation_health_alone_cannot_cut_over");
+  deployment.containerIsRuntimeReady(target);
+  advance();
+  suite.expect(!brain.statefulReseedPredecessorExcluded(source) &&
+                   observer.subscribedTo.hasEntryFor(client, source) && !observer.subscribedTo.hasEntryFor(client, target) &&
+                   target->advertisements.contains(client) && target->advertisements.at(client).startAt == ContainerState::none,
+               "relocation_cutover_waits_for_durable_receipt");
+  brain.finishRuntimePersistence(true);
+  advance();
+  if (!suite.require(brain.statefulReseedPredecessorExcluded(source) && !source->advertisements.contains(client) &&
+          !observer.subscribedTo.hasEntryFor(client, source) && observer.subscribedTo.hasEntryFor(client, target) &&
+          target->advertisements.contains(client) && target->advertisements.at(client).startAt == ContainerState::healthy &&
+          countQueuedNeuronFrames(machines[1].neuron, NeuronTopic::adjustContainerResources) == 1 &&
+          countQueuedNeuronFrames(machines[2].neuron, NeuronTopic::adjustContainerResources) == 1 &&
+          !brain.statefulTopologyRetirementStarted(id, operation),
+          "relocation_cutover_updates_two_survivors_before_retiring_source")) return;
+  brain.mesh->stopSubscription(client, &observer, SubscriptionNature::all, false);
+  auto sendResourceReply = servingResourceReplySender(suite, brain, machines);
+  sendResourceReply(0, sourceUUID, 1, 768, 1024, true);
+  suite.expect(source->runtime_memoryMB == 512 && machines[0].memoryMB_available == 128,
+               "relocation_predecessor_cannot_claim_survivor_allocation");
+  sendResourceReply(1, 0x7a512001, 1, 768, 1024, true);
+  sendResourceReply(2, 0x7a512002, 1, 512, 1024, false);
+  advance();
+  suite.expect(!brain.statefulTopologyRetirementStarted(id, operation),
+               "relocation_failed_survivor_receipt_blocks_retirement");
+  sendResourceReply(2, 0x7a512002, 1, 768, 1024, true);
+  advance();
+  suite.expect(brain.statefulTopologyRetirementStarted(id, operation) &&
+                   !brain.statefulTopologyRetirementSettled(id, operation) && brain.containers.contains(sourceUUID) &&
+                   machines[0].memoryMB_available == 128,
+               "relocation_source_stays_charged_until_retirement_receipt");
+  brain.finishRuntimePersistence(true);
+  machines[0].neuron.wBuffer.clear();
+  (void)brain.reconcileContainerRetirements();
+  suite.expect(countQueuedNeuronFrames(machines[0].neuron, NeuronTopic::killContainer) == 1 &&
+                   brain.containers.contains(sourceUUID), "relocation_dispatches_one_journaled_kill");
+  suite.expect(!brain.noteContainerRetirementTerminal(sourceUUID, &machines[1].neuron),
+               "relocation_wrong_machine_cannot_acknowledge_source");
+  if (!suite.require(brain.noteContainerRetirementTerminal(sourceUUID, &machines[0].neuron),
+                     "relocation_source_machine_acknowledges_retirement")) return;
+  brain.finishRuntimePersistence(true);
+  (void)brain.reconcileContainerRetirements();
+  brain.finishRuntimePersistence(true);
+  advance();
+  brain.finishRuntimePersistence(true);
+  advance();
+  suite.expect(!brain.containers.contains(sourceUUID) && !brain.memberRelocation(id) &&
+                   deployment.containers.size() == 3 && deployment.plan.config.memoryMB == 768 &&
+                   deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
+                   brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().members.size() == 3,
+               "relocation_finishes_one_shard_without_a_second_cohort");
+}
+
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
 // authority helpers in prodigy_brain_replication_credentials_unit.cpp.
 // Any stateful application, Nametag's databases included, grows vertically
 // through the same in-place path; the plan alone owns the scaler.
 static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t applicationID = 0x7a51,
-                                                  bool neverShard = false)
+                                                  bool neverShard = false, bool relocate = false)
 {
   ScopedFreshRing ring = {};
   TestNeuron local = {};
@@ -117,30 +332,43 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   deployment.plan.config.nLogicalCores = 1;
   deployment.plan.config.memoryMB = 512;
   deployment.plan.config.storageMB = 1024;
-  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  deployment.plan.stateful.writerMode = relocate ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
   deployment.plan.stateful.neverShard = neverShard;
   prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, applicationID);
   deployment.nShardGroups = 1;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
 
-  Machine machines[3] = {};
-  Rack racks[3] = {};
+  Machine machines[4] = {};
+  Rack racks[4] = {};
   ContainerView containers[3] = {};
+  ContainerView *moving = nullptr;
   const ApplicationConfig base = deployment.plan.config;
-  for (uint32_t i = 0; i < 3; ++i)
+  for (uint32_t i = 0; i < (relocate ? 4u : 3u); ++i)
   {
     Machine& machine = machines[i];
     racks[i].uuid = 0x7a513000 + i;
     machine.rack = &racks[i];
     racks[i].machines.insert(&machine);
     brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
-    machine.uuid = 0x7a511000 + i;
+    machine.uuid = relocate && i == 0 ? local.uuid : 0x7a511000 + i;
     machine.slug.assign("resource-authority"_ctv);
+    if (relocate)
+    {
+      machine.lifetime = MachineLifetime::owned;
+      machine.hardware.cpu.architecture = base.architecture;
+      machine.rackUUID = racks[i].uuid;
+      if (!i) machine.slug.assign("constrained-member"_ctv);
+    }
     machine.private4 = 0x0a7a5100 + i;
     machine.state = MachineState::healthy;
     machine.runtimeReady = true;
     machine.fragment = 100 + i;
+    if (relocate)
+    {
+      machine.reportedFragment = machine.fragment;
+      machine.reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+    }
     machine.totalLogicalCores = machine.ownedLogicalCores = 8;
     machine.totalMemoryMB = machine.ownedMemoryMB = 16'384;
     machine.totalStorageMB = machine.ownedStorageMB = 65'536;
@@ -166,11 +394,13 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
     MachineConfig config = {};
     config.slug = machine.slug;
     config.nLogicalCores = 8;
-    config.nMemoryMB = 16'384;
+    config.nMemoryMB = relocate && !i ? 640 : 16'384;
     config.nStorageMB = 65'536;
     brain.brainConfig.configBySlug.insert_or_assign(config.slug, config);
 
-    ContainerView& container = containers[i];
+    if (i == 3) continue;
+    if (relocate && i == 0) moving = new ContainerView();
+    ContainerView& container = relocate && i == 0 ? *moving : containers[i];
     container.uuid = 0x7a512000 + i;
     container.deploymentID = deployment.plan.config.deploymentID();
     container.applicationID = deployment.plan.config.applicationID;
@@ -194,13 +424,40 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
     container.explicitStatefulTopology.sourceEpoch = 7;
     container.explicitStatefulTopology.targetEpoch = 7;
     container.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::serve;
-    if (i == 0) container.advertisements.emplace(container.explicitStatefulMeshRoles.client,
+    if (relocate)
+    {
+      deployment.countPerMachine[&machine]++;
+      deployment.countPerRack[machine.rack]++;
+      deployment.racksByShardGroup[0].insert(machine.rack);
+      container.advertisements.emplace(container.explicitStatefulMeshRoles.seeding,
+          Advertisement(container.explicitStatefulMeshRoles.seeding, ContainerState::healthy,
+                        ContainerState::destroying, uint16_t(32000 + i)));
+    }
+    if (relocate || i == 0) container.advertisements.emplace(container.explicitStatefulMeshRoles.client,
         Advertisement(container.explicitStatefulMeshRoles.client, ContainerState::healthy,
                       ContainerState::destroying, uint16_t(31000 + i)));
     brain.containers.insert_or_assign(container.uuid, &container);
     machine.upsertContainerIndexEntry(container.deploymentID, &container);
     deployment.containers.insert(&container);
     deployment.containersByShardGroup.insert(0, &container);
+  }
+
+  if (relocate)
+  {
+    testSingleMemberRelocation(suite, brain, deployment, machines, moving);
+    thisBrain = &brain;
+    for (auto *member : deployment.containers)
+    {
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      if (member != &containers[1] && member != &containers[2]) delete member;
+    }
+    deployment.containers.clear();
+    brain.deployments.erase(base.deploymentID());
+    brain.deploymentsByApp.erase(applicationID);
+    thisBrain = previousBrain;
+    thisNeuron = previousNeuron;
+    return;
   }
 
   Whitehole verticalWhitehole = {};
@@ -349,27 +606,7 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   auto clearNeuronBuffers = [&]() -> void {
     for (auto& machine : machines) machine.neuron.wBuffer.clear();
   };
-  // This is Neuron's authenticated resource receipt, not an inventory
-  // substitute.  Its resource fields are the base config values on the wire.
-  auto sendResourceReply = [&](uint32_t machineIndex, uint128_t uuid, uint16_t cores,
-                               uint32_t memoryMB, uint32_t storageMB, bool success,
-                               uint8_t observationVersion = 1) -> void {
-    String reply = {};
-    const uint32_t header = Message::appendHeader(reply, NeuronTopic::adjustContainerResources);
-    Message::append(reply, observationVersion);
-    Message::append(reply, uuid);
-    Message::append(reply, cores);
-    Message::append(reply, memoryMB);
-    Message::append(reply, storageMB);
-    Message::append(reply, success);
-    Message::finish(reply, header);
-    Message *message = reinterpret_cast<Message *>(reply.data());
-    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(
-                     message->topic, message->args, message->terminal()) == (observationVersion == 1),
-                 observationVersion == 1 ? "serving_resource_reply_validator_accepts_v1"
-                                         : "serving_resource_reply_validator_rejects_unknown_version");
-    brain.neuronHandler(&machines[machineIndex].neuron, message);
-  };
+  auto sendResourceReply = servingResourceReplySender(suite, brain, machines);
   auto sendMalformedResourceReply = [&](uint32_t machineIndex, uint128_t uuid) -> void {
     String reply = {};
     const uint32_t header = Message::appendHeader(reply, NeuronTopic::adjustContainerResources);

@@ -4547,8 +4547,16 @@ enum class StatefulWorkerTopologyUpgradePhase : uint8_t {
   reserved3,
   reserved4,
   reserved5,
-  memberSeedBootstrap
+  memberSeedBootstrap,
+  relocatingMember,
+  retiringMember
 };
+
+static inline bool prodigyMemberRelocationPhase(StatefulWorkerTopologyUpgradePhase phase)
+{
+  return phase == StatefulWorkerTopologyUpgradePhase::relocatingMember ||
+         phase == StatefulWorkerTopologyUpgradePhase::retiringMember;
+}
 
 // Binding of a local member seed bootstrap. Source and target clusters are
 // always the local cluster; a binding naming another cluster was the retired
@@ -4582,6 +4590,11 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrap& v)
 
 static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 21;
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
+static constexpr uint64_t ProdigyMemberRelocationCapability = uint64_t(1) << 27;
+// The single-holder branch independently advertises Truth seed bootstrap at
+// bit 26. Mixed builds must never count that receipt as relocation support.
+static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
+    ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability)) == 0);
 
 class StatefulTopology {
 public:
@@ -4846,12 +4859,19 @@ public:
   // A member repair reserves one fresh UUID before the scheduler can launch it.
   // Its binding names the authenticated quarantined incarnation in qualificationRunUUID.
   uint128_t replacementContainerUUID = 0;
+  // A constructive move reserves one destination before admitting its launch.
+  // Source and destination stay bound across leadership changes.
+  uint128_t relocationSourceUUID = 0;
+  uint128_t relocationMachineUUID = 0;
 
   bool operator==(const ProdigyStatefulServingAuthority& other) const
   {
     if (deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
         revision != other.revision || phase != other.phase || sourceEpoch != other.sourceEpoch || targetEpoch != other.targetEpoch ||
         allMasters != other.allMasters || !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
+        (prodigyMemberRelocationPhase(phase) &&
+         (relocationSourceUUID != other.relocationSourceUUID || relocationMachineUUID != other.relocationMachineUUID ||
+          replacementContainerUUID != other.replacementContainerUUID)) ||
         (phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
          (replacementContainerUUID != other.replacementContainerUUID || !(allMastersSeedBootstrap == other.allMastersSeedBootstrap))) ||
         members.size() != other.members.size()) return false;
@@ -4879,6 +4899,12 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
     }
+  if (prodigyMemberRelocationPhase(authority.phase))
+  {
+    serializer.value16b(authority.relocationSourceUUID);
+    serializer.value16b(authority.replacementContainerUUID);
+    serializer.value16b(authority.relocationMachineUUID);
+  }
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);
     serializer.value16b(authority.replacementContainerUUID);

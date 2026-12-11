@@ -49817,6 +49817,8 @@ int main(void)
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Truth::applicationID, true);
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false);
+    testStatefulServingResourceAdjustment(suite, MeshRegistry::Hot::applicationID, false, true);
+    std::fprintf(stderr, "stateful_serving_authority passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (getenv("PRODIGY_TEST_CONTAINER_RETIREMENT_ONLY") != nullptr)

@@ -4636,6 +4636,10 @@ public:
 
     if (container->isStateful)
     {
+      if (const auto *move = thisBrain ? thisBrain->memberRelocation(container->deploymentID) : nullptr)
+      {
+        if (container->uuid == move->replacementContainerUUID) return move->targetConfig;
+      }
       return statefulPlacementConfig(container->explicitStatefulTopology.topologyEpoch);
     }
 
@@ -5331,7 +5335,8 @@ public:
       if (live != containers.end() && ((*live)->machine == nullptr ||
           (*live)->machine->uuid != member.machineUUID || (*live)->shardGroup != member.shardGroup)) return false;
     }
-    const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+    const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap ||
+                              prodigyMemberRelocationPhase(authority.phase);
     const bool phaseChanged = !memberRepair && statefulWorkerTopologyUpgradePhase != authority.phase;
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
     {
@@ -5445,7 +5450,8 @@ public:
                                            const Vector<BrainReplicatedContainerRuntimeState>& states)
   {
     if (thisBrain == nullptr || !thisBrain->canControlNeurons() ||
-        authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
+        (authority.phase != StatefulWorkerTopologyUpgradePhase::none &&
+         authority.phase != StatefulWorkerTopologyUpgradePhase::retiringMember) ||
         authority.deploymentID != plan.config.deploymentID()) return;
     struct Target {
       ContainerView *container = nullptr;
@@ -5459,7 +5465,8 @@ public:
     Vector<Machine *> affected;
     for (const auto& desired : states)
     {
-      if (desired.plan.config.deploymentID() != authority.deploymentID) continue;
+      if (desired.plan.config.deploymentID() != authority.deploymentID ||
+          desired.plan.uuid == authority.relocationSourceUUID) continue;
       auto live = std::find_if(containers.begin(), containers.end(), [&](ContainerView *container) {
         return container != nullptr && container->uuid == desired.plan.uuid;
       });
@@ -5485,7 +5492,8 @@ public:
     if (!thisBrain->refreshStatefulServingMachineCapacity(affected)) return;
     for (const Target& target : targets)
     {
-      expectVerticalResizeObservation(target.container);
+      if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
+        expectVerticalResizeObservation(target.container);
       queueSend(target.container->machine, NeuronTopic::adjustContainerResources,
                 target.container->uuid, target.cores, target.baseMemoryMB, target.baseStorageMB,
                 target.downscale, target.graceSeconds, uint8_t(1));
@@ -5513,8 +5521,16 @@ public:
       uint64_t operationID, uint32_t sourceEpoch, uint32_t targetEpoch, bool killAcked)
   {
     if (!killAcked) return true;
-    if (container == nullptr || container->machine == nullptr || !containers.contains(container) ||
-        statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::blueDraining ||
+    if (container == nullptr || container->machine == nullptr || !containers.contains(container)) return false;
+    const auto *move = thisBrain->memberRelocation(container->deploymentID);
+    if (move)
+    {
+      if (move->phase != StatefulWorkerTopologyUpgradePhase::retiringMember ||
+          move->operationID != operationID || move->sourceEpoch != sourceEpoch || move->targetEpoch != targetEpoch ||
+          move->relocationSourceUUID != container->uuid) return false;
+      container->statefulRetirementReplacementUUID = move->replacementContainerUUID;
+    }
+    else if (statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::blueDraining ||
         statefulWorkerTopologyUpgradeOperationID != operationID ||
         statefulWorkerTopologyUpgradeSourceEpoch != sourceEpoch || statefulWorkerTopologyUpgradeTargetEpoch != targetEpoch ||
         !statefulWorkerTopologyLockedShardGroups.contains(container->shardGroup) ||
@@ -7102,6 +7118,9 @@ private:
     // reissue autoscaling evaluation timer
     autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
     Ring::queueTimeout(&autoscaleTimer);
+    // The serving authority heartbeat owns a pending constructive move.
+    // Never open a second growth operation on a partially resized cohort.
+    if (plan.isStateful && thisBrain->memberRelocation(plan.config.deploymentID())) co_return;
 
     auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
         Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> void {
@@ -7569,6 +7588,7 @@ private:
           }
 
           bool hasHeadroom = true;
+          Machine *constrained = nullptr;
           for (const auto& [machine, count] : containersPerMachine)
           {
             if (machine == nullptr || count == 0)
@@ -7593,7 +7613,45 @@ private:
               refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
             if (!storageFits && requiredStorageMB > 0)
               refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
-            hasHeadroom = hasHeadroom && coresFit && memoryFits && storageFits;
+            if (!coresFit || !memoryFits || !storageFits)
+            {
+              // A single spare can relieve one constrained host. If the host
+              // carries several shards, all members left behind must fit.
+              const int64_t remain = count - 1;
+              const bool survivorsFit = (!sharedCPUs
+                      ? int64_t(std::max(0, deltaCores)) * remain <= machine->nLogicalCores_available
+                      : std::max<int64_t>(0, deltaSharedCPUMillis) * remain <= machine->sharedCPUMillis_available) &&
+                  int64_t(std::max(0, deltaMemoryMB)) * remain <= machine->memoryMB_available &&
+                  int64_t(std::max(0, deltaStorageMB)) * remain <= machine->storageMB_available;
+              constrained = hasHeadroom && survivorsFit ? machine : nullptr;
+              hasHeadroom = false;
+            }
+          }
+
+          if (constrained && plan.isStateful && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+              !deployingNewShardGroup && !statefulWorkerTopologyUpgradePending &&
+              !applicationRequiredWholeGPUs(plan.config) && !statefulDeferredScaleIntentPending())
+          {
+            ContainerView *source = nullptr;
+            Machine *destination = nullptr;
+            for (ContainerView *member : containers)
+            {
+              if (!member || member->machine != constrained || member->state != ContainerState::healthy ||
+                  !member->runtimeReady || member->plannedWork) continue;
+              for (Machine *candidate : thisBrain->machines)
+              {
+                if (!memberRelocationFits(member, candidate, nextConfig)) continue;
+                if (!destination || candidate->uuid < destination->uuid ||
+                    (candidate == destination && member->uuid < source->uuid))
+                {
+                  source = member;
+                  destination = candidate;
+                }
+              }
+            }
+            // A fit awaiting durable authority is not a capacity refusal.
+            if (destination && thisBrain->prepareMemberRelocation(this, source, destination, nextConfig))
+              co_return;
           }
 
           bool authorityPending = false;
@@ -12541,6 +12599,14 @@ public:
               }
             }
             setupContainerServices(container);
+            if (const auto *move = thisBrain->memberRelocation(container->deploymentID);
+                move && move->replacementContainerUUID == container->uuid)
+            {
+              // The listener must exist in the launch plan, but health alone
+              // cannot publish it before the replicated placement cutover.
+              auto client = container->advertisements.find(container->effectiveStatefulMeshRoles(plan).client);
+              if (client != container->advertisements.end()) client->second.startAt = ContainerState::none;
+            }
 
             ApplicationConfig containerConfig = resourceConfigForContainer(container);
             container->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(containerConfig));
@@ -15461,6 +15527,60 @@ public:
       if (!source || !sources.insert(source).second) return reject();
       replacements.emplace_back(source, reservation);
     }
+    return true;
+  }
+
+  bool memberRelocationFits(ContainerView *source, Machine *destination, const ApplicationConfig& target,
+                            bool reserved = false)
+  {
+    if (!source || !source->machine || !destination || source->machine == destination ||
+        !destination->rack || destination->lifetime == MachineLifetime::spot ||
+        !prodigyMachineReadyForScheduling(destination) || !thisBrain->machines.contains(destination) ||
+        !thisBrain->brainConfig.configBySlug.contains(destination->slug) ||
+        !thisBrain->statefulServingResourceObservationSupported(destination) ||
+        !canPlaceReplicaForShardGroupOnRack(source->shardGroup, destination->rack) ||
+        machineHostsLiveShardGroupMember(destination, source->shardGroup)) return false;
+    MachineResourcesDelta available;
+    if (reserved)
+    {
+      // Rebuilt capacity already includes the full destination and survivor
+      // debits. Credit only the reserved member for this placement check.
+      prodigyApplyPlannedMachineScalarDelta(available, target, -1);
+    }
+    else if (const auto it = countPerMachine.find(destination); it != countPerMachine.end())
+    {
+      // Members of other shards on the spare must also be resized. Never
+      // spend a prospective downscale until its observation has arrived.
+      prodigyApplyPlannedMachineScalarDelta(available, plan.config, -int64_t(it->second));
+      prodigyApplyPlannedMachineScalarDelta(available, target, it->second);
+      available.nLogicalCores = std::min(0, available.nLogicalCores);
+      available.sharedCPUMillis = std::min(0, available.sharedCPUMillis);
+      available.nMemoryMB = std::min(0, available.nMemoryMB);
+      available.nStorageMB = std::min(0, available.nStorageMB);
+    }
+    return nFitOnMachine(this, destination, 1, available, &target) == 1;
+  }
+
+  bool beginMemberRelocation(ContainerView *source, Machine *destination,
+                             const ProdigyStatefulServingAuthority& move)
+  {
+    if (!source || source->uuid != move.relocationSourceUUID || !destination ||
+        destination->uuid != move.relocationMachineUUID || !unlaunchedPlannerReservationsQuiescent() ||
+        !move.replacementContainerUUID || !containers.contains(source) ||
+        source->state != ContainerState::healthy || !source->runtimeReady || source->plannedWork) return false;
+    if (!memberRelocationFits(source, destination, move.targetConfig, true)) return false;
+    auto *container = constructOnMachine(destination, ApplicationLifetime::base, {}, {}, move.replacementContainerUUID);
+    if (!container) return false;
+    container->shardGroup = source->shardGroup;
+    container->explicitStatefulTopology = source->effectiveStatefulTopology(plan);
+    containersByShardGroup.insert(container->shardGroup, container);
+    ++nDeployedBase;
+    ++countPerMachine[destination];
+    ++countPerRack[destination->rack];
+    racksByShardGroup[container->shardGroup].insert(destination->rack);
+    // Use the established constructive launch. Genesis cannot prove a seed.
+    toSchedule.push_back(planStatefulConstruction(destination, container, DataStrategy::seeding));
+    schedule(nullptr);
     return true;
   }
 
