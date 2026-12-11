@@ -18818,6 +18818,12 @@ public:
       return reject("recovered orphan lease reconciliation is not durable");
     }
     if (!reconcileContainerRetirements()) return reject("container retirement reconciliation is incomplete");
+    const int64_t recoveredAtMs = Time::now<TimeResolution::ms>();
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment != nullptr) deployment->confirmRecoveredScalerResources(recoveredAtMs);
+    }
     recoveringPersistedNeuronInventory = false;
     persistedInventoryConfirmedAbsentContainers.clear();
     return true;
@@ -28420,6 +28426,7 @@ public:
         deployment->restorePersistedDeferredStatefulScaleIntent();
         deployments.insert_or_assign(plan.config.deploymentID(), deployment);
       }
+      deployment->recoverScalerEvaluationTime(Time::now<TimeResolution::ms>());
       if (plan.config.type != ApplicationType::task)
       {
         recoveredApplicationIDs.insert(plan.config.applicationID);
@@ -54012,6 +54019,8 @@ public:
             }
 
             ApplicationDeployment *deployment = deploymentIt->second;
+            deployment->observeVerticalResize(container, observedCores, observedMemoryMB, observedStorageMB,
+                                              Time::now<TimeResolution::ms>());
             container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
             deployment->traceStatefulClientDeclaration("neuron-upload-apply", container);
 
@@ -54579,12 +54588,23 @@ public:
           auto live = containers.find(uuid);
           if (live == containers.end() || live->second == nullptr || live->second->machine != neuron->machine) break;
           ContainerView *container = live->second;
+          auto deployment = deployments.find(container->deploymentID);
           auto authority = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
               masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
                 return value.deploymentID == container->deploymentID && value.phase == StatefulWorkerTopologyUpgradePhase::none;
               });
-          if (authority == masterAuthorityRuntimeState.statefulServingAuthorities.end() ||
-              !std::any_of(authority->members.begin(), authority->members.end(), [&](const auto& member) {
+          if (authority == masterAuthorityRuntimeState.statefulServingAuthorities.end())
+          {
+            if (applied && deployment != deployments.end() && deployment->second != nullptr)
+            {
+              const uint32_t filesystemMB = deployment->second->plan.config.filesystemMB;
+              if (storageMB <= UINT32_MAX - filesystemMB)
+                deployment->second->observeVerticalResize(container, cores, memoryMB, storageMB + filesystemMB,
+                                                          Time::now<TimeResolution::ms>());
+            }
+            break;
+          }
+          if (!std::any_of(authority->members.begin(), authority->members.end(), [&](const auto& member) {
                 return member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
               }) || storageMB > UINT32_MAX - authority->targetConfig.filesystemMB) break;
           // An old successful reply cannot complete a newer desired revision.
@@ -54593,6 +54613,9 @@ public:
           container->runtime_nLogicalCores = cores;
           container->runtime_memoryMB = memoryMB;
           container->runtime_storageMB = storageMB + authority->targetConfig.filesystemMB;
+          if (applied && deployment != deployments.end() && deployment->second != nullptr)
+            deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
+                                                      Time::now<TimeResolution::ms>());
           (void)refreshStatefulServingMachineCapacity({neuron->machine});
           // No immediate resend from a failure reply. The existing heartbeat
           // restore retries a still-unobserved target, without a second journal.

@@ -170,7 +170,8 @@ int main(void)
   brainIdentity.install(mothership);
   const std::string memoryScalerField =
       R"("verticalScalers": [{"name": "ScalingDimension::memory", "resource": "ScalingDimension::memory", )"
-      R"("percentile": 90.0, "lookbackSeconds": 300, "threshold": 80.0, "direction": "upscale", "increment": 256}],)";
+      R"("percentile": 90.0, "lookbackSeconds": 300, "minEvaluationIntervalSeconds": 120, )"
+      R"("threshold": 80.0, "direction": "upscale", "increment": 256}],)";
   for (const NametagDatabasePlanFixture& fixture : fixtures)
   {
     // The checked-in plan is fixture-verbatim.  Mothership requires every
@@ -619,7 +620,8 @@ int main(void)
 
     const std::string cpuScalerField =
         R"("horizontalScalers": [{"name": "runtime.container.cpu_util_pct", "percentile": 95.0, )"
-        R"("lookbackSeconds": 60, "threshold": 80.0, "direction": "upscale", "lifetime": "ApplicationLifetime::base"}],)";
+        R"("lookbackSeconds": 60, "minEvaluationIntervalSeconds": 120, )"
+        R"("threshold": 80.0, "direction": "upscale", "lifetime": "ApplicationLifetime::base"}],)";
     auto withScalers = [&](const std::string& scalerFields) {
       std::string input = json;
       replaceOnce(input, "\"advertisements\":", scalerFields + "\n  \"advertisements\":");
@@ -634,6 +636,32 @@ int main(void)
                      horizontal.verticalScalers.empty(), "stateless_plan_accepts_horizontal_scalers_alone");
     suite.expect(verticalParsed && !vertical.isStateful && vertical.verticalScalers.size() == 1 &&
                      vertical.horizontalScalers.empty(), "stateless_plan_accepts_vertical_scalers_alone");
+
+    const std::string intervalField = "\"minEvaluationIntervalSeconds\": 120, ";
+    for (const std::string *source : {&cpuScalerField, &memoryScalerField})
+    {
+      for (const char *invalid : {"", "0", "-1", "1.5", "\"120\"", "4294967296"})
+      {
+        std::string fields = *source;
+        const std::string replaced = *invalid ? std::string("\"minEvaluationIntervalSeconds\": ") + invalid + ", " : "";
+        replaceOnce(fields, intervalField, replaced);
+        DeploymentPlan rejected = {};
+        const uint32_t requestsBefore = brainIdentity.reserveRequests;
+        const uint32_t versionsBefore = brainIdentity.versionRequests;
+        suite.expect(!mothership.unitTestPrepareDeploymentPlan("local", withScalers(fields).c_str(), rejected, failure) &&
+                         brainIdentity.reserveRequests == requestsBefore && brainIdentity.versionRequests == versionsBefore,
+                     "new_scaler_rules_require_a_positive_uint32_evaluation_interval");
+      }
+    }
+
+    std::string customFields = cpuScalerField;
+    replaceOnce(customFields, intervalField, "\"minEvaluationIntervalSeconds\": 240, ");
+    DeploymentPlan custom = {};
+    suite.expect(mothership.unitTestPrepareDeploymentPlan("local", withScalers(customFields).c_str(), custom, failure) &&
+                     custom.horizontalScalers.size() == 1 && custom.horizontalScalers[0].minEvaluationIntervalSeconds == 240 &&
+                     verticalParsed && vertical.verticalScalers.size() == 1 &&
+                     vertical.verticalScalers[0].minEvaluationIntervalSeconds == 120,
+                 "scaler_intervals_are_parsed_independently_of_the_lookback");
 
     const uint32_t applicationRequests = brainIdentity.reserveRequests;
     const uint32_t versionRequests = brainIdentity.versionRequests;

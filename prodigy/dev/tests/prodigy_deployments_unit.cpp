@@ -1700,6 +1700,7 @@ static void testInplacePairingOrder(TestSuite& suite)
 
 struct ProdigyDeploymentTargetTestAccess {
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
+  static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
   static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
   {
@@ -3835,9 +3836,112 @@ static void checkStatefulCombinedScalerAuthorityRecovery(
                "combined_authority_replays_topology_first_without_stale_shard_growth");
 }
 
+// The fixed-width fields used by the pre-retirement Scaler serializer.
+struct LegacyScalerRecord {
+  String name;
+  double percentile = 90.;
+  uint32_t lookbackSeconds = 300;
+  double threshold = 80.;
+  uint8_t direction = 0;
+  uint32_t minValue = 512;
+  uint32_t maxValue = 1024;
+};
+
+template <typename S>
+static void serialize(S&& serializer, LegacyScalerRecord& scaler)
+{
+  serializer.text1b(scaler.name, UINT32_MAX);
+  serializer.value8b(scaler.percentile);
+  serializer.value4b(scaler.lookbackSeconds);
+  serializer.value8b(scaler.threshold);
+  serializer.value1b(scaler.direction);
+  serializer.value4b(scaler.minValue);
+  serializer.value4b(scaler.maxValue);
+}
+
+static void testScalerEvaluationIntervalWire(TestSuite& suite)
+{
+  for (const auto direction : {Scaler::Direction::upscale, Scaler::Direction::downscale})
+  {
+    LegacyScalerRecord original;
+    original.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+    original.direction = uint8_t(direction);
+    String legacyBytes;
+    Scaler current = {};
+    suite.expect(BitseryEngine::serialize(legacyBytes, original) && BitseryEngine::deserializeSafe(legacyBytes, current) &&
+                     current.name == original.name && current.direction == direction && current.minEvaluationIntervalSeconds == 120,
+                 "g5_pre_retirement_nonzero_bounds_decode_as_default_interval");
+
+    original.minValue = original.maxValue = 0;
+    String retiredBytes, defaultBytes;
+    suite.expect(BitseryEngine::serialize(retiredBytes, original) && BitseryEngine::serialize(defaultBytes, current) &&
+                     defaultBytes == retiredBytes,
+                 "g5_default_interval_preserves_prior_direction_and_zero_retired_words");
+
+    current.minEvaluationIntervalSeconds = 240;
+    String customBytes;
+    Scaler roundTrip = {};
+    LegacyScalerRecord priorReader;
+    suite.expect(BitseryEngine::serialize(customBytes, current) && BitseryEngine::deserializeSafe(customBytes, roundTrip) &&
+                     roundTrip.name == original.name && roundTrip.direction == direction && roundTrip.minEvaluationIntervalSeconds == 240 &&
+                     BitseryEngine::deserializeSafe(customBytes, priorReader) && priorReader.name == original.name &&
+                     priorReader.direction != uint8_t(Scaler::Direction::upscale) &&
+                     priorReader.direction != uint8_t(Scaler::Direction::downscale),
+                 "g5_tagged_round_trip_keeps_the_metric_and_the_prior_controller_abstains");
+
+    // The post-retirement writer emitted zero for both retired words even
+    // when the reader had received different bytes.
+    priorReader.minValue = priorReader.maxValue = 0;
+    String oldRewrite, guardedRewrite;
+    Scaler guarded = {};
+    suite.expect(BitseryEngine::serialize(oldRewrite, priorReader) && BitseryEngine::deserializeSafe(oldRewrite, guarded) &&
+                     guarded.name == original.name && guarded.direction == direction && guarded.minEvaluationIntervalSeconds == 0 &&
+                     BitseryEngine::serialize(guardedRewrite, guarded) && guardedRewrite == oldRewrite,
+                 "g5_lost_custom_interval_fails_closed_without_losing_the_tag");
+  }
+}
+
+static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.stateful.neverShard = true;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  const int64_t now = Time::now<TimeResolution::ms>();
+  for (const auto& [name, seconds] : {std::pair{ProdigyMetrics::runtimeContainerCpuUtilPctName, 60u},
+                                      std::pair{ProdigyMetrics::runtimeContainerStorageUtilPctName, 120u}})
+  {
+    HorizontalScaler rule = {};
+    rule.name.assign(name);
+    rule.lookbackSeconds = 300;
+    rule.minEvaluationIntervalSeconds = seconds;
+    rule.percentile = 90.;
+    rule.threshold = 80.;
+    rule.lifetime = ApplicationLifetime::base;
+    deployment.plan.horizontalScalers.push_back(rule);
+    brain.metrics.record(deploymentID, 17, ProdigyMetrics::metricKeyForName(rule.name), now, 70.);
+  }
+  auto evaluate = [&](int64_t milliseconds) -> size_t {
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now + milliseconds);
+    return ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment).size();
+  };
+  suite.expect(evaluate(0) == 2 && evaluate(59'999) == 0 && evaluate(60'000) == 1 &&
+                   evaluate(120'000) == 2 && deployment.nShardGroups == 1,
+               "g5_horizontal_rules_keep_independent_intervals_and_check_the_equal_boundary");
+  ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
+  thisBrain = savedBrain;
+}
+
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
+  enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow };
   struct Scenario {
     const char *name;
     bool storageMetric;
@@ -3851,15 +3955,18 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     uint32_t authorityCalls;
     double verticalThreshold = 5000.;
     bool checkAuthorityRecovery = false;
+    FreshnessCheck freshnessCheck = FreshnessCheck::none;
   };
   const Scenario scenarios[] = {
     {"combined_storage_grows_independently_of_latency", true, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
     {"combined_topology_deferral_takes_precedence_over_storage", true, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0, 5000., true},
     {"combined_topology_deferral_is_not_same_metric_refusal", false, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
     {"combined_pending_authority_is_not_same_metric_refusal", false, 14, ScalingDimension::memory, 128, Admission::pending, 1, 512, 0, 1},
-    {"combined_accepted_vertical_step_takes_precedence", true, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
+    {"combined_accepted_vertical_step_takes_precedence", true, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staleHistogram},
     {"combined_confirmed_capacity_refusal_allows_same_metric_growth", false, 14, ScalingDimension::memory, 9000, Admission::ready, 2, 512, 0, 0},
     {"combined_same_metric_growth_requires_a_fired_vertical_step", false, 14, ScalingDimension::memory, 9000, Admission::ready, 1, 512, 0, 0, 20000.},
+    {"combined_truth_memory_fixture_admits_first_high_reading", true, 2, ScalingDimension::memory, 256, Admission::ready, 1, 768, 0, 1, 80., false, FreshnessCheck::freshMemoryHigh},
+    {"combined_pulse_memory_fixture_admits_first_high_reading", true, 2, ScalingDimension::memory, 256, Admission::ready, 1, 768, 0, 1, 80., false, FreshnessCheck::freshMemoryLow},
   };
 
   for (const Scenario& scenario : scenarios)
@@ -3906,6 +4013,9 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       member.lifetime = ApplicationLifetime::base;
       member.state = ContainerState::healthy;
       member.runtimeReady = true;
+      member.runtime_nLogicalCores = uint16_t(deployment.plan.config.nLogicalCores);
+      member.runtime_memoryMB = deployment.plan.config.totalMemoryMB();
+      member.runtime_storageMB = deployment.plan.config.totalStorageMB();
       member.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, member.applicationID, 0);
       deployment.containers.insert(&member);
       deployment.containersByShardGroup.insert(0, &member);
@@ -3926,10 +4036,14 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     horizontal.lifetime = ApplicationLifetime::base;
     deployment.plan.horizontalScalers.push_back(horizontal);
 
+    const bool checkFreshness = scenario.freshnessCheck != FreshnessCheck::none;
+    const bool productionMemoryRule = scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh ||
+                                      scenario.freshnessCheck == FreshnessCheck::freshMemoryLow;
     VerticalScaler vertical = {};
-    vertical.name.assign(ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
-    vertical.percentile = 95.;
-    vertical.lookbackSeconds = 60;
+    vertical.name.assign(productionMemoryRule ? ProdigyMetrics::runtimeContainerMemoryUtilPctName
+                                              : ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+    vertical.percentile = productionMemoryRule ? 90. : 95.;
+    vertical.lookbackSeconds = checkFreshness ? 300 : 60;
     vertical.threshold = scenario.verticalThreshold;
     vertical.direction = Scaler::Direction::upscale;
     vertical.resource = scenario.resource;
@@ -3941,12 +4055,21 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     const std::string bucket = std::to_string(scenario.latencyBucket);
     latencyMetric.append(bucket.data(), bucket.size());
     const int64_t now = Time::now<TimeResolution::ms>();
-    brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::metricKeyForName(latencyMetric), now, 100.);
+    const uint64_t verticalSampleKey = productionMemoryRule ? ProdigyMetrics::runtimeContainerMemoryUtilPctKey()
+                                                            : ProdigyMetrics::metricKeyForName(latencyMetric);
+    if (checkFreshness)
+    {
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now - 1);
+      suite.expect(deployment.plan.config.memoryMB == 512 && brain.servingResourceCalls == 0,
+                   "g5_empty_window_does_not_consider_a_rule");
+    }
+    brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, now, 100.);
     brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now, .95);
 
     TimeoutPacket autoscale = {};
     autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&autoscale);
+    if (checkFreshness) ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+    else deployment.dispatchTimeout(&autoscale);
     suite.expect(ready && deployment.nShardGroups == scenario.groups && deployment.nTargetBase == 3 * scenario.groups &&
                      deployment.deployingNewShardGroup == (scenario.groups == 2) &&
                      deployment.plan.config.memoryMB == scenario.memoryMB && deployment.plan.config.nLogicalCores == 2 &&
@@ -3954,12 +4077,70 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                      brain.servingResourceCalls == scenario.authorityCalls,
                  scenario.name);
 
+    if (checkFreshness)
+    {
+      const uint32_t firstMemory = deployment.plan.config.memoryMB;
+      const int64_t effectiveAt = now + 200'000;
+      const int64_t nextEligibleAt = effectiveAt + int64_t(vertical.minEvaluationIntervalSeconds) * 1000;
+      auto observe = [&](ContainerView& member, uint32_t observedMemory, int64_t stamp) {
+        deployment.observeVerticalResize(&member, uint16_t(deployment.plan.config.nLogicalCores),
+            observedMemory, deployment.plan.config.totalStorageMB(), stamp);
+      };
+      observe(members[0], firstMemory, now + 10);
+      observe(members[1], firstMemory, now + 20);
+      observe(members[2], 512, now + 30);
+      const int64_t staleTick = now + 180'001;
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, staleTick);
+      suite.expect(deployment.plan.config.memoryMB == firstMemory && brain.servingResourceCalls == 1,
+                   "g5_delayed_last_resource_observation_blocks_another_step");
+      // Simulate a report produced on the previous allocation, just before
+      // the final actual resource observation from the existing owner.
+      brain.metrics.record(deploymentID, members[2].uuid, verticalSampleKey, effectiveAt - 1, 100.);
+      observe(members[2], firstMemory, effectiveAt);
+
+      int64_t newSampleAt = 0;
+      uint32_t newSample = 0;
+      if (productionMemoryRule)
+      {
+        newSampleAt = nextEligibleAt - 1;
+        newSample = scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh ? 81 : 70;
+        brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, newSampleAt, newSample);
+        if (scenario.freshnessCheck == FreshnessCheck::freshMemoryLow)
+          brain.metrics.record(deploymentID, members[2].uuid, verticalSampleKey, effectiveAt - 1, 100.);
+      }
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, nextEligibleAt - 1);
+      suite.expect(deployment.plan.config.memoryMB == firstMemory && brain.servingResourceCalls == 1,
+                   "g5_minimum_interval_is_measured_from_effect_not_dispatch");
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, nextEligibleAt);
+      const bool highBreach = scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh;
+      suite.expect(deployment.plan.config.memoryMB == firstMemory + (highBreach ? vertical.increment : 0) &&
+                       brain.servingResourceCalls == (highBreach ? 2 : 1),
+                   productionMemoryRule ? "g5_fresh_memory_threshold_is_evaluated_at_the_equal_boundary"
+                                        : "g5_prior_histogram_bucket_is_excluded_from_the_resized_window");
+      if (!productionMemoryRule)
+      {
+        newSampleAt = nextEligibleAt + 1;
+        newSample = 100;
+        brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, newSampleAt, newSample);
+        ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, newSampleAt);
+        suite.expect(deployment.plan.config.memoryMB == firstMemory + vertical.increment && brain.servingResourceCalls == 2,
+                     "g5_first_fresh_histogram_after_a_stale_only_tick_can_resize");
+      }
+      std::printf("G5 metric=%s p%.0f threshold=%.0f %s initialSampleMs=%lld staleTickMs=%lld "
+                  "effectiveMs=%lld eligibleMs=%lld newSampleMs=%lld newSample=%u %s memoryMB=%u calls=%u\n",
+                  vertical.name.c_str(), vertical.percentile, vertical.threshold, productionMemoryRule ? "percent" : "us",
+                  (long long)now, (long long)staleTick, (long long)effectiveAt, (long long)nextEligibleAt,
+                  (long long)newSampleAt, newSample, productionMemoryRule ? "percent" : "bucket14_count",
+                  deployment.plan.config.memoryMB, unsigned(brain.servingResourceCalls));
+    }
+
     if (scenario.checkAuthorityRecovery)
     {
       checkStatefulCombinedScalerAuthorityRecovery(suite, deployment.plan, brain);
     }
 
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
     Vector<ContainerView *> created;
     for (ContainerView *member : deployment.containers)
       if (member->shardGroup != 0) created.push_back(member);
@@ -9555,6 +9736,8 @@ int main(void)
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
   if (selector == nullptr || std::strcmp(selector, "stateful-combined-scalers") == 0)
   {
+    testScalerEvaluationIntervalWire(suite);
+    testHorizontalScalerEvaluationIntervals(suite);
     testStatefulCombinedScalerArbitration(suite);
     if (selector != nullptr)
     {

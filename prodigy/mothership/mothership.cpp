@@ -22640,6 +22640,15 @@ LOCAL_RUNTIME
     bool legacyAllMasters = false;
     debugLog("json_parsed");
 
+    auto readScalerEvaluationInterval = [](simdjson::dom::element interval, Scaler& scaler) {
+      uint64_t seconds = 0;
+      if (scaler.minEvaluationIntervalSeconds != 0 || interval.get(seconds) != simdjson::SUCCESS ||
+          seconds == 0 || seconds > UINT32_MAX)
+        return false;
+      scaler.minEvaluationIntervalSeconds = uint32_t(seconds);
+      return true;
+    };
+
     for (auto field : doc.get_object())
     {
       String key;
@@ -23139,6 +23148,7 @@ LOCAL_RUNTIME
           }
 
           HorizontalScaler& scaler = plan.horizontalScalers.emplace_back();
+          scaler.minEvaluationIntervalSeconds = 0;
           bool hasPercentile = false;
           bool hasDirection = false;
           bool hasLifetime = false;
@@ -23256,6 +23266,15 @@ LOCAL_RUNTIME
 
               scaler.lookbackSeconds = uint32_t(value);
             }
+            else if (key.equal("minEvaluationIntervalSeconds"_ctv))
+            {
+              if (!readScalerEvaluationInterval(item.value, scaler))
+              {
+                basics_log("horizontalScalers.minEvaluationIntervalSeconds requires one positive uint32 integer\n");
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+            }
             else if (key.equal("nIntervals"_ctv))
             {
               basics_log("horizontalScalers.nIntervals is not supported; use lookbackSeconds\n");
@@ -23353,6 +23372,13 @@ LOCAL_RUNTIME
       return false;
           }
 
+          if (scaler.minEvaluationIntervalSeconds == 0)
+          {
+            basics_log("config.horizontalScalers minEvaluationIntervalSeconds field of HorizontalScaler required\n");
+            deploymentFailure.assign("deployment request rejected"_ctv);
+            return false;
+          }
+
           if (scaler.threshold == 0)
           {
             basics_log("config.horizontalScalers threshold field of HorizontalScaler required\n");
@@ -23395,6 +23421,7 @@ LOCAL_RUNTIME
           }
 
           VerticalScaler& scaler = plan.verticalScalers.emplace_back();
+          scaler.minEvaluationIntervalSeconds = 0;
           bool hasPercentile = false;
           bool hasDirection = false;
           bool hasResource = false;
@@ -23512,6 +23539,15 @@ LOCAL_RUNTIME
 
               scaler.lookbackSeconds = uint32_t(value);
             }
+            else if (key.equal("minEvaluationIntervalSeconds"_ctv))
+            {
+              if (!readScalerEvaluationInterval(item.value, scaler))
+              {
+                basics_log("verticalScalers.minEvaluationIntervalSeconds requires one positive uint32 integer\n");
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+            }
             else if (key.equal("nIntervals"_ctv))
             {
               basics_log("verticalScalers.nIntervals is not supported; use lookbackSeconds\n");
@@ -23622,6 +23658,13 @@ LOCAL_RUNTIME
             basics_log("config.verticalScalers lookbackSeconds field of VerticalScaler required\n");
             deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
+          }
+
+          if (scaler.minEvaluationIntervalSeconds == 0)
+          {
+            basics_log("config.verticalScalers minEvaluationIntervalSeconds field of VerticalScaler required\n");
+            deploymentFailure.assign("deployment request rejected"_ctv);
+            return false;
           }
 
           if (scaler.threshold == 0)

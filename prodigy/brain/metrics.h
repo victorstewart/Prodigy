@@ -306,6 +306,9 @@ private:
   struct Block {
     std::array<int64_t, samplesPerBlock> timestamps = {};
     std::array<float, samplesPerBlock> values = {};
+    // Allocated only for blocks with out-of-order arrivals. The search and
+    // checkpoint cursors keep their existing sorted timestamp semantics.
+    std::vector<int64_t> sampleTimes;
   };
   std::vector<std::shared_ptr<Block>> blocks;
   uint32_t slotsMask = 0;
@@ -453,7 +456,8 @@ public:
           tailIndex(requestedTail), ringIncarnation(requestedIncarnation)
     {
       retained = sizeof(Frozen) + 128 + blocks.capacity() * sizeof(std::shared_ptr<const Block>);
-      for (const auto& block : blocks) if (block) retained += sizeof(Block) + 64;
+      for (const auto& block : blocks)
+        if (block) retained += sizeof(Block) + 64 + block->sampleTimes.capacity() * sizeof(int64_t);
     }
 
     size_t sampleCount(void) const { return size_t(tailIndex - headIndex); }
@@ -532,6 +536,7 @@ public:
 
   void push(int64_t sampleMs, float sampleValue)
   {
+    const int64_t measuredAtMs = sampleMs;
     if (sampleMs < newestMs)
     {
       sampleMs = newestMs;
@@ -551,8 +556,12 @@ public:
     }
 
     Block& block = writableBlock(tailIndex);
-    block.timestamps[tailIndex & (samplesPerBlock - 1)] = sampleMs;
-    block.values[tailIndex & (samplesPerBlock - 1)] = sampleValue;
+    const size_t slot = tailIndex & (samplesPerBlock - 1);
+    if (measuredAtMs != sampleMs && block.sampleTimes.empty())
+      block.sampleTimes.assign(block.timestamps.begin(), block.timestamps.end());
+    if (!block.sampleTimes.empty()) block.sampleTimes[slot] = measuredAtMs;
+    block.timestamps[slot] = sampleMs;
+    block.values[slot] = sampleValue;
     ++tailIndex;
   }
 
@@ -582,7 +591,7 @@ public:
     }
   }
 
-  void collectValuesSince(int64_t cutoffMs, Vector<float>& out) const
+  void collectValuesSince(int64_t cutoffMs, Vector<float>& out, bool useSampleTimes = false) const
   {
     out.clear();
     if (empty())
@@ -599,14 +608,26 @@ public:
     const uint64_t count = tailIndex - start;
     out.resize(size_t(count));
 
-    for (uint64_t copied = 0; copied < count;)
+    uint64_t copied = 0;
+    for (uint64_t scanned = 0; scanned < count;)
     {
-      const uint64_t index = start + copied;
+      const uint64_t index = start + scanned;
       const size_t offset = size_t(index & (samplesPerBlock - 1));
-      const size_t span = size_t(std::min<uint64_t>(count - copied, samplesPerBlock - offset));
-      metricsCopyFloat(blocks[blockSlot(index)]->values.data() + offset, out.data() + copied, span);
-      copied += span;
+      const size_t span = size_t(std::min<uint64_t>(count - scanned, samplesPerBlock - offset));
+      const Block& block = *blocks[blockSlot(index)];
+      if (useSampleTimes && !block.sampleTimes.empty())
+      {
+        for (size_t slot = offset; slot < offset + span; ++slot)
+          if (block.sampleTimes[slot] >= cutoffMs) out[copied++] = block.values[slot];
+      }
+      else
+      {
+        metricsCopyFloat(block.values.data() + offset, out.data() + copied, span);
+        copied += span;
+      }
+      scanned += span;
     }
+    if (copied != count) out.resize(copied);
   }
 
   template <typename Handler>
@@ -762,7 +783,8 @@ public:
   }
 
   // Collect values for percentile calculation over a lookback window
-  void collectValues(uint64_t dep, const uint128_t *uuidOpt, uint64_t key, int64_t nowMs, int64_t lookbackMs, bool fleetScope, Vector<float>& out) const
+  void collectValues(uint64_t dep, const uint128_t *uuidOpt, uint64_t key, int64_t nowMs, int64_t lookbackMs,
+                     bool fleetScope, Vector<float>& out, bool useSampleTimes = false) const
   {
     out.clear();
     if (lookbackMs <= 0)
@@ -777,7 +799,7 @@ public:
       {
         if (auto mit = dit->second.find(key); mit != dit->second.end())
         {
-          mit->second.collectValuesSince(cutoff, out);
+          mit->second.collectValuesSince(cutoff, out, useSampleTimes);
         }
       }
       return;
@@ -793,7 +815,7 @@ public:
       {
         if (auto mit = cit->second.find(key); mit != cit->second.end())
         {
-          mit->second.collectValuesSince(cutoff, out);
+          mit->second.collectValuesSince(cutoff, out, useSampleTimes);
         }
       }
     }

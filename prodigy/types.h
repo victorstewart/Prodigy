@@ -10785,9 +10785,12 @@ public:
     downscale = 1
   };
 
+  static constexpr uint32_t defaultMinEvaluationIntervalSeconds = 120;
+
   String name;
   double percentile = 0; // percentile in (0, 100]
   uint32_t lookbackSeconds;
+  uint32_t minEvaluationIntervalSeconds = defaultMinEvaluationIntervalSeconds;
   double threshold;
   Direction direction = Direction::upscale; // some applications (like databases) might not downscale ever
   // A scaler has no bounds: it grows while its metric says so until the
@@ -10973,13 +10976,38 @@ static void serialize(S&& serializer, Scaler& scaler)
   serializer.value8b(scaler.percentile);
   serializer.value4b(scaler.lookbackSeconds);
   serializer.value8b(scaler.threshold);
-  serializer.value1b(scaler.direction);
-  // The retired minValue/maxValue bytes keep persisted and peer plans
-  // byte-compatible.  They are written as zero and ignored on read.
-  uint32_t retiredBound = 0;
-  serializer.value4b(retiredBound);
-  retiredBound = 0;
-  serializer.value4b(retiredBound);
+  // Only 0 and 1 were valid directions. Old controllers abstain from an
+  // explicitly tagged rule; old minValue/maxValue bytes never opt in.
+  constexpr uint8_t hasEvaluationInterval = 0x80;
+  uint8_t direction = uint8_t(scaler.direction);
+  uint32_t interval = 0;
+  uint32_t reserved = 0;
+  using Serializer = std::remove_cvref_t<S>;
+  if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    if (scaler.minEvaluationIntervalSeconds != Scaler::defaultMinEvaluationIntervalSeconds)
+    {
+      direction |= hasEvaluationInterval;
+      interval = scaler.minEvaluationIntervalSeconds;
+    }
+  }
+  serializer.value1b(direction);
+  serializer.value4b(interval);
+  serializer.value4b(reserved);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    const bool tagged = (direction & hasEvaluationInterval) != 0;
+    direction &= ~hasEvaluationInterval;
+    if (direction > uint8_t(Scaler::Direction::downscale) || (tagged && reserved != 0))
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+    scaler.direction = Scaler::Direction(direction);
+    // A retired-word writer can preserve the tag while discarding the wait.
+    // Keep that rule disabled until an authority supplies its interval again.
+    scaler.minEvaluationIntervalSeconds = tagged ? interval : Scaler::defaultMinEvaluationIntervalSeconds;
+  }
 }
 
 class HorizontalScaler : public Scaler {

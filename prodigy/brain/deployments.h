@@ -5335,7 +5335,11 @@ public:
     const bool phaseChanged = !memberRepair && statefulWorkerTopologyUpgradePhase != authority.phase;
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
     {
+      const ApplicationConfig previous = plan.config;
       plan.config = authority.targetConfig;
+      const int64_t observedAtMs = statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining
+          ? statefulWorkerTopologyUpgradePhaseChangedAtMs : Time::now<TimeResolution::ms>();
+      awaitVerticalResizeObservation(previous, observedAtMs);
       updateVerticalAdjustmentForStatefulWorkerTopologyTarget(plan.config);
     }
     else if (phaseChanged)
@@ -5397,6 +5401,46 @@ public:
     return true;
   }
 
+  void observeVerticalResize(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t totalStorageMB,
+                             int64_t observedAtMs)
+  {
+    if (container == nullptr || !verticalResizeUnobservedMembers.contains(container->uuid) ||
+        cores != applicationSharedCPUCoreHint(plan.config) || memoryMB != plan.config.totalMemoryMB() ||
+        totalStorageMB != plan.config.totalStorageMB())
+      return;
+    verticalResizeUnobservedMembers.erase(container->uuid);
+    if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
+  }
+
+  void recoverScalerEvaluationTime(int64_t observedAtMs)
+  {
+    // The old leader's evaluation clocks are not durable. Require fresh
+    // vertical samples after takeover rather than replaying retained windows.
+    verticalLastEffectiveResizeMs = observedAtMs;
+    lastHorizontalScalerEvaluationsMs.clear();
+    lastVerticalScalerEvaluationsMs.clear();
+    for (size_t i = 0; i < plan.horizontalScalers.size(); ++i)
+      lastHorizontalScalerEvaluationsMs.emplace_back(observedAtMs);
+    for (size_t i = 0; i < plan.verticalScalers.size(); ++i)
+      lastVerticalScalerEvaluationsMs.emplace_back(observedAtMs);
+  }
+
+  void confirmRecoveredScalerResources(int64_t observedAtMs)
+  {
+    if (plan.verticalScalers.empty()) return;
+    for (const ContainerView *container : containers)
+    {
+      if (container != nullptr && container->machine != nullptr && container->state != ContainerState::destroyed)
+        expectVerticalResizeObservation(container);
+    }
+    if (verticalResizeUnobservedMembers.empty())
+    {
+      for (const VerticalScaler& scaler : plan.verticalScalers)
+        verticalResizeUnobservedResources |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
+      finishVerticalResizeObservation(observedAtMs);
+    }
+  }
+
   void applyStatefulServingResourceTargets(const ProdigyStatefulServingAuthority& authority,
                                            const Vector<BrainReplicatedContainerRuntimeState>& states)
   {
@@ -5441,6 +5485,7 @@ public:
     if (!thisBrain->refreshStatefulServingMachineCapacity(affected)) return;
     for (const Target& target : targets)
     {
+      expectVerticalResizeObservation(target.container);
       queueSend(target.container->machine, NeuronTopic::adjustContainerResources,
                 target.container->uuid, target.cores, target.baseMemoryMB, target.baseStorageMB,
                 target.downscale, target.graceSeconds, uint8_t(1));
@@ -6621,6 +6666,60 @@ private:
   }
 
   Vector<ScalerState> lastScalerStates;
+  Vector<int64_t> lastHorizontalScalerEvaluationsMs;
+  Vector<int64_t> lastVerticalScalerEvaluationsMs;
+  bytell_hash_set<uint128_t> verticalResizeUnobservedMembers;
+  uint64_t verticalResizeUnobservedResources = 0;
+  int64_t verticalLastEffectiveResizeMs = 0;
+
+  void finishVerticalResizeObservation(int64_t observedAtMs)
+  {
+    verticalLastEffectiveResizeMs = std::max(verticalLastEffectiveResizeMs, observedAtMs);
+    while (lastVerticalScalerEvaluationsMs.size() < plan.verticalScalers.size())
+      lastVerticalScalerEvaluationsMs.emplace_back(0);
+    for (size_t i = 0; i < plan.verticalScalers.size(); ++i)
+    {
+      if (verticalResizeUnobservedResources & ProdigyMetrics::maskForScalingDimension(plan.verticalScalers[i].resource))
+        lastVerticalScalerEvaluationsMs[i] = std::max(lastVerticalScalerEvaluationsMs[i], observedAtMs);
+    }
+    verticalResizeUnobservedResources = 0;
+  }
+
+  void expectVerticalResizeObservation(const ContainerView *container)
+  {
+    if (plan.verticalScalers.empty()) return;
+    uint64_t missing = 0;
+    if (container->runtime_nLogicalCores != applicationSharedCPUCoreHint(plan.config))
+      missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+    if (container->runtime_memoryMB != plan.config.totalMemoryMB())
+      missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
+    if (container->runtime_storageMB != plan.config.totalStorageMB())
+      missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
+    if (missing == 0) return;
+    verticalResizeUnobservedMembers.insert(container->uuid);
+    verticalResizeUnobservedResources |= missing;
+  }
+
+  void awaitVerticalResizeObservation(const ApplicationConfig& previous, int64_t observedAtMs)
+  {
+    if (plan.verticalScalers.empty()) return;
+    uint64_t changed = 0;
+    if (previous.nLogicalCores != plan.config.nLogicalCores)
+      changed |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+    if (previous.memoryMB != plan.config.memoryMB)
+      changed |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
+    if (previous.storageMB != plan.config.storageMB)
+      changed |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
+    if (changed == 0) return;
+    verticalResizeUnobservedResources |= changed;
+    verticalResizeUnobservedMembers.clear();
+    for (const ContainerView *container : containers)
+    {
+      if (container != nullptr && container->machine != nullptr && container->state != ContainerState::destroyed)
+        expectVerticalResizeObservation(container);
+    }
+    if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
+  }
 
   static bool autoscaleTraceEnabled(void)
   {
@@ -6646,13 +6745,12 @@ private:
   }
 
 
-  void loadStress(void)
+  void loadStress(int64_t queryTimeMs)
   {
     if (isDecommissioning())
     {
       co_return; // if we're decommissoning we obviously aren't going to spin up more instances due to load
     }
-    uint64_t queryTimeMs = Time::now<TimeResolution::ms>();
     thisBrain->trimContainerMetrics(queryTimeMs);
     lastScalerStates.clear();
     autoscaleTrace("autoscale tick deploymentID=%llu hScalers=%u vScalers=%u queryMs=%llu\n",
@@ -6785,9 +6883,10 @@ private:
 
     Vector<float> histogramSamplesScratch;
 
-    auto collectMetricSum = [&](uint64_t deploymentID, uint64_t metricKey, int64_t lookbackMs) -> uint64_t {
+    auto collectMetricSum = [&](uint64_t deploymentID, uint64_t metricKey, int64_t lookbackMs, bool useSampleTimes) -> uint64_t {
       histogramSamplesScratch.clear();
-      thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true, histogramSamplesScratch);
+      thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true,
+                                     histogramSamplesScratch, useSampleTimes);
 
       double sum = 0.0;
       for (const float sample : histogramSamplesScratch)
@@ -6841,10 +6940,16 @@ private:
     };
 
     // later we can add long term predictions if we want to, so that we can reserve excess reserved capacity ahead of time
-    auto evaluateScaler = [&](const Scaler& scaler, double& value) -> bool {
+    auto evaluateScaler = [&](const Scaler& scaler, int64_t effectiveResizeMs, double& value) -> bool {
       const uint64_t deploymentID = plan.config.deploymentID();
       const uint64_t metricKey = thisBrain->metricKeyFromName(scaler.name);
-      const int64_t lookbackMs = int64_t(scaler.lookbackSeconds) * 1000;
+      const int64_t configuredLookbackMs = int64_t(scaler.lookbackSeconds) * 1000;
+      const int64_t lookbackMs = effectiveResizeMs == 0 ? configuredLookbackMs
+          : std::min(configuredLookbackMs, queryTimeMs - effectiveResizeMs - 1);
+      const bool useSampleTimes = effectiveResizeMs != 0;
+      // A strict read must not reuse an ordinary fleet window with the same
+      // length. The negative key is separate from every configured lookback.
+      const int64_t windowKey = useSampleTimes ? -lookbackMs : lookbackMs;
 
       if (lookbackMs <= 0)
       {
@@ -6865,7 +6970,7 @@ private:
       if (ingressDimension != IngressLatencyDimension::none)
       {
         auto& byLookback = ingressHistogramByDimensionLookback[uint8_t(ingressDimension)];
-        auto ingressIt = byLookback.find(lookbackMs);
+        auto ingressIt = byLookback.find(windowKey);
         if (ingressIt == byLookback.end())
         {
           IngressHistogramWindow window;
@@ -6875,15 +6980,15 @@ private:
 
           for (uint32_t index = 0; index < 32; index++)
           {
-            const uint64_t bucketCount = collectMetricSum(deploymentID, fineKeys[index], lookbackMs);
+            const uint64_t bucketCount = collectMetricSum(deploymentID, fineKeys[index], lookbackMs, useSampleTimes);
             window.fineBuckets[index] = bucketCount;
             window.fineTotal += bucketCount;
           }
 
           window.hasSamples = (window.fineTotal > 0);
 
-          byLookback.insert_or_assign(lookbackMs, std::move(window));
-          ingressIt = byLookback.find(lookbackMs);
+          byLookback.insert_or_assign(windowKey, std::move(window));
+          ingressIt = byLookback.find(windowKey);
         }
 
         IngressHistogramWindow& window = ingressIt->second;
@@ -6918,7 +7023,7 @@ private:
       }
 
       auto& byLookback = percentileByMetricWindow[metricKey];
-      auto it = byLookback.find(lookbackMs);
+      auto it = byLookback.find(windowKey);
       if (it == byLookback.end())
       {
         PercentileWindow window;
@@ -6935,15 +7040,16 @@ private:
         }
 
         Vector<float> samples;
-        thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true, samples);
+        thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true,
+                                       samples, useSampleTimes);
         if (samples.size() > 0)
         {
           window.hasSamples = true;
           window.baseSamples = std::move(samples);
         }
 
-        byLookback.insert_or_assign(lookbackMs, std::move(window));
-        it = byLookback.find(lookbackMs);
+        byLookback.insert_or_assign(windowKey, std::move(window));
+        it = byLookback.find(windowKey);
       }
 
       PercentileWindow& window = it->second;
@@ -6997,12 +7103,18 @@ private:
     autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
     Ring::queueTimeout(&autoscaleTimer);
 
-    auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers, Consumer&& consumer) -> void {
+    auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
+        Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> void {
+      while (lastEvaluationsMs.size() < scalers.size()) lastEvaluationsMs.emplace_back(0);
       for (uint32_t i = 0; i < scalers.size(); i++)
       {
         const Scaler& scaler = scalers[i];
+        const int64_t intervalMs = int64_t(scaler.minEvaluationIntervalSeconds) * 1000;
+        if (intervalMs == 0 || (lastEvaluationsMs[i] > 0 && queryTimeMs - lastEvaluationsMs[i] < intervalMs))
+          continue;
+
         double value = 0;
-        bool hasValue = evaluateScaler(static_cast<const Scaler&>(scaler), value);
+        bool hasValue = evaluateScaler(static_cast<const Scaler&>(scaler), effectiveResizeMs, value);
 
         lastScalerStates.emplace_back(scaler.name, value, queryTimeMs);
 
@@ -7010,6 +7122,7 @@ private:
         {
           continue;
         }
+        lastEvaluationsMs[i] = queryTimeMs;
 
         if (scaler.threshold <= 0)
         {
@@ -7033,8 +7146,22 @@ private:
       }
     };
 
+    if (!verticalResizeUnobservedMembers.empty())
+    {
+      for (auto it = verticalResizeUnobservedMembers.begin(); it != verticalResizeUnobservedMembers.end();)
+      {
+        const uint128_t uuid = *it;
+        const bool stillLive = std::any_of(containers.begin(), containers.end(), [uuid](const ContainerView *container) {
+          return container != nullptr && container->uuid == uuid && container->state != ContainerState::destroyed;
+        });
+        if (stillLive) ++it;
+        else it = verticalResizeUnobservedMembers.erase(it);
+      }
+      if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(queryTimeMs);
+    }
     bool verticalOwnsTick = combinesStatefulScalers &&
-        (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || statefulDeferredScaleIntentPending());
+        (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || statefulDeferredScaleIntentPending() ||
+         !verticalResizeUnobservedMembers.empty());
     uint64_t refusedVerticalResources = 0;
     bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
 
@@ -7045,7 +7172,7 @@ private:
       bool surgeUp = false;
       bool surgeDown = false;
 
-      reapResponses(plan.horizontalScalers, [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
+      reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs, 0, [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
         if (scaleUp)
         {
           if (combinesStatefulScalers)
@@ -7203,13 +7330,14 @@ private:
       }
     };
 
-    if (evaluateVertical)
+    if (evaluateVertical && verticalResizeUnobservedMembers.empty())
     {
       int32_t cpuDiff = 0;
       int32_t memoryDiff = 0;
       int32_t storageDiff = 0;
 
-      reapResponses(plan.verticalScalers, [&](const VerticalScaler& scaler, bool scaleUp) -> void {
+      reapResponses(plan.verticalScalers, lastVerticalScalerEvaluationsMs, verticalLastEffectiveResizeMs,
+                    [&](const VerticalScaler& scaler, bool scaleUp) -> void {
         if (combinesStatefulScalers && scaleUp)
           firedVerticalResourcesByMetric[thisBrain->metricKeyFromName(scaler.name)] |=
               ProdigyMetrics::maskForScalingDimension(scaler.resource);
@@ -7510,7 +7638,9 @@ private:
               machine->storageMB_available -= int32_t(int64_t(deltaStorageMB) * int64_t(count));
             }
 
+            const ApplicationConfig previous = plan.config;
             plan.config = nextConfig;
+            awaitVerticalResizeObservation(previous, queryTimeMs);
             verticalAdjustment_nLogicalCores = nextAdjustment_nLogicalCores;
             verticalAdjustment_memoryMB = nextAdjustment_memoryMB;
             verticalAdjustment_storageMB = nextAdjustment_storageMB;
@@ -7533,14 +7663,15 @@ private:
               container->runtime_memoryMB = nextTotalMemoryMB;
               container->runtime_storageMB = nextTotalStorageMB;
 
-              queueSend(container->machine,
-                        NeuronTopic::adjustContainerResources,
-                        container->uuid,
-                        uint16_t(nextCores),
-                        uint32_t(nextMemoryMB),
-                        uint32_t(nextStorageMB),
-                        isDownscale,
-                        graceSeconds);
+              auto sendResources = [&](auto... observationVersion) {
+                queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid,
+                          uint16_t(nextCores), nextMemoryMB, nextStorageMB, isDownscale, graceSeconds,
+                          observationVersion...);
+              };
+              if (verticalResizeUnobservedMembers.contains(container->uuid) &&
+                  thisBrain->statefulServingResourceObservationSupported(container->machine))
+                sendResources(uint8_t(1));
+              else sendResources();
             }
 
             // Preserve the existing ordinary DeploymentPlan publication owner
@@ -10557,7 +10688,7 @@ public:
         }
       case DeploymentTimeoutFlags::autoscale:
         {
-          loadStress();
+          loadStress(Time::now<TimeResolution::ms>());
           break;
         }
       case DeploymentTimeoutFlags::statefulTopologyRollbackWindow:
