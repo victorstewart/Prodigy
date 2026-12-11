@@ -4,15 +4,17 @@ set -euo pipefail
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
 QUIC_PROBE_BIN="${3:-}"
+routable_upload="${4:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/prodigy_dev_discombobulator_artifact_helpers.sh"
 SCRIPT_SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 prodigy_dev_reexec_in_private_mount_namespace_once PRODIGY_DEV_QUIC_WORMHOLE_SMOKE_MOUNT_NS_READY bash "${SCRIPT_SELF}" "$@"
 
-if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" || -z "${QUIC_PROBE_BIN}" ]]
+if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" || -z "${QUIC_PROBE_BIN}" ||
+      ( -n "${routable_upload}" && "${routable_upload}" != "--routable-upload" ) || $# -gt 4 ]]
 then
-   echo "usage: $0 /path/to/prodigy /path/to/mothership /path/to/prodigy_quic_wormhole_probe_container"
+   echo "usage: $0 /path/to/prodigy /path/to/mothership /path/to/prodigy_quic_wormhole_probe_container [--routable-upload]"
    exit 2
 fi
 
@@ -42,6 +44,12 @@ PRODIGY_BIN="$(readlink -f "${PRODIGY_BIN}" 2>/dev/null || printf '%s' "${PRODIG
 MOTHERSHIP_BIN="$(readlink -f "${MOTHERSHIP_BIN}" 2>/dev/null || printf '%s' "${MOTHERSHIP_BIN}")"
 QUIC_PROBE_BIN="$(readlink -f "${QUIC_PROBE_BIN}" 2>/dev/null || printf '%s' "${QUIC_PROBE_BIN}")"
 target_arch="$(prodigy_dev_detect_target_arch)"
+machine_count=1
+if [[ -n "${routable_upload}" ]]
+then
+   "${SCRIPT_DIR}/prodigy_dev_test_cluster.sh" --check-boundary
+   machine_count=3
+fi
 
 tmpdir="$(mktemp -d)"
 # Mothership derives and owns the test workspace; read it back after createCluster.
@@ -63,9 +71,11 @@ archive_workspace=0
 
 cleanup()
 {
+   local status=$?
+   trap - EXIT
    set +e
 
-   if [[ "${archive_workspace}" -eq 1 && -d "${workspace_root}" ]]
+   if [[ -z "${routable_upload}" && "${archive_workspace}" -eq 1 && -d "${workspace_root}" ]]
    then
       rm -rf "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
       cp -a "${workspace_root}" "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
@@ -73,10 +83,20 @@ cleanup()
 
    if [[ "${cluster_created}" -eq 1 ]]
    then
-      env \
-         PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-         "${MOTHERSHIP_BIN}" removeCluster "${cluster_name}" \
-         >"${remove_log}" 2>&1 || true
+      if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+         "${MOTHERSHIP_BIN}" removeCluster "${cluster_name}" >"${remove_log}" 2>&1 ||
+         ! rg -q '^removeCluster success=1 ' "${remove_log}" || [[ -e "${manifest_path}" ]]
+      then
+         echo "FAIL: managed QUIC cluster removal did not complete" >&2
+         status=1
+      fi
+      if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+         "${MOTHERSHIP_BIN}" stop >"${tmpdir}/mothership-stop.log" 2>&1 ||
+         ! rg -q '^stop success=1 ' "${tmpdir}/mothership-stop.log"
+      then
+         echo "FAIL: managed QUIC Mothership daemon did not stop" >&2
+         status=1
+      fi
    fi
 
    if [[ "${keep_tmp}" -eq 1 ]]
@@ -85,8 +105,12 @@ cleanup()
    else
       rm -rf "${tmpdir}"
    fi
+   exit "${status}"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 
 application_id="$(prodigy_dev_harness_application_id)"
@@ -107,13 +131,18 @@ read -r -d '' CREATE_REQUEST <<EOF || true
     }
   ],
   "test": {
-    "machineCount": 1,
+    "machineCount": ${machine_count},
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": true
   }
 }
 EOF
 
+if [[ -n "${routable_upload}" ]]
+then
+   # Removal by owned name also covers interrupted createCluster.
+   cluster_created=1
+fi
 if ! env \
    PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
    "${MOTHERSHIP_BIN}" createCluster "${CREATE_REQUEST}" \
@@ -166,6 +195,33 @@ then
 fi
 
 register_request='{"name":"quic-test-ipv4","kind":"BGP","prefix":"198.18.0.1/32","usage":"wormholes","ingressScope":"singleMachine"}'
+if [[ -n "${routable_upload}" ]]
+then
+   expected_bundle="$(sha256sum "$(dirname "${PRODIGY_BIN}")/prodigy.${target_arch}.bundle.tar.zst" | cut -d ' ' -f 1)"
+   env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" clusterReport "${cluster_name}" >"${cluster_report_log}"
+   python3 - "${manifest_path}" "${cluster_report_log}" "${expected_bundle}" >"${tmpdir}/machine-identities.tsv" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+nodes = {node["ipv4"]: int(node["index"]) for node in manifest["nodes"]}
+identities = {}
+for block in re.split(r"(?m)(?=^[ \t]*Machine:)", pathlib.Path(sys.argv[2]).read_text()):
+    match = re.search(r"\bidentity uuid=(\S+) .*sshAddress=(\S+)", block)
+    if match and match[2] in nodes and f"approvedBundleSHA256={sys.argv[3]} " in block:
+        uuid = int(match[1], 16)
+        identities[nodes[match[2]]] = f"0x{uuid.to_bytes(max(1, (uuid.bit_length() + 7) // 8), 'big').hex()}"
+if len(identities) != 3 or len(set(identities.values())) != 3:
+    raise SystemExit("could not witness three distinct approved machines")
+for index, uuid in sorted(identities.items()):
+    print(index, uuid, sep="\t")
+PY
+   read -r _ initial_owner <"${tmpdir}/machine-identities.tsv"
+   register_request="$(printf '{"name":"quic-test-ipv6","kind":"BGP","prefix":"2602:fac0:0:12ab:34cd::3/128","usage":"wormholes","ingressScope":"singleMachine","machineUUID":"%s"}' "${initial_owner}")"
+fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
    "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" "${register_request}" \
    >"${register_log}" 2>&1
@@ -311,55 +367,45 @@ then
    exit 1
 fi
 
-probe_log=""
-probe_trace_log="${tmpdir}/quic_probe_trace.log"
-for _ in $(seq 1 120)
+probe_log="${tmpdir}/probe-container-logs.txt"
+read_probe_logs()
+{
+   timeout 10s env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" "${application_name}" 65536 >"${probe_log}" 2>&1
+}
+for _ in $(seq 1 30)
 do
-   for stdout_log in $(python3 - "${manifest_path}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-for node in manifest["nodes"]:
-    print(node["stdoutLog"])
-PY
-)
-   do
-      if [[ -f "${stdout_log}" ]] && rg -q 'probe\.cid ' "${stdout_log}"
-      then
-         probe_log="${stdout_log}"
-         break
-      fi
-
-      container_pid="$(
-         rg -o "spinContainer start ok deploymentID=[0-9]+ appID=${application_id} .* pid=[0-9]+" "${stdout_log}" 2>/dev/null \
-            | tail -n 1 \
-            | sed -E 's/.* pid=([0-9]+).*/\1/'
-      )"
-      if [[ -n "${container_pid}" ]] && kill -0 "${container_pid}" >/dev/null 2>&1
-      then
-         container_trace_path="/proc/${container_pid}/root/quic_wormhole_probe_trace.log"
-         if [[ -r "${container_trace_path}" ]] && rg -q 'probe\.cid ' "${container_trace_path}"
-         then
-            probe_log="${container_trace_path}"
-            break
-         fi
-
-         cat "${container_trace_path}" >"${probe_trace_log}" 2>/dev/null || true
-      fi
-   done
-
-   if [[ -n "${probe_log}" ]]
+   if read_probe_logs && rg -q 'probe\.cid ' "${probe_log}"
    then
       break
    fi
-   sleep 0.5
+   sleep 0.2
 done
-
-if [[ -z "${probe_log}" ]]
+if ! rg -q 'probe\.cid ' "${probe_log}"
 then
    archive_workspace=1
-   echo "FAIL: unable to locate QUIC wormhole probe log with CID"
+   echo "FAIL: Mothership did not capture the ready QUIC probe's CID"
    exit 1
+fi
+if [[ -n "${routable_upload}" ]]
+then
+   probe_machine="$(python3 - "${tmpdir}/machine-identities.tsv" "${probe_log}" <<'PY'
+import pathlib
+import re
+import sys
+
+machines = {int(uuid, 16): index for index, uuid in (
+    line.split() for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
+)}
+entries = re.findall(
+    r"(?m)^container=\S+ machine=(\S+) state=running capturedAtMs=\d+ truncated=0$",
+    pathlib.Path(sys.argv[2]).read_text(),
+)
+if len(entries) != 1 or int(entries[0], 16) not in machines:
+    raise SystemExit("could not witness the single running QUIC container on an approved machine")
+print(machines[int(entries[0], 16)])
+PY
+   )"
 fi
 
 cid_hex="$(python3 - "${probe_log}" <<'PY'
@@ -379,6 +425,117 @@ then
    echo "FAIL: unable to parse QUIC CID from probe log"
    sed -n '1,160p' "${probe_log}" || true
    exit 1
+fi
+
+if [[ -n "${routable_upload}" ]]
+then
+   read -r owner_machine owner_uuid sender_machine < <(python3 - "${tmpdir}/machine-identities.tsv" "${probe_machine}" <<'PY'
+import pathlib
+import sys
+
+identities = dict(tuple(row.split()) for row in pathlib.Path(sys.argv[1]).read_text().splitlines())
+server = sys.argv[2]
+if server not in identities:
+    raise SystemExit("the QUIC probe is not on one of the three approved machines")
+owner, sender = sorted(set(identities) - {server})
+print(owner, identities[owner], sender)
+PY
+   )
+   [[ "${owner_machine}" != "${sender_machine}" && "${owner_machine}" != "${probe_machine}" &&
+      "${sender_machine}" != "${probe_machine}" ]]
+   rebind_request="$(python3 - "${register_request}" "${routable_uuid}" "${owner_uuid}" <<'PY'
+import json, sys
+request = json.loads(sys.argv[1])
+request.update(uuid=sys.argv[2], machineUUID=sys.argv[3])
+print(json.dumps(request))
+PY
+   )"
+   env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" "${rebind_request}" \
+      >"${tmpdir}/routable-owner.log"
+   rg -q "^registerRoutableSubnet success=1 .*machineUUID=${owner_uuid}( |$)" "${tmpdir}/routable-owner.log"
+
+   provider_pid="$(<"${workspace_root}/virtual-datacenter.pid")"
+   runtime_identity="$(<"${workspace_root}/virtual-datacenter.identity")"
+   [[ "${provider_pid}" =~ ^[1-9][0-9]*$ && "${runtime_identity}" =~ ^[0-9]+$ ]]
+   observe_machine()
+   {
+      local index=$1
+      shift
+      nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-m${index}-${runtime_identity}" "$@"
+   }
+
+   sender_netns="$(observe_machine "${sender_machine}" readlink /proc/self/ns/net)"
+   owner_netns="$(observe_machine "${owner_machine}" readlink /proc/self/ns/net)"
+   server_netns="$(observe_machine "${probe_machine}" readlink /proc/self/ns/net)"
+   [[ "${sender_netns}" != "${owner_netns}" && "${sender_netns}" != "${server_netns}" &&
+      "${owner_netns}" != "${server_netns}" && "${sender_netns}" != "$(readlink /proc/self/ns/net)" ]]
+   printf 'ROUTABLE_UPLOAD source=%s(%s) owner=%s(%s) server=%s(%s)\n' \
+      "${sender_machine}" "${sender_netns}" "${owner_machine}" "${owner_netns}" "${probe_machine}" "${server_netns}" \
+      | tee "${tmpdir}/upload-topology.log"
+   observe_machine "${sender_machine}" ip -j -6 route get "${routable_address}" >"${tmpdir}/upload-route.json"
+   for index in "${sender_machine}" "${owner_machine}" "${probe_machine}"
+   do
+      observe_machine "${index}" ip -j -s link show dev bond0 >"${tmpdir}/upload-bond0-${index}-before.json"
+   done
+   observe_machine "${sender_machine}" timeout 150s python3 - \
+      "${routable_address}" "${external_quic_port}" "${cid_hex}" <<'PY' | tee "${sender_log}"
+import hashlib
+import socket
+import struct
+import sys
+import time
+
+address, port, encoded_cid = sys.argv[1:]
+cid = bytes.fromhex(encoded_cid)
+if len(cid) != 16:
+    raise SystemExit("invalid CID length")
+
+# IPv6 (40), UDP (8) and the 52-byte wormhole envelope leave 1400
+# UDP payload bytes on even the 1500-byte public underlay.
+datagram_bytes = 1400
+datagrams_per_upload = 112
+upload_count = 20
+header = b"\x40" + cid
+with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sender:
+    sender.settimeout(2.0)
+    sender.connect((address, int(port)))
+    start = time.monotonic()
+    for upload in range(upload_count):
+        for ordinal in range(datagrams_per_upload):
+            sequence = struct.pack("!II", upload, ordinal)
+            packet = header + sequence + hashlib.shake_256(sequence).digest(datagram_bytes - len(header) - len(sequence))
+            if sender.send(packet) != len(packet) or sender.recv(2048) != packet:
+                raise SystemExit(f"payload mismatch at upload {upload + 1}, datagram {ordinal + 1}")
+        print(f"upload={upload + 1} verified_bytes={datagrams_per_upload * datagram_bytes}", flush=True)
+    print(f"verified_uploads={upload_count} bytes_per_upload={datagrams_per_upload * datagram_bytes} elapsed_s={time.monotonic() - start:.3f}")
+PY
+   rg -q '^verified_uploads=20 bytes_per_upload=156800 ' "${sender_log}"
+   for index in "${sender_machine}" "${owner_machine}" "${probe_machine}"
+   do
+      observe_machine "${index}" ip -j -s link show dev bond0 >"${tmpdir}/upload-bond0-${index}-after.json"
+   done
+   python3 - "${tmpdir}" "${sender_machine}" "${owner_machine}" "${probe_machine}" <<'PY'
+import json
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+for index in sys.argv[2:]:
+    before, after = (
+        json.loads((root / f"upload-bond0-{index}-{phase}.json").read_text())[0]
+        for phase in ("before", "after")
+    )
+    if before["mtu"] < 1500 or after["mtu"] != before["mtu"]:
+        raise SystemExit(f"machine {index} lacks the 1500-byte encapsulated packet budget")
+    if before["stats64"]["tx"]["dropped"] != after["stats64"]["tx"]["dropped"]:
+        raise SystemExit(f"machine {index} reported a transmit drop during the upload")
+    print(f"machine={index} mtu={after['mtu']} new_tx_drops=0")
+PY
+   read_probe_logs
+   rg -q 'probe.success' "${probe_log}"
+   echo "PASS: 20 byte-exact UDP uploads through the off-owner IPv6 wormhole"
+   exit 0
 fi
 
 if ! nsenter -t "${parent_pid}" -n \
@@ -424,7 +581,7 @@ fi
 
 for _ in $(seq 1 60)
 do
-   if rg -q 'probe.success' "${probe_log}"
+   if read_probe_logs && rg -q 'probe.success' "${probe_log}"
    then
       break
    fi

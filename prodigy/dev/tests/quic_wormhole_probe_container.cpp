@@ -53,14 +53,16 @@ void appendTrace(const char *stage, const char *detail = nullptr)
   close(fd);
 }
 
-std::string renderIPv4(const struct in_addr& address)
+std::string renderAddress(const sockaddr_storage& address)
 {
-  char buffer[INET_ADDRSTRLEN] = {};
-  if (inet_ntop(AF_INET, &address, buffer, sizeof(buffer)) == nullptr)
+  char buffer[INET6_ADDRSTRLEN] = {};
+  const void *bytes = address.ss_family == AF_INET6
+      ? static_cast<const void *>(&reinterpret_cast<const sockaddr_in6&>(address).sin6_addr)
+      : static_cast<const void *>(&reinterpret_cast<const sockaddr_in&>(address).sin_addr);
+  if (inet_ntop(address.ss_family, bytes, buffer, sizeof(buffer)) == nullptr)
   {
     return "invalid";
   }
-
   return buffer;
 }
 
@@ -107,9 +109,9 @@ private:
       return false;
     }
 
-    if (wormhole.externalAddress.is6 || wormhole.containerPort == 0 || wormhole.externalPort == 0)
+    if (wormhole.containerPort == 0 || wormhole.externalPort == 0)
     {
-      failure = "wormhole_must_be_ipv4";
+      failure = "wormhole_requires_ports";
       return false;
     }
 
@@ -128,10 +130,31 @@ private:
     uint8_t containerID[5] = {};
     memcpy(containerID, neuronHub->parameters.private6.network.v6 + 11, sizeof(containerID));
 
-    struct sockaddr_in destination = {};
-    destination.sin_family = AF_INET;
-    destination.sin_port = htons(wormhole.externalPort);
-    memcpy(&destination.sin_addr.s_addr, &wormhole.externalAddress.v4, sizeof(destination.sin_addr.s_addr));
+    sockaddr_storage destination = {};
+    sockaddr_storage bindAddress = {};
+    socklen_t bindLength = 0;
+    if (wormhole.externalAddress.is6)
+    {
+      auto& remote = reinterpret_cast<sockaddr_in6&>(destination);
+      remote.sin6_family = AF_INET6;
+      remote.sin6_port = htons(wormhole.externalPort);
+      memcpy(&remote.sin6_addr, wormhole.externalAddress.v6, sizeof(remote.sin6_addr));
+      auto& local = reinterpret_cast<sockaddr_in6&>(bindAddress);
+      local.sin6_family = AF_INET6;
+      local.sin6_port = htons(wormhole.containerPort);
+      bindLength = sizeof(local);
+    }
+    else
+    {
+      auto& remote = reinterpret_cast<sockaddr_in&>(destination);
+      remote.sin_family = AF_INET;
+      remote.sin_port = htons(wormhole.externalPort);
+      remote.sin_addr.s_addr = wormhole.externalAddress.v4;
+      auto& local = reinterpret_cast<sockaddr_in&>(bindAddress);
+      local.sin_family = AF_INET;
+      local.sin_port = htons(wormhole.containerPort);
+      bindLength = sizeof(local);
+    }
 
     const uint8_t activeKeyIndex = wormhole.quicCidKeyState.activeKeyIndex & 0x01;
     uint8_t key[16] = {};
@@ -156,7 +179,7 @@ private:
       return false;
     }
 
-    udpFD = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    udpFD = socket(destination.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (udpFD < 0)
     {
       failure = "socket_failed";
@@ -166,11 +189,7 @@ private:
     int enableReuse = 1;
     (void)setsockopt(udpFD, SOL_SOCKET, SO_REUSEADDR, &enableReuse, sizeof(enableReuse));
 
-    struct sockaddr_in bindAddress = {};
-    bindAddress.sin_family = AF_INET;
-    bindAddress.sin_port = htons(wormhole.containerPort);
-    bindAddress.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(udpFD, reinterpret_cast<const struct sockaddr *>(&bindAddress), sizeof(bindAddress)) != 0)
+    if (bind(udpFD, reinterpret_cast<const sockaddr *>(&bindAddress), bindLength) != 0)
     {
       failure = "bind_failed";
       close(udpFD);
@@ -180,24 +199,26 @@ private:
 
     std::string cidHex;
     renderCIDHex(cid, cidHex);
-    std::string externalAddress = renderIPv4(*reinterpret_cast<const struct in_addr *>(&wormhole.externalAddress.v4));
+    std::string externalAddress = renderAddress(destination);
 
     appendTrace("probe.cid", cidHex.c_str());
-    basics_log("probe.cid %s\n", cidHex.c_str());
+    std::fprintf(stdout, "probe.cid %s\n", cidHex.c_str());
+    std::fflush(stdout);
     basics_log("probe.external %s:%u containerPort=%u keyIndex=%u\n",
                externalAddress.c_str(),
                unsigned(wormhole.externalPort),
                unsigned(wormhole.containerPort),
                unsigned(activeKeyIndex));
 
-    receiverThread = std::thread([this]() {
+    const bool echoUpload = wormhole.externalAddress.is6;
+    receiverThread = std::thread([this, echoUpload]() {
       char buffer[2048] = {};
-      struct sockaddr_in source = {};
-      socklen_t sourceLen = sizeof(source);
-
+      bool receivedAny = false;
       while (stopRequested.load() == false)
       {
-        ssize_t received = recvfrom(udpFD, buffer, sizeof(buffer), 0, reinterpret_cast<struct sockaddr *>(&source), &sourceLen);
+        sockaddr_storage source = {};
+        socklen_t sourceLen = sizeof(source);
+        ssize_t received = recvfrom(udpFD, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr *>(&source), &sourceLen);
         if (received < 0)
         {
           if (stopRequested.load() || errno == EINTR)
@@ -210,16 +231,19 @@ private:
           return;
         }
 
-        std::string sourceText = renderIPv4(source.sin_addr);
-        appendTrace("probe.recv", sourceText.c_str());
-
+        if (!echoUpload)
+        {
+          appendTrace("probe.recv", renderAddress(source).c_str());
+        }
+        const char *reply = echoUpload ? buffer : kReplyPayload;
+        const size_t replySize = echoUpload ? size_t(received) : std::strlen(kReplyPayload);
         ssize_t sent = sendto(udpFD,
-                              kReplyPayload,
-                              std::strlen(kReplyPayload),
+                              reply,
+                              replySize,
                               MSG_NOSIGNAL,
                               reinterpret_cast<const struct sockaddr *>(&source),
                               sizeof(source));
-        if (sent != static_cast<ssize_t>(std::strlen(kReplyPayload)))
+        if (sent != static_cast<ssize_t>(replySize))
         {
           appendTrace("probe.send.fail");
           basics_log("probe.fail sendto bytes=%lld errno=%d(%s)\n",
@@ -227,8 +251,17 @@ private:
           return;
         }
 
-        appendTrace("probe.success", sourceText.c_str());
-        basics_log("probe.success source=%s:%u\n", sourceText.c_str(), unsigned(ntohs(source.sin_port)));
+        if (!receivedAny || !echoUpload)
+        {
+          std::string sourceText = renderAddress(source);
+          appendTrace("probe.success", sourceText.c_str());
+          const uint16_t sourcePort = source.ss_family == AF_INET6
+              ? reinterpret_cast<const sockaddr_in6&>(source).sin6_port
+              : reinterpret_cast<const sockaddr_in&>(source).sin_port;
+          std::fprintf(stdout, "probe.success source=%s:%u\n", sourceText.c_str(), unsigned(ntohs(sourcePort)));
+          std::fflush(stdout);
+          receivedAny = true;
+        }
       }
     });
 
