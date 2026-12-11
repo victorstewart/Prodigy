@@ -8775,6 +8775,7 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
   ContainerView *launched[3] = {};
   bool everyRoundHeld = true;
   bool everyRoundSeeded = true;
+  bool everyDonorNotified = true;
   bool healthyFloorHeld = true;
   bool everyRoundRetiredOnce = true;
   for (uint32_t round = 0; round < 3; ++round)
@@ -8789,22 +8790,30 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
     }
     uint32_t seededFrom = 0;
     for (uint32_t index = 0; index < 3; ++index)
-      if (fixture.members[index] && fixture.predecessorLive(index) &&
-          launched[round]->subscribedTo.hasEntryFor(fixture.roles.seeding, fixture.members[index])) ++seededFrom;
+    {
+      ContainerView *donor = fixture.members[index];
+      if (!donor || !fixture.predecessorLive(index)) continue;
+      if (launched[round]->subscribedTo.hasEntryFor(fixture.roles.seeding, donor)) ++seededFrom;
+      const auto *advertised = donor->findHeldPairing(
+          donor->heldAdvertisementPairings, launched[round]->pairingAddress(), fixture.roles.seeding);
+      everyDonorNotified = everyDonorNotified && advertised && advertised->secret != 0 &&
+          advertised->secret == fixture.brain.mesh->pairingSecretFor(donor, launched[round], fixture.roles.seeding);
+    }
     everyRoundSeeded = everyRoundSeeded && launched[round]->subscriptions.contains(fixture.roles.seeding) &&
         seededFrom == 3 - round;
 
     // Launched but not healthy: the paired predecessor stays in service.
-    everyRoundHeld = everyRoundHeld && fixture.livePredecessors() == 3 - round && held->state != ContainerState::destroying;
+    everyRoundHeld = everyRoundHeld && fixture.livePredecessors() == 3 - round &&
+        held->state == ContainerState::healthy && held->plannedWork != nullptr && fixture.source->nHealthy() == 3 - round;
     successor->containerIsHealthy(launched[round]);
     // Healthy but not runtime-ready: still held.
-    everyRoundHeld = everyRoundHeld && fixture.livePredecessors() == 3 - round && held->state != ContainerState::destroying &&
-        fixture.heldRetirement() == held;
+    everyRoundHeld = everyRoundHeld && fixture.livePredecessors() == 3 - round && held->state == ContainerState::healthy &&
+        fixture.heldRetirement() == held && fixture.source->nHealthy() == 3 - round;
     healthyFloorHeld = healthyFloorHeld && fixture.healthyMembers() >= 3;
     successor->containerIsRuntimeReady(launched[round]);
     // Ready: exactly this predecessor retires, nothing else.
     everyRoundHeld = everyRoundHeld && held->state == ContainerState::destroying &&
-        fixture.livePredecessors() == 2 - round;
+        fixture.livePredecessors() == 2 - round && fixture.source->nHealthy() == 2 - round;
     healthyFloorHeld = healthyFloorHeld && fixture.healthyMembers() >= 3;
     retired[round] = held;
     const uint128_t heldUUID = held->uuid;
@@ -8819,6 +8828,7 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
   suite.expect(everyRoundRetiredOnce,
                "stateful_retirement_once_per_replaced_member_naming_its_constructive_successor");
   suite.expect(everyRoundSeeded, "routine_constructive_successor_seeds_from_every_surviving_peer");
+  suite.expect(everyDonorNotified, "routine_constructive_live_donors_receive_successor_advertisements");
   suite.expect(everyRoundHeld, "routine_constructive_retires_each_member_only_after_its_successor_is_healthy_and_ready");
   suite.expect(healthyFloorHeld, "routine_constructive_never_drops_below_three_healthy_members");
   suite.expect(retired[0] && retired[1] && retired[2] && retired[0] != retired[1] && retired[1] != retired[2] &&

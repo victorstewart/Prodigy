@@ -9101,9 +9101,12 @@ public:
     return work;
   }
 
-  DeploymentWork *planStatefulDestruction(ContainerView *container)
+  DeploymentWork *planStatefulDestruction(ContainerView *container, bool keepServing = false)
   {
-    container->state = ContainerState::aboutToDestroy;
+    // A constructive successor still needs its donors' pairing notifications.
+    // plannedWork alone reserves a serving member until retirement is allowed.
+    if (!keepServing || container->state != ContainerState::healthy)
+      container->state = ContainerState::aboutToDestroy;
 
     DeploymentWork *work = workPool.get();
     work->emplace<StatefulWork>(LifecycleOp::destruct, container);
@@ -12924,6 +12927,10 @@ public:
         {
           if (work->lifecycle == LifecycleOp::destruct && work->oldContainer != nullptr)
           {
+            // Only now does a reserved donor leave service. destructContainer
+            // accounts for its healthy slot when it sees aboutToDestroy.
+            if (work->oldContainer->state == ContainerState::healthy)
+              work->oldContainer->state = ContainerState::aboutToDestroy;
             routineStatefulRetirementSuccessors.erase(work->oldContainer->uuid);
             destroyFirstSuccessor = work->next;
             destroyFirstMachine = work->oldContainer->machine;
@@ -15004,7 +15011,7 @@ public:
 
       if (plan.isStateful)
       {
-        dwork = planStatefulDestruction(container);
+        dwork = planStatefulDestruction(container, plan.moveConstructively && routineStatefulVersionLineage());
       }
       else
       {
