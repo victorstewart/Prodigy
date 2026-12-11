@@ -221,6 +221,7 @@ cat > "${plan_json}" <<EOF
       "name": "${scaler_metric_name}",
       "percentile": ${scaler_percentile},
       "lookbackSeconds": ${scaler_lookback_seconds},
+      "minEvaluationIntervalSeconds": 120,
       "threshold": ${scaler_threshold},
       "direction": "upscale",
       "lifetime": "ApplicationLifetime::base"

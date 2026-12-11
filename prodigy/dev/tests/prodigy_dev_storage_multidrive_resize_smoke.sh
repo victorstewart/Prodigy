@@ -655,6 +655,7 @@ cat > "${plan_json}" <<EOF
       "increment": 256,
       "percentile": 90,
       "lookbackSeconds": 15,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 0.5,
       "direction": "upscale"
     }

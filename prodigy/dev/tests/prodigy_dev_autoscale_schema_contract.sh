@@ -119,6 +119,7 @@ write_stateless_horizontal_plan()
     {
       "name": "${metric_name}",
       "percentile": ${percentile},
+      "minEvaluationIntervalSeconds": 120,
 $(printf "%b\n" "${scaler_body}")
       "lifetime": "ApplicationLifetime::base"
    }
@@ -166,6 +167,7 @@ write_stateless_vertical_plan()
       "increment": 1,
       "percentile": 90,
       "lookbackSeconds": 15,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 0.5,
       "direction": "upscale"
     }
@@ -209,6 +211,7 @@ write_stateful_horizontal_downscale_plan()
       "name": "stateful.load",
       "percentile": 90,
       "lookbackSeconds": 30,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 0.3,
       "direction": "downscale",
       "lifetime": "ApplicationLifetime::base"
@@ -255,6 +258,7 @@ write_stateful_vertical_downscale_plan()
       "increment": 1,
       "percentile": 95,
       "lookbackSeconds": 30,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 0.3,
       "direction": "downscale"
     }

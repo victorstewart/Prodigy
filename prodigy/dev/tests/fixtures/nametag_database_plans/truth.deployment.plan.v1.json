@@ -46,6 +46,7 @@
       "resource": "ScalingDimension::memory",
       "percentile": 90.0,
       "lookbackSeconds": 300,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 80.0,
       "direction": "upscale",
       "increment": 256

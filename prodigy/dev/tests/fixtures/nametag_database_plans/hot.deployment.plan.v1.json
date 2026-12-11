@@ -44,6 +44,7 @@
       "name": "runtime.container.cpu_util_pct",
       "percentile": 95.0,
       "lookbackSeconds": 60,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 80.0,
       "direction": "upscale",
       "lifetime": "ApplicationLifetime::base"

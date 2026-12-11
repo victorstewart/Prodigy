@@ -183,6 +183,7 @@ write_stateful_topology_upgrade_plan()
       "increment": ${increment},
       "percentile": 90,
       "lookbackSeconds": 15,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": 0.000001,
       "direction": "upscale"
    }

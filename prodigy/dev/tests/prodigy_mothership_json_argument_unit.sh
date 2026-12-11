@@ -207,14 +207,27 @@ for name, value in [('integer-version', 2), ('next-version', '+1'), ('string-ver
                   'config.versionID is assigned by Mothership and must not appear in a deployment plan'))
 # Scalers have no plan bounds; growth continues while scalers say so.
 horizontal_scaler = {'name': 'pingpong.requests', 'percentile': 90, 'lookbackSeconds': 15,
-                     'threshold': 0.5, 'direction': 'upscale',
+                     'minEvaluationIntervalSeconds': 120, 'threshold': 0.5, 'direction': 'upscale',
                      'lifetime': 'ApplicationLifetime::base'}
 vertical_scaler = {'name': 'pingpong.requests', 'resource': 'ScalingDimension::cpu', 'increment': 1,
-                   'percentile': 90, 'lookbackSeconds': 15, 'threshold': 0.5, 'direction': 'upscale'}
+                   'percentile': 90, 'lookbackSeconds': 15, 'minEvaluationIntervalSeconds': 120,
+                   'threshold': 0.5, 'direction': 'upscale'}
 for array, scaler in [('horizontalScalers', horizontal_scaler), ('verticalScalers', vertical_scaler)]:
     unbounded = copy.deepcopy(plan)
     unbounded[array] = [copy.deepcopy(scaler)]
     cases.append(('unbounded-' + array, unbounded, 'no file exists at containerPath provided'))
+    missing_interval = copy.deepcopy(unbounded)
+    del missing_interval[array][0]['minEvaluationIntervalSeconds']
+    scaler_type = 'HorizontalScaler' if array == 'horizontalScalers' else 'VerticalScaler'
+    cases.append((array + '-missing-evaluation-interval', missing_interval,
+                  f'config.{array} minEvaluationIntervalSeconds field of {scaler_type} required'))
+    for tag, seconds in [('zero', 0), ('negative', -1), ('fractional', 1.5),
+                         ('string', '120'), ('overflow', 1 << 32), ('maximum', (1 << 32) - 1)]:
+        candidate = copy.deepcopy(unbounded)
+        candidate[array][0]['minEvaluationIntervalSeconds'] = seconds
+        expected = ('no file exists at containerPath provided' if tag == 'maximum'
+                    else f'{array}.minEvaluationIntervalSeconds requires one positive uint32 integer')
+        cases.append((array + '-evaluation-interval-' + tag, candidate, expected))
     for key, value in [('minValue', 1), ('maxValue', 4)]:
         candidate = copy.deepcopy(unbounded)
         candidate[array][0][key] = value

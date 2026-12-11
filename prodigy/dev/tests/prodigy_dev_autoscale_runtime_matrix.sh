@@ -95,7 +95,8 @@ case_timeout_seconds="${PRODIGY_DEV_AUTOSCALE_CASE_TIMEOUT_SECONDS:-480}"
 case_attempts="${PRODIGY_DEV_AUTOSCALE_CASE_ATTEMPTS:-3}"
 case_duration_seconds="${PRODIGY_DEV_AUTOSCALE_CASE_DURATION_SECONDS:-90}"
 repeated_case_duration_seconds="${PRODIGY_DEV_AUTOSCALE_REPEATED_CASE_DURATION_SECONDS:-150}"
-repeated_case_report_attempts="${PRODIGY_DEV_AUTOSCALE_REPEATED_REPORT_ATTEMPTS:-90}"
+# At 300 ms per report, keep observing through the 120-second settling interval.
+repeated_case_report_attempts="${PRODIGY_DEV_AUTOSCALE_REPEATED_REPORT_ATTEMPTS:-500}"
 repeated_case_traffic_burst="${PRODIGY_DEV_AUTOSCALE_REPEATED_TRAFFIC_BURST:-64}"
 report_success_hold_ms="${PRODIGY_DEV_AUTOSCALE_REPORT_SUCCESS_HOLD_MS:-2500}"
 report_floor_min_runtime_ms="${PRODIGY_DEV_AUTOSCALE_REPORT_FLOOR_MIN_RUNTIME_MS:-12000}"
@@ -158,6 +159,7 @@ build_case_artifacts()
       "increment": ${increment},
       "percentile": ${percentile},
       "lookbackSeconds": 15,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": ${threshold},
       "direction": "${direction}"
     }
@@ -171,6 +173,7 @@ EOF
       "name": "${metric_name}",
       "percentile": ${percentile},
       "lookbackSeconds": 15,
+      "minEvaluationIntervalSeconds": 120,
       "threshold": ${threshold},
       "direction": "${direction}",
       "lifetime": "ApplicationLifetime::base"
