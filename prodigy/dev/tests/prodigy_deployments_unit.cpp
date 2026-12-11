@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <cstdio>
+#include <cstring>
 #include <atomic>
 #include <deque>
 #include <random>
@@ -12215,6 +12216,88 @@ static void testShardGroupMachineSeparation(TestSuite& suite)
   testShardGroupSeparationDestroyFirstPairing(suite);
 }
 
+static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  ApplicationDeployment deployment;
+  seedCommonPlan(deployment, true);
+  deployment.state = DeploymentState::running;
+
+  Machine donorMachine;
+  auto& donorControl = donorMachine.neuron;
+  donorControl.isFixedFile = true;
+  donorControl.fslot = -1;
+  // Inspect the control stream's queued bytes without submitting any I/O.
+  donorControl.pendingSend = true;
+
+  ContainerView donor = {};
+  donor.uuid = uint128_t(0x887003);
+  donor.meshAddress = donor.uuid;
+  donor.machine = &donorMachine;
+  donor.deploymentID = deployment.plan.config.deploymentID();
+  donor.applicationID = deployment.plan.config.applicationID;
+  donor.lifetime = ApplicationLifetime::base;
+  donor.state = ContainerState::healthy;
+  donor.runtimeReady = true;
+
+  ContainerView subscriber = {};
+  subscriber.uuid = uint128_t(0x887004);
+  subscriber.meshAddress = subscriber.uuid;
+  subscriber.deploymentID = deployment.plan.config.deploymentID();
+  subscriber.applicationID = deployment.plan.config.applicationID;
+  subscriber.lifetime = ApplicationLifetime::base;
+  subscriber.state = ContainerState::scheduled;
+  deployment.containers.insert(&donor);
+  deployment.containers.insert(&subscriber);
+
+  const uint64_t missedService = (uint64_t(887) << 48) | uint64_t(4);
+  const uint64_t heldService = (uint64_t(887) << 48) | uint64_t(5);
+  const auto subscribe = [&](uint64_t service, uint16_t port) {
+    donor.advertisements.emplace(service, Advertisement(service, ContainerState::scheduled, ContainerState::destroying, port));
+    subscriber.subscriptions.emplace(service, Subscription(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+    brain.mesh->advertise(service, &donor, port, false);
+    brain.mesh->subscribe(service, &subscriber, SubscriptionNature::all, false);
+    return brain.mesh->pairingSecretFor(&donor, &subscriber, service);
+  };
+
+  const uint128_t address = subscriber.pairingAddress();
+  const uint128_t missedSecret = subscribe(missedService, 9288);
+  suite.expect(missedSecret != 0 && subscriber.subscribedTo.hasEntryFor(missedService, &donor) &&
+               donor.findHeldPairing(donor.heldAdvertisementPairings, address, missedService) == nullptr &&
+               donorControl.wBuffer.size() == 0,
+               "container_runtime_ready_disconnected_donor_has_logical_edge_without_hold");
+
+  markNeuronControlActive(donorMachine, 0);
+  const uint128_t heldSecret = subscribe(heldService, 9289);
+  const auto *held = donor.findHeldPairing(donor.heldAdvertisementPairings, address, heldService);
+  suite.expect(heldSecret != 0 && held && held->secret == heldSecret && donorControl.wBuffer.size() > 0,
+               "container_runtime_ready_connected_donor_records_successful_initial_hold");
+  donorControl.wBuffer.clear();
+
+  deployment.containerIsRuntimeReady(&subscriber);
+
+  String payload, expected;
+  ProdigyWire::serializeAdvertisementPairingPayload(payload, missedSecret, address, missedService, subscriber.applicationID, true);
+  const uint32_t offset = Message::appendHeader(expected, NeuronTopic::advertisementPairing);
+  Message::append(expected, donor.uuid);
+  Message::append<Alignment::one>(expected, payload.data(), uint32_t(payload.size()));
+  Message::finish(expected, offset);
+  const auto *retried = donor.findHeldPairing(donor.heldAdvertisementPairings, address, missedService);
+  const auto retryBytes = donorControl.wBuffer.size();
+  suite.expect(retried && retried->secret == missedSecret && retryBytes == expected.size() &&
+               std::memcmp(donorControl.wBuffer.data(), expected.data(), retryBytes) == 0,
+               "container_runtime_ready_retries_only_unheld_donor_advertisement");
+
+  deployment.containerIsRuntimeReady(&subscriber);
+  suite.expect(donorControl.wBuffer.size() == retryBytes,
+               "container_runtime_ready_duplicate_receipt_does_not_retry_donor_advertisement");
+
+  thisBrain = savedBrain;
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -12266,6 +12349,12 @@ int main(void)
       dprintf(STDOUT_FILENO, "stateful_combined_scalers passed=%d failed=%d\n", suite.passed, suite.failed);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+  }
+  if (selector != nullptr && std::strcmp(selector, "runtime-ready-advertisement") == 0)
+  {
+    testRuntimeReadyDonorAdvertisementRetry(suite);
+    dprintf(STDOUT_FILENO, "runtime_ready_advertisement passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector == nullptr || std::strcmp(selector, "stateless-autoscale") == 0)
   {
@@ -14041,6 +14130,7 @@ int main(void)
     advertiser.advertisingOnPorts.insert(port);
 
     subscriber.uuid = uint128_t(0x887002);
+    subscriber.meshAddress = uint128_t(0x887002);
     subscriber.deploymentID = deployment.plan.config.deploymentID();
     subscriber.applicationID = deployment.plan.config.applicationID;
     subscriber.lifetime = ApplicationLifetime::base;
@@ -14060,6 +14150,13 @@ int main(void)
     deployment.containerIsRuntimeReady(&advertiser);
     suite.expect(advertiser.advertisementActivations == 1, "container_runtime_ready_advertiser_first_preinstalls_secret");
     suite.expect(subscriber.subscriptionActivations == 1, "container_runtime_ready_advertiser_first_connects_scheduled_subscriber");
+    // The counting advertiser bypasses delivery, so record its successful hold.
+    if (advertiser.advertisementActivations == 1)
+    {
+      const uint128_t secret = brain.mesh->pairingSecretFor(&advertiser, &subscriber, service);
+      advertiser.holdPairing(advertiser.heldAdvertisementPairings,
+                             AdvertisementPairing(secret, subscriber.pairingAddress(), service));
+    }
 
     deployment.containerIsRuntimeReady(&subscriber);
     suite.expect(advertiser.advertisementActivations == 1, "container_runtime_ready_subscriber_second_does_not_reinstall_secret");
@@ -14067,6 +14164,8 @@ int main(void)
 
     thisBrain = savedBrain;
   }
+
+  testRuntimeReadyDonorAdvertisementRetry(suite);
 
   {
     TestBrain brain;

@@ -714,6 +714,33 @@ public:
 
   void replayRuntimeReadyPairings(void)
   {
+    if (runtimeReady == false || thisBrain == nullptr || thisBrain->mesh == nullptr)
+    {
+      return;
+    }
+
+    // Mesh can record an edge before the donor's control stream can queue its
+    // advertisement. Queue missing donor advertisements before replaying dials.
+    for (const auto& [service, advertisers] : subscribedTo)
+    {
+      for (MeshNode *advertiserNode : advertisers)
+      {
+        ContainerView *advertiser = static_cast<ContainerView *>(advertiserNode);
+        if (advertiser == nullptr || !advertiser->readyForPairingNotifications())
+        {
+          continue;
+        }
+
+        const uint128_t address = pairingAddress();
+        const uint128_t secret = thisBrain->mesh->pairingSecretFor(advertiser, this, service);
+        const auto *held = findHeldPairing(advertiser->heldAdvertisementPairings, address, service);
+        if (secret != 0 && (held == nullptr || held->secret != secret))
+        {
+          advertiser->advertisementPairing(secret, address, service, applicationID, true);
+        }
+      }
+    }
+
     replayActivePairingsToSelf();
     replayActivePairingsToPeers();
   }
