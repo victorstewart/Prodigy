@@ -2503,6 +2503,21 @@ static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
                "stateless_autoscale_v32_rejects_unordered_samples");
 }
 
+// The Mothership management endpoint is part of the v38 tail of the master authority
+// runtime state. Its two secrets move to a trailing sidecar field.
+static MothershipManagementEndpointConfig managementEndpointFixture(void)
+{
+  MothershipManagementEndpointConfig config = {};
+  config.address[0] = 0x20;
+  config.address[1] = 0x01;
+  config.address[15] = 0x42;
+  config.port = 8443;
+  config.clusterStaticPrivateKey.fill(0xA5);
+  config.mothershipStaticPublicKey.fill(0x5C);
+  config.psk.fill(0x3E);
+  return config;
+}
+
 // The deployment version high-water marks are the v36 tail. v36 is cumulative
 // through v35: the v34 bytes, the v35 single-holder records (one zero count
 // byte when there are none), then the reservations. A writer emits v36 only
@@ -2722,7 +2737,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   // trailing bytes, and v34 bytes relabelled v35 lack the tail: both fail
   // closed, as do a future version and a v36 record relabelled v34.
   const bool relabelledV35Refused = !decodes(withVersion(v36Bytes, 35)) && !decodes(withVersion(v34Bytes, 35));
-  suite.expect(relabelledV35Refused && !decodes(withVersion(v36Bytes, 37)) &&
+  suite.expect(relabelledV35Refused && !decodes(withVersion(v36Bytes, 39)) &&
                    !decodes(withVersion(v36Bytes, 34)),
                "deployment_version_relabelled_and_future_versions_fail_closed");
 
@@ -2750,6 +2765,50 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                    decodes(heldV36Bytes, &heldV36),
                "deployment_version_v36_carries_the_v35_single_holder_records");
 
+  // Reconstruct the actual two branch-specific v37 records over the same
+  // v36 prefix. Each writer appended just its own field.
+  ProdigyMasterAuthorityRuntimeState combined = heldV36;
+  combined.mothershipManagementEndpoint = managementEndpointFixture();
+  combined.lateLaunchHealthGraces.push_back({uint128_t(0x38A1), 0x38A2000000000001, 1'800'000'000'001});
+  String endpointSlot = {}, graceRecord = {};
+  BitseryEngine::serialize(endpointSlot, combined.mothershipManagementEndpoint);
+  BitseryEngine::serialize(graceRecord, combined.lateLaunchHealthGraces[0]);
+  String graceSlot = {};
+  const uint8_t count = 1;
+  graceSlot.append(&count, 1);
+  graceSlot.append(graceRecord);
+  auto rejectsV37 = [&](const String& slot) {
+    String legacy = withVersion(heldV36Bytes, 37);
+    legacy.append(slot);
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    const bool rejected = !decodes(legacy) &&
+        prodigyMasterAuthorityRuntimeStateRetiredStateFailure == prodigyMasterAuthorityRuntimeStateAmbiguousV37Failure;
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    return rejected;
+  };
+  suite.expect(rejectsV37(endpointSlot), "authority_rejects_endpoint_only_v37_by_version");
+  suite.expect(rejectsV37(graceSlot), "authority_rejects_grace_only_v37_by_version");
+
+  String expected = withVersion(heldV36Bytes, 38);
+  expected.append(endpointSlot);
+  expected.append(graceSlot);
+  suite.expect(encode(combined).equals(expected) && decodes(expected, &combined),
+               "authority_v38_extends_holder_reservation_and_scaler_state_with_endpoint_and_grace");
+  combined.mothershipManagementEndpoint = {};
+  const String graceOnly = encode(combined);
+  suite.expect(masterAuthorityRecordVersion(graceOnly) == 38 && decodes(graceOnly, &combined),
+               "authority_v38_grace_only_keeps_an_empty_endpoint");
+  combined.lateLaunchHealthGraces.clear();
+  suite.expect(encode(combined).equals(heldV36Bytes),
+               "authority_clearing_both_features_restores_exact_v36_bytes");
+  String emptySlots = withVersion(heldV36Bytes, 38);
+  String emptyEndpoint = {};
+  BitseryEngine::serialize(emptyEndpoint, combined.mothershipManagementEndpoint);
+  emptySlots.append(emptyEndpoint);
+  const uint8_t zeroCount = 0;
+  emptySlots.append(&zeroCount, 1);
+  suite.expect(!decodes(emptySlots), "authority_v38_rejects_two_empty_slots");
+
   String emptyTail = {};
   emptyTail.assign(reservationOnlyBytes.data(), reservationOnlyBytes.size() - encodedReservationBytes - 1);
   {
@@ -2771,21 +2830,6 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                    rejects([&](auto& reservations) { reservations[0].artifactSHA256 = digest('A'); }) &&
                    rejects([&](auto& reservations) { reservations[0].planSHA256.clear(); }),
                "deployment_version_v36_rejects_non_canonical_reservations");
-}
-
-// The Mothership management endpoint is part of the v38 tail of the master authority
-// runtime state. Its two secrets move to a trailing sidecar field.
-static MothershipManagementEndpointConfig managementEndpointFixture(void)
-{
-  MothershipManagementEndpointConfig config = {};
-  config.address[0] = 0x20;
-  config.address[1] = 0x01;
-  config.address[15] = 0x42;
-  config.port = 8443;
-  config.clusterStaticPrivateKey.fill(0xA5);
-  config.mothershipStaticPublicKey.fill(0x5C);
-  config.psk.fill(0x3E);
-  return config;
 }
 
 static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
@@ -3699,6 +3743,18 @@ int main(void)
   deferredScaleIntent.targetStorageMB = 96;
   deferredScaleIntent.updatedAtMs = 123'456'814;
   storedSnapshot.masterAuthority.runtimeState.deferredStatefulScaleIntents.push_back(deferredScaleIntent);
+  {
+    // The serving decision and the deferred scaler intent precede both v38 slots.
+    ProdigyMasterAuthorityRuntimeState authority = storedSnapshot.masterAuthority.runtimeState;
+    authority.mothershipManagementEndpoint = managementEndpointFixture();
+    authority.lateLaunchHealthGraces.push_back(
+        {uint128_t(0x38B1), deferredScaleIntent.deploymentID, 1'800'000'000'002});
+    String bytes = {};
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    suite.expect(BitseryEngine::serialize(bytes, authority) && masterAuthorityRecordVersion(bytes) == 38 &&
+                     BitseryEngine::deserializeSafe(bytes, decoded) && decoded == authority,
+                 "authority_v38_preserves_serving_members_topology_and_deferred_scaler_intent");
+  }
   RoutableResourceLease storedLease = {};
   storedLease.kind = RoutableResourceLeaseKind::dnsRecord;
   storedLease.owner.applicationID = applicationID;

@@ -2293,8 +2293,18 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
     second->fslot = 72;
     brain.brains.insert(first);
     brain.brains.insert(second);
-    brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = endpoint;
-    brain.reconcileMothershipManagementEndpoint();
+    ProdigyPersistentMasterAuthorityPackage package = {};
+    package.runtimeState.generation = 38;
+    package.runtimeState.mothershipManagementEndpoint = endpoint;
+    package.runtimeState.lateLaunchHealthGraces.push_back(
+        {uint128_t(0x38A1), 0x38A2000000000001, Time::now<TimeResolution::ms>() + 30000});
+    String bytes = {};
+    BitseryEngine::serialize(bytes, package);
+    ProdigyPersistentMasterAuthorityPackage restored = {};
+    suite.expect(BitseryEngine::deserializeSafe(bytes, restored) &&
+                     brain.applyPersistentMasterAuthorityPackage(restored) &&
+                     brain.lateLaunchHealthGraces == package.runtimeState.lateLaunchHealthGraces,
+                 "management_endpoint_follower_restores_held_launch_and_original_deadline");
     suite.expect(brain.managementEndpointStarts == 1 && brain.managementEndpointStartedPort == 8443 &&
                      brain.managementEndpointControlPath.equals(socketPath),
                  "management_endpoint_replicated_config_starts_the_runtime_on_a_follower");
@@ -2369,6 +2379,10 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
     const bool elected = brain.testSelfElectAsMaster("management-endpoint");
     suite.expect(elected && brain.weAreMaster && brain.managementEndpointLastMaster,
                  "management_endpoint_master_flag_follows_election");
+    suite.expect(elected && brain.masterAuthorityRuntimeState.mothershipManagementEndpoint == endpoint &&
+                     brain.lateLaunchHealthGraces == package.runtimeState.lateLaunchHealthGraces &&
+                     brain.masterAuthorityRuntimeState.lateLaunchHealthGraces == package.runtimeState.lateLaunchHealthGraces,
+                 "management_endpoint_election_preserves_the_held_launch_in_replicated_authority");
     suite.expect(brain.applyMothershipManagementEndpointConfigure(request, failure),
                  "management_endpoint_configure_is_accepted_on_the_master");
 

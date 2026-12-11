@@ -567,7 +567,7 @@ static void testPersistentWriterPreservesTransportLifecycleSchema(TestSuite& sui
 }
 
 // The management endpoint survives a store round trip with its secrets
-// split into the sidecar, and a snapshot without one restores none.
+// split into the sidecar. Removing it leaves a held launch intact.
 static void testManagementEndpointStoreRoundTrip(TestSuite& suite)
 {
   ScopedPersistentRoot root;
@@ -578,12 +578,15 @@ static void testManagementEndpointStoreRoundTrip(TestSuite& suite)
   endpoint.clusterStaticPrivateKey.fill(0xC3);
   endpoint.mothershipStaticPublicKey.fill(0x4D);
   endpoint.psk.fill(0x71);
+  const Vector<ProdigyLateLaunchHealthGrace> held = {
+      {uint128_t(0x38A1), 0x38A2000000000001, 1'800'000'000'001}};
   {
     ProdigyPersistentStateStore store(root.path);
     ProdigyPersistentBrainSnapshot snapshot = {};
     snapshot.brainConfig.clusterUUID = uint128_t(0x5151);
     snapshot.masterAuthority.runtimeState.generation = 9;
     snapshot.masterAuthority.runtimeState.mothershipManagementEndpoint = endpoint;
+    snapshot.masterAuthority.runtimeState.lateLaunchHealthGraces = held;
     String failure = {};
     suite.expect(store.saveBrainSnapshot(snapshot, &failure), "management_endpoint_store_saves_the_snapshot");
     store.close();
@@ -593,8 +596,9 @@ static void testManagementEndpointStoreRoundTrip(TestSuite& suite)
     ProdigyPersistentBrainSnapshot loaded = {};
     String failure = {};
     suite.expect(reopened.loadBrainSnapshot(loaded, &failure) &&
-                     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint == endpoint,
-                 "management_endpoint_store_restores_the_endpoint_with_its_secrets");
+                     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint == endpoint &&
+                     loaded.masterAuthority.runtimeState.lateLaunchHealthGraces == held,
+                 "management_endpoint_store_restores_the_endpoint_with_its_secrets_and_held_launch");
     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint = {};
     suite.expect(reopened.saveBrainSnapshot(loaded, &failure), "management_endpoint_store_saves_a_removed_endpoint");
     reopened.close();
@@ -604,8 +608,9 @@ static void testManagementEndpointStoreRoundTrip(TestSuite& suite)
     ProdigyPersistentBrainSnapshot loaded = {};
     String failure = {};
     suite.expect(reopened.loadBrainSnapshot(loaded, &failure) &&
-                     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint.empty(),
-                 "management_endpoint_store_restores_no_endpoint_after_removal");
+                     loaded.masterAuthority.runtimeState.mothershipManagementEndpoint.empty() &&
+                     loaded.masterAuthority.runtimeState.lateLaunchHealthGraces == held,
+                 "management_endpoint_store_preserves_held_launch_after_endpoint_removal");
     reopened.close();
   }
 }
