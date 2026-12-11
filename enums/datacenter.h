@@ -305,6 +305,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserved72";
     case MothershipTopic::statefulStoreReseed:
       return "statefulStoreReseed";
+    case MothershipTopic::statefulStoreSeedPairingPreflight:
+      return "statefulStoreSeedPairingPreflight";
   }
 
   return "unknown";

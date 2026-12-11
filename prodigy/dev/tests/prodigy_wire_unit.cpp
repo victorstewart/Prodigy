@@ -1631,6 +1631,9 @@ int main(int argc, char **argv)
     testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),
+                           "statefulStoreSeedPairingPreflight") == 0,
+               "mothership_names_stateful_seed_pairing_preflight");
   testStatefulMemberRetirementWire(suite);
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
