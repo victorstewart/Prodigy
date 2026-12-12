@@ -4158,6 +4158,34 @@ static VerticalScaler sharedCPUScaler(Scaler::Direction direction, double thresh
   return scaler;
 }
 
+// The CPU command updates the desired size immediately. A second step needs
+// every member's applied size and a sample from the new allocation.
+static void downscaleAfterCPUResize(TestSuite& suite, TestBrain& brain, ApplicationDeployment& deployment,
+                                    const ContainerView& reporter)
+{
+  deployment.plan.verticalScalers.clear();
+  const VerticalScaler down = sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1);
+  deployment.plan.verticalScalers.push_back(down);
+  const auto& config = deployment.plan.config;
+  const int64_t intervalMs = int64_t(down.minEvaluationIntervalSeconds) * 1000;
+  const int64_t effectiveAt = Time::now<TimeResolution::ms>() + intervalMs + 1;
+  auto reportLoad = [&](int64_t at) {
+    brain.metrics.record(config.deploymentID(), reporter.uuid, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), at, .25);
+  };
+  reportLoad(effectiveAt - 1);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, effectiveAt - 1);
+  suite.expect(config.nLogicalCores == 3, "cpu_step_waits_for_applied_size_even_after_dispatch_interval");
+
+  for (ContainerView *member : deployment.containers)
+    deployment.observeVerticalResize(member, applicationSharedCPUCoreHint(config),
+                                     config.totalMemoryMB(), config.totalStorageMB(), effectiveAt);
+  const int64_t eligibleAt = effectiveAt + intervalMs;
+  reportLoad(eligibleAt - 1);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, eligibleAt - 1);
+  suite.expect(config.nLogicalCores == 3, "cpu_step_waits_for_full_interval_from_observation");
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, eligibleAt);
+}
+
 // A stateless shared-CPU deployment steps cores in place: the core count, the
 // millicore budget charged to the machine's shared pool and the Neuron's
 // cpu.max rewrite all move by whole cores, up and back down. A step its
@@ -4253,9 +4281,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       suite.expect(upCommands, "shared_cpu_stateless_step_up_tells_each_neuron_the_new_cores");
 
       machine.neuron.wBuffer.clear();
-      deployment.plan.verticalScalers.clear();
-      deployment.plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1));
-      deployment.dispatchTimeout(&autoscalePacket);
+      downscaleAfterCPUResize(suite, brain, deployment, *members[0]);
       commands = sharedCPUResourceCommands(machine);
       bool downCommands = commands.size() == 2;
       for (const SharedCPUResourceCommand& command : commands) downCommands &= command.cores == 2 && command.isDownscale;
@@ -4361,13 +4387,8 @@ static void testMixedCPUModesStepOnOneMachine(TestSuite& suite)
                "mixed_cpu_shared_step_keeps_the_dedicated_step_cores");
 
   // Both step back down; the machine returns to its starting commitments.
-  for (uint32_t index = 0; index < 2; ++index)
-  {
-    owners[index]->plan.verticalScalers.clear();
-    owners[index]->plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1));
-  }
-  shared.dispatchTimeout(&autoscalePacket);
-  dedicated.dispatchTimeout(&autoscalePacket);
+  downscaleAfterCPUResize(suite, brain, shared, *members[1]);
+  downscaleAfterCPUResize(suite, brain, dedicated, *members[0]);
   suite.expect(dedicated.plan.config.nLogicalCores == 2 && shared.plan.config.sharedCPUMillis == 1'500 &&
                    machine.isolatedLogicalCoresCommitted == 2 && machine.sharedCPUMillisCommitted == 1'500 &&
                    machine.nLogicalCores_available == expectedAvailableCores(2, 1'500),
@@ -10228,6 +10249,7 @@ public:
 
   static constexpr uint32_t maxMachines = 6;
   static constexpr uint64_t advertisedService = 0x0100000000000001ULL;
+  static constexpr int64_t intervalMs = int64_t(Scaler::defaultMinEvaluationIntervalSeconds) * 1000;
 
   TestSuite& suite;
   ScopedFreshRing ring;
@@ -10334,10 +10356,17 @@ public:
     deployment.plan.horizontalScalers.push_back(queueWaitScaler(Scaler::Direction::downscale, ApplicationLifetime::surge, 100.));
   }
 
-  // Replaces the queue-wait history with one fine-histogram bucket; the
-  // composite p99 then reads (1 << bucket) - 1 microseconds.
-  void feedQueueWait(uint32_t bucket)
+  uint32_t bucket = 10;
+  void feedHighQueueWait(void) { bucket = 14; }    // ~16ms: above the upscale threshold
+  void feedLowQueueWait(void) { bucket = 2; }      // 3us: below the downscale threshold
+  void feedNeutralQueueWait(void) { bucket = 10; } // ~1ms: between the thresholds
+
+  void tick(int64_t clockMs = 0)
   {
+    // One clock for evaluation, measurements and promotion. The 60s sample
+    // window expires between eligible ticks, even when pressure holds.
+    if (clockMs == 0) clockMs = deployment.statelessAutoscaleClockOverrideMs + intervalMs;
+    deployment.statelessAutoscaleClockOverrideMs = clockMs;
     brain.metrics.clear();
     String metricName = {};
     metricName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
@@ -10348,23 +10377,9 @@ public:
     {
       if (container != nullptr) reporter = container->uuid;
     }
-    brain.recordContainerMetric(deployment.plan.config.deploymentID(), reporter,
-                                ProdigyMetrics::metricKeyForName(metricName), Time::now<TimeResolution::ms>(), 100.0);
-  }
-
-  void feedHighQueueWait(void) { feedQueueWait(14); }    // ~16ms: above the upscale threshold
-  void feedLowQueueWait(void) { feedQueueWait(2); }      // 3us: below the downscale threshold
-  void feedNeutralQueueWait(void) { feedQueueWait(10); } // ~1ms: between the thresholds
-
-  void tick(int64_t clockMs = 0)
-  {
-    if (clockMs > 0)
-    {
-      deployment.statelessAutoscaleClockOverrideMs = clockMs;
-    }
-    TimeoutPacket packet = {};
-    packet.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&packet);
+    brain.metrics.record(deployment.plan.config.deploymentID(), reporter,
+                         ProdigyMetrics::metricKeyForName(metricName), clockMs, 100.0);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, clockMs);
   }
 
   // Neuron reports each launched instance runtime-ready and healthy.
@@ -10503,7 +10518,12 @@ static void testStatelessAutoscaleDownscaleRetiresSurplus(TestSuite& suite)
                    h.queuedTopic(NeuronTopic::spinContainer) == 1,
                "stateless_autoscale_upscale_launches_surge_instance");
   suite.expect(h.markScheduledHealthy() == 1, "stateless_autoscale_upscale_instance_becomes_healthy");
-  h.tick();
+  const int64_t eligibleAt = h.deployment.statelessAutoscaleClockOverrideMs + h.intervalMs;
+  h.tick(eligibleAt - 1);
+  suite.expect(h.deployment.nTargetSurge == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 1 &&
+                   ProdigyDeploymentTargetTestAccess::lastScalerStates(h.deployment).empty(),
+               "stateless_autoscale_fresh_high_sample_waits_for_interval");
+  h.tick(eligibleAt);
   suite.expect(h.markScheduledHealthy() == 1 && h.deployment.nTargetSurge == 2 && h.live(ApplicationLifetime::surge) == 2 &&
                    h.deployment.nHealthySurge == 2 && h.deployment.containers.size() == 3 && h.brain.requestMachinesCount == 0,
                "stateless_autoscale_upscale_reaches_two_healthy_surge_instances");
@@ -10632,7 +10652,7 @@ static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
     h.feedHighQueueWait();
     h.tick(10'000);
     h.markScheduledHealthy();
-    h.tick(11'000);
+    h.tick();
     h.markScheduledHealthy();
     suite.expect(h.deployment.nTargetBase == 3 && h.live(ApplicationLifetime::base) == 3 && h.deployment.nHealthyBase == 3,
                  "stateless_failover_source_grew_base_to_three");
@@ -10672,7 +10692,7 @@ static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
 
   promoted.deployment.state = DeploymentState::running;
   promoted.feedNeutralQueueWait();
-  promoted.tick(12'000);
+  promoted.tick(10'000 + 2 * promoted.intervalMs);
   suite.expect(promoted.deployment.containers.size() == 3 && promoted.draining() == nullptr &&
                    promoted.deployment.nTargetBase == 3,
                "stateless_failover_keeps_grown_instances");
@@ -10694,31 +10714,32 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
   Machine *spot = h.addMachine(MachineLifetime::spot, 4);
   h.seedHealthy(durable, ApplicationLifetime::base);
   h.addSurgeScalers();
-  h.deployment.statelessSurgePromotionWindowMs = 24'000; // 24 one-second buckets
+  h.deployment.statelessSurgePromotionWindowMs = 24 * h.intervalMs;
   suite.expect(h.ready, "stateless_promotion_fixture_ready");
 
-  const int64_t t0 = 1'000'000;
+  const int64_t t0 = 10 * h.intervalMs;
+  auto tick = [&](int64_t period) { h.tick(t0 + period * h.intervalMs); };
   h.feedHighQueueWait();
-  h.tick(t0);
+  tick(0);
   h.markScheduledHealthy();
-  h.tick(t0 + 1'000);
+  tick(1);
   h.markScheduledHealthy();
   suite.expect(h.deployment.nTargetSurge == 2 && h.liveOn(spot, ApplicationLifetime::surge) == 2,
                "stateless_promotion_surge_lands_on_spot");
 
   // Surge dips to one inside the window, then returns to two.
   h.feedLowQueueWait();
-  h.tick(t0 + 5'000);
+  tick(5);
   h.acknowledgeKills();
   h.feedHighQueueWait();
-  h.tick(t0 + 6'000);
+  tick(6);
   h.markScheduledHealthy();
   h.feedNeutralQueueWait();
-  for (int64_t at = t0 + 7'000; at < t0 + 24'000; at += 1'000) h.tick(at);
+  for (int64_t period = 7; period < 24; ++period) tick(period);
   suite.expect(h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 2 && h.live(ApplicationLifetime::surge) == 2,
                "stateless_promotion_waits_for_a_whole_window");
 
-  h.tick(t0 + 24'000);
+  tick(24);
   suite.expect(h.deployment.nTargetBase == 2 && h.deployment.nTargetSurge == 1,
                "stateless_promotion_promotes_the_window_minimum");
   suite.expect(h.liveOn(durable, ApplicationLifetime::base) == 2 && h.live(ApplicationLifetime::surge) == 2 &&
@@ -10726,7 +10747,7 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
                "stateless_promotion_keeps_surge_until_durable_replacement_is_healthy");
   suite.expect(h.markScheduledHealthy() == 1 && h.deployment.nHealthyBase == 2,
                "stateless_promotion_places_promoted_base_on_durable_capacity");
-  h.tick(t0 + 25'000);
+  tick(25);
   suite.expect(h.acknowledgeKills() == 1 && h.live(ApplicationLifetime::surge) == 1 &&
                    h.liveOn(spot, ApplicationLifetime::surge) == 1 && h.deployment.containers.size() == 3 &&
                    h.deployment.nTargetBase == 2,
@@ -10734,27 +10755,27 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
 
   // A held downscale: surge drains first; base holds for the whole window.
   h.feedLowQueueWait();
-  h.tick(t0 + 30'000);
+  tick(30);
   h.acknowledgeKills();
   suite.expect(h.deployment.nTargetSurge == 0 && h.deployment.nTargetBase == 2 && h.deployment.containers.size() == 2,
                "stateless_demotion_drains_surge_first");
-  for (int64_t at = t0 + 31'000; at < t0 + 40'000; at += 1'000) h.tick(at);
+  for (int64_t period = 31; period < 40; ++period) tick(period);
   h.feedNeutralQueueWait();
-  h.tick(t0 + 40'000); // the signal breaks: the hold restarts
+  tick(40); // the signal breaks: the hold restarts
   h.feedLowQueueWait();
-  for (int64_t at = t0 + 41'000; at < t0 + 65'000; at += 1'000) h.tick(at);
+  for (int64_t period = 41; period < 65; ++period) tick(period);
   suite.expect(h.deployment.nTargetBase == 2 && h.deployment.containers.size() == 2 && h.draining() == nullptr,
                "stateless_demotion_waits_for_an_unbroken_window");
-  h.tick(t0 + 65'000);
+  tick(65);
   suite.expect(h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 1 && h.live(ApplicationLifetime::surge) == 1 &&
                    h.deployment.containers.size() == 2 && h.draining() == nullptr &&
                    h.queuedTopic(NeuronTopic::changeContainerLifetime) == 1,
                "stateless_demotion_relabels_base_above_floor_to_surge");
-  h.tick(t0 + 66'000);
+  tick(66);
   suite.expect(h.acknowledgeKills() == 1 && h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 0 &&
                    h.deployment.containers.size() == 1,
                "stateless_demotion_then_drains_the_demoted_instance");
-  h.tick(t0 + 67'000);
+  tick(67);
   suite.expect(h.deployment.nTargetBase == 1 && h.deployment.containers.size() == 1 && h.draining() == nullptr,
                "stateless_demotion_never_drops_below_plan_floor");
 }
