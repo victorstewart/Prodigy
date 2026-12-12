@@ -5,7 +5,9 @@
 #include <prodigy/neuron/container.btrfs.grow.h>
 #define PRODIGY_STORAGE_OWNERSHIP_TESTING 1
 #include <prodigy/neuron/container.storage.ownership.h>
+#include <prodigy/neuron/container.receive.h>
 #include <prodigy/container.inplace.update.h>
+#include <chrono>
 #include <fstream>
 #include <linux/loop.h>
 #include <sys/wait.h>
@@ -272,6 +274,162 @@ static bool imageSwapTests(int pool, TestSuite& suite)
   return true;
 }
 
+static int receiveStore(int pool)
+{
+  const int fd = openat(pool, "receive-store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB)) { close(fd); return -1; }
+  return fd;
+}
+
+static bool noReceiveOwner(int store)
+{
+  return fgetxattr(store, ProdigyReceive::attribute, nullptr, 0) < 0 && errno == ENODATA;
+}
+
+// Only the child's exact checkpoint exit counts. Do not unwind C++ cleanup.
+// Reopen after waitpid so neither a lease nor a descriptor survives recovery.
+static bool receiveInterruption(int pool, const std::filesystem::path& root, uint8_t phase)
+{
+  using namespace ProdigyReceive;
+  const pid_t child = fork();
+  if (child < 0) return false;
+  if (!child)
+  {
+    const int store = receiveStore(pool);
+    if (store < 0) _exit(1);
+    interruptAfterPhase = phase;
+    interrupt = [](uint8_t at) { _exit(100 + at); };
+    Intent intent = {};
+    if (!begin(store, intent)) _exit(2);
+    const int scratch = openat(store, intent.name().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct btrfs_ioctl_vol_args args = {};
+    std::strcpy(args.name, "candidate");
+    if (scratch < 0 || ioctl(scratch, BTRFS_IOC_SUBVOL_CREATE, &args) || syncfs(scratch)) _exit(3);
+    close(scratch);
+    if (!phase) _exit(100); // Prepared, with an unpublished subvolume.
+    (void)finish(store, intent);
+    _exit(4);
+  }
+  int status = 0;
+  pid_t result;
+  do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
+  if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) != 100 + phase) return false;
+  ProdigyBundleArtifactFD store;
+  store = receiveStore(pool);
+  if (store < 0) return false;
+  if (phase < 16)
+  {
+    Intent intent = {};
+    if (fgetxattr(store, attribute, &intent, sizeof(intent)) != sizeof(intent) || intent.pid != uint64_t(child))
+      return false;
+    const auto scratch = root / intent.name();
+    const auto metadata = scratch / ".prodigy-private";
+    const auto marker = metadata / "create.pending";
+    const uint8_t cut = phase ? phase : 8;
+    if (std::filesystem::exists(scratch) != (cut >= 3 && cut < 14) ||
+        std::filesystem::exists(metadata) != (cut >= 4 && cut < 13) ||
+        std::filesystem::exists(scratch / "workspace") != (cut >= 5 && cut < 11) ||
+        std::filesystem::exists(marker) != (cut >= 6 && cut < 12) ||
+        (cut >= 6 && cut < 12 && (std::filesystem::file_size(marker) == 0) != (cut == 6)) ||
+        std::filesystem::exists(scratch / "candidate") != (phase == 0)) return false;
+  }
+  else if (!noReceiveOwner(store)) return false;
+  return recover(store) && noReceiveOwner(store) && std::filesystem::is_empty(root) && recover(store);
+}
+
+static bool receiveRefusals(int store, const std::filesystem::path& root)
+{
+  using namespace ProdigyReceive;
+  constexpr char malformed[] = "unknown version";
+  char retained[sizeof(malformed)] = {};
+  Intent intent = {}, other = {};
+  if (fsetxattr(store, attribute, malformed, sizeof(malformed), XATTR_CREATE) || recover(store) ||
+      begin(store, intent) || fgetxattr(store, attribute, retained, sizeof(retained)) != sizeof(retained) ||
+      std::memcmp(retained, malformed, sizeof(retained)) || !std::filesystem::is_empty(root) ||
+      fremovexattr(store, attribute)) return false;
+  if (!begin(store, intent) || recover(store) || begin(store, other)) return false;
+  other = intent;
+  other.generation[0] ^= 1;
+  if (finish(store, other)) return false;
+  const auto scratch = root / intent.name();
+  const auto marker = scratch / ".prodigy-private/create.pending";
+  const auto foreign = scratch / "unrelated";
+  if (mkdir(foreign.c_str(), 0700) || finish(store, intent) || !std::filesystem::is_regular_file(marker) ||
+      !std::filesystem::is_directory(scratch / "workspace") || fgetxattr(store, attribute, nullptr, 0) <= 0 ||
+      rmdir(foreign.c_str()) || !finish(store, intent) || !noReceiveOwner(store)) return false;
+  // Neither an old unmarked directory nor a new-looking name is ownership.
+  for (const auto& path : {root / ".receive.abc123", scratch})
+  {
+    struct stat before = {}, after = {};
+    const bool legacy = path != scratch;
+    if (mkdir(path.c_str(), 0700) || lstat(path.c_str(), &before) || recover(store) != legacy ||
+        lstat(path.c_str(), &after) || before.st_ino != after.st_ino || rmdir(path.c_str())) return false;
+  }
+  return std::filesystem::is_empty(root) && noReceiveOwner(store);
+}
+
+// Both installation and in-place upgrade enter the same ownership primitives.
+// Measure only their metadata and synchronous barriers, with no image extraction
+// between begin and finish. Keep the predecessor live throughout the upgrade.
+// The prior schedule uses shared preparation and retirement checks. The
+// durable owner adds store fsyncs before mkdir and after clearing the intent.
+static bool receiveOwnershipCost(int store, const std::filesystem::path& root, uint64_t previous)
+{
+  using namespace ProdigyReceive;
+  using Clock = std::chrono::steady_clock;
+  using Swap = BtrfsImageSwap;
+  const char *entry = previous ? "upgrade" : "install";
+  constexpr unsigned count = 30;
+  for (unsigned pair = 0; pair < count; ++pair)
+  {
+    for (unsigned position = 0; position < 2; ++position)
+    {
+      const bool durable = (pair + position) % 2;
+      Intent intent = {};
+      std::string name;
+      // Common admission sync outside the changed section. Both variants
+      // include their own marker syncfs and final store fsync in the timing.
+      if (syncfs(store)) return false;
+      const auto start = Clock::now();
+      const bool began = durable ? begin(store, intent) : baselineBegin(store, name);
+      const auto prepared = Clock::now();
+      const bool finished = began && (durable ? finish(store, intent) : baselineFinish(store, name));
+      const auto end = Clock::now();
+      auto ns = [](Clock::duration d) -> long long {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+      };
+      bool ok = finished && noReceiveOwner(store);
+      for (const auto& child : std::filesystem::directory_iterator(root))
+        if (!previous || child.path().filename() != Swap::live) ok = false;
+      if (previous && Swap::image(store, Swap::live, false) != previous) ok = false;
+      std::fprintf(stderr, "receive-cost entry=%s pair=%u position=%u mode=%s begin_ns=%lld retire_ns=%lld total_ns=%lld began=%d ok=%d\n",
+                   entry, pair, position, durable ? "durable" : "prior_schedule", ns(prepared - start), ns(end - prepared),
+                   ns(end - start), int(began), int(ok));
+      if (!ok) return false;
+    }
+  }
+  return true;
+}
+
+static bool receiveOwnershipTests(int pool, const std::filesystem::path& parent, TestSuite& suite)
+{
+  const auto root = parent / "receive-store";
+  if (mkdirat(pool, "receive-store", 0700)) return false;
+  for (uint8_t phase = 0; phase <= 17; ++phase)
+  {
+    const bool ok = receiveInterruption(pool, root, phase);
+    std::fprintf(stderr, "receive-restart phase=%u ok=%d\n", unsigned(phase), int(ok));
+    if (!ok) return false;
+  }
+  ProdigyBundleArtifactFD store;
+  store = receiveStore(pool);
+  const bool protectedStore = store >= 0 && receiveRefusals(store, root);
+  suite.expect(protectedStore, "receive preserves live, malformed, foreign and unowned state");
+  if (!protectedStore || !receiveOwnershipCost(store, root, 0)) return false;
+  const auto previous = BtrfsImageSwap::image(store, BtrfsImageSwap::live, true);
+  return previous && receiveOwnershipCost(store, root, previous);
+}
+
 static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
 {
   const std::filesystem::path parent(fixture);
@@ -352,6 +510,11 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
                   ownershipSnapshot, &error), "ownership receipt rejects changed artifact identity");
     close(owner);
   }
+
+  ProdigyBundleArtifactFD pool;
+  pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  suite.expect(pool >= 0 && receiveOwnershipTests(pool, parent, suite),
+               "receive recovers every process exit and retires both install and upgrade owners");
 }
 
 static void receivedImageTests(TestSuite& suite)
