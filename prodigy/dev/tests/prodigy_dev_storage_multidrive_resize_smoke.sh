@@ -675,8 +675,6 @@ with open(sys.argv[1]) as stream:
 if sys.argv[2] in ('legacy-handoff', 'provider-handoff', 'bootstrap-supersession', 'follower-retained'):
     plan.pop('stateless')
     plan['verticalScalers'] = []
-else:
-    plan.pop('stateful')
 with open(sys.argv[1], 'w') as stream:
     json.dump(plan, stream)
 PY_STORAGE_PLAN
