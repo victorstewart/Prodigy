@@ -17804,6 +17804,78 @@ static void testResumePendingAddMachinesReplaysDurableCreateIntent(TestSuite& su
                "pending_addmachines_create_intent_v19_round_trips");
   brain.masterAuthorityRuntimeState = std::move(restored);
 
+  enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
+  for (Receipt receipt : {Receipt::ambiguous, Receipt::duplicateUUID, Receipt::duplicateCloudID,
+                          Receipt::staleConfig, Receipt::staleIntent, Receipt::wrongTopology})
+  {
+    class ReceiptBrain : public ResumableAddMachinesBrain {
+    public:
+      bool substitute = false;
+      bool persistAuthoritativeClusterTopology(const ClusterTopology& topology) override
+      {
+        if (!ResumableAddMachinesBrain::persistAuthoritativeClusterTopology(topology)) return false;
+        if (substitute && authoritativeTopology.machines.size() == 3)
+          authoritativeTopology.machines.back().cloud.cloudID = "unrelated-worker"_ctv;
+        return true;
+      }
+    } candidate;
+    AutoProvisionBrainIaaS provider = {};
+    candidate.iaas = &provider;
+    candidate.weAreMaster = true;
+    candidate.noMasterYet = false;
+    candidate.nBrains = 1;
+    candidate.brainConfig.clusterUUID = operation.request.clusterUUID;
+    candidate.brainConfig.configBySlug.insert_or_assign(workerConfig.slug, workerConfig);
+    candidate.authoritativeTopology = operation.plannedTopology;
+    candidate.substitute = receipt == Receipt::wrongTopology;
+    auto batch = intent;
+    batch.instructions.pop_back();
+    batch.instructions.front().count = 2;
+    auto& state = candidate.masterAuthorityRuntimeState;
+    state.pendingAddMachinesOperations.push_back(operation);
+    state.pendingAddMachinesProvisioningIntents.push_back(batch);
+    provider.provisioningSettled = receipt != Receipt::ambiguous;
+    provider.suspendSpinForResult = receipt == Receipt::staleConfig || receipt == Receipt::staleIntent;
+    provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.20"_ctv,
+                                                            "worker-A"_ctv, 0x9903));
+    provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.21"_ctv,
+        receipt == Receipt::duplicateCloudID ? "worker-A"_ctv : "worker-B"_ctv,
+        receipt == Receipt::duplicateUUID ? 0x9903 : 0x9904));
+    candidate.resumePendingAddMachinesOperations();
+    if (receipt == Receipt::staleConfig || receipt == Receipt::staleIntent)
+    {
+      suite.expect(provider.suspendedSpinStack != nullptr, "resume_pending_addmachines_provider_suspended");
+      if (receipt == Receipt::staleConfig)
+        ++candidate.brainConfig.configBySlug.find(workerConfig.slug)->second.nMemoryMB;
+      else
+      {
+        ++batch.nextInstructionIndex;
+        if (!state.pendingAddMachinesProvisioningIntents.empty())
+          state.pendingAddMachinesProvisioningIntents.front() = batch;
+      }
+      provider.finishSuspendedSpinFailure();
+    }
+    suite.expect(provider.spinCalls == 1 && provider.provisioningOperationIDs.size() == 1 &&
+                     provider.provisioningOperationIDs.front() == operation.operationID &&
+                     state.pendingAddMachinesOperations.size() == 1 &&
+                     state.pendingAddMachinesOperations.front().operationID == operation.operationID,
+                 "resume_pending_addmachines_retains_exact_unconfirmed_operation");
+    if (state.pendingAddMachinesOperations.empty()) continue;
+    const auto& pending = state.pendingAddMachinesOperations.front();
+    if (candidate.substitute)
+      suite.expect(candidate.bootstrappedMachines.size() == 2 && pending.machinesToBootstrap.size() == 2 &&
+                       state.pendingAddMachinesProvisioningIntents.empty() &&
+                       candidate.authoritativeTopology.machines.size() == 3 &&
+                       candidate.authoritativeTopology.machines.back().cloud.cloudID == "unrelated-worker"_ctv,
+                   "resume_pending_addmachines_durable_cloud_identity_must_match");
+    else
+      suite.expect(candidate.bootstrappedMachines.empty() && pending.machinesToBootstrap.empty() &&
+                       pending.plannedTopology == operation.plannedTopology &&
+                       state.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                       state.pendingAddMachinesProvisioningIntents.front() == batch,
+                   "resume_pending_addmachines_invalid_batch_keeps_full_instruction_without_partial_credit");
+  }
+
   Vector<Machine *> firstRecoveredBatch = {};
   firstRecoveredBatch.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.20"_ctv,
                                                       "recovered-worker-17-0"_ctv, 0x9903));

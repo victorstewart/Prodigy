@@ -8475,6 +8475,61 @@ public:
     ::close(fd);
   }
 
+  static bool samePendingProvisioningConfig(const MachineConfig& a, const MachineConfig& b)
+  {
+    return a.kind == b.kind && a.slug.equals(b.slug) && a.providerMachineType.equals(b.providerMachineType) &&
+           a.ipxeScriptURL.equals(b.ipxeScriptURL) && a.vmImageURI.equals(b.vmImageURI) &&
+           a.gcpInstanceTemplate.equals(b.gcpInstanceTemplate) &&
+           a.gcpInstanceTemplateSpot.equals(b.gcpInstanceTemplateSpot) && a.cpu == b.cpu &&
+           a.nLogicalCores == b.nLogicalCores && a.nMemoryMB == b.nMemoryMB && a.nStorageMB == b.nStorageMB &&
+           a.providesHostPublic4 == b.providesHostPublic4 && a.providesHostPublic6 == b.providesHostPublic6;
+  }
+
+  static bool aliasesPendingCloudMachine(const ClusterMachine& machine, const ClusterMachine& other)
+  {
+    // sameIdentityAs compares only UUIDs when both are set. Distinct UUIDs
+    // cannot turn a single provider allocation into two members.
+    return machine.sameIdentityAs(other) || machine.cloud.cloudID.equals(other.cloud.cloudID);
+  }
+
+  static bool appendRecoveredCloudMachine(ProdigyPendingAddMachinesOperation& staged,
+                                          const ClusterMachine& machine)
+  {
+    if (machine.cloud.cloudID.empty()) return false;
+    // An earlier incremental receipt may already be in the plan. Without
+    // proof it belongs to this instruction, keep the journal for reconciliation.
+    for (const auto& prior : staged.plannedTopology.machines)
+      if (aliasesPendingCloudMachine(machine, prior)) return false;
+    for (const auto& prior : staged.machinesToBootstrap)
+      if (aliasesPendingCloudMachine(machine, prior)) return false;
+    staged.plannedTopology.machines.push_back(machine);
+    staged.machinesToBootstrap.push_back(machine);
+    return true;
+  }
+
+  static bool recoveredCloudMachinesMatch(const ProdigyPendingAddMachinesOperation& operation,
+                                          const ClusterTopology& topology)
+  {
+    for (const auto& machine : operation.machinesToBootstrap)
+    {
+      if (machine.source != ClusterMachineSource::created || machine.backing != ClusterMachineBacking::cloud)
+        continue;
+      if (machine.cloud.cloudID.empty()) return false;
+      bool found = false;
+      for (const auto& other : topology.machines)
+      {
+        if (!aliasesPendingCloudMachine(machine, other)) continue;
+        if (found || machine.uuid != other.uuid || machine.cloud != other.cloud ||
+            machine.source != other.source || machine.backing != other.backing || machine.kind != other.kind ||
+            machine.isBrain != other.isBrain || machine.lifetime != other.lifetime ||
+            !machine.vmImageURI.equals(other.vmImageURI)) return false;
+        found = true;
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+
   void resumePendingAddMachinesOperationAsync(uint64_t operationID,
                                               PersistenceCompletion completion = {})
   {
@@ -8483,7 +8538,7 @@ public:
       if (completion) completion(true);
       co_return;
     }
-    if (activeAddMachinesOperations.contains(operationID))
+    if (!weAreMaster || activeAddMachinesOperations.contains(operationID))
     {
       if (completion) completion(false);
       co_return;
@@ -8557,11 +8612,13 @@ public:
     {
       const ProdigyPendingAddMachinesProvisioningIntent *recordedIntent =
           findPendingAddMachinesProvisioningIntent(operationID);
-      if (recordedIntent == nullptr || recordedIntent->instructions.empty()) break;
+      if (!recordedIntent) break;
+      if (recordedIntent->instructions.empty()) { finish(false); co_return; }
       const CreateMachinesInstruction instruction = recordedIntent->instructions.front();
       const uint32_t instructionIndex = recordedIntent->nextInstructionIndex;
       if (instruction.backing != ClusterMachineBacking::cloud || instruction.cloud.schema.empty() ||
-          instruction.count == 0 || instruction.lifetime == MachineLifetime::owned)
+          instruction.count == 0 || instruction.lifetime == MachineLifetime::owned ||
+          instructionIndex == UINT32_MAX || persistedOperation->request.clusterUUID != brainConfig.clusterUUID)
       {
         failure.assign("invalid durable addMachines provisioning instruction"_ctv);
         (void)co_await persistFailure(failure);
@@ -8570,7 +8627,9 @@ public:
         co_return;
       }
       auto configIt = brainConfig.configBySlug.find(instruction.cloud.schema);
-      if (configIt == brainConfig.configBySlug.end() || configIt->second.kind != instruction.kind ||
+      if (!iaas || configIt == brainConfig.configBySlug.end() || configIt->second.kind != instruction.kind ||
+          (!instruction.cloud.providerMachineType.empty() &&
+           !instruction.cloud.providerMachineType.equals(configIt->second.providerMachineType)) ||
           iaas->supports(instruction.kind) == false || iaas->supportsAutoProvision() == false ||
           iaas->supportsDurableProvisioningRetryIdentity() == false)
       {
@@ -8581,6 +8640,11 @@ public:
         co_return;
       }
 
+      auto dispatchedIntent = *recordedIntent;
+      auto staged = *persistedOperation;
+      const MachineConfig config = configIt->second;
+      const auto reserves = brainConfig.machineReservedResources;
+      auto *provider = iaas;
       bytell_hash_set<Machine *> createdSnapshots = {};
       String providerFailure = {};
       BrainProviderCoroutineStack *coro = new BrainProviderCoroutineStack();
@@ -8590,8 +8654,8 @@ public:
                                         persistedOperation->request.bootstrapSshPrivateKeyPath);
       BrainIaaSProvisioningCall call{brainConfig.clusterUUID, operationID, instructionIndex};
       const uint32_t suspendIndex = coro->nextSuspendIndex();
-      iaas->spinMachinesForCall(call, coro, instruction.lifetime, configIt->second, instruction.count,
-                                instruction.isBrain, createdSnapshots, providerFailure);
+      iaas->spinMachinesForCall(call, coro, instruction.lifetime, config, instruction.count,
+                         instruction.isBrain, createdSnapshots, providerFailure);
       if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
       // A provider callback resumes this continuation from inside co_consume().
       // Defer destruction until that active consumer has returned; deleting the
@@ -8602,58 +8666,66 @@ public:
         for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
         co_return;
       }
-      if (providerFailure.empty() == false || createdSnapshots.size() != instruction.count)
+      auto *operation = findPendingAddMachinesOperation(operationID);
+      auto *intent = findPendingAddMachinesProvisioningIntent(operationID);
+      if (!weAreMaster || !operation || *operation != staged || !intent || *intent != dispatchedIntent ||
+          brainConfig.clusterUUID != staged.request.clusterUUID || iaas != provider)
       {
         for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
-        if (providerFailure.empty())
-          providerFailure.snprintf<"provider recovered {itoa} machines but {itoa} were requested"_ctv>(
-              createdSnapshots.size(), instruction.count);
+        finish(false);
+        co_return;
+      }
+      const auto current = brainConfig.configBySlug.find(instruction.cloud.schema);
+      if (providerFailure.empty() &&
+          (!call.settled() || createdSnapshots.size() != instruction.count ||
+           current == brainConfig.configBySlug.end() || !samePendingProvisioningConfig(config, current->second) ||
+           !(reserves == brainConfig.machineReservedResources)))
+        providerFailure.assign("unconfirmed or stale addMachines provisioning result"_ctv);
+
+      // Validate the entire batch off-journal. An ambiguous response must
+      // neither advance the instruction nor publish its first few machines.
+      for (Machine *snapshot : createdSnapshots)
+      {
+        if (!providerFailure.empty()) break;
+        if (!snapshot)
+        {
+          providerFailure.assign("missing addMachines provider snapshot"_ctv);
+          break;
+        }
+        ClusterMachine machine = {};
+        prodigyPopulateCreatedClusterMachineFromSnapshot(
+            machine, snapshot, instruction, config, staged.request.bootstrapSshUser,
+            staged.request.bootstrapSshPrivateKeyPath, staged.request.bootstrapSshHostKeyPackage.publicKeyOpenSSH,
+            reserves);
+        if (!appendRecoveredCloudMachine(staged, machine))
+          providerFailure.assign("missing or ambiguous addMachines provider identity"_ctv);
+      }
+      for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
+      if (!providerFailure.empty())
+      {
         (void)co_await persistFailure(providerFailure);
         if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
         finish(false);
         co_return;
       }
-
-      ProdigyPendingAddMachinesOperation *operation = findPendingAddMachinesOperation(operationID);
-      ProdigyPendingAddMachinesProvisioningIntent *intent = findPendingAddMachinesProvisioningIntent(operationID);
-      if (operation == nullptr || intent == nullptr || intent->instructions.empty())
-      {
-        for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
-        finish(false);
-        co_return;
-      }
-      for (Machine *snapshot : createdSnapshots)
-      {
-        ClusterMachine createdMachine = {};
-        prodigyPopulateCreatedClusterMachineFromSnapshot(
-            createdMachine, snapshot, instruction, configIt->second,
-            operation->request.bootstrapSshUser, operation->request.bootstrapSshPrivateKeyPath,
-            operation->request.bootstrapSshHostKeyPackage.publicKeyOpenSSH,
-            brainConfig.machineReservedResources);
-        (void)prodigyUpsertClusterMachineByIdentity(operation->plannedTopology.machines, createdMachine);
-        (void)prodigyUpsertClusterMachineByIdentity(operation->machinesToBootstrap, createdMachine);
-        prodigyDestroyMachineSnapshot(snapshot);
-      }
-      prodigyNormalizeClusterTopologyPeerAddresses(operation->plannedTopology);
-      operation->updatedAtMs = Time::now<TimeResolution::ms>();
-      if (intent->nextInstructionIndex == UINT32_MAX)
-      {
-        failure.assign("durable addMachines provisioning instruction index exhausted"_ctv);
-        (void)co_await persistFailure(failure);
-        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-        finish(false);
-        co_return;
-      }
-      ++intent->nextInstructionIndex;
-      intent->instructions.erase(intent->instructions.begin());
-      if (intent->instructions.empty())
-      {
+      prodigyNormalizeClusterTopologyPeerAddresses(staged.plannedTopology);
+      staged.updatedAtMs = Time::now<TimeResolution::ms>();
+      *operation = staged;
+      ++dispatchedIntent.nextInstructionIndex;
+      dispatchedIntent.instructions.erase(dispatchedIntent.instructions.begin());
+      if (dispatchedIntent.instructions.empty())
         (void)erasePendingAddMachinesProvisioningIntent(operationID);
-      }
+      else
+        *intent = dispatchedIntent;
       const bool provisionedDurably = co_await ProdigyHostCompletion<bool>([this](auto receipt) {
         commitMasterAuthorityStateChangeAsync(std::move(receipt));
       });
       if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      persistedOperation = findPendingAddMachinesOperation(operationID);
+      const auto *next = findPendingAddMachinesProvisioningIntent(operationID);
+      if (!weAreMaster || !persistedOperation || *persistedOperation != staged ||
+          (next ? *next != dispatchedIntent : !dispatchedIntent.instructions.empty()))
+      { finish(false); co_return; }
       if (!provisionedDurably)
       {
         failure.assign("failed to persist recovered addMachines provider identity"_ctv);
@@ -8662,8 +8734,6 @@ public:
         finish(false);
         co_return;
       }
-      persistedOperation = findPendingAddMachinesOperation(operationID);
-      if (persistedOperation == nullptr) { finish(false); co_return; }
     }
 
     if (refreshPendingAddMachinesOperationCreatedMachines(*persistedOperation, failure, false) == false)
@@ -8682,18 +8752,23 @@ public:
       finish(false); co_return;
     }
 
+    // Take an owned copy before persistence. The replicated journal may
+    // be replaced at any suspension, even before bootstrap starts.
+    const ProdigyPendingAddMachinesOperation operation = *persistedOperation;
+    auto stillCurrent = [&] {
+      const auto *pending = findPendingAddMachinesOperation(operationID);
+      return weAreMaster && pending && *pending == operation && !findPendingAddMachinesProvisioningIntent(operationID);
+    };
     const bool refreshDurable = co_await ProdigyHostCompletion<bool>([this](auto receipt) {
       commitMasterAuthorityStateChangeAsync(std::move(receipt));
     });
     if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-    if (!refreshDurable || findPendingAddMachinesOperation(operationID) == nullptr)
+    if (!stillCurrent()) { finish(false); co_return; }
+    if (!refreshDurable)
     {
-      if (findPendingAddMachinesOperation(operationID) != nullptr)
-      {
-        failure.assign("failed to persist refreshed pending addMachines operation"_ctv);
-        (void)co_await persistFailure(failure);
-        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-      }
+      failure.assign("failed to persist refreshed pending addMachines operation"_ctv);
+      (void)co_await persistFailure(failure);
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
       finish(false);
       co_return;
     }
@@ -8703,7 +8778,9 @@ public:
       const bool cohortReady = co_await ProdigyHostCompletion<bool>([this, operationID](auto receipt) {
         ensurePendingAddMachinesTransportCohort(operationID, std::move(receipt));
       });
-      if (lifetime.expired() || masterAuthorityEpoch != epoch || !cohortReady)
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      if (!stillCurrent()) { finish(false); co_return; }
+      if (!cohortReady)
       {
         failure.assign("failed to durably admit addMachines transport credential cohort"_ctv);
         (void)co_await persistFailure(failure);
@@ -8712,9 +8789,6 @@ public:
       }
     }
 
-    // The persistence awaiter can let replicated state replace the operation's
-    // storage.  Take an owned copy before bootstrap; do not retain a vector pointer.
-    ProdigyPendingAddMachinesOperation operation = *findPendingAddMachinesOperation(operationID);
     Vector<ClusterMachine> startedMachines = {};
     if (operation.machinesToBootstrap.empty() == false)
     {
@@ -8760,7 +8834,7 @@ public:
     }
 
     if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-    if (findPendingAddMachinesOperation(operationID) == nullptr)
+    if (!stillCurrent())
     {
       finish(false);
       co_return;
@@ -8772,7 +8846,9 @@ public:
         const bool delivered = co_await ProdigyHostCompletion<bool>([this, operationID, uuid = machine.uuid](auto receipt) {
           markAddMachinesTransportCredentialDeliveredAsync(operationID, uuid, std::move(receipt));
         });
-        if (lifetime.expired() || masterAuthorityEpoch != epoch || !delivered)
+        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+        if (!stillCurrent()) { finish(false); co_return; }
+        if (!delivered)
         {
           failure.assign("failed to persist addMachines transport credential delivery receipt"_ctv);
           (void)co_await persistFailure(failure);
@@ -8781,7 +8857,6 @@ public:
         }
       }
     }
-    operation = *findPendingAddMachinesOperation(operationID);
     ClusterTopology mergedTopology = {};
     if (mergePendingAddMachinesTopology(operation, mergedTopology, failure) == false)
     {
@@ -8791,23 +8866,38 @@ public:
       co_return;
     }
 
+    const bool hasCloudReceipts = std::any_of(operation.machinesToBootstrap.begin(), operation.machinesToBootstrap.end(),
+        [](const ClusterMachine& machine) {
+          return machine.source == ClusterMachineSource::created && machine.backing == ClusterMachineBacking::cloud;
+        });
+    if (hasCloudReceipts && (!recoveredCloudMachinesMatch(operation, operation.plannedTopology) ||
+                             !recoveredCloudMachinesMatch(operation, mergedTopology)))
+    {
+      failure.assign("ambiguous addMachines cloud topology association"_ctv);
+      (void)co_await persistFailure(failure);
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      finish(false);
+      co_return;
+    }
     const bool topologyDurable = co_await ProdigyHostCompletion<bool>(
         [this, mergedTopology](auto receipt) mutable {
           persistAuthoritativeClusterTopologyAsync(std::move(mergedTopology), std::move(receipt));
         });
     if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-    if (!topologyDurable || findPendingAddMachinesOperation(operationID) == nullptr)
+    if (!stillCurrent()) { finish(false); co_return; }
+    ClusterTopology durableTopology = {};
+    if (!topologyDurable || (hasCloudReceipts &&
+        (!loadAuthoritativeClusterTopology(durableTopology) || durableTopology.version < mergedTopology.version ||
+         !recoveredCloudMachinesMatch(operation, durableTopology))))
     {
-      if (findPendingAddMachinesOperation(operationID) != nullptr)
-      {
-        failure.assign("failed to persist authoritative cluster topology during addMachines resume"_ctv);
-        (void)co_await persistFailure(failure);
-        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-      }
+      failure.assign("failed to persist authoritative cluster topology during addMachines resume"_ctv);
+      (void)co_await persistFailure(failure);
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
       finish(false);
       co_return;
     }
 
+    if (hasCloudReceipts) mergedTopology = std::move(durableTopology);
     restoreBrainsFromClusterTopology(mergedTopology);
     restoreMachinesFromClusterTopology(mergedTopology);
     nBrains = clusterTopologyBrainCount(mergedTopology);
