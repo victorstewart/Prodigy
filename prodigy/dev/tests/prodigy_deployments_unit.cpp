@@ -6441,6 +6441,30 @@ static void testReceiveScratchRetry(TestSuite& suite)
       std::filesystem::is_directory(filesystemPathFromString(firstScratch)) &&
           std::filesystem::is_directory(filesystemPathFromString(secondScratch)),
       "receive_scratch_retry_unique_directories_exist");
+
+  // A receive may stop after syncing its marker but before creating a
+  // candidate. Exercise the production owner checks under the store lease.
+  if (geteuid() != 0 || !firstCreated || !secondCreated) return;
+  const auto scratch = filesystemPathFromString(firstScratch);
+  const auto metadata = scratch / ".prodigy-private";
+  const auto marker = metadata / "create.pending";
+  auto recover = [&]() {
+    ProdigyBundleArtifactFD store;
+    store = open(storePath.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    return store >= 0 && !flock(store, LOCK_EX | LOCK_NB) && ContainerManager::recoverReceiveDirectory(store, &failure);
+  };
+  suite.expect(!mkdir(metadata.c_str(), 0700) && !mkdir((scratch / "workspace").c_str(), 0700) &&
+                   ContainerManager::debugWriteContainerCreatePendingMarker(firstScratch, getpid(), &failure) &&
+                   recover() && std::filesystem::exists(marker),
+               "receive_recovery_preserves_live_creator");
+  suite.expect(writeFileFixture(marker, "123 -1\n") && !chmod(marker.c_str(), 0600) &&
+                   recover() && std::filesystem::exists(marker),
+               "receive_recovery_preserves_malformed_generation");
+  const auto recycled = std::to_string(getpid()) + " 1\n";
+  suite.expect(writeFileFixture(marker, recycled.c_str()) && !chmod(marker.c_str(), 0600) &&
+                   recover() && !std::filesystem::exists(scratch) &&
+                   std::filesystem::is_directory(filesystemPathFromString(secondScratch)),
+               "receive_recovery_retires_only_abandoned_marked_scratch");
 }
 
 // A three-member, one-shard stateful predecessor on three racks, with a

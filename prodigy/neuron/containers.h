@@ -5867,6 +5867,18 @@ private:
     return true;
   }
 
+  static String pendingCreatePayload(pid_t creatorPID, uint64_t creatorStartTime)
+  {
+    String payload = {};
+    payload.assignItoa(uint64_t(creatorPID));
+    payload.append(' ');
+    String startTimeText = {};
+    startTimeText.assignItoa(creatorStartTime);
+    payload.append(startTimeText);
+    payload.append("\n"_ctv);
+    return payload;
+  }
+
   static bool writeContainerCreatePendingMarker(const String& artifactRootPath, pid_t creatorPID, String *failureReport = nullptr)
   {
     uint64_t creatorStartTime = 0;
@@ -5925,13 +5937,7 @@ private:
       return false;
     }
 
-    String payload = {};
-    payload.assignItoa(uint64_t(creatorPID));
-    payload.append(' ');
-    String startTimeText = {};
-    startTimeText.assignItoa(creatorStartTime);
-    payload.append(startTimeText);
-    payload.append("\n"_ctv);
+    String payload = pendingCreatePayload(creatorPID, creatorStartTime);
     bool wrote = writeToFileDescriptor(markerFD, payload, failureReport);
     close(markerFD);
     close(privateFD);
@@ -6002,7 +6008,8 @@ private:
       bool& markerPresent,
       pid_t& creatorPID,
       uint64_t& creatorStartTime,
-      String *failureReport = nullptr)
+      String *failureReport = nullptr,
+      String *original = nullptr)
   {
     markerPresent = false;
     creatorPID = -1;
@@ -6087,6 +6094,7 @@ private:
       return false;
     }
 
+    if (original) original->assign(markerContents);
     trimTrailingWhitespace(markerContents);
     if (markerContents.size() == 0)
     {
@@ -6156,17 +6164,20 @@ private:
   }
 
   static bool isAbandonedContainerCreateArtifact(
-      const String& artifactRootPath, String *failureReport = nullptr)
+      const String& artifactRootPath, String *failureReport = nullptr, bool requireGeneration = false)
   {
     bool markerPresent = false;
     pid_t creatorPID = -1;
     uint64_t creatorStartTime = 0;
+    String original;
     if (readContainerCreatePendingMarker(
-            artifactRootPath, markerPresent, creatorPID, creatorStartTime, failureReport) == false)
+            artifactRootPath, markerPresent, creatorPID, creatorStartTime, failureReport,
+            requireGeneration ? &original : nullptr) == false)
     {
       return false;
     }
     return markerPresent && creatorPID > 0 &&
+           (!requireGeneration || (creatorStartTime && original == pendingCreatePayload(creatorPID, creatorStartTime))) &&
            !isLivePendingCreateOwner(creatorPID, creatorStartTime);
   }
 
@@ -12842,9 +12853,8 @@ public:
   }
 #endif
 
-  // Only the unfinished quota-bound copy can survive an interruption.
   // The receive image has no name and rollback roots never live here.
-  static bool retireReceiveDirectory(const String& path, int store)
+  static bool retireReceiveDirectory(const String& path, int store, bool allowCandidate = true)
   {
     ProdigyBundleArtifactFD scratch;
     String directory;
@@ -12857,7 +12867,7 @@ public:
     strcpy(args.name, "candidate");
     if (!fstatat(scratch, args.name, &info, AT_SYMLINK_NOFOLLOW))
     {
-      if (!S_ISDIR(info.st_mode) || info.st_ino != BTRFS_FIRST_FREE_OBJECTID ||
+      if (!allowCandidate || !S_ISDIR(info.st_mode) || info.st_ino != BTRFS_FIRST_FREE_OBJECTID ||
           ioctl(scratch, BTRFS_IOC_SNAP_DESTROY, &args) || syncfs(scratch)) return false;
     }
     else if (errno != ENOENT) return false;
@@ -12865,6 +12875,29 @@ public:
     if (!clearContainerCreatePendingMarker(path) ||
         (unlinkat(scratch, ".prodigy-private", AT_REMOVEDIR) && errno != ENOENT)) return false;
     return rmdir(directory.c_str()) == 0 && fsync(store) == 0;
+  }
+
+  // Before clearing the marker, prove that retirement cannot partially
+  // dismantle a foreign tree. The store lease spans inspection and removal.
+  static bool privateReceiveDirectory(int store, const char *entry, bool candidate)
+  {
+    struct stat parent = {};
+    if (fstat(store, &parent)) return false;
+    auto inspect = [&](int root, const char *name, ProdigyBundleArtifactFD& fd, size_t count) {
+      fd = ProdigyStorageOwnership::openEntry(root, name, true);
+      struct stat info = {};
+      Vector<String> children;
+      return fd >= 0 && !fstat(fd, &info) && info.st_dev == parent.st_dev && !info.st_uid &&
+             (info.st_mode & 07777) == 0700 && listDirectoryEntriesAt(fd, children) && children.size() == count;
+    };
+    ProdigyBundleArtifactFD scratch, workspace, metadata;
+    struct stat marker = {};
+    return inspect(store, entry, scratch, candidate ? 3 : 2) &&
+           inspect(scratch, "workspace", workspace, 0) &&
+           inspect(scratch, ".prodigy-private", metadata, 1) &&
+           !fstatat(metadata, "create.pending", &marker, AT_SYMLINK_NOFOLLOW) &&
+           S_ISREG(marker.st_mode) && !marker.st_uid && marker.st_nlink == 1 &&
+           marker.st_dev == parent.st_dev && (marker.st_mode & 07777) == 0600;
   }
 
   static bool recoverReceiveDirectory(int store, String *failure)
@@ -12881,8 +12914,19 @@ public:
       String copy;
       copy.assign(path);
       copy.append("/candidate"_ctv);
-      if (lstat(copy.c_str(), &candidate) != 0 && errno == ENOENT) continue;
-      if (!isAbandonedContainerCreateArtifact(path, failure) || !retireReceiveDirectory(path, store))
+      const bool present = lstat(copy.c_str(), &candidate) == 0;
+      if (!present && errno != ENOENT)
+        return ProdigyStorageOwnership::fail(failure, "cannot inspect private image transfer");
+      // The pending marker is synced before candidate creation and outlives
+      // publication. An interruption in either window leaves no candidate.
+      if (strspn(entry.c_str() + 9, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6 ||
+          !privateReceiveDirectory(store, entry.c_str(), present) ||
+          !isAbandonedContainerCreateArtifact(path, nullptr, true))
+      {
+        if (!present) continue;
+        return ProdigyStorageOwnership::fail(failure, "unresolved private image transfer still owns space");
+      }
+      if (!retireReceiveDirectory(path, store, present))
         return ProdigyStorageOwnership::fail(failure, "unresolved private image transfer still owns space");
     }
     return true;
