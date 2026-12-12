@@ -340,6 +340,20 @@ public:
     return admitRepeatedStateUploadRestore(plan, {}, currentStateUploadRestoreRound());
   }
   bool restoreBarrierPendingForTest() const { return stateUploadRestoresPending(); }
+  using Neuron::readStateUploadProcess;
+  using Neuron::stateUploadProcessUsesRoot;
+
+  bool rejectRestoreForTest()
+  {
+    stateUploadRestoreReplyPending = true;
+    withheldInventoryStream = brain;
+    // Leave the exact control identity visible to the late completion,
+    // without dispatching an actual close from the file fixture.
+    const int fd = std::exchange(brain->fd, -1);
+    rejectStateUpload();
+    brain->fd = fd;
+    return brain->commandsRejected && !stateUploadRestoreReplyPending && !withheldInventoryStream;
+  }
   void fenceCurrentRestoreControlForTest() { fenceStateUploadRestoresForControl(brain); }
   void assignFragmentForLazySwitchboardTest(uint8_t datacenter, uint8_t machine0, uint8_t machine1, uint8_t machine2)
   {
@@ -1700,6 +1714,60 @@ int main()
     suite.expect(replacementNeuron.admitRestoreReplayForTest(replay) && replacementNeuron.restoreSubmissions == 3 &&
                      replacementNeuron.restoreBarrierPendingForTest(),
                  "neuron_state_upload_restore_settled_candidate_resumes_only_after_matching_upload");
+  }
+  {
+    ScopedArtifactStore leaf;
+    ProdigyBundleArtifactFD cgroup, root, pidfd, exited;
+    cgroup = ::open(leaf.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    pid_t pid = -1;
+    suite.expect(TestNeuron::readStateUploadProcess(-1, ENOENT, pid) && pid == -1 &&
+                     !TestNeuron::readStateUploadProcess(-1, EACCES, pid) && cgroup >= 0 &&
+                     !TestNeuron::readStateUploadProcess(cgroup, 0, pid),
+                 "neuron_restore_requires_confirmed_absence_or_readable_leaf");
+    if (cgroup >= 0)
+    {
+      const auto procs = std::filesystem::path(leaf.root.c_str()) / "cgroup.procs";
+      std::ofstream(procs) << "";
+      suite.expect(TestNeuron::readStateUploadProcess(cgroup, 0, pid) && pid == -1,
+                   "neuron_restore_empty_leaf_proves_absence");
+      std::ofstream(procs) << "123";
+      suite.expect(!TestNeuron::readStateUploadProcess(cgroup, 0, pid),
+                   "neuron_restore_incomplete_pid_is_not_absence");
+      std::ofstream(procs) << ::getpid() << '\n';
+      root = ::open("/", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+      pidfd = int(::syscall(SYS_pidfd_open, ::getpid(), 0));
+      exited = ::eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+      suite.expect(TestNeuron::stateUploadProcessUsesRoot(root, cgroup, ::getpid(), pidfd) &&
+                       !TestNeuron::stateUploadProcessUsesRoot(cgroup, cgroup, ::getpid(), pidfd) &&
+                       exited >= 0 && !TestNeuron::stateUploadProcessUsesRoot(root, cgroup, ::getpid(), exited),
+                   "neuron_restore_requires_live_pinned_process_on_expected_root");
+      std::ofstream(procs) << ::getpid() << "\n1\n";
+      suite.expect(TestNeuron::readStateUploadProcess(cgroup, 0, pid) && pid == ::getpid() &&
+                       !TestNeuron::stateUploadProcessUsesRoot(root, cgroup, pid, pidfd),
+                   "neuron_restore_journal_requires_sole_member");
+      std::ofstream(procs) << ::getpid() + 1 << '\n';
+      suite.expect(!TestNeuron::stateUploadProcessUsesRoot(root, cgroup, pid, pidfd),
+                   "neuron_restore_rechecks_member_after_pidfd_open");
+    }
+  }
+  {
+    TestNeuron rejected = {};
+    rejected.replaceBrainWithoutClosing();
+    auto candidate = std::make_unique<Container>();
+    candidate->plan.uuid = uint128_t(0xA5510008);
+    candidate->plan.fragment = 1;
+    ContainerPlan replay = candidate->plan;
+    suite.expect(rejected.beginStateUploadRestoreForTest(std::move(candidate), 12) &&
+                     rejected.admitRestoreReplayForTest(replay) && rejected.rejectRestoreForTest(),
+                 "neuron_restore_rejected_batch_revokes_same_stream_reply");
+    auto completion = std::exchange(rejected.pendingRestoreCompletion, {});
+    if (completion) completion(true);
+    suite.expect(rejected.publishedContainers == 0 && !rejected.restoreBarrierPendingForTest() &&
+                     rejected.restoreSubmissions == 1 && rejected.retainedCandidatePreservedForTest(replay.uuid, -1),
+                 "neuron_restore_rejected_batch_preserves_owner_on_late_completion");
+    rejected.replaceBrainWithoutClosing();
+    suite.expect(rejected.admitRestoreReplayForTest(replay) && rejected.restoreSubmissions == 2,
+                 "neuron_restore_rejected_batch_resumes_on_authoritative_retry");
   }
   {
     TestNeuron retiredIdentity = {};

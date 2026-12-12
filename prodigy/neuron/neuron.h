@@ -8680,9 +8680,59 @@ public:
 
 protected:
 
+  static bool readStateUploadProcess(int cgroup, int lookupError, pid_t& pid, bool sole = false)
+  {
+    pid = -1;
+    if (cgroup < 0) return lookupError == ENOENT;
+    ProdigyBundleArtifactFD procs;
+    procs = ::openat(cgroup, "cgroup.procs", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (procs < 0) return false;
+
+    // Only a successful empty read proves absence in an existing leaf.
+    char buffer[32];
+    ssize_t bytes;
+    do { bytes = ::read(procs, buffer, sizeof(buffer)); } while (bytes < 0 && errno == EINTR);
+    if (bytes <= 0) return bytes == 0;
+    const void *newline = std::memchr(buffer, '\n', size_t(bytes));
+    if (!newline) return false;
+    String output;
+    output.assign(buffer, uint32_t(bytes));
+    if (!prodigyParseFirstCgroupPID(output, pid)) return false;
+    if (!sole) return true;
+    return newline == buffer + bytes - 1 && ::read(procs, buffer, 1) == 0;
+  }
+
+  static bool stateUploadProcessUsesRoot(int root, int cgroup, pid_t pid, int pidfd)
+  {
+    // The idmapped pivot and the host view have different mount IDs.
+    // Pin this incarnation across both the root and sole-membership checks.
+    if (root < 0 || pid <= 0 || pidfd < 0) return false;
+    struct pollfd watch = {pidfd, POLLIN, 0};
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/root", int(pid));
+    struct stat expected = {}, observed = {};
+    pid_t member = -1;
+    return ::poll(&watch, 1, 0) == 0 &&
+           ::fstat(root, &expected) == 0 && ::stat(path, &observed) == 0 &&
+           S_ISDIR(observed.st_mode) && observed.st_dev == expected.st_dev && observed.st_ino == expected.st_ino &&
+           readStateUploadProcess(cgroup, 0, member, true) && member == pid &&
+           ::poll(&watch, 1, 0) == 0;
+  }
+
+  void rejectStateUpload()
+  {
+    stateUploadRestoreReplyPending = false;
+    if (!brain) return;
+    // Revoke both current and requested completions before the close CQE.
+    fenceStateUploadRestoresForControl(brain);
+    brain->commandsRejected = true;
+    brain->rBuffer.clear();
+    queueCloseIfActive(brain);
+  }
+
   void queueNeuronStateUpload(void)
   {
-    if (brain == nullptr)
+    if (brain == nullptr || brain->commandsRejected)
     {
       return;
     }
@@ -8784,7 +8834,8 @@ protected:
     pushContainer(container); noteTaskAttemptRunning(container->plan); noteContainerLaunched(containerUUID); queueRestoredStateUploadContainerWaitid(container);
     Ring::queueConnect(container);
     operation.settled = true;
-    if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() && epoch == stateUploadRestoreEpoch)
+    if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
+        !retainedStateUploadCandidatesPending() && epoch == stateUploadRestoreEpoch)
     {
       stateUploadRestoreReplyPending = false;
       queueNeuronStateUpload();
@@ -9412,6 +9463,7 @@ public:
         {
           // Even a rejected replacement batch supersedes an unsent reply.
           withheldInventoryStream = nullptr;
+          stateUploadRestoreReplyPending = false;
           retireCompletedStateUploadRestores();
           // fragment(4, 1) containerPlan{4}...
           struct local_container_subnet6 uploadedFragment = {};
@@ -9426,11 +9478,7 @@ public:
             std::fprintf(stderr,
                          "neuron stateUpload rejected reason=pending-restore-fragment-changed\n");
             std::fflush(stderr);
-            if (brain)
-            {
-              brain->rBuffer.clear();
-              queueCloseIfActive(brain);
-            }
+            rejectStateUpload();
             break;
           }
           const uint64_t restoreEpoch = currentStateUploadRestoreRound();
@@ -9594,23 +9642,33 @@ public:
             container->userID = userID;
             container->executionHostID = executionHostID;
 
-            String output;
             String path;
             const String cgroupRoot = containerCgroupInventoryRoot();
             path.snprintf<"{}/{}.slice/leaf"_ctv>(cgroupRoot, container->name);
 
             container->cgroup = Filesystem::openDirectoryAt(-1, path);
             const int cgroupLookupErrno = container->cgroup < 0 ? errno : 0;
-            if (container->cgroup >= 0)
-            {
-              Filesystem::openReadAtClose(container->cgroup, "cgroup.procs"_ctv, output);
-            }
             pid_t restoredPID = -1;
-            const bool processPresent = prodigyParseFirstCgroupPID(output, restoredPID);
-            // An in-place update interrupted by this Neuron's restart may have
-            // left its staged artifact root behind.
-            ContainerManager::resolveContainerInPlaceStaging(
-                container->plan.uuid, container->plan.config.deploymentID(), processPresent);
+            const bool known = readStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID);
+            const bool processPresent = restoredPID > 0;
+            ProdigyBundleArtifactFD observedPID;
+            if (!known || !ContainerManager::resolveContainerInPlaceStaging(
+                    container->plan.uuid, container->plan.config.deploymentID(), processPresent,
+                    [&](int liveArtifactFD) {
+                      observedPID = int(::syscall(SYS_pidfd_open, restoredPID, 0));
+                      ProdigyBundleArtifactFD root;
+                      root = ::openat(liveArtifactFD, "rootfs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                      return stateUploadProcessUsesRoot(root, container->cgroup, restoredPID, observedPID);
+                    }))
+            {
+              // No lifecycle owner has been adopted yet. Preserve both roots
+              // and the process for the next authoritative upload.
+              stateUploadRejection = known ? "in-place-restore-pending" : "restore-cgroup-read";
+              if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
+              delete container;
+              malformedStateUpload = true;
+              break;
+            }
 
             memset(container->lcores, 0, sizeof(container->lcores));
             // A launch that never reached Neuron has no cpuset to recover.
@@ -9812,11 +9870,7 @@ public:
                          "neuron stateUpload rejected reason=%s\n",
                          stateUploadRejection);
             std::fflush(stderr);
-            if (brain)
-            {
-              brain->rBuffer.clear();
-              queueCloseIfActive(brain);
-            }
+            rejectStateUpload();
           }
           else
           {
