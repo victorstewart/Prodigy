@@ -271,10 +271,11 @@ public:
   }
 
   const Machine *relocationSpare = nullptr;
+  const Machine *secondRelocationSpare = nullptr;
   uint32_t relocationPreparations = 0;
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
   {
-    return relocationSpare && machine == relocationSpare;
+    return machine && (machine == relocationSpare || machine == secondRelocationSpare);
   }
   bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&) override
   {
@@ -4394,6 +4395,92 @@ static void testContestedTopologyPlacement(TestSuite& suite)
   suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::shortfall &&
                    deployment.containers.size() == 6 && deployment.toSchedule.empty(),
                "topology_no_alternate_assignment_does_not_charge_a_subset");
+
+  // Members 1 and 4 are in different groups on separate full hosts.
+  // All old grants remain in force until the replacements are verified.
+  ordered[6]->nLogicalCores_available = 2;
+  for (auto& member : blues) member.runtimeReady = true;
+  auto spare = [&](Machine *host, const String& slug) {
+    host->slug = slug;
+    MachineConfig config = {};
+    config.slug = slug;
+    brain.brainConfig.configBySlug.insert_or_assign(slug, config);
+  };
+  spare(ordered[0], "spare-a"_ctv);
+  spare(ordered[1], "spare-b"_ctv);
+  brain.relocationSpare = ordered[0];
+  brain.secondRelocationSpare = ordered[1];
+  ordered[3]->memoryMB_available = ordered[5]->memoryMB_available = 128;
+  ordered[0]->memoryMB_available = ordered[1]->memoryMB_available = 768;
+  target = deployment.plan.config;
+  target.memoryMB = 768;
+  ContainerView *first = nullptr;
+  Machine *destination = nullptr;
+  Vector<ProdigyMemberRelocationReservation> pending;
+  auto select = [&] {
+    pending.clear();
+    first = nullptr;
+    destination = nullptr;
+    return deployment.selectMemberRelocations(target, first, destination, pending);
+  };
+  suite.expect(select() && first == &blues[1] && pending.size() == 1 && pending[0].sourceUUID == blues[4].uuid &&
+                   destination->uuid < pending[0].machineUUID &&
+                   deployment.memberRelocationsFit(first, destination, target, pending),
+               "relocation_two_constrained_hosts_reserve_two_full_spares_in_order");
+  if (pending.size() == 1)
+  {
+    pending[0].machineUUID = destination->uuid;
+    suite.expect(!deployment.memberRelocationsFit(first, destination, target, pending),
+                 "relocation_admission_rechecks_complete_assignment");
+  }
+  ordered[5]->memoryMB_available = 8192;
+  ordered[4]->memoryMB_available = 128;
+  Rack *originalRack = ordered[1]->rack;
+  ordered[1]->rack = ordered[0]->rack;
+  suite.expect(!select(), "relocation_same_group_cannot_share_destination_rack");
+  ordered[1]->rack = originalRack;
+  suite.expect(select() && first == &blues[1] && pending.size() == 1 && pending[0].sourceUUID == blues[2].uuid,
+               "relocation_same_group_separate_spares_are_eligible");
+  ordered[4]->memoryMB_available = 8192;
+  ordered[5]->memoryMB_available = 128;
+  ordered[1]->memoryMB_available = 0;
+  ordered[0]->memoryMB_available = 1535;
+  suite.expect(!select() && !first && !destination && pending.empty() && deployment.toSchedule.empty() &&
+                   ordered[0]->memoryMB_available == 1535 && ordered[3]->memoryMB_available == 128,
+               "relocation_one_mib_short_never_reserves_a_subset");
+  ordered[0]->memoryMB_available = 1536;
+  suite.expect(select() && destination == ordered[0] && pending.size() == 1 &&
+                   pending[0].machineUUID == destination->uuid,
+               "relocation_spare_can_serve_distinct_groups_at_exact_aggregate_capacity");
+  ordered[0]->nLogicalCores_available = 1;
+  suite.expect(!select(), "relocation_repeated_spare_requires_all_cores");
+  ordered[0]->nLogicalCores_available = 2;
+  ordered[0]->storageCapacity.artifactMB = 127;
+  suite.expect(!select(), "relocation_repeated_spare_requires_both_artifact_grants");
+  ordered[0]->storageCapacity.artifactMB = 2048;
+
+  // Host 3 can keep only one member. Host 4 already serves group 0,
+  // so keep group 0 locally even though group 1 was tentatively retained.
+  ordered[2]->memoryMB_available = 256;
+  ordered[3]->memoryMB_available = 1024;
+  ordered[5]->memoryMB_available = 8192;
+  spare(ordered[3], "contested"_ctv);
+  brain.relocationSpare = ordered[3];
+  brain.secondRelocationSpare = nullptr;
+  suite.expect(select() && first == &blues[3] && destination == ordered[3] && pending.empty(),
+               "relocation_contested_spare_reassigns_local_survivor_without_releasing_predecessor");
+  ordered[3]->memoryMB_available = 1023;
+  suite.expect(!select(), "relocation_spare_reserves_its_local_growth_before_replacement");
+  ordered[3]->memoryMB_available = 1024;
+  target.storageMB = 256;
+  auto& pools = ordered[3]->storageReserved;
+  pools.mounts = {{383, 0, 383}, {2048, 0, 383}};
+  pools.adjust(deployment.plan.config, 1);
+  suite.expect(!select(), "relocation_retained_one_device_resize_and_fresh_split_share_first_volume");
+  ++pools.mounts[0].capacity;
+  pools.adjustData(target.storageMB, 0);
+  suite.expect(select() && destination == ordered[3], "relocation_retained_width_exact_volume_boundary");
+
   for (auto& member : blues)
   {
     deployment.containers.erase(&member);

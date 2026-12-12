@@ -4958,6 +4958,12 @@ public:
 
   struct StatefulPlacement { Machine *machine; uint32_t group; };
 
+  struct PlacementHost {
+    Machine *machine;
+    uint32_t slots, eligibleGroups;
+    Vector<uint32_t> retained = {};
+  };
+
   // Count complete green members, never just the delta from blue. The same
   // machine can serve other groups, but its free slots and pools are shared.
   TopologyFit selectTopologyPlacements(const ApplicationConfig& target, const Vector<uint32_t>& groups,
@@ -4969,8 +4975,7 @@ public:
         thisBrain->shardHandoffPending(plan.config.deploymentID()) ||
         !completePlacementInventory()) return TopologyFit::pending;
 
-    struct Host { Machine *machine; uint32_t slots, eligibleGroups; };
-    Vector<Host> hosts;
+    Vector<PlacementHost> hosts;
     bytell_hash_set<Machine *> visited;
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
@@ -4988,6 +4993,28 @@ public:
     }
     if (available.blocked()) return TopologyFit::pending;
 
+    return matchStatefulPlacements(hosts, groups, selected, true);
+  }
+
+  ContainerView *memberOnMachineForGroup(Machine *machine, uint32_t group)
+  {
+    ContainerView *found = nullptr;
+    containersByShardGroup.forEntries(group, [&](ContainerView *member) {
+      if (member && member->machine == machine) found = member;
+    });
+    return found;
+  }
+
+  TopologyFit matchStatefulPlacements(Vector<PlacementHost>& hosts, const Vector<uint32_t>& groups,
+                                       Vector<StatefulPlacement>& result, bool greenBootstrap)
+  {
+    using Host = PlacementHost;
+    struct Assignment { Host *host; uint32_t group; };
+    Vector<Assignment> selected;
+    auto complete = [&] {
+      for (auto [host, group] : selected) result.push_back({host->machine, group});
+      return TopologyFit::ready;
+    };
     struct Need { uint32_t group, count; Vector<Host *> choices; };
     Vector<Need> needs;
     for (uint32_t group : groups)
@@ -4995,19 +5022,30 @@ public:
       if (needs.empty() || needs.back().group != group) needs.push_back({group, 0, {}});
       ++needs.back().count;
     }
+    // A retained slot can only be exchanged for another live member
+    // of its own machine. It never contributes fresh capacity.
+    for (auto& host : hosts)
+      for (uint32_t group : host.retained)
+        selected.push_back({&host, group});
     for (auto& need : needs)
     {
       for (auto& host : hosts)
       {
-        if (machineHostsLiveShardGroupMember(host.machine, need.group) ||
+        if (!host.retained.empty())
+        {
+          if (!memberOnMachineForGroup(host.machine, need.group)) continue;
+          if (std::binary_search(host.retained.begin(), host.retained.end(), need.group))
+            --need.count;
+        }
+        else if (machineHostsLiveShardGroupMember(host.machine, need.group) ||
             replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
-                maxReplicasPerRackForShardGroup(need.group, true)) continue;
+                maxReplicasPerRackForShardGroup(need.group, greenBootstrap)) continue;
         need.choices.push_back(&host);
         ++host.eligibleGroups;
       }
       if (need.choices.size() < need.count) return TopologyFit::shortfall;
     }
-    uint64_t capacity = 0;
+    uint64_t capacity = selected.size();
     for (auto& host : hosts) capacity += std::min(host.slots, host.eligibleGroups);
     if (capacity < groups.size()) return TopologyFit::shortfall;
 
@@ -5017,6 +5055,7 @@ public:
     });
     for (auto& need : needs)
     {
+      if (!need.count) continue;
       bool contested = false;
       size_t first = selected.size();
       for (Host *host : need.choices)
@@ -5024,16 +5063,16 @@ public:
         if (!host->slots) { contested = true; continue; }
         Rack *rack = host->machine->rack;
         const auto staged = std::count_if(selected.begin() + first, selected.end(),
-                                         [rack](auto p) { return p.machine->rack == rack; });
+                                         [rack](auto p) { return p.host->machine->rack == rack; });
         if (replicaCountForShardGroupOnRack(need.group, rack) + staged >=
-            maxReplicasPerRackForShardGroup(need.group, true)) continue;
-        selected.push_back({host->machine, need.group});
+            maxReplicasPerRackForShardGroup(need.group, greenBootstrap)) continue;
+        selected.push_back({host, need.group});
         --host->slots;
         if (!--need.count) break;
       }
       if (need.count && !contested) return TopologyFit::shortfall;
     }
-    if (selected.size() == groups.size()) return TopologyFit::ready;
+    if (selected.size() == groups.size()) return complete();
 
     // A full host can lend a slot if one of its tentative occupants can
     // move. Search only the residual choices of this proposal. Never move
@@ -5045,11 +5084,11 @@ public:
 
     auto augment = [&](uint32_t group) {
       const size_t root = selected.size();
-      bytell_hash_map<Machine *, Vector<size_t>> occupants;
-      for (size_t i = 0; i < root; ++i) occupants[selected[i].machine].push_back(i);
+      bytell_hash_map<Host *, Vector<size_t>> occupants;
+      for (size_t i = 0; i < root; ++i) occupants[selected[i].host].push_back(i);
       Vector<size_t> previous(root);
       Vector<size_t> queue = {root};
-      visited.clear();
+      bytell_hash_set<Host *> visited;
       for (size_t head = 0; head < queue.size(); ++head)
       {
         const size_t from = queue[head];
@@ -5057,7 +5096,7 @@ public:
         for (Host *host : byGroup.at(moving)->choices)
         {
           Machine *machine = host->machine;
-          if (visited.contains(machine)) continue;
+          if (visited.contains(host)) continue;
           // Contract the group-to-rack step: replacing 'from' can reuse
           // its own rack slot, or enter another rack with spare capacity.
           uint32_t used = replicaCountForShardGroupOnRack(moving, machine->rack);
@@ -5065,24 +5104,25 @@ public:
           for (const size_t index : placed[moving])
           {
             if (index == from) continue;
-            Machine *other = selected[index].machine;
-            duplicate |= other == machine;
-            if (other->rack == machine->rack) ++used;
+            Host *other = selected[index].host;
+            duplicate |= other == host;
+            if (other->retained.empty() && other->machine->rack == machine->rack) ++used;
           }
-          if (duplicate || used >= maxReplicasPerRackForShardGroup(moving, true)) continue;
-          visited.insert(machine);
+          if (duplicate || (host->retained.empty() &&
+              used >= maxReplicasPerRackForShardGroup(moving, greenBootstrap))) continue;
+          visited.insert(host);
           if (host->slots)
           {
             // A shortest path uses at most one free rack slot per group.
             // Any later such entry would have been reachable directly.
             --host->slots;
             for (size_t i = from; i != root; i = previous[i])
-              std::swap(machine, selected[i].machine);
+              std::swap(host, selected[i].host);
             placed[group].push_back(root);
-            selected.push_back({machine, group});
+            selected.push_back({host, group});
             return true;
           }
-          for (const size_t index : occupants[machine])
+          for (const size_t index : occupants[host])
           {
             previous[index] = from;
             queue.push_back(index);
@@ -5094,7 +5134,7 @@ public:
     for (const Need& need : needs)
       for (uint32_t i = 0; i < need.count; ++i)
         if (!augment(need.group)) return TopologyFit::shortfall;
-    return TopologyFit::ready;
+    return complete();
   }
 
   TopologyFit tryArmStatefulTopology(const ApplicationConfig& target)
@@ -8048,7 +8088,6 @@ private:
           }
 
           bool hasHeadroom = true;
-          Machine *constrained = nullptr;
           for (const auto& [machine, count] : containersPerMachine)
           {
             if (machine == nullptr || count == 0)
@@ -8070,42 +8109,19 @@ private:
                                     machine->storageGrowthFits(plan.config, nextConfig, count);
             if (!coresFit || !memoryFits || !storageFits)
             {
-              // A single spare can relieve one constrained host. If the host
-              // carries several shards, all members left behind must fit.
-              const int64_t remain = count - 1;
-              const bool survivorsFit = (!sharedCPUs
-                      ? int64_t(std::max(0, deltaCores)) * remain <= machine->nLogicalCores_available
-                      : std::max<int64_t>(0, deltaSharedCPUMillis) * remain <= machine->sharedCPUMillis_available) &&
-                  int64_t(std::max(0, deltaMemoryMB)) * remain <= machine->memoryMB_available &&
-                  int64_t(std::max(0, deltaStorageMB)) * remain <= machine->storageMB_available &&
-                  machine->storageGrowthFits(plan.config, nextConfig, remain);
-              constrained = hasHeadroom && survivorsFit ? machine : nullptr;
               hasHeadroom = false;
             }
           }
 
-          if (constrained && plan.isStateful && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+          if (!hasHeadroom && plan.isStateful && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
               !deployingNewShardGroup && !statefulWorkerTopologyUpgradePending &&
               !applicationRequiredWholeGPUs(plan.config) && !statefulDeferredScaleIntentPending())
           {
             ContainerView *source = nullptr;
             Machine *destination = nullptr;
-            for (ContainerView *member : containers)
-            {
-              if (!member || member->machine != constrained || member->state != ContainerState::healthy ||
-                  !member->runtimeReady || member->plannedWork) continue;
-              for (Machine *candidate : thisBrain->machines)
-              {
-                if (!memberRelocationFits(member, candidate, nextConfig)) continue;
-                if (!destination || candidate->uuid < destination->uuid ||
-                    (candidate == destination && member->uuid < source->uuid))
-                {
-                  source = member;
-                  destination = candidate;
-                }
-              }
-            }
-            if (destination && thisBrain->prepareMemberRelocation(this, source, destination, nextConfig)) co_return;
+            Vector<ProdigyMemberRelocationReservation> pending;
+            if (selectMemberRelocations(nextConfig, source, destination, pending) &&
+                thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending)) co_return;
           }
 
           bool authorityPending = false;
@@ -16096,14 +16112,166 @@ public:
     return true;
   }
 
+  bool memberRelocationDestinationEligible(Machine *machine)
+  {
+    return machine && machine->rack && machine->lifetime != MachineLifetime::spot &&
+        prodigyMachineReadyForScheduling(machine) && thisBrain->machines.contains(machine) &&
+        thisBrain->brainConfig.configBySlug.contains(machine->slug) &&
+        thisBrain->statefulServingResourceObservationSupported(machine);
+  }
+
+  bool memberGrowthFits(Machine *machine, const ApplicationConfig& target, uint32_t count)
+  {
+    return (int64_t(target.totalMemoryMB()) - plan.config.totalMemoryMB()) * count <= machine->memoryMB_available &&
+           (int64_t(target.totalStorageMB()) - plan.config.totalStorageMB()) * count <= machine->storageMB_available &&
+           machine->storageGrowthFits(plan.config, target, count);
+  }
+
+  uint32_t memberRelocationSlots(Machine *machine, const ApplicationConfig& target, uint32_t retained)
+  {
+    MachineResourcesDelta available;
+    if (!retained) return nFitOnMachine(this, machine, nShardGroups, available, &target, false, false);
+    if (!memberGrowthFits(machine, target, retained)) return 0;
+    // Debit only growth. Every old grant, even a departing member's, is
+    // still charged. Existing volumes grow at their original device width.
+    const auto& current = plan.config;
+    available.nMemoryMB = -int32_t((int64_t(target.totalMemoryMB()) - current.totalMemoryMB()) * retained);
+    available.nStorageMB = -int32_t((int64_t(target.totalStorageMB()) - current.totalStorageMB()) * retained);
+    available.storageReserved.dataMB = -available.nStorageMB;
+    uint32_t slots = nFitOnMachine(this, machine, nShardGroups, available, &target, false, false);
+    if (slots && available.storageReserved.dataMB && machine->storageReserved.mounts.size() > 1)
+    {
+      auto projected = machine->storageReserved;
+      projected.adjustData(current.storageMB, -int64_t(retained));
+      projected.adjustData(target.storageMB, retained, current.storageMB);
+      slots = projected.freshStorageFit(target.storageMB, slots);
+    }
+    return slots;
+  }
+
+  bool selectMemberRelocations(const ApplicationConfig& target, ContainerView *&source, Machine *&destination,
+                               Vector<ProdigyMemberRelocationReservation>& pending)
+  {
+    const auto& current = plan.config;
+    if (!thisBrain || !pending.empty() || !plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        !nShardGroups || nShardGroups > maxStatefulShardGroups || containers.size() != statefulShardGroupReplicaCount * nShardGroups ||
+        statefulWorkerTopologyUpgradePending || deployingNewShardGroup || applicationRequiredWholeGPUs(current) ||
+        target.nLogicalCores != current.nLogicalCores || target.sharedCPUMillis != current.sharedCPUMillis ||
+        target.filesystemMB != current.filesystemMB || target.memoryMB < current.memoryMB || target.storageMB < current.storageMB ||
+        !statefulVerticalTargetFitsCounters(target.nLogicalCores, target.memoryMB, target.storageMB)) return false;
+
+    bytell_hash_map<Machine *, Vector<ContainerView *>> members;
+    Vector<uint32_t> counts(nShardGroups);
+    bytell_hash_set<uint128_t> identities;
+    for (auto *member : containers)
+    {
+      if (!member || !member->uuid || !identities.insert(member->uuid).second || !member->machine ||
+          !thisBrain->machines.contains(member->machine) || member->state != ContainerState::healthy ||
+          !member->runtimeReady || member->plannedWork || member->shardGroup >= nShardGroups ||
+          memberOnMachineForGroup(member->machine, member->shardGroup) != member ||
+          ++counts[member->shardGroup] > statefulShardGroupReplicaCount) return false;
+      members[member->machine].push_back(member);
+    }
+
+    Vector<PlacementHost> hosts;
+    Vector<uint32_t> groups;
+    Vector<ContainerView *> constrained;
+    Vector<Machine *> machines;
+    for (Machine *machine : thisBrain->machines)
+    {
+      if (!machine || !machine->uuid) return false;
+      machines.push_back(machine);
+    }
+    std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+    uint128_t previousUUID = 0;
+    for (Machine *machine : machines)
+    {
+      if (machine->uuid == previousUUID) return false;
+      previousUUID = machine->uuid;
+      uint32_t retained = 0;
+      if (auto it = members.find(machine); it != members.end())
+      {
+        auto& local = it->second;
+        if (machine->memoryMB_available < 0 || machine->storageMB_available < 0) return false;
+        uint32_t upper = local.size();
+        while (retained < upper)
+        {
+          const uint32_t count = (retained + upper + 1) / 2;
+          if (memberGrowthFits(machine, target, count)) retained = count;
+          else upper = count - 1;
+        }
+        if (retained < local.size())
+        {
+          // Seed a full set of local survivors. The matcher can change
+          // which groups stay, but cannot reduce their number.
+          std::sort(local.begin(), local.end(), [](auto a, auto b) { return a->uuid > b->uuid; });
+          if (retained)
+          {
+            hosts.push_back({machine, 0, 0});
+            for (uint32_t i = 0; i < retained; ++i) hosts.back().retained.push_back(local[i]->shardGroup);
+            std::sort(hosts.back().retained.begin(), hosts.back().retained.end());
+          }
+          for (auto *member : local)
+          {
+            constrained.push_back(member);
+            groups.push_back(member->shardGroup);
+          }
+        }
+      }
+      if (memberRelocationDestinationEligible(machine))
+      {
+        const uint32_t slots = memberRelocationSlots(machine, target, retained);
+        if (slots) hosts.push_back({machine, slots, 0});
+      }
+    }
+    if (groups.empty()) return false;
+    std::sort(groups.begin(), groups.end());
+    Vector<StatefulPlacement> selected;
+    if (matchStatefulPlacements(hosts, groups, selected, false) != TopologyFit::ready) return false;
+
+    Vector<Vector<Machine *>> spares(nShardGroups);
+    bytell_hash_set<uint128_t> staying;
+    for (auto [machine, group] : selected)
+    {
+      if (auto *local = memberOnMachineForGroup(machine, group)) staying.insert(local->uuid);
+      else spares[group].push_back(machine);
+    }
+    for (auto& list : spares)
+      std::sort(list.begin(), list.end(), [](auto a, auto b) { return a->uuid > b->uuid; });
+    std::sort(constrained.begin(), constrained.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+    ContainerView *first = nullptr;
+    Machine *spare = nullptr;
+    Vector<ProdigyMemberRelocationReservation> rest;
+    for (auto *member : constrained)
+    {
+      if (staying.contains(member->uuid)) continue;
+      auto& list = spares[member->shardGroup];
+      if (list.empty()) return false;
+      if (!first) { first = member; spare = list.back(); }
+      else rest.push_back({member->uuid, list.back()->uuid});
+      list.pop_back();
+    }
+    if (!first) return false;
+    source = first;
+    destination = spare;
+    pending = std::move(rest);
+    return true;
+  }
+
+  bool memberRelocationsFit(ContainerView *source, Machine *destination, const ApplicationConfig& target,
+                            const Vector<ProdigyMemberRelocationReservation>& pending)
+  {
+    ContainerView *first = nullptr;
+    Machine *spare = nullptr;
+    Vector<ProdigyMemberRelocationReservation> rest;
+    return selectMemberRelocations(target, first, spare, rest) &&
+        first == source && spare == destination && rest == pending;
+  }
+
   bool memberRelocationFits(ContainerView *source, Machine *destination, const ApplicationConfig& target,
                             bool reserved = false)
   {
-    if (!source || !source->machine || !destination || source->machine == destination ||
-        !destination->rack || destination->lifetime == MachineLifetime::spot ||
-        !prodigyMachineReadyForScheduling(destination) || !thisBrain->machines.contains(destination) ||
-        !thisBrain->brainConfig.configBySlug.contains(destination->slug) ||
-        !thisBrain->statefulServingResourceObservationSupported(destination) ||
+    if (!source || !source->machine || source->machine == destination || !memberRelocationDestinationEligible(destination) ||
         !canPlaceReplicaForShardGroupOnRack(source->shardGroup, destination->rack) ||
         machineHostsLiveShardGroupMember(destination, source->shardGroup)) return false;
     MachineResourcesDelta available;
@@ -16115,17 +16283,10 @@ public:
     }
     else if (const auto it = countPerMachine.find(destination); it != countPerMachine.end())
     {
-      // Members of other shards on the spare must also be resized. Never
-      // spend a prospective downscale until its observation has arrived.
-      prodigyApplyPlannedMachineScalarDelta(available, plan.config, -int64_t(it->second));
-      prodigyApplyPlannedMachineScalarDelta(available, target, it->second);
-      available.nLogicalCores = std::min(0, available.nLogicalCores);
-      available.sharedCPUMillis = std::min(0, available.sharedCPUMillis);
-      available.nMemoryMB = std::min(0, available.nMemoryMB);
-      available.nStorageMB = std::min(0, available.nStorageMB);
-      available.storageReserved.artifactMB = std::max<int64_t>(0, available.storageReserved.artifactMB);
-      available.storageReserved.dataMB = std::max<int64_t>(0, available.storageReserved.dataMB);
-      if (!available.storageReserved.dataMB) available.storageReserved.projected.clear();
+      if (target.nLogicalCores != plan.config.nLogicalCores || target.sharedCPUMillis != plan.config.sharedCPUMillis ||
+          target.filesystemMB != plan.config.filesystemMB || target.memoryMB < plan.config.memoryMB ||
+          target.storageMB < plan.config.storageMB) return false;
+      return memberRelocationSlots(destination, target, it->second) != 0;
     }
     return nFitOnMachine(this, destination, 1, available, &target) == 1;
   }

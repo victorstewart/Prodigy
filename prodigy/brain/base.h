@@ -964,6 +964,12 @@ public:
   {
     return false;
   }
+  virtual bool prepareMemberRelocations(ApplicationDeployment *deployment, ContainerView *source, Machine *destination,
+                                        const ApplicationConfig& target,
+                                        const Vector<ProdigyMemberRelocationReservation>& pending)
+  {
+    return pending.empty() && prepareMemberRelocation(deployment, source, destination, target);
+  }
   virtual bool statefulServingRecoveryReady() const { return true; }
   // A topology upgrade may reuse the ordinary sibling service for its
   // one-way local replay only after the concrete authority owner has
