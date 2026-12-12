@@ -6944,10 +6944,10 @@ private:
 
     Vector<float> histogramSamplesScratch;
 
-    auto collectMetricSum = [&](uint64_t deploymentID, uint64_t metricKey, int64_t lookbackMs, bool useSampleTimes) -> uint64_t {
+    auto collectMetricSum = [&](uint64_t deploymentID, uint64_t metricKey, int64_t lookbackMs) -> uint64_t {
       histogramSamplesScratch.clear();
       thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true,
-                                     histogramSamplesScratch, useSampleTimes);
+                                     histogramSamplesScratch, true);
 
       double sum = 0.0;
       for (const float sample : histogramSamplesScratch)
@@ -7007,10 +7007,6 @@ private:
       const int64_t configuredLookbackMs = int64_t(scaler.lookbackSeconds) * 1000;
       const int64_t lookbackMs = effectiveResizeMs == 0 ? configuredLookbackMs
           : std::min(configuredLookbackMs, queryTimeMs - effectiveResizeMs - 1);
-      const bool useSampleTimes = effectiveResizeMs != 0;
-      // A strict read must not reuse an ordinary fleet window with the same
-      // length. The negative key is separate from every configured lookback.
-      const int64_t windowKey = useSampleTimes ? -lookbackMs : lookbackMs;
 
       if (lookbackMs <= 0)
       {
@@ -7031,7 +7027,7 @@ private:
       if (ingressDimension != IngressLatencyDimension::none)
       {
         auto& byLookback = ingressHistogramByDimensionLookback[uint8_t(ingressDimension)];
-        auto ingressIt = byLookback.find(windowKey);
+        auto ingressIt = byLookback.find(lookbackMs);
         if (ingressIt == byLookback.end())
         {
           IngressHistogramWindow window;
@@ -7041,15 +7037,15 @@ private:
 
           for (uint32_t index = 0; index < 32; index++)
           {
-            const uint64_t bucketCount = collectMetricSum(deploymentID, fineKeys[index], lookbackMs, useSampleTimes);
+            const uint64_t bucketCount = collectMetricSum(deploymentID, fineKeys[index], lookbackMs);
             window.fineBuckets[index] = bucketCount;
             window.fineTotal += bucketCount;
           }
 
           window.hasSamples = (window.fineTotal > 0);
 
-          byLookback.insert_or_assign(windowKey, std::move(window));
-          ingressIt = byLookback.find(windowKey);
+          byLookback.insert_or_assign(lookbackMs, std::move(window));
+          ingressIt = byLookback.find(lookbackMs);
         }
 
         IngressHistogramWindow& window = ingressIt->second;
@@ -7084,7 +7080,7 @@ private:
       }
 
       auto& byLookback = percentileByMetricWindow[metricKey];
-      auto it = byLookback.find(windowKey);
+      auto it = byLookback.find(lookbackMs);
       if (it == byLookback.end())
       {
         PercentileWindow window;
@@ -7102,15 +7098,15 @@ private:
 
         Vector<float> samples;
         thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true,
-                                       samples, useSampleTimes);
+                                       samples, true);
         if (samples.size() > 0)
         {
           window.hasSamples = true;
           window.baseSamples = std::move(samples);
         }
 
-        byLookback.insert_or_assign(windowKey, std::move(window));
-        it = byLookback.find(windowKey);
+        byLookback.insert_or_assign(lookbackMs, std::move(window));
+        it = byLookback.find(lookbackMs);
       }
 
       PercentileWindow& window = it->second;

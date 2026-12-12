@@ -591,7 +591,8 @@ public:
     }
   }
 
-  void collectValuesSince(int64_t cutoffMs, Vector<float>& out, bool useSampleTimes = false) const
+  void collectValuesSince(int64_t cutoffMs, Vector<float>& out, bool useSampleTimes = false,
+                          int64_t nowMs = std::numeric_limits<int64_t>::max()) const
   {
     out.clear();
     if (empty())
@@ -618,12 +619,22 @@ public:
       if (useSampleTimes && !block.sampleTimes.empty())
       {
         for (size_t slot = offset; slot < offset + span; ++slot)
-          if (block.sampleTimes[slot] >= cutoffMs) out[copied++] = block.values[slot];
+        {
+          const int64_t measured = block.sampleTimes[slot];
+          if (measured >= cutoffMs && measured <= nowMs) out[copied++] = block.values[slot];
+        }
       }
       else
       {
-        metricsCopyFloat(block.values.data() + offset, out.data() + copied, span);
-        copied += span;
+        // A later block can still contain a timely out-of-order arrival.
+        size_t eligible = span;
+        if (useSampleTimes && block.timestamps[offset + span - 1] > nowMs)
+        {
+          const auto first = block.timestamps.begin() + offset;
+          eligible = size_t(std::upper_bound(first, first + span, nowMs) - first);
+        }
+        metricsCopyFloat(block.values.data() + offset, out.data() + copied, eligible);
+        copied += eligible;
       }
       scanned += span;
     }
@@ -782,7 +793,8 @@ public:
     }
   }
 
-  // Collect values for percentile calculation over a lookback window
+  // Scalers use the original measurement time in [nowMs - lookbackMs, nowMs].
+  // Ordinary reads retain the monotonic timestamp and open-ended upper range.
   void collectValues(uint64_t dep, const uint128_t *uuidOpt, uint64_t key, int64_t nowMs, int64_t lookbackMs,
                      bool fleetScope, Vector<float>& out, bool useSampleTimes = false) const
   {
@@ -799,7 +811,7 @@ public:
       {
         if (auto mit = dit->second.find(key); mit != dit->second.end())
         {
-          mit->second.collectValuesSince(cutoff, out, useSampleTimes);
+          mit->second.collectValuesSince(cutoff, out, useSampleTimes, nowMs);
         }
       }
       return;
@@ -815,7 +827,7 @@ public:
       {
         if (auto mit = cit->second.find(key); mit != cit->second.end())
         {
-          mit->second.collectValuesSince(cutoff, out, useSampleTimes);
+          mit->second.collectValuesSince(cutoff, out, useSampleTimes, nowMs);
         }
       }
     }

@@ -129,6 +129,40 @@ int main(void)
   }
 
   {
+    MetricsStore measured;
+    measured.record(deploymentID, containerA, metricKey, 1000, 1.0);
+    measured.record(deploymentID, containerA, metricKey, 2000, 2.0);
+    measured.record(deploymentID, containerA, metricKey, 2001, 3.0);
+    Vector<float> out;
+    measured.collectValues(deploymentID, nullptr, metricKey, 2000, 1000, true, out, true);
+    suite.expect(out.size() == 2 && out[0] == 1 && out[1] == 2, "measured_ordered_inclusive_bounds");
+    measured.collectValues(deploymentID, &containerA, metricKey, 999, 100, false, out, true);
+    suite.expect(out.empty(), "measured_future_only_has_no_value");
+
+    // Both arrivals follow a future point. The stale one must stay out and
+    // the one exactly at the query time must still count.
+    measured.record(deploymentID, containerB, metricKey, 999, 4.0);
+    measured.record(deploymentID, containerB, metricKey, 2000, 5.0);
+    measured.collectValues(deploymentID, nullptr, metricKey, 2000, 1000, true, out, true);
+    suite.expect(out.size() == 3 && out[0] == 1 && out[1] == 2 && out[2] == 5, "measured_fleet_uses_original_times");
+    measured.collectValues(deploymentID, nullptr, metricKey, 2001, 1000, true, out, true);
+    suite.expect(out.size() == 3 && out[0] == 2 && out[1] == 3 && out[2] == 5, "measured_future_admitted_when_due");
+    measured.collectValues(deploymentID, nullptr, metricKey, 2000, 1000, true, out);
+    suite.expect(out.size() == 5, "ordinary_fleet_preserves_timestamp_clamp");
+  }
+
+  {
+    MetricsStore measured;
+    for (uint32_t i = 0; i < 1024; ++i)
+      measured.record(deploymentID, containerA, metricKey, 2001, 1.0);
+    measured.record(deploymentID, containerA, metricKey, 1999, 2.0);
+    measured.record(deploymentID, containerA, metricKey, 2000, 3.0);
+    Vector<float> out;
+    measured.collectValues(deploymentID, &containerA, metricKey, 2000, 1, false, out, true);
+    suite.expect(out.size() == 2 && out[0] == 2 && out[1] == 3, "measured_late_members_after_future_block");
+  }
+
+  {
     MetricsStore growthStore;
     for (uint32_t i = 0; i < 8192; ++i)
     {
