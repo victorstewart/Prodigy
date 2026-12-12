@@ -6375,6 +6375,42 @@ static void testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTic
   thisBrain = previousBrain;
 }
 
+static void testScaleOutRequiresWholeMembers(TestSuite& suite)
+{
+  ApplicationConfig config = {};
+  config.nLogicalCores = 2;
+  config.memoryMB = 512;
+  config.filesystemMB = 64;
+  config.storageMB = 128;
+  MachineConfig candidate = {};
+  candidate.slug.assign("whole-member"_ctv);
+  candidate.nLogicalCores = 3;
+  candidate.nMemoryMB = 768;
+  candidate.nStorageMB = 288;
+  bytell_hash_map<String, MachineConfig> available;
+  String slug;
+  const MachineConfig *selected = nullptr;
+  uint32_t count = 0;
+  auto choose = [&](uint32_t minimum = 1) {
+    available.insert_or_assign(candidate.slug, candidate);
+    return Brain::selectScaleOutMachineConfig(available, config, 3, slug, selected, &count, minimum);
+  };
+  suite.expect(choose() && count == 3, "scale_out_three_whole_members_cannot_use_two_half_slots");
+  candidate.nLogicalCores = 1;
+  suite.expect(!choose() && !selected && !count, "scale_out_rejects_fragmented_cores");
+  candidate.nLogicalCores = 8;
+  candidate.nMemoryMB = 511;
+  suite.expect(!choose(), "scale_out_rejects_fragmented_memory");
+  candidate.nMemoryMB = 2048;
+  candidate.nStorageMB = 191;
+  suite.expect(!choose(), "scale_out_rejects_fragmented_root_and_data");
+  candidate.nStorageMB = 576;
+  suite.expect(choose() && count == 1 && choose(3) && count == 3,
+               "scale_out_whole_machine_fit_respects_shard_separation");
+  config.storageMB = UINT32_MAX;
+  suite.expect(!choose(), "scale_out_rejects_wrapped_storage");
+}
+
 static void testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain;
@@ -6388,19 +6424,23 @@ static void testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(
 
   MachineConfig machineConfig;
   machineConfig.slug.assign("aws-autonomous"_ctv);
-  machineConfig.nLogicalCores = 4;
+  machineConfig.nLogicalCores = 3;
   machineConfig.nMemoryMB = 4096;
   machineConfig.nStorageMB = 4096;
   brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
 
   ApplicationDeployment deployment;
   seedDeployRequestPlan(deployment.plan, 62'004);
+  deployment.plan.config.nLogicalCores = 2;
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
   // Async provisioning revalidates the owning deployment after its durable
   // journal receipt, just as it does in the live scheduler.
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   MachineTicket ticket;
-  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 8);
+  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 3);
 
+  suite.expect(iaas.spinCounts.size() == 1 && iaas.spinCounts[0] == 3,
+               "autonomous_provisioning_requests_whole_member_capacity");
   suite.expect(iaas.spinCalls == 1, "autonomous_provisioning_ambiguous_launch_attempted_once");
   suite.expect(iaas.sawAutonomousOperationDuringSpin, "autonomous_provisioning_journal_is_durable_before_provider_io");
   suite.expect(iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs[0] != 0, "autonomous_provisioning_passes_nonzero_operation_id");
@@ -6431,7 +6471,8 @@ static void testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(
                    restoredIaaS.provisioningOperationIDs[0] == iaas.provisioningOperationIDs[0],
                "autonomous_provisioning_restart_reuses_operation_id");
   suite.expect(restored.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.size() == 1 &&
-                   restored.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations[0].count == 2,
+                   restored.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations[0].count == 3 &&
+                   restoredIaaS.spinCounts.size() == 1 && restoredIaaS.spinCounts[0] == 3,
                "autonomous_provisioning_restart_reuses_original_intent");
 
   restoredIaaS.provisioningSettled = true;
@@ -6466,6 +6507,7 @@ static void testAutonomousProvisioningRetiresSuspendedProviderStack(TestSuite& s
 
   ApplicationDeployment deployment;
   seedDeployRequestPlan(deployment.plan, 62'005);
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   MachineTicket ticket;
   brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 8);
@@ -34565,6 +34607,7 @@ static void testStatefulProvisioningIsSizedAndBoundedBySeparation(TestSuite& sui
 
   ApplicationDeployment deployment;
   seedStatefulDeployRequestPlan(deployment.plan, 62'111);
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
   deployment.nShardGroups = 1;
   deployment.nTargetBase = 3;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
@@ -49847,6 +49890,7 @@ int main(void)
   }
   if (std::getenv("PRODIGY_TEST_AUTONOMOUS_PROVISIONING_JOURNAL") != nullptr)
   {
+    testScaleOutRequiresWholeMembers(suite);
     testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(suite);
     testAutonomousProvisioningRetiresSuspendedProviderStack(suite);
     return suite.failed == 0 ? 0 : 1;
@@ -50208,6 +50252,7 @@ int main(void)
   testLargePayloadPeerKeepaliveUsesFixedFileSocketCommand(suite);
   testAcceptedBrainPeerSetsLargePayloadUserTimeout(suite);
   testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTicket(suite);
+  testScaleOutRequiresWholeMembers(suite);
   testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(suite);
   testAutonomousProvisioningRetiresSuspendedProviderStack(suite);
   testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);

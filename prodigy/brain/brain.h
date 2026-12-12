@@ -30141,31 +30141,22 @@ public:
     reachableSwitchMajority = (monitor->ratioOfReachableSwitches() > 0.5f);
   }
 
-  static bool selectScaleOutMachineConfig(const bytell_hash_map<String, MachineConfig>& configBySlug, const ApplicationConfig& config, uint32_t nMore, String& selectedSlug, const MachineConfig *& selectedConfig)
+  static bool selectScaleOutMachineConfig(const bytell_hash_map<String, MachineConfig>& configBySlug,
+                                          const ApplicationConfig& config, uint32_t nMore, String& selectedSlug,
+                                          const MachineConfig *& selectedConfig, uint32_t *selectedCount = nullptr,
+                                          uint32_t minimumMachines = 1)
   {
     selectedSlug.clear();
     selectedConfig = nullptr;
+    if (selectedCount) *selectedCount = 0;
 
-    if (nMore == 0)
+    if (nMore == 0 || minimumMachines > nMore || config.storageMB > UINT32_MAX - config.filesystemMB ||
+        (config.storageMB && config.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) ||
+        (applicationUsesSharedCPUs(config) && !config.sharedCPUMillis &&
+         config.nLogicalCores > UINT32_MAX / prodigyCPUUnitsPerCore))
     {
       return false;
     }
-
-    auto divideAndRoundUp = [](uint64_t numerator, uint32_t denominator, uint32_t& result) -> bool {
-      if (denominator == 0)
-      {
-        return false;
-      }
-
-      uint64_t quotient = (numerator + denominator - 1) / denominator;
-      if (quotient == 0 || quotient > UINT32_MAX)
-      {
-        return false;
-      }
-
-      result = uint32_t(quotient);
-      return true;
-    };
 
     auto lexicalLess = [](const String& a, const String& b) -> bool {
       uint64_t limit = std::min(a.size(), b.size());
@@ -30191,7 +30182,7 @@ public:
     uint64_t requiredStorageMB = uint64_t(nMore) * config.totalStorageMB();
 
     uint32_t bestMachineCount = UINT32_MAX;
-    uint64_t bestWasteCores = UINT64_MAX;
+    uint128_t bestWasteCores = UINT64_MAX;
     uint64_t bestWasteMemoryMB = UINT64_MAX;
     uint64_t bestWasteStorageMB = UINT64_MAX;
 
@@ -30213,30 +30204,16 @@ public:
         }
       }
 
-      uint32_t nByCores;
-      uint32_t nByMemory;
-      uint32_t nByStorage;
-
-      uint64_t candidateCPUCapacity = applicationUsesSharedCPUs(config)
-                                          ? (uint64_t(candidateConfig.nLogicalCores) * uint64_t(overcommitPermille))
-                                          : uint64_t(candidateConfig.nLogicalCores);
-
-      if (divideAndRoundUp(requiredCPUUnits, candidateCPUCapacity, nByCores) == false || divideAndRoundUp(requiredMemoryMB, candidateConfig.nMemoryMB, nByMemory) == false || divideAndRoundUp(requiredStorageMB, candidateConfig.nStorageMB, nByStorage) == false)
-      {
-        continue;
-      }
-
-      uint32_t machineCount = nByCores;
-      if (nByMemory > machineCount)
-      {
-        machineCount = nByMemory;
-      }
-      if (nByStorage > machineCount)
-      {
-        machineCount = nByStorage;
-      }
-
-      uint64_t wasteCores = (uint64_t(machineCount) * candidateCPUCapacity) - requiredCPUUnits;
+      // Fractions of different machines cannot host one member. Price the
+      // same whole placements that a provisioning ticket can actually claim.
+      const uint64_t sharedCapacity = uint64_t(candidateConfig.nLogicalCores) * overcommitPermille;
+      const uint32_t fit = ApplicationDeployment::nFitOntoResources(nullptr, candidateConfig.nLogicalCores,
+          sharedCapacity, candidateConfig.nMemoryMB, candidateConfig.nStorageMB, {}, nMore, &config);
+      if (!fit) continue;
+      const uint32_t machineCount = std::max(minimumMachines, prodigyRoundUpDivideU64(nMore, fit));
+      const uint64_t candidateCPUCapacity = applicationUsesSharedCPUs(config)
+          ? sharedCapacity : candidateConfig.nLogicalCores;
+      const uint128_t wasteCores = uint128_t(machineCount) * candidateCPUCapacity - requiredCPUUnits;
       uint64_t wasteMemoryMB = (uint64_t(machineCount) * candidateConfig.nMemoryMB) - requiredMemoryMB;
       uint64_t wasteStorageMB = (uint64_t(machineCount) * candidateConfig.nStorageMB) - requiredStorageMB;
 
@@ -30279,6 +30256,7 @@ public:
       {
         selectedSlug = candidateSlug;
         selectedConfig = &candidateConfig;
+        if (selectedCount) *selectedCount = machineCount;
         bestMachineCount = machineCount;
         bestWasteCores = wasteCores;
         bestWasteMemoryMB = wasteMemoryMB;
@@ -30456,41 +30434,25 @@ public:
         nMoreMachines = pendingOperation->count;
         provisioningOperationID = pendingOperation->operationID;
       }
-      else if (selectScaleOutMachineConfig(brainConfig.configBySlug, config, nMore, slug, machineConfig) == false)
+      else
       {
-        basics_log("requestMachines failure reason=no-matching-machine-config applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
-                   unsigned(config.applicationID), (unsigned long long)config.deploymentID(),
-                   unsigned(lifetime), unsigned(nMore));
-        failMachineTicket(ticket, nMore, "no-matching-machine-config");
-        co_return;
-      }
-
-      if (pendingOperation == nullptr)
-      {
-        auto divideAndRoundUp = [=](uint64_t numerator, uint64_t denominator) -> uint32_t {
-          return uint32_t((numerator + denominator - 1) / denominator);
-        };
-        uint16_t overcommitPermille = prodigySharedCPUOvercommitPermille(brainConfig.sharedCPUOvercommitPermille);
-        uint64_t requiredCPUUnits = applicationUsesSharedCPUs(config)
-                                        ? (uint64_t(nMore) * uint64_t(applicationRequestedCPUMillis(config)))
-                                        : (uint64_t(nMore) * uint64_t(config.nLogicalCores));
-        uint64_t machineCPUCapacity = applicationUsesSharedCPUs(config)
-                                          ? (uint64_t(machineConfig->nLogicalCores) * uint64_t(overcommitPermille))
-                                          : uint64_t(machineConfig->nLogicalCores);
-        uint32_t nByCores = divideAndRoundUp(requiredCPUUnits, machineCPUCapacity);
-        uint32_t nByMemory = divideAndRoundUp(uint64_t(nMore) * config.totalMemoryMB(), machineConfig->nMemoryMB);
-        uint32_t nByStorage = divideAndRoundUp(uint64_t(nMore) * config.totalStorageMB(), machineConfig->nStorageMB);
-        nMoreMachines = std::max(nByCores, std::max(nByMemory, nByStorage));
+        // Only unclaimed members remain. Siblings in the same group cannot
+        // share a host even when its scalar resources could hold both.
+        uint32_t minimumMachines = 1;
         if (deployment->plan.isStateful)
         {
-          // One machine hosts at most one member of a shard group.
-          uint32_t membersOfOneGroup = 0;
-          for (uint32_t shardGroup : ticket->shardGroups)
-          {
-            membersOfOneGroup = std::max(membersOfOneGroup,
-                uint32_t(std::count(ticket->shardGroups.begin(), ticket->shardGroups.end(), shardGroup)));
-          }
-          nMoreMachines = std::max(nMoreMachines, membersOfOneGroup);
+          bytell_hash_map<uint32_t, uint32_t> counts;
+          for (uint32_t group : ticket->shardGroups)
+            minimumMachines = std::max(minimumMachines, ++counts[group]);
+        }
+        if (!selectScaleOutMachineConfig(brainConfig.configBySlug, config, nMore, slug, machineConfig,
+                                         &nMoreMachines, minimumMachines))
+        {
+          basics_log("requestMachines failure reason=no-matching-machine-config applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
+                     unsigned(config.applicationID), (unsigned long long)config.deploymentID(),
+                     unsigned(lifetime), unsigned(nMore));
+          failMachineTicket(ticket, nMore, "no-matching-machine-config");
+          co_return;
         }
         provisioningOperationID = co_await ProdigyHostCompletion<uint64_t>(
             [this, &config, lifetime, &slug, nMoreMachines](auto completion) {
