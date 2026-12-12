@@ -12,6 +12,7 @@
 #include <networking/ip.h>
 #include <networking/private4.h>
 #include <services/prodigy.h>
+#include <prodigy/brain/shard.handoff.h>
 #include <services/vault.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/persistent.codec.h>
@@ -10879,6 +10880,8 @@ public:
   MothershipManagementEndpointConfig mothershipManagementEndpoint;
   // Held launches follow the endpoint in v38, canonical by container UUID.
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
+  // Version 39: canonical growth and ownership receipts by deployment.
+  Vector<ProdigyShardHandoff> shardHandoffs;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -10922,6 +10925,7 @@ public:
         deploymentVersionReservations != other.deploymentVersionReservations ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
+        shardHandoffs != other.shardHandoffs ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -12139,7 +12143,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t singleHolderVersion = 35;
   constexpr uint64_t deploymentVersionReservationVersion = 36;
   constexpr uint64_t endpointAndGraceVersion = 38;
-  constexpr uint64_t explicitVersion = endpointAndGraceVersion;
+  constexpr uint64_t shardHandoffVersion = 39;
+  constexpr uint64_t explicitVersion = shardHandoffVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12253,6 +12258,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.shardHandoffs.empty())
+    {
+      version = shardHandoffVersion;
       applyVersionLayout(version);
     }
     else if (!state.mothershipManagementEndpoint.empty() || !state.lateLaunchHealthGraces.empty())
@@ -12718,7 +12728,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     serializer.container(state.lateLaunchHealthGraces, prodigyLateLaunchHealthGraceMaximumRecords);
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      if (endpoint.empty() ? state.lateLaunchHealthGraces.empty()
+      if (endpoint.empty() ? (version == endpointAndGraceVersion && state.lateLaunchHealthGraces.empty())
                            : !prodigyMothershipManagementEndpointPublicPartsValid(endpoint))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -12741,6 +12751,26 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.mothershipManagementEndpoint = {};
     state.lateLaunchHealthGraces.clear();
   }
+  if (version == shardHandoffVersion)
+  {
+    serializer.container(state.shardHandoffs, 4096);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      uint64_t previous = 0;
+      if (state.shardHandoffs.empty()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      for (const auto& h : state.shardHandoffs)
+      {
+        if (h.deploymentID <= previous || !h.valid(state.generation))
+        {
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+        previous = h.deploymentID;
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.shardHandoffs.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     if (!prodigyPendingAddMachinesProvisioningIntentsValid(

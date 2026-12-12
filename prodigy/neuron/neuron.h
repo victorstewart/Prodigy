@@ -6871,15 +6871,15 @@ public:
         {
           // [metricKey(8) metricValue(8)]...
           // Forward container runtime metrics to the controlling brain with identity metadata.
-          if (brain == nullptr)
+          // Capture local opt-in even when the Brain has yet to reconnect.
+          uint32_t headerOffset = 0;
+          if (brain)
           {
-            break;
+            headerOffset = Message::appendHeader(brain->wBuffer, NeuronTopic::containerStatistics);
+            Message::append(brain->wBuffer, container->plan.config.deploymentID());
+            Message::append(brain->wBuffer, container->plan.uuid);
+            Message::append(brain->wBuffer, Time::now<TimeResolution::ms>());
           }
-
-          uint32_t headerOffset = Message::appendHeader(brain->wBuffer, NeuronTopic::containerStatistics);
-          Message::append(brain->wBuffer, container->plan.config.deploymentID());
-          Message::append(brain->wBuffer, container->plan.uuid);
-          Message::append(brain->wBuffer, Time::now<TimeResolution::ms>());
 
           while (args < terminal)
           {
@@ -6894,10 +6894,14 @@ public:
             Message::extractArg<ArgumentNature::fixed>(args, metricKey);
             Message::extractArg<ArgumentNature::fixed>(args, metricValue);
 
+            if (metricKey == prodigyStatefulShardHandoffCapabilityKey)
+              container->recordShardHandoffSupport(metricValue);
+            if (!brain) continue;
             Message::append(brain->wBuffer, metricKey);
             Message::append(brain->wBuffer, metricValue);
           }
 
+          if (!brain) break;
           Message::finish(brain->wBuffer, headerOffset);
           if (streamIsActive(brain))
           {
@@ -6910,6 +6914,25 @@ public:
         {
           String encoded; Message::extractToStringView(args, encoded);
           (void)relayStatefulStoreReseed(container, encoded, args == terminal);
+          break;
+        }
+      case ContainerTopic::statefulShardHandoff:
+        {
+          String encoded;
+          Message::extractToStringView(args, encoded);
+          StatefulShardHandoffFrame reply;
+          if (args != terminal || !brain || !streamIsActive(brain) || !statefulStoreProofControlCurrent(brain, true) ||
+              container->pendingDestroy || !container->shardHandoffOptedIn() ||
+              !BitseryEngine::deserializeSafe(encoded, reply) || reply.participant != container->plan.uuid) break;
+          auto& commands = container->shardCommands;
+          const auto pending = std::find_if(commands.begin(), commands.end(), [&](const auto& command) {
+            return command.brainGeneration == brain->ioGeneration &&
+                   prodigyStatefulShardHandoffConfirms(command.frame, reply);
+          });
+          if (pending == commands.end()) break;
+          commands.erase(pending);
+          Message::construct(brain->wBuffer, NeuronTopic::statefulShardHandoff, reply.participant, encoded);
+          Ring::queueSend(brain);
           break;
         }
       case ContainerTopic::statefulStoreSourceCut:
@@ -9161,6 +9184,39 @@ public:
               live->second->plan.config.applicationID != 11) { if (brain) queueCloseIfActive(brain); break; }
           Message::construct(live->second->wBuffer, ContainerTopic::nametagSourceBaseline, encoded);
           if (streamIsActive(live->second)) Ring::queueSend(live->second);
+          break;
+        }
+      case NeuronTopic::statefulShardHandoff:
+        {
+          uint128_t uuid = 0;
+          String encoded;
+          Message::extractArg<ArgumentNature::fixed>(args, uuid);
+          Message::extractToStringView(args, encoded);
+          const auto live = containers.find(uuid);
+          StatefulShardHandoffFrame request;
+          if (args != terminal || !brain || !statefulStoreProofControlCurrent(brain, true) ||
+              live == containers.end() || !live->second || !BitseryEngine::deserializeSafe(encoded, request) ||
+              request.participant != uuid || request.confirmed || !request.challenge ||
+              !prodigyStatefulShardHandoffFrameValid(request)) break;
+          auto *local = live->second;
+          if (local->pendingDestroy || !streamIsActive(local) || !local->shardHandoffOptedIn() ||
+              !local->plan.runtimeReady || hasPendingStartupPairings(uuid)) break;
+          if (request.sourceMember)
+          {
+            const auto group = request.sourceMember == uuid ? request.sourceGroup : request.recipientGroup;
+            if (request.deploymentID != local->plan.config.deploymentID() || group != local->plan.shardGroup) break;
+          }
+          auto& commands = local->shardCommands;
+          std::erase_if(commands, [&](const auto& command) {
+            const auto& f = command.frame;
+            return command.brainGeneration != brain->ioGeneration ||
+                (f.deploymentID == request.deploymentID && (f.generation != request.generation ||
+                 f.phase != request.phase || (f.sourceMember == request.sourceMember && f.recipientMember == request.recipientMember)));
+          });
+          if (commands.size() >= maxStatefulHorizontalInstances) break;
+          commands.push_back(Container::ShardCommand{brain->ioGeneration, request});
+          Message::construct(local->wBuffer, ContainerTopic::statefulShardHandoff, encoded);
+          Ring::queueSend(local);
           break;
         }
       case NeuronTopic::statefulStoreSourceCut:

@@ -109,6 +109,7 @@ public:
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool singleHolderSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
+  bool shardHandoffCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -206,6 +207,7 @@ public:
     memberSeedBootstrapCapabilityAcknowledged = false;
     singleHolderSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
+    shardHandoffCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -1008,6 +1010,10 @@ public:
   virtual void deliverStatefulMemberRetirementsTo(ContainerView *) {}
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
+  virtual bool beginShardHandoff(ApplicationDeployment *) { return false; }
+  virtual bool shardHandoffPending(uint64_t) const { return false; }
+  virtual bool shardHandoffCommitted(ApplicationDeployment *) const { return false; }
+  virtual void driveShardHandoffs() {}
   // A promoted master materializes every durable plan before its retained
   // inventory is attested; deployment lifecycles resume only after that
   // inventory recovery barrier opens.

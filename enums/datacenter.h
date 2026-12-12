@@ -484,7 +484,8 @@ enum class NeuronTopic : uint16_t {
   // master to its own machine's Neuron only: install the Mothership
   // management endpoint address on lo and admit sibling-encapsulated TCP to
   // it; an empty payload removes both. Appended; an older Neuron rejects it.
-  configureManagementEndpointDelivery = 86
+  configureManagementEndpointDelivery = 86,
+  statefulShardHandoff = 87
 };
 
 enum class ContainerTopic : uint16_t {
@@ -546,7 +547,8 @@ enum class ContainerTopic : uint16_t {
   // Neuron -> Container only: the member's status for one of its
   // single-holder advertisements, { version=1 u8, service u64,
   // generation u64, is_holder u8 } (18 bytes).  prodigy/single.holder.wire.h
-  singleHolder = 38
+  singleHolder = 38,
+  statefulShardHandoff = 39
 };
 
 enum class PulseTopic : uint16_t {

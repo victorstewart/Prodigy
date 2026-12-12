@@ -4323,6 +4323,8 @@ private:
           return;
         }
         nShardGroups = std::max(nShardGroups, authoritativeGroups);
+        if (requiresShardHandoff() && thisBrain->shardHandoffPending(plan.config.deploymentID()))
+          deployingNewShardGroup = true;
       }
       const uint32_t previousGroups = previous ? std::max(previous->nShardGroups, previous->recoveredStatefulShardGroupCount()) : 0;
       if (!recoveredShardCardinalityValid(std::max(nShardGroups, previousGroups))) {
@@ -5904,6 +5906,16 @@ public:
   // growth is ready. Exactly one group, and nTargetBase stays the sum of
   // every group's members.
   void admitNextStatefulShardGroup(void)
+  {
+    if (requiresShardHandoff())
+    {
+      if (thisBrain && thisBrain->beginShardHandoff(this)) deployingNewShardGroup = true;
+      return;
+    }
+    spinNextStatefulShardGroup();
+  }
+
+  void spinNextStatefulShardGroup()
   {
     deployingNewShardGroup = true;
     statefulShardGrowthHeldSinceMs = 0;
@@ -10598,8 +10610,16 @@ public:
   // 3) on containers to be created or destroyed in order to continue making scheduling progress
   // 4) on other deployments to complete compactions for us
 
+  bool requiresShardHandoff() const
+  {
+    return plan.isStateful && !plan.stateful.neverShard && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+        (plan.config.applicationID == MeshRegistry::Hot::applicationID ||
+         plan.config.applicationID == MeshRegistry::Cold::applicationID);
+  }
+
   void cullShardingServices(void)
   {
+    if (requiresShardHandoff() && (!thisBrain || !thisBrain->shardHandoffCommitted(this))) return;
     deployingNewShardGroup = false;
 
     for (ContainerView *container : containersByShardGroup[nShardGroups - 1]) // must be the most recent shard group
@@ -10711,7 +10731,8 @@ public:
             break;
           }
 
-          cullShardingServices();
+          if (requiresShardHandoff()) thisBrain->driveShardHandoffs();
+          else cullShardingServices();
           break;
         }
       case DeploymentTimeoutFlags::autoscale:
@@ -11401,8 +11422,8 @@ public:
     if (plan.isStateful && deployingNewShardGroup && nShardGroups &&
         container->shardGroup == nShardGroups - 1 && newestShardGroupIsHealthy())
     {
-      // Removing these subscriptions authorizes data deletion. Give clients
-      // a full grace period after the new group's last healthy transition.
+      // For Hot and Cold the timer can only retry the authorized handoff.
+      // Other deployments retain their existing grace period.
       // Ring supersedes the old ticket if a recovering target restarts it.
       shardTimer.setTimeoutSeconds(15);
       shardTimer.dispatcher = this;

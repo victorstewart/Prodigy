@@ -49065,6 +49065,13 @@ int main(void)
     testNametagPlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "confirmed-shard-controller") == 0)
+  {
+    TestSuite suite;
+    testConfirmedShardController(suite);
+    std::fprintf(stderr, "confirmed_shard_controller passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
   {
     TestSuite suite;
@@ -49075,6 +49082,7 @@ int main(void)
     testRestoredRuntimeRequiresFreshInventory(suite);
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
+    testConfirmedShardController(suite);
     testStatefulServingResourceAdjustment(suite);
     // Nametag's stores take the same generic vertical path as any other.
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);

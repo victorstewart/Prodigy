@@ -1400,6 +1400,24 @@ public:
     uint64_t streamGeneration = 0;
     bool acknowledged = false;
   };
+  // An opt-in and a pending command belong to this control stream only.
+  uint64_t shardHandoffIOGeneration = 0;
+  pid_t shardHandoffPid = -1;
+  struct ShardCommand {
+    uint64_t brainGeneration = 0;
+    StatefulShardHandoffFrame frame;
+  };
+  Vector<ShardCommand> shardCommands;
+  bool shardHandoffOptedIn() const
+  {
+    return pid > 0 && pid == shardHandoffPid && ioGeneration == shardHandoffIOGeneration;
+  }
+  void recordShardHandoffSupport(uint64_t version)
+  {
+    if (!shardHandoffOptedIn() || version != 1) shardCommands.clear();
+    shardHandoffPid = version == 1 ? pid : -1;
+    shardHandoffIOGeneration = ioGeneration;
+  }
   pid_t statefulRetirementIncarnationPid = -1;
   bytell_hash_map<uint64_t, StatefulRetirementNotice> statefulRetirementNotices;
   bool pendingDestroy = false;

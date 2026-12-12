@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstdint>
 #include <queue>
+#include <set>
 
 #include <prodigy/debug.h>
 
@@ -912,6 +913,25 @@ private:
   }
 
 public:
+
+  // Capture registration, including an unpaired subscriber. A disconnected
+  // client is still a required participant. Exact group subscriptions and
+  // other subscription natures cannot acknowledge a complete ownership map.
+  bool registeredShardClients(uint64_t prefix, std::set<MeshNode *>& clients) const
+  {
+    if (!MeshServices::isPrefix(prefix)) return false;
+    for (const auto& [service, subscribers] : anySubscribers.map)
+    {
+      if (service == prefix) clients.insert(subscribers.begin(), subscribers.end());
+      else if (!subscribers.empty() && MeshRegistry::prefixContains(prefix, service)) return false;
+    }
+    auto overlaps = [prefix](const auto& registrations) {
+      for (const auto& [service, subscribers] : registrations.map)
+        if (!subscribers.empty() && (service == prefix || MeshRegistry::prefixContains(prefix, service))) return true;
+      return false;
+    };
+    return !clients.empty() && !overlaps(allSubscribers) && !overlaps(someSubscribers);
+  }
 
   bool ensureExactPairing(MeshNode *advertiser, MeshNode *subscriber, uint64_t service)
   {

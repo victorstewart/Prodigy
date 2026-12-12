@@ -2723,7 +2723,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   // trailing bytes, and v34 bytes relabelled v35 lack the tail: both fail
   // closed, as do a future version and a v36 record relabelled v34.
   const bool relabelledV35Refused = !decodes(withVersion(v36Bytes, 35)) && !decodes(withVersion(v34Bytes, 35));
-  suite.expect(relabelledV35Refused && !decodes(withVersion(v36Bytes, 39)) &&
+  suite.expect(relabelledV35Refused && !decodes(withVersion(v36Bytes, 40)) && !decodes(withVersion(v36Bytes, 39)) &&
                    !decodes(withVersion(v36Bytes, 34)),
                "deployment_version_relabelled_and_future_versions_fail_closed");
 
@@ -2780,6 +2780,22 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   expected.append(graceSlot);
   suite.expect(encode(combined).equals(expected) && decodes(expected, &combined),
                "authority_v38_extends_holder_reservation_and_scaler_state_with_endpoint_and_grace");
+  ProdigyShardHandoff growth;
+  growth.deploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 2;
+  growth.groups = 2;
+  growth.generation = growth.revision = 2;
+  growth.transition = 71;
+  combined.shardHandoffs.push_back(growth);
+  const auto v39 = encode(combined);
+  String noGrowth = withVersion(expected, 39);
+  String truncated = noGrowth;
+  const uint8_t noRecords = 0;
+  noGrowth.append(&noRecords, 1);
+  suite.expect(masterAuthorityRecordVersion(v39) == 39 && decodes(v39, &combined) &&
+                   !decodes(noGrowth) && !decodes(truncated) && !decodes(withVersion(v39, 38)) &&
+                   !decodes(withVersion(v39, 40)), "authority_v39_requires_complete_growth_and_keeps_every_earlier_slot");
+  combined.shardHandoffs.clear();
+  suite.expect(encode(combined).equals(expected), "authority_without_growth_preserves_exact_v38_bytes");
   combined.mothershipManagementEndpoint = {};
   const String graceOnly = encode(combined);
   suite.expect(masterAuthorityRecordVersion(graceOnly) == 38 && decodes(graceOnly, &combined),

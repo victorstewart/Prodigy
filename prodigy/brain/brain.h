@@ -11,7 +11,9 @@
 #include <cstring>
 #include <ifaddrs.h>
 #include <macros/time.h>
+#include <map>
 #include <memory>
+#include <tuple>
 #include <net/if.h>
 #include <openssl/x509v3.h>
 #include <openssl/x509_vfy.h>
@@ -9729,6 +9731,8 @@ public:
   uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const override
   {
     uint32_t observed = 0;
+    if (const auto *h = shardHandoff(deploymentID); h && !h->members.empty())
+      observed = h->groups;
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities) {
       if (authority.deploymentID != deploymentID) continue;
       for (const auto& member : authority.members) {
@@ -10662,6 +10666,298 @@ public:
         peer.verifiedInstalledBundleIOGeneration == peer.ioGeneration &&
         peer.verifiedInstalledBundleAuthorityEpoch == masterAuthorityEpoch &&
         prodigyIsSHA256HexDigest(peer.verifiedInstalledBundleSHA256);
+  }
+
+  using ShardStep = ProdigyShardHandoff::Step;
+
+  const ProdigyShardHandoff *shardHandoff(uint64_t id) const
+  {
+    for (const auto& h : masterAuthorityRuntimeState.shardHandoffs)
+      if (h.deploymentID == id) return &h;
+    return nullptr;
+  }
+
+  bool shardHandoffPending(uint64_t id) const override
+  {
+    const auto *h = shardHandoff(id);
+    return h && h->step() != ShardStep::complete;
+  }
+
+  bool shardHandoffReady(uint64_t revision) const
+  {
+    if (!isActiveMaster() || !statefulServingRecoveryReady() || !statefulTopologyRetirementActivationEnabled() ||
+        !masterAuthorityGenerationAcknowledgedByTopologyPeers(revision)) return false;
+    ClusterTopology topology;
+    if (!loadAuthoritativeClusterTopology(topology)) return false;
+    for (const auto& member : topology.machines)
+    {
+      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
+      const auto *peer = brainPeerForTopologyMember(member);
+      if (!peer || !peer->shardHandoffCapabilityAcknowledged) return false;
+    }
+    return true;
+  }
+
+  bool beginShardHandoff(ApplicationDeployment *deployment) override
+  {
+    auto& state = masterAuthorityRuntimeState;
+    if (!deployment || !deployment->requiresShardHandoff() || !deployment->nShardGroups ||
+        deployment->nShardGroups >= maxStatefulShardGroups || deployment->statefulScaleIntentOwnedBySuccessor() ||
+        state.generation == UINT64_MAX || !state.generation || !shardHandoffReady(state.generation)) return false;
+    ProdigyShardHandoff h;
+    h.deploymentID = deployment->plan.config.deploymentID();
+    h.transition = Random::generateNumberWithNBits<128, uint128_t>();
+    h.generation = h.revision = state.generation + 1;
+    h.groups = deployment->nShardGroups + 1;
+    if (!h.valid(h.generation)) return false;
+    auto& records = state.shardHandoffs;
+    auto found = std::lower_bound(records.begin(), records.end(), h.deploymentID,
+        [](const auto& item, uint64_t id) { return item.deploymentID < id; });
+    if (found != records.end() && found->deploymentID == h.deploymentID)
+    {
+      if (found->step() != ShardStep::complete || found->groups + 1 != h.groups) return false;
+      *found = h;
+    }
+    else
+    {
+      if (records.size() >= 4096) return false;
+      records.insert(found, h);
+    }
+    commitMasterAuthorityStateChangeAsync({});
+    return true;
+  }
+
+  bool shardParticipantAvailable(ContainerView *member, bool scheduled = false) const
+  {
+    if (!member || !member->machine || !member->runtimeReady || !member->canProxySendToNeuron() ||
+        !neuronRunsMasterBundle(member->machine) || member->statefulInPlaceUpdateOpen ||
+        (member->state != ContainerState::healthy && !(scheduled && member->state == ContainerState::scheduled)))
+      return false;
+    const auto live = containers.find(member->uuid);
+    return live != containers.end() && live->second == member;
+  }
+
+  // Freeze identities from live, reciprocal Mesh pairings. The recipient
+  // starts receiving its base before becoming eligible for client traffic.
+  bool observeShardHandoff(ApplicationDeployment *d, uint32_t groups, bool paired,
+                           Vector<ProdigyShardParticipant>& members, Vector<ProdigyShardParticipant>& clients) const
+  {
+    if (!mesh || d->nShardGroups != groups) return false;
+    const auto& plan = d->plan.stateful;
+    constexpr auto replicas = ProdigyShardHandoff::replicas;
+    auto identity = [](ContainerView *member) {
+      return ProdigyShardParticipant{member->uuid, member->machine->uuid, member->pairingAddress()};
+    };
+    auto ordered = [](const auto& a, const auto& b) { return a.uuid < b.uuid; };
+    auto connected = [&](ContainerView *source, ContainerView *recipient, uint64_t service) {
+      return source->advertisingTo.hasEntryFor(service, recipient) &&
+             recipient->subscribedTo.hasEntryFor(service, source) && mesh->pairingSecretFor(source, recipient, service);
+    };
+    for (uint32_t group = 0; group < groups; ++group)
+    {
+      const auto& cohort = d->containersByShardGroup[group];
+      if (cohort.size() != replicas) return false;
+      for (auto *member : cohort)
+      {
+        if (!shardParticipantAvailable(member, !paired && group + 1 == groups) ||
+            member->deploymentID != d->plan.config.deploymentID() || member->shardGroup != group) return false;
+        members.push_back(identity(member));
+      }
+      std::sort(members.end() - replicas, members.end(), ordered);
+    }
+    for (uint32_t group = 0; group + 1 < groups; ++group)
+    {
+      auto service = MeshServices::constrainPrefixToGroup(plan.shardingPrefix, group);
+      for (auto *source : d->containersByShardGroup[group])
+        for (auto *recipient : d->containersByShardGroup[groups - 1])
+          if (!connected(source, recipient, service)) return false;
+    }
+    std::set<MeshNode *> registered;
+    if (!mesh->registeredShardClients(plan.clientPrefix, registered) ||
+        registered.size() > ProdigyShardHandoff::maxClients) return false;
+    for (const auto& [uuid, subscriber] : containers)
+    {
+      if (!subscriber || !registered.erase(subscriber)) continue;
+      const auto sub = subscriber->subscriptions.find(plan.clientPrefix);
+      if (!shardParticipantAvailable(subscriber) || sub == subscriber->subscriptions.end() ||
+          sub->second.nature != SubscriptionNature::any) return false;
+      for (uint32_t group = 0; group < (paired ? groups : groups - 1); ++group)
+      {
+        auto service = MeshServices::constrainPrefixToGroup(plan.clientPrefix, group);
+        if (subscriber->subscribedTo.countEntriesFor(service) != 1 ||
+            std::none_of(d->containersByShardGroup[group].begin(), d->containersByShardGroup[group].end(),
+              [&](auto *member) { return connected(member, subscriber, service); })) return false;
+      }
+      clients.push_back(identity(subscriber));
+    }
+    std::sort(clients.begin(), clients.end(), ordered);
+    return registered.empty();
+  }
+
+  bool shardRosterCurrent(ApplicationDeployment *d, const ProdigyShardHandoff& h, bool paired) const
+  {
+    Vector<ProdigyShardParticipant> members, clients;
+    return observeShardHandoff(d, h.groups, paired, members, clients) &&
+           members == h.members && clients == h.clients;
+  }
+
+  bool shardHandoffCommitted(ApplicationDeployment *d) const override
+  {
+    const auto *h = shardHandoff(d->plan.config.deploymentID());
+    return h && h->step() == ShardStep::complete && shardHandoffReady(h->revision) &&
+           !d->statefulScaleIntentOwnedBySuccessor() && shardRosterCurrent(d, *h, true);
+  }
+
+  struct ShardSend {
+    StatefulShardHandoffFrame frame;
+    uint64_t epoch = 0, ioGeneration = 0;
+    uint32_t crashes = 0;
+    int64_t sentAtMs = 0;
+
+    bool current(uint64_t authorityEpoch, ContainerView *participant) const
+    {
+      return epoch == authorityEpoch && ioGeneration == participant->machine->neuron.ioGeneration &&
+             crashes == participant->nCrashes;
+    }
+  };
+  using ShardSendKey = std::tuple<uint64_t, uint128_t, uint128_t, uint128_t>;
+  std::map<ShardSendKey, ShardSend> shardSends;
+  static ShardSendKey shardSendKey(const StatefulShardHandoffFrame& f)
+  {
+    return {f.deploymentID, f.participant, f.sourceMember, f.recipientMember};
+  }
+
+  // An abort restores the old routes independently of the new group's
+  // availability. It still belongs to the original processes and addresses.
+  bool shardParticipantMatches(const ProdigyShardHandoff& h, ContainerView *participant,
+                               const StatefulShardHandoffFrame& f) const
+  {
+    const auto& roster = f.sourceMember ? h.members : h.clients;
+    if (f.sourceMember && (participant->deploymentID != h.deploymentID ||
+        participant->shardGroup != (f.sourceMember == f.participant ? f.sourceGroup : f.recipientGroup))) return false;
+    return std::find(roster.begin(), roster.end(),
+        ProdigyShardParticipant{f.participant, participant->machine->uuid, participant->pairingAddress()}) != roster.end();
+  }
+
+  void sendShardCommand(const ProdigyShardHandoff& h, StatefulShardHandoffFrame f, int64_t now)
+  {
+    auto live = containers.find(f.participant);
+    if (live == containers.end() || !shardParticipantAvailable(live->second, true) ||
+        !shardParticipantMatches(h, live->second, f)) return;
+    auto *member = live->second;
+    auto *neuron = &member->machine->neuron;
+    auto& send = shardSends[shardSendKey(f)];
+    f.challenge = send.frame.challenge;
+    if (send.current(masterAuthorityEpoch, member) && send.frame == f)
+    {
+      if (now - send.sentAtMs < statefulMemberRetirementResendMs) return;
+    }
+    else
+    {
+      f.challenge = Random::generateNumberWithNBits<128, uint128_t>();
+      if (!f.challenge) return;
+    }
+    send = {f, masterAuthorityEpoch, neuron->ioGeneration, member->nCrashes, now};
+    String encoded;
+    BitseryEngine::serialize(encoded, f);
+    Message::construct(neuron->wBuffer, NeuronTopic::statefulShardHandoff, f.participant, encoded);
+    Ring::queueSend(neuron);
+  }
+
+  void acknowledgeShardHandoff(Machine *machine, const StatefulShardHandoffFrame& reply)
+  {
+    auto& state = masterAuthorityRuntimeState;
+    auto pending = shardSends.find(shardSendKey(reply));
+    auto live = containers.find(reply.participant);
+    auto owner = deployments.find(reply.deploymentID);
+    if (!statefulServingRecoveryReady() || state.generation == UINT64_MAX || live == containers.end() ||
+        !shardParticipantAvailable(live->second, true) || live->second->machine != machine ||
+        owner == deployments.end() || !owner->second || owner->second->statefulScaleIntentOwnedBySuccessor() ||
+        pending == shardSends.end() || !pending->second.current(masterAuthorityEpoch, live->second)) return;
+    for (auto& h : state.shardHandoffs)
+    {
+      if (h.deploymentID != reply.deploymentID) continue;
+      if (!shardParticipantMatches(h, live->second, reply) ||
+          (!h.aborting && !shardRosterCurrent(owner->second, h, h.step() != ShardStep::copy))) return;
+      if (!h.acknowledge(pending->second.frame, reply, state.generation + 1)) return;
+      shardSends.erase(pending);
+      commitMasterAuthorityStateChangeAsync({});
+      return;
+    }
+  }
+
+  // Only the pre-activation drain is bounded. The former grace period
+  // cannot transfer slots or delete data. On a stalled fence it can only
+  // propose a higher-generation abort through replicated authority.
+  struct ShardFence {
+    uint64_t epoch = 0, revision = 0;
+    int64_t sinceMs = 0;
+  };
+  std::map<uint64_t, ShardFence> shardFences;
+
+  void driveShardHandoffs() override
+  {
+    auto& state = masterAuthorityRuntimeState;
+    if (state.shardHandoffs.empty() || !statefulServingRecoveryReady() || state.generation == UINT64_MAX) return;
+    for (auto& h : state.shardHandoffs)
+    {
+      auto owner = deployments.find(h.deploymentID);
+      if (owner == deployments.end() || !owner->second || !owner->second->requiresShardHandoff() ||
+          owner->second->statefulScaleIntentOwnedBySuccessor()) continue;
+      auto *d = owner->second;
+      auto current = h.step();
+      if (current == ShardStep::complete)
+      {
+        if (shardHandoffCommitted(d)) d->cullShardingServices();
+        continue;
+      }
+      d->deployingNewShardGroup = true;
+      if (!shardHandoffReady(h.revision)) continue;
+      if (current == ShardStep::preparing && d->nShardGroups + 1 == h.groups)
+      {
+        d->spinNextStatefulShardGroup();
+        return;
+      }
+      if (current == ShardStep::preparing || current == ShardStep::aborted)
+      {
+        ProdigyShardHandoff next;
+        next.groups = h.groups;
+        next.deploymentID = h.deploymentID;
+        next.transition = h.aborting ? Random::generateNumberWithNBits<128, uint128_t>() : h.transition;
+        next.generation = h.aborting ? state.generation + 1 : h.generation;
+        next.revision = state.generation + 1;
+        if (!observeShardHandoff(d, next.groups, false, next.members, next.clients)) continue;
+        next.transfers.resize((next.groups - 1) * next.replicas * next.replicas);
+        next.clientReceipts.resize(next.clients.size());
+        if (!next.valid(next.revision)) continue;
+        h = std::move(next);
+        commitMasterAuthorityStateChangeAsync({});
+        return;
+      }
+
+      const auto now = Time::msSinceBoot();
+      const bool paired = current != ShardStep::copy;
+      const bool available = h.aborting || shardRosterCurrent(d, h, paired);
+      if (current >= ShardStep::drainClients && current < ShardStep::activateMembers)
+      {
+        auto& fence = shardFences[h.deploymentID];
+        if (fence.epoch != masterAuthorityEpoch || fence.revision != h.revision)
+          fence = {masterAuthorityEpoch, h.revision, now};
+        if (now - fence.sinceMs >= 15'000 && h.abortBeforeActivation(state.generation + 1))
+        {
+          std::erase_if(shardSends, [&](const auto& entry) { return entry.second.frame.deploymentID == h.deploymentID; });
+          shardFences.erase(h.deploymentID);
+          commitMasterAuthorityStateChangeAsync({});
+          return;
+        }
+      }
+      else shardFences.erase(h.deploymentID);
+      if (!available) continue;
+      h.outstanding([&](const auto& f, auto&, auto, ProdigyShardTransfer *) {
+        sendShardCommand(h, f, now);
+        return false;
+      });
+    }
   }
 
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
@@ -12184,6 +12480,13 @@ public:
       const BrainConfig *validationConfig = nullptr)
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
+    for (const auto& previous : masterAuthorityRuntimeState.shardHandoffs)
+    {
+      const auto& records = incoming.shardHandoffs;
+      const auto next = std::lower_bound(records.begin(), records.end(), previous.deploymentID,
+          [](const auto& item, uint64_t id) { return item.deploymentID < id; });
+      if (next == records.end() || !next->succeeds(previous)) return false;
+    }
     if (!prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
@@ -13127,6 +13430,8 @@ public:
   {
     return weAreMaster && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
+           (masterAuthorityRuntimeState.shardHandoffs.empty() ||
+            (containerRetirementPeerCapabilityCurrent(peer) && peer->shardHandoffCapabilityAcknowledged)) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
@@ -21437,6 +21742,7 @@ public:
     // Retirement notices resend on this clock whether or not peer
     // heartbeats are configured.
     driveStatefulMemberRetirements();
+    driveShardHandoffs();
     flushDeploymentVersionReservationReplies();
     reconcileMothershipManagementEndpoint();
     flushLateLaunchHealthGraceProgress();
@@ -42592,7 +42898,7 @@ public:
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigySingleHolderSeedBootstrapCapability |
-        ProdigyMemberRelocationCapability;
+        ProdigyMemberRelocationCapability | ProdigyShardHandoffCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
@@ -43259,6 +43565,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
+          bv->shardHandoffCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityUUID = 0;
@@ -43999,6 +44306,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
+          bv->shardHandoffCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
@@ -44011,6 +44319,8 @@ public:
             bv->statefulServingAuthorityCapabilityAcknowledged = (capabilities & uint64_t(4)) != 0;
             bv->dormantBridgeSlotNormalizationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyDormantBridgeSlotNormalizationCapability) != 0;
+            bv->shardHandoffCapabilityAcknowledged =
+                bv->transportAEGISEnabled() && (capabilities & ProdigyShardHandoffCapability) != 0;
             bv->memberRelocationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
@@ -55401,6 +55711,18 @@ public:
                 (unsigned long long)neuron->ioGeneration, (unsigned long long)masterAuthorityEpoch, unsigned(target->nCrashes));
             std::fflush(stderr);
           }
+          break;
+        }
+      case NeuronTopic::statefulShardHandoff:
+        {
+          uint128_t uuid = 0;
+          String encoded;
+          Message::extractArg<ArgumentNature::fixed>(args, uuid);
+          Message::extractToStringView(args, encoded);
+          StatefulShardHandoffFrame reply;
+          if (args == terminal && neuron && neuron->machine && &neuron->machine->neuron == neuron &&
+              BitseryEngine::deserializeSafe(encoded, reply) && reply.participant == uuid)
+            acknowledgeShardHandoff(neuron->machine, reply);
           break;
         }
       case NeuronTopic::statefulMemberRetired:

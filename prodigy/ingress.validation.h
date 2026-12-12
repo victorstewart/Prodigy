@@ -5,6 +5,7 @@
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/single.holder.wire.h>
+#include <prodigy/stateful.shard.handoff.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
 // recovery and the Nametag source baseline) relayed over control streams.
@@ -111,6 +112,17 @@ static bool extractVariableStringView(uint8_t *& cursor, uint8_t *terminal, Stri
   value.setInvariant(alignedCursor, payloadLength);
   cursor = alignedCursor + payloadLength;
   return true;
+}
+
+static bool validateShardHandoff(uint8_t *cursor, uint8_t *terminal, bool relay, bool confirmed)
+{
+  uint128_t participant = 0;
+  String encoded;
+  StatefulShardHandoffFrame frame;
+  return (!relay || (extractFixed(cursor, terminal, participant) && participant)) &&
+      extractVariableStringView(cursor, terminal, encoded) && cursor == terminal && encoded.size() <= 256 &&
+      BitseryEngine::deserializeSafe(encoded, frame) && frame.challenge && frame.confirmed == confirmed &&
+      (!relay || frame.participant == participant) && prodigyStatefulShardHandoffFrameValid(frame);
 }
 
 template <typename LengthType = uint32_t>
@@ -858,6 +870,8 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case NeuronTopic::statefulShardHandoff:
+      return validateShardHandoff(cursor, terminal, true, true);
     case NeuronTopic::statefulMemberRetired:
       {
         uint128_t recipientUUID = 0;
@@ -1223,6 +1237,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
       }
+    case NeuronTopic::statefulShardHandoff:
+      return validateShardHandoff(cursor, terminal, true, false);
     case NeuronTopic::statefulMemberRetired:
       {
         uint128_t recipientUUID = 0;
@@ -1632,6 +1648,8 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
   {
     case ContainerTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case ContainerTopic::statefulShardHandoff:
+      return validateShardHandoff(cursor, terminal, false, true);
     case ContainerTopic::statefulMemberRetired:
       {
         ProdigyStatefulMemberRetirementAck ack = {};
@@ -1758,6 +1776,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::statefulStoreProofRecovery:
     case ContainerTopic::nametagSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
+    case ContainerTopic::statefulShardHandoff:
+      return validateShardHandoff(cursor, terminal, false, false);
     case ContainerTopic::statefulMemberRetired:
       {
         ProdigyStatefulMemberRetirementNotice notice = {};

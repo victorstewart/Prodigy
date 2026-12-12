@@ -308,6 +308,226 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                "relocation_finishes_one_shard_without_a_second_cohort");
 }
 
+// Drive the concrete Brain from a single commissioned controller. The
+// Neuron streams are passive unit fixtures. Only outstanding commands can
+// be answered, and the persistence owner releases each generation.
+static void testConfirmedShardController(TestSuite& suite)
+{
+  using Step = ProdigyShardHandoff::Step;
+  ScopedFreshRing ring = {};
+  TestNeuron local = {};
+  local.uuid = 0x7a530001;
+  NeuronBase *savedNeuron = thisNeuron;
+  BrainBase *savedBrain = thisBrain;
+  thisNeuron = &local;
+  StreamingTestBrain original, promoted;
+  NoopBrainIaaS iaas;
+  Mesh mesh;
+  auto commission = [&](StreamingTestBrain& brain, uint64_t epoch) {
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+    brain.mesh = &mesh;
+    brain.brainConfig.datacenterFragment = 1;
+    brain.weAreMaster = true;
+    brain.nBrains = 1;
+    brain.hasAuthoritativeTopology = true;
+    ClusterMachine self = {};
+    self.uuid = local.uuid;
+    self.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(self);
+    brain.masterAuthorityEpoch = epoch;
+    brain.masterAuthorityRuntimeState.generation = 70;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 70;
+    brain.holdRuntimePersistence = true;
+  };
+  commission(original, 81);
+  ApplicationDeployment d = {};
+  d.plan = makeDeploymentPlan(MeshRegistry::Cold::applicationID, 1);
+  d.plan.isStateful = true;
+  d.plan.config.type = ApplicationType::stateful;
+  d.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  d.plan.stateful.neverShard = false;
+  prodigyDeriveStatefulServicePrefixes(d.plan.stateful, d.plan.config.applicationID);
+  d.nShardGroups = 1;
+  const auto id = d.plan.config.deploymentID();
+  original.deployments.insert_or_assign(id, &d);
+  original.deploymentsByApp.insert_or_assign(d.plan.config.applicationID, &d);
+  auto& config = d.plan.stateful;
+  const uint64_t role = MeshServices::constrainPrefixToGroup(config.shardingPrefix, 0);
+  Machine machines[7] = {};
+  PairingTrackingContainerView members[7] = {};
+  for (unsigned i = 0; i < 7; ++i)
+  {
+    auto& machine = machines[i];
+    machine.uuid = 0x7a531000 + i;
+    machine.fragment = 100 + i;
+    original.machines.insert(&machine);
+    original.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    auto& peer = machine.neuron;
+    peer.machine = &machine;
+    peer.isFixedFile = true;
+    peer.fslot = 100 + int(i);
+    peer.connected = true;
+    peer.pendingSend = true;
+    peer.ioGeneration = 1;
+    peer.artifactCapabilityPending = false;
+    peer.artifactChunksEnabled = true;
+    peer.verifiedInstalledBundleSHA256.assign(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+    peer.verifiedInstalledBundleIOGeneration = 1;
+    peer.verifiedInstalledBundleAuthorityEpoch = original.masterAuthorityEpoch;
+    auto& member = members[i];
+    member.uuid = 0x7a532000 + i;
+    member.machine = &machine;
+    member.deploymentID = i == 6 ? (uint64_t(6) << 48) | 1 : id;
+    member.applicationID = uint16_t(member.deploymentID >> 48);
+    member.state = i >= 3 && i < 6 ? ContainerState::scheduled : ContainerState::healthy;
+    member.runtimeReady = true;
+    member.lifetime = ApplicationLifetime::base;
+    member.fragment = 1;
+    member.setMeshAddress(container_network_subnet6, original.brainConfig.datacenterFragment, machine.fragment, member.fragment);
+    member.addresses.emplace_back(member.meshAddress, uint8_t(128));
+    original.containers.insert_or_assign(member.uuid, &member);
+    if (i == 6) break;
+    member.isStateful = true;
+    member.shardGroup = i / 3;
+    d.containersByShardGroup.insert(member.shardGroup, &member);
+    if (i < 3)
+    {
+      member.advertisements.emplace(role, Advertisement(role, ContainerState::healthy, ContainerState::destroying, 31001));
+      mesh.advertise(role, &member, 31001, false);
+    }
+    else
+    {
+      member.subscriptions.emplace(role, Subscription(role, ContainerState::scheduled, ContainerState::none, SubscriptionNature::all));
+      mesh.subscribe(role, &member, SubscriptionNature::all, false);
+    }
+  }
+  auto& client = members[6];
+  auto advertise = [&](uint32_t index) {
+    const uint64_t service = MeshServices::constrainPrefixToGroup(config.clientPrefix, index / 3);
+    auto& member = members[index];
+    member.advertisements.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 31002));
+    mesh.advertise(service, &member, 31002, false);
+  };
+  advertise(0);
+  client.subscriptions.emplace(config.clientPrefix,
+      Subscription(config.clientPrefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+  mesh.subscribe(config.clientPrefix, &client, SubscriptionNature::any, false);
+  auto flush = [](StreamingTestBrain& brain) {
+    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  };
+  auto reply = [&](StreamingTestBrain& brain, StatefulShardHandoffFrame f) {
+    f.confirmed = true;
+    if (f.phase == StatefulShardHandoffPhase::drain && f.sourceMember)
+      f.frontierSHA256[0] = uint8_t(f.sourceMember) + 1;
+    brain.acknowledgeShardHandoff(brain.containers.at(f.participant)->machine, f);
+  };
+  auto advance = [&](StreamingTestBrain& brain, Step step, size_t count, size_t withhold = 0) {
+    flush(brain);
+    brain.driveShardHandoffs();
+    auto *current = brain.shardHandoff(id);
+    if (!current || current->step() != step || brain.shardSends.size() != count) return false;
+    for (size_t i = withhold; i < count; ++i)
+      reply(brain, brain.shardSends.begin()->second.frame);
+    return brain.shardSends.size() == withhold;
+  };
+  auto run = [&] {
+    d.admitNextStatefulShardGroup();
+    original.driveShardHandoffs();
+    if (!suite.require(d.nShardGroups == 1 && d.deployingNewShardGroup && original.shardHandoffPending(id),
+                       "confirmed_shard_growth_waits_for_authority")) return;
+    // Current inventory arrives through the same reconnection barrier
+    // used on promotion, including scheduled (not yet healthy) recipients.
+    d.nShardGroups = 2;
+    flush(original);
+    machines[3].neuron.verifiedInstalledBundleIOGeneration = 0;
+    original.driveShardHandoffs();
+    suite.expect(original.shardHandoff(id)->step() == Step::preparing && original.shardSends.empty(),
+                 "confirmed_shard_refuses_unverified_recipient");
+    machines[3].neuron.verifiedInstalledBundleIOGeneration = 1;
+    original.driveShardHandoffs();
+    if (!suite.require(advance(original, Step::copy, 18), "confirmed_shard_source_target_matrix")) return;
+    flush(original);
+    original.driveShardHandoffs();
+    suite.expect(original.shardSends.empty(), "confirmed_shard_waits_for_target_client_pairing");
+    for (size_t i = 3; i < 6; ++i) members[i].state = ContainerState::healthy;
+    advertise(3);
+    if (!suite.require(advance(original, Step::drainClients, 1) &&
+                       advance(original, Step::drainWriters, 9) && advance(original, Step::ready, 9, 1),
+                       "confirmed_shard_holds_last_installation")) return;
+    flush(original);
+    auto stale = original.shardSends.begin()->second.frame;
+    d.cullShardingServices();
+    suite.expect(d.deployingNewShardGroup && members[3].subscribedTo.countEntriesFor(role) == 3,
+                 "confirmed_shard_cannot_cull_before_final_proof");
+    ProdigyPersistentMasterAuthorityPackage package;
+    original.capturePersistentMasterAuthorityPackage(package);
+    String bytes;
+    BitseryEngine::serialize(bytes, package);
+    package = {};
+    commission(promoted, 82);
+    promoted.recoveringPersistedNeuronInventory = true;
+    if (!suite.require(BitseryEngine::deserializeSafe(bytes, package) &&
+                       promoted.applyPersistentMasterAuthorityPackage(package) && promoted.shardHandoffPending(id),
+                       "confirmed_shard_promotes_current_partial_receipts")) return;
+    promoted.deployments = original.deployments;
+    promoted.containers = original.containers;
+    promoted.machines = original.machines;
+    promoted.machinesByUUID = original.machinesByUUID;
+    for (auto& m : machines) m.neuron.verifiedInstalledBundleAuthorityEpoch = promoted.masterAuthorityEpoch;
+    promoted.driveShardHandoffs();
+    suite.expect(promoted.shardSends.empty(), "confirmed_shard_holds_during_inventory_recovery");
+    promoted.applyPendingReplicatedContainerRuntimeStates(id);
+    if (!suite.require(promoted.pendingReplicatedContainerRuntimeStates.empty() && d.containers.size() == 6,
+                       "confirmed_shard_replays_all_member_inventory")) return;
+    for (auto *member : d.containers) d.containerIsRuntimeReady(member);
+    promoted.recoveringPersistedNeuronInventory = false;
+    if (!suite.require(advance(promoted, Step::ready, 1, 1), "confirmed_shard_resends_only_missing_proof")) return;
+    auto fresh = promoted.shardSends.begin()->second.frame;
+    reply(promoted, stale);
+    suite.expect(promoted.shardSends.size() == 1 && stale.challenge != fresh.challenge,
+                 "confirmed_shard_rejects_pre_promotion_challenge");
+    reply(promoted, fresh);
+    if (!suite.require(advance(promoted, Step::activateMembers, 18, 1) &&
+                       advance(promoted, Step::activateMembers, 1, 1),
+                       "confirmed_shard_last_writer_activation_blocks_client_activation")) return;
+    reply(promoted, promoted.shardSends.begin()->second.frame);
+    if (!suite.require(advance(promoted, Step::activateClients, 1, 1) &&
+                       advance(promoted, Step::activateClients, 1, 1),
+                       "confirmed_shard_last_client_activation_blocks_every_retirement")) return;
+    d.cullShardingServices();
+    suite.expect(d.deployingNewShardGroup && members[3].subscribedTo.countEntriesFor(role) == 3,
+                 "confirmed_shard_no_early_removal_while_client_activation_pending");
+    reply(promoted, promoted.shardSends.begin()->second.frame);
+    if (!suite.require(advance(promoted, Step::retire, 9, 1),
+                       "confirmed_shard_activates_in_order_before_retire")) return;
+    d.cullShardingServices();
+    suite.expect(d.deployingNewShardGroup, "confirmed_shard_missing_retirement_keeps_every_route");
+    reply(promoted, promoted.shardSends.begin()->second.frame);
+    d.cullShardingServices();
+    suite.expect(d.deployingNewShardGroup, "confirmed_shard_requires_durable_final_receipt");
+    flush(promoted);
+    machines[5].neuron.connected = false;
+    promoted.driveShardHandoffs();
+    suite.expect(d.deployingNewShardGroup, "confirmed_shard_holds_on_temporary_target_loss");
+    machines[5].neuron.connected = true;
+    promoted.driveShardHandoffs();
+    suite.expect(!d.deployingNewShardGroup && !promoted.shardHandoffPending(id) &&
+                     members[3].subscribedTo.countEntriesFor(role) == 0 &&
+                     members[4].subscribedTo.countEntriesFor(role) == 0 &&
+                     members[5].subscribedTo.countEntriesFor(role) == 0 &&
+                     client.subscribedTo.map.size() == 2, "confirmed_shard_culls_only_transfer_pairings");
+  };
+  run();
+  original.mesh = promoted.mesh = nullptr;
+  thisBrain = savedBrain;
+  thisNeuron = savedNeuron;
+}
+
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
 // authority helpers in prodigy_brain_replication_credentials_unit.cpp.
 // Any stateful application, Nametag's databases included, grows vertically

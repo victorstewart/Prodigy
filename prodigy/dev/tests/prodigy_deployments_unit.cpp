@@ -198,6 +198,12 @@ public:
   // Deployment algorithm fixtures explicitly supply the runtime owner's
   // decisions. The concrete Brain durability/TLS gates have separate tests.
   bool retirementActivation = false;
+  bool shardGrowthAccepted = false;
+  bool beginShardHandoff(ApplicationDeployment *) override
+  {
+    shardGrowthAccepted = retirementActivation;
+    return shardGrowthAccepted;
+  }
   bool retirementPrepared = false;
   bool retirementSettled = false;
   bool servingPreparationApproved = true;
@@ -3389,16 +3395,16 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
   scaler.threshold = .5;
   scaler.direction = Scaler::Direction::upscale;
   scaler.lifetime = ApplicationLifetime::base;
+  scaler.minEvaluationIntervalSeconds = 1;
   deployment.plan.horizontalScalers.push_back(scaler);
-  TimeoutPacket autoscalePacket = {};
-  autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+  int64_t tickMs = Time::now<TimeResolution::ms>();
   TimeoutPacket shardReadyPacket = {};
   shardReadyPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
   for (uint32_t growth = 0; growth < 2; ++growth)
   {
     brain.metrics.record(deployment.plan.config.deploymentID(), 0x19605400 + growth,
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     for (ContainerView *container : unhealthyMembers(deployment))
     {
       deployment.containerIsRuntimeReady(container);
@@ -3610,10 +3616,11 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
     scaler.percentile = 95.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
     scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
+    scaler.minEvaluationIntervalSeconds = 1;
     deployment.plan.horizontalScalers.push_back(scaler);
     brain.metrics.record(deployment.plan.config.deploymentID(), 0x19605300,
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
-    TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    int64_t tickMs = Time::now<TimeResolution::ms>();
     auto heldReported = [&](const char *needle) -> bool {
       for (const ScalerState& scalerState : ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment))
         if (stringContains(scalerState.name, "stateful.shardGrowthHeld") && stringContains(scalerState.name, needle)) return true;
@@ -3623,7 +3630,7 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     // An existing member that is not healthy holds growth. Nothing is
     // stored: the next tick after the member turns healthy decides again.
     existing[2].state = ContainerState::crashedRestarting;
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(ready && deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
                      deployment.waitingOnContainers.empty() && brain.deferredStatefulScaleIntentRuntimeState.empty() &&
                      heldReported("shard group 0 has 2 of 3 members healthy") &&
@@ -3631,14 +3638,14 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
                  "stateful_horizontal_autoscale_holds_growth_while_an_existing_member_is_unhealthy");
     deployment.containerIsHealthy(&existing[2]);
     const bool notOnHealth = deployment.nShardGroups == 1 && !deployment.deployingNewShardGroup;
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(notOnHealth && deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
                      deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3,
                  "stateful_horizontal_autoscale_admits_on_the_next_tick_once_every_member_is_healthy");
 
     // Growth requested twice more while group 1 is unhealthy yields no group.
-    deployment.dispatchTimeout(&autoscalePacket);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
                      deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3 &&
                      brain.deferredStatefulScaleIntentRuntimeState.empty() &&
@@ -3656,7 +3663,7 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
     deployment.dispatchTimeout(&handoffPacket);
     const bool notOnHandoff = deployment.nShardGroups == 2 && !deployment.deployingNewShardGroup;
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(notOnHandoff && deployment.nShardGroups == 3 && deployment.nTargetBase == 9 && deployment.deployingNewShardGroup &&
                      deployment.statefulShardGrowthHeldSinceMs == 0,
                  "stateful_horizontal_autoscale_admits_the_next_group_on_the_tick_after_the_handoff");
@@ -4440,6 +4447,7 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
     HorizontalScaler base = {}; base.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
     base.percentile = 50.; base.lookbackSeconds = 60; base.threshold = .5;
     base.direction = Scaler::Direction::upscale; base.lifetime = ApplicationLifetime::base;
+    base.minEvaluationIntervalSeconds = 1;
     HorizontalScaler surge = base; surge.lifetime = ApplicationLifetime::surge;
     HorizontalScaler down = base; down.threshold = .99; down.direction = Scaler::Direction::downscale;
     deployment.plan.horizontalScalers.push_back(base);
@@ -4451,7 +4459,7 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
             ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), value);
     };
     pressure(.95, 1);
-    TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    int64_t tickMs = Time::now<TimeResolution::ms>();
     TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
     auto groupMembers = [&](uint32_t group) {
       Vector<ContainerView *> members;
@@ -4463,8 +4471,8 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
     // Repeated fires while a member is unhealthy hold, store nothing, and a
     // surge scaler on a stateful store targets no container.
     existing[2].state = ContainerState::crashedRestarting;
-    deployment.dispatchTimeout(&autoscalePacket);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(ready && statefulGrowthInvariantHolds(brain, deployment, 1) && deployment.statefulShardGrowthHeldSinceMs != 0,
                  "stateful_growth_repeated_held_fires_and_surge_store_nothing");
 
@@ -4472,45 +4480,45 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
     // and ends the hold.
     deployment.plan.horizontalScalers.clear();
     deployment.plan.horizontalScalers.push_back(down);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(statefulGrowthInvariantHolds(brain, deployment, 1) && deployment.statefulShardGrowthHeldSinceMs == 0,
                  "stateful_growth_direction_flip_while_held");
     deployment.plan.horizontalScalers.clear();
     deployment.plan.horizontalScalers.push_back(base);
     deployment.plan.horizontalScalers.push_back(surge);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
 
     // The metric falls below the threshold during the hold. Neither the hold
     // clearing nor the next tick grows the store.
     pressure(.1, 2);
     deployment.containerIsHealthy(&existing[2]);
     const bool noGrowthOnClear = statefulGrowthInvariantHolds(brain, deployment, 1) && !deployment.deployingNewShardGroup;
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(noGrowthOnClear && statefulGrowthInvariantHolds(brain, deployment, 1) && !deployment.deployingNewShardGroup,
                  "stateful_growth_metric_falls_during_hold_grows_nothing");
 
     // Still above the threshold when the tick decides: exactly one group.
     pressure(.95, 4);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(statefulGrowthInvariantHolds(brain, deployment, 2) && deployment.deployingNewShardGroup &&
                      groupMembers(1).size() == 3,
                  "stateful_growth_metric_still_above_grows_exactly_one_group");
 
     // Held behind the new group's handoff. The handoff itself applies
     // nothing; a metric that fell meanwhile grows nothing on the next tick.
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(statefulGrowthInvariantHolds(brain, deployment, 2), "stateful_growth_held_behind_the_handoff");
     for (auto *container : groupMembers(1)) deployment.containerIsHealthy(container);
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
     deployment.dispatchTimeout(&handoffPacket);
     const bool noGrowthOnHandoff = statefulGrowthInvariantHolds(brain, deployment, 2) && !deployment.deployingNewShardGroup;
     pressure(.1, 8);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(noGrowthOnHandoff && statefulGrowthInvariantHolds(brain, deployment, 2) && !deployment.deployingNewShardGroup,
                  "stateful_growth_handoff_applies_nothing_and_a_fallen_metric_grows_nothing");
 
     pressure(.95, 12);
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(statefulGrowthInvariantHolds(brain, deployment, 3) && deployment.deployingNewShardGroup,
                  "stateful_growth_after_the_handoff_grows_exactly_one_group_when_still_above");
 
@@ -4524,7 +4532,7 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
     successor.plan.config.versionID += 1;
     successor.state = DeploymentState::waitingToDeploy;
     deployment.next = &successor;
-    deployment.dispatchTimeout(&autoscalePacket);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(statefulGrowthInvariantHolds(brain, deployment, 3) && !deployment.deployingNewShardGroup,
                  "stateful_growth_replaced_version_never_grows");
     deployment.next = nullptr;
@@ -4607,7 +4615,12 @@ static void testStatefulFailoverWhileHeldDecidesAgain(TestSuite& suite)
     brain.metrics.record(plan.config.deploymentID(), uint128_t(0x19608000),
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), stillAbove ? .95 : .1);
     TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    brain.shardGrowthAccepted = false;
     promoted.dispatchTimeout(&autoscalePacket);
+    suite.expect(statefulGrowthInvariantHolds(brain, promoted, 1) &&
+                     brain.shardGrowthAccepted == stillAbove && promoted.deployingNewShardGroup == stillAbove,
+                 "stateful_failover_rechecks_pressure_and_waits_for_durable_growth_before_spin");
+    if (brain.shardGrowthAccepted) promoted.spinNextStatefulShardGroup();
     suite.expect(droppedOnPromotion && statefulGrowthInvariantHolds(brain, promoted, stillAbove ? 2u : 1u) &&
                      promoted.deployingNewShardGroup == stillAbove,
                  stillAbove ? "stateful_failover_while_held_grows_one_group_when_still_above"
@@ -5636,6 +5649,180 @@ static void testBoundedFailureReport(TestSuite& suite)
                "failure_summary_display_preserves_human_report");
 }
 
+static void testConfirmedShardHandoff(TestSuite& suite)
+{
+  {
+    Container local = {};
+    local.pid = 31;
+    suite.expect(!local.shardHandoffOptedIn(), "shard_handoff_legacy_binary_has_no_capability");
+    local.recordShardHandoffSupport(1);
+    local.shardCommands.push_back({1, {}});
+    const bool optedIn = local.shardHandoffOptedIn();
+    ++local.ioGeneration;
+    const bool stale = local.shardHandoffOptedIn();
+    local.recordShardHandoffSupport(1);
+    ++local.pid;
+    suite.expect(optedIn && !stale && local.shardCommands.empty() && !local.shardHandoffOptedIn(),
+                 "shard_handoff_capability_bound_to_unix_stream_and_process");
+    local.pid = -1;
+    Machine machine = {};
+    ContainerView view = {};
+    view.machine = &machine;
+    view.nCrashes = 1;
+    Brain::ShardSend sent = {{}, 7, machine.neuron.ioGeneration, 1, 9};
+    suite.expect(sent.current(7, &view) && !sent.current(8, &view),
+                 "shard_handoff_new_authority_must_challenge_again");
+    ++machine.neuron.ioGeneration;
+    const bool oldStream = sent.current(7, &view);
+    ++sent.ioGeneration;
+    ++view.nCrashes;
+    suite.expect(!oldStream && !sent.current(7, &view), "shard_handoff_new_stream_or_restart_invalidates_command");
+  }
+  {
+    Mesh mesh;
+    AllPrefixProbe first = {}, other = {};
+    const auto prefix = MeshRegistry::Hot::clients;
+    mesh.subscribe(prefix, &first, SubscriptionNature::any, false);
+    mesh.subscribe(prefix, &other, SubscriptionNature::any, false);
+    std::set<MeshNode *> clients;
+    suite.expect(mesh.registeredShardClients(prefix, clients) && clients.contains(&first) && clients.contains(&other),
+                 "shard_handoff_includes_unpaired_registered_clients");
+    mesh.subscribe(MeshServices::constrainPrefixToGroup(prefix, 0), &other, SubscriptionNature::any, false);
+    clients.clear();
+    suite.expect(!mesh.registeredShardClients(prefix, clients), "shard_handoff_exact_group_subscriber_blocks_growth");
+  }
+  using Step = ProdigyShardHandoff::Step;
+  using Phase = StatefulShardHandoffPhase;
+  ProdigyShardHandoff h;
+  h.deploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 7;
+  h.generation = h.revision = 8;
+  h.transition = 91;
+  h.groups = 3;
+  for (unsigned i = 1; i <= 9; ++i) h.members.push_back({i, 100 + i, 200 + i});
+  h.clients = {{10, 110, 210}, {11, 111, 211}};
+  h.transfers.resize(18);
+  h.clientReceipts.resize(2);
+  suite.expect(h.valid(8) && h.step() == Step::copy, "shard_handoff_starts_with_all_writers");
+  auto commandBatch = [&]() {
+    Vector<StatefulShardHandoffFrame> commands;
+    h.outstanding([&](auto f, uint8_t&, uint8_t, ProdigyShardTransfer *) {
+      f.challenge = 500 + commands.size();
+      commands.push_back(f);
+      return false;
+    });
+    return commands;
+  };
+  auto acknowledge = [&](StatefulShardHandoffFrame command) {
+    auto reply = command;
+    reply.confirmed = true;
+    if (reply.phase == Phase::drain && reply.sourceMember)
+    {
+      reply.frontier = reply.sourceMember == 1 ? 0 : 33;
+      reply.frontierSHA256[0] = uint8_t(reply.sourceMember);
+    }
+    auto old = h;
+    return prodigyStatefulShardHandoffConfirms(command, reply) && h.acknowledge(command, reply, h.revision + 1) &&
+           !h.acknowledge(command, reply, h.revision + 1) && h.succeeds(old) && h.valid(h.revision);
+  };
+  auto finish = [&](Step step, size_t count) {
+    auto batch = commandBatch();
+    return h.step() == step && batch.size() == count && std::all_of(batch.begin(), batch.end(), acknowledge);
+  };
+  auto reopen = [](const ProdigyShardHandoff& input, ProdigyShardHandoff& result) {
+    ProdigyMasterAuthorityRuntimeState state, promoted;
+    state.generation = input.revision;
+    state.shardHandoffs.push_back(input);
+    String bytes;
+    BitseryEngine::serialize(bytes, state);
+    if (!BitseryEngine::deserializeSafe(bytes, promoted) || promoted.shardHandoffs.size() != 1) return false;
+    result = promoted.shardHandoffs.front();
+    return result == input;
+  };
+  auto copies = commandBatch();
+  suite.expect(std::count_if(copies.begin(), copies.end(), [](const auto& f) {
+                 return f.transfersBase && f.participant == f.sourceMember;
+               }) == 6 && finish(Step::copy, 36), "shard_handoff_all_pairs_one_base_per_group_per_target");
+  auto clients = commandBatch();
+  if (clients.size() != 2)
+  {
+    suite.expect(false, "shard_handoff_two_registered_clients");
+    return;
+  }
+  auto relayValid = [](StatefulShardHandoffFrame f, uint128_t routedParticipant) {
+    using namespace ProdigyIngressValidation;
+    String bytes, frame;
+    if (!BitseryEngine::serialize(bytes, f)) return false;
+    Message::construct(frame, NeuronTopic::statefulShardHandoff, routedParticipant, bytes);
+    auto *m = reinterpret_cast<Message *>(frame.data());
+    if (validateNeuronPayloadForBrain(m->topic, m->args, m->terminal()) != f.confirmed ||
+        validateNeuronPayloadForNeuron(m->topic, m->args, m->terminal()) == f.confirmed ||
+        validateNeuronPayloadForNeuron(m->topic, m->args, m->terminal() - 1)) return false;
+    frame.clear();
+    Message::construct(frame, ContainerTopic::statefulShardHandoff, bytes);
+    m = reinterpret_cast<Message *>(frame.data());
+    return validateContainerPayloadForNeuron(m->topic, m->args, m->terminal()) == f.confirmed &&
+           validateContainerPayloadForHub(m->topic, m->args, m->terminal()) != f.confirmed &&
+           !validateContainerPayloadForNeuron(m->topic, m->args, m->terminal() - 1);
+  };
+  auto reply = clients.front();
+  reply.confirmed = true;
+  suite.expect(relayValid(clients.front(), reply.participant) && relayValid(reply, reply.participant) &&
+               !relayValid(reply, clients.back().participant), "shard_handoff_ingress_direction_identity_and_length");
+  auto wrong = clients.front();
+  wrong.confirmed = true;
+  ++wrong.challenge;
+  suite.expect(!h.acknowledge(clients.front(), wrong, h.revision + 1) &&
+               acknowledge(clients.front()) && h.step() == Step::drainClients &&
+               commandBatch().size() == 1, "shard_handoff_stale_response_and_missing_client_block_drain");
+  ProdigyShardHandoff promoted;
+  suite.expect(reopen(h, promoted), "shard_handoff_v39_promotes_partial_client_drain");
+  if (h != promoted) return;
+  auto malformed = promoted;
+  malformed.transfers[0].receipts |= ProdigyShardHandoff::retired;
+  suite.expect(!reopen(malformed, promoted), "shard_handoff_missing_intermediate_receipt_rejected");
+  auto held = h;
+  suite.expect(h.abortBeforeActivation(h.revision + 1) && h.succeeds(held) &&
+               finish(Step::restoreMembers, 18) && finish(Step::restoreClients, 2) &&
+               h.step() == Step::restoreTargets, "shard_handoff_restore_old_writers_then_clients_even_without_new_group");
+  suite.expect(reopen(h, promoted) && !held.succeeds(h) && finish(Step::restoreTargets, 18) &&
+               h.step() == Step::aborted, "shard_handoff_abort_survives_restart_and_fences_replay");
+  h = held;
+  suite.expect(finish(Step::drainClients, 1), "shard_handoff_resumes_partial_drain");
+  auto drains = commandBatch();
+  if (drains.size() != 18)
+  {
+    suite.expect(false, "shard_handoff_all_writer_cuts_required");
+    return;
+  }
+  auto conflicting = drains[1];
+  conflicting.confirmed = true;
+  conflicting.frontierSHA256[0] = 42;
+  suite.expect(acknowledge(drains[0]) && !h.acknowledge(drains[1], conflicting, h.revision + 1) &&
+               finish(Step::drainWriters, 17), "shard_handoff_one_consistent_cut_per_writer_including_empty");
+  auto ready = commandBatch();
+  if (ready.size() != 18)
+  {
+    suite.expect(false, "shard_handoff_requires_each_installation");
+    return;
+  }
+  auto forged = ready[1];
+  forged.confirmed = true;
+  forged.frontierSHA256 = ready[3].frontierSHA256;
+  suite.expect(!h.acknowledge(ready[1], forged, h.revision + 1) &&
+               std::all_of(ready.begin() + 1, ready.end(), acknowledge) && h.step() == Step::ready &&
+               reopen(h, promoted), "shard_handoff_digest_for_another_edge_and_missing_installation_block_activation");
+  if (h != promoted) return;
+  h = promoted;
+  auto rolledBack = h;
+  rolledBack.transfers.back().receipts &= ~ProdigyShardHandoff::installed;
+  ++rolledBack.revision;
+  suite.expect(!rolledBack.succeeds(h) && finish(Step::ready, 1) && h.step() == Step::activateMembers &&
+               !h.abortBeforeActivation(h.revision + 1), "shard_handoff_committed_cutover_is_irreversible");
+  suite.expect(finish(Step::activateMembers, 36) && finish(Step::activateClients, 2) &&
+               finish(Step::retire, 18) && h.step() == Step::complete && reopen(h, promoted),
+               "shard_handoff_all_members_then_clients_then_retire");
+}
+
 static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -5687,6 +5874,14 @@ static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
   deployment.containersByShardGroup.insert(1, &replicas[2]);
   deployment.dispatchTimeout(&expiry);
   suite.expect(!deployment.deployingNewShardGroup, "stateful_shard_handoff_completes_after_healthy_grace");
+  deployment.plan.config.applicationID = MeshRegistry::Hot::applicationID;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  deployment.deployingNewShardGroup = true;
+  deployment.dispatchTimeout(&expiry);
+  deployment.cullShardingServices();
+  suite.expect(deployment.deployingNewShardGroup, "shard_handoff_healthy_timer_cannot_retire_all_writer_data");
+
   thisBrain = savedBrain;
 }
 
@@ -11190,6 +11385,16 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
+  if (selector == nullptr || std::strcmp(selector, "confirmed-shard-handoff") == 0)
+  {
+    testConfirmedShardHandoff(suite);
+    if (selector != nullptr)
+    {
+      testStatefulShardHandoffGraceSafety(suite);
+      dprintf(STDOUT_FILENO, "confirmed_shard_handoff passed=%d failed=%d\n", suite.passed, suite.failed);
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+  }
   if (selector == nullptr || std::strcmp(selector, "stateful-combined-scalers") == 0)
   {
     testScalerEvaluationIntervalWire(suite);
@@ -11435,6 +11640,7 @@ int main(void)
     testStatefulReplacedVersionAppliesNoDeferredIntent(suite);
     testStatefulSuccessorDropsThePredecessorsDeferredIntent(suite);
     testStatefulShardHandoffGraceSafety(suite);
+    dprintf(STDOUT_FILENO, "stateful_horizontal passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY") != nullptr)
