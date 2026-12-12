@@ -39,6 +39,8 @@
 // inventory keeps reporting the previous plan, so an inventory naming the
 // requested deployment always means the update was applied.
 
+#include <charconv>
+#include <string_view>
 #include <cstdint>
 #include <cstdio>
 #include <prodigy/types.h>
@@ -147,54 +149,55 @@ public:
         liveDeploymentID, stagedDeploymentID, liveRoot, stagedRoot);
   }
 
+  bool operator==(const ContainerInPlaceArtifactJournal&) const = default;
+
   bool decode(const String& text)
   {
-    String copy = text;
-    unsigned long long values[4] = {};
-    char trailing = 0;
-    if (std::sscanf(copy.c_str(), "inplace-journal-v1 %llu %llu %llu %llu%c", &values[0], &values[1], &values[2],
-                    &values[3], &trailing) != 5 || trailing != '\n')
+    if (!text.size()) return false;
+    std::string_view record(reinterpret_cast<const char *>(text.data()), text.size());
+    constexpr std::string_view prefix = "inplace-journal-v1 ";
+    if (!record.starts_with(prefix)) return false;
+    record.remove_prefix(prefix.size());
+    ContainerInPlaceArtifactJournal parsed = {};
+    for (auto *value : {&parsed.liveDeploymentID, &parsed.stagedDeploymentID, &parsed.liveRoot, &parsed.stagedRoot})
     {
-      return false;
+      if (record.empty() || record.front() == '0') return false;
+      const char *end = record.data() + record.size();
+      auto field = std::from_chars(record.data(), end, *value);
+      if (field.ec != std::errc{} || field.ptr == end ||
+          *field.ptr != (value == &parsed.stagedRoot ? '\n' : ' ')) return false;
+      record.remove_prefix(field.ptr + 1 - record.data());
     }
-    liveDeploymentID = values[0];
-    stagedDeploymentID = values[1];
-    liveRoot = values[2];
-    stagedRoot = values[3];
-    return valid();
+    if (!record.empty() || !parsed.valid()) return false;
+    *this = parsed;
+    return true;
   }
 };
 
 enum class ContainerInPlaceStagingResolution : uint8_t {
-  retireStaging,             // the live root already holds the expected artifact
-  exchangeThenRetireStaging, // the staged root holds it and nothing runs: exchange first
-  retireStagingMismatch      // neither can be made to match safely; keep what is live
+  retireStaging,
+  exchangeThenRetireStaging,
+  unresolved
 };
 
-// Decide what a restarted Neuron does with a leftover staged root, given the
-// deployment the container's plan expects.  Without a journal the staged
-// root's content is unknown, so only the live root is kept.
+// A zero staged ID is a verified absent name. Only the retirement worker
+// can prove that its recorded subvolume has actually been released.
 static inline ContainerInPlaceStagingResolution prodigyResolveContainerInPlaceStaging(
-    const ContainerInPlaceArtifactJournal *journal, uint64_t liveRootNow, uint64_t expectedDeploymentID,
-    bool processRunning)
+    const ContainerInPlaceArtifactJournal *journal, uint64_t liveRootNow, uint64_t stagedRootNow,
+    uint64_t expectedDeploymentID, bool processRunning)
 {
-  if (journal == nullptr || journal->valid() == false) return ContainerInPlaceStagingResolution::retireStaging;
-  uint64_t liveNow = 0;
-  uint64_t stagedNow = 0;
-  if (liveRootNow == journal->liveRoot)
-  {
-    liveNow = journal->liveDeploymentID;
-    stagedNow = journal->stagedDeploymentID;
-  }
-  else if (liveRootNow == journal->stagedRoot)
-  {
-    liveNow = journal->stagedDeploymentID;
-    stagedNow = journal->liveDeploymentID;
-  }
-  if (liveNow != 0 && liveNow == expectedDeploymentID) return ContainerInPlaceStagingResolution::retireStaging;
-  if (stagedNow != 0 && stagedNow == expectedDeploymentID && processRunning == false)
-    return ContainerInPlaceStagingResolution::exchangeThenRetireStaging;
-  return ContainerInPlaceStagingResolution::retireStagingMismatch;
+  using Resolution = ContainerInPlaceStagingResolution;
+  if (!journal || !journal->valid()) return Resolution::unresolved;
+  const bool exchanged = liveRootNow == journal->stagedRoot;
+  if ((!exchanged && liveRootNow != journal->liveRoot) ||
+      (stagedRootNow && stagedRootNow != (exchanged ? journal->liveRoot : journal->stagedRoot)))
+    return Resolution::unresolved;
+  if (expectedDeploymentID == (exchanged ? journal->stagedDeploymentID : journal->liveDeploymentID))
+    return Resolution::retireStaging;
+  if (!processRunning && stagedRootNow &&
+      expectedDeploymentID == (exchanged ? journal->liveDeploymentID : journal->stagedDeploymentID))
+    return Resolution::exchangeThenRetireStaging;
+  return Resolution::unresolved;
 }
 
 static inline bool prodigyGPUAssignmentsEqual(const Vector<AssignedGPUDevice>& lhs, const Vector<AssignedGPUDevice>& rhs)

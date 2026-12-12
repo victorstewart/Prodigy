@@ -6948,6 +6948,11 @@ private:
         continue;
       }
 
+      // Only authoritative recovery can classify an in-place pair, even
+      // when the received root still has its dead creator's marker.
+      std::string_view name(reinterpret_cast<const char *>(entryName.data()), entryName.size());
+      if (name.ends_with(".inplace") || name.ends_with(".inplace.journal")) continue;
+
       String artifactRootPath = {};
       artifactRootPath.assign(containersRootPath);
       if (artifactRootPath.size() > 0 && artifactRootPath[artifactRootPath.size() - 1] != '/')
@@ -6975,6 +6980,13 @@ private:
       {
         continue;
       }
+
+      String sibling = artifactRootPath;
+      sibling.append(".inplace"_ctv);
+      struct stat status = {};
+      if (!::lstat(sibling.c_str(), &status) || errno != ENOENT) continue;
+      sibling.append(".journal"_ctv);
+      if (!::lstat(sibling.c_str(), &status) || errno != ENOENT) continue;
 
       String deleteFailure = {};
       if (deleteContainerArtifactTree(artifactRootPath, &deleteFailure) == false)
@@ -16285,10 +16297,8 @@ public:
     }
   }
 
-  static bool writeContainerInPlaceJournal(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal,
-                                           bool& retainStaging, String& failure)
+  static bool openContainerInPlacePool(ProdigyBundleArtifactFD& parent)
   {
-    ProdigyBundleArtifactFD parent;
     parent = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     uint128_t filesystem = 0;
     struct stat owner = {};
@@ -16296,6 +16306,15 @@ public:
         owner.st_ino != BTRFS_FIRST_FREE_OBJECTID || !managedArtifactFilesystem ||
         !ProdigyStorageOwnership::filesystemID(parent, filesystem) || filesystem != managedArtifactFilesystem ||
         ProdigyStorageOwnership::subvolumeID(parent) != BTRFS_FS_TREE_OBJECTID)
+      return false;
+    return true;
+  }
+
+  static bool writeContainerInPlaceJournal(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal,
+                                           bool& retainStaging, String& failure)
+  {
+    ProdigyBundleArtifactFD parent;
+    if (!openContainerInPlacePool(parent))
     {
       retainStaging = true;
       failure.assign("in-place artifact journal parent identity unavailable"_ctv);
@@ -16304,11 +16323,40 @@ public:
     return prodigyPublishContainerInPlaceJournal(parent, uuid, journal, retainStaging, failure);
   }
 
-  static bool readContainerInPlaceJournal(uint128_t uuid, ContainerInPlaceArtifactJournal& journal)
+  static bool readContainerInPlaceJournal(int parent, uint128_t uuid, ContainerInPlaceArtifactJournal& journal)
   {
-    String text = {};
-    Filesystem::openReadAtClose(-1, containerInPlaceJournalPath(uuid), text);
-    return text.size() > 0 && journal.decode(text);
+    String name = prodigyContainerInPlaceJournalName(uuid);
+    ProdigyBundleArtifactFD fd;
+    fd = openat(parent, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    struct stat status = {}, directory = {};
+    String text;
+    return fd >= 0 && !fstat(fd, &status) && S_ISREG(status.st_mode) && !status.st_uid &&
+           !(status.st_mode & 0022) && status.st_nlink == 1 && !fstat(parent, &directory) &&
+           directory.st_dev == status.st_dev && status.st_size > 0 && status.st_size <= 128 &&
+           readOpenFileDescriptorIntoString(fd, text, 128) && text.size() == uint64_t(status.st_size) &&
+           journal.decode(text);
+  }
+
+  static bool readContainerInPlaceRoot(int parent, const String& name, uint64_t& identity,
+                                       ProdigyBundleArtifactFD *held = nullptr)
+  {
+    identity = 0;
+    String path = name;
+    ProdigyBundleArtifactFD root;
+    root = openat(parent, path.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+    if (root < 0) return errno == ENOENT;
+    struct statx pool = {}, child = {};
+    struct btrfs_ioctl_get_subvol_info_args volume = {};
+    if (statx(parent, "", AT_EMPTY_PATH, STATX_MNT_ID, &pool) || !(pool.stx_mask & STATX_MNT_ID) ||
+        statx(root, "", AT_EMPTY_PATH, STATX_MNT_ID | STATX_INO, &child) ||
+        !(child.stx_mask & STATX_MNT_ID) || child.stx_mnt_id != pool.stx_mnt_id ||
+        child.stx_ino != BTRFS_FIRST_FREE_OBJECTID || ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) < 0 ||
+        volume.treeid < BTRFS_FIRST_FREE_OBJECTID || volume.parent_id != BTRFS_FS_TREE_OBJECTID ||
+        volume.dirid != BTRFS_FIRST_FREE_OBJECTID || strcmp(reinterpret_cast<const char *>(volume.name), path.c_str()))
+      return false;
+    identity = volume.treeid;
+    if (held) *held = std::move(root);
+    return true;
   }
 
   static void deleteContainerInPlaceJournal(uint128_t uuid)
@@ -16317,40 +16365,68 @@ public:
     if (::unlink(path.c_str()) == 0) syncContainersDirectory();
   }
 
-  // A Neuron that restarted during an in-place update may find its staged
-  // root beside the live one.  Keep the artifact the container's plan
-  // expects, exchanging it into place only when no process runs from the
-  // other one, and retire the stale root and journal.
-  static void resolveContainerInPlaceStaging(uint128_t uuid, uint64_t expectedDeploymentID, bool processRunning)
+  // A retry may observe either orientation or a stage already destroyed
+  // by the worker. Never acknowledge until durable retirement finishes.
+  template <typename VerifyProcessRoot>
+  static bool resolveContainerInPlaceStaging(uint128_t uuid, uint64_t expectedDeploymentID, bool processRunning,
+                                              VerifyProcessRoot&& verifyProcessRoot)
   {
+    if (containerInPlaceRetirementPending(uuid)) return false;
     String livePath, stagingName, stagingPath;
     containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
-    ContainerInPlaceArtifactJournal journal = {};
-    const bool haveJournal = readContainerInPlaceJournal(uuid, journal);
-    if (pathExists(stagingPath) == false)
+    struct stat status = {};
+    if (::lstat(stagingPath.c_str(), &status) && errno == ENOENT &&
+        ::lstat(containerInPlaceJournalPath(uuid).c_str(), &status) && errno == ENOENT)
+      return !containerInPlaceRetirementHeld(uuid);
+
+    auto hold = [&](const char *reason) {
+      std::fprintf(stderr, "neuron in-place recovery held uuid=%llu expectedDeploymentID=%llu running=%d reason=%s\n",
+                   (unsigned long long)uuid, (unsigned long long)expectedDeploymentID, int(processRunning), reason);
+      return false;
+    };
+    ProdigyBundleArtifactFD parent, live;
+    ContainerInPlaceArtifactJournal journal;
+    String name;
+    name.assignItoa(uuid);
+    uint64_t liveID = 0, stagedID = 0;
+    auto readPair = [&]() {
+      return readContainerInPlaceRoot(parent, name, liveID, &live) && liveID &&
+             readContainerInPlaceRoot(parent, stagingName, stagedID);
+    };
+    if (!openContainerInPlacePool(parent) || !readContainerInPlaceJournal(parent, uuid, journal) ||
+        !containerInPlaceRetirementMatches(uuid, journal) || !readPair())
+      return hold("unverified journal or roots");
+    using Resolution = ContainerInPlaceStagingResolution;
+    auto resolve = [&]() {
+      return prodigyResolveContainerInPlaceStaging(&journal, liveID, stagedID, expectedDeploymentID, processRunning);
+    };
+    const auto choice = resolve();
+    if (choice == Resolution::unresolved || (processRunning && !verifyProcessRoot(int(live))))
+      return hold("root or deployment mismatch");
+    if (choice == Resolution::exchangeThenRetireStaging)
     {
-      if (haveJournal || pathExists(containerInPlaceJournalPath(uuid))) deleteContainerInPlaceJournal(uuid);
-      return;
+      const uint64_t previous = liveID;
+      ContainerInPlaceArtifactJournal check;
+      if (::syscall(SYS_renameat2, int(parent), stagingName.c_str(), int(parent), name.c_str(), RENAME_EXCHANGE) ||
+          !readPair() || stagedID != previous || resolve() != Resolution::retireStaging ||
+          !readContainerInPlaceJournal(parent, uuid, check) || check != journal)
+        return hold("exchange failed or unverified");
     }
-    uint64_t liveRoot = 0;
-    (void)containerArtifactRootIdentity(livePath, liveRoot);
-    ContainerInPlaceStagingResolution resolution = prodigyResolveContainerInPlaceStaging(
-        haveJournal ? &journal : nullptr, liveRoot, expectedDeploymentID, processRunning);
-    String failure = {};
-    if (resolution == ContainerInPlaceStagingResolution::exchangeThenRetireStaging &&
-        exchangeContainerArtifactRoots(stagingPath, livePath, failure) == false)
+    if (liveID == journal.stagedRoot)
     {
-      resolution = ContainerInPlaceStagingResolution::retireStagingMismatch;
+      bool present = false;
+      pid_t pid = -1;
+      uint64_t start = 0;
+      String original;
+      if (!readContainerCreatePendingMarker(livePath, present, pid, start, nullptr, &original) ||
+          (present && (pid <= 0 || !start || original != ProdigyReceive::pendingCreatePayload(pid, start) ||
+                       ProdigyReceive::isLivePendingCreateOwner(pid, start) || !clearContainerCreatePendingMarker(livePath))))
+        return hold("unresolved create marker");
     }
-    std::fprintf(stderr, "neuron in-place staging recovery uuid=%llu expectedDeploymentID=%llu journal=%d resolution=%u running=%d %s\n",
-                 (unsigned long long)uuid, (unsigned long long)expectedDeploymentID, int(haveJournal),
-                 unsigned(resolution), int(processRunning), failure.c_str());
-    if (deleteContainerArtifactTree(stagingPath, &failure) == false)
-    {
-      std::fprintf(stderr, "neuron in-place staging recovery could not retire %s: %s\n", stagingPath.c_str(), failure.c_str());
-      return;
-    }
-    deleteContainerInPlaceJournal(uuid);
+    // The worker syncs the parent before destruction and proves physical
+    // release even if the stage name disappeared before restart.
+    requestContainerInPlaceRetirement(uuid, journal, expectedDeploymentID);
+    return false;
   }
 
   // Leftover staged roots whose container this Neuron no longer owns.
@@ -16364,7 +16440,8 @@ public:
     {
       const char *name = entry->d_name;
       const char *suffix = std::strstr(name, ".inplace");
-      if (suffix == nullptr || suffix == name) continue;
+      if (!suffix || suffix == name || name[0] == '0' ||
+          (strcmp(suffix, ".inplace") && strcmp(suffix, ".inplace.journal"))) continue;
       uint128_t uuid = 0;
       bool decimal = true;
       for (const char *cursor = name; cursor < suffix && decimal; ++cursor)
@@ -16381,13 +16458,47 @@ public:
     {
       String livePath, stagingName, stagingPath;
       containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
-      String failure = {};
-      if (pathExists(stagingPath) && deleteContainerArtifactTree(stagingPath, &failure) == false)
+      if (containerInPlaceRetirementPending(uuid)) continue;
+      ProdigyBundleArtifactFD parent;
+      ContainerInPlaceArtifactJournal journal;
+      String name;
+      name.assignItoa(uuid);
+      uint64_t liveID = 0, stagedID = 0;
+      if (openContainerInPlacePool(parent) && readContainerInPlaceRoot(parent, name, liveID) &&
+          readContainerInPlaceRoot(parent, stagingName, stagedID))
       {
-        std::fprintf(stderr, "neuron in-place orphan staging could not retire %s: %s\n", stagingPath.c_str(), failure.c_str());
-        continue;
+        struct stat status = {};
+        if (readContainerInPlaceJournal(parent, uuid, journal) && containerInPlaceRetirementMatches(uuid, journal))
+        {
+          const uint64_t expected = liveID == journal.liveRoot ? journal.liveDeploymentID : journal.stagedDeploymentID;
+          if (prodigyResolveContainerInPlaceStaging(&journal, liveID, stagedID, expected, true) ==
+              ContainerInPlaceStagingResolution::retireStaging)
+          {
+            requestContainerInPlaceRetirement(uuid, journal, expected);
+            continue;
+          }
+        }
+        else if (stagedID && !containerInPlaceRetirementHeld(uuid))
+        {
+          // Serialize with receive and recheck the unpublished stage by ID.
+          // Never recurse into a replacement at the same name.
+          ProdigyBundleArtifactFD store;
+          store = openat(parent, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+          uint64_t current = 0;
+          if (store >= 0 && !flock(store, LOCK_EX | LOCK_NB) &&
+              ::fstatat(parent, prodigyContainerInPlaceJournalName(uuid).c_str(), &status, AT_SYMLINK_NOFOLLOW) &&
+              errno == ENOENT && isAbandonedContainerCreateArtifact(stagingPath, nullptr, true) &&
+              readContainerInPlaceRoot(parent, stagingName, current) && current == stagedID)
+          {
+            struct btrfs_ioctl_vol_args_v2 args = {};
+            args.flags = BTRFS_SUBVOL_SPEC_BY_ID;
+            args.subvolid = stagedID;
+            if (!ioctl(parent, BTRFS_IOC_SNAP_DESTROY_V2, &args)) continue;
+          }
+        }
       }
-      deleteContainerInPlaceJournal(uuid);
+      std::fprintf(stderr, "neuron in-place orphan staging retained uuid=%llu ownership or retirement unverified\n",
+                   (unsigned long long)uuid);
     }
   }
 

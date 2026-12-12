@@ -1413,21 +1413,31 @@ static void testContainerInPlaceUpdateIdempotenceAndCrashJournal(TestSuite& suit
   truncated.assign(encoded.data(), encoded.size() - 1);
   ContainerInPlaceArtifactJournal rejected = {};
   suite.expect(!rejected.decode(truncated) && !rejected.decode("inplace-journal-v1 11 11 101 202\n"_ctv) &&
-                   !rejected.decode("inplace-journal-v2 11 12 101 202\n"_ctv) && !rejected.decode(String()),
+                   !rejected.decode("inplace-journal-v2 11 12 101 202\n"_ctv) && !rejected.decode(String()) &&
+                   !rejected.decode("inplace-journal-v1 11 12 101 202\nextra"_ctv) &&
+                   !rejected.decode("inplace-journal-v1 11 12 -1 202\n"_ctv) &&
+                   !rejected.decode("inplace-journal-v1 11 12 18446744073709551616 202\n"_ctv),
                "inplace_journal_rejects_torn_invalid_or_unknown_records");
 
   using Resolution = ContainerInPlaceStagingResolution;
-  suite.expect(prodigyResolveContainerInPlaceStaging(nullptr, 101, 12, false) == Resolution::retireStaging,
-               "inplace_staging_without_a_journal_keeps_only_the_live_root");
-  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 11, false) == Resolution::retireStaging &&
-                   prodigyResolveContainerInPlaceStaging(&journal, 202, 12, true) == Resolution::retireStaging,
+  suite.expect(prodigyResolveContainerInPlaceStaging(nullptr, 101, 202, 12, false) == Resolution::unresolved,
+               "inplace_staging_without_a_journal_preserves_both_roots");
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 202, 11, false) == Resolution::retireStaging &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 202, 101, 12, true) == Resolution::retireStaging,
                "inplace_staging_is_retired_when_the_live_root_holds_the_expected_artifact");
-  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 12, false) == Resolution::exchangeThenRetireStaging,
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 202, 12, false) == Resolution::exchangeThenRetireStaging,
                "inplace_staging_holding_the_expected_artifact_is_exchanged_in_when_nothing_runs");
-  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 12, true) == Resolution::retireStagingMismatch &&
-                   prodigyResolveContainerInPlaceStaging(&journal, 303, 12, false) == Resolution::retireStagingMismatch &&
-                   prodigyResolveContainerInPlaceStaging(&journal, 101, 13, false) == Resolution::retireStagingMismatch,
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 202, 12, true) == Resolution::unresolved &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 303, 202, 12, false) == Resolution::unresolved &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 101, 202, 13, false) == Resolution::unresolved,
                "inplace_staging_never_swaps_under_a_running_process_or_an_unknown_root");
+
+  suite.expect(prodigyResolveContainerInPlaceStaging(&journal, 101, 303, 11, false) == Resolution::unresolved &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 202, 202, 11, false) == Resolution::unresolved &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 202, 0, 11, false) == Resolution::unresolved &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 202, 0, 12, true) == Resolution::retireStaging &&
+                   prodigyResolveContainerInPlaceStaging(&journal, 202, 101, 11, false) == Resolution::exchangeThenRetireStaging,
+               "inplace_staging_requires_the_recorded_pair_before_exchange_or_retirement");
 
   // Received container roots are Btrfs subvolumes: both roots report inode
   // 256, so only their subvolume IDs tell them apart.
@@ -1444,8 +1454,8 @@ static void testContainerInPlaceUpdateIdempotenceAndCrashJournal(TestSuite& suit
     if (complete == false) std::fprintf(stderr, "subvolume journal: %s\n", failure.c_str());
     suite.expect(live == 261 && staged == 262 && complete,
                  "inplace_journal_tells_two_btrfs_subvolume_roots_apart");
-    suite.expect(prodigyResolveContainerInPlaceStaging(&subvolumes, staged, 12, false) == Resolution::retireStaging &&
-                     prodigyResolveContainerInPlaceStaging(&subvolumes, live, 12, false) == Resolution::exchangeThenRetireStaging,
+    suite.expect(prodigyResolveContainerInPlaceStaging(&subvolumes, staged, live, 12, false) == Resolution::retireStaging &&
+                     prodigyResolveContainerInPlaceStaging(&subvolumes, live, staged, 12, false) == Resolution::exchangeThenRetireStaging,
                  "inplace_journal_follows_btrfs_subvolume_roots_across_the_exchange");
     suite.expect(prodigyContainerArtifactRootIdentity(4242, 261) == 4242 &&
                      prodigyContainerArtifactRootIdentity(prodigyBtrfsSubvolumeRootInode, 0) == prodigyBtrfsSubvolumeRootInode,
@@ -1503,13 +1513,15 @@ static void testContainerInPlaceRootsOnBtrfs(TestSuite& suite, const char *fixtu
   suite.expect(complete, "inplace_btrfs_journal_tells_the_live_and_staged_subvolumes_apart");
 
   using Resolution = ContainerInPlaceStagingResolution;
-  uint64_t liveNow = 0;
+  uint64_t liveNow = 0, stagedNow = 0;
   suite.expect(prodigyReadContainerArtifactRootIdentity(live.c_str(), liveNow) &&
-                   prodigyResolveContainerInPlaceStaging(&journal, liveNow, 12, false) == Resolution::exchangeThenRetireStaging,
+                   prodigyReadContainerArtifactRootIdentity(staged.c_str(), stagedNow) &&
+                   prodigyResolveContainerInPlaceStaging(&journal, liveNow, stagedNow, 12, false) == Resolution::exchangeThenRetireStaging,
                "inplace_btrfs_journal_sees_the_staged_artifact_before_the_exchange");
   const bool exchanged = ::syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, live.c_str(), RENAME_EXCHANGE) == 0;
   suite.expect(exchanged && prodigyReadContainerArtifactRootIdentity(live.c_str(), liveNow) && liveNow == journal.stagedRoot &&
-                   prodigyResolveContainerInPlaceStaging(&journal, liveNow, 12, false) == Resolution::retireStaging,
+                   prodigyReadContainerArtifactRootIdentity(staged.c_str(), stagedNow) &&
+                   prodigyResolveContainerInPlaceStaging(&journal, liveNow, stagedNow, 12, false) == Resolution::retireStaging,
                "inplace_btrfs_journal_accepts_the_exchanged_subvolumes");
   uint64_t movedIdentity = 0;
   suite.expect(::rename(live.c_str(), moved.c_str()) == 0 &&
