@@ -9672,6 +9672,12 @@ public:
     }
   }
 
+  const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override
+  {
+    if (!weAreMaster || !recoveryAuthoritySnapshotDurable()) return nullptr;
+    return &masterAuthorityRuntimeState.machineSchemas;
+  }
+
   bool statefulServingDecisionExists(uint64_t deploymentID) const override
   {
     return std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),

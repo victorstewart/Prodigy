@@ -6107,14 +6107,93 @@ public:
     persistDeferredStatefulScaleIntent();
   }
 
+  // Size one member against the durable catalogue. Free counters, machine
+  // counts and purchase headroom are intentionally not inputs. An eligible
+  // type of unknown size prevents proving that a smaller type is the limit.
+  uint32_t approvedCloudVerticalMaximum(ScalingDimension resource) const
+  {
+    if (!thisBrain || !plan.isStateful || hasCommittedPlacementPolicy() ||
+        !plan.wormholes.empty() || !plan.whiteholes.empty()) return 0;
+    const auto *schemas = thisBrain->approvedMachineSchemas();
+    if (!schemas || schemas->empty()) return 0;
+    const auto& live = plan.config;
+    if (applicationRequiredWholeGPUs(live) || live.nicSpeedGbps || prodigyApplicationRequiresInternetBenchmark(live) ||
+        (resource == ScalingDimension::cpu && applicationUsesSharedCPUs(live)) ||
+        (live.storageMB && live.storageMB < prodigyContainerStorageLoopMinimumDeviceMB)) return 0;
+
+    const auto& brain = thisBrain->brainConfig;
+    const auto& environment = brain.runtimeEnvironment;
+    String scope;
+    if (environment.test.enabled || !prodigyResolveProviderScopeRegion(environment.providerScope, scope)) return 0;
+    const bool zonal = environment.kind == ProdigyEnvironmentKind::gcp;
+    if (!zonal && environment.kind != ProdigyEnvironmentKind::aws &&
+        environment.kind != ProdigyEnvironmentKind::azure && environment.kind != ProdigyEnvironmentKind::vultr) return 0;
+    const auto architecture = live.architecture == MachineCpuArchitecture::unknown ? brain.architecture : live.architecture;
+    if (!prodigyMachineCpuArchitectureSupportedTarget(architecture) || architecture != brain.architecture) return 0;
+
+    bytell_hash_map<String, Vector<const ProdigyManagedMachineSchema *>> byType;
+    bytell_hash_set<String> names;
+    uint32_t largest = 0;
+    for (const auto& schema : *schemas)
+    {
+      if (!names.insert(schema.schema).second) return 0;
+      if (schema.lifetime == MachineLifetime::spot) continue;
+      if (schema.lifetime != MachineLifetime::ondemand && schema.lifetime != MachineLifetime::reserved) return 0;
+      if (schema.region.empty() || (zonal && schema.zone.empty())) return 0;
+      if (zonal)
+      {
+        if (schema.zone != scope) continue;
+        const auto dash = scope.rfindChar('-');
+        if (dash <= 0 || schema.region != scope.substr(0, uint64_t(dash), Copy::yes)) return 0;
+      }
+      else if (schema.region != scope) continue;
+
+      const auto config = brain.configBySlug.find(schema.schema);
+      if (schema.schema.empty() || schema.providerMachineType.empty() || config == brain.configBySlug.end() ||
+          config->second.slug != schema.schema || config->second.kind != schema.kind ||
+          config->second.providerMachineType != schema.providerMachineType || config->second.cpu != schema.cpu ||
+          config->second.vmImageURI != schema.vmImageURI || config->second.ipxeScriptURL != schema.ipxeScriptURL ||
+          config->second.gcpInstanceTemplate != schema.gcpInstanceTemplate ||
+          config->second.gcpInstanceTemplateSpot != schema.gcpInstanceTemplateSpot ||
+          schema.cpu.architecture == MachineCpuArchitecture::unknown) return 0;
+      auto& peers = byType[schema.providerMachineType];
+      for (const auto *other : peers)
+        if (other->kind == schema.kind && other->zone == schema.zone &&
+            (other->cpu != schema.cpu || other->deployable != schema.deployable)) return 0;
+      peers.push_back(&schema);
+      if (schema.cpu.architecture != architecture) continue;
+      if (!live.requiredIsaFeatures.empty())
+      {
+        if (!schema.cpu.authoritative()) return 0;
+        if (!prodigyIsaFeaturesMeetRequirements(schema.cpu.isaFeatures, live.requiredIsaFeatures)) continue;
+      }
+      const auto& shape = schema.deployable;
+      if (!shape.valid()) return 0;
+      if (live.filesystemMB > shape.artifactMB || live.storageMB > shape.dataMB ||
+          !nFitOntoResources(nullptr, shape.logicalCores,
+              uint64_t(shape.logicalCores) * prodigyActiveSharedCPUOvercommitPermille(),
+              shape.memoryMB, uint64_t(shape.artifactMB) + shape.dataMB, {}, 1, &live)) continue;
+      switch (resource)
+      {
+        case ScalingDimension::cpu: largest = std::max(largest, shape.logicalCores); break;
+        case ScalingDimension::memory: largest = std::max(largest, shape.memoryMB); break;
+        case ScalingDimension::storage: largest = std::max(largest, shape.dataMB); break;
+        default: return 0;
+      }
+    }
+    return largest;
+  }
+
   // A limit belongs to the resource, including when the rule declaring it
   // is cooling and a different rule supplies this tick's increment.
   uint32_t statefulVerticalMaximum(ScalingDimension resource) const
   {
     // Plan validation requires all explicit limits on a resource to agree.
+    const auto approved = approvedCloudVerticalMaximum(resource);
     for (const VerticalScaler& scaler : plan.verticalScalers)
-      if (scaler.resource == resource && scaler.maxValue) return scaler.maxValue;
-    return 0;
+      if (scaler.resource == resource && scaler.maxValue)
+        return approved ? std::min(approved, scaler.maxValue) : scaler.maxValue;
+    return approved;
   }
 
   bool statefulVerticalAtMaximum(ScalingDimension resource) const

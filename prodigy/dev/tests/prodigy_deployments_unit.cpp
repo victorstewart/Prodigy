@@ -174,6 +174,8 @@ public:
 class TestBrain final : public BrainBase {
 public:
 
+  Vector<ProdigyManagedMachineSchema> approved;
+  const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
   Mesh meshStorage = {};
   uint32_t progressCount = 0;
   uint32_t budgetDemandChanges = 0;
@@ -4494,6 +4496,110 @@ static void testContestedTopologyPlacement(TestSuite& suite)
   brain.machines.clear();
   brain.racks.clear();
   thisBrain = savedBrain;
+}
+
+static void testApprovedVerticalMaximum(TestSuite& suite)
+{
+  using D = ScalingDimension;
+  TestBrain brain;
+  auto *saved = thisBrain;
+  thisBrain = &brain;
+  auto& config = brain.brainConfig;
+  config.architecture = MachineCpuArchitecture::x86_64;
+  config.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
+  config.runtimeEnvironment.providerScope = "account/us-east-1"_ctv;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  auto& live = deployment.plan.config;
+  live.architecture = config.architecture;
+  live.requiredIsaFeatures.push_back("avx2"_ctv);
+  auto add = [&](const String& name, ProdigyMachineDeployableCapacity capacity) {
+    auto& type = brain.approved.emplace_back();
+    type.schema = name;
+    type.providerMachineType = name;
+    type.region = "us-east-1"_ctv;
+    type.zone = "us-east-1a"_ctv;
+    type.cpu.architecture = config.architecture;
+    type.cpu.cpuPlatform = "test"_ctv;
+    type.cpu.provenance = MachineSchemaCpuCapabilityProvenance::providerAuthoritative;
+    type.cpu.isaFeatures = live.requiredIsaFeatures;
+    type.deployable = capacity;
+    prodigyBuildMachineConfigFromManagedMachineSchema(type, config.configBySlug[name]);
+  };
+  add("cpu"_ctv, {8, 640, 64, 128});
+  add("memory"_ctv, {2, 1024, 64, 256});
+  add("small-root"_ctv, {64, 16384, 63, 8192});
+  add("small-data"_ctv, {64, 16384, 1024, 127});
+  add("small-ram"_ctv, {64, 511, 1024, 8192});
+  add("small-cpu"_ctv, {1, 16384, 1024, 8192});
+  auto maximum = [&](D dimension) { return deployment.statefulVerticalMaximum(dimension); };
+  suite.expect(maximum(D::cpu) == 8 && maximum(D::memory) == 1024 && maximum(D::storage) == 256 &&
+                   brain.machines.empty() && !brain.requestMachinesCount,
+               "cloud_ceiling_one_fitting_member_after_fixed_costs_zero_budget_no_purchase");
+  brain.approved[1].budget = 1;
+  suite.expect(maximum(D::memory) == 1024 && !deployment.statefulVerticalAtMaximum(D::memory) &&
+                   deployment.statefulVerticalTarget(D::memory, 512, 1024, 4096) == 1024,
+               "cloud_budget_change_does_not_change_ceiling_or_make_pressure_saturated");
+  live.memoryMB = 1024;
+  suite.expect(deployment.statefulVerticalAtMaximum(D::memory) && maximum(D::cpu) == 2,
+               "cloud_ceiling_rechecks_other_live_dimensions");
+  brain.approved[1].deployable.memoryMB = 2048;
+  suite.expect(!deployment.statefulVerticalAtMaximum(D::memory) && maximum(D::memory) == 2048,
+               "cloud_raised_approval_reopens_vertical_growth");
+  auto& rule = deployment.plan.verticalScalers.emplace_back();
+  rule.resource = D::memory;
+  rule.maxValue = 1500;
+  suite.expect(maximum(D::memory) == 1500, "cloud_plan_can_tighten_cloud_limit");
+  rule.maxValue = 4096;
+  suite.expect(maximum(D::memory) == 2048, "cloud_larger_plan_does_not_override_type");
+  add("unknown"_ctv, {});
+  auto& extra = brain.approved.back();
+  suite.expect(maximum(D::memory) == 4096 && !maximum(D::cpu),
+               "cloud_unmeasured_candidate_leaves_only_plan_ceiling");
+  extra.lifetime = MachineLifetime::spot;
+  suite.expect(maximum(D::memory) == 2048, "cloud_spot_not_base_capacity");
+  extra.lifetime = MachineLifetime::reserved;
+  extra.region = "us-west-2"_ctv;
+  suite.expect(maximum(D::memory) == 2048, "cloud_foreign_region_excluded");
+  extra.region = "us-east-1"_ctv;
+  extra.cpu.isaFeatures.clear();
+  config.configBySlug[extra.schema].cpu = extra.cpu;
+  suite.expect(maximum(D::memory) == 2048, "cloud_incompatible_isa_excluded");
+  extra.cpu.provenance = MachineSchemaCpuCapabilityProvenance::unavailable;
+  config.configBySlug[extra.schema].cpu = extra.cpu;
+  suite.expect(maximum(D::memory) == 4096, "cloud_unverified_isa_cannot_prove_maximum");
+  extra.cpu = brain.approved[1].cpu;
+  extra.providerMachineType = brain.approved[1].providerMachineType;
+  extra.deployable = {2, 4096, 64, 256};
+  prodigyBuildMachineConfigFromManagedMachineSchema(extra, config.configBySlug[extra.schema]);
+  suite.expect(maximum(D::memory) == 4096 && !maximum(D::cpu), "cloud_conflicting_type_capacity_unknown");
+  brain.approved.pop_back();
+  auto& memory = brain.approved[1];
+  config.configBySlug[memory.schema].cpu.cpuPlatform = "other"_ctv;
+  suite.expect(maximum(D::memory) == 4096, "cloud_cpu_identity_mismatch_unknown");
+  config.configBySlug[memory.schema].cpu = memory.cpu;
+  live.nicSpeedGbps = 10;
+  suite.expect(maximum(D::memory) == 4096, "cloud_unproven_nic_has_no_shape_ceiling");
+  live.nicSpeedGbps = 0;
+  config.runtimeEnvironment.kind = ProdigyEnvironmentKind::gcp;
+  config.runtimeEnvironment.providerScope = "projects/project/zones/region-1-a"_ctv;
+  memory.zone = "region-1-a"_ctv;
+  memory.region = "region-1"_ctv;
+  suite.expect(maximum(D::memory) == 2048, "cloud_zonal_scope_requires_exact_zone_and_region");
+  memory.region = "other-region"_ctv;
+  suite.expect(maximum(D::memory) == 4096, "cloud_zonal_region_conflict_cannot_bound");
+  memory.region = "us-east-1"_ctv;
+  memory.zone = "us-east-1a"_ctv;
+  config.runtimeEnvironment.providerScope = "account/us-east-1"_ctv;
+  config.runtimeEnvironment.kind = ProdigyEnvironmentKind::dev;
+  suite.expect(maximum(D::memory) == 4096, "cloud_non_cloud_ignores_schema_catalogue");
+  config.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
+  ProdigyDeploymentPlacementPolicy pinned;
+  pinned.eligibleMachineUUIDs.push_back(4);
+  deployment.applyCommittedPlacementPolicy(pinned);
+  suite.expect(maximum(D::memory) == 4096 && !brain.requestMachinesCount && live.memoryMB == 1024,
+               "cloud_no_shape_credit_for_identity_pinned_placement");
+  thisBrain = saved;
 }
 
 static void testStatefulVerticalLimits(TestSuite& suite)
@@ -13109,6 +13215,7 @@ int main(void)
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
     testStatefulVerticalLimits(suite);
+    testApprovedVerticalMaximum(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite, true);
     testStatefulCombinedScalerArbitration(suite);
     testContestedTopologyPlacement(suite);
