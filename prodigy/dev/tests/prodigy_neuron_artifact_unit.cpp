@@ -1,3 +1,4 @@
+#define PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD 1
 #include <includes.h>
 #include <networking/socket.h>
 #include <networking/stream.h>
@@ -342,6 +343,49 @@ public:
   bool restoreBarrierPendingForTest() const { return stateUploadRestoresPending(); }
   using Neuron::readStateUploadProcess;
   using Neuron::stateUploadProcessUsesRoot;
+
+  String containerCgroupInventoryRoot() const override
+  {
+    // The fresh, empty fixture has no UUID.slice. No host cgroup lookup.
+    if (ContainerManager::pendingUploadWitness) return String(ContainerStoreTestRoot::path().c_str());
+    return Neuron::containerCgroupInventoryRoot();
+  }
+
+  bool rejectsPendingRetirement(NeuronContainerBootstrap& bootstrap)
+  {
+    if (brain || thisNeuron || ContainerManager::pendingUploadWitness || ContainerStoreTestRoot::path().empty())
+      return false;
+    brain = new NeuronBrainControlStream();
+    if (brain->isFixedFile || brain->fd >= 0 || brain->commandsRejected) return false;
+    prepareBrainReplyBuffer();
+    assignFragmentForLazySwitchboardTest(9, 4, 5, 6);
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, bootstrap);
+    NeuronContainerBootstrap decoded = {};
+    uint32_t user = 0, execution = 0;
+    if (!BitseryEngine::deserializeSafe(serialized, decoded) || decoded.plan.uuid != bootstrap.plan.uuid ||
+        decoded.plan.config.deploymentID() != bootstrap.plan.config.deploymentID() ||
+        !prodigyDeriveContainerHostIDs(decoded.plan, user, execution) ||
+        !ContainerManager::containerInPlaceRetirementPending(decoded.plan.uuid)) return false;
+    const auto header = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&lcsubnet6), sizeof(lcsubnet6));
+    Message::appendValue(frame, serialized);
+    Message::finish(frame, header);
+
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    if (!haveFragments() || message->size != frame.size() ||
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) ||
+        std::memcmp(message->args, &lcsubnet6, sizeof(lcsubnet6))) return false;
+
+    uint128_t observed = 0;
+    ContainerManager::pendingUploadWitness = &observed;
+    neuronHandler(message);
+    ContainerManager::pendingUploadWitness = nullptr;
+    return observed == bootstrap.plan.uuid && brain->commandsRejected && replyBufferEmpty() &&
+           !stateUploadRestoreReplyPending && !withheldInventoryStream && !restoreSubmissions &&
+           !publishedContainers && !restoredWaitidCalls && !killAcknowledgements && containers.empty() &&
+           !pendingStateUploadRestoreForTest(observed) && !stateUploadRestoreOperationExistsForTest(observed);
+  }
 
   bool rejectRestoreForTest()
   {
@@ -1565,6 +1609,30 @@ int main()
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   TestSuite suite = {};
+  {
+    NeuronContainerBootstrap bootstrap = {};
+    auto& plan = bootstrap.plan;
+    plan.uuid = uint128_t(0xA5510007);
+    plan.fragment = 1;
+    plan.config.applicationID = 62'901;
+    plan.config.versionID = 2;
+    const auto expected = plan.config.deploymentID();
+    const ContainerInPlaceArtifactJournal journal {expected - 1, expected, 256, 257};
+    auto& active = ContainerManager::inPlaceRetirement;
+    if (active || !journal.valid()) return EXIT_FAILURE;
+    auto job = std::make_shared<ContainerManager::InPlaceRetirement>(plan.uuid, journal);
+    job->expected = expected;
+    active = job;
+    // A replacement control must reject the same upload until the worker finishes.
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+      TestNeuron control = {};
+      suite.expect(control.rejectsPendingRetirement(bootstrap) && active == job && job->journal == journal &&
+                       job->expected == expected && ContainerManager::containerInPlaceRetirementPending(plan.uuid),
+                   "neuron_state_upload_pending_retirement_rejects_without_adoption_or_inventory");
+    }
+    active.reset();
+  }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   String fixture = {};
   bool hasArtifactFixture = false;

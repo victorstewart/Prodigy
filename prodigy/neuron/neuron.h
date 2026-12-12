@@ -9670,6 +9670,10 @@ public:
               break;
             }
 
+#ifdef PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD
+            // Even a bypassed resolver must not start a real lifecycle in this fixture.
+            if (ContainerManager::pendingUploadWitness) std::abort();
+#endif
             memset(container->lcores, 0, sizeof(container->lcores));
             // A launch that never reached Neuron has no cpuset to recover.
             // Let the existing missing-process failure path resolve its UUID.

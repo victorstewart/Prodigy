@@ -16351,13 +16351,29 @@ public:
     return true;
   }
 
+#ifdef PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD
+  // Only the artifact unit arms this witness. A missed hold must fail
+  // the fixture before resolving any absolute artifact path.
+  static inline uint128_t *pendingUploadWitness = nullptr;
+#endif
+
   // A retry may observe either orientation or a stage already destroyed
   // by the worker. Never acknowledge until durable retirement finishes.
   template <typename VerifyProcessRoot>
   static bool resolveContainerInPlaceStaging(uint128_t uuid, uint64_t expectedDeploymentID, bool processRunning,
                                               VerifyProcessRoot&& verifyProcessRoot)
   {
+#ifdef PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD
+    if (pendingUploadWitness)
+    {
+      if (*pendingUploadWitness || processRunning) std::abort();
+      *pendingUploadWitness = uuid;
+    }
+#endif
     if (containerInPlaceRetirementPending(uuid)) return false;
+#ifdef PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD
+    if (pendingUploadWitness) std::abort();
+#endif
     String livePath, stagingName, stagingPath;
     containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
     struct stat status = {};
