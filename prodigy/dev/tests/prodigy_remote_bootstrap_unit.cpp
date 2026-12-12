@@ -1818,9 +1818,22 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand,
       "'/tmp/prodigy.remote-bootstrap.payload.tar' -C /; sync -f '/opt'; sync -f /var/lib/prodigy"),
       "plan_install_flushes_staged_boot_material_before_consuming_it");
-  suite.expect(stringContains(singleSeedPlan.installCommand,
-      "sync -f '/opt/prodigy-root.new'; mv '/opt/prodigy.service.tmp'"),
-      "plan_install_flushes_tree_before_publication");
+  {
+    // Check the first publication of either path. A second, correctly ordered
+    // publication must not hide an earlier one before the verified preflight.
+    const std::string install(singleSeedPlan.installCommand.c_str());
+    const auto extract = install.find("tar --no-same-owner --same-permissions --no-overwrite-dir -xf ");
+    const auto flush = install.find("sync -f '/opt/prodigy-root.new';");
+    const auto candidate = install.find("binary='/opt/prodigy-root.new/prodigy'; libraries='/opt/prodigy-root.new/lib';");
+    const auto prepare = install.find("/proc/self/fd/9 --managed-artifact-pool prepare) || exit 1;");
+    const auto receipt = install.find("[ \"$receipt\" = 'PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0' ] || "
+                                      "{ echo 'container pool verification receipt missing' >&2; exit 1; }");
+    const auto publishUnit = install.find("mv '/opt/prodigy.service.tmp'");
+    const auto publishRoot = install.find("mv '/opt/prodigy-root.new' '/opt/prodigy-root'");
+    suite.expect(extract < flush && flush < candidate && candidate < prepare && prepare < receipt &&
+                     receipt < publishUnit && publishUnit < publishRoot && publishRoot != std::string::npos,
+                 "plan_install_flushes_tree_before_publication");
+  }
   suite.expect(stringContains(singleSeedPlan.installCommand,
       "mv '/opt/prodigy-root.new' '/opt/prodigy-root'; sync -f '/opt'"),
       "plan_install_flushes_published_root_parent");
