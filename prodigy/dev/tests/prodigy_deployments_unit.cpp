@@ -4947,6 +4947,33 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     const bool lowStorage = scenario.horizontalSignal == HorizontalSignal::lowStorage;
     brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now, lowStorage ? .1 : .95);
 
+    // Seed the exhausted-budget outcome at TestBrain's provider boundary.
+    // The real scaler must retire only the demand its funded admission satisfies.
+    using Demand = ApplicationDeployment::MachineCapacityDemand;
+    using Purpose = Demand::Purpose;
+    Demand prior = {};
+    const auto base = ApplicationLifetime::base;
+    String schema = {};
+    schema.assign("worker-4"_ctv);
+    auto exhausted = [&](Purpose purpose, const ApplicationConfig& target) {
+      const bool recorded = deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, target, purpose);
+      const auto *notice = deployment.machineCapacityDemand(base);
+      if (notice) prior = *notice;
+      suite.expect(recorded && notice && deployment.generateReport().rolloutHold.equal(prior.message()),
+                   "combined_prior_budget_exhaustion_visible_before_admission");
+    };
+    const bool shardBeforeResize = scenario.horizontalSignal == HorizontalSignal::highStorage &&
+                                   scenario.resource == ScalingDimension::memory;
+    const bool partialResize = scenario.freshnessCheck == FreshnessCheck::staleHistogram;
+    if (shortfall) exhausted(Purpose::shard, deployment.plan.config);
+    if (shardBeforeResize || partialResize || scenario.admission == Admission::pending)
+    {
+      auto resize = deployment.plan.config;
+      // The histogram fixture reaches the requested 768 MiB in two 128 MiB steps.
+      resize.memoryMB += partialResize ? 2 * scenario.increment : scenario.increment;
+      exhausted(Purpose::resize, resize);
+    }
+
     TimeoutPacket autoscale = {};
     autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
     if (checkFreshness) ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
@@ -4959,9 +4986,29 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                  scenario.name);
 
     if (storageDemand)
+    {
       suite.expect(brain.scaleRequests == 1 && brain.minimumMachines == 1 &&
                        brain.requestedScale.memoryMB == 512 && !deployment.deployingNewShardGroup,
                    "combined_fresh_unfunded_storage_request_keeps_live_grants");
+      exhausted(Purpose::shard, brain.requestedScale);
+      machines[0].memoryMB_available = 8192;
+      bool missing = false;
+      suite.expect(deployment.canFundNextStatefulShardGroup(missing) && !missing && deployment.machineCapacityDemand(base),
+                   "combined_preflight_alone_cannot_clear_shard_exhaustion");
+      const auto fresh = deployment.statefulShardGrowthHeldSinceMs + 120'000;
+      brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), fresh, .95);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, fresh);
+      suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
+                       brain.scaleRequests == 1 && !deployment.machineCapacityDemand(base) &&
+                       !deployment.generateReport().rolloutHold.size(),
+                   "combined_funded_shard_clears_matching_exhaustion");
+    }
+    if (shortfall || shardBeforeResize || partialResize || scenario.admission == Admission::pending)
+    {
+      const auto *remaining = deployment.machineCapacityDemand(base);
+      suite.expect(remaining && *remaining == prior && deployment.generateReport().rolloutHold.equal(prior.message()),
+                   "combined_competing_partial_or_pending_admission_keeps_unsatisfied_exhaustion");
+    }
     if (scenario.increment == 9000)
     {
       const bool fired = scenario.verticalThreshold == 5000.;
@@ -5130,6 +5177,9 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
         ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, newSampleAt);
         suite.expect(deployment.plan.config.memoryMB == firstMemory + vertical.increment && brain.servingResourceCalls == 2,
                      "g5_first_fresh_histogram_after_a_stale_only_tick_can_resize");
+        suite.expect(deployment.plan.config.memoryMB == prior.memoryMB && !deployment.machineCapacityDemand(base) &&
+                         !deployment.generateReport().rolloutHold.size(),
+                     "combined_funded_resize_clears_matching_exhaustion");
       }
       std::printf("G5 metric=%s p%.0f threshold=%.0f %s initialSampleMs=%lld staleTickMs=%lld "
                   "effectiveMs=%lld eligibleMs=%lld newSampleMs=%lld newSample=%u %s memoryMB=%u calls=%u\n",

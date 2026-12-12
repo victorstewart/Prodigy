@@ -30566,9 +30566,13 @@ public:
     if (!selectScaleOutMachineConfig(funded.empty() ? exhausted : funded, target, scaling ? minimum : members,
                                      slug, selected, &count, minimum, &counts))
       return MachineSupply::ineligible;
+    using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
+    const auto& live = deployment.plan.config;
+    const auto purpose = !scaling ? Purpose::launch :
+        (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB ? Purpose::shard : Purpose::resize);
     if (funded.empty())
     {
-      deployment.setMachineCapacityDemand(lifetime, 0, slug, count, available[slug], target);
+      deployment.setMachineCapacityDemand(lifetime, 0, slug, count, available[slug], target, purpose);
       return MachineSupply::exhausted;
     }
     const auto *schema = prodigyFindManagedMachineSchema(state.machineSchemas, slug);
@@ -30586,7 +30590,7 @@ public:
     Vector<ClusterMachine> bootstrap;
     const auto operationID = journalAddMachinesOperation(request, topology, bootstrap, &work.createdMachines, false);
     if (!operationID) return MachineSupply::unknown;
-    deployment.clearMachineCapacityDemand(lifetime, 0);
+    deployment.clearMachineCapacityDemand(lifetime, 0, purpose);
     // Keep the wakeup even if this write is backpressured or superseded.
     // The existing authority writer retries the same journal and a later
     // durable generation can include this reservation under the same ID.

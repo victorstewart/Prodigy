@@ -6426,6 +6426,8 @@ public:
     for (Machine *machine : selected) placements.push_back({machine, nShardGroups});
     if (!stageStatefulPlacements(placements, statefulConstructionConfigForShardGroup(nShardGroups), 0)) return false;
 
+    // A preparing handoff has no reservation. Only the staged cohort funds the group.
+    clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::shard);
     deployingNewShardGroup = true;
     statefulShardGrowthHeldSinceMs = 0;
     nShardGroups += 1;
@@ -7297,6 +7299,14 @@ private:
 
   void awaitVerticalResizeObservation(const ApplicationConfig& previous, int64_t observedAtMs)
   {
+    // Both direct commits and steady authority restore install plan.config here.
+    // A resize shortage prices memory and storage together, never CPU alone.
+    if (const auto *demand = machineCapacityDemand(ApplicationLifetime::base);
+        demand && demand->purpose == MachineCapacityDemand::Purpose::resize &&
+        (previous.memoryMB < demand->memoryMB || previous.storageMB < demand->storageMB) &&
+        plan.config.memoryMB >= demand->memoryMB && plan.config.storageMB >= demand->storageMB)
+      clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::resize);
+
     if (plan.verticalScalers.empty()) return;
     uint64_t changed = 0;
     if (previous.nLogicalCores != plan.config.nLogicalCores)
@@ -17175,6 +17185,8 @@ public:
   // A pre-journal request has the same deployment/lifetime identity as the
   // autonomous provisioning lookup. This observation grants no authority.
   struct MachineCapacityDemand {
+    enum class Purpose : uint8_t { launch, shard, resize };
+    Purpose purpose = Purpose::launch;
     uint64_t authorityEpoch = 0;
     uint64_t deploymentID = 0;
     ApplicationLifetime lifetime = ApplicationLifetime::base;
@@ -17239,7 +17251,8 @@ public:
   // The placement owner supplies whole machine counts only after proving a
   // fit and exhausting that schema's budget. Neither count is a replica count.
   bool setMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID, const String& schema,
-                                uint32_t needed, uint32_t available, const ApplicationConfig& request)
+                                uint32_t needed, uint32_t available, const ApplicationConfig& request,
+                                MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
   {
     if (size_t(lifetime) >= machineCapacityDemands.size() || needed <= available ||
         request.deploymentID() != plan.config.deploymentID()) return false;
@@ -17247,6 +17260,7 @@ public:
     if (!epoch) return false;
 
     MachineCapacityDemand nextDemand = {};
+    nextDemand.purpose = purpose;
     nextDemand.authorityEpoch = epoch;
     nextDemand.deploymentID = request.deploymentID();
     nextDemand.lifetime = lifetime;
@@ -17271,10 +17285,11 @@ public:
     return true;
   }
 
-  bool clearMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID)
+  bool clearMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID,
+                                  MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
   {
     const auto *current = machineCapacityDemand(lifetime);
-    if (!current || current->operationID != operationID) return false;
+    if (!current || current->operationID != operationID || current->purpose != purpose) return false;
     machineCapacityDemands[size_t(lifetime)] = MachineCapacityDemand{};
     return true;
   }
