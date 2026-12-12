@@ -7,6 +7,7 @@
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.receive.h>
 #include <prodigy/container.inplace.update.h>
+#include <prodigy/neuron/container.inplace.root.h>
 #include <chrono>
 #include <fstream>
 #include <linux/loop.h>
@@ -251,6 +252,110 @@ struct BtrfsImageSwap {
   }
 };
 
+// This runs while both imageSwapTests roots exist in the private loop image.
+// Child-only checkpoints bypass destructors. Exiting after link demonstrates
+// process interruption, not persistence across power loss.
+static bool journalPublicationTests(int pool, uint64_t live, uint64_t staged)
+{
+  constexpr const char *final = "1234.inplace.journal", *temporary = "1234.inplace.journal.tmp";
+  const ContainerInPlaceArtifactJournal record {UINT64_MAX - 1, UINT64_MAX, live, staged};
+  String encoded, failure;
+  record.encode(encoded);
+  bool retain = true;
+  if (prodigyPublishContainerInPlaceJournal(pool, 1234, {}, retain, failure) || retain || !failure.size()) return false;
+  retain = true;
+  failure.clear();
+  if (prodigyPublishContainerInPlaceJournal(-1, 1234, record, retain, failure) || retain || !failure.size()) return false;
+
+  auto matches = [&](const char *name, const struct stat& original, const void *data, size_t size,
+                     String *actual = nullptr) {
+    ProdigyBundleArtifactFD file;
+    file = openat(pool, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat current = {};
+    char bytes[128];
+    const bool ok = file >= 0 && !fstat(file, &current) && S_ISREG(current.st_mode) && current.st_nlink == 1 &&
+                    original.st_dev == current.st_dev && original.st_ino == current.st_ino &&
+                    read(file, bytes, sizeof(bytes)) == ssize_t(size) && !std::memcmp(bytes, data, size);
+    if (ok && actual) actual->assign(reinterpret_cast<const uint8_t *>(bytes), size);
+    return ok;
+  };
+  struct stat stale = {};
+  // Exit before link, after link, after sync, then require a real parent sync failure.
+  for (unsigned phase = 0; phase < 4; ++phase)
+  {
+    std::fprintf(stderr, "journal-publication phase=%u live=%llu staged=%llu\n", phase,
+                 (unsigned long long)live, (unsigned long long)staged);
+    if (phase == 2)
+    {
+      ProdigyBundleArtifactFD file;
+      file = openat(pool, temporary, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+      if (file < 0 || write(file, "stale", 5) != 5 || fsync(file) || fstat(file, &stale) || fsync(pool)) return false;
+    }
+    const pid_t child = fork();
+    if (child < 0) return false;
+    if (!child)
+    {
+      static const int directory = pool;
+      static const unsigned stop = phase;
+      static unsigned step = 0;
+      static struct stat anonymous = {};
+      prodigyInPlaceJournalCheckpoint = [](int fd, bool linked) {
+        struct stat current = {};
+        const int flags = fcntl(fd, F_GETFL);
+        if (step != unsigned(linked) || flags < 0 || (flags & O_TMPFILE) != O_TMPFILE ||
+            fstat(fd, &current) || !S_ISREG(current.st_mode) || current.st_nlink != unsigned(linked)) _exit(1);
+        if (!linked) anonymous = current;
+        else
+        {
+          struct stat named = {};
+          if (fstatat(directory, final, &named, AT_SYMLINK_NOFOLLOW) ||
+              named.st_dev != anonymous.st_dev || named.st_ino != anonymous.st_ino ||
+              current.st_dev != anonymous.st_dev || current.st_ino != anonymous.st_ino) _exit(2);
+        }
+        if (step++ == stop) _exit(100 + stop);
+      };
+      bool keep = false;
+      String error;
+      // O_PATH permits relative creation and linking, but not directory fsync.
+      const int parent = phase == 3 ? openat(pool, ".", O_PATH | O_DIRECTORY | O_CLOEXEC) : pool;
+      const bool published = prodigyPublishContainerInPlaceJournal(parent, 1234, record, keep, error);
+      if (phase < 2 || step != 2 || !keep || published != (phase == 2) || bool(error.size()) != (phase == 3))
+        _exit(3);
+      _exit(100 + phase);
+    }
+    int status = 0;
+    pid_t result;
+    do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
+    if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) != int(100 + phase)) return false;
+
+    ProdigyBundleArtifactFD scan;
+    scan = openat(pool, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    Vector<String> names;
+    if (scan < 0 || !ProdigyReceive::listDirectoryEntriesAt(scan, names) || names.size() != 2u + (phase != 0) + (phase == 2) ||
+        BtrfsImageSwap::image(pool, BtrfsImageSwap::live, false) != live ||
+        BtrfsImageSwap::image(pool, BtrfsImageSwap::staged, false) != staged) return false;
+    if (!phase) continue;
+    struct stat original = {};
+    String actual;
+    ContainerInPlaceArtifactJournal recovered = {};
+    if (fstatat(pool, final, &original, AT_SYMLINK_NOFOLLOW) ||
+        !matches(final, original, encoded.data(), encoded.size(), &actual) || !recovered.decode(actual) ||
+        recovered.liveRoot != live || recovered.stagedRoot != staged ||
+        recovered.liveDeploymentID != record.liveDeploymentID ||
+        recovered.stagedDeploymentID != record.stagedDeploymentID) return false;
+    // A later attempt with a different deployment cannot replace this owner.
+    auto unrelated = record;
+    unrelated.stagedDeploymentID = 42;
+    failure.clear();
+    retain = false;
+    if (prodigyPublishContainerInPlaceJournal(pool, 1234, unrelated, retain, failure) ||
+        !retain || !failure.size() || !matches(final, original, encoded.data(), encoded.size()) ||
+        (phase == 2 && !matches(temporary, stale, "stale", 5)) || unlinkat(pool, final, 0) ||
+        (phase == 2 && unlinkat(pool, temporary, 0)) || fsync(pool)) return false;
+  }
+  return true;
+}
+
 static bool imageSwapTests(int pool, TestSuite& suite)
 {
   using Swap = BtrfsImageSwap;
@@ -261,6 +366,12 @@ static bool imageSwapTests(int pool, TestSuite& suite)
     uint64_t candidate = Swap::image(pool, Swap::staged, true), overlap = 0;
     if (!candidate || candidate == live || !Swap::dataUsed(pool, overlap) || overlap != baseline + Swap::payload)
       return false;
+    if (!abortStart)
+    {
+      const bool published = journalPublicationTests(pool, live, candidate);
+      suite.expect(published, "anonymous in-place journal survives process exits without replacing unrelated files");
+      if (!published) return false;
+    }
     Swap swap {pool, abortStart, live, candidate};
     const auto result = prodigyCompleteContainerInPlaceUpdate(swap);
     const bool passed = result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
