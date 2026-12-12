@@ -4,6 +4,7 @@
 #include <prodigy/brain/brain.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/machine_inventory_fixture.h>
 #include <prodigy/acme.certbot.h>
 #include <prodigy/dns.providers.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
@@ -1090,10 +1091,20 @@ static void seedCommonPlan(ApplicationDeployment& deployment, bool isStateful)
   deployment.plan.config.nLogicalCores = 2;
   deployment.plan.config.memoryMB = 512;
   deployment.plan.config.filesystemMB = 64;
-  deployment.plan.config.storageMB = 64;
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
   deployment.plan.stateless.maxPerRackRatio = 1.0f;
   deployment.plan.stateless.maxPerMachineRatio = 1.0f;
 }
+
+// Allow the local controller to arm a topology change while holding the
+// inventory barrier. Peer admission and actual member launch are separate.
+class AuthorityBrain final : public Brain {
+public:
+  void pushSpinApplicationProgressToMothership(ApplicationDeployment *, const String&) override {}
+  void spinApplicationFailed(ApplicationDeployment *, const String&) override {}
+  bool statefulTopologyRetirementActivationEnabled() const override { return true; }
+  bool statefulServingRecoveryReady() const override { return false; }
+};
 
 // A data volume cannot satisfy a rootfs grant, or vice versa. Use the
 // inventory collector's existing stat seam and keep the combined size fixed.
@@ -1147,6 +1158,15 @@ static void testStoragePoolPlacement(TestSuite& suite)
     Machine machine = {};
     machine.slug = "dev-baremetal"_ctv;
     machine.rack = &rack;
+    // A historical filesystem size is not proof of reserved space.
+    prodigyApplyHardwareProfileToMachine(machine, profile);
+    ApplicationDeployment legacy = {};
+    seedCommonPlan(legacy, false);
+    legacy.plan.config = request;
+    suite.expect(!ApplicationDeployment::nFitOnMachine(&legacy, &machine, 1),
+                 "pool_placement_declines_legacy_size_only");
+    for (auto& entry : profile.disks)
+      if (entry.mountPath == "/containers"_ctv) entry.model.assign(prodigyContainerArtifactPoolModel);
     prodigyApplyHardwareProfileToMachine(machine, profile);
     suite.expect(profile.disks.size() == 3 && machine.totalStorageMB == 12'288 &&
                  machine.storageMB_available == 8'192 && machine.nLogicalCores_available == 6 &&
@@ -1161,6 +1181,19 @@ static void testStoragePoolPlacement(TestSuite& suite)
     auto fit = [&](uint32_t count) { return ApplicationDeployment::nFitOnMachine(&deployment, &machine, count); };
     const uint32_t capacity = fit(2);
     suite.expect(capacity == expected, name);
+    if (artifacts == 1'024)
+    {
+      for (int sample = 1; sample <= 3; ++sample)
+      {
+        unsigned sum = 0;
+        const auto started = std::chrono::steady_clock::now();
+        for (int i = 0; i < 50'000; ++i) sum += fit(2);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        dprintf(STDOUT_FILENO, "fit sample=%d calls=50000 accepted=%u ns=%lld\n", sample, sum,
+                (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        suite.expect(sum == 100'000, "pool_placement_bounded_fit_sample");
+      }
+    }
     if (!expected)
     {
       suite.expect(fit(1) == 0, "pool_placement_single_request_rejected");
@@ -1202,6 +1235,117 @@ static void testStoragePoolPlacement(TestSuite& suite)
   check(10'241, 2'047, 1, "pool_placement_second_data_short_one");
   check(1'024, 11'264, 2, "pool_placement_exact_artifact_capacity");
   check(10'240, 2'048, 2, "pool_placement_exact_data_capacity");
+
+  Rack rack = {};
+  Machine machine = {};
+  machine.rack = &rack;
+  machine.slug = "dev-baremetal"_ctv;
+  machine.state = MachineState::healthy;
+  machine.nLogicalCores_available = 8;
+  machine.memoryMB_available = 16'384;
+  machine.storageMB_available = 8192;
+  ApplicationDeployment small = {}, large = {};
+  for (auto *deployment : {&small, &large})
+  {
+    seedCommonPlan(*deployment, false);
+    deployment->plan.config = request;
+    deployment->plan.stateless.nBase = deployment->nTargetBase = 2;
+  }
+  small.plan.config.storageMB = 128;
+  large.plan.config.storageMB = 256;
+  auto fits = [&](ApplicationDeployment& deployment) {
+    return ApplicationDeployment::nFitOnMachine(&deployment, &machine, 1) == 1;
+  };
+  suite.expect(!fits(small), "pool_placement_no_inventory_no_assignment");
+  seedPlacementInventory(machine, 8192, 192);
+  auto profile = machine.hardware;
+  profile.disks[1].mountPath.assign("/srv/data-b"_ctv);
+  profile.disks.push_back(profile.disks[1]);
+  profile.disks.back().mountPath.assign("/srv/data-a"_ctv);
+  MachineDiskHardwareProfile raw = {};
+  raw.sizeMB = 1'000'000;
+  profile.disks.push_back(raw);
+  auto apply = [&] { prodigyApplyHardwareProfileToMachine(machine, profile); };
+  profile.disks[0].sizeMB = 0;
+  apply();
+  suite.expect(!fits(small) && machine.totalStorageMB == 384, "pool_placement_saturated_marker_never_falls_back_to_raw");
+  profile.disks[0].sizeMB = 8192;
+  apply();
+  apply();
+  suite.expect(machine.totalStorageMB == 8576 && machine.storageMB_available == 4480 && fits(small) && fits(large),
+               "pool_placement_net_report_not_debited_twice");
+  machine.hardwareRestoredFromTopology = true;
+  suite.expect(!fits(small), "pool_placement_restored_inventory_must_be_attested_again");
+  apply();
+  machine.hardwareInventoryFailure.assign("inventory failed"_ctv);
+  suite.expect(!fits(small), "pool_placement_failed_inventory_never_admits");
+  machine.hardwareInventoryFailure.clear();
+  machine.storageMB_available = int32_t(small.plan.config.totalStorageMB()) - 1;
+  suite.expect(!fits(small), "pool_placement_operator_capacity_still_binds");
+  apply();
+  for (uint32_t invalid : {1u, 127u})
+  {
+    small.plan.config.storageMB = invalid;
+    suite.expect(!fits(small), "pool_placement_positive_below_minimum_refused");
+  }
+  small.plan.config.storageMB = 0;
+  suite.expect(fits(small), "pool_placement_no_data_demand_succeeds");
+  small.plan.config.storageMB = 128;
+  profile.disks[2].sizeMB = 128;
+  large.plan.config.storageMB = 257;
+  apply();
+  suite.expect(!fits(large), "pool_placement_sorted_first_mount_short_on_remainder");
+  profile.disks[2].sizeMB = 129;
+  apply();
+  suite.expect(fits(large), "pool_placement_sorted_first_mount_fits_remainder");
+  profile.disks[2].sizeMB = 192;
+  large.plan.config.storageMB = 256;
+  apply();
+  MachineResourcesDelta projected = {};
+  prodigyApplyPlannedMachineScalarDelta(projected, small.plan.config, 1);
+  suite.expect(ApplicationDeployment::nFitOnMachine(&large, &machine, 1, projected) == 0,
+               "pool_placement_mixed_batch_mount_one_would_be_overbooked");
+  MachineTicket first = {}, second = {};
+  first.deployment = &small;
+  second.deployment = &large;
+  suite.expect(small.nFitOnMachineClaim(&first, &machine, 1) == 1 &&
+                   large.nFitOnMachineClaim(&second, &machine, 1) == 0,
+               "pool_placement_mixed_pending_mount_one_would_be_overbooked");
+  auto exact = small.plan.config, none = small.plan.config;
+  exact.storageMB = 192;
+  none.storageMB = 0;
+  suite.expect(machine.storageGrowthFits(small.plan.config, exact, 1) &&
+                   !machine.storageGrowthFits(small.plan.config, large.plan.config, 1) &&
+                   !machine.storageGrowthFits(none, small.plan.config, 1),
+               "pool_placement_growth_retains_one_mount_and_refuses_creation_from_zero");
+  for (const auto& claim : machine.claims) Brain::restoreClaimedMachineResources(&machine, claim);
+  machine.claims.clear();
+  suite.expect(fits(large), "pool_placement_distinct_mount_release_restores_fit");
+
+  // Both estimates may request a provider machine. A live inventory that
+  // disproves their joint fit must roll the whole batch back before dispatch.
+  AuthorityBrain brain;
+  machine.hardware = {};
+  machine.state = MachineState::deploying;
+  small.countPerRack.clear(); small.countPerMachine.clear();
+  large.countPerRack.clear(); large.countPerMachine.clear();
+  suite.expect(!fits(small) && small.nFitOnMachineClaim(&first, &machine, 1) == 1 &&
+                   large.nFitOnMachineClaim(&second, &machine, 1) == 1,
+               "pool_placement_only_provider_claims_can_estimate");
+  apply();
+  brain.applyConfiguredMachineCapacity(&machine, {}, false);
+  brain.applyConfiguredMachineCapacity(&machine, {}, false);
+  suite.expect(machine.storageMB_available == 4480 - 1408 && machine.storageReserved.dataMB == 384 &&
+                   !machine.storageReservationsFit(),
+               "pool_placement_rebuilt_pending_shapes_hold_on_skew");
+  machine.state = MachineState::healthy;
+  machine.runtimeReady = true;
+  // No coroutine is installed on these tickets. Only exercise refusal.
+  if (!machine.storageReservationsFit()) brain.resumeMachineClaimsIfSchedulingReady(&machine);
+  suite.expect(machine.claims.empty() && machine.storageMB_available == 4480 &&
+                   machine.storageReserved.dataMB == 0 && machine.storageReserved.artifactMB == 0 && fits(large),
+               "pool_placement_resume_rejects_whole_batch_and_releases_once");
+
 }
 
 static void markNeuronControlActive(Machine& machine, int fslot)
@@ -1237,6 +1381,7 @@ static bool seedSchedulableMachine(TestBrain& brain, Rack& rack, Machine& machin
   machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 8;
   machine.hardware.memory.totalMB = machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
   machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 4096;
+  seedPlacementInventory(machine, 2048, 2048);
   machine.neuron.machine = &machine;
   machine.neuron.fd = -1;
   machine.neuron.isFixedFile = true;
@@ -3852,20 +3997,10 @@ static void checkStatefulCombinedScalerAuthorityRecovery(
   const bool capturedIntent = intents.size() == 1 &&
       intents.front().deploymentID == deploymentID && intents.front().applicationID == plan.config.applicationID &&
       intents.front().targetShardGroups == 1 && intents.front().targetLogicalCores == 4 &&
-      intents.front().targetMemoryMB == 512 && intents.front().targetStorageMB == 64 &&
+      intents.front().targetMemoryMB == 512 && intents.front().targetStorageMB == plan.config.storageMB &&
       intents.front().updatedAtMs > 0;
   suite.expect(capturedIntent, "combined_authority_captures_only_the_deferred_topology_target");
   if (!capturedIntent) return;
-
-  // Allow the local controller to arm a topology change while holding the
-  // inventory barrier. Peer admission and actual member launch are separate.
-  class AuthorityBrain final : public Brain {
-  public:
-    void pushSpinApplicationProgressToMothership(ApplicationDeployment *, const String&) override {}
-    void spinApplicationFailed(ApplicationDeployment *, const String&) override {}
-    bool statefulTopologyRetirementActivationEnabled() const override { return true; }
-    bool statefulServingRecoveryReady() const override { return false; }
-  };
 
   ProdigyPersistentBrainSnapshot snapshot = {};
   {
@@ -3922,7 +4057,7 @@ static void checkStatefulCombinedScalerAuthorityRecovery(
   const ApplicationConfig target = deployment.statefulWorkerTopologyUpgradeTargetConfig();
   suite.expect(restoredIntent && dispatched && deployment.statefulWorkerTopologyUpgradeLocksShardGroup(0) &&
                    target.deploymentID() == deploymentID && target.nLogicalCores == 4 &&
-                   target.memoryMB == 512 && target.storageMB == 64 &&
+                   target.memoryMB == 512 && target.storageMB == plan.config.storageMB &&
                    deployment.nShardGroups == 1 && deployment.nTargetBase == 3 && !deployment.deployingNewShardGroup,
                "combined_authority_replays_topology_first_without_stale_shard_growth");
 }
@@ -5024,6 +5159,7 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 2048, 2048);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
@@ -5064,7 +5200,10 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
     machine.nLogicalCores_available = 0;
     machine.memoryMB_available = 0;
     machine.storageMB_available = 0;
+    suite.expect(deployment.measure() == 0, "measure_stateful_full_capacity_requires_staging_space");
+    machine.storageMB_available = deployment.plan.config.filesystemMB;
     suite.expect(deployment.measure() == 1, "measure_stateful_full_capacity_reuses_exact_predecessor");
+    machine.storageMB_available = 0;
     deployment.plan.config.memoryMB = previous.plan.config.memoryMB + 1;
     suite.expect(deployment.measure() == 0, "measure_stateful_full_capacity_rejects_larger_successor");
     deployment.plan.config.memoryMB = previous.plan.config.memoryMB;
@@ -11642,7 +11781,7 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1;
-    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, deployment.plan.config.storageMB);
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
     ContainerView blues[3] = {};
     for (uint32_t index = 0; index < 3; ++index)
@@ -11702,7 +11841,7 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
-    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, deployment.plan.config.storageMB);
     Rack rack {};
     rack.uuid = 19'991'300;
     Machine machine {};
@@ -11711,6 +11850,7 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     machine.nLogicalCores_available = 32;
     machine.memoryMB_available = 32'768;
     machine.storageMB_available = 32'768;
+    seedPlacementInventory(machine, 16'384, 16'384);
     MachineTicket ticket {};
     ticket.deployment = &deployment;
     for (uint32_t count = 0; count < 3; ++count) ticket.shardGroups.push_back(0);

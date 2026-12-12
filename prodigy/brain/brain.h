@@ -11223,7 +11223,8 @@ public:
           int64_t(targetConfig.totalMemoryMB()) - current->targetConfig.totalMemoryMB() >
               int64_t(machine->memoryMB_available) / count ||
           int64_t(targetConfig.totalStorageMB()) - current->targetConfig.totalStorageMB() >
-              int64_t(machine->storageMB_available) / count)
+              int64_t(machine->storageMB_available) / count ||
+          !machine->storageGrowthFits(current->targetConfig, targetConfig, count))
         return StatefulServingResourceAdjustmentAdmission::pending;
       affected.push_back(machine);
     }
@@ -24170,6 +24171,15 @@ public:
       return;
     }
 
+    // A provider estimate may request a machine, never authorize a launch.
+    // Refuse the batch before the first ticket can place a member. Reuse
+    // normal claim rollback and re-placement when the inventory disproves it.
+    if (!machine->hasCurrentStorageInventory()) return;
+    if (!machine->storageReservationsFit())
+    {
+      resolveRetiringMachineClaims(machine);
+      return;
+    }
     Vector<Machine::Claim> claims = {};
     claims.swap(machine->claims);
     // The detached batch stays visible to placement until each claim has
@@ -24386,12 +24396,9 @@ public:
     machine->resetAvailableGPUMemoryMBsFromHardware();
     prodigyRecomputeMachineCPUAvailability(machine, prodigySharedCPUOvercommitPermille(brainConfig.sharedCPUOvercommitPermille));
 
-    for (Machine::Claim& claim : machine->claims)
-    {
-      if (claim.nFit == 0)
-      {
-        continue;
-      }
+    machine->storageReserved.clearDebits();
+    auto debitClaim = [&](const Machine::Claim& claim) {
+      if (!claim.nFit) return;
 
       uint32_t reservedIsolatedLogicalCores = claim.reservedIsolatedLogicalCoresTotal ? claim.reservedIsolatedLogicalCoresTotal : (claim.reservedIsolatedLogicalCoresPerInstance * claim.nFit);
       uint32_t reservedSharedCPUMillis = claim.reservedSharedCPUMillisTotal ? claim.reservedSharedCPUMillisTotal : (claim.reservedSharedCPUMillisPerInstance * claim.nFit);
@@ -24401,8 +24408,14 @@ public:
       machine->sharedCPUMillisCommitted += reservedSharedCPUMillis;
       machine->memoryMB_available -= int32_t(reservedMemoryMB);
       machine->storageMB_available -= int32_t(reservedStorageMB);
+      machine->storageReserved.adjust(claim.storageReserved, 1);
       prodigyConsumeAssignedGPUsFromMachineAvailability(machine, claim.reservedGPUMemoryMBs, claim.reservedGPUDevices);
-    }
+    };
+    for (const auto& claim : machine->claims) debitClaim(claim);
+    for (const auto *batch : resumingMachineClaims)
+      if (batch && batch->machine == machine && batch->claims)
+        for (size_t index = batch->next; index < batch->claims->size(); ++index)
+          debitClaim((*batch->claims)[index]);
 
     for (const auto& [deploymentID, indexedContainers] : machine->containersByDeploymentID)
     {
@@ -24731,19 +24744,20 @@ public:
 
     // A live report always replaces a restored profile, even an identical one.
     bool changed = (machine->hardware != hardware) || machine->hardwareRestoredFromTopology;
+    const bool benchmarkOnly = changed && prodigyMachineLiveHardwareInventoryReady(*machine) &&
+        prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine->hardware, hardware);
     if (changed)
     {
       prodigyApplyHardwareProfileToMachine(*machine, hardware, brainConfig.machineReservedResources);
     }
+    // Applying a live inventory resets gross capacity. Restore all pending
+    // and materialized debits before advertising or spending any of it.
     bool configuredCapacityChanged = false;
-    if (brainConfig.runtimeEnvironment.test.enabled)
-    {
-      auto configIt = brainConfig.configBySlug.find(machine->slug);
-      if (configIt != brainConfig.configBySlug.end())
-      {
-        configuredCapacityChanged = applyConfiguredMachineCapacity(machine, configIt->second, true);
-      }
-    }
+    const auto configIt = brainConfig.configBySlug.find(machine->slug);
+    if (brainConfig.runtimeEnvironment.test.enabled && configIt != brainConfig.configBySlug.end())
+      configuredCapacityChanged = applyConfiguredMachineCapacity(machine, configIt->second, true);
+    else if (changed && !benchmarkOnly && prodigyMachineLiveHardwareInventoryReady(*machine))
+      configuredCapacityChanged = applyConfiguredMachineCapacity(machine, MachineConfig {}, false);
 
     if (changed == false && configuredCapacityChanged == false)
     {
@@ -30587,6 +30601,7 @@ public:
     machine->sharedCPUMillisCommitted = shared >= machine->sharedCPUMillisCommitted ? 0 : (machine->sharedCPUMillisCommitted - shared);
     machine->memoryMB_available = int32_t(std::min<int64_t>(INT32_MAX, int64_t(machine->memoryMB_available) + int64_t(memory)));
     machine->storageMB_available = int32_t(std::min<int64_t>(INT32_MAX, int64_t(machine->storageMB_available) + int64_t(storage)));
+    machine->storageReserved.adjust(claim.storageReserved, -1);
     prodigyRecomputeMachineCPUAvailability(machine, prodigyActiveSharedCPUOvercommitPermille());
     prodigyReleaseWholeGPUSlots(machine, claim.reservedGPUMemoryMBs, &claim.reservedGPUDevices);
   }
@@ -54470,6 +54485,15 @@ public:
           promoteMachineToHealthyIfReady(machine);
           tryReleaseInitialControlPlaneBootstrap();
           refreshNeuronControlHandshakeWatchdog(neuron, "machine-hardware");
+          if (machine->runtimeReady)
+          {
+            Vector<uint64_t> indexed;
+            for (const auto& [id, members] : machine->containersByDeploymentID) indexed.push_back(id);
+            for (uint64_t id : indexed)
+              if (auto it = deployments.find(id); it != deployments.end() && it->second)
+                it->second->resumeDurableContainerSpinsAfterMachineIdentity(machine);
+            resumeMachineClaimsIfSchedulingReady(machine);
+          }
 
           break;
         }

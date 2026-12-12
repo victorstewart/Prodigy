@@ -1424,6 +1424,7 @@ static inline void prodigyApplyHardwareProfileToMachine(
   }
   machine.hardware = hardware;
   machine.hardwareRestoredFromTopology = false;
+  machine.refreshStorageCapacity();
   if (retainInternetBenchmark)
   {
     machine.hardware.network.internet = std::move(retained);

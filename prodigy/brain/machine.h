@@ -11,6 +11,7 @@
 #include <networking/reconnector.h>
 #include <prodigy/transport.artifact.h>
 #include <prodigy/machine.hardware.types.h>
+#include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/types.h>
 #include <SG14/inplace_function.h>
@@ -230,6 +231,89 @@ public:
 class Machine : public MachineBase {
 public:
 
+  // Signed deltas allow the existing placement planner to model releases.
+  // Only live inventory supplies capacity. Claims and indexed deployments
+  // rebuild the transient debits after a hardware refresh or promotion.
+  struct StoragePools {
+    int64_t artifactMB = 0;
+    int64_t dataMB = 0;
+
+    // Only the pending planner and provider claims retain debit shapes:
+    // e.g. 128 + 256 does not have the same layout as one 384 MiB grant.
+    struct Grant { uint32_t size; int64_t count; };
+    Vector<Grant> projected;
+    struct Mount { int64_t capacity, used, prefixFree; };
+    Vector<Mount> mounts;
+
+    void project(const ApplicationConfig& config, int64_t count)
+    {
+      artifactMB += count * config.filesystemMB;
+      dataMB += count * config.storageMB;
+      if (!config.storageMB) return;
+      if (!projected.empty() && projected.back().size == config.storageMB)
+        projected.back().count += count;
+      else
+        projected.push_back({config.storageMB, count});
+    }
+
+    void adjustData(uint32_t size, int64_t count, uint32_t retainedMB = 0)
+    {
+      // A single mounted volume is already covered by dataMB.
+      if (!size || mounts.size() < 2) return;
+      const uint32_t n = prodigySelectContainerStorageDeviceCount(retainedMB ? retainedMB : size, mounts.size());
+      if (!n) return;
+      int64_t minimum = INT32_MAX;
+      for (size_t rank = 0; rank < mounts.size(); ++rank)
+      {
+        Mount& mount = mounts[rank];
+        if (rank < n) mount.used += count * (size / n + (rank < size % n));
+        minimum = std::min(minimum, mount.capacity - std::max<int64_t>(mount.used, 0));
+        mount.prefixFree = minimum;
+      }
+    }
+
+    void adjust(const ApplicationConfig& config, int64_t count)
+    {
+      artifactMB += count * config.filesystemMB;
+      dataMB += count * config.storageMB;
+      adjustData(config.storageMB, count);
+    }
+
+    void adjust(const StoragePools& amounts, int64_t count)
+    {
+      artifactMB += count * amounts.artifactMB;
+      dataMB += count * amounts.dataMB;
+      for (const auto& grant : amounts.projected) adjustData(grant.size, grant.count * count);
+    }
+
+    void clearDebits()
+    {
+      artifactMB = dataMB = 0;
+      int64_t minimum = INT32_MAX;
+      for (auto& mount : mounts)
+      {
+        mount.used = 0;
+        mount.prefixFree = minimum = std::min(minimum, mount.capacity);
+      }
+    }
+
+    bool mountsFit() const { return mounts.empty() || mounts.back().prefixFree >= 0; }
+
+    // At most two prefix minima determine a fresh split. The first r
+    // mounts take one extra MiB, just as in the Neuron layout owner.
+    uint32_t freshStorageFit(uint32_t size, uint32_t budget) const
+    {
+      if (!size) return budget;
+      const uint32_t n = prodigySelectContainerStorageDeviceCount(size, mounts.size());
+      if (!n || !mountsFit()) return 0;
+      if (n == 1 && mounts.size() == 1) return budget;
+      const uint32_t base = size / n, extra = size % n;
+      budget = std::min<uint32_t>(budget, mounts[n - 1].prefixFree / base);
+      if (extra) budget = std::min<uint32_t>(budget, mounts[extra - 1].prefixFree / (base + 1));
+      return budget;
+    }
+  };
+
   struct Claim {
 
     MachineTicket *ticket;
@@ -244,6 +328,7 @@ public:
     uint32_t reservedSharedCPUMillisTotal = 0;
     uint32_t reservedMemoryMBTotal = 0;
     uint32_t reservedStorageMBTotal = 0;
+    StoragePools storageReserved;
     Vector<uint32_t> reservedGPUMemoryMBs;
     Vector<AssignedGPUDevice> reservedGPUDevices;
   };
@@ -458,6 +543,99 @@ public:
   int32_t sharedCPUMillis_available = 0;
   int32_t memoryMB_available = 0;
   int32_t storageMB_available = 0;
+  StoragePools storageCapacity;
+  StoragePools storageReserved;
+
+  bool hasCurrentStorageInventory() const
+  {
+    return hardware.inventoryComplete && hardware.cpu.logicalCores && hardware.memory.totalMB &&
+           !hardwareRestoredFromTopology && hardwareInventoryFailure.empty();
+  }
+
+  // The collector reports one entry per filesystem, /containers first.
+  // An aliased data mount therefore supplies no additional capacity.
+  void refreshStorageCapacity()
+  {
+    storageCapacity = {};
+    storageReserved.mounts.clear();
+    if (!hasCurrentStorageInventory()) return;
+    Vector<const MachineDiskHardwareProfile *> mounts;
+    for (const auto& disk : hardware.disks)
+    {
+      if (!prodigyDiskIsContainerStorageFilesystem(disk)) continue;
+      if (prodigyDiskIsContainerArtifactPool(disk))
+        storageCapacity.artifactMB = int64_t(std::min<uint64_t>(disk.sizeMB, INT32_MAX));
+      else if (!prodigyContainerStorageMountPathIsReserved(disk.mountPath))
+        mounts.push_back(&disk);
+    }
+    // The existing layout gives the first r sorted mounts one extra MiB.
+    // Cache prefix minima on inventory change, never rescan disks at fit.
+    auto path = [](const auto *disk) {
+      return std::string_view(reinterpret_cast<const char *>(disk->mountPath.data()), disk->mountPath.size());
+    };
+    std::sort(mounts.begin(), mounts.end(), [&](const auto *x, const auto *y) { return path(x) < path(y); });
+    int64_t minimum = INT32_MAX;
+    for (size_t index = 0; index < mounts.size(); ++index)
+    {
+      if (index && path(mounts[index]) == path(mounts[index - 1]))
+      {
+        storageCapacity.dataMB = 0;
+        storageReserved.mounts.clear();
+        return;
+      }
+      const int64_t capacity = int64_t(std::min<uint64_t>(INT32_MAX, mounts[index]->sizeMB));
+      minimum = std::min(minimum, capacity);
+      storageReserved.mounts.push_back({capacity, 0, minimum});
+      storageCapacity.dataMB = std::min<int64_t>(INT32_MAX, storageCapacity.dataMB + capacity);
+    }
+  }
+
+  uint32_t storagePoolFit(const ApplicationConfig& request, uint32_t budget, const StoragePools& planned) const
+  {
+    if (!request.filesystemMB && !request.storageMB) return budget;
+    if (!hasCurrentStorageInventory()) return 0;
+    auto fit = [&](uint32_t needed, int64_t capacity, int64_t occupied) {
+      if (needed)
+        budget = uint32_t(std::min<int64_t>(budget, std::max<int64_t>(0, capacity - std::max<int64_t>(0, occupied)) / needed));
+    };
+    fit(request.filesystemMB, storageCapacity.artifactMB, storageReserved.artifactMB + planned.artifactMB);
+    fit(request.storageMB, storageCapacity.dataMB, storageReserved.dataMB + planned.dataMB);
+    if (!budget || !request.storageMB) return budget;
+    if (storageReserved.mounts.size() < 2 || planned.projected.empty())
+      return storageReserved.freshStorageFit(request.storageMB, budget);
+    StoragePools projected = storageReserved;
+    projected.adjust(planned, 1);
+    return projected.freshStorageFit(request.storageMB, budget);
+  }
+
+  bool storageGrowthFits(const ApplicationConfig& current, const ApplicationConfig& target, int64_t count) const
+  {
+    if (!count) return true;
+    const int64_t artifactGrowth = int64_t(target.filesystemMB) - current.filesystemMB;
+    const int64_t dataGrowth = int64_t(target.storageMB) - current.storageMB;
+    if (artifactGrowth <= 0 && dataGrowth <= 0) return true;
+    if (dataGrowth > 0 && current.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) return false;
+    if (dataGrowth > 0 && storageReserved.mounts.size() > 1)
+    {
+      // Growth retains its established layout. For an unchanged roster,
+      // use the original width, never the wider split of a fresh grant.
+      // Only Neuron can verify the actual retained devices on a new roster.
+      StoragePools projected = storageReserved;
+      projected.adjustData(current.storageMB, -count);
+      projected.adjustData(target.storageMB, count, current.storageMB);
+      if (!projected.mountsFit()) return false;
+    }
+    return hasCurrentStorageInventory() &&
+           (artifactGrowth <= 0 || storageReserved.artifactMB + count * artifactGrowth <= storageCapacity.artifactMB) &&
+           (dataGrowth <= 0 || storageReserved.dataMB + count * dataGrowth <= storageCapacity.dataMB);
+  }
+
+  bool storageReservationsFit() const
+  {
+    return hasCurrentStorageInventory() && storageMB_available >= 0 && storageReserved.mountsFit() &&
+           storageReserved.artifactMB <= storageCapacity.artifactMB &&
+           storageReserved.dataMB <= storageCapacity.dataMB;
+  }
 
   Vector<Claim> claims; // while waiting for machine to be deployed and become healthy
 

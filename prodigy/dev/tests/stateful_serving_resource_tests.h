@@ -2,6 +2,7 @@
 
 #include <sys/un.h>
 #include <prodigy/dev/tests/management_endpoint_fixture.h>
+#include <prodigy/dev/tests/machine_inventory_fixture.h>
 
 // Container half of the in-place vertical round trip: the resourceDelta frame
 // Neuron forwards after it resizes the container, and the container's
@@ -755,6 +756,8 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
     machine.nLogicalCores_available = 7;
     machine.memoryMB_available = 16'384 - int32_t(base.totalMemoryMB());
     machine.storageMB_available = 65'536 - int32_t(base.totalStorageMB());
+    seedPlacementInventory(machine, 8192, 57'344);
+    if (i != 3) machine.storageReserved.adjust(base, 1);
     machine.neuron.machine = &machine;
     machine.neuron.isFixedFile = true;
     machine.neuron.fslot = int(100 + i);
@@ -925,6 +928,18 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
                    machines[1].neuron.wBuffer.empty() && machines[2].neuron.wBuffer.empty(),
                "serving_resource_wrong_bundle_authority_witness_blocks_dispatch");
   machines[0].neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  // The aggregate has ample spare space. Only a confirmed increase of
+  // this member's data capacity may admit the larger durable target.
+  auto& mount = machines[0].hardware.disks.back();
+  const uint64_t normalDataMB = mount.sizeMB;
+  mount.sizeMB = desired.storageMB - 1;
+  machines[0].refreshStorageCapacity();
+  suite.expect(brain.prepareStatefulServingResourceAdjustment(&deployment, desired) == Admission::pending &&
+                   brain.pendingRuntimePersistence.empty() && machines[0].neuron.wBuffer.empty() &&
+                   machines[0].storageReserved.dataMB == base.storageMB,
+               "serving_resource_short_data_mount_holds_growth_before_persistence");
+  mount.sizeMB = normalDataMB;
+  machines[0].refreshStorageCapacity();
   const uint32_t desiredTotalMemory = desired.totalMemoryMB();
   const uint32_t desiredTotalStorage = desired.totalStorageMB();
   const int32_t availableBefore[3] = {machines[0].memoryMB_available, machines[1].memoryMB_available,

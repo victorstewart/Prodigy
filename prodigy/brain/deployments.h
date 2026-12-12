@@ -245,6 +245,7 @@ public:
   int32_t sharedCPUMillis = 0;
   int32_t nMemoryMB = 0;
   int32_t nStorageMB = 0;
+  Machine::StoragePools storageReserved;
   uint32_t isolatedLogicalCoresCommitted = 0;
   uint32_t sharedCPUMillisCommitted = 0;
   Vector<uint32_t> gpuMemoryMBs;
@@ -500,6 +501,7 @@ static void prodigyApplyPlannedMachineScalarDelta(MachineResourcesDelta& deltas,
   deltas.nMemoryMB = saturatingAddSigned32(
       deltas.nMemoryMB,
       -count * int64_t(config.totalMemoryMB()));
+  deltas.storageReserved.project(config, count);
   deltas.nStorageMB = saturatingAddSigned32(
       deltas.nStorageMB,
       -count * int64_t(config.totalStorageMB()));
@@ -1090,6 +1092,7 @@ static void prodigyDebitMachineScalarResources(Machine *machine, const Applicati
   prodigyAdjustMachineCPUCommitment(machine, config, int64_t(count));
   machine->memoryMB_available -= int32_t(uint64_t(count) * uint64_t(config.totalMemoryMB()));
   machine->storageMB_available -= int32_t(uint64_t(count) * uint64_t(config.totalStorageMB()));
+  machine->storageReserved.adjust(config, count);
 }
 
 static void prodigyCreditMachineScalarResources(Machine *machine, const ApplicationConfig& config, uint32_t count)
@@ -1102,6 +1105,7 @@ static void prodigyCreditMachineScalarResources(Machine *machine, const Applicat
   prodigyAdjustMachineCPUCommitment(machine, config, -int64_t(count));
   machine->memoryMB_available += int32_t(uint64_t(count) * uint64_t(config.totalMemoryMB()));
   machine->storageMB_available += int32_t(uint64_t(count) * uint64_t(config.totalStorageMB()));
+  machine->storageReserved.adjust(config, -int64_t(count));
 }
 
 static bool prodigyReserveMachineGPUsForInstance(Machine *machine, const ApplicationConfig& config, Vector<uint32_t>& assignedGPUMemoryMBs, Vector<AssignedGPUDevice> *assignedGPUDevices = nullptr)
@@ -1797,6 +1801,9 @@ private:
         brain->neuronControlStreamActive(machine) == false ||
         machine->state != MachineState::healthy ||
         machine->runtimeReady == false ||
+        !machine->storageReservationsFit() ||
+        machine->storageCapacity.artifactMB < deferred.launchPlan.config.filesystemMB ||
+        machine->storageCapacity.dataMB < deferred.launchPlan.config.storageMB ||
         machine->reportedDatacenterFragment != brain->brainConfig.datacenterFragment ||
         machine->reportedFragment != machine->fragment)
     {
@@ -7652,7 +7659,8 @@ private:
             const bool coresFit = requiredCores <= machine->nLogicalCores_available &&
                                   requiredSharedCPUMillis <= machine->sharedCPUMillis_available;
             const bool memoryFits = requiredMemoryMB <= machine->memoryMB_available;
-            const bool storageFits = requiredStorageMB <= machine->storageMB_available;
+            const bool storageFits = requiredStorageMB <= machine->storageMB_available &&
+                                    machine->storageGrowthFits(plan.config, nextConfig, count);
             if (!coresFit && (requiredCores > 0 || requiredSharedCPUMillis > 0))
               refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
             if (!memoryFits && requiredMemoryMB > 0)
@@ -7668,7 +7676,8 @@ private:
                       ? int64_t(std::max(0, deltaCores)) * remain <= machine->nLogicalCores_available
                       : std::max<int64_t>(0, deltaSharedCPUMillis) * remain <= machine->sharedCPUMillis_available) &&
                   int64_t(std::max(0, deltaMemoryMB)) * remain <= machine->memoryMB_available &&
-                  int64_t(std::max(0, deltaStorageMB)) * remain <= machine->storageMB_available;
+                  int64_t(std::max(0, deltaStorageMB)) * remain <= machine->storageMB_available &&
+                  machine->storageGrowthFits(plan.config, nextConfig, remain);
               constrained = hasHeadroom && survivorsFit ? machine : nullptr;
               hasHeadroom = false;
             }
@@ -7740,6 +7749,8 @@ private:
               prodigyAdjustMachineCPUCommitment(machine, nextConfig, int64_t(count));
               machine->memoryMB_available -= int32_t(int64_t(deltaMemoryMB) * int64_t(count));
               machine->storageMB_available -= int32_t(int64_t(deltaStorageMB) * int64_t(count));
+              machine->storageReserved.adjust(plan.config, -int64_t(count));
+              machine->storageReserved.adjust(nextConfig, count);
             }
 
             const ApplicationConfig previous = plan.config;
@@ -9252,14 +9263,14 @@ public:
     if (plan.isStateful && ticket != nullptr && ticket->placementTopologyEpochs.empty() == false)
     {
       ApplicationConfig initialConfig = statefulPlacementConfig(ticket->placementTopologyEpochs[0]);
-      if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &initialConfig) == 0)
+      if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &initialConfig, true) == 0)
       {
         return 0;
       }
     }
     else
     {
-      if (nFitOnMachine(this, machine, 1) == 0)
+      if (nFitOnMachine(this, machine, 1, {}, nullptr, true) == 0)
       {
         return 0;
       }
@@ -9280,7 +9291,7 @@ public:
         {
           uint32_t topologyEpoch = (index < ticket->placementTopologyEpochs.size()) ? ticket->placementTopologyEpochs[index] : 0;
           ApplicationConfig schedulingConfig = statefulPlacementConfig(topologyEpoch);
-          if (nFitOnMachine(this, machine, 1, claimDeltas, &schedulingConfig) > 0)
+          if (nFitOnMachine(this, machine, 1, claimDeltas, &schedulingConfig, true) > 0)
           {
             it = ticket->shardGroups.erase(it);
             if (index < ticket->placementTopologyEpochs.size())
@@ -9302,6 +9313,7 @@ public:
             }
             claim.reservedMemoryMBTotal += schedulingConfig.totalMemoryMB();
             claim.reservedStorageMBTotal += schedulingConfig.totalStorageMB();
+            claim.storageReserved.project(schedulingConfig, 1);
 
             Vector<uint32_t> reservedGPUMemoryMBs = {};
             Vector<AssignedGPUDevice> reservedGPUDevices = {};
@@ -9343,7 +9355,7 @@ public:
         nMore = machineBudget;
       }
 
-      claim.nFit = nFitOnMachine(this, machine, nMore);
+      claim.nFit = nFitOnMachine(this, machine, nMore, {}, nullptr, true);
     }
 
     uint32_t nFit = claim.nFit;
@@ -9364,6 +9376,7 @@ public:
         claim.reservedSharedCPUMillisPerInstance = applicationUsesSharedCPUs(plan.config) ? applicationRequestedCPUMillis(plan.config) : 0;
         claim.reservedMemoryMBPerInstance = plan.config.totalMemoryMB();
         claim.reservedStorageMBPerInstance = plan.config.totalStorageMB();
+        claim.storageReserved.project(plan.config, nFit);
         if (prodigyReserveMachineGPUsForInstances(machine, plan.config, nFit, claim.reservedGPUMemoryMBs, &claim.reservedGPUDevices) == false)
         {
           claim.nFit = 0;
@@ -10213,7 +10226,7 @@ public:
     }
   }
 
-  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = MachineResourcesDelta {}, const ApplicationConfig *configOverride = nullptr)
+  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = MachineResourcesDelta {}, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false)
   {
     if (deployment == nullptr || machine == nullptr)
     {
@@ -10348,6 +10361,11 @@ public:
     uint64_t uMemory = static_cast<uint64_t>(nMemory > 0 ? nMemory : 0);
     uint64_t uStorage = static_cast<uint64_t>(nStorage > 0 ? nStorage : 0);
 
+    // Only claims for a provisioning machine may estimate capacity. The
+    // complete batch is checked against live pools before tickets resume.
+    if (config.storageMB && config.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) return 0;
+    if (!providerClaim || machine->state != MachineState::deploying || machine->hasCurrentStorageInventory())
+      budget = machine->storagePoolFit(config, budget, deltas.storageReserved);
     uint32_t fit = nFitOntoResources(deployment, uCores, uSharedCPU, uMemory, uStorage, availableGPUMemoryMBs, budget, &config);
     if (fit == 0 && deployment != nullptr && deployment->plan.whiteholes.empty() == false)
     {
@@ -14767,7 +14785,11 @@ public:
           std::find(indexed->second.begin(), indexed->second.end(), container) == indexed->second.end())
         return 0;
       credited = existing;
-      prodigyApplyPlannedMachineScalarDelta(credited, previous->plan.config, -1);
+      // CPUs, memory and the retained data mount transfer to this member.
+      // Keep the old writable root charged through staging and rollback.
+      ApplicationConfig reusable = previous->plan.config;
+      reusable.filesystemMB = 0;
+      prodigyApplyPlannedMachineScalarDelta(credited, reusable, -1);
       prodigyAppendGPUMemoryMBs(credited.gpuMemoryMBs, container->assignedGPUMemoryMBs);
       prodigyAppendAssignedGPUDevices(credited.gpuDevices, container->assignedGPUDevices);
       return nFitOnMachine(this, machine, 1, credited);
@@ -14827,6 +14849,7 @@ public:
         resources.sharedCPUMillis = machine->sharedCPUMillis_available;
         resources.nMemoryMB = machine->memoryMB_available;
         resources.nStorageMB = machine->storageMB_available;
+        resources.storageReserved = machine->storageReserved;
         resources.isolatedLogicalCoresCommitted = machine->isolatedLogicalCoresCommitted;
         resources.sharedCPUMillisCommitted = machine->sharedCPUMillisCommitted;
         resources.gpuMemoryMBs = machine->availableGPUMemoryMBs;
@@ -14912,7 +14935,9 @@ public:
             {
               // The member keeps its GPU devices: credit only the
               // predecessor's scalar reservation.
-              prodigyApplyPlannedMachineScalarDelta(deltasByMachine[machine], previous->plan.config, -1);
+              ApplicationConfig reusable = previous->plan.config;
+              reusable.filesystemMB = 0;
+              prodigyApplyPlannedMachineScalarDelta(deltasByMachine[machine], reusable, -1);
 
               if (onlyMeasure)
               {
@@ -15348,6 +15373,7 @@ public:
         machine->sharedCPUMillis_available = resources.sharedCPUMillis;
         machine->memoryMB_available = resources.nMemoryMB;
         machine->storageMB_available = resources.nStorageMB;
+        machine->storageReserved = resources.storageReserved;
         machine->isolatedLogicalCoresCommitted = resources.isolatedLogicalCoresCommitted;
         machine->sharedCPUMillisCommitted = resources.sharedCPUMillisCommitted;
         machine->availableGPUMemoryMBs = resources.gpuMemoryMBs;
@@ -15661,6 +15687,9 @@ public:
       available.sharedCPUMillis = std::min(0, available.sharedCPUMillis);
       available.nMemoryMB = std::min(0, available.nMemoryMB);
       available.nStorageMB = std::min(0, available.nStorageMB);
+      available.storageReserved.artifactMB = std::max<int64_t>(0, available.storageReserved.artifactMB);
+      available.storageReserved.dataMB = std::max<int64_t>(0, available.storageReserved.dataMB);
+      if (!available.storageReserved.dataMB) available.storageReserved.projected.clear();
     }
     return nFitOnMachine(this, destination, 1, available, &target) == 1;
   }
