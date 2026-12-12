@@ -28,6 +28,7 @@
 #include <networking/time.h>
 #include <networking/ip.h>
 #include <prodigy/container.store.root.h>
+#include <prodigy/neuron/container.btrfs.grow.h>
 #include <networking/socket.h>
 #include <networking/pool.h>
 #include <macros/bytes.h>
@@ -1911,44 +1912,53 @@ static inline bool prodigyBuildRemoteBootstrapTransportTLSState(
   return true;
 }
 
-static inline void prodigyAppendRemoteContainerRootCommand(String& command, bool systemdUnit = false)
+// Pin the selected executable across the protocol check and exec. Unknown
+// older binaries must not receive a flag they might ignore and start serving.
+static inline void prodigyAppendArtifactPoolInvocation(String& command, uint64_t requestedBytes)
 {
-  // /var/lib/prodigy holds boot state, TLS keys, and credentials. install -d
-  // also tightens a directory that an older release created world-readable.
-  command.append("install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; fs=$(stat -f -c "_ctv);
-  command.append(systemdUnit ? "%%T" : "%T");
-  command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then if mountpoint -q /containers; then echo '/containers must be btrfs' >&2; exit 1; fi; if [ ! -e /sys/module/loop ]; then command -v modprobe >/dev/null 2>&1 || { echo 'loop module loader is unavailable' >&2; exit 1; }; modprobe loop || { echo 'could not load the loop device driver' >&2; exit 1; }; fi; if [ ! -e /sys/module/loop ] || [ ! -c /dev/loop-control ]; then echo 'loop device support is unavailable' >&2; exit 1; fi; img=/var/lib/prodigy/containers.btrfs.loop; if [ ! -e \"$img\" ]; then truncate -s 16G \"$img\" && mkfs.btrfs -f \"$img\" >/dev/null; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi; mkdir -p "_ctv);
+  String target;
+  target.assignItoa(requestedBytes);
+  command.append("exec 9<\"$binary\"; LC_ALL=C grep -aFq '"_ctv);
+  command.append(prodigyRemoteContainerPoolProtocol);
+  command.append("' /proc/self/fd/9 || { echo 'installed Prodigy lacks managed pool support' >&2; exit 1; }; receipt=$(LD_LIBRARY_PATH=\"$libraries\" /proc/self/fd/9 --managed-artifact-pool "_ctv);
+  if (requestedBytes) command.append(target);
+  else command.append("prepare"_ctv);
+  command.append(") || exit 1; [ \"$receipt\" = '"_ctv);
+  command.append(prodigyRemoteContainerPoolProtocol);
+  command.append(' ');
+  command.append(target);
+  command.append("' ] || { echo 'container pool verification receipt missing' >&2; exit 1; }; exec 9<&-"_ctv);
+}
+
+static inline void prodigyAppendRemoteContainerRootCommand(String& command, const String& binary, const String& libraries)
+{
+  command.append("set -eu; install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; binary="_ctv);
+  prodigyAppendShellSingleQuoted(command, binary);
+  command.append("; libraries="_ctv);
+  prodigyAppendShellSingleQuoted(command, libraries);
+  command.append("; "_ctv);
+  prodigyAppendArtifactPoolInvocation(command, 0);
+  command.append("; mkdir -p "_ctv);
   command.append(ContainerStoreRoot::productionApp);
   command.append(" /containers/storage"_ctv);
 }
 
-// Builds the remote half of an explicit Mothership-managed pool expansion.
-// It only grows Prodigy's own loop-backed Btrfs filesystem; an existing host
-// mount or loop device that does not prove that ownership is rejected.
-constexpr uint64_t prodigyRemoteContainerPoolDefaultBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-constexpr uint64_t prodigyRemoteContainerPoolRootReserveBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-
+// Mothership's explicit KVM expansion uses the installed service's binary.
+// Keep the caller's requested byte target through the final readback.
 static inline bool prodigyBuildRemoteContainerPoolGrowthCommand(
     uint64_t requestedBytes,
     String& command,
     String *failure = nullptr)
 {
   command.clear();
-  if (failure != nullptr)
+  if (failure) failure->clear();
+  if (!ProdigyBtrfs::poolTargetSupported(requestedBytes))
   {
-    failure->clear();
-  }
-  if (requestedBytes < prodigyRemoteContainerPoolDefaultBytes ||
-      requestedBytes > uint64_t(INT64_MAX) - prodigyRemoteContainerPoolRootReserveBytes)
-  {
-    if (failure != nullptr)
-    {
-      failure->assign("requested /containers pool size is outside the supported grow-only range"_ctv);
-    }
+    if (failure) failure->assign("requested /containers pool size is outside the supported grow-only range"_ctv);
     return false;
   }
-
-  command.snprintf<"set -eu; img=/var/lib/prodigy/containers.btrfs.loop; target={itoa}; reserve={itoa}; mountpoint -q /containers || { echo '/containers must already be mounted' >&2; exit 1; }; fs=$(findmnt -n -o FSTYPE --target /containers 2>/dev/null || true); [ \"$fs\" = btrfs ] || { echo '/containers must be btrfs' >&2; exit 1; }; loop=$(findmnt -n -o SOURCE --target /containers 2>/dev/null || true); case \"$loop\" in /dev/loop[0-9]*) ;; *) echo '/containers must be mounted from a loop device' >&2; exit 1;; esac; [ -f \"$img\" ] && [ ! -L \"$img\" ] || { echo 'expected Prodigy container pool backing file is not a regular file' >&2; exit 1; }; expected=$(readlink -f \"$img\"); actual=$(losetup -n -O BACK-FILE \"$loop\" 2>/dev/null || true); [ \"$actual\" = \"$expected\" ] || { echo '/containers loop backing file is not the Prodigy pool' >&2; exit 1; }; current=$(stat -c %s \"$img\"); case \"$current\" in ''|*[!0-9]*) echo 'invalid Prodigy container pool size' >&2; exit 1;; esac; [ \"$current\" -le \"$target\" ] || { echo 'requested pool size would shrink an existing Prodigy backing file' >&2; exit 1; }; allocated=$(du -B1 \"$img\" | awk 'NR==1 {print $1}'); case \"$allocated\" in ''|*[!0-9]*) echo 'unable to determine allocated Prodigy pool bytes' >&2; exit 1;; esac; [ \"$allocated\" -le \"$target\" ] || { echo 'allocated Prodigy pool bytes exceed requested size' >&2; exit 1; }; if [ \"$allocated\" -lt \"$target\" ]; then available=$(df -B1 --output=avail /var/lib/prodigy | awk 'NR==2 {print $1}'); case \"$available\" in ''|*[!0-9]*) echo 'unable to determine available root storage' >&2; exit 1;; esac; required=$((target-allocated)); [ \"$available\" -ge $((required+reserve)) ] || { echo 'insufficient root storage while preserving Prodigy reserve' >&2; exit 1; }; fallocate -l \"$target\" \"$img\"; sync -f \"$img\"; allocated=$(du -B1 \"$img\" | awk 'NR==1 {print $1}'); [ \"$allocated\" -ge \"$target\" ] || { echo 'backing file allocation did not reach requested pool size' >&2; exit 1; }; fi; loopBytes=$(blockdev --getsize64 \"$loop\"); case \"$loopBytes\" in ''|*[!0-9]*) echo 'unable to determine loop capacity' >&2; exit 1;; esac; if [ \"$loopBytes\" -lt \"$target\" ]; then losetup -c \"$loop\"; loopBytes=$(blockdev --getsize64 \"$loop\"); [ \"$loopBytes\" -ge \"$target\" ] || { echo 'loop capacity did not refresh to requested pool size' >&2; exit 1; }; fi; btrfs filesystem resize max /containers"_ctv>(requestedBytes, prodigyRemoteContainerPoolRootReserveBytes);
+  command.assign("set -eu; pid=$(systemctl show -p MainPID --value prodigy); case \"$pid\" in ''|0|*[!0-9]*) exit 1;; esac; binary=/proc/$pid/exe; installed=$(readlink \"$binary\"); case \"$installed\" in /*/prodigy) ;; *) exit 1;; esac; [ \"$binary\" -ef \"$installed\" ]; libraries=$(dirname \"$installed\")/lib; "_ctv);
+  prodigyAppendArtifactPoolInvocation(command, requestedBytes);
   return true;
 }
 
@@ -1956,7 +1966,7 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
 {
   String containerRootCommand = {};
   String installRoot = {};
-  prodigyAppendRemoteContainerRootCommand(containerRootCommand, true);
+  prodigyAppendRemoteContainerRootCommand(containerRootCommand, remoteBinaryPath, remoteLibraryDirectory);
   prodigyDirname(remoteBinaryPath, installRoot);
   unit.clear();
   unit.append("[Unit]\n"_ctv);
@@ -2464,9 +2474,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
 
   plan.mkdirCommand.assign("mkdir -p "_ctv);
   prodigyAppendShellSingleQuoted(plan.mkdirCommand, remoteRootParent);
-  plan.mkdirCommand.append(" "_ctv);
-  plan.mkdirCommand.append(ContainerStoreRoot::productionApp);
-  plan.mkdirCommand.append(" /containers/storage"_ctv);
+  plan.mkdirCommand.append(" /containers"_ctv);
   if (plan.controlSocketDirectory.size() > 0)
   {
     plan.mkdirCommand.append(" "_ctv);
@@ -2490,8 +2498,6 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
 
   plan.installCommand.assign("set -eu; systemctl stop prodigy || true; if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -Syu --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
   plan.installCommand.append(plan.mkdirCommand);
-  plan.installCommand.append("; "_ctv);
-  prodigyAppendRemoteContainerRootCommand(plan.installCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.
   plan.installCommand.append("; tar --no-same-owner --same-permissions --no-overwrite-dir -xf "_ctv);
@@ -2528,6 +2534,12 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   // filesystem is flushed before its directory is published.
   plan.installCommand.append("; sync -f "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRootTemp);
+  // Verify the candidate and the backing before publishing either the new
+  // unit or the install root. The live binary may predate this preflight.
+  ProdigyInstallRootPaths candidate = {};
+  prodigyBuildInstallRootPaths(plan.installPaths.installRootTemp, candidate);
+  plan.installCommand.append("; "_ctv);
+  prodigyAppendRemoteContainerRootCommand(plan.installCommand, candidate.binaryPath, candidate.libraryDirectory);
   plan.installCommand.append("; mv "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteUnitTempPath);
   plan.installCommand.append(" "_ctv);

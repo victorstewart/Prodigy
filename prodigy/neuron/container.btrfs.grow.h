@@ -12,7 +12,23 @@
 #include <sys/stat.h>
 #include <vector>
 
+constexpr uint64_t prodigyRemoteContainerPoolDefaultBytes = 16ULL << 30;
+constexpr uint64_t prodigyRemoteContainerPoolRootReserveBytes = 16ULL << 30;
+constexpr char prodigyRemoteContainerPoolProtocol[] = "PRODIGY_ARTIFACT_POOL_VERIFIED_V1";
+
 namespace ProdigyBtrfs {
+inline bool poolTargetSupported(uint64_t bytes)
+{
+  return bytes >= prodigyRemoteContainerPoolDefaultBytes &&
+         bytes <= uint64_t(INT64_MAX) - prodigyRemoteContainerPoolRootReserveBytes && !(bytes & ((1ULL << 20) - 1));
+}
+
+inline bool poolReservationFits(uint64_t target, uint64_t backed, uint64_t available)
+{
+  return poolTargetSupported(target) && backed <= target &&
+         available >= target - backed + prodigyRemoteContainerPoolRootReserveBytes;
+}
+
 enum class QuotaMode { unknown, disabled, traditional, simple };
 
 inline QuotaMode classifyQuotaMode(uint64_t statusFlags, uint64_t incompatFlags)

@@ -7314,18 +7314,20 @@ private:
   // st_blocks can include allocation beyond the grant and skip holes inside it.
   // Walk precisely the promised prefix. Unwritten fallocate extents are reserved,
   // but shared, encoded, delayed or otherwise uncertain extents are not.
-  static bool verifyStorageBacking(int fd, uint64_t targetBytes, String *failureReport)
+  static bool measureStorageBacking(int fd, uint64_t targetBytes, uint64_t& backed, String *failureReport)
   {
+    backed = 0;
     auto fail = [&](const char *reason) {
       if (failureReport) failureReport->assign(reason);
       return false;
     };
     struct stat file = {};
     if (!targetBytes || fstat(fd, &file) != 0 || !S_ISREG(file.st_mode) || file.st_nlink != 1 ||
-        file.st_size < 0 || uint64_t(file.st_size) < targetBytes)
+        file.st_size < 0)
       return fail("storage backing is not a private file covering the grant");
     if (!supportsStorageReservation(fd))
       return fail("storage backing requires a supported non-CoW file");
+    targetBytes = std::min(targetBytes, uint64_t(file.st_size));
 
     constexpr unsigned batch = 64;
     alignas(struct fiemap) unsigned char buffer[sizeof(struct fiemap) + batch * sizeof(struct fiemap_extent)] = {};
@@ -7338,20 +7340,31 @@ private:
       map->fm_flags = FIEMAP_FLAG_SYNC;
       map->fm_extent_count = batch;
       map->fm_mapped_extents = 0;
-      if (ioctl(fd, FS_IOC_FIEMAP, map) != 0 || !map->fm_mapped_extents || map->fm_mapped_extents > batch)
-        return fail("storage backing has a hole or unavailable extent map");
+      if (ioctl(fd, FS_IOC_FIEMAP, map) != 0 || map->fm_mapped_extents > batch)
+        return fail("storage backing has an unavailable extent map");
+      if (!map->fm_mapped_extents) break;
       for (uint32_t index = 0; index < map->fm_mapped_extents && covered < targetBytes; ++index)
       {
         const auto& extent = map->fm_extents[index];
         if ((extent.fe_flags & ~(FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_UNWRITTEN)) ||
-            !extent.fe_physical || extent.fe_logical > covered ||
-            extent.fe_length <= covered - extent.fe_logical ||
+            !extent.fe_physical || extent.fe_logical < covered || !extent.fe_length ||
             extent.fe_length > UINT64_MAX - extent.fe_logical)
-          return fail("storage backing has a hole or non-exclusive physical extents");
-        covered = extent.fe_logical + extent.fe_length;
+          return fail("storage backing has ambiguous or non-exclusive physical extents");
+        if (extent.fe_logical >= targetBytes) return true;
+        covered = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
+        backed += covered - extent.fe_logical;
       }
     }
     return true;
+  }
+
+  static bool verifyStorageBacking(int fd, uint64_t targetBytes, String *failureReport)
+  {
+    uint64_t backed = 0;
+    if (!measureStorageBacking(fd, targetBytes, backed, failureReport)) return false;
+    if (backed == targetBytes) return true;
+    if (failureReport) failureReport->assign("storage backing has a hole or truncated prefix"_ctv);
+    return false;
   }
 
   // Fresh launch owns only files created with O_EXCL. A retained backend must
@@ -9429,6 +9442,203 @@ public:
     return false;
   }
 
+  // Limit this owner to Prodigy's own loop. A native Btrfs root and external
+  // mounts have separate ownership and must never be formatted or resized.
+  constexpr static const char *artifactPoolImage = "/var/lib/prodigy/containers.btrfs.loop";
+
+  static bool reserveArtifactPool(int fd, uint64_t target, String& failure)
+  {
+    uint64_t backed = 0;
+    if (!measureStorageBacking(fd, target, backed, &failure)) return false;
+    if (backed == target) return true;
+    auto available = [&]() -> uint64_t {
+      struct statvfs fs = {};
+      if (fstatvfs(fd, &fs) || !fs.f_frsize || fs.f_bavail > UINT64_MAX / fs.f_frsize) return 0;
+      return uint64_t(fs.f_bavail) * fs.f_frsize;
+    };
+    if (!ProdigyBtrfs::poolReservationFits(target, backed, available()))
+    {
+      failure.assign("insufficient root storage while preserving Prodigy reserve"_ctv);
+      return false;
+    }
+    if (::fallocate(fd, 0, 0, off_t(target)) != 0 || fsync(fd) != 0 ||
+        available() < prodigyRemoteContainerPoolRootReserveBytes)
+    {
+      failure.assign("container pool allocation, sync or root reserve check failed"_ctv);
+      return false;
+    }
+    return verifyStorageBacking(fd, target, &failure);
+  }
+
+  static bool checkArtifactPool(int root, int image, uint64_t target, bool prepare, bool grow, String& failure)
+  {
+    auto fail = [&](const char *reason) { failure.assign(reason); return false; };
+    String mountPath = "/containers"_ctv;
+    struct stat original = {};
+    if (fstat(image, &original) || !S_ISREG(original.st_mode) || original.st_uid != 0 ||
+        original.st_nlink != 1 || original.st_size < 0 || (original.st_mode & (S_IWGRP | S_IWOTH)) ||
+        !ProdigyBtrfs::poolTargetSupported(uint64_t(original.st_size)) || uint64_t(original.st_size) > target ||
+        !ProdigyBtrfs::poolTargetSupported(target))
+      return fail("unsupported container pool owner, size or shrink request");
+    struct btrfs_ioctl_dev_info_args member = {};
+    uint64_t capacity = 0;
+    auto matches = [&]() {
+      struct stat path = {}, device = {}, current = {}, mounted = {};
+      struct loop_info64 loop = {};
+      member = {};
+      return !lstat(artifactPoolImage, &path) && path.st_dev == original.st_dev && path.st_ino == original.st_ino &&
+             path.st_nlink == 1 && !fstat(root, &current) && !lstat("/containers", &mounted) &&
+             mounted.st_dev == current.st_dev && mounted.st_ino == current.st_ino &&
+             storageMountWithoutDiscard(mountPath) &&
+             !prodigyContainerBtrfsMembersAt(root, std::span(&member, 1)) &&
+             readStorageLoop(reinterpret_cast<const char *>(member.path), device, loop, capacity) &&
+             loop.lo_device == original.st_dev && loop.lo_inode == original.st_ino &&
+             member.total_bytes <= capacity && capacity <= uint64_t(path.st_size);
+    };
+    if (!matches()) return fail("mounted container pool does not match the private backing or permits discard");
+    // An interrupted expansion can leave an enlarged, allocated outer
+    // image before the loop or Btrfs sees that capacity. Preserve the old
+    // filesystem on reopen. Only explicit growth can publish more bytes.
+    const uint64_t mountedBytes = member.total_bytes, loopBytes = capacity;
+    if (!ProdigyBtrfs::poolTargetSupported(mountedBytes))
+      return fail("unsupported container pool filesystem size");
+    if (prepare)
+    {
+      if (!reserveArtifactPool(image, target, failure)) return false;
+      if (!matches()) return fail("container pool identity changed during allocation");
+      if (grow)
+      {
+        String loop;
+        loop.assign(reinterpret_cast<const char *>(member.path));
+        if (capacity < target && !refreshLoopDeviceCapacity(loop, &failure)) return false;
+        if (!matches() || capacity != target) return fail("container loop failed capacity readback");
+        if (member.total_bytes < target)
+        {
+          ProdigyBtrfsGrowthTarget growth = {loop.c_str(), target};
+          if (const char *reason = prodigyGrowContainerBtrfsAt(root, std::span(&growth, 1))) return fail(reason);
+          if (ioctl(root, BTRFS_IOC_SYNC)) return fail("could not sync enlarged Btrfs pool");
+        }
+      }
+    }
+    struct stat final = {};
+    if (!matches() || capacity != (grow ? target : loopBytes) ||
+        member.total_bytes != (grow ? target : mountedBytes) || fstat(image, &final) ||
+        uint64_t(final.st_size) != target)
+      return fail("container pool device, filesystem and image sizes differ");
+    return verifyStorageBacking(image, target, &failure);
+  }
+
+  // Called only by the storage-only installer/service preflight (zero) and
+  // explicit Mothership growth (positive). No caller-supplied path is used.
+  static bool prepareArtifactPool(uint64_t requested, String& failure)
+  {
+    auto fail = [&](const char *reason) { failure.assign(reason); return false; };
+    struct Files {
+      int state = -1, root = -1, image = -1;
+      char temporary[64] = "/var/lib/prodigy/.containers.btrfs.XXXXXX";
+      bool created = false;
+      uint64_t mounted = 0;
+      ~Files()
+      {
+        if (root >= 0) close(root);
+        struct statx current = {};
+        if (mounted && !statx(AT_FDCWD, "/containers", AT_SYMLINK_NOFOLLOW, STATX_MNT_ID, &current) &&
+            (current.stx_mask & STATX_MNT_ID) && current.stx_mnt_id == mounted)
+          (void)umount2("/containers", 0);
+        if (image >= 0) close(image);
+        if (created) (void)unlink(temporary);
+        if (state >= 0) close(state);
+      }
+    } files;
+    if (geteuid() || (requested && !ProdigyBtrfs::poolTargetSupported(requested)))
+      return fail("container pool requires root and a supported target");
+    constexpr int directory = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW;
+    files.state = open("/var/lib/prodigy", directory);
+    files.root = open("/containers", directory);
+    struct stat state = {};
+    struct statfs fs = {};
+    if (files.state < 0 || files.root < 0 || fstat(files.state, &state) || state.st_uid ||
+        (state.st_mode & 0077) || flock(files.state, LOCK_EX | LOCK_NB) || fstatfs(files.root, &fs))
+      return fail("container pool directories unavailable, busy or unowned");
+    const bool btrfs = fs.f_type == BTRFS_SUPER_MAGIC;
+    files.image = open(artifactPoolImage, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (files.image < 0 && errno != ENOENT) return fail("could not open private container pool image");
+    if (requested && (!btrfs || files.image < 0)) return fail("growth requires the mounted managed pool");
+    if (btrfs && files.image < 0) return true;
+    if (!btrfs)
+    {
+      struct statx rootMount = {}, containerMount = {};
+      if (statx(AT_FDCWD, "/", AT_SYMLINK_NOFOLLOW, STATX_MNT_ID, &rootMount) ||
+          statx(files.root, "", AT_EMPTY_PATH, STATX_MNT_ID, &containerMount) ||
+          !(rootMount.stx_mask & containerMount.stx_mask & STATX_MNT_ID) ||
+          rootMount.stx_mnt_id != containerMount.stx_mnt_id)
+        return fail("refusing to cover an existing mount");
+      // Earlier install commands created these two empty directories before
+      // mounting. Never hide user data, links or other preexisting entries.
+      Vector<String> entries;
+      if (!listDirectoryEntriesAt(files.root, entries)) return fail("could not inspect /containers");
+      for (auto& entry : entries)
+      {
+        if (!entry.equal("store"_ctv) && !entry.equal("storage"_ctv))
+          return fail("refusing to hide existing container data");
+        const int child = openat(files.root, entry.c_str(), directory);
+        struct statx sub = {};
+        Vector<String> contents;
+        const bool empty = child >= 0 && !statx(child, "", AT_EMPTY_PATH, STATX_MNT_ID, &sub) &&
+            (sub.stx_mask & STATX_MNT_ID) && sub.stx_mnt_id == rootMount.stx_mnt_id &&
+            listDirectoryEntriesAt(child, contents) && contents.empty();
+        if (child >= 0) close(child);
+        if (!empty) return fail("refusing to cover a nonempty container directory");
+      }
+      if (access("/sys/module/loop", F_OK) != 0)
+      {
+        std::vector<char *> load = {(char *)"modprobe", (char *)"loop", nullptr};
+        if (!runExternalCommand("load_container_loop", "modprobe", load, nullptr, &failure)) return false;
+      }
+      struct stat control = {};
+      if (stat("/dev/loop-control", &control) || !S_ISCHR(control.st_mode))
+        return fail("container pool loop control is unavailable");
+      if (files.image < 0)
+      {
+        files.image = mkostemp(files.temporary, O_CLOEXEC);
+        if (files.image < 0) return fail("could not create private pool image");
+        files.created = true;
+        if (!reserveArtifactPool(files.image, prodigyRemoteContainerPoolDefaultBytes, failure)) return false;
+        std::vector<char *> format = {(char *)"mkfs.btrfs", (char *)"-f", (char *)"-K", files.temporary, nullptr};
+        String output;
+        if (!runExternalCommand("format_container_pool", "mkfs.btrfs", format, &output, &failure) ||
+            fsync(files.image) || !verifyStorageBacking(files.image, prodigyRemoteContainerPoolDefaultBytes, &failure))
+          return fail("could not create a fully allocated Btrfs container pool");
+        if (renameat2(AT_FDCWD, files.temporary, AT_FDCWD, artifactPoolImage, RENAME_NOREPLACE))
+          return fail("refusing to overwrite a container pool");
+        files.created = false;
+        if (fsync(files.state)) return fail("could not sync private pool directory");
+      }
+      struct stat existing = {};
+      if (fstat(files.image, &existing) || !S_ISREG(existing.st_mode) || existing.st_uid ||
+          existing.st_nlink != 1 || (existing.st_mode & (S_IWGRP | S_IWOTH)) ||
+          !ProdigyBtrfs::poolTargetSupported(uint64_t(existing.st_size)) || !supportsStorageReservation(files.image))
+        return fail("unsupported retained container pool image");
+      std::vector<char *> attach = {(char *)"mount", (char *)"-t", (char *)"btrfs", (char *)"-o",
+          (char *)"loop,nosuid,nodev,nodiscard", (char *)artifactPoolImage, (char *)"/containers", nullptr};
+      if (!runExternalCommand("mount_container_pool", "mount", attach, nullptr, &failure)) return false;
+      close(files.root);
+      files.root = open("/containers", directory);
+      struct statx mounted = {};
+      if (files.root < 0 || statx(files.root, "", AT_EMPTY_PATH, STATX_MNT_ID, &mounted) ||
+          !(mounted.stx_mask & STATX_MNT_ID) || mounted.stx_mnt_id == rootMount.stx_mnt_id)
+        return fail("could not identify newly mounted container pool");
+      files.mounted = mounted.stx_mnt_id;
+    }
+    struct stat image = {};
+    if (files.root < 0 || fstat(files.image, &image)) return fail("container pool unavailable");
+    if (!checkArtifactPool(files.root, files.image, requested ? requested : uint64_t(image.st_size),
+                           true, requested != 0, failure))
+      return false;
+    files.mounted = 0;
+    return true;
+  }
+
   // The enrolled /containers owner can be a separate mount or a directory
   // on the machine's native Btrfs root. Simple mode is filesystem-wide.
   inline static uint128_t managedArtifactFilesystem = 0;
@@ -9445,7 +9655,20 @@ public:
                          ProdigyStorageOwnership::filesystemID(fd, filesystem);
     if (managed && ProdigyBtrfs::readQuotaMode(fd) == ProdigyBtrfs::QuotaMode::disabled)
       std::fprintf(stderr, "Neuron enabling filesystem-wide Btrfs simple quotas for /containers, including a shared native root\n");
-    const bool ready = managed && ProdigyBtrfs::ensureSimpleQuotaMode(fd);
+    bool ready = managed && ProdigyBtrfs::ensureSimpleQuotaMode(fd);
+    if (ready)
+    {
+      const int image = open(artifactPoolImage, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (image < 0) ready = errno == ENOENT;
+      else
+      {
+        String failure;
+        struct stat file = {};
+        ready = !fstat(image, &file) && checkArtifactPool(fd, image, uint64_t(file.st_size), false, false, failure);
+        if (!ready) std::fprintf(stderr, "Neuron container pool unavailable: %s\n", failure.c_str());
+        close(image);
+      }
+    }
     if (ready) managedArtifactFilesystem = filesystem;
     close(fd);
     return ready;
@@ -9786,6 +10009,38 @@ public:
         livePayload.st_dev == rootIdentity.st_dev && livePayload.st_ino == rootIdentity.st_ino;
   }
 
+  static bool storageMountWithoutDiscard(String& root)
+  {
+    // Retained mounts may predate nodiscard. A single asynchronous discard
+    // could invalidate an otherwise successful extent check.
+    FILE *mounts = setmntent("/proc/self/mounts", "r");
+    if (!mounts) return false;
+    struct mntent entry = {};
+    char buffer[8192];
+    unsigned matches = 0;
+    bool safe = true;
+    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer)))
+    {
+      if (strcmp(entry.mnt_dir, root.c_str()) != 0) continue;
+      ++matches;
+      safe = !strcmp(entry.mnt_type, "btrfs") && !hasmntopt(&entry, "ro") && !hasmntopt(&entry, "discard") &&
+             !strstr(entry.mnt_opts, "discard=");
+    }
+    endmntent(mounts);
+    return matches == 1 && safe;
+  }
+
+  static bool readStorageLoop(const char *path, struct stat& identity, struct loop_info64& loop, uint64_t& capacity)
+  {
+    const int loopFD = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (loopFD < 0) return false;
+    const bool attached = fstat(loopFD, &identity) == 0 && S_ISBLK(identity.st_mode) &&
+        ioctl(loopFD, LOOP_GET_STATUS64, &loop) == 0 && loop.lo_offset == 0 && loop.lo_sizelimit == 0 &&
+        !(loop.lo_flags & LO_FLAGS_READ_ONLY) && ioctl(loopFD, BLKGETSIZE64, &capacity) == 0;
+    close(loopFD);
+    return attached;
+  }
+
   // Also used when adopting a live process. Rebuild loop paths only from the
   // mounted Btrfs members and their actual backing inodes, never path guesses.
   static bool verifyMountedStorage(String& root, Vector<Container::StorageLoopDevice>& devices,
@@ -9795,23 +10050,7 @@ public:
       if (failureReport) failureReport->assign(reason);
       return false;
     };
-    // Retained mounts may predate nodiscard. A single asynchronous discard
-    // could invalidate an otherwise successful extent check.
-    FILE *mounts = setmntent("/proc/self/mounts", "r");
-    if (!mounts) return fail("could not inspect container storage mount options");
-    struct mntent entry = {};
-    char buffer[8192];
-    unsigned matches = 0;
-    bool safe = true;
-    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer)))
-    {
-      if (strcmp(entry.mnt_dir, root.c_str()) != 0) continue;
-      ++matches;
-      safe = !strcmp(entry.mnt_type, "btrfs") && !hasmntopt(&entry, "discard") &&
-             !strstr(entry.mnt_opts, "discard=");
-    }
-    endmntent(mounts);
-    if (matches != 1 || !safe) return fail("container storage requires a single Btrfs mount without discard");
+    if (!storageMountWithoutDiscard(root)) return fail("container storage requires a single Btrfs mount without discard");
 
     const int rootFD = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (rootFD < 0) return fail("could not open mounted container storage");
@@ -9823,15 +10062,11 @@ public:
     for (const auto& member : members)
     {
       const char *path = reinterpret_cast<const char *>(member.path);
-      const int loopFD = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-      if (loopFD < 0) return fail("could not open mounted storage loop");
       struct loop_info64 loop = {};
       struct stat identity = {};
-      const bool attached = fstat(loopFD, &identity) == 0 && S_ISBLK(identity.st_mode) &&
-          ioctl(loopFD, LOOP_GET_STATUS64, &loop) == 0 && loop.lo_offset == 0 && loop.lo_sizelimit == 0 &&
-          !(loop.lo_flags & LO_FLAGS_READ_ONLY);
-      close(loopFD);
-      if (!attached) return fail("could not identify the complete mounted storage loop");
+      uint64_t capacity = 0;
+      if (!readStorageLoop(path, identity, loop, capacity) || capacity < member.total_bytes)
+        return fail("could not identify the complete mounted storage loop");
 
       size_t index = 0;
       for (; index < devices.size(); ++index)
