@@ -16289,16 +16289,6 @@ public:
     return prodigyReadContainerArtifactRootIdentity(copy.c_str(), identity);
   }
 
-  static void syncContainersDirectory(void)
-  {
-    int parent = open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (parent >= 0)
-    {
-      (void)fsync(parent);
-      close(parent);
-    }
-  }
-
   static bool openContainerInPlacePool(ProdigyBundleArtifactFD& parent)
   {
     parent = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -16359,12 +16349,6 @@ public:
     identity = volume.treeid;
     if (held) *held = std::move(root);
     return true;
-  }
-
-  static void deleteContainerInPlaceJournal(uint128_t uuid)
-  {
-    String path = containerInPlaceJournalPath(uuid);
-    if (::unlink(path.c_str()) == 0) syncContainersDirectory();
   }
 
   // A retry may observe either orientation or a stage already destroyed
