@@ -6466,6 +6466,20 @@ static void testReceiveScratchRetry(TestSuite& suite)
                    recover() && !std::filesystem::exists(scratch) &&
                    std::filesystem::is_directory(filesystemPathFromString(secondScratch)),
                "receive_recovery_retires_only_abandoned_marked_scratch");
+
+  const auto retiring = filesystemPathFromString(secondScratch);
+  const auto pending = retiring / ".prodigy-private" / "create.pending";
+  suite.expect(!mkdir(pending.parent_path().c_str(), 0700) &&
+                   ContainerManager::debugWriteContainerCreatePendingMarker(secondScratch, getpid(), &failure) &&
+                   recover() && std::filesystem::exists(pending),
+               "receive_retirement_preserves_live_marker_without_workspace");
+  suite.expect(writeFileFixture(pending, recycled.c_str()) && !chmod(pending.c_str(), 0600) &&
+                   !mkdir((retiring / "candidate").c_str(), 0700) &&
+                   !recover() && std::filesystem::exists(pending),
+               "receive_retirement_refuses_candidate_without_workspace");
+  failure.clear();
+  suite.expect(!rmdir((retiring / "candidate").c_str()) && recover() && !std::filesystem::exists(retiring),
+               "receive_retirement_finishes_after_workspace_removal");
 }
 
 // A three-member, one-shard stateful predecessor on three racks, with a

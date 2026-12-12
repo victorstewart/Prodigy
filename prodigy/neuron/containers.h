@@ -12883,18 +12883,21 @@ public:
   {
     struct stat parent = {};
     if (fstat(store, &parent)) return false;
-    auto inspect = [&](int root, const char *name, ProdigyBundleArtifactFD& fd, size_t count) {
+    Vector<String> children;
+    auto inspect = [&](int root, const char *name, ProdigyBundleArtifactFD& fd) {
       fd = ProdigyStorageOwnership::openEntry(root, name, true);
       struct stat info = {};
-      Vector<String> children;
       return fd >= 0 && !fstat(fd, &info) && info.st_dev == parent.st_dev && !info.st_uid &&
-             (info.st_mode & 07777) == 0700 && listDirectoryEntriesAt(fd, children) && children.size() == count;
+             (info.st_mode & 07777) == 0700 && listDirectoryEntriesAt(fd, children);
     };
     ProdigyBundleArtifactFD scratch, workspace, metadata;
+    if (!inspect(store, entry, scratch)) return false;
+    // Retirement removes workspace after candidate and before the marker.
+    const bool retiring = !candidate && children.size() == 1 && children[0] == ".prodigy-private"_ctv;
+    if (!retiring && (children.size() != (candidate ? 3u : 2u) ||
+                      !inspect(scratch, "workspace", workspace) || !children.empty())) return false;
     struct stat marker = {};
-    return inspect(store, entry, scratch, candidate ? 3 : 2) &&
-           inspect(scratch, "workspace", workspace, 0) &&
-           inspect(scratch, ".prodigy-private", metadata, 1) &&
+    return inspect(scratch, ".prodigy-private", metadata) && children.size() == 1 &&
            !fstatat(metadata, "create.pending", &marker, AT_SYMLINK_NOFOLLOW) &&
            S_ISREG(marker.st_mode) && !marker.st_uid && marker.st_nlink == 1 &&
            marker.st_dev == parent.st_dev && (marker.st_mode & 07777) == 0600;
