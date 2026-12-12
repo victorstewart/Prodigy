@@ -4291,6 +4291,95 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+static void testContestedTopologyPlacement(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack racks[7] = {};
+  Machine hosts[7] = {};
+  for (uint32_t i = 0; i < 7; ++i)
+  {
+    racks[i].uuid = 0x1960b000 + i;
+    auto& host = hosts[i];
+    host.uuid = 0x1960b100 + i;
+    host.rack = &racks[i];
+    host.state = MachineState::healthy;
+    host.lifetime = MachineLifetime::owned;
+    host.nLogicalCores_available = 2;
+    host.memoryMB_available = 8192;
+    host.storageMB_available = 4096;
+    host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    seedPlacementInventory(host, 2048, 2048);
+    racks[i].machines.insert(&host);
+    brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
+    brain.machines.insert(&host);
+  }
+
+  // Name machines in scheduler order, independent of the rack hash order.
+  Vector<Machine *> ordered;
+  for (const auto& entry : brain.racks) ordered.push_back(*entry.second->machines.begin());
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.nLogicalCores = 1;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.nShardGroups = 2;
+  ContainerView blues[6] = {};
+  // Both groups need one of the first two hosts. A greedy choice of both
+  // for group 0 strands group 1 despite a spare on host 7.
+  constexpr uint32_t source[] = {3, 4, 5, 3, 6, 7};
+  for (uint32_t i = 0; i < 6; ++i)
+  {
+    auto& member = blues[i];
+    member.uuid = 0x1960b200 + i;
+    member.machine = ordered[source[i] - 1];
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.isStateful = true;
+    member.shardGroup = i / 3;
+    member.state = ContainerState::healthy;
+    deployment.containers.insert(&member);
+    deployment.containersByShardGroup.insert(member.shardGroup, &member);
+  }
+
+  auto target = deployment.plan.config;
+  target.nLogicalCores = 2;
+  const Vector<uint32_t> groups = {0, 0, 0, 1, 1, 1};
+  Vector<ApplicationDeployment::StatefulPlacement> selected;
+  using Fit = ApplicationDeployment::TopologyFit;
+  const auto fit = deployment.selectTopologyPlacements(target, groups, selected);
+  bytell_hash_set<Machine *> used;
+  unsigned counts[2] = {};
+  bool valid = fit == Fit::ready;
+  for (auto [machine, group] : selected)
+  {
+    if (!machine || group >= 2 || !used.insert(machine).second ||
+        deployment.machineHostsLiveShardGroupMember(machine, group)) valid = false;
+    else ++counts[group];
+  }
+  suite.expect(valid && counts[0] == 3 && counts[1] == 3 && deployment.toSchedule.empty(),
+               "topology_reassigns_shared_host_without_moving_a_live_member");
+  selected.clear();
+  ordered[6]->hardware.inventoryComplete = false;
+  suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::pending && selected.empty(),
+               "topology_missing_inventory_cannot_establish_a_shortfall");
+  ordered[6]->hardware.inventoryComplete = true;
+  ordered[6]->nLogicalCores_available = 1;
+  suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::shortfall &&
+                   deployment.containers.size() == 6 && deployment.toSchedule.empty(),
+               "topology_no_alternate_assignment_does_not_charge_a_subset");
+  for (auto& member : blues)
+  {
+    deployment.containers.erase(&member);
+    deployment.containersByShardGroup.eraseEntry(member.shardGroup, &member);
+  }
+  brain.machines.clear();
+  brain.racks.clear();
+  thisBrain = savedBrain;
+}
+
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
@@ -12780,6 +12869,7 @@ int main(void)
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
     testStatefulCombinedScalerArbitration(suite);
+    testContestedTopologyPlacement(suite);
     if (selector != nullptr)
     {
       testPartialGreenRecoveryScheduling(suite);

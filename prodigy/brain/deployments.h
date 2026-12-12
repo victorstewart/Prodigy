@@ -5011,8 +5011,7 @@ public:
     for (auto& host : hosts) capacity += std::min(host.slots, host.eligibleGroups);
     if (capacity < groups.size()) return TopologyFit::shortfall;
 
-    // Try the most constrained groups first. A contested greedy miss is
-    // not proof that a different assignment could not fit.
+    // Keep the scheduler's order for groups with equal slack.
     std::stable_sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
       return a.choices.size() - a.count < b.choices.size() - b.count;
     });
@@ -5032,8 +5031,69 @@ public:
         --host->slots;
         if (!--need.count) break;
       }
-      if (need.count) return contested ? TopologyFit::pending : TopologyFit::shortfall;
+      if (need.count && !contested) return TopologyFit::shortfall;
     }
+    if (selected.size() == groups.size()) return TopologyFit::ready;
+
+    // A full host can lend a slot if one of its tentative occupants can
+    // move. Search only the residual choices of this proposal. Never move
+    // live members, retained targets or claims.
+    bytell_hash_map<uint32_t, const Need *> byGroup;
+    bytell_hash_map<uint32_t, Vector<size_t>> placed;
+    for (const Need& need : needs) byGroup.emplace(need.group, &need);
+    for (size_t i = 0; i < selected.size(); ++i) placed[selected[i].group].push_back(i);
+
+    auto augment = [&](uint32_t group) {
+      const size_t root = selected.size();
+      bytell_hash_map<Machine *, Vector<size_t>> occupants;
+      for (size_t i = 0; i < root; ++i) occupants[selected[i].machine].push_back(i);
+      Vector<size_t> previous(root);
+      Vector<size_t> queue = {root};
+      visited.clear();
+      for (size_t head = 0; head < queue.size(); ++head)
+      {
+        const size_t from = queue[head];
+        const uint32_t moving = from == root ? group : selected[from].group;
+        for (Host *host : byGroup.at(moving)->choices)
+        {
+          Machine *machine = host->machine;
+          if (visited.contains(machine)) continue;
+          // Contract the group-to-rack step: replacing 'from' can reuse
+          // its own rack slot, or enter another rack with spare capacity.
+          uint32_t used = replicaCountForShardGroupOnRack(moving, machine->rack);
+          bool duplicate = false;
+          for (const size_t index : placed[moving])
+          {
+            if (index == from) continue;
+            Machine *other = selected[index].machine;
+            duplicate |= other == machine;
+            if (other->rack == machine->rack) ++used;
+          }
+          if (duplicate || used >= maxReplicasPerRackForShardGroup(moving, true)) continue;
+          visited.insert(machine);
+          if (host->slots)
+          {
+            // A shortest path uses at most one free rack slot per group.
+            // Any later such entry would have been reachable directly.
+            --host->slots;
+            for (size_t i = from; i != root; i = previous[i])
+              std::swap(machine, selected[i].machine);
+            placed[group].push_back(root);
+            selected.push_back({machine, group});
+            return true;
+          }
+          for (const size_t index : occupants[machine])
+          {
+            previous[index] = from;
+            queue.push_back(index);
+          }
+        }
+      }
+      return false;
+    };
+    for (const Need& need : needs)
+      for (uint32_t i = 0; i < need.count; ++i)
+        if (!augment(need.group)) return TopologyFit::shortfall;
     return TopologyFit::ready;
   }
 
