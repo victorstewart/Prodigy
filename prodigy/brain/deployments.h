@@ -5664,7 +5664,7 @@ public:
           return storageUpscale(scaler, BrainBase::metricKeyFromName(scaler.name));
         }),
         std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), [](const VerticalScaler& scaler) {
-          return BrainBase::metricKeyFromName(scaler.name) == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
+          return verticalStorageRule(scaler, BrainBase::metricKeyFromName(scaler.name));
         }));
     heldStorageRules.clear();
     statefulShardGrowthHeldSinceMs = 0;
@@ -6069,15 +6069,34 @@ public:
 
   // A limit belongs to the resource, including when the rule declaring it
   // is cooling and a different rule supplies this tick's increment.
+  uint32_t statefulVerticalMaximum(ScalingDimension resource) const
+  {
+    // Plan validation requires all explicit limits on a resource to agree.
+    for (const VerticalScaler& scaler : plan.verticalScalers)
+      if (scaler.resource == resource && scaler.maxValue) return scaler.maxValue;
+    return 0;
+  }
+
+  bool statefulVerticalAtMaximum(ScalingDimension resource) const
+  {
+    const auto maximum = statefulVerticalMaximum(resource);
+    if (!maximum) return false;
+    const auto& live = plan.config;
+    switch (resource)
+    {
+      case ScalingDimension::cpu: return live.nLogicalCores >= maximum;
+      case ScalingDimension::memory: return live.memoryMB >= maximum;
+      case ScalingDimension::storage: return live.storageMB >= maximum;
+      default: return false;
+    }
+  }
+
   uint32_t statefulVerticalTarget(ScalingDimension resource, uint32_t current,
                                   uint32_t growth, uint32_t deferred) const
   {
     if (!growth && deferred <= current) return current;
-    uint32_t ceiling = UINT32_MAX;
-    for (const VerticalScaler& scaler : plan.verticalScalers)
-      if (scaler.resource == resource && scaler.maxValue)
-        ceiling = std::min(ceiling, scaler.maxValue);
-
+    const uint32_t maximum = statefulVerticalMaximum(resource);
+    const uint32_t ceiling = maximum ? maximum : UINT32_MAX;
     // A pending request is an absolute target, not another increment.
     const uint64_t requested = std::max<uint64_t>(uint64_t(current) + growth, deferred);
     return std::max(current, uint32_t(std::min<uint64_t>(requested, ceiling)));
@@ -7078,6 +7097,12 @@ private:
            key == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
   }
 
+  static bool verticalStorageRule(const VerticalScaler& scaler, uint64_t metric)
+  {
+    return scaler.direction == Scaler::Direction::upscale &&
+           (scaler.resource == ScalingDimension::storage || metric == ProdigyMetrics::runtimeContainerStorageUtilPctKey());
+  }
+
   bool prioritizesStorage(bool hasStorageUpscale, bool sharesStorageSignal) const
   {
     return plan.isStateful && !plan.verticalScalers.empty() && hasStorageUpscale && !sharesStorageSignal &&
@@ -7254,7 +7279,7 @@ private:
         if constexpr (std::is_same_v<T, HorizontalScaler>)
           hasStorageUpscale |= storageUpscale(scaler, metricKey);
         else
-          sharesStorageSignal |= metricKey == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
+          sharesStorageSignal |= verticalStorageRule(scaler, metricKey);
         const int64_t lookbackMs = int64_t(scaler.lookbackSeconds) * 1000;
         if (lookbackMs <= 0)
         {
@@ -7535,10 +7560,9 @@ private:
     if (combinesStatefulScalers && (deployingNewShardGroup || thisBrain->shardHandoffPending(plan.config.deploymentID()))) co_return;
 
     bool verticalOwnsTick = false;
-    bool storageRequested = false;
-    bool storageShortfall = false;
+    bool shardRequested = false;
+    bool shardShortfall = false;
     bool sharedCPUFallback = false;
-    uint64_t refusedVerticalResources = 0;
     bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
 
     auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
@@ -7569,24 +7593,38 @@ private:
           {
             const uint64_t metric = thisBrain->metricKeyFromName(scaler.name);
             const auto fired = firedVerticalResourcesByMetric.find(metric);
-            const bool canEscalate = fired != firedVerticalResourcesByMetric.end() &&
-                ((fired->second & refusedVerticalResources) ||
-                 (sharedCPUFallback && (fired->second & ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu))));
-            // A resize observation can shift only the vertical clock. Do not
-            // start a fresh horizontal interval while its prerequisite is
-            // unavailable. One eligible fire suffices even if a second
-            // rule for this metric is cooling.
+            const uint64_t resources = fired == firedVerticalResourcesByMetric.end() ? 0 : fired->second;
+            // Only a matching fresh fire on an already saturated resource
+            // can promote a paired rule. Other dimensions need not be full.
+            bool paired = false;
             bool waiting = false;
+            allowUpscale = false;
             for (size_t j = 0; j < plan.verticalScalers.size(); ++j)
             {
-              if (thisBrain->metricKeyFromName(plan.verticalScalers[j].name) != metric) continue;
-              if (canEscalate && !verticalOwnsTick) break;
-              allowUpscale = false;
-              waiting = verticalOwnsTick || j >= lastVerticalScalerEvaluationsMs.size() ||
-                        lastVerticalScalerEvaluationsMs[j] != queryTimeMs;
-              if (waiting) break;
+              const auto& rule = plan.verticalScalers[j];
+              if (rule.direction != Scaler::Direction::upscale || thisBrain->metricKeyFromName(rule.name) != metric) continue;
+              paired = true;
+              if (ProdigyMetrics::maskHasScalingDimension(resources, rule.resource) &&
+                  (statefulVerticalAtMaximum(rule.resource) || (sharedCPUFallback && rule.resource == ScalingDimension::cpu)))
+              {
+                allowUpscale = true;
+                break;
+              }
+              waiting |= j >= lastVerticalScalerEvaluationsMs.size() || lastVerticalScalerEvaluationsMs[j] != queryTimeMs;
             }
-            if (waiting) continue;
+            if (!allowUpscale && waiting) continue;
+            if (!paired)
+            {
+              // A built-in utilization signal may name a resource whose
+              // vertical rule listens to a different metric. Custom unpaired
+              // signals have no implied resource.
+              ScalingDimension resource;
+              allowUpscale = !prodigyScalingDimensionForMetricName(scaler.name, resource) ||
+                  !prodigyIsNeuronCollectableScalingDimension(resource) ||
+                  std::none_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), [&](const VerticalScaler& rule) {
+                    return rule.direction == Scaler::Direction::upscale && rule.resource == resource;
+                  }) || statefulVerticalAtMaximum(resource);
+            }
           }
         }
 
@@ -7654,11 +7692,12 @@ private:
       bool surgeUp = false;
       bool surgeDown = false;
 
-      const bool downscaleCooling = reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs, lastShardGrowthObservationMs, storageOnly,
+      const auto effectiveMs = combinesStatefulScalers && !storageOnly
+          ? std::max(verticalLastEffectiveResizeMs, lastShardGrowthObservationMs) : lastShardGrowthObservationMs;
+      const bool downscaleCooling = reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs, effectiveMs, storageOnly,
           [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
         if (scaleUp)
         {
-          if (combinesStatefulScalers && verticalOwnsTick) return;
           switch (scaler.lifetime)
           {
             case ApplicationLifetime::base:
@@ -7697,14 +7736,10 @@ private:
 
       if (plan.isStateful)
       {
-        if (storageOnly)
+        if (storageOnly && !baseUp)
         {
-          if (!baseUp)
-          {
-            if (heldStorageRules.empty()) statefulShardGrowthHeldSinceMs = 0;
-            return;
-          }
-          storageRequested = true;
+          if (heldStorageRules.empty()) statefulShardGrowthHeldSinceMs = 0;
+          return;
         }
         baseDown = false;
         // A neverShard store never adds a shard group; it scales vertically.
@@ -7746,6 +7781,7 @@ private:
           // A stateful base step is one whole shard group, admitted and spun
           // here; nTargetBase follows nShardGroups and is never stepped on
           // its own.
+          shardRequested = true;
           String heldReason;
           if (!statefulShardGroupGrowthReady(&heldReason))
           {
@@ -7758,14 +7794,14 @@ private:
           bool shortfall = false;
           if (!admitNextStatefulShardGroup(&shortfall))
           {
-            storageShortfall = storageOnly && shortfall;
+            shardShortfall = shortfall;
             heldReason.assign(shortfall ? "insufficient capacity for a complete shard group"
                                         : "shard group admission pending");
             holdStatefulShardGroupGrowth(heldReason, queryTimeMs);
             return;
           }
 
-          if (storageOnly && statefulDeferredScaleIntentPending()) deferredTopologyNeedsFreshPressure = true;
+          if (statefulDeferredScaleIntentPending()) deferredTopologyNeedsFreshPressure = true;
           heldStorageRules.clear();
           statefulShardGrowthHeldSinceMs = 0;
 
@@ -7821,21 +7857,18 @@ private:
     };
 
     // Independent storage pressure can add a group before a simultaneous
-    // resize. A shared signal still needs a current vertical refusal.
+    // resize. A shared signal is evaluated with its vertical rule below.
     if (prioritizeStorage && !verticalOwnsTick)
     {
       applyHorizontalScalers(true);
-      if (storageRequested && !storageShortfall) co_return;
+      if (shardRequested && !shardShortfall) co_return;
       // A cooling hold supplies no capacity evidence. Recheck the group
       // without admitting it or consuming either rule's interval.
-      if (!storageRequested && !heldStorageRules.empty() &&
+      if (!shardRequested && !heldStorageRules.empty() &&
           ((requiresShardHandoff() && !thisBrain->canBeginShardHandoff(this)) ||
-           canFundNextStatefulShardGroup(storageShortfall) || !storageShortfall)) co_return;
+           canFundNextStatefulShardGroup(shardShortfall) || !shardShortfall)) co_return;
     }
 
-    // A deferred target owns competing latency decisions, but has no
-    // running cohort that could conflict with independent storage growth.
-    verticalOwnsTick |= combinesStatefulScalers && statefulDeferredScaleIntentPending();
     if (evaluateVertical && verticalResizeUnobservedMembers.empty())
     {
       int64_t cpuDiff = 0;
@@ -7876,9 +7909,18 @@ private:
       {
         // Shared CPU is a placement budget. A matching shard rule can
         // respond to this fire without inventing a capacity refusal.
-        sharedCPUFallback = cpuDiff > 0;
+        sharedCPUFallback = cpuDiff > 0 && !memoryDiff && !storageDiff;
         cpuDiff = 0;
       }
+
+      // Decide from settled grants, before a competing resize can consume
+      // this tick. Only a proven group shortfall leaves room for that resize.
+      if (combinesStatefulScalers && !verticalOwnsTick && !shardRequested && heldStorageRules.empty())
+      {
+        applyHorizontalScalers(false);
+        if (shardRequested && !shardShortfall) co_return;
+      }
+      verticalOwnsTick |= combinesStatefulScalers && statefulDeferredScaleIntentPending();
 
       const auto& live = plan.config;
       uint32_t nextCores = live.nLogicalCores;
@@ -7952,9 +7994,6 @@ private:
 
         if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(plan.isStateful, oldCores, nextCores))
         {
-          // Topology owns this tick. A missing cohort never gives the
-          // horizontal scaler a refusal for the same signal.
-          verticalOwnsTick = true;
           if (nextCores > UINT16_MAX) co_return;
           if (cpuDiff > 0) deferredTopologyNeedsFreshPressure = false;
           if (deployingNewShardGroup)
@@ -8029,12 +8068,6 @@ private:
             const bool memoryFits = requiredMemoryMB <= machine->memoryMB_available;
             const bool storageFits = requiredStorageMB <= machine->storageMB_available &&
                                     machine->storageGrowthFits(plan.config, nextConfig, count);
-            if (!coresFit && (requiredCores > 0 || requiredSharedCPUMillis > 0))
-              refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
-            if (!memoryFits && requiredMemoryMB > 0)
-              refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
-            if (!storageFits && requiredStorageMB > 0)
-              refusedVerticalResources |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
             if (!coresFit || !memoryFits || !storageFits)
             {
               // A single spare can relieve one constrained host. If the host
@@ -8072,13 +8105,7 @@ private:
                 }
               }
             }
-            if (destination)
-            {
-              if (thisBrain->prepareMemberRelocation(this, source, destination, nextConfig)) co_return;
-              // A spare fits the entire target. Failure to prepare its
-              // authority cannot turn a local shortage into exhaustion.
-              refusedVerticalResources = 0;
-            }
+            if (destination && thisBrain->prepareMemberRelocation(this, source, destination, nextConfig)) co_return;
           }
 
           bool authorityPending = false;
@@ -8088,7 +8115,6 @@ private:
             const auto admission = thisBrain->prepareStatefulServingResourceAdjustment(this, nextConfig);
             authorityPending = admission == BrainBase::StatefulServingResourceAdjustmentAdmission::pending;
             authorityRejected = admission == BrainBase::StatefulServingResourceAdjustmentAdmission::rejected;
-            verticalOwnsTick |= authorityPending;
             if (authorityPending || authorityRejected)
             {
               // The exact desired plans are either retained by the existing
@@ -8105,7 +8131,6 @@ private:
 
           if (hasHeadroom)
           {
-            verticalOwnsTick = true;
             for (const auto& [machine, count] : containersPerMachine)
             {
               if (machine == nullptr || count == 0)
@@ -8202,11 +8227,8 @@ private:
       {
         rollForward(); // there's a new deployment version waiting to be deployed
       }
-      // Another requested step keeps priority unless capacity was
-      // actually exhausted. Pending or rejected authority cannot qualify.
-      if ((memoryDiff > 0 || storageDiff > 0) && !refusedVerticalResources) sharedCPUFallback = false;
     }
-    if (hasHorizontalScalers && !storageRequested) applyHorizontalScalers(false);
+    if (hasHorizontalScalers && !combinesStatefulScalers) applyHorizontalScalers(false);
   }
 
 public:

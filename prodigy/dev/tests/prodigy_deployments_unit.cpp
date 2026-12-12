@@ -3997,7 +3997,7 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
 // waits until no prior group is still taking over its shard and every member
 // of every existing group is healthy; repeated fires on the same pressure keep
 // exactly one step pending, and that step is admitted once the wait clears.
-static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite)
+static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite, bool cappedSecondGroup = false)
 {
     ScopedFreshRing ring;
     TestBrain brain;
@@ -4084,10 +4084,34 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
     deployment.dispatchTimeout(&handoffPacket);
     const bool notOnHandoff = deployment.nShardGroups == 2 && !deployment.deployingNewShardGroup;
+    if (cappedSecondGroup)
+    {
+      // Fresh pressure on the two-group deployment. CPU has no step left
+      // while the same signal also requests an uncapped memory increase.
+      VerticalScaler rule = {};
+      rule.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+      rule.percentile = scaler.percentile;
+      rule.lookbackSeconds = scaler.lookbackSeconds;
+      rule.threshold = scaler.threshold;
+      rule.minEvaluationIntervalSeconds = scaler.minEvaluationIntervalSeconds;
+      rule.resource = ScalingDimension::cpu;
+      rule.increment = 1;
+      rule.maxValue = deployment.plan.config.nLogicalCores;
+      deployment.plan.verticalScalers.push_back(rule);
+      rule.resource = ScalingDimension::memory;
+      rule.maxValue = 0;
+      rule.increment = 128;
+      deployment.plan.verticalScalers.push_back(rule);
+      brain.metrics.record(deployment.plan.config.deploymentID(), existing[0].uuid,
+                           ProdigyMetrics::runtimeContainerCpuUtilPctKey(), tickMs + 1000, .95);
+    }
     ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(notOnHandoff && deployment.nShardGroups == 3 && deployment.nTargetBase == 9 && deployment.deployingNewShardGroup &&
                      deployment.statefulShardGrowthHeldSinceMs == 0,
                  "stateful_horizontal_autoscale_admits_the_next_group_on_the_tick_after_the_handoff");
+    if (cappedSecondGroup)
+      suite.expect(!brain.servingResourceCalls && deployment.plan.config.memoryMB == 512,
+                   "combined_saturated_cpu_preempts_competing_memory_step_after_second_group");
 
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
     Vector<ContainerView *> created;
@@ -4419,7 +4443,7 @@ static void testStatefulVerticalLimits(TestSuite& suite)
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
-  enum class HorizontalSignal { latency, lowStorage, highStorage, shortfall, noAuthority, unknownInventory };
+  enum class HorizontalSignal { latency, cpu, lowStorage, highStorage, shortfall, noAuthority, unknownInventory };
   enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered, afterGrowth, displaced };
   struct Scenario {
     const char *name;
@@ -4438,8 +4462,19 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     bool spare = false;
     uint32_t sharedMillisAvailable = 0;
     uint32_t maximum = 0;
+    bool competingCPU = false;
   };
   const Scenario scenarios[] = {
+    {"combined_saturated_memory_preempts_competing_cpu", HorizontalSignal::latency, 14, ScalingDimension::memory,
+     128, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::none, false, 0, 512, true},
+    {"combined_vertical_threshold_not_met_even_at_limit", HorizontalSignal::latency, 14, ScalingDimension::memory,
+     128, Admission::ready, 1, 512, 0, 0, 20000., false, FreshnessCheck::none, false, 0, 512},
+    {"combined_horizontal_cpu_without_vertical_cpu_can_grow", HorizontalSignal::cpu, 14, ScalingDimension::memory,
+     128, Admission::ready, 2, 512, 0, 0},
+    {"combined_horizontal_cpu_cannot_bypass_cpu_headroom", HorizontalSignal::cpu, 2, ScalingDimension::cpu,
+     1, Admission::ready, 1, 512, 0, 0, 5000., false, FreshnessCheck::none, false, 0, 4},
+    {"combined_horizontal_cpu_at_limit_with_different_trigger", HorizontalSignal::cpu, 2, ScalingDimension::cpu,
+     1, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::none, false, 0, 2},
     {"combined_cpu_partial_final_step", HorizontalSignal::lowStorage, 14, ScalingDimension::cpu, 4,
      Admission::ready, 1, 512, 3, 0, 5000., false, FreshnessCheck::none, false, 0, 3},
     {"combined_memory_composes_without_wrap_before_partial_final_step", HorizontalSignal::lowStorage, 14,
@@ -4463,11 +4498,11 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     {"combined_missing_authority_is_not_a_shortfall", HorizontalSignal::noAuthority, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
     {"combined_cpu_topology_defers_below_storage_threshold", HorizontalSignal::lowStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0, 5000., true},
     {"combined_topology_deferral_is_not_same_metric_refusal", HorizontalSignal::latency, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
-    {"combined_shared_metric_waits_for_current_refusal", HorizontalSignal::latency, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staggered},
+    {"combined_step_reaching_limit_does_not_also_shard", HorizontalSignal::latency, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staggered},
     {"combined_pending_authority_is_not_same_metric_refusal", HorizontalSignal::latency, 14, ScalingDimension::memory, 128, Admission::pending, 1, 512, 0, 1},
     {"combined_memory_resize_below_storage_threshold", HorizontalSignal::lowStorage, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staleHistogram},
     {"combined_relocation_preparation_failure_is_not_exhaustion", HorizontalSignal::latency, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0, 5000., false, FreshnessCheck::none, true},
-    {"combined_confirmed_capacity_refusal_allows_same_metric_growth", HorizontalSignal::latency, 14, ScalingDimension::memory, 9000, Admission::ready, 2, 512, 0, 0},
+    {"combined_capacity_refusal_without_ceiling_cannot_authorize_sharding", HorizontalSignal::latency, 14, ScalingDimension::memory, 9000, Admission::ready, 1, 512, 0, 0},
     {"combined_same_metric_growth_requires_a_fired_vertical_step", HorizontalSignal::latency, 14, ScalingDimension::memory, 9000, Admission::ready, 1, 512, 0, 0, 20000.},
     {"combined_truth_memory_fixture_admits_first_high_reading", HorizontalSignal::lowStorage, 2, ScalingDimension::memory, 256, Admission::ready, 1, 768, 0, 1, 80., false, FreshnessCheck::freshMemoryHigh},
     {"combined_pulse_memory_fixture_admits_first_high_reading", HorizontalSignal::lowStorage, 2, ScalingDimension::memory, 256, Admission::ready, 1, 768, 0, 1, 80., false, FreshnessCheck::freshMemoryLow},
@@ -4567,20 +4602,20 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       spare.nStorageMB = 4096;
       brain.brainConfig.configBySlug.insert_or_assign(spare.slug, spare);
       if (scenario.spare) brain.relocationSpare = &machines[3];
-      // The staggered row must fit a 640 MiB member of the next group,
-      // but cannot relocate one at the next 768 MiB vertical target.
+      // The fourth rack can fit one 640 MiB member after the resize.
       if (staggered) machines[3].memoryMB_available = 640;
     }
 
     HorizontalScaler horizontal = {};
-    const bool storageMetric = scenario.horizontalSignal != HorizontalSignal::latency;
-    horizontal.name.assign(storageMetric ? ProdigyMetrics::runtimeContainerStorageUtilPctName
-                                        : ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+    const bool latencyMetricRule = scenario.horizontalSignal == HorizontalSignal::latency;
+    horizontal.name.assign(latencyMetricRule ? ProdigyMetrics::runtimeIngressQueueWaitCompositeName :
+                           scenario.horizontalSignal == HorizontalSignal::cpu ? ProdigyMetrics::runtimeContainerCpuUtilPctName :
+                           ProdigyMetrics::runtimeContainerStorageUtilPctName);
     horizontal.percentile = 95.;
     const bool displaced = scenario.freshnessCheck == FreshnessCheck::displaced;
     const bool afterGrowth = displaced || scenario.freshnessCheck == FreshnessCheck::afterGrowth;
     horizontal.lookbackSeconds = afterGrowth ? 300 : 60;
-    horizontal.threshold = storageMetric ? .5 : 5000.;
+    horizontal.threshold = latencyMetricRule ? 5000. : .5;
     horizontal.direction = Scaler::Direction::upscale;
     horizontal.lifetime = ApplicationLifetime::base;
     deployment.plan.horizontalScalers.push_back(horizontal);
@@ -4612,22 +4647,26 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       extra.increment = 1;
       deployment.plan.verticalScalers.push_back(extra);
     }
-    if (scenario.sharedMillisAvailable && vertical.resource == ScalingDimension::memory)
+    if (scenario.competingCPU || (scenario.sharedMillisAvailable && vertical.resource == ScalingDimension::memory))
     {
       VerticalScaler cpu = vertical;
       cpu.resource = ScalingDimension::cpu;
+      cpu.maxValue = 0;
       cpu.increment = 1;
       deployment.plan.verticalScalers.push_back(cpu);
     }
     if (scenario.freshnessCheck == FreshnessCheck::staggered)
     {
-      // A second rule on this signal has a different lookback and is still
-      // cooling when the memory step first encounters a real refusal.
+      // The slower rule owns the ceiling. It will still be cooling when
+      // the first rule next fires on the new grant.
       VerticalScaler slower = vertical;
-      slower.resource = ScalingDimension::storage;
+      slower.maxValue = 640;
       slower.lookbackSeconds = 60;
       slower.minEvaluationIntervalSeconds = 240;
       slower.threshold = 20000.;
+      deployment.plan.verticalScalers.push_back(slower);
+      slower.resource = ScalingDimension::storage;
+      slower.maxValue = 0;
       deployment.plan.verticalScalers.push_back(slower);
     }
 
@@ -4657,6 +4696,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                    "g5_empty_window_does_not_consider_a_rule");
     }
     brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, now, 100.);
+    if (scenario.horizontalSignal == HorizontalSignal::cpu)
+      brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), now, .95);
     const bool lowStorage = scenario.horizontalSignal == HorizontalSignal::lowStorage;
     brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now, lowStorage ? .1 : .95);
 
@@ -4763,7 +4804,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     else if (scenario.freshnessCheck == FreshnessCheck::staggered)
     {
       // Dispatch and last observation are ten seconds apart. At 120s only
-      // horizontal is due. At 130s the next memory step cannot fit.
+      // horizontal is due. At 130s the memory fire sees the settled cap.
       for (auto& member : members)
         deployment.observeVerticalResize(&member, 2, deployment.plan.config.totalMemoryMB(),
                                          deployment.plan.config.totalStorageMB(), now + 10'000);
@@ -4778,7 +4819,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       highAt(now + 130'000);
       suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
                        deployment.plan.config.memoryMB == 640 && brain.servingResourceCalls == 1,
-                   "combined_first_eligible_refusal_can_grow_after_staggered_observation");
+                   "combined_fresh_fire_uses_limit_declared_by_cooling_rule");
     }
     else if (checkFreshness)
     {
@@ -12926,6 +12967,7 @@ int main(void)
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
     testStatefulVerticalLimits(suite);
+    testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite, true);
     testStatefulCombinedScalerArbitration(suite);
     testContestedTopologyPlacement(suite);
     if (selector != nullptr)
