@@ -487,6 +487,11 @@ then
    exit 1
 fi
 
+reports_upgrade_pool()
+{
+   rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved upgrade pool sizeMB=8192 mountPath=/containers ' "$1"
+}
+
 if [[ "${is_handoff}" == 1 || "${storage_devices}" == 2 && "${test_mode}" != resize ]]
 then
    # Use the same healthy/runtime-ready report predicates as the netns harness.
@@ -499,7 +504,7 @@ then
       then
          healthy_count="$(rg -c '^[[:space:]]*Machine: state=healthy ' "${cluster_report_log}" || true)"
          ready_count="$(rg -c '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "${cluster_report_log}" || true)"
-         if [[ "$managed_pool" == 1 ]] && ! rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved upgrade pool sizeMB=8192 mountPath=/containers ' "$cluster_report_log"
+         if [[ "$managed_pool" == 1 ]] && ! reports_upgrade_pool "$cluster_report_log"
          then
             sleep 0.5
             continue
@@ -862,7 +867,7 @@ for pid in children:
 
 # Query the mounted Btrfs quota tree directly. A machine's own level-zero
 # qgroup does not imply a limit on the nested writable artifact subvolume.
-def check_quota(path, owner, size):
+def check_quota(path, owner, size, parent_inode=None):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         assert os.fstat(fd).st_ino == 256, f'{owner} is not a subvolume root'
@@ -902,24 +907,27 @@ def check_quota(path, owner, size):
         parent = item(tree, 246, 0, (1 << 64) - 1) is not None
         print(f'STORAGE_QUOTA owner={owner} active_simple=1 writable=1 limit_bytes={limit} '
               f'parent_qgroup={int(parent)}', file=sys.stderr)
-        if owner in ('pool', 'scratch'):
+        if owner in ('pool', 'scratch', 'images'):
             assert flags == 1
             epoch, = struct.unpack_from('<Q', state, 32)
             assert epoch
             info = os.fstat(fd)
             assert info.st_uid == 0 and not info.st_mode & 0o022
-            if owner == 'pool':
-                return mount_id(fd), epoch
-            assert stat.S_IMODE(info.st_mode) == 0o700 and not os.listdir(fd)
-            sub = fcntl.ioctl(fd, 0x81F8943C, bytes(504))  # BTRFS_IOC_GET_SUBVOL_INFO
-            ident, name, parent, directory = struct.unpack_from('=Q256sQQ', sub)
-            assert tree == ident == 256 and parent == 5 and directory == 256
-            assert name.rstrip(b'\0') == b'.prodigy-receive'
-            creation, = struct.unpack_from('=Q', sub, 352)
-            assert creation > epoch
             _, used, _, exclusive, _ = struct.unpack_from('<5Q', item(0, 242, tree, tree))
             assert 0 < used <= size and exclusive == used
-            return mount_id(fd), epoch, creation, used, exclusive
+            if owner == 'pool':
+                return mount_id(fd), epoch, used, info.st_dev
+            assert stat.S_IMODE(info.st_mode) == 0o700
+            sub = fcntl.ioctl(fd, 0x81F8943C, bytes(504))  # BTRFS_IOC_GET_SUBVOL_INFO
+            ident, name, parent, directory = struct.unpack_from('=Q256sQQ', sub)
+            assert tree == ident == (256 if owner == 'scratch' else 257)
+            assert parent == 5 and directory == parent_inode
+            assert name.rstrip(b'\0') == path.name.encode()
+            if owner == 'scratch':
+                assert not os.listdir(fd)
+            creation, = struct.unpack_from('=Q', sub, 352)
+            assert creation > epoch
+            return mount_id(fd), epoch, creation, used
         return tree
     finally:
         os.close(fd)
@@ -930,11 +938,23 @@ def mount_id(fd):
     return int(mount)
 
 def check_pool(machine):
-    mount, epoch = check_quota(machine, 'pool', 6144 << 20)
-    child_mount, child_epoch, created, used, exclusive = check_quota(
-        machine / '.prodigy-receive', 'scratch', 2048 << 20)
-    assert mount == child_mount and epoch == child_epoch
-    return [mount, epoch, created, used, exclusive]
+    mount, epoch, admin, root_dev = check_quota(machine, 'pool', 1 << 30)
+    child_mount, child_epoch, created, scratch = check_quota(
+        machine / '.prodigy-receive', 'scratch', 2 << 30, 256)
+    store = machine / 'store'
+    fd = os.open(store, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        directory = os.fstat(fd)
+        assert directory.st_uid == 0 and not directory.st_mode & 0o022
+        assert directory.st_dev == root_dev and mount_id(fd) == mount
+        image_mount, image_epoch, images_created, images = check_quota(
+            store / 'images', 'images', 5 << 30, directory.st_ino)
+    finally:
+        os.close(fd)
+    assert mount == child_mount == image_mount and epoch == child_epoch == image_epoch
+    assert images_created > created
+    return dict(mount=mount, epoch=epoch, created=created, images_created=images_created,
+                admin=admin, scratch=scratch, images=images)
 
 # Linux FIEMAP distinguishes preallocated extents from holes, delayed
 # allocation and shared blocks. Inspect the live files after Btrfs formatting.
@@ -968,16 +988,20 @@ if managed:
     baseline = pathlib.Path(sys.argv[8])
     sample = check_pool(machine)
     fs = os.statvfs(machine)
-    print(f'STORAGE_RECEIVE phase={sys.argv[7]} treeid=256 epoch={sample[1]} created={sample[2]} '
-          f'rfer_bytes={sample[3]} excl_bytes={sample[4]} raw_bytes={fs.f_blocks * fs.f_frsize} '
-          f'available_bytes={fs.f_bavail * fs.f_frsize}', file=sys.stderr)
+    print(f"STORAGE_RECEIVE phase={sys.argv[7]} treeid=256 epoch={sample['epoch']} created={sample['created']} "
+          f"rfer_bytes={sample['scratch']} excl_bytes={sample['scratch']} raw_bytes={fs.f_blocks * fs.f_frsize} "
+          f"available_bytes={fs.f_bavail * fs.f_frsize}", file=sys.stderr)
+    print(f"STORAGE_IMAGES phase={sys.argv[7]} treeid=257 created={sample['images_created']} "
+          f"image_bytes={sample['images']} admin_bytes={sample['admin']}", file=sys.stderr)
     assert fs.f_blocks * fs.f_frsize == 16 << 30
     if sys.argv[7] == 'before':
         assert not matches, 'unexpected application before deployment'
         with baseline.open('x') as out:
             json.dump(sample, out)
         sys.exit(0)
-    assert json.loads(baseline.read_text()) == sample, 'receive scratch owner or usage changed'
+    before = json.loads(baseline.read_text())
+    for field in ('mount', 'epoch', 'created', 'images_created', 'scratch'):
+        assert before[field] == sample[field], f'pool owner or scratch usage changed: {field}'
     image = brain / 'root/var/lib/prodigy/containers.btrfs.loop'
     backed = reserved_bytes(image, 16 << 30)
     print(f'STORAGE_POOL_BACKED treeid=5 active_simple=1 reserved_bytes={backed}', file=sys.stderr)
@@ -1211,7 +1235,7 @@ check_unassigned()
    if [[ "$measured_refusal" == 1 ]]
    then
       rg -q '^[[:space:]]*nApplications: 0$' "$tmpdir/unplaced-cluster.log"
-      rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved upgrade pool sizeMB=8192 mountPath=/containers ' "$tmpdir/unplaced-cluster.log"
+      reports_upgrade_pool "$tmpdir/unplaced-cluster.log"
    fi
 }
 
