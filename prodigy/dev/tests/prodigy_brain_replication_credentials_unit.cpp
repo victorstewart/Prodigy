@@ -49069,6 +49069,7 @@ int main(void)
   {
     TestSuite suite;
     testConfirmedShardController(suite);
+    testConfirmedShardController(suite, true);
     std::fprintf(stderr, "confirmed_shard_controller passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -49083,6 +49084,7 @@ int main(void)
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
     testConfirmedShardController(suite);
+    testConfirmedShardController(suite, true);
     testStatefulServingResourceAdjustment(suite);
     // Nametag's stores take the same generic vertical path as any other.
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);

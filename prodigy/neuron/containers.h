@@ -1403,6 +1403,7 @@ public:
   // An opt-in and a pending command belong to this control stream only.
   uint64_t shardHandoffIOGeneration = 0;
   pid_t shardHandoffPid = -1;
+  uint64_t shardHandoffVersion = 0;
   struct ShardCommand {
     uint64_t brainGeneration = 0;
     StatefulShardHandoffFrame frame;
@@ -1414,8 +1415,9 @@ public:
   }
   void recordShardHandoffSupport(uint64_t version)
   {
-    if (!shardHandoffOptedIn() || version != 1) shardCommands.clear();
-    shardHandoffPid = version == 1 ? pid : -1;
+    if (!shardHandoffOptedIn() || version != shardHandoffVersion) shardCommands.clear();
+    shardHandoffVersion = version;
+    shardHandoffPid = version == 1 || version == prodigyStatefulShardHandoffVersion ? pid : -1;
     shardHandoffIOGeneration = ioGeneration;
   }
   pid_t statefulRetirementIncarnationPid = -1;

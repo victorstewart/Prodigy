@@ -18,9 +18,20 @@ struct ProdigyShardTransfer {
   bool operator==(const ProdigyShardTransfer&) const = default;
 };
 
+// One freshly seeded recipient may replace an excluded member while every
+// client is still drained. Frozen members keep their original slot order.
+struct ProdigyShardSuccessor {
+  uint64_t previousGeneration = 0, retirementSequence = 0, retirementGeneration = 0;
+  uint128_t previousMember = 0;
+  ProdigyShardParticipant replacement;
+  uint128_t seedDonor = 0, seedOperation = 0, seedCut = 0;
+  uint64_t seedGeneration = 0;
+  bool operator==(const ProdigyShardSuccessor&) const = default;
+};
+
 struct ProdigyShardHandoff {
   using Phase = StatefulShardHandoffPhase;
-  enum class Step { preparing, copy, drainClients, drainWriters, ready, activateMembers,
+  enum class Step { preparing, copy, drainClients, drainWriters, ready, reprove, activateMembers,
                     activateClients, retire, complete, restoreMembers, restoreClients, restoreTargets, aborted };
   enum Receipt : uint8_t { sourceCopied = 1, targetCopied = 2, drained = 4, installed = 8,
                            sourceActive = 16, targetActive = 32, retired = 64 };
@@ -33,6 +44,29 @@ struct ProdigyShardHandoff {
   Vector<ProdigyShardParticipant> members, clients;
   Vector<ProdigyShardTransfer> transfers;
   Vector<uint8_t> clientReceipts;
+  ProdigyShardSuccessor successor;
+  uint64_t tail = 0;
+  std::array<uint8_t, 32> tailSHA256 = {};
+
+  bool replacing() const { return successor.previousMember != 0; }
+
+  const ProdigyShardParticipant& participant(size_t index) const
+  {
+    const auto& original = members[index];
+    return replacing() && original.uuid == successor.previousMember ? successor.replacement : original;
+  }
+
+  bool matchesRoster(Vector<ProdigyShardParticipant> observed) const
+  {
+    if (!replacing()) return observed == members;
+    if (observed.size() != members.size() || observed.size() < replicas) return false;
+    auto it = std::find(observed.begin(), observed.end(), successor.replacement);
+    if (it == observed.end() || size_t(it - observed.begin()) / replicas != groups - 1) return false;
+    for (const auto& original : members)
+      if (original.uuid == successor.previousMember) *it = original;
+    std::sort(observed.end() - replicas, observed.end(), [](auto& a, auto& b) { return a.uuid < b.uuid; });
+    return observed == members;
+  }
 
   bool operator==(const ProdigyShardHandoff&) const = default;
 
@@ -51,10 +85,17 @@ struct ProdigyShardHandoff {
       if (!subscribers(2)) return Step::restoreClients;
       return all(targetActive) ? Step::aborted : Step::restoreTargets;
     }
-    if (!all(sourceCopied | targetCopied)) return Step::copy;
-    if (!subscribers(1)) return Step::drainClients;
-    if (!all(drained)) return Step::drainWriters;
-    if (!all(installed)) return Step::ready;
+    if (replacing())
+    {
+      if (!all(sourceCopied | targetCopied)) return Step::reprove;
+    }
+    else
+    {
+      if (!all(sourceCopied | targetCopied)) return Step::copy;
+      if (!subscribers(1)) return Step::drainClients;
+      if (!all(drained)) return Step::drainWriters;
+      if (!all(installed)) return Step::ready;
+    }
     // Publishing the last installation commits the new map. An activation
     // can be in flight even when no receipt for it has arrived yet.
     if (!all(sourceActive | targetActive)) return Step::activateMembers;
@@ -70,7 +111,7 @@ struct ProdigyShardHandoff {
     for (size_t i = row; i < row + replicas; ++i)
     {
       const auto& t = transfers[i];
-      if ((t.receipts & drained) && (t.frontier != frontier || t.digest != digest)) return false;
+      if ((replacing() || (t.receipts & drained)) && (t.frontier != frontier || t.digest != digest)) return false;
     }
     return true;
   }
@@ -82,7 +123,9 @@ struct ProdigyShardHandoff {
         !transition || generation < 2 || revision < generation || revision > authorityGeneration ||
         groups < 2 || groups > maxStatefulShardGroups || clients.size() > maxClients ||
         clientReceipts.size() != clients.size()) return false;
-    if (members.empty()) return !aborting && clients.empty() && transfers.empty();
+    const bool hasTail = tailSHA256 != std::array<uint8_t, 32>{};
+    if (!replacing() && (successor != ProdigyShardSuccessor{} || tail || hasTail)) return false;
+    if (members.empty()) return !replacing() && !aborting && clients.empty() && transfers.empty();
     if (members.size() != groups * replicas || transfers.size() != (groups - 1) * replicas * replicas ||
         clients.empty()) return false;
     std::set<uint128_t> ids, addresses;
@@ -95,9 +138,26 @@ struct ProdigyShardHandoff {
             (i && (collection == &clients || i % replicas) && (*collection)[i-1].uuid >= m.uuid)) return false;
       }
     }
+    if (replacing())
+    {
+      const auto& s = successor;
+      const auto& r = s.replacement;
+      const auto target = [&](uint128_t uuid, uint128_t machine = 0) {
+        return std::any_of(members.end() - replicas, members.end(),
+            [=](const auto& m) { return m.uuid == uuid && (!machine || m.machine == machine); });
+      };
+      if (aborting || s.previousGeneration < 2 || s.retirementGeneration <= s.previousGeneration ||
+          s.retirementGeneration >= generation || !s.retirementSequence ||
+          !target(s.previousMember, r.machine) || !r.uuid || !r.machine || !r.address ||
+          ids.contains(r.uuid) || addresses.contains(r.address) || !s.seedOperation || !s.seedGeneration ||
+          !s.seedCut || !target(s.seedDonor) || s.seedDonor == s.previousMember ||
+          (!hasTail && tail) || hasTail != std::any_of(transfers.begin(), transfers.end(),
+              [](const auto& t) { return t.receipts & targetCopied; })) return false;
+    }
     const Step current = step();
     for (uint8_t r : clientReceipts)
     {
+      if (replacing() && (r & 1)) return false;
       if (aborting ? ((r & ~2) || (r && current < Step::restoreClients)) :
           ((r & ~3) || ((r & 1) && current < Step::drainClients) || ((r & 2) && current < Step::activateClients))) return false;
     }
@@ -105,7 +165,8 @@ struct ProdigyShardHandoff {
     {
       const auto r = t.receipts;
       const bool proof = t.digest != std::array<uint8_t, 32>{};
-      if (proof != bool(r & drained) || (!proof && t.frontier) ||
+      if (replacing() && (r & (drained | installed))) return false;
+      if (proof != (replacing() || bool(r & drained)) || (!proof && t.frontier) ||
           (proof && !cutAgrees(t, t.frontier, t.digest))) return false;
       if (aborting)
       {
@@ -126,12 +187,23 @@ struct ProdigyShardHandoff {
     if (generation != old.generation)
     {
       if (generation <= old.revision) return false;
-      if (old.step() == Step::complete) return groups == old.groups + 1 && transition != old.transition;
+      if (old.step() == Step::complete) return !replacing() && groups == old.groups + 1 && transition != old.transition;
+      if (replacing())
+      {
+        if (old.replacing() || old.step() != Step::activateMembers || successor.previousGeneration != old.generation ||
+            successor.retirementGeneration <= old.revision || members != old.members || clients != old.clients ||
+            transition != old.transition || groups != old.groups || transfers.size() != old.transfers.size()) return false;
+        for (size_t i = 0; i < transfers.size(); ++i)
+          if (old.transfers[i].frontier != transfers[i].frontier || old.transfers[i].digest != transfers[i].digest)
+            return false;
+        return true;
+      }
       if (old.step() == Step::aborted) return groups == old.groups && transition != old.transition;
-      return aborting && old.step() < Step::activateMembers && transition == old.transition &&
+      return aborting && !old.replacing() && old.step() < Step::activateMembers && transition == old.transition &&
              groups == old.groups && clients == old.clients && members == old.members;
     }
-    if (old.transition != transition || old.groups != groups || old.aborting != aborting) return false;
+    if (old.transition != transition || old.groups != groups || old.aborting != aborting || old.successor != successor ||
+        (old.tailSHA256 != std::array<uint8_t, 32>{} && (old.tail != tail || old.tailSHA256 != tailSHA256))) return false;
     if (old.members.empty()) return true;
     if (old.members != members || old.clients != clients || old.transfers.size() != transfers.size() ||
         old.clientReceipts.size() != clientReceipts.size()) return false;
@@ -140,7 +212,7 @@ struct ProdigyShardHandoff {
       const auto& before = old.transfers[i];
       const auto& after = transfers[i];
       if ((before.receipts & ~after.receipts) ||
-          ((before.receipts & drained) && (before.digest != after.digest || before.frontier != after.frontier)))
+          ((replacing() || (before.receipts & drained)) && (before.digest != after.digest || before.frontier != after.frontier)))
         return false;
     }
     for (size_t i = 0; i < clients.size(); ++i)
@@ -148,9 +220,22 @@ struct ProdigyShardHandoff {
     return true;
   }
 
+  bool supersede(const ProdigyShardSuccessor& witness, uint64_t next)
+  {
+    if (replacing() || step() != Step::activateMembers || next <= revision) return false;
+    auto candidate = *this;
+    candidate.successor = witness;
+    candidate.generation = candidate.revision = next;
+    std::fill(candidate.clientReceipts.begin(), candidate.clientReceipts.end(), uint8_t(0));
+    for (auto& edge : candidate.transfers) edge.receipts = 0;
+    if (!candidate.valid(next) || !candidate.succeeds(*this)) return false;
+    *this = std::move(candidate);
+    return true;
+  }
+
   bool abortBeforeActivation(uint64_t next)
   {
-    if (step() < Step::copy || step() >= Step::activateMembers || next <= revision) return false;
+    if (replacing() || step() < Step::copy || step() >= Step::activateMembers || next <= revision) return false;
     aborting = true;
     generation = revision = next;
     std::fill(transfers.begin(), transfers.end(), ProdigyShardTransfer{});
@@ -166,10 +251,19 @@ struct ProdigyShardHandoff {
     StatefulShardHandoffFrame f;
     f.deploymentID = deploymentID; f.generation = generation; f.transition = transition;
     f.groups = groups; f.recipientGroup = groups - 1;
+    if (replacing())
+    {
+      f.previousGeneration = successor.previousGeneration;
+      f.previousMember = successor.previousMember; f.replacementMember = successor.replacement.uuid;
+      f.seedDonor = successor.seedDonor; f.seedOperation = successor.seedOperation;
+      f.seedCut = successor.seedCut; f.seedGeneration = successor.seedGeneration;
+      if (current != Step::reprove) { f.tail = tail; f.tailSHA256 = tailSHA256; }
+    }
+    const auto activate = replacing() ? Phase::reactivate : Phase::activate;
     if (current == Step::drainClients || current == Step::activateClients || current == Step::restoreClients)
     {
       const uint8_t bit = current == Step::drainClients ? 1 : 2;
-      f.phase = aborting ? Phase::abort : bit == 1 ? Phase::drain : Phase::activate;
+      f.phase = aborting ? Phase::abort : bit == 1 ? Phase::drain : activate;
       for (size_t i = 0; i < clients.size(); ++i)
       {
         if (clientReceipts[i] & bit) continue;
@@ -183,7 +277,7 @@ struct ProdigyShardHandoff {
     {
       auto& t = transfers[i];
       const auto& source = members[i / replicas];
-      const auto& target = members[(groups - 1) * replicas + i % replicas];
+      const auto& target = participant((groups - 1) * replicas + i % replicas);
       f.sourceGroup = uint32_t(i / (replicas * replicas));
       f.transfersBase = (i / replicas) % replicas == i % replicas;
       f.sourceMember = source.uuid; f.recipientMember = target.uuid;
@@ -197,15 +291,18 @@ struct ProdigyShardHandoff {
       };
       switch (current)
       {
+        case Step::reprove:
+          if (offer(Phase::reprove, true, sourceCopied) || offer(Phase::reprove, false, targetCopied)) return;
+          break;
         case Step::copy:
           if (offer(Phase::copy, true, sourceCopied) || offer(Phase::copy, false, targetCopied)) return;
           break;
         case Step::drainWriters: if (offer(Phase::drain, true, drained)) return; break;
         case Step::ready: if (offer(Phase::ready, false, installed)) return; break;
         case Step::activateMembers:
-          if (offer(Phase::activate, true, sourceActive) || offer(Phase::activate, false, targetActive)) return;
+          if (offer(activate, true, sourceActive) || offer(activate, false, targetActive)) return;
           break;
-        case Step::retire: if (offer(Phase::retire, true, retired)) return; break;
+        case Step::retire: if (offer(replacing() ? Phase::reretire : Phase::retire, true, retired)) return; break;
         case Step::restoreMembers: if (offer(Phase::abort, true, sourceActive)) return; break;
         case Step::restoreTargets: if (offer(Phase::abort, false, targetActive)) return; break;
         default: return;
@@ -226,6 +323,13 @@ struct ProdigyShardHandoff {
         t->frontier = reply.frontier;
         t->digest = reply.frontierSHA256;
       }
+      if (replacing() && bit == targetCopied)
+      {
+        if (tailSHA256 != std::array<uint8_t, 32>{} &&
+            (tail != reply.tail || tailSHA256 != reply.tailSHA256)) return false;
+        tail = reply.tail;
+        tailSHA256 = reply.tailSHA256;
+      }
       receipts |= bit;
       revision = next;
       found = true;
@@ -239,6 +343,14 @@ template <typename S>
 static void serialize(S&& s, ProdigyShardParticipant& p)
 {
   s.value16b(p.uuid); s.value16b(p.machine); s.value16b(p.address);
+}
+
+template <typename S>
+static void serialize(S&& s, ProdigyShardSuccessor& w)
+{
+  s.value8b(w.previousGeneration); s.value8b(w.retirementSequence); s.value8b(w.retirementGeneration);
+  s.value16b(w.previousMember); s.object(w.replacement);
+  s.value16b(w.seedDonor); s.value16b(w.seedOperation); s.value16b(w.seedCut); s.value8b(w.seedGeneration);
 }
 
 template <typename S>

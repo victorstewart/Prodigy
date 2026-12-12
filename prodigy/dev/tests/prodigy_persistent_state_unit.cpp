@@ -2794,6 +2794,23 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   suite.expect(masterAuthorityRecordVersion(v39) == 39 && decodes(v39, &combined) &&
                    !decodes(noGrowth) && !decodes(truncated) && !decodes(withVersion(v39, 38)) &&
                    !decodes(withVersion(v39, 40)), "authority_v39_requires_complete_growth_and_keeps_every_earlier_slot");
+  auto& pending = combined.shardHandoffs.front();
+  for (unsigned i = 1; i <= 6; ++i) pending.members.push_back({i, 100 + i, 200 + i});
+  pending.clients.push_back({7, 107, 207});
+  pending.clientReceipts.push_back(1);
+  pending.transfers.resize(9);
+  for (auto& edge : pending.transfers)
+  {
+    edge.receipts = ProdigyShardHandoff::sourceCopied | ProdigyShardHandoff::targetCopied |
+                    ProdigyShardHandoff::drained | ProdigyShardHandoff::installed;
+    edge.digest[0] = 1;
+  }
+  const ProdigyShardSuccessor successor{2, 1, 3, 6, {8, 106, 208}, 5, 91, 92, 93};
+  suite.expect(pending.supersede(successor, 4), "authority_admits_only_proven_recipient_replacement");
+  const auto v40 = encode(combined);
+  suite.expect(masterAuthorityRecordVersion(v40) == 40 && decodes(v40, &combined) &&
+                   !decodes(withVersion(v40, 39)) && !decodes(withVersion(v40, 41)),
+               "authority_v40_carries_successor_and_all_previous_slots");
   combined.shardHandoffs.clear();
   suite.expect(encode(combined).equals(expected), "authority_without_growth_preserves_exact_v38_bytes");
   combined.mothershipManagementEndpoint = {};

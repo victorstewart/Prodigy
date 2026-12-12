@@ -10149,6 +10149,8 @@ public:
   bool statefulReseedPredecessorExcluded(const ContainerView *container) const override
   {
     if (!container) return false;
+    if (const auto *h = shardHandoff(container->deploymentID);
+        h && h->replacing() && h->successor.previousMember == container->uuid) return true;
     if (const auto *move = memberRelocation(container->deploymentID);
         move && move->phase == StatefulWorkerTopologyUpgradePhase::retiringMember &&
         move->relocationSourceUUID == container->uuid &&
@@ -10297,7 +10299,9 @@ public:
           binding.successorOperationUUID != report.bootstrapOperationUUID ||
           binding.expectedSeedGeneration != report.bootstrapSeedGeneration || !truthReseedQueryMatchesBinding(report, binding) ||
           binding.shardGroup != report.shardGroup || binding.targetDeploymentID != report.targetDeploymentID ||
-          containers.contains(binding.qualificationRunUUID) || owner->second->containers.size() != 3 ||
+          containers.contains(binding.qualificationRunUUID) ||
+          owner->second->containers.size() != (owner->second->requiresShardHandoff()
+              ? owner->second->nShardGroups * statefulShardGroupReplicaCount : statefulShardGroupReplicaCount) ||
           !owner->second->waitingOnContainers.empty()) return false;
       if (!singleHolder) return statefulReseedReplacementVerified(replacement->second, receipt->receipt, false);
       // Once the stale process was durably retired, its exact replacement
@@ -10382,7 +10386,48 @@ public:
     driveStatefulMemberRetirements();
   }
 
-  void completeStatefulReseedPredecessorRetirement(uint128_t staleContainerUUID)
+  // The normal reseed owner authenticates the seed and the Neuron's
+  // terminal receipt. Only the exact resulting retirement can advance a
+  // committed shard handoff, while its registered clients are still drained.
+  bool replaceCommittedShardTarget(ProdigyShardHandoff& h, const ProdigyStatefulServingAuthority& repair,
+                                   ContainerView *target, const StatefulStoreReceiptCache& cache)
+  {
+    auto& state = masterAuthorityRuntimeState;
+    const auto& binding = repair.allMastersSeedBootstrap;
+    const auto& receipt = cache.receipt;
+    if (!target || !target->machine || !repair.allMasters || h.replacing() ||
+        h.step() != ProdigyShardHandoff::Step::activateMembers ||
+        !prodigyStatefulServingMemberReseedRetirementMatches(repair, h.deploymentID, h.groups - 1,
+            binding.qualificationRunUUID, target->uuid) ||
+        containers.contains(binding.qualificationRunUUID) || cache.authorityEpoch != masterAuthorityEpoch ||
+        cache.neuronMachineUUID != target->machine->uuid || cache.neuronIOGeneration != target->machine->neuron.ioGeneration ||
+        repair.members.front().machineUUID != target->machine->uuid || target->deploymentID != h.deploymentID ||
+        target->shardGroup != h.groups - 1 || receipt.nShardGroups != h.groups || receipt.shardGroup != target->shardGroup ||
+        receipt.protocolVersion != ProdigyStatefulStoreReceipt::localSourceCutVersion ||
+        receipt.storeKind != DeploymentIdentityStoreKind::kv || receipt.localClusterUUID != brainConfig.clusterUUID ||
+        receipt.deploymentID != h.deploymentID || receipt.sourceDeploymentID != h.deploymentID ||
+        receipt.operationUUID != binding.successorOperationUUID || receipt.seedGeneration != binding.expectedSeedGeneration ||
+        !statefulReseedReplacementVerified(target, receipt)) return false;
+
+    const auto predecessor = std::find_if(h.members.end() - h.replicas, h.members.end(),
+        [&](const auto& m) { return m.uuid == binding.qualificationRunUUID; });
+    if (predecessor == h.members.end() || predecessor->machine != target->machine->uuid) return false;
+    for (const auto& notice : state.statefulMemberRetirements)
+    {
+      if (notice.deploymentID != h.deploymentID || notice.shardGroup != target->shardGroup ||
+          notice.containerUUID != predecessor->uuid || notice.address != predecessor->address ||
+          notice.replacementContainerUUID != target->uuid || notice.replacementAddress != target->pairingAddress()) continue;
+      ProdigyShardSuccessor witness{h.generation, notice.sequence, notice.recordedGeneration, predecessor->uuid,
+          {target->uuid, target->machine->uuid, target->pairingAddress()}, receipt.seededFromContainerUUID,
+          receipt.operationUUID, receipt.cutUUID, receipt.seedGeneration};
+      if (!h.supersede(witness, state.generation + 1)) return false;
+      std::erase_if(shardSends, [&](const auto& entry) { return entry.second.frame.deploymentID == h.deploymentID; });
+      return true;
+    }
+    return false;
+  }
+
+  void completeStatefulReseedPredecessorRetirement(uint128_t staleContainerUUID, bool confirmedExit = false)
   {
     auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
     auto repair = std::find_if(authorities.begin(), authorities.end(), [&](const auto& authority) {
@@ -10399,8 +10444,17 @@ public:
     const bool singleHolder = !repair->allMasters;
     if (singleHolder) {
       if (!truthReseedMemberRetirementObserved(masterAuthorityRuntimeState, *repair, false)) return;
-    } else if (receipt == statefulStoreReceiptCaches.end() ||
-        !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
+    } else {
+      if (receipt == statefulStoreReceiptCaches.end()) return;
+      if (shardHandoffPending(deploymentID))
+      {
+        auto& handoffs = masterAuthorityRuntimeState.shardHandoffs;
+        auto h = std::find_if(handoffs.begin(), handoffs.end(), [=](const auto& h) { return h.deploymentID == deploymentID; });
+        if (!confirmedExit || h == handoffs.end() ||
+            !replaceCommittedShardTarget(*h, *repair, replacement->second, *receipt)) return;
+      }
+      else if (!statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
+    }
     if (singleHolder) singleHolderReseedRetirementPending.insert_or_assign(
         replacementUUID, masterAuthorityRuntimeState.generation + 1);
     authorities.erase(repair);
@@ -10473,6 +10527,13 @@ public:
     auto deployed = deployments.find(request.targetDeploymentID);
     if (deployed == deployments.end() || !deployed->second) return;
     auto *owner = deployed->second;
+    if (const auto *h = shardHandoff(request.targetDeploymentID); h && h->step() != ProdigyShardHandoff::Step::complete)
+    {
+      if (h->replacing() || h->step() != ProdigyShardHandoff::Step::activateMembers ||
+          request.shardGroup != h->groups - 1 || !shardHandoffReady(h->revision, true) ||
+          !stale || !stale->machine || std::find(h->members.end() - h->replicas, h->members.end(),
+              ProdigyShardParticipant{stale->uuid, stale->machine->uuid, stale->pairingAddress()}) == h->members.end()) return;
+    }
     const auto writerMode = singleHolder ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
     if (!owner->plan.isStateful || owner->plan.stateful.writerMode != writerMode ||
         owner->plan.useHostNetworkNamespace || owner->nShardGroups != request.nShardGroups || owner->next || owner->previous ||
@@ -10683,7 +10744,34 @@ public:
     return h && h->step() != ShardStep::complete;
   }
 
-  bool shardHandoffReady(uint64_t revision) const
+  bool shardSuccessorHeld(const ContainerView *member, uint64_t service = 0) const override
+  {
+    const auto *h = shardHandoff(member->deploymentID);
+    if (!h || member->shardGroup != h->groups - 1) return false;
+    if (h->replacing() && h->successor.previousMember == member->uuid) return true;
+    if (h->replacing())
+    {
+      if (h->successor.replacement.uuid != member->uuid) return false;
+      const auto step = h->step();
+      if (step > ShardStep::activateClients ||
+          (step == ShardStep::activateClients &&
+           (std::any_of(h->clientReceipts.begin(), h->clientReceipts.end(), [](auto r) { return r != 0; }) ||
+            shardHandoffReady(h->revision, true)))) return false;
+    }
+    else if (h->step() != ShardStep::activateMembers ||
+             std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+                 masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& a) {
+                   return a.deploymentID == h->deploymentID && a.allMasters &&
+                          a.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+                          a.replacementContainerUUID == member->uuid;
+                 })) return false;
+    if (!service) return true;
+    const auto owner = deployments.find(member->deploymentID);
+    return owner == deployments.end() || !owner->second ||
+           service == member->effectiveStatefulMeshRoles(owner->second->plan).client;
+  }
+
+  bool shardHandoffReady(uint64_t revision, bool successor = false) const
   {
     if (!isActiveMaster() || !statefulServingRecoveryReady() || !statefulTopologyRetirementActivationEnabled() ||
         !masterAuthorityGenerationAcknowledgedByTopologyPeers(revision)) return false;
@@ -10693,7 +10781,8 @@ public:
     {
       if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
       const auto *peer = brainPeerForTopologyMember(member);
-      if (!peer || !peer->shardHandoffCapabilityAcknowledged) return false;
+      if (!peer || !peer->shardHandoffCapabilityAcknowledged ||
+          (successor && !peer->shardSuccessorCapabilityAcknowledged)) return false;
     }
     return true;
   }
@@ -10731,6 +10820,7 @@ public:
   {
     if (!member || !member->machine || !member->runtimeReady || !member->canProxySendToNeuron() ||
         !neuronRunsMasterBundle(member->machine) || member->statefulInPlaceUpdateOpen ||
+        (member->isStateful && (statefulReseedRequired(member) || statefulReseedPredecessorExcluded(member))) ||
         (member->state != ContainerState::healthy && !(scheduled && member->state == ContainerState::scheduled)))
       return false;
     const auto live = containers.find(member->uuid);
@@ -10798,13 +10888,13 @@ public:
   {
     Vector<ProdigyShardParticipant> members, clients;
     return observeShardHandoff(d, h.groups, paired, members, clients) &&
-           members == h.members && clients == h.clients;
+           h.matchesRoster(std::move(members)) && clients == h.clients;
   }
 
   bool shardHandoffCommitted(ApplicationDeployment *d) const override
   {
     const auto *h = shardHandoff(d->plan.config.deploymentID());
-    return h && h->step() == ShardStep::complete && shardHandoffReady(h->revision) &&
+    return h && h->step() == ShardStep::complete && shardHandoffReady(h->revision, h->replacing()) &&
            !d->statefulScaleIntentOwnedBySuccessor() && shardRosterCurrent(d, *h, true);
   }
 
@@ -10835,8 +10925,11 @@ public:
     const auto& roster = f.sourceMember ? h.members : h.clients;
     if (f.sourceMember && (participant->deploymentID != h.deploymentID ||
         participant->shardGroup != (f.sourceMember == f.participant ? f.sourceGroup : f.recipientGroup))) return false;
-    return std::find(roster.begin(), roster.end(),
-        ProdigyShardParticipant{f.participant, participant->machine->uuid, participant->pairingAddress()}) != roster.end();
+    const ProdigyShardParticipant identity{f.participant, participant->machine->uuid, participant->pairingAddress()};
+    if (h.replacing() && f.participant == h.successor.previousMember) return false;
+    if (h.replacing() && f.participant == h.successor.replacement.uuid)
+      return f.sourceMember && identity == h.successor.replacement;
+    return std::find(roster.begin(), roster.end(), identity) != roster.end();
   }
 
   void sendShardCommand(const ProdigyShardHandoff& h, StatefulShardHandoffFrame f, int64_t now)
@@ -10912,7 +11005,7 @@ public:
         continue;
       }
       d->deployingNewShardGroup = true;
-      if (!shardHandoffReady(h.revision)) continue;
+      if (!shardHandoffReady(h.revision, h.replacing())) continue;
       if (current == ShardStep::preparing && d->nShardGroups + 1 == h.groups)
       {
         d->spinNextStatefulShardGroup();
@@ -10935,10 +11028,18 @@ public:
         return;
       }
 
+      if (h.replacing() && current == ShardStep::activateClients && mesh)
+      {
+        auto it = containers.find(h.successor.replacement.uuid);
+        if (it != containers.end() && shardParticipantAvailable(it->second) &&
+            it->second->machine->uuid == h.successor.replacement.machine &&
+            it->second->pairingAddress() == h.successor.replacement.address)
+          it->second->reconcileMeshAgainstState(true);
+      }
       const auto now = Time::msSinceBoot();
       const bool paired = current != ShardStep::copy;
       const bool available = h.aborting || shardRosterCurrent(d, h, paired);
-      if (current >= ShardStep::drainClients && current < ShardStep::activateMembers)
+      if (!h.replacing() && current >= ShardStep::drainClients && current < ShardStep::activateMembers)
       {
         auto& fence = shardFences[h.deploymentID];
         if (fence.epoch != masterAuthorityEpoch || fence.revision != h.revision)
@@ -13431,7 +13532,10 @@ public:
     return weAreMaster && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (masterAuthorityRuntimeState.shardHandoffs.empty() ||
-            (containerRetirementPeerCapabilityCurrent(peer) && peer->shardHandoffCapabilityAcknowledged)) &&
+            (containerRetirementPeerCapabilityCurrent(peer) && peer->shardHandoffCapabilityAcknowledged &&
+             (peer->shardSuccessorCapabilityAcknowledged ||
+              std::none_of(masterAuthorityRuntimeState.shardHandoffs.begin(), masterAuthorityRuntimeState.shardHandoffs.end(),
+                           [](const auto& h) { return h.replacing(); })))) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
@@ -42898,7 +43002,7 @@ public:
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigySingleHolderSeedBootstrapCapability |
-        ProdigyMemberRelocationCapability | ProdigyShardHandoffCapability;
+        ProdigyMemberRelocationCapability | ProdigyShardHandoffCapability | ProdigyShardSuccessorCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
@@ -43566,6 +43670,7 @@ public:
           bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->shardHandoffCapabilityAcknowledged = false;
+          bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityUUID = 0;
@@ -44307,6 +44412,7 @@ public:
           bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->shardHandoffCapabilityAcknowledged = false;
+          bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
@@ -44321,6 +44427,8 @@ public:
                 bv->transportAEGISEnabled() && (capabilities & ProdigyDormantBridgeSlotNormalizationCapability) != 0;
             bv->shardHandoffCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyShardHandoffCapability) != 0;
+            bv->shardSuccessorCapabilityAcknowledged =
+                bv->transportAEGISEnabled() && (capabilities & ProdigyShardSuccessorCapability) != 0;
             bv->memberRelocationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
@@ -53966,7 +54074,7 @@ public:
     return nullptr;
   }
 
-  void completeContainerDestructionAcknowledgement(uint128_t containerUUID)
+  void completeContainerDestructionAcknowledgement(uint128_t containerUUID, NeuronView *sender = nullptr)
   {
     ContainerView *container = findContainerForDestructionReceipt(containerUUID);
     if (container != nullptr)
@@ -53992,6 +54100,14 @@ public:
       }
 
       ApplicationDeployment *deployment = deploymentIt->second;
+      const bool successor = container->statefulRetirementReplacementUUID && shardHandoffPending(container->deploymentID);
+      if (successor)
+      {
+        const auto waiting = deployment->waitingOnContainers.find(container);
+        if (!machine || sender != &machine->neuron || !containerRetirementNeuronAuthorized(sender, machine->uuid) ||
+            !statefulReseedPredecessorExcluded(container) || container->state != ContainerState::destroying ||
+            waiting == deployment->waitingOnContainers.end() || waiting->second != ContainerState::destroyed) return;
+      }
       container->destructionWaiterDeploymentID = 0;
       PRODIGY_DEBUG_LOG( "brain killContainerAck destroy-call uuid=%llu deploymentID=%llu waitingBefore=%llu containersBefore=%llu\n",
                    (unsigned long long)containerUUID,
@@ -54002,7 +54118,7 @@ public:
       uint64_t destroyedDeploymentID = container->deploymentID;
       uint64_t destructionOwnerDeploymentID = deployment->plan.config.deploymentID();
       deployment->containerDestroyed(container);
-      completeStatefulReseedPredecessorRetirement(containerUUID);
+      completeStatefulReseedPredecessorRetirement(containerUUID, successor);
       uint64_t waitingAfter = 0;
       uint64_t containersAfter = 0;
       bool destructionOwnerPresent = false;
@@ -55618,7 +55734,7 @@ public:
             (void)noteContainerRetirementTerminal(containerUUID, neuron);
             break;
           }
-          completeContainerDestructionAcknowledgement(containerUUID);
+          completeContainerDestructionAcknowledgement(containerUUID, neuron);
           break;
         }
       case NeuronTopic::taskAttemptTerminal:

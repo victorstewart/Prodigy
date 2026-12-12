@@ -5720,6 +5720,11 @@ static void testConfirmedShardHandoff(TestSuite& suite)
       reply.frontier = reply.sourceMember == 1 ? 0 : 33;
       reply.frontierSHA256[0] = uint8_t(reply.sourceMember);
     }
+    if (reply.phase == Phase::reprove && reply.participant == reply.recipientMember)
+    {
+      reply.tail = 55;
+      reply.tailSHA256[0] = 72;
+    }
     auto old = h;
     return prodigyStatefulShardHandoffConfirms(command, reply) && h.acknowledge(command, reply, h.revision + 1) &&
            !h.acknowledge(command, reply, h.revision + 1) && h.succeeds(old) && h.valid(h.revision);
@@ -5818,6 +5823,63 @@ static void testConfirmedShardHandoff(TestSuite& suite)
   ++rolledBack.revision;
   suite.expect(!rolledBack.succeeds(h) && finish(Step::ready, 1) && h.step() == Step::activateMembers &&
                !h.abortBeforeActivation(h.revision + 1), "shard_handoff_committed_cutover_is_irreversible");
+  const auto cutover = h;
+  auto oldActivation = commandBatch().front();
+  ProdigyShardSuccessor witness{h.generation, 61, h.revision + 1, 8, {119, 108, 312}, 9, 63, 64, 65};
+  auto invalid = witness;
+  invalid.retirementSequence = 0;
+  suite.expect(!h.supersede(invalid, h.revision + 2) && h == cutover, "shard_successor_no_retirement_no_transition");
+  invalid = witness;
+  invalid.replacement.machine++;
+  suite.expect(!h.supersede(invalid, h.revision + 2), "shard_successor_cannot_assume_cross_machine_exclusion");
+  invalid = witness;
+  invalid.seedDonor = 8;
+  suite.expect(!h.supersede(invalid, h.revision + 2), "shard_successor_cannot_seed_from_lost_member");
+  invalid = witness;
+  invalid.previousMember = 3;
+  suite.expect(!h.supersede(invalid, h.revision + 2), "shard_successor_cannot_replace_old_writer");
+  suite.expect(h.supersede(witness, h.revision + 2) && h.succeeds(cutover) &&
+                     !h.abortBeforeActivation(h.revision + 1) && !acknowledge(oldActivation),
+                     "shard_successor_fresh_generation_without_rollback_or_old_credit");
+  if (!h.replacing()) return;
+  auto roster = h.members;
+  roster[7] = roster[8];
+  roster[8] = witness.replacement;
+  auto prove = commandBatch();
+  suite.expect(h.matchesRoster(roster) && !h.matchesRoster(h.members) && prove.size() == 36 &&
+                     h.step() == Step::reprove && !h.supersede(witness, h.revision + 2),
+                     "shard_successor_all_edges_reprove_after_member_order_changes");
+  if (prove.size() != 36) return;
+  auto reject = prove[1];
+  reject.confirmed = true;
+  suite.expect(!h.acknowledge(prove[1], reject, h.revision + 1), "shard_successor_missing_whole_tail");
+  reject.tail = 55;
+  reject.tailSHA256[0] = 72;
+  reject.frontierSHA256[0] = 43;
+  suite.expect(!h.acknowledge(prove[1], reject, h.revision + 1) && relayValid(prove[1], prove[1].participant) &&
+               acknowledge(prove[1]) && reopen(h, promoted), "shard_successor_v40_holds_original_cut_through_reopen");
+  h = promoted;
+  malformed = h;
+  malformed.tailSHA256 = {};
+  suite.expect(!reopen(malformed, promoted), "shard_successor_rejects_unwitnessed_reopened_tail");
+  reject = prove[3];
+  reject.confirmed = true;
+  reject.tail = 55;
+  reject.tailSHA256[0] = 73;
+  auto conflict = h;
+  suite.expect(!conflict.acknowledge(prove[3], reject, h.revision + 1) && conflict == h,
+               "shard_successor_same_count_different_tail_never_advances");
+  reject.tailSHA256[0] = 72;
+  reject.seedCut++;
+  suite.expect(!h.acknowledge(prove[3], reject, h.revision + 1) && finish(Step::reprove, 35) &&
+               finish(Step::activateMembers, 36), "shard_successor_only_exact_seed_and_fresh_member_receipts");
+  auto active = commandBatch();
+  suite.expect(active.size() == 2 && active[0].phase == Phase::reactivate && active[0].tailSHA256[0] == 72 &&
+               !acknowledge(clients.front()) && acknowledge(active.front()) &&
+               h.step() == Step::activateClients && reopen(h, promoted) && finish(Step::activateClients, 1) &&
+               finish(Step::retire, 18) && h.step() == Step::complete && reopen(h, promoted),
+               "shard_successor_reconfirms_every_client_before_retirement");
+  h = cutover;
   suite.expect(finish(Step::activateMembers, 36) && finish(Step::activateClients, 2) &&
                finish(Step::retire, 18) && h.step() == Step::complete && reopen(h, promoted),
                "shard_handoff_all_members_then_clients_then_retire");

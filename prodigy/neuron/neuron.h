@@ -9200,6 +9200,7 @@ public:
               !prodigyStatefulShardHandoffFrameValid(request)) break;
           auto *local = live->second;
           if (local->pendingDestroy || !streamIsActive(local) || !local->shardHandoffOptedIn() ||
+              (request.replacesMember() && local->shardHandoffVersion != prodigyStatefulShardHandoffVersion) ||
               !local->plan.runtimeReady || hasPendingStartupPairings(uuid)) break;
           if (request.sourceMember)
           {

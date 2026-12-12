@@ -120,7 +120,7 @@ static bool validateShardHandoff(uint8_t *cursor, uint8_t *terminal, bool relay,
   String encoded;
   StatefulShardHandoffFrame frame;
   return (!relay || (extractFixed(cursor, terminal, participant) && participant)) &&
-      extractVariableStringView(cursor, terminal, encoded) && cursor == terminal && encoded.size() <= 256 &&
+      extractVariableStringView(cursor, terminal, encoded) && cursor == terminal && encoded.size() <= 319 &&
       BitseryEngine::deserializeSafe(encoded, frame) && frame.challenge && frame.confirmed == confirmed &&
       (!relay || frame.participant == participant) && prodigyStatefulShardHandoffFrameValid(frame);
 }

@@ -467,8 +467,8 @@ public:
 
   bool advertisementGated(uint64_t service) const override
   {
-    (void)service;
-    return singleHolderStreamDemoted || truthReseedMeshHeld();
+    return singleHolderStreamDemoted || truthReseedMeshHeld() ||
+           (isStateful && thisBrain && thisBrain->shardSuccessorHeld(this, service));
   }
 
   bool subscriptionGated(uint64_t service) const override

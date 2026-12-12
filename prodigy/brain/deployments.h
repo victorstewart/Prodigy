@@ -15700,7 +15700,11 @@ public:
     racksByShardGroup[binding.shardGroup].insert(machine->rack);
     // Launch empty and held. Only the exact local pairing activated by the
     // authenticated donor-cut authority may fill the replacement.
-    toSchedule.push_back(planStatefulConstruction(machine, container, DataStrategy::genesis));
+    // A committed handoff also needs its original per-writer Mesh edges
+    // for the replacement's independent confirmations.
+    const auto strategy = thisBrain && thisBrain->shardSuccessorHeld(container)
+        ? DataStrategy::sharding : DataStrategy::genesis;
+    toSchedule.push_back(planStatefulConstruction(machine, container, strategy));
     schedule(nullptr);
     return true;
   }

@@ -12144,7 +12144,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t deploymentVersionReservationVersion = 36;
   constexpr uint64_t endpointAndGraceVersion = 38;
   constexpr uint64_t shardHandoffVersion = 39;
-  constexpr uint64_t explicitVersion = shardHandoffVersion;
+  constexpr uint64_t shardSuccessorVersion = 40;
+  constexpr uint64_t explicitVersion = shardSuccessorVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12262,7 +12263,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     }
     else if (!state.shardHandoffs.empty())
     {
-      version = shardHandoffVersion;
+      version = std::any_of(state.shardHandoffs.begin(), state.shardHandoffs.end(),
+          [](const auto& h) { return h.replacing(); }) ? shardSuccessorVersion : shardHandoffVersion;
       applyVersionLayout(version);
     }
     else if (!state.mothershipManagementEndpoint.empty() || !state.lateLaunchHealthGraces.empty())
@@ -12751,13 +12753,27 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.mothershipManagementEndpoint = {};
     state.lateLaunchHealthGraces.clear();
   }
-  if (version == shardHandoffVersion)
+  if (version >= shardHandoffVersion)
   {
-    serializer.container(state.shardHandoffs, 4096);
+    serializer.container(state.shardHandoffs, 4096, [version](auto& s, auto& h) {
+      s.object(h);
+      if (version >= shardSuccessorVersion)
+      {
+        s.object(h.successor); s.value8b(h.tail);
+        for (auto& byte : h.tailSHA256) s.value1b(byte);
+      }
+      else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      {
+        h.successor = {}; h.tail = 0; h.tailSHA256 = {};
+      }
+    });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
       uint64_t previous = 0;
-      if (state.shardHandoffs.empty()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      if (state.shardHandoffs.empty() || (version >= shardSuccessorVersion &&
+          std::none_of(state.shardHandoffs.begin(), state.shardHandoffs.end(),
+                       [](const auto& h) { return h.replacing(); })))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
       for (const auto& h : state.shardHandoffs)
       {
         if (h.deploymentID <= previous || !h.valid(state.generation))
