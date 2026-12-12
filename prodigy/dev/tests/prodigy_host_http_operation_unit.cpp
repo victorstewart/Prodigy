@@ -1,5 +1,5 @@
 #include <networking/includes.h>
-#include <prodigy/budget.alert.apns.h>
+#include <prodigy/brain/budget.alerts.h>
 #include <prodigy/host.http.admission.h>
 #include <prodigy/host.http.operation.h>
 #include <cstdio>
@@ -900,10 +900,71 @@ static void testBudgetAlertAPNs(TestSuite& suite)
                "APNs production origin and inline transport failure");
 }
 
+static void testBudgetAlertDelivery(TestSuite& suite)
+{
+  using Env = BudgetNotificationEnvironment;
+  FakeHttpClient client;
+  BrainBudgetAlerts delivery;
+  delivery.http = client.submission();
+  Vector<BudgetNotificationDestination> registered;
+  registered.push_back({"installation-A", Env::sandbox, "org.example.App", "aabb"});
+  uint64_t generation = 0;
+  delivery.provider = {
+      &generation,
+      [](void *context, const auto& destination) -> uint64_t {
+        return destination.topic == "org.example.App"_ctv && destination.environment == Env::sandbox
+            ? *static_cast<uint64_t *>(context) : 0;
+      },
+      [](void *context, const auto&, uint64_t key) -> std::string_view {
+        return key && key == *static_cast<uint64_t *>(context) ? "bearer fixture-only" : "";
+      }};
+  delivery.reconcile(registered, 1, true);
+  generation = 7;
+  delivery.reconcile(registered, 1, false);
+  suite.expect(client.submissions == 0, "budget alert waits for a prepared provider and durable registration");
+  delivery.reconcile(registered, 1, true);
+  delivery.reconcile(registered, 1, true);
+  delivery.reconcile(registered, 2, true);
+  suite.expect(client.submissions == 1 && client.request.identityGeneration == 7,
+               "budget alert replays on provider readiness and merges pending notices");
+  client.complete(client.ticket, MultiCurlClient::Status::transportFailure);
+  delivery.reconcile(registered, 2, true);
+  delivery.reconcile(registered, 1, true);
+  suite.expect(client.submissions == 1, "budget alert failure and resolution never loop or replay an older need");
+  delivery.reconcile(registered, 3, true);
+  generation = 8;
+  delivery.reconcile(registered, 3, true);
+  suite.expect(client.cancellations == 1 && client.submissions == 3 && client.request.identityGeneration == 8,
+               "budget alert replaces in-flight notice on provider rotation");
+  delivery.reconcile({}, 3, false);
+  suite.expect(client.cancellations == 2, "budget alert immediately detaches a removed destination");
+  registered[0].environment = Env::production;
+  delivery.reconcile(registered, 3, true);
+  registered[0].environment = Env::sandbox;
+  registered[0].topic = "org.example.Other"_ctv;
+  delivery.reconcile(registered, 3, true);
+  suite.expect(client.submissions == 3, "budget alert cannot use a key for another topic or environment");
+  registered[0].topic = "org.example.App"_ctv;
+  registered[0].deviceToken = "ccee"_ctv;
+  delivery.reconcile(registered, 3, true);
+  suite.expect(client.submissions == 4 &&
+               client.request.url == "https://api.sandbox.push.apple.com/3/device/ccee"_ctv,
+               "budget alert rechecks outstanding demand on fresh registration");
+  delivery.reconcile(registered, 0, true);
+  suite.expect(client.cancellations == 3, "budget alert stops when no demand remains");
+  delivery.reconcile(registered, 4, true);
+  client.deferCancellation = true;
+  delivery.cancel();
+  client.complete(client.ticket, MultiCurlClient::Status::success);
+  suite.expect(client.cancellations == 4 && client.submissions == 5,
+               "budget alert forgets late completions after authority loss");
+}
+
 int main(void)
 {
   TestSuite suite;
   testBudgetAlertAPNs(suite);
+  testBudgetAlertDelivery(suite);
   testInlineCompletion(suite);
   testDeferredExactOnce(suite);
   testInlineStaleTicket(suite);

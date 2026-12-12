@@ -37,6 +37,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <networking/reconnector.h>
 
 #include <prodigy/bootstrap.config.h>
+#include <prodigy/brain/budget.alerts.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/bundle.upgrade.h>
 #include <prodigy/upgrade.rollout.receipts.h>
@@ -22093,6 +22094,7 @@ public:
     flushDeploymentVersionReservationReplies();
     reconcileMothershipManagementEndpoint();
     flushLateLaunchHealthGraceProgress();
+    driveBudgetAlerts();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       return;
@@ -29264,6 +29266,7 @@ public:
 
   void advanceMasterAuthorityEpoch(void)
   {
+    cancelBudgetAlerts();
     masterAuthorityEpoch += 1;
     if (masterAuthorityEpoch == 0)
     {
@@ -32249,6 +32252,63 @@ public:
   bool canInitializeMachineConfigCapacity(void) const override
   {
     return masterAuthorityRuntimeState.generation == 0;
+  }
+
+  BrainBudgetAlerts budgetAlerts;
+
+private:
+  // Only transient notification cursors. Placement owns the actual shortfalls.
+  std::map<std::pair<uint64_t, ApplicationLifetime>, uint64_t> budgetAlertRevisions;
+  uint64_t budgetAlertEpoch = 0;
+  uint64_t nextBudgetAlertRevision = 0;
+
+public:
+  void cancelBudgetAlerts()
+  {
+    budgetAlerts.cancel();
+    budgetAlertRevisions.clear();
+    budgetAlertEpoch = 0;
+  }
+
+  void machineCapacityDemandChanged(uint64_t deploymentID, ApplicationLifetime lifetime, uint64_t epoch) override
+  {
+    if (!epoch || epoch != containerLaunchAuthorityEpoch()) return;
+    budgetAlertRevisions[{deploymentID, lifetime}] = ++nextBudgetAlertRevision;
+    driveBudgetAlerts();
+  }
+
+  void driveBudgetAlerts()
+  {
+    const uint64_t epoch = containerLaunchAuthorityEpoch();
+    if (!epoch)
+    {
+      cancelBudgetAlerts();
+      return;
+    }
+    if (budgetAlertEpoch != epoch)
+    {
+      cancelBudgetAlerts();
+      budgetAlertEpoch = epoch;
+      for (const auto& [id, deployment] : deployments)
+      {
+        if (!deployment) continue;
+        for (auto lifetime : {ApplicationLifetime::base, ApplicationLifetime::canary, ApplicationLifetime::surge})
+          if (deployment->machineCapacityDemand(lifetime))
+            budgetAlertRevisions[{id, lifetime}] = ++nextBudgetAlertRevision;
+      }
+    }
+    uint64_t latest = 0;
+    std::erase_if(budgetAlertRevisions, [&](const auto& entry) {
+      const auto& [id, lifetime] = entry.first;
+      auto found = deployments.find(id);
+      if (found == deployments.end() || !found->second || !found->second->machineCapacityDemand(lifetime))
+        return true;
+      latest = std::max(latest, entry.second);
+      return false;
+    });
+    budgetAlerts.reconcile(masterAuthorityRuntimeState.budgetNotificationDestinations, latest,
+                           !recoveringPersistedNeuronInventory && masterAuthorityRuntimeState.generation &&
+                           recoveryAuthoritySnapshotDurable());
   }
 
   uint64_t containerLaunchAuthorityEpoch(void) const override

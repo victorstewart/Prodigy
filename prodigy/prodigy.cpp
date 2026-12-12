@@ -1679,6 +1679,8 @@ public:
                                          thisNeuron->quiesceContainerControlSocketsForBundleExec();
     const bool neuronArtifactsQuiesced = thisNeuron == nullptr || thisNeuron->quiesceArtifactIOForBundleExec();
     const bool retainedPidfdsQuiesced = ContainerManager::quiesceRetainedNonChildPidfdPollsForBundleExec();
+    cancelBudgetAlerts();
+    budgetAlerts.http = {};
     const bool hostControlQuiesced = hostControlNetwork.shutdown();
     return containerControlsQuiesced && neuronArtifactsQuiesced && retainedPidfdsQuiesced && hostControlQuiesced;
   }
@@ -1753,6 +1755,7 @@ public:
     (void)configurePendingElasticAddressReleaseFence(masterAuthorityRuntimeState);
     (void)configureMachineRetirementProviderFence(masterAuthorityRuntimeState);
     dnsProvider = new ProdigyDefaultDNSProvider();
+    budgetAlerts.http = hostControlNetwork.http();
     configureDNSProviderRuntime({.http = hostControlNetwork.http(),
                                  .delay = ProdigyHostDelayOperation::submission()});
 
@@ -1859,6 +1862,7 @@ public:
 
   ~ProdigyBrain()
   {
+    cancelBudgetAlerts();
     persistenceLifetime.reset();
   }
 

@@ -176,6 +176,11 @@ public:
 
   Mesh meshStorage = {};
   uint32_t progressCount = 0;
+  uint32_t budgetDemandChanges = 0;
+  void machineCapacityDemandChanged(uint64_t, ApplicationLifetime, uint64_t) override
+  {
+    ++budgetDemandChanges;
+  }
   std::vector<std::string> progressLog;
 
   uint32_t progressContaining(const char *needle) const
@@ -9118,14 +9123,15 @@ static void testRoutineStatefulInPlaceHeldForOlderNeurons(TestSuite& suite)
     String schema = {};
     schema.assign("worker-4"_ctv);
     const auto before = fixture.brain.progressCount;
+    const auto notices = fixture.brain.budgetDemandChanges;
     suite.expect(!successor->setMachineCapacityDemand(base, 0, schema, 3, 3, request) &&
                      !successor->setMachineCapacityDemand(base, 0, schema, 3, 1, fixture.source->plan.config) &&
                      !successor->setMachineCapacityDemand(ApplicationLifetime(3), 0, schema, 3, 1, request) &&
-                     fixture.brain.progressCount == before,
+                     fixture.brain.progressCount == before && fixture.brain.budgetDemandChanges == notices,
                  "machine_demand_requires_shortfall_current_deployment_and_known_lifetime");
     suite.expect(successor->setMachineCapacityDemand(base, 0, schema, 3, 1, request) &&
                      !successor->setMachineCapacityDemand(base, 0, schema, 3, 1, request) &&
-                     fixture.brain.progressCount == before + 1 &&
+                     fixture.brain.progressCount == before + 1 && fixture.brain.budgetDemandChanges == notices + 1 &&
                      routineStatefulTextContains(fixture.brain.lastProgressMessage, "additionalMachines=2"),
                  "machine_demand_identical_prejournal_retries_notify_once");
     const auto *demand = successor->machineCapacityDemand(base);
@@ -9137,7 +9143,7 @@ static void testRoutineStatefulInPlaceHeldForOlderNeurons(TestSuite& suite)
     schema.assign("bad\nlabel"_ctv);
     suite.expect(successor->setMachineCapacityDemand(surge, 17, schema, 1, 0, request) &&
                      successor->machineCapacityDemand(surge) && successor->machineCapacityDemand(surge)->schema.equal(schema) &&
-                     !successor->clearMachineCapacityDemand(surge, 16),
+                     !successor->clearMachineCapacityDemand(surge, 16) && fixture.brain.budgetDemandChanges == notices + 2,
                  "machine_demand_distinct_lifetime_rejects_stale_resolution");
     auto combined = successor->generateReport();
     String combinedWire = {};

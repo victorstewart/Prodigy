@@ -50,7 +50,8 @@ public:
   bool valid() const { return !url.empty(); }
 
   Submission submitNewShortfall(ProdigyHostHttpSubmission http, CoroutineStack& stack,
-                                std::string_view authorization, Http::TimePoint deadline)
+                                std::string_view authorization, Http::TimePoint deadline,
+                                uint64_t identityGeneration = 0)
   {
     if (operation)
       return operation->hasResult() ? Submission::resultPending : Submission::coalesced;
@@ -61,6 +62,7 @@ public:
 
     Http::Request request;
     request.method = Http::Method::post;
+    request.identityGeneration = identityGeneration;
     request.url.assign(url);
     request.httpPolicy = Http::HttpPolicy::requireHttp2;
     request.requireTls = true;
