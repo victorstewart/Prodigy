@@ -12211,7 +12211,17 @@ private:
 
     uint8_t *responseArgs = responseMessage->args;
     String serializedResponse = {};
-    Message::extractToStringView(responseArgs, serializedResponse);
+    if constexpr (std::is_same_v<Response, ConfigureBudgetNotification>)
+    {
+      if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
+          responseArgs != responseMessage->terminal() || serializedResponse.size() > 256)
+      {
+        socket.close();
+        failure.assign("invalid budget notification receipt"_ctv);
+        return false;
+      }
+    }
+    else Message::extractToStringView(responseArgs, serializedResponse);
     if (BitseryEngine::deserializeSafe(serializedResponse, response) == false)
     {
       socket.close();
@@ -22117,6 +22127,70 @@ LOCAL_RUNTIME
                (unsigned long long)desiredCluster.topology.version,
                unsigned(desiredCluster.topology.machines.size()));
     printManagedCluster(desiredCluster);
+  }
+
+  static bool parseBudgetNotification(String& json, ConfigureBudgetNotification& request)
+  {
+    if (json.empty() || json.size() > 4096) return false;
+    json.need(simdjson::SIMDJSON_PADDING);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.type() != simdjson::dom::element_type::OBJECT)
+      return false;
+
+    ConfigureBudgetNotification parsed = {};
+    auto& destination = parsed.destination;
+    for (auto field : doc.get_object())
+    {
+      if (field.key == "remove")
+      {
+        if (parsed.remove || field.value.get(parsed.remove) || !parsed.remove) return false;
+        continue;
+      }
+      std::string_view value = {};
+      if (field.value.get(value) || value.empty()) return false;
+      if (field.key == "installationID" && destination.installationID.empty()) destination.installationID.assign(value);
+      else if (field.key == "topic" && destination.topic.empty()) destination.topic.assign(value);
+      else if (field.key == "deviceToken" && destination.deviceToken.empty())
+      {
+        destination.deviceToken.assign(value);
+        for (auto& c : destination.deviceToken)
+          if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+      }
+      else if (field.key == "environment" && destination.environment == BudgetNotificationEnvironment::none)
+      {
+        if (value == "production") destination.environment = BudgetNotificationEnvironment::production;
+        else if (value == "sandbox") destination.environment = BudgetNotificationEnvironment::sandbox;
+        else return false;
+      }
+      else return false;
+    }
+    if (!prodigyValidBudgetNotificationRequest(parsed)) return false;
+    request = std::move(parsed);
+    return true;
+  }
+
+  void runConfigureBudgetNotification(int argc, char *argv[])
+  {
+    String json = {}, failure = {};
+    ConfigureBudgetNotification request = {}, response = {};
+    if (argc != 2 || std::strcmp(argv[1], "-") != 0 || ::isatty(STDIN_FILENO) ||
+        !resolveJSONArgument("configureBudgetNotification", "-", json) || !parseBudgetNotification(json, request))
+    {
+      basics_log("configureBudgetNotification requires a cluster and - with private JSON on stdin\n");
+      exit(EXIT_FAILURE);
+    }
+
+    MothershipProdigyCluster cluster = {};
+    if (!loadRemoteClusterMutationTarget("configureBudgetNotification", argv[0], cluster, failure) ||
+        !socket.configureCluster(cluster, &failure) ||
+        !requestTopicRoundTrip(MothershipTopic::configureBudgetNotification, request, response, failure) ||
+        !prodigyValidBudgetNotificationResponse(request, response) || !response.success)
+    {
+      basics_log("configureBudgetNotification success=0\n");
+      exit(EXIT_FAILURE);
+    }
+    basics_log("configureBudgetNotification success=1 remove=%d\n", int(request.remove));
   }
 
   void runDeltaMachineBudget(int argc, char *argv[])
@@ -33085,6 +33159,7 @@ public:
         {"checkClusterProviderPlan",        &Mothership::runCheckClusterProviderPlan       },
         {"clusterReport",                   &Mothership::runClusterReport                  },
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
+        {"configureBudgetNotification",     &Mothership::runConfigureBudgetNotification    },
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
         {"containerLogs",                   &Mothership::runContainerLogs                  },
@@ -33237,7 +33312,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, configureBudgetNotification, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33362,6 +33437,9 @@ int main(int argc, char *argv[])
     message.append("\tverifies the exact three active local-VM owners and their sealed immutable executor state without lifecycle mutation\n");
     message.append("upsertMachineSchemas [name|clusterUUID] [json object|array]\n");
     message.append("\tremote clusters only; creates or partially overwrites machine schema budget rows keyed by schema, then reconciles created capacity to match\n");
+    message.append("configureBudgetNotification [name|clusterUUID] -\n");
+    message.append("\tpipe private JSON with installationID, environment (production or sandbox), topic and hex deviceToken to register or update\n");
+    message.append("\tto remove a destination, pipe only installationID and remove=true. No machine budget is changed.\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
     message.append("\tremote clusters only; requires an existing schema row, adds a signed delta to its budget, clamps the final budget to zero, and reconciles\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");

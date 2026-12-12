@@ -3228,6 +3228,54 @@ int main(int argc, char **argv)
     suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic,message->args,message->terminal()), "placement_policy_ingress_valid");
     suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic,message->args,message->terminal()-1), "placement_policy_ingress_truncated");
 
+    {
+      static_assert(uint16_t(MothershipTopic::configureManagementEndpoint) == 77);
+      static_assert(uint16_t(MothershipTopic::configureBudgetNotification) == 78);
+      ConfigureBudgetNotification registration = {};
+      registration.destination.installationID.assign("synthetic-test"_ctv);
+      registration.destination.environment = BudgetNotificationEnvironment::sandbox;
+      registration.destination.topic.assign("test.mothership"_ctv);
+      registration.destination.deviceToken.assign("0afe"_ctv);
+      auto ingress = [&](ConfigureBudgetNotification value, bool badFlag = false) {
+        String payload = {};
+        BitseryEngine::serialize(payload, value);
+        if (badFlag) payload.data()[payload.size() - 1] = 2;
+        String encoded = {};
+        Message::construct(encoded, MothershipTopic::configureBudgetNotification, payload);
+        auto *control = reinterpret_cast<Message *>(encoded.data());
+        ConfigureBudgetNotification received = {};
+        return ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal()) &&
+               !ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal() - 1) &&
+               ProdigyIngressValidation::extractBudgetNotificationRequest(control->args, control->terminal(), received) &&
+               received.destination == value.destination && received.remove == value.remove;
+      };
+      suite.expect(ingress(registration) && !ingress(registration, true), "budget_notification_round_trip_and_exact_flags");
+      auto malformed = registration;
+      malformed.destination.deviceToken.assign("0AFE"_ctv);
+      suite.expect(!ingress(malformed), "budget_notification_only_canonical_hex");
+      malformed = registration;
+      malformed.destination.environment = BudgetNotificationEnvironment(9);
+      suite.expect(!ingress(malformed), "budget_notification_rejects_unknown_environment");
+      malformed = registration;
+      malformed.remove = true;
+      suite.expect(!ingress(malformed), "budget_notification_no_device_fields_on_removal");
+      ConfigureBudgetNotification removal = {};
+      removal.destination.installationID = registration.destination.installationID;
+      removal.remove = true;
+      suite.expect(ingress(removal), "budget_notification_remove_by_installation");
+      auto receipt = removal;
+      receipt.success = true;
+      suite.expect(!ingress(receipt) && prodigyValidBudgetNotificationResponse(removal, receipt) &&
+                       !prodigyValidBudgetNotificationResponse(registration, receipt),
+                   "budget_notification_receipt_bound_to_action");
+      receipt.remove = false;
+      suite.expect(prodigyValidBudgetNotificationResponse(registration, receipt) &&
+                       !prodigyValidBudgetNotificationResponse(registration, registration),
+                   "budget_notification_no_registration_echo");
+      receipt.destination.installationID.assign("other"_ctv);
+      suite.expect(!prodigyValidBudgetNotificationResponse(registration, receipt), "budget_notification_wrong_installation");
+    }
+
     String lifecyclePayload;
     for (unsigned index = 0; index < 4096; ++index) lifecyclePayload.append('x');
     for (const auto topic : {MothershipTopic::requestTransportCredentialLifecycle, MothershipTopic::pullTransportCredentialLifecycle})

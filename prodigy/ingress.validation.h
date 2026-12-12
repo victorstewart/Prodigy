@@ -283,6 +283,14 @@ static bool consumeNeuronPairingControlPayload(uint8_t *& cursor, uint8_t *termi
   return ok;
 }
 
+static bool extractBudgetNotificationRequest(uint8_t *cursor, uint8_t *terminal, ConfigureBudgetNotification& request)
+{
+  String encoded = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
+         cursor == terminal && encoded.size() <= 1024 && BitseryEngine::deserializeSafe(encoded, request) &&
+         prodigyValidBudgetNotificationRequest(request);
+}
+
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -299,6 +307,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case MothershipTopic::configureBudgetNotification:
+      {
+        ConfigureBudgetNotification request = {};
+        return extractBudgetNotificationRequest(cursor, terminal, request);
+      }
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:

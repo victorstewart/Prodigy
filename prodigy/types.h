@@ -15,6 +15,7 @@
 #include <prodigy/brain/shard.handoff.h>
 #include <services/vault.h>
 #include <prodigy/container.contract.h>
+#include <prodigy/budget.notification.h>
 #include <prodigy/persistent.codec.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
@@ -3744,6 +3745,58 @@ static void serialize(S&& serializer, UpsertMachineSchemas& payload)
   serializer.value1b(payload.hasTopology);
   serializer.object(payload.topology);
   serializer.text1b(payload.failure, UINT32_MAX);
+}
+
+// A response echoes only the installation and action. Registration data is
+// never part of the receipt, including on rejection.
+struct ConfigureBudgetNotification {
+  BudgetNotificationDestination destination;
+  bool remove = false;
+  bool success = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, BudgetNotificationDestination& destination)
+{
+  serializer.text1b(destination.installationID, 128);
+  serializer.value1b(destination.environment);
+  serializer.text1b(destination.topic, 255);
+  serializer.text1b(destination.deviceToken, 512);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ConfigureBudgetNotification& payload)
+{
+  serializer.object(payload.destination);
+  uint8_t remove = payload.remove, success = payload.success;
+  serializer.value1b(remove);
+  serializer.value1b(success);
+  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+  {
+    if (remove > 1 || success > 1) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    payload.remove = remove == 1;
+    payload.success = success == 1;
+  }
+}
+
+static inline bool prodigyBudgetNotificationIdentityOnly(const BudgetNotificationDestination& destination)
+{
+  return prodigyValidBudgetNotificationInstallationID(destination.installationID) &&
+         destination.environment == BudgetNotificationEnvironment::none &&
+         destination.topic.empty() && destination.deviceToken.empty();
+}
+
+static inline bool prodigyValidBudgetNotificationRequest(const ConfigureBudgetNotification& request)
+{
+  return !request.success && (request.remove ? prodigyBudgetNotificationIdentityOnly(request.destination)
+                                            : prodigyValidBudgetNotificationDestination(request.destination));
+}
+
+static inline bool prodigyValidBudgetNotificationResponse(const ConfigureBudgetNotification& request,
+                                                         const ConfigureBudgetNotification& response)
+{
+  return prodigyBudgetNotificationIdentityOnly(response.destination) && response.remove == request.remove &&
+         response.destination.installationID.equal(request.destination.installationID);
 }
 
 class DeltaMachineBudget {

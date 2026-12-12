@@ -144,7 +144,9 @@ enum class MothershipTopic : uint16_t {
   // Install (or, with an empty config, remove) the cluster half of the
   // Mothership management endpoint pinned at createCluster. Appended so an
   // older Brain rejects the request instead of decoding it.
-  configureManagementEndpoint
+  configureManagementEndpoint,
+  // Registration and removal share one frame. Never reuse older topic slots.
+  configureBudgetNotification
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -225,6 +227,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserveDeploymentVersionID";
     case MothershipTopic::configureManagementEndpoint:
       return "configureManagementEndpoint";
+    case MothershipTopic::configureBudgetNotification:
+      return "configureBudgetNotification";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

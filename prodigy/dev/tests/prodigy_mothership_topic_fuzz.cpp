@@ -18,6 +18,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       MothershipTopic::configure,
       MothershipTopic::upsertMachineSchemas,
       MothershipTopic::deltaMachineBudget,
+      MothershipTopic::configureBudgetNotification,
       MothershipTopic::deleteMachineSchema,
       MothershipTopic::updateProdigy,
       MothershipTopic::measureApplication,
