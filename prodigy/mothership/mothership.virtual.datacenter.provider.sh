@@ -3185,7 +3185,7 @@ truncate -s "${filesystem_size_bytes}" "${filesystem_image}"
 mkfs.btrfs -f "${filesystem_image}" >/dev/null
 mount -o loop "${filesystem_image}" "${filesystem_root}"
 mkdir -p "${filesystem_root}/machines" "${machine_bpffs_root}"
-btrfs quota enable "${filesystem_root}"
+btrfs quota enable -s "${filesystem_root}"
 rm -f "${workspace}/virtual-datacenter.os-update"
 if [[ -n "${os_update_config}" ]]
 then
