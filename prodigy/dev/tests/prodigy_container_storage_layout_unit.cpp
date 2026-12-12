@@ -235,20 +235,51 @@ struct BtrfsImageSwap {
       search.key.nr_items = 1;
       return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) == 0 && !search.key.nr_items;
     };
+    const uint64_t expected = abortStart ? previous : candidate;
+    uint64_t used = 0;
+    int rootGone = -1, quotaGone = -1, readError = -1;
+    struct btrfs_qgroup_info_item charge = {};
+    auto report = [&](const char *stage, int attempts, uint64_t observed, bool ok) {
+      const int saved = errno;
+      std::fprintf(stderr, "swap-release stage=%s attempts=%d ok=%d removed=%llu live=%llu expected=%llu "
+                   "used=%llu baseline=%llu last_errno=%d root_absent=%d quota_absent=%d "
+                   "read_error=%d rfer=%llu excl=%llu zero=%d\n",
+                   stage, attempts, ok, (unsigned long long)removed, (unsigned long long)observed,
+                   (unsigned long long)expected, (unsigned long long)used, (unsigned long long)baseline, saved,
+                   rootGone, quotaGone, readError, (unsigned long long)le64toh(charge.rfer),
+                   (unsigned long long)le64toh(charge.excl), !readError && !charge.rfer && !charge.excl);
+      // A skipped predicate (-1) isn't evidence of presence. After failure
+      // only, probe both trees separately from the last attempt.
+      if (!ok && quotaGone < 0)
+      {
+        const bool root = absent(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX);
+        const bool quota = absent(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed);
+        std::fprintf(stderr, "swap-post-failure root_absent=%d quota_absent=%d last_errno=%d\n", root, quota, errno);
+      }
+      errno = saved;
+      return ok;
+    };
     // Subvolume deletion is asynchronous. A cleanly absent qgroup or a
     // zero charge is acceptable. Never turn an ioctl error into a release.
     for (int attempt = 0; attempt < 100; ++attempt)
     {
-      uint64_t used = 0;
-      if (syncfs(pool) || !dataUsed(pool, used)) return false;
-      struct btrfs_qgroup_info_item charge = {};
-      if (used == baseline && absent(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX) &&
-          (absent(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed) ||
-           (!ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) && !charge.rfer && !charge.excl)))
-        return image(pool, live, false) == (abortStart ? previous : candidate);
+      used = 0;
+      charge = {};
+      rootGone = quotaGone = readError = -1;
+      if (syncfs(pool)) return report("syncfs", attempt + 1, 0, false);
+      if (!dataUsed(pool, used)) return report("data-used", attempt + 1, 0, false);
+      if (used == baseline &&
+          (rootGone = absent(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX)) &&
+          ((quotaGone = absent(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed)) ||
+           (!(readError = ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge)) &&
+            !charge.rfer && !charge.excl)))
+      {
+        const auto observed = image(pool, live, false);
+        return report("live", attempt + 1, observed, observed == expected);
+      }
       usleep(50000);
     }
-    return false;
+    return report("timeout", 100, 0, false);
   }
 };
 
@@ -360,15 +391,26 @@ static bool imageSwapTests(int pool, TestSuite& suite)
 {
   using Swap = BtrfsImageSwap;
   uint64_t live = Swap::image(pool, Swap::live, true), baseline = 0;
-  if (!live || !Swap::dataUsed(pool, baseline)) return false;
+  if (!live || !Swap::dataUsed(pool, baseline))
+  {
+    std::fprintf(stderr, "swap-baseline live=%llu used=%llu last_errno=%d\n",
+                 (unsigned long long)live, (unsigned long long)baseline, errno);
+    return false;
+  }
   for (bool abortStart : {false, true})
   {
     uint64_t candidate = Swap::image(pool, Swap::staged, true), overlap = 0;
     if (!candidate || candidate == live || !Swap::dataUsed(pool, overlap) || overlap != baseline + Swap::payload)
+    {
+      std::fprintf(stderr, "swap-overlap abort=%d candidate=%llu used=%llu baseline=%llu payload=%llu last_errno=%d\n",
+                   abortStart, (unsigned long long)candidate, (unsigned long long)overlap,
+                   (unsigned long long)baseline, (unsigned long long)Swap::payload, errno);
       return false;
+    }
     if (!abortStart)
     {
       const bool published = journalPublicationTests(pool, live, candidate);
+      std::fprintf(stderr, "journal-result ok=%d last_errno=%d\n", published, errno);
       suite.expect(published, "anonymous in-place journal survives process exits without replacing unrelated files");
       if (!published) return false;
     }
@@ -377,6 +419,11 @@ static bool imageSwapTests(int pool, TestSuite& suite)
     const bool passed = result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
                                               : ContainerInPlaceUpdateResult::applied) &&
                         swap.acknowledged && swap.released(baseline);
+    std::fprintf(stderr, "swap-result abort=%d actual=%u expected=%u started=%d restoring=%d retired=%d ack=%d "
+                 "used_overlap=%llu baseline=%llu ok=%d last_errno=%d\n", abortStart, unsigned(result),
+                 unsigned(abortStart ? ContainerInPlaceUpdateResult::rolledBack : ContainerInPlaceUpdateResult::applied),
+                 swap.started, swap.restoring, swap.retired, swap.acknowledged, (unsigned long long)overlap,
+                 (unsigned long long)baseline, passed, errno);
     suite.expect(passed, abortStart ? "aborted swap restores the original tree and releases the failed candidate"
                                     : "applied swap retains the new tree and releases the predecessor");
     if (!passed) return false;
@@ -424,7 +471,12 @@ static bool receiveInterruption(int pool, const std::filesystem::path& root, uin
   int status = 0;
   pid_t result;
   do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
-  if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) != 100 + phase) return false;
+  if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) != 100 + phase)
+  {
+    std::fprintf(stderr, "receive-child phase=%u waited=%d status=%d expected_exit=%d last_errno=%d\n",
+                 unsigned(phase), result == child, status, 100 + phase, errno);
+    return false;
+  }
   ProdigyBundleArtifactFD store;
   store = receiveStore(pool);
   if (store < 0) return false;
@@ -500,7 +552,11 @@ static bool receiveOwnershipCost(int store, const std::filesystem::path& root, u
       std::string name;
       // Common admission sync outside the changed section. Both variants
       // include their own marker syncfs and final store fsync in the timing.
-      if (syncfs(store)) return false;
+      if (syncfs(store))
+      {
+        std::fprintf(stderr, "receive-sync entry=%s pair=%u position=%u last_errno=%d\n", entry, pair, position, errno);
+        return false;
+      }
       const auto start = Clock::now();
       const bool began = durable ? begin(store, intent) : baselineBegin(store, name);
       const auto prepared = Clock::now();
@@ -516,7 +572,11 @@ static bool receiveOwnershipCost(int store, const std::filesystem::path& root, u
       std::fprintf(stderr, "receive-cost entry=%s pair=%u position=%u mode=%s begin_ns=%lld retire_ns=%lld total_ns=%lld began=%d ok=%d\n",
                    entry, pair, position, durable ? "durable" : "prior_schedule", ns(prepared - start), ns(end - prepared),
                    ns(end - start), int(began), int(ok));
-      if (!ok) return false;
+      if (!ok)
+      {
+        std::fprintf(stderr, "receive-check finished=%d last_errno=%d\n", finished, errno);
+        return false;
+      }
     }
   }
   return true;
@@ -525,19 +585,26 @@ static bool receiveOwnershipCost(int store, const std::filesystem::path& root, u
 static bool receiveOwnershipTests(int pool, const std::filesystem::path& parent, TestSuite& suite)
 {
   const auto root = parent / "receive-store";
-  if (mkdirat(pool, "receive-store", 0700)) return false;
+  if (mkdirat(pool, "receive-store", 0700))
+  {
+    std::fprintf(stderr, "receive-mkdir last_errno=%d\n", errno);
+    return false;
+  }
   for (uint8_t phase = 0; phase <= 17; ++phase)
   {
     const bool ok = receiveInterruption(pool, root, phase);
+    if (!ok) std::fprintf(stderr, "receive-cut phase=%u last_errno=%d\n", unsigned(phase), errno);
     std::fprintf(stderr, "receive-restart phase=%u ok=%d\n", unsigned(phase), int(ok));
     if (!ok) return false;
   }
   ProdigyBundleArtifactFD store;
   store = receiveStore(pool);
   const bool protectedStore = store >= 0 && receiveRefusals(store, root);
+  if (!protectedStore) std::fprintf(stderr, "receive-refusals opened=%d last_errno=%d\n", store >= 0, errno);
   suite.expect(protectedStore, "receive preserves live, malformed, foreign and unowned state");
   if (!protectedStore || !receiveOwnershipCost(store, root, 0)) return false;
   const auto previous = BtrfsImageSwap::image(store, BtrfsImageSwap::live, true);
+  if (!previous) std::fprintf(stderr, "receive-previous last_errno=%d\n", errno);
   return previous && receiveOwnershipCost(store, root, previous);
 }
 
