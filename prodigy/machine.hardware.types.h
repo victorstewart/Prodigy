@@ -737,10 +737,27 @@ static inline bool prodigyMachineInternetBenchmarkMeasured(const MachineInternet
 // block device. Its sizeMB is that filesystem's capacity.
 constexpr static char prodigyContainerStorageFilesystemModel[] = "prodigy container storage filesystem";
 
+// The protected artifact pool reports net allocatable capacity. Neuron
+// withholds its allowance once, including permanent space for one upgrade.
+// The machine's ordinary OS reserve remains a separate aggregate limit.
+constexpr static uint32_t prodigyNeuronStorageAllowanceMB = 8 * 1024;
+constexpr static uint32_t prodigyArtifactUpgradeAllowanceMB = 2 * 1024;
+static_assert(prodigyArtifactUpgradeAllowanceMB <= prodigyNeuronStorageAllowanceMB);
+
+// Older size-only reports remain usable for inventory totals only.
+constexpr static char prodigyContainerArtifactPoolModel[] = "prodigy reserved artifact pool";
+
+static inline bool prodigyDiskIsContainerArtifactPool(const MachineDiskHardwareProfile& disk)
+{
+  return disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerArtifactPoolModel) - 1 &&
+         memcmp(disk.model.data(), prodigyContainerArtifactPoolModel, sizeof(prodigyContainerArtifactPoolModel) - 1) == 0;
+}
+
 static inline bool prodigyDiskIsContainerStorageFilesystem(const MachineDiskHardwareProfile& disk)
 {
-  return disk.model.size() == sizeof(prodigyContainerStorageFilesystemModel) - 1 &&
-         memcmp(disk.model.data(), prodigyContainerStorageFilesystemModel, sizeof(prodigyContainerStorageFilesystemModel) - 1) == 0;
+  return prodigyDiskIsContainerArtifactPool(disk) ||
+         (disk.model.size() == sizeof(prodigyContainerStorageFilesystemModel) - 1 &&
+          memcmp(disk.model.data(), prodigyContainerStorageFilesystemModel, sizeof(prodigyContainerStorageFilesystemModel) - 1) == 0);
 }
 
 // Storage a machine can give containers: the sum of its container storage
