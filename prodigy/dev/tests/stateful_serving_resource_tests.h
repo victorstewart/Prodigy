@@ -189,6 +189,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   machines[3].memoryMB_available = 16'384;
   machines[1].memoryMB_available = 128;
   tick(now + 120'001);
+  suite.expect(!previous.prepareMemberRelocation(&deployment, source, &machines[3], growth),
+               "relocation_prepare_rechecks_all_survivors");
   suite.expect(!previous.memberRelocation(id) && deployment.containers.size() == 3,
                "relocation_two_constrained_members_cannot_use_one_spare");
   machines[1].memoryMB_available = 16'384 - 512;
@@ -223,12 +225,19 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   suite.expect(capture.has(spare, "event=stage ", operation, initialRevision, false, 16'384, 64, 1024) &&
                    capture.has(spare, "event=balance ", operation, initialRevision, false, 16'384 - 768, 0, 0),
                "relocation_witness_distinguishes_unindexed_slot_from_empty_spare");
+  const auto adjustments = [&](unsigned index) {
+    return countQueuedNeuronFrames(machines[index].neuron, NeuronTopic::adjustContainerResources);
+  };
+  for (const auto& state : previous.statefulServingRuntimeStates)
+    suite.expect(state.runtimeMemoryMB == 512 && state.plan.config.memoryMB == (state.plan.uuid == sourceUUID ? 512u : 768u),
+                 "relocation_seals_survivor_targets_without_observed_credit");
   auto wrongHost = *move;
   wrongHost.relocationMachineUUID = machines[1].uuid;
   suite.expect(!prodigyValidateStatefulServingAuthority(wrongHost, previous.statefulServingRuntimeStates, move->revision),
                "relocation_replay_rejects_an_existing_member_host");
   (void)previous.restoreStatefulServingDecision(&deployment);
-  suite.expect(!previous.containers.contains(replacement) && machines[3].neuron.wBuffer.empty() &&
+  suite.expect(!previous.containers.contains(replacement) && !adjustments(1) && !adjustments(2) &&
+                   machines[3].neuron.wBuffer.empty() &&
                    machines[3].memoryMB_available == 16'384 - 768 && machines[1].memoryMB_available == 16'384 - 768,
                "relocation_reserves_capacity_before_ack_without_launching");
 
@@ -244,6 +253,20 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
       {uint128_t(0x38A1), 0x38A2000000000001, Time::now<TimeResolution::ms>() + 30'000});
   ProdigyPersistentMasterAuthorityPackage saved;
   previous.capturePersistentMasterAuthorityPackage(saved);
+  // Replay a valid previous-format intent: the predecessor and both
+  // survivors still have their original plans, with matching digests.
+  auto& pending = saved.runtimeState.statefulServingAuthorities.front();
+  for (auto& state : saved.servingRuntimeStates)
+  {
+    if (state.plan.uuid == sourceUUID) continue;
+    state.plan.config = deployment.plan.config;
+    auto member = std::find_if(pending.members.begin(), pending.members.end(), [&](const auto& entry) {
+      return entry.containerUUID == state.plan.uuid;
+    });
+    if (!suite.require(member != pending.members.end() &&
+        prodigyStatefulServingRuntimeDigest(state, member->planSHA256), "relocation_legacy_digest")) return;
+  }
+  const auto legacy = pending;
   String bytes;
   BitseryEngine::serialize(bytes, saved);
   saved = {};
@@ -262,7 +285,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   thisBrain = &brain;
   if (!suite.require(BitseryEngine::deserializeSafe(bytes, saved) &&
                      brain.applyPersistentMasterAuthorityPackage(saved) && brain.memberRelocation(id) &&
-                     *brain.memberRelocation(id) == *move && brain.memberRelocation(id)->replacementContainerUUID == replacement,
+                     *brain.memberRelocation(id) == legacy && brain.memberRelocation(id)->replacementContainerUUID == replacement,
                      "relocation_promotion_retains_reservation_and_source_identity")) return;
   suite.expect(brain.masterAuthorityRuntimeState.mothershipManagementEndpoint == endpoint &&
                    brain.lateLaunchHealthGraces == previous.masterAuthorityRuntimeState.lateLaunchHealthGraces &&
@@ -289,14 +312,37 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   reportPools(growth.filesystemMB + 1, growth.storageMB - 1);
   brain.recoveringPersistedNeuronInventory = false;
   advance();
+  auto rebound = *move;
+  ++rebound.revision;
+  if (!suite.require(brain.memberRelocation(id) && *brain.memberRelocation(id) == rebound &&
+                     !adjustments(1) && !adjustments(2) && !brain.containers.contains(replacement),
+                     "relocation_legacy_plans_resealed_without_dispatch")) return;
+  brain.finishRuntimePersistence(true);
+  advance();
   if (!suite.require(brain.memberRelocation(id) && brain.memberRelocation(id)->operationID == operation &&
                      brain.memberRelocation(id)->replacementContainerUUID == replacement && chargedOnce(spare) &&
                      !brain.containers.contains(replacement) && !brain.statefulReseedPredecessorExcluded(source) &&
                      countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0,
                      "relocation_promotion_holds_reserved_move_on_short_data")) return;
-  suite.expect(capture.has(spare, "event=balance ", operation, initialRevision, false, 16'384 - 768, 1, -1),
+  suite.expect(capture.has(spare, "event=balance ", operation, rebound.revision, false, 16'384 - 768, 1, -1),
                "relocation_witness_preserves_negative_data_balance_after_promotion");
+  if (!suite.require(!adjustments(0) && adjustments(1) == 1 && adjustments(2) == 1 && !adjustments(3),
+                     "relocation_resizes_only_survivors_while_destination_short")) return;
   reportPools(growth.filesystemMB, growth.storageMB);
+  auto sendResourceReply = servingResourceReplySender(suite, brain, machines);
+  sendResourceReply(1, 0x7a512001, 1, 768, 1024, true);
+  sendResourceReply(1, 0x7a512002, 1, 768, 1024, true);
+  sendResourceReply(2, 0x7a512002, 1, 768, 1023, true);
+  sendResourceReply(2, 0x7a512002, 1, 768, 1024, false);
+  advance();
+  if (!suite.require(!brain.containers.contains(replacement) && adjustments(1) == 1 && adjustments(2) == 2 &&
+                     brain.containers.at(0x7a512001)->runtime_memoryMB == 768 &&
+                     brain.containers.at(0x7a512002)->runtime_memoryMB == 512 &&
+                     countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0,
+                     "relocation_partial_wrong_and_negative_receipts_only_retry_pending_survivor")) return;
+  sendResourceReply(2, 0x7a512002, 1, 768, 1024, true);
+  machines[1].neuron.wBuffer.clear();
+  machines[2].neuron.wBuffer.clear();
   ContainerView observer;
   observer.uuid = 0x7a519000;
   observer.applicationID = 6;
@@ -320,6 +366,16 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                    countQueuedNeuronFrames(machines[3].neuron, NeuronTopic::spinContainer) == 0,
                "relocation_candidate_subscribes_to_seed_but_client_is_held");
   brain.finishRuntimePersistence(true);
+  advance();
+  // A confirmed allocation can regress while local launch persistence is held.
+  sendResourceReply(2, 0x7a512002, 1, 512, 1024, false);
+  brain.finishRuntimePersistence(true);
+  advance();
+  if (!suite.require(!adjustments(1) && adjustments(2) == 1 &&
+                     countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0 &&
+                     deployment.containers.size() == 4, "relocation_rechecks_survivors_at_spin_dispatch")) return;
+  sendResourceReply(2, 0x7a512002, 1, 768, 1024, true);
+  machines[2].neuron.wBuffer.clear();
   advance();
   brain.finishRuntimePersistence(true);
   advance();
@@ -345,6 +401,9 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                    target->advertisements.contains(client) && target->advertisements.at(client).startAt == ContainerState::none,
                "relocation_cutover_waits_for_durable_receipt");
   brain.finishRuntimePersistence(true);
+  // Prove post-cutover recovery still requires both current allocations.
+  sendResourceReply(1, 0x7a512001, 1, 512, 1024, false);
+  sendResourceReply(2, 0x7a512002, 1, 512, 1024, false);
   advance();
   if (!suite.require(brain.statefulReseedPredecessorExcluded(source) && !source->advertisements.contains(client) &&
           !observer.subscribedTo.hasEntryFor(client, source) && observer.subscribedTo.hasEntryFor(client, target) &&
@@ -354,7 +413,6 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
           !brain.statefulTopologyRetirementStarted(id, operation),
           "relocation_cutover_updates_two_survivors_before_retiring_source")) return;
   brain.mesh->stopSubscription(client, &observer, SubscriptionNature::all, false);
-  auto sendResourceReply = servingResourceReplySender(suite, brain, machines);
   sendResourceReply(0, sourceUUID, 1, 768, 1024, true);
   suite.expect(source->runtime_memoryMB == 512 && machines[0].memoryMB_available == 128,
                "relocation_predecessor_cannot_claim_survivor_allocation");

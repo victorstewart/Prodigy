@@ -5696,8 +5696,7 @@ public:
                                            const Vector<BrainReplicatedContainerRuntimeState>& states)
   {
     if (thisBrain == nullptr || !thisBrain->canControlNeurons() ||
-        (authority.phase != StatefulWorkerTopologyUpgradePhase::none &&
-         authority.phase != StatefulWorkerTopologyUpgradePhase::retiringMember) ||
+        (authority.phase != StatefulWorkerTopologyUpgradePhase::none && !prodigyMemberRelocationPhase(authority.phase)) ||
         authority.deploymentID != plan.config.deploymentID()) return;
     struct Target {
       ContainerView *container = nullptr;
@@ -5712,7 +5711,9 @@ public:
     for (const auto& desired : states)
     {
       if (desired.plan.config.deploymentID() != authority.deploymentID ||
-          desired.plan.uuid == authority.relocationSourceUUID) continue;
+          desired.plan.uuid == authority.relocationSourceUUID ||
+          (authority.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
+           desired.plan.uuid == authority.replacementContainerUUID)) continue;
       auto live = std::find_if(containers.begin(), containers.end(), [&](ContainerView *container) {
         return container != nullptr && container->uuid == desired.plan.uuid;
       });
@@ -5738,6 +5739,9 @@ public:
     if (!thisBrain->refreshStatefulServingMachineCapacity(affected)) return;
     for (const Target& target : targets)
     {
+      if (authority.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
+          (target.container->machine->memoryMB_available < 0 || !target.container->machine->storageReservationsFit()))
+        continue;
       if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
         expectVerticalResizeObservation(target.container);
       queueSend(target.container->machine, NeuronTopic::adjustContainerResources,
@@ -6959,6 +6963,17 @@ private:
             // This receipt persisted the predecessor identity. Seal the
             // rebound bootstrap before a Neuron can receive it.
             deferred.repersistAfterIdentityRebind = false;
+            deferDurableContainerSpinForPersistence(std::move(deferred));
+            return;
+          }
+          // A survivor can lose its confirmed allocation while the local
+          // launch record is being persisted. Reuse the same admission gate.
+          if (const auto *move = deferred.launchPlan.isStateful ? brain->memberRelocation(deploymentID) : nullptr;
+              move && move->replacementContainerUUID == containerUUID &&
+              brain->prepareStatefulServingLaunch(this, container, deferred.launchPlan, deferred.machine->uuid) !=
+                  BrainBase::StatefulServingLaunchAdmission::ready)
+          {
+            deferred.waitingForServingAuthority = true;
             deferDurableContainerSpinForPersistence(std::move(deferred));
             return;
           }

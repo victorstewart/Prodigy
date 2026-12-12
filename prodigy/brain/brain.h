@@ -11139,6 +11139,7 @@ public:
     move.replacementContainerUUID = allocateContainerUUID(0);
     Vector<BrainReplicatedContainerRuntimeState> states;
     Vector<Machine *> affected = {destination};
+    bytell_hash_map<Machine *, uint32_t> survivors;
     for (ContainerView *container : deployment->containers)
     {
       if (!container || !container->machine || !machines.contains(container->machine) ||
@@ -11157,15 +11158,60 @@ public:
       member.containerUUID = state.plan.uuid;
       member.isSource = true;
       member.advertiseClient = true;
+      // Every original member still serves. Seal the survivors' desired
+      // allocation without changing the runtime observations or predecessor.
+      if (container != source)
+      {
+        ++survivors[container->machine];
+        state.plan.config = target;
+      }
       if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
       move.members.push_back(std::move(member));
       states.push_back(std::move(state));
       affected.push_back(container->machine);
     }
+    for (const auto& [machine, count] : survivors)
+      if ((int64_t(target.totalMemoryMB()) - config.totalMemoryMB()) * count > machine->memoryMB_available ||
+          (int64_t(target.totalStorageMB()) - config.totalStorageMB()) * count > machine->storageMB_available ||
+          !machine->storageGrowthFits(config, target, count)) return false;
     sortServingMembers(move);
     (void)commitStatefulServingDecision(std::move(move), std::move(states));
     (void)refreshStatefulServingMachineCapacity(affected);
     return memberRelocation(config.deploymentID()) != nullptr;
+  }
+
+  bool servingResourceTargetsSealed(const ProdigyStatefulServingAuthority& authority) const
+  {
+    return std::all_of(authority.members.begin(), authority.members.end(), [&](const auto& member) {
+      if (authority.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
+          member.containerUUID == authority.relocationSourceUUID) return true;
+      auto state = std::find_if(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
+          [&](const auto& value) { return value.plan.uuid == member.containerUUID; });
+      return state != statefulServingRuntimeStates.end() &&
+             prodigyStatefulServingApplicationConfigEqual(state->plan.config, authority.targetConfig);
+    });
+  }
+
+  bool bindServingResourceTargets(ProdigyStatefulServingAuthority& next,
+                                  Vector<BrainReplicatedContainerRuntimeState>& states) const
+  {
+    for (const auto& saved : statefulServingRuntimeStates)
+    {
+      if (saved.plan.config.deploymentID() != next.deploymentID) continue;
+      auto member = std::find_if(next.members.begin(), next.members.end(), [&](const auto& value) {
+        return value.containerUUID == saved.plan.uuid && value.machineUUID == saved.machineUUID &&
+               value.shardGroup == saved.plan.shardGroup;
+      });
+      if (member == next.members.end()) return false;
+      auto state = saved;
+      if (next.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember ||
+          state.plan.uuid != next.relocationSourceUUID)
+        state.plan.config = next.targetConfig;
+      if (!prodigyStatefulServingRuntimeDigest(state, member->planSHA256)) return false;
+      states.push_back(std::move(state));
+    }
+    return states.size() == next.members.size() &&
+           prodigyValidateStatefulServingAuthority(next, states, next.revision);
   }
 
   StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
@@ -11202,16 +11248,10 @@ public:
       return StatefulServingResourceAdjustmentAdmission::pending;
     if (prodigyStatefulServingApplicationConfigEqual(current->targetConfig, targetConfig))
     {
-      const bool everyMemberSealed = std::all_of(current->members.begin(), current->members.end(), [&](const auto& member) {
-        auto state = std::find_if(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
-            [&](const auto& value) { return value.plan.uuid == member.containerUUID; });
-        return state != statefulServingRuntimeStates.end() &&
-               prodigyStatefulServingApplicationConfigEqual(state->plan.config, targetConfig);
-      });
       // A covered target is always applied by restoreStatefulServingDecision;
       // never fall through to the legacy direct debit/send path.
-      return everyMemberSealed ? StatefulServingResourceAdjustmentAdmission::pending
-                               : StatefulServingResourceAdjustmentAdmission::rejected;
+      return servingResourceTargetsSealed(*current) ? StatefulServingResourceAdjustmentAdmission::pending
+                                                    : StatefulServingResourceAdjustmentAdmission::rejected;
     }
 
     Vector<Machine *> affected;
@@ -11249,23 +11289,7 @@ public:
     ProdigyStatefulServingAuthority next = *current;
     next.revision = masterAuthorityRuntimeState.generation + 1;
     next.targetConfig = targetConfig;
-    for (const auto& saved : statefulServingRuntimeStates)
-    {
-      if (saved.plan.config.deploymentID() != deploymentID) continue;
-      auto member = std::find_if(next.members.begin(), next.members.end(), [&](const auto& value) {
-        return value.containerUUID == saved.plan.uuid && value.machineUUID == saved.machineUUID &&
-               value.shardGroup == saved.plan.shardGroup;
-      });
-      if (member == next.members.end()) return StatefulServingResourceAdjustmentAdmission::rejected;
-      auto state = saved;
-      state.plan.config = targetConfig;
-      if (!prodigyStatefulServingRuntimeDigest(state, member->planSHA256))
-        return StatefulServingResourceAdjustmentAdmission::rejected;
-      states.push_back(std::move(state));
-    }
-    if (states.size() != next.members.size() ||
-        !prodigyValidateStatefulServingAuthority(next, states, next.revision))
-      return StatefulServingResourceAdjustmentAdmission::rejected;
+    if (!bindServingResourceTargets(next, states)) return StatefulServingResourceAdjustmentAdmission::rejected;
     // commitStatefulServingDecision retains the exact target package and its
     // existing async retry; return pending until its normal durable peer ACK.
     (void)commitStatefulServingDecision(std::move(next), std::move(states));
@@ -11499,7 +11523,9 @@ public:
       if (launchPlan.uuid != current->replacementContainerUUID || machineUUID != current->relocationMachineUUID ||
           !statefulServingResourceObservationSupported(container->machine))
         return StatefulServingLaunchAdmission::rejected;
-      if (!statefulServingPeersCapable(false, true)) return StatefulServingLaunchAdmission::pending;
+      if (!statefulServingPeersCapable(false, true) || !servingResourceTargetsSealed(*current) ||
+          !relocationSurvivorsReady(deployment, *current))
+        return StatefulServingLaunchAdmission::pending;
     }
     else if (current->phase != StatefulWorkerTopologyUpgradePhase::greenBootstrap ||
              launchPlan.statefulTopology.topologyEpoch != current->targetEpoch ||
@@ -11604,6 +11630,27 @@ public:
     return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
+  bool relocationSurvivorsReady(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move) const
+  {
+    for (const auto& member : move.members)
+    {
+      if (member.containerUUID == move.relocationSourceUUID || member.containerUUID == move.replacementContainerUUID)
+        continue;
+      auto live = containers.find(member.containerUUID);
+      if (live == containers.end() || !live->second || !deployment->containers.contains(live->second)) return false;
+      auto *container = live->second;
+      if (!container->machine || container->machine->uuid != member.machineUUID ||
+          container->shardGroup != member.shardGroup || container->state != ContainerState::healthy ||
+          !container->runtimeReady || !prodigyMachineReadyForScheduling(container->machine) ||
+          !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container) ||
+          container->machine->memoryMB_available < 0 || !container->machine->storageReservationsFit() ||
+          container->runtime_nLogicalCores != applicationSharedCPUCoreHint(move.targetConfig) ||
+          container->runtime_memoryMB != move.targetConfig.totalMemoryMB() ||
+          container->runtime_storageMB != move.targetConfig.totalStorageMB()) return false;
+    }
+    return true;
+  }
+
   bool resumeMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
   {
     if (!weAreMaster || !statefulServingRecoveryReady() || !statefulServingPeersCapable(false, true) ||
@@ -11615,11 +11662,31 @@ public:
     const bool admitted = std::any_of(move.members.begin(), move.members.end(), [&](const auto& member) {
       return member.containerUUID == move.replacementContainerUUID;
     });
+    Machine *destination = nullptr;
     if (preparing && !admitted)
     {
-      auto *destination = findMachineByUUID(move.relocationMachineUUID);
+      destination = findMachineByUUID(move.relocationMachineUUID);
       if (source == containers.end() || !destination || !statefulServingResourceObservationSupported(destination) ||
           !refreshStatefulServingMachineCapacity({destination})) return false;
+    }
+    if (preparing)
+    {
+      // A previous master may have sealed the original plans before the
+      // local-first rule. Rebind those plans in the same reserved operation
+      // and await its ordinary persistence and peer acknowledgements.
+      if (!servingResourceTargetsSealed(move))
+      {
+        auto next = move;
+        next.revision = masterAuthorityRuntimeState.generation + 1;
+        Vector<BrainReplicatedContainerRuntimeState> states;
+        if (!bindServingResourceTargets(next, states)) return false;
+        return commitStatefulServingDecision(std::move(next), std::move(states));
+      }
+      deployment->applyStatefulServingResourceTargets(move, statefulServingRuntimeStates);
+      if (!relocationSurvivorsReady(deployment, move)) return false;
+    }
+    if (destination)
+    {
       if (!containers.contains(move.replacementContainerUUID))
         (void)deployment->beginMemberRelocation(source->second, destination, move);
       return false;
@@ -55559,8 +55626,7 @@ public:
           auto authority = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
               masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
                 return value.deploymentID == container->deploymentID &&
-                    (value.phase == StatefulWorkerTopologyUpgradePhase::none ||
-                     value.phase == StatefulWorkerTopologyUpgradePhase::retiringMember);
+                    (value.phase == StatefulWorkerTopologyUpgradePhase::none || prodigyMemberRelocationPhase(value.phase));
               });
           if (authority == masterAuthorityRuntimeState.statefulServingAuthorities.end())
           {
@@ -55573,18 +55639,23 @@ public:
             }
             break;
           }
+          const bool preparing = authority->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember;
           if (!std::any_of(authority->members.begin(), authority->members.end(), [&](const auto& member) {
-                // During a move the old source keeps its allocation until its
-                // own terminal receipt. Only survivors get resource changes.
-                return !member.isSource && member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
+                // Before cutover, all original members are source-side.
+                const bool eligible = preparing ? uuid != authority->relocationSourceUUID &&
+                    uuid != authority->replacementContainerUUID : !member.isSource;
+                return eligible && member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
               }) || storageMB > UINT32_MAX - authority->targetConfig.filesystemMB) break;
           // An old successful reply cannot complete a newer desired revision.
-          if (applied && (cores != applicationSharedCPUCoreHint(authority->targetConfig) ||
-              memoryMB != authority->targetConfig.memoryMB || storageMB != authority->targetConfig.storageMB)) break;
+          const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
+              memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
+          // A failed operation may report the previous allocation, but
+          // cannot supply the positive observation that releases a move.
+          if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) break;
           container->runtime_nLogicalCores = cores;
           container->runtime_memoryMB = memoryMB;
           container->runtime_storageMB = storageMB + authority->targetConfig.filesystemMB;
-          if (applied && deployment != deployments.end() && deployment->second != nullptr)
+          if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
             deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
                                                       Time::now<TimeResolution::ms>());
           (void)refreshStatefulServingMachineCapacity({neuron->machine});
