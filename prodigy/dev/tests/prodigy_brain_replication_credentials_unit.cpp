@@ -17945,7 +17945,7 @@ static void testResumePendingAddMachinesReplaysDurableCreateIntent(TestSuite& su
     provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.20"_ctv,
                                                             "worker-A"_ctv, 0x9903));
     provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.21"_ctv,
-        receipt == Receipt::duplicateCloudID ? "worker-A"_ctv : "worker-B"_ctv,
+        receipt == Receipt::duplicateCloudID ? String("worker-A"_ctv) : String("worker-B"_ctv),
         receipt == Receipt::duplicateUUID ? 0x9903 : 0x9904));
     candidate.resumePendingAddMachinesOperations();
     if (receipt == Receipt::staleConfig || receipt == Receipt::staleIntent)
