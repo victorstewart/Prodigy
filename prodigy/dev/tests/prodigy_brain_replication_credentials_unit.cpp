@@ -11,6 +11,7 @@
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 #include <prodigy/dev/tests/acme_lineage_fixture.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/machine_inventory_fixture.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34679,19 +34680,18 @@ static void testClaimResumeKeepsShardGroupMembersApart(TestSuite& suite)
   machine.runtimeReady = true;
   machine.rack = &rack;
   machine.rackUUID = rack.uuid;
-  machine.hardware.inventoryComplete = true;
   machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-  machine.hardware.cpu.logicalCores = 32;
-  machine.hardware.memory.totalMB = 32'768;
   machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
   machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
   machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
+  seedPlacementInventory(machine, 16'384, 16'384);
   rack.machines.insert(&machine);
   brain.machines.insert(&machine);
   brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
 
   ApplicationDeployment deployment = {};
   seedStatefulDeployRequestPlan(deployment.plan, 62'120);
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
   deployment.state = DeploymentState::deploying;
   deployment.nShardGroups = 3;
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
@@ -34764,13 +34764,11 @@ static int machineHealthyRebalanceMovesPlannedMember(bool liveMemberOnTarget)
     machine.runtimeReady = true;
     machine.rack = &rack;
     machine.rackUUID = rack.uuid;
-    machine.hardware.inventoryComplete = true;
     machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-    machine.hardware.cpu.logicalCores = 32;
-    machine.hardware.memory.totalMB = 32'768;
     machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
     machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
     machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
+    seedPlacementInventory(machine, 16'384, 16'384);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
     brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
@@ -34782,6 +34780,7 @@ static int machineHealthyRebalanceMovesPlannedMember(bool liveMemberOnTarget)
 
   ApplicationDeployment predecessor = {};
   seedStatefulDeployRequestPlan(predecessor.plan, 62'110);
+  predecessor.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
   predecessor.plan.config.versionID = 1;
   predecessor.state = DeploymentState::decommissioning;
   predecessor.nShardGroups = 1;
