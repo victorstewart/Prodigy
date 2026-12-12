@@ -832,6 +832,216 @@ then
    exit 1
 fi
 
+# A host-side storage filesystem alone does not prove the application mounted
+# it. A failed bind used to leave a healthy process writing into its rootfs.
+# Observe the exact Mothership-owned child and compare its live /storage inode
+# with the declared payload, without entering or mutating the container.
+observe_container_storage()
+{
+   python3 - "${brain_pid}" "${PINGPONG_BIN}" "${storage_devices}" "${test_mode}" "$managed_pool" "$container_blob" "$1" "$tmpdir/pool-baseline" <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import re
+import stat
+import struct
+import sys
+
+brain = pathlib.Path('/proc') / sys.argv[1]
+children = (brain / 'task' / sys.argv[1] / 'children').read_text().split()
+matches = []
+for pid in children:
+    process = pathlib.Path('/proc') / pid
+    try:
+        if (process / 'exe').readlink().name == 'pingpong_container':
+            matches.append(process)
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+
+# Query the mounted Btrfs quota tree directly. A machine's own level-zero
+# qgroup does not imply a limit on the nested writable artifact subvolume.
+def check_quota(path, owner, size):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        assert os.fstat(fd).st_ino == 256, f'{owner} is not a subvolume root'
+        lookup = bytearray(4096)
+        struct.pack_into('=QQ', lookup, 0, 0, 256)
+        fcntl.ioctl(fd, 0xD0009412, lookup)  # BTRFS_IOC_INO_LOOKUP
+        tree = struct.unpack_from('=Q', lookup)[0]
+        if owner == 'pool':
+            assert tree == 5
+        else:
+            assert tree >= 256
+        flags, = struct.unpack('=Q', fcntl.ioctl(fd, 0x80089419, bytes(8)))  # SUBVOL_GETFLAGS
+        assert not flags & 2, f'{owner} is read-only'
+        features = struct.unpack('=QQQ', fcntl.ioctl(fd, 0x80189439, bytes(24)))  # GET_FEATURES
+        assert features[2] & (1 << 16), f'{owner} lacks the simple quota feature'
+
+        def item(object_id, key_type, first, last):
+            key = struct.Struct('=7Q4I4Q')
+            header = struct.Struct('=QQQII')
+            request = bytearray(4096)
+            key.pack_into(request, 0, 8, object_id, object_id, first, last, 0, (1 << 64) - 1,
+                          key_type, key_type, 1, 0, 0, 0, 0, 0)
+            fcntl.ioctl(fd, 0xD0009411, request)  # BTRFS_IOC_TREE_SEARCH
+            if key.unpack_from(request)[9] == 0:
+                return None
+            _, obj, offset, kind, length = header.unpack_from(request, key.size)
+            assert obj == object_id and kind == key_type and first <= offset <= last
+            start = key.size + header.size
+            assert start + length <= len(request)
+            return request[start:start + length]
+
+        state = item(0, 240, 0, 0)
+        version, _, status = struct.unpack_from('<QQQ', state)
+        assert version == 1 and status == 9, f'{owner} lacks active, consistent simple quotas'
+        flags, limit = struct.unpack_from('<QQ', item(0, 244, tree, tree))
+        assert flags & 1 and limit == size, f'{owner} limit mismatch'
+        parent = item(tree, 246, 0, (1 << 64) - 1) is not None
+        print(f'STORAGE_QUOTA owner={owner} active_simple=1 writable=1 limit_bytes={limit} '
+              f'parent_qgroup={int(parent)}', file=sys.stderr)
+        if owner in ('pool', 'scratch'):
+            assert flags == 1
+            epoch, = struct.unpack_from('<Q', state, 32)
+            assert epoch
+            info = os.fstat(fd)
+            assert info.st_uid == 0 and not info.st_mode & 0o022
+            if owner == 'pool':
+                return mount_id(fd), epoch
+            assert stat.S_IMODE(info.st_mode) == 0o700 and not os.listdir(fd)
+            sub = fcntl.ioctl(fd, 0x81F8943C, bytes(504))  # BTRFS_IOC_GET_SUBVOL_INFO
+            ident, name, parent, directory = struct.unpack_from('=Q256sQQ', sub)
+            assert tree == ident == 256 and parent == 5 and directory == 256
+            assert name.rstrip(b'\0') == b'.prodigy-receive'
+            creation, = struct.unpack_from('=Q', sub, 352)
+            assert creation > epoch
+            _, used, _, exclusive, _ = struct.unpack_from('<5Q', item(0, 242, tree, tree))
+            assert 0 < used <= size and exclusive == used
+            return mount_id(fd), epoch, creation, used, exclusive
+        return tree
+    finally:
+        os.close(fd)
+
+def mount_id(fd):
+    fields = pathlib.Path(f'/proc/self/fdinfo/{fd}').read_text().splitlines()
+    mount, = (line.split()[1] for line in fields if line.startswith('mnt_id:'))
+    return int(mount)
+
+def check_pool(machine):
+    mount, epoch = check_quota(machine, 'pool', 6144 << 20)
+    child_mount, child_epoch, created, used, exclusive = check_quota(
+        machine / '.prodigy-receive', 'scratch', 2048 << 20)
+    assert mount == child_mount and epoch == child_epoch
+    return [mount, epoch, created, used, exclusive]
+
+# Linux FIEMAP distinguishes preallocated extents from holes, delayed
+# allocation and shared blocks. Inspect the live files after Btrfs formatting.
+def reserved_bytes(path, size):
+    header = struct.Struct('=QQIIII')
+    extent = struct.Struct('=QQQQQIIII')
+    offset = 0
+    with path.open('rb') as stream:
+        info = os.fstat(stream.fileno())
+        assert info.st_size == size and info.st_blocks * 512 >= size
+        while offset < size:
+            request = bytearray(header.size + 64 * extent.size)
+            header.pack_into(request, 0, offset, size - offset, 1, 0, 64, 0)
+            fcntl.ioctl(stream, 0xC020660B, request)  # FS_IOC_FIEMAP with FIEMAP_FLAG_SYNC
+            mapped = header.unpack_from(request)[3]
+            assert 0 < mapped <= 64
+            for n in range(mapped):
+                item = extent.unpack_from(request, header.size + n * extent.size)
+                logical, physical, length = item[:3]
+                assert logical == offset and physical and length
+                assert not item[5] & ~(0x001 | 0x800)  # LAST, UNWRITTEN
+                offset += length
+        assert offset == size
+    return offset
+
+managed = sys.argv[5] == '1'
+if managed:
+    machine = brain / 'root/containers'
+    # Anonymous receive files have no directory entry. Their quota charges
+    # must return to the exact pre-deployment baseline on the original tree.
+    baseline = pathlib.Path(sys.argv[8])
+    sample = check_pool(machine)
+    fs = os.statvfs(machine)
+    print(f'STORAGE_RECEIVE phase={sys.argv[7]} treeid=256 epoch={sample[1]} created={sample[2]} '
+          f'rfer_bytes={sample[3]} excl_bytes={sample[4]} raw_bytes={fs.f_blocks * fs.f_frsize} '
+          f'available_bytes={fs.f_bavail * fs.f_frsize}', file=sys.stderr)
+    assert fs.f_blocks * fs.f_frsize == 16 << 30
+    if sys.argv[7] == 'before':
+        assert not matches, 'unexpected application before deployment'
+        with baseline.open('x') as out:
+            json.dump(sample, out)
+        sys.exit(0)
+    assert json.loads(baseline.read_text()) == sample, 'receive scratch owner or usage changed'
+    image = brain / 'root/var/lib/prodigy/containers.btrfs.loop'
+    backed = reserved_bytes(image, 16 << 30)
+    print(f'STORAGE_POOL_BACKED treeid=5 active_simple=1 reserved_bytes={backed}', file=sys.stderr)
+if sys.argv[4] == 'refuse-backing':
+    assert not matches, 'application started despite storage refusal'
+    print(json.dumps({'passed': True, 'children': 0}))
+    sys.exit(0)
+assert len(matches) == 1, f'expected one owned pingpong child, found {len(matches)}'
+process = matches[0]
+mountinfo = (process / 'mountinfo').read_text()
+mounts = [line for line in mountinfo.splitlines() if line.split()[4] == '/storage']
+assert len(mounts) == 1, 'application lacks its required /storage mount'
+assert ' - btrfs ' in mounts[0], 'application storage is not the declared Btrfs payload'
+uuid = re.search(r'/containers\.slice/([0-9]+)\.slice/leaf(?:\n|$)',
+                 (process / 'cgroup').read_text())
+assert uuid, 'owned container cgroup identity missing'
+expected = brain / 'root/containers/storage' / uuid[1]
+if int(sys.argv[3]) != 0:
+    expected = expected / 'data'
+observed = process / 'root/storage'
+expected_stat, observed_stat = expected.stat(), observed.stat()
+assert (expected_stat.st_dev, expected_stat.st_ino) == (observed_stat.st_dev, observed_stat.st_ino), \
+       'application /storage does not match its owner payload'
+def digest(path):
+    with pathlib.Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+assert digest(process / 'exe') == digest(sys.argv[2]), 'unexpected running application bytes'
+
+if sys.argv[4] == 'mount-only' and int(sys.argv[3]) == 2:
+    machine = brain / 'root/containers'
+    artifact = machine / uuid[1]
+    assert (artifact / 'rootfs').samefile(process / 'root'), 'unexpected application root'
+    artifact_id = check_quota(artifact, 'rootfs', 64 << 20)
+    if managed:
+        import subprocess
+        rootfs = artifact / 'rootfs'
+        def usage(*args):
+            return int(subprocess.check_output(['du','-sx','-B1',*args,str(rootfs)]).split()[0])
+        fs = os.statvfs(machine)
+        blob = pathlib.Path(sys.argv[6]).stat()
+        print(f'STORAGE_SAMPLE compressed_bytes={blob.st_size} apparent_bytes={usage("--apparent-size")} '
+              f'allocated_bytes={usage()} available_bytes={fs.f_bavail * fs.f_frsize}', file=sys.stderr)
+        summary = subprocess.check_output(['btrfs','filesystem','df','-b',str(machine)], text=True)
+        for kind in ('Data', 'Metadata', 'System'):
+            line, = (line for line in summary.splitlines() if line.startswith(kind + ','))
+            print('STORAGE_BTRFS ' + line, file=sys.stderr)
+    else:
+        assert check_quota(machine, 'machine', 8192 << 20) != artifact_id
+    check_quota(expected, 'storage', 256 << 20)
+    reserved = 0
+    for device in (1, 2):
+        root = brain / 'root/mnt/prodigy-storage' / str(device)
+        backing = root / '.prodigy/container-storage' / (uuid[1] + '.btrfs.loop')
+        assert not backing.is_symlink() and backing.stat().st_dev == root.stat().st_dev
+        reserved += reserved_bytes(backing, 128 << 20)
+    assert reserved == 256 << 20
+    print(f'STORAGE_BACKED devices=2 reserved_bytes={reserved} rootfs_mb=64', file=sys.stderr)
+print(json.dumps({'passed': True, 'pid': int(process.name), 'containerUUID': uuid[1],
+                  'storageDeviceCount': int(sys.argv[3]),
+                  'device': observed_stat.st_dev, 'inode': observed_stat.st_ino,
+                  'mountinfo': mounts[0], 'applicationSHA256': digest(sys.argv[2])}, indent=2))
+PY
+}
+
 deploy_args=()
 if [[ "${storage_devices}" == 2 && "${test_mode}" != resize ]]
 then
@@ -911,6 +1121,7 @@ for number in (1, 2):
     print(f'STORAGE_DEVICE number={number} total_bytes={total} available_bytes={available}')
 assert len(devices) == 2
 PY_DEVICES
+   if [[ "$managed_pool" == 1 ]]; then observe_container_storage before; fi
 fi
 if [[ "${test_mode}" == refuse-backing ]]; then deploy_args+=(--submit-only); fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -1747,168 +1958,7 @@ PY_FOLLOWER_TRAFFIC_HISTORY
    exit 0
 fi
 
-# A host-side storage filesystem alone does not prove the application mounted
-# it. A failed bind used to leave a healthy process writing into its rootfs.
-# Observe the exact Mothership-owned child and compare its live /storage inode
-# with the declared payload, without entering or mutating the container.
-if ! python3 - "${brain_pid}" "${PINGPONG_BIN}" "${storage_devices}" "${test_mode}" "$managed_pool" "$container_blob" >"${tmpdir}/container-storage-mount.json" <<'PY'
-import fcntl
-import hashlib
-import json
-import os
-import pathlib
-import re
-import struct
-import sys
-
-brain = pathlib.Path('/proc') / sys.argv[1]
-children = (brain / 'task' / sys.argv[1] / 'children').read_text().split()
-matches = []
-for pid in children:
-    process = pathlib.Path('/proc') / pid
-    try:
-        if (process / 'exe').readlink().name == 'pingpong_container':
-            matches.append(process)
-    except (FileNotFoundError, ProcessLookupError):
-        pass
-
-# Query the mounted Btrfs quota tree directly. A machine's own level-zero
-# qgroup does not imply a limit on the nested writable artifact subvolume.
-def check_quota(path, owner, size):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        assert os.fstat(fd).st_ino == 256, f'{owner} is not a subvolume root'
-        lookup = bytearray(4096)
-        struct.pack_into('=QQ', lookup, 0, 0, 256)
-        fcntl.ioctl(fd, 0xD0009412, lookup)  # BTRFS_IOC_INO_LOOKUP
-        tree = struct.unpack_from('=Q', lookup)[0]
-        if size is None:
-            assert owner == 'pool' and tree == 5
-        else:
-            assert tree >= 256
-        flags, = struct.unpack('=Q', fcntl.ioctl(fd, 0x80089419, bytes(8)))  # SUBVOL_GETFLAGS
-        assert not flags & 2, f'{owner} is read-only'
-        features = struct.unpack('=QQQ', fcntl.ioctl(fd, 0x80189439, bytes(24)))  # GET_FEATURES
-        assert features[2] & (1 << 16), f'{owner} lacks the simple quota feature'
-
-        def item(object_id, key_type, first, last):
-            key = struct.Struct('=7Q4I4Q')
-            header = struct.Struct('=QQQII')
-            request = bytearray(4096)
-            key.pack_into(request, 0, 8, object_id, object_id, first, last, 0, (1 << 64) - 1,
-                          key_type, key_type, 1, 0, 0, 0, 0, 0)
-            fcntl.ioctl(fd, 0xD0009411, request)  # BTRFS_IOC_TREE_SEARCH
-            if key.unpack_from(request)[9] == 0:
-                return None
-            _, obj, offset, kind, length = header.unpack_from(request, key.size)
-            assert obj == object_id and kind == key_type and first <= offset <= last
-            start = key.size + header.size
-            assert start + length <= len(request)
-            return request[start:start + length]
-
-        version, _, status = struct.unpack_from('<QQQ', item(0, 240, 0, 0))
-        assert version == 1 and status == 9, f'{owner} lacks active, consistent simple quotas'
-        if size is None:
-            return tree
-        flags, limit = struct.unpack_from('<QQ', item(0, 244, tree, tree))
-        assert flags & 1 and limit == size, f'{owner} limit mismatch'
-        parent = item(tree, 246, 0, (1 << 64) - 1) is not None
-        print(f'STORAGE_QUOTA owner={owner} active_simple=1 writable=1 limit_bytes={limit} '
-              f'parent_qgroup={int(parent)}', file=sys.stderr)
-        return tree
-    finally:
-        os.close(fd)
-
-# Linux FIEMAP distinguishes preallocated extents from holes, delayed
-# allocation and shared blocks. Inspect the live files after Btrfs formatting.
-def reserved_bytes(path, size):
-    header = struct.Struct('=QQIIII')
-    extent = struct.Struct('=QQQQQIIII')
-    offset = 0
-    with path.open('rb') as stream:
-        info = os.fstat(stream.fileno())
-        assert info.st_size == size and info.st_blocks * 512 >= size
-        while offset < size:
-            request = bytearray(header.size + 64 * extent.size)
-            header.pack_into(request, 0, offset, size - offset, 1, 0, 64, 0)
-            fcntl.ioctl(stream, 0xC020660B, request)  # FS_IOC_FIEMAP with FIEMAP_FLAG_SYNC
-            mapped = header.unpack_from(request)[3]
-            assert 0 < mapped <= 64
-            for n in range(mapped):
-                item = extent.unpack_from(request, header.size + n * extent.size)
-                logical, physical, length = item[:3]
-                assert logical == offset and physical and length
-                assert not item[5] & ~(0x001 | 0x800)  # LAST, UNWRITTEN
-                offset += length
-        assert offset == size
-    return offset
-
-managed = sys.argv[5] == '1'
-if managed:
-    machine = brain / 'root/containers'
-    check_quota(machine, 'pool', None)
-    image = brain / 'root/var/lib/prodigy/containers.btrfs.loop'
-    backed = reserved_bytes(image, 16 << 30)
-    print(f'STORAGE_POOL_BACKED treeid=5 active_simple=1 reserved_bytes={backed}', file=sys.stderr)
-if sys.argv[4] == 'refuse-backing':
-    assert not matches, 'application started despite storage refusal'
-    print(json.dumps({'passed': True, 'children': 0}))
-    sys.exit(0)
-assert len(matches) == 1, f'expected one owned pingpong child, found {len(matches)}'
-process = matches[0]
-mountinfo = (process / 'mountinfo').read_text()
-mounts = [line for line in mountinfo.splitlines() if line.split()[4] == '/storage']
-assert len(mounts) == 1, 'application lacks its required /storage mount'
-assert ' - btrfs ' in mounts[0], 'application storage is not the declared Btrfs payload'
-uuid = re.search(r'/containers\.slice/([0-9]+)\.slice/leaf(?:\n|$)',
-                 (process / 'cgroup').read_text())
-assert uuid, 'owned container cgroup identity missing'
-expected = brain / 'root/containers/storage' / uuid[1]
-if int(sys.argv[3]) != 0:
-    expected = expected / 'data'
-observed = process / 'root/storage'
-expected_stat, observed_stat = expected.stat(), observed.stat()
-assert (expected_stat.st_dev, expected_stat.st_ino) == (observed_stat.st_dev, observed_stat.st_ino), \
-       'application /storage does not match its owner payload'
-def digest(path):
-    with pathlib.Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-assert digest(process / 'exe') == digest(sys.argv[2]), 'unexpected running application bytes'
-
-if sys.argv[4] == 'mount-only' and int(sys.argv[3]) == 2:
-    machine = brain / 'root/containers'
-    artifact = machine / uuid[1]
-    assert (artifact / 'rootfs').samefile(process / 'root'), 'unexpected application root'
-    artifact_id = check_quota(artifact, 'rootfs', 64 << 20)
-    if managed:
-        import subprocess
-        rootfs = artifact / 'rootfs'
-        def usage(*args):
-            return int(subprocess.check_output(['du','-sx','-B1',*args,str(rootfs)]).split()[0])
-        fs = os.statvfs(machine)
-        blob = pathlib.Path(sys.argv[6]).stat()
-        print(f'STORAGE_SAMPLE compressed_bytes={blob.st_size} apparent_bytes={usage("--apparent-size")} '
-              f'allocated_bytes={usage()} available_bytes={fs.f_bavail * fs.f_frsize}', file=sys.stderr)
-        summary = subprocess.check_output(['btrfs','filesystem','df','-b',str(machine)], text=True)
-        for kind in ('Data', 'Metadata', 'System'):
-            line, = (line for line in summary.splitlines() if line.startswith(kind + ','))
-            print('STORAGE_BTRFS ' + line, file=sys.stderr)
-    else:
-        assert check_quota(machine, 'machine', 8192 << 20) != artifact_id
-    check_quota(expected, 'storage', 256 << 20)
-    reserved = 0
-    for device in (1, 2):
-        root = brain / 'root/mnt/prodigy-storage' / str(device)
-        backing = root / '.prodigy/container-storage' / (uuid[1] + '.btrfs.loop')
-        assert not backing.is_symlink() and backing.stat().st_dev == root.stat().st_dev
-        reserved += reserved_bytes(backing, 128 << 20)
-    assert reserved == 256 << 20
-    print(f'STORAGE_BACKED devices=2 reserved_bytes={reserved} rootfs_mb=64', file=sys.stderr)
-print(json.dumps({'passed': True, 'pid': int(process.name), 'containerUUID': uuid[1],
-                  'storageDeviceCount': int(sys.argv[3]),
-                  'device': observed_stat.st_dev, 'inode': observed_stat.st_ino,
-                  'mountinfo': mounts[0], 'applicationSHA256': digest(sys.argv[2])}, indent=2))
-PY
+if ! observe_container_storage after >"${tmpdir}/container-storage-mount.json"
 then
    archive_workspace=1
    echo "FAIL: application storage observation disagreed with ${test_mode}"
