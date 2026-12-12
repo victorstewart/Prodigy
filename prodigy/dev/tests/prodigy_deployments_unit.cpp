@@ -4380,6 +4380,42 @@ static void testContestedTopologyPlacement(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+static void testStatefulVerticalLimits(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  auto add = [&](ScalingDimension resource, uint32_t maximum) {
+    VerticalScaler scaler = {};
+    scaler.resource = resource;
+    scaler.increment = 128;
+    scaler.maxValue = maximum;
+    deployment.plan.verticalScalers.push_back(scaler);
+  };
+  add(ScalingDimension::cpu, 3);
+  add(ScalingDimension::memory, 0);
+  add(ScalingDimension::memory, 600);
+  add(ScalingDimension::storage, 1050);
+  suite.expect(deployment.statefulVerticalTarget(ScalingDimension::cpu, 2, 2, 6) == 3 &&
+                   deployment.statefulVerticalTarget(ScalingDimension::memory, 512, UINT32_MAX, 768) == 600 &&
+                   deployment.statefulVerticalTarget(ScalingDimension::storage, 1024, 128, UINT32_MAX) == 1050,
+               "stateful_limits_clip_partial_steps_and_stale_deferred_targets_per_resource");
+  suite.expect(deployment.statefulVerticalTarget(ScalingDimension::memory, 700, 128, 900) == 700 &&
+                   deployment.statefulVerticalTarget(ScalingDimension::storage, 1050, 128, 1024) == 1050,
+               "stateful_revised_ceiling_never_shrinks_existing_grant");
+
+  deployment.requestDeferredStatefulTopologyTarget(6, 768, 1024);
+  deployment.plan.verticalScalers[0].maxValue = deployment.plan.config.nLogicalCores;
+  suite.expect(!deployment.dispatchDeferredStatefulScaleIntent() &&
+                   !deployment.statefulDeferredScaleIntentPending() && brain.deferredStatefulScaleIntentRuntimeState.empty() &&
+                   !deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+                   deployment.plan.config.memoryMB == 512 && !brain.servingResourceCalls,
+               "stateful_superseded_cpu_step_drops_unfunded_bundle_without_same_width_replacement");
+  thisBrain = savedBrain;
+}
+
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
@@ -4401,8 +4437,15 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     FreshnessCheck freshnessCheck = FreshnessCheck::none;
     bool spare = false;
     uint32_t sharedMillisAvailable = 0;
+    uint32_t maximum = 0;
   };
   const Scenario scenarios[] = {
+    {"combined_cpu_partial_final_step", HorizontalSignal::lowStorage, 14, ScalingDimension::cpu, 4,
+     Admission::ready, 1, 512, 3, 0, 5000., false, FreshnessCheck::none, false, 0, 3},
+    {"combined_memory_composes_without_wrap_before_partial_final_step", HorizontalSignal::lowStorage, 14,
+     ScalingDimension::memory, UINT32_MAX, Admission::ready, 1, 600, 0, 1, 5000., false, FreshnessCheck::none, false, 0, 600},
+    {"combined_unrepresentable_storage_never_applies_or_reports_headroom", HorizontalSignal::lowStorage, 14,
+     ScalingDimension::storage, INT32_MAX, Admission::ready, 1, 512, 0, 0},
     {"combined_shared_cpu_falls_back_to_funded_matching_shard", HorizontalSignal::latency, 14, ScalingDimension::cpu, 1,
      Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::none, false, 2000},
     {"combined_shared_cpu_short_one_millicore_holds", HorizontalSignal::latency, 14, ScalingDimension::cpu, 1,
@@ -4560,7 +4603,15 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     vertical.direction = Scaler::Direction::upscale;
     vertical.resource = scenario.resource;
     vertical.increment = scenario.increment;
+    vertical.maxValue = scenario.maximum;
     deployment.plan.verticalScalers.push_back(vertical);
+    if (scenario.increment == UINT32_MAX)
+    {
+      VerticalScaler extra = vertical;
+      extra.maxValue = 0;
+      extra.increment = 1;
+      deployment.plan.verticalScalers.push_back(extra);
+    }
     if (scenario.sharedMillisAvailable && vertical.resource == ScalingDimension::memory)
     {
       VerticalScaler cpu = vertical;
@@ -4858,6 +4909,12 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                        !deployment.dispatchDeferredStatefulScaleIntent(),
                    "combined_activation_arms_full_deferred_bundle_once");
       const auto armedChanges = brain.deferredIntentChanges;
+      deployment.plan.verticalScalers[0].maxValue = deployment.plan.config.nLogicalCores;
+      suite.expect(!deployment.dispatchDeferredStatefulScaleIntent() &&
+                       deployment.statefulWorkerTopologyUpgradeTargetConfig().nLogicalCores == 6 &&
+                       deployment.deferredStatefulTargetLogicalCores == 6 && brain.deferredIntentChanges == armedChanges,
+                   "combined_lower_ceiling_does_not_rewrite_active_topology");
+      deployment.plan.verticalScalers[0].maxValue = 0;
       deployment.requestDeferredStatefulTopologyTarget(6, 768, storage);
       suite.expect(brain.deferredIntentChanges == armedChanges && deployment.deferredStatefulTargetLogicalCores == 6,
                    "combined_duplicate_armed_target_preserves_pending_revision");
@@ -12868,6 +12925,7 @@ int main(void)
   {
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
+    testStatefulVerticalLimits(suite);
     testStatefulCombinedScalerArbitration(suite);
     testContestedTopologyPlacement(suite);
     if (selector != nullptr)

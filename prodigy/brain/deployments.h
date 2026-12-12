@@ -6067,6 +6067,34 @@ public:
     persistDeferredStatefulScaleIntent();
   }
 
+  // A limit belongs to the resource, including when the rule declaring it
+  // is cooling and a different rule supplies this tick's increment.
+  uint32_t statefulVerticalTarget(ScalingDimension resource, uint32_t current,
+                                  uint32_t growth, uint32_t deferred) const
+  {
+    if (!growth && deferred <= current) return current;
+    uint32_t ceiling = UINT32_MAX;
+    for (const VerticalScaler& scaler : plan.verticalScalers)
+      if (scaler.resource == resource && scaler.maxValue)
+        ceiling = std::min(ceiling, scaler.maxValue);
+
+    // A pending request is an absolute target, not another increment.
+    const uint64_t requested = std::max<uint64_t>(uint64_t(current) + growth, deferred);
+    return std::max(current, uint32_t(std::min<uint64_t>(requested, ceiling)));
+  }
+
+  bool statefulVerticalTargetFitsCounters(uint32_t cores, uint32_t memoryMB, uint32_t storageMB) const
+  {
+    // Worker topology uses 16 bits. Machine headroom is signed and
+    // includes the disposable filesystem alongside persistent storage.
+    if (cores <= UINT16_MAX && memoryMB <= INT32_MAX &&
+        uint64_t(storageMB) + plan.config.filesystemMB <= INT32_MAX) return true;
+    std::fprintf(stderr, "Prodigy stateful resize exceeds resource counter range deploymentID=%llu cores=%u memoryMB=%u storageMB=%u filesystemMB=%u\n",
+                 (unsigned long long)plan.config.deploymentID(), unsigned(cores), unsigned(memoryMB),
+                 unsigned(storageMB), unsigned(plan.config.filesystemMB));
+    return false;
+  }
+
   bool dispatchDeferredStatefulScaleIntent(void)
   {
     if (plan.isStateful == false || deployingNewShardGroup || statefulWorkerTopologyUpgradePendingForAnyShardGroup() || waitingOnContainers.empty() == false || toSchedule.empty() == false)
@@ -6085,16 +6113,22 @@ public:
       return false;
     }
 
+    const auto& live = plan.config;
+    const uint32_t cores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, 0, deferredStatefulTargetLogicalCores);
+    if (cores == live.nLogicalCores)
+    {
+      // The topology step was superseded. Let fresh scalar decisions run
+      // without trying a same-width replacement for the rest of the bundle.
+      clearDeferredStatefulScaleIntent();
+      return false;
+    }
     if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled()) return false;
     if (deferredTopologyNeedsFreshPressure || !heldStorageRules.empty()) return false;
-    // Replay can follow a different completed resize. Preserve every
-    // resource already serving while applying the remaining growth.
-    const uint32_t cores = std::max<uint32_t>(plan.config.nLogicalCores, deferredStatefulTargetLogicalCores);
-    if (cores > UINT16_MAX) return false; // The topology target cannot represent this serving width.
-    auto target = plan.config;
+    auto target = live;
     target.nLogicalCores = cores;
-    target.memoryMB = std::max(plan.config.memoryMB, deferredStatefulTargetMemoryMB);
-    target.storageMB = std::max(plan.config.storageMB, deferredStatefulTargetStorageMB);
+    target.memoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, 0, deferredStatefulTargetMemoryMB);
+    target.storageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, 0, deferredStatefulTargetStorageMB);
+    if (!statefulVerticalTargetFitsCounters(cores, target.memoryMB, target.storageMB)) return false;
     if (tryArmStatefulTopology(target) != TopologyFit::ready) return false;
     persistDeferredStatefulScaleIntent();
     return true;
@@ -7804,9 +7838,9 @@ private:
     verticalOwnsTick |= combinesStatefulScalers && statefulDeferredScaleIntentPending();
     if (evaluateVertical && verticalResizeUnobservedMembers.empty())
     {
-      int32_t cpuDiff = 0;
-      int32_t memoryDiff = 0;
-      int32_t storageDiff = 0;
+      int64_t cpuDiff = 0;
+      int64_t memoryDiff = 0;
+      int64_t storageDiff = 0;
 
       reapResponses(plan.verticalScalers, lastVerticalScalerEvaluationsMs,
                     std::max(verticalLastEffectiveResizeMs, lastShardGrowthObservationMs), false,
@@ -7814,70 +7848,23 @@ private:
         if (combinesStatefulScalers && scaleUp)
           firedVerticalResourcesByMetric[thisBrain->metricKeyFromName(scaler.name)] |=
               ProdigyMetrics::maskForScalingDimension(scaler.resource);
+        auto addStep = [&](int64_t& delta) {
+          // Stateful rules only grow. Keep a full unsigned request until
+          // the limit is applied, even if several metrics fire together.
+          if (plan.isStateful)
+            delta = std::min<int64_t>(UINT32_MAX, delta + scaler.increment);
+          else
+            delta = int32_t(scaleUp ? delta + scaler.increment : delta - scaler.increment);
+        };
         switch (scaler.resource)
         {
-          case ScalingDimension::cpu:
-            {
-              if (scaleUp)
-              {
-                cpuDiff += scaler.increment;
-              }
-              else
-              {
-                cpuDiff -= scaler.increment;
-              }
-
-              break;
-            }
-          case ScalingDimension::memory:
-            {
-              if (scaleUp)
-              {
-                memoryDiff += scaler.increment;
-              }
-              else
-              {
-                memoryDiff -= scaler.increment;
-              }
-
-              break;
-            }
-          case ScalingDimension::storage:
-            {
-              if (scaleUp)
-              {
-                storageDiff += scaler.increment;
-              }
-              else
-              {
-                storageDiff -= scaler.increment;
-              }
-
-              break;
-            }
+          case ScalingDimension::cpu: addStep(cpuDiff); break;
+          case ScalingDimension::memory: addStep(memoryDiff); break;
+          case ScalingDimension::storage: addStep(storageDiff); break;
           case ScalingDimension::runtimeIngressQueueWaitComposite:
-          case ScalingDimension::runtimeIngressHandlerComposite:
-            {
-              break;
-            }
+          case ScalingDimension::runtimeIngressHandlerComposite: break;
         }
       });
-
-      if (plan.isStateful)
-      {
-        if (cpuDiff < 0)
-        {
-          cpuDiff = 0;
-        }
-        if (memoryDiff < 0)
-        {
-          memoryDiff = 0;
-        }
-        if (storageDiff < 0)
-        {
-          storageDiff = 0;
-        }
-      }
 
       // A stateless shared CPU application steps cores in place. The
       // container stays unpinned in the shared pool: the step moves its core
@@ -7893,6 +7880,24 @@ private:
         cpuDiff = 0;
       }
 
+      const auto& live = plan.config;
+      uint32_t nextCores = live.nLogicalCores;
+      uint32_t nextMemoryMB = live.memoryMB;
+      uint32_t nextStorageMB = live.storageMB;
+      if (plan.isStateful)
+      {
+        const bool retry = cpuDiff > 0 && statefulDeferredScaleIntentPending();
+        nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, uint32_t(cpuDiff),
+                                           retry ? deferredStatefulTargetLogicalCores : 0);
+        const bool retain = retry && nextCores > live.nLogicalCores;
+        nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, uint32_t(memoryDiff),
+                                              retain ? deferredStatefulTargetMemoryMB : 0);
+        nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, uint32_t(storageDiff),
+                                               retain ? deferredStatefulTargetStorageMB : 0);
+        if ((nextCores != live.nLogicalCores || nextMemoryMB != live.memoryMB || nextStorageMB != live.storageMB) &&
+            !statefulVerticalTargetFitsCounters(nextCores, nextMemoryMB, nextStorageMB)) co_return;
+      }
+
       if (verticalResourceBaseInitialized == false)
       {
         verticalResourceBase_nLogicalCores = plan.config.nLogicalCores;
@@ -7901,77 +7906,25 @@ private:
         verticalResourceBaseInitialized = true;
       }
 
-      auto addSignedDelta = [](int32_t current, int32_t delta) -> int32_t {
-        int64_t expanded = int64_t(current) + int64_t(delta);
-
-        if (expanded > int64_t(std::numeric_limits<int32_t>::max()))
-        {
-          expanded = int64_t(std::numeric_limits<int32_t>::max());
-        }
-        else if (expanded < int64_t(std::numeric_limits<int32_t>::min()))
-        {
-          expanded = int64_t(std::numeric_limits<int32_t>::min());
-        }
-
-        return int32_t(expanded);
-      };
-
-      auto applySignedAdjustment = [](uint32_t base, int32_t adjustment) -> uint32_t {
-        if (adjustment >= 0)
-        {
-          uint64_t expanded = uint64_t(base) + uint64_t(adjustment);
-          if (expanded > UINT32_MAX)
-          {
-            expanded = UINT32_MAX;
-          }
-          return uint32_t(expanded);
-        }
-
-        uint32_t magnitude = uint32_t(-adjustment);
-        return (magnitude >= base) ? 0 : (base - magnitude);
-      };
-
-      // Vertical scalers have no bounds: resources never shrink below the
-      // plan's own request and grow until the next size no longer fits.
-      auto floorTarget = [](uint32_t value, uint32_t floor) -> uint32_t {
-        return value < floor ? floor : value;
-      };
-
-      auto adjustmentFromTarget = [](uint32_t base, uint32_t target) -> int32_t {
-        int64_t delta = int64_t(target) - int64_t(base);
-        if (delta > int64_t(std::numeric_limits<int32_t>::max()))
-        {
-          delta = int64_t(std::numeric_limits<int32_t>::max());
-        }
-        else if (delta < int64_t(std::numeric_limits<int32_t>::min()))
-        {
-          delta = int64_t(std::numeric_limits<int32_t>::min());
-        }
-
-        return int32_t(delta);
-      };
-
-      int32_t nextAdjustment_nLogicalCores = addSignedDelta(verticalAdjustment_nLogicalCores, cpuDiff);
-      int32_t nextAdjustment_memoryMB = addSignedDelta(verticalAdjustment_memoryMB, memoryDiff);
-      int32_t nextAdjustment_storageMB = addSignedDelta(verticalAdjustment_storageMB, storageDiff);
-
-      uint32_t nextCores = floorTarget(applySignedAdjustment(verticalResourceBase_nLogicalCores, nextAdjustment_nLogicalCores), verticalResourceBase_nLogicalCores);
-      uint32_t nextMemoryMB = floorTarget(applySignedAdjustment(verticalResourceBase_memoryMB, nextAdjustment_memoryMB), verticalResourceBase_memoryMB);
-      uint32_t nextStorageMB = floorTarget(applySignedAdjustment(verticalResourceBase_storageMB, nextAdjustment_storageMB), verticalResourceBase_storageMB);
-
-      // A later CPU signal can arrive without the memory or storage
-      // samples that caused an earlier deferral. Both immediate activation
-      // and renewed deferral must retain that target, never add to it.
-      if (nextCores > plan.config.nLogicalCores && statefulDeferredScaleIntentPending())
+      if (!plan.isStateful)
       {
-        nextCores = floorTarget(nextCores, deferredStatefulTargetLogicalCores);
-        nextMemoryMB = floorTarget(nextMemoryMB, deferredStatefulTargetMemoryMB);
-        nextStorageMB = floorTarget(nextStorageMB, deferredStatefulTargetStorageMB);
+        // Stateless adjustments remain signed and never shrink below the
+        // original plan. Clamp before and after adding to the base.
+        auto target = [](uint32_t base, int32_t adjustment, int64_t diff) {
+          const int64_t growth = std::clamp<int64_t>(adjustment + diff, 0, INT32_MAX);
+          return uint32_t(std::min<int64_t>(UINT32_MAX, base + growth));
+        };
+        nextCores = target(verticalResourceBase_nLogicalCores, verticalAdjustment_nLogicalCores, cpuDiff);
+        nextMemoryMB = target(verticalResourceBase_memoryMB, verticalAdjustment_memoryMB, memoryDiff);
+        nextStorageMB = target(verticalResourceBase_storageMB, verticalAdjustment_storageMB, storageDiff);
       }
 
-      nextAdjustment_nLogicalCores = adjustmentFromTarget(verticalResourceBase_nLogicalCores, nextCores);
-      nextAdjustment_memoryMB = adjustmentFromTarget(verticalResourceBase_memoryMB, nextMemoryMB);
-      nextAdjustment_storageMB = adjustmentFromTarget(verticalResourceBase_storageMB, nextStorageMB);
+      auto adjustmentFromTarget = [](uint32_t base, uint32_t target) {
+        return int32_t(std::clamp<int64_t>(int64_t(target) - base, INT32_MIN, INT32_MAX));
+      };
+      const int32_t nextAdjustment_nLogicalCores = adjustmentFromTarget(verticalResourceBase_nLogicalCores, nextCores);
+      const int32_t nextAdjustment_memoryMB = adjustmentFromTarget(verticalResourceBase_memoryMB, nextMemoryMB);
+      const int32_t nextAdjustment_storageMB = adjustmentFromTarget(verticalResourceBase_storageMB, nextStorageMB);
 
       if (nextCores != plan.config.nLogicalCores || nextMemoryMB != plan.config.memoryMB || nextStorageMB != plan.config.storageMB)
       {
