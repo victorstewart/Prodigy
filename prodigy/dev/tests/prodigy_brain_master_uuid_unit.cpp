@@ -2,6 +2,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/machine_inventory_fixture.h>
 
 #include <cstdio>
 #include <cstring>
@@ -3094,6 +3095,11 @@ static void runMachineClaimResumeMutationFixture(TestSuite& suite)
   machine.claims.push_back(std::move(secondClaim));
 
   brain.testResumeMachineClaimsIfSchedulingReady(&machine);
+  suite.expect(firstResumes == 0 && secondResumes == 0 && machine.claims.size() == 2,
+               "resume_machine_claims_waits_for_current_inventory");
+  machine.storageMB_available = 4096;
+  seedPlacementInventory(machine, 2048, 2048);
+  brain.testResumeMachineClaimsIfSchedulingReady(&machine);
 
   suite.expect(firstResumeReallocatedClaims,
                "resume_machine_claims_mutating_ticket_reallocates_claims");
@@ -4214,6 +4220,7 @@ int main(void)
 
     replacement->state = MachineState::healthy;
     replacement->runtimeReady = true;
+    seedPlacementInventory(*replacement, 2048, 2048);
     brain.resumeMachineClaimsIfSchedulingReady(replacement);
     ContainerView *replacementContainer = nullptr;
     for (ContainerView *candidate : deployment->containers)
