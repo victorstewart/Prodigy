@@ -197,6 +197,46 @@ struct BtrfsImageSwap {
     return image(pool, live, false) == (swapped ? candidate : previous) &&
            image(pool, staged, false) == (swapped ? previous : candidate);
   }
+  // Recover toward each deployment in turn, ending in the original
+  // orientation. Only the failed syscall is injected.
+  template <typename ReadJournal>
+  bool recoverPair(const ContainerInPlaceArtifactJournal& record, ReadJournal&& readJournal) const
+  {
+    for (bool swapped : {false, true})
+    {
+      const auto target = swapped ? record.liveDeploymentID : record.stagedDeploymentID;
+      for (int fault : {ENOSPC, EDQUOT, 0})
+      {
+        uint64_t current = 0, other = 0;
+        unsigned exchanges = 0, reads = 0, checks = 0;
+        auto readPair = [&] {
+          ++reads;
+          current = image(pool, live, false);
+          other = image(pool, staged, false);
+          return current && other;
+        };
+        auto exchange = [&]() -> long {
+          ++exchanges;
+          if (fault) { errno = fault; return -1; }
+          return ::syscall(SYS_renameat2, pool, staged, pool, live, RENAME_EXCHANGE);
+        };
+        ContainerInPlaceArtifactJournal journal;
+        if (!readJournal(journal) || journal != record || !readPair()) return false;
+        const char *reason = ProdigyInPlaceRetirement::orient(
+            journal, current, other, target, false, [] { return false; }, exchange, readPair,
+            [&](ContainerInPlaceArtifactJournal& check) { ++checks; return readJournal(check); });
+        if (exchanges != 1) return false;
+        if (fault)
+        {
+          if (!reason || errno != fault || std::strcmp(reason, "exchange failed or unverified") ||
+              reads != 1 || checks || !both(swapped)) return false;
+        }
+        else if (reason || reads != 2 || checks != 1 || !both(!swapped)) return false;
+        if (!readJournal(journal) || journal != record) return false;
+      }
+    }
+    return true;
+  }
   bool exchangeArtifact(String&)
   {
     return both(restoring) && renameat2(pool, staged, pool, live, RENAME_EXCHANGE) == 0 && both(!restoring);
@@ -354,6 +394,16 @@ static bool journalPublicationTests(int pool, uint64_t live, uint64_t staged)
         recovered.liveRoot != live || recovered.stagedRoot != staged ||
         recovered.liveDeploymentID != record.liveDeploymentID ||
         recovered.stagedDeploymentID != record.stagedDeploymentID) return false;
+    if (phase == 2)
+    {
+      BtrfsImageSwap pair {pool, false, live, staged};
+      const bool verified = pair.recoverPair(record, [&](ContainerInPlaceArtifactJournal& check) {
+        String bytes;
+        return matches(final, original, encoded.data(), encoded.size(), &bytes) && check.decode(bytes);
+      });
+      std::fprintf(stderr, "journal-exchange enospc-edquot-retry both-orientations ok=%d\n", verified);
+      if (!verified) return false;
+    }
     // A later attempt with a different deployment cannot replace this owner.
     auto unrelated = record;
     unrelated.stagedDeploymentID = 42;

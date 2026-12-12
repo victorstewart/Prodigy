@@ -16382,22 +16382,12 @@ public:
     if (!openContainerInPlacePool(parent) || !readContainerInPlaceJournal(parent, uuid, journal) ||
         !containerInPlaceRetirementMatches(uuid, journal) || !readPair())
       return hold("unverified journal or roots");
-    using Resolution = ContainerInPlaceStagingResolution;
-    auto resolve = [&]() {
-      return prodigyResolveContainerInPlaceStaging(&journal, liveID, stagedID, expectedDeploymentID, processRunning);
-    };
-    const auto choice = resolve();
-    if (choice == Resolution::unresolved || (processRunning && !verifyProcessRoot(int(live))))
-      return hold("root or deployment mismatch");
-    if (choice == Resolution::exchangeThenRetireStaging)
-    {
-      const uint64_t previous = liveID;
-      ContainerInPlaceArtifactJournal check;
-      if (::syscall(SYS_renameat2, int(parent), stagingName.c_str(), int(parent), name.c_str(), RENAME_EXCHANGE) ||
-          !readPair() || stagedID != previous || resolve() != Resolution::retireStaging ||
-          !readContainerInPlaceJournal(parent, uuid, check) || check != journal)
-        return hold("exchange failed or unverified");
-    }
+    const char *reason = ProdigyInPlaceRetirement::orient(
+        journal, liveID, stagedID, expectedDeploymentID, processRunning,
+        [&] { return verifyProcessRoot(int(live)); },
+        [&] { return ::syscall(SYS_renameat2, int(parent), stagingName.c_str(), int(parent), name.c_str(), RENAME_EXCHANGE); },
+        readPair, [&](ContainerInPlaceArtifactJournal& check) { return readContainerInPlaceJournal(parent, uuid, check); });
+    if (reason) return hold(reason);
     if (liveID == journal.stagedRoot)
     {
       bool present = false;

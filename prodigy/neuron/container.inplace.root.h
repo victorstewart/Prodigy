@@ -92,6 +92,32 @@ class ProdigyInPlaceRetirement {
   friend struct BtrfsImageSwap;
 #endif
 
+  // Called with a verified pool and pair. readPair refreshes both IDs
+  // in place. Only a revalidated orientation is eligible for retirement.
+  template <typename VerifyProcessRoot, typename Exchange, typename ReadPair, typename ReadJournal>
+  static const char *orient(const ContainerInPlaceArtifactJournal& journal, const uint64_t& liveID,
+                            const uint64_t& stagedID, uint64_t expectedDeploymentID, bool processRunning,
+                            VerifyProcessRoot&& verifyProcessRoot, Exchange&& exchange,
+                            ReadPair&& readPair, ReadJournal&& readJournal)
+  {
+    using Resolution = ContainerInPlaceStagingResolution;
+    auto resolve = [&]() {
+      return prodigyResolveContainerInPlaceStaging(&journal, liveID, stagedID, expectedDeploymentID, processRunning);
+    };
+    const auto choice = resolve();
+    if (choice == Resolution::unresolved || (processRunning && !verifyProcessRoot()))
+      return "root or deployment mismatch";
+    if (choice == Resolution::exchangeThenRetireStaging)
+    {
+      const uint64_t previous = liveID;
+      ContainerInPlaceArtifactJournal check;
+      if (exchange() || !readPair() || stagedID != previous || resolve() != Resolution::retireStaging ||
+          !readJournal(check) || check != journal)
+        return "exchange failed or unverified";
+    }
+    return nullptr;
+  }
+
   // A successful delete schedules asynchronous cleaning. Neither disappearance
   // of a pathname nor a missed wait on an already cleaned ID proves release.
   static bool release(int pool, uint64_t removed, uint64_t observed)
