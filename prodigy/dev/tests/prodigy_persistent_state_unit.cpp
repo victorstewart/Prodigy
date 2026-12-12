@@ -2957,10 +2957,10 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
 
 // Ephemeral test fixtures only. Neither the key nor the encoded sidecar is
 // printed or persisted, even on an assertion failure.
-static bool syntheticBudgetProviderKey(BudgetNotificationProvider& provider)
+static bool syntheticBudgetProviderKey(BudgetNotificationProvider& provider, const char *curve = "prime256v1")
 {
   std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
-      EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"), EVP_PKEY_free);
+      EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", curve), EVP_PKEY_free);
   std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
   if (!key || !output) return false;
   const int written = PEM_write_bio_PrivateKey(output.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr);
@@ -2970,6 +2970,89 @@ static bool syntheticBudgetProviderKey(BudgetNotificationProvider& provider)
   if (written == 1 && size > 0) provider.signingKeyPKCS8.assign(data, size);
   if (size > 0) OPENSSL_cleanse(data, size);
   return prodigyValidBudgetNotificationProvider(provider);
+}
+
+static void testBudgetProviderUpdates(TestSuite& suite, const BudgetNotificationProvider& phone,
+                                      const BudgetNotificationProvider& sandbox)
+{
+  Vector<BudgetNotificationProvider> entries;
+  auto install = [&](const auto& provider) { return prodigyUpdateBudgetProvider(entries, provider, false); };
+  auto remove = [&](const auto& provider) { return prodigyUpdateBudgetProvider(entries, provider, true); };
+  BudgetNotificationProvider identity = {};
+  identity.topic = phone.topic;
+  identity.environment = phone.environment;
+  auto mac = phone;
+  mac.topic.assign("test.mac"_ctv);
+  suite.expect(remove(identity) && entries.empty(), "budget_provider_remove_absent_is_idempotent");
+  const bool installed = install(sandbox) && install(phone) && install(mac);
+  suite.expect(installed && entries.size() == 3 && entries[0] == mac && entries[1] == phone &&
+                   entries[2] == sandbox && prodigyBudgetProvidersValid(entries),
+               "budget_provider_orders_and_separates_apps_and_environments");
+  if (!installed || entries.size() != 3) return;
+
+  const auto before = entries;
+  const auto *retained = entries.data();
+  suite.expect(install(phone) && install(mac) && entries.data() == retained && entries == before,
+               "budget_provider_duplicate_approval_is_a_noop");
+  auto invalidRemoval = identity;
+  invalidRemoval.keyID = phone.keyID;
+  suite.expect(!remove(phone) && !remove(invalidRemoval) && entries == before,
+               "budget_provider_remove_requires_only_topic_and_environment");
+  auto rejects = [&](auto mutate) {
+    auto invalid = phone;
+    invalid.clearSigningKey();
+    if (!invalid.signingKeyPKCS8.reserve(prodigyBudgetProviderSigningKeyLimit + 1)) return false;
+    invalid.signingKeyPKCS8.assign(phone.signingKeyPKCS8);
+    mutate(invalid);
+    return !install(invalid) && entries == before;
+  };
+  suite.expect(rejects([](auto& p) { p.topic.assign("test..app"_ctv); }) &&
+                   rejects([](auto& p) { p.environment = BudgetNotificationEnvironment::none; }) &&
+                   rejects([](auto& p) { p.teamID.assign("short"_ctv); }) &&
+                   rejects([](auto& p) { p.keyID.assign("lowercase0"_ctv); }) &&
+                   rejects([](auto& p) { p.clearSigningKey(); }) &&
+                   rejects([&](auto& p) { p.clearSigningKey(); p.signingKeyPKCS8.assign(phone.signingKeyPKCS8.data(), 30); }) &&
+                   rejects([](auto& p) { p.signingKeyPKCS8.append("trailing"_ctv); }) &&
+                   rejects([&](auto& p) { p.signingKeyPKCS8.append(sandbox.signingKeyPKCS8); }) &&
+                   rejects([](auto& p) { p.signingKeyPKCS8.append(uint8_t(0)); }) &&
+                   rejects([](auto& p) {
+                     p.clearSigningKey();
+                     for (uint32_t i = 0; i <= prodigyBudgetProviderSigningKeyLimit; ++i) p.signingKeyPKCS8.append('x');
+                   }), "budget_provider_rejects_invalid_updates_without_changing_approvals");
+  auto wrongCurve = phone;
+  suite.expect(!syntheticBudgetProviderKey(wrongCurve, "secp384r1") && !wrongCurve.signingKeyPKCS8.empty() &&
+                   !install(wrongCurve) && entries == before, "budget_provider_rejects_non_p256_without_replacing_signer");
+
+  // The two independent synthetic keys share the same team, key ID and topic.
+  auto rotated = sandbox;
+  rotated.environment = phone.environment;
+  suite.expect(rotated.keyID.equal(phone.keyID) && !rotated.signingKeyPKCS8.equal(phone.signingKeyPKCS8) &&
+                   install(rotated) && entries.size() == 3 && entries[0] == mac && entries[1] == rotated &&
+                   entries[2] == sandbox, "budget_provider_same_id_rotation_changes_only_matching_approval");
+  suite.expect(remove(identity) && remove(identity) && entries.size() == 2 && entries[0] == mac &&
+                   entries[1] == sandbox, "budget_provider_repeated_removal_preserves_other_approvals");
+
+  // Keep the phone as the final production approval in a full directory.
+  bool filled = install(phone);
+  for (uint32_t i = 3; filled && i < prodigyBudgetProviderLimit; ++i)
+  {
+    auto extra = sandbox;
+    extra.topic.snprintf<"fixture.app{itoa}"_ctv>(i);
+    filled = install(extra);
+  }
+  suite.expect(filled && entries.size() == prodigyBudgetProviderLimit && prodigyBudgetProvidersValid(entries),
+               "budget_provider_exact_approval_limit");
+  if (!filled || entries.size() != prodigyBudgetProviderLimit) return;
+  auto expected = entries;
+  auto extra = phone;
+  extra.topic.assign("test.extra"_ctv);
+  suite.expect(!install(extra) && install(phone) && entries == expected,
+               "budget_provider_full_table_rejects_growth_and_accepts_repeat");
+  expected[1].clearSigningKey();
+  expected[1] = rotated;
+  suite.expect(install(rotated) && entries == expected, "budget_provider_full_table_still_rotates");
+  suite.expect(remove(identity) && install(extra) && entries.size() == prodigyBudgetProviderLimit &&
+                   prodigyBudgetProvidersValid(entries), "budget_provider_reuses_vacated_slot");
 }
 
 static void testBudgetProviderRuntimeStateCodec(TestSuite& suite)
@@ -2984,6 +3067,7 @@ static void testBudgetProviderRuntimeStateCodec(TestSuite& suite)
   const bool ready = syntheticBudgetProviderKey(first) && syntheticBudgetProviderKey(second);
   suite.expect(ready, "budget_v42_ephemeral_signers");
   if (!ready) return;
+  testBudgetProviderUpdates(suite, first, second);
 
   for (bool withDevice : {false, true})
   {

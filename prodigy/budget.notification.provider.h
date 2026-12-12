@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/budget.notification.authorization.h>
+#include <types/types.containers.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 
@@ -48,4 +49,34 @@ inline bool prodigyValidBudgetNotificationProvider(const BudgetNotificationProvi
 {
   const auto key = ProdigyBudgetProvider::decode(provider);
   return ProdigyBudgetNotificationAuthorization::validSigningKey(key.get());
+}
+
+// Identity is the APNs environment and application topic. A retry after
+// losing the durable reply must not rotate a key or resurrect a removal.
+inline bool prodigyUpdateBudgetProvider(Vector<BudgetNotificationProvider>& entries,
+                                        const BudgetNotificationProvider& provider, bool remove)
+{
+  if (remove)
+  {
+    if (!prodigyValidBudgetNotificationProviderIdentity(provider) || !provider.teamID.empty() ||
+        !provider.keyID.empty() || !provider.signingKeyPKCS8.empty()) return false;
+  }
+  else if (!prodigyValidBudgetNotificationProvider(provider)) return false;
+
+  auto it = std::lower_bound(entries.begin(), entries.end(), provider, prodigyBudgetProviderBefore);
+  const bool found = it != entries.end() && !prodigyBudgetProviderBefore(provider, *it);
+  if (!found && remove) return true;
+  if (found && !remove && *it == provider) return true;
+  if (!found && entries.size() >= prodigyBudgetProviderLimit) return false;
+
+  // Build in order so vector shifts never overwrite another provider's
+  // owned key bytes before its destructor can cleanse them.
+  Vector<BudgetNotificationProvider> updated;
+  updated.reserve(entries.size() + !found);
+  updated.insert(updated.end(), entries.begin(), it);
+  if (!remove) updated.push_back(provider);
+  if (found) ++it;
+  updated.insert(updated.end(), it, entries.end());
+  entries.swap(updated);
+  return true;
 }

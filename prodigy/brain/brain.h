@@ -2451,6 +2451,7 @@ public:
   using PendingDeploymentVersionReservationReply = PendingAuthorityReply<DeploymentVersionReserveResponse>;
   Vector<PendingDeploymentVersionReservationReply> pendingDeploymentVersionReservationReplies;
   Vector<PendingAuthorityReply<ConfigureBudgetNotification>> pendingBudgetNotificationReplies;
+  Vector<PendingAuthorityReply<ConfigureBudgetNotificationProvider>> pendingBudgetProviderReplies;
   struct PendingLateLaunchHealthGraceProgress {
     uint64_t deploymentID;
     uint64_t generation;
@@ -9201,6 +9202,7 @@ public:
       transition.version = 5;
     }
     if (!prodigyBudgetDestinationsValid(transition.runtimeState.budgetNotificationDestinations) ||
+        !prodigyBudgetProviderRuntimeValid(transition.runtimeState) ||
         !prodigyValidateStatefulServingAuthorities(transition.runtimeState.statefulServingAuthorities,
           transition.servingRuntimeStates, transition.runtimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(transition.runtimeState)) return false;
@@ -12706,6 +12708,7 @@ public:
             package.servingRuntimeStates,
             brainConfig.datacenterFragment)) return false;
     if (!prodigyBudgetDestinationsValid(restoredRuntimeState.budgetNotificationDestinations) ||
+        !prodigyBudgetProviderRuntimeValid(restoredRuntimeState) ||
         !prodigyValidateStatefulServingAuthorities(restoredRuntimeState.statefulServingAuthorities,
           package.servingRuntimeStates, restoredRuntimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(restoredRuntimeState)) return false;
@@ -13416,6 +13419,7 @@ public:
             incoming.servingRuntimeStates,
             incoming.brainConfig.datacenterFragment) ||
         !prodigyBudgetDestinationsValid(incoming.runtimeState.budgetNotificationDestinations) ||
+        !prodigyBudgetProviderRuntimeValid(incoming.runtimeState) ||
         !prodigyValidateStatefulServingAuthorities(incoming.runtimeState.statefulServingAuthorities,
               incoming.servingRuntimeStates, incoming.runtimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(incoming.runtimeState) ||
@@ -15357,7 +15361,7 @@ public:
 
   template <typename Response>
   void flushAuthorityReplies(Vector<PendingAuthorityReply<Response>>& pendingReplies,
-                             MothershipTopic topic, const char *reason)
+                             MothershipTopic topic, const char *reason, bool requireCurrentBrainSet = false)
   {
     for (uint32_t index = 0; index < pendingReplies.size();)
     {
@@ -15371,7 +15375,7 @@ public:
       }
       else if (active)
       {
-        if (!masterAuthorityGenerationAcknowledgedByTopologyPeers(pending.requiredGeneration))
+        if (!masterAuthorityGenerationAcknowledgedByTopologyPeers(pending.requiredGeneration, requireCurrentBrainSet))
         {
           ++index;
           continue;
@@ -15390,7 +15394,9 @@ public:
     flushAuthorityReplies(pendingDeploymentVersionReservationReplies,
                           MothershipTopic::reserveDeploymentVersionID, "deployment-version-reserved");
     flushAuthorityReplies(pendingBudgetNotificationReplies,
-                          MothershipTopic::configureBudgetNotification, "budget-device-configured");
+                          MothershipTopic::configureBudgetNotification, "budget-device-configured", true);
+    flushAuthorityReplies(pendingBudgetProviderReplies,
+                          MothershipTopic::configureBudgetNotificationProvider, "budget-provider-configured", true);
   }
 
   // Every live version of an application shares its service numbers, so a
@@ -49686,6 +49692,51 @@ public:
            durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation;
   }
 
+  // Both directories use the same durable generation. An unchanged retry
+  // still needs the complete set of Brain receipts before we can reply.
+  template <typename Response, typename Entry>
+  bool commitBudgetDirectoryChange(Mothership *mothership, Vector<PendingAuthorityReply<Response>>& pending,
+                                   Response& response, Vector<Entry>& entries, Vector<Entry>& next)
+  {
+    const bool changed = next != entries;
+    if (changed && masterAuthorityRuntimeState.generation >= UINT64_MAX - 1) return false;
+    // A lagging Brain can receive only the newest snapshot. Its receipt
+    // cannot confirm a superseded edit it may never have stored.
+    if (changed)
+    {
+      for (auto& earlier : pending)
+      {
+        if (earlier.authorityEpoch != masterAuthorityEpoch) continue;
+        if constexpr (std::is_same_v<Response, ConfigureBudgetNotification>)
+        {
+          if (earlier.response.destination.installationID.equal(response.destination.installationID))
+            earlier.response.success = false;
+        }
+        else if (earlier.response.provider.environment == response.provider.environment &&
+                 earlier.response.provider.topic.equal(response.provider.topic))
+          earlier.response.success = false;
+      }
+    }
+    response.success = true;
+    pending.push_back({mothership, mothership->connectionIncarnation, masterAuthorityEpoch,
+                       masterAuthorityRuntimeState.generation + uint64_t(changed), std::move(response)});
+    if (changed)
+    {
+      entries.swap(next);
+      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+      commitMasterAuthorityStateChangeAsync([this, lifetime](bool durable) {
+        if (lifetime.expired()) return;
+        if (durable) driveBudgetAlerts();
+        flushCommittedAuthorityReplies();
+      });
+      // Invalidate a withdrawn device or signer before further delivery.
+      if (lifetime.expired()) return true;
+      driveBudgetAlerts();
+    }
+    flushCommittedAuthorityReplies();
+    return true;
+  }
+
   void mothershipHandler(Mothership *mothership, Message *message)
   {
     uint8_t *args = message->args;
@@ -52038,7 +52089,7 @@ public:
           // A second CLI must not mistake a locally stored edit for a
           // confirmed registration or removal during replication.
           if (budgetDirectoryReady() &&
-              masterAuthorityGenerationAcknowledgedByTopologyPeers(masterAuthorityRuntimeState.generation))
+              masterAuthorityGenerationAcknowledgedByTopologyPeers(masterAuthorityRuntimeState.generation, true))
           {
             for (const auto& entry : masterAuthorityRuntimeState.budgetNotificationDestinations)
               result.devices.push_back(prodigyBudgetNotificationDevice(entry));
@@ -52047,6 +52098,31 @@ public:
           String bytes = {};
           BitseryEngine::serialize(bytes, result);
           Message::construct(mothership->wBuffer, MothershipTopic::listBudgetNotificationDevices, bytes);
+          break;
+        }
+      case MothershipTopic::configureBudgetNotificationProvider:
+        {
+          ConfigureBudgetNotificationProvider request = {};
+          if (!ProdigyIngressValidation::extractBudgetNotificationProviderRequest(args, message->terminal(), request))
+          {
+            queueCloseIfActive(mothership, "invalid-budget-provider-change");
+            return;
+          }
+          ConfigureBudgetNotificationProvider response = {};
+          response.provider.topic = request.provider.topic;
+          response.provider.environment = request.provider.environment;
+          response.remove = request.remove;
+          if (budgetDirectoryReady())
+          {
+            auto& entries = masterAuthorityRuntimeState.budgetNotificationProviders;
+            auto next = entries;
+            if (prodigyUpdateBudgetProvider(next, request.provider, request.remove) &&
+                commitBudgetDirectoryChange(mothership, pendingBudgetProviderReplies, response, entries, next))
+              break;
+          }
+          String bytes = {};
+          BitseryEngine::serialize(bytes, response);
+          Message::construct(mothership->wBuffer, MothershipTopic::configureBudgetNotificationProvider, bytes);
           break;
         }
       case MothershipTopic::configureBudgetNotification:
@@ -52066,28 +52142,9 @@ public:
             auto next = entries;
             const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
-            if (prodigyUpdateBudgetDestination(next, request, now > 0 ? uint64_t(now) : 0))
-            {
-              const bool changed = next != entries;
-              if (!changed || masterAuthorityRuntimeState.generation < UINT64_MAX - 1)
-              {
-                response.success = true;
-                pendingBudgetNotificationReplies.push_back({mothership, mothership->connectionIncarnation,
-                    masterAuthorityEpoch, masterAuthorityRuntimeState.generation + uint64_t(changed), std::move(response)});
-                if (changed)
-                {
-                  entries = std::move(next);
-                  const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-                  commitMasterAuthorityStateChangeAsync([this, lifetime](bool durable) {
-                    if (lifetime.expired()) return;
-                    if (durable) driveBudgetAlerts();
-                    flushCommittedAuthorityReplies();
-                  });
-                }
-                flushCommittedAuthorityReplies();
-                break;
-              }
-            }
+            if (prodigyUpdateBudgetDestination(next, request, now > 0 ? uint64_t(now) : 0) &&
+                commitBudgetDirectoryChange(mothership, pendingBudgetNotificationReplies, response, entries, next))
+              break;
           }
           String bytes = {};
           BitseryEngine::serialize(bytes, response);
