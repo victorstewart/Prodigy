@@ -9960,14 +9960,52 @@ public:
     return imported;
   }
 
+  // A replacement suspends across shutdown and artifact preparation. Pin the
+  // actual inodes through both waits, including the rename to the new UUID.
+  struct RetainedStorage {
+    std::vector<int> files;
+    RetainedStorage() = default;
+    RetainedStorage(const RetainedStorage&) = delete;
+    RetainedStorage& operator=(const RetainedStorage&) = delete;
+    ~RetainedStorage() { for (int fd : files) close(fd); }
+  };
+
+  static bool verifyRetainedStorage(Vector<Container::StorageLoopDevice>& devices, const RetainedStorage& retained,
+                                    String *failureReport)
+  {
+    bool complete = !devices.empty() && retained.files.size() == devices.size();
+    for (size_t index = 0; complete && index < devices.size(); ++index)
+    {
+      struct stat pinned = {}, current = {};
+      complete = fstat(retained.files[index], &pinned) == 0 && S_ISREG(pinned.st_mode) && pinned.st_nlink == 1 &&
+                 lstat(devices[index].backingFilePath.c_str(), &current) == 0 &&
+                 pinned.st_dev == current.st_dev && pinned.st_ino == current.st_ino;
+    }
+    if (!complete && failureReport) failureReport->assign("retained storage backing missing or replaced"_ctv);
+    return complete;
+  }
+
+  static bool pinRetainedStorage(Vector<Container::StorageLoopDevice>& devices, RetainedStorage& retained,
+                                 String *failureReport)
+  {
+    for (auto& device : devices)
+    {
+      const int fd = open(device.backingFilePath.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW);
+      if (fd < 0) break;
+      retained.files.push_back(fd);
+    }
+    return verifyRetainedStorage(devices, retained, failureReport);
+  }
+
   static bool prepareContainerStorage(Container *container, String *failureReport = nullptr,
-                                      bool requireExistingBackend = false)
+                                      bool requireExistingBackend = false, const RetainedStorage *retained = nullptr)
   {
     if (container == nullptr || container->plan.config.storageMB == 0)
     {
       return true;
     }
 
+    if (requireExistingBackend) container->deleteStorageOnCleanUp = false;
     String canonicalStorageRoot = {};
     prodigyContainerStorageRootPathForName(container->name, canonicalStorageRoot);
     container->storageRootPath = canonicalStorageRoot;
@@ -10004,6 +10042,11 @@ public:
     const bool marked = hasDirectStorageProvenance(container);
     const bool recorded = marked || directStorageProvenanceExists(container);
     const bool legacy = recorded && !marked && hasDirectStorageProvenance(container, true);
+    if (retained && (recorded || devicePlans.empty()))
+    {
+      if (failureReport) failureReport->assign("retained loop storage layout unavailable"_ctv);
+      return false;
+    }
     if (recorded && !marked && (!legacy || !requireExistingBackend))
     {
       container->deleteStorageOnCleanUp = false;
@@ -10092,12 +10135,14 @@ public:
       return false;
     }
 
+    if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     bool existingBackend = allBackingExists;
     if (mountLoopBackedStorage(container, existingBackend, failureReport) == false)
     {
       return false;
     }
 
+    if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     return finishLoopBackedStorage(container, existingBackend, failureReport);
   }
 
@@ -10235,6 +10280,9 @@ public:
         return false;
     }
 
+    if (targetStorageMB < currentStorageMB &&
+        !verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport))
+      return false;
     if (reserveOnly) return true;
     if (targetStorageMB != currentStorageMB &&
         applyLoopBackedStorageQuota(container, targetStorageMB, failureReport) == false)
@@ -12599,7 +12647,8 @@ public:
                                                const String& compressedContainerPath,
                                                Container *& container,
                                                String *failure = nullptr,
-                                               uint64_t admissionGeneration = 0)
+                                               uint64_t admissionGeneration = 0,
+                                               const RetainedStorage *retained = nullptr)
   {
     container = nullptr;
     if (failure)
@@ -12715,7 +12764,7 @@ public:
     if (plan.config.storageMB > 0)
     {
       String storageFailure;
-      if (prepareContainerStorage(container, &storageFailure) == false)
+      if (prepareContainerStorage(container, &storageFailure, retained != nullptr, retained) == false)
       {
         const int storageErrno = errno;
         if (failure)
@@ -15251,6 +15300,7 @@ public:
     // Verify the intended artifact before stopping any predecessor. A missing
     // or rejected successor must never retire the application's data owner.
     String stagedLegacyPayload;
+    RetainedStorage retained;
     if (replaceContainerUUID > 0)
     {
       auto it = thisNeuron->containers.find(replaceContainerUUID);
@@ -15362,7 +15412,8 @@ public:
             }
           }
         }
-        if (!reserveReplacementStorage(old, plan, &replacementFailure))
+        if ((old->storageUsesLoopFilesystem && !pinRetainedStorage(old->storageLoopDevices, retained, &replacementFailure)) ||
+            !reserveReplacementStorage(old, plan, &replacementFailure))
         {
           reportSpinContainerFailure(plan, replacementFailure);
           co_return;
@@ -15417,7 +15468,9 @@ public:
         }
 
         String handoffFailure;
-        bool staged = cgroupDrained && (legacySource.size() == 0 ||
+        bool staged = cgroupDrained && (retained.files.empty() ||
+                      verifyRetainedStorage(old->storageLoopDevices, retained, &handoffFailure)) &&
+                      (legacySource.size() == 0 ||
                       stageQuiescedLegacyStorage(old, plan, legacySource, legacyIdentity, stagedLegacyPayload, &handoffFailure));
         if (cgroupDrained == false)
         {
@@ -15443,7 +15496,7 @@ public:
           reportSpinContainerFailure(plan, "observed crash-backoff storage backend was not selected"_ctv);
           co_return;
         }
-      if (hasStorage && legacySource.size() == 0)
+        if (hasStorage && legacySource.size() == 0)
         {
           if (!renameContainerStorageArtifacts(replaceContainerUUID, plan.uuid, &handoffFailure))
           {
@@ -15464,7 +15517,8 @@ public:
 
     Container *container = nullptr;
     String createFailure = {};
-    co_await createContainer(plan, compressedContainerPath, container, &createFailure, launchAdmissionGeneration);
+    co_await createContainer(plan, compressedContainerPath, container, &createFailure, launchAdmissionGeneration,
+                             retained.files.empty() ? nullptr : &retained);
     if (container == nullptr)
     {
       if (thisNeuron != nullptr &&
