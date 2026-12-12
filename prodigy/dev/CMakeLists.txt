@@ -2366,7 +2366,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    add_test(
       NAME prodigy_container_storage_btrfs_fixture
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --split-receive
    )
    set_tests_properties(prodigy_container_storage_btrfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
    # In-place update journal on real Btrfs subvolume roots (every subvolume
