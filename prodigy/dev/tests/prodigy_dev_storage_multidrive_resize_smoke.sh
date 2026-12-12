@@ -16,6 +16,15 @@ is_handoff=0
 [[ "${storage_devices}" == 0 || "${storage_devices}" == 2 ]] || { echo "error: expected zero or two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != resize || "${storage_devices}" == 2 ]] || { echo "error: resize requires two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != mount-only || "${storage_devices}" == 2 ]] || { echo "error: positive storage requires backing devices" >&2; exit 2; }
+managed_pool="${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}"
+if [[ "$managed_pool" != 0 ]]
+then
+   [[ "$managed_pool" == 1 && "$storage_devices" == 2 && ( "$test_mode" == mount-only || "$test_mode" == refuse-backing ) &&
+      "${PRODIGY_DEV_TEST_BOUNDARY:-}" == wizard-kvm-guest ]] || {
+      echo "error: managed pool requires an isolated two-drive storage smoke" >&2
+      exit 2
+   }
+fi
 storage_device_mb=1024
 if [[ "${test_mode}" == refuse-backing ]]
 then
@@ -77,6 +86,11 @@ then
 fi
 
 deps=(awk btrfs cargo mkfs.btrfs mount umount stat zstd timeout ip nsenter python3 rg)
+if [[ "$managed_pool" == 1 ]]
+then
+   bash "$SCRIPT_DIR/prodigy_dev_test_cluster.sh" --check-boundary
+   deps+=(du)
+fi
 for cmd in "${deps[@]}"
 do
    if ! command -v "${cmd}" >/dev/null 2>&1
@@ -113,7 +127,7 @@ btrfs_show_log="${tmpdir}/btrfs_filesystem_show.log"
 traffic_log="${tmpdir}/traffic.log"
 
 cluster_created=0
-archive_workspace=0
+archive_workspace="$managed_pool"
 owned_background_pids=()
 follower_traffic_loop_pid=""
 follower_traffic_stop=""
@@ -301,6 +315,34 @@ BASH_FOLLOWER_BPF_DIAGNOSTICS
       fi
    fi
 
+   if [[ "$managed_pool" == 1 && -s "$tmpdir/pool-loops" ]]
+   then
+      # Autoclear may lag namespace teardown. Only observe the two devices
+      # matched by backing inode below. Never detach a possibly reused loop.
+      local retired=0 outer inner
+      read -r outer inner < "$tmpdir/pool-loops"
+      if [[ "$outer" =~ ^loop[0-9]+$ && "$inner" =~ ^loop[0-9]+$ && -d /sys/block ]]
+      then
+         for _ in $(seq 1 50)
+         do
+            if [[ ! -e "/sys/block/$outer/loop/backing_file" && ! -e "/sys/block/$inner/loop/backing_file" ]]
+            then
+               retired=1
+               break
+            fi
+            sleep 0.1
+         done
+      fi
+      if [[ "$retired" != 1 || -e "$workspace_root/machine1.storage-pool.ext4" ]]
+      then
+         echo "FAIL: managed pool devices or media remain after Mothership teardown" >&2
+         status=1
+         keep_tmp=1
+      else
+         echo "STORAGE_POOL_RETIRED loops=2 media=1"
+      fi
+   fi
+
    if [[ "${keep_tmp}" -eq 1 ]]
    then
       echo "KEEP_TMP: ${tmpdir}"
@@ -457,6 +499,11 @@ then
       then
          healthy_count="$(rg -c '^[[:space:]]*Machine: state=healthy ' "${cluster_report_log}" || true)"
          ready_count="$(rg -c '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "${cluster_report_log}" || true)"
+         if [[ "$managed_pool" == 1 ]] && ! rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved artifact pool sizeMB=8192 mountPath=/containers ' "$cluster_report_log"
+         then
+            sleep 0.5
+            continue
+         fi
          if [[ "${healthy_count:-0}" -eq "${machine_count}" && "${ready_count:-0}" -eq "${machine_count}" ]]
          then
             machines_ready=1
@@ -788,9 +835,9 @@ fi
 deploy_args=()
 if [[ "${storage_devices}" == 2 && "${test_mode}" != resize ]]
 then
-   python3 - "${manifest_path}" "${brain_pid}" "${storage_device_mb}" "${plan_json}" <<'PY_DEVICES'
-import json, os, pathlib, sys
-manifest, pid, device_mb, plan = sys.argv[1:]
+   python3 - "${manifest_path}" "${brain_pid}" "${storage_device_mb}" "${plan_json}" "$managed_pool" "$cluster_report_log" <<'PY_DEVICES'
+import fcntl, json, os, pathlib, re, stat, struct, sys
+manifest, pid, device_mb, plan, managed, report = sys.argv[1:]
 machine = json.loads(pathlib.Path(manifest).read_text())
 assert machine['machineCount'] == 1 and machine['storageDeviceCount'] == 2
 assert machine['storageDeviceMB'] == int(device_mb) and machine['machineStorageMB'] == 8192
@@ -799,6 +846,50 @@ assert config['storageMB'] == 256 and config['filesystemMB'] == 64
 brain = pathlib.Path('/proc') / pid
 mounts = (brain / 'mountinfo').read_text().splitlines()
 devices = set()
+if managed == '1':
+    workspace = pathlib.Path(manifest).parent
+    assert b'PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0' in (workspace / 'machine1.log.first').read_bytes().splitlines()
+    inventory = pathlib.Path(report).read_text().splitlines()
+    def check_inventory(path, model, size):
+        prefix = f'disk name={path} path={path} model='
+        row, = (line.strip() for line in inventory if line.strip().startswith(prefix))
+        assert row.startswith(f'{prefix}{model} sizeMB={size} mountPath={path} '), row
+    def check_loop(target, root, kind, image, size):
+        mount, = (line for line in mounts if line.split()[4] == target)
+        source, options = mount.split(' - ')[1].split()[1:3]
+        assert mount.split()[3] == root and f' - {kind} ' in mount
+        assert re.fullmatch('/dev/loop[0-9]+', source)
+        assert {'rw','nodev','nosuid'} <= set(mount.split()[5].split(','))
+        if kind == 'btrfs':
+            assert 'nodiscard' in options.split(',')
+        info = image.lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+        assert info.st_mode & 0o077 == 0 and info.st_size == size
+        device = f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}'
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            assert stat.S_ISBLK(os.fstat(fd).st_mode)
+            status = fcntl.ioctl(fd, 0x4c05, bytes(232))  # LOOP_GET_STATUS64
+            dev, ino, _, offset, limit, _, _, _, flags = struct.unpack_from('=5Q4I', status)
+            assert (dev, ino) == (info.st_dev, info.st_ino) and offset == limit == 0
+            assert flags & 4  # LO_FLAGS_AUTOCLEAR
+            assert struct.unpack('=Q', fcntl.ioctl(fd, 0x80081272, bytes(8)))[0] == size  # BLKGETSIZE64
+        finally:
+            os.close(fd)
+        assert (pathlib.Path('/sys/block') / pathlib.Path(source).name / 'loop/backing_file').exists()
+        print(f'STORAGE_LOOP kind={kind} source={source} device={device} inode={info.st_ino} bytes={size} autoclear=1')
+        return pathlib.Path(source).name
+    state = brain / 'root/var/lib/prodigy'
+    outer = check_loop('/var/lib/prodigy','/state','ext4',workspace / 'machine1.storage-pool.ext4',40 << 30)
+    inner = check_loop('/containers','/','btrfs',state / 'containers.btrfs.loop',16 << 30)
+    assert outer != inner
+    pathlib.Path(report).with_name('pool-loops').write_text(outer + ' ' + inner + '\n')
+    fs = os.statvfs(state)
+    assert fs.f_bavail * fs.f_frsize >= 16 << 30
+    fs = os.statvfs(brain / 'root/containers')
+    assert fs.f_blocks * fs.f_frsize == 16 << 30
+    check_inventory('/containers', 'prodigy reserved artifact pool', 8192)
+    print('STORAGE_POOL raw_mb=16384 net_mb=8192 marker=1')
 for number in (1, 2):
     target = f'/mnt/prodigy-storage/{number}'
     mount, = (line for line in mounts if line.split()[4] == target)
@@ -808,6 +899,8 @@ for number in (1, 2):
     fs = os.statvfs(path)
     total, available = fs.f_blocks * fs.f_frsize, fs.f_bavail * fs.f_frsize
     assert 0 < available <= total <= (int(device_mb) << 20)
+    if managed == '1':
+        check_inventory(target, 'prodigy container storage filesystem', total >> 20)
     if int(device_mb) == 64:
         assert total < (128 << 20)
     else:
@@ -852,6 +945,13 @@ for block in re.split(r'(?m)^\s*versionID:\s*', text)[1:]:
         # Stateless reports print isStateful and nTarget on the same line.
         match = re.search(r'(?:^|\s)' + re.escape(name) + r':\s*(\S+)', block)
         return match[1] if match else None
+    if state == 'unplaced':
+        # The scheduler withholds a machine before Neuron can attempt storage.
+        # A crash or a terminal deployment failure is not evidence of that fit.
+        unplaced = (field('state') == 'DeploymentState::deploying' and field('nTarget') == '1'
+                    and field('nDeployed') == field('nHealthy') == field('nCrashes') == '0'
+                    and 'containerRuntime:' not in block)
+        sys.exit(0 if unplaced else 2)
     if state == 'failed':
         if field('nHealthy') != '0' or field('state') == 'DeploymentState::running':
             sys.exit(2)
@@ -872,7 +972,12 @@ sys.exit(1)
 PY
 }
 
-if [[ "${test_mode}" == refuse-backing ]]; then initial_state=failed; fi
+unplaced_samples=0
+if [[ "${test_mode}" == refuse-backing ]]
+then
+   initial_state=failed
+   [[ "$managed_pool" == 0 ]] || initial_state=unplaced
+fi
 for _ in $(seq 1 120)
 do
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -881,6 +986,20 @@ do
    then
       if report_version_ready "${application_log}" "${version_id}" "${expected_healthy}" "${initial_healthy}" "${initial_state}"
       then
+         if [[ "$initial_state" == unplaced ]]
+         then
+            # Observe over two full 3 s scheduling intervals. A single
+            # deploying report can race the first successful assignment.
+            unplaced_samples=$((unplaced_samples + 1))
+            if [[ "$unplaced_samples" -lt 15 ]]; then sleep 0.5; continue; fi
+            env PRODIGY_MOTHERSHIP_TIDESDB_PATH="$mothership_db_path" \
+               timeout 8s "$MOTHERSHIP_BIN" clusterReport "$cluster_name" >"$tmpdir/unplaced-cluster.log" 2>&1
+            rg -q '^[[:space:]]*nMachines: 1$' "$tmpdir/unplaced-cluster.log"
+            rg -q '^[[:space:]]*Machine: state=healthy ' "$tmpdir/unplaced-cluster.log"
+            rg -q '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "$tmpdir/unplaced-cluster.log"
+            rg -q '^[[:space:]]*capacity active containers=0 .* reserved containers=0 .* storageMB=0$' "$tmpdir/unplaced-cluster.log"
+            echo "STORAGE_REFUSAL state=deploying target=1 deployed=0 healthy=0 runtimes=0 crashes=0 samples=$unplaced_samples"
+         fi
          initial_report_matched=1
          break
       elif [[ "$?" == 2 ]]
@@ -1629,7 +1748,7 @@ fi
 # it. A failed bind used to leave a healthy process writing into its rootfs.
 # Observe the exact Mothership-owned child and compare its live /storage inode
 # with the declared payload, without entering or mutating the container.
-if ! python3 - "${brain_pid}" "${PINGPONG_BIN}" "${storage_devices}" "${test_mode}" >"${tmpdir}/container-storage-mount.json" <<'PY'
+if ! python3 - "${brain_pid}" "${PINGPONG_BIN}" "${storage_devices}" "${test_mode}" "$managed_pool" "$container_blob" >"${tmpdir}/container-storage-mount.json" <<'PY'
 import fcntl
 import hashlib
 import json
@@ -1649,30 +1768,6 @@ for pid in children:
             matches.append(process)
     except (FileNotFoundError, ProcessLookupError):
         pass
-if sys.argv[4] == 'refuse-backing':
-    assert not matches, 'application started despite storage refusal'
-    print(json.dumps({'passed': True, 'children': 0}))
-    sys.exit(0)
-assert len(matches) == 1, f'expected one owned pingpong child, found {len(matches)}'
-process = matches[0]
-mountinfo = (process / 'mountinfo').read_text()
-mounts = [line for line in mountinfo.splitlines() if line.split()[4] == '/storage']
-assert len(mounts) == 1, 'application lacks its required /storage mount'
-assert ' - btrfs ' in mounts[0], 'application storage is not the declared Btrfs payload'
-uuid = re.search(r'/containers\.slice/([0-9]+)\.slice/leaf(?:\n|$)',
-                 (process / 'cgroup').read_text())
-assert uuid, 'owned container cgroup identity missing'
-expected = brain / 'root/containers/storage' / uuid[1]
-if int(sys.argv[3]) != 0:
-    expected = expected / 'data'
-observed = process / 'root/storage'
-expected_stat, observed_stat = expected.stat(), observed.stat()
-assert (expected_stat.st_dev, expected_stat.st_ino) == (observed_stat.st_dev, observed_stat.st_ino), \
-       'application /storage does not match its owner payload'
-def digest(path):
-    with pathlib.Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-assert digest(process / 'exe') == digest(sys.argv[2]), 'unexpected running application bytes'
 
 # Query the mounted Btrfs quota tree directly. A machine's own level-zero
 # qgroup does not imply a limit on the nested writable artifact subvolume.
@@ -1684,7 +1779,10 @@ def check_quota(path, owner, size):
         struct.pack_into('=QQ', lookup, 0, 0, 256)
         fcntl.ioctl(fd, 0xD0009412, lookup)  # BTRFS_IOC_INO_LOOKUP
         tree = struct.unpack_from('=Q', lookup)[0]
-        assert tree >= 256
+        if size is None:
+            assert owner == 'pool' and tree == 5
+        else:
+            assert tree >= 256
         flags, = struct.unpack('=Q', fcntl.ioctl(fd, 0x80089419, bytes(8)))  # SUBVOL_GETFLAGS
         assert not flags & 2, f'{owner} is read-only'
         features = struct.unpack('=QQQ', fcntl.ioctl(fd, 0x80189439, bytes(24)))  # GET_FEATURES
@@ -1707,6 +1805,8 @@ def check_quota(path, owner, size):
 
         version, _, status = struct.unpack_from('<QQQ', item(0, 240, 0, 0))
         assert version == 1 and status == 9, f'{owner} lacks active, consistent simple quotas'
+        if size is None:
+            return tree
         flags, limit = struct.unpack_from('<QQ', item(0, 244, tree, tree))
         assert flags & 1 and limit == size, f'{owner} limit mismatch'
         parent = item(tree, 246, 0, (1 << 64) - 1) is not None
@@ -1740,11 +1840,58 @@ def reserved_bytes(path, size):
         assert offset == size
     return offset
 
+managed = sys.argv[5] == '1'
+if managed:
+    machine = brain / 'root/containers'
+    check_quota(machine, 'pool', None)
+    image = brain / 'root/var/lib/prodigy/containers.btrfs.loop'
+    backed = reserved_bytes(image, 16 << 30)
+    print(f'STORAGE_POOL_BACKED treeid=5 active_simple=1 reserved_bytes={backed}', file=sys.stderr)
+if sys.argv[4] == 'refuse-backing':
+    assert not matches, 'application started despite storage refusal'
+    print(json.dumps({'passed': True, 'children': 0}))
+    sys.exit(0)
+assert len(matches) == 1, f'expected one owned pingpong child, found {len(matches)}'
+process = matches[0]
+mountinfo = (process / 'mountinfo').read_text()
+mounts = [line for line in mountinfo.splitlines() if line.split()[4] == '/storage']
+assert len(mounts) == 1, 'application lacks its required /storage mount'
+assert ' - btrfs ' in mounts[0], 'application storage is not the declared Btrfs payload'
+uuid = re.search(r'/containers\.slice/([0-9]+)\.slice/leaf(?:\n|$)',
+                 (process / 'cgroup').read_text())
+assert uuid, 'owned container cgroup identity missing'
+expected = brain / 'root/containers/storage' / uuid[1]
+if int(sys.argv[3]) != 0:
+    expected = expected / 'data'
+observed = process / 'root/storage'
+expected_stat, observed_stat = expected.stat(), observed.stat()
+assert (expected_stat.st_dev, expected_stat.st_ino) == (observed_stat.st_dev, observed_stat.st_ino), \
+       'application /storage does not match its owner payload'
+def digest(path):
+    with pathlib.Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+assert digest(process / 'exe') == digest(sys.argv[2]), 'unexpected running application bytes'
+
 if sys.argv[4] == 'mount-only' and int(sys.argv[3]) == 2:
     machine = brain / 'root/containers'
     artifact = machine / uuid[1]
     assert (artifact / 'rootfs').samefile(process / 'root'), 'unexpected application root'
-    assert check_quota(machine, 'machine', 8192 << 20) != check_quota(artifact, 'rootfs', 64 << 20)
+    artifact_id = check_quota(artifact, 'rootfs', 64 << 20)
+    if managed:
+        import subprocess
+        rootfs = artifact / 'rootfs'
+        def usage(*args):
+            return int(subprocess.check_output(['du','-sx','-B1',*args,str(rootfs)]).split()[0])
+        fs = os.statvfs(machine)
+        blob = pathlib.Path(sys.argv[6]).stat()
+        print(f'STORAGE_SAMPLE compressed_bytes={blob.st_size} apparent_bytes={usage("--apparent-size")} '
+              f'allocated_bytes={usage()} available_bytes={fs.f_bavail * fs.f_frsize}', file=sys.stderr)
+        summary = subprocess.check_output(['btrfs','filesystem','df','-b',str(machine)], text=True)
+        for kind in ('Data', 'Metadata', 'System'):
+            line, = (line for line in summary.splitlines() if line.startswith(kind + ','))
+            print('STORAGE_BTRFS ' + line, file=sys.stderr)
+    else:
+        assert check_quota(machine, 'machine', 8192 << 20) != artifact_id
     check_quota(expected, 'storage', 256 << 20)
     reserved = 0
     for device in (1, 2):
@@ -1767,7 +1914,12 @@ fi
 
 if [[ "${test_mode}" == refuse-backing ]]
 then
-   echo "PASS: pre-exec backing reservation refused with ENOSPC, no healthy runtime or application child"
+   if [[ "$managed_pool" == 1 ]]
+   then
+      echo "PASS: undersized data devices remained unassigned with no runtime, crash or application child"
+   else
+      echo "PASS: pre-exec backing reservation refused with ENOSPC, no healthy runtime or application child"
+   fi
    exit 0
 fi
 

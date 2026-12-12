@@ -76,8 +76,25 @@ run_machine()
    # machine execs Prodigy directly, so make the same directory here.
    install -d -m 0700 /var/lib/prodigy
    mount --bind "${machine_root}/root" /root
-   mount --bind "${containers_root}" /containers
-   mkdir -p /containers/store
+   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
+   then
+      # The installer owns /containers. Never cover a pre-existing mount or
+      # hide fixture contents under the machine's disposable state directory.
+      local path entries state="${storage_root}/pool/state"
+      [[ "${machine_index}" == 1 && -d "$state" && ! -L "$state" ]]
+      for path in /containers /var/lib/prodigy
+      do
+         [[ -d "$path" && ! -L "$path" && "$(realpath -e "$path")" == "$path" ]]
+         entries="$(find "$path" -mindepth 1 -maxdepth 1 -print -quit)"
+         [[ -z "$entries" ]]
+      done
+      [[ "$(findmnt -n -T /containers -o ID)" == "$(findmnt -n -T / -o ID)" ]]
+      mount --bind "$state" /var/lib/prodigy
+      [[ "$state" -ef /var/lib/prodigy && "$(stat -c %u:%g:%a /var/lib/prodigy)" == 0:0:700 ]]
+   else
+      mount --bind "${containers_root}" /containers
+      mkdir -p /containers/store
+   fi
 
    local storage_mounts=""
    local device=""
@@ -143,6 +160,14 @@ run_machine()
       mountpoint -q "${PRODIGY_VDC_MACHINE_BPFFS}"
       [[ "$(findmnt -n -o FSTYPE -T "${PRODIGY_VDC_MACHINE_BPFFS}")" == "bpf" ]]
       mount --bind "${PRODIGY_VDC_MACHINE_BPFFS}" /sys/fs/bpf
+      if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
+      then
+         unset PRODIGY_DEV_STORAGE_MANAGED_POOL
+         receipt="$("$1" --managed-artifact-pool prepare)"
+         [[ "$receipt" == "PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0" ]]
+         echo "$receipt"
+         mkdir -p /containers/store /containers/storage
+      fi
       exec "$@"
    ' _ /root/prodigy/prodigy --isolated --netdev=bond0 "--boot-json-path=${boot_path}" "--transport-tls-json-path=${transport_tls_path}"
 }
@@ -2840,6 +2865,19 @@ then
    exit 2
 fi
 
+# Only the isolated two-drive storage smoke opts into an installer-backed
+# pool. All ordinary test machines and spares retain the subvolume fixture.
+if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" != 0 ]]
+then
+   [[ "$PRODIGY_DEV_STORAGE_MANAGED_POOL" == 1 && "$adopted_mode" == 0 &&
+      "$machine_count" == 1 && "$brain_count" == 1 && "$spare_machine_count" == 0 &&
+      "$machine_storage_mb" == 8192 && "$storage_device_count" == 2 &&
+      ( "$storage_device_mb" == 1024 || "$storage_device_mb" == 64 ) &&
+      "$fake_boundary" == 0 && "${PRODIGY_DEV_TEST_BOUNDARY:-}" == wizard-kvm-guest &&
+      "$(stat -f -c %T /)" == overlayfs &&
+      "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" &&
+      "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ]] || exit 2
+fi
 initial_machine_count=$((machine_count - spare_machine_count))
 [[ "$initial_machine_count" -ge "$brain_count" ]]
 os_update_config=""
@@ -3211,6 +3249,23 @@ do
    valid_machine_bpffs "${index}"
    storage_root="${filesystem_root}/storage/${index}"
    mkdir -p "${storage_root}"
+   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
+   then
+      # Use the ordinary storage mount list and image cleanup. Keep the
+      # machine root separate from the two advertised application devices.
+      pool_image="${workspace}/machine1.storage-pool.ext4"
+      pool_root="${storage_root}/pool"
+      mkdir -m 0700 "$pool_root"
+      [[ ! -e "$pool_image" && ! -L "$pool_image" ]]
+      [[ "$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))" -gt $((40 << 30)) ]]
+      (umask 077; set -C; : > "$pool_image")
+      [[ ! -L "$pool_image" && "$(stat -c %u:%h:%a "$pool_image")" == 0:1:600 ]]
+      truncate -s $((40 << 30)) "$pool_image"
+      mkfs.ext4 -q -F "$pool_image"
+      mount -o loop,nodev,nosuid "$pool_image" "$pool_root"
+      storage_mounts+=("$pool_root")
+      mkdir -m 0700 "$pool_root/state"
+   fi
    for device in $(seq 1 "${storage_device_count}")
    do
       storage_mount="${storage_root}/${device}"
