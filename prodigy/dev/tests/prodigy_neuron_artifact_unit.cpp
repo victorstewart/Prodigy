@@ -528,28 +528,35 @@ public:
     return true;
   }
 
-  bool replacementQueuesPendingDownload(uint64_t deploymentID)
+  void testManagedDownloadReplay(TestSuite& suite, ArtifactRing& ring, String& fixture);
+
+  void queueReplacementControl()
   {
     installedBundleDigest.assign("test-installed-bundle-digest"_ctv);
     installedBundleDigestReady = true;
     brain->pendingSend = true; // Inspect the same accepted-stream queue before I/O submission.
     queueAttestedInitialBrainControlFrames(brain);
-    bool requested = false;
+  }
+
+  int pendingDownloadRequests(uint64_t deploymentID)
+  {
+    int requests = 0;
     uint64_t offset = 0;
     while (offset + Message::headerBytes <= brain->wBuffer.size())
     {
       Message *message = reinterpret_cast<Message *>(brain->wBuffer.data() + offset);
-      if (message->size < Message::headerBytes || offset + message->size > brain->wBuffer.size()) return false;
+      if (message->size < Message::headerBytes || offset + message->size > brain->wBuffer.size()) return -1;
       if (NeuronTopic(message->topic) == NeuronTopic::requestContainerBlob)
       {
+        if (message->size < Message::headerBytes + sizeof(uint64_t)) return -1;
         uint8_t *args = message->args;
         uint64_t receivedDeploymentID = 0;
         Message::extractArg<ArgumentNature::fixed>(args, receivedDeploymentID);
-        requested = (receivedDeploymentID == deploymentID);
+        if (receivedDeploymentID == deploymentID) ++requests;
       }
       offset += message->size;
     }
-    return offset == brain->wBuffer.size() && requested;
+    return offset == brain->wBuffer.size() ? requests : -1;
   }
 
   std::function<void(bool)> prepareWormholeOperationReply(SwitchboardWormholeOperation operation)
@@ -767,6 +774,85 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
   ring.arm(1500);
   Ring::start();
   Ring::exit = false;
+}
+
+void TestNeuron::testManagedDownloadReplay(TestSuite& suite, ArtifactRing& ring, String& fixture)
+{
+  // This is the last store case. The previous worker is quiescent and its
+  // ScopedContainerStoreRoot still owns this private directory. Lose the
+  // download proof between requesting and staging the response.
+  constexpr uint64_t target = 0xE71F03ULL, foreground = target + 1;
+  static std::atomic<bool> verified{true};
+  String images = ContainerStoreRoot::appEntry("images"_ctv);
+  if (::mkdir(images.c_str(), 0700) != 0)
+  {
+    suite.expect(false, "neuron_managed_download_private_directory");
+    return;
+  }
+  ContainerStore::selectManagedDownloads([](int, uint64_t& available) {
+    available = UINT64_MAX;
+    return verified.load();
+  });
+
+  CoroutineStack waiter = {};
+  unsigned resumes = 0;
+  auto suspendWaiter = [](CoroutineStack& stack, unsigned& count) -> void {
+    co_await stack.suspend();
+    ++count;
+  };
+  auto exercise = [&]() -> const char * {
+    if (!startForArtifactTest(ContainerStoreRoot::app())) return "neuron_managed_download_worker_start";
+    brain->pendingSend = true; // Inspect queued frames without sending on the eventfd.
+    suspendWaiter(waiter, resumes);
+    Neuron::downloadContainer(&waiter, target); // Bypass the restore fixture's no-op override.
+    auto requested = [&] { return pendingDownloadRequests(target) == 1; };
+    runRingUntil(ring, requested);
+    if (ring.timedOut || !requested()) return "neuron_managed_download_initial_request";
+    auto deliver = [&](uint64_t id, bool replace = false) {
+      const auto before = artifactFinishes;
+      if (!submit(id, fixture.substr(0, fixture.size(), Copy::yes))) return false;
+      if (replace)
+      {
+        replaceBrainWithoutClosing();
+        queueReplacementControl();
+      }
+      runRingUntil(ring, [&] { return artifactFinishes > before && (!replace || requested()); });
+      return !ring.timedOut && artifactFinishes == before + 1;
+    };
+    auto retainedWaiter = [&] {
+      return !resumes && waiter.hasSuspendedCoroutines() &&
+             pendingContainerDownloads.hasEntryFor(target, &waiter) && pendingDownloadSpace.contains(target);
+    };
+    verified = false;
+    if (!deliver(target) || lastArtifactAdopted || !lastArtifactSourceCurrent || !retainedWaiter() ||
+        !inventoryRetryTickQueued || pendingDownloadSpace.find(target)->second->requestSent ||
+        !std::filesystem::is_empty(images.c_str())) return "neuron_managed_download_retained_after_block";
+
+    verified = true;
+    if (!deliver(foreground) || !lastArtifactAdopted || !stored(foreground, fixture) ||
+        !retainedWaiter() || !requested()) return "neuron_managed_download_foreground_progress";
+    // Settle inventory immediately instead of waiting for the 5s retry timer.
+    brain->wBuffer.clear();
+    pendingContainerInventorySettled();
+    runRingUntil(ring, requested);
+    if (ring.timedOut || !requested()) return "neuron_managed_download_inventory_retry";
+
+    // Replace before the Ring can process the old worker completion.
+    if (!deliver(target, true) || lastArtifactAdopted || lastArtifactSourceCurrent ||
+        !retainedWaiter() || stored(target, fixture) || !requested()) return "neuron_managed_download_stale_after_reconnect";
+    pendingContainerInventorySettled();
+    if (!deliver(target) || !lastArtifactAdopted || !lastArtifactSourceCurrent ||
+        !stored(target, fixture) || !requested() || resumes != 1 || waiter.hasSuspendedCoroutines() ||
+        hasPendingDownload(target) || pendingDownloadSpace.contains(target))
+      return "neuron_managed_download_replay_single_wake";
+    return nullptr;
+  };
+  ring.timedOut = false;
+  if (const char *failure = exercise()) suite.expect(false, failure);
+  runRingUntil(ring, [&] { return quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut, "neuron_managed_download_worker_retired");
+  ring.shutdownRing(); // Retire the pending inventory timeout before its owner.
+  waiter.cancelSuspended();
 }
 
 class ArtifactMaterializationTask final {
@@ -2207,7 +2293,8 @@ int main()
                    "neuron_artifact_stale_incarnation_suppresses_publish_and_adoption");
       suite.expect(neuron.hasPendingDownload(staleDeploymentID),
                    "neuron_artifact_replacement_retains_download_for_existing_reconnect_replay");
-      suite.expect(neuron.replacementQueuesPendingDownload(staleDeploymentID),
+      neuron.queueReplacementControl();
+      suite.expect(neuron.pendingDownloadRequests(staleDeploymentID) == 1,
                    "neuron_artifact_replacement_requeues_retained_download_on_accepted_control_stream");
     }
   }
@@ -2215,5 +2302,10 @@ int main()
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(ring.timedOut == false, "neuron_artifact_raw_poll_retired_before_ring_shutdown");
+  if (started && hasArtifactFixture && !ring.timedOut)
+  {
+    auto managed = std::make_unique<TestNeuron>();
+    managed->testManagedDownloadReplay(suite, ring, fixture);
+  }
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
