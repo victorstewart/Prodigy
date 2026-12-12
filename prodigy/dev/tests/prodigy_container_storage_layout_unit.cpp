@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 class TestSuite {
 public:
@@ -221,9 +222,39 @@ struct BtrfsImageSwap {
                                                    : ContainerInPlaceUpdateResult::applied);
   }
 
+  // The delete receipt precedes asynchronous cleaning. Wait only for the
+  // retired tree, then independently verify its absence, charge and DATA.
+  bool waitForRetiredTree(uint64_t removed) const
+  {
+#if defined(BTRFS_IOC_SUBVOL_SYNC_WAIT) && defined(BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE)
+    using Clock = std::chrono::steady_clock;
+    auto barrier = [&](const char *stage, unsigned long request, void *args) {
+      const auto start = Clock::now();
+      const int rc = ioctl(pool, request, args);
+      const int error = rc < 0 ? errno : 0;
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+      std::fprintf(stderr, "swap-sync stage=%s removed=%llu rc=%d error=%d elapsed_ns=%lld\n",
+                   stage, (unsigned long long)removed, rc, error, (long long)elapsed.count());
+      // The cleaner may already have removed this ID. Only the subsequent
+      // physical checks can confirm that, never ENOENT alone.
+      return rc == 0 || (request == BTRFS_IOC_SUBVOL_SYNC_WAIT && rc == -1 && error == ENOENT);
+    };
+    struct btrfs_ioctl_subvol_wait wait = {};
+    wait.subvolid = removed;
+    wait.mode = BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE;
+    return barrier("before", BTRFS_IOC_SYNC, nullptr) &&
+           barrier("wait-one", BTRFS_IOC_SUBVOL_SYNC_WAIT, &wait) &&
+           barrier("after", BTRFS_IOC_SYNC, nullptr);
+#else
+    std::fprintf(stderr, "swap-sync unsupported headers removed=%llu\n", (unsigned long long)removed);
+    return false;
+#endif
+  }
+
   bool released(uint64_t baseline) const
   {
     const uint64_t removed = abortStart ? candidate : previous;
+    if (!waitForRetiredTree(removed)) return false;
     auto absent = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
       struct btrfs_ioctl_search_args search = {};
       search.key.tree_id = tree;
@@ -608,18 +639,14 @@ static bool receiveOwnershipTests(int pool, const std::filesystem::path& parent,
   return previous && receiveOwnershipCost(store, root, previous);
 }
 
-static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
+static bool swapOwnershipTests(TestSuite& suite, const char *fixture, const std::filesystem::path& parent)
 {
-  const std::filesystem::path parent(fixture);
-  const bool ready = testSimpleQuotaBoot(suite, parent);
-  suite.expect(ready, "repeat Neuron boot retains simple quotas");
-  if (!ready) return;
   {
     ProdigyBundleArtifactFD pool;
     pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     const bool reclaimed = pool >= 0 && imageSwapTests(pool, suite);
     suite.expect(reclaimed, "image fixture waits for physical reclamation before reuse");
-    if (!reclaimed) return;
+    if (!reclaimed) return false;
   }
   const String artifact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   for (uint8_t phase = 0; phase != 4; ++phase) {
@@ -688,7 +715,19 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
                   ownershipSnapshot, &error), "ownership receipt rejects changed artifact identity");
     close(owner);
   }
+  return true;
+}
 
+enum class StorageFixture { combined, receiveOnly, swapOwnership };
+
+static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture, StorageFixture mode)
+{
+  const std::filesystem::path parent(fixture);
+  const bool ready = testSimpleQuotaBoot(suite, parent);
+  suite.expect(ready, "repeat Neuron boot retains simple quotas");
+  if (!ready) return;
+  if (mode != StorageFixture::receiveOnly && !swapOwnershipTests(suite, fixture, parent)) return;
+  if (mode == StorageFixture::swapOwnership) return;
   ProdigyBundleArtifactFD pool;
   pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   suite.expect(pool >= 0 && receiveOwnershipTests(pool, parent, suite),
@@ -786,10 +825,22 @@ static void receivedImageTests(TestSuite& suite)
 
 int main(int argc, char **argv)
 {
+  if (argc < 1 || argc > 3 || (argc > 1 && (!argv[1][0] || argv[1][0] == '-'))) return EXIT_FAILURE;
   TestSuite suite = {};
+  if (argc == 3)
+  {
+    StorageFixture mode;
+    if (!std::strcmp(argv[2], "--receive-only")) mode = StorageFixture::receiveOnly;
+    else if (!std::strcmp(argv[2], "--swap-ownership")) mode = StorageFixture::swapOwnership;
+    else return EXIT_FAILURE;
+    storageOwnershipBtrfsTests(suite, argv[1], mode);
+    if (suite.failed) return EXIT_FAILURE;
+    std::fprintf(stderr, "storage-fixture mode=%s ok=1\n", argv[2] + 2);
+    return EXIT_SUCCESS;
+  }
   receivedImageTests(suite);
   storageOwnershipUnitTests(suite);
-  if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1]);
+  if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1], StorageFixture::combined);
 
   {
     Vector<MachineDiskHardwareProfile> disks;
