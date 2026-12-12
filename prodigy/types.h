@@ -3777,18 +3777,24 @@ static void serialize(S&& serializer, BudgetNotificationProvider& provider)
 }
 
 template <typename S>
-static void serialize(S&& serializer, ConfigureBudgetNotification& payload)
+static void prodigySerializeBudgetConfigurationFlags(S& serializer, bool& removal, bool& succeeded)
 {
-  serializer.object(payload.destination);
-  uint8_t remove = payload.remove, success = payload.success;
+  uint8_t remove = removal, success = succeeded;
   serializer.value1b(remove);
   serializer.value1b(success);
   if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
   {
     if (remove > 1 || success > 1) serializer.adapter().error(bitsery::ReaderError::InvalidData);
-    payload.remove = remove == 1;
-    payload.success = success == 1;
+    removal = remove == 1;
+    succeeded = success == 1;
   }
+}
+
+template <typename S>
+static void serialize(S&& serializer, ConfigureBudgetNotification& payload)
+{
+  serializer.object(payload.destination);
+  prodigySerializeBudgetConfigurationFlags(serializer, payload.remove, payload.success);
 }
 
 static inline bool prodigyBudgetNotificationIdentityOnly(const BudgetNotificationDestination& destination)
@@ -3874,6 +3880,43 @@ static inline bool prodigyValidBudgetNotificationDirectory(const ListBudgetNotif
       if (response.devices[j].installationID.equal(device.installationID)) return false;
   }
   return true;
+}
+
+struct ConfigureBudgetNotificationProvider {
+  BudgetNotificationProvider provider;
+  bool remove = false;
+  bool success = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ConfigureBudgetNotificationProvider& payload)
+{
+  serializer.object(payload.provider);
+  prodigySerializeBudgetConfigurationFlags(serializer, payload.remove, payload.success);
+}
+
+static inline bool prodigyBudgetNotificationProviderIdentityOnly(const BudgetNotificationProvider& provider)
+{
+  return prodigyValidBudgetNotificationProviderIdentity(provider) && provider.teamID.empty() &&
+         provider.keyID.empty() && provider.signingKeyPKCS8.empty();
+}
+
+// The Master validates the actual signing key before accepting a change.
+static inline bool prodigyValidBudgetNotificationProviderRequest(const ConfigureBudgetNotificationProvider& request)
+{
+  if (request.success) return false;
+  if (request.remove) return prodigyBudgetNotificationProviderIdentityOnly(request.provider);
+  return prodigyValidBudgetNotificationProviderMetadata(request.provider) &&
+         !request.provider.signingKeyPKCS8.empty() &&
+         request.provider.signingKeyPKCS8.size() <= prodigyBudgetProviderSigningKeyLimit;
+}
+
+static inline bool prodigyValidBudgetNotificationProviderResponse(const ConfigureBudgetNotificationProvider& request,
+                                                                 const ConfigureBudgetNotificationProvider& response)
+{
+  return prodigyBudgetNotificationProviderIdentityOnly(response.provider) && request.remove == response.remove &&
+         request.provider.environment == response.provider.environment &&
+         request.provider.topic.equal(response.provider.topic);
 }
 
 class DeltaMachineBudget {

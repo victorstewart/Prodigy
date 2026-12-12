@@ -300,6 +300,18 @@ static bool extractListBudgetNotificationDevicesRequest(uint8_t *cursor, uint8_t
          !request.success && request.devices.empty();
 }
 
+static bool extractBudgetNotificationProviderRequest(uint8_t *cursor, uint8_t *terminal,
+                                                      ConfigureBudgetNotificationProvider& request)
+{
+  String encoded = {};
+  if (cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
+      cursor == terminal && encoded.size() <= prodigyBudgetProviderSigningKeyLimit + 320 &&
+      BitseryEngine::deserializeSafe(encoded, request) && prodigyValidBudgetNotificationProviderRequest(request))
+    return true;
+  request.provider.clearSigningKey();
+  return false;
+}
+
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -316,6 +328,13 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case MothershipTopic::configureBudgetNotificationProvider:
+      {
+        ConfigureBudgetNotificationProvider request = {};
+        const bool valid = extractBudgetNotificationProviderRequest(cursor, terminal, request);
+        request.provider.clearSigningKey();
+        return valid;
+      }
     case MothershipTopic::listBudgetNotificationDevices:
       {
         ListBudgetNotificationDevices request = {};

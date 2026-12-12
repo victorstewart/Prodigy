@@ -3324,6 +3324,54 @@ int main(int argc, char **argv)
       suite.expect(!prodigyValidBudgetNotificationDirectory(directory), "budget_directory_requires_distinct_installations");
     }
 
+    {
+      static_assert(uint16_t(MothershipTopic::configureBudgetNotificationProvider) == 80);
+      ConfigureBudgetNotificationProvider install = {};
+      install.provider.topic.assign("test.mac"_ctv);
+      install.provider.environment = BudgetNotificationEnvironment::sandbox;
+      install.provider.teamID.assign("TEST000001"_ctv);
+      install.provider.keyID.assign("TEST000002"_ctv);
+      // Synthetic opaque bytes exercise the envelope only. The Master must
+      // separately authenticate signing material before accepting it.
+      for (uint32_t i = 0; i < prodigyBudgetProviderSigningKeyLimit; ++i)
+        install.provider.signingKeyPKCS8.append('x');
+      auto accepts = [](ConfigureBudgetNotificationProvider input) {
+        String encoded = {};
+        Message::constructSerialized(encoded, input, MothershipTopic::configureBudgetNotificationProvider);
+        auto *frame = reinterpret_cast<Message *>(encoded.data());
+        ConfigureBudgetNotificationProvider decoded = {};
+        const bool accepted =
+            ProdigyIngressValidation::validateMothershipPayload(frame->topic, frame->args, frame->terminal()) &&
+            !ProdigyIngressValidation::validateMothershipPayload(frame->topic, frame->args, frame->terminal() - 1) &&
+            ProdigyIngressValidation::extractBudgetNotificationProviderRequest(frame->args, frame->terminal(), decoded) &&
+            decoded.provider == input.provider && decoded.remove == input.remove;
+        encoded.secureReset();
+        return accepted;
+      };
+      suite.expect(accepts(install), "budget_provider_bounded_install_frame");
+      auto malformed = install;
+      malformed.provider.clearSigningKey();
+      suite.expect(!accepts(malformed), "budget_provider_install_requires_signing_material");
+      malformed = install;
+      malformed.remove = true;
+      suite.expect(!accepts(malformed), "budget_provider_remove_rejects_private_fields");
+      ConfigureBudgetNotificationProvider receipt = {};
+      receipt.provider.topic = install.provider.topic;
+      receipt.provider.environment = install.provider.environment;
+      receipt.remove = true;
+      suite.expect(accepts(receipt), "budget_provider_identity_only_removal");
+      receipt.success = true;
+      suite.expect(!accepts(receipt) && !prodigyValidBudgetNotificationProviderResponse(install, receipt),
+                   "budget_provider_receipt_not_request_or_other_action");
+      receipt.remove = false;
+      suite.expect(prodigyValidBudgetNotificationProviderResponse(install, receipt) &&
+                       !prodigyValidBudgetNotificationProviderResponse(install, install),
+                   "budget_provider_receipt_does_not_echo_material");
+      receipt.provider.environment = BudgetNotificationEnvironment::production;
+      suite.expect(!prodigyValidBudgetNotificationProviderResponse(install, receipt),
+                   "budget_provider_receipt_bound_to_environment");
+    }
+
     String lifecyclePayload;
     for (unsigned index = 0; index < 4096; ++index) lifecyclePayload.append('x');
     for (const auto topic : {MothershipTopic::requestTransportCredentialLifecycle, MothershipTopic::pullTransportCredentialLifecycle})

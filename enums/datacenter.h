@@ -147,7 +147,8 @@ enum class MothershipTopic : uint16_t {
   configureManagementEndpoint,
   // Registration and removal share one frame. Never reuse older topic slots.
   configureBudgetNotification,
-  listBudgetNotificationDevices
+  listBudgetNotificationDevices,
+  configureBudgetNotificationProvider
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -232,6 +233,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "configureBudgetNotification";
     case MothershipTopic::listBudgetNotificationDevices:
       return "listBudgetNotificationDevices";
+    case MothershipTopic::configureBudgetNotificationProvider:
+      return "configureBudgetNotificationProvider";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

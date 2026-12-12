@@ -7823,6 +7823,7 @@ private:
   Vault::SSHKeyPackage clusterBootstrapSshKeyPackage;
   String clusterBootstrapSshPrivateKeyPath;
   String matchedFrameBuffer;
+  bool privateProviderExchange = false;
   uint128_t expectedClusterUUID = 0;
   String localClusterUUIDResolutionFailure;
   // A local cluster can retain the local machine while its active master moves
@@ -8476,6 +8477,7 @@ private:
         ssize_t rc = libssh2_channel_read(sshChannel, reinterpret_cast<char *>(buffer), len);
         if (rc > 0)
         {
+          if (privateProviderExchange) return rc;
           uint8_t sample[16] = {0};
           size_t sampleCount = (size_t(rc) < sizeof(sample) ? size_t(rc) : sizeof(sample));
           if (sampleCount > 0)
@@ -9331,10 +9333,12 @@ public:
     {
       const Message *pending = reinterpret_cast<const Message *>(wBuffer.data());
       const MothershipTopic pendingTopic = MothershipTopic(pending->topic);
+      privateProviderExchange = pendingTopic == MothershipTopic::configureBudgetNotificationProvider;
       if (pendingTopic != MothershipTopic::configure &&
           pendingTopic != MothershipTopic::credentialExpiryNotices &&
           sendCredentialExpirySnapshotRequest(false) == false)
       {
+        if (privateProviderExchange) Vault::secureClearString(wBuffer);
         return false;
       }
     }
@@ -9351,7 +9355,7 @@ public:
       messageSize = message->size;
       messagePadding = message->padding;
       messageHeaderSize = message->headerSize;
-      sampleCount = (wBuffer.size() < sizeof(sample) ? size_t(wBuffer.size()) : sizeof(sample));
+      if (!privateProviderExchange) sampleCount = std::min<size_t>(wBuffer.size(), sizeof(sample));
       if (sampleCount > 0)
       {
         memcpy(sample, wBuffer.data(), sampleCount);
@@ -9394,7 +9398,8 @@ public:
           unsigned(sample[15]));
     }
     bool result = sendTransport(reinterpret_cast<const uint8_t *>(wBuffer.data()), wBuffer.size());
-    wBuffer.clear();
+    if (privateProviderExchange) Vault::secureClearString(wBuffer);
+    else wBuffer.clear();
 
     if (result == false)
     {
@@ -9509,6 +9514,7 @@ public:
           {
             memmove(rBuffer.data(), rBuffer.data() + consumedBytes, remaining);
           }
+          if (privateProviderExchange) OPENSSL_cleanse(rBuffer.data() + remaining, consumedBytes);
           rBuffer.resize(remaining);
           basics_log("mothership control recv-topic mode=%s target=%s topic=%s(%u) expected=%s(%u) size=%u attempt=%u\n",
                      transportModeName(),
@@ -9539,10 +9545,11 @@ public:
       {
         uint64_t remaining = rBuffer.size() - cursorOffset;
         memmove(rBuffer.data(), rBuffer.data() + cursorOffset, remaining);
+        if (privateProviderExchange) OPENSSL_cleanse(rBuffer.data() + remaining, cursorOffset);
         rBuffer.resize(remaining);
       }
 
-      if (awaitingMoreBytes || rBuffer.size() < wireHeaderBytes)
+      if (!privateProviderExchange && (awaitingMoreBytes || rBuffer.size() < wireHeaderBytes))
       {
         uint32_t peekSize = 0;
         uint16_t peekTopic = 0;
@@ -10004,6 +10011,12 @@ public:
 
   void disconnect(void)
   {
+    if (privateProviderExchange)
+    {
+      Vault::secureClearString(matchedFrameBuffer);
+      Vault::secureClearString(rBuffer);
+      privateProviderExchange = false;
+    }
     disconnectLocal();
     disconnectSSH();
   }
@@ -12182,10 +12195,19 @@ private:
       return false;
     }
 
-    String serializedRequest = {};
     Request requestCopy = request;
-    BitseryEngine::serialize(serializedRequest, requestCopy);
-    Message::construct(socket.wBuffer, topic, serializedRequest);
+    if constexpr (std::is_same_v<Request, ConfigureBudgetNotificationProvider>)
+    {
+      // Serialize once directly into the command buffer, scrubbed by send().
+      Message::constructSerialized(socket.wBuffer, requestCopy, topic);
+      requestCopy.provider.clearSigningKey();
+    }
+    else
+    {
+      String serializedRequest = {};
+      BitseryEngine::serialize(serializedRequest, requestCopy);
+      Message::construct(socket.wBuffer, topic, serializedRequest);
+    }
 
     if (socket.send() == false)
     {
@@ -12213,10 +12235,11 @@ private:
     uint8_t *responseArgs = responseMessage->args;
     String serializedResponse = {};
     if constexpr (std::is_same_v<Response, ConfigureBudgetNotification> ||
+                  std::is_same_v<Response, ConfigureBudgetNotificationProvider> ||
                   std::is_same_v<Response, ListBudgetNotificationDevices>)
     {
       constexpr uint32_t maximum = std::is_same_v<Response, ConfigureBudgetNotification> ?
-          256 : 8 + 544 * prodigyBudgetDestinationLimit;
+          256 : std::is_same_v<Response, ConfigureBudgetNotificationProvider> ? 320 : 8 + 544 * prodigyBudgetDestinationLimit;
       if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
           responseArgs != responseMessage->terminal() || serializedResponse.size() > maximum)
       {
@@ -22260,6 +22283,89 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
     if (std::fwrite(output.data(), 1, output.size(), stdout) != output.size()) exit(EXIT_FAILURE);
+  }
+
+  // Keep the PEM out of JSON parser storage. Read one bounded metadata line,
+  // followed by the raw signing material only for an installation or update.
+  static bool readBudgetNotificationProvider(ConfigureBudgetNotificationProvider& request)
+  {
+    constexpr size_t metadataLimit = 1024;
+    struct PrivateInput {
+      uint8_t bytes[metadataLimit + 1 + prodigyBudgetProviderSigningKeyLimit + 1];
+      ~PrivateInput() { OPENSSL_cleanse(bytes, sizeof(bytes)); }
+    } input;
+    size_t used = 0;
+    while (used < sizeof(input.bytes))
+    {
+      const ssize_t count = ::read(STDIN_FILENO, input.bytes + used, sizeof(input.bytes) - used);
+      if (count < 0 && errno == EINTR) continue;
+      if (count < 0) return false;
+      if (count == 0) break;
+      used += size_t(count);
+    }
+    if (!used || used == sizeof(input.bytes)) return false;
+    const auto *newline = std::find(input.bytes, input.bytes + used, '\n');
+    const size_t metadataBytes = size_t(newline - input.bytes);
+    if (!metadataBytes || metadataBytes > metadataLimit) return false;
+    const size_t offset = metadataBytes + size_t(metadataBytes < used);
+    if (used - offset > prodigyBudgetProviderSigningKeyLimit) return false;
+
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    // Give the parser an owned copy of the metadata line only.
+    if (parser.parse(input.bytes, metadataBytes, true).get(doc) || doc.type() != simdjson::dom::element_type::OBJECT)
+      return false;
+    auto& provider = request.provider;
+    for (auto field : doc.get_object())
+    {
+      if (field.key == "remove")
+      {
+        if (request.remove || field.value.get(request.remove) || !request.remove) return false;
+        continue;
+      }
+      std::string_view value = {};
+      if (field.value.get(value) || value.empty()) return false;
+      if (field.key == "topic" && provider.topic.empty()) provider.topic.assign(value);
+      else if (field.key == "environment" && provider.environment == BudgetNotificationEnvironment::none)
+      {
+        if (value == "production") provider.environment = BudgetNotificationEnvironment::production;
+        else if (value == "sandbox") provider.environment = BudgetNotificationEnvironment::sandbox;
+        else return false;
+      }
+      else if (field.key == "teamID" && provider.teamID.empty()) provider.teamID.assign(value);
+      else if (field.key == "keyID" && provider.keyID.empty()) provider.keyID.assign(value);
+      else return false;
+    }
+    if (request.remove) return offset == used && prodigyValidBudgetNotificationProviderRequest(request);
+    if (offset == used || !prodigyValidBudgetNotificationProviderMetadata(provider)) return false;
+    provider.signingKeyPKCS8.assign(input.bytes + offset, used - offset);
+    return prodigyValidBudgetNotificationProviderRequest(request);
+  }
+
+  bool configureBudgetNotificationProvider(const char *target)
+  {
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    ConfigureBudgetNotificationProvider request = {}, response = {};
+    const bool accepted = readBudgetNotificationProvider(request) &&
+        loadRemoteClusterMutationTarget("configureBudgetNotificationProvider", target, cluster, failure) &&
+        socket.configureCluster(cluster, &failure) &&
+        requestTopicRoundTrip(MothershipTopic::configureBudgetNotificationProvider, request, response, failure) &&
+        prodigyValidBudgetNotificationProviderResponse(request, response) && response.success;
+    request.provider.clearSigningKey();
+    response.provider.clearSigningKey();
+    return accepted;
+  }
+
+  void runConfigureBudgetNotificationProvider(int argc, char *argv[])
+  {
+    if (argc != 2 || std::strcmp(argv[1], "-") != 0 || ::isatty(STDIN_FILENO) ||
+        !configureBudgetNotificationProvider(argv[0]))
+    {
+      basics_log("configureBudgetNotificationProvider success=0\n");
+      exit(EXIT_FAILURE);
+    }
+    basics_log("configureBudgetNotificationProvider success=1\n");
   }
 
   void runDeltaMachineBudget(int argc, char *argv[])
@@ -33229,6 +33335,7 @@ public:
         {"clusterReport",                   &Mothership::runClusterReport                  },
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
         {"configureBudgetNotification",     &Mothership::runConfigureBudgetNotification    },
+        {"configureBudgetNotificationProvider", &Mothership::runConfigureBudgetNotificationProvider},
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
         {"containerLogs",                   &Mothership::runContainerLogs                  },
@@ -33383,7 +33490,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, configureBudgetNotification, listBudgetNotificationDevices, unregisterBudgetNotificationDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, configureBudgetNotification, configureBudgetNotificationProvider, listBudgetNotificationDevices, unregisterBudgetNotificationDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33511,6 +33618,9 @@ int main(int argc, char *argv[])
     message.append("configureBudgetNotification [name|clusterUUID] -\n");
     message.append("\tpipe private JSON with installationID, deviceName, environment (production or sandbox), topic and hex deviceToken to register or update\n");
     message.append("\tto remove a destination, pipe only installationID and remove=true. No machine budget is changed.\n");
+    message.append("configureBudgetNotificationProvider [name|clusterUUID] -\n");
+    message.append("\tpipe one JSON line with topic, environment (production or sandbox), teamID and keyID, then unencrypted PKCS#8 PEM\n");
+    message.append("\tto remove approval, pipe only a JSON line with topic, environment and remove=true\n");
     message.append("listBudgetNotificationDevices [name|clusterUUID]\n");
     message.append("unregisterBudgetNotificationDevice [name|clusterUUID] [installationID]\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
