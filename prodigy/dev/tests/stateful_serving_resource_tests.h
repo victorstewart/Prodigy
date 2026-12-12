@@ -117,6 +117,9 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
   deployment.state = DeploymentState::running;
   deployment.recomputeStatefulBaseTargetFromShardGroups();
   deployment.nDeployedBase = deployment.nHealthyBase = 6;
+  // These six healthy members bypass the normal health transition. Publish
+  // their services before the first replacement subscribes to seed donors.
+  for (auto *member : deployment.containers) member->reconcileMeshAgainstState(false);
   brain.deploymentPlans.insert_or_assign(id, deployment.plan);
   brain.finishRuntimePersistence(true);
   auto target = deployment.plan.config;
