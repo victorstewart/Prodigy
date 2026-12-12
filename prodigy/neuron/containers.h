@@ -9674,6 +9674,33 @@ public:
     return ready;
   }
 
+  // Refresh the proof for each inventory, off the control and request paths.
+  // Only the mounted top level of our own fully backed, single-device loop
+  // can claim dedicated image capacity. A generic Btrfs mount is insufficient.
+  static bool verifiedArtifactPoolSample(uint64_t rawMB, uint64_t deviceID)
+  {
+    if (!rawMB || !managedArtifactFilesystem) return false;
+    const int root = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0) return false;
+    const int image = open(artifactPoolImage, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    uint128_t filesystem = 0;
+    struct stat owner = {}, file = {};
+    struct btrfs_ioctl_get_subvol_info_args volume = {};
+    struct statvfs fs = {};
+    String failure;
+    const bool verified = image >= 0 && !fstat(image, &file) && !fstat(root, &owner) &&
+        owner.st_dev == deviceID && owner.st_uid == 0 && !(owner.st_mode & (S_IWGRP | S_IWOTH)) &&
+        owner.st_ino == BTRFS_FIRST_FREE_OBJECTID && !ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) &&
+        volume.treeid == BTRFS_FS_TREE_OBJECTID && ProdigyStorageOwnership::filesystemID(root, filesystem) &&
+        filesystem == managedArtifactFilesystem && ProdigyBtrfs::readQuotaMode(root) == ProdigyBtrfs::QuotaMode::simple &&
+        checkArtifactPool(root, image, uint64_t(file.st_size), false, false, failure) &&
+        !fstatvfs(root, &fs) && fs.f_frsize && fs.f_blocks <= uint64_t(file.st_size) / fs.f_frsize &&
+        ((uint64_t(fs.f_blocks) * fs.f_frsize) >> 20) == rawMB;
+    if (image >= 0) close(image);
+    close(root);
+    return verified;
+  }
+
   static bool enforceArtifactQuota(String& artifact, uint32_t filesystemMB, bool apply, String *failureReport)
   {
     const int fd = open(artifact.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);

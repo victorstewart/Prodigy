@@ -2153,6 +2153,7 @@ protected:
     // outside the boot path.
     hardwareCollectorOptions.allowLocalCommands = true;
     hardwareCollectorOptions.collectOptionalBenchmarks = false;
+    hardwareCollectorOptions.verifyArtifactPool = ContainerManager::verifiedArtifactPoolSample;
     prodigyCollectMachineHardwareProfile(result.hardware, hardwareCollectorOptions);
     serializeMachineHardwareProfileForBrainTransport(result.hardware, result.serializedHardwareProfile);
     return result;

@@ -1357,6 +1357,43 @@ int main(void)
     hardware.disks = disks;
     suite.expect(prodigyMachineHardwareContainerStorageMB(hardware) == 5'500'000,
                  "container_storage_counts_each_filesystem_once");
+
+    auto verified = [](uint64_t rawMB, uint64_t device) { return rawMB == 1'800'000 && device == 1; };
+    for (unsigned refresh = 0; refresh != 2; ++refresh)
+    {
+      Vector<MachineDiskHardwareProfile> sample = {root, dataA, dataB, sameDevice};
+      prodigyAppendContainerStorageFilesystems(sample, stat, verified);
+      hardware.disks = sample;
+      suite.expect(sample.size() == 6 && prodigyDiskIsContainerArtifactPool(sample[4]) &&
+                       sample[4].sizeMB == 1'800'000 - 8192 && sample[5].sizeMB == 3'700'000 &&
+                       !prodigyDiskIsContainerArtifactPool(sample[5]) &&
+                       prodigyMachineHardwareContainerStorageMB(hardware) == 5'500'000 - 8192,
+                   "verified_artifact_pool_deducts_once_per_fresh_sample_only");
+    }
+  }
+
+  {
+    for (uint64_t physical : {4096ULL, 8192ULL, 16384ULL, 17408ULL})
+    {
+      auto read = [physical](const String& path, uint64_t& raw, uint64_t& device) {
+        if (path != "/containers"_ctv) return false;
+        raw = physical;
+        device = 5;
+        return true;
+      };
+      MachineHardwareProfile hardware = {};
+      prodigyAppendContainerStorageFilesystems(hardware.disks, read,
+          [](uint64_t, uint64_t device) { return device == 5; });
+      uint64_t expected = physical > 8192 ? physical - 8192 : 0;
+      suite.expect(hardware.disks.size() == 1 && prodigyDiskIsContainerArtifactPool(hardware.disks[0]) &&
+                       prodigyMachineHardwareContainerStorageMB(hardware) == expected,
+                   "verified_artifact_pool_saturates_and_includes_upgrade_allowance");
+      hardware.disks.clear();
+      prodigyAppendContainerStorageFilesystems(hardware.disks, read,
+          [](uint64_t, uint64_t device) { return device == 9; });
+      suite.expect(hardware.disks.size() == 1 && !prodigyDiskIsContainerArtifactPool(hardware.disks[0]) &&
+                       hardware.disks[0].sizeMB == physical, "unverified_sample_never_publishes_artifact_grant");
+    }
   }
 
   {

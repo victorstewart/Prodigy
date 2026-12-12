@@ -38,6 +38,9 @@
 class ProdigyMachineHardwareCollectorOptions {
 public:
 
+  // Supplied by Neuron's storage owner on the deferred inventory worker.
+  // Size-only statvfs samples must never establish physical eligibility.
+  using ArtifactPoolVerifier = bool (*)(uint64_t rawMB, uint64_t deviceID);
   bool allowLocalCommands = true;
   uint32_t cpuBenchmarkWarmupSeconds = 1;
   uint32_t cpuBenchmarkSeconds = 3;
@@ -47,6 +50,7 @@ public:
   uint32_t diskBenchmarkLimit = 2;
   uint32_t internetBenchmarkTimeoutSeconds = 30;
   bool collectOptionalBenchmarks = true;
+  ArtifactPoolVerifier verifyArtifactPool = nullptr;
 };
 
 enum class MachineNicSubnetKernelOnLinkRoute : uint8_t {
@@ -2234,7 +2238,9 @@ static inline void prodigyBuildDisksFromLsblkRows(const Vector<ProdigyLsblkRow>&
 // data mount the Neuron would place container storage on, one entry per
 // filesystem. statFilesystem(path, sizeMB, deviceID) reads one.
 template <typename StatFilesystem>
-static inline void prodigyAppendContainerStorageFilesystems(Vector<MachineDiskHardwareProfile>& disks, StatFilesystem&& statFilesystem)
+static inline void prodigyAppendContainerStorageFilesystems(
+    Vector<MachineDiskHardwareProfile>& disks, StatFilesystem&& statFilesystem,
+    ProdigyMachineHardwareCollectorOptions::ArtifactPoolVerifier verifyArtifactPool = nullptr)
 {
   Vector<String> dataMounts = {};
   prodigyCollectUniqueContainerStorageMountPaths(disks, dataMounts);
@@ -2262,6 +2268,14 @@ static inline void prodigyAppendContainerStorageFilesystems(Vector<MachineDiskHa
     filesystem.model.assign(prodigyContainerStorageFilesystemModel);
     filesystem.mountPath.assign(path);
     filesystem.sizeMB = sizeMB;
+    // Always start from the fresh physical sample. Withhold the complete
+    // Neuron allowance once, including the permanent upgrade workspace.
+    // Do not debit free space, the data devices or a previous report.
+    if (path == "/containers"_ctv && verifyArtifactPool && verifyArtifactPool(sizeMB, device))
+    {
+      filesystem.model.assign(prodigyContainerArtifactPoolModel);
+      filesystem.sizeMB = sizeMB > prodigyNeuronStorageAllowanceMB ? sizeMB - prodigyNeuronStorageAllowanceMB : 0;
+    }
     disks.push_back(std::move(filesystem));
   };
 
@@ -2284,14 +2298,10 @@ static inline bool prodigyStatContainerStorageFilesystem(const String& path, uin
     return false;
   }
 
+  if (!filesystem.f_frsize || filesystem.f_blocks > UINT64_MAX / filesystem.f_frsize) return false;
   sizeMB = (uint64_t(filesystem.f_blocks) * uint64_t(filesystem.f_frsize)) / (1024ULL * 1024ULL);
   deviceID = uint64_t(node.st_dev);
   return true;
-}
-
-static inline void prodigyAppendContainerStorageFilesystems(Vector<MachineDiskHardwareProfile>& disks)
-{
-  prodigyAppendContainerStorageFilesystems(disks, prodigyStatContainerStorageFilesystem);
 }
 
 static inline bool prodigyCollectDiskInventory(
@@ -4851,7 +4861,7 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
   prodigyCollectMemoryHardwareProfile(hardware.memory, hardware.cpu, options);
   bool haveDisks = prodigyCollectDiskInventory(hardware.disks, hardware.captures, options);
   prodigyAppendDevContainerStorageMountPaths(hardware.disks);
-  prodigyAppendContainerStorageFilesystems(hardware.disks);
+  prodigyAppendContainerStorageFilesystems(hardware.disks, prodigyStatContainerStorageFilesystem, options.verifyArtifactPool);
   if (!networkProbe.valid()) prodigyCollectNicInventory(hardware.network, options);
   prodigyCollectGpuInventory(hardware.gpus, options);
   if (networkProbe.valid()) networkProbe.get();
