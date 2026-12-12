@@ -508,15 +508,13 @@ public:
     bool downloadBlocked = false;
     uint64_t retrySpace = 0;
 
-    // Wait for an actual increase when kernel allocation failed despite
-    // the last observed charge. Never debit the same failed attempt twice.
+    // Space may already have returned by the time allocation failure is
+    // reported. The next inventory or peer probe must check the full payload
+    // without requiring another release. Staging still reserves the inode.
     void waitForStorage(uint64_t requested)
     {
       downloadBlocked = true;
       retrySpace = requested;
-      uint64_t available = 0;
-      if (verifyDownload && verifyDownload(-1, available) && available >= requested &&
-          available != UINT64_MAX) retrySpace = available + 1;
     }
   };
 

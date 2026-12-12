@@ -235,6 +235,18 @@ int main()
         String child = ContainerStoreRoot::appEntry("images"_ctv);
         suite.expect(!::mkdir(child.c_str(), 0700), "artifact_io_private_download_owner");
         ContainerStore::selectManagedDownloads(capacity);
+        // A competing stage can be reclaimed after allocation failed but
+        // before the worker records the shortage. No further release is due.
+        constexpr uint64_t requested = 4096;
+        ContainerStore::PreparedAppArtifact blocked = {};
+        freeBytes = requested;
+        blocked.waitForStorage(requested);
+        const uint64_t retry = std::max(requested, blocked.retrySpace);
+        suite.expect(blocked.downloadBlocked && ContainerStore::downloadReady(retry),
+                     "artifact_io_reclaimed_before_wait_needs_no_second_release");
+        freeBytes = requested - 1;
+        suite.expect(!ContainerStore::downloadReady(retry), "artifact_io_retry_requires_full_capacity");
+        freeBytes = 0;
         constexpr uint64_t incomingID = publishDeploymentID + 1;
         ContainerStore::PreparedAppArtifact incoming = {};
         auto prepare = [&](uint64_t id) {
