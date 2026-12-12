@@ -3767,6 +3767,16 @@ static void serialize(S&& serializer, BudgetNotificationDestination& destination
 }
 
 template <typename S>
+static void serialize(S&& serializer, BudgetNotificationProvider& provider)
+{
+  serializer.text1b(provider.topic, 255);
+  serializer.value1b(provider.environment);
+  serializer.text1b(provider.teamID, 10);
+  serializer.text1b(provider.keyID, 10);
+  serializer.text1b(provider.signingKeyPKCS8, prodigyBudgetProviderSigningKeyLimit);
+}
+
+template <typename S>
 static void serialize(S&& serializer, ConfigureBudgetNotification& payload)
 {
   serializer.object(payload.destination);

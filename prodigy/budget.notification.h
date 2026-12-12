@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <types/types.string.h>
 
@@ -45,6 +46,53 @@ inline bool prodigyValidBudgetNotificationTopic(const String& value)
     separator = c == '.';
   }
   return !separator;
+}
+
+constexpr inline uint32_t prodigyBudgetProviderLimit = 256;
+constexpr inline uint32_t prodigyBudgetProviderSigningKeyLimit = 4096;
+
+struct BudgetNotificationProvider
+{
+  String topic;
+  BudgetNotificationEnvironment environment = BudgetNotificationEnvironment::none;
+  String teamID;
+  String keyID;
+  String signingKeyPKCS8;
+
+  bool operator==(const BudgetNotificationProvider&) const = default;
+
+  void clearSigningKey()
+  {
+    if (signingKeyPKCS8.ownsMemory()) signingKeyPKCS8.secureReset();
+    else signingKeyPKCS8.reset();
+  }
+
+  ~BudgetNotificationProvider() { clearSigningKey(); }
+};
+
+inline bool prodigyValidBudgetNotificationProviderIdentity(const BudgetNotificationProvider& provider)
+{
+  return (provider.environment == BudgetNotificationEnvironment::production ||
+          provider.environment == BudgetNotificationEnvironment::sandbox) &&
+         prodigyValidBudgetNotificationTopic(provider.topic);
+}
+
+inline bool prodigyValidBudgetNotificationProviderMetadata(const BudgetNotificationProvider& provider)
+{
+  auto validID = [](const String& value) {
+    if (value.size() != 10) return false;
+    for (char c : value)
+      if (!(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9')) return false;
+    return true;
+  };
+  return prodigyValidBudgetNotificationProviderIdentity(provider) &&
+         validID(provider.teamID) && validID(provider.keyID);
+}
+
+inline bool prodigyBudgetProviderBefore(const BudgetNotificationProvider& a, const BudgetNotificationProvider& b)
+{
+  if (a.environment != b.environment) return a.environment < b.environment;
+  return std::lexicographical_compare(a.topic.begin(), a.topic.end(), b.topic.begin(), b.topic.end());
 }
 
 inline bool prodigyValidBudgetNotificationDeviceToken(const String& value)
