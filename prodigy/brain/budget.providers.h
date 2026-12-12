@@ -1,7 +1,7 @@
 #pragma once
 
 #include <prodigy/brain/budget.alerts.h>
-#include <prodigy/budget.notification.authorization.h>
+#include <prodigy/budget.notification.provider.h>
 #include <prodigy/artifact.io.h>
 #include <functional>
 
@@ -10,14 +10,20 @@
 class BrainBudgetProviders final
 {
   using Signer = ProdigyBudgetNotificationAuthorization;
-  using Environment = BudgetNotificationEnvironment;
+  using Providers = Vector<BudgetNotificationProvider>;
   struct Configuration
   {
-    String topic;
-    Environment environment;
-    std::string teamID, keyID;
-    std::shared_ptr<EVP_PKEY> handle;
+    BudgetNotificationProvider value;
     uint64_t generation;
+
+    Configuration(const BudgetNotificationProvider& input, uint64_t identity) : generation(identity)
+    {
+      value.environment = input.environment;
+      value.topic.assign(input.topic);
+      value.teamID.assign(input.teamID);
+      value.keyID.assign(input.keyID);
+      value.signingKeyPKCS8.assign(input.signingKeyPKCS8);
+    }
   };
   struct Registration
   {
@@ -35,7 +41,7 @@ class BrainBudgetProviders final
   const Signer *lookup(const BudgetNotificationDestination& target) const
   {
     for (const auto& context : contexts)
-      if (context->config->environment == target.environment && context->config->topic == target.topic)
+      if (context->config->value.environment == target.environment && context->config->value.topic == target.topic)
         return context->ready.get();
     return nullptr;
   }
@@ -58,51 +64,42 @@ public:
       }};
   }
 
-  uint64_t provision(const String& topic, Environment environment, std::string_view teamID,
-                     std::string_view keyID, std::shared_ptr<EVP_PKEY> handle)
+  // Withdraw changed identities even while a replacement is persisting.
+  void reconcile(const Providers& providers, BrainBudgetAlerts& alerts, bool durable)
   {
-    if (!handle || !prodigyValidBudgetNotificationTopic(topic) ||
-        (environment != Environment::production && environment != Environment::sandbox) ||
-        !Signer::validID(teamID) || !Signer::validID(keyID) || lastGeneration == UINT64_MAX)
-      return 0;
-    auto config = std::make_shared<Configuration>();
-    config->topic.assign(topic);
-    config->environment = environment;
-    config->teamID.assign(teamID);
-    config->keyID.assign(keyID);
-    config->handle = std::move(handle);
-    config->generation = ++lastGeneration;
-    auto next = std::make_shared<Registration>();
-    next->config = config;
-    for (auto& context : contexts)
-      if (context->config->environment == environment && context->config->topic == topic)
-      {
-        context = std::move(next);
-        return config->generation;
-      }
-    contexts.push_back(std::move(next));
-    return config->generation;
+    std::erase_if(contexts, [&](const auto& context) {
+      const auto& value = context->config->value;
+      if (std::find(providers.begin(), providers.end(), value) != providers.end()) return false;
+      alerts.invalidate(value.environment, value.topic);
+      return true;
+    });
+    if (!durable) return;
+    for (const auto& input : providers)
+    {
+      if (lastGeneration == UINT64_MAX || std::any_of(contexts.begin(), contexts.end(), [&](const auto& context) {
+            return context->config->value == input;
+          })) continue;
+      auto next = std::make_shared<Registration>();
+      next->config = std::make_shared<Configuration>(input, ++lastGeneration);
+      contexts.push_back(std::move(next));
+    }
   }
 
-  bool invalidate(const String& topic, Environment environment, uint64_t generation)
-  {
-    return std::erase_if(contexts, [&](const auto& context) {
-      return context->config->generation == generation && context->config->environment == environment &&
-             context->config->topic == topic;
-    }) != 0;
-  }
-
-  void prepare(ProdigyArtifactIO& worker, const std::function<void()>& changed)
+  void prepare(ProdigyArtifactIO& worker, const std::function<const Providers *()>& current,
+               const std::function<void()>& changed)
   {
     for (const auto& context : contexts)
     {
       if (context->preparing || context->failed || (context->ready && !context->ready->refreshDue())) continue;
       const std::weak_ptr<Registration> registration = context;
       auto result = std::make_shared<std::shared_ptr<const Signer>>();
-      auto complete = [registration, result, changed] {
+      auto complete = [registration, result, current, changed] {
         auto live = registration.lock();
         if (!live) return;
         live->preparing = false;
+        const auto *providers = current();
+        if (!providers || std::find(providers->begin(), providers->end(), live->config->value) == providers->end())
+          return;
         if (*result)
           live->ready = std::move(*result);
         else
@@ -120,8 +117,13 @@ public:
               *result = prior;
               return;
             }
-            auto candidate = std::make_shared<Signer>(config->topic, config->environment,
-                config->teamID, config->keyID, config->handle.get(), config->generation);
+            const auto& input = config->value;
+            const auto key = ProdigyBudgetProvider::decode(input);
+            if (!key) return;
+            auto candidate = std::make_shared<Signer>(input.topic, input.environment,
+                std::string_view(reinterpret_cast<const char *>(input.teamID.data()), input.teamID.size()),
+                std::string_view(reinterpret_cast<const char *>(input.keyID.data()), input.keyID.size()),
+                key.get(), config->generation);
             if (!registration.expired() && candidate->refresh()) *result = std::move(candidate);
           },
           complete, [complete](std::exception_ptr) { complete(); });

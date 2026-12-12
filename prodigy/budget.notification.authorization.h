@@ -41,6 +41,17 @@ public:
     return true;
   }
 
+  static bool validSigningKey(EVP_PKEY *signingKey)
+  {
+    if (!signingKey || !EVP_PKEY_is_a(signingKey, "EC")) return false;
+    char group[64] = {};
+    if (EVP_PKEY_get_group_name(signingKey, group, sizeof(group), nullptr) != 1 ||
+        std::string_view(group) != "prime256v1") return false;
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> check(
+        EVP_PKEY_CTX_new_from_pkey(nullptr, signingKey, nullptr), EVP_PKEY_CTX_free);
+    return check && EVP_PKEY_pairwise_check(check.get()) == 1;
+  }
+
 private:
   // Only bounded JSON generated below and the 64-byte JOSE signature enter here.
   static std::string base64URL(std::string_view data)
@@ -104,13 +115,8 @@ public:
   {
     if (!identity || !prodigyValidBudgetNotificationTopic(approvedTopic) ||
         (environment != BudgetNotificationEnvironment::production && environment != BudgetNotificationEnvironment::sandbox) ||
-        !validID(teamID) || !validID(keyID) || !signingKey || !EVP_PKEY_is_a(signingKey, "EC")) return;
-    char group[64] = {};
-    if (EVP_PKEY_get_group_name(signingKey, group, sizeof(group), nullptr) != 1 ||
-        std::string_view(group) != "prime256v1") return;
-    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> check(
-        EVP_PKEY_CTX_new_from_pkey(nullptr, signingKey, nullptr), EVP_PKEY_CTX_free);
-    if (!check || EVP_PKEY_pairwise_check(check.get()) != 1 || EVP_PKEY_up_ref(signingKey) != 1) return;
+        !validID(teamID) || !validID(keyID) ||
+        !validSigningKey(signingKey) || EVP_PKEY_up_ref(signingKey) != 1) return;
     key.reset(signingKey);
     topic.assign(approvedTopic);
     header = base64URL(R"({"alg":"ES256","kid":")" + std::string(keyID) + R"("})");

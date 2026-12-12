@@ -22263,7 +22263,6 @@ public:
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
     flushLateLaunchHealthGraceProgress();
-    prepareBudgetProviders();
     driveBudgetAlerts();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
@@ -32611,6 +32610,7 @@ private:
   // Only transient notification cursors. Placement owns the actual shortfalls.
   std::map<std::pair<uint64_t, ApplicationLifetime>, uint64_t> budgetAlertRevisions;
   uint64_t budgetAlertEpoch = 0;
+  uint64_t budgetProviderRevision = 0;
   uint64_t nextBudgetAlertRevision = 0;
 
 public:
@@ -32621,43 +32621,37 @@ public:
     budgetAlerts.cancel();
     budgetAlertRevisions.clear();
     budgetAlertEpoch = 0;
+    budgetProviderRevision = 0;
   }
 
-  // Trusted provisioning owner only. A nonzero return is an admitted identity,
-  // not proof of signing readiness. Re-provision after an authority change.
-  uint64_t provisionBudgetProvider(uint64_t epoch, const String& topic, BudgetNotificationEnvironment environment,
-                                   std::string_view teamID, std::string_view keyID, std::shared_ptr<EVP_PKEY> handle)
+private:
+  bool budgetAuthorityDurable() const
   {
-    if (!epoch || epoch != containerLaunchAuthorityEpoch() || !budgetAlerts.http) return 0;
-    if (budgetAlertEpoch != epoch) driveBudgetAlerts();
-    const uint64_t generation = budgetProviders.provision(topic, environment, teamID, keyID, std::move(handle));
-    if (!generation) return 0;
-    budgetAlerts.invalidate(environment, topic);
-    budgetAlerts.provider = budgetProviders.provider();
-    prepareBudgetProviders();
-    return generation;
+    return !recoveringPersistedNeuronInventory && masterAuthorityRuntimeState.generation &&
+           recoveryAuthoritySnapshotDurable();
   }
 
-  bool invalidateBudgetProvider(uint64_t epoch, const String& topic,
-                                BudgetNotificationEnvironment environment, uint64_t generation)
+  void prepareBudgetProviders(bool durable)
   {
-    if (!epoch || epoch != containerLaunchAuthorityEpoch() || epoch != budgetAlertEpoch ||
-        !budgetProviders.invalidate(topic, environment, generation)) return false;
-    budgetAlerts.invalidate(environment, topic);
-    if (budgetProviders.empty()) budgetAlerts.provider = {};
-    return true;
-  }
-
-  void prepareBudgetProviders()
-  {
-    if (budgetProviders.empty() || !budgetAlertEpoch || budgetAlertEpoch != containerLaunchAuthorityEpoch() ||
-        !ensureArtifactIO()) return;
+    const auto& authority = masterAuthorityRuntimeState;
+    if (!durable || budgetProviderRevision != authority.generation)
+    {
+      budgetProviders.reconcile(authority.budgetNotificationProviders, budgetAlerts, durable);
+      budgetProviderRevision = durable ? authority.generation : 0;
+      budgetAlerts.provider = budgetProviders.empty() ? ProdigyBudgetAlertProvider{} : budgetProviders.provider();
+    }
+    if (!durable || budgetProviders.empty() || !ensureArtifactIO()) return;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    budgetProviders.prepare(*artifactIO, [this, lifetime, epoch = budgetAlertEpoch] {
-      if (!lifetime.expired() && epoch == budgetAlertEpoch) driveBudgetAlerts();
-    });
+    budgetProviders.prepare(*artifactIO,
+        [this, lifetime, epoch = budgetAlertEpoch]() -> const Vector<BudgetNotificationProvider> * {
+          if (lifetime.expired() || epoch != budgetAlertEpoch || epoch != containerLaunchAuthorityEpoch() ||
+              !budgetAuthorityDurable()) return nullptr;
+          return &masterAuthorityRuntimeState.budgetNotificationProviders;
+        },
+        [this] { driveBudgetAlerts(); });
   }
 
+public:
   void machineCapacityDemandChanged(uint64_t deploymentID, ApplicationLifetime lifetime, uint64_t epoch) override
   {
     if (!epoch || epoch != containerLaunchAuthorityEpoch()) return;
@@ -32694,9 +32688,9 @@ public:
       latest = std::max(latest, entry.second);
       return false;
     });
-    budgetAlerts.reconcile(masterAuthorityRuntimeState.budgetNotificationDestinations, latest,
-                           !recoveringPersistedNeuronInventory && masterAuthorityRuntimeState.generation &&
-                           recoveryAuthoritySnapshotDurable());
+    const bool durable = budgetAuthorityDurable();
+    prepareBudgetProviders(durable);
+    budgetAlerts.reconcile(masterAuthorityRuntimeState.budgetNotificationDestinations, latest, durable);
   }
 
   uint64_t containerLaunchAuthorityEpoch(void) const override
