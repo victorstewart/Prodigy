@@ -2955,10 +2955,132 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
                "management_endpoint_absent_writes_no_secret_trailer");
 }
 
+static void testBudgetNotificationRuntimeStateCodec(TestSuite& suite)
+{
+  auto encode = [](auto& value) {
+    String bytes = {};
+    BitseryEngine::serialize(bytes, value);
+    return bytes;
+  };
+  LegacyRuntimeStateWire legacy = {};
+  legacy.state.generation = 410;
+  ProdigyMasterAuthorityRuntimeState state = legacy.state;
+  const String legacyBytes = encode(legacy);
+  suite.expect(encode(state).equals(legacyBytes), "budget_empty_directory_preserves_legacy_bytes");
+
+  ConfigureBudgetNotification phone = {}, mac = {};
+  phone.destination.installationID.assign("unit-phone"_ctv);
+  phone.destination.deviceName.assign("Shared name"_ctv);
+  phone.destination.topic.assign("test.phone"_ctv);
+  phone.destination.environment = BudgetNotificationEnvironment::sandbox;
+  phone.destination.deviceToken.assign("0123456789abcdef0123456789abcdef"_ctv);
+  mac.destination.installationID.assign("unit-mac"_ctv);
+  mac.destination.deviceName = phone.destination.deviceName;
+  mac.destination.topic.assign("test.mac"_ctv);
+  mac.destination.environment = BudgetNotificationEnvironment::production;
+  mac.destination.deviceToken.assign("fedcba9876543210fedcba9876543210"_ctv);
+  constexpr uint64_t first = 1'800'000'000'001ULL;
+  auto& devices = state.budgetNotificationDestinations;
+  const bool installed = prodigyUpdateBudgetDestination(devices, phone, first) &&
+                         prodigyUpdateBudgetDestination(devices, mac, first + 1);
+  suite.expect(installed && devices.size() == 2 && devices[0].installationID.equal(mac.destination.installationID) &&
+                   devices[1].registeredAtUnixMs == first && devices[0].registeredAtUnixMs == first + 1,
+               "budget_same_name_installations_are_independent_and_ordered");
+  if (!installed || devices.size() != 2) return;
+  phone.destination.deviceName.assign("Renamed phone"_ctv);
+  suite.expect(prodigyUpdateBudgetDestination(devices, phone, first + 2) &&
+                   devices[1].registeredAtUnixMs == first && devices[1].deviceName.equal(phone.destination.deviceName),
+               "budget_rename_preserves_original_registration_date");
+
+  auto splitRoundTrip = [&](bool endpoint) {
+    ProdigyPersistentBrainSnapshot snapshot = {}, publicSnapshot = {};
+    snapshot.masterAuthority.runtimeState = state;
+    ProdigyPersistentBrainSnapshotSecrets secrets = {};
+    String failure = {};
+    const bool split = prodigyExtractPersistentBrainSnapshotSecrets(snapshot, publicSnapshot, secrets, &failure);
+    const String publicBytes = encode(publicSnapshot);
+    const String secretBytes = encode(secrets);
+    suite.expect(split && secrets.managementEndpointSecrets.size() == size_t(endpoint) &&
+                     secrets.budgetNotificationSecrets.size() == 2 &&
+                     prodigyBudgetDestinationsValid(publicSnapshot.masterAuthority.runtimeState.budgetNotificationDestinations, true) &&
+                     !stringContains(publicBytes, phone.destination.deviceToken) &&
+                     !stringContains(publicBytes, mac.destination.deviceToken) &&
+                     stringContains(secretBytes, phone.destination.deviceToken) &&
+                     stringContains(secretBytes, mac.destination.deviceToken),
+                 endpoint ? "budget_v41_endpoint_split_keeps_tokens_private" : "budget_v41_only_split_keeps_tokens_private");
+
+    ProdigyPersistentBrainSnapshot decoded = {};
+    ProdigyPersistentBrainSnapshotSecrets decodedSecrets = {};
+    const bool read = split && BitseryEngine::deserializeSafe(publicBytes, decoded) &&
+                      BitseryEngine::deserializeSafe(secretBytes, decodedSecrets);
+    auto merged = decoded;
+    suite.expect(read && prodigyApplyPersistentBrainSnapshotSecrets(merged, decodedSecrets, &failure) &&
+                     merged.masterAuthority.runtimeState == state,
+                 endpoint ? "budget_v41_restores_devices_and_v38_endpoint" : "budget_v41_restores_without_endpoint");
+    if (!read || decodedSecrets.budgetNotificationSecrets.size() != 2) return;
+
+    auto rejects = [&](auto mutate) {
+      auto candidate = decoded;
+      auto wrong = decodedSecrets;
+      mutate(wrong.budgetNotificationSecrets);
+      return !prodigyApplyPersistentBrainSnapshotSecrets(candidate, wrong, &failure);
+    };
+    suite.expect(rejects([](auto& rows) { rows.clear(); }) &&
+                     rejects([](auto& rows) { rows[0].deviceToken.clear(); }) &&
+                     rejects([](auto& rows) { rows[0].installationID.assign("other"_ctv); }) &&
+                     rejects([](auto& rows) { rows[0].deviceName.assign("Other"_ctv); }) &&
+                     rejects([](auto& rows) { ++rows[0].registeredAtUnixMs; }) &&
+                     rejects([](auto& rows) { rows[0].topic.assign("other.app"_ctv); }) &&
+                     rejects([](auto& rows) { rows[0].environment = BudgetNotificationEnvironment::sandbox; }),
+                 endpoint ? "budget_v41_endpoint_rejects_wrong_device_sidecar" : "budget_v41_rejects_wrong_device_sidecar");
+  };
+
+  const String directoryBytes = encode(state);
+  ProdigyMasterAuthorityRuntimeState decoded = {};
+  suite.expect(masterAuthorityRecordVersion(directoryBytes) == 41 &&
+                   BitseryEngine::deserializeSafe(directoryBytes, decoded) && decoded == state,
+               "budget_directory_alone_selects_v41");
+  splitRoundTrip(false);
+  state.mothershipManagementEndpoint = managementEndpointFixture();
+  state.lateLaunchHealthGraces.push_back({uint128_t(0x38A1), 0x38A2000000000001, 1'800'000'000'001});
+  auto prior = state;
+  prior.budgetNotificationDestinations.clear();
+  const String endpointBytes = encode(prior);
+  const String combined = encode(state);
+  suite.expect(masterAuthorityRecordVersion(endpointBytes) == 38 && masterAuthorityRecordVersion(combined) == 41 &&
+                   combined.size() > endpointBytes.size() && endpointBytes.size() >= 16 &&
+                   std::memcmp(combined.data() + 16, endpointBytes.data() + 16, endpointBytes.size() - 16) == 0 &&
+                   BitseryEngine::deserializeSafe(combined, decoded) && decoded == state &&
+                   BitseryEngine::deserializeSafe(endpointBytes, decoded) && decoded == prior,
+               "budget_v41_and_v38_decode_without_retaining_stale_devices");
+  splitRoundTrip(true);
+
+  ConfigureBudgetNotification removal = {};
+  removal.remove = true;
+  removal.destination.installationID = mac.destination.installationID;
+  suite.expect(prodigyUpdateBudgetDestination(devices, removal, first + 3) && devices.size() == 1 &&
+                   devices[0].installationID.equal(phone.destination.installationID) &&
+                   BitseryEngine::deserializeSafe(encode(state), decoded) && decoded == state,
+               "budget_remove_one_keeps_only_named_survivor");
+  removal.destination.installationID = phone.destination.installationID;
+  suite.expect(prodigyUpdateBudgetDestination(devices, removal, first + 4) && devices.empty() &&
+                   encode(state).equals(endpointBytes), "budget_remove_last_restores_exact_v38_bytes");
+  state.mothershipManagementEndpoint = {};
+  state.lateLaunchHealthGraces.clear();
+  suite.expect(encode(state).equals(legacyBytes) && BitseryEngine::deserializeSafe(legacyBytes, decoded) &&
+                   decoded == legacy.state, "budget_remove_last_restores_exact_legacy_bytes");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "budget-notifications") == 0)
+  {
+    testBudgetNotificationRuntimeStateCodec(suite);
+    std::printf("BUDGET_NOTIFICATION_CODEC failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "deployment-version") == 0)
   {
     testDeploymentVersionReservationRuntimeStateCodec(suite);
@@ -3004,6 +3126,7 @@ int main(void)
   testStatelessAutoscaleRuntimeStateCodec(suite);
   testDeploymentVersionReservationRuntimeStateCodec(suite);
   testManagementEndpointRuntimeStateCodec(suite);
+  testBudgetNotificationRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);

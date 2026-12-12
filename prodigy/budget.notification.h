@@ -58,12 +58,17 @@ inline bool prodigyValidBudgetNotificationDeviceToken(const String& value)
   return true;
 }
 
-inline bool prodigyValidBudgetNotificationDestination(const BudgetNotificationDestination& destination)
+inline bool prodigyValidBudgetNotificationAddress(const BudgetNotificationDestination& destination)
 {
   return (destination.environment == BudgetNotificationEnvironment::production ||
           destination.environment == BudgetNotificationEnvironment::sandbox) &&
          prodigyValidBudgetNotificationInstallationID(destination.installationID) &&
-         prodigyValidBudgetNotificationTopic(destination.topic) &&
+         prodigyValidBudgetNotificationTopic(destination.topic);
+}
+
+inline bool prodigyValidBudgetNotificationDestination(const BudgetNotificationDestination& destination)
+{
+  return prodigyValidBudgetNotificationAddress(destination) &&
          prodigyValidBudgetNotificationDeviceToken(destination.deviceToken);
 }
 

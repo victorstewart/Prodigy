@@ -11084,6 +11084,67 @@ static void serialize(S&& serializer, ProdigyLateLaunchHealthGrace& grace)
   serializer.value8b(grace.dueAtMs);
 }
 
+// Installation identity is stable when Apple rotates a device token. Only
+// the public snapshot projection may omit all tokens at once.
+static inline bool prodigyBudgetInstallationBefore(const String& a, const String& b)
+{
+  return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+}
+
+static inline bool prodigyBudgetDestinationsValid(const Vector<BudgetNotificationDestination>& entries,
+                                                  bool redacted = false)
+{
+  if (entries.size() > prodigyBudgetDestinationLimit) return false;
+  for (size_t i = 0; i < entries.size(); ++i)
+  {
+    const auto& entry = entries[i];
+    if (i && !prodigyBudgetInstallationBefore(entries[i-1].installationID, entry.installationID)) return false;
+    if (!prodigyValidBudgetNotificationAddress(entry) ||
+        !prodigyValidBudgetNotificationDeviceName(entry.deviceName) || !entry.registeredAtUnixMs ||
+        entry.registeredAtUnixMs > 253402300799999ULL) return false;
+    if (redacted)
+    {
+      if (!entry.deviceToken.empty()) return false;
+      continue;
+    }
+    if (!prodigyValidBudgetNotificationDeviceToken(entry.deviceToken)) return false;
+    for (size_t j = 0; j < i; ++j)
+      if (entries[j].environment == entry.environment && entries[j].topic.equal(entry.topic) &&
+          entries[j].deviceToken.equal(entry.deviceToken)) return false;
+  }
+  return true;
+}
+
+static inline bool prodigyUpdateBudgetDestination(Vector<BudgetNotificationDestination>& entries,
+                                                  const ConfigureBudgetNotification& request,
+                                                  uint64_t nowUnixMs)
+{
+  if (!prodigyValidBudgetNotificationRequest(request)) return false;
+  const auto& destination = request.destination;
+  auto it = std::lower_bound(entries.begin(), entries.end(), destination.installationID,
+      [](const auto& row, const auto& id) { return prodigyBudgetInstallationBefore(row.installationID, id); });
+  const bool existing = it != entries.end() && it->installationID.equal(destination.installationID);
+  if (request.remove)
+  {
+    if (existing) entries.erase(it);
+    return true;
+  }
+  for (const auto& row : entries)
+    if (row.environment == destination.environment && row.topic.equal(destination.topic) &&
+        row.deviceToken.equal(destination.deviceToken) && !row.installationID.equal(destination.installationID))
+      return false;
+  auto registered = destination;
+  registered.registeredAtUnixMs = existing ? it->registeredAtUnixMs : nowUnixMs;
+  if (!registered.registeredAtUnixMs || registered.registeredAtUnixMs > 253402300799999ULL) return false;
+  if (existing) *it = std::move(registered);
+  else
+  {
+    if (entries.size() >= prodigyBudgetDestinationLimit) return false;
+    entries.insert(it, std::move(registered));
+  }
+  return true;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -11122,6 +11183,8 @@ public:
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
   // Version 39: canonical growth and ownership receipts by deployment.
   Vector<ProdigyShardHandoff> shardHandoffs;
+  // Version 41 persists destinations, never the provider signing key.
+  Vector<BudgetNotificationDestination> budgetNotificationDestinations;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -11166,6 +11229,7 @@ public:
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         shardHandoffs != other.shardHandoffs ||
+        budgetNotificationDestinations != other.budgetNotificationDestinations ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -12411,7 +12475,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t endpointAndGraceVersion = 38;
   constexpr uint64_t shardHandoffVersion = 39;
   constexpr uint64_t shardSuccessorVersion = 40;
-  constexpr uint64_t explicitVersion = shardSuccessorVersion;
+  constexpr uint64_t budgetNotificationsVersion = 41;
+  constexpr uint64_t explicitVersion = budgetNotificationsVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12525,6 +12590,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.budgetNotificationDestinations.empty())
+    {
+      version = budgetNotificationsVersion;
       applyVersionLayout(version);
     }
     else if (!state.shardHandoffs.empty())
@@ -13036,7 +13106,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
       uint64_t previous = 0;
-      if (state.shardHandoffs.empty() || (version >= shardSuccessorVersion &&
+      if ((version <= shardSuccessorVersion && state.shardHandoffs.empty()) ||
+          (version == shardSuccessorVersion &&
           std::none_of(state.shardHandoffs.begin(), state.shardHandoffs.end(),
                        [](const auto& h) { return h.replacing(); })))
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -13053,6 +13124,19 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.shardHandoffs.clear();
+  if (version >= budgetNotificationsVersion)
+  {
+    auto& destinations = state.budgetNotificationDestinations;
+    serializer.container(destinations, prodigyBudgetDestinationLimit,
+        [](auto& nested, BudgetNotificationDestination& destination) { nested.object(destination); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      if (destinations.empty() || !prodigyBudgetDestinationsValid(destinations, destinations.front().deviceToken.empty()))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.budgetNotificationDestinations.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     if (!prodigyPendingAddMachinesProvisioningIntentsValid(

@@ -30,6 +30,16 @@ class BrainBudgetAlerts final
       destination.installationID.assign(current.installationID);
       destination.topic.assign(current.topic);
       destination.deviceToken.assign(current.deviceToken);
+      destination.registeredAtUnixMs = current.registeredAtUnixMs;
+    }
+
+    // A display name edit does not create a new delivery target.
+    bool matches(const BudgetNotificationDestination& current) const
+    {
+      return destination.environment == current.environment &&
+             destination.registeredAtUnixMs == current.registeredAtUnixMs &&
+             destination.installationID.equal(current.installationID) &&
+             destination.topic.equal(current.topic) && destination.deviceToken.equal(current.deviceToken);
     }
 
     void reap()
@@ -56,8 +66,8 @@ public:
   {
     std::erase_if(recipients, [&](const auto& recipient) {
       recipient->reap();
-      return !latestDemand || std::find(registered.begin(), registered.end(),
-                                       recipient->destination) == registered.end();
+      return !latestDemand || std::none_of(registered.begin(), registered.end(),
+          [&](const auto& entry) { return recipient->matches(entry); });
     });
     if (!latestDemand || !durable) return;
 
@@ -65,7 +75,7 @@ public:
     {
       if (!prodigyValidBudgetNotificationDestination(current)) continue;
       auto found = std::find_if(recipients.begin(), recipients.end(), [&](const auto& entry) {
-        return entry->destination == current;
+        return entry->matches(current);
       });
       auto& recipient = found == recipients.end()
           ? *recipients.emplace_back(std::make_unique<Recipient>(current)) : **found;
