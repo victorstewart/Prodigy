@@ -16264,9 +16264,8 @@ public:
   static String containerInPlaceJournalPath(uint128_t uuid)
   {
     String path = {};
-    String name = {};
-    name.assignItoa(uuid);
-    path.snprintf<"/containers/{}.inplace.journal"_ctv>(name);
+    path.assign("/containers/"_ctv);
+    path.append(prodigyContainerInPlaceJournalName(uuid));
     return path;
   }
 
@@ -16286,33 +16285,23 @@ public:
     }
   }
 
-  static bool writeContainerInPlaceJournal(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal, String& failure)
+  static bool writeContainerInPlaceJournal(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal,
+                                           bool& retainStaging, String& failure)
   {
-    if (journal.complete(failure) == false)
+    ProdigyBundleArtifactFD parent;
+    parent = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    uint128_t filesystem = 0;
+    struct stat owner = {};
+    if (parent < 0 || fstat(parent, &owner) || owner.st_uid || (owner.st_mode & 0022) ||
+        owner.st_ino != BTRFS_FIRST_FREE_OBJECTID || !managedArtifactFilesystem ||
+        !ProdigyStorageOwnership::filesystemID(parent, filesystem) || filesystem != managedArtifactFilesystem ||
+        ProdigyStorageOwnership::subvolumeID(parent) != BTRFS_FS_TREE_OBJECTID)
     {
+      retainStaging = true;
+      failure.assign("in-place artifact journal parent identity unavailable"_ctv);
       return false;
     }
-    String encoded = {};
-    journal.encode(encoded);
-    String path = containerInPlaceJournalPath(uuid);
-    String temporary = path;
-    temporary.append(".tmp"_ctv);
-    int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0)
-    {
-      failure.snprintf<"in-place artifact journal open failed errno={itoa}"_ctv>(uint64_t(errno));
-      return false;
-    }
-    const bool written = ::write(fd, encoded.data(), encoded.size()) == ssize_t(encoded.size()) && fsync(fd) == 0;
-    close(fd);
-    if (written == false || ::rename(temporary.c_str(), path.c_str()) != 0)
-    {
-      failure.snprintf<"in-place artifact journal write failed errno={itoa}"_ctv>(uint64_t(errno));
-      (void)::unlink(temporary.c_str());
-      return false;
-    }
-    syncContainersDirectory();
-    return true;
+    return prodigyPublishContainerInPlaceJournal(parent, uuid, journal, retainStaging, failure);
   }
 
   static bool readContainerInPlaceJournal(uint128_t uuid, ContainerInPlaceArtifactJournal& journal)
@@ -16629,15 +16618,18 @@ public:
       ContainerInPlaceArtifactJournal journal = {};
       journal.liveDeploymentID = container->plan.config.deploymentID();
       journal.stagedDeploymentID = requestedDeploymentID;
+      bool retainStaging = false;
       if (containerArtifactRootIdentity(livePath, journal.liveRoot) == false ||
           containerArtifactRootIdentity(stagingPath, journal.stagedRoot) == false ||
           (previous && (journal.liveRoot != previous->root || container->pid != previous->pid ||
                         journal.liveDeploymentID != previous->deployment)) ||
-          writeContainerInPlaceJournal(uuid, journal, failure) == false)
+          writeContainerInPlaceJournal(uuid, journal, retainStaging, failure) == false)
       {
-        String ignored = {};
-        (void)deleteContainerArtifactTree(stagingPath, &ignored);
-        deleteContainerInPlaceJournal(uuid);
+        if (!retainStaging)
+        {
+          String ignored = {};
+          (void)deleteContainerArtifactTree(stagingPath, &ignored);
+        }
         container->inPlaceUpdateInProgress = false;
         receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("in-place artifact journal unavailable"_ctv));
         co_return;
