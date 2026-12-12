@@ -8,7 +8,17 @@ Prodigy requires Linux kernel 7.0 or newer and fails closed on older kernels. Fi
 
 ## Capacity and isolation
 
-Production placement reserves 2 logical CPU cores, 4 GiB memory, and 4 GiB storage by default. Non-production smoke clusters may use `"resourceReservation": "smoke"`. Btrfs-backed `/containers` can use squota for storage limits and metrics. Containers run behind a seccomp floor that denies host-control operations including BPF, mount/namespace mutation, module loading, and host-time control.
+Production placement reserves 2 logical CPU cores, 4 GiB memory, and 4 GiB storage by default. Non-production smoke clusters may use `"resourceReservation": "smoke"`. Containers run behind a seccomp floor that denies host-control operations including BPF, mount/namespace mutation, module loading, and host-time control.
+
+### Container storage
+
+Neuron requires Btrfs simple quotas (squota) on the machine's managed, root-owned `/containers`. On boot, it enables simple quotas only when it can prove quotas are disabled. **Enabling applies to the entire filesystem**, including the native root when it hosts `/containers`. Already active simple mode needs no change. Traditional quotas, uncertain status or failed readback block new service while existing processes remain supervised. Neuron never disables or converts existing quotas.
+
+The deployer declares the full budgets in MiB. `filesystemMB` caps the writable artifact subvolume containing `rootfs` and launch metadata. It also bounds regular-file bytes at receive time. A positive `storageMB` requires a separate loop-backed Btrfs filesystem and an exact simple quota on its `data` subvolume mounted at `/storage`. The declared storage includes filesystem metadata, workload peaks, recovery space and reserve. Allow for those costs when sizing. The grant covers raw backing bytes, so a workload cannot fill the entire grant with application data.
+
+Neuron allocates every backing file on an eligible data mount before service and verifies unshared physical extents on ext4, XFS or an already non-CoW Btrfs file. Keep the backing dedicated and avoid external discard, reflinks, snapshots or hole punching. Physical proof ends at the enrolled filesystem. Underlying thin provisioning requires separate capacity planning. Failed growth can leave a larger reserved file in place to preserve the earlier grant and its data.
+
+A positive grant needs at least 128 MiB for each selected loop device. Disposable VDC tests must supply `storageDeviceCount` and sufficient `storageDeviceMB`, including outer filesystem overhead. A zero-device fixture or a positive grant below 128 MiB cannot launch through the direct legacy layout. A plan without a payload grant still requires a bounded root filesystem.
 
 Runtime tests manipulate namespaces, BPF, cgroups, mounts, and containers. On macOS use the approved Apple Container launcher; on Linux use the supported disposable boundary. The [test-cluster manual flow](../dev/tests/manual/test/README.md) owns setup and cleanup.
 

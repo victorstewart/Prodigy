@@ -1471,6 +1471,7 @@ public:
   uint32_t deviceMapIfidx = 0;
   uint32_t networkDeviceRetirementIfidx = 0;
   bool deleteStorageOnCleanUp = true;
+  bool artifactQuotaVerified = false;
   bool storageUsesLoopFilesystem = false;
   ResourceDeltaMode resourceDeltaMode = ResourceDeltaMode::none;
   uint16_t pendingDeltaLogicalCores = 0;
@@ -9370,6 +9371,17 @@ public:
       return false;
     }
 
+    const int mounted = open(container->storageRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    const bool simple = mounted >= 0 && (existingBackend
+        ? ProdigyBtrfs::readQuotaMode(mounted) == ProdigyBtrfs::QuotaMode::simple
+        : ProdigyBtrfs::ensureSimpleQuotaMode(mounted));
+    if (mounted >= 0) close(mounted);
+    if (!simple)
+    {
+      if (failureReport) failureReport->assign("storage requires active Btrfs simple quotas"_ctv);
+      return false;
+    }
+
     if (existingBackend == false)
     {
       std::vector<char *> argv;
@@ -9387,10 +9399,8 @@ public:
     return true;
   }
 
-  // A declared storageMB is a hard limit. Only an explicitly empty dev/test
-  // storage mount list (the virtual-datacenter provider's machine with no
-  // storage devices, under PRODIGY_DEV_MODE) may use direct, unquoted storage.
-  // Production machines without a quota-backed device refuse the container.
+  // The legacy direct layout remains recognizable for ownership recovery
+  // tests. Managed service never admits it as a storage grant.
   static bool devTestClusterSelectsDirectStorage()
   {
     if (prodigyMachineHardwareDevModeEnabled() == false) return false;
@@ -9419,53 +9429,70 @@ public:
     return false;
   }
 
+  // The enrolled /containers owner can be a separate mount or a directory
+  // on the machine's native Btrfs root. Simple mode is filesystem-wide.
+  inline static uint128_t managedArtifactFilesystem = 0;
+
+  static bool bootContainerStorage()
+  {
+    managedArtifactFilesystem = 0;
+    const int fd = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint128_t filesystem = 0;
+    struct stat owner = {};
+    const bool managed = geteuid() == 0 && fstat(fd, &owner) == 0 && owner.st_uid == 0 &&
+                         !(owner.st_mode & (S_IWGRP | S_IWOTH)) &&
+                         ProdigyStorageOwnership::filesystemID(fd, filesystem);
+    if (managed && ProdigyBtrfs::readQuotaMode(fd) == ProdigyBtrfs::QuotaMode::disabled)
+      std::fprintf(stderr, "Neuron enabling filesystem-wide Btrfs simple quotas for /containers, including a shared native root\n");
+    const bool ready = managed && ProdigyBtrfs::ensureSimpleQuotaMode(fd);
+    if (ready) managedArtifactFilesystem = filesystem;
+    close(fd);
+    return ready;
+  }
+
+  static bool enforceArtifactQuota(String& artifact, uint32_t filesystemMB, bool apply, String *failureReport)
+  {
+    const int fd = open(artifact.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int root = fd < 0 ? -1 : openat(fd, "rootfs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    uint128_t filesystem = 0;
+    struct stat owner = {}, child = {};
+    const bool ready = root >= 0 && managedArtifactFilesystem &&
+        ProdigyStorageOwnership::filesystemID(fd, filesystem) && filesystem == managedArtifactFilesystem &&
+        fstat(fd, &owner) == 0 && fstat(root, &child) == 0 && owner.st_dev == child.st_dev &&
+        ProdigyBtrfs::enforceSimpleLimit(fd, storageBytesForMB(filesystemMB), apply);
+    if (root >= 0) close(root);
+    if (fd >= 0) close(fd);
+    if (!ready && failureReport)
+      failureReport->assign("rootfs requires a writable managed Btrfs subvolume with its exact filesystemMB simple quota"_ctv);
+    return ready;
+  }
+
+  static bool enforcePayloadQuota(String& root, String& payload, uint32_t targetStorageMB, bool apply, String *failureReport)
+  {
+    const int parent = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = open(payload.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    uint128_t parentFS = 0, payloadFS = 0;
+    struct stat expected = {}, actual = {};
+    const bool ready = parent >= 0 && fd >= 0 &&
+        ProdigyStorageOwnership::filesystemID(parent, parentFS) &&
+        ProdigyStorageOwnership::filesystemID(fd, payloadFS) && parentFS == payloadFS &&
+        fstatat(parent, "data", &expected, AT_SYMLINK_NOFOLLOW) == 0 &&
+        fstat(fd, &actual) == 0 && expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino &&
+        ProdigyBtrfs::enforceSimpleLimit(fd, storageBytesForMB(targetStorageMB), apply);
+    if (fd >= 0) close(fd);
+    if (parent >= 0) close(parent);
+    if (!ready && failureReport)
+      failureReport->assign("failed to enforce container storage quota: expected /data subvolume and exact simple quota"_ctv);
+    return ready;
+  }
+
   static bool applyLoopBackedStorageQuota(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr)
   {
-    if (container == nullptr || container->storageUsesLoopFilesystem == false || targetStorageMB == 0 ||
-        container->storageRootPath.size() == 0 || container->storagePayloadPath.size() == 0)
-    {
+    if (!container || !container->storageUsesLoopFilesystem || !targetStorageMB)
       return refuseUnquotedContainerStorage(failureReport);
-    }
-
-    std::vector<char *> enableArgv;
-    enableArgv.push_back((char *)"btrfs");
-    enableArgv.push_back((char *)"quota");
-    enableArgv.push_back((char *)"enable");
-    enableArgv.push_back((char *)"-s");
-    enableArgv.push_back((char *)container->storageRootPath.c_str());
-    enableArgv.push_back(nullptr);
-    String quotaOutput;
-    String enableFailure;
-    // Enabling may report an already-enabled filesystem; the limit below can
-    // only succeed while quotas are active, so it is the enforcement proof.
-    (void)runExternalCommand("btrfs_quota_enable", "btrfs", enableArgv, &quotaOutput, &enableFailure);
-
-    String limitText;
-    limitText.snprintf<"{itoa}M"_ctv>(targetStorageMB);
-
-    std::vector<char *> limitArgv;
-    limitArgv.push_back((char *)"btrfs");
-    limitArgv.push_back((char *)"qgroup");
-    limitArgv.push_back((char *)"limit");
-    limitArgv.push_back((char *)limitText.c_str());
-    limitArgv.push_back((char *)container->storagePayloadPath.c_str());
-    limitArgv.push_back(nullptr);
-    String limitFailure;
-    if (runExternalCommand("btrfs_qgroup_limit", "btrfs", limitArgv, nullptr, &limitFailure))
-    {
-      if (failureReport) failureReport->clear();
-      return true;
-    }
-
-    if (failureReport)
-    {
-      String detail;
-      if (limitFailure.size() > 0) detail.assign(limitFailure);
-      else if (enableFailure.size() > 0) detail.assign(enableFailure);
-      else detail.assign("btrfs qgroup limit failed"_ctv);
-      failureReport->snprintf<"failed to enforce container storage quota: {}"_ctv>(detail);
-    }
-    return false;
+    return enforcePayloadQuota(container->storageRootPath, container->storagePayloadPath,
+                               targetStorageMB, true, failureReport);
   }
 
   static bool prepareContainerArtifactParentAt(int containersFD, String *failureReport = nullptr)
@@ -9908,7 +9935,9 @@ public:
     }
     // A legacy process remains under normal lifecycle supervision on failure.
     // Leave it unenforceable for upgrade admission instead of claiming backing.
-    if (!verifyMountedStorage(root, loopDevices, failureReport)) return false;
+    if (!verifyMountedStorage(root, loopDevices, failureReport) ||
+        !enforcePayloadQuota(root, payload, container->plan.config.storageMB, false, failureReport))
+      return false;
     container->storageRootPath = std::move(root);
     container->storagePayloadPath = std::move(payload);
     container->storageUsesLoopFilesystem = true;
@@ -9995,6 +10024,19 @@ public:
       retained.files.push_back(fd);
     }
     return verifyRetainedStorage(devices, retained, failureReport);
+  }
+
+  static bool prepareGrantedContainerStorage(Container *container, String *failureReport = nullptr,
+                                             bool requireExistingBackend = false, const RetainedStorage *retained = nullptr)
+  {
+    if (!container || !container->plan.config.storageMB) return true;
+    if (devTestClusterSelectsDirectStorage())
+    {
+      container->deleteStorageOnCleanUp = false;
+      return refuseUnquotedContainerStorage(failureReport);
+    }
+    return prepareContainerStorage(container, failureReport, requireExistingBackend, retained) &&
+           (container->storageUsesLoopFilesystem || refuseUnquotedContainerStorage(failureReport));
   }
 
   static bool prepareContainerStorage(Container *container, String *failureReport = nullptr,
@@ -10171,7 +10213,7 @@ public:
     if (container == nullptr || container->plan.config.storageMB == 0) return true;
     if (container->storageUsesLoopFilesystem == false)
     {
-      return devTestClusterSelectsDirectStorage() || refuseUnquotedContainerStorage(failureReport);
+      return refuseUnquotedContainerStorage(failureReport);
     }
     if (container->plan.isStateful && container->plan.config.runAsID == 0 &&
         prepareLoopStorageOwnership(container, failureReport) == false)
@@ -10186,7 +10228,9 @@ public:
   // service. Do not publish a larger grant or raise its quota until activation.
   static bool reserveReplacementStorage(Container *owner, const ContainerPlan& successor, String *failureReport)
   {
-    if (devTestClusterSelectsDirectStorage()) return true;
+    String artifact;
+    artifact.snprintf<"/containers/{}"_ctv>(owner->name);
+    if (!enforceArtifactQuota(artifact, owner->plan.filesystemMB(), false, failureReport)) return false;
     const uint32_t target = successor.config.storageMB;
     if (!target && !owner->plan.config.storageMB) return true;
     if (!target || !owner->storageUsesLoopFilesystem)
@@ -10224,7 +10268,9 @@ public:
         }
       }
     }
-    if (!verifyMountedStorage(owner->storageRootPath, owner->storageLoopDevices, failureReport)) return false;
+    if (!verifyMountedStorage(owner->storageRootPath, owner->storageLoopDevices, failureReport) ||
+        !enforcePayloadQuota(owner->storageRootPath, owner->storagePayloadPath, owner->plan.config.storageMB, false, failureReport))
+      return false;
     return target <= owner->plan.config.storageMB || resizeContainerStorage(owner, target, failureReport, true);
   }
 
@@ -10252,7 +10298,7 @@ public:
 
     if (container->storageUsesLoopFilesystem == false)
     {
-      return devTestClusterSelectsDirectStorage() || refuseUnquotedContainerStorage(failureReport);
+      return refuseUnquotedContainerStorage(failureReport);
     }
 
     Vector<uint64_t> newSizes;
@@ -12457,6 +12503,7 @@ public:
       return false;
     }
 
+    if (!enforceArtifactQuota(receivedSubvolumePath, plan.filesystemMB(), true, failure)) return false;
     container->artifactRootPath.assign(receivedSubvolumePath);
     container->rootfsPath.assign(receivedSubvolumePath);
     container->rootfsPath.append("/rootfs"_ctv);
@@ -12764,7 +12811,7 @@ public:
     if (plan.config.storageMB > 0)
     {
       String storageFailure;
-      if (prepareContainerStorage(container, &storageFailure, retained != nullptr, retained) == false)
+      if (prepareGrantedContainerStorage(container, &storageFailure, retained != nullptr, retained) == false)
       {
         const int storageErrno = errno;
         if (failure)
@@ -14145,6 +14192,10 @@ public:
     }
 
     step = ContainerStartupStep::rootfs;
+    container->artifactQuotaVerified = enforceArtifactQuota(container->artifactRootPath, container->plan.filesystemMB(),
+                                                            false, failureReport);
+    if (!container->artifactQuotaVerified)
+      return false;
     if (container->executePath.size() == 0 || container->executeArchitecture == MachineCpuArchitecture::unknown)
     {
       String launchMetadataFailure = {};
@@ -15282,8 +15333,18 @@ public:
 
     // Declared storage must be quota-backed. Refuse before stopping any
     // predecessor so an unenforceable successor never retires the data owner.
-    if (plan.config.storageMB > 0 && devTestClusterSelectsDirectStorage() == false)
+    if (!managedArtifactFilesystem || !plan.filesystemMB())
     {
+      reportSpinContainerFailure(plan, "a managed simple-quota /containers mount and positive filesystemMB are required"_ctv);
+      co_return;
+    }
+    if (plan.config.storageMB > 0)
+    {
+      if (plan.config.storageMB < prodigyContainerStorageLoopMinimumDeviceMB)
+      {
+        reportSpinContainerFailure(plan, "storageMB below 128 MiB Btrfs loop device minimum"_ctv);
+        co_return;
+      }
       String successorName;
       successorName.assignItoa(plan.uuid);
       Vector<ProdigyContainerStorageDevicePlan> quotaDevices;
@@ -16387,7 +16448,7 @@ public:
     }
 
     String storageFailure = {};
-    if (prepareContainerStorage(container, &storageFailure, true) == false)
+    if (prepareGrantedContainerStorage(container, &storageFailure, true) == false)
     {
       if (failureReport)
       {

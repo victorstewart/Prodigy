@@ -5372,16 +5372,14 @@ public:
   {
     declared = 0;
     unenforceable = 0;
+    if (!ContainerManager::managedArtifactFilesystem) return false;
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
-      if (container == nullptr || container->plan.config.storageMB == 0) continue;
+      if (container == nullptr) continue;
       ++declared;
-      // Mirrors the launch, warm-restart and resize gates: declared storage
-      // must be loop-backed and quota-limited unless this is a dev/test
-      // machine that explicitly has no storage devices.
-      if (container->storageUsesLoopFilesystem == false &&
-          ContainerManager::devTestClusterSelectsDirectStorage() == false)
+      // A retained legacy process stays supervised, but cannot be certified.
+      if (!container->artifactQuotaVerified || (container->plan.config.storageMB && !container->storageUsesLoopFilesystem))
         ++unenforceable;
     }
     return true;
@@ -6046,6 +6044,8 @@ public:
     loadKernelVersion();
     loadOSReleaseMetadata();
     loadTaskAttemptJournal();
+    if (!ContainerManager::bootContainerStorage())
+      std::fprintf(stderr, "Neuron container admission unavailable: managed /containers requires active Btrfs simple quotas\n");
     bootTimeMs = registrationBootTimeMs();
 
     private4.is6 = false;
@@ -9563,6 +9563,13 @@ public:
               // in the future if we ever need to run multiple processes inside a container,
               // then we'd need to check /proc/{pid}/status and line NSpid: 12345 1 to get the pid mapping to select pid 1
               container->pid = restoredPID;
+              String observedArtifact;
+              observedArtifact.snprintf<"/containers/{}"_ctv>(container->name);
+              container->artifactQuotaVerified = ContainerManager::enforceArtifactQuota(
+                  observedArtifact, container->plan.filesystemMB(), false, nullptr);
+              if (!container->artifactQuotaVerified)
+                std::fprintf(stderr, "restoreContainer retained rootfs simple quota unavailable uuid=%llu\n",
+                             (unsigned long long)container->plan.uuid);
               String storageHydrationFailure = {};
               if (ContainerManager::hydrateObservedContainerStorageBackend(container, &storageHydrationFailure) == false)
               {
