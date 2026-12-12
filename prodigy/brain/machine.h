@@ -543,6 +543,7 @@ public:
   int32_t sharedCPUMillis_available = 0;
   int32_t memoryMB_available = 0;
   int32_t storageMB_available = 0;
+  bool reservedUpgradePool = false;
   StoragePools storageCapacity;
   StoragePools storageReserved;
 
@@ -556,6 +557,7 @@ public:
   // An aliased data mount therefore supplies no additional capacity.
   void refreshStorageCapacity()
   {
+    reservedUpgradePool = false;
     storageCapacity = {};
     storageReserved.mounts.clear();
     if (!hasCurrentStorageInventory()) return;
@@ -564,7 +566,10 @@ public:
     {
       if (!prodigyDiskIsContainerStorageFilesystem(disk)) continue;
       if (prodigyDiskIsContainerArtifactPool(disk))
+      {
+        reservedUpgradePool = prodigyDiskIsContainerReservedUpgrade(disk);
         storageCapacity.artifactMB = int64_t(std::min<uint64_t>(disk.sizeMB, INT32_MAX));
+      }
       else if (!prodigyContainerStorageMountPathIsReserved(disk.mountPath))
         mounts.push_back(&disk);
     }
@@ -588,6 +593,20 @@ public:
       storageReserved.mounts.push_back({capacity, 0, minimum});
       storageCapacity.dataMB = std::min<int64_t>(INT32_MAX, storageCapacity.dataMB + capacity);
     }
+  }
+
+  // A retained profile or a registration alone cannot prove that the
+  // current process bounds receives and waits for physical retirement.
+  bool canFundInPlaceUpgrade(const ApplicationConfig& current, const ApplicationConfig& target) const
+  {
+    const auto generation = neuron.ioGeneration;
+    return reservedUpgradePool && hasCurrentStorageInventory() && uuid && runtimeReady &&
+           state == MachineState::healthy && neuron.machine == this && neuron.connected && generation &&
+           neuron.bootstrapRegistrationGeneration == generation && neuron.bootstrapHardwareGeneration == generation &&
+           neuron.reportedBinaryVersionIOGeneration == generation && neuron.reportedBinaryVersion >= ProdigyBinaryVersion &&
+           storageCapacity.artifactMB >= current.filesystemMB && storageReserved.artifactMB >= current.filesystemMB &&
+           storageReserved.dataMB >= current.storageMB &&
+           prodigyContainerUpgradeScratchMB(current.filesystemMB, target.filesystemMB, current.storageMB, target.storageMB);
   }
 
   uint32_t storagePoolFit(const ApplicationConfig& request, uint32_t budget, const StoragePools& planned) const

@@ -5135,6 +5135,20 @@ static void testRootfsHostMountTargets(TestSuite& suite)
   }
 }
 
+static void attestReservedUpgrade(Machine& machine, const ApplicationConfig& grant)
+{
+  auto& peer = machine.neuron;
+  if (!peer.ioGeneration) ++peer.ioGeneration;
+  peer.bootstrapRegistrationGeneration = peer.bootstrapHardwareGeneration = peer.ioGeneration;
+  peer.reportedBinaryVersionIOGeneration = peer.ioGeneration;
+  peer.reportedBinaryVersion = ProdigyBinaryVersion;
+  auto& disk = machine.hardware.disks.front();
+  disk.model.assign(prodigyContainerReservedUpgradeModel);
+  disk.sizeMB = grant.filesystemMB;
+  machine.refreshStorageCapacity();
+  machine.storageMB_available = 0;
+}
+
 static void testStatefulInplaceCapacity(TestSuite& suite)
 {
   {
@@ -5203,7 +5217,42 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
     suite.expect(deployment.measure() == 0, "measure_stateful_full_capacity_requires_staging_space");
     machine.storageMB_available = deployment.plan.config.filesystemMB;
     suite.expect(deployment.measure() == 1, "measure_stateful_full_capacity_reuses_exact_predecessor");
-    machine.storageMB_available = 0;
+    previous.plan.config.type = deployment.plan.config.type = ApplicationType::stateful;
+    oldContainer.runtimeReady = true;
+    oldContainer.runtime_storageMB = previous.plan.config.totalStorageMB();
+    machine.storageReserved.adjust(previous.plan.config, 1);
+    attestReservedUpgrade(machine, previous.plan.config);
+    suite.expect(prodigyContainerUpgradeScratchMB(1024, 1024, 128, 128) == 1024 &&
+                     prodigyContainerUpgradeScratchMB(64, 64, 128, 128) == 1984 &&
+                     !prodigyContainerUpgradeScratchMB(0, 0, 128, 128) &&
+                     !prodigyContainerUpgradeScratchMB(1025, 1025, 128, 128) &&
+                     !prodigyContainerUpgradeScratchMB(64, 63, 128, 128) &&
+                     !prodigyContainerUpgradeScratchMB(64, 64, 128, 256),
+                 "reserved_upgrade_exact_scratch_arithmetic");
+    suite.expect(deployment.measure() == 1 && machine.storageReserved.artifactMB == 64 &&
+                     machine.storageReserved.dataMB == 128 && machine.storageMB_available == 0,
+                 "reserved_upgrade_equal_root_fits_without_surrendering_steady_grant");
+    ++deployment.plan.config.filesystemMB;
+    suite.expect(!deployment.measure(), "reserved_upgrade_permanent_growth_requires_steady_capacity");
+    deployment.plan.config.filesystemMB -= 2;
+    suite.expect(!deployment.measure(), "reserved_upgrade_shrinking_root_has_no_speculative_credit");
+    ++deployment.plan.config.filesystemMB;
+    ++deployment.plan.config.storageMB;
+    suite.expect(!deployment.measure(), "reserved_upgrade_storage_change_cannot_borrow");
+    --deployment.plan.config.storageMB;
+    ++machine.neuron.bootstrapHardwareGeneration;
+    suite.expect(!deployment.measure(), "reserved_upgrade_stale_hardware_generation_denied");
+    --machine.neuron.bootstrapHardwareGeneration;
+    ++machine.neuron.bootstrapRegistrationGeneration;
+    suite.expect(!deployment.measure(), "reserved_upgrade_stale_registration_denied");
+    --machine.neuron.bootstrapRegistrationGeneration;
+    machine.hardwareRestoredFromTopology = true;
+    suite.expect(!deployment.measure(), "reserved_upgrade_topology_copy_denied");
+    machine.hardwareRestoredFromTopology = false;
+    brain.containers.erase(oldContainer.uuid);
+    suite.expect(!deployment.measure(), "reserved_upgrade_unconfirmed_uuid_denied");
+    brain.containers.insert_or_assign(oldContainer.uuid, &oldContainer);
+    suite.expect(deployment.measure() == 1, "reserved_upgrade_fresh_identity_is_eligible_again");
     deployment.plan.config.memoryMB = previous.plan.config.memoryMB + 1;
     suite.expect(deployment.measure() == 0, "measure_stateful_full_capacity_rejects_larger_successor");
     deployment.plan.config.memoryMB = previous.plan.config.memoryMB;
@@ -8309,15 +8358,22 @@ static void testRoutineStatefulInPlaceHeldForOlderNeurons(TestSuite& suite)
 // sent.  A reconnecting Neuron's inventory decides a lost outcome: the
 // predecessor's plan means not applied yet, so the same command is sent again
 // and the member is left as it is; the successor's plan means applied.
-static void testRoutineStatefulInPlaceReconnectReconciles(TestSuite& suite)
+static void testRoutineStatefulInPlaceReconnectReconciles(TestSuite& suite, bool funded = false)
 {
   ScopedFreshRing ring;
-  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, !funded);
   ApplicationDeployment *successor = fixture.successor;
   suite.expect(fixture.ready, "routine_inplace_reconnect_fixture_ready");
   if (!fixture.ready) return;
   const uint64_t successorID = successor->plan.config.deploymentID();
   const uint64_t sourceID = fixture.source->plan.config.deploymentID();
+
+  if (funded)
+    for (auto *member : fixture.members)
+    {
+      member->runtime_storageMB = fixture.source->plan.config.totalStorageMB();
+      attestReservedUpgrade(*member->machine, fixture.source->plan.config);
+    }
 
   // Nothing is sent until the record is durable.
   fixture.brain.holdRuntimePersistence = true;
@@ -8329,6 +8385,10 @@ static void testRoutineStatefulInPlaceReconnectReconciles(TestSuite& suite)
                    operations[0].predecessorDeploymentID == sourceID && operations[0].machineUUID == member->machine->uuid,
                "routine_inplace_records_the_in_flight_update_before_sending_it");
   if (member == nullptr) return;
+  if (funded)
+    suite.expect(successor->reconcileInPlaceUpdateFromInventory(member, sourceID) &&
+                     routineStatefulInPlaceCommands(fixture, successorID) == 0,
+                 "reserved_upgrade_inventory_before_commit_cannot_dispatch");
   fixture.brain.holdRuntimePersistence = false;
   while (fixture.brain.pendingRuntimePersistence.empty() == false)
   {
@@ -8337,6 +8397,20 @@ static void testRoutineStatefulInPlaceReconnectReconciles(TestSuite& suite)
     if (completion) completion(true);
   }
   suite.expect(routineStatefulInPlaceCommands(fixture, successorID) == 1, "routine_inplace_sends_the_update_once_durable");
+
+  if (funded)
+  {
+    Machine& owner = *member->machine;
+    suite.expect(owner.storageMB_available == 0 && owner.storageReserved.artifactMB == successor->plan.config.filesystemMB &&
+                     owner.storageReserved.dataMB == successor->plan.config.storageMB &&
+                     !ApplicationDeployment::nFitOnMachine(successor, &owner, 1),
+                 "reserved_upgrade_pending_receipt_keeps_one_grant_and_no_ordinary_slot");
+    ++owner.neuron.bootstrapHardwareGeneration;
+    suite.expect(successor->reconcileInPlaceUpdateFromInventory(member, sourceID) &&
+                     routineStatefulInPlaceCommands(fixture, successorID) == 1 && member->inPlaceUpdateReceiptPending,
+                 "reserved_upgrade_deferred_reissue_waits_for_verified_inventory");
+    --owner.neuron.bootstrapHardwareGeneration;
+  }
 
   const bool untouched = successor->reconcileInPlaceUpdateFromInventory(member, sourceID);
   suite.expect(untouched && member->inPlaceUpdateReceiptPending && member->deploymentID == successorID &&
@@ -12260,6 +12334,7 @@ int main(void)
   if (selector != nullptr && std::strcmp(selector, "stateful-inplace-capacity") == 0)
   {
     testStatefulInplaceCapacity(suite);
+    testRoutineStatefulInPlaceReconnectReconciles(suite, true);
     dprintf(STDOUT_FILENO, "stateful_inplace_capacity passed=%d failed=%d\n",
             suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

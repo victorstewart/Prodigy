@@ -1385,6 +1385,7 @@ public:
   // counted the member as deployed.  Execution hands that reservation to the
   // adopted member; cancellation before execution returns it.
   bool inPlaceReservationHeld = false;
+  uint128_t reservedUpgradeMachine = 0;
 
   StatefulWork(LifecycleOp _lifecycle, Machine *_machine, ContainerView *_container, DataStrategy _data)
       : WorkBase(_lifecycle, _machine, _container),
@@ -9145,9 +9146,10 @@ public:
     toSchedule.push_back(planStatefulConstruction(machine, shardGroup, dataStrategy));
   }
 
-  void scheduleStatefulUpdateInPlace(ContainerView *member, bool reservationHeld = false)
+  void scheduleStatefulUpdateInPlace(ContainerView *member, bool reservationHeld = false, uint128_t reservedUpgradeMachine = 0)
   {
     DeploymentWork *work = planStatefulUpdateInPlace(member, reservationHeld);
+    std::get<StatefulWork>(*work).reservedUpgradeMachine = reservedUpgradeMachine;
     // An update a former master left in flight is resolved before any other
     // member goes down.
     if (member != nullptr && member->uuid == inPlaceRecoveredFirstMember) toSchedule.insert(toSchedule.begin(), work);
@@ -10514,6 +10516,7 @@ public:
     }
   };
   struct InPlaceAdoption {
+    uint128_t reservedUpgradeMachine = 0;
     uint64_t predecessorDeploymentID = 0;
     ApplicationConfig predecessorConfig;
     bool runtimeReady = false;
@@ -13318,6 +13321,32 @@ public:
          container->state == ContainerState::scheduled);
   }
 
+  bool reservedUpgradeEligible(const ContainerView *member) const
+  {
+    if (!thisBrain || !previous || !member || !member->uuid || !member->machine ||
+        !plan.stateful.allowUpdateInPlace || !member->isStateful || !member->runtimeReady ||
+        member->deploymentID != previous->plan.config.deploymentID() ||
+        member->applicationID != plan.config.applicationID ||
+        member->deploymentID == plan.config.deploymentID()) return false;
+    auto found = thisBrain->containers.find(member->uuid);
+    if (found == thisBrain->containers.end() || found->second != member ||
+        !member->machine->containersByDeploymentID.hasEntryFor(member->deploymentID, found->second)) return false;
+    const auto current = previous->resourceConfigForContainer(member);
+    return current.filesystemMB == previous->plan.config.filesystemMB &&
+           current.storageMB == previous->plan.config.storageMB &&
+           member->runtime_storageMB == current.totalStorageMB() &&
+           member->machine->canFundInPlaceUpgrade(current, plan.config);
+  }
+
+  // Do not send or replay a funded update on an unverified replacement
+  // stream. The existing inventory/receipt path can retry the same command.
+  bool inPlaceCommandSupported(ContainerView *member, const InPlaceAdoption& adoption) const
+  {
+    return !adoption.reservedUpgradeMachine ||
+           (member && member->machine && member->machine->uuid == adoption.reservedUpgradeMachine &&
+            member->machine->canFundInPlaceUpgrade(adoption.predecessorConfig, plan.config));
+  }
+
   bool statefulMemberCanUpdateInPlace(const ContainerView *container) const
   {
     if (previous == nullptr || container == nullptr || container->machine == nullptr ||
@@ -13447,7 +13476,10 @@ public:
         source->containers.contains(container) == false ||
         container->deploymentID != source->plan.config.deploymentID() ||
         inPlaceMemberStateEligible(container) == false || container->isStateful == false ||
-        inPlaceAdoptions.contains(container->uuid))
+        inPlaceAdoptions.contains(container->uuid) ||
+        (work.reservedUpgradeMachine &&
+         (work.machine != container->machine || work.oldContainer != container ||
+          work.reservedUpgradeMachine != container->machine->uuid || !reservedUpgradeEligible(container))))
     {
       return false;
     }
@@ -13455,6 +13487,7 @@ public:
     Machine *machine = container->machine;
     const uint32_t shardGroup = container->shardGroup;
     InPlaceAdoption record = {};
+    record.reservedUpgradeMachine = work.reservedUpgradeMachine;
     record.predecessorDeploymentID = source->plan.config.deploymentID();
     record.predecessorConfig = source->resourceConfigForContainer(container);
     record.runtimeReady = container->runtimeReady;
@@ -13545,7 +13578,8 @@ public:
     String buffer;
     BitseryEngine::serialize(buffer, bootstrap);
     adoption.bootstrap = buffer;
-    queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, adoption.bootstrap);
+    if (inPlaceCommandSupported(container, adoption))
+      queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, adoption.bootstrap);
   }
 
   // The same-container update a member is part of, if any.
@@ -13889,7 +13923,7 @@ public:
     rolling.lastIssuedAtMs = Time::now<TimeResolution::ms>();
     container->inPlaceUpdateReceiptPending = true;
     waitingOnContainers.erase(container);
-    if (container->machine != nullptr)
+    if (container->machine != nullptr && inPlaceCommandSupported(container, rolling))
     {
       queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, rolling.bootstrap);
     }
@@ -14283,6 +14317,13 @@ public:
     if (source != nullptr && source->plan.config.deploymentID() == operation.predecessorDeploymentID)
     {
       record.predecessorConfig = source->resourceConfigForContainer(member);
+      // After promotion the transient work is gone. Without independent
+      // room for rollback, re-establish the exact recorded machine proof.
+      const auto image = record.predecessorConfig.filesystemMB;
+      if (!member->machine || member->machine->uuid != operation.machineUUID ||
+          member->machine->storageMB_available < int64_t(image) ||
+          member->machine->storageCapacity.artifactMB < member->machine->storageReserved.artifactMB + image)
+        record.reservedUpgradeMachine = operation.machineUUID;
       member->subscriptions.clear();
       member->advertisements.clear();
       member->advertisingOnPorts.clear();
@@ -14407,8 +14448,8 @@ public:
           "runtime state persistence is not admitting writes, so the member keeps its previous binary"_ctv);
       return;
     }
-    adoption->second.bootstrap = bootstrap;
-    adoption->second.lastIssuedAtMs = Time::now<TimeResolution::ms>();
+    // Inventory can arrive during persistence. Publish the replayable
+    // command only after the exact member record has committed.
     recordPersistedInPlaceUpdate(container, adoption->second);
     // A member awaiting its update receipt cannot hold a single-holder
     // advertisement.  Its move commits before the update's own record on the
@@ -14442,7 +14483,12 @@ public:
             "the adopted member could not be persisted before its update"_ctv);
         return;
       }
-      deployment->queueSend(member->machine, NeuronTopic::updateContainerInPlace, uuid, bootstrap);
+      auto adoption = deployment->inPlaceAdoptions.find(uuid);
+      if (adoption == deployment->inPlaceAdoptions.end()) return;
+      adoption->second.bootstrap = std::move(bootstrap);
+      adoption->second.lastIssuedAtMs = Time::now<TimeResolution::ms>();
+      if (deployment->inPlaceCommandSupported(member, adoption->second))
+        deployment->queueSend(member->machine, NeuronTopic::updateContainerInPlace, uuid, adoption->second.bootstrap);
       deployment->armInPlaceUpdateOutcomeDeadline();
     });
   }
@@ -14461,6 +14507,7 @@ public:
     {
       return;
     }
+    if (!inPlaceCommandSupported(container, adoption->second)) return;
     adoption->second.reissues += 1;
     adoption->second.lastIssuedAtMs = Time::now<TimeResolution::ms>();
     queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, adoption->second.bootstrap);
@@ -14785,10 +14832,10 @@ public:
           std::find(indexed->second.begin(), indexed->second.end(), container) == indexed->second.end())
         return 0;
       credited = existing;
-      // CPUs, memory and the retained data mount transfer to this member.
-      // Keep the old writable root charged through staging and rollback.
+      // Only local serialized exchange can place a second equal root in
+      // the permanent reservation. Its steady charge stays with the member.
       ApplicationConfig reusable = previous->plan.config;
-      reusable.filesystemMB = 0;
+      if (!reservedUpgradeEligible(container)) reusable.filesystemMB = 0;
       prodigyApplyPlannedMachineScalarDelta(credited, reusable, -1);
       prodigyAppendGPUMemoryMBs(credited.gpuMemoryMBs, container->assignedGPUMemoryMBs);
       prodigyAppendAssignedGPUDevices(credited.gpuDevices, container->assignedGPUDevices);
@@ -14935,8 +14982,9 @@ public:
             {
               // The member keeps its GPU devices: credit only the
               // predecessor's scalar reservation.
+              const bool funded = reservedUpgradeEligible(container);
               ApplicationConfig reusable = previous->plan.config;
-              reusable.filesystemMB = 0;
+              if (!funded) reusable.filesystemMB = 0;
               prodigyApplyPlannedMachineScalarDelta(deltasByMachine[machine], reusable, -1);
 
               if (onlyMeasure)
@@ -14952,7 +15000,7 @@ public:
 
               shardsForCreation.erase(std::find(shardsForCreation.begin(), shardsForCreation.end(), container->shardGroup));
 
-              scheduleStatefulUpdateInPlace(container, true);
+              scheduleStatefulUpdateInPlace(container, true, funded ? machine->uuid : 0);
 
               it = containersToDestroy.erase(it);
 
