@@ -7105,16 +7105,19 @@ public:
     if (entry == pendingDownloadSpace.end() || !streamIsActive(brain)) return;
     auto pending = entry->second;
     if (pending->probing || pending->requestSent || brain->transportLifecycleCandidate || brain->commandsRejected) return;
-    auto ready = std::make_shared<bool>(false);
+    struct Observation { bool available = false, present = false; };
+    auto result = std::make_shared<Observation>();
     const uint64_t generation = brain->ioGeneration;
-    auto finish = [this, deploymentID, pending, generation](bool available) {
+    const uint128_t peer = brain->tlsPeerUUID;
+    auto finish = [this, deploymentID, pending, generation, peer](Observation currentStore) {
       auto current = pendingDownloadSpace.find(deploymentID);
       if (current == pendingDownloadSpace.end() || current->second != pending) return;
       pending->probing = false;
       if (!pendingContainerDownloads.contains(deploymentID)) { pendingDownloadSpace.erase(current); return; }
-      if (ContainerStore::contains(deploymentID)) { resumeStoredContainerDownload(deploymentID); return; }
-      if (!available || !streamIsActive(brain) || brain->ioGeneration != generation ||
+      if (!streamIsActive(brain) || brain->ioGeneration != generation || brain->tlsPeerUUID != peer ||
           brain->transportLifecycleCandidate || brain->commandsRejected) { armInventoryRetry(); return; }
+      if (currentStore.present) { resumeStoredContainerDownload(deploymentID); return; }
+      if (!currentStore.available) { armInventoryRetry(); return; }
       pending->requestSent = true;
       Message::construct(brain->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
       Ring::queueSend(brain);
@@ -7122,18 +7125,24 @@ public:
     const uint64_t bytes = pending->bytes;
     const bool settle = pending->settle;
     pending->probing = artifactIO && artifactIO->submitFinal(0,
-        [ready, bytes, settle] { *ready = ContainerStore::downloadReady(bytes, settle); },
-        [finish, ready] { finish(*ready); }, [finish](std::exception_ptr) { finish(false); });
+        [result, bytes, settle, deploymentID] {
+          result->present = prodigyFileReadable(ContainerStore::pathForContainerImage(deploymentID)) &&
+                            ContainerStore::downloadReady(0);
+          if (!result->present) result->available = ContainerStore::downloadReady(bytes, settle);
+        }, [finish, result] { finish(*result); }, [finish](std::exception_ptr) { finish({}); });
     if (pending->probing) pending->settle = false;
     else armInventoryRetry();
   }
 
-  void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) override
+  void downloadContainerWhenReady(CoroutineStack *coro, uint64_t deploymentID, uint64_t bytes) override
   {
-    downloadContainerWhenReady(coro, deploymentID, ProdigyWire::maxControlFrameBytes);
+    if (ContainerStore::managedDownloads() && !pendingContainerDownloads.contains(deploymentID))
+      pendingDownloadSpace.insert_or_assign(deploymentID,
+          std::make_shared<PendingDownloadSpace>(PendingDownloadSpace{bytes}));
+    downloadContainer(coro, deploymentID);
   }
 
-  void downloadContainerWhenReady(CoroutineStack *coro, uint64_t deploymentID, uint64_t bytes) override
+  void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) override
   {
     bool alreadyPending = pendingContainerDownloads.contains(deploymentID);
 
@@ -7146,8 +7155,9 @@ public:
     {
       if (ContainerStore::managedDownloads())
       {
-        pendingDownloadSpace.insert_or_assign(deploymentID,
-            std::make_shared<PendingDownloadSpace>(PendingDownloadSpace{bytes}));
+        if (!pendingDownloadSpace.contains(deploymentID))
+          pendingDownloadSpace.insert_or_assign(deploymentID,
+              std::make_shared<PendingDownloadSpace>(PendingDownloadSpace{ProdigyWire::maxControlFrameBytes}));
         checkPendingDownloadSpace(deploymentID);
         return;
       }
