@@ -1123,15 +1123,29 @@ assert len(devices) == 2
 PY_DEVICES
    if [[ "$managed_pool" == 1 ]]; then observe_container_storage before; fi
 fi
+# measureApplication may reject the only machine before spinApplication.
+# Only this exact result on the verified undersized disks is a refusal.
+measured_shortage()
+{
+   [[ "$managed_pool" == 1 && "$test_mode" == refuse-backing && "$storage_device_mb" == 64 &&
+      "$(rg '^deploy (failed:|success=)' "$deploy_log")" == 'deploy failed: we would need to schedule 1 base instances and 0 surge instances, but the cluster can only fit 0 total instances' ]]
+}
+
+measured_refusal=0
 if [[ "${test_mode}" == refuse-backing ]]; then deploy_args+=(--submit-only); fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
    "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${container_blob}" "${deploy_args[@]}" \
    >"${deploy_log}" 2>&1
 then
-   archive_workspace=1
-   echo "FAIL: storage deployment failed"
-   sed -n '1,200p' "${deploy_log}" || true
-   exit 1
+   if measured_shortage
+   then
+      measured_refusal=1
+   else
+      archive_workspace=1
+      echo "FAIL: storage deployment failed"
+      sed -n '1,200p' "${deploy_log}" || true
+      exit 1
+   fi
 fi
 
 if [[ "${test_mode}" == follower-retained ]] && ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -1186,6 +1200,21 @@ sys.exit(1)
 PY
 }
 
+check_unassigned()
+{
+   env PRODIGY_MOTHERSHIP_TIDESDB_PATH="$mothership_db_path" \
+      timeout 8s "$MOTHERSHIP_BIN" clusterReport "$cluster_name" >"$tmpdir/unplaced-cluster.log" 2>&1
+   rg -q '^[[:space:]]*nMachines: 1$' "$tmpdir/unplaced-cluster.log"
+   rg -q '^[[:space:]]*Machine: state=healthy ' "$tmpdir/unplaced-cluster.log"
+   rg -q '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "$tmpdir/unplaced-cluster.log"
+   rg -q '^[[:space:]]*capacity active containers=0 .* reserved containers=0 .* storageMB=0$' "$tmpdir/unplaced-cluster.log"
+   if [[ "$measured_refusal" == 1 ]]
+   then
+      rg -q '^[[:space:]]*nApplications: 0$' "$tmpdir/unplaced-cluster.log"
+      rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved upgrade pool sizeMB=8192 mountPath=/containers ' "$tmpdir/unplaced-cluster.log"
+   fi
+}
+
 unplaced_samples=0
 if [[ "${test_mode}" == refuse-backing ]]
 then
@@ -1194,6 +1223,17 @@ then
 fi
 for _ in $(seq 1 120)
 do
+   if [[ "$measured_refusal" == 1 ]]
+   then
+      # No application was accepted. Prove that it remains absent over
+      # the same observation window as an accepted but unplaced request.
+      check_unassigned
+      unplaced_samples=$((unplaced_samples + 1))
+      if [[ "$unplaced_samples" -lt 15 ]]; then sleep 0.5; continue; fi
+      echo "STORAGE_REFUSAL state=measured base=1 surge=0 fit=0 applications=0 runtimes=0 samples=$unplaced_samples"
+      initial_report_matched=1
+      break
+   fi
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
       "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
@@ -1206,12 +1246,7 @@ do
             # deploying report can race the first successful assignment.
             unplaced_samples=$((unplaced_samples + 1))
             if [[ "$unplaced_samples" -lt 15 ]]; then sleep 0.5; continue; fi
-            env PRODIGY_MOTHERSHIP_TIDESDB_PATH="$mothership_db_path" \
-               timeout 8s "$MOTHERSHIP_BIN" clusterReport "$cluster_name" >"$tmpdir/unplaced-cluster.log" 2>&1
-            rg -q '^[[:space:]]*nMachines: 1$' "$tmpdir/unplaced-cluster.log"
-            rg -q '^[[:space:]]*Machine: state=healthy ' "$tmpdir/unplaced-cluster.log"
-            rg -q '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "$tmpdir/unplaced-cluster.log"
-            rg -q '^[[:space:]]*capacity active containers=0 .* reserved containers=0 .* storageMB=0$' "$tmpdir/unplaced-cluster.log"
+            check_unassigned
             echo "STORAGE_REFUSAL state=deploying target=1 deployed=0 healthy=0 runtimes=0 crashes=0 samples=$unplaced_samples"
          fi
          initial_report_matched=1
