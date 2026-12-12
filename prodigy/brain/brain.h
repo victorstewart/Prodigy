@@ -9682,7 +9682,8 @@ public:
   }
 
   bool statefulServingPeersCapable(bool requiresDormantBridgeSlotNormalization = false,
-                                    bool requiresMemberRelocation = false) const
+                                    bool requiresMemberRelocation = false,
+                                    bool requiresSequentialRelocation = false) const
   {
     if (!statefulTopologyRetirementPeersCapable()) return false;
     ClusterTopology topology = {};
@@ -9693,7 +9694,8 @@ public:
       BrainView *peer = brainPeerForTopologyMember(member);
       if (!containerRetirementPeerCapabilityCurrent(peer) ||
           !peer->statefulServingAuthorityCapabilityAcknowledged ||
-          (requiresMemberRelocation && !peer->memberRelocationCapabilityAcknowledged) ||
+          ((requiresMemberRelocation || requiresSequentialRelocation) && !peer->memberRelocationCapabilityAcknowledged) ||
+          (requiresSequentialRelocation && !peer->sequentialRelocationCapabilityAcknowledged) ||
           (requiresDormantBridgeSlotNormalization && !peer->dormantBridgeSlotNormalizationCapabilityAcknowledged))
         return false;
     }
@@ -12034,7 +12036,7 @@ public:
     {
       auto source = containers.find(move->relocationSourceUUID);
       if (move->phase != StatefulWorkerTopologyUpgradePhase::retiringMember ||
-          !statefulServingPeersCapable(false, true) || !containerRetirementAuthorityAcknowledged() ||
+          !statefulServingPeersCapable(false, true, !move->pendingRelocations.empty()) || !containerRetirementAuthorityAcknowledged() ||
           source == containers.end() || !source->second || !source->second->machine ||
           source->second->advertisements.contains(source->second->explicitStatefulMeshRoles.client) ||
           !deployment->containers.contains(source->second)) return false;
@@ -13678,9 +13680,12 @@ public:
                 return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap && !authority.allMasters;
               }) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->singleHolderSeedBootstrapCapabilityAcknowledged)) &&
-           (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
-              [](const auto& authority) { return prodigyMemberRelocationPhase(authority.phase); }) ||
-            (containerRetirementPeerCapabilityCurrent(peer) && peer->memberRelocationCapabilityAcknowledged)) &&
+           std::all_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
+              [&](const auto& authority) {
+                return !prodigyMemberRelocationPhase(authority.phase) ||
+                       (containerRetirementPeerCapabilityCurrent(peer) && peer->memberRelocationCapabilityAcknowledged &&
+                        (authority.pendingRelocations.empty() || peer->sequentialRelocationCapabilityAcknowledged));
+              }) &&
            (!masterAuthorityRuntimeState.taskExecutions.contains(prodigyContainerRetirementJournalExecutionID) ||
             (containerRetirementPeerCapabilityCurrent(peer) && [&]() {
               ProdigyContainerRetirementJournal journal = {};
@@ -43182,7 +43187,8 @@ public:
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigySingleHolderSeedBootstrapCapability |
-        ProdigyMemberRelocationCapability | ProdigyShardHandoffCapability | ProdigyShardSuccessorCapability;
+        ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability |
+        ProdigyShardHandoffCapability | ProdigyShardSuccessorCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
@@ -43849,6 +43855,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
+          bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->shardHandoffCapabilityAcknowledged = false;
           bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -44591,6 +44598,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->singleHolderSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
+          bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->shardHandoffCapabilityAcknowledged = false;
           bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -44611,6 +44619,8 @@ public:
                 bv->transportAEGISEnabled() && (capabilities & ProdigyShardSuccessorCapability) != 0;
             bv->memberRelocationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
+            bv->sequentialRelocationCapabilityAcknowledged =
+                bv->memberRelocationCapabilityAcknowledged && (capabilities & ProdigySequentialRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberSeedBootstrapCapability) != 0;
             bv->singleHolderSeedBootstrapCapabilityAcknowledged =

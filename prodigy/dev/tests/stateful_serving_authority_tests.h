@@ -465,6 +465,18 @@ static void testStatefulServingAuthorityFanoutCapability(TestSuite& suite)
     suite.expect(master.peerCanReceiveMasterAuthorityState(&peer),
                  "serving_authority_relocation_accepts_current_capability");
     auto& modes = master.masterAuthorityRuntimeState.statefulServingAuthorities;
+    modes.front().pendingRelocations.emplace_back();
+    suite.expect(!master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_one_move_peer_cannot_read_reservation_queue");
+    peer.sequentialRelocationCapabilityAcknowledged = true;
+    suite.expect(master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_queued_moves_require_current_peer_support");
+    peer.memberRelocationCapabilityAcknowledged = false;
+    suite.expect(!master.peerCanReceiveMasterAuthorityState(&peer),
+                 "serving_authority_queue_bit_alone_cannot_admit_relocation");
+    peer.memberRelocationCapabilityAcknowledged = true;
+    peer.sequentialRelocationCapabilityAcknowledged = false;
+    modes.front().pendingRelocations.clear();
     const bool originalMode = modes.front().allMasters;
     phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
     modes.front().allMasters = false;

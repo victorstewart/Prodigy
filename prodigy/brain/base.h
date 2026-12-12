@@ -109,6 +109,7 @@ public:
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool singleHolderSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
+  bool sequentialRelocationCapabilityAcknowledged = false;
   bool shardHandoffCapabilityAcknowledged = false;
   bool shardSuccessorCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -208,6 +209,7 @@ public:
     memberSeedBootstrapCapabilityAcknowledged = false;
     singleHolderSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
+    sequentialRelocationCapabilityAcknowledged = false;
     shardHandoffCapabilityAcknowledged = false;
     shardSuccessorCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
