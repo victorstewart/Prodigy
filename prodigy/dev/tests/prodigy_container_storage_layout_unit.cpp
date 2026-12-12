@@ -5,6 +5,7 @@
 #include <prodigy/neuron/container.btrfs.grow.h>
 #define PRODIGY_STORAGE_OWNERSHIP_TESTING 1
 #include <prodigy/neuron/container.storage.ownership.h>
+#include <prodigy/container.inplace.update.h>
 #include <fstream>
 #include <linux/loop.h>
 #include <sys/wait.h>
@@ -133,12 +134,157 @@ static bool testSimpleQuotaBoot(TestSuite& suite, const std::filesystem::path& m
   return repeated;
 }
 
+// Exercise the actual exchange/rollback sequence on the fixture's private
+// filesystem. Only process start and plan adoption are simulated. A removed
+// pathname alone does not prove the old tree or its data charge is gone.
+struct BtrfsImageSwap {
+  static constexpr uint64_t grant = 64ULL << 20, payload = 32ULL << 20;
+  static constexpr const char *live = "1234", *staged = "1234.inplace";
+  int pool;
+  bool abortStart;
+  uint64_t previous, candidate;
+  bool restoring = false, started = false, retired = false, acknowledged = false;
+
+  static uint64_t image(int pool, const char *name, bool create)
+  {
+    if (create)
+    {
+      struct btrfs_ioctl_vol_args args = {};
+      std::snprintf(args.name, sizeof(args.name), "%s", name);
+      if (ioctl(pool, BTRFS_IOC_SUBVOL_CREATE, &args)) return 0;
+    }
+    ProdigyBundleArtifactFD root, file;
+    root = openat(pool, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (root < 0 || !ProdigyBtrfs::enforceSimpleLimit(root, grant, create)) return 0;
+    const uint64_t id = ProdigyStorageOwnership::subvolumeID(root);
+    if (id < BTRFS_FIRST_FREE_OBJECTID) return 0;
+    file = openat(root, "payload", O_NOFOLLOW | O_CLOEXEC | (create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY), 0600);
+    if (file < 0 || (create && (fallocate(file, 0, 0, payload) ||
+        pwrite(file, &id, sizeof(id), 0) != sizeof(id) || syncfs(file)))) return 0;
+    uint64_t marker = 0;
+    struct btrfs_qgroup_info_item charge = {};
+    if (pread(file, &marker, sizeof(marker), 0) != sizeof(marker) || marker != id ||
+        ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, id, charge) ||
+        charge.excl != charge.rfer || le64toh(charge.excl) < payload || le64toh(charge.rfer) > grant) return 0;
+    return id;
+  }
+
+  // This freshly formatted fixture has separate data and metadata groups.
+  static bool dataUsed(int pool, uint64_t& used)
+  {
+    constexpr unsigned slots = 64;
+    std::vector<uint64_t> buffer((sizeof(btrfs_ioctl_space_args) + slots * sizeof(btrfs_ioctl_space_info) + 7) / 8);
+    auto *info = reinterpret_cast<btrfs_ioctl_space_args *>(buffer.data());
+    info->space_slots = slots;
+    if (ioctl(pool, BTRFS_IOC_SPACE_INFO, info) || info->total_spaces > slots) return false;
+    used = 0;
+    for (uint64_t i = 0; i < info->total_spaces; ++i)
+    {
+      const auto& group = info->spaces[i];
+      if (!(group.flags & BTRFS_BLOCK_GROUP_DATA)) continue;
+      if (group.flags & BTRFS_BLOCK_GROUP_METADATA) return false;
+      used += group.used_bytes;
+    }
+    return used >= payload;
+  }
+
+  bool both(bool swapped) const
+  {
+    return image(pool, live, false) == (swapped ? candidate : previous) &&
+           image(pool, staged, false) == (swapped ? previous : candidate);
+  }
+  bool exchangeArtifact(String&)
+  {
+    return both(restoring) && renameat2(pool, staged, pool, live, RENAME_EXCHANGE) == 0 && both(!restoring);
+  }
+  bool adoptPlan(String&) { return both(true); }
+  bool restorePlan(String&) { restoring = true; return both(true); }
+  bool startProcess(String&)
+  {
+    if (!both(!restoring) || (abortStart && !restoring)) return false;
+    started = true;
+    return true;
+  }
+  void retireArtifact()
+  {
+    if (!started || !both(!restoring)) return;
+    struct btrfs_ioctl_vol_args args = {};
+    std::snprintf(args.name, sizeof(args.name), "%s", staged);
+    retired = ioctl(pool, BTRFS_IOC_SNAP_DESTROY, &args) == 0;
+  }
+  void reportReceipt(ContainerInPlaceUpdateResult result, const String&)
+  {
+    acknowledged = retired && result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
+                                                   : ContainerInPlaceUpdateResult::applied);
+  }
+
+  bool released(uint64_t baseline) const
+  {
+    const uint64_t removed = abortStart ? candidate : previous;
+    auto absent = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
+      struct btrfs_ioctl_search_args search = {};
+      search.key.tree_id = tree;
+      search.key.min_objectid = search.key.max_objectid = object;
+      search.key.min_type = search.key.max_type = type;
+      search.key.min_offset = first;
+      search.key.max_offset = last;
+      search.key.max_transid = UINT64_MAX;
+      search.key.nr_items = 1;
+      return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) == 0 && !search.key.nr_items;
+    };
+    // Subvolume deletion is asynchronous. A cleanly absent qgroup or a
+    // zero charge is acceptable. Never turn an ioctl error into a release.
+    for (int attempt = 0; attempt < 100; ++attempt)
+    {
+      uint64_t used = 0;
+      if (syncfs(pool) || !dataUsed(pool, used)) return false;
+      struct btrfs_qgroup_info_item charge = {};
+      if (used == baseline && absent(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX) &&
+          (absent(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed) ||
+           (!ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) && !charge.rfer && !charge.excl)))
+        return image(pool, live, false) == (abortStart ? previous : candidate);
+      usleep(50000);
+    }
+    return false;
+  }
+};
+
+static bool imageSwapTests(int pool, TestSuite& suite)
+{
+  using Swap = BtrfsImageSwap;
+  uint64_t live = Swap::image(pool, Swap::live, true), baseline = 0;
+  if (!live || !Swap::dataUsed(pool, baseline)) return false;
+  for (bool abortStart : {false, true})
+  {
+    uint64_t candidate = Swap::image(pool, Swap::staged, true), overlap = 0;
+    if (!candidate || candidate == live || !Swap::dataUsed(pool, overlap) || overlap != baseline + Swap::payload)
+      return false;
+    Swap swap {pool, abortStart, live, candidate};
+    const auto result = prodigyCompleteContainerInPlaceUpdate(swap);
+    const bool passed = result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
+                                              : ContainerInPlaceUpdateResult::applied) &&
+                        swap.acknowledged && swap.released(baseline);
+    suite.expect(passed, abortStart ? "aborted swap restores the original tree and releases the failed candidate"
+                                    : "applied swap retains the new tree and releases the predecessor");
+    if (!passed) return false;
+    if (!abortStart) live = candidate;
+  }
+  return true;
+}
+
 static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
 {
   const std::filesystem::path parent(fixture);
   const bool ready = testSimpleQuotaBoot(suite, parent);
   suite.expect(ready, "repeat Neuron boot retains simple quotas");
   if (!ready) return;
+  {
+    ProdigyBundleArtifactFD pool;
+    pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const bool reclaimed = pool >= 0 && imageSwapTests(pool, suite);
+    suite.expect(reclaimed, "image fixture waits for physical reclamation before reuse");
+    if (!reclaimed) return;
+  }
   const String artifact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   for (uint8_t phase = 0; phase != 4; ++phase) {
     auto root = parent / ("phase-" + std::to_string(phase));
@@ -220,6 +366,20 @@ static void receivedImageTests(TestSuite& suite)
                prodigyArtifactScratchBytes(grant, true) == 1984 * mib &&
                prodigyArtifactScratchBytes(1024 * mib, true) == 1024 * mib,
                "equal local predecessor shares the fixed workspace with its temporary replacement");
+  // Recheck after copying into the final pool. Charge all unused live
+  // grants including the rollback root, credit only actual candidate bytes.
+  for (const uint64_t next : {grant, uint64_t(1024 * mib)})
+  {
+    const uint64_t committed = 8192 * mib, unused = committed - next / 2;
+    for (const uint64_t written : {uint64_t(0), next / 2, next})
+    {
+      const uint64_t needed = room + unused - written;
+      suite.expect(prodigyArtifactReceiveFits(raw, needed, committed, unused, next, true, written) &&
+                   !prodigyArtifactReceiveFits(raw, needed - 1, committed, unused, next, true, written) &&
+                   !prodigyArtifactReceiveFits(raw, raw, committed, unused, next, true, next + 1),
+                   "full commitment protects rollback and every unused grant at publish");
+    }
+  }
   suite.expect(prodigyArtifactBackingBytes(room, 16384) == 2047 * mib &&
                prodigyArtifactBackingBytes(prodigyArtifactScratchBytes(grant, true), 16384) == 1983 * mib &&
                prodigyArtifactBackingBytes(prodigyArtifactScratchBytes(1024 * mib, true), 16384) == 1023 * mib,
