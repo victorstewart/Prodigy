@@ -32,6 +32,7 @@ class ProdigyBudgetNotificationAuthorization final
     return std::chrono::duration_cast<Seconds>(std::chrono::system_clock::now().time_since_epoch());
   }
 
+public:
   static bool validID(std::string_view value)
   {
     if (value.size() != 10) return false;
@@ -40,6 +41,7 @@ class ProdigyBudgetNotificationAuthorization final
     return true;
   }
 
+private:
   // Only bounded JSON generated below and the 64-byte JOSE signature enter here.
   static std::string base64URL(std::string_view data)
   {
@@ -74,6 +76,12 @@ class ProdigyBudgetNotificationAuthorization final
         BN_bn2binpad(ECDSA_SIG_get0_s(signature.get()), raw + 32, 32) != 32)
       return {};
     return base64URL({reinterpret_cast<const char *>(raw), sizeof(raw)});
+  }
+
+  bool refreshDue(Seconds now, Clock::time_point tick) const
+  {
+    constexpr auto renewal = std::chrono::minutes(45);
+    return bearer.empty() || (now - issued >= renewal && tick - prepared >= renewal);
   }
 
   bool usable(Seconds now, Clock::time_point tick) const
@@ -113,6 +121,8 @@ public:
   ProdigyBudgetNotificationAuthorization(const ProdigyBudgetNotificationAuthorization&) = delete;
   ProdigyBudgetNotificationAuthorization& operator=(const ProdigyBudgetNotificationAuthorization&) = delete;
 
+  bool refreshDue() const { return refreshDue(utc(), Clock::now()); }
+
   // Call periodically. Use both clocks so a wall-clock step cannot force a
   // premature token change or keep an old credential available indefinitely.
   bool refresh()
@@ -121,8 +131,7 @@ public:
     const auto now = utc();
     const auto tick = Clock::now();
     if (now.count() <= 0 || now < issued || tick < prepared) return false;
-    constexpr auto renewal = std::chrono::minutes(45);
-    if (!bearer.empty() && (now - issued < renewal || tick - prepared < renewal))
+    if (!refreshDue(now, tick))
       return usable(now, tick);
 
     const auto claims = base64URL(R"({"iss":")" + issuer + R"(","iat":)" + std::to_string(now.count()) + "}");

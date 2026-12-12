@@ -37,7 +37,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <networking/reconnector.h>
 
 #include <prodigy/bootstrap.config.h>
-#include <prodigy/brain/budget.alerts.h>
+#include <prodigy/brain/budget.providers.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/bundle.upgrade.h>
 #include <prodigy/upgrade.rollout.receipts.h>
@@ -22099,6 +22099,7 @@ public:
     flushCommittedAuthorityReplies();
     reconcileMothershipManagementEndpoint();
     flushLateLaunchHealthGraceProgress();
+    prepareBudgetProviders();
     driveBudgetAlerts();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
@@ -32262,6 +32263,7 @@ public:
   BrainBudgetAlerts budgetAlerts;
 
 private:
+  BrainBudgetProviders budgetProviders;
   // Only transient notification cursors. Placement owns the actual shortfalls.
   std::map<std::pair<uint64_t, ApplicationLifetime>, uint64_t> budgetAlertRevisions;
   uint64_t budgetAlertEpoch = 0;
@@ -32270,9 +32272,46 @@ private:
 public:
   void cancelBudgetAlerts()
   {
+    budgetAlerts.provider = {};
+    budgetProviders.clear();
     budgetAlerts.cancel();
     budgetAlertRevisions.clear();
     budgetAlertEpoch = 0;
+  }
+
+  // Trusted provisioning owner only. A nonzero return is an admitted identity,
+  // not proof of signing readiness. Re-provision after an authority change.
+  uint64_t provisionBudgetProvider(uint64_t epoch, const String& topic, BudgetNotificationEnvironment environment,
+                                   std::string_view teamID, std::string_view keyID, std::shared_ptr<EVP_PKEY> handle)
+  {
+    if (!epoch || epoch != containerLaunchAuthorityEpoch() || !budgetAlerts.http) return 0;
+    if (budgetAlertEpoch != epoch) driveBudgetAlerts();
+    const uint64_t generation = budgetProviders.provision(topic, environment, teamID, keyID, std::move(handle));
+    if (!generation) return 0;
+    budgetAlerts.invalidate(environment, topic);
+    budgetAlerts.provider = budgetProviders.provider();
+    prepareBudgetProviders();
+    return generation;
+  }
+
+  bool invalidateBudgetProvider(uint64_t epoch, const String& topic,
+                                BudgetNotificationEnvironment environment, uint64_t generation)
+  {
+    if (!epoch || epoch != containerLaunchAuthorityEpoch() || epoch != budgetAlertEpoch ||
+        !budgetProviders.invalidate(topic, environment, generation)) return false;
+    budgetAlerts.invalidate(environment, topic);
+    if (budgetProviders.empty()) budgetAlerts.provider = {};
+    return true;
+  }
+
+  void prepareBudgetProviders()
+  {
+    if (budgetProviders.empty() || !budgetAlertEpoch || budgetAlertEpoch != containerLaunchAuthorityEpoch() ||
+        !ensureArtifactIO()) return;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    budgetProviders.prepare(*artifactIO, [this, lifetime, epoch = budgetAlertEpoch] {
+      if (!lifetime.expired() && epoch == budgetAlertEpoch) driveBudgetAlerts();
+    });
   }
 
   void machineCapacityDemandChanged(uint64_t deploymentID, ApplicationLifetime lifetime, uint64_t epoch) override

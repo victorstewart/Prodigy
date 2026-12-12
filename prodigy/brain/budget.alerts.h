@@ -61,6 +61,13 @@ public:
 
   void cancel() { recipients.clear(); }
 
+  void invalidate(BudgetNotificationEnvironment environment, const String& topic)
+  {
+    std::erase_if(recipients, [&](const auto& recipient) {
+      return recipient->destination.environment == environment && recipient->destination.topic == topic;
+    });
+  }
+
   void reconcile(const Vector<BudgetNotificationDestination>& registered,
                  uint64_t latestDemand, bool durable)
   {
