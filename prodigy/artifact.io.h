@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <fcntl.h>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,9 +35,20 @@ public:
 
   // A Ring-side turn, never a worker job or permission to spend bytes.
   // Each holder must still verify retirement and capacity on disk.
-  struct ImageTurn {
-    std::function<void()> done;
-    ~ImageTurn() { if (done) done(); }
+  class ImageTurn {
+    int wake;
+  public:
+    explicit ImageTurn(int fd) : wake(fd) {}
+    ImageTurn(const ImageTurn&) = delete;
+    ImageTurn& operator=(const ImageTurn&) = delete;
+    ~ImageTurn()
+    {
+      // A last reference can die outside Ring. Only wake the original
+      // eventfd, never call its owner or a subsequently reused descriptor.
+      uint64_t one = 1;
+      while (::write(wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
+      ::close(wake);
+    }
   };
   using ImageLease = std::shared_ptr<ImageTurn>;
 
@@ -94,10 +106,7 @@ private:
 
   void notifyImageWaiters()
   {
-    if (stopping)
-    {
-      if (auto lease = updatingImage.lock()) lease->done = {};
-    }
+    if (stopping) updatingImage.reset();
     if (notifyingImages) return;
     notifyingImages = true;
     while (!imageWaiters.empty() && (stopping || updatingImage.expired()))
@@ -107,9 +116,12 @@ private:
       ImageLease turn;
       if (!stopping)
       {
-        turn = std::make_shared<ImageTurn>();
-        turn->done = [this] { notifyImageWaiters(); };
-        updatingImage = turn;
+        const int fd = ::fcntl(wakeFD, F_DUPFD_CLOEXEC, 3);
+        if (fd >= 0)
+        {
+          turn = std::make_shared<ImageTurn>(fd);
+          updatingImage = turn;
+        }
       }
       resume(std::move(turn));
     }
@@ -472,6 +484,7 @@ public:
     }
     notifyAdmissionWaiters();
     notifySlotWaiters();
+    notifyImageWaiters();
     armWakePoll();
   }
 

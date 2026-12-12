@@ -392,17 +392,29 @@ static void testLocalBrainMutationWriter(TestSuite& suite)
     {
       ProdigyArtifactIO::ImageLease first, second;
       bool canceled = false;
+      const auto owner = std::this_thread::get_id();
+      bool resumedOnRing = false;
       io->whenImageTurnAvailable([&](auto lease) { first = std::move(lease); });
-      io->whenImageTurnAvailable([&](auto lease) { second = std::move(lease); });
+      io->whenImageTurnAvailable([&](auto lease) {
+        resumedOnRing = std::this_thread::get_id() == owner;
+        second = std::move(lease);
+        Ring::exit = true;
+      });
       io->whenImageTurnAvailable([&](auto lease) { canceled = !lease; });
       suite.expect(first && !second && !canceled && io->admissionState(0).retainedJobs == 0,
                    "image_turn_waits_without_occupying_worker");
-      first.reset();
-      suite.expect(second && !canceled, "image_turn_hands_off_once_in_order");
+      const bool admitted = io->submit(0,
+          [last = std::move(first)]() mutable { last.reset(); },
+          [] {}, [](std::exception_ptr) { Ring::exit = true; });
+      ring.armDeadline(1000);
+      Ring::start();
+      suite.expect(admitted && !ring.timedOut && resumedOnRing && second && !canceled,
+                   "image_turn_worker_final_release_hands_off_once_in_order_on_ring");
       io->stop();
       suite.expect(canceled, "image_turn_cancels_queued_requests_on_shutdown");
       io.reset();
       second.reset();
+      ring.drainStoppedIO();
     }
   }
 
