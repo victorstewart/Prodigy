@@ -199,6 +199,18 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
     advance();
     if (!suite.require(deployment.containers.size() == 7 && brain.containers.contains(replacement) &&
                        !frames(3, NeuronTopic::spinContainer) && charged(2 - step), "sequential_move_one_indexed_slot")) return;
+    const auto app = deployment.plan.config.applicationID;
+    const bool cold = app == MeshRegistry::Cold::applicationID;
+    const auto client = MeshServices::constrainPrefixToGroup(cold ? MeshRegistry::Cold::clients : MeshRegistry::Hot::clients, step);
+    const auto seed = MeshServices::constrainPrefixToGroup(cold ? MeshRegistry::Cold::seeding : MeshRegistry::Hot::seeding, step);
+    auto *staged = brain.containers.at(replacement);
+    suite.expect((cold || app == MeshRegistry::Hot::applicationID) &&
+                     restored.runtimeState.statefulServingAuthorities.front().applicationID == app &&
+                     staged->applicationID == app && staged->deploymentID == id && staged->shardGroup == step &&
+                     staged->subscriptions.contains(seed) && brain.containers.contains(uuid) &&
+                     staged->subscribedTo.hasEntryFor(seed, brain.containers.at(uuid)) &&
+                     staged->advertisements.contains(client) && staged->advertisements.at(client).startAt == ContainerState::none,
+                 cold ? "sequential_move_cold_seed_and_held_client" : "sequential_move_hot_seed_and_held_client");
     brain.finishRuntimePersistence(true);
     advance();
     brain.finishRuntimePersistence(true);
