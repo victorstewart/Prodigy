@@ -10361,12 +10361,17 @@ public:
   void feedLowQueueWait(void) { bucket = 2; }      // 3us: below the downscale threshold
   void feedNeutralQueueWait(void) { bucket = 10; } // ~1ms: between the thresholds
 
+  void evaluateAt(int64_t clockMs)
+  {
+    deployment.statelessAutoscaleClockOverrideMs = clockMs;
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, clockMs);
+  }
+
   void tick(int64_t clockMs = 0)
   {
     // One clock for evaluation, measurements and promotion. The 60s sample
     // window expires between eligible ticks, even when pressure holds.
     if (clockMs == 0) clockMs = deployment.statelessAutoscaleClockOverrideMs + intervalMs;
-    deployment.statelessAutoscaleClockOverrideMs = clockMs;
     brain.metrics.clear();
     String metricName = {};
     metricName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
@@ -10379,7 +10384,7 @@ public:
     }
     brain.metrics.record(deployment.plan.config.deploymentID(), reporter,
                          ProdigyMetrics::metricKeyForName(metricName), clockMs, 100.0);
-    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, clockMs);
+    evaluateAt(clockMs);
   }
 
   // Neuron reports each launched instance runtime-ready and healthy.
@@ -10641,12 +10646,15 @@ static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
 {
   ProdigyMasterAuthorityRuntimeState decoded = {};
   uint64_t deploymentID = 0;
+  const auto down = StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::downscale, ApplicationLifetime::base, 100.);
+  const int64_t holdStart = 10'000 + 2 * StatelessAutoscaleHarness::intervalMs;
   {
     StatelessAutoscaleHarness h(suite, 31'004);
     Machine *durable = h.addMachine(MachineLifetime::owned, 4);
     h.seedHealthy(durable, ApplicationLifetime::base);
     h.deployment.plan.horizontalScalers.push_back(
         StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::upscale, ApplicationLifetime::base, 5000.));
+    h.deployment.plan.horizontalScalers.push_back(down);
     deploymentID = h.deployment.plan.config.deploymentID();
 
     h.feedHighQueueWait();
@@ -10663,6 +10671,9 @@ static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
                      h.brain.statelessAutoscaleChanges >= 2,
                  "stateless_failover_source_records_replicated_state");
 
+    h.feedLowQueueWait();
+    h.tick(holdStart);
+    suite.expect(h.deployment.statelessDownscaleSinceMs == holdStart, "stateless_failover_source_starts_hold");
     ProdigyMasterAuthorityRuntimeState authority = {};
     authority.generation = 7;
     authority.statelessAutoscaleStates = states;
@@ -10682,6 +10693,7 @@ static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
   for (uint32_t index = 0; index < 3; ++index) promoted.seedHealthy(durable, ApplicationLifetime::base);
   promoted.deployment.plan.horizontalScalers.push_back(
       StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::upscale, ApplicationLifetime::base, 5000.));
+  promoted.deployment.plan.horizontalScalers.push_back(down);
   suite.expect(promoted.ready && promoted.deployment.plan.config.deploymentID() == deploymentID,
                "stateless_failover_promoted_fixture_ready");
 
@@ -10691,8 +10703,14 @@ static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
                "stateless_failover_recovery_restores_autoscaled_base");
 
   promoted.deployment.state = DeploymentState::running;
+  const int64_t takeover = holdStart + 30'000;
+  promoted.deployment.recoverScalerEvaluationTime(takeover);
   promoted.feedNeutralQueueWait();
-  promoted.tick(10'000 + 2 * promoted.intervalMs);
+  promoted.tick(takeover + promoted.intervalMs - 1);
+  suite.expect(promoted.deployment.statelessDownscaleSinceMs == holdStart && promoted.deployment.nTargetBase == 3,
+               "stateless_failover_unevaluated_tick_preserves_hold");
+  promoted.tick(takeover + promoted.intervalMs);
+  suite.expect(promoted.deployment.statelessDownscaleSinceMs == 0, "stateless_failover_neutral_evaluation_ends_hold");
   suite.expect(promoted.deployment.containers.size() == 3 && promoted.draining() == nullptr &&
                    promoted.deployment.nTargetBase == 3,
                "stateless_failover_keeps_grown_instances");
@@ -10759,11 +10777,30 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
   h.acknowledgeKills();
   suite.expect(h.deployment.nTargetSurge == 0 && h.deployment.nTargetBase == 2 && h.deployment.containers.size() == 2,
                "stateless_demotion_drains_surge_first");
-  for (int64_t period = 31; period < 40; ++period) tick(period);
+  for (int64_t period = 31; period < 38; ++period) tick(period);
+  h.evaluateAt(t0 + 38 * h.intervalMs); // Previous sample is outside the lookback.
+  suite.expect(h.deployment.statelessDownscaleSinceMs == 0, "stateless_demotion_missing_sample_ends_hold");
+  tick(39);
   h.feedNeutralQueueWait();
   tick(40); // the signal breaks: the hold restarts
+  suite.expect(h.deployment.statelessDownscaleSinceMs == 0, "stateless_demotion_neutral_sample_ends_hold");
   h.feedLowQueueWait();
-  for (int64_t period = 41; period < 65; ++period) tick(period);
+  h.brain.brainConfig.autoscaleIntervalSeconds = 30;
+  const int64_t shortTick = int64_t(h.brain.brainConfig.autoscaleIntervalSeconds) * 1000;
+  const int64_t holdStart = t0 + 41 * h.intervalMs;
+  unsigned evaluated = 0, skipped = 0;
+  bool continuous = true;
+  for (int64_t at = holdStart; at < t0 + 65 * h.intervalMs; at += shortTick)
+  {
+    h.tick(at);
+    const auto reads = ProdigyDeploymentTargetTestAccess::lastScalerStates(h.deployment).size();
+    evaluated += reads == 2;
+    skipped += reads == 0;
+    continuous &= h.deployment.statelessDownscaleSinceMs == holdStart && h.deployment.nTargetBase == 2 &&
+                  h.deployment.nTargetSurge == 0 && h.draining() == nullptr;
+  }
+  suite.expect(evaluated == 24 && skipped == 72, "stateless_demotion_honors_rule_interval_on_short_ticks");
+  suite.expect(continuous, "stateless_demotion_skipped_ticks_preserve_hold_and_targets");
   suite.expect(h.deployment.nTargetBase == 2 && h.deployment.containers.size() == 2 && h.draining() == nullptr,
                "stateless_demotion_waits_for_an_unbroken_window");
   tick(65);
@@ -10771,6 +10808,9 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
                    h.deployment.containers.size() == 2 && h.draining() == nullptr &&
                    h.queuedTopic(NeuronTopic::changeContainerLifetime) == 1,
                "stateless_demotion_relabels_base_above_floor_to_surge");
+  h.tick(t0 + 65 * h.intervalMs + shortTick);
+  suite.expect(h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 1 && h.draining() == nullptr,
+               "stateless_demotion_does_not_reuse_low_sample_to_drain_early");
   tick(66);
   suite.expect(h.acknowledgeKills() == 1 && h.deployment.nTargetBase == 1 && h.deployment.nTargetSurge == 0 &&
                    h.deployment.containers.size() == 1,

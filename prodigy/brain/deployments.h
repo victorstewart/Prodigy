@@ -7160,14 +7160,21 @@ private:
     if (plan.isStateful && thisBrain->memberRelocation(plan.config.deploymentID())) co_return;
 
     auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
-        Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> void {
+        Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> bool {
+      bool hasDownscale = false;
+      bool allDownscalersCooling = true;
       while (lastEvaluationsMs.size() < scalers.size()) lastEvaluationsMs.emplace_back(0);
       for (uint32_t i = 0; i < scalers.size(); i++)
       {
         const Scaler& scaler = scalers[i];
         const int64_t intervalMs = int64_t(scaler.minEvaluationIntervalSeconds) * 1000;
-        if (intervalMs == 0 || (lastEvaluationsMs[i] > 0 && queryTimeMs - lastEvaluationsMs[i] < intervalMs))
-          continue;
+        const bool cooling = lastEvaluationsMs[i] > 0 && queryTimeMs - lastEvaluationsMs[i] < intervalMs;
+        if (scaler.direction == Scaler::Direction::downscale)
+        {
+          hasDownscale = true;
+          allDownscalersCooling &= cooling && queryTimeMs >= lastEvaluationsMs[i];
+        }
+        if (intervalMs == 0 || cooling) continue;
 
         double value = 0;
         bool hasValue = evaluateScaler(static_cast<const Scaler&>(scaler), effectiveResizeMs, value);
@@ -7200,6 +7207,7 @@ private:
           consumer(scaler, false);
         }
       }
+      return hasDownscale && allDownscalersCooling;
     };
 
     if (!verticalResizeUnobservedMembers.empty())
@@ -7228,7 +7236,8 @@ private:
       bool surgeUp = false;
       bool surgeDown = false;
 
-      reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs, 0, [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
+      const bool downscaleCooling = reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs, 0,
+          [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
         if (scaleUp)
         {
           if (combinesStatefulScalers)
@@ -7294,7 +7303,7 @@ private:
       {
         // Stateless scaling owns its own targets, promotion clocks and the
         // reconciliation of live instances toward them.
-        applyStatelessAutoscaleDecision(baseUp, baseDown, surgeUp, surgeDown);
+        applyStatelessAutoscaleDecision(baseUp, baseDown, surgeUp, surgeDown, downscaleCooling);
         return;
       }
 
@@ -7931,7 +7940,7 @@ public:
     return (statelessSurgePromotionWindowMs > 0) ? statelessSurgePromotionWindowMs : statelessSurgePromotionDefaultWindowMs;
   }
 
-  void applyStatelessAutoscaleDecision(bool baseUp, bool baseDown, bool surgeUp, bool surgeDown)
+  void applyStatelessAutoscaleDecision(bool baseUp, bool baseDown, bool surgeUp, bool surgeDown, bool downscaleCooling)
   {
     const int64_t nowMs = statelessAutoscaleNowMs();
     const uint32_t beforeBase = nTargetBase;
@@ -7963,7 +7972,10 @@ public:
 
     // Base never shrinks on one tick's signal: it is demoted to surge only
     // after the downscale signal held for a whole window.
-    advanceStatelessBaseDemotion(nowMs, (baseDown || surgeDown) && baseUp == false && surgeUp == false);
+    // A faster deployment timer can fire while every downscale rule waits.
+    // Neither break the hold nor act on the previous low sample again.
+    if (!downscaleCooling || baseUp || surgeUp)
+      advanceStatelessBaseDemotion(nowMs, (baseDown || surgeDown) && !baseUp && !surgeUp);
     advanceStatelessSurgePromotion(nowMs);
 
     autoscaleTrace("autoscale stateless deploymentID=%llu base=%u->%u surge=%u->%u baseUp=%d baseDown=%d surgeUp=%d surgeDown=%d deployed=%u/%u healthy=%u/%u\n",
