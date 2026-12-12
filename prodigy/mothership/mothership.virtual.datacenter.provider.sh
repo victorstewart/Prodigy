@@ -3079,7 +3079,9 @@ replicated_image()
    then
       mkfs.btrfs -K -f "$image" >/dev/null
    else
-      mkfs.ext4 -q -F -E nodiscard "$image"
+      # Finish inode table zeroing before checking backing. Deferred loop
+      # zeroes can punch holes in the reserved outer image after mount.
+      mkfs.ext4 -q -F -E nodiscard,lazy_itable_init=0 "$image"
    fi
    python3 - "$image" "$bytes" "${replicated_images[$image]}" <<'PY'
 import fcntl, os, stat, struct, sys
