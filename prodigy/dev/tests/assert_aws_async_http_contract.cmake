@@ -74,15 +74,16 @@ foreach(REQUIRED IN ITEMS
       "ClientToken"
       "prodigy_launch_token"
       "compensateRunInstances"
-      "configureProvisioningOperationID"
+      "operationIDText.assignItoa(call.operationID)"
+      "instructionIndexText.assignItoa(call.instructionIndex)"
       "awsBootstrapLaunchTemplateDescription"
       "AvailabilityZone"
       "awsSelectBootstrapSubnet"
       "awsParseRFC3339Ms(timestamp, timestampMs)"
       "String desiredData"
       "pendingAutonomousProvisioningOperations"
-      "configureProvisioningOperationID(provisioningOperationID)"
-      "provisioningOperationSettled")
+      "BrainIaaSProvisioningCall call{brainConfig.clusterUUID, provisioningOperationID, 0}"
+      "masterAuthorityEpoch != requestEpoch || !call.settled()")
    string(FIND "${AWS}${ROUTE53}${PRICING}${BRAIN}${TYPES}" "${REQUIRED}" FOUND)
    if(FOUND EQUAL -1)
       message(FATAL_ERROR "AWS provider integration contract missing: ${REQUIRED}")

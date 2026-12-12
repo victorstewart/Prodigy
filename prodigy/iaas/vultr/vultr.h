@@ -1102,11 +1102,7 @@ private:
   String bootstrapSSHPrivateKeyPath;
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
-  String provisioningClusterUUIDTagValue;
   String recoveryExpectedSeedID;
-  uint64_t provisioningOperationID = 0;
-  uint32_t provisioningInstructionIndex = 0;
-  BrainIaaSMachineProvisioningProgressReporter provisioningProgress;
   // Helpers
   static uint128_t hash_uuid(std::string_view s)
   {
@@ -1698,7 +1694,7 @@ private:
     co_return false;
   }
 
-  ProdigyHostTask<bool> ensureManagedMachineVPC(CoroutineStack *coro,
+  ProdigyHostTask<bool> ensureManagedMachineVPC(CoroutineStack *coro, const String& provisioningClusterUUIDTagValue,
                                                 const String& region,
                                                 String& vpcID,
                                                 String& error)
@@ -1994,7 +1990,7 @@ private:
     co_return true;
   }
 
-  ProdigyHostTask<bool> waitForMachine(CoroutineStack *coro,
+  ProdigyHostTask<bool> waitForMachine(CoroutineStack *coro, BrainIaaSMachineProvisioningProgressReporter& provisioningProgress,
                                       const String& id,
                                       const String& schema,
                                       const String& providerMachineType,
@@ -2523,35 +2519,6 @@ public:
     }
   }
 
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    provisioningProgress.configureSink(sink);
-  }
-
-  void configureProvisioningClusterUUID(uint128_t clusterUUID) override
-  {
-    provisioningClusterUUIDTagValue.clear();
-    if (clusterUUID != 0)
-    {
-      provisioningClusterUUIDTagValue.assignItoh(clusterUUID);
-    }
-  }
-
-  void configureProvisioningOperationID(uint64_t operationID) override
-  {
-    provisioningOperationID = operationID;
-  }
-
-  void configureProvisioningInstructionIndex(uint32_t instructionIndex) override
-  {
-    provisioningInstructionIndex = instructionIndex;
-  }
-
-  bool provisioningOperationSettled(void) override
-  {
-    return provisioningOperationID == 0;
-  }
-
   bool supportsDurableProvisioningRetryIdentity(void) const override
   {
     return true;
@@ -2598,14 +2565,14 @@ public:
     (void)vultrInferPlanCpuCapability(config.providerMachineType, planType, cpuVendor, capability, &error);
   }
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
-    spinMachines(coro, lifetime, config, count, false, newMachines, error);
-  }
-
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bool isBrain, bytell_hash_set<Machine *>& newMachines, String& error) override
-  {
-    provisioningProgress.reset();
+    const String expectedSeedID = recoveryExpectedSeedID;
+    String provisioningClusterUUIDTagValue;
+    if (call.clusterUUID) provisioningClusterUUIDTagValue.assignItoh(call.clusterUUID);
+    auto& provisioningProgress = call.progress;
     if (lifetime == MachineLifetime::owned)
     {
       error.assign("vultr auto provisioning does not support MachineLifetime::owned"_ctv);
@@ -2622,7 +2589,7 @@ public:
       error.assign("vultr provisioning cluster UUID required"_ctv);
       co_return;
     }
-    if (provisioningOperationID == 0)
+    if (call.operationID == 0)
     {
       error.assign("vultr durable provisioning operation ID required"_ctv);
       co_return;
@@ -2636,17 +2603,17 @@ public:
       co_return;
     }
 
-    if (!recoveryExpectedSeedID.empty())
+    if (!expectedSeedID.empty())
     {
       if (count != 1 || config.slug.empty())
       { error.assign("vultr recovery requires exactly one named seed"_ctv); co_return; }
       String label = {}, hostname = {}, recovered = {}, lookupFailure = {};
       uint32_t matches = 0;
-      if (!vultrBuildProvisioningMachineIdentity(provisioningClusterUUIDTagValue, provisioningOperationID,
-              provisioningInstructionIndex, config.slug, config.kind, isBrain, 0, label, hostname) ||
+      if (!vultrBuildProvisioningMachineIdentity(provisioningClusterUUIDTagValue, call.operationID,
+              call.instructionIndex, config.slug, config.kind, isBrain, 0, label, hostname) ||
           !co_await findMachineIDByLabelAcrossInventory(coro, config.kind, label, recovered, matches, lookupFailure))
       { error = std::move(lookupFailure); if (error.empty()) error.assign("vultr recovery identity lookup failed"_ctv); co_return; }
-      if (!vultrRecoverySeedIdentityMatches(recoveryExpectedSeedID, matches, recovered))
+      if (!vultrRecoverySeedIdentityMatches(expectedSeedID, matches, recovered))
       { error.assign("vultr recovery seed identity missing or mismatched"_ctv); co_return; }
     }
     String url = {};
@@ -2654,7 +2621,7 @@ public:
     String managedVPCID = {};
     if (vultrMachineKindUsesManagedVPC(config.kind))
     {
-      if (co_await ensureManagedMachineVPC(coro, region, managedVPCID, error) == false)
+      if (co_await ensureManagedMachineVPC(coro, provisioningClusterUUIDTagValue, region, managedVPCID, error) == false)
       {
         co_return;
       }
@@ -2694,7 +2661,7 @@ public:
       bool managedVPCRequestedAtCreate = false;
     };
 
-    if (!recoveryExpectedSeedID.empty() && count != 1)
+    if (!expectedSeedID.empty() && count != 1)
     {
       error.assign("vultr recovery requires exactly one seed"_ctv);
       co_return;
@@ -2709,8 +2676,8 @@ public:
       PendingCreateSubmission& submission = submissions.emplace_back();
       if (vultrBuildProvisioningMachineIdentity(
               provisioningClusterUUIDTagValue,
-              provisioningOperationID,
-              provisioningInstructionIndex,
+              call.operationID,
+              call.instructionIndex,
               config.slug,
               config.kind,
               isBrain,
@@ -2739,7 +2706,7 @@ public:
         prodigyAppendEscapedJSONStringLiteral(body, clusterTag);
       }
       String operationTag = {};
-      operationTag.snprintf<"prodigy-operation-{itoh}"_ctv>(provisioningOperationID);
+      operationTag.snprintf<"prodigy-operation-{itoh}"_ctv>(call.operationID);
       body.append(","_ctv);
       prodigyAppendEscapedJSONStringLiteral(body, operationTag);
       body.append("]"_ctv);
@@ -2782,7 +2749,7 @@ public:
         error = std::move(inventoryFailure);
         co_return;
       }
-      if (!vultrRecoverySeedIdentityMatches(recoveryExpectedSeedID, labelMatches, submission.recoveredID))
+      if (!vultrRecoverySeedIdentityMatches(expectedSeedID, labelMatches, submission.recoveredID))
       {
         error.assign("vultr recovery seed identity missing or mismatched"_ctv);
         co_return;
@@ -2891,7 +2858,7 @@ public:
       for (PendingMachineProvisioning& pending : pendingMachines)
       {
         Machine *machine = nullptr;
-        if (co_await waitForMachine(coro,
+        if (co_await waitForMachine(coro, provisioningProgress,
                                     pending.createdID,
                                     config.slug,
                                     config.providerMachineType,
@@ -2918,7 +2885,7 @@ public:
         delete machine;
       }
       readyMachines.clear();
-      if (!recoveryExpectedSeedID.empty()) co_return;
+      if (!expectedSeedID.empty()) co_return;
       Vector<String> labels;
       for (const PendingMachineProvisioning& pending : pendingMachines)
       {
@@ -2941,7 +2908,7 @@ public:
     {
       newMachines.insert(machine);
     }
-    provisioningOperationID = 0;
+    call.settle();
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override

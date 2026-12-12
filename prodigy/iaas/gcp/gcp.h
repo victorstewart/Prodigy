@@ -172,12 +172,10 @@ private:
   String bootstrapSSHPrivateKeyPath;
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
-  BrainIaaSMachineProvisioningProgressReporter provisioningProgress;
   String projectId;
   String zone;
   String region;
   String token;
-  String provisioningClusterUUIDTagValue;
   int64_t tokenExpiryMs {0};
   int64_t tokenResolvedAtMs {0};
   String lastAuthFailure;
@@ -1196,20 +1194,6 @@ public:
     clearCachedProviderAccessToken();
   }
 
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    provisioningProgress.configureSink(sink);
-  }
-
-  void configureProvisioningClusterUUID(uint128_t clusterUUID) override
-  {
-    provisioningClusterUUIDTagValue.clear();
-    if (clusterUUID != 0)
-    {
-      provisioningClusterUUIDTagValue.assignItoh(clusterUUID);
-    }
-  }
-
   bool supportsIncrementalProvisioningCallbacks() const override
   {
     return true;
@@ -2171,14 +2155,13 @@ public:
     }
   }
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
-    spinMachines(coro, lifetime, config, count, false, newMachines, error);
-  }
-
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bool isBrain, bytell_hash_set<Machine *>& newMachines, String& error) override
-  {
-    provisioningProgress.reset();
+    String provisioningClusterUUIDTagValue;
+    if (call.clusterUUID) provisioningClusterUUIDTagValue.assignItoh(call.clusterUUID);
+    auto& provisioningProgress = call.progress;
     error.clear();
     if (coro == nullptr)
     {
@@ -2409,6 +2392,7 @@ public:
       newMachines.insert(machine.release());
     }
     provisioningProgress.emitNow();
+    call.settle();
   }
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {

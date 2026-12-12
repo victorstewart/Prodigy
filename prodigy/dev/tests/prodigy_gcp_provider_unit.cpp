@@ -715,12 +715,8 @@ int main(void)
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
 
-    brain.spinMachines(&stack,
-                       MachineLifetime::reserved,
-                       config,
-                       1,
-                       machines,
-                       failure);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    brain.spinMachinesForCall(call, &stack, MachineLifetime::reserved, config, 1, false, machines, failure);
     suite.expect(stack.hasSuspendedCoroutines() && brain.hasActiveControlOperations() &&
                      machines.empty() && client.requests.size() == 1,
                  "gcp_provisioning_provider_suspends_with_active_lifetime_guard");

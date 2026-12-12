@@ -8588,12 +8588,10 @@ public:
                                         persistedOperation->request.bootstrapSshKeyPackage,
                                         persistedOperation->request.bootstrapSshHostKeyPackage,
                                         persistedOperation->request.bootstrapSshPrivateKeyPath);
-      iaas->configureProvisioningClusterUUID(brainConfig.clusterUUID);
-      iaas->configureProvisioningOperationID(operationID);
-      iaas->configureProvisioningInstructionIndex(instructionIndex);
+      BrainIaaSProvisioningCall call{brainConfig.clusterUUID, operationID, instructionIndex};
       const uint32_t suspendIndex = coro->nextSuspendIndex();
-      iaas->spinMachines(coro, instruction.lifetime, configIt->second, instruction.count,
-                         instruction.isBrain, createdSnapshots, providerFailure);
+      iaas->spinMachinesForCall(call, coro, instruction.lifetime, configIt->second, instruction.count,
+                                instruction.isBrain, createdSnapshots, providerFailure);
       if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
       // A provider callback resumes this continuation from inside co_consume().
       // Defer destruction until that active consumer has returned; deleting the
@@ -30503,12 +30501,10 @@ public:
       String error;
 
       uint32_t suspendIndex = coro->nextSuspendIndex();
-      const uint64_t machineCountBeforeProvisioning = machines.size();
-
-      iaas->configureProvisioningClusterUUID(brainConfig.clusterUUID);
-      iaas->configureProvisioningOperationID(provisioningOperationID);
-      iaas->configureProvisioningInstructionIndex(0);
-      iaas->spinMachines(coro, machineLifetime, *machineConfig, nMoreMachines, machines, error);
+      const MachineConfig selectedConfig = *machineConfig;
+      bytell_hash_set<Machine *> supplied;
+      BrainIaaSProvisioningCall call{brainConfig.clusterUUID, provisioningOperationID, 0};
+      iaas->spinMachinesForCall(call, coro, machineLifetime, selectedConfig, nMoreMachines, false, supplied, error);
 
       if (suspendIndex < coro->nextSuspendIndex())
       {
@@ -30517,12 +30513,16 @@ public:
 
       coro->retire();
 
-      if (iaas->provisioningOperationSettled() == false)
+      if (lifetimeToken.expired() || masterAuthorityEpoch != requestEpoch || !call.settled())
       {
         // An ambiguous launch stays journaled; the next request reconciles it.
+        for (Machine *snapshot : supplied) prodigyDestroyMachineSnapshot(snapshot);
         failUnprovisioned("provisioning-operation-unsettled");
         co_return;
       }
+      // A concurrent spin can change the shared inventory while we wait.
+      // Only this call's own result counts as progress on this ticket.
+      for (Machine *machine : supplied) machines.insert(machine);
       const bool settled = co_await ProdigyHostCompletion<bool>([this, provisioningOperationID](auto completion) {
         settleAutonomousProvisioningOperationAsync(provisioningOperationID, std::move(completion));
       });
@@ -30540,7 +30540,7 @@ public:
         failUnprovisioned("provisioning-operation-settlement-persist-failed");
         co_return;
       }
-      if (machines.size() <= machineCountBeforeProvisioning)
+      if (supplied.empty())
       {
         basics_log("requestMachines failure reason=provider-supplied-no-machines applicationID=%u deploymentID=%llu lifetime=%u requested=%u error=%.*s\n",
                    unsigned(config.applicationID),
@@ -45996,6 +45996,7 @@ public:
       ClusterTopology targetTopology = currentTopology;
       uint32_t addedBrainCount = 0;
       uint64_t pendingAddMachinesOperationID = 0;
+      bool unsettledProvisioning = false;
       Vector<ClusterMachine> machinesToBootstrap;
       Vector<ClusterMachine> startedMachines;
       Vector<ClusterMachine> streamedBootstrapQueuedMachines;
@@ -46657,7 +46658,7 @@ public:
             break;
           }
 
-          const MachineConfig& machineConfig = configIt->second;
+          const MachineConfig machineConfig = configIt->second;
           if (instruction.kind != machineConfig.kind)
           {
             response.failure.snprintf<"created machine kind mismatch for schema '{}'"_ctv>(schemaKey);
@@ -46704,7 +46705,6 @@ public:
           }
 
           iaas->configureBootstrapSSHAccess(request.bootstrapSshUser, request.bootstrapSshKeyPackage, request.bootstrapSshHostKeyPackage, request.bootstrapSshPrivateKeyPath);
-          iaas->configureProvisioningProgressSink(&provisioningProgressSink);
           provisioningProgressSink.configureIncrementalCreatedBootstrap(
               &request,
               &instruction,
@@ -46733,14 +46733,13 @@ public:
                        unsigned(instruction.lifetime));
           PRODIGY_DEBUG_FLUSH();
 
-          iaas->configureProvisioningClusterUUID(brainConfig.clusterUUID);
-          iaas->configureProvisioningOperationID(pendingAddMachinesOperationID);
-          iaas->configureProvisioningInstructionIndex(instructionIndex);
+          BrainIaaSProvisioningCall call{brainConfig.clusterUUID, pendingAddMachinesOperationID,
+                                         instructionIndex, &provisioningProgressSink};
           uint32_t suspendIndex = coro->nextSuspendIndex();
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
           uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
 #endif
-          iaas->spinMachines(coro, instruction.lifetime, machineConfig, instruction.count, instruction.isBrain, createdSnapshots, providerError);
+          iaas->spinMachinesForCall(call, coro, instruction.lifetime, machineConfig, instruction.count, instruction.isBrain, createdSnapshots, providerError);
           if (suspendIndex < coro->nextSuspendIndex())
           {
             co_await coro->suspendAtIndex(suspendIndex);
@@ -46751,7 +46750,7 @@ public:
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
           addMachinesProviderWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
 #endif
-          iaas->configureProvisioningProgressSink(nullptr);
+          call.progress.configureSink(nullptr);
           const bool progressDurable = co_await ProdigyHostCompletion<bool>([&provisioningProgressSink](auto completion) {
             provisioningProgressSink.awaitPersistence(std::move(completion));
           });
@@ -46764,6 +46763,13 @@ public:
             response.failure.assign("failed to persist provisioned machine identity"_ctv);
           provisioningProgressSink.clearIncrementalCreatedBootstrap();
 
+          if (!call.settled())
+          {
+            unsettledProvisioning = true;
+            if (response.failure.empty()) response.failure.assign("provider operation unsettled"_ctv);
+            for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
+            break;
+          }
           if (createdSnapshots.size() != instruction.count)
           {
             if (providerError.size() > 0)
@@ -46958,8 +46964,8 @@ public:
           if (!cohortReady) response.failure.assign("failed to durably admit addMachines transport credential cohort"_ctv);
         }
 
-        auto rollbackBootstrapped = [this](const ClusterMachine& clusterMachine) -> void {
-          stopClusterMachineBootstrap(clusterMachine);
+        auto rollbackBootstrapped = [this, unsettledProvisioning](const ClusterMachine& clusterMachine) -> void {
+          if (!unsettledProvisioning) stopClusterMachineBootstrap(clusterMachine);
         };
 
         // Internal managed-schema reconciliation captures an immediate response and cannot
@@ -47170,10 +47176,12 @@ public:
         // an active, unjoined Brain would otherwise become an un-fenced voter.
         // Retain the existing owner and let promotion/resume retry the exact
         // authenticated bootstrap; explicit revocation is a separate action.
-        const bool retainTransportRetry = pendingAddMachinesOperationID > 0 &&
-            pendingAddMachinesTransportCohortIsLive(pendingAddMachinesOperationID);
-        if (retainTransportRetry)
+        // Uncertain provider outcomes likewise retain their original idempotency
+        // keys and reservations. Discard local copies only.
+        if (pendingAddMachinesOperationID > 0 && (unsettledProvisioning ||
+            pendingAddMachinesTransportCohortIsLive(pendingAddMachinesOperationID)))
         {
+          cleanupProvisionedSnapshots(false);
           updatePendingAddMachinesOperationFailure(pendingAddMachinesOperationID, response.failure, false, false);
           (void)co_await ProdigyHostCompletion<bool>([this](auto completion) {
             commitMasterAuthorityStateChangeAsync(std::move(completion));

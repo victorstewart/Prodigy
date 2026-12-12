@@ -238,10 +238,10 @@ public:
     sink = progressSink;
   }
 
-  void reset(void)
+  bool hasSink()
   {
-    progress.clear();
-    nextEmitAtMs = 0;
+    std::lock_guard<std::mutex> lock(sinkMutex);
+    return sink != nullptr;
   }
 
   MachineProvisioningProgress& upsert(const String& schema, const String& providerMachineType, const String& providerName, const String& cloudID)
@@ -327,6 +327,32 @@ public:
   }
 };
 
+// Owned by one caller's coroutine through completion. No mutable provider
+// slot can be overwritten by another launch while this one is suspended.
+class BrainIaaSProvisioningCall {
+  bool completed = false;
+
+public:
+  const uint128_t clusterUUID;
+  const uint64_t operationID;
+  const uint32_t instructionIndex;
+  BrainIaaSMachineProvisioningProgressReporter progress;
+
+  BrainIaaSProvisioningCall(uint128_t cluster, uint64_t operation, uint32_t index,
+                            BrainIaaSMachineProvisioningProgressSink *sink = nullptr)
+      : clusterUUID(cluster), operationID(operation), instructionIndex(index)
+  {
+    progress.configureSink(sink);
+  }
+
+  ~BrainIaaSProvisioningCall() { progress.configureSink(nullptr); }
+
+  // An error alone is not a settlement. Only a known outcome (including
+  // confirmed compensation) releases the matching durable reservation.
+  void settle() { completed = true; }
+  bool settled() const { return completed; }
+};
+
 class BrainIaaS {
 protected:
 
@@ -355,28 +381,6 @@ public:
     (void)privateKeyPath;
   }
 
-  virtual void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink)
-  {
-    // Providers must route notifications through their progress reporter and
-    // must not retain or invoke this borrowed pointer themselves.
-    (void)sink;
-  }
-  virtual void configureProvisioningClusterUUID(uint128_t clusterUUID)
-  {
-    (void)clusterUUID;
-  }
-  virtual void configureProvisioningOperationID(uint64_t operationID)
-  {
-    (void)operationID;
-  }
-  virtual void configureProvisioningInstructionIndex(uint32_t instructionIndex)
-  {
-    (void)instructionIndex;
-  }
-  virtual bool provisioningOperationSettled(void)
-  {
-    return true;
-  }
   virtual bool supportsDurableProvisioningRetryIdentity(void) const
   {
     return false;
@@ -408,10 +412,17 @@ public:
     (void)preflight;
     error.clear();
   }
-  virtual void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) = 0;
-  virtual void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bool isBrain, bytell_hash_set<Machine *>& newMachines, String& error)
+  // Context-free adapters are local/test providers only. Cloud providers
+  // implement the call-bound entry and reject unbound provisioning.
+  virtual void spinMachines(CoroutineStack *, MachineLifetime, const MachineConfig&, uint32_t,
+                            bytell_hash_set<Machine *>&, String& error)
   {
-    (void)isBrain;
+    error.assign("machine provisioning requires an operation context"_ctv);
+  }
+  virtual void spinMachinesForCall(BrainIaaSProvisioningCall&, CoroutineStack *coro, MachineLifetime lifetime,
+                                   const MachineConfig& config, uint32_t count, bool,
+                                   bytell_hash_set<Machine *>& newMachines, String& error)
+  {
     spinMachines(coro, lifetime, config, count, newMachines, error);
   }
   virtual void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) = 0;

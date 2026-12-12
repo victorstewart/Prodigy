@@ -808,8 +808,6 @@ private:
   String bootstrapSSHPrivateKeyPath;
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
-  String provisioningClusterUUIDTagValue;
-  BrainIaaSMachineProvisioningProgressReporter provisioningProgress;
   bytell_hash_map<String, AzureMachineTypeResources> machineTypeResourcesByType;
 
   static void lowercaseString(const String& input, String& lower)
@@ -2596,7 +2594,7 @@ private:
     co_return machine;
   }
 
-  ProdigyHostTask<bool> waitForMachines(CoroutineStack *coro,
+  ProdigyHostTask<bool> waitForMachines(CoroutineStack *coro, BrainIaaSMachineProvisioningProgressReporter& provisioningProgress,
                                         const String& schema,
                                         MachineLifetime lifetime,
                                         Vector<PendingMachineProvisioning>& pendingMachines,
@@ -3349,28 +3347,19 @@ public:
     }
   }
 
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    provisioningProgress.configureSink(sink);
-  }
-
-  void configureProvisioningClusterUUID(uint128_t clusterUUID) override
-  {
-    provisioningClusterUUIDTagValue.clear();
-    if (clusterUUID != 0)
-    {
-      provisioningClusterUUIDTagValue.assignItoh(clusterUUID);
-    }
-  }
-
   bool supportsIncrementalProvisioningCallbacks() const override
   {
     return true;
   }
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
-    provisioningProgress.reset();
+    String provisioningClusterUUIDTagValue;
+    if (call.clusterUUID) provisioningClusterUUIDTagValue.assignItoh(call.clusterUUID);
+    auto& provisioningProgress = call.progress;
+    (void)isBrain;
     if (lifetime == MachineLifetime::owned)
     {
       error.assign("azure auto provisioning does not support MachineLifetime::owned"_ctv);
@@ -3657,7 +3646,7 @@ public:
 
     if (error.size() == 0 && pendingMachines.size() > 0)
     {
-      (void)co_await waitForMachines(coro, config.slug, lifetime, pendingMachines, readyMachines, error);
+      (void)co_await waitForMachines(coro, provisioningProgress, config.slug, lifetime, pendingMachines, readyMachines, error);
     }
 
     if (error.size() != 0)
@@ -3670,6 +3659,7 @@ public:
     {
       newMachines.insert(machine);
     }
+    call.settle();
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override

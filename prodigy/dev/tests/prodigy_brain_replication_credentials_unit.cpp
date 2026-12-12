@@ -1139,13 +1139,13 @@ public:
   std::deque<Vector<Machine *>> snapshotBatchesToReturn;
   Vector<Machine *> inventorySnapshots;
   Vector<String> destroyedCloudIDs;
-  BrainIaaSMachineProvisioningProgressSink *progressSink = nullptr;
   ResumableAddMachinesBrain *observedBrain = nullptr;
   const Vector<ClusterMachine> *observedAsyncQueuedMachines = nullptr;
   bool sawPendingOperationDuringSpin = false;
   bool sawAutonomousOperationDuringSpin = false;
   bool sawBootstrapDuringSpin = false;
   bool suspendSpinWithFailure = false;
+  bool suspendSpinForResult = false;
   CoroutineStack *suspendedSpinStack = nullptr;
   bool provisioningSettled = true;
   Vector<uint64_t> provisioningOperationIDs;
@@ -1154,18 +1154,29 @@ public:
 
   void boot(void) override {}
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
+    (void)isBrain;
+    provisioningOperationIDs.push_back(call.operationID);
+    provisioningInstructionIndices.push_back(call.instructionIndex);
+    const bool settled = provisioningSettled;
+    const bool fail = suspendSpinWithFailure;
     (void)lifetime;
     (void)config;
 
     spinCalls += 1;
     spinCounts.push_back(count);
-    if (suspendSpinWithFailure)
+    if (fail || suspendSpinForResult)
     {
       suspendedSpinStack = coro;
       co_await coro->suspend();
       suspendedSpinStack = nullptr;
+    }
+    if (fail)
+    {
+      if (settled) call.settle();
       error.assign("injected suspended provider failure"_ctv);
       co_return;
     }
@@ -1188,16 +1199,16 @@ public:
     }
     for (Machine *snapshot : snapshots)
     {
-      if (snapshot != nullptr && progressSink != nullptr)
+      if (snapshot != nullptr && call.progress.hasSink())
       {
-        progressSink->reportMachineProvisioningAccepted(snapshot->cloudID);
+        call.progress.notifyMachineProvisioningAccepted(snapshot->cloudID);
         acceptedCallbacks += 1;
         if (observedBrain != nullptr && observedBrain->masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() == false)
         {
           sawPendingOperationDuringSpin = true;
         }
 
-        progressSink->reportMachineProvisioned(*snapshot);
+        call.progress.notifyMachineProvisioned(*snapshot);
         provisionedCallbacks += 1;
         if ((observedBrain != nullptr && observedBrain->bootstrappedMachines.empty() == false) || (observedAsyncQueuedMachines != nullptr && observedAsyncQueuedMachines->empty() == false))
         {
@@ -1207,6 +1218,7 @@ public:
 
       newMachines.insert(snapshot);
     }
+    if (settled) call.settle();
   }
 
   void finishSuspendedSpinFailure(void)
@@ -1216,26 +1228,6 @@ public:
     {
       stack->co_consume();
     }
-  }
-
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    progressSink = sink;
-  }
-
-  void configureProvisioningOperationID(uint64_t operationID) override
-  {
-    provisioningOperationIDs.push_back(operationID);
-  }
-
-  void configureProvisioningInstructionIndex(uint32_t instructionIndex) override
-  {
-    provisioningInstructionIndices.push_back(instructionIndex);
-  }
-
-  bool provisioningOperationSettled(void) override
-  {
-    return provisioningSettled;
   }
 
   bool supportsDurableProvisioningRetryIdentity(void) const override
@@ -17968,6 +17960,32 @@ static void testSuspendableAddMachinesStreamsCreatedBootstrapDuringSpin(TestSuit
   instruction.isBrain = false;
   instruction.cloud.schema.assign("worker-vm"_ctv);
   work.createdMachines.push_back(instruction);
+
+  // A concurrent provider success must not settle an uncertain launch.
+  // A retry needs the exact original durable operation and instruction.
+  {
+    ResumableAddMachinesBrain uncertain;
+    AutoProvisionBrainIaaS provider;
+    provider.provisioningSettled = false;
+    uncertain.iaas = &provider;
+    uncertain.weAreMaster = true;
+    uncertain.noMasterYet = false;
+    uncertain.nBrains = 1;
+    uncertain.brainConfig.clusterUUID = request.clusterUUID;
+    uncertain.brainConfig.configBySlug.insert_or_assign(workerConfig.slug, workerConfig);
+    uncertain.authoritativeTopology = brain.authoritativeTopology;
+    AddMachines response = {};
+    uncertain.addMachines(nullptr, request, work, &response);
+    const auto& state = uncertain.masterAuthorityRuntimeState;
+    suite.expect(!response.success && !response.failure.empty() &&
+                 provider.provisioningOperationIDs.size() == 1 && provider.destroyedCloudIDs.empty() &&
+                 state.pendingAddMachinesOperations.size() == 1 && state.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                 state.pendingAddMachinesOperations.front().operationID == provider.provisioningOperationIDs.front() &&
+                 state.pendingAddMachinesProvisioningIntents.front().operationID == provider.provisioningOperationIDs.front() &&
+                 state.pendingAddMachinesProvisioningIntents.front().instructions == work.createdMachines &&
+                 uncertain.authoritativeTopology.version == 21 && uncertain.stoppedMachines.empty(),
+                 "ambiguous_fresh_add_keeps_original_operation_and_reservation");
+  }
 
   iaas.snapshotsToReturn.push_back(makeMachineSnapshot("worker-vm"_ctv, "10.4.0.20"_ctv, "worker-1"_ctv, 0x4002));
 

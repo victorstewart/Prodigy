@@ -768,6 +768,61 @@ static void testRuntimeAwareBrainActivatesOnlyTheAsyncPersistenceOwner(TestSuite
                "runtime_persistence_brain_measures_schema_without_encoding");
 }
 
+static void testRuntimeProvisioningCallsStayIndependent(TestSuite& suite)
+{
+  struct Sink final : BrainIaaSMachineProvisioningProgressSink {
+    String accepted;
+    uint32_t rows = 0;
+    void reportMachineProvisioningAccepted(const String& id) override { accepted = id; }
+    void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>& progress) override
+    {
+      rows = uint32_t(progress.size());
+    }
+  } sinkA, sinkB;
+  struct Provider final : DevBrainIaaS {
+    void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime,
+                             const MachineConfig& config, uint32_t, bool,
+                             bytell_hash_set<Machine *>&, String& error) override
+    {
+      call.progress.upsert(config.slug, {}, {}, config.slug);
+      co_await coro->suspend();
+      const bool first = config.slug == "first"_ctv;
+      if (call.clusterUUID != (first ? 41u : 42u) || call.operationID != (first ? 71u : 72u) ||
+          call.instructionIndex != (first ? 3u : 4u))
+      {
+        error.assign("wrong provisioning identity"_ctv);
+        co_return;
+      }
+      call.progress.notifyMachineProvisioningAccepted(config.slug);
+      call.progress.emitNow();
+      if (!first) call.settle();
+    }
+  };
+  const ProdigyPersistentBootState boot = runtimePersistenceBootState();
+  RuntimeAwareBrainIaaS iaas(nullptr, boot.bootstrapConfig, boot, {});
+  iaas.installProviderDelegateForTest(std::make_unique<Provider>());
+  BrainIaaSProvisioningCall first{41, 71, 3, &sinkA}, second{42, 72, 4, &sinkB};
+  MachineConfig a = {}, b = {};
+  a.slug = "first"_ctv;
+  b.slug = "second"_ctv;
+  String errorA, errorB;
+  CoroutineStack stackA, stackB;
+  bytell_hash_set<Machine *> machinesA, machinesB;
+  iaas.spinMachinesForCall(first, &stackA, MachineLifetime::ondemand, a, 1, true, machinesA, errorA);
+  iaas.spinMachinesForCall(second, &stackB, MachineLifetime::ondemand, b, 1, false, machinesB, errorB);
+  suite.expect(stackA.hasSuspendedCoroutines() && stackB.hasSuspendedCoroutines() &&
+               !first.settled() && !second.settled(), "provider_calls_suspend_independently");
+  stackB.co_consume();
+  suite.expect(errorB.empty() && second.settled() && !first.settled() && !stackB.hasSuspendedCoroutines() &&
+               stackA.hasSuspendedCoroutines() && sinkA.accepted.empty() && sinkB.accepted == b.slug &&
+               !sinkA.rows && sinkB.rows == 1, "provider_second_receipt_only_settles_second_call");
+  second.progress.configureSink(nullptr);
+  stackA.co_consume();
+  suite.expect(!stackA.hasSuspendedCoroutines() && errorA.empty() && !first.settled() && second.settled() &&
+               sinkA.accepted == a.slug && sinkB.accepted == b.slug && sinkA.rows == 1 && sinkB.rows == 1,
+               "provider_first_ambiguous_result_preserves_both_receipts");
+}
+
 static void testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(TestSuite& suite)
 {
   const ProdigyPersistentBootState boot = runtimePersistenceBootState();
@@ -3705,6 +3760,7 @@ int main(void)
   testPersistentWriterRetainedAccountingChargesManyShortStrings(suite);
   testNeuronOSUpdateUsesOwnedReceiptDrivenRequest(suite);
   testRuntimeAwareBrainActivatesOnlyTheAsyncPersistenceOwner(suite);
+  testRuntimeProvisioningCallsStayIndependent(suite);
   testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(suite);
   testRuntimeAwareNeuronActivatesOnlyTheAsyncPersistenceOwner(suite);
   testBootPersistenceAdmissionRejectionHasNoReceipt(suite);

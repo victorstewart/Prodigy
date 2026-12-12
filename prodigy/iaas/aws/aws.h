@@ -601,10 +601,6 @@ private:
   String bootstrapSSHPrivateKeyPath;
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
-  String provisioningClusterUUIDTagValue;
-  uint64_t provisioningOperationID = 0;
-  uint32_t provisioningInstructionIndex = 0;
-  BrainIaaSMachineProvisioningProgressReporter provisioningProgress;
   constexpr static const char *canonicalUbuntuSSMPrefix = "resolve:ssm:/aws/service/canonical/ubuntu/server/";
 
   static void lowercaseString(const String& input, String& lower)
@@ -2588,7 +2584,7 @@ private:
     operationFailure.append(compensationFailure);
   }
 
-  ProdigyHostTask<bool> compensateFailedLaunch(CoroutineStack *coro,
+  ProdigyHostTask<bool> compensateFailedLaunch(BrainIaaSProvisioningCall& call, CoroutineStack *coro,
                                                const String& requestBody,
                                                const String& launchToken,
                                                String& operationFailure)
@@ -2602,7 +2598,7 @@ private:
       appendCompensationFailure(operationFailure, compensationFailure);
       co_return false;
     }
-    provisioningOperationID = 0;
+    call.settle();
     co_return true;
   }
 
@@ -2625,8 +2621,6 @@ public:
     credential = {};
     credentialLoaded = false;
     metadata.reset();
-    provisioningOperationID = 0;
-    provisioningInstructionIndex = 0;
   }
 
   void preflightClusterCreate(CoroutineStack *coro, const BrainIaaSClusterCreatePreflight& preflight, String& error) override
@@ -2883,35 +2877,6 @@ public:
     }
   }
 
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    provisioningProgress.configureSink(sink);
-  }
-
-  void configureProvisioningClusterUUID(uint128_t clusterUUID) override
-  {
-    provisioningClusterUUIDTagValue.clear();
-    if (clusterUUID != 0)
-    {
-      provisioningClusterUUIDTagValue.assignItoh(clusterUUID);
-    }
-  }
-
-  void configureProvisioningOperationID(uint64_t operationID) override
-  {
-    provisioningOperationID = operationID;
-  }
-
-  void configureProvisioningInstructionIndex(uint32_t instructionIndex) override
-  {
-    provisioningInstructionIndex = instructionIndex;
-  }
-
-  bool provisioningOperationSettled(void) override
-  {
-    return provisioningOperationID == 0;
-  }
-
   bool supportsDurableProvisioningRetryIdentity(void) const override
   {
     return true;
@@ -2922,10 +2887,14 @@ public:
     return true;
   }
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
-    (void)coro;
-    provisioningProgress.reset();
+    String provisioningClusterUUIDTagValue;
+    if (call.clusterUUID) provisioningClusterUUIDTagValue.assignItoh(call.clusterUUID);
+    auto& provisioningProgress = call.progress;
+    (void)isBrain;
     if (lifetime == MachineLifetime::owned)
     {
       error.assign("aws auto provisioning does not support MachineLifetime::owned"_ctv);
@@ -2962,7 +2931,7 @@ public:
       co_return;
     }
 
-    if (provisioningOperationID == 0)
+    if (call.operationID == 0)
     {
       error.assign("aws durable provisioning operation ID required"_ctv);
       co_return;
@@ -3014,9 +2983,9 @@ public:
       String storageText;
       storageText.assignItoa(config.nStorageMB);
       String operationIDText;
-      operationIDText.assignItoa(provisioningOperationID);
+      operationIDText.assignItoa(call.operationID);
       String instructionIndexText;
-      instructionIndexText.assignItoa(provisioningInstructionIndex);
+      instructionIndexText.assignItoa(call.instructionIndex);
       Vector<String> tokenComponents;
       tokenComponents.push_back(provisioningClusterUUIDTagValue);
       tokenComponents.push_back(config.slug);
@@ -3079,7 +3048,7 @@ public:
       if (co_await request(coro, body, response, error) == false)
       {
         String operationFailure = error;
-        (void)co_await compensateFailedLaunch(coro, body, launchToken, operationFailure);
+        (void)co_await compensateFailedLaunch(call, coro, body, launchToken, operationFailure);
         error = operationFailure;
         co_return;
       }
@@ -3092,7 +3061,7 @@ public:
             uint32_t(launchedInstanceBlocks.size()),
             count);
         String operationFailure = error;
-        (void)co_await compensateFailedLaunch(coro, body, launchToken, operationFailure);
+        (void)co_await compensateFailedLaunch(call, coro, body, launchToken, operationFailure);
         error = operationFailure;
         co_return;
       }
@@ -3104,7 +3073,7 @@ public:
         {
           error.assign("aws RunInstances response missing instanceId"_ctv);
           String operationFailure = error;
-          (void)co_await compensateFailedLaunch(coro, body, launchToken, operationFailure);
+          (void)co_await compensateFailedLaunch(call, coro, body, launchToken, operationFailure);
           error = operationFailure;
           co_return;
         }
@@ -3151,14 +3120,14 @@ public:
           {
             error.assign("aws instance provisioning wait canceled"_ctv);
             (void)co_await compensateFailedLaunch(
-                coro, runInstancesBody, launchToken, error);
+                call, coro, runInstancesBody, launchToken, error);
             co_return;
           }
           continue;
         }
 
         (void)co_await compensateFailedLaunch(
-            coro, runInstancesBody, launchToken, error);
+            call, coro, runInstancesBody, launchToken, error);
         co_return;
       }
 
@@ -3232,7 +3201,7 @@ public:
       {
         error.assign("aws instance provisioning wait canceled"_ctv);
         (void)co_await compensateFailedLaunch(
-            coro, runInstancesBody, launchToken, error);
+            call, coro, runInstancesBody, launchToken, error);
         co_return;
       }
     }
@@ -3241,7 +3210,7 @@ public:
     {
       error.assign("aws instance provisioning timed out"_ctv);
       (void)co_await compensateFailedLaunch(
-          coro, runInstancesBody, launchToken, error);
+          call, coro, runInstancesBody, launchToken, error);
       co_return;
     }
 
@@ -3251,7 +3220,7 @@ public:
       machine->lifetime = lifetime;
       newMachines.insert(machine);
     }
-    provisioningOperationID = 0;
+    call.settle();
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override

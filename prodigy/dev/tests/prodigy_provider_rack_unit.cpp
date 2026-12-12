@@ -995,10 +995,8 @@ int main(void)
     ScriptedVultrDelay delay = {};
     VultrBrainIaaS provider = {};
     configureVultrProviderForTest(provider, http, "ewr"_ctv, &delay);
-    provider.configureProvisioningClusterUUID(uint128_t(0x1234));
-    provider.configureProvisioningOperationID(7);
     CountingProvisioningProgressSink progress = {};
-    provider.configureProvisioningProgressSink(&progress);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
     MachineConfig config = {};
     config.kind = MachineConfig::MachineKind::bareMetal;
     config.slug = "recovery-metal"_ctv;
@@ -1012,7 +1010,7 @@ int main(void)
     CoroutineStack stack = {};
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
-    provider.spinMachines(&stack, MachineLifetime::ondemand, config, 1, machines, failure);
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
     completeVultrRecoveryCreate(http);
     http.complete(MultiCurlClient::Status::success, 200, firstPage);
     if (scenario == 0)
@@ -1049,10 +1047,8 @@ int main(void)
     ScriptedVultrHttp http = {};
     VultrBrainIaaS provider = {};
     configureVultrProviderForTest(provider, http, "ewr"_ctv);
-    provider.configureProvisioningClusterUUID(uint128_t(0x1234));
-    provider.configureProvisioningOperationID(7);
     CountingProvisioningProgressSink progress = {};
-    provider.configureProvisioningProgressSink(&progress);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
     MachineConfig config = {};
     config.kind = MachineConfig::MachineKind::bareMetal;
     config.slug = "recovery-metal"_ctv;
@@ -1070,7 +1066,7 @@ int main(void)
     CoroutineStack stack = {};
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
-    provider.spinMachines(&stack, MachineLifetime::ondemand, config, 1, machines, failure);
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
     completeVultrRecoveryCreate(http);
     http.complete(MultiCurlClient::Status::success, 200, firstPage);
     http.complete(MultiCurlClient::Status::success, 200, secondPage);
@@ -1085,10 +1081,8 @@ int main(void)
     ScriptedVultrDelay delay = {};
     VultrBrainIaaS provider = {};
     configureVultrProviderForTest(provider, http, "ewr"_ctv, &delay);
-    provider.configureProvisioningClusterUUID(uint128_t(0x1234));
-    provider.configureProvisioningOperationID(7);
     CountingProvisioningProgressSink progress = {};
-    provider.configureProvisioningProgressSink(&progress);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
     MachineConfig config = {};
     config.kind = MachineConfig::MachineKind::bareMetal;
     config.slug = "recovery-metal"_ctv;
@@ -1106,7 +1100,7 @@ int main(void)
     CoroutineStack stack = {};
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
-    provider.spinMachines(&stack, MachineLifetime::ondemand, config, 1, machines, failure);
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
     completeVultrRecoveryCreate(http);
     http.complete(MultiCurlClient::Status::success, 200, partialPage);
     http.complete(MultiCurlClient::Status::transportFailure, 503);

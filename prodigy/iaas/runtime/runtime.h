@@ -369,18 +369,20 @@ public:
     operation.complete();
   }
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bool isBrain, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
     BrainIaaS *delegate = activeDelegate();
     DelegatedOperation operation(*this, delegate);
     if (coro == nullptr)
     {
-      delegate->spinMachines(coro, lifetime, config, count, isBrain, newMachines, error);
+      delegate->spinMachinesForCall(call, coro, lifetime, config, count, isBrain, newMachines, error);
       operation.complete();
       co_return;
     }
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          delegate->spinMachines(coro, lifetime, config, count, isBrain, newMachines, error);
+          delegate->spinMachinesForCall(call, coro, lifetime, config, count, isBrain, newMachines, error);
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);
@@ -396,31 +398,6 @@ public:
     persistentBootState.bootstrapSshPrivateKeyPath.assign(privateKeyPath);
     activeDelegate()->configureBootstrapSSHAccess(user, keyPackage, hostKeyPackage, privateKeyPath);
     persistBootState();
-  }
-
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    activeDelegate()->configureProvisioningProgressSink(sink);
-  }
-
-  void configureProvisioningClusterUUID(uint128_t clusterUUID) override
-  {
-    activeDelegate()->configureProvisioningClusterUUID(clusterUUID);
-  }
-
-  void configureProvisioningOperationID(uint64_t operationID) override
-  {
-    activeDelegate()->configureProvisioningOperationID(operationID);
-  }
-
-  void configureProvisioningInstructionIndex(uint32_t instructionIndex) override
-  {
-    activeDelegate()->configureProvisioningInstructionIndex(instructionIndex);
-  }
-
-  bool provisioningOperationSettled(void) override
-  {
-    return activeDelegate()->provisioningOperationSettled();
   }
 
   bool supportsDurableProvisioningRetryIdentity(void) const override

@@ -868,37 +868,21 @@ static inline void mothershipProvisionCreatedSeedMachine(
   }
 
   iaas.configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage, cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-  iaas.configureProvisioningProgressSink(progressSink);
-  struct ProgressSinkScope final
-  {
-    BrainIaaS& iaas;
-    ~ProgressSinkScope()
-    {
-      iaas.configureProvisioningProgressSink(nullptr);
-    }
-  } progressSinkScope {iaas};
-
   MachineConfig machineConfig = {};
   mothershipBuildMachineConfigFromSchema(*managedSchema, machineConfig);
 
   bytell_hash_set<Machine *> createdSnapshots;
   String providerError;
 
-  iaas.configureProvisioningClusterUUID(cluster.clusterUUID);
-  iaas.configureProvisioningOperationID(
-      mothershipClusterSeedProvisioningOperationID(cluster.clusterUUID));
-  iaas.configureProvisioningInstructionIndex(0);
+  const bool needsSettlement = iaas.supportsDurableProvisioningRetryIdentity();
+  BrainIaaSProvisioningCall call{cluster.clusterUUID,
+      mothershipClusterSeedProvisioningOperationID(cluster.clusterUUID), 0, progressSink};
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
   uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
 #endif
   if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-        iaas.spinMachines(coro,
-                          instruction.lifetime,
-                          machineConfig,
-                          1,
-                          instruction.isBrain,
-                          createdSnapshots,
-                          providerError);
+        iaas.spinMachinesForCall(call, coro, instruction.lifetime, machineConfig, 1,
+                                 instruction.isBrain, createdSnapshots, providerError);
       }))
   {
     co_await coro->suspendAtIndex(suspendIndex);
@@ -906,6 +890,17 @@ static inline void mothershipProvisionCreatedSeedMachine(
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
   providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
 #endif
+  if (needsSettlement && !call.settled())
+  {
+    if (failure)
+    {
+      if (!providerError.empty()) failure->assign(providerError);
+      else failure->assign("seed provisioning operation unsettled"_ctv);
+    }
+    for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
+    finalizeTiming();
+    co_return;
+  }
   if (createdSnapshots.size() != 1)
   {
     if (failure)

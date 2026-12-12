@@ -702,7 +702,7 @@ public:
   Vector<String> destroyedCloudIDs;
   Vector<String> ensuredClusterUUIDs;
   Vector<String> ensuredCloudIDs;
-  BrainIaaSMachineProvisioningProgressSink *progressSink = nullptr;
+  bool progressAttached = false;
   uint128_t provisioningClusterUUID = 0;
   uint64_t provisioningOperationID = 0;
   uint32_t provisioningInstructionIndex = UINT32_MAX;
@@ -711,8 +711,15 @@ public:
   {
   }
 
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
+  void spinMachinesForCall(BrainIaaSProvisioningCall& call, CoroutineStack *coro, MachineLifetime lifetime,
+                           const MachineConfig& config, uint32_t count, bool isBrain,
+                           bytell_hash_set<Machine *>& newMachines, String& error) override
   {
+    (void)isBrain;
+    provisioningClusterUUID = call.clusterUUID;
+    provisioningOperationID = call.operationID;
+    provisioningInstructionIndex = call.instructionIndex;
+    progressAttached = call.progress.hasSink();
     (void)lifetime;
     (void)config;
     (void)count;
@@ -722,35 +729,16 @@ public:
     {
       co_await coro->suspend();
     }
-    if (progressSink != nullptr && progressToEmit.empty() == false)
-    {
-      progressSink->reportMachineProvisioningProgress(progressToEmit);
-    }
+    for (const auto& item : progressToEmit)
+      call.progress.upsert(item.cloud.schema, item.cloud.providerMachineType, item.providerName, item.cloud.cloudID) = item;
+    call.progress.emitNow();
+    progressAttached = false;
+    call.settle();
     error = providerError;
     for (Machine *snapshot : snapshotsToReturn)
     {
       newMachines.insert(snapshot);
     }
-  }
-
-  void configureProvisioningProgressSink(BrainIaaSMachineProvisioningProgressSink *sink) override
-  {
-    progressSink = sink;
-  }
-
-  void configureProvisioningClusterUUID(uint128_t clusterUUID) override
-  {
-    provisioningClusterUUID = clusterUUID;
-  }
-
-  void configureProvisioningOperationID(uint64_t operationID) override
-  {
-    provisioningOperationID = operationID;
-  }
-
-  void configureProvisioningInstructionIndex(uint32_t instructionIndex) override
-  {
-    provisioningInstructionIndex = instructionIndex;
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
@@ -1520,11 +1508,11 @@ int main(void)
                                           nullptr,
                                           &failure);
     suite.expect(stack.hasSuspendedCoroutines() && provisioned == false &&
-                     seedMachine.cloud.cloudID.empty() && iaas.progressSink == &progressSink,
+                     seedMachine.cloud.cloudID.empty() && iaas.progressAttached,
                  "seed_provision_deferred_helper_preserves_state_while_provider_waits");
     stack.co_consume();
     suite.expect(stack.hasSuspendedCoroutines() == false && provisioned && failure.empty() &&
-                     seedMachine.cloud.cloudID == "i-deferred"_ctv && iaas.progressSink == nullptr,
+                     seedMachine.cloud.cloudID == "i-deferred"_ctv && !iaas.progressAttached,
                  "seed_provision_deferred_helper_projects_and_detaches_after_resume");
   }
 
