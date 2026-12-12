@@ -2,11 +2,115 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cerrno>
+#include <cstring>
+#include <endian.h>
 #include <linux/btrfs.h>
+#include <linux/btrfs_tree.h>
 #include <span>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <vector>
+
+namespace ProdigyBtrfs {
+enum class QuotaMode { unknown, disabled, traditional, simple };
+
+inline QuotaMode classifyQuotaMode(uint64_t statusFlags, uint64_t incompatFlags)
+{
+  const bool feature = incompatFlags & BTRFS_FEATURE_INCOMPAT_SIMPLE_QUOTA;
+  if (feature && statusFlags == (BTRFS_QGROUP_STATUS_FLAG_ON | BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE))
+    return QuotaMode::simple;
+  if (!feature && statusFlags == BTRFS_QGROUP_STATUS_FLAG_ON) return QuotaMode::traditional;
+  return QuotaMode::unknown;
+}
+
+inline bool quotaKeyMatches(const struct btrfs_ioctl_search_header& item, uint32_t type, uint64_t id)
+{
+  return item.objectid == 0 && item.type == type && item.offset == id;
+}
+
+template <typename Item>
+inline int readQuotaItem(int fd, uint32_t type, uint64_t id, Item& item)
+{
+  struct btrfs_ioctl_search_args search = {};
+  search.key.tree_id = BTRFS_QUOTA_TREE_OBJECTID;
+  search.key.min_type = search.key.max_type = type;
+  search.key.min_offset = search.key.max_offset = id;
+  search.key.max_transid = UINT64_MAX;
+  search.key.nr_items = 1;
+  if (ioctl(fd, BTRFS_IOC_TREE_SEARCH, &search) < 0) return errno;
+  struct btrfs_ioctl_search_header header = {};
+  memcpy(&header, search.buf, sizeof(header));
+  if (search.key.nr_items != 1 || !quotaKeyMatches(header, type, id) ||
+      header.len < sizeof(item) || header.len > sizeof(search.buf) - sizeof(header))
+    return EIO;
+  memcpy(&item, search.buf + sizeof(header), sizeof(item));
+  return 0;
+}
+
+inline QuotaMode readQuotaMode(int fd)
+{
+  struct btrfs_ioctl_feature_flags features = {};
+  if (ioctl(fd, BTRFS_IOC_GET_FEATURES, &features) < 0) return QuotaMode::unknown;
+  struct btrfs_qgroup_status_item status = {};
+  const int error = readQuotaItem(fd, BTRFS_QGROUP_STATUS_KEY, 0, status);
+  // Only an absent quota tree is an invitation to enable. A missing
+  // status item inside an existing tree is an inconsistent observation.
+  if (error == ENOENT && !(features.incompat_flags & BTRFS_FEATURE_INCOMPAT_SIMPLE_QUOTA))
+    return QuotaMode::disabled;
+  if (error || le64toh(status.version) != BTRFS_QGROUP_STATUS_VERSION) return QuotaMode::unknown;
+  return classifyQuotaMode(le64toh(status.flags), features.incompat_flags);
+}
+
+template <typename Read, typename Enable>
+inline bool ensureSimpleQuotaMode(Read&& read, Enable&& enable)
+{
+  const QuotaMode mode = read();
+  return mode == QuotaMode::simple ||
+         (mode == QuotaMode::disabled && enable() && read() == QuotaMode::simple);
+}
+
+inline bool ensureSimpleQuotaMode(int fd)
+{
+  return ensureSimpleQuotaMode([&] { return readQuotaMode(fd); }, [&] {
+    struct btrfs_ioctl_quota_ctl_args ctl = {};
+    ctl.cmd = BTRFS_QUOTA_CTL_ENABLE_SIMPLE_QUOTA;
+    return ioctl(fd, BTRFS_IOC_QUOTA_CTL, &ctl) == 0 && ioctl(fd, BTRFS_IOC_SYNC) == 0;
+  });
+}
+
+inline bool simpleQuotaLimitMatches(uint64_t flags, uint64_t maxReferenced, uint64_t bytes)
+{
+  return bytes && (flags & BTRFS_QGROUP_LIMIT_MAX_RFER) && maxReferenced == bytes;
+}
+
+// Check the level-zero qgroup of this actual writable subvolume. A successful
+// limit command by itself proves neither quota mode nor the selected owner.
+inline bool enforceSimpleLimit(int fd, uint64_t bytes, bool apply)
+{
+  struct stat root = {};
+  struct btrfs_ioctl_get_subvol_info_args info = {};
+  uint64_t subvolumeFlags = 0;
+  if (!bytes || fstat(fd, &root) != 0 || !S_ISDIR(root.st_mode) || root.st_ino != BTRFS_FIRST_FREE_OBJECTID ||
+      ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &info) < 0 || info.treeid < BTRFS_FIRST_FREE_OBJECTID ||
+      ioctl(fd, BTRFS_IOC_SUBVOL_GETFLAGS, &subvolumeFlags) < 0 || (subvolumeFlags & BTRFS_SUBVOL_RDONLY) ||
+      readQuotaMode(fd) != QuotaMode::simple)
+    return false;
+  auto matches = [&] {
+    struct btrfs_qgroup_limit_item limit = {};
+    return !readQuotaItem(fd, BTRFS_QGROUP_LIMIT_KEY, info.treeid, limit) &&
+           simpleQuotaLimitMatches(le64toh(limit.flags), le64toh(limit.max_rfer), bytes);
+  };
+  if (matches()) return true;
+  if (!apply) return false;
+  struct btrfs_ioctl_qgroup_limit_args limit = {};
+  limit.qgroupid = info.treeid;
+  limit.lim.flags = BTRFS_QGROUP_LIMIT_MAX_RFER;
+  limit.lim.max_rfer = bytes;
+  return ioctl(fd, BTRFS_IOC_QGROUP_LIMIT, &limit) == 0 && ioctl(fd, BTRFS_IOC_SYNC) == 0 &&
+         readQuotaMode(fd) == QuotaMode::simple && matches();
+}
+} // namespace ProdigyBtrfs
 
 struct ProdigyBtrfsGrowthTarget {
   const char *loopPath;
