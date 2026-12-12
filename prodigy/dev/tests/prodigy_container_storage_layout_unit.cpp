@@ -216,6 +216,14 @@ static void receivedImageTests(TestSuite& suite)
                "receive fits full quota plus physical stage at exact boundary");
   suite.expect(!prodigyArtifactReceiveFits(raw, raw, 8192 * mib, 0, grant),
                "receive charges predecessor until actual retirement");
+  suite.expect(prodigyArtifactReceiveFits(raw, room + grant, 8192 * mib, grant, grant, true) &&
+               prodigyArtifactScratchBytes(grant, true) == 1984 * mib &&
+               prodigyArtifactScratchBytes(1024 * mib, true) == 1024 * mib,
+               "equal local predecessor shares the fixed workspace with its temporary replacement");
+  suite.expect(!prodigyArtifactReceiveFits(raw, room + grant - 1, 8192 * mib, grant, grant, true) &&
+               !prodigyArtifactReceiveFits(raw, raw, 0, 0, grant, true) &&
+               !prodigyArtifactReceiveFits(raw, raw, 8192 * mib, 0, 1025 * mib, true),
+               "equal overlap requires every byte, the old grant and the supported cap");
   suite.expect(!prodigyArtifactReceiveFits(raw, room + 2 * grant - 1, 8192 * mib - grant, grant, grant),
                "receive protects unused active grants from staging");
   suite.expect(!prodigyArtifactReceiveFits(raw, room - 1, 0, 0, grant) &&

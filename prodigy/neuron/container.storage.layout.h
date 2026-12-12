@@ -10,14 +10,25 @@ constexpr static uint32_t prodigyContainerStorageLoopMinimumDeviceMB = 128;
 
 // Physical capacity and current headroom are independent. Even after a
 // scheduler handoff, grants on the old subvolumes remain charged until gone.
+static inline uint64_t prodigyArtifactScratchBytes(uint64_t next, bool equalInPlace)
+{
+  constexpr uint64_t workspace = uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20;
+  if (!equalInPlace) return workspace;
+  if (next & ((1ULL << 20) - 1) || next >= workspace) return 0;
+  const uint32_t imageMB = uint32_t(next >> 20);
+  return uint64_t(prodigyContainerUpgradeScratchMB(imageMB, imageMB, 0, 0)) << 20;
+}
+
 static inline bool prodigyArtifactReceiveFits(uint64_t raw, uint64_t free, uint64_t committed,
-                                             uint64_t unused, uint64_t next)
+                                             uint64_t unused, uint64_t next, bool equalInPlace = false,
+                                             uint64_t written = 0)
 {
   constexpr uint64_t allowance = uint64_t(prodigyNeuronStorageAllowanceMB) << 20;
-  constexpr uint64_t staging = uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20;
-  return next && unused <= committed && raw >= allowance && raw - allowance >= committed &&
-         raw - allowance - committed >= next && free >= staging && free - staging >= unused &&
-         free - staging - unused >= next;
+  const uint64_t staging = prodigyArtifactScratchBytes(next, equalInPlace);
+  return next && staging && written <= next && unused <= committed && raw >= allowance && raw - allowance >= committed &&
+         (equalInPlace ? committed >= next : raw - allowance - committed >= next) &&
+         free >= staging && free - staging >= unused &&
+         free - staging - unused >= next - written;
 }
 
 class ProdigyContainerStorageDevicePlan {

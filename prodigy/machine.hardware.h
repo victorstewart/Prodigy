@@ -2273,7 +2273,7 @@ static inline void prodigyAppendContainerStorageFilesystems(
     // Do not debit free space, the data devices or a previous report.
     if (path == "/containers"_ctv && verifyArtifactPool && verifyArtifactPool(sizeMB, device))
     {
-      filesystem.model.assign(prodigyContainerArtifactPoolModel);
+      filesystem.model.assign(prodigyContainerReservedUpgradeModel);
       filesystem.sizeMB = sizeMB > prodigyNeuronStorageAllowanceMB ? sizeMB - prodigyNeuronStorageAllowanceMB : 0;
     }
     disks.push_back(std::move(filesystem));

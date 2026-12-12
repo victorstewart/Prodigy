@@ -1365,6 +1365,7 @@ int main(void)
       prodigyAppendContainerStorageFilesystems(sample, stat, verified);
       hardware.disks = sample;
       suite.expect(sample.size() == 6 && prodigyDiskIsContainerArtifactPool(sample[4]) &&
+                       prodigyDiskIsContainerReservedUpgrade(sample[4]) &&
                        sample[4].sizeMB == 1'800'000 - 8192 && sample[5].sizeMB == 3'700'000 &&
                        !prodigyDiskIsContainerArtifactPool(sample[5]) &&
                        prodigyMachineHardwareContainerStorageMB(hardware) == 5'500'000 - 8192,

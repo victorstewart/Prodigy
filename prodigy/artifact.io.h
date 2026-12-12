@@ -32,6 +32,14 @@ public:
   static constexpr uint32_t maximumJobs = 8;
   static constexpr uint64_t maximumBytes = 512ULL * 1024ULL * 1024ULL;
 
+  // A Ring-side turn, never a worker job or permission to spend bytes.
+  // Each holder must still verify retirement and capacity on disk.
+  struct ImageTurn {
+    std::function<void()> done;
+    ~ImageTurn() { if (done) done(); }
+  };
+  using ImageLease = std::shared_ptr<ImageTurn>;
+
   enum class Admission : uint8_t { admitted, oversize, stopping, jobCapacity, byteCapacity, submissionRejected };
 
   struct AdmissionState {
@@ -79,6 +87,34 @@ private:
   // release, rather than polling one particular capacity dimension.
   std::deque<std::function<void(bool)>> admissionWaiters;
   bool notifyingAdmissionWaiters = false;
+
+  std::weak_ptr<ImageTurn> updatingImage;
+  std::deque<std::function<void(ImageLease)>> imageWaiters;
+  bool notifyingImages = false;
+
+  void notifyImageWaiters()
+  {
+    if (stopping)
+    {
+      if (auto lease = updatingImage.lock()) lease->done = {};
+    }
+    if (notifyingImages) return;
+    notifyingImages = true;
+    while (!imageWaiters.empty() && (stopping || updatingImage.expired()))
+    {
+      auto resume = std::move(imageWaiters.front());
+      imageWaiters.pop_front();
+      ImageLease turn;
+      if (!stopping)
+      {
+        turn = std::make_shared<ImageTurn>();
+        turn->done = [this] { notifyImageWaiters(); };
+        updatingImage = turn;
+      }
+      resume(std::move(turn));
+    }
+    notifyingImages = false;
+  }
 
   void notifySlotWaiters()
   {
@@ -290,6 +326,14 @@ public:
     admissionWaiters.push_back(std::move(resume));
   }
 
+  // Only admitted in-place members wait here. A canceled continuation drops
+  // its turn immediately, allowing the next waiter to recheck the machine.
+  void whenImageTurnAvailable(std::function<void(ImageLease)> resume)
+  {
+    imageWaiters.push_back(std::move(resume));
+    notifyImageWaiters();
+  }
+
   // Ring-callback only. Replaces the current job in-place and preserves its
   // queue slot and byte lease, so prepare->publish cannot temporarily count
   // one artifact twice or be rejected when all eight slots are occupied.
@@ -362,6 +406,7 @@ public:
     }
     notifyAdmissionWaiters();
     notifySlotWaiters();
+    notifyImageWaiters();
     condition.notify_all();
     if (wakePoll == Ring::invalidRawPollTicket)
     {
@@ -449,6 +494,7 @@ public:
     }
     notifyAdmissionWaiters();
     notifySlotWaiters();
+    notifyImageWaiters();
     if (wakePoll != Ring::invalidRawPollTicket) (void)Ring::cancelRawFDPoll(wakePoll);
     wakePoll = Ring::invalidRawPollTicket;
     if (installed)

@@ -384,6 +384,28 @@ static void runUpdateBundleBackpressureMeasurement(TestSuite& suite, const char 
 
 static void testLocalBrainMutationWriter(TestSuite& suite)
 {
+  {
+    PersistenceRing ring;
+    auto io = ProdigyArtifactIO::startOwned();
+    suite.expect(io != nullptr, "image_turn_starts_worker");
+    if (io)
+    {
+      ProdigyArtifactIO::ImageLease first, second;
+      bool canceled = false;
+      io->whenImageTurnAvailable([&](auto lease) { first = std::move(lease); });
+      io->whenImageTurnAvailable([&](auto lease) { second = std::move(lease); });
+      io->whenImageTurnAvailable([&](auto lease) { canceled = !lease; });
+      suite.expect(first && !second && !canceled && io->admissionState(0).retainedJobs == 0,
+                   "image_turn_waits_without_occupying_worker");
+      first.reset();
+      suite.expect(second && !canceled, "image_turn_hands_off_once_in_order");
+      io->stop();
+      suite.expect(canceled, "image_turn_cancels_queued_requests_on_shutdown");
+      io.reset();
+      second.reset();
+    }
+  }
+
   // A second mutation cannot capture a stale whole-record snapshot while the
   // first write is outstanding. Once the first durable receipt publishes its
   // candidate, its callback may synchronously submit the dependent mutation.
