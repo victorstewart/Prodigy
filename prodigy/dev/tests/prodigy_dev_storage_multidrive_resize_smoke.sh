@@ -499,7 +499,7 @@ then
       then
          healthy_count="$(rg -c '^[[:space:]]*Machine: state=healthy ' "${cluster_report_log}" || true)"
          ready_count="$(rg -c '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "${cluster_report_log}" || true)"
-         if [[ "$managed_pool" == 1 ]] && ! rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved artifact pool sizeMB=8192 mountPath=/containers ' "$cluster_report_log"
+         if [[ "$managed_pool" == 1 ]] && ! rg -q '^[[:space:]]*disk name=/containers path=/containers model=prodigy reserved upgrade pool sizeMB=8192 mountPath=/containers ' "$cluster_report_log"
          then
             sleep 0.5
             continue
@@ -861,7 +861,10 @@ if managed == '1':
         assert re.fullmatch('/dev/loop[0-9]+', source)
         assert {'rw','nodev','nosuid'} <= set(mount.split()[5].split(','))
         if kind == 'btrfs':
-            assert 'nodiscard' in options.split(',')
+            # The kernel omits nodiscard when discard is disabled.
+            flags = options.split(',')
+            assert 'rw' in flags and 'ro' not in flags
+            assert not any(flag == 'discard' or flag.startswith('discard=') for flag in flags)
         info = image.lstat()
         assert stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
         assert info.st_mode & 0o077 == 0 and info.st_size == size
@@ -888,7 +891,7 @@ if managed == '1':
     assert fs.f_bavail * fs.f_frsize >= 16 << 30
     fs = os.statvfs(brain / 'root/containers')
     assert fs.f_blocks * fs.f_frsize == 16 << 30
-    check_inventory('/containers', 'prodigy reserved artifact pool', 8192)
+    check_inventory('/containers', 'prodigy reserved upgrade pool', 8192)
     print('STORAGE_POOL raw_mb=16384 net_mb=8192 marker=1')
 for number in (1, 2):
     target = f'/mnt/prodigy-storage/{number}'
