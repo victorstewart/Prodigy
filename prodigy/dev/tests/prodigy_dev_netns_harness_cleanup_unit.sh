@@ -21,6 +21,66 @@ cleanup()
 }
 trap cleanup EXIT
 
+# Exercise the real parser, receipt matcher and exit path without starting a
+# cluster. Only the transport and the timeout duration are replaced here.
+python3 -IB - "$source_harness" "$work_root" <<'RECEIPT_TEST'
+import os, pathlib, select, subprocess, sys, tempfile
+source = pathlib.Path(sys.argv[1]).read_text()
+def section(start, end):
+    i = source.index(start)
+    return source[i:source.index(end, i)]
+subject = r'''set -Eeuo pipefail
+tmpdir=$1; mode=$2; shift 2
+resolved_application=Probe; resolved_application_id=7
+mothership_bin=mock; cluster_name=fixture
+PRODIGY_DEV_CONTAINER_LOG_RECEIPT_ATTEMPTS=1
+fail() { echo "$*" >&2; exit 1; }
+trap 'echo cleanup' EXIT
+timeout() {
+   [[ "$*" == "25s mock containerLogs fixture Probe${limit}" ]] || return 2
+   [[ "$mode" != absent ]] || return 1
+   echo 'COMPLETE ok=1'
+   if [[ "$mode" == truncated || "$mode" == legacy ]]; then echo 'containerLogs truncated=1'; fi
+   if [[ "$mode" == entry ]]; then echo 'state=running capturedAtMs=1 truncated=1'; fi
+}
+'''
+subject += section('deploy_second_container_log_receipt=', 'deploy_third_plan_json=')
+subject += section('while [[ $# -gt 0 ]]', 'if [[ "${runtime_qualification}" == management-endpoint')
+subject += section('container_logs()', 'report_healthy_count()')
+subject += section('container_log_receipt_until()', '# Serial-upgrade qualification')
+subject += 'limit=" 1048576"; if [[ "$mode" == legacy ]]; then limit=; fi\n'
+subject += section('if [[ -n "${deploy_second_container_log_receipt}" ]]', 'if [[ -n "${deploy_third_plan_json}"')
+subject += 'limit=; container_log_receipt_until fourth "$deploy_second_container_log_receipt"\n'
+assert subject.count('time.monotonic() + 60') == 1
+for mode in ('legacy','valid','malformed','timeout','stale','symlink','orphan','absent','truncated','entry'):
+    with tempfile.TemporaryDirectory(dir=sys.argv[2]) as name:
+        ack = pathlib.Path(name).resolve() / 'captured'
+        args = [] if mode == 'orphan' else ['--deploy-second-container-log-receipt=Probe|COMPLETE|ok=1']
+        if mode != 'legacy': args.append('--deploy-second-receipt-ack-file='+str(ack))
+        if mode == 'stale': ack.write_bytes(b'captured\n')
+        if mode == 'symlink': ack.symlink_to('missing')
+        script = subject.replace('time.monotonic() + 60','time.monotonic() + 0.1') if mode == 'timeout' else subject
+        with subprocess.Popen(['bash','-c',script,'receipt',name,mode,*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0) as p:
+            try:
+                if mode in ('valid','malformed','timeout','legacy'):
+                    assert select.select([p.stdout],[],[],4)[0], mode
+                    assert p.stdout.readline() == b'CONTAINER_LOG_RECEIPT_ASSERT success label=second application=Probe\n', mode
+                    if mode in ('valid','malformed'):
+                        assert not select.select([p.stdout],[],[],0.05)[0], mode
+                        tmp = ack.with_suffix('.tmp')
+                        tmp.write_bytes(b'captured\n' if mode == 'valid' else b'captured')
+                        os.replace(tmp,ack)
+                tail, error = p.communicate(timeout=4)
+            finally:
+                if p.poll() is None: p.kill()
+            good = mode in ('valid','legacy')
+            assert p.returncode == (0 if good else 1), (mode, error)
+            if mode in ('entry','truncated'): assert b'receipt was truncated' in error
+            if mode == 'absent': assert b'receipt did not arrive' in error
+            if mode == 'timeout': assert b'timed out waiting' in error
+            assert tail == (b'CONTAINER_LOG_RECEIPT_ASSERT success label=fourth application=Probe\n' if good else b'') + b'cleanup\n', mode
+RECEIPT_TEST
+
 fixture_repo="${work_root}/repo"
 fixture_tests="${fixture_repo}/prodigy/dev/tests"
 mock_bin="${work_root}/bin"

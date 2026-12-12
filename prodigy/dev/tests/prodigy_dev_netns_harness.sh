@@ -100,6 +100,7 @@ deploy_second_start=0
 deploy_second_expect_accept=1
 deploy_second_expect_text=
 deploy_second_container_log_receipt=
+deploy_second_receipt_ack_file=
 deploy_second_expect_in_place=0
 # For a task primary deployment: poll Mothership's taskReport for the assigned
 # version until it reaches this TaskExecutionState name (for example
@@ -232,6 +233,10 @@ do
       --tunnel-ebpf=*|--host-ingress-ebpf=*|--host-egress-ebpf=*|--fake-ipv4-boundary-ebpf=*|--private-ipv4-prefix=*|--switchboard-gateway-index=*)
          fail "runtime-owned artifact and network overrides are no longer harness options: ${1%%=*}"
          ;;
+      --deploy-second-receipt-ack-file=*)
+         [[ -z "$deploy_second_receipt_ack_file" && -n "${1#*=}" ]] || fail "expected one nonempty second receipt acknowledgement path"
+         deploy_second_receipt_ack_file="${1#*=}"
+         ;;
       --fault-wait-file=*)
          fault_wait_file="${1#*=}"
          ;;
@@ -257,6 +262,71 @@ do
    esac
    shift
 done
+
+# An opted-in observer publishes its acknowledgement by renaming a complete
+# file in the same directory. Pin that directory before launch, then require
+# the name still to be absent immediately before announcing the receipt.
+second_receipt_ack()
+{
+   python3 -IB - "${deploy_second_receipt_ack_file}" "${second_receipt_parent:-}" "${1:-}" <<'RECEIPT_ACK'
+import os, stat, sys, time
+
+path, expected, marker = sys.argv[1:]
+parts = path.split('/')
+if parts[0] or any(part in ('', '.', '..') for part in parts[1:]):
+    sys.exit('expected an absolute acknowledgement path without aliases')
+
+def parent():
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/', flags)
+    for part in parts[1:-1]:
+        child = os.open(part, flags, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    return fd
+
+directory = parent()
+identity = os.fstat(directory)
+name = parts[-1]
+try:
+    os.stat(name, dir_fd=directory, follow_symlinks=False)
+except FileNotFoundError:
+    pass
+else:
+    sys.exit('acknowledgement must be fresh')
+token = f'{identity.st_dev}:{identity.st_ino}'
+if not marker:
+    print(token)
+    sys.exit(0)
+if token != expected:
+    sys.exit('acknowledgement directory changed')
+print(marker, flush=True)
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        continue
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 9:
+        sys.exit('invalid acknowledgement file')
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    if (not os.path.samestat(info, os.fstat(fd)) or os.read(fd, 10) != b'captured\n' or
+            not os.path.samestat(identity, os.fstat(parent())) or
+            not os.path.samestat(info, os.stat(name, dir_fd=directory, follow_symlinks=False)) or
+            os.fstat(fd).st_ctime_ns != info.st_ctime_ns):
+        sys.exit('invalid acknowledgement')
+    if time.monotonic() < deadline:
+        sys.exit(0)
+sys.exit('timed out waiting for receipt acknowledgement')
+RECEIPT_ACK
+}
+
+if [[ -n "$deploy_second_receipt_ack_file" ]]
+then
+   [[ -n "$deploy_second_container_log_receipt" ]] || fail "acknowledgement requires a second container log receipt"
+   second_receipt_parent="$(second_receipt_ack)" || fail "invalid second receipt acknowledgement path"
+fi
 
 if [[ "${runtime_qualification}" == management-endpoint || "${runtime_qualification}" == management-endpoint-fallback ]]
 then
@@ -890,7 +960,8 @@ container_logs()
 {
    local application="$1"
    local output="$2"
-   timeout 25s "${mothership_bin}" containerLogs "${cluster_name}" "${application}" >"${output}" 2>&1
+   shift 2
+   timeout 25s "${mothership_bin}" containerLogs "${cluster_name}" "${application}" "$@" >"${output}" 2>&1
 }
 
 report_healthy_count()
@@ -1199,6 +1270,11 @@ container_log_receipt_until()
    local attempts="${PRODIGY_DEV_CONTAINER_LOG_RECEIPT_ATTEMPTS:-60}"
    local application output attempt receipt_line receipt_matches receipt_index receipt_field receipt_token field_matches
    local -a receipt_parts receipt_tokens
+   local maximum_bytes= marker
+   if [[ "$label" == second && -n "$deploy_second_receipt_ack_file" ]]
+   then
+      maximum_bytes=1048576
+   fi
    IFS='|' read -r -a receipt_parts <<< "${specification}"
    application="${receipt_parts[0]:-}"
    [[ -n "${application}" && "${#receipt_parts[@]}" -gt 1 ]] || return 1
@@ -1211,7 +1287,7 @@ container_log_receipt_until()
    for attempt in $(seq 1 "${attempts}")
    do
       output="${tmpdir}/container-receipt-${label}-$(tr -cd 'A-Za-z0-9._-' <<< "${application}")-${attempt}.log"
-      if container_logs "${resolved_application}" "${output}"
+      if container_logs "${resolved_application}" "${output}" ${maximum_bytes:+"$maximum_bytes"}
       then
          while IFS= read -r receipt_line
          do
@@ -1234,7 +1310,19 @@ container_log_receipt_until()
             done
             if [[ "${receipt_matches}" == 1 ]]
             then
-               echo "CONTAINER_LOG_RECEIPT_ASSERT success label=${label} application=${application}"
+               marker="CONTAINER_LOG_RECEIPT_ASSERT success label=${label} application=${application}"
+               if [[ "$label" == second && -n "$deploy_second_receipt_ack_file" ]]
+               then
+                  if grep -aEq '(^|[[:space:]])truncated=1([[:space:]]|$)' "$output"
+                  then
+                     fail "second deployment container receipt was truncated"
+                  else
+                     [[ $? == 1 ]] || fail "could not check second deployment container receipt"
+                  fi
+                  second_receipt_ack "$marker" || fail "second deployment receipt acknowledgement failed"
+               else
+                  echo "$marker"
+               fi
                return 0
             fi
          done < "${output}"
