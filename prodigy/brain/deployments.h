@@ -5751,7 +5751,7 @@ public:
     for (const auto& desired : states)
     {
       if (desired.plan.config.deploymentID() != authority.deploymentID ||
-          desired.plan.uuid == authority.relocationSourceUUID ||
+          desired.plan.uuid == authority.relocationSourceUUID || authority.pendingRelocation(desired.plan.uuid) ||
           (authority.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
            desired.plan.uuid == authority.replacementContainerUUID)) continue;
       auto live = std::find_if(containers.begin(), containers.end(), [&](ContainerView *container) {
