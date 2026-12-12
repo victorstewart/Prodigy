@@ -1393,6 +1393,8 @@ public:
   uint32_t executionHostID = 0;
   bool killedOnPurpose = false;
   bool pendingKillAckToBrain = false;
+  // A late worker completion must never finalize a new view of the same UUID.
+  std::weak_ptr<void> inPlaceRetirementOwner;
   // Replacement retirement of a stateless TCP owner: once every router has
   // withdrawn new admissions, the ordinary stop topic and its bounded kill
   // switch drain it. Bound to the current container object and therefore
@@ -16502,6 +16504,248 @@ public:
     }
   }
 
+  // Image turns and callbacks belong to Ring. The worker gets journal values,
+  // never a Container or a path whose owner it may assume survived a restart.
+  struct InPlaceRetirement final : public TimeoutDispatcher {
+    uint128_t uuid;
+    ContainerInPlaceArtifactJournal journal;
+    uint64_t expected = 0;
+    ProdigyArtifactIO::ImageLease turn;
+    bool reconcile = false;
+    bool removeLive = false;
+    bool deletingLive = false;
+    bool syncJournal = false;
+    uint32_t delayMs = 100;
+    TimeoutPacket wake = {};
+
+    InPlaceRetirement(uint128_t member, const ContainerInPlaceArtifactJournal& record)
+        : uuid(member), journal(record) {}
+
+    void dispatchTimeout(TimeoutPacket *) override
+    {
+      submitContainerInPlaceRetirement();
+    }
+
+    void retry()
+    {
+      wake.dispatcher = this;
+      wake.setTimeoutMs(delayMs);
+      delayMs = std::min<uint32_t>(delayMs * 2, 5000);
+      Ring::queueTimeout(&wake);
+    }
+  };
+  static inline std::shared_ptr<InPlaceRetirement> inPlaceRetirement;
+
+  static bool containerInPlaceRetirementHeld(uint128_t uuid)
+  {
+    return inPlaceRetirement && inPlaceRetirement->uuid == uuid;
+  }
+
+  static bool containerInPlaceRetirementMatches(uint128_t uuid, const ContainerInPlaceArtifactJournal& journal)
+  {
+    return !inPlaceRetirement || (containerInPlaceRetirementHeld(uuid) && inPlaceRetirement->journal == journal);
+  }
+
+  static bool containerInPlaceRetirementPending(uint128_t uuid)
+  {
+    return containerInPlaceRetirementHeld(uuid) && !inPlaceRetirement->reconcile;
+  }
+
+  // A successful delete schedules asynchronous cleaning. Neither disappearance
+  // of a pathname nor a missed wait on an already cleaned ID proves release.
+  static bool inPlaceTreeReleased(int pool, uint64_t removed)
+  {
+#if defined(BTRFS_IOC_SUBVOL_SYNC_WAIT) && defined(BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE)
+    struct btrfs_ioctl_subvol_wait wait = {};
+    wait.subvolid = removed;
+    wait.mode = BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE;
+    if (ioctl(pool, BTRFS_IOC_SYNC) ||
+        (ioctl(pool, BTRFS_IOC_SUBVOL_SYNC_WAIT, &wait) && errno != ENOENT) ||
+        ioctl(pool, BTRFS_IOC_SYNC) ||
+        ProdigyBtrfs::readQuotaMode(pool) != ProdigyBtrfs::QuotaMode::simple) return false;
+
+    auto count = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
+      struct btrfs_ioctl_search_args search = {};
+      search.key.tree_id = tree;
+      search.key.min_objectid = search.key.max_objectid = object;
+      search.key.min_type = search.key.max_type = type;
+      search.key.min_offset = first;
+      search.key.max_offset = last;
+      search.key.max_transid = UINT64_MAX;
+      search.key.nr_items = 1;
+      return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) ? -1 : int(search.key.nr_items);
+    };
+    if (count(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX) != 0) return false;
+    const int quota = count(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed);
+    if (quota != 1) return quota == 0;
+    struct btrfs_qgroup_info_item charge = {};
+    return !ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) &&
+           !charge.rfer && !charge.excl;
+#else
+    (void)pool;
+    (void)removed;
+    return false;
+#endif
+  }
+
+  enum class InPlaceRelease { retry, reconcile, syncJournal, complete };
+
+  static InPlaceRelease retireContainerInPlaceArtifact(
+      uint128_t uuid, const ContainerInPlaceArtifactJournal& journal, uint64_t expected,
+      bool deletingLive, bool syncJournal)
+  {
+    ProdigyBundleArtifactFD pool, store;
+    // An exhausted descriptor table or interrupted open can recover with
+    // no new inventory. An opened pool with a different identity cannot.
+    if (!openContainerInPlacePool(pool))
+      return pool < 0 ? InPlaceRelease::retry : InPlaceRelease::reconcile;
+    store = openat(pool, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (store < 0 || flock(store, LOCK_EX | LOCK_NB) || fsync(pool)) return InPlaceRelease::retry;
+    if (syncJournal) return InPlaceRelease::complete;
+
+    const bool applied = expected == journal.stagedDeploymentID;
+    const uint64_t live = applied ? journal.stagedRoot : journal.liveRoot;
+    const uint64_t retired = applied ? journal.liveRoot : journal.stagedRoot;
+    if (!uuid || !journal.valid() || (!applied && expected != journal.liveDeploymentID) ||
+        live < BTRFS_FIRST_FREE_OBJECTID || retired < BTRFS_FIRST_FREE_OBJECTID ||
+        ProdigyBtrfs::readQuotaMode(pool) != ProdigyBtrfs::QuotaMode::simple) return InPlaceRelease::reconcile;
+
+    String name, stage;
+    name.assignItoa(uuid);
+    stage.assign(name);
+    stage.append(".inplace"_ctv);
+    String marker = prodigyContainerInPlaceJournalName(uuid);
+    uint64_t current = 0, other = 0;
+    auto matches = [&]() {
+      if (!readContainerInPlaceRoot(pool, name, current) ||
+          !readContainerInPlaceRoot(pool, stage, other)) return false;
+      if (deletingLive)
+      {
+        // Only the positively requested lifecycle retirement, after proof
+        // and journal removal. Never follow a replacement at the old name.
+        struct stat status = {};
+        return (!current || current == live) && !other &&
+               fstatat(pool, marker.c_str(), &status, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+      }
+      ContainerInPlaceArtifactJournal observed = {};
+      return readContainerInPlaceJournal(pool, uuid, observed) && observed == journal &&
+             prodigyResolveContainerInPlaceStaging(&observed, current, other, expected, true) ==
+                 ContainerInPlaceStagingResolution::retireStaging;
+    };
+    if (!matches()) return InPlaceRelease::reconcile;
+    const uint64_t removed = deletingLive ? live : retired;
+    if (deletingLive ? current : other)
+    {
+      struct btrfs_ioctl_vol_args_v2 args = {};
+      args.flags = BTRFS_SUBVOL_SPEC_BY_ID;
+      args.subvolid = removed;
+      if (ioctl(pool, BTRFS_IOC_SNAP_DESTROY_V2, &args)) return InPlaceRelease::retry;
+    }
+    if (!inPlaceTreeReleased(pool, removed)) return InPlaceRelease::retry;
+    if (!matches() || (deletingLive ? current : other)) return InPlaceRelease::reconcile;
+    if (deletingLive) return InPlaceRelease::complete;
+    if (unlinkat(pool, marker.c_str(), 0)) return InPlaceRelease::retry;
+    return fsync(pool) ? InPlaceRelease::syncJournal : InPlaceRelease::complete;
+  }
+
+  static Container *inPlaceRetirementDestroyOwner(const std::shared_ptr<InPlaceRetirement>& job)
+  {
+    if (!thisNeuron) return nullptr;
+    auto it = thisNeuron->containers.find(job->uuid);
+    if (it == thisNeuron->containers.end() || !it->second || !it->second->pendingDestroy ||
+        it->second->plan.uuid != job->uuid || it->second->plan.config.deploymentID() != job->expected ||
+        it->second->inPlaceRetirementOwner.lock() != job) return nullptr;
+    return it->second;
+  }
+
+  static void submitContainerInPlaceRetirement()
+  {
+    auto job = inPlaceRetirement;
+    ProdigyArtifactIO *io = thisNeuron ? thisNeuron->containerArtifactIO() : nullptr;
+    if (!job) return;
+    if (!io)
+    {
+      job->retry();
+      return;
+    }
+    if (!job->turn)
+    {
+      io->whenImageTurnAvailable([job, io](ProdigyArtifactIO::ImageLease turn) {
+        if (!turn)
+        {
+          if (io->admission(0) != ProdigyArtifactIO::Admission::stopping) job->retry();
+          return;
+        }
+        job->turn = std::move(turn);
+        submitContainerInPlaceRetirement();
+      });
+      return;
+    }
+    if (io->admission(0) == ProdigyArtifactIO::Admission::jobCapacity)
+    {
+      io->whenJobSlotAvailable([](bool ready) { if (ready) submitContainerInPlaceRetirement(); });
+      return;
+    }
+    if (job->deletingLive && !inPlaceRetirementDestroyOwner(job))
+    {
+      job->reconcile = true;
+      std::fprintf(stderr, "neuron in-place retirement lost its lifecycle owner uuid=%llu\n",
+                   (unsigned long long)job->uuid);
+      return;
+    }
+    auto result = std::make_shared<InPlaceRelease>(InPlaceRelease::retry);
+    auto complete = [job, result] {
+      if (*result != InPlaceRelease::complete)
+      {
+        std::fprintf(stderr, "neuron in-place retirement held uuid=%llu result=%u\n",
+                     (unsigned long long)job->uuid, unsigned(*result));
+        if (*result == InPlaceRelease::reconcile) job->reconcile = true;
+        else
+        {
+          if (*result == InPlaceRelease::syncJournal) job->syncJournal = true;
+          job->retry();
+        }
+        return;
+      }
+      if (job->removeLive && !job->deletingLive)
+      {
+        job->deletingLive = true;
+        job->syncJournal = false;
+        submitContainerInPlaceRetirement();
+        return;
+      }
+      inPlaceRetirement.reset();
+      if (auto *owner = inPlaceRetirementDestroyOwner(job)) finalizeContainerDestroyIfReady(owner);
+    };
+    if (!io->submitFinal(0, [job, result] {
+          *result = retireContainerInPlaceArtifact(job->uuid, job->journal, job->expected,
+                                                    job->deletingLive, job->syncJournal);
+        }, complete, [complete](std::exception_ptr) { complete(); })) complete();
+  }
+
+  static void requestContainerInPlaceRetirement(
+      uint128_t uuid, const ContainerInPlaceArtifactJournal& journal, uint64_t expectedDeploymentID,
+      ProdigyArtifactIO::ImageLease turn = {}, bool removeLive = false)
+  {
+    if (!inPlaceRetirement) inPlaceRetirement = std::make_shared<InPlaceRetirement>(uuid, journal);
+    auto& job = *inPlaceRetirement;
+    if (!containerInPlaceRetirementMatches(uuid, journal) || (job.expected && !job.reconcile) ||
+        (job.removeLive && job.expected && job.expected != expectedDeploymentID)) return;
+    job.reconcile = false;
+    job.expected = expectedDeploymentID;
+    job.removeLive |= removeLive;
+    if (turn) job.turn = std::move(turn);
+    if (thisNeuron && !job.removeLive)
+    {
+      auto it = thisNeuron->containers.find(uuid);
+      if (it != thisNeuron->containers.end() && it->second &&
+          it->second->plan.config.deploymentID() == expectedDeploymentID &&
+          !it->second->pendingDestroy)
+        it->second->inPlaceRetirementOwner = inPlaceRetirement;
+    }
+    submitContainerInPlaceRetirement();
+  }
+
   static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
   {
     const uint64_t requestedDeploymentID = plan.config.deploymentID();
@@ -16651,9 +16895,8 @@ public:
       co_return;
     }
 
-    // One machine turn lasts through start, rollback and attempted cleanup.
-    // The next holder gets a chance to check physical retirement, not
-    // credit for the previous result. No artifact worker is held while idle.
+    // The same turn follows the journal onto the artifact worker. The
+    // process outcome and the right to reuse image space are independent.
     ProdigyArtifactIO *io = thisNeuron->containerArtifactIO();
     auto turn = co_await ProdigyHostCompletion<ProdigyArtifactIO::ImageLease>(
         [io](auto resume) {
@@ -16725,12 +16968,12 @@ public:
 
     // Record both roots before anything is exchanged, so a Neuron restarted
     // at any later point can tell which artifact is live.
+    ContainerInPlaceArtifactJournal journal = {};
     {
-      ContainerInPlaceArtifactJournal journal = {};
       journal.liveDeploymentID = container->plan.config.deploymentID();
       journal.stagedDeploymentID = requestedDeploymentID;
       bool retainStaging = false;
-      if (containerArtifactRootIdentity(livePath, journal.liveRoot) == false ||
+      if (inPlaceRetirement || containerArtifactRootIdentity(livePath, journal.liveRoot) == false ||
           containerArtifactRootIdentity(stagingPath, journal.stagedRoot) == false ||
           (previous && (journal.liveRoot != previous->root || container->pid != previous->pid ||
                         journal.liveDeploymentID != previous->deployment)) ||
@@ -16746,6 +16989,12 @@ public:
         co_return;
       }
     }
+
+    // Enroll before the first stop suspension. A racing kill cannot remove
+    // the live identity the worker needs to prove the other root retired.
+    inPlaceRetirement = std::make_shared<InPlaceRetirement>(uuid, journal);
+    inPlaceRetirement->turn = std::move(turn);
+    container->inPlaceRetirementOwner = inPlaceRetirement;
 
     // The member leaves the mesh only now, as its process really stops.
     container->inPlaceStopNoticeSent = true;
@@ -16770,13 +17019,11 @@ public:
       coro->finish();
     }
 
-    String ignored = {};
     if (container->pendingDestroy || container->pendingKillAckToBrain || thisNeuron->isContainerLaunchRetired(uuid))
     {
-      // A kill overtook the update: the container retires through its normal
-      // owner, which acknowledges the kill.
-      (void)deleteContainerArtifactTree(stagingPath, &ignored);
-      deleteContainerInPlaceJournal(uuid);
+      // Nothing has been exchanged. A lifecycle kill still owns the live
+      // root, but cannot remove it before the staged root is accounted for.
+      requestContainerInPlaceRetirement(uuid, journal, journal.liveDeploymentID);
       container->inPlaceUpdateInProgress = false;
       if (container->pendingDestroy == false)
       {
@@ -16880,17 +17127,12 @@ public:
         return true;
       }
 
+      uint64_t runningDeploymentID = 0;
       void retireArtifact(void)
       {
-        String failure = {};
-        if (deleteContainerArtifactTree(stagingPath, &failure) == false)
-        {
-          // The journal stays, so the next Neuron start retires it.
-          std::fprintf(stderr, "neuron in-place update could not delete retired artifact %.*s: %s\n",
-                       int(stagingPath.size()), stagingPath.data(), failure.c_str());
-          return;
-        }
-        deleteContainerInPlaceJournal(container->plan.uuid);
+        // Record the successful start. The synchronous outcome must still
+        // precede health reports. No storage work belongs on this path.
+        runningDeploymentID = container->plan.config.deploymentID();
       }
 
       void reportReceipt(ContainerInPlaceUpdateResult result, const String& report)
@@ -16902,8 +17144,11 @@ public:
 
     const ContainerInPlaceUpdateResult result = prodigyCompleteContainerInPlaceUpdate(steps);
     container->inPlaceUpdateInProgress = false;
+    if (steps.runningDeploymentID)
+      requestContainerInPlaceRetirement(uuid, journal, steps.runningDeploymentID);
     if (result == ContainerInPlaceUpdateResult::failed)
     {
+      inPlaceRetirement->reconcile = true;
       // Neither binary runs.  Keep the storage for recovery and retire the
       // container through its ordinary failure owner.
       const String report = "in-place update could not run the new or the previous binary"_ctv;
@@ -17320,6 +17565,9 @@ public:
       return;
     }
 
+    if (inPlaceRetirement && (container->pendingKillAckToBrain || inPlaceRetirement->removeLive) &&
+        container->inPlaceRetirementOwner.lock() == inPlaceRetirement) return;
+
     if (container->pendingKillAckToBrain && thisNeuron != nullptr)
     {
       thisNeuron->queueContainerKillAck(container->plan.uuid);
@@ -17388,6 +17636,14 @@ public:
     {
       basics_log("destroyContainer retains legacy storage rootfs uuid=%llu path=%s for handoff recovery\n",
                  (unsigned long long)container->plan.uuid, containerSubvolumePath.c_str());
+    }
+    if (inPlaceRetirement && container->inPlaceRetirementOwner.lock() == inPlaceRetirement)
+    {
+      // Storage has its own teardown. Never remove a legacy handoff root or
+      // strand the other artifact by deleting its live witness too early.
+      if (cause == DestroyCause::lifecycle && !retainStorageRootfs) inPlaceRetirement->removeLive = true;
+      teardownContainerStorage(container);
+      return;
     }
     if (retainStorageRootfs == false &&
         runExternalCommand("btrfs_container_subvolume_delete", "btrfs", argv, &destroyOutput, &destroyFailure) == false)
