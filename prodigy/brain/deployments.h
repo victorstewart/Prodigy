@@ -7163,6 +7163,10 @@ private:
     // Never open a second growth operation on a partially resized cohort.
     if (plan.isStateful && thisBrain->memberRelocation(plan.config.deploymentID())) co_return;
 
+    bool verticalOwnsTick = false;
+    uint64_t refusedVerticalResources = 0;
+    bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
+
     auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
         Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> bool {
       bool hasDownscale = false;
@@ -7180,6 +7184,33 @@ private:
         }
         if (intervalMs == 0 || cooling) continue;
 
+        bool allowUpscale = true;
+        if constexpr (std::is_same_v<Scaler, HorizontalScaler>)
+        {
+          if (combinesStatefulScalers && scaler.direction == Scaler::Direction::upscale)
+          {
+            const uint64_t metric = thisBrain->metricKeyFromName(scaler.name);
+            const auto fired = firedVerticalResourcesByMetric.find(metric);
+            const bool refused = fired != firedVerticalResourcesByMetric.end() &&
+                                 (fired->second & refusedVerticalResources);
+            // A resize observation can shift only the vertical clock. Do not
+            // start a fresh horizontal interval while its prerequisite is
+            // unavailable. One current refusal suffices even if a second
+            // rule for this metric is cooling.
+            bool waiting = false;
+            for (size_t j = 0; j < plan.verticalScalers.size(); ++j)
+            {
+              if (thisBrain->metricKeyFromName(plan.verticalScalers[j].name) != metric) continue;
+              if (refused && !verticalOwnsTick) break;
+              allowUpscale = false;
+              waiting = verticalOwnsTick || j >= lastVerticalScalerEvaluationsMs.size() ||
+                        lastVerticalScalerEvaluationsMs[j] != queryTimeMs;
+              if (waiting) break;
+            }
+            if (waiting) continue;
+          }
+        }
+
         double value = 0;
         bool hasValue = evaluateScaler(static_cast<const Scaler&>(scaler), effectiveResizeMs, value);
 
@@ -7196,7 +7227,7 @@ private:
           continue;
         }
 
-        if (scaler.direction == Scaler::Direction::upscale && value >= scaler.threshold)
+        if (allowUpscale && scaler.direction == Scaler::Direction::upscale && value >= scaler.threshold)
         {
           consumer(scaler, true);
         }
@@ -7227,11 +7258,9 @@ private:
       }
       if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(queryTimeMs);
     }
-    bool verticalOwnsTick = combinesStatefulScalers &&
+    verticalOwnsTick = combinesStatefulScalers &&
         (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || statefulDeferredScaleIntentPending() ||
          !verticalResizeUnobservedMembers.empty());
-    uint64_t refusedVerticalResources = 0;
-    bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
 
     auto applyHorizontalScalers = [&]() {
       bool baseUp = false;
@@ -7244,19 +7273,7 @@ private:
           [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
         if (scaleUp)
         {
-          if (combinesStatefulScalers)
-          {
-            if (verticalOwnsTick) return;
-            const uint64_t metric = thisBrain->metricKeyFromName(scaler.name);
-            const bool sharesVerticalMetric = std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(),
-                [&](const VerticalScaler& vertical) { return thisBrain->metricKeyFromName(vertical.name) == metric; });
-            if (sharesVerticalMetric)
-            {
-              const auto fired = firedVerticalResourcesByMetric.find(metric);
-              if (fired == firedVerticalResourcesByMetric.end() ||
-                  !(fired->second & refusedVerticalResources)) return;
-            }
-          }
+          if (combinesStatefulScalers && verticalOwnsTick) return;
           switch (scaler.lifetime)
           {
             case ApplicationLifetime::base:

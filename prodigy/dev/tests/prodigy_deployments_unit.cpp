@@ -4207,7 +4207,7 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
-  enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow };
+  enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered };
   struct Scenario {
     const char *name;
     bool storageMetric;
@@ -4227,6 +4227,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     {"combined_storage_grows_independently_of_latency", true, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
     {"combined_topology_deferral_takes_precedence_over_storage", true, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0, 5000., true},
     {"combined_topology_deferral_is_not_same_metric_refusal", false, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
+    {"combined_shared_metric_waits_for_current_refusal", false, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staggered},
     {"combined_pending_authority_is_not_same_metric_refusal", false, 14, ScalingDimension::memory, 128, Admission::pending, 1, 512, 0, 1},
     {"combined_accepted_vertical_step_takes_precedence", true, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staleHistogram},
     {"combined_confirmed_capacity_refusal_allows_same_metric_growth", false, 14, ScalingDimension::memory, 9000, Admission::ready, 2, 512, 0, 0},
@@ -4315,6 +4316,17 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     vertical.resource = scenario.resource;
     vertical.increment = scenario.increment;
     deployment.plan.verticalScalers.push_back(vertical);
+    if (scenario.freshnessCheck == FreshnessCheck::staggered)
+    {
+      // A second rule on this signal has a different lookback and is still
+      // cooling when the memory step first encounters a real refusal.
+      VerticalScaler slower = vertical;
+      slower.resource = ScalingDimension::storage;
+      slower.lookbackSeconds = 60;
+      slower.minEvaluationIntervalSeconds = 240;
+      slower.threshold = 20000.;
+      deployment.plan.verticalScalers.push_back(slower);
+    }
 
     String latencyMetric = {};
     latencyMetric.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
@@ -4343,7 +4355,27 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                      brain.servingResourceCalls == scenario.authorityCalls,
                  scenario.name);
 
-    if (checkFreshness)
+    if (scenario.freshnessCheck == FreshnessCheck::staggered)
+    {
+      // Dispatch and last observation are ten seconds apart. At 120s only
+      // horizontal is due. At 130s the next memory step cannot fit.
+      for (auto& member : members)
+        deployment.observeVerticalResize(&member, 2, deployment.plan.config.totalMemoryMB(),
+                                         deployment.plan.config.totalStorageMB(), now + 10'000);
+      machines[0].memoryMB_available = 0;
+      auto highAt = [&](int64_t at) {
+        brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, at, 100.);
+        ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, at);
+      };
+      highAt(now + 120'000);
+      suite.expect(deployment.nShardGroups == 1 && brain.servingResourceCalls == 1,
+                   "combined_horizontal_waits_for_effective_vertical_interval");
+      highAt(now + 130'000);
+      suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
+                       deployment.plan.config.memoryMB == 640 && brain.servingResourceCalls == 1,
+                   "combined_first_eligible_refusal_can_grow_after_staggered_observation");
+    }
+    else if (checkFreshness)
     {
       const uint32_t firstMemory = deployment.plan.config.memoryMB;
       const int64_t effectiveAt = now + 200'000;
