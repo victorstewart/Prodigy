@@ -84,6 +84,11 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     failure.assign("invalid plan: isolatedChildCgroups must be between 1 and maxIsolatedChildCgroups with isolatedChildMemoryMB, else 0"_ctv);
     return false;
   }
+  if (!plan.validVerticalScalerLimits())
+  {
+    failure.assign("invalid plan: invalid stateful vertical scaler increment or maximum"_ctv);
+    return false;
+  }
   if (prodigyValidateTaskDeploymentPlan(plan, failure) == false) return false;
   if (prodigyValidateApplicationContainerPrivileges(plan, failure) == false) return false;
   if (plan.isStateful && plan.canaryCount > 0)

@@ -23650,18 +23650,29 @@ LOCAL_RUNTIME
               int64_t value = 0;
               (void)item.value.get(value);
 
-              if (value <= 0)
+              if (value <= 0 || value > UINT32_MAX)
               {
-                basics_log("verticalScalers.increment must be positive\n");
+                basics_log("verticalScalers.increment must be a positive uint32 integer\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
               scaler.increment = uint32_t(value);
             }
-            else if (key.equal("minValue"_ctv) || key.equal("maxValue"_ctv))
+            else if (key.equal("maxValue"_ctv))
             {
-              basics_log("verticalScalers.%.*s is removed: scalers have no plan bounds\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
+              uint64_t value = 0;
+              if (scaler.maxValue || item.value.get(value) != simdjson::SUCCESS || !value || value > UINT32_MAX)
+              {
+                basics_log("verticalScalers.maxValue requires one positive uint32 integer\n");
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+              scaler.maxValue = uint32_t(value);
+            }
+            else if (key.equal("minValue"_ctv))
+            {
+              basics_log("verticalScalers.minValue is removed\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
               return false;
             }
@@ -25251,6 +25262,13 @@ LOCAL_RUNTIME
     if (plan.hasApiCredentialPolicy == false)
     {
       basics_log("apiCredentials declaration required\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
+    if (!plan.validVerticalScalerLimits())
+    {
+      basics_log("verticalScalers.maxValue requires a stateful upscale with matching limits at or above the base. Stateful CPU increment and maximum cannot exceed 65535\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
     }

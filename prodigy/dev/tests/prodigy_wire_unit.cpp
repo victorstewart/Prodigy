@@ -1,5 +1,6 @@
 #include <prodigy/ingress.validation.h>
 #include <prodigy/wire.h>
+#include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/startup.failure.h>
@@ -779,8 +780,7 @@ static void testRetiredGlobalSingleWriterPlan(TestSuite& suite)
   }
 }
 
-// Scalers have no bounds.  The retired minValue/maxValue bytes keep the
-// scaler layout: they are written as zero and ignored on read.
+// Untagged legacy bounds stay inert even when the retired words are nonzero.
 static void testRetiredScalerBoundsKeepTheLayout(TestSuite& suite)
 {
   Scaler scaler = {};
@@ -797,6 +797,90 @@ static void testRetiredScalerBoundsKeepTheLayout(TestSuite& suite)
   BitseryEngine::serialize(reencoded, restored);
   suite.expect(current == legacyUnbounded && decoded && restored.threshold == scaler.threshold && reencoded == legacyUnbounded,
                "scaler_retired_bounds_keep_the_layout_and_are_ignored");
+}
+
+static void testStatefulVerticalMaximumWire(TestSuite& suite)
+{
+  VerticalScaler rule = {};
+  rule.name.assign("runtime.container.cpu_util_pct"_ctv);
+  rule.resource = ScalingDimension::cpu;
+  rule.increment = 1;
+  String plain = {};
+  BitseryEngine::serialize(plain, rule);
+  // Final 14 bytes are direction, two reserved words, resource and increment.
+  const size_t tag = plain.size() - 14;
+  auto legacy = plain;
+  legacy[tag + 1] = 2;
+  legacy[tag + 5] = 4;
+  VerticalScaler restored = {};
+  restored.maxValue = 99;
+  suite.expect(BitseryEngine::deserializeSafe(legacy, restored) && !restored.maxValue &&
+               restored.minEvaluationIntervalSeconds == 120, "vertical_untagged_legacy_bounds_stay_inert");
+  rule.maxValue = 4;
+  for (uint32_t interval : {120u, 240u})
+  {
+    rule.minEvaluationIntervalSeconds = interval;
+    String bytes = {};
+    auto expected = plain;
+    expected[tag] = interval == 120 ? 0x40 : 0xc0;
+    expected[tag + 1] = interval == 120 ? 0 : interval;
+    expected[tag + 5] = 4;
+    suite.expect(BitseryEngine::serialize(bytes, rule) && bytes == expected &&
+                 BitseryEngine::deserializeSafe(bytes, restored) && restored.maxValue == 4 &&
+                 restored.minEvaluationIntervalSeconds == interval, "vertical_maximum_preserves_fixed_layout");
+    for (uint8_t invalid : {0x41, 0x42, 0x80, 0xc1})
+    {
+      auto malformed = expected;
+      malformed[tag] = invalid;
+      suite.expect(!BitseryEngine::deserializeSafe(malformed, restored), "vertical_maximum_rejects_invalid_tags");
+    }
+  }
+  auto rejects = [&](size_t offset, uint8_t value) {
+    auto malformed = plain;
+    malformed[tag] = 0x40;
+    malformed[tag + 5] = 4;
+    malformed[tag + offset] = value;
+    return !BitseryEngine::deserializeSafe(malformed, restored);
+  };
+  suite.expect(rejects(0, 0xc0) && rejects(1, 1), "maximum_interval_word_must_match_tag");
+  suite.expect(rejects(5, 0) && rejects(7, 1), "maximum_must_fit_positive_cpu_range");
+  suite.expect(rejects(9, 3), "maximum_rejects_non_resource_dimensions");
+  suite.expect(rejects(10, 0) && rejects(12, 1), "maximum_requires_valid_cpu_increment");
+  HorizontalScaler horizontal = {};
+  String bytes = {};
+  BitseryEngine::serialize(bytes, horizontal);
+  bytes[bytes.size() - 10] = 0x40;
+  bytes[bytes.size() - 5] = 4;
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, horizontal), "horizontal_rejects_vertical_maximum_tag");
+
+  DeploymentPlan plan = {};
+  plan.isStateful = true;
+  plan.config.type = ApplicationType::stateful;
+  plan.config.nLogicalCores = 4;
+  plan.config.applicationID = 42;
+  plan.stateful.neverShard = true;
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
+  plan.verticalScalers.emplace_back(rule);
+  auto accepted = [&] {
+    String wire = {};
+    DeploymentPlan decoded = {};
+    return BitseryEngine::serialize(wire, plan) && BitseryEngine::deserializeSafe(wire, decoded) &&
+           decoded.verticalScalers.size() == plan.verticalScalers.size() && decoded.verticalScalers[0].maxValue == 4;
+  };
+  String failure = {};
+  suite.expect(accepted() && prodigyValidateDeploymentPlanAdmission(plan, failure),
+               "stateful_plan_accepts_vertical_maximum_at_base");
+  plan.isStateful = false;
+  suite.expect(!accepted(), "stateless_plan_rejects_vertical_maximum");
+  plan.isStateful = true;
+  plan.config.nLogicalCores = 5;
+  suite.expect(accepted() && !prodigyValidateDeploymentPlanAdmission(plan, failure),
+               "vertical_maximum_below_base_rejects_new_admission_preserves_live_restore");
+  plan.config.nLogicalCores = 4;
+  plan.verticalScalers.emplace_back(rule).maxValue = 5;
+  suite.expect(!accepted(), "stateful_plan_rejects_conflicting_resource_limits");
+  plan.verticalScalers[1].maxValue = 0;
+  suite.expect(accepted(), "stateful_plan_accepts_one_explicit_limit_per_resource");
 }
 
 static void testWorkerBundleTransitionWire(TestSuite& suite)
@@ -1656,6 +1740,7 @@ int main(int argc, char **argv)
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);
+  testStatefulVerticalMaximumWire(suite);
 
   {
     // The inventory failure topic: an empty request to the Neuron, a

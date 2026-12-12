@@ -11186,9 +11186,6 @@ public:
   uint32_t minEvaluationIntervalSeconds = defaultMinEvaluationIntervalSeconds;
   double threshold;
   Direction direction = Direction::upscale; // some applications (like databases) might not downscale ever
-  // A scaler has no bounds: it grows while its metric says so until the
-  // cluster runs out of resources.  Floors are the plan's own stateless.nBase
-  // and config resources, and a stateful application's current shard groups.
 };
 
 class ProdigyMetrics {
@@ -11363,7 +11360,7 @@ public:
 };
 
 template <typename S>
-static void serialize(S&& serializer, Scaler& scaler)
+static void serializeScalerFields(S&& serializer, Scaler& scaler, uint32_t *verticalMaximum)
 {
   serializer.text1b(scaler.name, UINT32_MAX);
   serializer.value8b(scaler.percentile);
@@ -11372,6 +11369,7 @@ static void serialize(S&& serializer, Scaler& scaler)
   // Only 0 and 1 were valid directions. Old controllers abstain from an
   // explicitly tagged rule; old minValue/maxValue bytes never opt in.
   constexpr uint8_t hasEvaluationInterval = 0x80;
+  constexpr uint8_t hasVerticalMaximum = 0x40;
   uint8_t direction = uint8_t(scaler.direction);
   uint32_t interval = 0;
   uint32_t reserved = 0;
@@ -11383,6 +11381,11 @@ static void serialize(S&& serializer, Scaler& scaler)
       direction |= hasEvaluationInterval;
       interval = scaler.minEvaluationIntervalSeconds;
     }
+    if (verticalMaximum && *verticalMaximum)
+    {
+      direction |= hasVerticalMaximum;
+      reserved = *verticalMaximum;
+    }
   }
   serializer.value1b(direction);
   serializer.value4b(interval);
@@ -11390,17 +11393,28 @@ static void serialize(S&& serializer, Scaler& scaler)
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     const bool tagged = (direction & hasEvaluationInterval) != 0;
-    direction &= ~hasEvaluationInterval;
-    if (direction > uint8_t(Scaler::Direction::downscale) || (tagged && reserved != 0))
+    const bool bounded = (direction & hasVerticalMaximum) != 0;
+    direction &= ~(hasEvaluationInterval | hasVerticalMaximum);
+    if (direction > uint8_t(Scaler::Direction::downscale) ||
+        (bounded && (!verticalMaximum || direction != uint8_t(Scaler::Direction::upscale) ||
+                     reserved == 0 || tagged != (interval != 0))) ||
+        (!bounded && tagged && reserved != 0))
     {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
     }
+    if (verticalMaximum) *verticalMaximum = bounded ? reserved : 0;
     scaler.direction = Scaler::Direction(direction);
     // A retired-word writer can preserve the tag while discarding the wait.
     // Keep that rule disabled until an authority supplies its interval again.
     scaler.minEvaluationIntervalSeconds = tagged ? interval : Scaler::defaultMinEvaluationIntervalSeconds;
   }
+}
+
+template <typename S>
+static void serialize(S&& serializer, Scaler& scaler)
+{
+  serializeScalerFields(serializer, scaler, nullptr);
 }
 
 class HorizontalScaler : public Scaler {
@@ -11421,16 +11435,28 @@ class VerticalScaler : public Scaler {
 public:
 
   ScalingDimension resource;
-  uint32_t increment;
+  uint32_t increment = 0;
+  uint32_t maxValue = 0; // absent unless explicitly tagged on a stateful upscale
+
+  bool validMaximum() const
+  {
+    return !maxValue || (direction == Direction::upscale && increment > 0 &&
+        ((resource == ScalingDimension::cpu && maxValue <= UINT16_MAX && increment <= UINT16_MAX) ||
+         resource == ScalingDimension::memory || resource == ScalingDimension::storage));
+  }
 };
 
 template <typename S>
 static void serialize(S&& serializer, VerticalScaler& scaler)
 {
-  serialize(serializer, static_cast<Scaler&>(scaler));
-
+  serializeScalerFields(serializer, scaler, &scaler.maxValue);
   serializer.value1b(scaler.resource);
   serializer.value4b(scaler.increment);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    if (!scaler.validMaximum())
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
 }
 
 class SubscriptionPairing {
@@ -12810,6 +12836,27 @@ public:
   Vector<HorizontalScaler> horizontalScalers;
   Vector<VerticalScaler> verticalScalers;
 
+  // Resolve the plan context only after all fields have been read, in any JSON order.
+  bool validVerticalScalerLimits(bool declaredBase = true) const
+  {
+    uint32_t maxima[3] = {};
+    for (const auto& scaler : verticalScalers)
+    {
+      if (declaredBase && isStateful && scaler.resource == ScalingDimension::cpu && scaler.increment > UINT16_MAX)
+        return false;
+      if (!scaler.maxValue) continue;
+      if (!isStateful || config.type != ApplicationType::stateful || !scaler.validMaximum())
+        return false;
+      const uint32_t base = scaler.resource == ScalingDimension::cpu ? config.nLogicalCores :
+                            scaler.resource == ScalingDimension::memory ? config.memoryMB : config.storageMB;
+      auto& maximum = maxima[uint8_t(scaler.resource)];
+      if ((declaredBase && scaler.maxValue < base) || (maximum && maximum != scaler.maxValue))
+        return false;
+      maximum = scaler.maxValue;
+    }
+    return true;
+  }
+
   bool isStateful = false; // we can't use unions of objects so this is easiest. and even if we subclassed, we'd still have to check the type then cast.. so this is ths same process and cleaner
   StatefulDeploymentPlan stateful;
   StatelessDeploymentPlan stateless;
@@ -12850,6 +12897,16 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.verticalScalers);
 
   serializer.value1b(plan.isStateful);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    // A recovered plan may carry a live grant above a revised ceiling.
+    // Mothership and spinApplication validate the declared base at admission.
+    if (!plan.validVerticalScalerLimits(false))
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+  }
   serializer.object(plan.stateful);
   serializer.object(plan.stateless);
 

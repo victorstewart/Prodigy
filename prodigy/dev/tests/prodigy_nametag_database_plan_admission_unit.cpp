@@ -420,7 +420,7 @@ int main(void)
       suite.expect(rejects(seeding), "stateful_seeding_always_is_rejected");
     }
 
-    // Scalers have no plan bounds, horizontal (Hot) or vertical (Truth).
+    // Horizontal limits and vertical floors remain unsupported.
     const std::string hot = nametagFixtureWithArchitecture("hot.deployment.plan.v1.json");
     for (const char *bound : {"minValue", "maxValue"})
     {
@@ -428,16 +428,26 @@ int main(void)
       replaceOnce(horizontal, "\"lifetime\": \"ApplicationLifetime::base\"",
                   std::string("\"lifetime\": \"ApplicationLifetime::base\",\n      \"") + bound + "\": 3");
       suite.expect(rejects(horizontal), "horizontal_scaler_bound_is_rejected");
-      std::string vertical = truth;
-      replaceOnce(vertical, "\"increment\": 256", std::string("\"increment\": 256,\n      \"") + bound + "\": 4096");
-      suite.expect(rejects(vertical), "vertical_scaler_bound_is_rejected");
     }
+    auto verticalWith = [&](const char *fields) {
+      std::string vertical = truth;
+      replaceOnce(vertical, "\"increment\": 256", std::string("\"increment\": 256, ") + fields);
+      return vertical;
+    };
+    for (const char *fields : {"\"minValue\": 4096", "\"maxValue\": 767", "\"maxValue\": 1024, \"maxValue\": 1024"})
+      suite.expect(rejects(verticalWith(fields)), "vertical_rejects_floor_or_undersized_or_duplicate_ceiling");
+    DeploymentPlan capped = {};
+    String capFailure = {};
+    suite.expect(mothership.unitTestPrepareDeploymentPlan("local", verticalWith("\"maxValue\": 4096").c_str(), capped, capFailure) &&
+                     capped.verticalScalers.size() == 1 && capped.verticalScalers[0].maxValue == 4096 &&
+                     prodigyValidateDeploymentPlanAdmission(capped, capFailure),
+                 "stateful_vertical_maximum_passes_mothership_and_brain_admission");
     DeploymentPlan unboundedHot = {}, unboundedTruth = {};
     String unboundedFailure = {};
     suite.expect(mothership.unitTestPrepareDeploymentPlan("local", hot.c_str(), unboundedHot, unboundedFailure) &&
                      unboundedHot.horizontalScalers.size() == 1 &&
                      mothership.unitTestPrepareDeploymentPlan("local", truth.c_str(), unboundedTruth, unboundedFailure) &&
-                     unboundedTruth.verticalScalers.size() == 1,
+                     unboundedTruth.verticalScalers.size() == 1 && unboundedTruth.verticalScalers[0].maxValue == 0,
                  "unbounded_scalers_are_accepted");
 
     // Stateful plans accept empty or populated scaler lists in either family.
