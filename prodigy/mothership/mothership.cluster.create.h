@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -565,6 +566,58 @@ static inline void mothershipBuildMachineSchemaPatches(const MothershipProdigyCl
     patch.budget = managedSchema.budget;
     patches.push_back(std::move(patch));
   }
+}
+
+// Apply only to new requests. Stored and adopted clusters retain their own shape.
+static inline bool mothershipPrepareNewCloudBrainSchema(
+    MothershipProdigyCluster& cluster, bool hasBrainCount, const String& brainMachineSchema, String& failure)
+{
+  failure.clear();
+  bool createsCloudSeed = cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+                          mothershipClusterProviderIsIaaS(cluster.provider);
+  for (const auto& machine : cluster.machines)
+  {
+    if (machine.isBrain) createsCloudSeed = false;
+  }
+  if (!createsCloudSeed)
+  {
+    if (brainMachineSchema.empty()) return true;
+    failure.assign("brainMachineSchema requires a new provider-created cloud Brain"_ctv);
+    return false;
+  }
+
+  constexpr uint32_t brainCount = 3;
+  if (hasBrainCount && cluster.nBrains != brainCount)
+  {
+    failure.assign("new cloud clusters require nBrains=3 including the seed"_ctv);
+    return false;
+  }
+
+  auto& schemas = cluster.machineSchemas;
+  auto chosen = schemas.end();
+  for (auto it = schemas.begin(); it != schemas.end(); ++it)
+  {
+    if (!brainMachineSchema.empty() && !it->schema.equals(brainMachineSchema)) continue;
+    if (it->schema.empty() || it->providerMachineType.empty() || it->budget < brainCount ||
+        (it->lifetime != MachineLifetime::reserved && it->lifetime != MachineLifetime::ondemand)) continue;
+    if (chosen != schemas.end())
+    {
+      failure.assign("multiple eligible cloud Brain schemas require a unique brainMachineSchema"_ctv);
+      return false;
+    }
+    chosen = it;
+  }
+  if (chosen == schemas.end())
+  {
+    failure.assign("brainMachineSchema must name a reserved or ondemand machine schema with providerMachineType and budget >= 3 including the seed"_ctv);
+    return false;
+  }
+
+  // The stored seed selector consumes the first funded schema, including on
+  // resume. Persist the validated choice there and preserve all other budgets.
+  std::rotate(schemas.begin(), chosen, chosen + 1);
+  cluster.nBrains = brainCount;
+  return true;
 }
 
 static inline bool mothershipSelectClusterSeedPlan(const MothershipProdigyCluster& cluster, MothershipClusterSeedPlan& plan, String *failure = nullptr)

@@ -28338,6 +28338,8 @@ LOCAL_RUNTIME
     bool hasProviderCredentialOverride = false;
     bool hasDNSProviderCredentialOverride = false;
     bool hasInlineACME = false;
+    bool hasBrainCount = false;
+    String brainMachineSchema = {};
     const bool hasTestInitialBundleInput = argc == 2;
     String testInitialBundleInput = {};
     if (hasTestInitialBundleInput)
@@ -28848,15 +28850,27 @@ LOCAL_RUNTIME
           }
         }
       }
+      else if (key.equal("brainMachineSchema"_ctv))
+      {
+        std::string_view raw = {};
+        if (!brainMachineSchema.empty() || field.value.type() != simdjson::dom::element_type::STRING ||
+            field.value.get(raw) != simdjson::SUCCESS || raw.empty() || raw.find('\0') != std::string_view::npos)
+        {
+          basics_log("createCluster.brainMachineSchema requires one nonempty schema name\n");
+          exit(EXIT_FAILURE);
+        }
+        brainMachineSchema.assign(raw.data(), raw.size());
+      }
       else if (key.equal("nBrains"_ctv))
       {
         int64_t value = 0;
-        if (field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(value) != simdjson::SUCCESS || value < 0 || value > INT32_MAX)
+        if (hasBrainCount || field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(value) != simdjson::SUCCESS || value < 0 || value > INT32_MAX)
         {
           basics_log("createCluster.nBrains invalid\n");
           exit(EXIT_FAILURE);
         }
 
+        hasBrainCount = true;
         request.nBrains = uint32_t(value);
       }
       else if (key.equal("machineSchemas"_ctv))
@@ -29039,6 +29053,11 @@ LOCAL_RUNTIME
     }
 
     String failure;
+    if (!mothershipPrepareNewCloudBrainSchema(request, hasBrainCount, brainMachineSchema, failure))
+    {
+      basics_log("%s success=0 failure=%s\n", checkProviderPlan ? "checkClusterProviderPlan" : "createCluster", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
     if (request.acmeAccountName.size() > 0 && hasInlineACME)
     {
       basics_log("%s success=0 failure=acmeAccountName and inline acme are mutually exclusive\n",

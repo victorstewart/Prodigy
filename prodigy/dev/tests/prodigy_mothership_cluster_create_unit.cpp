@@ -776,6 +776,78 @@ static String renderClusterUUIDHex(uint128_t clusterUUID)
   return rendered;
 }
 
+static void testNewCloudBrainSchema(TestSuite& suite)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.provider = MothershipClusterProvider::vultr;
+  MothershipProdigyClusterMachineSchema workers = {};
+  workers.schema = "workers"_ctv;
+  workers.providerMachineType = "worker-type"_ctv;
+  workers.budget = 5;
+  auto brains = workers;
+  brains.schema = "control"_ctv;
+  brains.providerMachineType = "control-type"_ctv;
+  brains.lifetime = MachineLifetime::ondemand;
+  brains.budget = 3;
+  cluster.machineSchemas.push_back(workers);
+  cluster.machineSchemas.push_back(brains);
+
+  String failure = {};
+  MothershipClusterSeedPlan plan = {};
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, false, {}, failure) &&
+               !failure.empty() && cluster.nBrains == 1 && cluster.machineSchemas[0] == workers,
+               "cloud_brain_ambiguous_no_order_fallback");
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, false, String("missing"_ctv), failure),
+               "cloud_brain_missing_selector");
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, brains.schema, failure) && cluster.nBrains == 1,
+               "cloud_brain_explicit_single_rejected");
+  suite.expect(mothershipPrepareNewCloudBrainSchema(cluster, false, brains.schema, failure) &&
+               cluster.nBrains == 3 && cluster.machineSchemas[0] == brains && cluster.machineSchemas[1] == workers,
+               "cloud_brain_choose_second_preserve_budgets");
+  suite.expect(mothershipSelectClusterSeedPlan(cluster, plan, &failure) && plan.mode == MothershipClusterSeedMode::created &&
+               plan.createInstruction.count == 1 && plan.createInstruction.isBrain &&
+               plan.createInstruction.backing == ClusterMachineBacking::cloud &&
+               plan.createInstruction.cloud.schema.equals(brains.schema) &&
+               plan.createInstruction.cloud.providerMachineType.equals(brains.providerMachineType),
+               "cloud_brain_single_created_seed_on_chosen_type");
+  Vector<ProdigyManagedMachineSchemaPatch> patches = {};
+  mothershipBuildMachineSchemaPatches(cluster, patches);
+  suite.expect(patches.size() == 2 && patches[0].schema.equals(brains.schema) && patches[0].hasBudget &&
+               patches[0].budget == 3 && patches[1].schema.equals(workers.schema) && patches[1].budget == 5,
+               "cloud_brain_master_budget_includes_seed");
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure),
+               "cloud_brain_reverse_order_still_ambiguous");
+  cluster.machineSchemas[0].budget = 2;
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, brains.schema, failure),
+               "cloud_brain_no_fallback_on_short_budget");
+  suite.expect(mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure) && cluster.machineSchemas[0] == workers,
+               "cloud_brain_single_eligible_reserved");
+  cluster.machineSchemas[0].lifetime = MachineLifetime::spot;
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure), "cloud_brain_spot_not_eligible");
+  cluster.machineSchemas[0] = workers;
+  cluster.machineSchemas[0].providerMachineType.clear();
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure), "cloud_brain_missing_type");
+  cluster.machineSchemas[0] = workers;
+  cluster.nBrains = 0;
+  suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure), "cloud_brain_explicit_zero_rejected");
+  cluster.nBrains = 5;
+  MothershipProdigyClusterMachine adopted = {};
+  adopted.isBrain = true;
+  cluster.machines.push_back(adopted);
+  suite.expect(mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure) && cluster.nBrains == 5 &&
+               !mothershipPrepareNewCloudBrainSchema(cluster, true, workers.schema, failure),
+               "cloud_brain_adopted_preserves_custom_count_and_rejects_selector");
+  cluster.machines.clear();
+  for (auto mode : {MothershipClusterDeploymentMode::test, MothershipClusterDeploymentMode::local})
+  {
+    cluster.deploymentMode = mode;
+    suite.expect(mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure) && cluster.nBrains == 5 &&
+                 !mothershipPrepareNewCloudBrainSchema(cluster, true, workers.schema, failure),
+                 "cloud_brain_non_cloud_unchanged_and_rejects_selector");
+  }
+}
+
 int main(void)
 {
   {
@@ -910,6 +982,7 @@ int main(void)
   }
 
   TestSuite suite;
+  testNewCloudBrainSchema(suite);
 
   char scratch[] = "/tmp/nametag-mothership-cluster-create-XXXXXX";
   char *created = mkdtemp(scratch);
