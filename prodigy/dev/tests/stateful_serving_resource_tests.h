@@ -111,6 +111,44 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                                         Machine *machines, ContainerView *source)
 {
   const uint64_t id = deployment.plan.config.deploymentID();
+  // The pre-launch slot is absent from both attached claims and the
+  // container index. Observe its actual debit, including after promotion.
+  struct Capture {
+    char *data = nullptr;
+    size_t size = 0;
+    std::FILE *output = open_memstream(&data, &size);
+    ~Capture()
+    {
+      Brain::relocationCapacityOutput = stderr;
+      if (output) std::fclose(output);
+      std::free(data);
+    }
+    bool has(const Machine& machine, const char *event, uint64_t operation, uint64_t revision,
+             bool indexed, int memory, int root, int persistent)
+    {
+      if (std::fflush(output) || !data) return false;
+      char host[64], decision[96], pools[80];
+      std::snprintf(host, sizeof(host), " machine=%016llx%016llx ",
+                    (unsigned long long)(machine.uuid >> 64), (unsigned long long)machine.uuid);
+      std::snprintf(decision, sizeof(decision), " operation=%llu revision=%llu ",
+                    (unsigned long long)operation, (unsigned long long)revision);
+      std::snprintf(pools, sizeof(pools), " freeRootMB=%d freeDataMB=%d ", root, persistent);
+      std::string_view lines(data, size);
+      while (!lines.empty())
+      {
+        auto end = lines.find('\n');
+        if (end == std::string_view::npos) return false;
+        auto line = lines.substr(0, end);
+        if (line.contains(host) && line.contains(event) && line.contains(decision) && line.contains(pools) &&
+            line.contains(indexed ? " indexed=1 " : " indexed=0 ") &&
+            line.contains(" freeMemoryMB=" + std::to_string(memory) + " ")) return true;
+        lines.remove_prefix(end + 1);
+      }
+      return false;
+    }
+  } capture;
+  if (!suite.require(capture.output != nullptr, "relocation_private_capacity_capture")) return;
+  Brain::relocationCapacityOutput = capture.output;
   const auto sourceUUID = source->uuid;
   const auto client = source->explicitStatefulMeshRoles.client;
   const auto seed = source->explicitStatefulMeshRoles.seeding;
@@ -180,6 +218,10 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
       "relocation_reserves_one_separated_member_for_the_vertical_step")) return;
   const auto replacement = move->replacementContainerUUID;
   const auto operation = move->operationID;
+  const auto initialRevision = move->revision;
+  suite.expect(capture.has(spare, "event=stage ", operation, initialRevision, false, 16'384, 64, 1024) &&
+                   capture.has(spare, "event=balance ", operation, initialRevision, false, 16'384 - 768, 0, 0),
+               "relocation_witness_distinguishes_unindexed_slot_from_empty_spare");
   auto wrongHost = *move;
   wrongHost.relocationMachineUUID = machines[1].uuid;
   suite.expect(!prodigyValidateStatefulServingAuthority(wrongHost, previous.statefulServingRuntimeStates, move->revision),
@@ -251,6 +293,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                      !brain.containers.contains(replacement) && !brain.statefulReseedPredecessorExcluded(source) &&
                      countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0,
                      "relocation_promotion_holds_reserved_move_on_short_data")) return;
+  suite.expect(capture.has(spare, "event=balance ", operation, initialRevision, false, 16'384 - 768, 1, -1),
+               "relocation_witness_preserves_negative_data_balance_after_promotion");
   reportPools(growth.filesystemMB, growth.storageMB);
   ContainerView observer;
   observer.uuid = 0x7a519000;
@@ -284,6 +328,10 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   suite.expect(brain.refreshStatefulServingMachineCapacity({&spare}) && chargedOnce(spare) &&
                    !spare.storagePoolFit(growth, 1, {}),
                "relocation_indexed_candidate_replaces_intent_debit_once");
+  const auto *admitted = brain.memberRelocation(id);
+  suite.expect(admitted && admitted->revision > initialRevision &&
+                   capture.has(spare, "event=balance ", operation, admitted->revision, true, 16'384 - 768, 0, 0),
+               "relocation_witness_tracks_indexed_successor_revision");
   deployment.containerIsHealthy(target);
   advance();
   suite.expect(brain.memberRelocation(id) &&
