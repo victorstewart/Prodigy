@@ -485,6 +485,7 @@ static void testConfirmedShardController(TestSuite& suite, bool loseRecipient = 
   original.deploymentsByApp.insert_or_assign(d.plan.config.applicationID, &d);
   auto& config = d.plan.stateful;
   const uint64_t role = MeshServices::constrainPrefixToGroup(config.shardingPrefix, 0);
+  Rack racks[3] = {};
   Machine machines[7] = {};
   PairingTrackingContainerView members[7] = {}, replacement = {};
   // The ordinary destruction owner releases this view on a verified
@@ -495,6 +496,19 @@ static void testConfirmedShardController(TestSuite& suite, bool loseRecipient = 
   {
     auto& machine = machines[i];
     machine.uuid = lost && i == 5 ? local.uuid : 0x7a531000 + i;
+    if (i < 3)
+    {
+      racks[i].uuid = 0x7a530100 + i;
+      racks[i].machines.insert(&machine);
+      original.racks.insert_or_assign(racks[i].uuid, &racks[i]);
+      machine.rack = &racks[i];
+      machine.lifetime = MachineLifetime::owned;
+      machine.hardware.cpu.architecture = d.plan.config.architecture;
+      machine.nLogicalCores_available = 7;
+      machine.memoryMB_available = 8192;
+      machine.storageMB_available = 4096;
+      seedPlacementInventory(machine, 2048, 2048);
+    }
     machine.fragment = 100 + i;
     original.machines.insert(&machine);
     original.machinesByUUID.insert_or_assign(machine.uuid, &machine);
@@ -528,9 +542,9 @@ static void testConfirmedShardController(TestSuite& suite, bool loseRecipient = 
     if (i == 6) break;
     member.isStateful = true;
     member.shardGroup = i / 3;
-    d.containersByShardGroup.insert(member.shardGroup, &member);
     if (i < 3)
     {
+      d.containersByShardGroup.insert(member.shardGroup, &member);
       member.advertisements.emplace(role, Advertisement(role, ContainerState::healthy, ContainerState::destroying, 31001));
       mesh.advertise(role, &member, 31001, false);
     }
@@ -575,13 +589,26 @@ static void testConfirmedShardController(TestSuite& suite, bool loseRecipient = 
     return brain.shardSends.size() == withhold;
   };
   auto run = [&] {
+    const auto before = original.masterAuthorityRuntimeState.generation;
+    const auto records = original.masterAuthorityRuntimeState.shardHandoffs;
+    suite.expect(original.canBeginShardHandoff(&d) && original.masterAuthorityRuntimeState.generation == before &&
+                     original.masterAuthorityRuntimeState.shardHandoffs == records,
+                 "confirmed_shard_authority_probe_does_not_request_growth");
     d.admitNextStatefulShardGroup();
+    const auto accepted = original.masterAuthorityRuntimeState.shardHandoffs;
+    suite.expect(original.masterAuthorityRuntimeState.generation == before + 1 &&
+                     !original.canBeginShardHandoff(&d) && !original.beginShardHandoff(&d) &&
+                     original.masterAuthorityRuntimeState.generation == before + 1 &&
+                     original.masterAuthorityRuntimeState.shardHandoffs == accepted,
+                 "confirmed_shard_outstanding_request_cannot_be_issued_twice");
     original.driveShardHandoffs();
     if (!suite.require(d.nShardGroups == 1 && d.deployingNewShardGroup && original.shardHandoffPending(id),
                        "confirmed_shard_growth_waits_for_authority")) return;
     // Current inventory arrives through the same reconnection barrier
     // used on promotion, including scheduled (not yet healthy) recipients.
     d.nShardGroups = 2;
+    for (unsigned i = 3; i < 6; ++i)
+      d.containersByShardGroup.insert(1, lost && i == 5 ? lost.get() : &members[i]);
     flush(original);
     machines[3].neuron.verifiedInstalledBundleIOGeneration = 0;
     original.driveShardHandoffs();

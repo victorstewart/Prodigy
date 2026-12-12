@@ -240,6 +240,7 @@ public:
   // decisions. The concrete Brain durability/TLS gates have separate tests.
   bool retirementActivation = false;
   bool shardGrowthAccepted = false;
+  bool canBeginShardHandoff(ApplicationDeployment *) const override { return retirementActivation; }
   bool beginShardHandoff(ApplicationDeployment *) override
   {
     shardGrowthAccepted = retirementActivation;
@@ -3463,6 +3464,64 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
       deployment.racksByShardGroup[0].insert(&racks[index]); brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
       machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &existing[index]);
     }
+    auto unchanged = [&] {
+      return deployment.nShardGroups == 1 && deployment.nTargetBase == 3 && !deployment.deployingNewShardGroup &&
+          deployment.toSchedule.empty() && deployment.waitingOnContainers.empty() &&
+          deployment.containers.size() == 3 && brain.containers.size() == 3 &&
+          !deployment.containersByShardGroup.hasEntriesFor(1) && !deployment.racksByShardGroup.hasEntriesFor(1) &&
+          std::all_of(std::begin(machines), std::end(machines), [&](Machine& machine) {
+            return machine.indexedContainerCount() == 1 && machine.nLogicalCores_available == 8 &&
+                machine.storageMB_available == 4096 && !machine.storageReserved.artifactMB &&
+                !machine.storageReserved.dataMB && machine.claims.empty() && !machine.neuron.pendingSend;
+          });
+    };
+    bool shortfall = false;
+    for (unsigned funded : {0u, 1u, 2u})
+    {
+      for (unsigned i = 0; i < 3; ++i) machines[i].memoryMB_available = i < funded ? 8192 : 511;
+      suite.expect(!deployment.admitNextStatefulShardGroup(&shortfall) && shortfall && unchanged() &&
+                       machines[0].memoryMB_available == (funded ? 8192 : 511),
+                   "stateful_horizontal_short_cohort_leaves_every_member_unallocated");
+    }
+    machines[2].memoryMB_available = 8192;
+    machines[2].hardwareRestoredFromTopology = true;
+    suite.expect(!deployment.admitNextStatefulShardGroup(&shortfall) && !shortfall && unchanged(),
+                 "stateful_horizontal_unknown_inventory_does_not_prove_exhaustion");
+    machines[2].hardwareRestoredFromTopology = false;
+    ProdigyDeploymentPlacementPolicy policy;
+    policy.eligibleMachineUUIDs = {machines[0].uuid, machines[1].uuid, machines[2].uuid + 1};
+    deployment.applyCommittedPlacementPolicy(policy);
+    suite.expect(!deployment.canFundNextStatefulShardGroup(shortfall) && !shortfall && unchanged(),
+                 "stateful_horizontal_unseen_policy_member_is_not_a_confirmed_shortfall");
+    policy.eligibleMachineUUIDs.pop_back();
+    deployment.applyCommittedPlacementPolicy(policy);
+    suite.expect(!deployment.canFundNextStatefulShardGroup(shortfall) && shortfall && unchanged(),
+                 "stateful_horizontal_respects_complete_two_machine_policy");
+    deployment.applyCommittedPlacementPolicy({});
+    machines[2].lifetime = MachineLifetime::spot;
+    suite.expect(!deployment.canFundNextStatefulShardGroup(shortfall) && shortfall && unchanged(),
+                 "stateful_horizontal_spot_cannot_complete_a_base_group");
+    machines[2].lifetime = MachineLifetime::owned;
+    MachineTicket ticket;
+    ticket.deployment = &deployment;
+    Machine::Claim claim = {};
+    claim.ticket = &ticket;
+    claim.shardGroups.push_back(1);
+    machines[2].claims.push_back(claim);
+    const bool refusedClaim = !deployment.canFundNextStatefulShardGroup(shortfall) && shortfall &&
+        machines[2].claims.size() == 1 && machines[2].claims[0].ticket == &ticket;
+    machines[2].claims.clear();
+    suite.expect(refusedClaim && unchanged(), "stateful_horizontal_claim_is_neither_reused_nor_consumed");
+    racks[2].machines.erase(&machines[2]);
+    racks[1].machines.insert(&machines[2]);
+    machines[2].rack = &racks[1];
+    suite.expect(!deployment.canFundNextStatefulShardGroup(shortfall) && shortfall && unchanged(),
+                 "stateful_horizontal_three_machines_need_three_distinct_racks");
+    machines[2].rack = &racks[2];
+    racks[1].machines.erase(&machines[2]);
+    racks[2].machines.insert(&machines[2]);
+    suite.expect(deployment.canFundNextStatefulShardGroup(shortfall) && !shortfall && unchanged(),
+                 "stateful_horizontal_full_preflight_is_read_only");
     HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
     scaler.percentile = 95.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
     scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
@@ -3473,6 +3532,12 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     deployment.dispatchTimeout(&autoscalePacket);
     uint32_t queuedSpins = 0;
     for (auto& machine : machines) if (machine.neuron.pendingSend && machine.neuron.wBuffer.size() > 0) ++queuedSpins;
+    suite.expect(std::all_of(std::begin(machines), std::end(machines), [&](Machine& machine) {
+                   return machine.indexedContainerCount() == 2 && deployment.countPerMachine[&machine] == 2 &&
+                       machine.memoryMB_available == 8192 - int32_t(deployment.plan.config.totalMemoryMB()) &&
+                       machine.storageReserved.artifactMB == deployment.plan.config.filesystemMB &&
+                       machine.storageReserved.dataMB == deployment.plan.config.storageMB;
+                 }), "stateful_horizontal_indexes_and_debits_each_selected_machine_once");
     suite.expect(ready && deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
                      deployment.toSchedule.empty() && deployment.waitingOnContainers.size() == 3 && queuedSpins == 3,
                  "stateful_horizontal_autoscale_dispatches_new_group_constructs_immediately");
@@ -5028,9 +5093,21 @@ static void testStatefulFailoverWhileHeldDecidesAgain(TestSuite& suite)
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
   brain.retirementActivation = true;
+  Rack racks[3]; Machine machines[3]; ScopedSocketPair sockets[3];
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    racks[i].uuid = 0x19608010 + i;
+    suite.expect(sockets[i].create(suite, "stateful_failover_funding_socket") &&
+                     seedSchedulableMachine(brain, racks[i], machines[i], 0x19608020 + i,
+                         0x0a000811 + i, "stateful-failover-funding"_ctv, sockets[i]),
+                 "stateful_failover_ready_for_funded_growth");
+    brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
+  }
   for (const bool stillAbove : {false, true})
   {
     DeploymentPlan plan = nametagDatabaseRecoveryPlan(MeshRegistry::Hot::clients, false);
+    plan.config.filesystemMB = 64;
+    plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
     plan.config.versionID = stillAbove ? 72 : 71;
     HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
     scaler.percentile = 50.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
@@ -5048,6 +5125,7 @@ static void testStatefulFailoverWhileHeldDecidesAgain(TestSuite& suite)
     // Promotion restores the record before inventory recovers the groups.
     ApplicationDeployment promoted = {};
     promoted.plan = plan;
+    brain.deployments.insert_or_assign(plan.config.deploymentID(), &promoted);
     const bool restored = promoted.restorePersistedDeferredStatefulScaleIntent();
     // The count is dropped at restore, not left for a later dispatch.
     const bool droppedAtRestore = brain.deferredStatefulScaleIntentRuntimeState.empty();
@@ -5071,14 +5149,45 @@ static void testStatefulFailoverWhileHeldDecidesAgain(TestSuite& suite)
     suite.expect(statefulGrowthInvariantHolds(brain, promoted, 1) &&
                      brain.shardGrowthAccepted == stillAbove && promoted.deployingNewShardGroup == stillAbove,
                  "stateful_failover_rechecks_pressure_and_waits_for_durable_growth_before_spin");
-    if (brain.shardGrowthAccepted) promoted.spinNextStatefulShardGroup();
+    if (brain.shardGrowthAccepted)
+    {
+      machines[2].memoryMB_available = 0;
+      suite.expect(!promoted.spinNextStatefulShardGroup() && promoted.deployingNewShardGroup &&
+                       statefulGrowthInvariantHolds(brain, promoted, 1) && promoted.containers.empty() &&
+                       promoted.toSchedule.empty() && promoted.waitingOnContainers.empty() &&
+                       machines[0].memoryMB_available == 8192 && machines[1].memoryMB_available == 8192,
+                   "stateful_failover_lost_fit_after_authority_cannot_spin_a_partial_group");
+      machines[2].memoryMB_available = 8192;
+      ContainerView partial;
+      partial.shardGroup = 1;
+      promoted.containersByShardGroup.insert(1, &partial);
+      suite.expect(!promoted.spinNextStatefulShardGroup() && promoted.containers.empty() &&
+                       promoted.containersByShardGroup.countEntriesFor(1) == 1,
+                   "stateful_failover_partial_restored_group_never_gets_a_second_cohort");
+      promoted.containersByShardGroup.eraseEntry(1, &partial);
+      suite.expect(promoted.spinNextStatefulShardGroup() && promoted.containers.size() == 3 &&
+                       promoted.containersByShardGroup.countEntriesFor(1) == 3 &&
+                       promoted.racksByShardGroup.countEntriesFor(1) == 3,
+                   "stateful_failover_accepted_growth_rechecks_and_funds_all_three_together");
+    }
     suite.expect(droppedOnPromotion && statefulGrowthInvariantHolds(brain, promoted, stillAbove ? 2u : 1u) &&
                      promoted.deployingNewShardGroup == stillAbove,
                  stillAbove ? "stateful_failover_while_held_grows_one_group_when_still_above"
                             : "stateful_failover_while_held_grows_nothing_when_below");
     ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(promoted);
     for (auto& member : groupZero) promoted.containersByShardGroup.eraseEntry(0, &member);
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(promoted);
+    for (auto *member : promoted.containers)
+    {
+      promoted.waitingOnContainers.erase(member);
+      promoted.containersByShardGroup.eraseEntry(1, member);
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    promoted.containers.clear();
     promoted.toSchedule.clear();
+    brain.deployments.erase(plan.config.deploymentID());
   }
   brain.deferredStatefulScaleIntentRuntimeState.clear();
   thisBrain = savedBrain;

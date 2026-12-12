@@ -3536,6 +3536,15 @@ private:
   }
 
 
+  void chargeStatefulPlacement(Machine *machine, const ApplicationConfig& config, uint32_t shardGroup)
+  {
+    ++nDeployedBase;
+    ++countPerMachine[machine];
+    ++countPerRack[machine->rack];
+    racksByShardGroup[shardGroup].insert(machine->rack);
+    prodigyDebitMachineScalarResources(machine, config, 1);
+  }
+
   // spinContainerForGroups is ONLY when we're adding new shard groups... as of now.. thus DataStrategy::sharding
   void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups, Vector<ContainerView *>& containersToRedeploy, bool containersAreDead)
   {
@@ -3794,16 +3803,6 @@ private:
 
       if (ticket == nullptr)
       {
-        auto chargeMachine = [&](Machine *machine, const ApplicationConfig& config, uint32_t shardGroup) -> void {
-          nDeployedBase += 1;
-
-          countPerMachine[machine] += 1;
-          countPerRack[machine->rack] += 1;
-          racksByShardGroup[shardGroup].insert(machine->rack);
-
-          prodigyDebitMachineScalarResources(machine, config, 1);
-        };
-
         if (spinContainerForGroups.size() > 0)
         {
           for (auto it = spinContainerForGroups.begin(); it != spinContainerForGroups.end();)
@@ -3814,7 +3813,7 @@ private:
               ApplicationConfig schedulingConfig = statefulConstructionConfigForShardGroup(shardGroup);
               if (nFitOnMachine(this, machine, 1, noResourceDelta, &schedulingConfig) > 0)
               {
-                chargeMachine(machine, schedulingConfig, shardGroup);
+                chargeStatefulPlacement(machine, schedulingConfig, shardGroup);
 
                 Vector<uint32_t> assignedGPUMemoryMBs = {};
                 Vector<AssignedGPUDevice> assignedGPUDevices = {};
@@ -3859,7 +3858,7 @@ private:
               ApplicationConfig schedulingConfig = resourceConfigForContainer(container);
               if (nFitOnMachine(this, machine, 1, noResourceDelta, &schedulingConfig) > 0)
               {
-                chargeMachine(machine, schedulingConfig, container->shardGroup);
+                chargeStatefulPlacement(machine, schedulingConfig, container->shardGroup);
                 rescheduleContainerOntoMachine(machine, container, nullptr);
                 it = containersToRedeploy.erase(it);
               }
@@ -4703,28 +4702,11 @@ public:
     }
 
     uint32_t count = 0;
-    for (ContainerView *container : containersByShardGroup[shardGroup])
-    {
-      if (container == nullptr || container->machine == nullptr)
-      {
-        continue;
-      }
-
-      if (container->state == ContainerState::destroyed)
-      {
-        continue;
-      }
-
-      if (container->machine->rack == rack)
-      {
-        ++count;
-      }
-    }
-
-    if (count == 0 && racksByShardGroup[shardGroup].contains(rack))
-    {
-      count = 1;
-    }
+    containersByShardGroup.forEntries(shardGroup, [&](ContainerView *container) {
+      if (container && container->machine && container->state != ContainerState::destroyed &&
+          container->machine->rack == rack) ++count;
+    });
+    if (count == 0 && racksByShardGroup.hasEntryFor(shardGroup, rack)) return 1;
 
     return count;
   }
@@ -5147,6 +5129,12 @@ private:
     if (machine == nullptr || thisBrain == nullptr) return nullptr;
     const uint128_t uuid = thisBrain->allocateContainerUUID(fixedUUID);
     if (!uuid) return nullptr;
+    return indexAllocatedContainer(machine, lifetime, uuid, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+  }
+
+  ContainerView *indexAllocatedContainer(Machine *machine, ApplicationLifetime lifetime, uint128_t uuid,
+                                         Vector<uint32_t> assignedGPUMemoryMBs, Vector<AssignedGPUDevice> assignedGPUDevices)
+  {
     ContainerView *container = new ContainerView();
     container->createdAtMs = Time::now<TimeResolution::ms>();
     container->uuid = uuid;
@@ -5908,36 +5896,140 @@ public:
     return next != nullptr || state == DeploymentState::decommissioning;
   }
 
+  using ShardPlacements = std::array<Machine *, statefulShardGroupReplicaCount>;
+
+  // A preparing record owns no resources. Select from ready machines only,
+  // both before requesting it and again in the turn that constructs the group.
+  bool selectNextStatefulShardGroup(ShardPlacements& selected, bool& shortfall)
+  {
+    shortfall = false;
+    if (!thisBrain || !thisBrain->statefulServingRecoveryReady() || !plan.isStateful || plan.stateful.neverShard ||
+        !nShardGroups || state == DeploymentState::failed || thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
+        nShardGroups >= maxStatefulShardGroups || statefulScaleIntentOwnedBySuccessor() ||
+        statefulWorkerTopologyUpgradePendingForAnyShardGroup() ||
+        !waitingOnContainers.empty() || !toSchedule.empty() ||
+        containersByShardGroup.countEntriesFor(nShardGroups) || racksByShardGroup.countEntriesFor(nShardGroups)) return false;
+
+    for (uint32_t group = 0; group < nShardGroups; ++group)
+      if (!containersByShardGroup.hasEntriesFor(group) || !shardGroupIsHealthy(group)) return false;
+
+    const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
+    auto current = [](Machine *machine) {
+      if (!machine || !machine->uuid || !machine->rack || !machine->rack->uuid ||
+          !machine->rack->machines.contains(machine) || !machine->hasCurrentStorageInventory()) return false;
+      auto rack = thisBrain->racks.find(machine->rack->uuid);
+      return rack != thisBrain->racks.end() && rack->second == machine->rack;
+    };
+    bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
+    bool surge = false;
+    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
+    size_t count = 0;
+    while (available.hasValue() || available.advance())
+    {
+      auto [machine, ticket] = available.value();
+      available.clearValue();
+      if (ticket || !current(machine) ||
+          machine->lifetime == MachineLifetime::spot || !thisBrain->machines.contains(machine) ||
+          std::any_of(selected.begin(), selected.begin() + count, [&](Machine *other) {
+            return other->uuid == machine->uuid || other->rack->uuid == machine->rack->uuid;
+          }) ||
+          !canPlaceReplicaForShardGroupOnRack(nShardGroups, machine->rack) ||
+          machineHostsLiveShardGroupMember(machine, nShardGroups) ||
+          !nFitOnMachine(this, machine, 1, noResourceDelta, &config, false, false)) continue;
+      selected[count++] = machine;
+      if (count == selected.size()) return true;
+    }
+
+    // Missing inventory cannot justify a competing scale action.
+    if (available.blocked() || thisBrain->machines.empty()) return false;
+    bytell_hash_set<uint128_t> observed;
+    for (Machine *machine : thisBrain->machines)
+    {
+      if (!machine || !machine->uuid) return false;
+      if (!committedEligibleMachineUUIDs.empty() &&
+          !std::binary_search(committedEligibleMachineUUIDs.begin(), committedEligibleMachineUUIDs.end(), machine->uuid)) continue;
+      if (!observed.insert(machine->uuid).second) return false;
+      if (machine->lifetime != MachineLifetime::spot &&
+          (!current(machine) || !prodigyMachineReadyForScheduling(machine))) return false;
+    }
+    shortfall = committedEligibleMachineUUIDs.empty() || observed.size() == committedEligibleMachineUUIDs.size();
+    return false;
+  }
+
+  bool canFundNextStatefulShardGroup(bool& shortfall)
+  {
+    ShardPlacements selected = {};
+    return selectNextStatefulShardGroup(selected, shortfall);
+  }
+
   // The only way a stateful deployment gains a shard group: an autoscale
   // tick whose scaler fires against the current metric window, at a moment
   // growth is ready. Exactly one group, and nTargetBase stays the sum of
   // every group's members.
-  void admitNextStatefulShardGroup(void)
+  bool admitNextStatefulShardGroup(bool *shortfall = nullptr)
   {
+    if (shortfall) *shortfall = false;
+    if (deployingNewShardGroup) return false;
+    bool ignored = false;
     if (requiresShardHandoff())
     {
-      if (thisBrain && thisBrain->beginShardHandoff(this)) deployingNewShardGroup = true;
-      return;
+      if (!thisBrain || !thisBrain->canBeginShardHandoff(this) ||
+          !canFundNextStatefulShardGroup(shortfall ? *shortfall : ignored) ||
+          !thisBrain->beginShardHandoff(this)) return false;
+      deployingNewShardGroup = true;
+      return true;
     }
-    spinNextStatefulShardGroup();
+    return spinNextStatefulShardGroup(shortfall);
   }
 
-  void spinNextStatefulShardGroup()
+  bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
   {
+    ShardPlacements selected = {};
+    bool ignored = false;
+    if (!selectNextStatefulShardGroup(selected, shortfall ? *shortfall : ignored)) return false;
+
+    // Stage every fallible assignment before indexing any member. No yield,
+    // compaction, provider claim or dispatch may intervene here.
+    Vector<uint128_t> identities;
+    for (size_t i = 0; i < selected.size(); ++i)
+    {
+      const uint128_t uuid = thisBrain->allocateContainerUUID(0, identities);
+      if (!uuid) return false;
+      identities.push_back(uuid);
+    }
+    const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
+    std::array<Vector<uint32_t>, statefulShardGroupReplicaCount> memory;
+    std::array<Vector<AssignedGPUDevice>, statefulShardGroupReplicaCount> devices;
+    for (size_t i = 0; i < selected.size(); ++i)
+    {
+      if (!prodigyTakeAssignedGPUsForScheduling(selected[i], nullptr, nullptr, config, memory[i], devices[i]))
+      {
+        for (size_t j = 0; j < i; ++j) prodigyReleaseWholeGPUSlots(selected[j], memory[j], &devices[j]);
+        return false;
+      }
+    }
+    for (size_t i = 0; i < selected.size(); ++i)
+    {
+      auto *machine = selected[i];
+      auto *member = indexAllocatedContainer(machine, ApplicationLifetime::base, identities[i],
+                                             std::move(memory[i]), std::move(devices[i]));
+      member->shardGroup = nShardGroups;
+      configureStatefulPlacement(member, 0);
+      containersByShardGroup.insert(nShardGroups, member);
+      chargeStatefulPlacement(machine, config, nShardGroups);
+      toSchedule.push_back(planStatefulConstruction(machine, member, topologyUpgradeConstructionDataStrategy(nShardGroups)));
+    }
+
     deployingNewShardGroup = true;
     statefulShardGrowthHeldSinceMs = 0;
-
-    Vector<uint32_t> shardGroups;
-    shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
-
     nShardGroups += 1;
     recomputeStatefulBaseTargetFromShardGroups();
     autoscaleTrace("autoscale shardGrowthAdmitted deploymentID=%llu shardGroups=%u base=%u\n",
                    (unsigned long long)plan.config.deploymentID(),
                    unsigned(nShardGroups),
                    unsigned(nTargetBase));
-    spinStateful(nullptr, shardGroups);
-    if (!toSchedule.empty()) schedule(nullptr);
+    schedule(nullptr);
+    return true;
   }
 
   void clearStatefulWorkerTopologyUpgradeOperation(void)
@@ -10238,7 +10330,7 @@ public:
   // An unprojected fit need not construct four empty vectors per machine.
   static inline const MachineResourcesDelta noResourceDelta = {};
 
-  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = noResourceDelta, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false)
+  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = noResourceDelta, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false, bool reportExclusion = true)
   {
     if (deployment == nullptr || machine == nullptr)
     {
@@ -10256,7 +10348,7 @@ public:
 
     if (prodigyMachineMeetsApplicationResourceCriteria(machine, config) == false)
     {
-      deployment->noteInternetBenchmarkExclusion(machine, config);
+      if (reportExclusion) deployment->noteInternetBenchmarkExclusion(machine, config);
       return 0;
     }
 
