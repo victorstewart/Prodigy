@@ -45652,26 +45652,61 @@ public:
     return machine.source == ClusterMachineSource::created && machine.backing == ClusterMachineBacking::cloud && machine.kind == managedSchema.kind && machine.cloudPresent() && machine.lifetime == managedSchema.lifetime && machine.cloud.schema.equals(managedSchema.schema) && machine.cloud.providerMachineType.equals(managedSchema.providerMachineType) && (managedSchema.kind != MachineConfig::MachineKind::vm || managedSchema.vmImageURI.size() == 0 || machine.vmImageURI.equals(managedSchema.vmImageURI));
   }
 
-  static bool managedCreatedClusterMachineRemovalPriority(const ClusterMachine *lhs, const ClusterMachine *rhs)
+  // Charge a provider identity once, even while its bootstrap topology and
+  // its live Machine overlap. An unfulfilled provider instruction is a debit
+  // too. Its replacement with planned identities is journaled atomically.
+  bool managedMachineSchemaUsage(const ClusterTopology& topology, const ProdigyManagedMachineSchema& schema,
+                                 uint64_t& used, uint64_t& reservedBrains) const
   {
-    if ((lhs->isBrain == false) != (rhs->isBrain == false))
-    {
-      return lhs->isBrain == false;
-    }
+    used = reservedBrains = 0;
+    bytell_hash_map<String, const ClusterMachine *> charged;
+    auto charge = [&](const ClusterMachine& machine, bool pending) {
+      if (machine.source != ClusterMachineSource::created || machine.backing != ClusterMachineBacking::cloud ||
+          !machine.cloud.schema.equals(schema.schema)) return true;
+      if (machine.cloud.cloudID.empty() || !managedMachineSchemaMatchesClusterMachine(machine, schema)) return false;
+      auto [it, inserted] = charged.emplace(machine.cloud.cloudID, &machine);
+      if (!inserted)
+        return machine.isBrain == it->second->isBrain && machine.sameIdentityAs(*it->second);
+      if (pending && machine.isBrain) ++reservedBrains;
+      return ++used <= schema.budget;
+    };
+    for (const auto& machine : topology.machines)
+      if (!charge(machine, false)) return false;
+    for (const auto& pending : masterAuthorityRuntimeState.pendingAddMachinesOperations)
+      for (const auto& machine : pending.plannedTopology.machines)
+        if (!charge(machine, true)) return false;
+    for (const auto& [id, retired] : retiredMachineIdentities)
+      if (!retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
+          !charge(retired.machine, false)) return false;
+    for (const auto& intent : masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents)
+      for (const auto& instruction : intent.instructions)
+      {
+        if (!instruction.cloud.schema.equals(schema.schema)) continue;
+        if (instruction.kind != schema.kind || instruction.lifetime != schema.lifetime ||
+            !instruction.cloud.providerMachineType.equals(schema.providerMachineType) ||
+            !instruction.region.equals(schema.region) || !instruction.zone.equals(schema.zone) ||
+            (used += instruction.count) > schema.budget) return false;
+        if (instruction.isBrain) reservedBrains += instruction.count;
+      }
+    for (const auto& pending : masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations)
+      if (pending.machineSchema.equals(schema.schema) && (used += pending.count) > schema.budget) return false;
 
-    if (lhs->creationTimeMs != rhs->creationTimeMs)
+    // Autonomous provider results can be live before topology publication.
+    for (const Machine *machine : machines)
     {
-      return lhs->creationTimeMs > rhs->creationTimeMs;
+      if (!machine || machine->cloudID.empty() || !machine->slug.equals(schema.schema)) continue;
+      if (charged.contains(machine->cloudID)) continue;
+      if (std::any_of(topology.machines.begin(), topology.machines.end(), [&](const ClusterMachine& member) {
+            return member.source == ClusterMachineSource::adopted && member.cloud.cloudID.equals(machine->cloudID);
+          })) continue;
+      if (++used > schema.budget) return false;
     }
-
-    return std::lexicographical_compare(
-        lhs->cloud.schema.data(),
-        lhs->cloud.schema.data() + lhs->cloud.schema.size(),
-        rhs->cloud.schema.data(),
-        rhs->cloud.schema.data() + rhs->cloud.schema.size());
+    return true;
   }
 
-  bool buildManagedMachineSchemaRequest(const ClusterTopology& topology, AddMachines& request, ManagedAddMachinesWork& work, String *failure = nullptr)
+  bool buildManagedMachineSchemaRequest(const ClusterTopology& topology, AddMachines& request, ManagedAddMachinesWork& work,
+                                        String *failure = nullptr,
+                                        const Vector<ProdigyManagedMachineSchema> *previousSchemas = nullptr)
   {
     request = {};
     work = ManagedAddMachinesWork();
@@ -45690,203 +45725,84 @@ public:
     request.controlSocketPath = brainConfig.controlSocketPath;
     work.requiredBrainCount = brainConfig.requiredBrainCount;
 
-    auto removedMachineAlreadyCounted = [&](const ClusterMachine& machine) -> bool {
-      for (const ClusterMachine& removedMachine : request.removedMachines)
-      {
-        if (removedMachine.sameIdentityAs(machine))
-        {
-          return true;
-        }
-      }
-
-      return false;
-    };
-
-    for (const ClusterMachine& existingMachine : topology.machines)
-    {
-      if (existingMachine.source != ClusterMachineSource::created)
-      {
-        continue;
-      }
-
-      bool wanted = false;
-      for (const ProdigyManagedMachineSchema& managedSchema : masterAuthorityRuntimeState.machineSchemas)
-      {
-        if (managedMachineSchemaMatchesClusterMachine(existingMachine, managedSchema))
-        {
-          wanted = true;
-          break;
-        }
-      }
-
-      if (wanted == false)
-      {
-        request.removedMachines.push_back(existingMachine);
-      }
-    }
-
-    for (const ProdigyManagedMachineSchema& managedSchema : masterAuthorityRuntimeState.machineSchemas)
-    {
-      Vector<const ClusterMachine *> matches = {};
-      for (const ClusterMachine& existingMachine : topology.machines)
-      {
-        if (removedMachineAlreadyCounted(existingMachine))
-        {
-          continue;
-        }
-
-        if (managedMachineSchemaMatchesClusterMachine(existingMachine, managedSchema))
-        {
-          matches.push_back(&existingMachine);
-        }
-      }
-
-      if (matches.size() <= managedSchema.budget)
-      {
-        continue;
-      }
-
-      std::sort(matches.begin(), matches.end(), managedCreatedClusterMachineRemovalPriority);
-      uint32_t nRemove = uint32_t(matches.size()) - managedSchema.budget;
-      for (uint32_t index = 0; index < nRemove; ++index)
-      {
-        request.removedMachines.push_back(*matches[index]);
-      }
-    }
-
-    uint32_t finalBrainCount = clusterTopologyBrainCount(topology);
-    for (const ClusterMachine& removedMachine : request.removedMachines)
-    {
-      if (removedMachine.isBrain)
-      {
-        finalBrainCount -= 1;
-      }
-    }
-
-    uint32_t remainingBrains = (brainConfig.requiredBrainCount > finalBrainCount)
-                                   ? (brainConfig.requiredBrainCount - finalBrainCount)
-                                   : 0;
-
-    if (remainingBrains > 0)
-    {
-      uint32_t brainsNeedingSlots = remainingBrains;
-      for (const ProdigyManagedMachineSchema& managedSchema : masterAuthorityRuntimeState.machineSchemas)
-      {
-        uint32_t existingCount = 0;
-        Vector<const ClusterMachine *> replaceableMachines = {};
-        for (const ClusterMachine& existingMachine : topology.machines)
-        {
-          if (removedMachineAlreadyCounted(existingMachine))
-          {
-            continue;
-          }
-
-          if (managedMachineSchemaMatchesClusterMachine(existingMachine, managedSchema) == false)
-          {
-            continue;
-          }
-
-          existingCount += 1;
-          if (existingMachine.isBrain == false)
-          {
-            replaceableMachines.push_back(&existingMachine);
-          }
-        }
-
-        uint32_t freeSlots = (managedSchema.budget > existingCount)
-                                 ? (managedSchema.budget - existingCount)
-                                 : 0;
-
-        if (brainsNeedingSlots <= freeSlots)
-        {
-          brainsNeedingSlots = 0;
-          break;
-        }
-
-        brainsNeedingSlots -= freeSlots;
-        if (replaceableMachines.empty())
-        {
-          continue;
-        }
-
-        std::sort(replaceableMachines.begin(), replaceableMachines.end(), managedCreatedClusterMachineRemovalPriority);
-        uint32_t nReplace = std::min<uint32_t>(uint32_t(replaceableMachines.size()), brainsNeedingSlots);
-        for (uint32_t index = 0; index < nReplace; ++index)
-        {
-          request.removedMachines.push_back(*replaceableMachines[index]);
-        }
-
-        brainsNeedingSlots -= nReplace;
-        if (brainsNeedingSlots == 0)
-        {
-          break;
-        }
-      }
-    }
-
-    for (const ProdigyManagedMachineSchema& managedSchema : masterAuthorityRuntimeState.machineSchemas)
-    {
-      uint32_t existingCount = 0;
-      for (const ClusterMachine& existingMachine : topology.machines)
-      {
-        if (removedMachineAlreadyCounted(existingMachine))
-        {
-          continue;
-        }
-
-        if (managedMachineSchemaMatchesClusterMachine(existingMachine, managedSchema))
-        {
-          existingCount += 1;
-        }
-      }
-
-      if (existingCount >= managedSchema.budget)
-      {
-        continue;
-      }
-
-      uint32_t createCount = managedSchema.budget - existingCount;
-      if (createCount == 0)
-      {
-        continue;
-      }
-
-      auto appendInstruction = [&](uint32_t instructionCount, bool isBrainMachine) -> void {
-        if (instructionCount == 0)
-        {
-          return;
-        }
-
-        CreateMachinesInstruction instruction = {};
-        instruction.kind = managedSchema.kind;
-        instruction.lifetime = managedSchema.lifetime;
-        instruction.backing = ClusterMachineBacking::cloud;
-        instruction.cloud.schema = managedSchema.schema;
-        instruction.cloud.providerMachineType = managedSchema.providerMachineType;
-        instruction.count = instructionCount;
-        instruction.isBrain = isBrainMachine;
-        instruction.region = managedSchema.region;
-        instruction.zone = managedSchema.zone;
-        work.createdMachines.push_back(std::move(instruction));
-      };
-
-      uint32_t brainCreateCount = std::min(createCount, remainingBrains);
-      appendInstruction(brainCreateCount, true);
-      appendInstruction(createCount - brainCreateCount, false);
-      remainingBrains -= brainCreateCount;
-    }
-
-    if (remainingBrains > 0)
-    {
-      if (failure)
-      {
-        failure->assign("cluster machineSchemas cannot satisfy nBrains");
-      }
+    auto reject = [&](const char *reason) {
+      if (failure) failure->assign(reason);
       request = {};
       work = ManagedAddMachinesWork();
       return false;
+    };
+    const auto& schemas = masterAuthorityRuntimeState.machineSchemas;
+    // Schema changes must preserve every funded identity and reservation.
+    // Check removed entries too, including removal of the very last schema.
+    if (previousSchemas)
+    {
+      for (const auto& previous : *previousSchemas)
+      {
+        const auto *next = prodigyFindManagedMachineSchema(schemas, previous.schema);
+        auto comparable = previous;
+        if (next) comparable.budget = next->budget;
+        if (next && *next == comparable) continue;
+        uint64_t used = 0, reservedBrains = 0;
+        if (!managedMachineSchemaUsage(topology, previous, used, reservedBrains) || used)
+          return reject("cannot change an occupied machine schema");
+      }
+    }
+    const auto brains = clusterTopologyBrainCount(topology);
+    uint32_t remaining = brains < work.requiredBrainCount ? work.requiredBrainCount - brains : 0;
+    if (remaining && !brains) return reject("missing initial Brain");
+    const ProdigyManagedMachineSchema *seedSchema = nullptr;
+    for (const auto& machine : topology.machines)
+    {
+      if (machine.source != ClusterMachineSource::created || machine.backing != ClusterMachineBacking::cloud) continue;
+      const auto *schema = prodigyFindManagedMachineSchema(schemas, machine.cloud.schema);
+      if (!schema) return reject("running cloud machine requires its funded schema");
+      if (remaining && machine.isBrain)
+      {
+        if (seedSchema && seedSchema != schema) return reject("ambiguous cloud Brain schema");
+        seedSchema = schema;
+      }
     }
 
+    // A cloud seed fixes the Brain schema. A legacy adopted seed has no
+    // provider binding and retains the configured schema preference order.
+    Vector<uint32_t> available;
+    available.reserve(schemas.size());
+    for (const auto& schema : schemas)
+    {
+      if (schema.schema.empty() || prodigyFindManagedMachineSchema(schemas, schema.schema) != &schema)
+        return reject("invalid or duplicate machine schema");
+      uint64_t used = 0, reservedBrains = 0;
+      if (!managedMachineSchemaUsage(topology, schema, used, reservedBrains))
+        return reject("machine schema conflicts with existing machines or reservations");
+      available.push_back(uint32_t(schema.budget - used));
+      if (reservedBrains && remaining)
+      {
+        if (seedSchema && seedSchema != &schema) return reject("conflicting pending Brain schema");
+        remaining -= uint32_t(std::min<uint64_t>(remaining, reservedBrains));
+      }
+    }
+    for (size_t index = 0; remaining && index < schemas.size(); ++index)
+    {
+      const auto& schema = schemas[index];
+      if ((seedSchema && seedSchema != &schema) ||
+          (schema.lifetime != MachineLifetime::reserved && schema.lifetime != MachineLifetime::ondemand)) continue;
+      const uint32_t count = std::min(available[index], remaining);
+      if (!count) continue;
+
+      CreateMachinesInstruction instruction = {};
+      instruction.kind = schema.kind;
+      instruction.lifetime = schema.lifetime;
+      instruction.backing = ClusterMachineBacking::cloud;
+      instruction.cloud.schema = schema.schema;
+      instruction.cloud.providerMachineType = schema.providerMachineType;
+      instruction.count = count;
+      instruction.isBrain = true;
+      instruction.region = schema.region;
+      instruction.zone = schema.zone;
+      work.createdMachines.push_back(std::move(instruction));
+      remaining -= count;
+    }
+    if (remaining) return reject("cluster machineSchemas cannot satisfy nBrains");
     return true;
   }
 
@@ -48339,6 +48255,25 @@ public:
       (void)flushActiveMothershipSendBuffer(stream, "machine-schema-durable");
     };
 
+    // Validate against the newest admitted topology before publishing any
+    // config or durable mutation. A charged schema can only change its cap.
+    ClusterTopology topology;
+    String reason;
+    AddMachines request;
+    ManagedAddMachinesWork work;
+    if (!loadAuthoritativeClusterTopologyForMutation(topology) || topology.machines.empty())
+      reason.assign("authoritative cluster topology unavailable"_ctv);
+    else
+      buildManagedMachineSchemaRequest(topology, request, work, &reason, &previousSchemas);
+    if (!reason.empty())
+    {
+      masterAuthorityRuntimeState.machineSchemas = std::move(previousSchemas);
+      reply(false, std::move(reason), {}, {});
+      return;
+    }
+    if (topic != MothershipTopic::deltaMachineBudget)
+      syncManagedMachineSchemaConfigs(previousSchemas, masterAuthorityRuntimeState.machineSchemas);
+
     // Machine-schema requests are ordinary retryable control operations.  A
     // full ArtifactIO queue is bounded contention, not a failed durable
     // mutation: restore the pre-request view and close without a response so
@@ -49658,6 +49593,7 @@ public:
               bool created = false;
               if (prodigyUpsertManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas, patch, &created, &response.failure) == false)
               {
+                masterAuthorityRuntimeState.machineSchemas = std::move(previousSchemas);
                 break;
               }
 
@@ -49669,7 +49605,6 @@ public:
 
             if (response.failure.size() == 0)
             {
-              syncManagedMachineSchemaConfigs(previousSchemas, masterAuthorityRuntimeState.machineSchemas);
               completeMachineSchemaMutation(mothership, MothershipTopic::upsertMachineSchemas,
                                             std::move(response), std::move(previousSchemas));
               break;
@@ -49736,7 +49671,6 @@ public:
             {
               if (response.removed)
               {
-                syncManagedMachineSchemaConfigs(previousSchemas, masterAuthorityRuntimeState.machineSchemas);
                 completeMachineSchemaMutation(mothership, MothershipTopic::deleteMachineSchema,
                                               std::move(response), std::move(previousSchemas));
                 break;

@@ -9817,6 +9817,91 @@ static void testManagedMachineSchemaRequestCarriesClusterUUID(TestSuite& suite)
   suite.expect(request.clusterUUID == brain.brainConfig.clusterUUID, "managed_schema_request_carries_cluster_uuid");
   suite.expect(request.architecture == brain.brainConfig.architecture, "managed_schema_request_carries_cluster_architecture");
   suite.expect(work.createdMachines.empty(), "managed_schema_request_counts_existing_seed_against_budget");
+
+  // Spare worker budget is never a request. Only the seed's schema
+  // may complete the initial three-Brain cohort, even when listed last.
+  auto& state = brain.masterAuthorityRuntimeState;
+  state.machineSchemas[0].schema = "workers"_ctv;
+  state.machineSchemas[0].budget = 100;
+  managedSchema.budget = 12;
+  state.machineSchemas.push_back(managedSchema);
+  brain.brainConfig.requiredBrainCount = 3;
+  auto reconcile = [&]() { return brain.buildManagedMachineSchemaRequest(topology, request, work, &failure); };
+  auto rejected = [&]() { return !reconcile() && !failure.empty() && work.empty() && request.removedMachines.empty(); };
+  suite.expect(reconcile() && work.createdMachines.size() == 1 && work.createdMachines.front().isBrain &&
+               work.createdMachines.front().count == 2 && work.createdMachines.front().cloud.schema == managedSchema.schema &&
+               request.removedMachines.empty(), "managed_schema_request_only_two_more_brains");
+  const auto initialRequest = work.createdMachines;
+  topology.machines.front().isBrain = false;
+  suite.expect(rejected(), "managed_schema_request_requires_seed_brain");
+  topology.machines.front().isBrain = true;
+  topology.machines.front().lifetime = state.machineSchemas.back().lifetime = MachineLifetime::spot;
+  suite.expect(rejected(), "managed_schema_request_does_not_bootstrap_spot_brains");
+  topology.machines.front().lifetime = state.machineSchemas.back().lifetime = MachineLifetime::ondemand;
+  auto& intent = state.pendingAddMachinesProvisioningIntents.emplace_back();
+  intent.operationID = 1;
+  intent.instructions = initialRequest;
+  auto& pending = state.pendingAddMachinesOperations.emplace_back();
+  pending.operationID = 1;
+  pending.plannedTopology = topology;
+  state.machineSchemas.back().budget = 3;
+  suite.expect(reconcile() && work.createdMachines.empty(), "managed_schema_request_does_not_reissue_journaled_brains");
+  state.machineSchemas.back().budget = 2;
+  suite.expect(rejected(), "managed_schema_request_preserves_reserved_brain_slots");
+  state.machineSchemas.back().budget = 3;
+  ClusterMachine planned = topology.machines.front();
+  planned.uuid++;
+  planned.cloud.cloudID = "i-second"_ctv;
+  pending.plannedTopology.machines.push_back(planned);
+  planned.uuid++;
+  planned.cloud.cloudID = "i-third"_ctv;
+  pending.plannedTopology.machines.push_back(planned);
+  state.pendingAddMachinesProvisioningIntents.clear();
+  suite.expect(reconcile() && work.createdMachines.empty(), "managed_schema_request_charges_planned_identities_once");
+  state.pendingAddMachinesOperations.clear();
+  state.machineSchemas.back().budget = 2;
+  suite.expect(rejected(), "managed_schema_request_cannot_borrow_worker_budget");
+  state.machineSchemas.back().budget = 3;
+  auto& ticket = state.pendingAutonomousProvisioningOperations.emplace_back();
+  ticket.count = 1;
+  ticket.machineSchema = managedSchema.schema;
+  suite.expect(rejected(), "managed_schema_request_respects_autonomous_reservation");
+  state.pendingAutonomousProvisioningOperations.clear();
+  Machine live = {};
+  live.slug = managedSchema.schema;
+  live.cloudID = "i-live"_ctv;
+  brain.machines.insert(&live);
+  suite.expect(rejected(), "managed_schema_request_respects_unpublished_provider_result");
+  live.cloudID = topology.machines.front().cloud.cloudID;
+  suite.expect(reconcile(), "managed_schema_request_matches_published_result_once");
+  brain.machines.erase(&live);
+  ClusterMachine worker = topology.machines.front();
+  worker.isBrain = false;
+  worker.uuid++;
+  worker.cloud.cloudID = "i-worker"_ctv;
+  topology.machines.push_back(worker);
+  suite.expect(rejected(), "managed_schema_request_cannot_evict_worker_for_brain");
+  state.machineSchemas.back().budget = 4;
+  suite.expect(reconcile() && work.createdMachines.size() == 1 && work.createdMachines.front().count == 2 &&
+               request.removedMachines.empty(), "managed_schema_request_keeps_funded_worker");
+  topology.machines.back().isBrain = true;
+  suite.expect(reconcile() && work.createdMachines.size() == 1 && work.createdMachines.front().count == 1,
+               "managed_schema_request_only_one_missing_brain");
+  worker.uuid++;
+  worker.cloud.cloudID = "i-third"_ctv;
+  worker.isBrain = true;
+  topology.machines.push_back(worker);
+  suite.expect(reconcile() && work.createdMachines.empty() && request.removedMachines.empty(),
+               "managed_schema_request_keeps_surplus_unspent");
+  auto previous = state.machineSchemas;
+  state.machineSchemas.back().region = "different"_ctv;
+  suite.expect(!brain.buildManagedMachineSchemaRequest(topology, request, work, &failure, &previous) &&
+               work.empty() && request.removedMachines.empty(), "managed_schema_request_no_region_remap");
+  state.machineSchemas = previous;
+  state.machineSchemas.back().budget = 2;
+  suite.expect(rejected(), "managed_schema_request_cannot_prune_to_lower_cap");
+  state.machineSchemas.pop_back();
+  suite.expect(rejected(), "managed_schema_request_cannot_drop_occupied_schema");
 }
 
 static void testManagedMachineSchemaRequestRejectsExistingSeedWithMismatchedKind(TestSuite& suite)
@@ -9852,14 +9937,11 @@ static void testManagedMachineSchemaRequestRejectsExistingSeedWithMismatchedKind
   Brain::ManagedAddMachinesWork work = {};
   String failure = {};
   bool ok = brain.buildManagedMachineSchemaRequest(topology, request, work, &failure);
-  suite.expect(ok, "managed_schema_request_seed_without_kind_build_ok");
-  suite.expect(failure.size() == 0, "managed_schema_request_seed_without_kind_no_failure");
-  suite.expect(work.createdMachines.size() == 1, "managed_schema_request_seed_kind_mismatch_creates_replacement");
-  suite.expect(work.createdMachines.size() == 1 && work.createdMachines[0].isBrain, "managed_schema_request_seed_kind_mismatch_replaces_brain");
-  suite.expect(request.removedMachines.size() == 1, "managed_schema_request_seed_kind_mismatch_removes_old_seed");
+  suite.expect(!ok && !failure.empty() && request.removedMachines.empty() && work.empty(),
+               "managed_schema_request_kind_mismatch_requires_explicit_retirement");
 }
 
-static void testManagedMachineSchemaRequestTreatsVMImageChangeAsReplacement(TestSuite& suite)
+static void testManagedMachineSchemaRequestRejectsImplicitVMReplacement(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain;
   brain.weAreMaster = true;
@@ -9893,11 +9975,8 @@ static void testManagedMachineSchemaRequestTreatsVMImageChangeAsReplacement(Test
   Brain::ManagedAddMachinesWork work = {};
   String failure = {};
   bool ok = brain.buildManagedMachineSchemaRequest(topology, request, work, &failure);
-  suite.expect(ok, "managed_schema_request_vm_image_change_build_ok");
-  suite.expect(failure.size() == 0, "managed_schema_request_vm_image_change_no_failure");
-  suite.expect(request.removedMachines.size() == 1, "managed_schema_request_vm_image_change_removes_old_vm");
-  suite.expect(work.createdMachines.size() == 1, "managed_schema_request_vm_image_change_creates_replacement");
-  suite.expect(work.createdMachines.size() == 1 && work.createdMachines[0].cloud.schema == "worker-vm"_ctv, "managed_schema_request_vm_image_change_reuses_schema");
+  suite.expect(!ok && !failure.empty() && request.removedMachines.empty() && work.empty(),
+               "managed_schema_request_image_change_requires_explicit_retirement");
 
   topology.machines[0].vmImageURI = "image://v2"_ctv;
   request = {};
@@ -11499,25 +11578,7 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     return true;
   };
 
-  auto completeManagedBootstrap = [&]() -> bool {
-    if (suite.require(brain.asyncQueuedMachines.size() == 1 && brain.pendingBootstrap != nullptr &&
-                          brain.pendingBootstrap->tasks.size() == 1,
-                      "mothership_upsert_machine_schemas_queues_async_bootstrap") == false)
-    {
-      return false;
-    }
-    ProdigyRemoteBootstrapCoordinator *coordinator = brain.pendingBootstrap;
-    ProdigyRemoteBootstrapCoordinator::Task *task = coordinator->tasks[0];
-    task->complete(true, String(), false);
-    coordinator->closeHandler(task);
-    return suite.require(mothership.wBuffer.size() >= sizeof(Message),
-                         "mothership_upsert_machine_schemas_emits_response_after_bootstrap_receipt");
-  };
-
   {
-    iaas.observedBrain = &brain;
-    iaas.snapshotsToReturn.push_back(makeMachineSnapshot("aws-worker-vm"_ctv, "10.0.0.20"_ctv, "i-worker-0"_ctv, 0x5001));
-
     UpsertMachineSchemas request = {};
     ProdigyManagedMachineSchemaPatch patch = {};
     patch.schema = "aws-worker-vm"_ctv;
@@ -11540,10 +11601,7 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     Message *message = buildMothershipMessage(messageBuffer, MothershipTopic::upsertMachineSchemas, serializedRequest);
     brain.mothershipHandler(&mothership, message);
 
-    if (completeManagedBootstrap() == false)
-    {
-      return;
-    }
+    if (!suite.require(mothership.wBuffer.size() >= sizeof(Message), "mothership_schema_receipt_no_bootstrap")) return;
 
     Message *responseMessage = reinterpret_cast<Message *>(mothership.wBuffer.data());
     String serializedResponse = {};
@@ -11556,37 +11614,22 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     suite.expect(response.created == 1, "mothership_upsert_machine_schemas_reports_created");
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
     suite.expect(response.hasTimingAttribution, "mothership_upsert_machine_schemas_reports_timing_attribution");
-    suite.expect(response.timingAttribution.providerWaitNs > 0,
-                 "mothership_upsert_machine_schemas_preserves_provider_wait_through_async_reconcile");
+    suite.expect(response.timingAttribution.providerWaitNs == 0,
+                 "mothership_upsert_machine_schemas_no_provider_wait_for_spare_budget");
     suite.expect(response.timingAttribution.runtimeOwnedNs > 0,
                  "mothership_upsert_machine_schemas_reports_runtime_work_separately");
 #endif
     suite.expect(response.hasTopology, "mothership_upsert_machine_schemas_returns_topology");
-    suite.expect(response.topology.version == 10, "mothership_upsert_machine_schemas_returns_updated_topology_version");
-    suite.expect(response.topology.machines.size() == 2, "mothership_upsert_machine_schemas_returns_created_machine_topology");
+    suite.expect(response.topology.version == 9, "mothership_upsert_machine_schemas_retains_topology_version");
+    suite.expect(response.topology.machines.size() == 1, "mothership_upsert_machine_schemas_returns_seed_topology");
     suite.expect(brain.masterAuthorityRuntimeState.machineSchemas.size() == 1, "mothership_upsert_machine_schemas_stores_runtime_state");
     suite.expect(brain.masterAuthorityRuntimeState.machineSchemas[0].schema == "aws-worker-vm"_ctv, "mothership_upsert_machine_schemas_stores_schema");
     suite.expect(brain.masterAuthorityRuntimeState.machineSchemas[0].budget == 1, "mothership_upsert_machine_schemas_stores_budget");
-    suite.expect(iaas.spinCalls == 1, "mothership_upsert_machine_schemas_triggers_managed_provisioning");
-    suite.expect(iaas.acceptedCallbacks == 1, "mothership_upsert_machine_schemas_reports_create_acceptance");
-    suite.expect(iaas.provisionedCallbacks == 1, "mothership_upsert_machine_schemas_reports_ready_machine");
-    suite.expect(iaas.sawPendingOperationDuringSpin, "mothership_upsert_machine_schemas_journals_before_spin_returns");
-    suite.expect(iaas.sawBootstrapDuringSpin, "mothership_upsert_machine_schemas_queues_bootstrap_before_spin_returns");
-    suite.expect(brain.asyncQueuedMachines.size() == 1, "mothership_upsert_machine_schemas_bootstraps_created_machine");
-    suite.expect(brain.authoritativeTopology.version == 10, "mothership_upsert_machine_schemas_persists_updated_topology_version");
-    suite.expect(brain.authoritativeTopology.machines.size() == 2, "mothership_upsert_machine_schemas_persists_created_machine");
-
-    bool foundCreatedMachine = false;
-    for (const ClusterMachine& machine : brain.authoritativeTopology.machines)
-    {
-      if (machine.source == ClusterMachineSource::created && machine.cloud.schema.equals("aws-worker-vm"_ctv))
-      {
-        foundCreatedMachine = true;
-        suite.expect(machine.backing == ClusterMachineBacking::cloud, "mothership_upsert_machine_schemas_created_machine_is_cloud");
-        suite.expect(machine.cloud.cloudID.equals("i-worker-0"_ctv), "mothership_upsert_machine_schemas_created_machine_keeps_cloud_id");
-      }
-    }
-    suite.expect(foundCreatedMachine, "mothership_upsert_machine_schemas_persists_created_machine_identity");
+    suite.expect(iaas.spinCalls == 0 && brain.asyncQueuedMachines.empty() && brain.pendingBootstrap == nullptr &&
+                 brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+                 "mothership_upsert_machine_schemas_spare_budget_is_idle");
+    suite.expect(brain.authoritativeTopology.version == 9 && brain.authoritativeTopology.machines.size() == 1,
+                 "mothership_upsert_machine_schemas_preserves_seed");
 
     uint32_t previousFollowerApplyCalls = followerBrain.masterAuthorityApplyCalls;
     suite.expect(applyCurrentStateToFollower(), "mothership_upsert_machine_schemas_follower_applies_replication");
@@ -11595,12 +11638,42 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     {
       suite.expect(followerBrain.masterAuthorityRuntimeState.machineSchemas[0].budget == 1, "mothership_upsert_machine_schemas_follower_restores_budget");
     }
-    suite.expect(followerBrain.authoritativeTopology.machines.size() == 2, "mothership_upsert_machine_schemas_follower_restores_topology");
+    suite.expect(followerBrain.authoritativeTopology.machines.size() == 1, "mothership_upsert_machine_schemas_follower_restores_topology");
     suite.expect(followerBrain.masterAuthorityApplyCalls > previousFollowerApplyCalls, "mothership_upsert_machine_schemas_follower_applies_master_state");
   }
 
   mothership.wBuffer.clear();
   followerTransport.wBuffer.clear();
+
+  // An outstanding deployment ticket already consumes the slot. Refuse a
+  // conflicting reduction before it can become durable or trigger removal.
+  {
+    auto& state = brain.masterAuthorityRuntimeState;
+    auto& ticket = state.pendingAutonomousProvisioningOperations.emplace_back();
+    ticket.operationID = 7;
+    ticket.deploymentID = 8;
+    ticket.count = 1;
+    ticket.machineSchema = "aws-worker-vm"_ctv;
+    const auto generation = state.generation;
+    DeltaMachineBudget request = {};
+    request.schema = ticket.machineSchema;
+    request.delta = -1;
+    String bytes;
+    BitseryEngine::serialize(bytes, request);
+    brain.mothershipHandler(&mothership, buildMothershipMessage(messageBuffer, MothershipTopic::deltaMachineBudget, bytes));
+    if (!suite.require(mothership.wBuffer.size() >= sizeof(Message), "machine_budget_rejects_occupied_cap")) return;
+    auto *args = reinterpret_cast<Message *>(mothership.wBuffer.data())->args;
+    String payload;
+    Message::extractToStringView(args, payload);
+    DeltaMachineBudget response = {};
+    suite.expect(BitseryEngine::deserializeSafe(payload, response) && !response.success && !response.failure.empty() &&
+                 state.generation == generation && state.machineSchemas.size() == 1 &&
+                 state.machineSchemas.front().budget == 1 && brain.stoppedMachines.empty() && iaas.spinCalls == 0,
+                 "machine_budget_refuses_unfunded_mutation_before_commit");
+    state.pendingAutonomousProvisioningOperations.clear();
+    mothership.wBuffer.clear();
+    followerTransport.wBuffer.clear();
+  }
 
   {
     DeltaMachineBudget request = {};
@@ -11622,13 +11695,13 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     suite.expect(response.success, "mothership_delta_machine_budget_succeeds");
     suite.expect(response.budget == 0, "mothership_delta_machine_budget_clamps_budget");
     suite.expect(response.hasTopology, "mothership_delta_machine_budget_returns_topology");
-    suite.expect(response.topology.version == 11, "mothership_delta_machine_budget_returns_reconciled_topology_version");
-    suite.expect(response.topology.machines.size() == 1, "mothership_delta_machine_budget_returns_pruned_topology");
-    suite.expect(brain.authoritativeTopology.version == 11, "mothership_delta_machine_budget_persists_pruned_topology_version");
-    suite.expect(brain.authoritativeTopology.machines.size() == 1, "mothership_delta_machine_budget_persists_pruned_topology");
+    suite.expect(response.topology.version == 9, "mothership_delta_machine_budget_returns_reconciled_topology_version");
+    suite.expect(response.topology.machines.size() == 1, "mothership_delta_machine_budget_returns_unchanged_topology");
+    suite.expect(brain.authoritativeTopology.version == 9, "mothership_delta_machine_budget_persists_unchanged_topology_version");
+    suite.expect(brain.authoritativeTopology.machines.size() == 1, "mothership_delta_machine_budget_persists_unchanged_topology");
     suite.expect(brain.masterAuthorityRuntimeState.machineSchemas.size() == 1, "mothership_delta_machine_budget_keeps_schema_entry");
     suite.expect(brain.masterAuthorityRuntimeState.machineSchemas[0].budget == 0, "mothership_delta_machine_budget_updates_runtime_budget");
-    suite.expect(iaas.spinCalls == 1, "mothership_delta_machine_budget_does_not_reprovision");
+    suite.expect(iaas.spinCalls == 0, "mothership_delta_machine_budget_does_not_reprovision");
 
     uint32_t previousFollowerApplyCalls = followerBrain.masterAuthorityApplyCalls;
     suite.expect(applyCurrentStateToFollower(), "mothership_delta_machine_budget_follower_applies_replication");
@@ -11637,7 +11710,7 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     {
       suite.expect(followerBrain.masterAuthorityRuntimeState.machineSchemas[0].budget == 0, "mothership_delta_machine_budget_follower_updates_budget");
     }
-    suite.expect(followerBrain.authoritativeTopology.machines.size() == 1, "mothership_delta_machine_budget_follower_prunes_topology");
+    suite.expect(followerBrain.authoritativeTopology.machines.size() == 1, "mothership_delta_machine_budget_follower_keeps_topology");
     suite.expect(followerBrain.masterAuthorityApplyCalls > previousFollowerApplyCalls, "mothership_delta_machine_budget_follower_applies_master_state");
   }
 
@@ -11664,8 +11737,8 @@ static void testMachineSchemaMutationsDriveManagedBudgetActions(TestSuite& suite
     suite.expect(response.removed, "mothership_delete_machine_schema_reports_removed");
     suite.expect(response.hasTopology, "mothership_delete_machine_schema_returns_topology");
     suite.expect(brain.masterAuthorityRuntimeState.machineSchemas.empty(), "mothership_delete_machine_schema_clears_runtime_state");
-    suite.expect(brain.authoritativeTopology.version == 11, "mothership_delete_machine_schema_leaves_topology_version_when_no_machine_change");
-    suite.expect(brain.authoritativeTopology.machines.size() == 1, "mothership_delete_machine_schema_leaves_pruned_topology");
+    suite.expect(brain.authoritativeTopology.version == 9, "mothership_delete_machine_schema_leaves_topology_version_when_no_machine_change");
+    suite.expect(brain.authoritativeTopology.machines.size() == 1, "mothership_delete_machine_schema_leaves_unchanged_topology");
 
     uint32_t previousFollowerApplyCalls = followerBrain.masterAuthorityApplyCalls;
     suite.expect(applyCurrentStateToFollower(), "mothership_delete_machine_schema_follower_applies_runtime_replication");
@@ -50142,7 +50215,7 @@ int main(void)
   testMachineSchemaMutationsQueueRuntimeStateReplication(suite);
   testManagedMachineSchemaRequestCarriesClusterUUID(suite);
   testManagedMachineSchemaRequestRejectsExistingSeedWithMismatchedKind(suite);
-  testManagedMachineSchemaRequestTreatsVMImageChangeAsReplacement(suite);
+  testManagedMachineSchemaRequestRejectsImplicitVMReplacement(suite);
   testOSUpdateSchedulerStartsFirstEligibleMachineWithoutCadenceDelay(suite);
   testOSUpdateSchedulerWaitsForSettledMembership(suite);
   testOSUpdateCommandRetriesAfterNonDurableWrite(suite);
