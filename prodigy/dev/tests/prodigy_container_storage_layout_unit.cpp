@@ -2,9 +2,11 @@
 #include <services/debug.h>
 
 #include <prodigy/neuron/container.storage.layout.h>
+#include <prodigy/neuron/container.btrfs.grow.h>
 #define PRODIGY_STORAGE_OWNERSHIP_TESTING 1
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <fstream>
+#include <linux/loop.h>
 #include <sys/wait.h>
 
 #include <cstdio>
@@ -102,9 +104,41 @@ static bool ownershipSnapshot(const String& source, const String& target, String
     return ProdigyStorageOwnership::fail(error, "fixture snapshot failed");
   return true;
 }
+// Only the freshly formatted, empty loop image owned by the registered
+// fixture may exercise the boot-time quota change.
+static bool testSimpleQuotaBoot(TestSuite& suite, const std::filesystem::path& mount)
+{
+  using namespace ProdigyBtrfs;
+  struct stat image = {};
+  if (mount.filename() != "mount" || lstat((mount.parent_path() / "fixture.btrfs").c_str(), &image) ||
+      !S_ISREG(image.st_mode) || image.st_nlink != 1 || !std::filesystem::is_empty(mount)) return false;
+  const int fd = open(mount.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  struct btrfs_ioctl_dev_info_args device = {};
+  device.devid = 1;
+  const int loop = ioctl(fd, BTRFS_IOC_DEV_INFO, &device) == 0
+                       ? open(reinterpret_cast<const char *>(device.path), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+                       : -1;
+  struct loop_info64 backing = {};
+  const bool owned = loop >= 0 && ioctl(loop, LOOP_GET_STATUS64, &backing) == 0 &&
+                     backing.lo_device == image.st_dev && backing.lo_inode == image.st_ino;
+  if (loop >= 0) close(loop);
+  suite.expect(owned, "boot fixture loop matches private image");
+  const bool disabled = owned && readQuotaMode(fd) == QuotaMode::disabled;
+  suite.expect(disabled, "fresh Btrfs starts with quotas disabled");
+  const bool active = disabled && ensureSimpleQuotaMode(fd) && readQuotaMode(fd) == QuotaMode::simple;
+  suite.expect(active, "Neuron boot activates simple quotas");
+  const bool repeated = active && ensureSimpleQuotaMode(fd) && readQuotaMode(fd) == QuotaMode::simple;
+  close(fd);
+  return repeated;
+}
+
 static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
 {
   const std::filesystem::path parent(fixture);
+  const bool ready = testSimpleQuotaBoot(suite, parent);
+  suite.expect(ready, "repeat Neuron boot retains simple quotas");
+  if (!ready) return;
   const String artifact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   for (uint8_t phase = 0; phase != 4; ++phase) {
     auto root = parent / ("phase-" + std::to_string(phase));
@@ -124,6 +158,16 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
       const uint64_t dataID = dataFD >= 0 ? ProdigyStorageOwnership::subvolumeID(dataFD) : 0;
       suite.expect(dataID >= 256 && innerFD >= 0 && ProdigyStorageOwnership::subvolumeID(innerFD) == dataID,
                    "ownership reads the tree ID of a nested Btrfs subvolume");
+      if (phase == 0)
+      {
+        constexpr uint64_t bytes = 64ULL << 20;
+        suite.expect(ProdigyBtrfs::enforceSimpleLimit(dataFD, bytes, true) &&
+                     ProdigyBtrfs::enforceSimpleLimit(dataFD, bytes, false),
+                     "quota applies and reads back on the writable data subvolume");
+        suite.expect(!ProdigyBtrfs::enforceSimpleLimit(dataFD, bytes * 2, false) &&
+                     !ProdigyBtrfs::enforceSimpleLimit(innerFD, bytes, false),
+                     "quota rejects mismatched grant and non-root directory");
+      }
       if (dataFD >= 0) close(dataFD);
       if (innerFD >= 0) close(innerFD);
     }
