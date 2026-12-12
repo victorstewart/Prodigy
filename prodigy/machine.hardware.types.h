@@ -747,10 +747,31 @@ static_assert(prodigyArtifactUpgradeAllowanceMB <= prodigyNeuronStorageAllowance
 // Older size-only reports remain usable for inventory totals only.
 constexpr static char prodigyContainerArtifactPoolModel[] = "prodigy reserved artifact pool";
 
+// The stronger report additionally proves local serialized admission and
+// cleanup for a same-member root exchange. Both reports carry net capacity.
+constexpr static char prodigyContainerReservedUpgradeModel[] = "prodigy reserved upgrade pool";
+
+static inline bool prodigyDiskIsContainerReservedUpgrade(const MachineDiskHardwareProfile& disk)
+{
+  return disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerReservedUpgradeModel) - 1 &&
+         memcmp(disk.model.data(), prodigyContainerReservedUpgradeModel, sizeof(prodigyContainerReservedUpgradeModel) - 1) == 0;
+}
+
 static inline bool prodigyDiskIsContainerArtifactPool(const MachineDiskHardwareProfile& disk)
 {
-  return disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerArtifactPoolModel) - 1 &&
-         memcmp(disk.model.data(), prodigyContainerArtifactPoolModel, sizeof(prodigyContainerArtifactPoolModel) - 1) == 0;
+  return prodigyDiskIsContainerReservedUpgrade(disk) ||
+         (disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerArtifactPoolModel) - 1 &&
+          memcmp(disk.model.data(), prodigyContainerArtifactPoolModel, sizeof(prodigyContainerArtifactPoolModel) - 1) == 0);
+}
+
+// Keep one full root in the steady grant. The other root and the entire
+// scratch filesystem must fit inside the withheld upgrade allowance.
+static inline uint32_t prodigyContainerUpgradeScratchMB(uint32_t oldFilesystemMB, uint32_t newFilesystemMB,
+                                                       uint32_t oldStorageMB, uint32_t newStorageMB)
+{
+  if (!oldFilesystemMB || oldFilesystemMB != newFilesystemMB || oldStorageMB != newStorageMB ||
+      newFilesystemMB > prodigyArtifactUpgradeAllowanceMB / 2) return 0;
+  return prodigyArtifactUpgradeAllowanceMB - newFilesystemMB;
 }
 
 static inline bool prodigyDiskIsContainerStorageFilesystem(const MachineDiskHardwareProfile& disk)
