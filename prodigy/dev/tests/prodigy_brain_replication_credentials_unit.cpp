@@ -6403,9 +6403,26 @@ static void testScaleOutRequiresWholeMembers(TestSuite& suite)
   suite.expect(!choose(), "scale_out_rejects_wrapped_storage");
 }
 
-static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
+enum class ManagedReceiptCut { immediate, backpressure, failed, superseded, lostAuthority };
+
+static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
 {
-  ResumableAddMachinesBrain brain;
+  class DeferredDemandBrain : public ResumableAddMachinesBrain {
+  public:
+    RuntimePersistenceCompletion deferred;
+    bool holdNext = false;
+
+    void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
+    {
+      if (!holdNext)
+      {
+        ResumableAddMachinesBrain::persistLocalRuntimeStateWithResultAsync(std::move(completion));
+        return;
+      }
+      holdNext = false;
+      deferred = std::move(completion);
+    }
+  } brain;
   AutoProvisionBrainIaaS provider;
   auto *saved = thisBrain;
   auto *savedNeuron = thisNeuron;
@@ -6467,7 +6484,50 @@ static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
                    state.pendingAddMachinesOperations.empty(),
                "managed_demand_shortfall_no_partial_purchase");
   schema.budget = 6;
+  brain.holdNext = cut != ManagedReceiptCut::immediate;
+  const auto originalID = state.nextPendingAddMachinesOperationID;
   request();
+  if (cut != ManagedReceiptCut::immediate)
+  {
+    using Result = BrainBase::RuntimePersistenceResult;
+    brain.flushProvisioningAcknowledgements();
+    suite.expect(!provider.spinCalls && brain.deferred &&
+                     brain.pendingProvisioningAcknowledgements.contains(originalID),
+                 "managed_demand_no_provider_before_local_receipt");
+    if (cut == ManagedReceiptCut::lostAuthority)
+    {
+      brain.advanceMasterAuthorityEpoch();
+      brain.weAreMaster = false;
+    }
+    if (cut == ManagedReceiptCut::superseded)
+    {
+      brain.noteMasterAuthorityRuntimeStateChanged();
+      suite.expect(!provider.spinCalls, "managed_demand_newer_save_still_has_pending_writer");
+    }
+    auto complete = std::move(brain.deferred);
+    if (complete) complete(cut == ManagedReceiptCut::backpressure ? Result::backpressured : Result::failed);
+    if (cut != ManagedReceiptCut::superseded)
+    {
+      suite.expect(!provider.spinCalls && brain.findPendingAddMachinesProvisioningIntent(originalID),
+                   "managed_demand_failed_save_keeps_original_reservation");
+      if (cut == ManagedReceiptCut::lostAuthority)
+      {
+        brain.advanceMasterAuthorityEpoch();
+        brain.weAreMaster = true;
+        brain.holdRuntimePersistence = true;
+        brain.noteMasterAuthorityRuntimeStateChanged();
+        brain.resumePendingAddMachinesOperations();
+        suite.expect(!provider.spinCalls, "managed_demand_single_brain_waits_for_recovered_journal");
+        brain.holdRuntimePersistence = false;
+        brain.finishRuntimePersistence(true);
+      }
+      else brain.retryMasterAuthorityRuntimeStatePersistence();
+    }
+    brain.flushProvisioningAcknowledgements();
+    brain.flushProvisioningAcknowledgements();
+    suite.expect(provider.spinCalls == 1 && provider.provisioningOperationIDs.front() == originalID,
+                 "managed_demand_recovery_wakes_same_reservation_once");
+  }
   suite.expect(provider.spinCalls == 1 && provider.spinCounts.front() == 3 &&
                    state.pendingAutonomousProvisioningOperations.empty() &&
                    state.pendingAddMachinesOperations.size() == 1 &&
@@ -6490,6 +6550,13 @@ static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
   thisBrain = saved;
   delete brain.mesh;
   brain.mesh = nullptr;
+}
+
+static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
+{
+  for (auto cut : {ManagedReceiptCut::immediate, ManagedReceiptCut::backpressure, ManagedReceiptCut::failed,
+                   ManagedReceiptCut::superseded, ManagedReceiptCut::lostAuthority})
+    runManagedMachineDemand(suite, cut);
 }
 
 // Only already durable autonomous identities are replayable. Fresh tickets
@@ -17909,6 +17976,11 @@ static void testResumePendingAddMachinesReplaysDurableCreateIntent(TestSuite& su
                    restored.pendingAddMachinesProvisioningIntents[0] == intent,
                "pending_addmachines_create_intent_v19_round_trips");
   brain.masterAuthorityRuntimeState = std::move(restored);
+  TestNeuron self = {};
+  self.uuid = seed.uuid;
+  auto *savedNeuron = thisNeuron;
+  thisNeuron = &self;
+  brain.commitMasterAuthorityStateChangeAsync({});
 
   enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
   for (Receipt receipt : {Receipt::ambiguous, Receipt::duplicateUUID, Receipt::duplicateCloudID,
@@ -17940,6 +18012,7 @@ static void testResumePendingAddMachinesReplaysDurableCreateIntent(TestSuite& su
     auto& state = candidate.masterAuthorityRuntimeState;
     state.pendingAddMachinesOperations.push_back(operation);
     state.pendingAddMachinesProvisioningIntents.push_back(batch);
+    candidate.commitMasterAuthorityStateChangeAsync({});
     provider.provisioningSettled = receipt != Receipt::ambiguous;
     provider.suspendSpinForResult = receipt == Receipt::staleConfig || receipt == Receipt::staleIntent;
     provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.20"_ctv,
@@ -18008,6 +18081,7 @@ static void testResumePendingAddMachinesReplaysDurableCreateIntent(TestSuite& su
                    brain.authoritativeTopology.machines[2].cloud.cloudID == "recovered-worker-17-1"_ctv,
                "resume_pending_addmachines_replayed_create_persists_recovered_machine");
 
+  thisNeuron = savedNeuron;
   ResumableAddMachinesBrain legacy = {};
   legacy.iaas = &iaas;
   legacy.weAreMaster = true;

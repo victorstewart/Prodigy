@@ -197,6 +197,14 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     intent.instructions.push_back(instruction);
     brain.masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents.push_back(intent);
 
+    TestNeuron self = {};
+    self.uuid = 0xadd51;
+    auto *savedNeuron = thisNeuron;
+    thisNeuron = &self;
+    auto& seed = brain.authoritativeTopology.machines.emplace_back();
+    seed.uuid = self.uuid;
+    seed.isBrain = true;
+    brain.commitMasterAuthorityStateChangeAsync({});
     iaas.suspendSpinWithFailure = true;
     bool completed = false;
     bool success = true;
@@ -209,6 +217,7 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
                  "async_addmachines_recovery_waits_for_suspended_provider_failure");
 
     iaas.finishSuspendedSpinFailure();
+    thisNeuron = savedNeuron;
     const ProdigyPendingAddMachinesOperation *retained = brain.findPendingAddMachinesOperation(5);
     suite.expect(completed && !success && iaas.suspendedSpinStack == nullptr &&
                      retained != nullptr && retained->lastFailure.equals(

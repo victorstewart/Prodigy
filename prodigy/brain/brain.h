@@ -8549,6 +8549,19 @@ public:
       co_return;
     }
 
+    if (findPendingAddMachinesProvisioningIntent(operationID))
+    {
+      const auto waiting = pendingProvisioningAcknowledgements.find(operationID);
+      const uint64_t requiredGeneration = waiting == pendingProvisioningAcknowledgements.end()
+          ? masterAuthorityRuntimeState.generation : waiting->second;
+      if (!provisioningReservationReady(operationID, requiredGeneration))
+      {
+        if (completion) completion(false);
+        co_return;
+      }
+      pendingProvisioningAcknowledgements.erase(operationID);
+    }
+
     const uint64_t epoch = masterAuthorityEpoch;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     auto activeOperation = std::shared_ptr<uint64_t>(new uint64_t(operationID),
@@ -8934,15 +8947,42 @@ public:
   // the existing Brain peers, including after a change of master.
   bytell_hash_map<uint64_t, uint64_t> pendingProvisioningAcknowledgements;
 
+  bool provisioningReservationReady(uint64_t operationID, uint64_t requiredGeneration) const
+  {
+    const auto *operation = findPendingAddMachinesOperation(operationID);
+    const auto *intent = findPendingAddMachinesProvisioningIntent(operationID);
+    return isActiveMaster() && requiredGeneration && recoveryAuthoritySnapshotDurable() &&
+        operation && operation->request.clusterUUID == brainConfig.clusterUUID &&
+        intent && !intent->instructions.empty() &&
+        masterAuthorityGenerationAcknowledgedByTopologyPeers(requiredGeneration, true);
+  }
+
+  bool flushingProvisioningAcknowledgements = false;
+
   void flushProvisioningAcknowledgements()
   {
-    if (pendingProvisioningAcknowledgements.empty() || !isActiveMaster()) return;
-    Vector<uint64_t> ready;
-    for (const auto& [id, generation] : pendingProvisioningAcknowledgements)
-      if (masterAuthorityGenerationAcknowledgedByTopologyPeers(generation)) ready.push_back(id);
-    for (uint64_t id : ready)
-      if (pendingProvisioningAcknowledgements.erase(id) && findPendingAddMachinesProvisioningIntent(id))
+    if (flushingProvisioningAcknowledgements || pendingProvisioningAcknowledgements.empty() || !isActiveMaster() ||
+        !recoveryAuthoritySnapshotDurable()) return;
+    // An inline resume may itself change authority or enqueue another
+    // persistence operation. Recheck each receipt at the point of use.
+    Vector<uint64_t> waiting;
+    for (const auto& entry : pendingProvisioningAcknowledgements) waiting.push_back(entry.first);
+    const auto epoch = masterAuthorityEpoch;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    flushingProvisioningAcknowledgements = true;
+    for (uint64_t id : waiting)
+    {
+      if (masterAuthorityEpoch != epoch || !isActiveMaster()) break;
+      if (!pendingProvisioningAcknowledgements.contains(id)) continue;
+      if (!findPendingAddMachinesOperation(id) || !findPendingAddMachinesProvisioningIntent(id))
+        pendingProvisioningAcknowledgements.erase(id);
+      else
+      {
         resumePendingAddMachinesOperationAsync(id);
+        if (lifetime.expired()) return;
+      }
+    }
+    flushingProvisioningAcknowledgements = false;
   }
 
   void resumePendingAddMachinesOperations(void)
@@ -8965,7 +9005,7 @@ public:
       {
         continue;
       }
-      if (nBrains > 1 && findPendingAddMachinesProvisioningIntent(operationID))
+      if (findPendingAddMachinesProvisioningIntent(operationID))
       {
         pendingProvisioningAcknowledgements[operationID] = masterAuthorityRuntimeState.generation;
         continue;
@@ -9351,6 +9391,7 @@ public:
           tryReleaseInitialControlPlaneBootstrap();
         }
         if (completion) completion(current);
+        if (!lifetime.expired() && masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
       });
       return;
     }
@@ -9429,6 +9470,7 @@ public:
         tryReleaseInitialControlPlaneBootstrap();
       }
       if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
+      if (!lifetime.expired() && currentAuthority) flushProvisioningAcknowledgements();
     });
   }
 
@@ -15266,22 +15308,27 @@ public:
 
   // Every Brain in the authoritative topology other than this one has
   // acknowledged a master authority generation at least this new.
-  bool masterAuthorityGenerationAcknowledgedByTopologyPeers(uint64_t generation) const
+  bool masterAuthorityGenerationAcknowledgedByTopologyPeers(uint64_t generation, bool requireCurrentBrainSet = false) const
   {
     if (masterAuthorityRuntimeStateDurable == false || durableMasterAuthorityRuntimeStateGeneration < generation)
       return false;
     ClusterTopology topology = {};
     if (!loadAuthoritativeClusterTopology(topology)) return false;
+    if (requireCurrentBrainSet && (!nBrains || clusterTopologyBrainCount(topology) != nBrains)) return false;
+    uint32_t selfCount = 0;
+    bytell_hash_set<uint128_t> identities;
     for (const ClusterMachine& member : topology.machines)
     {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
+      if (!member.isBrain) continue;
+      if (requireCurrentBrainSet && (!member.uuid || !identities.insert(member.uuid).second)) return false;
+      if (clusterMachineMatchesThisBrain(member)) { ++selfCount; continue; }
       BrainView *peer = brainPeerForTopologyMember(member);
       if (!peerCanReceiveMasterAuthorityState(peer)) return false;
       const auto tracking = masterAuthorityReplicationByPeer.find(peer);
       if (tracking == masterAuthorityReplicationByPeer.end() || !tracking->second.matchesPeer(peer) ||
           tracking->second.acknowledgedGeneration < generation) return false;
     }
-    return true;
+    return !requireCurrentBrainSet || selfCount == 1;
   }
 
   // A progress notice promises a hold that a successor can recover. Wait for
@@ -22220,6 +22267,7 @@ public:
     driveBudgetAlerts();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
+      if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
       return;
     }
 
@@ -30534,20 +30582,11 @@ public:
     const auto operationID = journalAddMachinesOperation(request, topology, bootstrap, &work.createdMachines, false);
     if (!operationID) return MachineSupply::unknown;
     deployment.clearMachineCapacityDemand(lifetime, 0);
-    const auto epoch = masterAuthorityEpoch;
-    const std::weak_ptr<uint8_t> token = persistenceLifetime;
-    const uint64_t generation = state.generation + 1;
-    commitMasterAuthorityStateChangeAsync([this, token, epoch, operationID, generation](bool durable) {
-      if (token.expired() || !weAreMaster || masterAuthorityEpoch != epoch) return;
-      if (!durable)
-      {
-        if (masterAuthorityRuntimeState.generation == generation)
-          erasePendingAddMachinesOperation(operationID, false, false);
-        return;
-      }
-      pendingProvisioningAcknowledgements[operationID] = generation;
-      flushProvisioningAcknowledgements();
-    });
+    // Keep the wakeup even if this write is backpressured or superseded.
+    // The existing authority writer retries the same journal and a later
+    // durable generation can include this reservation under the same ID.
+    pendingProvisioningAcknowledgements[operationID] = state.generation + 1;
+    commitMasterAuthorityStateChangeAsync({});
     return MachineSupply::journaled;
   }
 
