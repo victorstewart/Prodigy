@@ -174,6 +174,14 @@ public:
 class TestBrain final : public BrainBase {
 public:
 
+  uint32_t scaleRequests = 0, minimumMachines = 0;
+  ApplicationConfig requestedScale;
+  void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
+  {
+    ++scaleRequests;
+    minimumMachines = minimum;
+    requestedScale = target;
+  }
   Vector<ProdigyManagedMachineSchema> approved;
   const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
   Mesh meshStorage = {};
@@ -3498,6 +3506,10 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     for (unsigned funded : {0u, 1u, 2u})
     {
       for (unsigned i = 0; i < 3; ++i) machines[i].memoryMB_available = i < funded ? 8192 : 511;
+      const auto missing = 3u - funded;
+      suite.expect(!deployment.statefulScaleCapacityFits(deployment.plan.config, missing - 1, 3) &&
+                       deployment.statefulScaleCapacityFits(deployment.plan.config, missing, 1) && unchanged(),
+                   "stateful_pending_shard_supply_preserves_one_replica_per_new_machine");
       suite.expect(!deployment.admitNextStatefulShardGroup(&shortfall) && shortfall && unchanged() &&
                        machines[0].memoryMB_available == (funded ? 8192 : 511),
                    "stateful_horizontal_short_cohort_leaves_every_member_unallocated");
@@ -4455,10 +4467,44 @@ static void testContestedTopologyPlacement(TestSuite& suite)
   suite.expect(!select() && !first && !destination && pending.empty() && deployment.toSchedule.empty() &&
                    ordered[0]->memoryMB_available == 1535 && ordered[3]->memoryMB_available == 128,
                "relocation_one_mib_short_never_reserves_a_subset");
+  deployment.state = DeploymentState::running;
+  ordered[0]->memoryMB_available = 0;
+  suite.expect(!deployment.statefulScaleCapacityFits(target, 1, 1) &&
+                   deployment.statefulScaleCapacityFits(target, 1, 2) &&
+                   deployment.statefulScaleCapacityFits(target, 2, 1) && !select(),
+               "relocation_prices_whole_members_across_groups_without_using_pending_supply");
+  deployment.requestStatefulShortfall(target);
+  suite.expect(brain.scaleRequests == 1 && brain.minimumMachines == 1 && brain.requestedScale.memoryMB == 768 &&
+                   !brain.relocationPreparations && deployment.toSchedule.empty(),
+               "relocation_shortfall_requests_only_minimum_distinct_spares");
+  ordered[5]->memoryMB_available = 8192;
+  ordered[4]->memoryMB_available = 128;
+  suite.expect(!deployment.statefulScaleCapacityFits(target, 1, 2) &&
+                   deployment.statefulScaleCapacityFits(target, 2, 1),
+               "relocation_same_group_needs_two_machines_regardless_of_width");
+  // Only group 0 can stay on host 3 if two fresh machines must
+  // absorb the other four members. The initial survivor was group 1.
+  ordered[2]->memoryMB_available = ordered[5]->memoryMB_available = 256;
+  ordered[6]->memoryMB_available = 128;
+  suite.expect(!deployment.statefulScaleCapacityFits(target, 2, 1) &&
+                   deployment.statefulScaleCapacityFits(target, 2, 2),
+               "relocation_pricing_can_exchange_the_initial_local_survivor");
+  ordered[2]->memoryMB_available = ordered[6]->memoryMB_available = 8192;
+  ordered[4]->memoryMB_available = 8192;
+  ordered[5]->memoryMB_available = 128;
+  ordered[0]->hardware.inventoryComplete = false;
+  deployment.requestStatefulShortfall(target);
+  ordered[0]->hardware.inventoryComplete = true;
+  deployment.deployingNewShardGroup = true;
+  deployment.requestStatefulShortfall(target);
+  deployment.deployingNewShardGroup = false;
+  suite.expect(brain.scaleRequests == 1, "relocation_missing_inventory_or_active_change_never_requests_capacity");
   ordered[0]->memoryMB_available = 1536;
   suite.expect(select() && destination == ordered[0] && pending.size() == 1 &&
                    pending[0].machineUUID == destination->uuid,
                "relocation_spare_can_serve_distinct_groups_at_exact_aggregate_capacity");
+  suite.expect(!deployment.statefulScaleCapacityFits(target, 1, 2),
+               "relocation_returned_headroom_invalidates_pricing_before_purchase");
   ordered[0]->nLogicalCores_available = 1;
   suite.expect(!select(), "relocation_repeated_spare_requires_all_cores");
   ordered[0]->nLogicalCores_available = 2;
@@ -4641,7 +4687,7 @@ static void testStatefulVerticalLimits(TestSuite& suite)
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
-  enum class HorizontalSignal { latency, cpu, lowStorage, highStorage, shortfall, noAuthority, unknownInventory };
+  enum class HorizontalSignal { latency, cpu, lowStorage, highStorage, shortfall, storageDemand, noAuthority, unknownInventory };
   enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered, afterGrowth, displaced };
   struct Scenario {
     const char *name;
@@ -4691,6 +4737,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     {"combined_storage_before_cpu_topology", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::afterGrowth},
     {"combined_storage_displaces_deferred_cpu", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 4, 0, 5000., false, FreshnessCheck::displaced},
     {"combined_storage_before_memory_resize", HorizontalSignal::highStorage, 14, ScalingDimension::memory, 128, Admission::ready, 2, 512, 0, 0},
+    {"combined_storage_requests_only_missing_machine", HorizontalSignal::storageDemand, 2, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
     {"combined_unfunded_group_allows_funded_memory_step", HorizontalSignal::shortfall, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
     {"combined_unknown_inventory_holds_group_and_memory", HorizontalSignal::unknownInventory, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
     {"combined_missing_authority_is_not_a_shortfall", HorizontalSignal::noAuthority, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
@@ -4780,7 +4827,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     // A 128 MiB memory increase fits here, but a whole 512 MiB
     // member cannot fit on the third required rack.
     const bool shortfall = scenario.horizontalSignal == HorizontalSignal::shortfall;
-    if (shortfall || noAuthority) machines[0].memoryMB_available = 256;
+    const bool storageDemand = scenario.horizontalSignal == HorizontalSignal::storageDemand;
+    if (shortfall || noAuthority || storageDemand) machines[0].memoryMB_available = 256;
     const bool unknownInventory = scenario.horizontalSignal == HorizontalSignal::unknownInventory;
     if (unknownInventory) machines[0].hardwareRestoredFromTopology = true;
 
@@ -4909,6 +4957,21 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                      deployment.deferredStatefulTargetLogicalCores == scenario.deferredCores &&
                      brain.servingResourceCalls == scenario.authorityCalls,
                  scenario.name);
+
+    if (storageDemand)
+      suite.expect(brain.scaleRequests == 1 && brain.minimumMachines == 1 &&
+                       brain.requestedScale.memoryMB == 512 && !deployment.deployingNewShardGroup,
+                   "combined_fresh_unfunded_storage_request_keeps_live_grants");
+    if (scenario.increment == 9000)
+    {
+      const bool fired = scenario.verticalThreshold == 5000.;
+      suite.expect(brain.scaleRequests == uint32_t(fired) &&
+                       (!fired || (brain.minimumMachines == 3 && brain.requestedScale.memoryMB == 9512)) &&
+                       !deployment.deployingNewShardGroup && deployment.toSchedule.empty(),
+                   "combined_only_fresh_shortfall_requests_exact_capacity_without_sharding");
+    }
+    if (shortfall || unknownInventory || noAuthority || scenario.spare)
+      suite.expect(!brain.scaleRequests, "combined_funded_step_or_pending_decision_is_not_capacity_demand");
 
     if (scenario.sharedMillisAvailable)
     {

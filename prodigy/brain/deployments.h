@@ -5006,7 +5006,8 @@ public:
   }
 
   TopologyFit matchStatefulPlacements(Vector<PlacementHost>& hosts, const Vector<uint32_t>& groups,
-                                       Vector<StatefulPlacement>& result, bool greenBootstrap)
+                                       Vector<StatefulPlacement>& result, bool greenBootstrap,
+                                       uint32_t freshMachines = 0, uint32_t membersPerMachine = 0)
   {
     using Host = PlacementHost;
     struct Assignment { Host *host; uint32_t group; };
@@ -5015,7 +5016,8 @@ public:
       for (auto [host, group] : selected) result.push_back({host->machine, group});
       return TopologyFit::ready;
     };
-    struct Need { uint32_t group, count; Vector<Host *> choices; };
+    const uint64_t freshSlots = uint64_t(freshMachines) * membersPerMachine;
+    struct Need { uint32_t group, count; Vector<Host *> choices; uint32_t residual = 0; };
     Vector<Need> needs;
     for (uint32_t group : groups)
     {
@@ -5025,8 +5027,12 @@ public:
     // A retained slot can only be exchanged for another live member
     // of its own machine. It never contributes fresh capacity.
     for (auto& host : hosts)
-      for (uint32_t group : host.retained)
-        selected.push_back({&host, group});
+    {
+      // Pricing can choose survivors freely. An unused local slot can
+      // always keep one more of its own originals instead of moving it.
+      if (freshMachines && !host.retained.empty()) host.slots = host.retained.size();
+      else for (uint32_t group : host.retained) selected.push_back({&host, group});
+    }
     for (auto& need : needs)
     {
       for (auto& host : hosts)
@@ -5034,7 +5040,7 @@ public:
         if (!host.retained.empty())
         {
           if (!memberOnMachineForGroup(host.machine, need.group)) continue;
-          if (std::binary_search(host.retained.begin(), host.retained.end(), need.group))
+          if (!freshMachines && std::binary_search(host.retained.begin(), host.retained.end(), need.group))
             --need.count;
         }
         else if (machineHostsLiveShardGroupMember(host.machine, need.group) ||
@@ -5043,11 +5049,16 @@ public:
         need.choices.push_back(&host);
         ++host.eligibleGroups;
       }
+      // In a sizing probe, fresh machines have distinct racks and a
+      // common shape. First satisfy every group that cannot fit on them
+      // alone. No fresh slot is returned as a physical placement.
+      need.residual = std::min(need.count, freshMachines);
+      need.count -= need.residual;
       if (need.choices.size() < need.count) return TopologyFit::shortfall;
     }
     uint64_t capacity = selected.size();
     for (auto& host : hosts) capacity += std::min(host.slots, host.eligibleGroups);
-    if (capacity < groups.size()) return TopologyFit::shortfall;
+    if (capacity + freshSlots < groups.size()) return TopologyFit::shortfall;
 
     // Keep the scheduler's order for groups with equal slack.
     std::stable_sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
@@ -5063,8 +5074,8 @@ public:
         if (!host->slots) { contested = true; continue; }
         Rack *rack = host->machine->rack;
         const auto staged = std::count_if(selected.begin() + first, selected.end(),
-                                         [rack](auto p) { return p.host->machine->rack == rack; });
-        if (replicaCountForShardGroupOnRack(need.group, rack) + staged >=
+                                         [rack](auto p) { return p.host->retained.empty() && p.host->machine->rack == rack; });
+        if (host->retained.empty() && replicaCountForShardGroupOnRack(need.group, rack) + staged >=
             maxReplicasPerRackForShardGroup(need.group, greenBootstrap)) continue;
         selected.push_back({host, need.group});
         --host->slots;
@@ -5134,7 +5145,18 @@ public:
     for (const Need& need : needs)
       for (uint32_t i = 0; i < need.count; ++i)
         if (!augment(need.group)) return TopologyFit::shortfall;
-    return complete();
+    if (!freshMachines) return complete();
+
+    // Reduce the total deficit without decreasing any group's matched
+    // count. The rest fit by cyclic assignment across fresh machines:
+    // at most one per group per machine, and at most the priced width.
+    for (const Need& need : needs)
+    {
+      if (selected.size() + freshSlots >= groups.size()) return TopologyFit::ready;
+      for (uint32_t i = 0; i < need.residual; ++i)
+        if (!augment(need.group)) break;
+    }
+    return selected.size() + freshSlots >= groups.size() ? TopologyFit::ready : TopologyFit::shortfall;
   }
 
   TopologyFit tryArmStatefulTopology(const ApplicationConfig& target)
@@ -8199,10 +8221,21 @@ private:
             ContainerView *source = nullptr;
             Machine *destination = nullptr;
             Vector<ProdigyMemberRelocationReservation> pending;
-            if (selectMemberRelocations(nextConfig, source, destination, pending) &&
-                thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending)) co_return;
+            bool shortfall = false;
+            if (selectMemberRelocations(nextConfig, source, destination, pending, &shortfall))
+            {
+              if (thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending)) co_return;
+            }
+            else if (shortfall && !shardRequested)
+            {
+              requestStatefulShortfall(nextConfig);
+              co_return;
+            }
           }
 
+          // An independently funded local resize, or a pending admission,
+          // must not also start provisioning for the competing group.
+          if (hasHeadroom) shardShortfall = false;
           bool authorityPending = false;
           bool authorityRejected = false;
           if (hasHeadroom && plan.isStateful && thisBrain != nullptr)
@@ -8324,6 +8357,7 @@ private:
       }
     }
     if (hasHorizontalScalers && !combinesStatefulScalers) applyHorizontalScalers(false);
+    if (shardRequested && shardShortfall) requestStatefulShortfall(plan.config);
   }
 
 public:
@@ -16228,11 +16262,11 @@ public:
     return slots;
   }
 
-  bool selectMemberRelocations(const ApplicationConfig& target, ContainerView *&source, Machine *&destination,
-                               Vector<ProdigyMemberRelocationReservation>& pending)
+  bool memberRelocationChoices(const ApplicationConfig& target, Vector<PlacementHost>& hosts,
+                               Vector<uint32_t>& groups, Vector<ContainerView *>& constrained)
   {
     const auto& current = plan.config;
-    if (!thisBrain || !pending.empty() || !plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+    if (!thisBrain || !plan.isStateful || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         !nShardGroups || nShardGroups > maxStatefulShardGroups || containers.size() != statefulShardGroupReplicaCount * nShardGroups ||
         statefulWorkerTopologyUpgradePending || deployingNewShardGroup || applicationRequiredWholeGPUs(current) ||
         target.nLogicalCores != current.nLogicalCores || target.sharedCPUMillis != current.sharedCPUMillis ||
@@ -16252,9 +16286,6 @@ public:
       members[member->machine].push_back(member);
     }
 
-    Vector<PlacementHost> hosts;
-    Vector<uint32_t> groups;
-    Vector<ContainerView *> constrained;
     Vector<Machine *> machines;
     for (Machine *machine : thisBrain->machines)
     {
@@ -16305,8 +16336,23 @@ public:
     }
     if (groups.empty()) return false;
     std::sort(groups.begin(), groups.end());
+    return true;
+  }
+
+  bool selectMemberRelocations(const ApplicationConfig& target, ContainerView *&source, Machine *&destination,
+                               Vector<ProdigyMemberRelocationReservation>& pending, bool *shortfall = nullptr)
+  {
+    if (shortfall) *shortfall = false;
+    Vector<PlacementHost> hosts;
+    Vector<uint32_t> groups;
+    Vector<ContainerView *> constrained;
+    if (!pending.empty() || !memberRelocationChoices(target, hosts, groups, constrained)) return false;
     Vector<StatefulPlacement> selected;
-    if (matchStatefulPlacements(hosts, groups, selected, false) != TopologyFit::ready) return false;
+    if (matchStatefulPlacements(hosts, groups, selected, false) != TopologyFit::ready)
+    {
+      if (shortfall) *shortfall = true;
+      return false;
+    }
 
     Vector<Vector<Machine *>> spares(nShardGroups);
     bytell_hash_set<uint128_t> staying;
@@ -16335,6 +16381,53 @@ public:
     destination = spare;
     pending = std::move(rest);
     return true;
+  }
+
+  // Re-price a proven shortfall using whole-member capacity on each
+  // additional machine. This is never authority to place on pending supply.
+  bool statefulScaleCapacityFits(const ApplicationConfig& target, uint32_t machineCount, uint32_t membersPerMachine)
+  {
+    const auto& live = plan.config;
+    if (!thisBrain || !plan.isStateful || !machineCount || !membersPerMachine ||
+        state != DeploymentState::running || previous || next || hasCommittedPlacementPolicy() ||
+        !plan.whiteholes.empty() || !plan.wormholes.empty() ||
+        target.deploymentID() != live.deploymentID() || target.nLogicalCores != live.nLogicalCores ||
+        target.sharedCPUMillis != live.sharedCPUMillis || target.filesystemMB != live.filesystemMB ||
+        statefulWorkerTopologyUpgradePending || statefulDeferredScaleIntentPending() ||
+        !verticalResizeUnobservedMembers.empty() || !unlaunchedPlannerReservationsQuiescent() ||
+        !thisBrain->statefulServingRecoveryReady() || thisBrain->deploymentLaunchFenced(live.deploymentID()) ||
+        thisBrain->memberRelocation(live.deploymentID()) || thisBrain->shardHandoffPending(live.deploymentID()) ||
+        !statefulShardGroupGrowthReady() || !completePlacementInventory()) return false;
+
+    if (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB)
+    {
+      if (statefulHorizontalGrowthRefused() || (requiresShardHandoff() && !thisBrain->canBeginShardHandoff(this))) return false;
+      ShardPlacements selected = {};
+      bool shortfall = false;
+      return !selectNextStatefulShardGroup(selected, shortfall) && shortfall &&
+          std::count(selected.begin(), selected.end(), nullptr) <= machineCount;
+    }
+
+    Vector<PlacementHost> hosts;
+    Vector<uint32_t> groups;
+    Vector<ContainerView *> constrained;
+    if (!memberRelocationChoices(target, hosts, groups, constrained)) return false;
+    Vector<StatefulPlacement> unused;
+    auto current = hosts;
+    if (matchStatefulPlacements(current, groups, unused, false) != TopologyFit::shortfall) return false;
+    return matchStatefulPlacements(hosts, groups, unused, false, machineCount, membersPerMachine) == TopologyFit::ready;
+  }
+
+  void requestStatefulShortfall(const ApplicationConfig& target)
+  {
+    // With one slot per existing group, three new machines suffice for
+    // every possible residual. The funding owner rechecks each real width.
+    for (uint32_t count = 1; count <= statefulShardGroupReplicaCount; ++count)
+      if (statefulScaleCapacityFits(target, count, nShardGroups))
+      {
+        thisBrain->requestStatefulScaleCapacity(this, target, count);
+        return;
+      }
   }
 
   bool memberRelocationsFit(ContainerView *source, Machine *destination, const ApplicationConfig& target,
