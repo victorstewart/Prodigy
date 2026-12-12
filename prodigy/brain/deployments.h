@@ -7286,6 +7286,7 @@ private:
     bool verticalOwnsTick = false;
     bool storageRequested = false;
     bool storageShortfall = false;
+    bool sharedCPUFallback = false;
     uint64_t refusedVerticalResources = 0;
     bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
 
@@ -7317,17 +7318,18 @@ private:
           {
             const uint64_t metric = thisBrain->metricKeyFromName(scaler.name);
             const auto fired = firedVerticalResourcesByMetric.find(metric);
-            const bool refused = fired != firedVerticalResourcesByMetric.end() &&
-                                 (fired->second & refusedVerticalResources);
+            const bool canEscalate = fired != firedVerticalResourcesByMetric.end() &&
+                ((fired->second & refusedVerticalResources) ||
+                 (sharedCPUFallback && (fired->second & ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu))));
             // A resize observation can shift only the vertical clock. Do not
             // start a fresh horizontal interval while its prerequisite is
-            // unavailable. One current refusal suffices even if a second
+            // unavailable. One eligible fire suffices even if a second
             // rule for this metric is cooling.
             bool waiting = false;
             for (size_t j = 0; j < plan.verticalScalers.size(); ++j)
             {
               if (thisBrain->metricKeyFromName(plan.verticalScalers[j].name) != metric) continue;
-              if (refused && !verticalOwnsTick) break;
+              if (canEscalate && !verticalOwnsTick) break;
               allowUpscale = false;
               waiting = verticalOwnsTick || j >= lastVerticalScalerEvaluationsMs.size() ||
                         lastVerticalScalerEvaluationsMs[j] != queryTimeMs;
@@ -7663,8 +7665,9 @@ private:
       const bool sharedCPUs = applicationUsesSharedCPUs(plan.config);
       if (sharedCPUs && plan.isStateful)
       {
-        // A stateful core change on shared CPUs is not stepped here; CPU
-        // stays a placement budget for it.
+        // Shared CPU is a placement budget. A matching shard rule can
+        // respond to this fire without inventing a capacity refusal.
+        sharedCPUFallback = cpuDiff > 0;
         cpuDiff = 0;
       }
 
@@ -8021,6 +8024,9 @@ private:
       {
         rollForward(); // there's a new deployment version waiting to be deployed
       }
+      // Another requested step keeps priority unless capacity was
+      // actually exhausted. Pending or rejected authority cannot qualify.
+      if ((memoryDiff > 0 || storageDiff > 0) && !refusedVerticalResources) sharedCPUFallback = false;
     }
     if (hasHorizontalScalers && !storageRequested) applyHorizontalScalers(false);
   }

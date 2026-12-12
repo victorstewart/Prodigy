@@ -4302,8 +4302,17 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     bool checkAuthorityRecovery = false;
     FreshnessCheck freshnessCheck = FreshnessCheck::none;
     bool spare = false;
+    uint32_t sharedMillisAvailable = 0;
   };
   const Scenario scenarios[] = {
+    {"combined_shared_cpu_falls_back_to_funded_matching_shard", HorizontalSignal::latency, 14, ScalingDimension::cpu, 1,
+     Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::none, false, 2000},
+    {"combined_shared_cpu_short_one_millicore_holds", HorizontalSignal::latency, 14, ScalingDimension::cpu, 1,
+     Admission::ready, 1, 512, 0, 0, 5000., false, FreshnessCheck::none, false, 1999},
+    {"combined_shared_cpu_keeps_feasible_memory_step", HorizontalSignal::latency, 14, ScalingDimension::memory, 128,
+     Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::none, false, 2000},
+    {"combined_shared_cpu_does_not_bypass_rejected_memory_authority", HorizontalSignal::latency, 14, ScalingDimension::memory, 128,
+     Admission::rejected, 1, 512, 0, 1, 5000., false, FreshnessCheck::none, false, 2000},
     {"combined_storage_grows_independently_of_latency", HorizontalSignal::highStorage, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
     {"combined_storage_before_cpu_topology", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::afterGrowth},
     {"combined_storage_before_memory_resize", HorizontalSignal::highStorage, 14, ScalingDimension::memory, 128, Admission::ready, 2, 512, 0, 0},
@@ -4335,6 +4344,11 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 
     ApplicationDeployment deployment = {};
     seedCommonPlan(deployment, true);
+    if (scenario.sharedMillisAvailable)
+    {
+      deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
+      deployment.plan.config.sharedCPUMillis = 2000;
+    }
     const bool noAuthority = scenario.horizontalSignal == HorizontalSignal::noAuthority;
     if (noAuthority) deployment.plan.config.applicationID = MeshRegistry::Hot::applicationID;
     deployment.plan.config.type = ApplicationType::stateful;
@@ -4355,6 +4369,13 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
           seedSchedulableMachine(brain, racks[index], machines[index], 0x1960a100 + index,
               0x0a000901 + index, "combined-stateful-scalers"_ctv, sockets[index]);
       ready &= machineReady;
+      if (scenario.sharedMillisAvailable)
+      {
+        const uint16_t permille = prodigyActiveSharedCPUOvercommitPermille();
+        const auto available = index == 0 ? scenario.sharedMillisAvailable : deployment.plan.config.sharedCPUMillis;
+        machines[index].sharedCPUMillisCommitted = machines[index].ownedLogicalCores * permille - available;
+        prodigyRecomputeMachineCPUAvailability(&machines[index], permille);
+      }
       brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
 
       ContainerView& member = members[index];
@@ -4437,6 +4458,13 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     vertical.resource = scenario.resource;
     vertical.increment = scenario.increment;
     deployment.plan.verticalScalers.push_back(vertical);
+    if (scenario.sharedMillisAvailable && vertical.resource == ScalingDimension::memory)
+    {
+      VerticalScaler cpu = vertical;
+      cpu.resource = ScalingDimension::cpu;
+      cpu.increment = 1;
+      deployment.plan.verticalScalers.push_back(cpu);
+    }
     if (scenario.freshnessCheck == FreshnessCheck::staggered)
     {
       // A second rule on this signal has a different lookback and is still
@@ -4477,6 +4505,19 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                      brain.servingResourceCalls == scenario.authorityCalls,
                  scenario.name);
 
+    if (scenario.sharedMillisAvailable)
+    {
+      suite.expect(deployment.plan.config.sharedCPUMillis == 2000 &&
+                       !deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+                       (deployment.statefulShardGrowthHeldSinceMs > 0) == (scenario.sharedMillisAvailable < 2000),
+                   "combined_shared_cpu_preserves_budget_and_requires_full_group_capacity");
+      for (uint32_t index = 0; index < 3; ++index)
+      {
+        const int32_t before = index == 0 ? scenario.sharedMillisAvailable : 2000;
+        suite.expect(machines[index].sharedCPUMillis_available == (scenario.groups == 2 ? 0 : before),
+                     "combined_shared_cpu_charges_only_admitted_group");
+      }
+    }
     if (shortfall || noAuthority)
     {
       suite.expect(deployment.statefulShardGrowthHeldSinceMs > 0 && !brain.shardGrowthAccepted &&
