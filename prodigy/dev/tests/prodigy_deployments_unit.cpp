@@ -269,6 +269,18 @@ public:
     return servingLaunchAdmission;
   }
 
+  const Machine *relocationSpare = nullptr;
+  uint32_t relocationPreparations = 0;
+  bool statefulServingResourceObservationSupported(const Machine *machine) const override
+  {
+    return relocationSpare && machine == relocationSpare;
+  }
+  bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&) override
+  {
+    ++relocationPreparations;
+    return false;
+  }
+
   StatefulServingResourceAdjustmentAdmission servingResourceAdmission = StatefulServingResourceAdjustmentAdmission::ready;
   uint32_t servingResourceCalls = 0;
 
@@ -4222,6 +4234,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     double verticalThreshold = 5000.;
     bool checkAuthorityRecovery = false;
     FreshnessCheck freshnessCheck = FreshnessCheck::none;
+    bool spare = false;
   };
   const Scenario scenarios[] = {
     {"combined_storage_grows_independently_of_latency", true, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
@@ -4230,6 +4243,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     {"combined_shared_metric_waits_for_current_refusal", false, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staggered},
     {"combined_pending_authority_is_not_same_metric_refusal", false, 14, ScalingDimension::memory, 128, Admission::pending, 1, 512, 0, 1},
     {"combined_accepted_vertical_step_takes_precedence", true, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1, 5000., false, FreshnessCheck::staleHistogram},
+    {"combined_relocation_preparation_failure_is_not_exhaustion", false, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0, 5000., false, FreshnessCheck::none, true},
     {"combined_confirmed_capacity_refusal_allows_same_metric_growth", false, 14, ScalingDimension::memory, 9000, Admission::ready, 2, 512, 0, 0},
     {"combined_same_metric_growth_requires_a_fired_vertical_step", false, 14, ScalingDimension::memory, 9000, Admission::ready, 1, 512, 0, 0, 20000.},
     {"combined_truth_memory_fixture_admits_first_high_reading", true, 2, ScalingDimension::memory, 256, Admission::ready, 1, 768, 0, 1, 80., false, FreshnessCheck::freshMemoryHigh},
@@ -4243,9 +4257,9 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.servingResourceAdmission = scenario.admission;
-    Rack racks[3];
-    Machine machines[3];
-    ScopedSocketPair sockets[3];
+    Rack racks[4];
+    Machine machines[4];
+    ScopedSocketPair sockets[4];
     bool ready = true;
 
     ApplicationDeployment deployment = {};
@@ -4291,6 +4305,23 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       deployment.racksByShardGroup[0].insert(&racks[index]);
       brain.containers.insert_or_assign(member.uuid, &member);
       machines[index].upsertContainerIndexEntry(deploymentID, &member);
+    }
+
+    if (scenario.spare)
+    {
+      machines[0].memoryMB_available = 0;
+      racks[3].uuid = 0x1960a003;
+      ready &= sockets[3].create(suite, "combined_spare_socket") &&
+          seedSchedulableMachine(brain, racks[3], machines[3], 0x1960a103, 0x0a000904,
+                                 "combined-spare"_ctv, sockets[3]);
+      brain.racks.insert_or_assign(racks[3].uuid, &racks[3]);
+      MachineConfig spare = {};
+      spare.slug = machines[3].slug;
+      spare.nLogicalCores = 8;
+      spare.nMemoryMB = 8192;
+      spare.nStorageMB = 4096;
+      brain.brainConfig.configBySlug.insert_or_assign(spare.slug, spare);
+      brain.relocationSpare = &machines[3];
     }
 
     HorizontalScaler horizontal = {};
@@ -4430,6 +4461,16 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                   (long long)now, (long long)staleTick, (long long)effectiveAt, (long long)nextEligibleAt,
                   (long long)newSampleAt, newSample, productionMemoryRule ? "percent" : "bucket14_count",
                   deployment.plan.config.memoryMB, unsigned(brain.servingResourceCalls));
+    }
+
+    if (scenario.spare)
+    {
+      suite.expect(brain.relocationPreparations == 1 && machines[0].memoryMB_available == 0 &&
+                       machines[3].memoryMB_available == 8192,
+                   "combined_fitted_spare_attempted_without_charging_either_machine");
+      brain.machines.erase(&machines[3]);
+      brain.racks.erase(racks[3].uuid);
+      brain.relocationSpare = nullptr;
     }
 
     if (scenario.checkAuthorityRecovery)

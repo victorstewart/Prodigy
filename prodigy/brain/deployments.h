@@ -7718,9 +7718,13 @@ private:
                 }
               }
             }
-            // A fit awaiting durable authority is not a capacity refusal.
-            if (destination && thisBrain->prepareMemberRelocation(this, source, destination, nextConfig))
-              co_return;
+            if (destination)
+            {
+              if (thisBrain->prepareMemberRelocation(this, source, destination, nextConfig)) co_return;
+              // A spare fits the entire target. Failure to prepare its
+              // authority cannot turn a local shortage into exhaustion.
+              refusedVerticalResources = 0;
+            }
           }
 
           bool authorityPending = false;
