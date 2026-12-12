@@ -11023,8 +11023,10 @@ public:
       if (!shardHandoffReady(h.revision, h.replacing())) continue;
       if (current == ShardStep::preparing && d->nShardGroups + 1 == h.groups)
       {
-        d->spinNextStatefulShardGroup();
-        return;
+        // A declined spin left the authority unchanged. Other groups
+        // can still progress, but a successful schedule ends this turn.
+        if (d->spinNextStatefulShardGroup()) return;
+        continue;
       }
       if (current == ShardStep::preparing || current == ShardStep::aborted)
       {
