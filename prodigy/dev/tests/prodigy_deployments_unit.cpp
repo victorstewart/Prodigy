@@ -4686,6 +4686,13 @@ static void testStatefulVerticalLimits(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+static String pendingShardQuote(uint64_t deploymentID)
+{
+  String pending = {};
+  pending.snprintf<"Machine budget refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
+  return pending;
+}
+
 static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -4703,7 +4710,7 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
   using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
   const auto base = ApplicationLifetime::base;
   String schema = {};
-  schema.assign("worker-4"_ctv);
+  schema.assign("A"_ctv);
   auto target = config;
   target.memoryMB += 256;
   auto shard = [&] { return deployment.setMachineCapacityDemand(base, 0, schema, 3, 0, config, Purpose::shard); };
@@ -4728,6 +4735,23 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
                "combined_shard_resolution_keeps_resize_hold");
   suite.expect(shard() && deployment.clearMachineCapacityDemand(base, 0, Purpose::resize) && only(Purpose::shard),
                "combined_resize_resolution_keeps_shard_hold");
+
+  // Install the settled grant. Keep the alert live without quoting the old 512 MiB shape.
+  const auto previousMemory = config.memoryMB;
+  deployment.plan.config.memoryMB = target.memoryMB;
+  const auto *held = deployment.machineCapacityDemand(base);
+  suite.expect(config.memoryMB == 768 && held && held == deployment.machineCapacityDemand(base, Purpose::shard) &&
+                   held->memoryMB == previousMemory && held->schema.equal(schema) && brain.budgetDemandChanges == 3 &&
+                   deployment.generateReport().rolloutHold.equal(pendingShardQuote(config.deploymentID())),
+               "combined_resized_shard_hold_preserves_alert_without_stale_quote");
+  schema.assign("B"_ctv);
+  const bool refreshed = deployment.setMachineCapacityDemand(base, 0, schema, 3, 1, config, Purpose::shard);
+  auto report = deployment.generateReport().rolloutHold;
+  suite.expect(refreshed && only(Purpose::shard) && brain.budgetDemandChanges == 4 &&
+                   std::strstr(report.c_str(), "additionalMachines=2 ") &&
+                   std::strstr(report.c_str(), "schema=B needed=3 available=1 purpose=shard"),
+               "combined_fresh_shard_quote_restores_exact_schema_and_shortfall");
+  deployment.plan.config.memoryMB = previousMemory;
 
   ++brain.launchEpoch;
   suite.expect(!deployment.machineCapacityDemand(base) && resize() &&
@@ -5059,7 +5083,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     if (shortfall || shardBeforeResize || partialResize || scenario.admission == Admission::pending)
     {
       const auto *remaining = deployment.machineCapacityDemand(base);
-      suite.expect(remaining && *remaining == prior && deployment.generateReport().rolloutHold.equal(prior.message()),
+      const auto expected = shortfall ? pendingShardQuote(deploymentID) : prior.message();
+      suite.expect(remaining && *remaining == prior && deployment.generateReport().rolloutHold.equal(expected),
                    "combined_competing_partial_or_pending_admission_keeps_unsatisfied_exhaustion");
     }
     if (scenario.increment == 9000)
