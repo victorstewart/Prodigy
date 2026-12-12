@@ -8,6 +8,18 @@
 
 constexpr static uint32_t prodigyContainerStorageLoopMinimumDeviceMB = 128;
 
+// Physical capacity and current headroom are independent. Even after a
+// scheduler handoff, grants on the old subvolumes remain charged until gone.
+static inline bool prodigyArtifactReceiveFits(uint64_t raw, uint64_t free, uint64_t committed,
+                                             uint64_t unused, uint64_t next)
+{
+  constexpr uint64_t allowance = uint64_t(prodigyNeuronStorageAllowanceMB) << 20;
+  constexpr uint64_t staging = uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20;
+  return next && unused <= committed && raw >= allowance && raw - allowance >= committed &&
+         raw - allowance - committed >= next && free >= staging && free - staging >= unused &&
+         free - staging - unused >= next;
+}
+
 class ProdigyContainerStorageDevicePlan {
 public:
 

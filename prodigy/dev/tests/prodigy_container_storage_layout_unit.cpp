@@ -208,9 +208,68 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture)
   }
 }
 
+static void receivedImageTests(TestSuite& suite)
+{
+  constexpr uint64_t mib = 1ULL << 20;
+  constexpr uint64_t raw = 16384 * mib, grant = 64 * mib, room = 2048 * mib;
+  suite.expect(prodigyArtifactReceiveFits(raw, room + 2 * grant, 8192 * mib - grant, grant, grant),
+               "receive fits full quota plus physical stage at exact boundary");
+  suite.expect(!prodigyArtifactReceiveFits(raw, raw, 8192 * mib, 0, grant),
+               "receive charges predecessor until actual retirement");
+  suite.expect(!prodigyArtifactReceiveFits(raw, room + 2 * grant - 1, 8192 * mib - grant, grant, grant),
+               "receive protects unused active grants from staging");
+  suite.expect(!prodigyArtifactReceiveFits(raw, room - 1, 0, 0, grant) &&
+               !prodigyArtifactReceiveFits(UINT64_MAX, UINT64_MAX, UINT64_MAX, 0, 1),
+               "receive refuses short or overflowing capacity");
+
+  char path[] = "/tmp/prodigy-receive-copy-XXXXXX";
+  const char *created = mkdtemp(path);
+  suite.expect(created != nullptr, "receive creates private copy fixture");
+  if (!created) return;
+  const std::filesystem::path root(created), source = root / "source", target = root / "copy";
+  std::filesystem::create_directories(source / "rootfs");
+  std::filesystem::create_directory(target);
+  const auto original = source / "rootfs/file", copied = target / "rootfs/file";
+  int fd = open(original.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0755);
+  suite.expect(fd >= 0 && !ftruncate(fd, 8 * mib) && pwrite(fd, "abc", 3, 2 * mib) == 3 &&
+               !fsetxattr(fd, "user.prodigy", "preserve", 8, 0) &&
+               !link(original.c_str(), (source / "rootfs/alias").c_str()) &&
+               !symlink("file", (source / "rootfs/ref").c_str()), "receive fixture has sparse bytes, attributes and links");
+  if (fd >= 0) close(fd);
+  auto run = [](std::vector<char *>& args) {
+    pid_t child = fork();
+    if (!child) { execvp(args[0], args.data()); _exit(127); }
+    int status = 0;
+    pid_t waited;
+    do waited = child > 0 ? waitpid(child, &status, 0) : -1; while (child > 0 && waited < 0 && errno == EINTR);
+    return child > 0 && waited == child && WIFEXITED(status) && !WEXITSTATUS(status);
+  };
+  String failure;
+  using namespace ProdigyStorageOwnership;
+  const bool copiedOK = copyArtifact(source.c_str(), target.c_str(), 4, run, &failure);
+  suite.expect(copiedOK, "receive proves durable logical copy with hardlinks, symlink, sparse extents and xattrs");
+  if (copiedOK) {
+    suite.expect(!verifyArtifactCopy(source.string(), target.string(), 3), "receive enforces entry bound");
+    suite.expect(!removexattr(copied.c_str(), "user.prodigy") &&
+                 !verifyArtifactCopy(source.string(), target.string(), 4), "receive rejects missing xattr");
+    struct stat meta {};
+    suite.expect(!stat(original.c_str(), &meta) && !setxattr(copied.c_str(), "user.prodigy", "preserve", 8, 0),
+                 "receive restores fixture attribute");
+    fd = open(copied.c_str(), O_WRONLY | O_CLOEXEC);
+    const timespec times[] = {meta.st_atim, meta.st_mtim};
+    suite.expect(fd >= 0 && pwrite(fd, "aba", 3, 2 * mib) == 3 && !futimens(fd, times) &&
+                 !verifyArtifactCopy(source.string(), target.string(), 4), "receive rejects changed bytes despite equal metadata");
+    if (fd >= 0) close(fd);
+    std::filesystem::remove(target / "rootfs/alias");
+    suite.expect(!verifyArtifactCopy(source.string(), target.string(), 4), "receive rejects missing linked name");
+  }
+  std::filesystem::remove_all(root);
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite = {};
+  receivedImageTests(suite);
   storageOwnershipUnitTests(suite);
   if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1]);
 
