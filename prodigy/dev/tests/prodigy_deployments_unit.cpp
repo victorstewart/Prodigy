@@ -1095,6 +1095,115 @@ static void seedCommonPlan(ApplicationDeployment& deployment, bool isStateful)
   deployment.plan.stateless.maxPerMachineRatio = 1.0f;
 }
 
+// A data volume cannot satisfy a rootfs grant, or vice versa. Use the
+// inventory collector's existing stat seam and keep the combined size fixed.
+static void testStoragePoolPlacement(TestSuite& suite)
+{
+  ApplicationConfig request = {};
+  request.type = ApplicationType::stateless;
+  request.cpuMode = ApplicationCPUMode::isolated;
+  String json = {};
+  json.assign(R"({"filesystemMB":512,"storageMB":1024,"memoryMB":512,"nLogicalCores":2})"_ctv);
+  json.need(simdjson::SIMDJSON_PADDING);
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  String failure;
+  uint32_t seen = 0;
+  bool accepted = parser.parse(json.data(), json.size()).get(doc) == simdjson::SUCCESS;
+  if (accepted)
+  {
+    for (auto field : doc.get_object())
+    {
+      String key;
+      key.setInvariant(field.key);
+      accepted &= key == "nLogicalCores"_ctv
+          ? mothershipParseApplicationCPURequest(field.value, request, &failure)
+          : mothershipParseApplicationConfigSizeField(key, field.value, request, seen, "config"_ctv, &failure);
+    }
+  }
+  accepted = accepted && failure.empty() && request.filesystemMB == 512 && request.storageMB == 1024 &&
+             request.memoryMB == 512 && request.nLogicalCores == 2;
+  suite.expect(accepted, "pool_placement_valid_resource_request");
+  if (!accepted) return;
+
+  auto check = [&](uint32_t artifacts, uint32_t data, uint32_t expected, const char *name)
+  {
+    MachineHardwareProfile profile = {};
+    profile.inventoryComplete = true;
+    profile.cpu.logicalCores = 8;
+    profile.memory.totalMB = 16'384;
+    MachineDiskHardwareProfile disk = {};
+    disk.name.assign("nvme1n1"_ctv);
+    disk.mountPath.assign("/srv/data"_ctv);
+    disk.sizeMB = data;
+    profile.disks.push_back(disk);
+    prodigyAppendContainerStorageFilesystems(profile.disks, [&](const String& path, uint64_t& size, uint64_t& id) {
+      if (path == "/containers"_ctv) { size = artifacts; id = 1; return true; }
+      if (path == "/srv/data"_ctv) { size = data; id = 2; return true; }
+      return false;
+    });
+    Rack rack = {};
+    rack.uuid = 77;
+    Machine machine = {};
+    machine.slug = "dev-baremetal"_ctv;
+    machine.rack = &rack;
+    prodigyApplyHardwareProfileToMachine(machine, profile);
+    suite.expect(profile.disks.size() == 3 && machine.totalStorageMB == 12'288 &&
+                 machine.storageMB_available == 8'192 && machine.nLogicalCores_available == 6 &&
+                 machine.memoryMB_available == 12'288, "pool_placement_fresh_inventory_and_default_reserves");
+
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, false);
+    deployment.plan.config = request;
+    deployment.plan.config.applicationID = 999;
+    deployment.plan.config.versionID = 1;
+    deployment.plan.stateless.nBase = deployment.nTargetBase = 2;
+    auto fit = [&](uint32_t count) { return ApplicationDeployment::nFitOnMachine(&deployment, &machine, count); };
+    const uint32_t capacity = fit(2);
+    suite.expect(capacity == expected, name);
+    if (!expected)
+    {
+      suite.expect(fit(1) == 0, "pool_placement_single_request_rejected");
+      dprintf(STDOUT_FILENO, "pools=%u/%u expected=0 fit=%u single=%u\n", artifacts, data, capacity, fit(1));
+      return;
+    }
+
+    MachineResourcesDelta pending = {};
+    prodigyApplyPlannedMachineScalarDelta(pending, request, 1);
+    const uint32_t projected = ApplicationDeployment::nFitOnMachine(&deployment, &machine, 1, pending);
+    suite.expect(projected == expected - 1, "pool_placement_counts_planned_debit");
+
+    MachineTicket first = {}, second = {};
+    first.deployment = second.deployment = &deployment;
+    const uint32_t initial = deployment.nFitOnMachineClaim(&first, &machine, 1);
+    const uint32_t additional = deployment.nFitOnMachineClaim(&second, &machine, 1);
+    suite.expect(initial == 1 && additional == expected - 1 && machine.claims.size() == expected,
+                 "pool_placement_pending_claims_respect_each_limit");
+    suite.expect(machine.storageMB_available == 8'192 - int32_t(expected * request.totalStorageMB()) &&
+                 machine.memoryMB_available == 12'288 - int32_t(expected * request.totalMemoryMB()) &&
+                 machine.nLogicalCores_available == 6 - int32_t(expected * request.nLogicalCores),
+                 "pool_placement_only_successful_claims_consume_resources");
+
+    // Exercise the same release primitive as retiring-machine rollback.
+    // No ticket coroutine or external provisioning is needed.
+    for (const auto& claim : machine.claims) Brain::restoreClaimedMachineResources(&machine, claim);
+    machine.claims.clear();
+    const uint32_t restored = fit(2);
+    suite.expect(machine.storageMB_available == 8'192 && machine.nLogicalCores_available == 6 &&
+                 machine.memoryMB_available == 12'288 && restored == capacity,
+                 "pool_placement_releases_exact_claimed_resources");
+    dprintf(STDOUT_FILENO, "pools=%u/%u expected=%u fit=%u projected=%u claims=%u+%u restored=%u\n",
+            artifacts, data, expected, capacity, projected, initial, additional, restored);
+  };
+
+  check(511, 11'777, 0, "pool_placement_artifact_short_one");
+  check(11'265, 1'023, 0, "pool_placement_data_short_one");
+  check(1'023, 11'265, 1, "pool_placement_second_artifact_short_one");
+  check(10'241, 2'047, 1, "pool_placement_second_data_short_one");
+  check(1'024, 11'264, 2, "pool_placement_exact_artifact_capacity");
+  check(10'240, 2'048, 2, "pool_placement_exact_data_capacity");
+}
+
 static void markNeuronControlActive(Machine& machine, int fslot)
 {
   machine.neuron.isFixedFile = true;
@@ -11852,6 +11961,12 @@ int main(void)
     testSimpleQuotaAdmission(suite);
     testContainerStorageQuotaFailsClosed(suite, true);
     dprintf(STDOUT_FILENO, "storage_backing passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "storage-pool-placement") == 0)
+  {
+    testStoragePoolPlacement(suite);
+    dprintf(STDOUT_FILENO, "storage_pool_placement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector == nullptr || std::strcmp(selector, "confirmed-shard-handoff") == 0)
