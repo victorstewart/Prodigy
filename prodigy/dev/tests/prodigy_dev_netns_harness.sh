@@ -357,10 +357,18 @@ then
 fi
 if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
 then
-   [[ "$attach_existing_cluster" == 0 && "$two_cluster_coexistence" == 0 && -z "$runtime_qualification" &&
+   marker=/run/prodigy-disposable-linux
+   [[ "$two_cluster_coexistence" == 0 && -z "$runtime_qualification" &&
       "$machines" == 3 && "$brains" == 3 && "$test_machine_storage_mb" == 12544 &&
       "$enable_fake_ipv4_boundary" == 0 && "${PRODIGY_DEV_TEST_BOUNDARY:-}" == wizard-kvm-guest ]] ||
-      fail "replicated storage requires a fresh private 3/3 KVM cluster with 12544 MiB per machine"
+      fail "replicated storage requires a private 3/3 KVM cluster with 12544 MiB per machine"
+   [[ "$(systemd-detect-virt --vm)" == kvm && "$(stat -f -c %T /)" == overlayfs &&
+      "$(stat -f -c %T /var/lib/prodigy-test-clusters)" == btrfs &&
+      -f "$marker" && ! -L "$marker" && "$(stat -c %u:%g:%a "$marker")" == 0:0:600 &&
+      "$(<"$marker")" == prodigy-disposable-linux-v1 &&
+      -e /proc/self/ns/net && -e /proc/1/ns/net && -e /proc/self/ns/mnt && -e /proc/1/ns/mnt &&
+      ! /proc/self/ns/net -ef /proc/1/ns/net && ! /proc/self/ns/mnt -ef /proc/1/ns/mnt ]] ||
+      fail "replicated storage requires the isolated disposable KVM boundary"
 fi
 if [[ -n "${update_fault_receipt}" ]]
 then
@@ -672,6 +680,57 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# A deployment client may use the live persistent harness only. This does
+# not permit adopting a retained provider or changing the registered target.
+if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated && "$attach_existing_cluster" == 1 ]]
+then
+   timeout 8s "$mothership_bin" printClusters 2>&1 |
+      awk -v prefix="  name=$cluster_name clusterUUID=${workspace_root##*-} deploymentMode=test " \
+         'index($0, prefix) == 1 { found++ } END { exit found != 1 }' ||
+      fail "replicated storage cluster name does not match the registered workspace"
+   python3 - "$cluster_name" "$workspace_root" "$provider_manifest" "$0" <<'PYLIVE'
+import json, os, pathlib, re, sys
+name, root, manifest, harness = sys.argv[1:]
+def require(ok):
+    if not ok:
+        sys.exit('replicated storage requires the original live managed run')
+def arguments(process):
+    return (process / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+match = re.fullmatch(r'harness-([1-9][0-9]*)-[0-9]+', name)
+require(match)
+owner = pathlib.Path('/proc') / match[1]
+args = arguments(owner)
+require(os.path.samefile(args[1], harness) and b'--runner-mode=persistent' in args)
+link, = [os.fsdecode(arg.split(b'=', 1)[1]) for arg in args if arg.startswith(b'--manifest-path=')]
+require(os.path.islink(link) and os.path.realpath(link) == manifest)
+for ns in ('mnt', 'net'):
+    require(os.path.samefile(owner / 'ns' / ns, '/proc/self/ns/' + ns))
+workspace = pathlib.Path(root)
+require(str(workspace.resolve()) == root and manifest == root + '/test-cluster-manifest.json')
+m = json.loads(pathlib.Path(manifest).read_bytes())
+pid = m['parentPid']
+require(type(pid) is int and pid > 1 and m['workspaceRoot'] == root and m['manifestPath'] == manifest
+        and m['parentNamespace'] == f'pvd-p-{pid}' and m['machineCount'] == m['brainCount'] == 3
+        and m['machineStorageMB'] == 12544 and m['storageDeviceCount'] == 2 and m['storageDeviceMB'] == 5120)
+for key in ('pid', 'identity'):
+    path = workspace / ('virtual-datacenter.' + key)
+    require(not path.is_symlink() and path.read_text() == f'{pid}\n')
+provider = pathlib.Path('/proc') / str(pid)
+args = arguments(provider)
+require(args[2:6] == [b'--serve', os.fsencode(root), b'3', b'3'] and args[7] == b'0'
+        and args[11:14] == [b'12544', b'2', b'5120'] and (len(args) == 15 or args[15] == b'0')
+        and os.path.samefile(provider / 'ns/net', '/proc/self/ns/net')
+        and not os.path.samefile(provider / 'ns/mnt', '/proc/self/ns/mnt'))
+nodes = m['nodes']
+require(len(nodes) == 3 and len({n['pid'] for n in nodes}) == 3)
+for i, node in enumerate(nodes, 1):
+    require(node['index'] == i and node['role'] == 'brain' and node['namespace'] == f'pvd-m{i}-{pid}'
+            and type(node['pid']) is int and node['pid'] > 1 and os.path.isdir(f"/proc/{node['pid']}"))
+require((workspace / 'virtual-datacenter.runtime').read_text() ==
+        ''.join(f"{n['pid']}\n" for n in nodes))
+PYLIVE
+fi
 
 policies="${PRODIGY_DEV_CONFIGURE_OS_UPDATE_POLICIES_JSON:-[]}"
 if [[ "${policies}" == '[]' && -n "${PRODIGY_DEV_CONFIGURE_TARGET_OS_ID:-}" && -n "${PRODIGY_DEV_CONFIGURE_TARGET_OS_VERSION_ID:-}" && -n "${PRODIGY_DEV_CONFIGURE_OS_UPDATE_COMMAND:-}" ]]
