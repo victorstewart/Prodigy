@@ -2899,6 +2899,50 @@ static void serialize(S&& serializer, CreateMachinesInstruction& instruction)
   serializer.text1b(instruction.zone, UINT32_MAX);
 }
 
+// A planning limit for one member of this exact managed machine type.
+// Values are simultaneously deployable after fixed costs and the Neuron
+// allowance. dataMB is a supported fresh volume, not a sum of raw disks.
+// This is neither observed free space nor authority to acquire a machine.
+struct ProdigyMachineDeployableCapacity {
+  uint32_t logicalCores = 0;
+  uint32_t memoryMB = 0;
+  uint32_t artifactMB = 0;
+  uint32_t dataMB = 0;
+
+  bool operator==(const ProdigyMachineDeployableCapacity&) const = default;
+  bool empty() const { return *this == ProdigyMachineDeployableCapacity {}; }
+  bool valid() const
+  {
+    return logicalCores && logicalCores <= INT32_MAX && memoryMB && memoryMB <= INT32_MAX &&
+           uint64_t(artifactMB) + dataMB <= INT32_MAX;
+  }
+};
+
+// Kinds 0 and 1 keep their original bytes when no capacity is supplied.
+// A tagged kind carries a complete net shape, never a partially known one.
+template <typename S>
+static void prodigySerializeManagedMachineKind(S& serializer, MachineConfig::MachineKind& kind,
+                                              ProdigyMachineDeployableCapacity& deployable)
+{
+  uint8_t encoded = uint8_t(kind) | (deployable.empty() ? 0 : 0x80);
+  serializer.value1b(encoded);
+  if (encoded & 0x80)
+  {
+    serializer.value4b(deployable.logicalCores);
+    serializer.value4b(deployable.memoryMB);
+    serializer.value4b(deployable.artifactMB);
+    serializer.value4b(deployable.dataMB);
+  }
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+  {
+    kind = MachineConfig::MachineKind(encoded & 0x7f);
+    if (!(encoded & 0x80)) deployable = {};
+    if ((kind != MachineConfig::MachineKind::bareMetal && kind != MachineConfig::MachineKind::vm) ||
+        ((encoded & 0x80) && !deployable.valid()))
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+}
+
 class ProdigyManagedMachineSchema {
 public:
 
@@ -2915,10 +2959,11 @@ public:
   String zone;
   MachineSchemaCpuCapability cpu;
   uint32_t budget = 0;
+  ProdigyMachineDeployableCapacity deployable = {};
 
   bool operator==(const ProdigyManagedMachineSchema& other) const
   {
-    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget;
+    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget && deployable == other.deployable;
   }
 
   bool operator!=(const ProdigyManagedMachineSchema& other) const
@@ -2931,7 +2976,7 @@ template <typename S>
 static void serialize(S&& serializer, ProdigyManagedMachineSchema& schema)
 {
   serializer.text1b(schema.schema, UINT32_MAX);
-  serializer.value1b(schema.kind);
+  prodigySerializeManagedMachineKind(serializer, schema.kind, schema.deployable);
   serializer.value1b(schema.lifetime);
   serializer.text1b(schema.ipxeScriptURL, UINT32_MAX);
   serializer.text1b(schema.vmImageURI, UINT32_MAX);
@@ -2973,6 +3018,7 @@ public:
   MachineSchemaCpuCapability cpu;
   bool hasBudget = false;
   uint32_t budget = 0;
+  ProdigyMachineDeployableCapacity deployable = {};
 };
 
 template <typename S>
@@ -2980,7 +3026,7 @@ static void serialize(S&& serializer, ProdigyManagedMachineSchemaPatch& patch)
 {
   serializer.text1b(patch.schema, UINT32_MAX);
   serializer.value1b(patch.hasKind);
-  serializer.value1b(patch.kind);
+  prodigySerializeManagedMachineKind(serializer, patch.kind, patch.deployable);
   serializer.value1b(patch.hasLifetime);
   serializer.value1b(patch.lifetime);
   serializer.value1b(patch.hasIpxeScriptURL);
@@ -3055,6 +3101,12 @@ static inline bool prodigyUpsertManagedMachineSchema(
     return false;
   }
 
+  if (!patch.deployable.empty() && !patch.deployable.valid())
+  {
+    if (failure) failure->assign("invalid deployable machine capacity"_ctv);
+    return false;
+  }
+
   ProdigyManagedMachineSchema *existing = prodigyFindManagedMachineSchema(machineSchemas, patch.schema);
   if (existing == nullptr)
   {
@@ -3066,6 +3118,22 @@ static inline bool prodigyUpsertManagedMachineSchema(
       *created = true;
     }
   }
+
+  // An authoritative CPU refresh carries the entire shape, including
+  // absence. A local identity edit must never inherit the old promise.
+  if (patch.hasCpu || !patch.deployable.empty())
+    existing->deployable = patch.deployable;
+  else if ((patch.hasKind && patch.kind != existing->kind) ||
+           (patch.hasLifetime && patch.lifetime != existing->lifetime) ||
+           (patch.hasProviderMachineType && patch.providerMachineType != existing->providerMachineType) ||
+           (patch.hasProviderReservationID && patch.providerReservationID != existing->providerReservationID) ||
+           (patch.hasRegion && patch.region != existing->region) ||
+           (patch.hasZone && patch.zone != existing->zone) ||
+           (patch.hasVmImageURI && patch.vmImageURI != existing->vmImageURI) ||
+           (patch.hasIpxeScriptURL && patch.ipxeScriptURL != existing->ipxeScriptURL) ||
+           (patch.hasGcpInstanceTemplate && patch.gcpInstanceTemplate != existing->gcpInstanceTemplate) ||
+           (patch.hasGcpInstanceTemplateSpot && patch.gcpInstanceTemplateSpot != existing->gcpInstanceTemplateSpot))
+    existing->deployable = {};
 
   if (patch.hasKind)
   {

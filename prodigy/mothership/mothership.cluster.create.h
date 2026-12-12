@@ -531,6 +531,34 @@ static inline bool mothershipBuildClusterBootstrapRequest(const MothershipProdig
   return mothershipResolveClusterControlSocketPath(cluster, request.controlSocketPath, failure);
 }
 
+// Provider CPU inference visits every schema, even for a single budget
+// patch. Invalidate an untouched promise in the same authority update if
+// its CPU identity changed. Never replay that schema's purchase budget.
+static inline void mothershipRefreshMachineSchemaPatches(
+    const MothershipProdigyCluster& previous, const MothershipProdigyCluster& desired,
+    Vector<ProdigyManagedMachineSchemaPatch>& patches)
+{
+  for (const auto& schema : desired.machineSchemas)
+  {
+    bool requested = false;
+    for (auto& patch : patches)
+    {
+      if (patch.schema != schema.schema) continue;
+      patch.hasCpu = true;
+      patch.cpu = schema.cpu;
+      patch.deployable = schema.deployable;
+      requested = true;
+    }
+    if (requested) continue;
+    const auto *old = prodigyFindManagedMachineSchema(previous.machineSchemas, schema.schema);
+    if (!old || old->deployable.empty() || old->cpu == schema.cpu) continue;
+    auto& refresh = patches.emplace_back();
+    refresh.schema = schema.schema;
+    refresh.hasCpu = true;
+    refresh.cpu = schema.cpu;
+  }
+}
+
 static inline void mothershipBuildMachineSchemaPatches(const MothershipProdigyCluster& cluster, Vector<ProdigyManagedMachineSchemaPatch>& patches)
 {
   patches.clear();
@@ -562,6 +590,7 @@ static inline void mothershipBuildMachineSchemaPatches(const MothershipProdigyCl
     patch.zone = managedSchema.zone;
     patch.hasCpu = true;
     patch.cpu = managedSchema.cpu;
+    patch.deployable = managedSchema.deployable;
     patch.hasBudget = true;
     patch.budget = managedSchema.budget;
     patches.push_back(std::move(patch));

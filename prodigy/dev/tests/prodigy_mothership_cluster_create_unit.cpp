@@ -168,6 +168,80 @@ static void appendMachineSchema(MothershipProdigyCluster& cluster, const Mothers
   cluster.machineSchemas.push_back(schema);
 }
 
+static void testDeployableMachineSchema(TestSuite& suite)
+{
+  MothershipProdigyCluster cluster = {};
+  MothershipProdigyClusterMachineSchema schema = {};
+  schema.schema = "shape"_ctv;
+  schema.providerMachineType = "vm-16"_ctv;
+  schema.region = "test-region"_ctv;
+  schema.zone = "test-a"_ctv;
+  schema.cpu.architecture = MachineCpuArchitecture::x86_64;
+  schema.cpu.provenance = MachineSchemaCpuCapabilityProvenance::providerAuthoritative;
+  schema.cpu.cpuPlatform = "test-platform"_ctv;
+  schema.cpu.isaFeatures.push_back("avx2"_ctv);
+  String legacy;
+  BitseryEngine::serialize(legacy, schema);
+  schema.deployable = {14, 28672, 16384, 65536};
+  cluster.machineSchemas.push_back(schema);
+  Vector<ProdigyManagedMachineSchemaPatch> patches;
+  mothershipBuildMachineSchemaPatches(cluster, patches);
+  if (patches.size() != 1) { suite.expect(false, "shape_zero_budget_sync"); return; }
+  String bytes;
+  BitseryEngine::serialize(bytes, patches[0]);
+  ProdigyManagedMachineSchemaPatch patch;
+  Vector<ProdigyManagedMachineSchema> received;
+  suite.expect(BitseryEngine::deserializeSafe(bytes, patch) &&
+                   prodigyUpsertManagedMachineSchema(received, patch) && received.size() == 1 &&
+                   received[0] == schema && !received[0].budget,
+               "shape_create_sync_exact_including_exhausted_budget");
+  if (received.empty()) return;
+  auto desired = cluster;
+  desired.machineSchemas[0].cpu.cpuPlatform = "other-platform"_ctv;
+  desired.machineSchemas[0].deployable = {};
+  Vector<ProdigyManagedMachineSchemaPatch> refresh;
+  mothershipRefreshMachineSchemaPatches(cluster, desired, refresh);
+  auto replica = received;
+  suite.expect(refresh.size() == 1 && refresh[0].hasCpu && !refresh[0].hasBudget &&
+                   prodigyUpsertManagedMachineSchema(replica, refresh[0]) && replica[0] == desired.machineSchemas[0],
+               "shape_untouched_cpu_change_clears_brain_without_replaying_budget");
+  mothershipRefreshMachineSchemaPatches(cluster, cluster, refresh);
+  suite.expect(refresh.size() == 1 && refresh[0].deployable == schema.deployable && refresh[0].cpu == schema.cpu,
+               "shape_requested_refresh_carries_the_full_current_promise");
+  MachineConfig config = {};
+  prodigyBuildMachineConfigFromManagedMachineSchema(received[0], config);
+  suite.expect(!config.nLogicalCores && !config.nMemoryMB && !config.nStorageMB,
+               "shape_does_not_enable_machine_acquisition");
+  bytes.clear();
+  BitseryEngine::serialize(bytes, received[0]);
+  ProdigyManagedMachineSchema restored;
+  suite.expect(bytes.size() == legacy.size() + 16 && BitseryEngine::deserializeSafe(bytes, restored) &&
+                   restored == schema, "shape_restored_with_identity");
+  suite.expect(BitseryEngine::deserializeSafe(legacy, restored) && restored.deployable.empty(),
+               "shape_legacy_decode_clears_previous_shape");
+  // One-byte Bitsery length prefix for this short schema key.
+  const size_t kind = 1 + schema.schema.size();
+  if (bytes.size() <= kind) { suite.expect(false, "shape_wire_kind_present"); return; }
+  bytes[kind] |= 0x02;
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, restored), "shape_unknown_kind_rejected");
+  patch = {};
+  patch.schema = schema.schema;
+  patch.hasBudget = true;
+  patch.budget = 1;
+  suite.expect(prodigyUpsertManagedMachineSchema(received, patch) && received[0].deployable == schema.deployable,
+               "shape_preserved_across_budget_change");
+  patch.hasZone = true;
+  patch.zone = "test-b"_ctv;
+  suite.expect(prodigyUpsertManagedMachineSchema(received, patch) && received[0].deployable.empty(),
+               "shape_not_inherited_by_different_zone");
+  patch.deployable = {14, 28672, 16384, 0};
+  suite.expect(prodigyUpsertManagedMachineSchema(received, patch) && received[0].deployable.valid(),
+               "shape_zero_persistent_capacity_explicit");
+  patch.deployable.dataMB = INT32_MAX;
+  suite.expect(!prodigyUpsertManagedMachineSchema(received, patch) && !received[0].deployable.dataMB,
+               "shape_overflow_cannot_change_existing_promise");
+}
+
 static void appendClusterMachineConfig(MothershipProdigyCluster& cluster, const MachineConfig& config)
 {
   appendMachineSchema(cluster, makeMachineSchemaFromConfig(config));
@@ -984,6 +1058,7 @@ int main(void)
   TestSuite suite;
   testNewCloudBrainSchema(suite);
 
+  testDeployableMachineSchema(suite);
   char scratch[] = "/tmp/nametag-mothership-cluster-create-XXXXXX";
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");

@@ -246,51 +246,9 @@ static void serialize(S&& serializer, MothershipProdigyClusterTestConfig& config
   serializer.value4b(config.interContainerMTU);
 }
 
-class MothershipProdigyClusterMachineSchema {
-public:
-
-  String schema;
-  MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm;
-  MachineLifetime lifetime = MachineLifetime::reserved;
-  String ipxeScriptURL;
-  String vmImageURI;
-  String gcpInstanceTemplate;
-  String gcpInstanceTemplateSpot;
-  String providerMachineType;
-  String providerReservationID;
-  String region;
-  String zone;
-  MachineSchemaCpuCapability cpu;
-  uint32_t budget = 0;
-
-  bool operator==(const MothershipProdigyClusterMachineSchema& other) const
-  {
-    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget;
-  }
-
-  bool operator!=(const MothershipProdigyClusterMachineSchema& other) const
-  {
-    return (*this == other) == false;
-  }
-};
-
-template <typename S>
-static void serialize(S&& serializer, MothershipProdigyClusterMachineSchema& schema)
-{
-  serializer.text1b(schema.schema, UINT32_MAX);
-  serializer.value1b(schema.kind);
-  serializer.value1b(schema.lifetime);
-  serializer.text1b(schema.ipxeScriptURL, UINT32_MAX);
-  serializer.text1b(schema.vmImageURI, UINT32_MAX);
-  serializer.text1b(schema.gcpInstanceTemplate, UINT32_MAX);
-  serializer.text1b(schema.gcpInstanceTemplateSpot, UINT32_MAX);
-  serializer.text1b(schema.providerMachineType, UINT32_MAX);
-  serializer.text1b(schema.providerReservationID, UINT32_MAX);
-  serializer.text1b(schema.region, UINT32_MAX);
-  serializer.text1b(schema.zone, UINT32_MAX);
-  serializer.object(schema.cpu);
-  serializer.value4b(schema.budget);
-}
+// Registry and Brain persist the same authorized schema and wire format.
+using MothershipProdigyClusterMachineSchema = ProdigyManagedMachineSchema;
+using MothershipProdigyClusterMachineSchemaPatch = ProdigyManagedMachineSchemaPatch;
 
 class MothershipProdigyClusterMachine {
 public:
@@ -717,121 +675,13 @@ static inline const MothershipProdigyClusterMachineSchema *mothershipFindCluster
   return nullptr;
 }
 
-class MothershipProdigyClusterMachineSchemaPatch {
-public:
-
-  String schema;
-  bool hasKind = false;
-  MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm;
-  bool hasLifetime = false;
-  MachineLifetime lifetime = MachineLifetime::reserved;
-  bool hasIpxeScriptURL = false;
-  String ipxeScriptURL;
-  bool hasVmImageURI = false;
-  String vmImageURI;
-  bool hasGcpInstanceTemplate = false;
-  String gcpInstanceTemplate;
-  bool hasGcpInstanceTemplateSpot = false;
-  String gcpInstanceTemplateSpot;
-  bool hasProviderMachineType = false;
-  String providerMachineType;
-  bool hasProviderReservationID = false;
-  String providerReservationID;
-  bool hasRegion = false;
-  String region;
-  bool hasZone = false;
-  String zone;
-  bool hasCpu = false;
-  MachineSchemaCpuCapability cpu;
-  bool hasBudget = false;
-  uint32_t budget = 0;
-};
-
 static inline bool mothershipUpsertClusterMachineSchema(
     Vector<MothershipProdigyClusterMachineSchema>& machineSchemas,
     const MothershipProdigyClusterMachineSchemaPatch& patch,
     bool *created = nullptr,
     String *failure = nullptr)
 {
-  if (created)
-  {
-    *created = false;
-  }
-  if (failure)
-  {
-    failure->clear();
-  }
-
-  if (patch.schema.size() == 0)
-  {
-    if (failure)
-    {
-      failure->assign("schema required"_ctv);
-    }
-    return false;
-  }
-
-  MothershipProdigyClusterMachineSchema *existing = mothershipFindClusterMachineSchema(machineSchemas, patch.schema);
-  if (existing == nullptr)
-  {
-    machineSchemas.push_back(MothershipProdigyClusterMachineSchema {});
-    existing = &machineSchemas.back();
-    existing->schema = patch.schema;
-    if (created)
-    {
-      *created = true;
-    }
-  }
-
-  if (patch.hasKind)
-  {
-    existing->kind = patch.kind;
-  }
-  if (patch.hasLifetime)
-  {
-    existing->lifetime = patch.lifetime;
-  }
-  if (patch.hasIpxeScriptURL)
-  {
-    existing->ipxeScriptURL = patch.ipxeScriptURL;
-  }
-  if (patch.hasVmImageURI)
-  {
-    existing->vmImageURI = patch.vmImageURI;
-  }
-  if (patch.hasGcpInstanceTemplate)
-  {
-    existing->gcpInstanceTemplate = patch.gcpInstanceTemplate;
-  }
-  if (patch.hasGcpInstanceTemplateSpot)
-  {
-    existing->gcpInstanceTemplateSpot = patch.gcpInstanceTemplateSpot;
-  }
-  if (patch.hasProviderMachineType)
-  {
-    existing->providerMachineType = patch.providerMachineType;
-  }
-  if (patch.hasProviderReservationID)
-  {
-    existing->providerReservationID = patch.providerReservationID;
-  }
-  if (patch.hasRegion)
-  {
-    existing->region = patch.region;
-  }
-  if (patch.hasZone)
-  {
-    existing->zone = patch.zone;
-  }
-  if (patch.hasCpu)
-  {
-    existing->cpu = patch.cpu;
-  }
-  if (patch.hasBudget)
-  {
-    existing->budget = patch.budget;
-  }
-  return true;
+  return prodigyUpsertManagedMachineSchema(machineSchemas, patch, created, failure);
 }
 
 static inline void mothershipBuildMachineConfigFromSchema(const MothershipProdigyClusterMachineSchema& schema, MachineConfig& config)

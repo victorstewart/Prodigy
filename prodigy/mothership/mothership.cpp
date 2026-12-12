@@ -896,6 +896,29 @@ static bool parseClusterMachineCloudJSON(simdjson::dom::element value, ClusterMa
   return true;
 }
 
+static bool parseMachineDeployableCapacity(simdjson::dom::element value, ProdigyMachineDeployableCapacity& capacity)
+{
+  if (value.type() != simdjson::dom::element_type::OBJECT || !capacity.empty()) return false;
+  uint8_t fields = 0;
+  for (auto field : value.get_object())
+  {
+    int64_t number = 0;
+    if (field.value.get(number) != simdjson::SUCCESS || number < 0 || number > INT32_MAX) return false;
+    auto set = [&](uint8_t bit, uint32_t& limit) {
+      if (fields & bit) return false;
+      fields |= bit;
+      limit = uint32_t(number);
+      return true;
+    };
+    if (field.key == "logicalCores") { if (!set(1, capacity.logicalCores)) return false; }
+    else if (field.key == "memoryMB") { if (!set(2, capacity.memoryMB)) return false; }
+    else if (field.key == "artifactMB") { if (!set(4, capacity.artifactMB)) return false; }
+    else if (field.key == "dataMB") { if (!set(8, capacity.dataMB)) return false; }
+    else return false;
+  }
+  return fields == 15 && capacity.valid();
+}
+
 static bool parseClusterMachineSchemaJSON(simdjson::dom::element value, MothershipProdigyClusterMachineSchema& schema, const char *context)
 {
   if (value.type() != simdjson::dom::element_type::OBJECT)
@@ -1031,6 +1054,14 @@ static bool parseClusterMachineSchemaJSON(simdjson::dom::element value, Mothersh
       }
 
       parsed.zone.assign(field.value.get_c_str());
+    }
+    else if (key.equal("deployable"_ctv))
+    {
+      if (!parseMachineDeployableCapacity(field.value, parsed.deployable))
+      {
+        basics_log("%s.deployable invalid or incomplete\n", context);
+        return false;
+      }
     }
     else if (key.equal("budget"_ctv))
     {
@@ -1420,6 +1451,14 @@ static bool parseClusterMachineSchemaPatchJSON(simdjson::dom::element value, Mot
       parsed.zone.assign(field.value.get_c_str());
       parsed.hasZone = true;
     }
+    else if (key.equal("deployable"_ctv))
+    {
+      if (!parseMachineDeployableCapacity(field.value, parsed.deployable))
+      {
+        basics_log("%s.deployable invalid or incomplete\n", context);
+        return false;
+      }
+    }
     else if (key.equal("budget"_ctv))
     {
       int64_t number = 0;
@@ -1445,32 +1484,7 @@ static bool parseClusterMachineSchemaPatchJSON(simdjson::dom::element value, Mot
 
 static void convertClusterMachineSchemaPatch(const MothershipProdigyClusterMachineSchemaPatch& source, ProdigyManagedMachineSchemaPatch& target)
 {
-  target = {};
-  target.schema = source.schema;
-  target.hasKind = source.hasKind;
-  target.kind = source.kind;
-  target.hasLifetime = source.hasLifetime;
-  target.lifetime = source.lifetime;
-  target.hasIpxeScriptURL = source.hasIpxeScriptURL;
-  target.ipxeScriptURL = source.ipxeScriptURL;
-  target.hasVmImageURI = source.hasVmImageURI;
-  target.vmImageURI = source.vmImageURI;
-  target.hasGcpInstanceTemplate = source.hasGcpInstanceTemplate;
-  target.gcpInstanceTemplate = source.gcpInstanceTemplate;
-  target.hasGcpInstanceTemplateSpot = source.hasGcpInstanceTemplateSpot;
-  target.gcpInstanceTemplateSpot = source.gcpInstanceTemplateSpot;
-  target.hasProviderMachineType = source.hasProviderMachineType;
-  target.providerMachineType = source.providerMachineType;
-  target.hasProviderReservationID = source.hasProviderReservationID;
-  target.providerReservationID = source.providerReservationID;
-  target.hasRegion = source.hasRegion;
-  target.region = source.region;
-  target.hasZone = source.hasZone;
-  target.zone = source.zone;
-  target.hasCpu = source.hasCpu;
-  target.cpu = source.cpu;
-  target.hasBudget = source.hasBudget;
-  target.budget = source.budget;
+  target = source;
 }
 
 static bool parseClusterMachineAddressJSON(simdjson::dom::element value, ClusterMachineAddress& address, const char *context)
@@ -10578,7 +10592,10 @@ private:
   {
     for (uint32_t index = 0; index < capabilities.size(); ++index)
     {
-      cluster.machineSchemas[index].cpu = capabilities[index];
+      auto& schema = cluster.machineSchemas[index];
+      if (schema.cpu.architecture != MachineCpuArchitecture::unknown && schema.cpu != capabilities[index])
+        schema.deployable = {};
+      schema.cpu = capabilities[index];
     }
   }
 
@@ -22058,17 +22075,9 @@ LOCAL_RUNTIME
     {
       ProdigyManagedMachineSchemaPatch requestPatch = {};
       convertClusterMachineSchemaPatch(patch, requestPatch);
-      for (const MothershipProdigyClusterMachineSchema& desiredSchema : desiredCluster.machineSchemas)
-      {
-        if (desiredSchema.schema == requestPatch.schema)
-        {
-          requestPatch.hasCpu = true;
-          requestPatch.cpu = desiredSchema.cpu;
-          break;
-        }
-      }
       requestPatches.push_back(std::move(requestPatch));
     }
+    mothershipRefreshMachineSchemaPatches(controlCluster, desiredCluster, requestPatches);
 
     if (socket.configureCluster(controlCluster, &failure) == false)
     {
