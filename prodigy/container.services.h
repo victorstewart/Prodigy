@@ -84,16 +84,20 @@ static inline NeuronContainerMetricPolicy prodigyNeuronMetricPolicyForDeployment
       policy.scalingDimensionsMask |= ProdigyMetrics::maskForScalingDimension(dimension);
     }
   };
-  for (const HorizontalScaler& scaler : plan.horizontalScalers)
-  {
+  auto includeTrigger = [&](const String& name) -> void {
     ScalingDimension dimension = ScalingDimension::cpu;
-    if (prodigyScalingDimensionForMetricName(scaler.name, dimension))
+    if (prodigyScalingDimensionForMetricName(name, dimension))
     {
       includeDimension(dimension);
     }
+  };
+  for (const HorizontalScaler& scaler : plan.horizontalScalers)
+  {
+    includeTrigger(scaler.name);
   }
   for (const VerticalScaler& scaler : plan.verticalScalers)
   {
+    includeTrigger(scaler.name);
     includeDimension(scaler.resource);
   }
   if (policy.scalingDimensionsMask > 0)

@@ -16640,6 +16640,25 @@ int main(void)
 
   {
     DeploymentPlan plan {};
+    VerticalScaler verticalMemory {};
+    verticalMemory.resource = ScalingDimension::memory;
+    verticalMemory.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    plan.verticalScalers.push_back(verticalMemory);
+
+    const uint64_t memoryMask = ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
+    const uint64_t cpuMask = ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+    const auto policy = deriveNeuronMetricPolicyForDeployment(plan);
+    suite.expect(policy.scalingDimensionsMask == (cpuMask | memoryMask), "deriveNeuronMetricPolicy_samples_vertical_trigger_and_target");
+    suite.expect(policy.metricsCadenceMs == ProdigyMetrics::defaultNeuronCollectionCadenceMs, "deriveNeuronMetricPolicy_vertical_only_default_cadence");
+
+    plan.verticalScalers[0].name.assign(ProdigyMetrics::runtimeIngressHandlerCompositeName);
+    suite.expect(deriveNeuronMetricPolicyForDeployment(plan).scalingDimensionsMask == memoryMask, "deriveNeuronMetricPolicy_vertical_ingress_keeps_only_target");
+    plan.verticalScalers[0].name.assign("application.queue_depth");
+    suite.expect(deriveNeuronMetricPolicyForDeployment(plan).scalingDimensionsMask == memoryMask, "deriveNeuronMetricPolicy_vertical_custom_keeps_only_target");
+  }
+
+  {
+    DeploymentPlan plan {};
     HorizontalScaler horizontalIngress {};
     horizontalIngress.name.assign(ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
     plan.horizontalScalers.push_back(horizontalIngress);
