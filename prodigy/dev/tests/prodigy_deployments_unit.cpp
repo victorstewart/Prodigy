@@ -1110,8 +1110,8 @@ static void seedCommonPlan(ApplicationDeployment& deployment, bool isStateful)
   deployment.plan.stateless.maxPerMachineRatio = 1.0f;
 }
 
-// Allow the local controller to arm a topology change while holding the
-// inventory barrier. Peer admission and actual member launch are separate.
+// Restore a capable controller before its inventory has arrived. A stored
+// request must survive this interval without arming a topology change.
 class AuthorityBrain final : public Brain {
 public:
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *, const String&) override {}
@@ -3090,10 +3090,10 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
   ApplicationDeployment restoredGeneric = {};
   restoredGeneric.plan = generic.plan; restoredGeneric.nShardGroups = 1;
   suite.expect(restoredGeneric.restorePersistedDeferredStatefulScaleIntent() &&
-      restoredGeneric.dispatchDeferredStatefulScaleIntent() &&
-      restoredGeneric.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
-      restoredGeneric.nShardGroups == 1,
-      "generic_stateful_database_control_restores_and_arms_resize");
+      !restoredGeneric.dispatchDeferredStatefulScaleIntent() &&
+      !restoredGeneric.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+      restoredGeneric.deferredStatefulTargetLogicalCores == 4 && restoredGeneric.nShardGroups == 1,
+      "generic_stateful_database_restore_waits_for_inventory");
   restoredGeneric.clearStatefulWorkerTopologyUpgradeOperation();
   restoredGeneric.clearDeferredStatefulScaleIntent();
   thisBrain = savedBrain;
@@ -3338,7 +3338,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   operation.phase = StatefulWorkerTopologyUpgradePhase::greenBootstrap;
   operation.sourceEpoch = 2; operation.targetEpoch = 400;
   operation.sourceWorkerCount = 2; operation.targetWorkerCount = 4;
-  operation.targetLogicalCores = 4; operation.targetMemoryMB = 512; operation.targetStorageMB = 64;
+  operation.targetLogicalCores = 4; operation.targetMemoryMB = 512; operation.targetStorageMB = deployment.plan.config.storageMB;
   operation.lockedShardGroups.push_back(0);
   suite.expect(deployment.restoreStatefulWorkerTopologyUpgradeOperation(operation), "partial_green_restores_operation");
   ContainerView retained[4];
@@ -3377,6 +3377,15 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   suite.expect(deployment.containers.size() == 4 && brain.servingLaunchCalls == 0 &&
                    brain.servingPreparationCalls == 0, "partial_green_inventory_barrier_blocks_scheduling_and_cutover");
   brain.servingRecoveryReady = true;
+  const auto retainedMemory = machines[3].memoryMB_available;
+  const auto spareMemory = machines[4].memoryMB_available;
+  machines[5].memoryMB_available = operation.targetMemoryMB - 1;
+  deployment.startStatefulWorkerTopologyUpgradeTargets();
+  suite.expect(deployment.containers.size() == 4 && deployment.toSchedule.empty() &&
+                   machines[3].memoryMB_available == retainedMemory && machines[4].memoryMB_available == spareMemory &&
+                   deployment.waitingOnContainers.contains(&retained[3]) && !brain.servingLaunchCalls,
+               "partial_green_one_of_two_missing_slots_never_charges_a_subset");
+  machines[5].memoryMB_available = spareMemory;
   deployment.startStatefulWorkerTopologyUpgradeTargets();
   uint32_t targets = 0, unsent = 0;
   for (const auto *container : deployment.containers)
@@ -4172,12 +4181,11 @@ static void checkStatefulCombinedScalerAuthorityRecovery(
   const bool dispatched = deployment.dispatchDeferredStatefulScaleIntent();
   thisBrain = savedBrain;
 
-  const ApplicationConfig target = deployment.statefulWorkerTopologyUpgradeTargetConfig();
-  suite.expect(restoredIntent && dispatched && deployment.statefulWorkerTopologyUpgradeLocksShardGroup(0) &&
-                   target.deploymentID() == deploymentID && target.nLogicalCores == 4 &&
-                   target.memoryMB == 512 && target.storageMB == plan.config.storageMB &&
+  suite.expect(restoredIntent && !dispatched && !deployment.statefulWorkerTopologyUpgradeLocksShardGroup(0) &&
+                   deployment.plan.config.deploymentID() == deploymentID && deployment.deferredStatefulTargetLogicalCores == 4 &&
+                   deployment.deferredStatefulTargetMemoryMB == 512 && deployment.deferredStatefulTargetStorageMB == plan.config.storageMB &&
                    deployment.nShardGroups == 1 && deployment.nTargetBase == 3 && !deployment.deployingNewShardGroup,
-               "combined_authority_replays_topology_first_without_stale_shard_growth");
+               "combined_authority_preserves_target_without_arming_before_inventory");
 }
 
 // The fixed-width fields used by the pre-retirement Scaler serializer.
@@ -4709,11 +4717,48 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                        "combined_cpu_only_retry_preserves_deferred_bundle_and_revision");
         }
       }
+      suite.expect(!deployment.statefulWorkerTopologyUpgradePending && brain.deferredIntentChanges == changes &&
+                       deployment.deferredStatefulTargetLogicalCores == 6,
+                   "combined_inventory_hold_preserves_deferred_bundle");
+      brain.servingRecoveryReady = true;
+      brain.servingPreparationApproved = false; // Hold the durable launch after arming.
+      Rack extraRacks[3];
+      Machine extra[3];
+      ScopedSocketPair extraSockets[3];
+      for (uint32_t i = 0; i < 3; ++i)
+      {
+        extraRacks[i].uuid = 0x1960a500 + i;
+        suite.expect(extraSockets[i].create(suite, "combined_topology_socket") &&
+                         seedSchedulableMachine(brain, extraRacks[i], extra[i], 0x1960a600 + i,
+                             0x0a000911 + i, "combined-topology"_ctv, extraSockets[i]),
+                     "combined_topology_spare_ready");
+        brain.racks.insert_or_assign(extraRacks[i].uuid, &extraRacks[i]);
+      }
+      extra[2].nLogicalCores_available = 4; // Fits only the delta.
+      suite.expect(!deployment.dispatchDeferredStatefulScaleIntent() &&
+                       !deployment.statefulWorkerTopologyUpgradePending && !brain.servingPreparationCalls &&
+                       brain.deferredIntentChanges == changes && extra[0].memoryMB_available == 8192,
+                   "combined_two_of_three_cannot_arm_or_debit");
+      extra[2].nLogicalCores_available = 8;
+      extra[2].memoryMB_available = 767;
+      suite.expect(!deployment.dispatchDeferredStatefulScaleIntent() && !deployment.statefulWorkerTopologyUpgradePending,
+                   "combined_cpu_growth_needs_the_entire_deferred_memory_target");
+      extra[2].memoryMB_available = 8192;
+      suite.expect(deployment.dispatchDeferredStatefulScaleIntent(), "combined_complete_cohort_allows_replay");
       const auto target = deployment.statefulWorkerTopologyUpgradeTargetConfig();
       suite.expect(deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
                        target.nLogicalCores == 6 && target.memoryMB == 768 && target.storageMB == storage &&
                        !deployment.dispatchDeferredStatefulScaleIntent(),
                    "combined_activation_arms_full_deferred_bundle_once");
+      const auto armedChanges = brain.deferredIntentChanges;
+      deployment.requestDeferredStatefulTopologyTarget(6, 768, storage);
+      suite.expect(brain.deferredIntentChanges == armedChanges && deployment.deferredStatefulTargetLogicalCores == 6,
+                   "combined_duplicate_armed_target_preserves_pending_revision");
+      for (uint32_t i = 0; i < 3; ++i)
+      {
+        brain.machines.erase(&extra[i]);
+        brain.racks.erase(extraRacks[i].uuid);
+      }
       deployment.clearStatefulWorkerTopologyUpgradeOperation();
       deployment.plan.config.nLogicalCores = 7;
       deployment.plan.config.memoryMB = 768;
@@ -12279,7 +12324,7 @@ static void testShardGroupSeparationLossDuringRollingUpdate(TestSuite& suite)
 }
 
 // Gap 5: worker-topology green bootstrap admits two members per rack. Blues
-// hold M0..M2; one spare M3 in its own rack takes exactly one green.
+// hold M0..M2. A single spare M3 cannot fund the complete green group.
 static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
 {
   {
@@ -12305,6 +12350,7 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1;
+    brain.servingRecoveryReady = false;
     deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, deployment.plan.config.storageMB);
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
     ContainerView blues[3] = {};
@@ -12330,23 +12376,9 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
 
     brain.servingRecoveryReady = true;
     deployment.startStatefulWorkerTopologyUpgradeTargets();
-    uint32_t placed = 0;
-    bool onSpare = true;
-    Vector<ContainerView *> created = {};
-    for (ContainerView *container : deployment.containers)
-    {
-      if (container == &blues[0] || container == &blues[1] || container == &blues[2]) continue;
-      ++placed;
-      created.push_back(container);
-      onSpare = onSpare && container->machine == &machines[3];
-    }
-    suite.expect(ready && locked && placed == 1 && onSpare &&
-                     shardGroupMachinesSeparated(machines, 4, {&deployment}),
-                 "shard_separation_green_bootstrap_takes_one_member_per_free_machine");
-
-    // Leak the planned work and views: only the indexes the stack objects
-    // share with the brain must be released before they go out of scope.
-    (void)created;
+    suite.expect(ready && locked && deployment.containers.size() == 3 && deployment.toSchedule.empty() &&
+                     machines[3].memoryMB_available == 8192 && shardGroupMachinesSeparated(machines, 4, {&deployment}),
+                 "shard_separation_green_bootstrap_never_charges_an_incomplete_cohort");
     deployment.toSchedule.clear();
     brain.deployments.clear();
     brain.containers.clear();
@@ -12732,6 +12764,7 @@ int main(void)
     testStatefulCombinedScalerArbitration(suite);
     if (selector != nullptr)
     {
+      testPartialGreenRecoveryScheduling(suite);
       dprintf(STDOUT_FILENO, "stateful_combined_scalers passed=%d failed=%d\n", suite.passed, suite.failed);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
@@ -18515,9 +18548,9 @@ int main(void)
     brain.retirementActivation = true;
     bool dispatched = deployment.dispatchDeferredStatefulScaleIntent();
 
-    suite.expect(dispatched, "stateful_autoscale_topology_upgrade_during_shard_growth_dispatches_after_unlock");
-    suite.expect(deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(), "stateful_autoscale_topology_upgrade_during_shard_growth_arms_topology_upgrade_after_unlock");
-    suite.expect(deployment.statefulWorkerTopologyUpgradeTargetLogicalCores == 4, "stateful_autoscale_topology_upgrade_during_shard_growth_applies_deferred_target_cores");
+    suite.expect(!dispatched && !deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+                     deployment.deferredStatefulTargetLogicalCores == 4 && brain.deferredIntentChanges == intentChanges,
+                 "stateful_deferred_topology_unlock_still_requires_a_funded_cohort");
 
     thisBrain = savedBrain;
   }
@@ -18547,8 +18580,9 @@ int main(void)
     bool dispatchedTopology = deployment.dispatchDeferredStatefulScaleIntent();
 
     suite.expect(restored, "stateful_deferred_scale_intent_restore_recovers_persisted_intent");
-    suite.expect(dispatchedTopology, "stateful_deferred_scale_intent_restore_dispatches_topology_first");
-    suite.expect(deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(), "stateful_deferred_scale_intent_restore_arms_topology_upgrade_first");
+    suite.expect(!dispatchedTopology && !deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+                     deployment.deferredStatefulTargetLogicalCores == 4 && deployment.deferredStatefulTargetMemoryMB == 768,
+                 "stateful_deferred_scale_intent_restore_waits_for_full_placement");
     suite.expect(deployment.nShardGroups == 1, "stateful_deferred_scale_intent_restore_defers_shard_growth_until_after_topology_upgrade");
 
     // Once the resize lands nothing is pending: the restored record's group

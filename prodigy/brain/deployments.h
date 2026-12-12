@@ -4588,6 +4588,12 @@ public:
       return;
     }
 
+    // Repeated pressure during bootstrap must not create a second intent
+    // for the same bundle or replace a larger one already waiting.
+    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+        targetLogicalCores <= statefulWorkerTopologyUpgradeTargetLogicalCores &&
+        targetMemoryMB <= statefulWorkerTopologyUpgradeTargetMemoryMB &&
+        targetStorageMB <= statefulWorkerTopologyUpgradeTargetStorageMB) return;
     seedStatefulDeferredScaleIntentFromCurrentState();
     // An unchanged metric sample must leave the pending authority revision available for peer ACKs.
     if (deferredStatefulTargetLogicalCores == targetLogicalCores &&
@@ -4689,9 +4695,9 @@ public:
     return statefulShardGroupReplicaCount * (keepBlueAndGreen ? 2u : 1u);
   }
 
-  uint32_t maxReplicasPerRackForShardGroup(uint32_t shardGroup) const
+  uint32_t maxReplicasPerRackForShardGroup(uint32_t shardGroup, bool greenBootstrap = false) const
   {
-    return uint32_t(statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? 2 : 1);
+    return uint32_t(greenBootstrap || statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? 2 : 1);
   }
 
   uint32_t replicaCountForShardGroupOnRack(uint32_t shardGroup, Rack *rack)
@@ -4924,6 +4930,132 @@ public:
     return (sourceEpoch == 0) ? fallbackWorkerCount : sourceEpoch;
   }
 
+  enum class TopologyFit { ready, pending, shortfall };
+
+  static bool currentPlacementInventory(Machine *machine)
+  {
+    if (!machine || !machine->uuid || !machine->rack || !machine->rack->uuid ||
+        !machine->rack->machines.contains(machine) || !machine->hasCurrentStorageInventory()) return false;
+    auto rack = thisBrain->racks.find(machine->rack->uuid);
+    return rack != thisBrain->racks.end() && rack->second == machine->rack;
+  }
+
+  bool completePlacementInventory() const
+  {
+    if (thisBrain->machines.empty()) return false;
+    bytell_hash_set<uint128_t> observed;
+    for (Machine *machine : thisBrain->machines)
+    {
+      if (!machine || !machine->uuid) return false;
+      if (!committedEligibleMachineUUIDs.empty() &&
+          !std::binary_search(committedEligibleMachineUUIDs.begin(), committedEligibleMachineUUIDs.end(), machine->uuid)) continue;
+      if (!observed.insert(machine->uuid).second) return false;
+      if (machine->lifetime != MachineLifetime::spot &&
+          (!currentPlacementInventory(machine) || !prodigyMachineReadyForScheduling(machine))) return false;
+    }
+    return committedEligibleMachineUUIDs.empty() || observed.size() == committedEligibleMachineUUIDs.size();
+  }
+
+  struct StatefulPlacement { Machine *machine; uint32_t group; };
+
+  // Count complete green members, never just the delta from blue. The same
+  // machine can serve other groups, but its free slots and pools are shared.
+  TopologyFit selectTopologyPlacements(const ApplicationConfig& target, const Vector<uint32_t>& groups,
+                                       Vector<StatefulPlacement>& selected)
+  {
+    if (!thisBrain || !thisBrain->statefulServingRecoveryReady() ||
+        thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
+        thisBrain->memberRelocation(plan.config.deploymentID()) ||
+        thisBrain->shardHandoffPending(plan.config.deploymentID()) ||
+        !completePlacementInventory()) return TopologyFit::pending;
+
+    struct Host { Machine *machine; uint32_t slots, eligibleGroups; };
+    Vector<Host> hosts;
+    bytell_hash_set<Machine *> visited;
+    bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
+    bool surge = false;
+    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
+    while (available.hasValue() || available.advance())
+    {
+      auto [machine, ticket] = available.value();
+      available.clearValue();
+      if (ticket || !machine || machine->lifetime == MachineLifetime::spot ||
+          !thisBrain->machines.contains(machine) || !currentPlacementInventory(machine)) continue;
+      if (!visited.insert(machine).second) return TopologyFit::pending;
+      const uint32_t slots = nFitOnMachine(this, machine, nShardGroups, noResourceDelta, &target, false, false);
+      if (!slots) continue;
+      hosts.push_back({machine, slots, 0});
+    }
+    if (available.blocked()) return TopologyFit::pending;
+
+    struct Need { uint32_t group, count; Vector<Host *> choices; };
+    Vector<Need> needs;
+    for (uint32_t group : groups)
+    {
+      if (needs.empty() || needs.back().group != group) needs.push_back({group, 0, {}});
+      ++needs.back().count;
+    }
+    for (auto& need : needs)
+    {
+      for (auto& host : hosts)
+      {
+        if (machineHostsLiveShardGroupMember(host.machine, need.group) ||
+            replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
+                maxReplicasPerRackForShardGroup(need.group, true)) continue;
+        need.choices.push_back(&host);
+        ++host.eligibleGroups;
+      }
+      if (need.choices.size() < need.count) return TopologyFit::shortfall;
+    }
+    uint64_t capacity = 0;
+    for (auto& host : hosts) capacity += std::min(host.slots, host.eligibleGroups);
+    if (capacity < groups.size()) return TopologyFit::shortfall;
+
+    // Try the most constrained groups first. A contested greedy miss is
+    // not proof that a different assignment could not fit.
+    std::stable_sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
+      return a.choices.size() - a.count < b.choices.size() - b.count;
+    });
+    for (auto& need : needs)
+    {
+      bool contested = false;
+      size_t first = selected.size();
+      for (Host *host : need.choices)
+      {
+        if (!host->slots) { contested = true; continue; }
+        Rack *rack = host->machine->rack;
+        const auto staged = std::count_if(selected.begin() + first, selected.end(),
+                                         [rack](auto p) { return p.machine->rack == rack; });
+        if (replicaCountForShardGroupOnRack(need.group, rack) + staged >=
+            maxReplicasPerRackForShardGroup(need.group, true)) continue;
+        selected.push_back({host->machine, need.group});
+        --host->slots;
+        if (!--need.count) break;
+      }
+      if (need.count) return contested ? TopologyFit::pending : TopologyFit::shortfall;
+    }
+    return TopologyFit::ready;
+  }
+
+  TopologyFit tryArmStatefulTopology(const ApplicationConfig& target)
+  {
+    if (!thisBrain || !thisBrain->statefulTopologyRetirementActivationEnabled() ||
+        !thisBrain->statefulServingRecoveryReady() || !nShardGroups || nShardGroups > maxStatefulShardGroups ||
+        statefulScaleIntentOwnedBySuccessor() ||
+        !statefulShardGroupGrowthReady() || !verticalResizeUnobservedMembers.empty())
+      return TopologyFit::pending;
+    Vector<uint32_t> groups;
+    for (uint32_t group = 0; group < nShardGroups; ++group)
+      for (uint32_t i = 0; i < statefulShardGroupReplicaCount; ++i) groups.push_back(group);
+    Vector<StatefulPlacement> selected;
+    const auto fit = selectTopologyPlacements(target, groups, selected);
+    if (fit == TopologyFit::ready)
+      armStatefulWorkerTopologyUpgrade(prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores),
+          prodigyStatefulWorkerCountForLogicalCores(target.nLogicalCores), uint16_t(target.nLogicalCores),
+          target.memoryMB, target.storageMB);
+    return fit;
+  }
+
   void armStatefulWorkerTopologyUpgrade(uint32_t sourceWorkerCount,
                                         uint32_t targetWorkerCount,
                                         uint16_t targetLogicalCores,
@@ -4969,7 +5101,7 @@ public:
     if (statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::greenBootstrap ||
         thisBrain == nullptr || !thisBrain->statefulServingRecoveryReady() || !toSchedule.empty()) return;
     Vector<uint32_t> shardGroups = {};
-    shardGroups.reserve(statefulWorkerTopologyLockedShardGroups.size() * 3);
+    shardGroups.reserve(statefulWorkerTopologyLockedShardGroups.size() * statefulShardGroupReplicaCount);
     for (uint32_t shardGroup : statefulWorkerTopologyLockedShardGroups)
     {
       bytell_hash_set<uint128_t> targets;
@@ -4988,18 +5120,16 @@ public:
       // Refill its missing peers without replacing that exact live identity.
       // That admitted target may still await health from its missing siblings;
       // waitingOnContainers must not suppress the deficit calculation.
-      if (targets.size() > 3) return;
-      for (size_t count = targets.size(); count < 3; ++count) shardGroups.push_back(shardGroup);
+      if (targets.size() > statefulShardGroupReplicaCount) return;
+      for (size_t count = targets.size(); count < statefulShardGroupReplicaCount; ++count) shardGroups.push_back(shardGroup);
     }
 
-    if (thisBrain != nullptr && shardGroups.empty() == false)
-    {
-      spinStateful(nullptr, shardGroups);
-      if (toSchedule.size() > 0)
-      {
-        schedule(nullptr);
-      }
-    }
+    if (shardGroups.empty()) return;
+    const auto config = statefulWorkerTopologyUpgradeTargetConfig();
+    Vector<StatefulPlacement> selected;
+    if (selectTopologyPlacements(config, shardGroups, selected) == TopologyFit::ready &&
+        stageStatefulPlacements(selected, config, statefulWorkerTopologyUpgradeTargetEpoch))
+      schedule(nullptr);
   }
 
 private:
@@ -5886,11 +6016,11 @@ public:
     // resource already serving while applying the remaining growth.
     const uint32_t cores = std::max<uint32_t>(plan.config.nLogicalCores, deferredStatefulTargetLogicalCores);
     if (cores > UINT16_MAX) return false; // The topology target cannot represent this serving width.
-    armStatefulWorkerTopologyUpgrade(
-        prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores),
-        prodigyStatefulWorkerCountForLogicalCores(cores), uint16_t(cores),
-        std::max(plan.config.memoryMB, deferredStatefulTargetMemoryMB),
-        std::max(plan.config.storageMB, deferredStatefulTargetStorageMB));
+    auto target = plan.config;
+    target.nLogicalCores = cores;
+    target.memoryMB = std::max(plan.config.memoryMB, deferredStatefulTargetMemoryMB);
+    target.storageMB = std::max(plan.config.storageMB, deferredStatefulTargetStorageMB);
+    if (tryArmStatefulTopology(target) != TopologyFit::ready) return false;
     persistDeferredStatefulScaleIntent();
     return true;
   }
@@ -5918,12 +6048,6 @@ public:
       if (!containersByShardGroup.hasEntriesFor(group) || !shardGroupIsHealthy(group)) return false;
 
     const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
-    auto current = [](Machine *machine) {
-      if (!machine || !machine->uuid || !machine->rack || !machine->rack->uuid ||
-          !machine->rack->machines.contains(machine) || !machine->hasCurrentStorageInventory()) return false;
-      auto rack = thisBrain->racks.find(machine->rack->uuid);
-      return rack != thisBrain->racks.end() && rack->second == machine->rack;
-    };
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
     auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
@@ -5932,7 +6056,7 @@ public:
     {
       auto [machine, ticket] = available.value();
       available.clearValue();
-      if (ticket || !current(machine) ||
+      if (ticket || !currentPlacementInventory(machine) ||
           machine->lifetime == MachineLifetime::spot || !thisBrain->machines.contains(machine) ||
           std::any_of(selected.begin(), selected.begin() + count, [&](Machine *other) {
             return other->uuid == machine->uuid || other->rack->uuid == machine->rack->uuid;
@@ -5945,18 +6069,7 @@ public:
     }
 
     // Missing inventory cannot justify a competing scale action.
-    if (available.blocked() || thisBrain->machines.empty()) return false;
-    bytell_hash_set<uint128_t> observed;
-    for (Machine *machine : thisBrain->machines)
-    {
-      if (!machine || !machine->uuid) return false;
-      if (!committedEligibleMachineUUIDs.empty() &&
-          !std::binary_search(committedEligibleMachineUUIDs.begin(), committedEligibleMachineUUIDs.end(), machine->uuid)) continue;
-      if (!observed.insert(machine->uuid).second) return false;
-      if (machine->lifetime != MachineLifetime::spot &&
-          (!current(machine) || !prodigyMachineReadyForScheduling(machine))) return false;
-    }
-    shortfall = committedEligibleMachineUUIDs.empty() || observed.size() == committedEligibleMachineUUIDs.size();
+    shortfall = !available.blocked() && completePlacementInventory();
     return false;
   }
 
@@ -5986,12 +6099,8 @@ public:
     return spinNextStatefulShardGroup(shortfall);
   }
 
-  bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
+  bool stageStatefulPlacements(const Vector<StatefulPlacement>& selected, const ApplicationConfig& config, uint32_t epoch)
   {
-    ShardPlacements selected = {};
-    bool ignored = false;
-    if (!selectNextStatefulShardGroup(selected, shortfall ? *shortfall : ignored)) return false;
-
     // Stage every fallible assignment before indexing any member. No yield,
     // compaction, provider claim or dispatch may intervene here.
     Vector<uint128_t> identities;
@@ -6001,28 +6110,39 @@ public:
       if (!uuid) return false;
       identities.push_back(uuid);
     }
-    const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
-    std::array<Vector<uint32_t>, statefulShardGroupReplicaCount> memory;
-    std::array<Vector<AssignedGPUDevice>, statefulShardGroupReplicaCount> devices;
+    Vector<Vector<uint32_t>> memory(selected.size());
+    Vector<Vector<AssignedGPUDevice>> devices(selected.size());
     for (size_t i = 0; i < selected.size(); ++i)
     {
-      if (!prodigyTakeAssignedGPUsForScheduling(selected[i], nullptr, nullptr, config, memory[i], devices[i]))
+      if (!prodigyTakeAssignedGPUsForScheduling(selected[i].machine, nullptr, nullptr, config, memory[i], devices[i]))
       {
-        for (size_t j = 0; j < i; ++j) prodigyReleaseWholeGPUSlots(selected[j], memory[j], &devices[j]);
+        for (size_t j = 0; j < i; ++j) prodigyReleaseWholeGPUSlots(selected[j].machine, memory[j], &devices[j]);
         return false;
       }
     }
     for (size_t i = 0; i < selected.size(); ++i)
     {
-      auto *machine = selected[i];
+      auto [machine, group] = selected[i];
       auto *member = indexAllocatedContainer(machine, ApplicationLifetime::base, identities[i],
                                              std::move(memory[i]), std::move(devices[i]));
-      member->shardGroup = nShardGroups;
-      configureStatefulPlacement(member, 0);
-      containersByShardGroup.insert(nShardGroups, member);
-      chargeStatefulPlacement(machine, config, nShardGroups);
-      toSchedule.push_back(planStatefulConstruction(machine, member, topologyUpgradeConstructionDataStrategy(nShardGroups)));
+      member->shardGroup = group;
+      configureStatefulPlacement(member, epoch);
+      containersByShardGroup.insert(group, member);
+      chargeStatefulPlacement(machine, config, group);
+      toSchedule.push_back(planStatefulConstruction(machine, member, topologyUpgradeConstructionDataStrategy(group)));
     }
+    return true;
+  }
+
+  bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
+  {
+    ShardPlacements selected = {};
+    bool ignored = false;
+    if (!selectNextStatefulShardGroup(selected, shortfall ? *shortfall : ignored)) return false;
+
+    Vector<StatefulPlacement> placements;
+    for (Machine *machine : selected) placements.push_back({machine, nShardGroups});
+    if (!stageStatefulPlacements(placements, statefulConstructionConfigForShardGroup(nShardGroups), 0)) return false;
 
     deployingNewShardGroup = true;
     statefulShardGrowthHeldSinceMs = 0;
@@ -7779,9 +7899,10 @@ private:
 
         if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(plan.isStateful, oldCores, nextCores))
         {
-          // Topology owns the grow step even when it defers or must provision.
-          // Neither condition is an immediate capacity refusal.
+          // Topology owns this tick. A missing cohort never gives the
+          // horizontal scaler a refusal for the same signal.
           verticalOwnsTick = true;
+          if (nextCores > UINT16_MAX) co_return;
           if (deployingNewShardGroup)
           {
             requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
@@ -7798,7 +7919,8 @@ private:
             if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false &&
                 thisBrain != nullptr && thisBrain->statefulTopologyRetirementActivationEnabled())
             {
-              armStatefulWorkerTopologyUpgrade(oldWorkerCount, nextWorkerCount, uint16_t(nextCores), nextMemoryMB, nextStorageMB);
+              if (tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
+                requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
             }
             else
             {
