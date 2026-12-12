@@ -9110,6 +9110,55 @@ static void testRoutineStatefulInPlaceHeldForOlderNeurons(TestSuite& suite)
   suite.expect(BitseryEngine::deserializeSafe(wire, decoded) && decoded.rolloutHold.equal(report.rolloutHold),
                "routine_inplace_hold_survives_the_report_wire");
 
+  // A budget request is advisory and may coexist with the real hold above.
+  {
+    const auto base = ApplicationLifetime::base;
+    const auto surge = ApplicationLifetime::surge;
+    const auto& request = successor->plan.config;
+    String schema = {};
+    schema.assign("worker-4"_ctv);
+    const auto before = fixture.brain.progressCount;
+    suite.expect(!successor->setMachineCapacityDemand(base, 0, schema, 3, 3, request) &&
+                     !successor->setMachineCapacityDemand(base, 0, schema, 3, 1, fixture.source->plan.config) &&
+                     !successor->setMachineCapacityDemand(ApplicationLifetime(3), 0, schema, 3, 1, request) &&
+                     fixture.brain.progressCount == before,
+                 "machine_demand_requires_shortfall_current_deployment_and_known_lifetime");
+    suite.expect(successor->setMachineCapacityDemand(base, 0, schema, 3, 1, request) &&
+                     !successor->setMachineCapacityDemand(base, 0, schema, 3, 1, request) &&
+                     fixture.brain.progressCount == before + 1 &&
+                     routineStatefulTextContains(fixture.brain.lastProgressMessage, "additionalMachines=2"),
+                 "machine_demand_identical_prejournal_retries_notify_once");
+    const auto *demand = successor->machineCapacityDemand(base);
+    suite.expect(demand && demand->authorityEpoch == fixture.brain.containerLaunchAuthorityEpoch() &&
+                     demand->deploymentID == successorID && demand->operationID == 0 && demand->shortfall() == 2 &&
+                     demand->schema.equal(schema) && demand->memoryMB == request.memoryMB &&
+                     demand->storageMB == request.storageMB && demand->filesystemMB == request.filesystemMB,
+                 "machine_demand_preserves_authority_and_requested_resources");
+    schema.assign("bad\nlabel"_ctv);
+    suite.expect(successor->setMachineCapacityDemand(surge, 17, schema, 1, 0, request) &&
+                     successor->machineCapacityDemand(surge) && successor->machineCapacityDemand(surge)->schema.equal(schema) &&
+                     !successor->clearMachineCapacityDemand(surge, 16),
+                 "machine_demand_distinct_lifetime_rejects_stale_resolution");
+    auto combined = successor->generateReport();
+    String combinedWire = {};
+    BitseryEngine::serialize(combinedWire, combined);
+    DeploymentStatusReport received = {};
+    String cli = {};
+    const bool valid = BitseryEngine::deserializeSafe(combinedWire, received);
+    if (valid) received.stringify(cli, 0);
+    suite.expect(valid && routineStatefulTextContains(cli, report.rolloutHold.c_str()) &&
+                     routineStatefulTextContains(cli, "lifetime=base schema=worker-4 needed=3 available=1") &&
+                     routineStatefulTextContains(cli, "lifetime=surge schema=(unspecified)") &&
+                     routineStatefulTextContains(cli, "operationID=17") && !routineStatefulTextContains(cli, "bad") &&
+                     fixture.brain.progressCount == before + 2 && successor->toSchedule.size() == 3 &&
+                     routineStatefulInPlaceCommands(fixture, successorID) == 0,
+                 "machine_demand_report_wire_preserves_existing_hold_without_grant_or_replay");
+    suite.expect(successor->clearMachineCapacityDemand(surge, 17) && successor->machineCapacityDemand(base) &&
+                     successor->clearMachineCapacityDemand(base, 0) && !successor->machineCapacityDemand(base) &&
+                     successor->generateReport().rolloutHold.equal(report.rolloutHold),
+                 "machine_demand_resolution_leaves_other_holds_intact");
+  }
+
   // A registration on the live stream that carried no version is unknown.
   behind.neuron.reportedBinaryVersion = ProdigyBinaryVersion;
   behind.neuron.reportedBinaryVersionIOGeneration = behind.neuron.ioGeneration + 1;

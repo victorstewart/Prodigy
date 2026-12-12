@@ -16955,6 +16955,111 @@ public:
     report.nHealthy = healthy[0] + healthy[1] + healthy[2];
   }
 
+  // A pre-journal request has the same deployment/lifetime identity as the
+  // autonomous provisioning lookup. This observation grants no authority.
+  struct MachineCapacityDemand {
+    uint64_t authorityEpoch = 0;
+    uint64_t deploymentID = 0;
+    ApplicationLifetime lifetime = ApplicationLifetime::base;
+    uint64_t operationID = 0;
+    String schema;
+    uint32_t machinesNeeded = 0;
+    uint32_t machinesAvailable = 0;
+    uint32_t cores = 0;
+    uint32_t sharedCPUMillis = 0;
+    uint32_t memoryMB = 0;
+    uint32_t filesystemMB = 0;
+    uint32_t storageMB = 0;
+    uint32_t minGPUs = 0;
+    uint32_t gpuMemoryGB = 0;
+
+    bool operator==(const MachineCapacityDemand&) const = default;
+    uint32_t shortfall() const { return machinesNeeded - machinesAvailable; }
+
+    String message() const
+    {
+      String text = {};
+      String phase = {};
+      phase.assign(lifetime == ApplicationLifetime::base ? "base" :
+                   lifetime == ApplicationLifetime::surge ? "surge" : "canary");
+      // Preserve the exact schema for identity. Only a bounded label can
+      // appear in an operator-facing, single-line progress or status message.
+      String label = {};
+      if (schema.size() && schema.size() <= 128 &&
+          std::all_of(schema.data(), schema.data() + schema.size(), [](uint8_t c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '-' || c == '_' || c == '.';
+          })) label.assign(schema);
+      else label.assign("(unspecified)"_ctv);
+      text.snprintf<"Machine budget exhausted. Administrator approval required. additionalMachines={itoa} deploymentID={itoa} lifetime={} schema={} needed={itoa} available={itoa}"_ctv>(
+          shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
+      if (operationID) text.snprintf_add<" operationID={itoa}"_ctv>(operationID);
+      return text;
+    }
+  };
+
+private:
+  std::array<MachineCapacityDemand, 3> machineCapacityDemands = {};
+
+  uint64_t machineDemandEpoch() const
+  {
+    if (!thisBrain || operatorCancellationOwnsTransition || state == DeploymentState::failed ||
+        state == DeploymentState::decommissioning || state == DeploymentState::none) return 0;
+    auto current = thisBrain->deployments.find(plan.config.deploymentID());
+    if (current == thisBrain->deployments.end() || current->second != this) return 0;
+    return thisBrain->containerLaunchAuthorityEpoch();
+  }
+
+public:
+  const MachineCapacityDemand *machineCapacityDemand(ApplicationLifetime lifetime) const
+  {
+    if (size_t(lifetime) >= machineCapacityDemands.size()) return nullptr;
+    const auto& demand = machineCapacityDemands[size_t(lifetime)];
+    return demand.authorityEpoch && demand.authorityEpoch == machineDemandEpoch() &&
+           demand.deploymentID == plan.config.deploymentID() ? &demand : nullptr;
+  }
+
+  // The placement owner supplies whole machine counts only after proving a
+  // fit and exhausting that schema's budget. Neither count is a replica count.
+  bool setMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID, const String& schema,
+                                uint32_t needed, uint32_t available, const ApplicationConfig& request)
+  {
+    if (size_t(lifetime) >= machineCapacityDemands.size() || needed <= available ||
+        request.deploymentID() != plan.config.deploymentID()) return false;
+    const uint64_t epoch = machineDemandEpoch();
+    if (!epoch) return false;
+
+    MachineCapacityDemand nextDemand = {};
+    nextDemand.authorityEpoch = epoch;
+    nextDemand.deploymentID = request.deploymentID();
+    nextDemand.lifetime = lifetime;
+    nextDemand.operationID = operationID;
+    nextDemand.machinesNeeded = needed;
+    nextDemand.machinesAvailable = available;
+    nextDemand.cores = applicationRequiredIsolatedCores(request);
+    nextDemand.sharedCPUMillis = applicationUsesSharedCPUs(request) ? applicationRequestedCPUMillis(request) : 0;
+    nextDemand.memoryMB = request.memoryMB;
+    nextDemand.filesystemMB = request.filesystemMB;
+    nextDemand.storageMB = request.storageMB;
+    nextDemand.minGPUs = request.minGPUs;
+    nextDemand.gpuMemoryGB = request.gpuMemoryGB;
+    nextDemand.schema.assign(schema);
+
+    auto& current = machineCapacityDemands[size_t(lifetime)];
+    if (current == nextDemand) return false;
+    current = std::move(nextDemand);
+    thisBrain->pushSpinApplicationProgressToMothership(this, current.message());
+    return true;
+  }
+
+  bool clearMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID)
+  {
+    const auto *current = machineCapacityDemand(lifetime);
+    if (!current || current->operationID != operationID) return false;
+    machineCapacityDemands[size_t(lifetime)] = MachineCapacityDemand{};
+    return true;
+  }
+
   DeploymentStatusReport generateReport(void)
   {
     DeploymentStatusReport report {};
@@ -16990,6 +17095,16 @@ public:
       report.rolloutHold.append(separationRolloutHold);
       report.separationBlockedShardGroup = separationBlockedShardGroup;
       report.separationMachinesNeeded = separationMachinesNeeded;
+    }
+    for (const auto& demand : machineCapacityDemands)
+    {
+      if (!demand.authorityEpoch || !machineCapacityDemand(demand.lifetime)) continue;
+      const String message = demand.message();
+      // DeploymentStatusReport serializes at most 4096 bytes. Never replace
+      // an existing hold or append a partial request.
+      if (report.rolloutHold.size() + 2 + message.size() > 4096) continue;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(message);
     }
     reportRecoveryPendingInventory(report);
 
