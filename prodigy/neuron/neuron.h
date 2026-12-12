@@ -278,6 +278,15 @@ protected:
   ProdigyOverlayValueMirror<portal_definition, switchboard_whitehole_binding> installedEgressWhiteholeBindingKeys;
   bytell_hash_subvector<uint32_t, LocalWhiteholeBindingEntry> whiteholeBindingsByContainer;
   bytell_hash_subvector<uint64_t, CoroutineStack *> pendingContainerDownloads;
+  // Coalesced by the ordinary pending-download key. Never retain the blob
+  // or a worker slot while waiting for the next inventory check.
+  struct PendingDownloadSpace {
+    uint64_t bytes = 0;
+    bool probing = false;
+    bool requestSent = false;
+    bool settle = true;
+  };
+  bytell_hash_map<uint64_t, std::shared_ptr<PendingDownloadSpace>> pendingDownloadSpace;
   std::unique_ptr<ProdigyArtifactIO> artifactIO;
   // Storage accounting walks a container filesystem and can take arbitrarily
   // longer than a metric cadence.  Keep it off both the Ring and the artifact
@@ -1943,6 +1952,11 @@ protected:
 
   void pendingContainerInventorySettled()
   {
+    for (const auto& [deploymentID, pending] : pendingDownloadSpace)
+    {
+      (void)pending;
+      checkPendingDownloadSpace(deploymentID);
+    }
     if (withheldInventoryStream == nullptr) return;
     if (brain != withheldInventoryStream || brain->ioGeneration != withheldInventoryGeneration ||
         !streamIsActive(brain) || Ring::socketIsClosing(brain) || brain->commandsRejected ||
@@ -2650,6 +2664,13 @@ protected:
     for (const auto& [deploymentID, coros] : pendingContainerDownloads)
     {
       (void)coros;
+      auto pending = pendingDownloadSpace.find(deploymentID);
+      if (pending != pendingDownloadSpace.end())
+      {
+        pending->second->requestSent = false;
+        checkPendingDownloadSpace(deploymentID);
+        continue;
+      }
       Message::construct(stream->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
     }
     (void)queueMachineHardwareProfileToBrainIfReady("brain-control-accept");
@@ -7068,7 +7089,51 @@ public:
     }
   }
 
+  void armInventoryRetry()
+  {
+    if (!streamIsActive(brain) || inventoryRetryTickQueued) return;
+    inventoryRetryTick.clear();
+    inventoryRetryTick.originator = this;
+    inventoryRetryTick.setTimeoutMs(5'000);
+    inventoryRetryTickQueued = true;
+    Ring::queueTimeout(&inventoryRetryTick);
+  }
+
+  void checkPendingDownloadSpace(uint64_t deploymentID)
+  {
+    auto entry = pendingDownloadSpace.find(deploymentID);
+    if (entry == pendingDownloadSpace.end() || !streamIsActive(brain)) return;
+    auto pending = entry->second;
+    if (pending->probing || pending->requestSent || brain->transportLifecycleCandidate || brain->commandsRejected) return;
+    auto ready = std::make_shared<bool>(false);
+    const uint64_t generation = brain->ioGeneration;
+    auto finish = [this, deploymentID, pending, generation](bool available) {
+      auto current = pendingDownloadSpace.find(deploymentID);
+      if (current == pendingDownloadSpace.end() || current->second != pending) return;
+      pending->probing = false;
+      if (!pendingContainerDownloads.contains(deploymentID)) { pendingDownloadSpace.erase(current); return; }
+      if (ContainerStore::contains(deploymentID)) { resumeStoredContainerDownload(deploymentID); return; }
+      if (!available || !streamIsActive(brain) || brain->ioGeneration != generation ||
+          brain->transportLifecycleCandidate || brain->commandsRejected) { armInventoryRetry(); return; }
+      pending->requestSent = true;
+      Message::construct(brain->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
+      Ring::queueSend(brain);
+    };
+    const uint64_t bytes = pending->bytes;
+    const bool settle = pending->settle;
+    pending->probing = artifactIO && artifactIO->submitFinal(0,
+        [ready, bytes, settle] { *ready = ContainerStore::downloadReady(bytes, settle); },
+        [finish, ready] { finish(*ready); }, [finish](std::exception_ptr) { finish(false); });
+    if (pending->probing) pending->settle = false;
+    else armInventoryRetry();
+  }
+
   void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) override
+  {
+    downloadContainerWhenReady(coro, deploymentID, ProdigyWire::maxControlFrameBytes);
+  }
+
+  void downloadContainerWhenReady(CoroutineStack *coro, uint64_t deploymentID, uint64_t bytes) override
   {
     bool alreadyPending = pendingContainerDownloads.contains(deploymentID);
 
@@ -7079,6 +7144,13 @@ public:
 
     if (alreadyPending == false)
     {
+      if (ContainerStore::managedDownloads())
+      {
+        pendingDownloadSpace.insert_or_assign(deploymentID,
+            std::make_shared<PendingDownloadSpace>(PendingDownloadSpace{bytes}));
+        checkPendingDownloadSpace(deploymentID);
+        return;
+      }
       PRODIGY_DEBUG_LOG("neuron downloadContainer request deploymentID=%llu brainPresent=%d brainActive=%d pendingCount=%llu pendingSend=%d pendingRecv=%d tlsNegotiated=%d peerVerified=%d fd=%d fslot=%d\n",
                    (unsigned long long)deploymentID,
                    int(brain != nullptr),
@@ -7123,6 +7195,7 @@ public:
 
     Vector<CoroutineStack *> toResume = std::move(pendingIt->second);
     pendingContainerDownloads.erase(pendingIt);
+    pendingDownloadSpace.erase(deploymentID);
     bytell_hash_set<CoroutineStack *> resumed;
     for (CoroutineStack *coro : toResume)
     {
@@ -7140,7 +7213,6 @@ public:
     uint128_t peerUUID = 0;
     uint64_t deploymentID = 0;
     String blob = {};
-    String stagePath = {};
     String failure = {};
     ContainerStore::PreparedAppArtifact prepared = {};
   };
@@ -7171,6 +7243,19 @@ public:
   {
     if (receivedArtifactSourceIsCurrent(operation))
     {
+      if (operation.prepared.downloadBlocked)
+      {
+        // A concurrent write may have filled the quota after our request.
+        // Keep the existing waiter alive without recording a refusal.
+        auto waiting = pendingDownloadSpace.find(operation.deploymentID);
+        if (waiting != pendingDownloadSpace.end())
+        {
+          waiting->second->requestSent = false;
+          waiting->second->bytes = std::max(waiting->second->bytes, operation.prepared.retrySpace);
+          armInventoryRetry();
+        }
+        return;
+      }
       std::fprintf(stderr, "neuron requestContainerBlob replaying after artifact failure deploymentID=%llu\n",
                  (unsigned long long)operation.deploymentID);
       queueCloseIfActive(operation.stream);
@@ -7196,29 +7281,11 @@ public:
     return artifactIO->submit(
         bytes,
         [operation] {
-          operation->stagePath = ContainerStore::pathForContainerImage(operation->deploymentID);
-          operation->stagePath.append(".neuron-incoming.XXXXXX"_ctv);
-          operation->stagePath.addNullTerminator();
-          const int stageFD = ::mkstemp(reinterpret_cast<char *>(operation->stagePath.data()));
-          if (stageFD < 0)
-          {
-            operation->failure.assign("container artifact stage creation failed"_ctv);
-            return;
-          }
-          (void)::close(stageFD);
           String digest = {};
-          if (prodigyComputeSHA256Hex(operation->blob, digest, &operation->failure) == false ||
-              ContainerStore::prepareAppArtifactAtPath(operation->prepared,
-                                                       operation->deploymentID,
-                                                       operation->stagePath,
-                                                       operation->blob,
-                                                       digest,
-                                                       operation->blob.size(),
-                                                       &operation->failure) == false)
-          {
-            (void)::unlink(operation->stagePath.c_str());
-            return;
-          }
+          if (!prodigyComputeSHA256Hex(operation->blob, digest, &operation->failure) ||
+              !ContainerStore::prepareDownloadedAppArtifact(operation->prepared, operation->deploymentID,
+                  ".neuron-incoming.XXXXXX"_ctv, operation->blob, digest, operation->blob.size(),
+                  operation->failure)) return;
           operation->blob.reset();
         },
         [this, operation] {
@@ -7239,7 +7306,11 @@ public:
               [operation] {
                 if (ContainerStore::publishPreparedAppArtifact(operation->prepared, &operation->failure) == false)
                 {
+                  const bool blocked = operation->prepared.downloadBlocked;
+                  const uint64_t threshold = operation->prepared.retrySpace;
                   ContainerStore::discardPreparedAppArtifact(operation->prepared);
+                  operation->prepared.downloadBlocked = blocked;
+                  operation->prepared.retrySpace = threshold;
                   return;
                 }
               },
@@ -8611,14 +8682,7 @@ protected:
       withheldInventoryStream = brain;
       withheldInventoryGeneration = brain->ioGeneration;
       withheldInventoryPeer = brain->tlsPeerUUID;
-      if (streamIsActive(brain) && !inventoryRetryTickQueued)
-      {
-        inventoryRetryTick.clear();
-        inventoryRetryTick.originator = this;
-        inventoryRetryTick.setTimeoutMs(5'000);
-        inventoryRetryTickQueued = true;
-        Ring::queueTimeout(&inventoryRetryTick);
-      }
+      armInventoryRetry();
       if (repeated) return;
       // This is a safety boundary: an empty or partial upload would let the
       // Brain schedule alongside an unaccounted retained process.  basics_log
@@ -11700,7 +11764,10 @@ public:
     if (packet == &inventoryRetryTick)
     {
       inventoryRetryTickQueued = false;
-      if (result != -ECANCELED) pendingContainerInventorySettled();
+      if (result != -ECANCELED)
+      {
+        pendingContainerInventorySettled();
+      }
       return;
     }
 

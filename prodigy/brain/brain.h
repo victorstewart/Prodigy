@@ -2283,6 +2283,8 @@ public:
     uint64_t requiredBytes = 0;
     Vector<uint64_t> missingDeploymentIDs = {};
     bool requestPending = false;
+    uint64_t waitForStore = 0;
+    bool probingStore = false;
   };
   bytell_hash_map<uint128_t, DeferredPeerArtifactReconciliation> deferredPeerArtifactReconciliations;
   class PendingReplicatedDeploymentPersistence
@@ -21829,6 +21831,31 @@ public:
       else if (artifactIO == nullptr ||
                artifactIO->admission(deferred->second.requiredBytes) != ProdigyArtifactIO::Admission::admitted)
       {
+        continue;
+      }
+      if (deferred->second.waitForStore)
+      {
+        // Only an active, already-deferred peer gets a probe. One zero-byte
+        // job per heartbeat at most, no retained blob or wire replay until
+        // actual headroom is observed. Fence completion to the same peer.
+        if (deferred->second.probingStore || !artifactIO) continue;
+        const uint64_t generation = deferred->second.peerGeneration;
+        const uint64_t bytes = std::max(deferred->second.requiredBytes, deferred->second.waitForStore);
+        const auto boot = deferred->second.peerBootTime;
+        const int slot = deferred->second.peerSlot;
+        auto finish = [this, peerUUID, generation, bytes, boot, slot](bool available) {
+          auto current = deferredPeerArtifactReconciliations.find(peerUUID);
+          if (current == deferredPeerArtifactReconciliations.end() ||
+              current->second.peerGeneration != generation || current->second.peerBootTime != boot ||
+              current->second.peerSlot != slot) return;
+          current->second.probingStore = false;
+          if (available && current->second.requiredBytes <= bytes && current->second.waitForStore <= bytes)
+            current->second.waitForStore = 0;
+        };
+        auto ready = std::make_shared<bool>(false);
+        deferred->second.probingStore = artifactIO->submitFinal(0,
+            [ready, bytes] { *ready = ContainerStore::downloadReady(bytes); },
+            [ready, finish] { finish(*ready); }, [finish](std::exception_ptr) { finish(false); });
         continue;
       }
       if (deferred->second.requestPending == false)
@@ -42946,23 +42973,28 @@ public:
     operation->blob.append(blob.data(), blob.size());
     auto failure = [this, operation](std::exception_ptr) {
       std::fprintf(stderr, "peer artifact preparation/publication failed: %s\n", operation->failure.c_str());
+      const bool blocked = operation->prepared.downloadBlocked;
+      const uint64_t threshold = std::max<uint64_t>(operation->plan.config.containerBlobBytes, operation->prepared.retrySpace);
       discardPeerArtifactStore(operation);
       if (peerArtifactStoreStillCurrent(*operation))
+      {
+        if (blocked && deferPeerArtifactReconciliation(operation->peer, operation->plan.config.deploymentID(),
+                                                       operation->plan.config.containerBlobBytes))
+        {
+          auto deferred = deferredPeerArtifactReconciliations.find(operation->peerUUID);
+          if (deferred != deferredPeerArtifactReconciliations.end())
+            deferred->second.waitForStore = std::max(deferred->second.waitForStore, threshold);
+          return;
+        }
         queueBrainCloseIfActive(operation->peer, "artifact-store-failed", -EIO);
+      }
     };
     if (artifactIO->submit(operation->blob.size(),
         [operation] {
-          String path = ContainerStore::pathForContainerImage(operation->plan.config.deploymentID());
-          path.append(".incoming.XXXXXX"_ctv);
-          path.addNullTerminator();
-          int fd = ::mkstemp(reinterpret_cast<char *>(path.data()));
-          if (fd < 0) { operation->failure.assign("cannot create peer artifact stage"_ctv); return; }
-          ::close(fd);
-          operation->success = ContainerStore::prepareAppArtifactAtPath(
-              operation->prepared, operation->plan.config.deploymentID(), path, operation->blob,
+          operation->success = ContainerStore::prepareDownloadedAppArtifact(
+              operation->prepared, operation->plan.config.deploymentID(), ".incoming.XXXXXX"_ctv, operation->blob,
               operation->plan.config.containerBlobSHA256, operation->plan.config.containerBlobBytes,
-              &operation->failure);
-          if (!operation->success) (void)::unlink(path.c_str());
+              operation->failure);
           operation->blob.reset();
         },
         [this, operation, failure] {
@@ -52777,32 +52809,9 @@ public:
                         return;
                       }
                       pending->expectedBytes = ownedBlob.size();
-                      String stagePath = ContainerStore::pathForContainerImage(pending->deploymentID);
-                      stagePath.append(".mothership-spin.XXXXXX"_ctv);
-                      stagePath.addNullTerminator();
-                      int stageFD = ::mkstemp(reinterpret_cast<char *>(stagePath.data()));
-                      if (stageFD < 0)
-                      {
-                        pending->failure.assign("container artifact stage creation failed"_ctv);
-                        return;
-                      }
-                      ::close(stageFD);
-                      const bool prepared = ContainerStore::prepareAppArtifactAtPath(
-                          pending->prepared,
-                          pending->deploymentID,
-                          stagePath,
-                          ownedBlob,
-                          pending->expectedDigest,
-                          pending->expectedBytes,
-                          &pending->failure);
-                      if (prepared == false)
-                      {
-                        (void)::unlink(stagePath.c_str());
-                        if (pending->failure.size() == 0)
-                        {
-                          pending->failure.assign("container artifact preparation failed"_ctv);
-                        }
-                      }
+                      (void)ContainerStore::prepareDownloadedAppArtifact(
+                          pending->prepared, pending->deploymentID, ".mothership-spin.XXXXXX"_ctv,
+                          ownedBlob, pending->expectedDigest, pending->expectedBytes, pending->failure);
                     },
                     [this, pending] {
                       auto current = pendingMothershipSpinArtifacts.find(pending->deploymentID);

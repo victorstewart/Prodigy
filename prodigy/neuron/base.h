@@ -334,6 +334,10 @@ public:
   }
 
   virtual void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) = 0;
+  virtual void downloadContainerWhenReady(CoroutineStack *coro, uint64_t deploymentID, uint64_t)
+  {
+    downloadContainer(coro, deploymentID);
+  }
 
   virtual void queueContainerKillAck(uint128_t containerUUID)
   {

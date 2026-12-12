@@ -20,11 +20,21 @@ Neuron reports dedicated image capacity only after rechecking the mounted privat
 
 The stock receiver creates its own subvolume before Neuron can apply a limit. Neuron therefore isolates one temporary Btrfs filesystem per machine. It reserves and verifies every byte before receiving. Only its new empty anonymous backing file uses NOCOW, which disables the outer checksum for that disposable file. Inner checksumming remains enabled. The verified transfer goes into a new subvolume on the managed image pool with its full simple quota already set. Neuron compares metadata, links, attributes, sparse extents and bytes before normal ownership setup and publication.
 
-Fresh managed pools enable simple quotas before the first store write. Ordinary files on the top-level tree (0/5), including the compressed store and local journals, share a 6 GiB limit. The first private subvolume, `/containers/.prodigy-receive` (0/256), has a separate 2 GiB limit for anonymous staging. Both limits must still be present on reopening or growth. A missing child, changed quota epoch or unverified old layout blocks new admission. The installer leaves retained data in place and does not migrate it.
+Fresh managed pools enable simple quotas before the first store write. The 8 GiB reservation covers three independent limits.
+
+| Tree | Budget | Contents |
+| --- | ---: | --- |
+| Top level (0/5) | 1 GiB | Recovery journals, provenance, extraction locks, pending markers and other ordinary files |
+| `/containers/.prodigy-receive` (0/256) | 2 GiB | One anonymous temporary receive filesystem |
+| `/containers/store/images` (0/257) | 5 GiB | Compressed app images, temporary downloads and interrupted stages |
+
+Reopening and growth verify all three limits, both child identities and the original quota epoch. The installer preserves retained data. It neither migrates an older layout nor redirects downloads to an uncapped parent on a managed pool. A layout without proof cannot admit new images.
+
+The Neuron checks space before requesting a missing image. It keeps the existing waiter during a shortage and rechecks on inventory settlement or the five-second retry. A receiving Brain defers peer reconciliation while capacity is unavailable. A new Mothership submission can report insufficient capacity. The storage worker checks again and allocates the full payload before copying. A verified identical final image needs no second allocation. A failed or interrupted private copy continues to consume space until the filesystem releases it. There is no automatic eviction of retained images.
 
 Ordinary receives need the entire 2 GiB allowance and a funded final image. Staging includes its outer tree metadata, rounded up to at least 1 MiB. With a 16 KiB tree this leaves a 2047 MiB temporary filesystem. A verified equal-size in-place update on the same machine and member also pays for the second image from that allowance. A 64 MiB image then leaves 1983 MiB for the temporary filesystem, including its inner metadata. The predecessor stays charged. New updates queue locally and must prove physical headroom, a restored scratch baseline and resolution of any unfinished exchange or journal before reusing space.
 
-The 6 GiB cap does not reserve space for any particular journal. A full store can prevent journal writes and block operations. No automatic eviction is performed. Quotas cover their own trees. Other mounts, separate data devices, OS logs and state outside the pool have their own capacity needs. Btrfs also needs global metadata and free space, so a quota alone cannot establish physical fit.
+New downloads cannot spend the 1 GiB reserved for recovery and administration. This budget is shared among those records and can itself fill. It does not guarantee unlimited journal retention. Quotas cover their own trees. Other mounts, separate data devices, OS logs and state outside the pool have their own capacity needs. Btrfs also needs global metadata and free space, so a quota alone cannot establish physical fit.
 
 The deployer declares the full budgets in MiB. `filesystemMB` caps the writable artifact subvolume containing `rootfs` and launch metadata. It also bounds regular-file bytes at receive time. A positive `storageMB` requires a separate loop-backed Btrfs filesystem and an exact simple quota on its `data` subvolume mounted at `/storage`. The declared storage includes filesystem metadata, workload peaks, recovery space and reserve. Allow for those costs when sizing. The grant covers raw backing bytes, so a workload cannot fill the entire grant with application data.
 

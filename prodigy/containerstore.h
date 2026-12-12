@@ -15,7 +15,44 @@
 #include <unistd.h>
 
 class ContainerStore {
+public:
+  // Set at Neuron boot, before any worker or colocated Brain starts. A
+  // managed store without its original proof remains unavailable. Never
+  // redirect such a write to the parent used for extraction and recovery.
+  using DownloadVerifier = bool (*)(int, uint64_t&);
+  static constexpr char downloadChildName[] = "images";
+
+  static void selectManagedDownloads(DownloadVerifier verifier)
+  {
+    imageDirectory = ContainerStoreRoot::appEntry(String(downloadChildName));
+    verifyDownload = verifier;
+  }
+
+  static bool managedDownloads() { return imageDirectory.size() != 0; }
+
+  // Worker only. The filesystem enforces the shared limit across processes.
+  // This check lets outstanding deletions settle before refusing a request.
+  static bool downloadReady(uint64_t bytes, bool waitForRelease = false)
+  {
+    if (!managedDownloads()) return true;
+    if (!verifyDownload) return false;
+    uint64_t available = 0;
+    if (!verifyDownload(-1, available)) return false;
+    if (available >= bytes) return true;
+    if (!waitForRelease) return false;
+    ProdigyBundleArtifactFD dir;
+    dir = ::open(imageDirectory.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    return dir >= 0 && !::syncfs(dir) && verifyDownload(dir, available) && available >= bytes;
+  }
+
 private:
+  static inline String imageDirectory;
+  static inline DownloadVerifier verifyDownload = nullptr;
+
+  static const String& imageRoot()
+  {
+    return managedDownloads() ? imageDirectory : ContainerStoreRoot::app();
+  }
 
   static inline bytell_hash_set<uint64_t> contents;
 
@@ -113,7 +150,8 @@ private:
     return ok;
   }
 
-  static bool atomicWriteFile(const String& finalPath, const String& payload, String *failureReport = nullptr)
+  static bool atomicWriteFile(const String& finalPath, const String& payload, String *failureReport = nullptr,
+                              bool managedBlob = false)
   {
     String parentPath = {};
     prodigyDirname(finalPath, parentPath);
@@ -126,7 +164,7 @@ private:
       return false;
     }
 
-    if (ensureDirectoryTree(parentPath, 0755, failureReport) == false)
+    if (managedBlob ? parentPath != imageDirectory : !ensureDirectoryTree(parentPath, 0755, failureReport))
     {
       return false;
     }
@@ -162,6 +200,20 @@ private:
       {
         int err = errno;
         failureReport->snprintf<"failed to chmod temporary blob {} errno={itoa}({})"_ctv>(createdTempPath, uint64_t(err), errnoString(err));
+      }
+    }
+
+    if (ok && managedBlob)
+    {
+      uint64_t available = 0;
+      // This is the actual inode, including during a duplicate publication.
+      // Reserve the payload before copying it. No accounting by filename or
+      // credit for expected unlink, retention or rollback is needed.
+      if (!verifyDownload || !verifyDownload(fd, available) || available < payload.size() ||
+          ::fallocate(fd, 0, 0, off_t(payload.size())))
+      {
+        ok = false;
+        if (failureReport) failureReport->assign("download storage unavailable for full artifact"_ctv);
       }
     }
 
@@ -330,7 +382,7 @@ private:
       return false;
     }
 
-    if (atomicWriteFile(finalPath, containerBlob, failureReport) == false)
+    if (atomicWriteFile(finalPath, containerBlob, failureReport, managedDownloads()) == false)
     {
       return false;
     }
@@ -453,6 +505,19 @@ public:
     bool prepared = false;
     bool published = false;
     bool reusedExisting = false;
+    bool downloadBlocked = false;
+    uint64_t retrySpace = 0;
+
+    // Wait for an actual increase when kernel allocation failed despite
+    // the last observed charge. Never debit the same failed attempt twice.
+    void waitForStorage(uint64_t requested)
+    {
+      downloadBlocked = true;
+      retrySpace = requested;
+      uint64_t available = 0;
+      if (verifyDownload && verifyDownload(-1, available) && available >= requested &&
+          available != UINT64_MAX) retrySpace = available + 1;
+    }
   };
 
   // Worker-thread only: validates, writes, fsyncs, and verifies an isolated
@@ -497,11 +562,88 @@ public:
     return true;
   }
 
+  // All inbound roles stage beside the final inode. The kernel accounts
+  // retained, interrupted and concurrent writes, including a duplicate
+  // attempt until its private inode is actually gone.
+  static bool prepareDownloadedAppArtifact(
+      PreparedAppArtifact& prepared, uint64_t deploymentID, const String& stageSuffix,
+      const String& blob, const String& digest, uint64_t expectedBytes, String& failure)
+  {
+    prepared = {};
+    String path = pathForContainerImage(deploymentID);
+    struct stat existing = {};
+    if (managedDownloads() && !::lstat(path.c_str(), &existing))
+    {
+      // A verified duplicate needs neither an extra inode nor a reservation.
+      // Recheck it on the publication worker after Ring authorization.
+      String actual;
+      if (!downloadReady(0))
+      {
+        prepared.downloadBlocked = true;
+        failure.assign("download storage proof unavailable"_ctv);
+        return false;
+      }
+      if (!S_ISREG(existing.st_mode) || expectedBytes != blob.size() ||
+          !validateAppContainerArtifactContract(blob, &failure) ||
+          !prodigyComputeSHA256Hex(blob, actual, &failure) || actual != digest ||
+          !verifyStoredBlobAtPath(path, digest, expectedBytes, nullptr, nullptr, &failure)) return false;
+      prepared.deploymentID = deploymentID;
+      prepared.finalPath = path;
+      prepared.sha256 = digest;
+      prepared.bytes = expectedBytes;
+      prepared.device = existing.st_dev;
+      prepared.inode = existing.st_ino;
+      prepared.prepared = prepared.reusedExisting = true;
+      return true;
+    }
+    if (!downloadReady(blob.size(), true))
+    {
+      prepared.downloadBlocked = true;
+      failure.assign("waiting for download capacity before artifact staging"_ctv);
+      return false;
+    }
+    path.append(stageSuffix);
+    path.addNullTerminator();
+    int fd = ::mkstemp(reinterpret_cast<char *>(path.data()));
+    if (fd < 0)
+    {
+      if (managedDownloads() && (errno == EDQUOT || errno == ENOSPC))
+        prepared.waitForStorage(blob.size());
+      failure.assign("container artifact stage creation failed"_ctv);
+      return false;
+    }
+    ::close(fd);
+    if (prepareAppArtifactAtPath(prepared, deploymentID, path, blob, digest, expectedBytes, &failure)) return true;
+    const int error = errno;
+    (void)::unlink(path.c_str());
+    if (managedDownloads() && (error == EDQUOT || error == ENOSPC ||
+        failure == "download storage unavailable for full artifact"_ctv || !downloadReady(blob.size())))
+      prepared.waitForStorage(blob.size());
+    return false;
+  }
+
   // Worker-thread only, after the Ring owner has granted publication. Never
   // replaces an existing final path; this prevents a late job overwriting a
   // replacement artifact. Parent fsync remains off the Ring.
   static bool publishPreparedAppArtifact(PreparedAppArtifact& prepared, String *failureReport = nullptr)
   {
+    if (!downloadReady(0, false))
+    {
+      prepared.downloadBlocked = true;
+      if (failureReport) failureReport->assign("download storage proof changed before publication"_ctv);
+      return false;
+    }
+    if (prepared.prepared && !prepared.published && prepared.reusedExisting && prepared.stagePath.empty())
+    {
+      struct stat actual = {};
+      if (!verifyStoredBlobAtPath(prepared.finalPath, prepared.sha256, prepared.bytes, nullptr, nullptr, failureReport) ||
+          ::lstat(prepared.finalPath.c_str(), &actual) || !S_ISREG(actual.st_mode) ||
+          actual.st_dev != prepared.device || actual.st_ino != prepared.inode) return false;
+      prepared.publishedDevice = actual.st_dev;
+      prepared.publishedInode = actual.st_ino;
+      prepared.published = true;
+      return true;
+    }
     if (prepared.prepared == false || prepared.published ||
         verifyStoredBlobAtPath(prepared.stagePath, prepared.sha256, prepared.bytes, nullptr, nullptr, failureReport) == false)
     {
@@ -517,6 +659,10 @@ public:
     // store directory. The unlink only removes our verified staging name.
     if (::link(prepared.stagePath.c_str(), prepared.finalPath.c_str()) != 0)
     {
+      const int linkError = errno;
+      if (managedDownloads() && (linkError == EDQUOT || linkError == ENOSPC))
+        prepared.waitForStorage(prepared.bytes);
+      errno = linkError;
       // Duplicate stores are idempotent only when the existing immutable
       // artifact independently verifies as the exact expected bytes. It is
       // never ours to delete during late completion cleanup.
@@ -596,7 +742,8 @@ public:
   static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
   {
     String root = {};
-    root.assign(ContainerStoreRoot::app());
+    if (managedDownloads() && !verifyDownload) return 0;
+    root.assign(imageRoot());
     const int rootFD = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (rootFD < 0) return 0;
     DIR *directory = ::fdopendir(rootFD);
@@ -670,7 +817,7 @@ public:
 
   static String pathForContainerImage(uint64_t deploymentID)
   {
-    return pathForContainerImageWithinRoot(ContainerStoreRoot::app(), deploymentID);
+    return pathForContainerImageWithinRoot(imageRoot(), deploymentID);
   }
 
 #if PRODIGY_DEBUG
@@ -695,6 +842,11 @@ public:
       const uint64_t *expectedBytes = nullptr,
       String *failureReport = nullptr)
   {
+    if (!downloadReady(containerBlob.size()))
+    {
+      if (failureReport) failureReport->assign("download storage unavailable"_ctv);
+      return false;
+    }
     if (storeAppContainerBlobAtPath(
             pathForContainerImage(deploymentID),
             containerBlob,
@@ -787,6 +939,6 @@ public:
   {
     contents.erase(deploymentID);
     adoptedAppArtifactIdentities.erase(deploymentID);
-    Filesystem::eraseFile(pathForContainerImage(deploymentID));
+    if (!managedDownloads() || verifyDownload) Filesystem::eraseFile(pathForContainerImage(deploymentID));
   }
 };

@@ -9460,13 +9460,50 @@ public:
 
   static constexpr char receivePoolName[] = ".prodigy-receive";
   static constexpr uint64_t receivePoolBytes = uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20;
-  static constexpr uint64_t adminPoolBytes = (uint64_t(prodigyNeuronStorageAllowanceMB) << 20) - receivePoolBytes;
+  static constexpr uint64_t adminPoolBytes = 1ULL << 30;
+  static constexpr uint64_t downloadPoolBytes =
+      (uint64_t(prodigyNeuronStorageAllowanceMB) << 20) - receivePoolBytes - adminPoolBytes;
+  static_assert(downloadPoolBytes == 5ULL << 30);
 
-  // The only child created on a new empty pool is the first subvolume.
-  // Its creation generation must follow the current quota epoch. A new
-  // enable on an old pool cannot retroactively account for old extents.
+  // A late quota enable cannot account for older extents. Both private trees
+  // must belong to the original pool, in creation order after this epoch.
+  static bool artifactPoolChild(int root, int parent, const char *name, uint64_t tree, uint64_t limit,
+                                uint64_t after, bool fresh, ProdigyBundleArtifactFD& slot, uint64_t& used,
+                                uint64_t& created)
+  {
+    struct stat owner = {}, directory = {}, identity = {};
+    struct statx mount = {}, parentMount = {}, slotMount = {};
+    if (parent < 0 || fstat(root, &owner) || fstat(parent, &directory) || directory.st_uid ||
+        (directory.st_mode & 0022) || directory.st_dev != owner.st_dev ||
+        statx(root, "", AT_EMPTY_PATH, STATX_MNT_ID, &mount) ||
+        statx(parent, "", AT_EMPTY_PATH, STATX_MNT_ID, &parentMount) ||
+        !(mount.stx_mask & parentMount.stx_mask & STATX_MNT_ID) ||
+        parentMount.stx_mnt_id != mount.stx_mnt_id) return false;
+    if (fresh)
+    {
+      struct btrfs_ioctl_vol_args create = {};
+      strcpy(create.name, name);
+      if (ioctl(parent, BTRFS_IOC_SUBVOL_CREATE, &create)) return false;
+    }
+    slot = openat(parent, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct btrfs_ioctl_get_subvol_info_args volume = {};
+    struct btrfs_qgroup_info_item usage = {};
+    if (slot < 0 || statx(slot, "", AT_EMPTY_PATH, STATX_MNT_ID, &slotMount) ||
+        !(slotMount.stx_mask & STATX_MNT_ID) || mount.stx_mnt_id != slotMount.stx_mnt_id ||
+        ioctl(slot, BTRFS_IOC_GET_SUBVOL_INFO, &volume) < 0 || volume.treeid != tree ||
+        volume.parent_id != BTRFS_FS_TREE_OBJECTID || volume.dirid != directory.st_ino ||
+        strcmp(reinterpret_cast<const char *>(volume.name), name) || volume.otransid <= after ||
+        (fresh && fchmod(slot, 0700)) || fstat(slot, &identity) || identity.st_uid ||
+        (identity.st_mode & 07777) != 0700 ||
+        !ProdigyBtrfs::enforceSimpleLimit(slot, limit, fresh, tree) ||
+        ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_INFO_KEY, tree, usage)) return false;
+    created = volume.otransid;
+    used = le64toh(usage.rfer);
+    return used && used <= limit && le64toh(usage.excl) == used;
+  }
+
   static bool artifactPoolQuotas(int root, bool fresh, ProdigyBundleArtifactFD *scratch = nullptr,
-                                 uint64_t *scratchUsed = nullptr)
+                                 uint64_t *scratchUsed = nullptr, int download = -1, uint64_t *available = nullptr)
   {
     constexpr uint64_t top = BTRFS_FS_TREE_OBJECTID, child = BTRFS_FIRST_FREE_OBJECTID;
     struct stat parent = {};
@@ -9476,37 +9513,36 @@ public:
     Vector<String> entries;
     if (fresh && (!listDirectoryEntriesAt(root, entries) || !entries.empty() ||
                   !ProdigyBtrfs::ensureSimpleQuotaMode(root))) return false;
-    if (!ProdigyBtrfs::enforceSimpleLimit(root, adminPoolBytes, fresh, top)) return false;
-    if (fresh)
-    {
-      struct btrfs_ioctl_vol_args create = {};
-      strcpy(create.name, receivePoolName);
-      if (ioctl(root, BTRFS_IOC_SUBVOL_CREATE, &create)) return false;
-    }
-    ProdigyBundleArtifactFD slot;
-    slot = openat(root, receivePoolName, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    struct stat identity = {};
-    struct statx mount = {}, slotMount = {};
-    struct btrfs_ioctl_get_subvol_info_args volume = {};
     struct btrfs_qgroup_status_item epoch = {};
-    if (slot < 0 || statx(root, "", AT_EMPTY_PATH, STATX_MNT_ID, &mount) ||
-        statx(slot, "", AT_EMPTY_PATH, STATX_MNT_ID, &slotMount) ||
-        !(mount.stx_mask & slotMount.stx_mask & STATX_MNT_ID) || mount.stx_mnt_id != slotMount.stx_mnt_id ||
-        ioctl(slot, BTRFS_IOC_GET_SUBVOL_INFO, &volume) < 0 || volume.treeid != child ||
-        volume.parent_id != top || volume.dirid != BTRFS_FIRST_FREE_OBJECTID ||
-        strcmp(reinterpret_cast<const char *>(volume.name), receivePoolName) ||
-        ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_STATUS_KEY, 0, epoch) ||
-        !le64toh(epoch.enable_gen) || volume.otransid <= le64toh(epoch.enable_gen) ||
-        (fresh && fchmod(slot, 0700)) || fstat(slot, &identity) || identity.st_uid ||
-        (identity.st_mode & 07777) != 0700 || !listDirectoryEntriesAt(slot, entries) || !entries.empty() ||
-        !ProdigyBtrfs::enforceSimpleLimit(slot, receivePoolBytes, fresh, child)) return false;
-    struct btrfs_qgroup_info_item admin = {}, staging = {};
+    if (!ProdigyBtrfs::enforceSimpleLimit(root, adminPoolBytes, fresh, top) ||
+        ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_STATUS_KEY, 0, epoch) || !le64toh(epoch.enable_gen))
+      return false;
+    ProdigyBundleArtifactFD slot, store, images;
+    uint64_t staging = 0, downloads = 0, first = 0, second = 0;
+    if (!artifactPoolChild(root, root, receivePoolName, child, receivePoolBytes, le64toh(epoch.enable_gen),
+                           fresh, slot, staging, first) ||
+        !listDirectoryEntriesAt(slot, entries) || !entries.empty()) return false;
+    if (fresh && mkdirat(root, "store", 0755)) return false;
+    store = openat(root, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (!artifactPoolChild(root, store, ContainerStore::downloadChildName, child + 1, downloadPoolBytes,
+                           first, fresh, images, downloads, second)) return false;
+    struct btrfs_qgroup_info_item admin = {};
     if (ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_INFO_KEY, top, admin) ||
-        ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_INFO_KEY, child, staging) ||
-        !le64toh(admin.rfer) || le64toh(admin.rfer) > adminPoolBytes ||
-        !le64toh(staging.rfer) || le64toh(staging.rfer) > receivePoolBytes ||
-        le64toh(staging.excl) != le64toh(staging.rfer)) return false;
-    if (scratchUsed) *scratchUsed = le64toh(staging.rfer);
+        !le64toh(admin.rfer) || le64toh(admin.rfer) > adminPoolBytes) return false;
+    if (download >= 0)
+    {
+      struct stat file = {}, imageRoot = {};
+      if (fstat(download, &file) || fstat(images, &imageRoot) || file.st_dev != imageRoot.st_dev) return false;
+    }
+    if (available)
+    {
+      struct statvfs fs = {};
+      if (fstatvfs(root, &fs) || !fs.f_frsize || fs.f_bavail > UINT64_MAX / fs.f_frsize) return false;
+      const uint64_t free = uint64_t(fs.f_bavail) * fs.f_frsize;
+      const uint64_t recovery = adminPoolBytes - le64toh(admin.rfer);
+      *available = std::min(downloadPoolBytes - downloads, free > recovery ? free - recovery : uint64_t(0));
+    }
+    if (scratchUsed) *scratchUsed = staging;
     if (scratch) *scratch = std::move(slot);
     return true;
   }
@@ -9693,10 +9729,24 @@ public:
   // on the machine's native Btrfs root. Simple mode is filesystem-wide.
   inline static uint128_t managedArtifactFilesystem = 0;
 
+  static bool verifyManagedDownload(int download, uint64_t& available)
+  {
+    ProdigyBundleArtifactFD root;
+    root = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    uint128_t filesystem = 0;
+    return root >= 0 && managedArtifactFilesystem && ProdigyStorageOwnership::filesystemID(root, filesystem) &&
+           filesystem == managedArtifactFilesystem &&
+           artifactPoolQuotas(root, false, nullptr, nullptr, download, &available);
+  }
+
   static bool bootContainerStorage()
   {
     managedArtifactFilesystem = 0;
     const int fd = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat marker = {};
+    const bool privatePool = !lstat(artifactPoolImage, &marker) || errno != ENOENT ||
+        (fd >= 0 && (!fstatat(fd, receivePoolName, &marker, AT_SYMLINK_NOFOLLOW) || errno != ENOENT));
+    if (privatePool) ContainerStore::selectManagedDownloads(nullptr);
     if (fd < 0) return false;
     uint128_t filesystem = 0;
     struct stat owner = {};
@@ -9707,7 +9757,7 @@ public:
     if (managed)
     {
       const int image = open(artifactPoolImage, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-      if (image < 0 && errno == ENOENT)
+      if (image < 0 && errno == ENOENT && !privatePool)
       {
         if (ProdigyBtrfs::readQuotaMode(fd) == ProdigyBtrfs::QuotaMode::disabled)
           std::fprintf(stderr, "Neuron enabling filesystem-wide Btrfs simple quotas for /containers, including a shared native root\n");
@@ -9721,6 +9771,7 @@ public:
         struct stat file = {};
         ready = !fstat(image, &file) && checkArtifactPool(fd, image, uint64_t(file.st_size), false, false, failure);
         if (!ready) std::fprintf(stderr, "Neuron container pool unavailable: %s\n", failure.c_str());
+        else ContainerStore::selectManagedDownloads(verifyManagedDownload);
         close(image);
       }
     }
@@ -15891,7 +15942,7 @@ public:
     {
       CoroutineStack pullWaiter;
       uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
-      thisNeuron->downloadContainer(&pullWaiter, deploymentID);
+      thisNeuron->downloadContainerWhenReady(&pullWaiter, deploymentID, plan.config.containerBlobBytes);
       co_await pullWaiter.suspendAtIndex(suspendIndex);
     }
 
@@ -16622,7 +16673,7 @@ public:
     {
       CoroutineStack pullWaiter;
       uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
-      thisNeuron->downloadContainer(&pullWaiter, requestedDeploymentID);
+      thisNeuron->downloadContainerWhenReady(&pullWaiter, requestedDeploymentID, plan.config.containerBlobBytes);
       co_await pullWaiter.suspendAtIndex(suspendIndex);
     }
     if (stillServing() == false)
