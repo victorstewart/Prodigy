@@ -19,6 +19,16 @@ static inline uint64_t prodigyArtifactScratchBytes(uint64_t next, bool equalInPl
   return uint64_t(prodigyContainerUpgradeScratchMB(imageMB, imageMB, 0, 0)) << 20;
 }
 
+// The scratch budget includes the Btrfs tree that owns the anonymous
+// inode. Round its observed metadata charge up, leaving at least one MiB.
+// Physical admission below still protects the entire budget.
+static inline uint64_t prodigyArtifactBackingBytes(uint64_t budget, uint64_t metadata)
+{
+  constexpr uint64_t mib = 1ULL << 20;
+  if (!metadata || metadata >= budget || budget > (uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20)) return 0;
+  return (budget - metadata) & ~(mib - 1);
+}
+
 static inline bool prodigyArtifactReceiveFits(uint64_t raw, uint64_t free, uint64_t committed,
                                              uint64_t unused, uint64_t next, bool equalInPlace = false,
                                              uint64_t written = 0)

@@ -9458,7 +9458,61 @@ public:
     return verifyStorageBacking(fd, target, &failure);
   }
 
-  static bool checkArtifactPool(int root, int image, uint64_t target, bool prepare, bool grow, String& failure)
+  static constexpr char receivePoolName[] = ".prodigy-receive";
+  static constexpr uint64_t receivePoolBytes = uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20;
+  static constexpr uint64_t adminPoolBytes = (uint64_t(prodigyNeuronStorageAllowanceMB) << 20) - receivePoolBytes;
+
+  // The only child created on a new empty pool is the first subvolume.
+  // Its creation generation must follow the current quota epoch. A new
+  // enable on an old pool cannot retroactively account for old extents.
+  static bool artifactPoolQuotas(int root, bool fresh, ProdigyBundleArtifactFD *scratch = nullptr,
+                                 uint64_t *scratchUsed = nullptr)
+  {
+    constexpr uint64_t top = BTRFS_FS_TREE_OBJECTID, child = BTRFS_FIRST_FREE_OBJECTID;
+    struct stat parent = {};
+    if (fstat(root, &parent) || parent.st_uid || (parent.st_mode & 0022) ||
+        parent.st_ino != BTRFS_FIRST_FREE_OBJECTID || ProdigyStorageOwnership::subvolumeID(root) != top)
+      return false;
+    Vector<String> entries;
+    if (fresh && (!listDirectoryEntriesAt(root, entries) || !entries.empty() ||
+                  !ProdigyBtrfs::ensureSimpleQuotaMode(root))) return false;
+    if (!ProdigyBtrfs::enforceSimpleLimit(root, adminPoolBytes, fresh, top)) return false;
+    if (fresh)
+    {
+      struct btrfs_ioctl_vol_args create = {};
+      strcpy(create.name, receivePoolName);
+      if (ioctl(root, BTRFS_IOC_SUBVOL_CREATE, &create)) return false;
+    }
+    ProdigyBundleArtifactFD slot;
+    slot = openat(root, receivePoolName, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat identity = {};
+    struct statx mount = {}, slotMount = {};
+    struct btrfs_ioctl_get_subvol_info_args volume = {};
+    struct btrfs_qgroup_status_item epoch = {};
+    if (slot < 0 || statx(root, "", AT_EMPTY_PATH, STATX_MNT_ID, &mount) ||
+        statx(slot, "", AT_EMPTY_PATH, STATX_MNT_ID, &slotMount) ||
+        !(mount.stx_mask & slotMount.stx_mask & STATX_MNT_ID) || mount.stx_mnt_id != slotMount.stx_mnt_id ||
+        ioctl(slot, BTRFS_IOC_GET_SUBVOL_INFO, &volume) < 0 || volume.treeid != child ||
+        volume.parent_id != top || volume.dirid != BTRFS_FIRST_FREE_OBJECTID ||
+        strcmp(reinterpret_cast<const char *>(volume.name), receivePoolName) ||
+        ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_STATUS_KEY, 0, epoch) ||
+        !le64toh(epoch.enable_gen) || volume.otransid <= le64toh(epoch.enable_gen) ||
+        (fresh && fchmod(slot, 0700)) || fstat(slot, &identity) || identity.st_uid ||
+        (identity.st_mode & 07777) != 0700 || !listDirectoryEntriesAt(slot, entries) || !entries.empty() ||
+        !ProdigyBtrfs::enforceSimpleLimit(slot, receivePoolBytes, fresh, child)) return false;
+    struct btrfs_qgroup_info_item admin = {}, staging = {};
+    if (ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_INFO_KEY, top, admin) ||
+        ProdigyBtrfs::readQuotaItem(root, BTRFS_QGROUP_INFO_KEY, child, staging) ||
+        !le64toh(admin.rfer) || le64toh(admin.rfer) > adminPoolBytes ||
+        !le64toh(staging.rfer) || le64toh(staging.rfer) > receivePoolBytes ||
+        le64toh(staging.excl) != le64toh(staging.rfer)) return false;
+    if (scratchUsed) *scratchUsed = le64toh(staging.rfer);
+    if (scratch) *scratch = std::move(slot);
+    return true;
+  }
+
+  static bool checkArtifactPool(int root, int image, uint64_t target, bool prepare, bool grow, String& failure,
+                                bool fresh = false)
   {
     auto fail = [&](const char *reason) { failure.assign(reason); return false; };
     String mountPath = "/containers"_ctv;
@@ -9490,6 +9544,9 @@ public:
     const uint64_t mountedBytes = member.total_bytes, loopBytes = capacity;
     if (!ProdigyBtrfs::poolTargetSupported(mountedBytes))
       return fail("unsupported container pool filesystem size");
+    // Never repair or grow a pool whose administrative budget is unproven.
+    if (!fresh && !artifactPoolQuotas(root, false))
+      return fail("managed pool lacks the original administrative and scratch simple quotas");
     if (prepare)
     {
       if (!reserveArtifactPool(image, target, failure)) return false;
@@ -9513,7 +9570,10 @@ public:
         member.total_bytes != (grow ? target : mountedBytes) || fstat(image, &final) ||
         uint64_t(final.st_size) != target)
       return fail("container pool device, filesystem and image sizes differ");
-    return verifyStorageBacking(image, target, &failure);
+    if (!verifyStorageBacking(image, target, &failure)) return false;
+    if ((fresh || grow) && !artifactPoolQuotas(root, fresh))
+      return fail("managed pool could not verify its administrative and scratch simple quotas");
+    return true;
   }
 
   // Called only by the storage-only installer/service preflight (zero) and
@@ -9549,6 +9609,7 @@ public:
         (state.st_mode & 0077) || flock(files.state, LOCK_EX | LOCK_NB) || fstatfs(files.root, &fs))
       return fail("container pool directories unavailable, busy or unowned");
     const bool btrfs = fs.f_type == BTRFS_SUPER_MAGIC;
+    bool fresh = false;
     files.image = open(artifactPoolImage, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (files.image < 0 && errno != ENOENT) return fail("could not open private container pool image");
     if (requested && (!btrfs || files.image < 0)) return fail("growth requires the mounted managed pool");
@@ -9601,6 +9662,7 @@ public:
           return fail("refusing to overwrite a container pool");
         files.created = false;
         if (fsync(files.state)) return fail("could not sync private pool directory");
+        fresh = true;
       }
       struct stat existing = {};
       if (fstat(files.image, &existing) || !S_ISREG(existing.st_mode) || existing.st_uid ||
@@ -9621,7 +9683,7 @@ public:
     struct stat image = {};
     if (files.root < 0 || fstat(files.image, &image)) return fail("container pool unavailable");
     if (!checkArtifactPool(files.root, files.image, requested ? requested : uint64_t(image.st_size),
-                           true, requested != 0, failure))
+                           true, requested != 0, failure, fresh))
       return false;
     files.mounted = 0;
     return true;
@@ -9641,15 +9703,20 @@ public:
     const bool managed = geteuid() == 0 && fstat(fd, &owner) == 0 && owner.st_uid == 0 &&
                          !(owner.st_mode & (S_IWGRP | S_IWOTH)) &&
                          ProdigyStorageOwnership::filesystemID(fd, filesystem);
-    if (managed && ProdigyBtrfs::readQuotaMode(fd) == ProdigyBtrfs::QuotaMode::disabled)
-      std::fprintf(stderr, "Neuron enabling filesystem-wide Btrfs simple quotas for /containers, including a shared native root\n");
-    bool ready = managed && ProdigyBtrfs::ensureSimpleQuotaMode(fd);
-    if (ready)
+    bool ready = false;
+    if (managed)
     {
       const int image = open(artifactPoolImage, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-      if (image < 0) ready = errno == ENOENT;
-      else
+      if (image < 0 && errno == ENOENT)
       {
+        if (ProdigyBtrfs::readQuotaMode(fd) == ProdigyBtrfs::QuotaMode::disabled)
+          std::fprintf(stderr, "Neuron enabling filesystem-wide Btrfs simple quotas for /containers, including a shared native root\n");
+        ready = ProdigyBtrfs::ensureSimpleQuotaMode(fd);
+      }
+      else if (image >= 0)
+      {
+        // Retained managed pools can only prove their original quota epoch.
+        // A late enable would leave pre-existing bytes unaccounted.
         String failure;
         struct stat file = {};
         ready = !fstat(image, &file) && checkArtifactPool(fd, image, uint64_t(file.st_size), false, false, failure);
@@ -12482,7 +12549,16 @@ public:
     if (!listDirectoryEntriesAt(scan, entries, error)) return false;
     for (auto& entry : entries)
     {
-      if (isJanitorExcludedContainerArtifactName(entry) || entry.equal("system-store"_ctv)) continue;
+      // verifiedArtifactPoolSample checked the only scratch subvolume,
+      // including its owner, tree ID, parent, quota epoch and exact limit.
+      if (entry.equal(".prodigy-receive"_ctv)) continue;
+      if (isJanitorExcludedContainerArtifactName(entry) || entry.equal("system-store"_ctv))
+      {
+        struct stat ordinary = {};
+        if (fstatat(pool, entry.c_str(), &ordinary, AT_SYMLINK_NOFOLLOW) || ordinary.st_dev != owner.st_dev ||
+            S_ISLNK(ordinary.st_mode)) return fail("unexpected mount or child outside administrative quota");
+        continue;
+      }
       const std::string name(entry.c_str());
       if (name.ends_with(".inplace") || name.ends_with(".inplace.journal"))
         return fail("receive waiting for in-place image retirement");
@@ -12768,8 +12844,23 @@ public:
       }
     } materializationPathCleanup {container};
     const uint64_t grant = storageBytesForMB(plan.filesystemMB());
-    ArtifactReceiveSlot stage(prodigyArtifactScratchBytes(grant, previous != nullptr));
-    if (!stage.prepare(store, receiveScratchPath, failure)) return false;
+    const uint64_t budget = prodigyArtifactScratchBytes(grant, previous != nullptr);
+    ProdigyBundleArtifactFD scratchOwner;
+    struct btrfs_ioctl_fs_info_args geometry = {};
+    uint64_t baseline = 0, charged = 0;
+    // An empty first-child tree has one metadata leaf. An anonymous file
+    // still held across interruption must not masquerade as free space.
+    if (!artifactPoolQuotas(pool, false, &scratchOwner, &baseline) ||
+        ioctl(scratchOwner, BTRFS_IOC_FS_INFO, &geometry) || !geometry.nodesize || baseline != geometry.nodesize)
+      return ProdigyStorageOwnership::fail(failure, "receive scratch quota is not at its empty baseline");
+    ArtifactReceiveSlot stage(prodigyArtifactBackingBytes(budget, baseline));
+    if (!stage.bytes) return ProdigyStorageOwnership::fail(failure, "no receive capacity after metadata");
+    if (!stage.prepare(scratchOwner, receiveScratchPath, failure)) return false;
+    auto funded = [&]() {
+      return !syncfs(scratchOwner) && artifactPoolQuotas(pool, false, nullptr, &charged) &&
+             charged >= baseline + stage.bytes && charged <= budget;
+    };
+    if (!funded()) return ProdigyStorageOwnership::fail(failure, "receive scratch charge outside funded allowance");
 
     // Replace shell pipeline with explicit posix_spawn commands:
     // 1) verify and skip Prodigy blob contract header
@@ -12990,14 +13081,16 @@ public:
             maxContainerArtifactEntries, [&](std::vector<char *>& args) {
               return runExternalCommand("receive_image_copy", "cp", args, nullptr, failure, store);
             }, failure)) return false;
-    if (!ProdigyBtrfs::enforceSimpleLimit(destination, grant, false) ||
+    if (!ProdigyBtrfs::enforceSimpleLimit(destination, grant, false) || !funded() ||
         !verifyStorageBacking(stage.backing, stage.bytes, failure, true))
       return ProdigyStorageOwnership::fail(failure, "image quota or staging backing verification failed after copy");
 #if PRODIGY_DEBUG
     observeArtifactReceiveSpace(source, destination, stage.backing, grant, compressedContainerPath);
 #endif
     source = -1;
-    if (!stage.release()) return ProdigyStorageOwnership::fail(failure, "receive device could not be retired");
+    if (!stage.release() || syncfs(scratchOwner) || !artifactPoolQuotas(pool, false, nullptr, &charged) ||
+        charged != baseline)
+      return ProdigyStorageOwnership::fail(failure, "receive scratch allocation was not fully retired");
     receivedSubvolumePath.assign(candidate);
 
     String pendingMarkerFailure = {};

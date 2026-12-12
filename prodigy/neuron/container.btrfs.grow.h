@@ -102,19 +102,24 @@ inline bool simpleQuotaLimitMatches(uint64_t flags, uint64_t maxReferenced, uint
 
 // Check the level-zero qgroup of this actual writable subvolume. A successful
 // limit command by itself proves neither quota mode nor the selected owner.
-inline bool enforceSimpleLimit(int fd, uint64_t bytes, bool apply)
+// Only the dedicated managed loop opts into its top-level tree. All
+// ordinary calls continue to require a real child subvolume.
+inline bool enforceSimpleLimit(int fd, uint64_t bytes, bool apply, uint64_t requiredTree = 0)
 {
   struct stat root = {};
   struct btrfs_ioctl_get_subvol_info_args info = {};
   uint64_t subvolumeFlags = 0;
   if (!bytes || fstat(fd, &root) != 0 || !S_ISDIR(root.st_mode) || root.st_ino != BTRFS_FIRST_FREE_OBJECTID ||
-      ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &info) < 0 || info.treeid < BTRFS_FIRST_FREE_OBJECTID ||
+      ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &info) < 0 ||
+      (requiredTree && info.treeid != requiredTree) ||
+      (info.treeid < BTRFS_FIRST_FREE_OBJECTID && requiredTree != BTRFS_FS_TREE_OBJECTID) ||
       ioctl(fd, BTRFS_IOC_SUBVOL_GETFLAGS, &subvolumeFlags) < 0 || (subvolumeFlags & BTRFS_SUBVOL_RDONLY) ||
       readQuotaMode(fd) != QuotaMode::simple)
     return false;
   auto matches = [&] {
     struct btrfs_qgroup_limit_item limit = {};
     return !readQuotaItem(fd, BTRFS_QGROUP_LIMIT_KEY, info.treeid, limit) &&
+           (!requiredTree || le64toh(limit.flags) == BTRFS_QGROUP_LIMIT_MAX_RFER) &&
            simpleQuotaLimitMatches(le64toh(limit.flags), le64toh(limit.max_rfer), bytes);
   };
   if (matches()) return true;

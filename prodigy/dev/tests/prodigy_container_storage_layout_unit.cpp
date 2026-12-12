@@ -220,6 +220,15 @@ static void receivedImageTests(TestSuite& suite)
                prodigyArtifactScratchBytes(grant, true) == 1984 * mib &&
                prodigyArtifactScratchBytes(1024 * mib, true) == 1024 * mib,
                "equal local predecessor shares the fixed workspace with its temporary replacement");
+  suite.expect(prodigyArtifactBackingBytes(room, 16384) == 2047 * mib &&
+               prodigyArtifactBackingBytes(prodigyArtifactScratchBytes(grant, true), 16384) == 1983 * mib &&
+               prodigyArtifactBackingBytes(prodigyArtifactScratchBytes(1024 * mib, true), 16384) == 1023 * mib,
+               "scratch includes measured top-level metadata and temporary image inside the single allowance");
+  suite.expect(prodigyArtifactBackingBytes(room, mib) == room - mib &&
+               prodigyArtifactBackingBytes(room, mib + 1) == room - 2 * mib &&
+               !prodigyArtifactBackingBytes(room, 0) && !prodigyArtifactBackingBytes(room, room) &&
+               !prodigyArtifactBackingBytes(room, UINT64_MAX) && !prodigyArtifactBackingBytes(UINT64_MAX, 1),
+               "scratch rounds charged overhead up and rejects unknown or overflowing limits");
   suite.expect(!prodigyArtifactReceiveFits(raw, room + grant - 1, 8192 * mib, grant, grant, true) &&
                !prodigyArtifactReceiveFits(raw, raw, 0, 0, grant, true) &&
                !prodigyArtifactReceiveFits(raw, raw, 8192 * mib, 0, 1025 * mib, true),
