@@ -65,6 +65,7 @@
 #include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
+#include <prodigy/neuron/container.receive.h>
 #include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/container.default.route.mtu.h>
 #include <prodigy/neuron/container.whitehole.addresses.h>
@@ -5015,9 +5016,30 @@ public:
         failureReport);
   }
 
+  // Construct legacy receive names only in compatibility fixtures.
   static bool debugCreateUniqueContainerReceiveScratch(String& receiveScratchPath, String *failureReport = nullptr)
   {
-    return createUniqueContainerReceiveScratch(receiveScratchPath, failureReport);
+    receiveScratchPath.clear();
+
+    const String scratchPattern = ContainerStoreRoot::appEntry(".receive.XXXXXX"_ctv);
+    std::string scratchTemplate(
+        reinterpret_cast<const char *>(scratchPattern.data()),
+        scratchPattern.size());
+
+    char *created = ::mkdtemp(scratchTemplate.data());
+    if (created == nullptr)
+    {
+      if (failureReport)
+      {
+        failureReport->snprintf<"failed to create unique container receive scratch errno={itoa}({})"_ctv>(
+            errno,
+            String(strerror(errno)));
+      }
+      return false;
+    }
+
+    receiveScratchPath.assign(created);
+    return true;
   }
 
   static String debugContainerExtractionLockPath(const String& artifactKey)
@@ -5470,73 +5492,6 @@ private:
     return closeContainerExecDescriptorRange(nextFD, std::numeric_limits<uint32_t>::max(), failureReport);
   }
 
-  static bool listDirectoryEntriesAt(int directoryFD, Vector<String>& entries, String *failureReport = nullptr)
-  {
-    entries.clear();
-    if (directoryFD < 0)
-    {
-      if (failureReport)
-      {
-        failureReport->assign("directory fd is invalid"_ctv);
-      }
-      return false;
-    }
-
-    int iteratorFD = dup(directoryFD);
-    if (iteratorFD < 0)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"failed to duplicate directory fd errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-      }
-      return false;
-    }
-
-    DIR *dir = fdopendir(iteratorFD);
-    if (dir == nullptr)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"fdopendir failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-      }
-      close(iteratorFD);
-      return false;
-    }
-
-    bool ok = true;
-    errno = 0;
-    while (struct dirent *entry = readdir(dir))
-    {
-      const char *name = entry->d_name;
-      if (name == nullptr || name[0] == '\0')
-      {
-        continue;
-      }
-
-      if ((name[0] == '.' && name[1] == '\0') || (name[0] == '.' && name[1] == '.' && name[2] == '\0'))
-      {
-        continue;
-      }
-
-      String entryName = {};
-      entryName.assign(name);
-      entries.push_back(entryName);
-      errno = 0;
-    }
-
-    if (errno != 0)
-    {
-      ok = false;
-      if (failureReport)
-      {
-        failureReport->snprintf<"readdir failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-      }
-    }
-
-    closedir(dir);
-    return ok;
-  }
-
   static bool setContainerArtifactSubvolumeWritable(const String& path, String *failureReport = nullptr)
   {
     String pathText = {};
@@ -5784,105 +5739,10 @@ private:
 
   constexpr static auto containerCreatePendingMarkerRelativePath = ".prodigy-private/create.pending"_ctv;
 
-  static bool writeToFileDescriptor(int fd, const String& payload, String *failureReport = nullptr)
-  {
-    if (fd < 0)
-    {
-      if (failureReport)
-      {
-        failureReport->assign("file descriptor is invalid"_ctv);
-      }
-      return false;
-    }
-
-    uint64_t written = 0;
-    while (written < payload.size())
-    {
-      ssize_t bytesWritten = write(fd, payload.data() + written, payload.size() - written);
-      if (bytesWritten < 0)
-      {
-        if (errno == EINTR)
-        {
-          continue;
-        }
-
-        if (failureReport)
-        {
-          failureReport->snprintf<"write failed errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-        }
-        return false;
-      }
-
-      written += uint64_t(bytesWritten);
-    }
-
-    return true;
-  }
-
-  static bool readProcessStartTime(pid_t pid, uint64_t& startTime)
-  {
-    startTime = 0;
-    if (pid <= 0)
-    {
-      return false;
-    }
-
-    String path = {};
-    path.snprintf<"/proc/{itoa}/stat"_ctv>(uint64_t(pid));
-    String contents = {};
-    Filesystem::openReadAtClose(-1, path, contents);
-    if (contents.size() == 0)
-    {
-      return false;
-    }
-
-    const char *terminal = contents.c_str() + contents.size();
-    const char *closing = std::strrchr(contents.c_str(), ')');
-    if (closing == nullptr || closing + 2 >= terminal || closing[1] != ' ' || closing[2] == 'Z')
-    {
-      return false;
-    }
-
-    // The suffix starts at field 3 (state); starttime is field 22.
-    const char *cursor = closing + 2;
-    for (uint32_t field = 3; field < 22; ++field)
-    {
-      while (cursor < terminal && *cursor != ' ') ++cursor;
-      while (cursor < terminal && *cursor == ' ') ++cursor;
-      if (cursor >= terminal)
-      {
-        return false;
-      }
-    }
-
-    errno = 0;
-    char *tail = nullptr;
-    unsigned long long parsed = std::strtoull(cursor, &tail, 10);
-    if (errno != 0 || tail == cursor || parsed == 0 ||
-        (tail < terminal && *tail != ' ' && *tail != '\n'))
-    {
-      return false;
-    }
-    startTime = uint64_t(parsed);
-    return true;
-  }
-
-  static String pendingCreatePayload(pid_t creatorPID, uint64_t creatorStartTime)
-  {
-    String payload = {};
-    payload.assignItoa(uint64_t(creatorPID));
-    payload.append(' ');
-    String startTimeText = {};
-    startTimeText.assignItoa(creatorStartTime);
-    payload.append(startTimeText);
-    payload.append("\n"_ctv);
-    return payload;
-  }
-
   static bool writeContainerCreatePendingMarker(const String& artifactRootPath, pid_t creatorPID, String *failureReport = nullptr)
   {
     uint64_t creatorStartTime = 0;
-    if (readProcessStartTime(creatorPID, creatorStartTime) == false)
+    if (ProdigyReceive::readProcessStartTime(creatorPID, creatorStartTime) == false)
     {
       if (failureReport)
       {
@@ -5937,8 +5797,8 @@ private:
       return false;
     }
 
-    String payload = pendingCreatePayload(creatorPID, creatorStartTime);
-    bool wrote = writeToFileDescriptor(markerFD, payload, failureReport);
+    String payload = ProdigyReceive::pendingCreatePayload(creatorPID, creatorStartTime);
+    bool wrote = ProdigyReceive::writeToFileDescriptor(markerFD, payload, failureReport);
     close(markerFD);
     close(privateFD);
     close(artifactRootFD);
@@ -6137,32 +5997,6 @@ private:
     return true;
   }
 
-  static bool isLivePendingCreateOwner(pid_t creatorPID, uint64_t creatorStartTime)
-  {
-    if (creatorPID <= 0)
-    {
-      return false;
-    }
-
-    if (creatorStartTime != 0)
-    {
-      uint64_t observedStartTime = 0;
-      if (readProcessStartTime(creatorPID, observedStartTime))
-      {
-        return observedStartTime == creatorStartTime;
-      }
-    }
-
-    if (kill(creatorPID, 0) == 0)
-    {
-      return true;
-    }
-
-    // Preserve the artifact on any indeterminate liveness result. ESRCH is the
-    // only proof that a legacy PID-only owner no longer exists.
-    return errno != ESRCH;
-  }
-
   static bool isAbandonedContainerCreateArtifact(
       const String& artifactRootPath, String *failureReport = nullptr, bool requireGeneration = false)
   {
@@ -6177,8 +6011,8 @@ private:
       return false;
     }
     return markerPresent && creatorPID > 0 &&
-           (!requireGeneration || (creatorStartTime && original == pendingCreatePayload(creatorPID, creatorStartTime))) &&
-           !isLivePendingCreateOwner(creatorPID, creatorStartTime);
+           (!requireGeneration || (creatorStartTime && original == ProdigyReceive::pendingCreatePayload(creatorPID, creatorStartTime))) &&
+           !ProdigyReceive::isLivePendingCreateOwner(creatorPID, creatorStartTime);
   }
 
   static bool isJanitorExcludedContainerArtifactName(const String& entryName)
@@ -7099,7 +6933,7 @@ private:
     }
 
     Vector<String> entries = {};
-    bool listed = listDirectoryEntriesAt(containersRootFD, entries, failureReport);
+    bool listed = ProdigyReceive::listDirectoryEntriesAt(containersRootFD, entries, failureReport);
     close(containersRootFD);
     if (listed == false)
     {
@@ -7137,7 +6971,7 @@ private:
       }
 
       if (markerPresent == false || creatorPID <= 0 ||
-          isLivePendingCreateOwner(creatorPID, creatorStartTime))
+          ProdigyReceive::isLivePendingCreateOwner(creatorPID, creatorStartTime))
       {
         continue;
       }
@@ -7170,31 +7004,6 @@ private:
     return ContainerStoreRoot::appEntry(name);
   }
 
-  static bool createUniqueContainerReceiveScratch(String& receiveScratchPath, String *failureReport = nullptr)
-  {
-    receiveScratchPath.clear();
-
-    const String scratchPattern = ContainerStoreRoot::appEntry(".receive.XXXXXX"_ctv);
-    std::string scratchTemplate(
-        reinterpret_cast<const char *>(scratchPattern.data()),
-        scratchPattern.size());
-
-    char *created = ::mkdtemp(scratchTemplate.data());
-    if (created == nullptr)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"failed to create unique container receive scratch errno={itoa}({})"_ctv>(
-            errno,
-            String(strerror(errno)));
-      }
-      return false;
-    }
-
-    receiveScratchPath.assign(created);
-    return true;
-  }
-
   static bool selectReceivedContainerArtifactFromScratch(
       const String& receiveScratchPath,
       String& receivedArtifactName,
@@ -7222,7 +7031,7 @@ private:
     }
 
     Vector<String> entries = {};
-    bool listed = listDirectoryEntriesAt(scratchFD, entries, failureReport);
+    bool listed = ProdigyReceive::listDirectoryEntriesAt(scratchFD, entries, failureReport);
     close(scratchFD);
     if (listed == false)
     {
@@ -8284,7 +8093,7 @@ private:
   static bool validateContainerArtifactShapeAt(int artifactRootFD, String *failureReport = nullptr)
   {
     Vector<String> topLevelEntries = {};
-    if (listDirectoryEntriesAt(artifactRootFD, topLevelEntries, failureReport) == false)
+    if (ProdigyReceive::listDirectoryEntriesAt(artifactRootFD, topLevelEntries, failureReport) == false)
     {
       return false;
     }
@@ -8371,7 +8180,7 @@ private:
     }
 
     Vector<String> privateEntries = {};
-    bool listedPrivateEntries = listDirectoryEntriesAt(privateFD, privateEntries, failureReport);
+    bool listedPrivateEntries = ProdigyReceive::listDirectoryEntriesAt(privateFD, privateEntries, failureReport);
     if (listedPrivateEntries == false)
     {
       close(privateFD);
@@ -9539,7 +9348,7 @@ public:
         parent.st_ino != BTRFS_FIRST_FREE_OBJECTID || ProdigyStorageOwnership::subvolumeID(root) != top)
       return false;
     Vector<String> entries;
-    if (fresh && (!listDirectoryEntriesAt(root, entries) || !entries.empty() ||
+    if (fresh && (!ProdigyReceive::listDirectoryEntriesAt(root, entries) || !entries.empty() ||
                   !ProdigyBtrfs::ensureSimpleQuotaMode(root))) return false;
     struct btrfs_qgroup_status_item epoch = {};
     if (!ProdigyBtrfs::enforceSimpleLimit(root, adminPoolBytes, fresh, top) ||
@@ -9549,7 +9358,7 @@ public:
     uint64_t staging = 0, downloads = 0, first = 0, second = 0;
     if (!artifactPoolChild(root, root, receivePoolName, child, receivePoolBytes, le64toh(epoch.enable_gen),
                            fresh, slot, staging, first) ||
-        !listDirectoryEntriesAt(slot, entries) || !entries.empty()) return false;
+        !ProdigyReceive::listDirectoryEntriesAt(slot, entries) || !entries.empty()) return false;
     if (fresh && mkdirat(root, "store", 0755)) return false;
     store = openat(root, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (!artifactPoolChild(root, store, ContainerStore::downloadChildName, child + 1, downloadPoolBytes,
@@ -9689,7 +9498,7 @@ public:
       // Earlier install commands created these two empty directories before
       // mounting. Never hide user data, links or other preexisting entries.
       Vector<String> entries;
-      if (!listDirectoryEntriesAt(files.root, entries)) return fail("could not inspect /containers");
+      if (!ProdigyReceive::listDirectoryEntriesAt(files.root, entries)) return fail("could not inspect /containers");
       for (auto& entry : entries)
       {
         if (!entry.equal("store"_ctv) && !entry.equal("storage"_ctv))
@@ -9699,7 +9508,7 @@ public:
         Vector<String> contents;
         const bool empty = child >= 0 && !statx(child, "", AT_EMPTY_PATH, STATX_MNT_ID, &sub) &&
             (sub.stx_mask & STATX_MNT_ID) && sub.stx_mnt_id == rootMount.stx_mnt_id &&
-            listDirectoryEntriesAt(child, contents) && contents.empty();
+            ProdigyReceive::listDirectoryEntriesAt(child, contents) && contents.empty();
         if (child >= 0) close(child);
         if (!empty) return fail("refusing to cover a nonempty container directory");
       }
@@ -10151,7 +9960,7 @@ public:
         RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
     if (fd < 0) return false;
     Vector<String> entries = {};
-    const bool listed = listDirectoryEntriesAt(fd, entries);
+    const bool listed = ProdigyReceive::listDirectoryEntriesAt(fd, entries);
     close(fd);
     if (!listed || entries.empty()) return false;
     for (const String& entry : entries)
@@ -12682,7 +12491,7 @@ public:
     // must begin at the start, including the pre-publication recheck.
     ProdigyBundleArtifactFD scan;
     scan = openat(pool, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (!listDirectoryEntriesAt(scan, entries, error)) return false;
+    if (!ProdigyReceive::listDirectoryEntriesAt(scan, entries, error)) return false;
     for (auto& entry : entries)
     {
       // verifiedArtifactPoolSample checked the only scratch subvolume,
@@ -12853,60 +12662,12 @@ public:
   }
 #endif
 
-  // The receive image has no name and rollback roots never live here.
-  static bool retireReceiveDirectory(const String& path, int store, bool allowCandidate = true)
-  {
-    ProdigyBundleArtifactFD scratch;
-    String directory;
-    directory.assign(path);
-    scratch = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    struct stat parent = {}, info = {};
-    if (scratch < 0 || fstat(store, &parent) || fstat(scratch, &info) || info.st_dev != parent.st_dev ||
-        info.st_uid || (info.st_mode & 0077)) return false;
-    struct btrfs_ioctl_vol_args args = {};
-    strcpy(args.name, "candidate");
-    if (!fstatat(scratch, args.name, &info, AT_SYMLINK_NOFOLLOW))
-    {
-      if (!allowCandidate || !S_ISDIR(info.st_mode) || info.st_ino != BTRFS_FIRST_FREE_OBJECTID ||
-          ioctl(scratch, BTRFS_IOC_SNAP_DESTROY, &args) || syncfs(scratch)) return false;
-    }
-    else if (errno != ENOENT) return false;
-    if (unlinkat(scratch, "workspace", AT_REMOVEDIR) && errno != ENOENT) return false;
-    if (!clearContainerCreatePendingMarker(path) ||
-        (unlinkat(scratch, ".prodigy-private", AT_REMOVEDIR) && errno != ENOENT)) return false;
-    return rmdir(directory.c_str()) == 0 && fsync(store) == 0;
-  }
-
-  // Before clearing the marker, prove that retirement cannot partially
-  // dismantle a foreign tree. The store lease spans inspection and removal.
-  static bool privateReceiveDirectory(int store, const char *entry, bool candidate)
-  {
-    struct stat parent = {};
-    if (fstat(store, &parent)) return false;
-    Vector<String> children;
-    auto inspect = [&](int root, const char *name, ProdigyBundleArtifactFD& fd) {
-      fd = ProdigyStorageOwnership::openEntry(root, name, true);
-      struct stat info = {};
-      return fd >= 0 && !fstat(fd, &info) && info.st_dev == parent.st_dev && !info.st_uid &&
-             (info.st_mode & 07777) == 0700 && listDirectoryEntriesAt(fd, children);
-    };
-    ProdigyBundleArtifactFD scratch, workspace, metadata;
-    if (!inspect(store, entry, scratch)) return false;
-    // Retirement removes workspace after candidate and before the marker.
-    const bool retiring = !candidate && children.size() == 1 && children[0] == ".prodigy-private"_ctv;
-    if (!retiring && (children.size() != (candidate ? 3u : 2u) ||
-                      !inspect(scratch, "workspace", workspace) || !children.empty())) return false;
-    struct stat marker = {};
-    return inspect(scratch, ".prodigy-private", metadata) && children.size() == 1 &&
-           !fstatat(metadata, "create.pending", &marker, AT_SYMLINK_NOFOLLOW) &&
-           S_ISREG(marker.st_mode) && !marker.st_uid && marker.st_nlink == 1 &&
-           marker.st_dev == parent.st_dev && (marker.st_mode & 07777) == 0600;
-  }
-
   static bool recoverReceiveDirectory(int store, String *failure)
   {
     Vector<String> entries;
-    if (!listDirectoryEntriesAt(store, entries, failure)) return false;
+    if (!ProdigyReceive::recover(store, failure, &entries)) return false;
+    // Older installations used an unbound mkdtemp suffix. Never extend
+    // durable ownership to those names or infer it from permissions.
     for (auto& entry : entries)
     {
       if (entry.size() != sizeof(".receive.XXXXXX") - 1 || memcmp(entry.data(), ".receive.", 9)) continue;
@@ -12922,14 +12683,15 @@ public:
         return ProdigyStorageOwnership::fail(failure, "cannot inspect private image transfer");
       // The pending marker is synced before candidate creation and outlives
       // publication. An interruption in either window leaves no candidate.
+      ProdigyReceive::Scratch scratch;
       if (strspn(entry.c_str() + 9, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6 ||
-          !privateReceiveDirectory(store, entry.c_str(), present) ||
+          !scratch.inspect(store, entry.c_str(), nullptr) || scratch.candidate != present ||
           !isAbandonedContainerCreateArtifact(path, nullptr, true))
       {
         if (!present) continue;
         return ProdigyStorageOwnership::fail(failure, "unresolved private image transfer still owns space");
       }
-      if (!retireReceiveDirectory(path, store, present))
+      if (!scratch.retire(store, entry.c_str()))
         return ProdigyStorageOwnership::fail(failure, "unresolved private image transfer still owns space");
     }
     return true;
@@ -12955,36 +12717,30 @@ public:
       return ProdigyStorageOwnership::fail(failure, "invalid in-place receive identity");
     if (syncfs(pool) || !artifactReceiveCapacity(pool, storageBytesForMB(container->plan.filesystemMB()),
                                                 previous, failure)) return false;
-    String directory;
-    if (!createUniqueContainerReceiveScratch(directory, failure)) return false;
-    String workspace, privatePath;
+    ProdigyReceive::Intent intent;
+    if (!ProdigyReceive::begin(store, intent, failure)) return false;
+    String directory = ContainerStoreRoot::appEntry(String(intent.name().c_str()));
+    String workspace;
     workspace.assign(directory);
     workspace.append("/workspace"_ctv);
-    privatePath.assign(directory);
-    privatePath.append("/.prodigy-private"_ctv);
 
     bool completed = false;
-    if (!mkdir(privatePath.c_str(), 0700) && !mkdir(workspace.c_str(), 0700) &&
-        writeContainerCreatePendingMarker(directory, getpid(), failure) && syncfs(store) == 0)
+    // No mount changes in the worker or daemon namespace. A joined
+    // operation owns a private copy, which the kernel discards on exit.
+    try
     {
-      // No mount changes in the worker or daemon namespace. A joined
-      // operation owns a private copy, which the kernel discards on exit.
-      try
-      {
-        completed = std::async(std::launch::async, [&] {
-          if (unshare(CLONE_NEWNS) || mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr))
-            return ProdigyStorageOwnership::fail(failure, "private receive mount namespace unavailable");
-          return materializeInReceiveSlot(container, compressedContainerPath, directory, workspace,
-                                          pool, store, failure, previous);
-        }).get();
-      }
-      catch (...)
-      {
-        ProdigyStorageOwnership::fail(failure, "private image transfer interrupted");
-      }
+      completed = std::async(std::launch::async, [&] {
+        if (unshare(CLONE_NEWNS) || mount(nullptr, "/", nullptr, MS_PRIVATE | MS_REC, nullptr))
+          return ProdigyStorageOwnership::fail(failure, "private receive mount namespace unavailable");
+        return materializeInReceiveSlot(container, compressedContainerPath, directory, workspace,
+                                        pool, store, failure, previous);
+      }).get();
     }
-    if (!retireReceiveDirectory(directory, store))
-      return ProdigyStorageOwnership::fail(failure, "could not retire private image transfer");
+    catch (...)
+    {
+      ProdigyStorageOwnership::fail(failure, "private image transfer interrupted");
+    }
+    if (!ProdigyReceive::finish(store, intent, failure)) return false;
     return completed;
   }
 
