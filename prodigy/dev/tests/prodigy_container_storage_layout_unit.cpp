@@ -147,7 +147,7 @@ struct BtrfsImageSwap {
   int pool;
   bool abortStart;
   uint64_t previous, candidate;
-  bool restoring = false, started = false, retired = false, acknowledged = false;
+  bool restoring = false, started = false, requested = false, acknowledged = false;
 
   static uint64_t image(int pool, const char *name, bool create)
   {
@@ -211,51 +211,26 @@ struct BtrfsImageSwap {
   }
   void retireArtifact()
   {
-    if (!started || !both(!restoring)) return;
-    struct btrfs_ioctl_vol_args args = {};
-    std::snprintf(args.name, sizeof(args.name), "%s", staged);
-    retired = ioctl(pool, BTRFS_IOC_SNAP_DESTROY, &args) == 0;
+    requested = started && both(!restoring);
   }
   void reportReceipt(ContainerInPlaceUpdateResult result, const String&)
   {
-    acknowledged = retired && result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
-                                                   : ContainerInPlaceUpdateResult::applied);
-  }
-
-  // The delete receipt precedes asynchronous cleaning. Wait only for the
-  // retired tree, then independently verify its absence, charge and DATA.
-  bool waitForRetiredTree(uint64_t removed) const
-  {
-#if defined(BTRFS_IOC_SUBVOL_SYNC_WAIT) && defined(BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE)
-    using Clock = std::chrono::steady_clock;
-    auto barrier = [&](const char *stage, unsigned long request, void *args) {
-      const auto start = Clock::now();
-      const int rc = ioctl(pool, request, args);
-      const int error = rc < 0 ? errno : 0;
-      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
-      std::fprintf(stderr, "swap-sync stage=%s removed=%llu rc=%d error=%d elapsed_ns=%lld\n",
-                   stage, (unsigned long long)removed, rc, error, (long long)elapsed.count());
-      // The cleaner may already have removed this ID. Only the subsequent
-      // physical checks can confirm that, never ENOENT alone.
-      return rc == 0 || (request == BTRFS_IOC_SUBVOL_SYNC_WAIT && rc == -1 && error == ENOENT);
-    };
-    struct btrfs_ioctl_subvol_wait wait = {};
-    wait.subvolid = removed;
-    wait.mode = BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE;
-    return barrier("before", BTRFS_IOC_SYNC, nullptr) &&
-           barrier("wait-one", BTRFS_IOC_SUBVOL_SYNC_WAIT, &wait) &&
-           barrier("after", BTRFS_IOC_SYNC, nullptr);
-#else
-    std::fprintf(stderr, "swap-sync unsupported headers removed=%llu\n", (unsigned long long)removed);
-    return false;
-#endif
+    acknowledged = requested && both(!restoring) &&
+                   result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
+                                         : ContainerInPlaceUpdateResult::applied);
   }
 
   bool released(uint64_t baseline) const
   {
     const uint64_t removed = abortStart ? candidate : previous;
-    if (!waitForRetiredTree(removed)) return false;
-    auto absent = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
+    const uint64_t expected = abortStart ? previous : candidate;
+    // A mismatched observation must leave both roots intact for a fresh match.
+    if (!acknowledged || ProdigyInPlaceRetirement::release(pool, removed, expected) ||
+        !both(!restoring) || !ProdigyInPlaceRetirement::release(pool, removed, removed))
+      return false;
+
+    // Observe release before any test-side sync or retry could mask a premature return.
+    auto count = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
       struct btrfs_ioctl_search_args search = {};
       search.key.tree_id = tree;
       search.key.min_objectid = search.key.max_objectid = object;
@@ -264,53 +239,27 @@ struct BtrfsImageSwap {
       search.key.max_offset = last;
       search.key.max_transid = UINT64_MAX;
       search.key.nr_items = 1;
-      return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) == 0 && !search.key.nr_items;
+      return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) ? -1 : int(search.key.nr_items);
     };
-    const uint64_t expected = abortStart ? previous : candidate;
-    uint64_t used = 0;
-    int rootGone = -1, quotaGone = -1, readError = -1;
+    struct stat status = {};
+    const bool stageGone = fstatat(pool, staged, &status, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+    const bool rootGone = count(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX) == 0;
+    const int quota = count(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed);
     struct btrfs_qgroup_info_item charge = {};
-    auto report = [&](const char *stage, int attempts, uint64_t observed, bool ok) {
-      const int saved = errno;
-      std::fprintf(stderr, "swap-release stage=%s attempts=%d ok=%d removed=%llu live=%llu expected=%llu "
-                   "used=%llu baseline=%llu last_errno=%d root_absent=%d quota_absent=%d "
-                   "read_error=%d rfer=%llu excl=%llu zero=%d\n",
-                   stage, attempts, ok, (unsigned long long)removed, (unsigned long long)observed,
-                   (unsigned long long)expected, (unsigned long long)used, (unsigned long long)baseline, saved,
-                   rootGone, quotaGone, readError, (unsigned long long)le64toh(charge.rfer),
-                   (unsigned long long)le64toh(charge.excl), !readError && !charge.rfer && !charge.excl);
-      // A skipped predicate (-1) isn't evidence of presence. After failure
-      // only, probe both trees separately from the last attempt.
-      if (!ok && quotaGone < 0)
-      {
-        const bool root = absent(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX);
-        const bool quota = absent(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed);
-        std::fprintf(stderr, "swap-post-failure root_absent=%d quota_absent=%d last_errno=%d\n", root, quota, errno);
-      }
-      errno = saved;
-      return ok;
-    };
-    // Subvolume deletion is asynchronous. A cleanly absent qgroup or a
-    // zero charge is acceptable. Never turn an ioctl error into a release.
-    for (int attempt = 0; attempt < 100; ++attempt)
-    {
-      used = 0;
-      charge = {};
-      rootGone = quotaGone = readError = -1;
-      if (syncfs(pool)) return report("syncfs", attempt + 1, 0, false);
-      if (!dataUsed(pool, used)) return report("data-used", attempt + 1, 0, false);
-      if (used == baseline &&
-          (rootGone = absent(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX)) &&
-          ((quotaGone = absent(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed)) ||
-           (!(readError = ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge)) &&
-            !charge.rfer && !charge.excl)))
-      {
-        const auto observed = image(pool, live, false);
-        return report("live", attempt + 1, observed, observed == expected);
-      }
-      usleep(50000);
-    }
-    return report("timeout", 100, 0, false);
+    const bool discharged = quota == 0 ||
+        (quota == 1 && !ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) &&
+         !charge.rfer && !charge.excl);
+    uint64_t used = 0;
+    const bool reclaimed = dataUsed(pool, used) && used == baseline;
+    const uint64_t observed = image(pool, live, false);
+    const bool ok = stageGone && rootGone && discharged && reclaimed && observed == expected;
+    const bool retry = ok && ProdigyInPlaceRetirement::release(pool, removed, 0) &&
+                       image(pool, live, false) == expected;
+    std::fprintf(stderr, "swap-release ok=%d retry=%d removed=%llu live=%llu expected=%llu "
+                 "used=%llu baseline=%llu stage_absent=%d root_absent=%d quota_absent=%d discharged=%d\n",
+                 ok, retry, (unsigned long long)removed, (unsigned long long)observed, (unsigned long long)expected,
+                 (unsigned long long)used, (unsigned long long)baseline, stageGone, rootGone, quota == 0, discharged);
+    return retry;
   }
 };
 
@@ -450,10 +399,10 @@ static bool imageSwapTests(int pool, TestSuite& suite)
     const bool passed = result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
                                               : ContainerInPlaceUpdateResult::applied) &&
                         swap.acknowledged && swap.released(baseline);
-    std::fprintf(stderr, "swap-result abort=%d actual=%u expected=%u started=%d restoring=%d retired=%d ack=%d "
+    std::fprintf(stderr, "swap-result abort=%d actual=%u expected=%u started=%d restoring=%d requested=%d ack=%d "
                  "used_overlap=%llu baseline=%llu ok=%d last_errno=%d\n", abortStart, unsigned(result),
                  unsigned(abortStart ? ContainerInPlaceUpdateResult::rolledBack : ContainerInPlaceUpdateResult::applied),
-                 swap.started, swap.restoring, swap.retired, swap.acknowledged, (unsigned long long)overlap,
+                 swap.started, swap.restoring, swap.requested, swap.acknowledged, (unsigned long long)overlap,
                  (unsigned long long)baseline, passed, errno);
     suite.expect(passed, abortStart ? "aborted swap restores the original tree and releases the failed candidate"
                                     : "applied swap retains the new tree and releases the predecessor");

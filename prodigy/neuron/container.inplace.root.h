@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/container.inplace.update.h>
+#include <prodigy/neuron/container.btrfs.grow.h>
 #include <prodigy/neuron/container.storage.ownership.h>
 
 #include <fcntl.h>
@@ -82,3 +83,57 @@ static inline bool prodigyPublishContainerInPlaceJournal(int parent, uint128_t u
   }
   return true;
 }
+
+// The owner verifies pool identity and matches the journal and names under
+// the store lock. A missing name on retry still requires physical proof.
+class ProdigyInPlaceRetirement {
+  friend class ContainerManager;
+#if defined(PRODIGY_STORAGE_OWNERSHIP_TESTING)
+  friend struct BtrfsImageSwap;
+#endif
+
+  // A successful delete schedules asynchronous cleaning. Neither disappearance
+  // of a pathname nor a missed wait on an already cleaned ID proves release.
+  static bool release(int pool, uint64_t removed, uint64_t observed)
+  {
+    if (removed < BTRFS_FIRST_FREE_OBJECTID || (observed && observed != removed)) return false;
+    if (observed)
+    {
+      struct btrfs_ioctl_vol_args_v2 args = {};
+      args.flags = BTRFS_SUBVOL_SPEC_BY_ID;
+      args.subvolid = removed;
+      if (ioctl(pool, BTRFS_IOC_SNAP_DESTROY_V2, &args)) return false;
+    }
+#if defined(BTRFS_IOC_SUBVOL_SYNC_WAIT) && defined(BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE)
+    struct btrfs_ioctl_subvol_wait wait = {};
+    wait.subvolid = removed;
+    wait.mode = BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE;
+    if (ioctl(pool, BTRFS_IOC_SYNC) ||
+        (ioctl(pool, BTRFS_IOC_SUBVOL_SYNC_WAIT, &wait) && errno != ENOENT) ||
+        ioctl(pool, BTRFS_IOC_SYNC) ||
+        ProdigyBtrfs::readQuotaMode(pool) != ProdigyBtrfs::QuotaMode::simple) return false;
+
+    auto count = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
+      struct btrfs_ioctl_search_args search = {};
+      search.key.tree_id = tree;
+      search.key.min_objectid = search.key.max_objectid = object;
+      search.key.min_type = search.key.max_type = type;
+      search.key.min_offset = first;
+      search.key.max_offset = last;
+      search.key.max_transid = UINT64_MAX;
+      search.key.nr_items = 1;
+      return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) ? -1 : int(search.key.nr_items);
+    };
+    if (count(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX) != 0) return false;
+    const int quota = count(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed);
+    if (quota != 1) return quota == 0;
+    struct btrfs_qgroup_info_item charge = {};
+    return !ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) &&
+           !charge.rfer && !charge.excl;
+#else
+    (void)pool;
+    (void)removed;
+    return false;
+#endif
+  }
+};
