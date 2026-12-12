@@ -13,15 +13,14 @@ struct ProdigyBtrfsGrowthTarget {
   uint64_t minimumBytes;
 };
 
-inline const char *prodigyGrowContainerBtrfsAt(int rootFD, std::span<const ProdigyBtrfsGrowthTarget> targets)
+inline const char *prodigyContainerBtrfsMembersAt(int rootFD, std::span<struct btrfs_ioctl_dev_info_args> members)
 {
   struct btrfs_ioctl_fs_info_args filesystem = {};
   // Neuron creates the loop filesystem and never replaces or adds member devices.
-  if (targets.empty() || ioctl(rootFD, BTRFS_IOC_FS_INFO, &filesystem) != 0 ||
-      filesystem.num_devices != targets.size() || filesystem.max_id != targets.size())
+  if (members.empty() || ioctl(rootFD, BTRFS_IOC_FS_INFO, &filesystem) != 0 ||
+      filesystem.num_devices != members.size() || filesystem.max_id != members.size())
     return "mounted Btrfs devices do not match the storage plan";
 
-  std::vector<struct btrfs_ioctl_dev_info_args> members(targets.size());
   for (size_t index = 0; index < members.size(); ++index)
   {
     members[index].devid = index + 1;
@@ -29,6 +28,13 @@ inline const char *prodigyGrowContainerBtrfsAt(int rootFD, std::span<const Prodi
       return "could not read all mounted Btrfs devices";
   }
 
+  return nullptr;
+}
+
+inline const char *prodigyGrowContainerBtrfsAt(int rootFD, std::span<const ProdigyBtrfsGrowthTarget> targets)
+{
+  std::vector<struct btrfs_ioctl_dev_info_args> members(targets.size());
+  if (const char *failure = prodigyContainerBtrfsMembersAt(rootFD, members)) return failure;
   std::vector<size_t> targetMembers;
   for (const auto& target : targets)
   {

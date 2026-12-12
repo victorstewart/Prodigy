@@ -5,6 +5,10 @@
 #include <services/debug.h>
 #include <linux/sched.h> /* Definition of struct clone_args */
 #include <linux/magic.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <linux/loop.h>
+#include <mntent.h>
 #include <sched.h> /* Definition of CLONE_* constants */
 #include <simdjson.h>
 #include <sys/syscall.h> /* Definition of SYS_* constants */
@@ -7294,14 +7298,72 @@ private:
     return true;
   }
 
-  static bool ensureSizedBackingFile(const String& path, uint64_t targetBytes, String *failureReport = nullptr)
+  // Never weaken outer checksumming or change CoW policy. A Btrfs file is
+  // eligible only if its owner already provisioned it as non-CoW.
+  static bool supportsStorageReservation(int fd)
+  {
+    struct statfs filesystem = {};
+    int flags = 0;
+    return fstatfs(fd, &filesystem) == 0 &&
+           (filesystem.f_type == EXT4_SUPER_MAGIC || filesystem.f_type == XFS_SUPER_MAGIC ||
+            (filesystem.f_type == BTRFS_SUPER_MAGIC && ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 &&
+             (flags & FS_NOCOW_FL)));
+  }
+
+  // st_blocks can include allocation beyond the grant and skip holes inside it.
+  // Walk precisely the promised prefix. Unwritten fallocate extents are reserved,
+  // but shared, encoded, delayed or otherwise uncertain extents are not.
+  static bool verifyStorageBacking(int fd, uint64_t targetBytes, String *failureReport)
+  {
+    auto fail = [&](const char *reason) {
+      if (failureReport) failureReport->assign(reason);
+      return false;
+    };
+    struct stat file = {};
+    if (!targetBytes || fstat(fd, &file) != 0 || !S_ISREG(file.st_mode) || file.st_nlink != 1 ||
+        file.st_size < 0 || uint64_t(file.st_size) < targetBytes)
+      return fail("storage backing is not a private file covering the grant");
+    if (!supportsStorageReservation(fd))
+      return fail("storage backing requires a supported non-CoW file");
+
+    constexpr unsigned batch = 64;
+    alignas(struct fiemap) unsigned char buffer[sizeof(struct fiemap) + batch * sizeof(struct fiemap_extent)] = {};
+    auto *map = reinterpret_cast<struct fiemap *>(buffer);
+    uint64_t covered = 0;
+    while (covered < targetBytes)
+    {
+      map->fm_start = covered;
+      map->fm_length = targetBytes - covered;
+      map->fm_flags = FIEMAP_FLAG_SYNC;
+      map->fm_extent_count = batch;
+      map->fm_mapped_extents = 0;
+      if (ioctl(fd, FS_IOC_FIEMAP, map) != 0 || !map->fm_mapped_extents || map->fm_mapped_extents > batch)
+        return fail("storage backing has a hole or unavailable extent map");
+      for (uint32_t index = 0; index < map->fm_mapped_extents && covered < targetBytes; ++index)
+      {
+        const auto& extent = map->fm_extents[index];
+        if ((extent.fe_flags & ~(FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_UNWRITTEN)) ||
+            !extent.fe_physical || extent.fe_logical > covered ||
+            extent.fe_length <= covered - extent.fe_logical ||
+            extent.fe_length > UINT64_MAX - extent.fe_logical)
+          return fail("storage backing has a hole or non-exclusive physical extents");
+        covered = extent.fe_logical + extent.fe_length;
+      }
+    }
+    return true;
+  }
+
+  // Fresh launch owns only files created with O_EXCL. A retained backend must
+  // already contain its entire old image: never synthesize missing data.
+  static bool ensureSizedBackingFile(const String& path, uint64_t targetBytes, String *failureReport = nullptr,
+                                     uint64_t retainedBytes = 0, bool exclusive = false)
   {
     size_t slash = size_t(path.rfindChar('/'));
+    String parent;
     if (slash != size_t(-1))
     {
-      String parent;
       parent.assign(path.data(), slash);
-      if (parent.size() > 0 && createDirectoryTree(parent) == false)
+      if (!retainedBytes && parent.size() > 0 && createDirectoryTree(parent) == false)
       {
         if (failureReport)
         {
@@ -7312,7 +7374,11 @@ private:
     }
 
     std::string nativePath(reinterpret_cast<const char *>(path.data()), path.size());
-    int fd = open(nativePath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    const int openFlags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int fd = open(nativePath.c_str(), openFlags | (retainedBytes ? 0 : O_CREAT | O_EXCL), 0600);
+    const bool created = !retainedBytes && fd >= 0;
+    if (!retainedBytes && !exclusive && fd < 0 && errno == EEXIST)
+      fd = open(nativePath.c_str(), openFlags);
     if (fd < 0)
     {
       if (failureReport)
@@ -7322,30 +7388,43 @@ private:
       return false;
     }
 
+    auto fail = [&](const char *reason) {
+      const int saved = errno;
+      if (failureReport && reason)
+        failureReport->snprintf<"{}: {}"_ctv>(String(reason), String(strerror(saved)));
+      close(fd);
+      if (created) (void)unlink(nativePath.c_str());
+      errno = saved;
+      return false;
+    };
     struct stat statbuf = {};
     if (fstat(fd, &statbuf) != 0)
+      return fail("could not identify storage backing");
+    if (!S_ISREG(statbuf.st_mode) || statbuf.st_nlink != 1 || statbuf.st_size < 0 ||
+        uint64_t(statbuf.st_size) < retainedBytes || !targetBytes || targetBytes > uint64_t(std::numeric_limits<off_t>::max()))
     {
-      if (failureReport)
-      {
-        failureReport->snprintf<"failed to stat backing file {}: {}"_ctv>(path, String(strerror(errno)));
-      }
-      close(fd);
-      return false;
+      errno = EINVAL;
+      return fail("invalid or truncated storage backing");
     }
-
-    if (uint64_t(statbuf.st_size) < targetBytes)
+    if (!supportsStorageReservation(fd))
     {
-      if (ftruncate(fd, off_t(targetBytes)) != 0)
-      {
-        if (failureReport)
-        {
-          failureReport->snprintf<"failed to grow backing file {}: {}"_ctv>(path, String(strerror(errno)));
-        }
-        close(fd);
-        return false;
-      }
+      errno = EOPNOTSUPP;
+      return fail("storage backing requires a supported non-CoW file");
     }
-
+    // Native allocation has no emulated sparse fallback. Include the whole
+    // prefix on reopen and growth to cover holes left by earlier releases.
+    if (::fallocate(fd, 0, 0, off_t(targetBytes)) != 0 || fsync(fd) != 0)
+      return fail("could not reserve storage backing");
+    if (!verifyStorageBacking(fd, targetBytes, failureReport)) return fail(nullptr);
+    if (created)
+    {
+      const int directory = open(parent.size() ? parent.c_str() : (slash == 0 ? "/" : "."),
+                                 O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (directory < 0) return fail("could not open storage backing parent");
+      const int synced = fsync(directory);
+      close(directory);
+      if (synced != 0) return fail("could not sync storage backing parent");
+    }
     close(fd);
     return true;
   }
@@ -9090,7 +9169,9 @@ public:
       }
 
       uint64_t availableBytes = 0;
-      if (statFilesystemAvailability(mountPath, availableBytes) == false || availableBytes == 0)
+      // Never drop a full member from the plan: a fully reserved existing
+      // backend may need no free blocks. Native allocation decides admission.
+      if (statFilesystemAvailability(mountPath, availableBytes) == false)
       {
         continue;
       }
@@ -9220,27 +9301,28 @@ public:
       {
         failureReport->snprintf<"failed to create storage root {}"_ctv>(container->storageRootPath);
       }
+      // No file or mount was claimed. Failed-create teardown must not operate
+      // on any of the candidate paths.
+      container->storageLoopDevices.clear();
+      container->storageRootPath.clear();
       return false;
+    }
+
+    // Claim all files exclusively before attaching any. On a partial fresh
+    // failure ordinary teardown owns only the prefix created by this attempt.
+    for (uint32_t index = 0; index < container->storageLoopDevices.size(); ++index)
+    {
+      const auto& device = container->storageLoopDevices[index];
+      const uint64_t bytes = storageBytesForMB(device.sizeMB);
+      if (!ensureSizedBackingFile(device.backingFilePath, bytes, failureReport, existingBackend ? bytes : 0, !existingBackend))
+      {
+        if (!existingBackend) container->storageLoopDevices.resize(index);
+        return false;
+      }
     }
 
     for (Container::StorageLoopDevice& device : container->storageLoopDevices)
     {
-      if (existingBackend == false)
-      {
-        if (ensureSizedBackingFile(device.backingFilePath, storageBytesForMB(device.sizeMB), failureReport) == false)
-        {
-          return false;
-        }
-      }
-      else if (Filesystem::fileExists(device.backingFilePath) == false)
-      {
-        if (failureReport)
-        {
-          failureReport->snprintf<"missing storage backing file {}"_ctv>(device.backingFilePath);
-        }
-        return false;
-      }
-
       if (attachLoopDevice(device.backingFilePath, device.loopDevicePath, failureReport) == false)
       {
         return false;
@@ -9252,6 +9334,7 @@ public:
       std::vector<char *> argv;
       argv.push_back((char *)"mkfs.btrfs");
       argv.push_back((char *)"-f");
+      argv.push_back((char *)"-K"); // discard would punch holes in the loop reservation
       argv.push_back((char *)"-d");
       argv.push_back((char *)((container->storageLoopDevices.size() > 1) ? "raid0" : "single"));
       argv.push_back((char *)"-m");
@@ -9278,7 +9361,7 @@ public:
       (void)runExternalCommand("btrfs_device_scan", "btrfs", argv, &ignored, nullptr);
     }
 
-    if (mount(container->storageLoopDevices[0].loopDevicePath.c_str(), container->storageRootPath.c_str(), "btrfs", MS_NOSUID | MS_NODEV, nullptr) != 0)
+    if (mount(container->storageLoopDevices[0].loopDevicePath.c_str(), container->storageRootPath.c_str(), "btrfs", MS_NOSUID | MS_NODEV, "nodiscard") != 0)
     {
       if (failureReport)
       {
@@ -9676,6 +9759,82 @@ public:
         livePayload.st_dev == rootIdentity.st_dev && livePayload.st_ino == rootIdentity.st_ino;
   }
 
+  // Also used when adopting a live process. Rebuild loop paths only from the
+  // mounted Btrfs members and their actual backing inodes, never path guesses.
+  static bool verifyMountedStorage(String& root, Vector<Container::StorageLoopDevice>& devices,
+                                   String *failureReport, const Vector<uint64_t> *grownSizes = nullptr)
+  {
+    auto fail = [&](const char *reason) {
+      if (failureReport) failureReport->assign(reason);
+      return false;
+    };
+    // Retained mounts may predate nodiscard. A single asynchronous discard
+    // could invalidate an otherwise successful extent check.
+    FILE *mounts = setmntent("/proc/self/mounts", "r");
+    if (!mounts) return fail("could not inspect container storage mount options");
+    struct mntent entry = {};
+    char buffer[8192];
+    unsigned matches = 0;
+    bool safe = true;
+    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer)))
+    {
+      if (strcmp(entry.mnt_dir, root.c_str()) != 0) continue;
+      ++matches;
+      safe = !strcmp(entry.mnt_type, "btrfs") && !hasmntopt(&entry, "discard") &&
+             !strstr(entry.mnt_opts, "discard=");
+    }
+    endmntent(mounts);
+    if (matches != 1 || !safe) return fail("container storage requires a single Btrfs mount without discard");
+
+    const int rootFD = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (rootFD < 0) return fail("could not open mounted container storage");
+    std::vector<struct btrfs_ioctl_dev_info_args> members(devices.size());
+    const char *error = prodigyContainerBtrfsMembersAt(rootFD, members);
+    close(rootFD);
+    if (error) return fail(error);
+    std::vector<bool> matched(devices.size());
+    for (const auto& member : members)
+    {
+      const char *path = reinterpret_cast<const char *>(member.path);
+      const int loopFD = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+      if (loopFD < 0) return fail("could not open mounted storage loop");
+      struct loop_info64 loop = {};
+      struct stat identity = {};
+      const bool attached = fstat(loopFD, &identity) == 0 && S_ISBLK(identity.st_mode) &&
+          ioctl(loopFD, LOOP_GET_STATUS64, &loop) == 0 && loop.lo_offset == 0 && loop.lo_sizelimit == 0 &&
+          !(loop.lo_flags & LO_FLAGS_READ_ONLY);
+      close(loopFD);
+      if (!attached) return fail("could not identify the complete mounted storage loop");
+
+      size_t index = 0;
+      for (; index < devices.size(); ++index)
+      {
+        struct stat backing = {};
+        if (!matched[index] && lstat(devices[index].backingFilePath.c_str(), &backing) == 0 &&
+            backing.st_dev == loop.lo_device && backing.st_ino == loop.lo_inode)
+          break;
+      }
+      if (index == devices.size()) return fail("mounted storage loop has no matching backing file");
+      auto& device = devices[index];
+      const uint64_t bytes = storageBytesForMB(grownSizes ? (*grownSizes)[index] : device.sizeMB);
+      struct stat known = {};
+      if (member.total_bytes < bytes || (!device.loopDevicePath.empty() &&
+          (stat(device.loopDevicePath.c_str(), &known) != 0 || known.st_rdev != identity.st_rdev)))
+        return fail("mounted storage loop identity or capacity differs from the grant");
+      const int fd = open(device.backingFilePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (fd < 0) return fail("could not inspect mounted storage backing");
+      struct stat backing = {};
+      const bool bound = fstat(fd, &backing) == 0 && backing.st_dev == loop.lo_device && backing.st_ino == loop.lo_inode;
+      const bool verified = bound && verifyStorageBacking(fd, bytes, failureReport);
+      close(fd);
+      if (!bound) return fail("mounted storage backing changed during inspection");
+      if (!verified) return false;
+      if (device.loopDevicePath.empty()) device.loopDevicePath.assign(path);
+      matched[index] = true;
+    }
+    return true;
+  }
+
   // A process-present state upload re-adopts the existing container rather
   // than creating its storage again.  Record only an already canonical,
   // complete backend so a later crash-backoff handoff has the same ownership
@@ -9747,6 +9906,9 @@ public:
           lstat(backingPath.c_str(), &backingIdentity) != 0 || S_ISREG(backingIdentity.st_mode) == false)
         return fail("observed container loop storage backing is unavailable");
     }
+    // A legacy process remains under normal lifecycle supervision on failure.
+    // Leave it unenforceable for upgrade admission instead of claiming backing.
+    if (!verifyMountedStorage(root, loopDevices, failureReport)) return false;
     container->storageRootPath = std::move(root);
     container->storagePayloadPath = std::move(payload);
     container->storageUsesLoopFilesystem = true;
@@ -9953,7 +10115,8 @@ public:
 
     // Ownership publication replaces /data with a new subvolume ID. Resolve
     // the quota against that published owner before an application can start.
-    return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport);
+    return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport) &&
+           verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport);
   }
 
   // A warm restart reuses the mounted backend, so it must prove the quota
@@ -9970,10 +10133,58 @@ public:
     {
       return false;
     }
-    return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport);
+    return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport) &&
+           verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport);
   }
 
-  static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr)
+  // Reserve a successor's physical storage before the current process loses
+  // service. Do not publish a larger grant or raise its quota until activation.
+  static bool reserveReplacementStorage(Container *owner, const ContainerPlan& successor, String *failureReport)
+  {
+    if (devTestClusterSelectsDirectStorage()) return true;
+    const uint32_t target = successor.config.storageMB;
+    if (!target && !owner->plan.config.storageMB) return true;
+    if (!target || !owner->storageUsesLoopFilesystem)
+    {
+      failureReport->assign("replacement cannot change storage backend or discard the current grant"_ctv);
+      return false;
+    }
+    if (owner->plan.uuid != successor.uuid)
+    {
+      // The successor will rediscover the renamed files in plan order.
+      String name;
+      name.assignItoa(successor.uuid);
+      String root;
+      prodigyContainerStorageRootPathForName(name, root);
+      struct stat rootIdentity = {};
+      if (lstat(root.c_str(), &rootIdentity) == 0 || errno != ENOENT)
+      {
+        failureReport->assign("replacement storage root already exists or is uncertain"_ctv);
+        return false;
+      }
+      Vector<ProdigyContainerStorageDevicePlan> devices;
+      if (!collectEligibleStorageDevicePlans(name, target, devices) || devices.size() != owner->storageLoopDevices.size())
+      {
+        failureReport->assign("replacement would change the mounted storage layout"_ctv);
+        return false;
+      }
+      for (size_t index = 0; index < devices.size(); ++index)
+      {
+        struct stat destination = {};
+        if (!owner->storageLoopDevices[index].mountPath.equals(devices[index].mountPath) ||
+            lstat(devices[index].backingFilePath.c_str(), &destination) == 0 || errno != ENOENT)
+        {
+          failureReport->assign("replacement requires the existing device layout and empty destinations"_ctv);
+          return false;
+        }
+      }
+    }
+    if (!verifyMountedStorage(owner->storageRootPath, owner->storageLoopDevices, failureReport)) return false;
+    return target <= owner->plan.config.storageMB || resizeContainerStorage(owner, target, failureReport, true);
+  }
+
+  static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr,
+                                     bool reserveOnly = false)
   {
     if (container == nullptr || targetStorageMB == 0)
     {
@@ -10019,9 +10230,12 @@ public:
       }
       const bool grown = growContainerStorageDevices(rootFD, container->storageLoopDevices, newSizes, failureReport);
       close(rootFD);
-      if (grown == false) return false;
+      if (!grown || !verifyMountedStorage(container->storageRootPath, container->storageLoopDevices,
+                                          failureReport, &newSizes))
+        return false;
     }
 
+    if (reserveOnly) return true;
     if (targetStorageMB != currentStorageMB &&
         applyLoopBackedStorageQuota(container, targetStorageMB, failureReport) == false)
       return false;
@@ -10039,24 +10253,24 @@ public:
       if (failureReport) failureReport->assign(reinterpret_cast<const uint8_t *>(detail), strlen(detail));
       return false;
     };
+    // Reserve every prefix before exposing any larger loop capacity. On
+    // failure, never truncate an image: extra allocated blocks remain usable
+    // on retry and the prior grant can still reopen its complete prefix.
+    for (uint32_t index = 0; index < devices.size(); ++index)
+    {
+      const auto& device = devices[index];
+      if (!ensureSizedBackingFile(device.backingFilePath, storageBytesForMB(newSizes[index]),
+                                  failureReport, storageBytesForMB(device.sizeMB)))
+        return false;
+    }
     std::vector<ProdigyBtrfsGrowthTarget> targets;
     targets.reserve(devices.size());
     for (uint32_t index = 0; index < devices.size(); ++index)
     {
-      Container::StorageLoopDevice& device = devices[index];
-      const uint64_t targetBytes = storageBytesForMB(newSizes[index]);
-      const uint64_t oldBytes = storageBytesForMB(device.sizeMB);
-      if (targetBytes > oldBytes)
-      {
-        const int backingFD = open(device.backingFilePath.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-        if (backingFD < 0) return fail("could not open the backing file for storage reservation");
-        const bool reserved = posix_fallocate(backingFD, off_t(oldBytes), off_t(targetBytes - oldBytes)) == 0 &&
-                              fdatasync(backingFD) == 0;
-        close(backingFD);
-        if (reserved == false) return fail("could not reserve growth on the backing filesystem");
-        if (refreshLoopDeviceCapacity(device.loopDevicePath, failureReport) == false) return false;
-      }
-      targets.push_back({device.loopDevicePath.c_str(), targetBytes});
+      auto& device = devices[index];
+      if (newSizes[index] > device.sizeMB && !refreshLoopDeviceCapacity(device.loopDevicePath, failureReport))
+        return false;
+      targets.push_back({device.loopDevicePath.c_str(), storageBytesForMB(newSizes[index])});
     }
     const char *failure = prodigyGrowContainerBtrfsAt(rootFD, targets);
     return failure == nullptr || fail(failure);
@@ -15148,6 +15362,11 @@ public:
             }
           }
         }
+        if (!reserveReplacementStorage(old, plan, &replacementFailure))
+        {
+          reportSpinContainerFailure(plan, replacementFailure);
+          co_return;
+        }
         old->deleteStorageOnCleanUp = false;
         if (crashBackoffPredecessor)
         {
@@ -15735,6 +15954,15 @@ public:
     {
       String ignored = {};
       (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      co_return;
+    }
+
+    if (!reserveReplacementStorage(container, plan, &failure))
+    {
+      String ignored = {};
+      (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      container->inPlaceUpdateInProgress = false;
+      receipt(ContainerInPlaceUpdateResult::refused, failure);
       co_return;
     }
 
