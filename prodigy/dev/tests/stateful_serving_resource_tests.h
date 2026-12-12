@@ -124,7 +124,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
       std::free(data);
     }
     bool has(const Machine& machine, const char *event, uint64_t operation, uint64_t revision,
-             bool indexed, int memory, int root, int persistent)
+             bool indexed, int memory, int root, int persistent, size_t offset = 0)
     {
       if (std::fflush(output) || !data) return false;
       char host[64], decision[96], pools[80];
@@ -133,7 +133,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
       std::snprintf(decision, sizeof(decision), " operation=%llu revision=%llu ",
                     (unsigned long long)operation, (unsigned long long)revision);
       std::snprintf(pools, sizeof(pools), " freeRootMB=%d freeDataMB=%d ", root, persistent);
-      std::string_view lines(data, size);
+      if (offset > size) return false;
+      std::string_view lines(data + offset, size - offset);
       while (!lines.empty())
       {
         auto end = lines.find('\n');
@@ -362,12 +363,41 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   advance();
   suite.expect(!brain.statefulTopologyRetirementStarted(id, operation),
                "relocation_failed_survivor_receipt_blocks_retirement");
+  // Rebuild both balances from the allocator at each journal boundary.
+  // Match only fresh observations, never a prior sample of the same revision.
+  const auto cutover = brain.masterAuthorityRuntimeState.generation;
+  auto retirement = [&](uint64_t generation, uint64_t durable, bool acked, bool released) {
+    const auto *active = brain.memberRelocation(id);
+    ProdigyContainerRetirementJournal journal = {};
+    if (!active || active->operationID != operation || active->revision != cutover ||
+        active->relocationSourceUUID != sourceUUID || active->replacementContainerUUID != replacement ||
+        brain.masterAuthorityEpoch != previous.masterAuthorityEpoch + 1 ||
+        brain.masterAuthorityRuntimeState.generation != generation ||
+        brain.durableMasterAuthorityRuntimeStateGeneration != durable ||
+        brain.masterAuthorityRuntimeStateDurable != (generation == durable) ||
+        !brain.decodeContainerRetirementJournal(brain.masterAuthorityRuntimeState, journal)) return false;
+    const auto *intent = prodigyFindContainerRetirementIntentInValidatedJournal(journal, sourceUUID);
+    if (generation == cutover)
+    {
+      if (intent) return false;
+    }
+    else if (!intent || intent->deploymentID != id || intent->topologyOperationID != operation ||
+             intent->machineUUID != machines[0].uuid || intent->killAcked != acked) return false;
+    if (brain.containers.contains(sourceUUID) == released || std::fflush(capture.output)) return false;
+    const auto offset = capture.size;
+    return brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) &&
+           capture.has(machines[0], "event=balance ", operation, cutover, false, released ? 640 : 128,
+                       released ? 8192 : 8128, released ? 57344 : 56320, offset) &&
+           capture.has(spare, "event=balance ", operation, cutover, true, 16'384 - 768, 0, 0, offset);
+  };
+  suite.expect(retirement(cutover, cutover, false, false), "relocation_survivor_failure_keeps_source_charged");
   sendResourceReply(2, 0x7a512002, 1, 768, 1024, true);
   advance();
   suite.expect(brain.statefulTopologyRetirementStarted(id, operation) &&
                    !brain.statefulTopologyRetirementSettled(id, operation) && brain.containers.contains(sourceUUID) &&
                    machines[0].memoryMB_available == 128 && chargedOnce(machines[0]) && chargedOnce(spare),
                "relocation_source_stays_charged_until_retirement_receipt");
+  suite.expect(retirement(cutover + 1, cutover, false, false), "relocation_intent_keeps_source_charged");
   brain.finishRuntimePersistence(true);
   machines[0].neuron.wBuffer.clear();
   (void)brain.reconcileContainerRetirements();
@@ -375,11 +405,25 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                    brain.containers.contains(sourceUUID), "relocation_dispatches_one_journaled_kill");
   suite.expect(!brain.noteContainerRetirementTerminal(sourceUUID, &machines[1].neuron),
                "relocation_wrong_machine_cannot_acknowledge_source");
+  suite.expect(!brain.noteContainerRetirementTerminal(replacement, &machines[0].neuron) &&
+                   retirement(cutover + 1, cutover + 1, false, false),
+               "relocation_foreign_receipts_cannot_release_source");
   if (!suite.require(brain.noteContainerRetirementTerminal(sourceUUID, &machines[0].neuron),
                      "relocation_source_machine_acknowledges_retirement")) return;
+  suite.expect(!brain.reconcileContainerRetirements() && !brain.statefulTopologyRetirementSettled(id, operation) &&
+                   retirement(cutover + 2, cutover + 1, true, false),
+               "relocation_pending_receipt_keeps_source_charged");
   brain.finishRuntimePersistence(true);
+  suite.expect(brain.statefulTopologyRetirementSettled(id, operation) &&
+                   retirement(cutover + 2, cutover + 2, true, false),
+               "relocation_durable_receipt_permits_reconciliation");
   (void)brain.reconcileContainerRetirements();
+  suite.expect(retirement(cutover + 3, cutover + 2, true, true),
+               "relocation_reconciliation_returns_exact_source_grant");
   brain.finishRuntimePersistence(true);
+  suite.expect(brain.noteContainerRetirementTerminal(sourceUUID, &machines[0].neuron) &&
+                   brain.reconcileContainerRetirements() && retirement(cutover + 3, cutover + 3, true, true),
+               "relocation_duplicate_receipt_cannot_refund_twice");
   advance();
   brain.finishRuntimePersistence(true);
   advance();
