@@ -76,12 +76,21 @@ run_machine()
    # machine execs Prodigy directly, so make the same directory here.
    install -d -m 0700 /var/lib/prodigy
    mount --bind "${machine_root}/root" /root
-   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
+   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 || "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
    then
       # The installer owns /containers. Never cover a pre-existing mount or
       # hide fixture contents under the machine's disposable state directory.
       local path entries state="${storage_root}/pool/state"
-      [[ "${machine_index}" == 1 && -d "$state" && ! -L "$state" ]]
+      if [[ "$PRODIGY_DEV_STORAGE_MANAGED_POOL" == replicated ]]
+      then
+         [[ "$machine_index" =~ ^[123]$ && "$brain_count" == 3 && "$storage_device_count" == 2 &&
+            "$storage_root" =~ ^/mnt/prodigy-vdc-[1-9][0-9]*/storage/$machine_index$ &&
+            "$machine_root" == "$workspace/machines/$machine_index" ]]
+         for path in "$storage_root"/{pool,1,2}; do mountpoint -q "$path"; done
+      else
+         [[ "$machine_index" == 1 ]]
+      fi
+      [[ -d "$state" && ! -L "$state" ]]
       for path in /containers /var/lib/prodigy
       do
          [[ -d "$path" && ! -L "$path" && "$(realpath -e "$path")" == "$path" ]]
@@ -160,7 +169,7 @@ run_machine()
       mountpoint -q "${PRODIGY_VDC_MACHINE_BPFFS}"
       [[ "$(findmnt -n -o FSTYPE -T "${PRODIGY_VDC_MACHINE_BPFFS}")" == "bpf" ]]
       mount --bind "${PRODIGY_VDC_MACHINE_BPFFS}" /sys/fs/bpf
-      if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
+      if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 || "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
       then
          # The private /var/lib/prodigy mount owns the state pair. Keep
          # ordinary database directories out of the managed image pool.
@@ -2867,18 +2876,31 @@ then
    exit 2
 fi
 
-# Only the isolated two-drive storage smoke opts into an installer-backed
-# pool. All ordinary test machines and spares retain the subvolume fixture.
+# Both installer fixtures require isolated namespaces. The replicated case
+# has its own fixed geometry and never adopts a retained datacenter.
 if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" != 0 ]]
 then
-   [[ "$PRODIGY_DEV_STORAGE_MANAGED_POOL" == 1 && "$adopted_mode" == 0 &&
-      "$machine_count" == 1 && "$brain_count" == 1 && "$spare_machine_count" == 0 &&
-      "$machine_storage_mb" == 8192 && "$storage_device_count" == 2 &&
-      ( "$storage_device_mb" == 1024 || "$storage_device_mb" == 64 ) &&
+   [[ "$adopted_mode" == 0 && "$spare_machine_count" == 0 && "$storage_device_count" == 2 &&
       "$fake_boundary" == 0 && "${PRODIGY_DEV_TEST_BOUNDARY:-}" == wizard-kvm-guest &&
       "$(stat -f -c %T /)" == overlayfs &&
       "$(readlink /proc/self/ns/mnt)" != "$(readlink /proc/1/ns/mnt)" &&
       "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ]] || exit 2
+   case "$PRODIGY_DEV_STORAGE_MANAGED_POOL" in
+      1)
+         [[ "$machine_count" == 1 && "$brain_count" == 1 && "$machine_storage_mb" == 8192 &&
+            ( "$storage_device_mb" == 1024 || "$storage_device_mb" == 64 ) ]] || exit 2
+         ;;
+      replicated)
+         marker=/run/prodigy-disposable-linux
+         [[ "$machine_count" == 3 && "$brain_count" == 3 && "$machine_storage_mb" == 12544 &&
+            "$storage_device_mb" == 5120 && "$(systemd-detect-virt --vm)" == kvm &&
+            -e /proc/self/ns/net && -e /proc/1/ns/net && -e /proc/self/ns/mnt && -e /proc/1/ns/mnt &&
+            ! /proc/self/ns/net -ef /proc/1/ns/net && ! /proc/self/ns/mnt -ef /proc/1/ns/mnt &&
+            -f "$marker" && ! -L "$marker" && "$(stat -c %u:%g:%a "$marker")" == 0:0:600 &&
+            "$(<"$marker")" == prodigy-disposable-linux-v1 ]] || exit 2
+         ;;
+      *) exit 2 ;;
+   esac
 fi
 initial_machine_count=$((machine_count - spare_machine_count))
 [[ "$initial_machine_count" -ge "$brain_count" ]]
@@ -2990,6 +3012,23 @@ child_names=()
 machine_pids=()
 machine_exit_held=()
 storage_mounts=()
+filesystem_size_bytes=$(( (machine_storage_mb * machine_count + 4096) * 1048576 ))
+if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
+then
+   # Check the whole guest budget under the workspace lock before arming
+   # cleanup. Leave another 16 GiB for CoW, filesystem metadata and logs.
+   [[ -d "$workspace" && "$(stat -f -c %T "$workspace")" == btrfs &&
+      ! -e "$filesystem_root" && ! -L "$filesystem_root" &&
+      ! -e "$filesystem_image" && ! -L "$filesystem_image" ]] || exit 2
+   if compgen -G "$workspace/machine*.storage*.ext4" >/dev/null; then exit 2; fi
+   image_bytes=$((filesystem_size_bytes + machine_count * ((40 << 30) + storage_device_count * storage_device_mb * 1048576)))
+   margin_bytes=$((16 << 30))
+   available_bytes=$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))
+   printf 'replicated storage available=%s images=%s margin=%s\n' "$available_bytes" "$image_bytes" "$margin_bytes"
+   [[ "$available_bytes" -ge $((image_bytes + margin_bytes)) ]] || exit 2
+   declare -A replicated_images=()
+   replicated_loops=()
+fi
 host_ipv4_forward=""
 host_ipv6_forward=""
 cleaned=0
@@ -3024,6 +3063,89 @@ valid_machine_bpffs()
    [[ "${path}" == "${machine_bpffs_root}/machine${index}" && -d "${path}" && ! -L "${path}" ]] || return 1
    mountpoint -q "${path}" || return 1
    [[ "$(findmnt -n -o FSTYPE -T "${path}")" == "bpf" ]]
+}
+
+# On the dedicated Btrfs guest workspace reserve each complete outer image.
+# Keep CoW and checksums. Neither formatting nor a loop mount may punch holes.
+replicated_image()
+{
+   local image="$1" bytes="$2" kind="$3" target="$4" minimum="$5" source available
+   [[ ! -e "$image" && ! -L "$image" ]]
+   (umask 077; set -C; : > "$image")
+   [[ -f "$image" && ! -L "$image" && "$(stat -c %u:%h:%a "$image")" == 0:1:600 ]]
+   replicated_images["$image"]="$(stat -c %d:%i "$image")"
+   fallocate -l "$bytes" "$image"
+   if [[ "$kind" == btrfs ]]
+   then
+      mkfs.btrfs -K -f "$image" >/dev/null
+   else
+      mkfs.ext4 -q -F -E nodiscard "$image"
+   fi
+   python3 - "$image" "$bytes" "${replicated_images[$image]}" <<'PY'
+import fcntl, os, stat, struct, sys
+path, length, identity = sys.argv[1:]
+size = int(length)
+with open(path, 'rb', buffering=0) as image:
+    info = os.fstat(image.fileno())
+    if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o7777 != 0o600 or
+            info.st_uid or info.st_nlink != 1 or info.st_size != size or
+            f'{info.st_dev}:{info.st_ino}' != identity or not os.path.samestat(info, os.lstat(path))):
+        sys.exit('replicated image identity changed')
+    flags, = struct.unpack('=I', fcntl.ioctl(image, 0x80086601, bytes(8))[:4])  # FS_IOC_GETFLAGS
+    if flags & 0x00800000:  # FS_NOCOW_FL
+        sys.exit('replicated image inherited disabled CoW')
+    os.fsync(image.fileno())
+    end = 0
+    while end < size:
+        # FIEMAP_FLAG_SYNC, accept only LAST and UNWRITTEN extents.
+        block = bytearray(32 + 64 * 56)
+        struct.pack_into('=QQIIII', block, 0, end, size - end, 1, 0, 64, 0)
+        fcntl.ioctl(image, 0xc020660b, block)
+        count, = struct.unpack_from('=I', block, 20)
+        if not 0 < count <= 64:
+            sys.exit('replicated image incomplete extent map')
+        for index in range(count):
+            start, physical, span, flags = struct.unpack_from('=QQQ16xI', block, 32 + index * 56)
+            if start != end or not physical or not span or flags & ~0x801:
+                sys.exit('replicated image has a hole or ambiguous backing')
+            end += span
+    print(f'replicated image={path} identity={identity} verified_bytes={size}')
+PY
+   mount -o loop,nodev,nosuid,nodiscard "$image" "$target"
+   if [[ "$kind" == ext4 ]]; then storage_mounts+=("$target"); fi
+   source="$(findmnt -n -o SOURCE -M "$target")"
+   [[ "$source" =~ ^/dev/loop[0-9]+$ && "$(findmnt -n -o FSTYPE -M "$target")" == "$kind" ]]
+   [[ " ${replicated_loops[*]} " != *" ${source##*/} "* ]]
+   replicated_loops+=("${source##*/}")
+   [[ "$(<"/sys/block/${source##*/}/loop/autoclear")" == 1 ]]
+   available=$(( $(stat -f -c %a "$target") * $(stat -f -c %S "$target") ))
+   printf 'replicated mount=%s source=%s available=%s minimum=%s\n' "$target" "$source" "$available" "$minimum"
+   [[ "$available" -ge "$minimum" ]]
+}
+
+retire_replicated_images()
+{
+   local name image active
+   rmdir -- "$filesystem_root" || return 1
+   # Nested data mappings can retain their parents after unmount. Observe
+   # automatic release only. Never detach a potentially reassigned device.
+   for _ in $(seq 1 50)
+   do
+      active=0
+      for name in "${replicated_loops[@]}"
+      do
+         if [[ -e "/sys/block/$name/loop/backing_file" ]]; then active=1; break; fi
+      done
+      if [[ "$active" == 0 ]]; then break; fi
+      sleep 0.1
+   done
+   [[ -d /sys/block && "$active" == 0 ]] || return 1
+   for image in "${!replicated_images[@]}"
+   do
+      [[ -f "$image" && ! -L "$image" &&
+         "$(stat -c %d:%i:%h "$image")" == "${replicated_images[$image]}:1" ]] || return 1
+   done
+   if (( ${#replicated_images[@]} )); then rm -- "${!replicated_images[@]}" || return 1; fi
 }
 
 vdc_owned_resources_absent()
@@ -3158,8 +3280,13 @@ cleanup()
       mountpoint -q "${machine_bpffs}" && umount "${machine_bpffs}" >/dev/null 2>&1 || true
    done
    mountpoint -q "${filesystem_root}" && umount "${filesystem_root}" >/dev/null 2>&1 || true
-   rm -rf "${filesystem_root}" >/dev/null 2>&1 || true
-   rm -f "${filesystem_image}" "${workspace}"/machine*.storage*.ext4 >/dev/null 2>&1 || true
+   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
+   then
+      retire_replicated_images || status=1
+   else
+      rm -rf "${filesystem_root}" >/dev/null 2>&1 || true
+      rm -f "${filesystem_image}" "${workspace}"/machine*.storage*.ext4 >/dev/null 2>&1 || true
+   fi
 
    [[ -z "${cgroup_control}" || ! -w "${cgroup_control}/cgroup.procs" ]] || printf '%s\n' "${pid}" > "${cgroup_control}/cgroup.procs" 2>/dev/null || true
    if [[ -n "${cgroup_root}" ]]; then
@@ -3218,12 +3345,16 @@ if [[ "$spare_machine_count" == 1 ]]; then
    done
    [[ -r "$workspace/spare-bootstrap/ready" ]]
 fi
-filesystem_size_bytes=$(( (machine_storage_mb * machine_count + 4096) * 1048576 ))
 machine_memory_bytes=$(( machine_memory_mb * 1048576 ))
 machine_storage_bytes=$(( machine_storage_mb * 1048576 ))
-truncate -s "${filesystem_size_bytes}" "${filesystem_image}"
-mkfs.btrfs -f "${filesystem_image}" >/dev/null
-mount -o loop "${filesystem_image}" "${filesystem_root}"
+if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
+then
+   replicated_image "$filesystem_image" "$filesystem_size_bytes" btrfs "$filesystem_root" 0
+else
+   truncate -s "${filesystem_size_bytes}" "${filesystem_image}"
+   mkfs.btrfs -f "${filesystem_image}" >/dev/null
+   mount -o loop "${filesystem_image}" "${filesystem_root}"
+fi
 mkdir -p "${filesystem_root}/machines" "${machine_bpffs_root}"
 btrfs quota enable -s "${filesystem_root}"
 rm -f "${workspace}/virtual-datacenter.os-update"
@@ -3251,21 +3382,26 @@ do
    valid_machine_bpffs "${index}"
    storage_root="${filesystem_root}/storage/${index}"
    mkdir -p "${storage_root}"
-   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
+   if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 || "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
    then
       # Use the ordinary storage mount list and image cleanup. Keep the
       # machine root separate from the two advertised application devices.
-      pool_image="${workspace}/machine1.storage-pool.ext4"
+      pool_image="${workspace}/machine${index}.storage-pool.ext4"
       pool_root="${storage_root}/pool"
       mkdir -m 0700 "$pool_root"
       [[ ! -e "$pool_image" && ! -L "$pool_image" ]]
       [[ "$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))" -gt $((40 << 30)) ]]
-      (umask 077; set -C; : > "$pool_image")
-      [[ ! -L "$pool_image" && "$(stat -c %u:%h:%a "$pool_image")" == 0:1:600 ]]
-      truncate -s $((40 << 30)) "$pool_image"
-      mkfs.ext4 -q -F "$pool_image"
-      mount -o loop,nodev,nosuid "$pool_image" "$pool_root"
-      storage_mounts+=("$pool_root")
+      if [[ "$PRODIGY_DEV_STORAGE_MANAGED_POOL" == replicated ]]
+      then
+         replicated_image "$pool_image" "$((40 << 30))" ext4 "$pool_root" "$((32 << 30))"
+      else
+         (umask 077; set -C; : > "$pool_image")
+         [[ ! -L "$pool_image" && "$(stat -c %u:%h:%a "$pool_image")" == 0:1:600 ]]
+         truncate -s $((40 << 30)) "$pool_image"
+         mkfs.ext4 -q -F "$pool_image"
+         mount -o loop,nodev,nosuid "$pool_image" "$pool_root"
+         storage_mounts+=("$pool_root")
+      fi
       mkdir -m 0700 "$pool_root/state"
    fi
    for device in $(seq 1 "${storage_device_count}")
@@ -3273,10 +3409,17 @@ do
       storage_mount="${storage_root}/${device}"
       storage_image="${workspace}/machine${index}.storage${device}.ext4"
       mkdir "${storage_mount}"
-      truncate -s "$((storage_device_mb * 1048576))" "${storage_image}"
-      mkfs.ext4 -F "${storage_image}" >/dev/null
-      mount -o loop "${storage_image}" "${storage_mount}"
-      storage_mounts+=("${storage_mount}")
+      if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
+      then
+         # An 8 GiB DB splits evenly. The 128 MiB probe uses mount 1.
+         replicated_image "$storage_image" "$((storage_device_mb << 20))" ext4 "$storage_mount" \
+            "$(((4096 + (device == 1 ? 128 : 0)) << 20))"
+      else
+         truncate -s "$((storage_device_mb * 1048576))" "${storage_image}"
+         mkfs.ext4 -F "${storage_image}" >/dev/null
+         mount -o loop "${storage_image}" "${storage_mount}"
+         storage_mounts+=("${storage_mount}")
+      fi
    done
    printf '%s %s\n' "$((machine_logical_cores * 100000))" 100000 > "${cgroup_root}/machine${index}/cpu.max"
    printf '%s\n' "${machine_memory_bytes}" > "${cgroup_root}/machine${index}/memory.max"
@@ -3298,6 +3441,11 @@ do
       fi
    fi
 done
+if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
+then
+   [[ "${#replicated_images[@]}" == 10 && "${#replicated_loops[@]}" == 10 &&
+      "$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))" -ge "$margin_bytes" ]]
+fi
 printf '%s\n' "${pid}" > "${cgroup_root}/provider/cgroup.procs"
 
 ip netns add "${parent_ns}"

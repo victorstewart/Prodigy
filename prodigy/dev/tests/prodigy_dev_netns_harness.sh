@@ -355,6 +355,13 @@ then
       fail "existing cluster attach only supports normal one-shot harness trials"
    attach_existing_cluster=1
 fi
+if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
+then
+   [[ "$attach_existing_cluster" == 0 && "$two_cluster_coexistence" == 0 && -z "$runtime_qualification" &&
+      "$machines" == 3 && "$brains" == 3 && "$test_machine_storage_mb" == 12544 &&
+      "$enable_fake_ipv4_boundary" == 0 && "${PRODIGY_DEV_TEST_BOUNDARY:-}" == wizard-kvm-guest ]] ||
+      fail "replicated storage requires a fresh private 3/3 KVM cluster with 12544 MiB per machine"
+fi
 if [[ -n "${update_fault_receipt}" ]]
 then
    fail "receipt-gated update faults require the typed per-member rollout receipt report; descriptive clusterReport updateStage is not a receipt"
@@ -693,6 +700,7 @@ create_request="$(jq -nc \
    --argjson cores "${test_machine_logical_cores}" \
    --argjson memory "${test_machine_memory_mb}" \
    --argjson storage "${test_machine_storage_mb}" \
+   --arg managedPool "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" \
    --argjson mtu "${inter_container_mtu}" \
    --arg osID "${test_os_release_id}" \
    --arg osVersionID "${test_os_release_version_id}" \
@@ -717,7 +725,8 @@ create_request="$(jq -nc \
          brainBootstrapFamily:$family,
          enableFakeIpv4Boundary:($fake == "1"),
          interContainerMTU:$mtu
-      } + (if $osID == "" then {} else {osUpdate:{osID:$osID,osVersionID:$osVersionID,cadenceMs:$osCadence,commandRebootDeadlineMs:$osDeadline}} end)),
+      } + (if $managedPool == "replicated" then {storageDeviceCount:2,storageDeviceMB:5120} else {} end)
+        + (if $osID == "" then {} else {osUpdate:{osID:$osID,osVersionID:$osVersionID,cadenceMs:$osCadence,commandRebootDeadlineMs:$osDeadline}} end)),
       osUpdatePolicies:$policies,
       osUpdatesEnabled:($enabled == "1"),
       maxOSDrains:$drains,
