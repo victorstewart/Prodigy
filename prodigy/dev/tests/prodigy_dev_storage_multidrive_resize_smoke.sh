@@ -315,31 +315,39 @@ BASH_FOLLOWER_BPF_DIAGNOSTICS
       fi
    fi
 
-   if [[ "$managed_pool" == 1 && -s "$tmpdir/pool-loops" ]]
+   if [[ "$managed_pool" == 1 && ( "$status" == 0 || -s "$tmpdir/pool-loops" ) ]]
    then
-      # Autoclear may lag namespace teardown. Only observe the two devices
-      # matched by backing inode below. Never detach a possibly reused loop.
-      local retired=0 outer inner
-      read -r outer inner < "$tmpdir/pool-loops"
-      if [[ "$outer" =~ ^loop[0-9]+$ && "$inner" =~ ^loop[0-9]+$ && -d /sys/block ]]
+      # Autoclear may lag namespace teardown. Observe only the verified loop
+      # names, including both data members and their ext4 parents on success.
+      # Never detach a possibly reused loop.
+      local retired=0 name active count=2
+      local -a loops
+      if [[ "$test_mode" == mount-only ]]; then count=6; fi
+      if read -ra loops < "$tmpdir/pool-loops" && [[ "${#loops[@]}" == "$count" && -d /sys/block ]]
       then
          for _ in $(seq 1 50)
          do
-            if [[ ! -e "/sys/block/$outer/loop/backing_file" && ! -e "/sys/block/$inner/loop/backing_file" ]]
-            then
-               retired=1
-               break
-            fi
+            active=0
+            for name in "${loops[@]}"
+            do
+               if [[ ! "$name" =~ ^loop[0-9]+$ || -e "/sys/block/$name/loop/backing_file" ]]
+               then
+                  active=1
+                  break
+               fi
+            done
+            if [[ "$active" == 0 ]]; then retired=1; break; fi
             sleep 0.1
          done
       fi
       if [[ "$retired" != 1 || -e "$workspace_root/machine1.storage-pool.ext4" ]]
       then
-         echo "FAIL: managed pool devices or media remain after Mothership teardown" >&2
+         echo "FAIL: managed storage retirement incomplete after Mothership teardown" >&2
          status=1
          keep_tmp=1
       else
          echo "STORAGE_POOL_RETIRED loops=2 media=1"
+         if [[ "$count" == 6 ]]; then echo "STORAGE_DATA_RETIRED loops=4"; fi
       fi
    fi
 
@@ -865,6 +873,48 @@ for pid in children:
     except (FileNotFoundError, ProcessLookupError):
         pass
 
+# Query the mounted payload itself. Match both members by backing device
+# and inode, independent of Btrfs member order.
+def check_data_loops(storage, files, record):
+    fd = os.open(storage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = fcntl.ioctl(fd, 0x8400941f, bytes(1024))  # BTRFS_IOC_FS_INFO
+        assert struct.unpack_from('=QQ', info) == (2, 2), 'unexpected storage member count'
+        loops = record.read_text().split()
+        assert len(loops) == 2
+        persistent = []
+        for member in (1, 2):
+            data = bytearray(4096)
+            struct.pack_into('=Q', data, 0, member)
+            fcntl.ioctl(fd, 0xd000941e, data)  # BTRFS_IOC_DEV_INFO
+            assert struct.unpack_from('=Q', data, 32)[0] == 128 << 20
+            source = bytes(data[-1024:]).split(b'\0', 1)[0].decode()
+            assert re.fullmatch('/dev/loop[0-9]+', source)
+            loop = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                node = os.fstat(loop)
+                assert stat.S_ISBLK(node.st_mode)
+                status = fcntl.ioctl(loop, 0x4c05, bytes(232))  # LOOP_GET_STATUS64
+                dev, ino, _, offset, limit, number, _, _, flags = struct.unpack_from('=5Q4I', status)
+                assert source == f'/dev/loop{number}' and node.st_rdev == os.makedev(7, number)
+                assert (dev, ino) in files and offset == limit == 0
+                files.remove((dev, ino))
+                assert os.major(dev) == 7
+                assert struct.unpack('=Q', fcntl.ioctl(loop, 0x80081272, bytes(8)))[0] == 128 << 20
+                loops.extend((f'loop{number}', f'loop{os.minor(dev)}'))
+                print(f'STORAGE_DATA_LOOP member={member} loop={number} parent={os.minor(dev)} '
+                      f'inode={ino} autoclear={int(bool(flags & 4))}', file=sys.stderr)
+                if not flags & 4:
+                    persistent.append(source)
+            finally:
+                os.close(loop)
+        assert not files and len(set(loops)) == 6
+        assert all((pathlib.Path('/sys/block') / name / 'loop/backing_file').exists() for name in loops)
+        record.write_text(' '.join(loops) + '\n')
+        assert not persistent, f'storage loops lack LO_FLAGS_AUTOCLEAR: {persistent}'
+    finally:
+        os.close(fd)
+
 # Query the mounted Btrfs quota tree directly. A machine's own level-zero
 # qgroup does not imply a limit on the nested writable artifact subvolume.
 def check_quota(path, owner, size, parent_inode=None):
@@ -1052,12 +1102,17 @@ if sys.argv[4] == 'mount-only' and int(sys.argv[3]) == 2:
         assert check_quota(machine, 'machine', 8192 << 20) != artifact_id
     check_quota(expected, 'storage', 256 << 20)
     reserved = 0
+    files = set()
     for device in (1, 2):
         root = brain / 'root/mnt/prodigy-storage' / str(device)
         backing = root / '.prodigy/container-storage' / (uuid[1] + '.btrfs.loop')
-        assert not backing.is_symlink() and backing.stat().st_dev == root.stat().st_dev
+        info = backing.lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_dev == root.stat().st_dev
         reserved += reserved_bytes(backing, 128 << 20)
+        files.add((info.st_dev, info.st_ino))
     assert reserved == 256 << 20
+    if managed:
+        check_data_loops(observed, files, baseline.with_name('pool-loops'))
     print(f'STORAGE_BACKED devices=2 reserved_bytes={reserved} rootfs_mb=64', file=sys.stderr)
 print(json.dumps({'passed': True, 'pid': int(process.name), 'containerUUID': uuid[1],
                   'storageDeviceCount': int(sys.argv[3]),
