@@ -1335,6 +1335,9 @@ public:
     String backingFilePath;
     String loopDevicePath;
     uint64_t sizeMB = 0;
+    dev_t loopDevice = 0, backingDevice = 0;
+    ino_t backingInode = 0;
+    bool legacyLoop = false;
   };
 
   enum class ResourceDeltaMode : uint8_t {
@@ -7358,7 +7361,8 @@ private:
   // Fresh launch owns only files created with O_EXCL. A retained backend must
   // already contain its entire old image: never synthesize missing data.
   static bool ensureSizedBackingFile(const String& path, uint64_t targetBytes, String *failureReport = nullptr,
-                                     uint64_t retainedBytes = 0, bool exclusive = false)
+                                     uint64_t retainedBytes = 0, bool exclusive = false,
+                                     ProdigyBundleArtifactFD *verified = nullptr)
   {
     size_t slash = size_t(path.rfindChar('/'));
     String parent;
@@ -7427,30 +7431,45 @@ private:
       close(directory);
       if (synced != 0) return fail("could not sync storage backing parent");
     }
-    close(fd);
+    if (verified) *verified = fd;
+    else close(fd);
     return true;
   }
 
-  static bool attachLoopDevice(const String& backingFilePath, String& loopDevicePath, String *failureReport = nullptr)
+  // The free number is a hint. Only successful atomic configuration claims
+  // a device, with last-close release already armed even if Neuron exits.
+  static bool configureStorageLoop(int backing, String& device, ProdigyBundleArtifactFD& loop,
+                                   String *failure, const String *backingPath = nullptr)
   {
-    String backingFileCString = backingFilePath;
-    backingFileCString.addNullTerminator();
-    std::vector<char *> argv;
-    argv.push_back((char *)"losetup");
-    argv.push_back((char *)"--find");
-    argv.push_back((char *)"--show");
-    argv.push_back(reinterpret_cast<char *>(backingFileCString.data()));
-    argv.push_back(nullptr);
-
-    String output;
-    if (runExternalCommand("losetup_attach", "losetup", argv, &output, failureReport) == false)
-    {
+    auto fail = [&](const char *receiveError) {
+      if (!backingPath) return ProdigyStorageOwnership::fail(failure, receiveError);
+      if (failure) failure->snprintf<"failed to attach storage backing {}: {}"_ctv>(*backingPath, String(strerror(errno)));
       return false;
+    };
+    ProdigyBundleArtifactFD control;
+    control = open("/dev/loop-control", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (control < 0) return fail("no temporary receive loop is available");
+    struct loop_config config = {};
+    config.fd = backing;
+    config.info.lo_flags = LO_FLAGS_AUTOCLEAR;
+    for (unsigned attempt = 0; attempt < 16; ++attempt)
+    {
+      const int index = ioctl(control, LOOP_CTL_GET_FREE);
+      if (index < 0) return fail("no temporary receive loop is available");
+      device.snprintf<"/dev/loop{itoa}"_ctv>(unsigned(index));
+      loop = open(device.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+      if (loop < 0) return fail("could not bind private receive device");
+      if (!ioctl(loop, LOOP_CONFIGURE, &config)) return true;
+      if (errno != EBUSY) return fail("could not bind private receive device");
+      loop = -1;
     }
-
-    loopDevicePath.assign(output);
-    return (loopDevicePath.size() > 0);
+    errno = EBUSY;
+    return fail("could not bind private receive device");
   }
+
+  struct StorageLoopPins {
+    ProdigyBundleArtifactFD backing, loop;
+  };
 
   static bool refreshLoopDeviceCapacity(const String& loopDevicePath, String *failureReport = nullptr)
   {
@@ -7462,24 +7481,6 @@ private:
     argv.push_back(reinterpret_cast<char *>(loopDeviceCString.data()));
     argv.push_back(nullptr);
     return runExternalCommand("losetup_refresh", "losetup", argv, nullptr, failureReport);
-  }
-
-  static void detachLoopDevice(const String& loopDevicePath)
-  {
-    if (loopDevicePath.size() == 0)
-    {
-      return;
-    }
-
-    std::vector<char *> argv;
-    argv.push_back((char *)"losetup");
-    argv.push_back((char *)"-d");
-    String loopDeviceCString = loopDevicePath;
-    loopDeviceCString.addNullTerminator();
-    argv.push_back(reinterpret_cast<char *>(loopDeviceCString.data()));
-    argv.push_back(nullptr);
-    String ignored;
-    (void)runExternalCommand("losetup_detach", "losetup", argv, &ignored, nullptr);
   }
 
   static bool pathExists(const String& path)
@@ -9290,7 +9291,8 @@ public:
            (proof.artifactMissing || proof.abandonedCreateArtifact);
   }
 
-  static bool mountLoopBackedStorage(Container *container, bool existingBackend, String *failureReport = nullptr)
+  static bool mountLoopBackedStorage(Container *container, bool existingBackend,
+                                     std::vector<StorageLoopPins>& pins, String *failureReport)
   {
     if (container == nullptr || container->storageLoopDevices.size() == 0)
     {
@@ -9310,25 +9312,40 @@ public:
       return false;
     }
 
+    pins.resize(container->storageLoopDevices.size());
     // Claim all files exclusively before attaching any. On a partial fresh
     // failure ordinary teardown owns only the prefix created by this attempt.
     for (uint32_t index = 0; index < container->storageLoopDevices.size(); ++index)
     {
       const auto& device = container->storageLoopDevices[index];
       const uint64_t bytes = storageBytesForMB(device.sizeMB);
-      if (!ensureSizedBackingFile(device.backingFilePath, bytes, failureReport, existingBackend ? bytes : 0, !existingBackend))
+      if (!ensureSizedBackingFile(device.backingFilePath, bytes, failureReport, existingBackend ? bytes : 0,
+                                  !existingBackend, &pins[index].backing))
       {
         if (!existingBackend) container->storageLoopDevices.resize(index);
         return false;
       }
     }
 
-    for (Container::StorageLoopDevice& device : container->storageLoopDevices)
+    for (size_t index = 0; index < pins.size(); ++index)
     {
-      if (attachLoopDevice(device.backingFilePath, device.loopDevicePath, failureReport) == false)
-      {
+      auto& device = container->storageLoopDevices[index];
+      auto& pin = pins[index];
+      struct stat file = {}, identity = {};
+      struct loop_info64 loop = {};
+      uint64_t capacity = 0;
+      if (fstat(pin.backing, &file))
+        return ProdigyStorageOwnership::fail(failureReport, "could not identify reserved storage backing");
+      if (!configureStorageLoop(pin.backing, device.loopDevicePath, pin.loop, failureReport, &device.backingFilePath))
         return false;
-      }
+      // A prior interrupted growth can leave a larger, fully usable image.
+      if (!readStorageLoop(pin.loop, identity, loop, capacity) || !(loop.lo_flags & LO_FLAGS_AUTOCLEAR) ||
+          loop.lo_device != file.st_dev || loop.lo_inode != file.st_ino ||
+          capacity != uint64_t(file.st_size) || capacity < storageBytesForMB(device.sizeMB))
+        return ProdigyStorageOwnership::fail(failureReport, "incorrect storage loop identity or capacity");
+      device.loopDevice = identity.st_rdev;
+      device.backingDevice = file.st_dev;
+      device.backingInode = file.st_ino;
     }
 
     if (existingBackend == false)
@@ -10163,21 +10180,25 @@ public:
     return matches == 1 && safe;
   }
 
+  static bool readStorageLoop(int fd, struct stat& identity, struct loop_info64& loop, uint64_t& capacity)
+  {
+    return fd >= 0 && fstat(fd, &identity) == 0 && S_ISBLK(identity.st_mode) &&
+           ioctl(fd, LOOP_GET_STATUS64, &loop) == 0 && loop.lo_offset == 0 && loop.lo_sizelimit == 0 &&
+           !(loop.lo_flags & LO_FLAGS_READ_ONLY) && ioctl(fd, BLKGETSIZE64, &capacity) == 0;
+  }
+
   static bool readStorageLoop(const char *path, struct stat& identity, struct loop_info64& loop, uint64_t& capacity)
   {
-    const int loopFD = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (loopFD < 0) return false;
-    const bool attached = fstat(loopFD, &identity) == 0 && S_ISBLK(identity.st_mode) &&
-        ioctl(loopFD, LOOP_GET_STATUS64, &loop) == 0 && loop.lo_offset == 0 && loop.lo_sizelimit == 0 &&
-        !(loop.lo_flags & LO_FLAGS_READ_ONLY) && ioctl(loopFD, BLKGETSIZE64, &capacity) == 0;
-    close(loopFD);
-    return attached;
+    ProdigyBundleArtifactFD fd;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    return readStorageLoop(fd, identity, loop, capacity);
   }
 
   // Also used when adopting a live process. Rebuild loop paths only from the
   // mounted Btrfs members and their actual backing inodes, never path guesses.
   static bool verifyMountedStorage(String& root, Vector<Container::StorageLoopDevice>& devices,
-                                   String *failureReport, const Vector<uint64_t> *grownSizes = nullptr)
+                                   String *failureReport, const Vector<uint64_t> *grownSizes = nullptr,
+                                   bool retiring = false)
   {
     auto fail = [&](const char *reason) {
       if (failureReport) failureReport->assign(reason);
@@ -10185,12 +10206,18 @@ public:
     };
     if (!storageMountWithoutDiscard(root)) return fail("container storage requires a single Btrfs mount without discard");
 
-    const int rootFD = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    ProdigyBundleArtifactFD rootFD;
+    rootFD = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (rootFD < 0) return fail("could not open mounted container storage");
     std::vector<struct btrfs_ioctl_dev_info_args> members(devices.size());
     const char *error = prodigyContainerBtrfsMembersAt(rootFD, members);
-    close(rootFD);
     if (error) return fail(error);
+    struct LegacyLoop {
+      ProdigyBundleArtifactFD fd;
+      struct loop_info64 status;
+      uint64_t capacity;
+    };
+    std::vector<LegacyLoop> legacy;
     std::vector<bool> matched(devices.size());
     for (const auto& member : members)
     {
@@ -10198,7 +10225,9 @@ public:
       struct loop_info64 loop = {};
       struct stat identity = {};
       uint64_t capacity = 0;
-      if (!readStorageLoop(path, identity, loop, capacity) || capacity < member.total_bytes)
+      ProdigyBundleArtifactFD loopFD;
+      loopFD = open(path, (retiring ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
+      if (!readStorageLoop(loopFD, identity, loop, capacity) || capacity < member.total_bytes)
         return fail("could not identify the complete mounted storage loop");
 
       size_t index = 0;
@@ -10224,8 +10253,40 @@ public:
       close(fd);
       if (!bound) return fail("mounted storage backing changed during inspection");
       if (!verified) return false;
-      if (device.loopDevicePath.empty()) device.loopDevicePath.assign(path);
+      // Only live adoption discovers an unknown device path. Record its
+      // identity without changing the existing mapping during hydration.
+      if (device.loopDevicePath.empty() && !retiring)
+      {
+        device.loopDevicePath.assign(path);
+        device.loopDevice = identity.st_rdev;
+        device.backingDevice = backing.st_dev;
+        device.backingInode = backing.st_ino;
+        device.legacyLoop = !(loop.lo_flags & LO_FLAGS_AUTOCLEAR);
+      }
+      if (device.loopDevice != identity.st_rdev || device.backingDevice != backing.st_dev ||
+          device.backingInode != backing.st_ino)
+        return fail("mounted storage device or backing identity changed");
+      if (!(loop.lo_flags & LO_FLAGS_AUTOCLEAR))
+      {
+        if (!device.legacyLoop) return fail("storage loop lost automatic release");
+        if (retiring) legacy.push_back({std::move(loopFD), loop, capacity});
+      }
       matched[index] = true;
+    }
+
+    // Upgrade only a fully verified legacy set at intentional teardown.
+    // Pin the exact descriptors until every member has been checked.
+    for (auto& member : legacy)
+    {
+      member.status.lo_flags |= LO_FLAGS_AUTOCLEAR;
+      struct loop_info64 after = {};
+      struct stat identity = {};
+      uint64_t capacity = 0;
+      if (ioctl(member.fd, LOOP_SET_STATUS64, &member.status) ||
+          !readStorageLoop(member.fd, identity, after, capacity) || !(after.lo_flags & LO_FLAGS_AUTOCLEAR) ||
+          after.lo_device != member.status.lo_device || after.lo_inode != member.status.lo_inode ||
+          capacity != member.capacity)
+        return fail("failed to arm automatic release for adopted storage");
     }
     return true;
   }
@@ -10547,7 +10608,10 @@ public:
 
     if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     bool existingBackend = allBackingExists;
-    if (mountLoopBackedStorage(container, existingBackend, failureReport) == false)
+    // Keep every verified inode and configured device open through format,
+    // scan, mount and final member verification. Btrfs then owns the pins.
+    std::vector<StorageLoopPins> pins;
+    if (mountLoopBackedStorage(container, existingBackend, pins, failureReport) == false)
     {
       return false;
     }
@@ -10747,14 +10811,24 @@ public:
 
     if (container->storageUsesLoopFilesystem)
     {
+      auto& devices = container->storageLoopDevices;
+      String failure;
+      if (std::any_of(devices.begin(), devices.end(), [](const auto& device) { return device.legacyLoop; }) &&
+          !verifyMountedStorage(container->storageRootPath, devices, &failure, nullptr, true))
+      {
+        basics_log("retaining unverified legacy storage uuid=%llu reason=%s\n",
+                   (unsigned long long)container->plan.uuid, failure.c_str());
+        return;
+      }
       if (container->storageRootPath.size() > 0)
       {
         (void)umount2(container->storageRootPath.c_str(), MNT_DETACH);
       }
 
-      for (Container::StorageLoopDevice& device : container->storageLoopDevices)
+      // The final mount reference releases the devices. A saved loop path
+      // can already name another owner's mapping by this point.
+      for (Container::StorageLoopDevice& device : devices)
       {
-        detachLoopDevice(device.loopDevicePath);
         if (container->deleteStorageOnCleanUp)
         {
           (void)Filesystem::eraseFile(device.backingFilePath);
@@ -12684,18 +12758,9 @@ public:
       if (ioctl(backing, FS_IOC_SETFLAGS, &flags) || !supportsStorageReservation(backing) ||
           ::fallocate(backing, 0, 0, bytes) || fsync(backing) || !verifyStorageBacking(backing, bytes, error, true))
         return fail("could not physically reserve the complete receive workspace");
-      ProdigyBundleArtifactFD control;
-      control = open("/dev/loop-control", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-      int index = control >= 0 ? ioctl(control, LOOP_CTL_GET_FREE) : -1;
-      if (index < 0) return fail("no temporary receive loop is available");
-      device.snprintf<"/dev/loop{itoa}"_ctv>(unsigned(index));
-      loop = open(device.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-      struct loop_config config = {};
-      config.fd = int(backing);
-      config.info.lo_flags = LO_FLAGS_AUTOCLEAR;
+      if (!configureStorageLoop(backing, device, loop, error)) return false;
       struct loop_info64 attached = {};
       uint64_t size = 0;
-      if (loop < 0 || ioctl(loop, LOOP_CONFIGURE, &config)) return fail("could not bind private receive device");
       configured = true;
       if (ioctl(loop, LOOP_GET_STATUS64, &attached) ||
           !(attached.lo_flags & LO_FLAGS_AUTOCLEAR) || attached.lo_device != file.st_dev ||
