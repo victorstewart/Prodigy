@@ -14,6 +14,7 @@
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/types.h>
+#include <prodigy/version.h>
 #include <SG14/inplace_function.h>
 
 #pragma once
