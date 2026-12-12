@@ -7575,9 +7575,11 @@ private:
     {
       applyHorizontalScalers(true);
       if (storageRequested && !storageShortfall) co_return;
+      // A cooling hold supplies no capacity evidence. Recheck the group
+      // without admitting it or consuming either rule's interval.
       if (!storageRequested && !heldStorageRules.empty() &&
-          (!thisBrain->statefulServingRecoveryReady() ||
-           (requiresShardHandoff() && !thisBrain->canBeginShardHandoff(this)))) co_return;
+          ((requiresShardHandoff() && !thisBrain->canBeginShardHandoff(this)) ||
+           canFundNextStatefulShardGroup(storageShortfall) || !storageShortfall)) co_return;
     }
 
     if (evaluateVertical && verticalResizeUnobservedMembers.empty())

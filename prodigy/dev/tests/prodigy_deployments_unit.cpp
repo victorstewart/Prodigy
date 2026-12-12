@@ -4285,7 +4285,7 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
-  enum class HorizontalSignal { latency, lowStorage, highStorage, shortfall, noAuthority };
+  enum class HorizontalSignal { latency, lowStorage, highStorage, shortfall, noAuthority, unknownInventory };
   enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered, afterGrowth };
   struct Scenario {
     const char *name;
@@ -4317,6 +4317,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     {"combined_storage_before_cpu_topology", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::afterGrowth},
     {"combined_storage_before_memory_resize", HorizontalSignal::highStorage, 14, ScalingDimension::memory, 128, Admission::ready, 2, 512, 0, 0},
     {"combined_unfunded_group_allows_funded_memory_step", HorizontalSignal::shortfall, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
+    {"combined_unknown_inventory_holds_group_and_memory", HorizontalSignal::unknownInventory, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
     {"combined_missing_authority_is_not_a_shortfall", HorizontalSignal::noAuthority, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
     {"combined_cpu_topology_defers_below_storage_threshold", HorizontalSignal::lowStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0, 5000., true},
     {"combined_topology_deferral_is_not_same_metric_refusal", HorizontalSignal::latency, 14, ScalingDimension::cpu, 2, Admission::ready, 1, 512, 4, 0},
@@ -4405,6 +4406,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     // member cannot fit on the third required rack.
     const bool shortfall = scenario.horizontalSignal == HorizontalSignal::shortfall;
     if (shortfall || noAuthority) machines[0].memoryMB_available = 256;
+    const bool unknownInventory = scenario.horizontalSignal == HorizontalSignal::unknownInventory;
+    if (unknownInventory) machines[0].hardwareRestoredFromTopology = true;
 
     const bool staggered = scenario.freshnessCheck == FreshnessCheck::staggered;
     if (scenario.spare || staggered)
@@ -4517,6 +4520,27 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
         suite.expect(machines[index].sharedCPUMillis_available == (scenario.groups == 2 ? 0 : before),
                      "combined_shared_cpu_charges_only_admitted_group");
       }
+    }
+    if (unknownInventory)
+    {
+      const auto held = deployment.statefulShardGrowthHeldSinceMs;
+      auto pressure = [&](int64_t at) {
+        brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, at, 100.);
+        ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, at);
+      };
+      pressure(held + 1);
+      suite.expect(held > 0 && !brain.servingResourceCalls && deployment.statefulShardGrowthHeldSinceMs == held,
+                   "combined_unknown_inventory_blocks_cooling_vertical");
+      machines[0].hardwareRestoredFromTopology = false;
+      pressure(held + 2);
+      suite.expect(!brain.servingResourceCalls && deployment.nShardGroups == 1 && !deployment.deployingNewShardGroup &&
+                       deployment.statefulShardGrowthHeldSinceMs == held,
+                   "combined_restored_fit_does_not_replay_cooling_storage");
+      machines[0].memoryMB_available = 256;
+      pressure(held + 3);
+      suite.expect(brain.servingResourceCalls == 1 && deployment.plan.config.memoryMB == 640 &&
+                       deployment.nShardGroups == 1 && deployment.statefulShardGrowthHeldSinceMs == held,
+                   "combined_current_shortfall_permits_first_funded_vertical");
     }
     if (shortfall || noAuthority)
     {
