@@ -15,6 +15,7 @@ is_handoff=0
 [[ "${test_mode}" != legacy-handoff && "${test_mode}" != provider-handoff && "${test_mode}" != bootstrap-supersession && "${test_mode}" != follower-retained ]] || is_handoff=1
 [[ "${storage_devices}" == 0 || "${storage_devices}" == 2 ]] || { echo "error: expected zero or two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != resize || "${storage_devices}" == 2 ]] || { echo "error: resize requires two storage devices" >&2; exit 2; }
+[[ "${test_mode}" != mount-only || "${storage_devices}" == 2 ]] || { echo "error: positive storage requires backing devices" >&2; exit 2; }
 storage_device_mb=1024
 if [[ "${test_mode}" == refuse-backing ]]
 then
@@ -1673,6 +1674,48 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 assert digest(process / 'exe') == digest(sys.argv[2]), 'unexpected running application bytes'
 
+# Query the mounted Btrfs quota tree directly. A machine's own level-zero
+# qgroup does not imply a limit on the nested writable artifact subvolume.
+def check_quota(path, owner, size):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        assert os.fstat(fd).st_ino == 256, f'{owner} is not a subvolume root'
+        lookup = bytearray(4096)
+        struct.pack_into('=QQ', lookup, 0, 0, 256)
+        fcntl.ioctl(fd, 0xD0009412, lookup)  # BTRFS_IOC_INO_LOOKUP
+        tree = struct.unpack_from('=Q', lookup)[0]
+        assert tree >= 256
+        flags, = struct.unpack('=Q', fcntl.ioctl(fd, 0x80089419, bytes(8)))  # SUBVOL_GETFLAGS
+        assert not flags & 2, f'{owner} is read-only'
+        features = struct.unpack('=QQQ', fcntl.ioctl(fd, 0x80189439, bytes(24)))  # GET_FEATURES
+        assert features[2] & (1 << 16), f'{owner} lacks the simple quota feature'
+
+        def item(object_id, key_type, first, last):
+            key = struct.Struct('=7Q4I4Q')
+            header = struct.Struct('=QQQII')
+            request = bytearray(4096)
+            key.pack_into(request, 0, 8, object_id, object_id, first, last, 0, (1 << 64) - 1,
+                          key_type, key_type, 1, 0, 0, 0, 0, 0)
+            fcntl.ioctl(fd, 0xD0009411, request)  # BTRFS_IOC_TREE_SEARCH
+            if key.unpack_from(request)[9] == 0:
+                return None
+            _, obj, offset, kind, length = header.unpack_from(request, key.size)
+            assert obj == object_id and kind == key_type and first <= offset <= last
+            start = key.size + header.size
+            assert start + length <= len(request)
+            return request[start:start + length]
+
+        version, _, status = struct.unpack_from('<QQQ', item(0, 240, 0, 0))
+        assert version == 1 and status == 9, f'{owner} lacks active, consistent simple quotas'
+        flags, limit = struct.unpack_from('<QQ', item(0, 244, tree, tree))
+        assert flags & 1 and limit == size, f'{owner} limit mismatch'
+        parent = item(tree, 246, 0, (1 << 64) - 1) is not None
+        print(f'STORAGE_QUOTA owner={owner} active_simple=1 writable=1 limit_bytes={limit} '
+              f'parent_qgroup={int(parent)}', file=sys.stderr)
+        return tree
+    finally:
+        os.close(fd)
+
 # Linux FIEMAP distinguishes preallocated extents from holes, delayed
 # allocation and shared blocks. Inspect the live files after Btrfs formatting.
 def reserved_bytes(path, size):
@@ -1698,6 +1741,11 @@ def reserved_bytes(path, size):
     return offset
 
 if sys.argv[4] == 'mount-only' and int(sys.argv[3]) == 2:
+    machine = brain / 'root/containers'
+    artifact = machine / uuid[1]
+    assert (artifact / 'rootfs').samefile(process / 'root'), 'unexpected application root'
+    assert check_quota(machine, 'machine', 8192 << 20) != check_quota(artifact, 'rootfs', 64 << 20)
+    check_quota(expected, 'storage', 256 << 20)
     reserved = 0
     for device in (1, 2):
         root = brain / 'root/mnt/prodigy-storage' / str(device)
