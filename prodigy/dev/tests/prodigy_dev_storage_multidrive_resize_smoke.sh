@@ -8,13 +8,20 @@ test_mode="${4:-resize}"
 storage_devices="${5:-2}"
 upgrade_bundle="${6:-}"
 case "${test_mode}" in
-   resize|mount-only|legacy-handoff|provider-handoff|bootstrap-supersession|follower-retained) ;;
-   *) echo "error: expected resize, mount-only, legacy-handoff, provider-handoff, bootstrap-supersession or follower-retained mode" >&2; exit 2 ;;
+   resize|mount-only|refuse-backing|legacy-handoff|provider-handoff|bootstrap-supersession|follower-retained) ;;
+   *) echo "error: expected resize, mount-only, refuse-backing, legacy-handoff, provider-handoff, bootstrap-supersession or follower-retained mode" >&2; exit 2 ;;
 esac
 is_handoff=0
 [[ "${test_mode}" != legacy-handoff && "${test_mode}" != provider-handoff && "${test_mode}" != bootstrap-supersession && "${test_mode}" != follower-retained ]] || is_handoff=1
 [[ "${storage_devices}" == 0 || "${storage_devices}" == 2 ]] || { echo "error: expected zero or two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != resize || "${storage_devices}" == 2 ]] || { echo "error: resize requires two storage devices" >&2; exit 2; }
+storage_device_mb=1024
+if [[ "${test_mode}" == refuse-backing ]]
+then
+   [[ "${storage_devices}" == 2 ]] || { echo "error: refusal requires two disposable storage devices" >&2; exit 2; }
+   # Even an empty device is smaller than the 128 MiB share. No filler writes.
+   storage_device_mb=64
+fi
 [[ "${is_handoff}" == 0 || "${storage_devices}" == 0 ]] || { echo "error: legacy handoff requires zero storage devices" >&2; exit 2; }
 [[ "${is_handoff}" == 0 || -s "${upgrade_bundle}" ]] || { echo "error: handoff update modes require an exact upgrade bundle" >&2; exit 2; }
 [[ "${is_handoff}" == 0 || "${PRODIGY_STORAGE_HANDOFF_EXPECTED_RUNTIME_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "error: legacy handoff requires the sealed successor runtime hash" >&2; exit 2; }
@@ -58,7 +65,7 @@ prodigy_dev_reexec_in_private_mount_namespace_once PRODIGY_DEV_STORAGE_MULTIDRIV
 
 if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" || -z "${PINGPONG_BIN}" ]]
 then
-   echo "usage: $0 /path/to/prodigy /path/to/mothership /path/to/prodigy_pingpong_container [resize|mount-only|legacy-handoff|provider-handoff] [0|2 storage devices] [upgrade bundle]"
+   echo "usage: $0 /path/to/prodigy /path/to/mothership /path/to/prodigy_pingpong_container [resize|mount-only|refuse-backing|legacy-handoff|provider-handoff|bootstrap-supersession|follower-retained] [0|2 storage devices] [upgrade bundle]"
    exit 2
 fi
 
@@ -368,7 +375,7 @@ read -r -d '' CREATE_REQUEST <<EOF || true
     "machineCount": ${machine_count},
     "machineStorageMB": 8192,
     "storageDeviceCount": ${storage_devices},
-    "storageDeviceMB": 1024,
+    "storageDeviceMB": ${storage_device_mb},
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": ${fake_ipv4_boundary}
   }
@@ -437,7 +444,7 @@ then
    exit 1
 fi
 
-if [[ "${is_handoff}" == 1 ]]
+if [[ "${is_handoff}" == 1 || "${storage_devices}" == 2 && "${test_mode}" != resize ]]
 then
    # Use the same healthy/runtime-ready report predicates as the netns harness.
    # A manifest lists launched nodes before their asynchronous inventory arrives.
@@ -777,8 +784,40 @@ then
    exit 1
 fi
 
+deploy_args=()
+if [[ "${storage_devices}" == 2 && "${test_mode}" != resize ]]
+then
+   python3 - "${manifest_path}" "${brain_pid}" "${storage_device_mb}" "${plan_json}" <<'PY_DEVICES'
+import json, os, pathlib, sys
+manifest, pid, device_mb, plan = sys.argv[1:]
+machine = json.loads(pathlib.Path(manifest).read_text())
+assert machine['machineCount'] == 1 and machine['storageDeviceCount'] == 2
+assert machine['storageDeviceMB'] == int(device_mb) and machine['machineStorageMB'] == 8192
+config = json.loads(pathlib.Path(plan).read_text())['config']
+assert config['storageMB'] == 256 and config['filesystemMB'] == 64
+brain = pathlib.Path('/proc') / pid
+mounts = (brain / 'mountinfo').read_text().splitlines()
+devices = set()
+for number in (1, 2):
+    target = f'/mnt/prodigy-storage/{number}'
+    mount, = (line for line in mounts if line.split()[4] == target)
+    assert ' - ext4 ' in mount
+    path = brain / 'root' / target[1:]
+    devices.add(path.stat().st_dev)
+    fs = os.statvfs(path)
+    total, available = fs.f_blocks * fs.f_frsize, fs.f_bavail * fs.f_frsize
+    assert 0 < available <= total <= (int(device_mb) << 20)
+    if int(device_mb) == 64:
+        assert total < (128 << 20)
+    else:
+        assert available >= (128 << 20)
+    print(f'STORAGE_DEVICE number={number} total_bytes={total} available_bytes={available}')
+assert len(devices) == 2
+PY_DEVICES
+fi
+if [[ "${test_mode}" == refuse-backing ]]; then deploy_args+=(--submit-only); fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-   "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${container_blob}" \
+   "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${container_blob}" "${deploy_args[@]}" \
    >"${deploy_log}" 2>&1
 then
    archive_workspace=1
@@ -797,7 +836,7 @@ then
    exit 1
 fi
 
-healthy=0
+initial_report_matched=0
 report_version_ready()
 {
    python3 - "$1" "$2" "$3" "${4:-$3}" "${5:-running}" <<'PY'
@@ -812,6 +851,18 @@ for block in re.split(r'(?m)^\s*versionID:\s*', text)[1:]:
         # Stateless reports print isStateful and nTarget on the same line.
         match = re.search(r'(?:^|\s)' + re.escape(name) + r':\s*(\S+)', block)
         return match[1] if match else None
+    if state == 'failed':
+        if field('nHealthy') != '0' or field('state') == 'DeploymentState::running':
+            sys.exit(2)
+        if field('state') != 'DeploymentState::failed':
+            sys.exit(1)
+        refused = (field('nCrashes') == '1' and field('nrestarted') == 'false'
+                   and 'containerRuntime:' not in block
+                   and 'nreport: startup failed before exec: storage could not reserve storage backing: No space left on device' in block)
+        if not refused:
+            sys.exit(2)
+        print('STORAGE_REFUSAL state=failed healthy=0 runtimes=0 crashes=1 restarted=0 step=storage reason=ENOSPC')
+        sys.exit(0)
     ready = (field('state') == 'DeploymentState::' + state and field('nDeployed') == str(count)
              and field('nHealthy') == str(healthy) and field('nCrashes') == '0'
              and (state == 'waitingToDeploy' or field('nTarget') == str(count)))
@@ -820,6 +871,7 @@ sys.exit(1)
 PY
 }
 
+if [[ "${test_mode}" == refuse-backing ]]; then initial_state=failed; fi
 for _ in $(seq 1 120)
 do
    if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -828,18 +880,22 @@ do
    then
       if report_version_ready "${application_log}" "${version_id}" "${expected_healthy}" "${initial_healthy}" "${initial_state}"
       then
-         healthy=1
+         initial_report_matched=1
          break
+      elif [[ "$?" == 2 ]]
+      then
+         echo "FAIL: storage refusal reached service or returned an unrelated failure"
+         exit 1
       fi
    fi
 
    sleep 0.5
 done
 
-if [[ "${healthy}" -ne 1 ]]
+if [[ "${initial_report_matched}" -ne 1 ]]
 then
    archive_workspace=1
-   echo "FAIL: storage deployment never became healthy"
+   echo "FAIL: storage deployment never reached ${initial_state}"
    sed -n '1,240p' "${application_log}" || true
    exit 1
 fi
@@ -1572,11 +1628,14 @@ fi
 # it. A failed bind used to leave a healthy process writing into its rootfs.
 # Observe the exact Mothership-owned child and compare its live /storage inode
 # with the declared payload, without entering or mutating the container.
-if ! python3 - "${brain_pid}" "${PINGPONG_BIN}" "${storage_devices}" >"${tmpdir}/container-storage-mount.json" <<'PY'
+if ! python3 - "${brain_pid}" "${PINGPONG_BIN}" "${storage_devices}" "${test_mode}" >"${tmpdir}/container-storage-mount.json" <<'PY'
+import fcntl
 import hashlib
 import json
+import os
 import pathlib
 import re
+import struct
 import sys
 
 brain = pathlib.Path('/proc') / sys.argv[1]
@@ -1589,6 +1648,10 @@ for pid in children:
             matches.append(process)
     except (FileNotFoundError, ProcessLookupError):
         pass
+if sys.argv[4] == 'refuse-backing':
+    assert not matches, 'application started despite storage refusal'
+    print(json.dumps({'passed': True, 'children': 0}))
+    sys.exit(0)
 assert len(matches) == 1, f'expected one owned pingpong child, found {len(matches)}'
 process = matches[0]
 mountinfo = (process / 'mountinfo').read_text()
@@ -1609,6 +1672,40 @@ def digest(path):
     with pathlib.Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 assert digest(process / 'exe') == digest(sys.argv[2]), 'unexpected running application bytes'
+
+# Linux FIEMAP distinguishes preallocated extents from holes, delayed
+# allocation and shared blocks. Inspect the live files after Btrfs formatting.
+def reserved_bytes(path, size):
+    header = struct.Struct('=QQIIII')
+    extent = struct.Struct('=QQQQQIIII')
+    offset = 0
+    with path.open('rb') as stream:
+        info = os.fstat(stream.fileno())
+        assert info.st_size == size and info.st_blocks * 512 >= size
+        while offset < size:
+            request = bytearray(header.size + 64 * extent.size)
+            header.pack_into(request, 0, offset, size - offset, 1, 0, 64, 0)
+            fcntl.ioctl(stream, 0xC020660B, request)  # FS_IOC_FIEMAP with FIEMAP_FLAG_SYNC
+            mapped = header.unpack_from(request)[3]
+            assert 0 < mapped <= 64
+            for n in range(mapped):
+                item = extent.unpack_from(request, header.size + n * extent.size)
+                logical, physical, length = item[:3]
+                assert logical == offset and physical and length
+                assert not item[5] & ~(0x001 | 0x800)  # LAST, UNWRITTEN
+                offset += length
+        assert offset == size
+    return offset
+
+if sys.argv[4] == 'mount-only' and int(sys.argv[3]) == 2:
+    reserved = 0
+    for device in (1, 2):
+        root = brain / 'root/mnt/prodigy-storage' / str(device)
+        backing = root / '.prodigy/container-storage' / (uuid[1] + '.btrfs.loop')
+        assert not backing.is_symlink() and backing.stat().st_dev == root.stat().st_dev
+        reserved += reserved_bytes(backing, 128 << 20)
+    assert reserved == 256 << 20
+    print(f'STORAGE_BACKED devices=2 reserved_bytes={reserved} rootfs_mb=64', file=sys.stderr)
 print(json.dumps({'passed': True, 'pid': int(process.name), 'containerUUID': uuid[1],
                   'storageDeviceCount': int(sys.argv[3]),
                   'device': observed_stat.st_dev, 'inode': observed_stat.st_ino,
@@ -1616,8 +1713,14 @@ print(json.dumps({'passed': True, 'pid': int(process.name), 'containerUUID': uui
 PY
 then
    archive_workspace=1
-   echo "FAIL: application did not mount its declared persistent storage"
+   echo "FAIL: application storage observation disagreed with ${test_mode}"
    exit 1
+fi
+
+if [[ "${test_mode}" == refuse-backing ]]
+then
+   echo "PASS: pre-exec backing reservation refused with ENOSPC, no healthy runtime or application child"
+   exit 0
 fi
 
 if [[ "${test_mode}" == mount-only ]]
