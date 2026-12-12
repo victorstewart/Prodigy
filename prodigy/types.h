@@ -11144,6 +11144,23 @@ static inline bool prodigyBudgetInstallationBefore(const String& a, const String
   return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
 }
 
+// Structural validation for the shared codec. The authority and private
+// sidecar additionally require a usable signing key on every active entry.
+static inline bool prodigyBudgetProvidersValid(const Vector<BudgetNotificationProvider>& entries,
+                                                bool redacted = false)
+{
+  if (entries.size() > prodigyBudgetProviderLimit) return false;
+  for (size_t i = 0; i < entries.size(); ++i)
+  {
+    const auto& entry = entries[i];
+    if ((i && !prodigyBudgetProviderBefore(entries[i-1], entry)) ||
+        !prodigyValidBudgetNotificationProviderMetadata(entry) ||
+        entry.signingKeyPKCS8.empty() != redacted ||
+        entry.signingKeyPKCS8.size() > prodigyBudgetProviderSigningKeyLimit) return false;
+  }
+  return true;
+}
+
 static inline bool prodigyBudgetDestinationsValid(const Vector<BudgetNotificationDestination>& entries,
                                                   bool redacted = false)
 {
@@ -11238,6 +11255,10 @@ public:
   Vector<ProdigyShardHandoff> shardHandoffs;
   // Version 41 persists destinations, never the provider signing key.
   Vector<BudgetNotificationDestination> budgetNotificationDestinations;
+  // Version 42: one provider per environment and topic. Only the public
+  // snapshot holds bindings, in place of the corresponding private keys.
+  Vector<BudgetNotificationProvider> budgetNotificationProviders;
+  Vector<String> budgetNotificationProviderBindings;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -11283,6 +11304,8 @@ public:
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         shardHandoffs != other.shardHandoffs ||
         budgetNotificationDestinations != other.budgetNotificationDestinations ||
+        budgetNotificationProviders != other.budgetNotificationProviders ||
+        budgetNotificationProviderBindings != other.budgetNotificationProviderBindings ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -12529,7 +12552,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t shardHandoffVersion = 39;
   constexpr uint64_t shardSuccessorVersion = 40;
   constexpr uint64_t budgetNotificationsVersion = 41;
-  constexpr uint64_t explicitVersion = budgetNotificationsVersion;
+  constexpr uint64_t budgetProvidersVersion = 42;
+  constexpr uint64_t explicitVersion = budgetProvidersVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12643,6 +12667,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.budgetNotificationProviders.empty() || !state.budgetNotificationProviderBindings.empty())
+    {
+      version = budgetProvidersVersion;
       applyVersionLayout(version);
     }
     else if (!state.budgetNotificationDestinations.empty())
@@ -13184,12 +13213,39 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         [](auto& nested, BudgetNotificationDestination& destination) { nested.object(destination); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      if (destinations.empty() || !prodigyBudgetDestinationsValid(destinations, destinations.front().deviceToken.empty()))
+      if (destinations.empty() ? version == budgetNotificationsVersion :
+          !prodigyBudgetDestinationsValid(destinations, destinations.front().deviceToken.empty()))
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.budgetNotificationDestinations.clear();
+
+  auto& providers = state.budgetNotificationProviders;
+  auto& bindings = state.budgetNotificationProviderBindings;
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    providers.clear();
+    bindings.clear();
+  }
+  if (version >= budgetProvidersVersion)
+  {
+    serializer.container(providers, prodigyBudgetProviderLimit,
+        [](auto& nested, BudgetNotificationProvider& row) { nested.object(row); });
+    serializer.container(bindings, prodigyBudgetProviderLimit,
+        [](auto& nested, String& digest) { nested.text1b(digest, 64); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      const bool redacted = !bindings.empty();
+      if ((version == budgetProvidersVersion && providers.empty()) ||
+          !prodigyBudgetProvidersValid(providers, redacted) ||
+          (redacted && (bindings.size() != providers.size() ||
+              !std::all_of(bindings.begin(), bindings.end(), prodigyIsSHA256HexDigest))) ||
+          (!providers.empty() && !state.budgetNotificationDestinations.empty() &&
+              state.budgetNotificationDestinations.front().deviceToken.empty() != redacted))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    }
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     if (!prodigyPendingAddMachinesProvisioningIntentsValid(

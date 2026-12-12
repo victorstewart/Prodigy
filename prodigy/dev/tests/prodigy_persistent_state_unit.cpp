@@ -2955,6 +2955,119 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
                "management_endpoint_absent_writes_no_secret_trailer");
 }
 
+// Ephemeral test fixtures only. Neither the key nor the encoded sidecar is
+// printed or persisted, even on an assertion failure.
+static bool syntheticBudgetProviderKey(BudgetNotificationProvider& provider)
+{
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+      EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"), EVP_PKEY_free);
+  std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
+  if (!key || !output) return false;
+  const int written = PEM_write_bio_PrivateKey(output.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr);
+  char *data = nullptr;
+  const long size = BIO_get_mem_data(output.get(), &data);
+  provider.clearSigningKey();
+  if (written == 1 && size > 0) provider.signingKeyPKCS8.assign(data, size);
+  if (size > 0) OPENSSL_cleanse(data, size);
+  return prodigyValidBudgetNotificationProvider(provider);
+}
+
+static void testBudgetProviderRuntimeStateCodec(TestSuite& suite)
+{
+  BudgetNotificationProvider first = {};
+  first.environment = BudgetNotificationEnvironment::production;
+  first.topic.assign("test.phone"_ctv);
+  first.teamID.assign("UNIT000001"_ctv);
+  first.keyID.assign("UNIT000002"_ctv);
+  auto second = first;
+  second.environment = BudgetNotificationEnvironment::sandbox;
+  const bool ready = syntheticBudgetProviderKey(first) && syntheticBudgetProviderKey(second);
+  suite.expect(ready, "budget_v42_ephemeral_signers");
+  if (!ready) return;
+
+  for (bool withDevice : {false, true})
+  {
+    ProdigyPersistentBrainSnapshot snapshot = {}, projected = {}, decoded = {};
+    auto& state = snapshot.masterAuthority.runtimeState;
+    state.generation = 420;
+    if (withDevice)
+    {
+      BudgetNotificationDestination device = {};
+      device.environment = first.environment;
+      device.topic = first.topic;
+      device.installationID.assign("unit-phone"_ctv);
+      device.deviceName.assign("Phone"_ctv);
+      device.registeredAtUnixMs = 1'800'000'000'001ULL;
+      device.deviceToken.assign("0123456789abcdef"_ctv);
+      state.budgetNotificationDestinations.push_back(device);
+    }
+    String prior, active, published, privateBytes, failure;
+    BitseryEngine::serialize(prior, state);
+    state.budgetNotificationProviders.push_back(first);
+    state.budgetNotificationProviders.push_back(second);
+    BitseryEngine::serialize(active, state);
+    ProdigyMasterAuthorityRuntimeState restored = {};
+    suite.expect(masterAuthorityRecordVersion(active) == 42 &&
+                     BitseryEngine::deserializeSafe(active, restored) && restored == state &&
+                     prodigyBudgetProviderRuntimeValid(restored) &&
+                     BitseryEngine::deserializeSafe(prior, restored) && restored.budgetNotificationProviders.empty() &&
+                     restored.budgetNotificationProviderBindings.empty(),
+                 "budget_v42_active_then_older_clears_signers");
+    prodigyClearPersistentSecretString(active);
+
+    ProdigyPersistentBrainSnapshotSecrets secrets = {}, recovered = {};
+    const bool split = prodigyExtractPersistentBrainSnapshotSecrets(snapshot, projected, secrets, &failure);
+    BitseryEngine::serialize(published, projected);
+    BitseryEngine::serialize(privateBytes, secrets);
+    const bool read = split && !secrets.empty() &&
+        !stringContains(published, first.signingKeyPKCS8) && !stringContains(published, second.signingKeyPKCS8) &&
+        stringContains(privateBytes, first.signingKeyPKCS8) && stringContains(privateBytes, second.signingKeyPKCS8) &&
+        BitseryEngine::deserializeSafe(published, decoded) && BitseryEngine::deserializeSafe(privateBytes, recovered) &&
+        decoded.masterAuthority.runtimeState.budgetNotificationProviderBindings.size() == 2 &&
+        !prodigyBudgetProviderRuntimeValid(decoded.masterAuthority.runtimeState) &&
+        recovered.budgetNotificationProviderSecrets.size() == 2;
+    prodigyClearPersistentSecretString(privateBytes);
+    auto merged = decoded;
+    suite.expect(read && prodigyApplyPersistentBrainSnapshotSecrets(merged, recovered, &failure) &&
+                     merged.masterAuthority.runtimeState == state,
+                 withDevice ? "budget_v42_restore_with_devices" : "budget_v42_restore_provider_only");
+    if (!read) return;
+    auto missingBinding = decoded;
+    missingBinding.masterAuthority.runtimeState.budgetNotificationProviderBindings.clear();
+    suite.expect(!prodigyApplyPersistentBrainSnapshotSecrets(missingBinding, recovered, &failure),
+                 "budget_v42_refuses_missing_bindings");
+    auto rejects = [&](auto mutate) {
+      auto candidate = decoded;
+      auto wrong = recovered;
+      mutate(wrong.budgetNotificationProviderSecrets);
+      return !prodigyApplyPersistentBrainSnapshotSecrets(candidate, wrong, &failure) &&
+             !stringContains(failure, first.signingKeyPKCS8) && !stringContains(failure, second.signingKeyPKCS8);
+    };
+    suite.expect(rejects([](auto& rows) { rows.clear(); }) &&
+                     rejects([](auto& rows) { rows[0].teamID.assign("UNIT000003"_ctv); }) &&
+                     rejects([](auto& rows) { rows[0].keyID.assign("UNIT000003"_ctv); }) &&
+                     rejects([](auto& rows) { rows[0].topic.assign("test.other"_ctv); }) &&
+                     rejects([](auto& rows) { rows[0].environment = rows[1].environment; }) &&
+                     rejects([](auto& rows) { rows[0].clearSigningKey(); }) &&
+                     rejects([](auto& rows) {
+                       rows[0].clearSigningKey();
+                       rows[0].signingKeyPKCS8 = rows[1].signingKeyPKCS8;
+                     }), "budget_v42_rejects_mismatched_sidecar_and_same_id_rotation");
+    state.budgetNotificationProviders.push_back(first);
+    suite.expect(!prodigyExtractPersistentBrainSnapshotSecrets(snapshot, projected, secrets, &failure) &&
+                     projected.masterAuthority.runtimeState.budgetNotificationProviders.empty(),
+                 "budget_v42_refuses_duplicate_provider_before_projection");
+    state.budgetNotificationProviders.clear();
+    state.budgetNotificationProviders.push_back(first);
+    auto& invalid = state.budgetNotificationProviders.front();
+    invalid.clearSigningKey();
+    invalid.signingKeyPKCS8.assign("invalid-synthetic-fixture"_ctv);
+    suite.expect(!prodigyExtractPersistentBrainSnapshotSecrets(snapshot, projected, secrets, &failure) &&
+                     !stringContains(failure, invalid.signingKeyPKCS8),
+                 "budget_v42_refuses_malformed_provider_without_reporting_material");
+  }
+}
+
 static void testBudgetNotificationRuntimeStateCodec(TestSuite& suite)
 {
   auto encode = [](auto& value) {
@@ -3078,6 +3191,7 @@ int main(void)
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "budget-notifications") == 0)
   {
     testBudgetNotificationRuntimeStateCodec(suite);
+    testBudgetProviderRuntimeStateCodec(suite);
     std::printf("BUDGET_NOTIFICATION_CODEC failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -3127,6 +3241,7 @@ int main(void)
   testDeploymentVersionReservationRuntimeStateCodec(suite);
   testManagementEndpointRuntimeStateCodec(suite);
   testBudgetNotificationRuntimeStateCodec(suite);
+  testBudgetProviderRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);

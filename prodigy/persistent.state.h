@@ -15,6 +15,7 @@
 #include <prodigy/runtime.environment.h>
 #include <prodigy/transport.tls.h>
 #include <prodigy/types.h>
+#include <prodigy/budget.notification.provider.h>
 #include <prodigy/container.retirement.h>
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/metric.checkpoint.h>
@@ -3196,10 +3197,16 @@ public:
   // Zero or one entry; trailing sidecar field written only when present.
   Vector<ProdigyPersistentManagementEndpointSecret> managementEndpointSecrets;
   Vector<BudgetNotificationDestination> budgetNotificationSecrets;
+  Vector<BudgetNotificationProvider> budgetNotificationProviderSecrets;
+
+  bool hasBudgetSecrets() const
+  {
+    return !budgetNotificationSecrets.empty() || !budgetNotificationProviderSecrets.empty();
+  }
 
   bool empty(void) const
   {
-    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty() && managementEndpointSecrets.empty() && budgetNotificationSecrets.empty();
+    return bootstrapSshPrivateKeyOpenSSH.size() == 0 && bootstrapSshHostPrivateKeyOpenSSH.size() == 0 && dnsCredentialMaterial.size() == 0 && tlsVaultFactorySecretsByApp.empty() && apiCredentialSecretsByApp.empty() && tlsResumptionEpochSecrets.empty() && publicTlsCertificateSecrets.empty() && transportTLSAuthorityClusterRootKeyPem.size() == 0 && pendingAddMachinesOperationSecrets.empty() && localContainerBootstraps.empty() && machineRecoveryWitnesses.empty() && containerRuntimeStateSecrets.empty() && servingRuntimeStateSecrets.empty() && containerRetirementBootstrapSecrets.empty() && containerRetirementBootstrapSecretsV2.empty() && transportCredentialAuthorityRootSecrets.empty() && managementEndpointSecrets.empty() && !hasBudgetSecrets();
   }
 
   void clear(void)
@@ -3280,6 +3287,7 @@ public:
     managementEndpointSecrets.clear();
     for (auto& entry : budgetNotificationSecrets) prodigyClearPersistentSecretString(entry.deviceToken);
     budgetNotificationSecrets.clear();
+    budgetNotificationProviderSecrets.clear();
   }
 };
 
@@ -3343,7 +3351,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
     // Preserve the established sidecar bytes until a new feature is active.
     if (!secrets.servingRuntimeStateSecrets.empty() || !secrets.containerRetirementBootstrapSecrets.empty() ||
         !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty() ||
-        !secrets.managementEndpointSecrets.empty() || !secrets.budgetNotificationSecrets.empty())
+        !secrets.managementEndpointSecrets.empty() || secrets.hasBudgetSecrets())
       serializer.object(secrets.servingRuntimeStateSecrets);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3354,7 +3362,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   {
     if (!secrets.servingRuntimeStateSecrets.empty() || !secrets.containerRetirementBootstrapSecrets.empty() ||
         !secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty() ||
-        !secrets.managementEndpointSecrets.empty() || !secrets.budgetNotificationSecrets.empty())
+        !secrets.managementEndpointSecrets.empty() || secrets.hasBudgetSecrets())
       serializer.object(secrets.containerRetirementBootstrapSecrets);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3364,7 +3372,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     if (!secrets.containerRetirementBootstrapSecretsV2.empty() || !secrets.transportCredentialAuthorityRootSecrets.empty() ||
-        !secrets.managementEndpointSecrets.empty() || !secrets.budgetNotificationSecrets.empty())
+        !secrets.managementEndpointSecrets.empty() || secrets.hasBudgetSecrets())
       serializer.object(secrets.containerRetirementBootstrapSecretsV2);
   }
   else if (serializer.adapter().isCompletedSuccessfully() == false)
@@ -3376,7 +3384,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   // byte) whenever a later field follows; readers reject any other count.
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.transportCredentialAuthorityRootSecrets.empty() || !secrets.managementEndpointSecrets.empty() || !secrets.budgetNotificationSecrets.empty())
+    if (!secrets.transportCredentialAuthorityRootSecrets.empty() || !secrets.managementEndpointSecrets.empty() || secrets.hasBudgetSecrets())
     {
       uint8_t retiredClusterPairRootCount = 0;
       serializer.value1b(retiredClusterPairRootCount);
@@ -3394,7 +3402,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.transportCredentialAuthorityRootSecrets.empty() || !secrets.managementEndpointSecrets.empty() || !secrets.budgetNotificationSecrets.empty())
+    if (!secrets.transportCredentialAuthorityRootSecrets.empty() || !secrets.managementEndpointSecrets.empty() || secrets.hasBudgetSecrets())
       serializer.container(secrets.transportCredentialAuthorityRootSecrets, 1,
         [](auto& nested, ProdigyPersistentTransportCredentialAuthorityRootSecret& secret) { nested.object(secret); });
   }
@@ -3406,7 +3414,7 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   // Mothership management endpoint secrets (zero or one entry).
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!secrets.managementEndpointSecrets.empty() || !secrets.budgetNotificationSecrets.empty())
+    if (!secrets.managementEndpointSecrets.empty() || secrets.hasBudgetSecrets())
       serializer.container(secrets.managementEndpointSecrets, 1,
         [](auto& nested, ProdigyPersistentManagementEndpointSecret& secret) { nested.object(secret); });
   }
@@ -3422,9 +3430,10 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
     }
   }
   auto& destinations = secrets.budgetNotificationSecrets;
+  auto& providers = secrets.budgetNotificationProviderSecrets;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    if (!destinations.empty())
+    if (secrets.hasBudgetSecrets())
       serializer.container(destinations, prodigyBudgetDestinationLimit,
           [](auto& nested, BudgetNotificationDestination& row) { nested.object(row); });
   }
@@ -3432,10 +3441,23 @@ static void serialize(S&& serializer, ProdigyPersistentBrainSnapshotSecrets& sec
   {
     serializer.container(destinations, prodigyBudgetDestinationLimit,
         [](auto& nested, BudgetNotificationDestination& row) { nested.object(row); });
-    if (destinations.empty() || !prodigyBudgetDestinationsValid(destinations))
+    if ((destinations.empty() && serializer.adapter().isCompletedSuccessfully()) ||
+        !prodigyBudgetDestinationsValid(destinations))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   else destinations.clear();
+
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value) providers.clear();
+  if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    if (providers.empty()) return;
+  }
+  else if (serializer.adapter().isCompletedSuccessfully()) return;
+  serializer.container(providers, prodigyBudgetProviderLimit,
+      [](auto& nested, BudgetNotificationProvider& row) { nested.object(row); });
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    if (providers.empty() || !prodigyBudgetProvidersValid(providers))
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
 }
 
 class ProdigyPersistentLocalBrainStateSecrets {
@@ -3909,6 +3931,13 @@ static inline bool prodigyRestoreLocalTransportCredentialsFromAuthority(
   return true;
 }
 
+static inline bool prodigyBudgetProviderRuntimeValid(const ProdigyMasterAuthorityRuntimeState& state)
+{
+  const auto& providers = state.budgetNotificationProviders;
+  return state.budgetNotificationProviderBindings.empty() && prodigyBudgetProvidersValid(providers) &&
+         std::all_of(providers.begin(), providers.end(), prodigyValidBudgetNotificationProvider);
+}
+
 static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
     ProdigyPersistentBrainSnapshot snapshot,
     ProdigyPersistentBrainSnapshot& publicSnapshot,
@@ -3942,6 +3971,26 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
   {
     if (failure) failure->assign("persistent brain snapshot serving authority is incomplete or invalid"_ctv);
     return false;
+  }
+  auto& runtime = snapshot.masterAuthority.runtimeState;
+  if (!prodigyBudgetProviderRuntimeValid(runtime))
+  {
+    if (failure) failure->assign("budget notification provider configuration is invalid"_ctv);
+    return false;
+  }
+  // Bind the exact bytes too: changing the key with the same IDs must never
+  // allow a stale private sidecar to restore an earlier signing identity.
+  secrets.budgetNotificationProviderSecrets = runtime.budgetNotificationProviders;
+  for (auto& provider : runtime.budgetNotificationProviders)
+  {
+    String digest;
+    if (!prodigyComputeSHA256Hex(provider.signingKeyPKCS8, digest))
+    {
+      if (failure) failure->assign("budget notification provider binding failed"_ctv);
+      return false;
+    }
+    runtime.budgetNotificationProviderBindings.push_back(std::move(digest));
+    provider.clearSigningKey();
   }
   publicSnapshot = std::move(snapshot);
 
@@ -4257,6 +4306,29 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     if (failure) failure->assign("budget notification sidecar does not match registrations"_ctv);
     return false;
   }
+  auto& runtime = snapshot.masterAuthority.runtimeState;
+  auto& providers = runtime.budgetNotificationProviders;
+  auto& bindings = runtime.budgetNotificationProviderBindings;
+  const auto& privateProviders = secrets.budgetNotificationProviderSecrets;
+  bool providersMatch = providers.size() == privateProviders.size() && bindings.size() == providers.size() &&
+                        prodigyBudgetProvidersValid(providers, true) && prodigyBudgetProvidersValid(privateProviders);
+  for (size_t i = 0; providersMatch && i < providers.size(); ++i)
+  {
+    const auto& a = providers[i];
+    const auto& b = privateProviders[i];
+    String digest;
+    providersMatch = a.topic.equal(b.topic) && a.environment == b.environment &&
+                     a.teamID.equal(b.teamID) && a.keyID.equal(b.keyID) &&
+                     prodigyValidBudgetNotificationProvider(b) &&
+                     prodigyComputeSHA256Hex(b.signingKeyPKCS8, digest) && digest.equal(bindings[i]);
+  }
+  if (!providersMatch)
+  {
+    if (failure) failure->assign("budget notification provider sidecar does not match"_ctv);
+    return false;
+  }
+  providers = privateProviders;
+  bindings.clear();
   destinations = registered;
   snapshot.brainConfig.bootstrapSshKeyPackage.privateKeyOpenSSH = secrets.bootstrapSshPrivateKeyOpenSSH;
   snapshot.brainConfig.bootstrapSshHostKeyPackage.privateKeyOpenSSH = secrets.bootstrapSshHostPrivateKeyOpenSSH;
@@ -5347,6 +5419,7 @@ public:
       }
     }
     else if (!stored.state.masterAuthority.runtimeState.budgetNotificationDestinations.empty() ||
+             !stored.state.masterAuthority.runtimeState.budgetNotificationProviders.empty() ||
              !prodigyMachineFragmentAssignmentsValid(
                  stored.state.masterAuthority.runtimeState.machineFragmentAssignments) ||
              !prodigyPersistentSnapshotRetirementDescriptorsNeedNoSecrets(stored.state, failure) ||
@@ -5548,6 +5621,7 @@ public:
       return false;
     }
     else if (!snapshot.masterAuthority.runtimeState.budgetNotificationDestinations.empty() ||
+             !snapshot.masterAuthority.runtimeState.budgetNotificationProviders.empty() ||
              prodigyPersistentSnapshotRetirementDescriptorsNeedNoSecrets(snapshot, failure) == false ||
              prodigyPersistentSnapshotServingRuntimeDescriptorsNeedNoSecrets(snapshot, failure) == false ||
              prodigyPersistentSnapshotTransportCredentialEnrollmentsNeedNoSecrets(snapshot, failure) == false)
