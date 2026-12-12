@@ -12621,7 +12621,9 @@ public:
   static void observeArtifactReceiveSpace(int source, int destination, int backing, uint64_t grant, const String& blob)
   {
     struct stat file = {}, compressed = {};
-    if (fstat(backing, &file) || stat(blob.c_str(), &compressed)) return;
+    String blobPath;
+    blobPath.assign(blob);
+    if (fstat(backing, &file) || stat(blobPath.c_str(), &compressed)) return;
     std::fprintf(stderr, "receive-space phase=post-copy grant=%llu reserved=%llu allocated=%llu compressed=%llu compressedAllocated=%llu\n",
         (unsigned long long)grant, (unsigned long long)file.st_size, (unsigned long long)file.st_blocks * 512,
         (unsigned long long)compressed.st_size, (unsigned long long)compressed.st_blocks * 512);
@@ -12653,7 +12655,9 @@ public:
   static bool retireReceiveDirectory(const String& path, int store)
   {
     ProdigyBundleArtifactFD scratch;
-    scratch = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    String directory;
+    directory.assign(path);
+    scratch = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat parent = {}, info = {};
     if (scratch < 0 || fstat(store, &parent) || fstat(scratch, &info) || info.st_dev != parent.st_dev ||
         info.st_uid || (info.st_mode & 0077)) return false;
@@ -12668,7 +12672,7 @@ public:
     if (unlinkat(scratch, "workspace", AT_REMOVEDIR) && errno != ENOENT) return false;
     if (!clearContainerCreatePendingMarker(path) ||
         (unlinkat(scratch, ".prodigy-private", AT_REMOVEDIR) && errno != ENOENT)) return false;
-    return rmdir(path.c_str()) == 0 && fsync(store) == 0;
+    return rmdir(directory.c_str()) == 0 && fsync(store) == 0;
   }
 
   static bool recoverReceiveDirectory(int store, String *failure)
