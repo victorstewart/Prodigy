@@ -8929,6 +8929,22 @@ public:
     return receipt->first && receipt->second;
   }
 
+  // Volatile wakeups only. Promotion rebuilds these from the original
+  // journal. No provider call until the same generation is recoverable by
+  // the existing Brain peers, including after a change of master.
+  bytell_hash_map<uint64_t, uint64_t> pendingProvisioningAcknowledgements;
+
+  void flushProvisioningAcknowledgements()
+  {
+    if (pendingProvisioningAcknowledgements.empty() || !isActiveMaster()) return;
+    Vector<uint64_t> ready;
+    for (const auto& [id, generation] : pendingProvisioningAcknowledgements)
+      if (masterAuthorityGenerationAcknowledgedByTopologyPeers(generation)) ready.push_back(id);
+    for (uint64_t id : ready)
+      if (pendingProvisioningAcknowledgements.erase(id) && findPendingAddMachinesProvisioningIntent(id))
+        resumePendingAddMachinesOperationAsync(id);
+  }
+
   void resumePendingAddMachinesOperations(void)
   {
     if (weAreMaster == false || masterAuthorityRuntimeState.pendingAddMachinesOperations.empty())
@@ -8949,8 +8965,14 @@ public:
       {
         continue;
       }
+      if (nBrains > 1 && findPendingAddMachinesProvisioningIntent(operationID))
+      {
+        pendingProvisioningAcknowledgements[operationID] = masterAuthorityRuntimeState.generation;
+        continue;
+      }
       resumePendingAddMachinesOperationAsync(operationID);
     }
+    flushProvisioningAcknowledgements();
   }
 
   static void appendElectionFrontierU64(String& encoded, uint64_t value)
@@ -22191,6 +22213,7 @@ public:
     driveStatefulMemberRetirements();
     driveShardHandoffs();
     flushCommittedAuthorityReplies();
+    flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
     flushLateLaunchHealthGraceProgress();
     prepareBudgetProviders();
@@ -24510,8 +24533,10 @@ public:
 
   void resumeMachineClaimsIfSchedulingReady(Machine *machine)
   {
-    if (machine == nullptr || machine->state != MachineState::healthy || machine->runtimeReady == false || machine->claims.size() == 0)
+    if (!machine || machine->state != MachineState::healthy || !machine->runtimeReady) return;
+    if (machine->claims.empty())
     {
+      if (machine->hasCurrentStorageInventory()) retryManagedDeploymentSupply();
       return;
     }
 
@@ -24553,6 +24578,7 @@ public:
     }
 
     resumingMachineClaims.erase(std::find(resumingMachineClaims.begin(), resumingMachineClaims.end(), &resuming));
+    retryManagedDeploymentSupply();
   }
 
   static void ownMachineConfig(const MachineConfig& source, MachineConfig& owned)
@@ -29383,6 +29409,7 @@ public:
     pendingMachineFragmentAssignmentPersistence.reset();
     machineFragmentAssignmentContinuationPending = false;
     clearDeferredMachineFragmentAssignment();
+    pendingProvisioningAcknowledgements.clear();
     auto canceledCohortWaiters = std::move(addMachinesCohortReadinessWaiters);
     addMachinesCohortReadinessWaiters.clear();
     for (auto& [operationID, waiters] : canceledCohortWaiters)
@@ -30247,7 +30274,8 @@ public:
   static bool selectScaleOutMachineConfig(const bytell_hash_map<String, MachineConfig>& configBySlug,
                                           const ApplicationConfig& config, uint32_t nMore, String& selectedSlug,
                                           const MachineConfig *& selectedConfig, uint32_t *selectedCount = nullptr,
-                                          uint32_t minimumMachines = 1)
+                                          uint32_t minimumMachines = 1,
+                                          const bytell_hash_map<String, uint32_t> *placementCounts = nullptr)
   {
     selectedSlug.clear();
     selectedConfig = nullptr;
@@ -30313,7 +30341,13 @@ public:
       const uint32_t fit = ApplicationDeployment::nFitOntoResources(nullptr, candidateConfig.nLogicalCores,
           sharedCapacity, candidateConfig.nMemoryMB, candidateConfig.nStorageMB, {}, nMore, &config);
       if (!fit) continue;
-      const uint32_t machineCount = std::max(minimumMachines, prodigyRoundUpDivideU64(nMore, fit));
+      uint32_t machineCount = std::max(minimumMachines, prodigyRoundUpDivideU64(nMore, fit));
+      if (placementCounts)
+      {
+        auto projected = placementCounts->find(candidateSlug);
+        if (projected == placementCounts->end() || projected->second < machineCount) continue;
+        machineCount = projected->second;
+      }
       const uint64_t candidateCPUCapacity = applicationUsesSharedCPUs(config)
           ? sharedCapacity : candidateConfig.nLogicalCores;
       const uint128_t wasteCores = uint128_t(machineCount) * candidateCPUCapacity - requiredCPUUnits;
@@ -30370,6 +30404,188 @@ public:
     return selectedConfig != nullptr;
   }
 
+  enum class MachineSupply { unknown, ineligible, pending, exhausted, journaled };
+
+  // A pending allocation is neither free budget nor a placement. Wait for
+  // the existing owner to publish it and for Neuron to confirm its inventory.
+  bool pendingMachineSupply(const ClusterTopology& topology, const String& slug) const
+  {
+    for (const auto& pending : masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations)
+      if (pending.machineSchema.equals(slug)) return true;
+    for (const auto& pending : masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents)
+      for (const auto& instruction : pending.instructions)
+        if (instruction.cloud.schema.equals(slug)) return true;
+    for (const auto& pending : masterAuthorityRuntimeState.pendingAddMachinesOperations)
+      for (const auto& member : pending.plannedTopology.machines)
+        if (member.cloud.schema.equals(slug) && !clusterTopologyContainsMachineIdentity(topology, member)) return true;
+    for (const auto& member : topology.machines)
+    {
+      if (member.source != ClusterMachineSource::created || !member.cloud.schema.equals(slug)) continue;
+      if (std::none_of(machines.begin(), machines.end(), [&](Machine *machine) {
+            return machine && machine->slug.equals(slug) && machine->cloudID.equals(member.cloud.cloudID) &&
+                (!member.uuid || machine->uuid == member.uuid) && prodigyMachineReadyForScheduling(machine) &&
+                ApplicationDeployment::currentPlacementInventory(machine);
+          })) return true;
+    }
+    return false;
+  }
+
+  MachineSupply requestManagedSupply(ApplicationDeployment& deployment, const ApplicationConfig& target,
+                                     ApplicationLifetime lifetime, uint32_t members, uint32_t minimum, bool scaling)
+  {
+    const auto id = target.deploymentID();
+    const auto owner = deployments.find(id);
+    auto& state = masterAuthorityRuntimeState;
+    if (thisBrain != this || !isActiveMaster() || !masterAuthorityEpoch || !recoveryAuthoritySnapshotDurable() ||
+        !statefulServingRecoveryReady() || !iaas || !iaas->supportsAutoProvision() ||
+        !iaas->supportsDurableProvisioningRetryIdentity() || !brainConfig.clusterUUID ||
+        !state.nextPendingAddMachinesOperationID || state.nextPendingAddMachinesOperationID == UINT64_MAX ||
+        state.generation == UINT64_MAX || !members || !minimum || minimum > members ||
+        owner == deployments.end() || owner->second != &deployment || deployment.plan.config.deploymentID() != id ||
+        deployment.operatorCancellationOwnsTransition || deployment.next || deploymentLaunchFenced(id) ||
+        (deployment.state != DeploymentState::deploying && deployment.state != DeploymentState::running &&
+         deployment.state != DeploymentState::canaries)) return MachineSupply::unknown;
+    if (!scaling)
+    {
+      const auto shortfall = lifetime == ApplicationLifetime::base
+          ? deployment.lifetimeShortfall(deployment.nTargetBase, deployment.nDeployedBase)
+          : lifetime == ApplicationLifetime::surge
+          ? deployment.lifetimeShortfall(deployment.nTargetSurge, deployment.nDeployedSurge)
+          : deployment.lifetimeShortfall(deployment.nTargetCanary, deployment.nDeployedCanary);
+      if (members > shortfall || !prodigyStatefulServingApplicationConfigEqual(target, deployment.plan.config))
+        return MachineSupply::ineligible;
+    }
+    ClusterTopology topology = {};
+    AddMachines request = {};
+    ManagedAddMachinesWork work = {};
+    if (!loadAuthoritativeClusterTopologyForMutation(topology) || !nBrains || clusterTopologyBrainCount(topology) != nBrains ||
+        !buildManagedMachineSchemaRequest(topology, request, work) || !work.createdMachines.empty())
+      return MachineSupply::unknown;
+
+    bytell_hash_map<String, MachineConfig> funded, exhausted;
+    bytell_hash_map<String, uint32_t> counts, available;
+    bool pending = false, conflict = false;
+    const bool known = deployment.visitApprovedMachineShapes(target, lifetime == ApplicationLifetime::surge,
+        [&](const ProdigyManagedMachineSchema& schema) {
+      if (!iaas->supports(schema.kind)) return;
+      const auto& shape = schema.deployable;
+      // dataMB attests one fresh volume only. Never divide it to invent
+      // several volumes or use that pool to fund disposable artifacts.
+      uint32_t fit = target.storageMB ? 1 : ApplicationDeployment::nFitOntoResources(nullptr,
+          shape.logicalCores, uint64_t(shape.logicalCores) * prodigyActiveSharedCPUOvercommitPermille(),
+          shape.memoryMB, shape.artifactMB, {}, members, &target);
+      if (!scaling && !deployment.plan.isStateful)
+        fit = prodigyClampPlacementBudget(fit,
+            prodigyStaticPlacementMaximum(deployment.nTarget(), deployment.plan.stateless.maxPerRackRatio),
+            prodigyStaticPlacementMaximum(deployment.nTarget(), deployment.plan.stateless.maxPerMachineRatio));
+      if (!fit) return;
+      uint32_t count = std::max(minimum, prodigyRoundUpDivideU64(members, fit));
+      if (scaling)
+      {
+        uint32_t high = members;
+        if (!deployment.statefulScaleCapacityFits(target, high, fit)) return;
+        count = minimum;
+        while (count < high)
+        {
+          const uint32_t mid = count + (high - count) / 2;
+          if (deployment.statefulScaleCapacityFits(target, mid, fit)) high = mid;
+          else count = mid + 1;
+        }
+      }
+      if (pendingMachineSupply(topology, schema.schema)) { pending = true; return; }
+      uint64_t used = 0, brains = 0;
+      if (!managedMachineSchemaUsage(topology, schema, used, brains)) { conflict = true; return; }
+      const uint32_t left = uint32_t(schema.budget - used);
+      auto& priced = (count <= left ? funded : exhausted)[schema.schema];
+      prodigyBuildMachineConfigFromManagedMachineSchema(schema, priced);
+      priced.nLogicalCores = shape.logicalCores;
+      priced.nMemoryMB = shape.memoryMB;
+      priced.nStorageMB = shape.artifactMB + shape.dataMB;
+      counts[schema.schema] = count;
+      available[schema.schema] = left;
+    });
+    if (!known || conflict) return MachineSupply::unknown;
+    if (pending) return MachineSupply::pending;
+
+    String slug;
+    const MachineConfig *selected = nullptr;
+    uint32_t count = 0;
+    if (!selectScaleOutMachineConfig(funded.empty() ? exhausted : funded, target, scaling ? minimum : members,
+                                     slug, selected, &count, minimum, &counts))
+      return MachineSupply::ineligible;
+    if (funded.empty())
+    {
+      deployment.setMachineCapacityDemand(lifetime, 0, slug, count, available[slug], target);
+      return MachineSupply::exhausted;
+    }
+    const auto *schema = prodigyFindManagedMachineSchema(state.machineSchemas, slug);
+    if (!schema || !count || count > available[slug]) return MachineSupply::unknown;
+    auto& instruction = work.createdMachines.emplace_back();
+    instruction.kind = schema->kind;
+    instruction.lifetime = schema->lifetime;
+    instruction.backing = ClusterMachineBacking::cloud;
+    instruction.cloud.schema = slug;
+    instruction.cloud.providerMachineType = schema->providerMachineType;
+    instruction.count = count;
+    instruction.isBrain = false;
+    instruction.region = schema->region;
+    instruction.zone = schema->zone;
+    Vector<ClusterMachine> bootstrap;
+    const auto operationID = journalAddMachinesOperation(request, topology, bootstrap, &work.createdMachines, false);
+    if (!operationID) return MachineSupply::unknown;
+    deployment.clearMachineCapacityDemand(lifetime, 0);
+    const auto epoch = masterAuthorityEpoch;
+    const std::weak_ptr<uint8_t> token = persistenceLifetime;
+    const uint64_t generation = state.generation + 1;
+    commitMasterAuthorityStateChangeAsync([this, token, epoch, operationID, generation](bool durable) {
+      if (token.expired() || !weAreMaster || masterAuthorityEpoch != epoch) return;
+      if (!durable)
+      {
+        if (masterAuthorityRuntimeState.generation == generation)
+          erasePendingAddMachinesOperation(operationID, false, false);
+        return;
+      }
+      pendingProvisioningAcknowledgements[operationID] = generation;
+      flushProvisioningAcknowledgements();
+    });
+    return MachineSupply::journaled;
+  }
+
+  void requestStatefulScaleCapacity(ApplicationDeployment *deployment, const ApplicationConfig& target,
+                                    uint32_t minimumMachines) override
+  {
+    if (!deployment || !minimumMachines || !deployment->nShardGroups || !isActiveMaster() ||
+        deployment->nShardGroups > maxStatefulShardGroups || !statefulTopologyRetirementActivationEnabled() ||
+        !containerRetirementAuthorityAcknowledged()) return;
+    const auto& live = deployment->plan.config;
+    const bool move = target.memoryMB != live.memoryMB || target.storageMB != live.storageMB;
+    if (move && (deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+                 !statefulServingPeersCapable(false, true, true))) return;
+    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+      if (authority.deploymentID == live.deploymentID() &&
+          (authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
+           !prodigyStatefulServingApplicationConfigEqual(authority.targetConfig, live))) return;
+    const uint32_t upper = statefulShardGroupReplicaCount * (move ? deployment->nShardGroups : 1u);
+    (void)requestManagedSupply(*deployment, target, ApplicationLifetime::base, upper, minimumMachines, true);
+  }
+
+  void retryManagedDeploymentSupply()
+  {
+    if (!isActiveMaster() || !statefulServingRecoveryReady() || !recoveryAuthoritySnapshotDurable()) return;
+    Vector<uint64_t> waiting;
+    for (const auto& [id, owner] : deployments)
+      if (owner && owner->waitingForManagedSupply) waiting.push_back(id);
+    for (uint64_t id : waiting)
+    {
+      const auto it = deployments.find(id);
+      if (it == deployments.end() || !it->second || deploymentLaunchFenced(id)) continue;
+      auto *owner = it->second;
+      auto head = deploymentsByApp.find(owner->plan.config.applicationID);
+      if (head != deploymentsByApp.end() && head->second == owner && deploymentDNSReady(id))
+        owner->retryManagedPlacement();
+    }
+  }
+
   // A request the provider cannot satisfy: cancel the unavailable machines on
   // the ticket and, when nothing else is outstanding, wake the scheduler that
   // is waiting on it so the placement finishes short and can be retried.
@@ -30414,14 +30630,6 @@ public:
       failMachineTicket(ticket, nMore, reason);
     };
 
-    // Provisioning is bounded: each round must let the new machines claim at
-    // least one more placement, or the ticket fails and its scheduler waits.
-    // Stateful separation can leave a fresh machine unable to take anything.
-    uint32_t nMoreAtLastProvisioning = 0;
-    bool provisioned = false;
-
-  retry: // there will be new MachineState::deploying machines now
-
     for (Machine *machine : machines)
     {
       if (machine->state == MachineState::deploying)
@@ -30465,20 +30673,9 @@ public:
       }
     }
 
-    if (nMore > 0 && provisioned && nMore >= nMoreAtLastProvisioning)
-    {
-      basics_log("requestMachines failure reason=provisioned-machines-accepted-no-placement applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
-                 unsigned(config.applicationID),
-                 (unsigned long long)config.deploymentID(),
-                 unsigned(lifetime),
-                 unsigned(nMore));
-      failUnprovisioned("provisioned-machines-accepted-no-placement");
-      co_return;
-    }
-
     if (nMore > 0) // we still need more machines
     {
-      if (iaas->supportsDurableProvisioningRetryIdentity() == false)
+      if (!iaas || !iaas->supportsDurableProvisioningRetryIdentity())
       {
         basics_log("requestMachines failure reason=provider-lacks-durable-provisioning-retry-identity applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
                    unsigned(config.applicationID),
@@ -30510,7 +30707,6 @@ public:
           }
       }
 
-      String slug;
       const MachineConfig *machineConfig = nullptr;
       uint32_t nMoreMachines = 0;
       uint64_t provisioningOperationID = 0;
@@ -30532,7 +30728,6 @@ public:
           failMachineTicket(ticket, nMore, "pending-operation-machine-config-missing");
           co_return;
         }
-        slug.assign(pendingOperation->machineSchema);
         machineConfig = &configIt->second;
         nMoreMachines = pendingOperation->count;
         provisioningOperationID = pendingOperation->operationID;
@@ -30548,49 +30743,39 @@ public:
           for (uint32_t group : ticket->shardGroups)
             minimumMachines = std::max(minimumMachines, ++counts[group]);
         }
-        if (!selectScaleOutMachineConfig(brainConfig.configBySlug, config, nMore, slug, machineConfig,
-                                         &nMoreMachines, minimumMachines))
-        {
-          basics_log("requestMachines failure reason=no-matching-machine-config applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
-                     unsigned(config.applicationID), (unsigned long long)config.deploymentID(),
-                     unsigned(lifetime), unsigned(nMore));
-          failMachineTicket(ticket, nMore, "no-matching-machine-config");
-          co_return;
-        }
-        provisioningOperationID = co_await ProdigyHostCompletion<uint64_t>(
-            [this, &config, lifetime, &slug, nMoreMachines](auto completion) {
-              journalAutonomousProvisioningOperationAsync(config.deploymentID(), lifetime, slug, nMoreMachines,
-                  [completion = std::move(completion)](bool durable, uint64_t operationID) mutable {
-                    completion(durable ? operationID : 0);
-                  });
-            });
-        if (lifetimeToken.expired()) co_return;
-        auto currentDeployment = deployments.find(config.deploymentID());
-        if (masterAuthorityEpoch != requestEpoch || currentDeployment == deployments.end() ||
-            currentDeployment->second != deployment) co_return;
-        if (provisioningOperationID == 0)
-        {
-          basics_log("requestMachines failure reason=provisioning-operation-persist-failed applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
-                     unsigned(config.applicationID),
-                     (unsigned long long)config.deploymentID(),
-                     unsigned(lifetime), unsigned(nMoreMachines));
-          failUnprovisioned("provisioning-operation-persist-failed");
-          co_return;
-        }
-        auto currentConfig = brainConfig.configBySlug.find(slug);
-        if (currentConfig == brainConfig.configBySlug.end())
-        {
-          failUnprovisioned("machine-config-removed");
-          co_return;
-        }
-        machineConfig = &currentConfig->second;
+        for (auto epoch : ticket->placementTopologyEpochs)
+          if (epoch && !prodigyStatefulServingApplicationConfigEqual(config, deployment->statefulPlacementConfig(epoch)))
+          {
+            failMachineTicket(ticket, nMore, "mixed-machine-targets");
+            co_return;
+          }
+        // No new autonomous operation. Fail only the unsatisfied portion
+        // of this pass. Never retain a ticket across a managed bootstrap.
+        const auto result = requestManagedSupply(*deployment, config, lifetime, nMore, minimumMachines, false);
+        if (result != MachineSupply::ineligible && deployment->state == DeploymentState::deploying)
+          deployment->waitingForManagedSupply = true;
+        failMachineTicket(ticket, nMore, "managed-supply-not-ready");
+        co_return;
       }
 
+      // Only an existing legacy journal can continue with its original
+      // provider identity and count. A new request must use managed supply.
+      if (!weAreMaster || !provisioningOperationID || !activeAddMachinesOperations.insert(provisioningOperationID).second)
+      {
+        failUnprovisioned("legacy-provisioning-not-owned");
+        co_return;
+      }
+      auto activeReplay = std::shared_ptr<uint64_t>(new uint64_t(provisioningOperationID),
+          [this, lifetimeToken](uint64_t *id) {
+            if (!lifetimeToken.expired()) activeAddMachinesOperations.erase(*id);
+            delete id;
+          });
       BrainProviderCoroutineStack *coro = new BrainProviderCoroutineStack();
 
       String error;
 
       uint32_t suspendIndex = coro->nextSuspendIndex();
+      const auto replay = *pendingOperation;
       const MachineConfig selectedConfig = *machineConfig;
       bytell_hash_set<Machine *> supplied;
       BrainIaaSProvisioningCall call{brainConfig.clusterUUID, provisioningOperationID, 0};
@@ -30610,9 +30795,43 @@ public:
         failUnprovisioned("provisioning-operation-unsettled");
         co_return;
       }
-      // A concurrent spin can change the shared inventory while we wait.
-      // Only this call's own result counts as progress on this ticket.
-      for (Machine *machine : supplied) machines.insert(machine);
+      // A settled empty receipt proves compensation. For a positive
+      // legacy result require the actual identities in durable topology:
+      // never count a returned pointer as deployable inventory.
+      const auto *current = findPendingAutonomousProvisioningOperation(config.deploymentID(), lifetime);
+      auto configured = brainConfig.configBySlug.find(replay.machineSchema);
+      bool confirmed = weAreMaster && current && *current == replay && configured != brainConfig.configBySlug.end() &&
+          samePendingProvisioningConfig(selectedConfig, configured->second);
+      if (confirmed && !supplied.empty())
+      {
+        ClusterTopology durable = {};
+        confirmed = error.empty() && supplied.size() == replay.count && loadAuthoritativeClusterTopology(durable);
+        ProdigyPendingAddMachinesOperation identities = {};
+        for (const Machine *snapshot : supplied)
+        {
+          if (!confirmed || !snapshot) { confirmed = false; break; }
+          ClusterMachine member = {};
+          member.source = ClusterMachineSource::created;
+          member.backing = ClusterMachineBacking::cloud;
+          member.kind = selectedConfig.kind;
+          member.lifetime = machineLifetime;
+          member.uuid = snapshot->uuid;
+          member.hasCloud = true;
+          member.cloud.schema = replay.machineSchema;
+          member.cloud.cloudID = snapshot->cloudID;
+          member.cloud.providerMachineType = selectedConfig.providerMachineType.empty()
+              ? snapshot->type : selectedConfig.providerMachineType;
+          member.vmImageURI = selectedConfig.vmImageURI.empty() ? snapshot->currentImageURI : selectedConfig.vmImageURI;
+          confirmed = appendRecoveredCloudMachine(identities, member);
+        }
+        confirmed = confirmed && recoveredCloudMachinesMatch(identities, durable);
+      }
+      for (Machine *snapshot : supplied) prodigyDestroyMachineSnapshot(snapshot);
+      if (!confirmed)
+      {
+        failUnprovisioned("unconfirmed-legacy-machine-receipt");
+        co_return;
+      }
       const bool settled = co_await ProdigyHostCompletion<bool>([this, provisioningOperationID](auto completion) {
         settleAutonomousProvisioningOperationAsync(provisioningOperationID, std::move(completion));
       });
@@ -30630,19 +30849,9 @@ public:
         failUnprovisioned("provisioning-operation-settlement-persist-failed");
         co_return;
       }
-      if (supplied.empty())
-      {
-        basics_log("requestMachines failure reason=provider-supplied-no-machines applicationID=%u deploymentID=%llu lifetime=%u requested=%u error=%.*s\n",
-                   unsigned(config.applicationID),
-                   (unsigned long long)config.deploymentID(),
-                   unsigned(lifetime), unsigned(nMoreMachines),
-                   int(error.size()), reinterpret_cast<const char *>(error.data()));
-        failUnprovisioned("provider-supplied-no-machines");
-        co_return;
-      }
-      provisioned = true;
-      nMoreAtLastProvisioning = nMore;
-      goto retry;
+      if (!supplied.empty() && deployment->state == DeploymentState::deploying)
+        deployment->waitingForManagedSupply = true;
+      failUnprovisioned(supplied.empty() ? "provider-supplied-no-machines" : "awaiting-authoritative-inventory");
     }
   }
 
@@ -44912,6 +45121,7 @@ public:
             if (BitseryEngine::deserializeSafe(serialized, acknowledgement))
             {
               acknowledgeMasterAuthorityTransition(bv, acknowledgement);
+              flushProvisioningAcknowledgements();
               flushLateLaunchHealthGraceProgress();
               // A follower's ready checkpoint is fenced by this exact
               // authority receipt.  Once it arrives, wake the serial update
@@ -48476,7 +48686,12 @@ public:
         reply(false, "failed to persist machine schema mutation"_ctv, {}, {});
         return;
       }
-      reconcileManagedMachineSchemasAsync(std::move(reply));
+      const std::weak_ptr<uint8_t> token = persistenceLifetime;
+      reconcileManagedMachineSchemasAsync([this, token, epoch, reply = std::move(reply)]
+          (bool ok, String error, ClusterTopology topology, ProdigyTimingAttribution timing) mutable {
+        if (!token.expired() && ok && masterAuthorityEpoch == epoch) retryManagedDeploymentSupply();
+        reply(ok, std::move(error), std::move(topology), timing);
+      });
     });
   }
 

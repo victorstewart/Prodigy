@@ -6129,44 +6129,44 @@ public:
     persistDeferredStatefulScaleIntent();
   }
 
-  // Size one member against the durable catalogue. Free counters, machine
-  // counts and purchase headroom are intentionally not inputs. An eligible
-  // type of unknown size prevents proving that a smaller type is the limit.
-  uint32_t approvedCloudVerticalMaximum(ScalingDimension resource) const
+  // One eligibility check for both the vertical ceiling and supply. The
+  // visitor may collect candidates only. A later conflicting shape invalidates
+  // the entire catalogue, before any reservation or provider action.
+  template <typename Visitor>
+  bool visitApprovedMachineShapes(const ApplicationConfig& live, bool spot, Visitor visit) const
   {
-    if (!thisBrain || !plan.isStateful || hasCommittedPlacementPolicy() ||
-        !plan.wormholes.empty() || !plan.whiteholes.empty()) return 0;
+    if (!thisBrain || hasCommittedPlacementPolicy() || !plan.wormholes.empty() || !plan.whiteholes.empty())
+      return false;
     const auto *schemas = thisBrain->approvedMachineSchemas();
-    if (!schemas || schemas->empty()) return 0;
-    const auto& live = plan.config;
-    if (applicationRequiredWholeGPUs(live) || live.nicSpeedGbps || prodigyApplicationRequiresInternetBenchmark(live) ||
-        (resource == ScalingDimension::cpu && applicationUsesSharedCPUs(live)) ||
-        (live.storageMB && live.storageMB < prodigyContainerStorageLoopMinimumDeviceMB)) return 0;
+    if (!schemas || schemas->empty() || applicationRequiredWholeGPUs(live) || live.nicSpeedGbps ||
+        prodigyApplicationRequiresInternetBenchmark(live) || live.storageMB > UINT32_MAX - live.filesystemMB ||
+        (live.storageMB && live.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) ||
+        (applicationUsesSharedCPUs(live) && !live.sharedCPUMillis &&
+         live.nLogicalCores > UINT32_MAX / prodigyCPUUnitsPerCore)) return false;
 
     const auto& brain = thisBrain->brainConfig;
     const auto& environment = brain.runtimeEnvironment;
     String scope;
-    if (environment.test.enabled || !prodigyResolveProviderScopeRegion(environment.providerScope, scope)) return 0;
+    if (environment.test.enabled || !prodigyResolveProviderScopeRegion(environment.providerScope, scope)) return false;
     const bool zonal = environment.kind == ProdigyEnvironmentKind::gcp;
     if (!zonal && environment.kind != ProdigyEnvironmentKind::aws &&
-        environment.kind != ProdigyEnvironmentKind::azure && environment.kind != ProdigyEnvironmentKind::vultr) return 0;
+        environment.kind != ProdigyEnvironmentKind::azure && environment.kind != ProdigyEnvironmentKind::vultr) return false;
     const auto architecture = live.architecture == MachineCpuArchitecture::unknown ? brain.architecture : live.architecture;
-    if (!prodigyMachineCpuArchitectureSupportedTarget(architecture) || architecture != brain.architecture) return 0;
+    if (!prodigyMachineCpuArchitectureSupportedTarget(architecture) || architecture != brain.architecture) return false;
 
     bytell_hash_map<String, Vector<const ProdigyManagedMachineSchema *>> byType;
     bytell_hash_set<String> names;
-    uint32_t largest = 0;
     for (const auto& schema : *schemas)
     {
-      if (!names.insert(schema.schema).second) return 0;
-      if (schema.lifetime == MachineLifetime::spot) continue;
-      if (schema.lifetime != MachineLifetime::ondemand && schema.lifetime != MachineLifetime::reserved) return 0;
-      if (schema.region.empty() || (zonal && schema.zone.empty())) return 0;
+      if (!names.insert(schema.schema).second) return false;
+      if ((schema.lifetime == MachineLifetime::spot) != spot) continue;
+      if (!spot && schema.lifetime != MachineLifetime::ondemand && schema.lifetime != MachineLifetime::reserved) return false;
+      if (schema.region.empty() || (zonal && schema.zone.empty())) return false;
       if (zonal)
       {
         if (schema.zone != scope) continue;
         const auto dash = scope.rfindChar('-');
-        if (dash <= 0 || schema.region != scope.substr(0, uint64_t(dash), Copy::yes)) return 0;
+        if (dash <= 0 || schema.region != scope.substr(0, uint64_t(dash), Copy::yes)) return false;
       }
       else if (schema.region != scope) continue;
 
@@ -6177,33 +6177,46 @@ public:
           config->second.vmImageURI != schema.vmImageURI || config->second.ipxeScriptURL != schema.ipxeScriptURL ||
           config->second.gcpInstanceTemplate != schema.gcpInstanceTemplate ||
           config->second.gcpInstanceTemplateSpot != schema.gcpInstanceTemplateSpot ||
-          schema.cpu.architecture == MachineCpuArchitecture::unknown) return 0;
+          schema.cpu.architecture == MachineCpuArchitecture::unknown) return false;
       auto& peers = byType[schema.providerMachineType];
       for (const auto *other : peers)
         if (other->kind == schema.kind && other->zone == schema.zone &&
-            (other->cpu != schema.cpu || other->deployable != schema.deployable)) return 0;
+            (other->cpu != schema.cpu || other->deployable != schema.deployable)) return false;
       peers.push_back(&schema);
       if (schema.cpu.architecture != architecture) continue;
       if (!live.requiredIsaFeatures.empty())
       {
-        if (!schema.cpu.authoritative()) return 0;
+        if (!schema.cpu.authoritative()) return false;
         if (!prodigyIsaFeaturesMeetRequirements(schema.cpu.isaFeatures, live.requiredIsaFeatures)) continue;
       }
       const auto& shape = schema.deployable;
-      if (!shape.valid()) return 0;
+      if (!shape.valid()) return false;
       if (live.filesystemMB > shape.artifactMB || live.storageMB > shape.dataMB ||
           !nFitOntoResources(nullptr, shape.logicalCores,
               uint64_t(shape.logicalCores) * prodigyActiveSharedCPUOvercommitPermille(),
               shape.memoryMB, uint64_t(shape.artifactMB) + shape.dataMB, {}, 1, &live)) continue;
+      visit(schema);
+    }
+    return true;
+  }
+
+  // Only a complete catalogue can establish a vertical ceiling. Neither
+  // purchase headroom nor current free space changes the approved maximum.
+  uint32_t approvedCloudVerticalMaximum(ScalingDimension resource) const
+  {
+    if (!plan.isStateful || (resource == ScalingDimension::cpu && applicationUsesSharedCPUs(plan.config))) return 0;
+    uint32_t largest = 0;
+    const bool known = visitApprovedMachineShapes(plan.config, false, [&](const auto& schema) {
+      const auto& shape = schema.deployable;
       switch (resource)
       {
         case ScalingDimension::cpu: largest = std::max(largest, shape.logicalCores); break;
         case ScalingDimension::memory: largest = std::max(largest, shape.memoryMB); break;
         case ScalingDimension::storage: largest = std::max(largest, shape.dataMB); break;
-        default: return 0;
+        default: break;
       }
-    }
-    return largest;
+    });
+    return known ? largest : 0;
   }
 
   // A limit belongs to the resource, including when the rule declaring it
@@ -16777,6 +16790,38 @@ public:
     {
       thisBrain->operatorCancellationContainersTerminated(this);
     }
+  }
+
+  // Approval and inventory notifications only wake a previous shortage.
+  // Re-plan against the current target instead of retaining ticket pointers.
+  bool waitingForManagedSupply = false;
+  void retryManagedPlacement()
+  {
+    if (!waitingForManagedSupply || !thisBrain || next || operatorCancellationOwnsTransition ||
+        state != DeploymentState::deploying || !unlaunchedPlannerReservationsQuiescent() ||
+        thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) co_return;
+    waitingForManagedSupply = false;
+    if (!nUnplaced())
+    {
+      for (auto lifetime : {ApplicationLifetime::base, ApplicationLifetime::canary, ApplicationLifetime::surge})
+        clearMachineCapacityDemand(lifetime, 0);
+      co_return;
+    }
+    const auto epoch = thisBrain->containerLaunchAuthorityEpoch();
+    CoroutineStack *coro = new CoroutineStack();
+    if (uint32_t index = coro->nextSuspendIndex(); coro->didSuspend([&] { architect(coro, false, false, true); }))
+    {
+      ++nSuspended;
+      co_await coro->suspendAtIndex(index);
+      --nSuspended;
+    }
+    delete coro;
+    if (!thisBrain || thisBrain->containerLaunchAuthorityEpoch() != epoch || !epoch ||
+        state != DeploymentState::deploying || operatorCancellationOwnsTransition || next) co_return;
+    if (nDeployedBase >= nTargetBase) clearMachineCapacityDemand(ApplicationLifetime::base, 0);
+    if (nDeployedCanary >= nTargetCanary) clearMachineCapacityDemand(ApplicationLifetime::canary, 0);
+    if (nDeployedSurge >= nTargetSurge) clearMachineCapacityDemand(ApplicationLifetime::surge, 0);
+    if (!toSchedule.empty()) schedule(nullptr);
   }
 
   void deploy(void)
