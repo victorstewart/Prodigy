@@ -961,6 +961,10 @@ public:
   enum class StatefulServingResourceAdjustmentAdmission : uint8_t { ready, pending, rejected };
   virtual const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const { return nullptr; }
   virtual bool statefulServingDecisionExists(uint64_t) const { return false; }
+  virtual bool statefulScaleTargetSettled(const ApplicationConfig& live) const
+  {
+    return !statefulServingDecisionExists(live.deploymentID());
+  }
   virtual const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const { return nullptr; }
   virtual bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&)
   {

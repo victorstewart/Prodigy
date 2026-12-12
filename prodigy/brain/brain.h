@@ -30599,6 +30599,15 @@ public:
     return MachineSupply::journaled;
   }
 
+  bool statefulScaleTargetSettled(const ApplicationConfig& live) const override
+  {
+    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+      if (authority.deploymentID == live.deploymentID() &&
+          (authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
+           !prodigyStatefulServingApplicationConfigEqual(authority.targetConfig, live))) return false;
+    return true;
+  }
+
   void requestStatefulScaleCapacity(ApplicationDeployment *deployment, const ApplicationConfig& target,
                                     uint32_t minimumMachines) override
   {
@@ -30609,10 +30618,7 @@ public:
     const bool move = target.memoryMB != live.memoryMB || target.storageMB != live.storageMB;
     if (move && (deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
                  !statefulServingPeersCapable(false, true, true))) return;
-    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (authority.deploymentID == live.deploymentID() &&
-          (authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
-           !prodigyStatefulServingApplicationConfigEqual(authority.targetConfig, live))) return;
+    if (!statefulScaleTargetSettled(live)) return;
     const uint32_t upper = statefulShardGroupReplicaCount * (move ? deployment->nShardGroups : 1u);
     (void)requestManagedSupply(*deployment, target, ApplicationLifetime::base, upper, minimumMachines, true);
   }

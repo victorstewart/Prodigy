@@ -4764,7 +4764,7 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
 static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
-  enum class HorizontalSignal { latency, cpu, lowStorage, highStorage, shortfall, storageDemand, noAuthority, unknownInventory };
+  enum class HorizontalSignal { latency, cpu, lowStorage, highStorage, shortfall, storageDemand, noAuthority, unknownInventory, recoverShard, recoverResize };
   enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered, afterGrowth, displaced };
   struct Scenario {
     const char *name;
@@ -4814,6 +4814,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     {"combined_storage_before_cpu_topology", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::afterGrowth},
     {"combined_storage_displaces_deferred_cpu", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 4, 0, 5000., false, FreshnessCheck::displaced},
     {"combined_storage_before_memory_resize", HorizontalSignal::highStorage, 14, ScalingDimension::memory, 128, Admission::ready, 2, 512, 0, 0},
+    {"combined_shard_pressure_episode", HorizontalSignal::recoverShard, 0, ScalingDimension::memory, 256, Admission::ready, 1, 512, 0, 0, 80.},
+    {"combined_resize_pressure_episode", HorizontalSignal::recoverResize, 0, ScalingDimension::memory, 256, Admission::ready, 1, 512, 0, 0, 80.},
     {"combined_storage_requests_only_missing_machine", HorizontalSignal::storageDemand, 2, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
     {"combined_unfunded_group_allows_funded_memory_step", HorizontalSignal::shortfall, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
     {"combined_unknown_inventory_holds_group_and_memory", HorizontalSignal::unknownInventory, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
@@ -4905,6 +4907,9 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     // member cannot fit on the third required rack.
     const bool shortfall = scenario.horizontalSignal == HorizontalSignal::shortfall;
     const bool storageDemand = scenario.horizontalSignal == HorizontalSignal::storageDemand;
+    const bool recoverShard = scenario.horizontalSignal == HorizontalSignal::recoverShard;
+    const bool recovery = recoverShard || scenario.horizontalSignal == HorizontalSignal::recoverResize;
+    if (recovery) machines[0].memoryMB_available = 255;
     if (shortfall || noAuthority || storageDemand) machines[0].memoryMB_available = 256;
     const bool unknownInventory = scenario.horizontalSignal == HorizontalSignal::unknownInventory;
     if (unknownInventory) machines[0].hardwareRestoredFromTopology = true;
@@ -4950,7 +4955,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     }
 
     const bool checkFreshness = scenario.freshnessCheck != FreshnessCheck::none;
-    const bool productionMemoryRule = scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh ||
+    const bool productionMemoryRule = recovery || scenario.freshnessCheck == FreshnessCheck::freshMemoryHigh ||
                                       scenario.freshnessCheck == FreshnessCheck::freshMemoryLow;
     VerticalScaler vertical = {};
     vertical.name.assign(productionMemoryRule ? ProdigyMetrics::runtimeContainerMemoryUtilPctName
@@ -5018,10 +5023,11 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       suite.expect(deployment.plan.config.memoryMB == 512 && brain.servingResourceCalls == 0,
                    "g5_empty_window_does_not_consider_a_rule");
     }
-    brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, now, 100.);
+    brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, now, recoverShard ? 10. : 100.);
     if (scenario.horizontalSignal == HorizontalSignal::cpu)
       brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), now, .95);
-    const bool lowStorage = scenario.horizontalSignal == HorizontalSignal::lowStorage;
+    const bool lowStorage = scenario.horizontalSignal == HorizontalSignal::lowStorage ||
+                            scenario.horizontalSignal == HorizontalSignal::recoverResize;
     brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now, lowStorage ? .1 : .95);
 
     // Seed the exhausted-budget outcome at TestBrain's provider boundary.
@@ -5053,7 +5059,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 
     TimeoutPacket autoscale = {};
     autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    if (checkFreshness) ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+    if (checkFreshness || recovery) ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
     else deployment.dispatchTimeout(&autoscale);
     suite.expect(ready && deployment.nShardGroups == scenario.groups && deployment.nTargetBase == 3 * scenario.groups &&
                      deployment.deployingNewShardGroup == (scenario.groups == 2) &&
@@ -5062,6 +5068,45 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                      brain.servingResourceCalls == scenario.authorityCalls,
                  scenario.name);
 
+    if (recovery)
+    {
+      // Only the provider reply is injected, after a real placement shortfall.
+      const auto purpose = recoverShard ? Purpose::shard : Purpose::resize;
+      auto deny = [&](uint32_t episode) {
+        return brain.scaleRequests == episode && brain.minimumMachines == 1 &&
+               brain.requestedScale.memoryMB == (recoverShard ? 512 : 768) &&
+               deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, brain.requestedScale, purpose) &&
+               brain.budgetDemandChanges == episode;
+      };
+      auto held = [&] {
+        const auto *demand = deployment.machineCapacityDemand(base, purpose);
+        return demand && deployment.generateReport().rolloutHold.equal(demand->message());
+      };
+      auto tick = [&](int64_t elapsed, int64_t age, bool high = false) {
+        const auto at = now + elapsed;
+        const auto storage = ProdigyMetrics::runtimeContainerStorageUtilPctKey();
+        if (age >= 0)
+          brain.metrics.record(deploymentID, members[0].uuid, recoverShard ? storage : verticalSampleKey,
+                               at - age, recoverShard ? (high ? .95 : .1) : (high ? 100. : 10.));
+        brain.metrics.record(deploymentID, members[0].uuid, recoverShard ? verticalSampleKey : storage, at, .1);
+        ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, at);
+      };
+      suite.expect(deny(1) && held(), "combined_initial_pressure_reports_shortfall");
+      tick(90'000, 0); // Outside the 60 s lookback, inside the 120 s cooldown.
+      suite.expect(held() && brain.scaleRequests == 1, "combined_cooling_low_preserves_shortfall");
+      tick(180'000, -1);
+      suite.expect(held() && brain.scaleRequests == 1, "combined_missing_metric_preserves_shortfall");
+      tick(300'000, 60'001);
+      suite.expect(held() && brain.scaleRequests == 1, "combined_stale_low_preserves_shortfall");
+      tick(420'000, 0);
+      suite.expect(!deployment.machineCapacityDemand(base) && !deployment.generateReport().rolloutHold.size() &&
+                       !deployment.statefulDeferredScaleIntentPending() && brain.scaleRequests == 1,
+                   "combined_fresh_low_withdraws_isolated_shortfall");
+      tick(540'000, 0, true);
+      suite.expect(deny(2) && held() && !brain.servingResourceCalls && !deployment.deployingNewShardGroup &&
+                       deployment.nShardGroups == 1 && deployment.plan.config.memoryMB == 512,
+                   "combined_fresh_high_renotifies_after_recovery");
+    }
     if (storageDemand)
     {
       suite.expect(brain.scaleRequests == 1 && brain.minimumMachines == 1 &&

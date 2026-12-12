@@ -7434,11 +7434,34 @@ private:
       return IngressLatencyDimension::none;
     };
 
+    // Count rules before filtering by cooldown, pairing or storage priority.
+    // A skipped rule cannot supply evidence that its demand has subsided.
+    struct Pressure {
+      size_t rules = 0;
+      size_t below = 0;
+    } shardPressure, resizePressure;
+    auto pressureFor = [&]<typename T>(const T& scaler) -> Pressure * {
+      if (!plan.isStateful || scaler.direction != Scaler::Direction::upscale) return nullptr;
+      if constexpr (std::is_same_v<T, HorizontalScaler>)
+        return scaler.lifetime == ApplicationLifetime::base ? &shardPressure : nullptr;
+      return &resizePressure;
+    };
+    auto withdrawLowDemand = [&](const Pressure& pressure, MachineCapacityDemand::Purpose purpose) {
+      if (!pressure.rules || pressure.below != pressure.rules ||
+          !machineCapacityDemand(ApplicationLifetime::base, purpose) ||
+          deployingNewShardGroup || statefulWorkerTopologyUpgradePending ||
+          statefulDeferredScaleIntentPending() || !verticalResizeUnobservedMembers.empty() ||
+          !thisBrain->statefulServingRecoveryReady() || thisBrain->shardHandoffPending(plan.config.deploymentID()) ||
+          !thisBrain->statefulScaleTargetSettled(plan.config)) return;
+      clearMachineCapacityDemand(ApplicationLifetime::base, 0, purpose);
+    };
+
     bool hasStorageUpscale = false;
     bool sharesStorageSignal = false;
     auto countScalers = [&]<typename T>(const Vector<T>& scalers) -> void {
       for (const T& scaler : scalers)
       {
+        if (auto *pressure = pressureFor(scaler)) ++pressure->rules;
         const uint64_t metricKey = thisBrain->metricKeyFromName(scaler.name);
         if constexpr (std::is_same_v<T, HorizontalScaler>)
           hasStorageUpscale |= storageUpscale(scaler, metricKey);
@@ -7802,6 +7825,8 @@ private:
           continue;
         }
         lastEvaluationsMs[i] = queryTimeMs;
+        if (scaler.threshold > 0 && value < scaler.threshold)
+          if (auto *pressure = pressureFor(scaler)) ++pressure->below;
         const bool upscale = allowUpscale && scaler.direction == Scaler::Direction::upscale &&
                              scaler.threshold > 0 && value >= scaler.threshold;
         if (storageOnly)
@@ -7900,6 +7925,8 @@ private:
 
       if (plan.isStateful)
       {
+        if (!baseUp && heldStorageRules.empty())
+          withdrawLowDemand(shardPressure, MachineCapacityDemand::Purpose::shard);
         if (storageOnly && !baseUp)
         {
           if (heldStorageRules.empty()) statefulShardGrowthHeldSinceMs = 0;
@@ -8062,6 +8089,8 @@ private:
           case ScalingDimension::runtimeIngressHandlerComposite: break;
         }
       });
+
+      withdrawLowDemand(resizePressure, MachineCapacityDemand::Purpose::resize);
 
       // A stateless shared CPU application steps cores in place. The
       // container stays unpinned in the shared pool: the step moves its core
