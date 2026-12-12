@@ -7301,8 +7301,8 @@ private:
   {
     // Both direct commits and steady authority restore install plan.config here.
     // A resize shortage prices memory and storage together, never CPU alone.
-    if (const auto *demand = machineCapacityDemand(ApplicationLifetime::base);
-        demand && demand->purpose == MachineCapacityDemand::Purpose::resize &&
+    if (const auto *demand = machineCapacityDemand(ApplicationLifetime::base, MachineCapacityDemand::Purpose::resize);
+        demand &&
         (previous.memoryMB < demand->memoryMB || previous.storageMB < demand->storageMB) &&
         plan.config.memoryMB >= demand->memoryMB && plan.config.storageMB >= demand->storageMB)
       clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::resize);
@@ -17182,8 +17182,8 @@ public:
     report.nHealthy = healthy[0] + healthy[1] + healthy[2];
   }
 
-  // A pre-journal request has the same deployment/lifetime identity as the
-  // autonomous provisioning lookup. This observation grants no authority.
+  // Independent pre-journal requests share the deployment/lifetime alert.
+  // These observations grant no provisioning authority.
   struct MachineCapacityDemand {
     enum class Purpose : uint8_t { launch, shard, resize };
     Purpose purpose = Purpose::launch;
@@ -17223,12 +17223,28 @@ public:
       text.snprintf<"Machine budget exhausted. Administrator approval required. additionalMachines={itoa} deploymentID={itoa} lifetime={} schema={} needed={itoa} available={itoa}"_ctv>(
           shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
       if (operationID) text.snprintf_add<" operationID={itoa}"_ctv>(operationID);
+      if (purpose == Purpose::shard) text.append(" purpose=shard"_ctv);
+      if (purpose == Purpose::resize) text.append(" purpose=resize"_ctv);
       return text;
     }
   };
 
 private:
-  std::array<MachineCapacityDemand, 3> machineCapacityDemands = {};
+  // One launch per lifetime. Only base members can request shard growth or resize.
+  static constexpr size_t launchDemandCount = 3;
+  std::array<MachineCapacityDemand, launchDemandCount + 2> machineCapacityDemands = {};
+
+  size_t machineDemandIndex(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose) const
+  {
+    using Purpose = MachineCapacityDemand::Purpose;
+    if (purpose == Purpose::launch && size_t(lifetime) < launchDemandCount) return size_t(lifetime);
+    if (lifetime == ApplicationLifetime::base)
+    {
+      if (purpose == Purpose::shard) return launchDemandCount;
+      if (purpose == Purpose::resize) return launchDemandCount + 1;
+    }
+    return machineCapacityDemands.size();
+  }
 
   uint64_t machineDemandEpoch() const
   {
@@ -17240,12 +17256,21 @@ private:
   }
 
 public:
-  const MachineCapacityDemand *machineCapacityDemand(ApplicationLifetime lifetime) const
+  const MachineCapacityDemand *machineCapacityDemand(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose) const
   {
-    if (size_t(lifetime) >= machineCapacityDemands.size()) return nullptr;
-    const auto& demand = machineCapacityDemands[size_t(lifetime)];
+    const size_t index = machineDemandIndex(lifetime, purpose);
+    if (index == machineCapacityDemands.size()) return nullptr;
+    const auto& demand = machineCapacityDemands[index];
     return demand.authorityEpoch && demand.authorityEpoch == machineDemandEpoch() &&
            demand.deploymentID == plan.config.deploymentID() ? &demand : nullptr;
+  }
+
+  const MachineCapacityDemand *machineCapacityDemand(ApplicationLifetime lifetime) const
+  {
+    using Purpose = MachineCapacityDemand::Purpose;
+    for (auto purpose : {Purpose::launch, Purpose::shard, Purpose::resize})
+      if (const auto *demand = machineCapacityDemand(lifetime, purpose)) return demand;
+    return nullptr;
   }
 
   // The placement owner supplies whole machine counts only after proving a
@@ -17254,7 +17279,8 @@ public:
                                 uint32_t needed, uint32_t available, const ApplicationConfig& request,
                                 MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
   {
-    if (size_t(lifetime) >= machineCapacityDemands.size() || needed <= available ||
+    const size_t index = machineDemandIndex(lifetime, purpose);
+    if (index == machineCapacityDemands.size() || needed <= available ||
         request.deploymentID() != plan.config.deploymentID()) return false;
     const uint64_t epoch = machineDemandEpoch();
     if (!epoch) return false;
@@ -17276,7 +17302,7 @@ public:
     nextDemand.gpuMemoryGB = request.gpuMemoryGB;
     nextDemand.schema.assign(schema);
 
-    auto& current = machineCapacityDemands[size_t(lifetime)];
+    auto& current = machineCapacityDemands[index];
     if (current == nextDemand) return false;
     current = std::move(nextDemand);
     const uint64_t deploymentID = current.deploymentID;
@@ -17288,9 +17314,9 @@ public:
   bool clearMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID,
                                   MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
   {
-    const auto *current = machineCapacityDemand(lifetime);
-    if (!current || current->operationID != operationID || current->purpose != purpose) return false;
-    machineCapacityDemands[size_t(lifetime)] = MachineCapacityDemand{};
+    const auto *current = machineCapacityDemand(lifetime, purpose);
+    if (!current || current->operationID != operationID) return false;
+    machineCapacityDemands[machineDemandIndex(lifetime, purpose)] = MachineCapacityDemand{};
     return true;
   }
 
@@ -17332,7 +17358,7 @@ public:
     }
     for (const auto& demand : machineCapacityDemands)
     {
-      if (!demand.authorityEpoch || !machineCapacityDemand(demand.lifetime)) continue;
+      if (!demand.authorityEpoch || machineCapacityDemand(demand.lifetime, demand.purpose) != &demand) continue;
       const String message = demand.message();
       // DeploymentStatusReport serializes at most 4096 bytes. Never replace
       // an existing hold or append a partial request.

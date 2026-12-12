@@ -186,6 +186,8 @@ public:
   const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
   Mesh meshStorage = {};
   uint32_t progressCount = 0;
+  uint64_t launchEpoch = 1;
+  uint64_t containerLaunchAuthorityEpoch() const override { return canControlNeurons() ? launchEpoch : 0; }
   uint32_t budgetDemandChanges = 0;
   void machineCapacityDemandChanged(uint64_t, ApplicationLifetime, uint64_t) override
   {
@@ -4681,6 +4683,57 @@ static void testStatefulVerticalLimits(TestSuite& suite)
                    !deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
                    deployment.plan.config.memoryMB == 512 && !brain.servingResourceCalls,
                "stateful_superseded_cpu_step_drops_unfunded_bundle_without_same_width_replacement");
+  thisBrain = savedBrain;
+}
+
+static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.state = DeploymentState::running;
+  const auto& config = deployment.plan.config;
+  brain.deployments.insert_or_assign(config.deploymentID(), &deployment);
+
+  // Inject only the provider's shortfalls. Demand retention and reporting are real.
+  using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
+  const auto base = ApplicationLifetime::base;
+  String schema = {};
+  schema.assign("worker-4"_ctv);
+  auto target = config;
+  target.memoryMB += 256;
+  auto shard = [&] { return deployment.setMachineCapacityDemand(base, 0, schema, 3, 0, config, Purpose::shard); };
+  auto resize = [&] { return deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, target, Purpose::resize); };
+  auto only = [&](Purpose purpose) {
+    const auto *held = deployment.machineCapacityDemand(base, purpose);
+    return held && deployment.machineCapacityDemand(base) == held &&
+           deployment.generateReport().rolloutHold.equal(held->message());
+  };
+
+  const bool recorded = shard() && resize();
+  const auto *growth = deployment.machineCapacityDemand(base, Purpose::shard);
+  const auto *change = deployment.machineCapacityDemand(base, Purpose::resize);
+  auto both = deployment.generateReport().rolloutHold;
+  suite.expect(recorded && growth && change && growth->shortfall() == 3 && change->shortfall() == 1 &&
+                   growth->memoryMB == config.memoryMB && change->memoryMB == target.memoryMB &&
+                   std::strstr(both.c_str(), " purpose=shard") && std::strstr(both.c_str(), " purpose=resize"),
+               "combined_base_reports_shard_and_resize_shortfalls_together");
+  suite.expect(!shard() && !resize() && brain.budgetDemandChanges == 2 && brain.progressCount == 2,
+               "combined_interleaved_shortfall_retries_notify_once_per_purpose");
+  suite.expect(deployment.clearMachineCapacityDemand(base, 0, Purpose::shard) && only(Purpose::resize),
+               "combined_shard_resolution_keeps_resize_hold");
+  suite.expect(shard() && deployment.clearMachineCapacityDemand(base, 0, Purpose::resize) && only(Purpose::shard),
+               "combined_resize_resolution_keeps_shard_hold");
+
+  ++brain.launchEpoch;
+  suite.expect(!deployment.machineCapacityDemand(base) && resize() &&
+                   !deployment.machineCapacityDemand(base, Purpose::shard) && only(Purpose::resize),
+               "combined_new_epoch_resize_does_not_revive_old_shard_hold");
+  brain.deployments.erase(config.deploymentID());
   thisBrain = savedBrain;
 }
 
@@ -13330,6 +13383,7 @@ int main(void)
     testStatefulVerticalLimits(suite);
     testApprovedVerticalMaximum(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite, true);
+    testConcurrentStatefulBudgetHolds(suite);
     testStatefulCombinedScalerArbitration(suite);
     testContestedTopologyPlacement(suite);
     if (selector != nullptr)
