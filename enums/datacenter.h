@@ -146,7 +146,8 @@ enum class MothershipTopic : uint16_t {
   // older Brain rejects the request instead of decoding it.
   configureManagementEndpoint,
   // Registration and removal share one frame. Never reuse older topic slots.
-  configureBudgetNotification
+  configureBudgetNotification,
+  listBudgetNotificationDevices
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -229,6 +230,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "configureManagementEndpoint";
     case MothershipTopic::configureBudgetNotification:
       return "configureBudgetNotification";
+    case MothershipTopic::listBudgetNotificationDevices:
+      return "listBudgetNotificationDevices";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

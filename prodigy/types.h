@@ -3762,6 +3762,8 @@ static void serialize(S&& serializer, BudgetNotificationDestination& destination
   serializer.value1b(destination.environment);
   serializer.text1b(destination.topic, 255);
   serializer.text1b(destination.deviceToken, 512);
+  serializer.text1b(destination.deviceName, 128);
+  serializer.value8b(destination.registeredAtUnixMs);
 }
 
 template <typename S>
@@ -3783,13 +3785,16 @@ static inline bool prodigyBudgetNotificationIdentityOnly(const BudgetNotificatio
 {
   return prodigyValidBudgetNotificationInstallationID(destination.installationID) &&
          destination.environment == BudgetNotificationEnvironment::none &&
-         destination.topic.empty() && destination.deviceToken.empty();
+         destination.topic.empty() && destination.deviceToken.empty() &&
+         destination.deviceName.empty() && !destination.registeredAtUnixMs;
 }
 
 static inline bool prodigyValidBudgetNotificationRequest(const ConfigureBudgetNotification& request)
 {
-  return !request.success && (request.remove ? prodigyBudgetNotificationIdentityOnly(request.destination)
-                                            : prodigyValidBudgetNotificationDestination(request.destination));
+  if (request.success || request.destination.registeredAtUnixMs) return false;
+  return request.remove ? prodigyBudgetNotificationIdentityOnly(request.destination)
+                        : prodigyValidBudgetNotificationDestination(request.destination) &&
+                          prodigyValidBudgetNotificationDeviceName(request.destination.deviceName);
 }
 
 static inline bool prodigyValidBudgetNotificationResponse(const ConfigureBudgetNotification& request,
@@ -3797,6 +3802,68 @@ static inline bool prodigyValidBudgetNotificationResponse(const ConfigureBudgetN
 {
   return prodigyBudgetNotificationIdentityOnly(response.destination) && response.remove == request.remove &&
          response.destination.installationID.equal(request.destination.installationID);
+}
+
+// A directory row has no slot for the APNs address or provider data.
+struct BudgetNotificationDevice {
+  String installationID;
+  String deviceName;
+  uint64_t registeredAtUnixMs = 0;
+  BudgetNotificationEnvironment environment = BudgetNotificationEnvironment::none;
+  String topic;
+};
+
+static inline BudgetNotificationDevice prodigyBudgetNotificationDevice(const BudgetNotificationDestination& destination)
+{
+  return {destination.installationID, destination.deviceName, destination.registeredAtUnixMs,
+          destination.environment, destination.topic};
+}
+
+template <typename S>
+static void serialize(S&& serializer, BudgetNotificationDevice& device)
+{
+  serializer.text1b(device.installationID, 128);
+  serializer.text1b(device.deviceName, 128);
+  serializer.value8b(device.registeredAtUnixMs);
+  serializer.value1b(device.environment);
+  serializer.text1b(device.topic, 255);
+}
+
+struct ListBudgetNotificationDevices {
+  Vector<BudgetNotificationDevice> devices;
+  bool success = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ListBudgetNotificationDevices& payload)
+{
+  serializer.container(payload.devices, prodigyBudgetDestinationLimit,
+                       [](auto& nested, auto& device) { nested.object(device); });
+  uint8_t success = payload.success;
+  serializer.value1b(success);
+  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+  {
+    if (success > 1) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    payload.success = success == 1;
+  }
+}
+
+static inline bool prodigyValidBudgetNotificationDirectory(const ListBudgetNotificationDevices& response)
+{
+  if (!response.success || response.devices.size() > prodigyBudgetDestinationLimit) return false;
+  for (uint32_t i = 0; i < response.devices.size(); ++i)
+  {
+    const auto& device = response.devices[i];
+    if (!prodigyValidBudgetNotificationInstallationID(device.installationID) ||
+        !prodigyValidBudgetNotificationDeviceName(device.deviceName) ||
+        !device.registeredAtUnixMs || device.registeredAtUnixMs > 253402300799999ULL ||
+        (device.environment != BudgetNotificationEnvironment::production &&
+         device.environment != BudgetNotificationEnvironment::sandbox) ||
+        !prodigyValidBudgetNotificationTopic(device.topic)) return false;
+    for (uint32_t j = 0; j < i; ++j)
+      if (response.devices[j].installationID.equal(device.installationID)) return false;
+  }
+  return true;
 }
 
 class DeltaMachineBudget {

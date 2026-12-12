@@ -287,8 +287,17 @@ static bool extractBudgetNotificationRequest(uint8_t *cursor, uint8_t *terminal,
 {
   String encoded = {};
   return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
-         cursor == terminal && encoded.size() <= 1024 && BitseryEngine::deserializeSafe(encoded, request) &&
+         cursor == terminal && encoded.size() <= 1152 && BitseryEngine::deserializeSafe(encoded, request) &&
          prodigyValidBudgetNotificationRequest(request);
+}
+
+static bool extractListBudgetNotificationDevicesRequest(uint8_t *cursor, uint8_t *terminal,
+                                                         ListBudgetNotificationDevices& request)
+{
+  String encoded = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
+         cursor == terminal && encoded.size() <= 8 && BitseryEngine::deserializeSafe(encoded, request) &&
+         !request.success && request.devices.empty();
 }
 
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
@@ -307,6 +316,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case MothershipTopic::listBudgetNotificationDevices:
+      {
+        ListBudgetNotificationDevices request = {};
+        return extractListBudgetNotificationDevicesRequest(cursor, terminal, request);
+      }
     case MothershipTopic::configureBudgetNotification:
       {
         ConfigureBudgetNotification request = {};

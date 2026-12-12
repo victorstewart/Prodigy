@@ -11,6 +11,8 @@ struct BudgetNotificationDestination
   BudgetNotificationEnvironment environment = BudgetNotificationEnvironment::none;
   String topic;
   String deviceToken;
+  String deviceName = {};
+  uint64_t registeredAtUnixMs = 0;
 
   bool operator==(const BudgetNotificationDestination&) const = default;
   bool operator!=(const BudgetNotificationDestination&) const = default;
@@ -63,4 +65,43 @@ inline bool prodigyValidBudgetNotificationDestination(const BudgetNotificationDe
          prodigyValidBudgetNotificationInstallationID(destination.installationID) &&
          prodigyValidBudgetNotificationTopic(destination.topic) &&
          prodigyValidBudgetNotificationDeviceToken(destination.deviceToken);
+}
+
+constexpr inline uint32_t prodigyBudgetDestinationLimit = 256;
+
+// Single-line UTF-8 labels for operator display. Decode independently of the
+// process locale and reject malformed sequences and terminal direction controls.
+inline bool prodigyValidBudgetNotificationDeviceName(const String& name)
+{
+  if (name.empty() || name.size() > 128) return false;
+  const auto *bytes = reinterpret_cast<const uint8_t *>(name.data());
+  bool visible = false;
+  for (uint32_t i = 0; i < name.size();)
+  {
+    uint32_t c = bytes[i++];
+    if (c >= 0x80)
+    {
+      if (c < 0xc2 || c > 0xf4) return false;
+      const uint32_t count = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+      if (i + count > name.size()) return false;
+      c &= 0x7f >> (count + 1);
+      for (uint32_t j = 0; j < count; ++j)
+      {
+        const auto next = bytes[i++];
+        if ((next & 0xc0) != 0x80) return false;
+        c = (c << 6) | (next & 0x3f);
+      }
+      if ((count == 2 && c < 0x800) || (count == 3 && c < 0x10000) ||
+          (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) return false;
+    }
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0xad || c == 0x61c ||
+        c == 0x200b || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) ||
+        (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xfdd0 && c <= 0xfdef) ||
+        (c & 0xffff) >= 0xfffe || (c >= 0xe0000 && c <= 0xe007f)) return false;
+    if (c == ' ' || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200d) ||
+        c == 0x202f || c == 0x205f || c == 0x3000 || (c >= 0x300 && c <= 0x36f) ||
+        (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef)) continue;
+    visible = true;
+  }
+  return visible;
 }

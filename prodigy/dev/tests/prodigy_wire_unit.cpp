@@ -3236,6 +3236,7 @@ int main(int argc, char **argv)
       registration.destination.environment = BudgetNotificationEnvironment::sandbox;
       registration.destination.topic.assign("test.mothership"_ctv);
       registration.destination.deviceToken.assign("0afe"_ctv);
+      registration.destination.deviceName.assign("Test Mac"_ctv);
       auto ingress = [&](ConfigureBudgetNotification value, bool badFlag = false) {
         String payload = {};
         BitseryEngine::serialize(payload, value);
@@ -3251,6 +3252,15 @@ int main(int argc, char **argv)
       };
       suite.expect(ingress(registration) && !ingress(registration, true), "budget_notification_round_trip_and_exact_flags");
       auto malformed = registration;
+      malformed.destination.registeredAtUnixMs = 1;
+      suite.expect(!ingress(malformed), "budget_notification_master_assigns_registration_date");
+      malformed = registration;
+      malformed.destination.deviceName.clear();
+      suite.expect(!ingress(malformed) && prodigyValidBudgetNotificationDestination(malformed.destination),
+                   "budget_notification_name_required_only_for_registration");
+      malformed.destination.deviceName.assign("Mac\nother"_ctv);
+      suite.expect(!ingress(malformed), "budget_notification_rejects_multiline_name");
+      malformed = registration;
       malformed.destination.deviceToken.assign("0AFE"_ctv);
       suite.expect(!ingress(malformed), "budget_notification_only_canonical_hex");
       malformed = registration;
@@ -3274,6 +3284,44 @@ int main(int argc, char **argv)
                    "budget_notification_no_registration_echo");
       receipt.destination.installationID.assign("other"_ctv);
       suite.expect(!prodigyValidBudgetNotificationResponse(registration, receipt), "budget_notification_wrong_installation");
+    }
+
+    {
+      static_assert(uint16_t(MothershipTopic::listBudgetNotificationDevices) == 79);
+      ListBudgetNotificationDevices directory = {};
+      auto listIngress = [&]() {
+        String payload = {}, encoded = {};
+        BitseryEngine::serialize(payload, directory);
+        Message::construct(encoded, MothershipTopic::listBudgetNotificationDevices, payload);
+        auto *control = reinterpret_cast<Message *>(encoded.data());
+        return ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal()) &&
+               !ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal() - 1);
+      };
+      suite.expect(listIngress(), "budget_directory_empty_request");
+      directory.success = true;
+      suite.expect(!listIngress() && prodigyValidBudgetNotificationDirectory(directory),
+                   "budget_directory_success_only_on_response");
+      BudgetNotificationDestination device = {};
+      device.installationID.assign("unit-phone"_ctv);
+      device.deviceName.assign("Phone"_ctv);
+      device.environment = BudgetNotificationEnvironment::production;
+      device.topic.assign("test.phone"_ctv);
+      device.deviceToken.assign("aabbccdd"_ctv);
+      device.registeredAtUnixMs = 1700000000123ULL;
+      directory.devices.push_back(prodigyBudgetNotificationDevice(device));
+      String original = {}, changed = {};
+      BitseryEngine::serialize(original, directory);
+      device.deviceToken.assign("11"_ctv);
+      directory.devices[0] = prodigyBudgetNotificationDevice(device);
+      BitseryEngine::serialize(changed, directory);
+      ListBudgetNotificationDevices received = {};
+      suite.expect(original.equal(changed) && BitseryEngine::deserializeSafe(changed, received) &&
+                       prodigyValidBudgetNotificationDirectory(received) && received.devices.size() == 1 &&
+                       received.devices[0].registeredAtUnixMs == device.registeredAtUnixMs &&
+                       received.devices[0].deviceName.equal(device.deviceName),
+                   "budget_directory_preserves_name_and_date_independent_of_device_token");
+      directory.devices.push_back(prodigyBudgetNotificationDevice(device));
+      suite.expect(!prodigyValidBudgetNotificationDirectory(directory), "budget_directory_requires_distinct_installations");
     }
 
     String lifecyclePayload;
