@@ -133,7 +133,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
     previous.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now, 95.);
     ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
   };
-  const int64_t now = Time::now<TimeResolution::ms>() - 240'002;
+  const int64_t now = Time::now<TimeResolution::ms>() - 360'003;
   machines[0].totalMemoryMB = machines[0].ownedMemoryMB = 640;
   machines[0].memoryMB_available = 128;
   ApplicationConfig growth = deployment.plan.config;
@@ -153,7 +153,26 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   suite.expect(!previous.memberRelocation(id) && deployment.containers.size() == 3,
                "relocation_two_constrained_members_cannot_use_one_spare");
   machines[1].memoryMB_available = 16'384 - 512;
+  // Keep aggregate space constant. Neither persistent storage nor the
+  // in-place upgrade workspace can cover a short root grant on another host.
+  auto& spare = machines[3];
+  const auto reportPools = [&](uint32_t root, uint32_t data) {
+    spare.hardware.disks.front().model.assign(prodigyContainerReservedUpgradeModel);
+    spare.hardware.disks.front().sizeMB = root;
+    spare.hardware.disks.back().sizeMB = data;
+    spare.refreshStorageCapacity();
+  };
+  const auto chargedOnce = [&](const Machine& machine) {
+    return machine.storageReserved.artifactMB == growth.filesystemMB &&
+           machine.storageReserved.dataMB == growth.storageMB;
+  };
+  reportPools(growth.filesystemMB - 1, growth.storageMB + 1);
   tick(now + 240'002);
+  if (!suite.require(!previous.memberRelocation(id) && deployment.containers.size() == 3 &&
+                     spare.reservedUpgradePool && !spare.storageReserved.artifactMB && !spare.storageReserved.dataMB &&
+                     deployment.plan.config.memoryMB == 512, "relocation_refuses_short_root_despite_upgrade_pool")) return;
+  reportPools(growth.filesystemMB, growth.storageMB);
+  tick(now + 360'003);
   const auto *move = previous.memberRelocation(id);
   if (!suite.require(move && move->relocationSourceUUID == sourceUUID &&
       move->relocationMachineUUID == machines[3].uuid && move->targetConfig.memoryMB == 768 &&
@@ -170,6 +189,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                    machines[3].memoryMB_available == 16'384 - 768 && machines[1].memoryMB_available == 16'384 - 768,
                "relocation_reserves_capacity_before_ack_without_launching");
 
+  suite.expect(chargedOnce(machines[0]) && chargedOnce(spare), "relocation_reserves_both_hosts_before_ack");
   previous.finishRuntimePersistence(true);
   // Carry an independent held launch and configured endpoint in the same
   // v38 package as the relocation. A zero cluster UUID keeps this a passive
@@ -221,7 +241,17 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   if (!suite.require(brain.pendingReplicatedContainerRuntimeStates.empty() && brain.containers.size() == 3,
                      "relocation_restores_the_three_original_members")) return;
   for (auto *member : deployment.containers) deployment.containerIsRuntimeReady(member);
+  // A newly reported split no longer fits. Recover the same durable move
+  // when capacity returns, without spending the reserved slot twice.
+  reportPools(growth.filesystemMB + 1, growth.storageMB - 1);
   brain.recoveringPersistedNeuronInventory = false;
+  advance();
+  if (!suite.require(brain.memberRelocation(id) && brain.memberRelocation(id)->operationID == operation &&
+                     brain.memberRelocation(id)->replacementContainerUUID == replacement && chargedOnce(spare) &&
+                     !brain.containers.contains(replacement) && !brain.statefulReseedPredecessorExcluded(source) &&
+                     countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0,
+                     "relocation_promotion_holds_reserved_move_on_short_data")) return;
+  reportPools(growth.filesystemMB, growth.storageMB);
   ContainerView observer;
   observer.uuid = 0x7a519000;
   observer.applicationID = 6;
@@ -251,6 +281,9 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   if (!suite.require(countQueuedNeuronFrames(machines[3].neuron, NeuronTopic::spinContainer) == 1 &&
                      deployment.containers.size() == 4,
                      "relocation_dispatches_one_durable_seed_launch")) return;
+  suite.expect(brain.refreshStatefulServingMachineCapacity({&spare}) && chargedOnce(spare) &&
+                   !spare.storagePoolFit(growth, 1, {}),
+               "relocation_indexed_candidate_replaces_intent_debit_once");
   deployment.containerIsHealthy(target);
   advance();
   suite.expect(brain.memberRelocation(id) &&
@@ -285,7 +318,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   advance();
   suite.expect(brain.statefulTopologyRetirementStarted(id, operation) &&
                    !brain.statefulTopologyRetirementSettled(id, operation) && brain.containers.contains(sourceUUID) &&
-                   machines[0].memoryMB_available == 128,
+                   machines[0].memoryMB_available == 128 && chargedOnce(machines[0]) && chargedOnce(spare),
                "relocation_source_stays_charged_until_retirement_receipt");
   brain.finishRuntimePersistence(true);
   machines[0].neuron.wBuffer.clear();
@@ -307,6 +340,9 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                    deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
                    brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().members.size() == 3,
                "relocation_finishes_one_shard_without_a_second_cohort");
+  suite.expect(brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) &&
+                   !machines[0].storageReserved.artifactMB && !machines[0].storageReserved.dataMB && chargedOnce(spare),
+               "relocation_retirement_releases_only_predecessor_pools");
 }
 
 // Drive the concrete Brain from a single commissioned controller. The
