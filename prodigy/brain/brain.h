@@ -10789,12 +10789,32 @@ public:
     return true;
   }
 
-  bool beginShardHandoff(ApplicationDeployment *deployment) override
+  static auto shardHandoffPosition(auto& records, uint64_t deploymentID)
   {
-    auto& state = masterAuthorityRuntimeState;
+    return std::lower_bound(records.begin(), records.end(), deploymentID,
+        [](const auto& item, uint64_t id) { return item.deploymentID < id; });
+  }
+
+  // Authority can be unavailable even when the next group fits. Check it
+  // without allocating a transition or reserving a generation.
+  bool canBeginShardHandoff(ApplicationDeployment *deployment) const override
+  {
+    const auto& state = masterAuthorityRuntimeState;
     if (!deployment || !deployment->requiresShardHandoff() || !deployment->nShardGroups ||
         deployment->nShardGroups >= maxStatefulShardGroups || deployment->statefulScaleIntentOwnedBySuccessor() ||
         state.generation == UINT64_MAX || !state.generation || !shardHandoffReady(state.generation)) return false;
+    const auto id = deployment->plan.config.deploymentID();
+    const auto& records = state.shardHandoffs;
+    const auto found = shardHandoffPosition(records, id);
+    if (found != records.end() && found->deploymentID == id)
+      return found->step() == ShardStep::complete && found->groups == deployment->nShardGroups;
+    return records.size() < 4096;
+  }
+
+  bool beginShardHandoff(ApplicationDeployment *deployment) override
+  {
+    if (!canBeginShardHandoff(deployment)) return false;
+    auto& state = masterAuthorityRuntimeState;
     ProdigyShardHandoff h;
     h.deploymentID = deployment->plan.config.deploymentID();
     h.transition = Random::generateNumberWithNBits<128, uint128_t>();
@@ -10802,18 +10822,11 @@ public:
     h.groups = deployment->nShardGroups + 1;
     if (!h.valid(h.generation)) return false;
     auto& records = state.shardHandoffs;
-    auto found = std::lower_bound(records.begin(), records.end(), h.deploymentID,
-        [](const auto& item, uint64_t id) { return item.deploymentID < id; });
+    auto found = shardHandoffPosition(records, h.deploymentID);
     if (found != records.end() && found->deploymentID == h.deploymentID)
-    {
-      if (found->step() != ShardStep::complete || found->groups + 1 != h.groups) return false;
       *found = h;
-    }
     else
-    {
-      if (records.size() >= 4096) return false;
       records.insert(found, h);
-    }
     commitMasterAuthorityStateChangeAsync({});
     return true;
   }

@@ -1012,6 +1012,7 @@ public:
   virtual void deliverStatefulMemberRetirementsTo(ContainerView *) {}
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
+  virtual bool canBeginShardHandoff(ApplicationDeployment *) const { return false; }
   virtual bool beginShardHandoff(ApplicationDeployment *) { return false; }
   virtual bool shardHandoffPending(uint64_t) const { return false; }
   virtual bool shardSuccessorHeld(const ContainerView *, uint64_t service = 0) const { return false; }
