@@ -128,6 +128,8 @@ static void testAsyncTopologyCallers(TestSuite& suite)
     brain.iaas = &iaas;
     brain.weAreMaster = true;
     brain.noMasterYet = false;
+    brain.authoritativeTopology.version = 9;
+    brain.authoritativeTopology.machines.push_back(makeRackUpdateMachine(0x5a05, 1));
     if (suite.require(sockets.create(suite, "schema_backpressure_socket_pair"),
                       "schema_backpressure_socket_pair_required") == false) return;
     stream.isFixedFile = false;
@@ -156,7 +158,7 @@ static void testAsyncTopologyCallers(TestSuite& suite)
     brain.updateSelfPersistenceBackpressureResponses = 1;
     brain.mothershipHandler(
         &stream, buildMothershipMessage(frame, MothershipTopic::upsertMachineSchemas, payload));
-    suite.expect(brain.persistCalls == 0 &&
+    suite.expect(brain.updateSelfPersistenceBackpressureResponses == 0 && brain.persistCalls == 0 &&
                      brain.masterAuthorityRuntimeState.generation == generation &&
                      brain.masterAuthorityRuntimeState.machineSchemas.empty(),
                  "schema_backpressure_restores_uncommitted_mutation_without_persisting");
