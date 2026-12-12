@@ -2070,6 +2070,7 @@ struct ProdigyDeploymentTargetTestAccess {
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
+  static bool needsFreshPressure(const ApplicationDeployment& deployment) { return deployment.deferredTopologyNeedsFreshPressure; }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
   static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
   {
@@ -4294,7 +4295,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
 {
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
   enum class HorizontalSignal { latency, lowStorage, highStorage, shortfall, noAuthority, unknownInventory };
-  enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered, afterGrowth };
+  enum class FreshnessCheck { none, staleHistogram, freshMemoryHigh, freshMemoryLow, staggered, afterGrowth, displaced };
   struct Scenario {
     const char *name;
     HorizontalSignal horizontalSignal;
@@ -4323,6 +4324,7 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
      Admission::rejected, 1, 512, 0, 1, 5000., false, FreshnessCheck::none, false, 2000},
     {"combined_storage_grows_independently_of_latency", HorizontalSignal::highStorage, 2, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0},
     {"combined_storage_before_cpu_topology", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 0, 0, 5000., false, FreshnessCheck::afterGrowth},
+    {"combined_storage_displaces_deferred_cpu", HorizontalSignal::highStorage, 14, ScalingDimension::cpu, 2, Admission::ready, 2, 512, 4, 0, 5000., false, FreshnessCheck::displaced},
     {"combined_storage_before_memory_resize", HorizontalSignal::highStorage, 14, ScalingDimension::memory, 128, Admission::ready, 2, 512, 0, 0},
     {"combined_unfunded_group_allows_funded_memory_step", HorizontalSignal::shortfall, 14, ScalingDimension::memory, 128, Admission::ready, 1, 640, 0, 1},
     {"combined_unknown_inventory_holds_group_and_memory", HorizontalSignal::unknownInventory, 14, ScalingDimension::memory, 128, Admission::ready, 1, 512, 0, 0},
@@ -4443,7 +4445,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     horizontal.name.assign(storageMetric ? ProdigyMetrics::runtimeContainerStorageUtilPctName
                                         : ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
     horizontal.percentile = 95.;
-    const bool afterGrowth = scenario.freshnessCheck == FreshnessCheck::afterGrowth;
+    const bool displaced = scenario.freshnessCheck == FreshnessCheck::displaced;
+    const bool afterGrowth = displaced || scenario.freshnessCheck == FreshnessCheck::afterGrowth;
     horizontal.lookbackSeconds = afterGrowth ? 300 : 60;
     horizontal.threshold = storageMetric ? .5 : 5000.;
     horizontal.direction = Scaler::Direction::upscale;
@@ -4495,6 +4498,18 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     const int64_t now = Time::now<TimeResolution::ms>();
     const uint64_t verticalSampleKey = productionMemoryRule ? ProdigyMetrics::runtimeContainerMemoryUtilPctKey()
                                                             : ProdigyMetrics::metricKeyForName(latencyMetric);
+    if (displaced)
+    {
+      // No replacement cohort fits. A new shard can share the three
+      // racks, so the next independent storage sample can still grow.
+      brain.retirementActivation = true;
+      const int64_t prior = now - 120'000;
+      brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, prior, 100.);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, prior);
+      suite.expect(deployment.deferredStatefulTargetLogicalCores == 4 &&
+                       !deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(),
+                   "combined_cpu_shortfall_records_target_before_storage");
+    }
     if (checkFreshness)
     {
       ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now - 1);
@@ -4579,7 +4594,8 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
                    "combined_storage_admission_leaves_cpu_interval_unconsumed");
       ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
       suite.expect(ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment).empty() &&
-                       !deployment.statefulDeferredScaleIntentPending(),
+                       deployment.statefulDeferredScaleIntentPending() == displaced &&
+                       ProdigyDeploymentTargetTestAccess::needsFreshPressure(deployment) == displaced,
                    "combined_pending_group_never_queues_cpu_pressure");
 
       // Simulate the completion notification. Keep the stale samples inside
@@ -4594,12 +4610,14 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
         brain.metrics.record(deploymentID, members[0].uuid, key, completed, 100.);
       const auto due = completed + 120'000;
       ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, due);
-      suite.expect(deployment.nShardGroups == 2 && !deployment.statefulDeferredScaleIntentPending() &&
+      suite.expect(deployment.nShardGroups == 2 && deployment.statefulDeferredScaleIntentPending() == displaced &&
+                       ProdigyDeploymentTargetTestAccess::needsFreshPressure(deployment) == displaced &&
                        deployment.statefulShardGrowthHeldSinceMs == 0,
                    "combined_cutoff_excludes_old_and_exact_completion_pressure");
       brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, due + 1, 100.);
       ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, due + 1);
-      suite.expect(deployment.deferredStatefulTargetLogicalCores == 4 && deployment.nShardGroups == 2,
+      suite.expect(deployment.deferredStatefulTargetLogicalCores == 4 && deployment.nShardGroups == 2 &&
+                       !ProdigyDeploymentTargetTestAccess::needsFreshPressure(deployment),
                    "combined_first_fresh_cpu_pressure_can_grow_after_handoff");
     }
     else if (scenario.freshnessCheck == FreshnessCheck::staggered)

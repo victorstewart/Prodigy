@@ -5597,6 +5597,15 @@ public:
     verticalLastEffectiveResizeMs = observedAtMs;
     if (plan.isStateful && !plan.verticalScalers.empty() && !plan.horizontalScalers.empty())
       lastShardGrowthObservationMs = observedAtMs;
+    // The prior leader's time and evaluation history cannot authorize
+    // a deferred resize ahead of an independent storage reading.
+    deferredTopologyNeedsFreshPressure = statefulDeferredScaleIntentPending() && prioritizesStorage(
+        std::any_of(plan.horizontalScalers.begin(), plan.horizontalScalers.end(), [](const HorizontalScaler& scaler) {
+          return storageUpscale(scaler, BrainBase::metricKeyFromName(scaler.name));
+        }),
+        std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), [](const VerticalScaler& scaler) {
+          return BrainBase::metricKeyFromName(scaler.name) == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
+        }));
     heldStorageRules.clear();
     statefulShardGrowthHeldSinceMs = 0;
     lastHorizontalScalerEvaluationsMs.clear();
@@ -5990,6 +5999,7 @@ public:
     deferredStatefulTargetMemoryMB = 0;
     deferredStatefulTargetStorageMB = 0;
     statefulDeferredScaleIntentUpdatedAtMs = 0;
+    deferredTopologyNeedsFreshPressure = false;
     persistDeferredStatefulScaleIntent();
   }
 
@@ -6012,6 +6022,7 @@ public:
     }
 
     if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled()) return false;
+    if (deferredTopologyNeedsFreshPressure || !heldStorageRules.empty()) return false;
     // Replay can follow a different completed resize. Preserve every
     // resource already serving while applying the remaining growth.
     const uint32_t cores = std::max<uint32_t>(plan.config.nLogicalCores, deferredStatefulTargetLogicalCores);
@@ -6948,6 +6959,22 @@ private:
   uint64_t verticalResizeUnobservedResources = 0;
   int64_t verticalLastEffectiveResizeMs = 0;
   int64_t lastShardGrowthObservationMs = 0;
+  // A displaced target remains a resource floor, not permission to
+  // dispatch from a lifecycle callback using pre-growth measurements.
+  bool deferredTopologyNeedsFreshPressure = false;
+
+  static bool storageUpscale(const HorizontalScaler& scaler, uint64_t key)
+  {
+    return scaler.direction == Scaler::Direction::upscale && scaler.lifetime == ApplicationLifetime::base &&
+           key == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
+  }
+
+  bool prioritizesStorage(bool hasStorageUpscale, bool sharesStorageSignal) const
+  {
+    return plan.isStateful && !plan.verticalScalers.empty() && hasStorageUpscale && !sharesStorageSignal &&
+           !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
+  }
+
   // Like evaluation clocks, these indices belong only to the current plan.
   // Preserve the reported hold across staggered rules, never replay a fire.
   bytell_hash_set<uint32_t> heldStorageRules;
@@ -7109,10 +7136,6 @@ private:
       return IngressLatencyDimension::none;
     };
 
-    const auto storageUpscale = [](const HorizontalScaler& scaler, uint64_t key) {
-      return scaler.direction == Scaler::Direction::upscale && scaler.lifetime == ApplicationLifetime::base &&
-             key == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
-    };
     bool hasStorageUpscale = false;
     bool sharesStorageSignal = false;
     auto countScalers = [&]<typename T>(const Vector<T>& scalers) -> void {
@@ -7148,8 +7171,7 @@ private:
     const bool evaluateVertical = hasVerticalScalers && (!hasHorizontalScalers || plan.isStateful);
     countScalers(plan.horizontalScalers);
     if (evaluateVertical) countScalers(plan.verticalScalers);
-    const bool prioritizeStorage = combinesStatefulScalers && hasStorageUpscale && !sharesStorageSignal &&
-        !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
+    const bool prioritizeStorage = prioritizesStorage(hasStorageUpscale, sharesStorageSignal);
     if (!prioritizeStorage && !heldStorageRules.empty())
     {
       heldStorageRules.clear();
@@ -7514,8 +7536,7 @@ private:
       if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(queryTimeMs);
     }
     verticalOwnsTick = combinesStatefulScalers &&
-        (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || statefulDeferredScaleIntentPending() ||
-         !verticalResizeUnobservedMembers.empty());
+        (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || !verticalResizeUnobservedMembers.empty());
 
     auto applyHorizontalScalers = [&](bool storageOnly) {
       bool baseUp = false;
@@ -7635,6 +7656,7 @@ private:
             return;
           }
 
+          if (storageOnly && statefulDeferredScaleIntentPending()) deferredTopologyNeedsFreshPressure = true;
           heldStorageRules.clear();
           statefulShardGrowthHeldSinceMs = 0;
 
@@ -7702,6 +7724,9 @@ private:
            canFundNextStatefulShardGroup(storageShortfall) || !storageShortfall)) co_return;
     }
 
+    // A deferred target owns competing latency decisions, but has no
+    // running cohort that could conflict with independent storage growth.
+    verticalOwnsTick |= combinesStatefulScalers && statefulDeferredScaleIntentPending();
     if (evaluateVertical && verticalResizeUnobservedMembers.empty())
     {
       int32_t cpuDiff = 0;
@@ -7903,6 +7928,7 @@ private:
           // horizontal scaler a refusal for the same signal.
           verticalOwnsTick = true;
           if (nextCores > UINT16_MAX) co_return;
+          if (cpuDiff > 0) deferredTopologyNeedsFreshPressure = false;
           if (deployingNewShardGroup)
           {
             requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
