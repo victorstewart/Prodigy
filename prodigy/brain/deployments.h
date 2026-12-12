@@ -4555,7 +4555,11 @@ public:
       return false;
     }
 
-    return (deferredStatefulTargetLogicalCores > 0 && (deferredStatefulTargetLogicalCores != plan.config.nLogicalCores || deferredStatefulTargetMemoryMB != plan.config.memoryMB || deferredStatefulTargetStorageMB != plan.config.storageMB));
+    // A completed operation can already exceed a deferred growth request.
+    return deferredStatefulTargetLogicalCores > 0 &&
+           (deferredStatefulTargetLogicalCores > plan.config.nLogicalCores ||
+            deferredStatefulTargetMemoryMB > plan.config.memoryMB ||
+            deferredStatefulTargetStorageMB > plan.config.storageMB);
   }
 
   void seedStatefulDeferredScaleIntentFromCurrentState(void)
@@ -5885,23 +5889,18 @@ public:
       return false;
     }
 
-    if (deferredStatefulTargetLogicalCores > 0 && (deferredStatefulTargetLogicalCores != plan.config.nLogicalCores || deferredStatefulTargetMemoryMB != plan.config.memoryMB || deferredStatefulTargetStorageMB != plan.config.storageMB))
-    {
-      if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled()) return false;
-      uint32_t oldWorkerCount = prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores);
-      uint32_t targetWorkerCount = prodigyStatefulWorkerCountForLogicalCores(deferredStatefulTargetLogicalCores);
-      armStatefulWorkerTopologyUpgrade(
-          oldWorkerCount,
-          targetWorkerCount,
-          deferredStatefulTargetLogicalCores,
-          deferredStatefulTargetMemoryMB,
-          deferredStatefulTargetStorageMB);
-      persistDeferredStatefulScaleIntent();
-      return true;
-    }
-
-    clearDeferredStatefulScaleIntent();
-    return false;
+    if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled()) return false;
+    // Replay can follow a different completed resize. Preserve every
+    // resource already serving while applying the remaining growth.
+    const uint32_t cores = std::max<uint32_t>(plan.config.nLogicalCores, deferredStatefulTargetLogicalCores);
+    if (cores > UINT16_MAX) return false; // The topology target cannot represent this serving width.
+    armStatefulWorkerTopologyUpgrade(
+        prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores),
+        prodigyStatefulWorkerCountForLogicalCores(cores), uint16_t(cores),
+        std::max(plan.config.memoryMB, deferredStatefulTargetMemoryMB),
+        std::max(plan.config.storageMB, deferredStatefulTargetStorageMB));
+    persistDeferredStatefulScaleIntent();
+    return true;
   }
 
   bool statefulScaleIntentOwnedBySuccessor(void) const
@@ -7567,9 +7566,19 @@ private:
       int32_t nextAdjustment_memoryMB = addSignedDelta(verticalAdjustment_memoryMB, memoryDiff);
       int32_t nextAdjustment_storageMB = addSignedDelta(verticalAdjustment_storageMB, storageDiff);
 
-      const uint32_t nextCores = floorTarget(applySignedAdjustment(verticalResourceBase_nLogicalCores, nextAdjustment_nLogicalCores), verticalResourceBase_nLogicalCores);
-      const uint32_t nextMemoryMB = floorTarget(applySignedAdjustment(verticalResourceBase_memoryMB, nextAdjustment_memoryMB), verticalResourceBase_memoryMB);
-      const uint32_t nextStorageMB = floorTarget(applySignedAdjustment(verticalResourceBase_storageMB, nextAdjustment_storageMB), verticalResourceBase_storageMB);
+      uint32_t nextCores = floorTarget(applySignedAdjustment(verticalResourceBase_nLogicalCores, nextAdjustment_nLogicalCores), verticalResourceBase_nLogicalCores);
+      uint32_t nextMemoryMB = floorTarget(applySignedAdjustment(verticalResourceBase_memoryMB, nextAdjustment_memoryMB), verticalResourceBase_memoryMB);
+      uint32_t nextStorageMB = floorTarget(applySignedAdjustment(verticalResourceBase_storageMB, nextAdjustment_storageMB), verticalResourceBase_storageMB);
+
+      // A later CPU signal can arrive without the memory or storage
+      // samples that caused an earlier deferral. Both immediate activation
+      // and renewed deferral must retain that target, never add to it.
+      if (nextCores > plan.config.nLogicalCores && statefulDeferredScaleIntentPending())
+      {
+        nextCores = floorTarget(nextCores, deferredStatefulTargetLogicalCores);
+        nextMemoryMB = floorTarget(nextMemoryMB, deferredStatefulTargetMemoryMB);
+        nextStorageMB = floorTarget(nextStorageMB, deferredStatefulTargetStorageMB);
+      }
 
       nextAdjustment_nLogicalCores = adjustmentFromTarget(verticalResourceBase_nLogicalCores, nextCores);
       nextAdjustment_memoryMB = adjustmentFromTarget(verticalResourceBase_memoryMB, nextMemoryMB);

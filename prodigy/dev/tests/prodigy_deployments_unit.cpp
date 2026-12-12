@@ -4476,6 +4476,40 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
     if (scenario.checkAuthorityRecovery)
     {
       checkStatefulCombinedScalerAuthorityRecovery(suite, deployment.plan, brain);
+
+      // A pending larger bundle must survive a later CPU-only sample
+      // whether activation is still blocked or has become available.
+      const uint32_t storage = deployment.plan.config.storageMB + 128;
+      deployment.requestDeferredStatefulTopologyTarget(6, 768, storage);
+      const auto changes = brain.deferredIntentChanges;
+      for (bool activate : {false, true})
+      {
+        brain.servingRecoveryReady = false; // Inspect the target before any launch.
+        brain.retirementActivation = activate;
+        const int64_t at = now + (activate ? 300'000 : 150'000);
+        brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, at, 100.);
+        ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, at);
+        if (!activate)
+        {
+          suite.expect(deployment.deferredStatefulTargetLogicalCores == 6 &&
+                           deployment.deferredStatefulTargetMemoryMB == 768 &&
+                           deployment.deferredStatefulTargetStorageMB == storage &&
+                           brain.deferredIntentChanges == changes,
+                       "combined_cpu_only_retry_preserves_deferred_bundle_and_revision");
+        }
+      }
+      const auto target = deployment.statefulWorkerTopologyUpgradeTargetConfig();
+      suite.expect(deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+                       target.nLogicalCores == 6 && target.memoryMB == 768 && target.storageMB == storage &&
+                       !deployment.dispatchDeferredStatefulScaleIntent(),
+                   "combined_activation_arms_full_deferred_bundle_once");
+      deployment.clearStatefulWorkerTopologyUpgradeOperation();
+      deployment.plan.config.nLogicalCores = 7;
+      deployment.plan.config.memoryMB = 768;
+      deployment.plan.config.storageMB = storage;
+      suite.expect(!deployment.dispatchDeferredStatefulScaleIntent() &&
+                       brain.deferredStatefulScaleIntentRuntimeState.empty(),
+                   "combined_completed_larger_bundle_retires_the_old_request");
     }
 
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
