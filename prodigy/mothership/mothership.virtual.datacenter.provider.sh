@@ -162,7 +162,9 @@ run_machine()
       mount --bind "${PRODIGY_VDC_MACHINE_BPFFS}" /sys/fs/bpf
       if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == 1 ]]
       then
-         unset PRODIGY_DEV_STORAGE_MANAGED_POOL
+         # The private /var/lib/prodigy mount owns the state pair. Keep
+         # ordinary database directories out of the managed image pool.
+         unset PRODIGY_DEV_STORAGE_MANAGED_POOL PRODIGY_STATE_DB PRODIGY_STATE_SECRETS_DB
          receipt="$("$1" --managed-artifact-pool prepare)"
          [[ "$receipt" == "PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0" ]]
          echo "$receipt"
