@@ -83,9 +83,9 @@ run_machine()
       local path entries state="${storage_root}/pool/state"
       if [[ "$PRODIGY_DEV_STORAGE_MANAGED_POOL" == replicated ]]
       then
-         [[ "$machine_index" =~ ^[123]$ && "$brain_count" == 3 && "$storage_device_count" == 2 &&
+         [[ "$machine_index" =~ ^[1234]$ && "$brain_count" == 3 && "$storage_device_count" == 2 &&
             "$storage_root" =~ ^/mnt/prodigy-vdc-[1-9][0-9]*/storage/$machine_index$ &&
-            "$machine_root" == "$workspace/machines/$machine_index" ]]
+            "$machine_root" == "$workspace/machines/$machine_index" ]] || exit 1
          for path in "$storage_root"/{pool,1,2}; do mountpoint -q "$path"; done
       else
          [[ "$machine_index" == 1 ]]
@@ -2892,7 +2892,7 @@ then
          ;;
       replicated)
          marker=/run/prodigy-disposable-linux
-         [[ "$machine_count" == 3 && "$brain_count" == 3 && "$machine_storage_mb" == 12544 &&
+         [[ "$machine_count" =~ ^[34]$ && "$brain_count" == 3 && "$machine_storage_mb" == 12544 &&
             "$storage_device_mb" == 5120 && "$(systemd-detect-virt --vm)" == kvm &&
             -e /proc/self/ns/net && -e /proc/1/ns/net && -e /proc/self/ns/mnt && -e /proc/1/ns/mnt &&
             ! /proc/self/ns/net -ef /proc/1/ns/net && ! /proc/self/ns/mnt -ef /proc/1/ns/mnt &&
@@ -3021,6 +3021,8 @@ then
       ! -e "$filesystem_root" && ! -L "$filesystem_root" &&
       ! -e "$filesystem_image" && ! -L "$filesystem_image" ]] || exit 2
    if compgen -G "$workspace/machine*.storage*.ext4" >/dev/null; then exit 2; fi
+   # One shared filesystem plus a pool and both storage devices per machine.
+   replicated_image_count=$((1 + machine_count * (1 + storage_device_count)))
    image_bytes=$((filesystem_size_bytes + machine_count * ((40 << 30) + storage_device_count * storage_device_mb * 1048576)))
    margin_bytes=$((16 << 30))
    available_bytes=$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))
@@ -3445,8 +3447,8 @@ do
 done
 if [[ "${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}" == replicated ]]
 then
-   [[ "${#replicated_images[@]}" == 10 && "${#replicated_loops[@]}" == 10 &&
-      "$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))" -ge "$margin_bytes" ]]
+   [[ "${#replicated_images[@]}" == "$replicated_image_count" && "${#replicated_loops[@]}" == "$replicated_image_count" &&
+      "$(( $(stat -f -c %a "$workspace") * $(stat -f -c %S "$workspace") ))" -ge "$margin_bytes" ]] || exit 1
 fi
 printf '%s\n' "${pid}" > "${cgroup_root}/provider/cgroup.procs"
 
