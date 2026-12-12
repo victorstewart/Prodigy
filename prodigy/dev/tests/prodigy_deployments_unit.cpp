@@ -10,7 +10,15 @@
 #include <prodigy/neuron/containers.h>
 #include <prodigy/persistent.state.h>
 
+#include <chrono>
+#include <optional>
 #include <cstdlib>
+#include <linux/btrfs.h>
+#include <linux/btrfs_tree.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <cstdio>
 #include <atomic>
 #include <deque>
@@ -36,8 +44,39 @@
 #include <unistd.h>
 #include <simdjson.h>
 
+class TestSuite;
+
 class ContainerManagerStorageTestAccess {
 public:
+  template <class Manager = ContainerManager>
+  static bool reserve(const String& path, uint64_t bytes, String *failureReport, uint64_t retained = 0)
+  {
+    if constexpr (requires { Manager::ensureSizedBackingFile(path, bytes, failureReport, retained, !retained); })
+      return Manager::ensureSizedBackingFile(path, bytes, failureReport, retained, !retained);
+    return Manager::ensureSizedBackingFile(path, bytes, failureReport);
+  }
+
+  // The same tests must compile against the pre-reservation control. An
+  // absent verifier always fails, even when a rejection was expected.
+  template <class Manager = ContainerManager>
+  static std::optional<bool> verify(int fd, uint64_t bytes, String *report)
+  {
+    if constexpr (requires { Manager::verifyStorageBacking(fd, bytes, report); })
+      return Manager::verifyStorageBacking(fd, bytes, report);
+    return std::nullopt;
+  }
+
+  template <class Manager = ContainerManager>
+  static void retention(TestSuite& suite);
+
+  template <class Manager = ContainerManager>
+  static bool admit(Container *container, String *failureReport, bool retained = false)
+  {
+    if constexpr (requires { Manager::prepareGrantedContainerStorage(container, failureReport, retained); })
+      return Manager::prepareGrantedContainerStorage(container, failureReport, retained);
+    return false; // Missing admission owner cannot return a valid refusal report.
+  }
+
   static bool prepare(Container *container, String *failureReport = nullptr,
                       bool requireExistingBackend = false)
   {
@@ -9957,7 +9996,292 @@ static bool enterPrivateContainersStorageSandbox()
   return statfs("/containers", &filesystem) == 0 && filesystem.f_type == TMPFS_MAGIC;
 }
 
-static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
+template <class Manager>
+void ContainerManagerStorageTestAccess::retention(TestSuite& suite)
+{
+  TemporaryDirectory temporary;
+  if (!temporary.create(ContainerStoreTestRoot::path().c_str()))
+  {
+    suite.expect(false, "retained_storage_own_directory");
+    return;
+  }
+  const auto root = filesystemPathFromString(temporary.path);
+  auto devices = [&](const char *name)
+  {
+    Vector<Container::StorageLoopDevice> paths;
+    for (auto suffix : {"0", "1"})
+    {
+      Container::StorageLoopDevice device;
+      device.backingFilePath = stringFromFilesystemPath(root / (std::string(name) + suffix));
+      paths.push_back(std::move(device));
+    }
+    return paths;
+  };
+  auto before = devices("old");
+  auto after = devices("new");
+  const bool prepared = writeFileFixture(root / "old0", "A") && writeFileFixture(root / "old1", "B");
+  suite.expect(prepared, "retained_storage_two_files");
+  if (!prepared) return;
+  auto move = [&](const char *from, const char *to) {
+    return !rename((root / from).c_str(), (root / to).c_str());
+  };
+  if constexpr (requires { typename Manager::RetainedStorage; })
+  {
+    typename Manager::RetainedStorage pinned;
+    String reason;
+    const bool captured = Manager::pinRetainedStorage(before, pinned, &reason);
+    suite.expect(captured, "retained_storage_pin_complete_predecessor");
+    if (!captured) return;
+    auto proves = [&](bool expected) {
+      reason.clear();
+      return Manager::verifyRetainedStorage(after, pinned, &reason) == expected && (expected || !reason.empty());
+    };
+    suite.expect(move("old0", "new0") && move("old1", "new1") && proves(true),
+                 "retained_storage_same_files_after_rename");
+    suite.expect(move("new1", "saved1") && proves(false), "retained_storage_missing_one");
+    suite.expect(move("new0", "saved0") && proves(false), "retained_storage_missing_all");
+    suite.expect(move("saved0", "new0") && writeFileFixture(root / "new1", "B") &&
+                 Manager::allContainerStorageBackingFilesExist(after) && proves(false),
+                 "retained_storage_same_name_and_bytes_different_inode");
+    suite.expect(move("saved1", "new1") && proves(true), "retained_storage_both_originals_returned");
+  }
+  else
+  {
+    // Before pinning, the existing presence check accepts an unrelated file
+    // at the expected location. No lease can be inferred from its name.
+    suite.expect(move("old0", "new0") && writeFileFixture(root / "new1", "B") &&
+                 !Manager::allContainerStorageBackingFilesExist(after), "retained_storage_reject_replaced_inode");
+    suite.expect(false, "retained_storage_predecessor_pin_required");
+  }
+}
+
+// Exercise the regular-file prerequisite without touching loop devices or
+// mounts. Unwritten, preallocated extents count. Holes, delayed allocations
+// and shared extents do not reserve the requested payload for this file.
+static std::optional<uint64_t> backedPrefix(int fd, uint64_t bytes, uint32_t& count)
+{
+  // Ask for the complete map independently of the owner's paging logic.
+  struct fiemap query = {};
+  query.fm_length = bytes;
+  query.fm_flags = FIEMAP_FLAG_SYNC;
+  if (ioctl(fd, FS_IOC_FIEMAP, &query) < 0 || query.fm_mapped_extents > bytes / 512) return std::nullopt;
+  if (!query.fm_mapped_extents) return 0;
+  std::vector<uint64_t> data((sizeof(fiemap) + query.fm_mapped_extents * sizeof(fiemap_extent)) / sizeof(uint64_t));
+  auto *map = reinterpret_cast<fiemap *>(data.data());
+  map->fm_length = bytes;
+  map->fm_flags = FIEMAP_FLAG_SYNC;
+  map->fm_extent_count = query.fm_mapped_extents;
+  if (ioctl(fd, FS_IOC_FIEMAP, map) < 0 || map->fm_mapped_extents > query.fm_mapped_extents)
+    return std::nullopt;
+
+  count = map->fm_mapped_extents;
+  uint64_t covered = 0;
+  for (uint32_t i = 0; i < count && covered < bytes; ++i)
+  {
+    const auto& extent = map->fm_extents[i];
+    if (extent.fe_logical != covered) break;
+    if (!extent.fe_physical || (extent.fe_flags &
+        (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_SHARED))) return std::nullopt;
+    covered += extent.fe_length;
+  }
+  return covered;
+}
+
+static void testStorageBacking(TestSuite& suite)
+{
+  constexpr uint64_t MiB = 1ULL << 20;
+  constexpr uint64_t initial = prodigyContainerStorageLoopMinimumDeviceMB * MiB;
+  constexpr uint64_t grown = initial + 32 * MiB;
+  constexpr char marker[] = "preserve attached data";
+  for (int sample = 1; sample <= 3; ++sample)
+  {
+    TemporaryDirectory temporary;
+    if (!temporary.create(ContainerStoreTestRoot::path().c_str()))
+    {
+      suite.expect(false, "storage_backing_own_directory");
+      return;
+    }
+    String path = temporary.path;
+    path.append("/payload"_ctv);
+    const auto file = filesystemPathFromString(path);
+    auto verify = [&](int fd, uint64_t bytes, bool expected, const char *stage)
+    {
+      String failure;
+      const auto start = std::chrono::steady_clock::now();
+      auto result = ContainerManagerStorageTestAccess::verify(fd, bytes, &failure);
+      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+      dprintf(STDOUT_FILENO, "verify sample=%d stage=%s ns=%lld requested=%llu expected=%d actual=%d report=%s\n",
+              sample, stage, (long long)ns.count(), (unsigned long long)bytes, expected,
+              result ? int(*result) : -1, !result ? "unavailable" : failure.empty() ? "-" : failure.c_str());
+      return result && *result == expected && (expected || !failure.empty());
+    };
+    auto request = [&](const char *stage, uint64_t bytes, uint64_t retained)
+    {
+      String failure;
+      auto start = std::chrono::steady_clock::now();
+      const bool accepted = ContainerManagerStorageTestAccess::reserve(path, bytes, &failure, retained);
+      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+      const int fd = ::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      struct stat info = {};
+      const bool sized = fd >= 0 && !fstat(fd, &info) && uint64_t(info.st_size) == bytes;
+      uint32_t count = 0;
+      const bool reserved = sized && backedPrefix(fd, bytes, count).value_or(0) >= bytes;
+      suite.expect(sized && verify(fd, bytes, true, stage), "storage_backing_verify_allocated_prefix");
+      if (fd >= 0) close(fd);
+      dprintf(STDOUT_FILENO, "backing sample=%d stage=%s ns=%lld requested=%llu size=%lld allocated=%llu accepted=%d covered=%d extents=%u report=%s\n",
+              sample, stage, (long long)ns.count(), (unsigned long long)bytes, (long long)info.st_size,
+              (unsigned long long)info.st_blocks * 512, accepted, reserved, count, failure.empty() ? "-" : failure.c_str());
+      return accepted && reserved;
+    };
+    suite.expect(request("fresh", initial, 0), "storage_backing_fresh_grant_before_success");
+
+    // Build a realistic previously sized file with data at both ends. Free
+    // the middle and reserve an unrelated tail beyond EOF so both length
+    // and aggregate block count appear sufficient.
+    int fd = ::open(file.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    struct stat old = {};
+    // Alternate written and unwritten regions before the hole, forcing
+    // the verifier to inspect more than the first 64 extents.
+    bool prepared = fd >= 0 && !posix_fallocate(fd, 0, initial);
+    for (unsigned i = 0; prepared && i < 40; ++i)
+      prepared = pwrite(fd, marker, sizeof(marker), i * MiB) == sizeof(marker);
+    uint32_t count = 0;
+    const bool sparse = prepared &&
+        pwrite(fd, marker, sizeof(marker), initial - sizeof(marker)) == sizeof(marker) &&
+        !fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 48 * MiB, 16 * MiB) &&
+        !fallocate(fd, FALLOC_FL_KEEP_SIZE, grown, 32 * MiB) && !fdatasync(fd) &&
+        !fstat(fd, &old) && old.st_size == off_t(initial) && uint64_t(old.st_blocks) * 512 >= initial &&
+        backedPrefix(fd, initial, count) == 48 * MiB && count > 64;
+    dprintf(STDOUT_FILENO, "sparse sample=%d extents=%u size=%lld allocated=%llu\n", sample,
+            count, (long long)old.st_size, (unsigned long long)old.st_blocks * 512);
+    suite.expect(sparse && verify(fd, initial, false, "missing"), "storage_backing_detects_lost_extent");
+    if (fd >= 0) close(fd);
+    suite.expect(sparse, "storage_backing_hole_hidden_by_other_extents");
+    if (!sparse) return;
+
+    auto intact = [&](uint64_t bytes)
+    {
+      int check = ::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+      if (check < 0) return false;
+      struct stat now = {};
+      char first[sizeof(marker)], last[sizeof(marker)];
+      const bool preserved = !fstat(check, &now) && now.st_dev == old.st_dev && now.st_ino == old.st_ino &&
+          now.st_size == off_t(bytes) && pread(check, first, sizeof(first), 0) == sizeof(first) &&
+          pread(check, last, sizeof(last), initial - sizeof(last)) == sizeof(last) &&
+          !memcmp(first, marker, sizeof(first)) && !memcmp(last, marker, sizeof(last));
+      close(check);
+      return preserved;
+    };
+    String failure;
+    suite.expect(!ContainerManagerStorageTestAccess::reserve(path, initial, &failure) &&
+                 !failure.empty() && intact(initial), "storage_backing_fresh_exclusive_create");
+    suite.expect(request("existing", initial, initial), "storage_backing_reserves_missing_interior_extent");
+    suite.expect(intact(initial), "storage_backing_preserves_existing_data");
+
+    // Fail only this child at the old limit. Never consume a filesystem to
+    // provoke a real allocation failure or lower the parent process limit.
+    auto child = fork();
+    if (child == 0)
+    {
+      struct rlimit limit = {initial, initial};
+      if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR || setrlimit(RLIMIT_FSIZE, &limit)) _exit(2);
+      String failure;
+      const bool accepted = ContainerManagerStorageTestAccess::reserve(path, grown, &failure, initial);
+      const int error = errno;
+      dprintf(STDOUT_FILENO, "limited sample=%d accepted=%d errno=%d report=%s\n",
+              sample, accepted, error, failure.empty() ? "-" : failure.c_str());
+      _exit(accepted || failure.empty() || error != EFBIG ? 1 : 0);
+    }
+    int status = 0;
+    suite.expect(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+                 "storage_backing_growth_fails_closed_at_child_limit");
+    suite.expect(intact(initial), "storage_backing_refusal_keeps_data_and_size");
+    suite.expect(request("growth", grown, initial) && intact(grown), "storage_backing_growth_includes_old_prefix");
+    suite.expect(request("repeat", grown, grown) && intact(grown), "storage_backing_repeat_preserves_identity");
+
+    failure.clear();
+    String missing = temporary.path;
+    missing.append("/missing"_ctv);
+    suite.expect(!ContainerManagerStorageTestAccess::reserve(missing, initial, &failure, initial) &&
+                 !failure.empty() && !std::filesystem::exists(filesystemPathFromString(missing)),
+                 "storage_backing_retained_file_never_recreated");
+
+    // An allocated, named tmpfs file passes the private-file requirement
+    // but cannot establish persistent backing.
+    TemporaryDirectory memoryRoot;
+    struct statfs tmp = {};
+    if (statfs("/dev/shm", &tmp) || tmp.f_type != TMPFS_MAGIC || !memoryRoot.create("/dev/shm"))
+    {
+      suite.expect(false, "storage_backing_need_tmpfs_control");
+      return;
+    }
+    const auto name = filesystemPathFromString(memoryRoot.path) / "control";
+    const int memory = ::open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    struct stat pages = {};
+    suite.expect(memory >= 0 && !posix_fallocate(memory, 0, 4096) && !fstat(memory, &pages) &&
+                 pages.st_nlink == 1 && pages.st_size == 4096 && pages.st_blocks >= 8 &&
+                 verify(memory, 4096, false, "shmem"), "storage_backing_unsupported_filesystem_fails_closed");
+    if (memory >= 0) close(memory);
+  }
+}
+
+// Keep the pre-change control buildable, but never credit a missing owner.
+namespace ProdigyBtrfs {}
+template <class Number = uint64_t>
+static void testSimpleQuotaAdmission(TestSuite& suite)
+{
+  using namespace ProdigyBtrfs;
+  if constexpr (requires { classifyQuotaMode(Number{}, Number{}); })
+  {
+    using Mode = decltype(classifyQuotaMode(Number{}, Number{}));
+    constexpr Number on = BTRFS_QGROUP_STATUS_FLAG_ON;
+    constexpr Number active = on | BTRFS_QGROUP_STATUS_FLAG_SIMPLE_MODE;
+    constexpr Number feature = BTRFS_FEATURE_INCOMPAT_SIMPLE_QUOTA;
+    suite.expect(classifyQuotaMode(active, feature) == Mode::simple &&
+                 classifyQuotaMode(on, 0) == Mode::traditional, "squota_status_agrees_with_feature");
+    suite.expect(classifyQuotaMode(active, 0) == Mode::unknown && classifyQuotaMode(on, feature) == Mode::unknown &&
+                 classifyQuotaMode(Number{}, 0) == Mode::unknown &&
+                 classifyQuotaMode(active | BTRFS_QGROUP_STATUS_FLAG_RESCAN, feature) == Mode::unknown &&
+                 classifyQuotaMode(active | BTRFS_QGROUP_STATUS_FLAG_INCONSISTENT, feature) == Mode::unknown &&
+                 classifyQuotaMode(active | (1ULL << 63), feature) == Mode::unknown, "squota_rejects_unknown_state");
+
+    auto boot = [&](Mode first, bool enabled, Mode second, bool expected, const char *events, const char *name) {
+      std::string calls;
+      auto read = [&]() { calls += 'r'; return calls.size() == 1 ? first : second; };
+      auto enable = [&]() { calls += 'e'; return enabled; };
+      suite.expect(ensureSimpleQuotaMode(read, enable) == expected && calls == events, name);
+    };
+    boot(Mode::simple, false, Mode::unknown, true, "r", "squota_active_is_idempotent");
+    boot(Mode::disabled, true, Mode::simple, true, "rer", "squota_enable_then_verify");
+    boot(Mode::traditional, true, Mode::simple, false, "r", "squota_never_changes_traditional");
+    boot(Mode::unknown, true, Mode::simple, false, "r", "squota_never_changes_unknown");
+    boot(Mode::disabled, false, Mode::simple, false, "re", "squota_enable_failure");
+    boot(Mode::disabled, true, Mode::disabled, false, "rer", "squota_readback_disabled");
+    boot(Mode::disabled, true, Mode::traditional, false, "rer", "squota_readback_traditional");
+    boot(Mode::disabled, true, Mode::unknown, false, "rer", "squota_readback_unknown");
+
+    constexpr Number bytes = 128ULL << 20;
+    constexpr Number flag = BTRFS_QGROUP_LIMIT_MAX_RFER;
+    suite.expect(simpleQuotaLimitMatches(flag, bytes, bytes) &&
+                 !simpleQuotaLimitMatches(BTRFS_QGROUP_LIMIT_MAX_EXCL, bytes, bytes) &&
+                 !simpleQuotaLimitMatches(flag, bytes - 1, bytes) &&
+                 !simpleQuotaLimitMatches(flag, bytes + 1, bytes) &&
+                 !simpleQuotaLimitMatches(flag, 0, 0), "squota_exact_nonzero_referenced_limit");
+
+    constexpr Number subvolume = BTRFS_FIRST_FREE_OBJECTID + 1;
+    struct btrfs_ioctl_search_header item = {};
+    item.type = BTRFS_QGROUP_LIMIT_KEY;
+    item.offset = subvolume;
+    suite.expect(quotaKeyMatches(item, BTRFS_QGROUP_LIMIT_KEY, subvolume) &&
+                 !quotaKeyMatches(item, BTRFS_QGROUP_STATUS_KEY, subvolume) &&
+                 !quotaKeyMatches(item, BTRFS_QGROUP_LIMIT_KEY, subvolume + 1), "squota_exact_subvolume_row");
+    item.objectid = 1;
+    suite.expect(!quotaKeyMatches(item, BTRFS_QGROUP_LIMIT_KEY, subvolume), "squota_rejects_foreign_object");
+  }
+  else suite.expect(false, "squota_mode_readback_owner_required");
+}
+
+static void testContainerStorageQuotaFailsClosed(TestSuite& suite, bool admissionOnly = false)
 {
   static constexpr const char *refusal =
       "storageMB requires an eligible quota-backed storage device; refusing unquoted container storage";
@@ -9983,11 +10307,38 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
     return filesystemPathFromString(path);
   };
 
+  // A direct layout can identify legacy data. It cannot enforce a grant,
+  // even when the virtual datacenter explicitly selects no devices.
+  {
+    ScopedDevDirectStorage dev;
+    Container fresh = storageContainer(uint128_t(0xA109), 64);
+    String failure;
+    suite.expect(!ContainerManagerStorageTestAccess::admit(&fresh, &failure) && failure.equals(refusal) &&
+                 !fresh.deleteStorageOnCleanUp && !std::filesystem::exists(rootFor(fresh)) &&
+                 !ContainerManagerStorageTestAccess::directProvenanceExists(&fresh),
+                 "storage_quota_dev_direct_cannot_satisfy_grant");
+    Container retained = storageContainer(uint128_t(0xA10A), 64);
+    failure.clear();
+    suite.expect(!ContainerManagerStorageTestAccess::admit(&retained, &failure, true) && failure.equals(refusal) &&
+                 !retained.deleteStorageOnCleanUp, "storage_quota_no_dev_direct_cold_restart");
+    failure.clear();
+    suite.expect(!ContainerManagerStorageTestAccess::verifyWarmRestart(&retained, &failure) &&
+                 failure.equals(refusal), "storage_quota_no_dev_direct_warm_restart");
+    failure.clear();
+    suite.expect(!ContainerManagerStorageTestAccess::resize(&retained, 128, &failure) &&
+                 failure.equals(refusal), "storage_quota_no_dev_direct_growth");
+  }
+  if (admissionOnly)
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+
   // Quota unavailable: no eligible device on a production machine.
   {
     Container fresh = storageContainer(uint128_t(0xA101), 64);
     String failure = {};
-    const bool prepared = ContainerManagerStorageTestAccess::prepare(&fresh, &failure);
+    const bool prepared = ContainerManagerStorageTestAccess::admit(&fresh, &failure);
     suite.expect(!prepared && failure.equals(refusal) && !fresh.deleteStorageOnCleanUp &&
                      !std::filesystem::exists(rootFor(fresh)) &&
                      !ContainerManagerStorageTestAccess::directProvenanceExists(&fresh),
@@ -10000,7 +10351,7 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
     ScopedDevDirectStorage notDevMode(false);
     Container fresh = storageContainer(uint128_t(0xA102), 64);
     String failure = {};
-    suite.expect(!ContainerManagerStorageTestAccess::prepare(&fresh, &failure) && failure.equals(refusal) &&
+    suite.expect(!ContainerManagerStorageTestAccess::admit(&fresh, &failure) && failure.equals(refusal) &&
                      !std::filesystem::exists(rootFor(fresh)),
                  "storage_quota_empty_device_list_outside_dev_mode_still_refuses");
   }
@@ -10020,7 +10371,7 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
     Container cold = storageContainer(uint128_t(0xA103), 64);
     String coldFailure = {};
     const bool fixture = createdInDev && writeFileFixture(sentinel, "retained-direct");
-    const bool restarted = ContainerManagerStorageTestAccess::prepare(&cold, &coldFailure, true);
+    const bool restarted = ContainerManagerStorageTestAccess::admit(&cold, &coldFailure, true);
     suite.expect(fixture && !restarted && coldFailure.equals(refusal) && !cold.deleteStorageOnCleanUp &&
                      std::filesystem::exists(sentinel),
                  "storage_quota_cold_restart_of_direct_backend_refused_and_retained");
@@ -10091,25 +10442,11 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
   {
     Container none = storageContainer(uint128_t(0xA108), 0);
     String failure = {};
-    suite.expect(ContainerManagerStorageTestAccess::prepare(&none, &failure) && failure.empty() &&
+    suite.expect(ContainerManagerStorageTestAccess::admit(&none, &failure) && failure.empty() &&
                      none.storageRootPath.empty() && none.deleteStorageOnCleanUp &&
                      !std::filesystem::exists(rootFor(none)) &&
                      ContainerManagerStorageTestAccess::verifyWarmRestart(&none, &failure),
                  "storage_quota_undeclared_storage_unchanged");
-  }
-
-  // The explicit virtual-datacenter dev/test selection keeps direct storage.
-  {
-    ScopedDevDirectStorage dev;
-    Container fresh = storageContainer(uint128_t(0xA109), 64);
-    String failure = {};
-    suite.expect(ContainerManagerStorageTestAccess::prepare(&fresh, &failure) &&
-                     !fresh.storageUsesLoopFilesystem && std::filesystem::is_directory(rootFor(fresh)) &&
-                     ContainerManagerStorageTestAccess::hasDirectProvenance(&fresh) &&
-                     ContainerManagerStorageTestAccess::verifyWarmRestart(&fresh, &failure),
-                 "storage_quota_explicit_dev_test_direct_storage_exemption");
-    ContainerManagerStorageTestAccess::removeDirectProvenance(&fresh);
-    std::filesystem::remove_all(rootFor(fresh));
   }
 
   thisNeuron = savedNeuron;
@@ -11508,6 +11845,15 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
+  if (selector != nullptr && std::strcmp(selector, "storage-backing") == 0)
+  {
+    testStorageBacking(suite);
+    ContainerManagerStorageTestAccess::retention(suite);
+    testSimpleQuotaAdmission(suite);
+    testContainerStorageQuotaFailsClosed(suite, true);
+    dprintf(STDOUT_FILENO, "storage_backing passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector == nullptr || std::strcmp(selector, "confirmed-shard-handoff") == 0)
   {
     testConfirmedShardHandoff(suite);
