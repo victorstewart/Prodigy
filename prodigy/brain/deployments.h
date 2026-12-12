@@ -3812,7 +3812,7 @@ private:
                 machineHostsLiveShardGroupMember(machine, shardGroup) == false)
             {
               ApplicationConfig schedulingConfig = statefulConstructionConfigForShardGroup(shardGroup);
-              if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &schedulingConfig) > 0)
+              if (nFitOnMachine(this, machine, 1, noResourceDelta, &schedulingConfig) > 0)
               {
                 chargeMachine(machine, schedulingConfig, shardGroup);
 
@@ -3857,7 +3857,7 @@ private:
                 machineHostsLiveShardGroupMember(machine, container->shardGroup, containersAreDead ? container : nullptr) == false)
             {
               ApplicationConfig schedulingConfig = resourceConfigForContainer(container);
-              if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &schedulingConfig) > 0)
+              if (nFitOnMachine(this, machine, 1, noResourceDelta, &schedulingConfig) > 0)
               {
                 chargeMachine(machine, schedulingConfig, container->shardGroup);
                 rescheduleContainerOntoMachine(machine, container, nullptr);
@@ -9265,14 +9265,14 @@ public:
     if (plan.isStateful && ticket != nullptr && ticket->placementTopologyEpochs.empty() == false)
     {
       ApplicationConfig initialConfig = statefulPlacementConfig(ticket->placementTopologyEpochs[0]);
-      if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &initialConfig, true) == 0)
+      if (nFitOnMachine(this, machine, 1, noResourceDelta, &initialConfig, true) == 0)
       {
         return 0;
       }
     }
     else
     {
-      if (nFitOnMachine(this, machine, 1, {}, nullptr, true) == 0)
+      if (nFitOnMachine(this, machine, 1, noResourceDelta, nullptr, true) == 0)
       {
         return 0;
       }
@@ -9357,7 +9357,7 @@ public:
         nMore = machineBudget;
       }
 
-      claim.nFit = nFitOnMachine(this, machine, nMore, {}, nullptr, true);
+      claim.nFit = nFitOnMachine(this, machine, nMore, noResourceDelta, nullptr, true);
     }
 
     uint32_t nFit = claim.nFit;
@@ -9422,40 +9422,18 @@ public:
       const ApplicationConfig *configOverride = nullptr)
   {
     const ApplicationConfig& config = (configOverride ? *configOverride : deployment->plan.config);
-    uint64_t capacityPerCores = 0;
-    if (applicationUsesSharedCPUs(config))
-    {
-      uint64_t requestedSharedCPU = applicationRequestedCPUMillis(config);
-      capacityPerCores = (requestedSharedCPU ? (sharedCPUMillis / requestedSharedCPU) : 0);
-    }
-    else
-    {
-      capacityPerCores = (config.nLogicalCores ? (nCores / config.nLogicalCores) : 0);
-    }
-    uint64_t capacityPerMemory = (config.totalMemoryMB() ? (nMemoryMB / config.totalMemoryMB()) : 0);
-    uint64_t capacityPerStorage = (config.totalStorageMB() ? (nStorageMB / config.totalStorageMB()) : 0);
-
-    uint64_t canScheduleN = budget;
-
-    if (capacityPerCores < canScheduleN)
-    {
-      canScheduleN = capacityPerCores;
-    }
-    if (capacityPerMemory < canScheduleN)
-    {
-      canScheduleN = capacityPerMemory;
-    }
-    if (capacityPerStorage < canScheduleN)
-    {
-      canScheduleN = capacityPerStorage;
-    }
+    const bool shared = applicationUsesSharedCPUs(config);
+    uint32_t canScheduleN = Machine::fitResourceBudget(budget,
+        shared ? applicationRequestedCPUMillis(config) : config.nLogicalCores, shared ? sharedCPUMillis : nCores);
+    canScheduleN = Machine::fitResourceBudget(canScheduleN, config.totalMemoryMB(), nMemoryMB);
+    canScheduleN = Machine::fitResourceBudget(canScheduleN, config.totalStorageMB(), nStorageMB);
 
     uint32_t requiredGPUs = applicationRequiredWholeGPUs(config);
     if (requiredGPUs > 0 && canScheduleN > 0)
     {
       Vector<uint32_t> scratchGPUMemoryMBs = availableGPUMemoryMBs;
       Vector<uint32_t> assignedGPUMemoryMBs = {};
-      uint64_t capacityPerGPUs = 0;
+      uint32_t capacityPerGPUs = 0;
 
       while (capacityPerGPUs < canScheduleN && prodigyAllocateWholeGPUSlots(
                                                    scratchGPUMemoryMBs,
@@ -9474,7 +9452,7 @@ public:
       }
     }
 
-    return static_cast<uint32_t>(canScheduleN);
+    return canScheduleN;
   }
 
   // A registered whitehole prefix can share its range with machine addresses
@@ -10228,7 +10206,10 @@ public:
     }
   }
 
-  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = MachineResourcesDelta {}, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false)
+  // An unprojected fit need not construct four empty vectors per machine.
+  static inline const MachineResourcesDelta noResourceDelta = {};
+
+  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = noResourceDelta, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false)
   {
     if (deployment == nullptr || machine == nullptr)
     {

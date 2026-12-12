@@ -609,16 +609,27 @@ public:
            prodigyContainerUpgradeScratchMB(current.filesystemMB, target.filesystemMB, current.storageMB, target.storageMB);
   }
 
+  // Both factors are 32-bit. Only divide when the whole budget cannot
+  // fit, in which case the quotient is strictly smaller than the budget.
+  static uint32_t fitResourceBudget(uint32_t budget, uint32_t needed, uint64_t available)
+  {
+    if (!needed) return 0;
+    return uint64_t(budget) * needed <= available ? budget : uint32_t(available / needed);
+  }
+
   uint32_t storagePoolFit(const ApplicationConfig& request, uint32_t budget, const StoragePools& planned) const
   {
     if (!request.filesystemMB && !request.storageMB) return budget;
     if (!hasCurrentStorageInventory()) return 0;
-    auto fit = [&](uint32_t needed, int64_t capacity, int64_t occupied) {
-      if (needed)
-        budget = uint32_t(std::min<int64_t>(budget, std::max<int64_t>(0, capacity - std::max<int64_t>(0, occupied)) / needed));
+    auto fit = [&](uint32_t needed, int64_t capacity, int64_t reserved, int64_t delta) {
+      if (!needed) return;
+      int64_t occupied;
+      if (__builtin_add_overflow(reserved, delta, &occupied)) occupied = reserved < 0 ? 0 : INT64_MAX;
+      occupied = std::max<int64_t>(0, occupied);
+      budget = fitResourceBudget(budget, needed, capacity > occupied ? capacity - occupied : 0);
     };
-    fit(request.filesystemMB, storageCapacity.artifactMB, storageReserved.artifactMB + planned.artifactMB);
-    fit(request.storageMB, storageCapacity.dataMB, storageReserved.dataMB + planned.dataMB);
+    fit(request.filesystemMB, storageCapacity.artifactMB, storageReserved.artifactMB, planned.artifactMB);
+    fit(request.storageMB, storageCapacity.dataMB, storageReserved.dataMB, planned.dataMB);
     if (!budget || !request.storageMB) return budget;
     if (storageReserved.mounts.size() < 2 || planned.projected.empty())
       return storageReserved.freshStorageFit(request.storageMB, budget);

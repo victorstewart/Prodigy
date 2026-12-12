@@ -1258,6 +1258,45 @@ static void testStoragePoolPlacement(TestSuite& suite)
   };
   suite.expect(!fits(small), "pool_placement_no_inventory_no_assignment");
   seedPlacementInventory(machine, 8192, 192);
+
+  // Compare against the full quotient at and around an exact fit. Large
+  // budgets exercise widened arithmetic independently of the slot limit.
+  for (auto mode : {ApplicationCPUMode::isolated, ApplicationCPUMode::shared})
+  {
+    auto config = request;
+    config.cpuMode = mode;
+    config.sharedCPUMillis = 750;
+    const bool shared = mode == ApplicationCPUMode::shared;
+    bool matches = true;
+    for (uint32_t budget : {0u, 1u, 2u, UINT32_MAX})
+      for (uint32_t demand : {0u, 512u, UINT32_MAX})
+      {
+        config.memoryMB = demand;
+        const uint64_t exact = uint64_t(budget) * demand;
+        for (uint64_t free : {exact - (exact != 0), exact, exact + 1})
+        {
+          const auto fit = ApplicationDeployment::nFitOntoResources(&small,
+              shared ? 0 : UINT64_MAX, shared ? UINT64_MAX : 0, free, UINT64_MAX, {}, budget, &config);
+          matches &= fit == (demand ? std::min<uint64_t>(budget, free / demand) : 0);
+        }
+      }
+    suite.expect(matches, shared ? "pool_placement_shared_budget_quotient" : "pool_placement_isolated_budget_quotient");
+  }
+  MachineResourcesDelta delta = {};
+  const auto projectedFit = [&] { return ApplicationDeployment::nFitOnMachine(&small, &machine, 1, delta); };
+  suite.expect(projectedFit() == 1 && fits(small), "pool_placement_empty_projection_matches_default");
+  delta.storageReserved.artifactMB = 8193;
+  suite.expect(!projectedFit() && fits(small), "pool_placement_negative_headroom_blocks_only_projected_fit");
+  delta.storageReserved.artifactMB = -8192;
+  auto rootOnly = request;
+  rootOnly.storageMB = 0;
+  suite.expect(machine.storagePoolFit(rootOnly, UINT32_MAX, delta.storageReserved) == 16,
+               "pool_placement_release_cannot_exceed_full_pool");
+  machine.storageReserved.artifactMB = 1;
+  delta.storageReserved.artifactMB = INT64_MAX;
+  suite.expect(!projectedFit(), "pool_placement_overflowing_debit_cannot_create_headroom");
+  machine.storageReserved.artifactMB = 0;
+
   auto profile = machine.hardware;
   profile.disks[1].mountPath.assign("/srv/data-b"_ctv);
   profile.disks.push_back(profile.disks[1]);
