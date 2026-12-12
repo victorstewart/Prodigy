@@ -4746,6 +4746,7 @@ static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
 static constexpr uint64_t ProdigySingleHolderSeedBootstrapCapability = uint64_t(1) << 26;
 static constexpr uint64_t ProdigyMemberRelocationCapability = uint64_t(1) << 27;
+static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) << 30;
 // A Truth seed receipt must never authorize an all-writer relocation.
 static_assert((ProdigyMemberRelocationCapability & (ProdigySingleHolderSeedBootstrapCapability |
     ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability)) == 0);
@@ -5009,6 +5010,15 @@ static inline bool prodigyStatefulServingApplicationConfigEqual(const Applicatio
   return acaps == bcaps && as.equals(bs);
 }
 
+// Only the active move has a replacement incarnation. Later moves reserve
+// placement in order while the original members continue serving.
+struct ProdigyMemberRelocationReservation {
+  uint128_t sourceUUID = 0;
+  uint128_t machineUUID = 0;
+
+  bool operator==(const ProdigyMemberRelocationReservation&) const = default;
+};
+
 class ProdigyStatefulServingAuthority {
 public:
   uint64_t deploymentID = 0;
@@ -5030,12 +5040,20 @@ public:
   // Source and destination stay bound across leadership changes.
   uint128_t relocationSourceUUID = 0;
   uint128_t relocationMachineUUID = 0;
+  Vector<ProdigyMemberRelocationReservation> pendingRelocations;
+
+  bool pendingRelocation(uint128_t uuid) const
+  {
+    return std::any_of(pendingRelocations.begin(), pendingRelocations.end(),
+        [uuid](const auto& move) { return move.sourceUUID == uuid; });
+  }
 
   bool operator==(const ProdigyStatefulServingAuthority& other) const
   {
     if (deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
         revision != other.revision || phase != other.phase || sourceEpoch != other.sourceEpoch || targetEpoch != other.targetEpoch ||
-        allMasters != other.allMasters || !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
+        allMasters != other.allMasters || pendingRelocations != other.pendingRelocations ||
+        !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
         (prodigyMemberRelocationPhase(phase) &&
          (relocationSourceUUID != other.relocationSourceUUID || relocationMachineUUID != other.relocationMachineUUID ||
           replacementContainerUUID != other.replacementContainerUUID)) ||
@@ -5052,7 +5070,21 @@ template <typename S>
 static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority)
 {
   serializer.value8b(authority.deploymentID); serializer.value2b(authority.applicationID);
-  serializer.value8b(authority.operationID); serializer.value8b(authority.revision); serializer.value1b(authority.phase);
+  serializer.value8b(authority.operationID); serializer.value8b(authority.revision);
+  // Keep the original phase and layout byte-for-byte for an empty queue.
+  constexpr uint8_t queued = 0x80;
+  uint8_t phase = uint8_t(authority.phase) | (authority.pendingRelocations.empty() ? 0 : queued);
+  serializer.value1b(phase);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+  {
+    authority.pendingRelocations.clear();
+    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~queued);
+    if ((phase & queued) && !prodigyMemberRelocationPhase(authority.phase))
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+  }
   serializer.value4b(authority.sourceEpoch); serializer.value4b(authority.targetEpoch); serializer.object(authority.targetConfig);
   serializer.value1b(authority.allMasters); serializer.container(authority.members, 4096);
   // The retired cross-cluster data-authority (3) and remote all-masters seed
@@ -5071,6 +5103,26 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
     serializer.value16b(authority.relocationSourceUUID);
     serializer.value16b(authority.replacementContainerUUID);
     serializer.value16b(authority.relocationMachineUUID);
+    if (phase & queued)
+    {
+      // One of the bounded 4096 members is already moving. Never truncate
+      // an oversized queue to an apparently valid prefix.
+      uint16_t count = authority.pendingRelocations.size() < 4096 ? uint16_t(authority.pendingRelocations.size()) : 0;
+      serializer.value2b(count);
+      if (!count || count >= 4096 || count >= authority.members.size())
+      {
+        if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+      if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+        authority.pendingRelocations.resize(count);
+      for (auto& move : authority.pendingRelocations)
+      {
+        serializer.value16b(move.sourceUUID);
+        serializer.value16b(move.machineUUID);
+      }
+    }
   }
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);

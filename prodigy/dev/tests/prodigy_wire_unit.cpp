@@ -799,6 +799,70 @@ static void testRetiredScalerBoundsKeepTheLayout(TestSuite& suite)
                "scaler_retired_bounds_keep_the_layout_and_are_ignored");
 }
 
+// Independent pre-queue layout for the two constructive relocation phases.
+struct LegacyMemberMove {
+  ProdigyStatefulServingAuthority value;
+};
+
+template <typename S>
+static void serialize(S&& s, LegacyMemberMove& move)
+{
+  auto& a = move.value;
+  s.value8b(a.deploymentID); s.value2b(a.applicationID);
+  s.value8b(a.operationID); s.value8b(a.revision); s.value1b(a.phase);
+  s.value4b(a.sourceEpoch); s.value4b(a.targetEpoch); s.object(a.targetConfig);
+  s.value1b(a.allMasters); s.container(a.members, 4096);
+  s.value16b(a.relocationSourceUUID); s.value16b(a.replacementContainerUUID); s.value16b(a.relocationMachineUUID);
+}
+
+static void testSequentialRelocationWire(TestSuite& suite)
+{
+  using Phase = StatefulWorkerTopologyUpgradePhase;
+  constexpr size_t tag = 8 + 2 + 8 + 8;
+  for (Phase phase : {Phase::relocatingMember, Phase::retiringMember})
+  {
+    LegacyMemberMove fixture = {};
+    auto& authority = fixture.value;
+    authority.phase = phase;
+    authority.allMasters = true;
+    authority.members.resize(4);
+    authority.relocationSourceUUID = 1;
+    authority.replacementContainerUUID = 4;
+    authority.relocationMachineUUID = 14;
+    String old = {}, single = {}, encoded = {};
+    suite.expect(BitseryEngine::serialize(old, fixture) && BitseryEngine::serialize(single, authority) &&
+                 old == single, "relocation_single_unchanged_bytes");
+    authority.pendingRelocations.push_back({2, 15});
+    authority.pendingRelocations.push_back({3, (uint128_t(1) << 100) + 16});
+    ProdigyStatefulServingAuthority restored = {};
+    suite.expect(BitseryEngine::serialize(encoded, authority) && authority.phase == phase &&
+                 encoded.size() == old.size() + 2 + 64 && uint8_t(encoded[tag]) == (0x80 | uint8_t(phase)) &&
+                 BitseryEngine::deserializeSafe(encoded, restored) && restored == authority &&
+                 restored.pendingRelocation(2) && !restored.pendingRelocation(15), "relocation_queue_round_trip");
+    if (encoded.size() != old.size() + 66 || restored.pendingRelocations.size() != 2) continue;
+    std::swap(restored.pendingRelocations[0], restored.pendingRelocations[1]);
+    suite.expect(restored != authority, "relocation_queue_order_matters");
+    suite.expect(BitseryEngine::deserializeSafe(single, restored) && restored.pendingRelocations.empty(),
+                 "relocation_legacy_clears_queue");
+    for (uint8_t bad : {0x80, 0x86, 0xff})
+    {
+      auto invalid = encoded;
+      invalid[tag] = bad;
+      suite.expect(!BitseryEngine::deserializeSafe(invalid, restored), "relocation_queue_illegal_phase");
+    }
+    for (uint16_t count : {0, 4, 4096, 65535})
+    {
+      auto invalid = encoded;
+      invalid[old.size()] = count & 255;
+      invalid[old.size() + 1] = count >> 8;
+      if (!count) invalid.resize(old.size() + 2);
+      suite.expect(!BitseryEngine::deserializeSafe(invalid, restored), "relocation_queue_bad_count");
+    }
+    encoded.resize(encoded.size() - 1);
+    suite.expect(!BitseryEngine::deserializeSafe(encoded, restored), "relocation_queue_truncated");
+  }
+}
+
 static void testStatefulVerticalMaximumWire(TestSuite& suite)
 {
   VerticalScaler rule = {};
@@ -1740,6 +1804,7 @@ int main(int argc, char **argv)
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);
+  testSequentialRelocationWire(suite);
   testStatefulVerticalMaximumWire(suite);
 
   {

@@ -118,12 +118,17 @@ static inline bool prodigyValidateStatefulServingAuthority(
       (!bootstrap && authority.phase != StatefulWorkerTopologyUpgradePhase::none &&
        (authority.operationID == 0 || authority.sourceEpoch == 0 || authority.targetEpoch == 0 ||
         authority.sourceEpoch == authority.targetEpoch))) return false;
+  const bool relocating = prodigyMemberRelocationPhase(authority.phase);
+  if (!authority.pendingRelocations.empty() &&
+      (!relocating || authority.pendingRelocations.size() >= 4096 ||
+       authority.pendingRelocations.size() >= authority.members.size())) return false;
   if (payload.size() != authority.members.size()) return false;
   if (authority.members.empty()) return bootstrap;
 
-  const bool relocating = prodigyMemberRelocationPhase(authority.phase);
   const bool retiring = authority.phase == StatefulWorkerTopologyUpgradePhase::retiringMember;
   uint32_t movingShard = UINT32_MAX;
+  bytell_hash_map<uint128_t, uint128_t> reservations;
+  const ApplicationConfig *original = nullptr;
   if (relocating)
   {
     auto source = std::find_if(authority.members.begin(), authority.members.end(), [&](const auto& member) {
@@ -133,6 +138,23 @@ static inline bool prodigyValidateStatefulServingAuthority(
         authority.replacementContainerUUID == authority.relocationSourceUUID || source == authority.members.end())
       return false;
     movingShard = source->shardGroup;
+    for (const auto& move : authority.pendingRelocations)
+    {
+      if (!move.sourceUUID || !move.machineUUID || move.sourceUUID == authority.relocationSourceUUID ||
+          move.sourceUUID == authority.replacementContainerUUID ||
+          !reservations.emplace(move.sourceUUID, move.machineUUID).second) return false;
+    }
+    if (!reservations.empty())
+    {
+      auto before = std::find_if(payload.begin(), payload.end(), [&](const auto& state) {
+        return state.plan.uuid == authority.relocationSourceUUID;
+      });
+      if (before == payload.end()) return false;
+      original = &before->plan.config;
+      if (original->memoryMB > authority.targetConfig.memoryMB || original->storageMB > authority.targetConfig.storageMB ||
+          (original->memoryMB == authority.targetConfig.memoryMB && original->storageMB == authority.targetConfig.storageMB) ||
+          original->nLogicalCores != authority.targetConfig.nLogicalCores) return false;
+    }
   }
   bytell_hash_set<uint128_t> shardMachines;
   const ProdigyStatefulServingAuthorityMember *previous = nullptr;
@@ -156,6 +178,13 @@ static inline bool prodigyValidateStatefulServingAuthority(
     {
       if (!previous || previous->shardGroup != member.shardGroup) shardMachines.clear();
       if (!shardMachines.insert(member.machineUUID).second) return false;
+      // The active destination may not have a member yet. Reserve every
+      // subsequent destination beside the live machines of its own shard.
+      if (auto it = reservations.find(member.containerUUID); it != reservations.end())
+      {
+        if ((member.shardGroup == movingShard && it->second == authority.relocationMachineUUID) ||
+            !shardMachines.insert(it->second).second) return false;
+      }
       const bool destination = member.containerUUID == authority.replacementContainerUUID;
       const bool predecessor = member.containerUUID == authority.relocationSourceUUID;
       if (member.isSource != (retiring ? predecessor : !destination) ||
@@ -169,6 +198,9 @@ static inline bool prodigyValidateStatefulServingAuthority(
     ++count;
     if (member.advertiseClient) ++(member.isSource ? sourceClients[member.shardGroup] : targetClients[member.shardGroup]);
   }
+
+  for (const auto& move : authority.pendingRelocations)
+    if (!memberUUIDs.contains(move.sourceUUID)) return false;
 
   for (const BrainReplicatedContainerRuntimeState& state : payload)
   {
@@ -193,8 +225,15 @@ static inline bool prodigyValidateStatefulServingAuthority(
         (plan.advertisements.at(plan.statefulMeshRoles.client).startAt !=
              (heldListener ? ContainerState::none : ContainerState::healthy) ||
          plan.advertisements.at(plan.statefulMeshRoles.client).port < 1024)) return false;
-    if (member->isSource == false &&
-        prodigyStatefulServingApplicationConfigEqual(plan.config, authority.targetConfig) == false) return false;
+    // A queued original still serves after the current cutover, even when
+    // its serving projection has switched to the target side.
+    const bool queued = reservations.contains(plan.uuid);
+    if (queued)
+    {
+      if (!prodigyStatefulServingApplicationConfigEqual(plan.config, *original)) return false;
+    }
+    else if ((!member->isSource || (original && plan.uuid != authority.relocationSourceUUID)) &&
+             !prodigyStatefulServingApplicationConfigEqual(plan.config, authority.targetConfig)) return false;
     const StatefulTopology& topology = plan.statefulTopology;
     if (topology.shardGroup != member->shardGroup) return false;
     if (relocating)
