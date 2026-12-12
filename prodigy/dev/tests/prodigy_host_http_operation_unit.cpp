@@ -1,4 +1,5 @@
 #include <networking/includes.h>
+#include <prodigy/budget.alert.apns.h>
 #include <prodigy/host.http.admission.h>
 #include <prodigy/host.http.operation.h>
 #include <cstdio>
@@ -31,6 +32,7 @@ public:
 
   Ticket ticket {41, 7};
   Ticket inlineTicket {41, 7};
+  Request request;
   Callback callback;
   MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max();
   MultiCurlClient::Status inlineStatus = MultiCurlClient::Status::success;
@@ -45,6 +47,7 @@ public:
     FakeHttpClient& client = *static_cast<FakeHttpClient *>(context);
     client.submissions += 1;
     client.deadline = request.overallDeadline;
+    client.request = std::move(request);
     client.callback = callback;
     if (client.completeInline)
     {
@@ -795,9 +798,112 @@ static void testAdmissionReentrantShutdownAndDeferredCancel(TestSuite& suite)
   deferredAdmission.shutdown();
 }
 
+static void testBudgetAlertAPNs(TestSuite& suite)
+{
+  using Alert = ProdigyBudgetAlertAPNs;
+  using Env = BudgetNotificationEnvironment;
+  using Send = Alert::Submission;
+  using Outcome = Alert::Outcome;
+  using Http = MultiCurlClient;
+  FakeHttpClient client;
+  CountingStack stack;
+  const auto deadline = Http::Clock::now() + std::chrono::seconds(30);
+  constexpr auto fixture = "bearer fixture-only";
+  Alert alert({"fixture-A", Env::sandbox, "org.example.Mothership", "ab01fe"});
+  for (const auto& destination : {
+           BudgetNotificationDestination{"", Env::sandbox, "org.example", "ab"},
+           BudgetNotificationDestination{"fixture-A", Env::none, "org.example", "ab"},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "org.example", "AB"},
+           BudgetNotificationDestination{"fixture-A", Env(99), "org.example", "ab"},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "", "ab"},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "org..example", "ab"},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "org.example\r\nx", "ab"},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "org.example", ""},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "org.example", "abc"},
+           BudgetNotificationDestination{"fixture-A", Env::sandbox, "org.example", "ab/0"}})
+  {
+    Alert bad(destination);
+    suite.expect(!bad.valid() &&
+                 bad.submitNewShortfall(client.submission(), stack, fixture, deadline) == Send::invalid,
+                 "APNs rejects malformed destinations");
+  }
+  for (auto invalid : {"", "bearer ", "Basic fixture", "bearer fixture\r\nx", "Bearer fixture extra"})
+    suite.expect(alert.submitNewShortfall(client.submission(), stack, invalid, deadline) == Send::invalid,
+                 "APNs refuses missing or unsafe injected authorization");
+  suite.expect(alert.submitNewShortfall({}, stack, fixture, deadline) == Send::unavailable &&
+               alert.submitNewShortfall(client.submission(), stack, fixture, Http::Clock::now()) == Send::unavailable &&
+               client.submissions == 0, "APNs requires submission owner and live deadline");
+
+  auto send = [&]() { return alert.submitNewShortfall(client.submission(), stack, fixture, deadline); };
+  suite.expect(send() == Send::submitted && alert.mustSuspend() && !alert.takeResult() &&
+               send() == Send::coalesced && client.submissions == 1,
+               "APNs coalesces a duplicate pending alert without another request");
+  const auto& request = client.request;
+  const String host = "api.sandbox.push.apple.com"_ctv;
+  suite.expect(request.method == Http::Method::post && request.requireTls &&
+               request.httpPolicy == Http::HttpPolicy::requireHttp2 && request.tlsMinimum == Http::TlsMinimum::tls12 &&
+               request.caSource == Http::CaSource::system && request.overallDeadline == deadline &&
+               request.url == "https://api.sandbox.push.apple.com/3/device/ab01fe"_ctv &&
+               request.originPolicy.accepts("https"_ctv, host, host, "443"_ctv, host) &&
+               !request.originPolicy.accepts("https"_ctv, host, host, "443"_ctv, "other.invalid"_ctv),
+               "APNs pins origin and resolution over verified HTTP/2 TLS");
+  auto has = [&](const String& name, const String& value) {
+    for (const auto& header : request.headers)
+      if (header.name == name && header.value == value)
+        return true;
+    return false;
+  };
+  suite.expect(request.headers.size() == 6 && has("authorization"_ctv, "bearer fixture-only"_ctv) &&
+               has("content-type"_ctv, "application/json"_ctv) && has("apns-push-type"_ctv, "alert"_ctv) &&
+               has("apns-priority"_ctv, "10"_ctv) && has("apns-topic"_ctv, "org.example.Mothership"_ctv) &&
+               has("apns-collapse-id"_ctv, "mothership-budget-approval"_ctv) &&
+               request.body == R"({"aps":{"alert":{"title":"Mothership","body":"Budget approval needed. Open Mothership to review."}}})"_ctv,
+               "APNs sends a fixed generic action-required inbox alert");
+  auto complete = [&](long code, long version = CURL_HTTP_VERSION_2_0) {
+    Http::Result result;
+    result.status = Http::Status::success;
+    result.httpVersion = version;
+    result.statusCode = code;
+    client.callback.function(client.callback.context, client.ticket, std::move(result));
+  };
+  complete(200);
+  suite.expect(stack.wakes == 1 && send() == Send::resultPending &&
+               alert.takeResult() == Outcome::accepted && !alert.takeResult(),
+               "APNs acceptance consumed once");
+  for (const auto& [status, expected] : {
+           std::pair{403, Outcome::authorizationRejected}, std::pair{410, Outcome::inactive},
+           std::pair{429, Outcome::throttled}, std::pair{500, Outcome::unavailable},
+           std::pair{503, Outcome::unavailable}, std::pair{400, Outcome::rejected},
+           std::pair{302, Outcome::rejected}, std::pair{202, Outcome::rejected}})
+  {
+    const auto count = client.submissions;
+    suite.expect(send() == Send::submitted, "APNs fresh submission after result consumption");
+    complete(status);
+    suite.expect(alert.takeResult() == expected && client.submissions == count + 1,
+                 "APNs reports a typed failure without implicit retry");
+  }
+  suite.expect(send() == Send::submitted, "APNs submit for protocol failure");
+  complete(200, CURL_HTTP_VERSION_1_1);
+  suite.expect(alert.takeResult() == Outcome::indeterminate, "APNs refuses HTTP/1 success");
+  client.deferCancellation = true;
+  suite.expect(send() == Send::submitted && alert.mustSuspend(), "APNs submit for cancellation");
+  alert.cancel();
+  complete(200);
+  suite.expect(!alert.takeResult() && client.cancellations == 1 && stack.wakes == 1,
+               "APNs canceled operation ignores late completion");
+  client.completeInline = true;
+  client.inlineStatus = Http::Status::transportFailure;
+  Alert production({"fixture-A", Env::production, "org.example.Mothership", "ff"});
+  suite.expect(production.submitNewShortfall(client.submission(), stack, fixture, deadline) == Send::submitted &&
+               client.request.url == "https://api.push.apple.com/3/device/ff"_ctv &&
+               !production.mustSuspend() && production.takeResult() == Outcome::indeterminate,
+               "APNs production origin and inline transport failure");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testBudgetAlertAPNs(suite);
   testInlineCompletion(suite);
   testDeferredExactOnce(suite);
   testInlineStaleTicket(suite);
