@@ -47100,6 +47100,7 @@ public:
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
           uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
 #endif
+          const size_t membersBeforeCall = targetTopology.machines.size();
           iaas->spinMachinesForCall(call, coro, instruction.lifetime, machineConfig, instruction.count, instruction.isBrain, createdSnapshots, providerError);
           if (suspendIndex < coro->nextSuspendIndex())
           {
@@ -47124,29 +47125,26 @@ public:
             response.failure.assign("failed to persist provisioned machine identity"_ctv);
           provisioningProgressSink.clearIncrementalCreatedBootstrap();
 
-          if (!call.settled())
+          if (!providerError.empty() || !call.settled() || !progressDurable || createdSnapshots.size() != instruction.count ||
+              std::any_of(createdSnapshots.begin(), createdSnapshots.end(), [](const Machine *snapshot) {
+                return !snapshot || snapshot->cloudID.empty();
+              }))
           {
+            // A provider failure requires operator intervention even with a full batch.
+            // Keep the original reservation and any confirmed incremental bootstraps.
             unsettledProvisioning = true;
-            if (response.failure.empty()) response.failure.assign("provider operation unsettled"_ctv);
-            for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
-            break;
-          }
-          if (createdSnapshots.size() != instruction.count)
-          {
-            if (providerError.size() > 0)
-            {
+            if (!providerError.empty())
               response.failure = providerError;
-            }
-            else
+            else if (response.failure.empty())
             {
-              response.failure.snprintf<"provider returned {itoa} created machines but {itoa} were requested"_ctv>(createdSnapshots.size(), instruction.count);
+              if (!call.settled())
+                response.failure.assign("provider operation unsettled"_ctv);
+              else if (createdSnapshots.size() != instruction.count)
+                response.failure.snprintf<"provider returned {itoa} created machines but {itoa} were requested"_ctv>(createdSnapshots.size(), instruction.count);
+              else
+                response.failure.assign("missing addMachines provider identity"_ctv);
             }
-
-            for (Machine *snapshot : createdSnapshots)
-            {
-              (void)queueMachineDestroy(*snapshot);
-              prodigyDestroyMachineSnapshot(snapshot);
-            }
+            for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
             break;
           }
 
@@ -47162,6 +47160,7 @@ public:
             return prodigyMachineIdentityComesBefore(*lhs, *rhs);
           });
 
+          size_t matchedReceipts = 0;
           Vector<ClusterMachine> createdMachines = {};
           for (uint32_t index = 0; index < orderedSnapshots.size(); ++index)
           {
@@ -47169,25 +47168,30 @@ public:
             ClusterMachine createdMachine = {};
             prodigyPopulateCreatedClusterMachineFromSnapshot(createdMachine, snapshot, instruction, machineConfig, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, request.bootstrapSshHostKeyPackage.publicKeyOpenSSH, brainConfig.machineReservedResources);
 
-            bool duplicateCreatedIdentity = false;
-            for (const ClusterMachine& pendingCreatedMachine : createdMachines)
+            bool conflict = std::any_of(createdMachines.begin(), createdMachines.end(), [&](const ClusterMachine& prior) {
+              return aliasesPendingCloudMachine(createdMachine, prior);
+            });
+            // Only this instruction's incremental receipts may already be present.
+            // Acceptance can precede UUID assignment, but its provider ID is final.
+            bool matched = false;
+            for (size_t i = 0; !conflict && i < targetTopology.machines.size(); ++i)
             {
-              if (pendingCreatedMachine.sameIdentityAs(createdMachine))
-              {
-                duplicateCreatedIdentity = true;
-                break;
-              }
+              const ClusterMachine& prior = targetTopology.machines[i];
+              if (!aliasesPendingCloudMachine(createdMachine, prior)) continue;
+              conflict = matched || i < membersBeforeCall || !prior.cloud.cloudID.equals(createdMachine.cloud.cloudID) ||
+                         (prior.uuid && prior.uuid != createdMachine.uuid);
+              matched = true;
             }
-
-            if (duplicateCreatedIdentity)
-            {
-              String label = {};
-              createdMachine.renderIdentityLabel(label);
-              response.failure.snprintf<"created machine '{}' conflicts with existing created machine"_ctv>(label);
-              break;
-            }
-
+            if (conflict) break;
+            if (matched) ++matchedReceipts;
             createdMachines.push_back(createdMachine);
+          }
+
+          if (createdMachines.size() != instruction.count || membersBeforeCall + matchedReceipts != targetTopology.machines.size())
+          {
+            unsettledProvisioning = true;
+            response.failure.assign("missing or ambiguous addMachines provider identity"_ctv);
+            break;
           }
 
           if (response.failure.size() == 0 && createdMachines.empty() == false)
