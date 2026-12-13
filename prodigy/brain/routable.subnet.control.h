@@ -121,48 +121,10 @@ inline void Brain::sendRoutableSubnetUnregistrationResponse(const PendingElastic
 
 inline void Brain::commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion)
 {
-  persistRoutableSubnetRegistryChangeAsync(std::move(completion), true, 0);
-}
-
-// Writer backpressure refuses the snapshot synchronously while an earlier
-// write still holds the writer's capacity. Nothing reached storage, so the
-// same generation is retried once capacity returns instead of reporting the
-// registry change as failed. An admitted write that fails, a newer
-// generation, and authority loss stay terminal.
-inline void Brain::persistRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion,
-                                                            bool advanceGeneration, uint32_t deferrals)
-{
-  const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-  commitMasterAuthorityStateChangeWithResultAsync(
-      [this, lifetime, deferrals, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
-        if (lifetime.expired()) return;
-        const uint64_t epoch = masterAuthorityEpoch;
-        const uint64_t generation = masterAuthorityRuntimeState.generation;
-        if (result == RuntimePersistenceResult::backpressured && weAreMaster &&
-            deferrals < maximumRoutableSubnetRegistryBackpressureDeferrals)
-        {
-          auto owner = std::make_shared<PersistenceCompletion>(std::move(completion));
-          auto retry = [this, lifetime, epoch, generation, deferrals, owner] {
-            if (lifetime.expired() || !*owner) return;
-            PersistenceCompletion resume = std::move(*owner);
-            *owner = {};
-            if (!weAreMaster || masterAuthorityEpoch != epoch || masterAuthorityRuntimeState.generation != generation)
-            {
-              resume(false);
-              return;
-            }
-            persistRoutableSubnetRegistryChangeAsync(std::move(resume), false, deferrals + 1);
-          };
-          // Prefer the writer's capacity edge; the heartbeat retry owns
-          // hosts whose writer cannot report one.
-          if (deferUpdateSelfPersistenceBackpressureContinuation([retry](bool) { retry(); }) ||
-              deferPersistenceBackpressureContinuation(retry))
-          {
-            return;
-          }
-          completion = std::move(*owner);
-        }
-        const bool durable = result == RuntimePersistenceResult::durable;
+  // The commit owner waits out snapshot writer backpressure itself, so
+  // durable=false here means the write failed, stalled or lost authority.
+  commitMasterAuthorityStateChangeAsync(
+      [this, completion = std::move(completion)](bool durable) mutable {
         if (durable)
         {
           refreshAllDeploymentRegisteredRoutablePrefixWormholes();
@@ -171,7 +133,7 @@ inline void Brain::persistRoutableSubnetRegistryChangeAsync(PersistenceCompletio
           sendNeuronSwitchboardOverlayRoutes();
         }
         if (completion) completion(durable);
-      }, advanceGeneration);
+      });
 }
 
 inline bool Brain::routableSubnetOperationPending(const String& name, uint128_t uuid) const

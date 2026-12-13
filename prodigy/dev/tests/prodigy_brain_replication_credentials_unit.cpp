@@ -51083,6 +51083,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-tls") == 0)
   {
     testAsyncTlsLifecyclePersistenceGate(suite);
+    testTlsResumptionPromotionPushSurvivesBackToBackCommits(suite);
     testACMELineageImportValidatesAndDistributesPublicTls(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -51136,6 +51137,7 @@ int main(void)
     testAsyncFailedDeploymentCleanupPersistence(suite);
     runAsyncTaskTests(suite);
     testAsyncTlsLifecyclePersistenceGate(suite);
+    testTlsResumptionPromotionPushSurvivesBackToBackCommits(suite);
     testACMELineageImportValidatesAndDistributesPublicTls(suite);
     runAsyncBundleTests(suite);
     testAsyncTopologyCallers(suite);
