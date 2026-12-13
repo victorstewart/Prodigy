@@ -17,11 +17,11 @@ static bool parseNumber(std::string_view text, T& value)
 
 int main(int argc, char **argv)
 {
-  if (argc != 20 && argc != 21) {
+  if (argc != 20) {
     std::fputs("usage: prodigy_stateful_reseed_encode OUTPUT TARGET_CLUSTER STALE_DEPLOYMENT "
         "STALE_CONTAINER SOURCE_CLUSTER DONOR_DEPLOYMENT DONOR_CONTAINER SHARD SHARD_COUNT "
         "OPERATION REQUEST RETAIN_UNTIL_MS REPLACEMENT_DEPLOYMENT REPLACEMENT_CONTAINER "
-        "PLAN_SHA256 0 0 0 SEED_GENERATION [TRUTH_HOLDER_GENERATION]\n"
+        "PLAN_SHA256 0 0 0 SEED_GENERATION\n"
         "The three zero arguments are the retired cross-cluster route and gateway slots.\n", stderr);
     return 2;
   }
@@ -43,16 +43,7 @@ int main(int argc, char **argv)
       retiredRoute != 0 || retiredTargetGateway != 0 || retiredSourceGateway != 0 ||
       source.sourceClusterUUID != stale.targetClusterUUID) return 2;
   source.applicationID = stale.applicationID = uint16_t(stale.targetDeploymentID >> 48);
-  if (stale.applicationID == MeshRegistry::Truth::applicationID) {
-    if (argc != 21 || !parseNumber(argv[20], source.sourceHolderGeneration) ||
-        !source.sourceHolderGeneration) return 2;
-    source.protocolVersion = ProdigyStatefulStoreSourceCut::singleHolderVersion;
-    source.staleContainerUUID = stale.targetContainerUUID;
-    source.storeKind = stale.storeKind = DeploymentIdentityStoreKind::truth;
-  } else {
-    if (argc != 20) return 2;
-    source.storeKind = stale.storeKind = DeploymentIdentityStoreKind::kv;
-  }
+  source.storeKind = stale.storeKind = DeploymentIdentityStoreKind::kv;
   stale.shardGroup = source.shardGroup;
   stale.nShardGroups = source.nShardGroups;
   intent.replacementPlanSHA256.assign(argv[15]);

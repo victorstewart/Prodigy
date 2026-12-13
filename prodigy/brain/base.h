@@ -107,9 +107,9 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
-  bool singleHolderSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
+  bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool shardHandoffCapabilityAcknowledged = false;
   bool shardSuccessorCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -207,9 +207,9 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
-    singleHolderSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
+    lateLaunchHealthGraceCapabilityAcknowledged = false;
     shardHandoffCapabilityAcknowledged = false;
     shardSuccessorCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -613,6 +613,20 @@ public:
   {
     persistLocalRuntimeStateAsync();
   }
+  // A hold whose deployment is gone has no owner left to resolve it; the
+  // deployment's own erase paths do not all clear their holds.  Only the
+  // master prunes, and only once its recovered inventory is complete.
+  bool pruneOrphanLateLaunchHealthGraces(void)
+  {
+    if (!canControlNeurons() || deploymentLifecycleRecoveryPending() || lateLaunchHealthGraces.empty()) return false;
+    const auto before = lateLaunchHealthGraces.size();
+    lateLaunchHealthGraces.erase(std::remove_if(lateLaunchHealthGraces.begin(), lateLaunchHealthGraces.end(),
+        [&](const ProdigyLateLaunchHealthGrace& grace) { return !deployments.contains(grace.deploymentID); }),
+        lateLaunchHealthGraces.end());
+    if (lateLaunchHealthGraces.size() == before) return false;
+    noteLateLaunchHealthGraceChanged();
+    return true;
+  }
   // Canonical (ascending deploymentID) replicated stateless autoscale state.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;
@@ -1009,6 +1023,8 @@ public:
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
+  // A member whose stale store the master has recorded never holds a
+  // single-holder role and is never paired as one.
   virtual bool singleHolderReseedFenced(const ContainerView *) const { return false; }
   // The master records a stateful member's permanent retirement when its
   // view is finally destroyed, and delivers outstanding notices to a member

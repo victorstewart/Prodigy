@@ -459,21 +459,10 @@ public:
     return machine;
   }
 
-  bool truthReseedMeshHeld() const
-  {
-    return explicitStatefulTopology.servingMode == StatefulTopologyServingMode::singleHolderSeedBootstrap &&
-        thisBrain != nullptr && thisBrain->singleHolderReseedFenced(this);
-  }
-
   bool advertisementGated(uint64_t service) const override
   {
-    return singleHolderStreamDemoted || truthReseedMeshHeld() ||
+    return singleHolderStreamDemoted ||
            (isStateful && thisBrain && thisBrain->shardSuccessorHeld(this, service));
-  }
-
-  bool subscriptionGated(uint64_t service) const override
-  {
-    return truthReseedMeshHeld() && service != explicitStatefulMeshRoles.seeding;
   }
 
   bool advertisementGatedTo(const MeshNode *subscriber) const override
@@ -726,7 +715,10 @@ public:
       for (MeshNode *advertiserNode : advertisers)
       {
         ContainerView *advertiser = static_cast<ContainerView *>(advertiserNode);
-        if (advertiser == nullptr || !advertiser->readyForPairingNotifications())
+        // A gate raised after the edge was recorded (a demoted or undurable
+        // single holder, a held shard successor) withdraws it; never resend.
+        if (advertiser == nullptr || !advertiser->readyForPairingNotifications() ||
+            advertiser->advertisementGated(service) || advertiser->advertisementGatedTo(this))
         {
           continue;
         }
