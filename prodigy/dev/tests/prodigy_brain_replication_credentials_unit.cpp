@@ -35598,6 +35598,94 @@ static int machineHealthyRebalanceMovesPlannedMember(bool liveMemberOnTarget)
 // Gap 4: a reserved or owned machine turning healthy draws stateful members
 // off on-demand donors. It must never take a member onto a machine that holds
 // a live member of the same shard group, whichever version owns that member.
+// A healthy stateful member reserved for a constructive retirement keeps
+// serving with plannedWork set. A machine turning healthy must not plan a
+// second destruct/construct pair for it and overwrite that reservation.
+static void testMachineHealthySkipsReservedStatefulDonor(TestSuite& suite)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'112;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  auto seedMachine = [&](Machine& machine, uint128_t uuid, const char *address, MachineState state, MachineLifetime lifetime) -> void {
+    machine.uuid = uuid;
+    machine.private4 = IPAddress(address, false).v4;
+    machine.state = state;
+    machine.lifetime = lifetime;
+    machine.runtimeReady = true;
+    machine.rack = &rack;
+    machine.rackUUID = rack.uuid;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
+    seedPlacementInventory(machine, 16'384, 16'384);
+    rack.machines.insert(&machine);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  };
+  Machine target = {};
+  Machine donor = {};
+  seedMachine(target, uint128_t(0x62112001), "10.0.0.121", MachineState::deploying, MachineLifetime::owned);
+  seedMachine(donor, uint128_t(0x62112002), "10.0.0.122", MachineState::healthy, MachineLifetime::ondemand);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 62'112);
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  ContainerView member = {};
+  member.uuid = uint128_t(0x62112010);
+  member.deploymentID = deployment.plan.config.deploymentID();
+  member.applicationID = deployment.plan.config.applicationID;
+  member.isStateful = true;
+  member.shardGroup = 0;
+  member.lifetime = ApplicationLifetime::base;
+  member.state = ContainerState::healthy;
+  member.runtimeReady = true;
+  member.machine = &donor;
+  deployment.containers.insert(&member);
+  deployment.containersByShardGroup.insert(0, &member);
+  deployment.countPerMachine[&donor] += 1;
+  deployment.countPerRack[&rack] += 1;
+  donor.upsertContainerIndexEntry(member.deploymentID, &member);
+  brain.containers.insert_or_assign(member.uuid, &member);
+
+  DeploymentWork *reserved = deployment.planStatefulDestruction(&member, true);
+  const size_t scheduled = deployment.toSchedule.size();
+  const bool fits = reserved != nullptr && member.state == ContainerState::healthy &&
+                    ApplicationDeployment::nFitOnMachine(&deployment, &target, 1) == 1;
+  brain.handleMachineStateChange(&target, MachineState::healthy);
+  suite.expect(fits && member.plannedWork == reserved && member.state == ContainerState::healthy &&
+                   member.machine == &donor && deployment.toSchedule.size() == scheduled &&
+                   !target.containersByDeploymentID.contains(deployment.plan.config.deploymentID()),
+               "machine_healthy_rebalance_skips_a_reserved_stateful_donor");
+
+  member.plannedWork = nullptr;
+  deployment.toSchedule.clear();
+  deployment.containers.clear();
+  brain.deployments.clear();
+  brain.containers.clear();
+  target.containersByDeploymentID.clear();
+  donor.containersByDeploymentID.clear();
+  for (Machine *machine : {&target, &donor})
+  {
+    rack.machines.erase(machine);
+    brain.machines.erase(machine);
+    brain.machinesByUUID.erase(machine->uuid);
+  }
+  brain.racks.erase(rack.uuid);
+  thisBrain = previousBrain;
+}
+
 static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& suite)
 {
   suite.expect(machineHealthyRebalanceMovesPlannedMember(true) == 0,
@@ -35606,6 +35694,7 @@ static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& su
   // happens, so the refusal above is the separation rule and not a misfit.
   suite.expect(machineHealthyRebalanceMovesPlannedMember(false) == 1,
                "machine_healthy_rebalance_moves_a_member_onto_a_machine_free_of_its_group");
+  testMachineHealthySkipsReservedStatefulDonor(suite);
 }
 
 // A stateful ticket asks for at least one machine per member of its

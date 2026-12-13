@@ -36029,7 +36029,9 @@ public:
                                 bool skipLiveMove = false;
                                 if (plan.isStateful)
                                 {
-                                  skipLiveMove = (container->state != ContainerState::healthy);
+                                  // A reserved donor keeps serving while healthy until its
+                                  // retirement can execute; it already has its planned work.
+                                  skipLiveMove = (container->state != ContainerState::healthy) || container->plannedWork != nullptr;
                                 }
                                 else
                                 {
