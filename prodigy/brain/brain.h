@@ -18494,7 +18494,10 @@ public:
                                                const RoutableSubnetRegistration& response);
   void sendRoutableSubnetUnregistrationResponse(const PendingElasticAddressControlOperation& operation,
                                                  const RoutableSubnetUnregistration& response);
+  static constexpr uint32_t maximumRoutableSubnetRegistryBackpressureDeferrals = 64;
   void commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion);
+  void persistRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion, bool advanceGeneration,
+                                                uint32_t deferrals);
   bool routableSubnetOperationPending(const String& name, uint128_t uuid = 0) const;
   bool routablePrefixReleasePending(uint128_t uuid) const override;
   bool validatePendingElasticAddressOperations(
