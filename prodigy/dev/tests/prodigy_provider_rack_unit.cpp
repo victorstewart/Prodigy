@@ -12,6 +12,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <simdjson.h>
 #include <sys/socket.h>
@@ -190,18 +192,120 @@ public:
   {}
 };
 
+static bool stringContains(const String& haystack, const char *needle)
+{
+  if (needle == nullptr)
+  {
+    return false;
+  }
+
+  std::string_view haystackView(reinterpret_cast<const char *>(haystack.data()), size_t(haystack.size()));
+  return haystackView.find(needle) != std::string_view::npos;
+}
+
+static void testVultrFailedPurchase(TestSuite& suite)
+{
+  enum class VultrCreateCut { recovered, interrupted, siblingMissing, siblingCreated, siblingAlias };
+  for (auto cut : {VultrCreateCut::recovered, VultrCreateCut::interrupted, VultrCreateCut::siblingMissing,
+                   VultrCreateCut::siblingCreated, VultrCreateCut::siblingAlias})
+  {
+    ScriptedVultrHttp http = {};
+    ScriptedVultrDelay delay = {};
+    VultrBrainIaaS provider = {};
+    const bool recover = cut == VultrCreateCut::recovered;
+    configureVultrProviderForTest(provider, http, "ewr"_ctv, recover ? &delay : nullptr);
+    CountingProvisioningProgressSink progress = {};
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    String label = scriptedVultrRecoveryLabel();
+    String partialPage = {};
+    partialPage.append(R"json({"bare_metals":[{"id":"partial-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(partialPage, label);
+    partialPage.append(R"json(}],"meta":{"links":{"next":"next-page"}}})json"_ctv);
+    String exactPage = {};
+    exactPage.append(R"json({"bare_metals":[{"id":"recovered-id","label":)json"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(exactPage, label);
+    exactPage.append(R"json(}]})json"_ctv);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    const uint32_t count = recover || cut == VultrCreateCut::interrupted ? 1 : 2;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, count, false, machines, failure);
+    if (!recover)
+    {
+      http.complete(MultiCurlClient::Status::success, 200,
+          R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json"_ctv);
+      http.complete(MultiCurlClient::Status::success, 200, exactPage);
+      if (count == 2)
+      {
+        // Only the second ordinal needs a create. Keep the first ID even if
+        // that create fails, reports an alias, or readiness later fails.
+        http.complete(MultiCurlClient::Status::success, 200, exactPage);
+        const bool missing = cut == VultrCreateCut::siblingMissing;
+        const bool fresh = cut == VultrCreateCut::siblingCreated;
+        if (missing)
+        {
+          http.complete(MultiCurlClient::Status::transportFailure, 503);
+          http.complete(MultiCurlClient::Status::success, 200, exactPage);
+        }
+        else
+        {
+          if (fresh) http.complete(MultiCurlClient::Status::success, 202, R"json({"id":"new-id"})json"_ctv);
+          else http.complete(MultiCurlClient::Status::success, 202, R"json({"id":"recovered-id"})json"_ctv);
+          http.complete(MultiCurlClient::Status::success, 200, "null"_ctv);
+        }
+        if (fresh && http.requests.size() == 6 && http.requests[5].method == MultiCurlClient::Method::delete_)
+          http.complete(MultiCurlClient::Status::success, 204);
+        suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && !failure.empty() && machines.empty() &&
+                         http.requests.size() == (fresh ? 6u : 5u) &&
+                         http.requests[3].method == MultiCurlClient::Method::post &&
+                         http.requests[4].method == MultiCurlClient::Method::get &&
+                         (!fresh || (http.requests[5].method == MultiCurlClient::Method::delete_ &&
+                                     stringContains(http.requests[5].url, "/new-id"))),
+                     missing ? "vultr_missing_sibling_preserves_inventory_id" :
+                     fresh ? "vultr_wait_failure_rolls_back_only_new_id" : "vultr_aliased_create_preserves_inventory_id");
+        continue;
+      }
+      // Two identical failed reads require a delay, which this fixture cannot schedule.
+      http.complete(MultiCurlClient::Status::transportFailure, 503);
+      http.complete(MultiCurlClient::Status::transportFailure, 503);
+      suite.expect(progress.acceptedCalls == 1 && failure == "vultr machine readiness unconfirmed"_ctv &&
+                       !stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
+                       http.requests.size() == 4 && http.requests[2].method == MultiCurlClient::Method::get &&
+                       http.requests[3].method == MultiCurlClient::Method::get,
+                   "vultr_interrupted_wait_preserves_existing_machine_without_settlement");
+      continue;
+    }
+    completeVultrRecoveryCreate(http);
+    http.complete(MultiCurlClient::Status::success, 200, partialPage);
+    http.complete(MultiCurlClient::Status::transportFailure, 503);
+    bool resumed = delay.complete();
+    http.complete(MultiCurlClient::Status::success, 200, exactPage);
+    suite.expect(resumed && progress.acceptedCalls == 1 &&
+                     failure == "vultr create unconfirmed after identity recovery"_ctv &&
+                     !stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
+                     http.requests.size() == 6 && http.requests[2].method == MultiCurlClient::Method::post &&
+                     http.requests[5].method == MultiCurlClient::Method::get,
+                 "vultr_create_recovery_records_identity_without_clearing_failure");
+    stack.reset();
+  }
+}
+
 int main(void)
 {
   TestSuite suite = {};
-  auto stringContains = [](const String& haystack, const char *needle) -> bool {
-    if (needle == nullptr)
-    {
-      return false;
-    }
 
-    std::string_view haystackView(reinterpret_cast<const char *>(haystack.data()), size_t(haystack.size()));
-    return haystackView.find(needle) != std::string_view::npos;
-  };
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-failed-purchase") == 0)
+  {
+    testVultrFailedPurchase(suite);
+    std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
   auto openLoopbackListener = [](uint16_t& portOut) -> int {
     portOut = 0;
 
@@ -1076,94 +1180,7 @@ int main(void)
                  "vultr_create_recovery_duplicate_later_page_fails_closed");
   }
 
-  enum class VultrCreateCut { recovered, interrupted, siblingMissing, siblingCreated, siblingAlias };
-  for (auto cut : {VultrCreateCut::recovered, VultrCreateCut::interrupted, VultrCreateCut::siblingMissing,
-                   VultrCreateCut::siblingCreated, VultrCreateCut::siblingAlias})
-  {
-    ScriptedVultrHttp http = {};
-    ScriptedVultrDelay delay = {};
-    VultrBrainIaaS provider = {};
-    const bool recover = cut == VultrCreateCut::recovered;
-    configureVultrProviderForTest(provider, http, "ewr"_ctv, recover ? &delay : nullptr);
-    CountingProvisioningProgressSink progress = {};
-    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
-    MachineConfig config = {};
-    config.kind = MachineConfig::MachineKind::bareMetal;
-    config.slug = "recovery-metal"_ctv;
-    config.providerMachineType = "vbm-4c-32gb"_ctv;
-    config.vmImageURI = "os:387"_ctv;
-    String label = scriptedVultrRecoveryLabel();
-    String partialPage = {};
-    partialPage.append(R"json({"bare_metals":[{"id":"partial-id","label":)json"_ctv);
-    prodigyAppendEscapedJSONStringLiteral(partialPage, label);
-    partialPage.append(R"json(}],"meta":{"links":{"next":"next-page"}}})json"_ctv);
-    String exactPage = {};
-    exactPage.append(R"json({"bare_metals":[{"id":"recovered-id","label":)json"_ctv);
-    prodigyAppendEscapedJSONStringLiteral(exactPage, label);
-    exactPage.append(R"json(}]})json"_ctv);
-    CoroutineStack stack = {};
-    bytell_hash_set<Machine *> machines = {};
-    String failure = {};
-    const uint32_t count = recover || cut == VultrCreateCut::interrupted ? 1 : 2;
-    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, count, false, machines, failure);
-    if (!recover)
-    {
-      http.complete(MultiCurlClient::Status::success, 200,
-          R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json"_ctv);
-      http.complete(MultiCurlClient::Status::success, 200, exactPage);
-      if (count == 2)
-      {
-        // Only the second ordinal needs a create. Keep the first ID even if
-        // that create fails, reports an alias, or readiness later fails.
-        http.complete(MultiCurlClient::Status::success, 200, exactPage);
-        const bool missing = cut == VultrCreateCut::siblingMissing;
-        const bool fresh = cut == VultrCreateCut::siblingCreated;
-        if (missing)
-        {
-          http.complete(MultiCurlClient::Status::transportFailure, 503);
-          http.complete(MultiCurlClient::Status::success, 200, exactPage);
-        }
-        else
-        {
-          if (fresh) http.complete(MultiCurlClient::Status::success, 202, R"json({"id":"new-id"})json"_ctv);
-          else http.complete(MultiCurlClient::Status::success, 202, R"json({"id":"recovered-id"})json"_ctv);
-          http.complete(MultiCurlClient::Status::success, 200, "null"_ctv);
-        }
-        if (fresh && http.requests.size() == 6 && http.requests[5].method == MultiCurlClient::Method::delete_)
-          http.complete(MultiCurlClient::Status::success, 204);
-        suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && !failure.empty() && machines.empty() &&
-                         http.requests.size() == (fresh ? 6u : 5u) &&
-                         http.requests[3].method == MultiCurlClient::Method::post &&
-                         http.requests[4].method == MultiCurlClient::Method::get &&
-                         (!fresh || (http.requests[5].method == MultiCurlClient::Method::delete_ &&
-                                     stringContains(http.requests[5].url, "/new-id"))),
-                     missing ? "vultr_missing_sibling_preserves_inventory_id" :
-                     fresh ? "vultr_wait_failure_rolls_back_only_new_id" : "vultr_aliased_create_preserves_inventory_id");
-        continue;
-      }
-      // Two identical failed reads require a delay, which this fixture cannot schedule.
-      http.complete(MultiCurlClient::Status::transportFailure, 503);
-      http.complete(MultiCurlClient::Status::transportFailure, 503);
-      suite.expect(progress.acceptedCalls == 1 && failure == "vultr machine readiness unconfirmed"_ctv &&
-                       !stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
-                       http.requests.size() == 4 && http.requests[2].method == MultiCurlClient::Method::get &&
-                       http.requests[3].method == MultiCurlClient::Method::get,
-                   "vultr_interrupted_wait_preserves_existing_machine_without_settlement");
-      continue;
-    }
-    completeVultrRecoveryCreate(http);
-    http.complete(MultiCurlClient::Status::success, 200, partialPage);
-    http.complete(MultiCurlClient::Status::transportFailure, 503);
-    bool resumed = delay.complete();
-    http.complete(MultiCurlClient::Status::success, 200, exactPage);
-    suite.expect(resumed && progress.acceptedCalls == 1 &&
-                     failure == "vultr create unconfirmed after identity recovery"_ctv &&
-                     !stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
-                     http.requests.size() == 6 && http.requests[2].method == MultiCurlClient::Method::post &&
-                     http.requests[5].method == MultiCurlClient::Method::get,
-                 "vultr_create_recovery_records_identity_without_clearing_failure");
-    stack.reset();
-  }
+  testVultrFailedPurchase(suite);
 
   {
     ScriptedVultrHttp http = {};

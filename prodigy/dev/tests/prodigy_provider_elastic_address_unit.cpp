@@ -5,6 +5,8 @@
 #include <prodigy/iaas/azure/azure.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 class TestSuite {
 public:
@@ -688,6 +690,13 @@ static void testUnprovenElasticProvidersFailClosed(TestSuite& suite)
 int main(void)
 {
   TestSuite suite = {};
+
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-failed-purchase") == 0)
+  {
+    testAwsFailedLaunchDoesNotResubmit(suite);
+    std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
 
   testAwsParseProcessCredentialMaterial(suite);
   testAwsParseMetadataCredentialMaterial(suite);
