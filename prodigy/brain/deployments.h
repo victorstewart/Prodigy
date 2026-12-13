@@ -14798,10 +14798,12 @@ public:
   // and either still replacing a predecessor or with no member serving yet.
   // Deployment state is not replicated, so a running deployment that had
   // lost every member, or was replacing one, cannot be told apart and is
-  // judged the same way.
+  // judged the same way.  A plan with no msTilHealthy sets no health
+  // deadline at its Neuron, so there is no launch deadline to inherit.
   bool lateLaunchHealthRecoveryOwnsLaunches(void) const
   {
-    if (next != nullptr || state != DeploymentState::none || plan.config.type == ApplicationType::task) return false;
+    if (next != nullptr || state != DeploymentState::none || plan.config.type == ApplicationType::task ||
+        plan.config.msTilHealthy == 0) return false;
     if (previous != nullptr) return true;
     for (const ContainerView *member : containers)
       if (member != nullptr && member->deploymentID == plan.config.deploymentID() && member->state == ContainerState::healthy)
