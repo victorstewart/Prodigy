@@ -6940,7 +6940,7 @@ static void testRecoveredPurchaseEvidence(TestSuite& suite)
 {
   using Result = Brain::PurchaseObservation;
   using Row = BrainIaaS::AccountAllocation;
-  auto check = [&](bool aws, bool accepted) {
+  auto check = [&](bool aws, bool accepted, bool paired = false) {
     String bytes;
     ProvisioningTicketFixture fixture(62'009);
     fixture.approveShape();
@@ -6998,6 +6998,72 @@ static void testRecoveredPurchaseEvidence(TestSuite& suite)
         row.prodigyTagged = true;
         row.clusterTag.snprintf<"prodigy-cluster-{}"_ctv>(cluster);
       }
+    }
+    if (paired)
+    {
+      // Operation 17 has a durable provider receipt but no bootstrap UUID.
+      // Operation 18 must still be observable without any new purchase.
+      instruction.count = 1;
+      auto& first = intent.purchaseAttempts.front();
+      first.instruction = instruction;
+      first.count = 1;
+      auto other = op;
+      auto pending = intent;
+      other.operationID = pending.operationID = pending.purchaseAttempts.front().operationID = 18;
+      pending.purchaseAttempts.front().requestIdentity.clear();
+      for (unsigned j = 0; j < 64; ++j) pending.purchaseAttempts.front().requestIdentity.append('b');
+      MachineConfig config = {};
+      config.kind = schema.kind;
+      auto& member = op.plannedTopology.machines.emplace_back();
+      prodigyPopulateCreatedClusterMachineFromAcceptance(member, exact.front().cloudID, instruction,
+                                                        config, String{}, String{}, String{});
+      intent.confirmedCloudIDs.push_back(member.cloud.cloudID);
+      state.nextPendingAddMachinesOperationID = 19;
+      state.pendingAddMachinesOperations.push_back(other);
+      state.pendingAddMachinesProvisioningIntents.push_back(pending);
+      BitseryEngine::serialize(bytes, state);
+      ProdigyMasterAuthorityRuntimeState restored;
+      if (!suite.require(BitseryEngine::deserializeSafe(bytes, restored) && restored == state &&
+                         !restored.pendingAddMachinesOperations.front().plannedTopology.machines.back().uuid,
+                         "purchase_preuuid_pair_restores_confirmed_plan")) return;
+      state = std::move(restored);
+      brain.commitMasterAuthorityStateChangeAsync({});
+      const auto charged = state;
+      const auto topology = brain.authoritativeTopology;
+      const auto writes = brain.persistCalls;
+      provider.failAccountRead = true;
+      brain.resumePendingAddMachinesOperationAsync(18);
+      brain.resumePendingAddMachinesOperationAsync(18);
+      uint64_t used = 0, reserved = 0;
+      const auto wake = brain.pendingProvisioningAcknowledgements.find(18);
+      suite.expect(wake != brain.pendingProvisioningAcknowledgements.end() &&
+                       wake->second.hold == Result::requestUnavailable && !wake->second.admissionEpoch &&
+                       provider.accountReads == 1 && provider.purchaseReads == 1 &&
+                       provider.observedAttempt == pending.purchaseAttempts.front() &&
+                       !provider.spinCalls && !provider.destroyCalls && !provider.machineReads &&
+                       !provider.acceptedCallbacks && !provider.provisionedCallbacks &&
+                       brain.activeAddMachinesOperations.empty() && brain.bootstrappedMachines.empty() &&
+                       brain.stoppedMachines.empty() && topology == brain.authoritativeTopology &&
+                       state == charged && brain.persistCalls == writes &&
+                       brain.managedMachineSchemaUsage(topology, schema, used, reserved) &&
+                       used == 2 && !reserved,
+                   "purchase_preuuid_peer_observed_once_both_debits_held");
+      auto projected = [&] {
+        Brain::PurchaseCharges charges;
+        return brain.projectPurchaseCharges(charges);
+      };
+      // Mutate only the in-memory projection inputs after the durable test.
+      auto& ids = state.pendingAddMachinesProvisioningIntents.front().confirmedCloudIDs;
+      ids.clear();
+      suite.expect(!projected(), "purchase_preuuid_no_receipt_rejected");
+      ids.push_back(exact.back().cloudID);
+      suite.expect(!projected(), "purchase_preuuid_wrong_receipt_rejected");
+      ids.front() = exact.front().cloudID;
+      suite.expect(projected(), "purchase_preuuid_matching_receipt_restores_projection");
+      brain.authoritativeTopology.machines.push_back(state.pendingAddMachinesOperations.front().plannedTopology.machines.back());
+      suite.expect(!projected(), "purchase_preuuid_published_zero_rejected");
+      brain.authoritativeTopology = topology;
+      return;
     }
     if (accepted)
     {
@@ -7168,6 +7234,7 @@ static void testRecoveredPurchaseEvidence(TestSuite& suite)
   check(true, false);
   check(false, false);
   check(true, true);
+  check(true, false, true);
 }
 
 static void testLegacyProvisioningReservationSurvivesRestart(TestSuite& suite)

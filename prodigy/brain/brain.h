@@ -9119,12 +9119,14 @@ public:
     if (!loadAuthoritativeClusterTopology(topology)) return false;
     const auto& state = masterAuthorityRuntimeState;
     std::set<uint128_t> uuids;
+    std::map<std::string, uint64_t> awaitingUUID;
     for (const auto& schema : state.machineSchemas)
     {
       uint64_t used = 0, reserved = 0;
       auto collect = [&](const ClusterMachine *m) {
         if (!m) { out.liveOnly = true; return true; }
-        if (!m->uuid || !uuids.insert(m->uuid).second) return false;
+        if (!m->uuid) awaitingUUID.emplace(purchaseKey(m->cloud.cloudID), 0);
+        else if (!uuids.insert(m->uuid).second) return false;
         return out.known.emplace(purchaseKey(m->cloud.cloudID), PurchaseCharges::Row{
             m->uuid, m->kind, purchaseKey(schema.schema), purchaseKey(schema.region),
             purchaseKey(schema.providerMachineType), m->isBrain}).second;
@@ -9134,11 +9136,34 @@ public:
     }
     // A removed schema or unresolvable held instruction cannot disappear from the projection.
     for (const auto& intent : state.pendingAddMachinesProvisioningIntents)
+    {
+      // Usage has validated the current instruction, receipt and unique planned
+      // member together. Keep that charge while the machine UUID is pending.
+      for (const auto& id : intent.confirmedCloudIDs)
+      {
+        if (awaitingUUID.empty()) break;
+        auto entry = awaitingUUID.find(purchaseKey(id));
+        if (entry == awaitingUUID.end()) continue;
+        const auto& attempt = intent.purchaseAttempts.front();
+        const auto& env = brainConfig.runtimeEnvironment;
+        if (attempt.clusterUUID != brainConfig.clusterUUID || !attempt.scope.equals(env.providerScope) ||
+            !(env.kind == ProdigyEnvironmentKind::aws ? attempt.provider.equals("aws"_ctv) :
+              env.kind == ProdigyEnvironmentKind::vultr && attempt.provider.equals("vultr"_ctv))) return false;
+        entry->second = intent.operationID;
+      }
       for (const auto& item : intent.instructions)
         if (!item.count || !out.debits.contains(purchaseKey(item.cloud.schema))) return false;
+    }
     for (const auto& legacy : state.pendingAutonomousProvisioningOperations)
       if (!legacy.count || !out.debits.contains(purchaseKey(legacy.machineSchema))) return false;
-    auto accounted = [&](const ClusterMachine& m) {
+    auto accounted = [&](const ClusterMachine& m, uint64_t operationID = 0) {
+      if (!awaitingUUID.empty())
+      {
+        const auto it = awaitingUUID.find(purchaseKey(m.cloud.cloudID));
+        if (it != awaitingUUID.end()) return operationID && operationID == it->second && !m.uuid;
+      }
+      if (!m.uuid && m.source == ClusterMachineSource::created && m.backing == ClusterMachineBacking::cloud)
+        return false;
       return m.source != ClusterMachineSource::created || m.backing != ClusterMachineBacking::cloud ||
              out.debits.contains(purchaseKey(m.cloud.schema));
     };
@@ -9149,10 +9174,16 @@ public:
         out.published.insert(purchaseKey(m.cloud.cloudID));
     }
     for (const auto& pending : state.pendingAddMachinesOperations)
-      for (const auto& m : pending.plannedTopology.machines) if (!accounted(m)) return false;
+      for (const auto& m : pending.plannedTopology.machines) if (!accounted(m, pending.operationID)) return false;
+    if (!awaitingUUID.empty())
+      for (const auto *machine : machines)
+        if (machine && awaitingUUID.contains(purchaseKey(machine->cloudID))) return false;
     for (const auto& [id, retired] : retiredMachineIdentities)
+    {
+      if (!awaitingUUID.empty() && awaitingUUID.contains(purchaseKey(retired.machine.cloud.cloudID))) return false;
       if (!retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
           !accounted(retired.machine)) return false;
+    }
     return true;
   }
 
