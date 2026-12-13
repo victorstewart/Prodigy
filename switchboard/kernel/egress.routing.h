@@ -379,7 +379,7 @@ __attribute__((__always_inline__)) static inline int switchboardMaybeEncapOverla
   return TC_ACT_SHOT;
 }
 
-__attribute__((__always_inline__)) static inline int switchboardRouteOutboundEthFrame(struct __sk_buff *skb, struct ethhdr *eth, void *data_end)
+__attribute__((__always_inline__)) static inline int switchboardRouteOutboundEthFrame(struct __sk_buff *skb, struct ethhdr *eth, void *data_end, int tooBigDelivery)
 {
   if ((void *)(eth + 1) > data_end)
   {
@@ -408,7 +408,7 @@ __attribute__((__always_inline__)) static inline int switchboardRouteOutboundEth
     }
 
     int hosted_ingress_action = TC_ACT_OK;
-    if (switchboardMaybeRouteHostedIngressIPv4(skb, eth, data_end, &hosted_ingress_action))
+    if (switchboardMaybeRouteHostedIngressIPv4(skb, eth, data_end, &hosted_ingress_action, tooBigDelivery))
     {
       return hosted_ingress_action;
     }
@@ -438,7 +438,7 @@ __attribute__((__always_inline__)) static inline int switchboardRouteOutboundEth
     }
 
     int hosted_ingress_action = TC_ACT_OK;
-    if (switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &hosted_ingress_action))
+    if (switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &hosted_ingress_action, tooBigDelivery))
     {
       return hosted_ingress_action;
     }

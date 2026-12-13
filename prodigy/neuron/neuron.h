@@ -4887,11 +4887,15 @@ protected:
                  eth.ifidx);
     }
 
+    // Hosted ingress refuses what its envelope would push past this MTU.
+    uint32_t deviceMTU = uint32_t(eth.mtu);
+
     if (tcx_ingress_program)
     {
       tcx_ingress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
       tcx_ingress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
       tcx_ingress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
+      tcx_ingress_program->setArrayElement("sb_dev_mtu"_ctv, 0, deviceMTU);
     }
 
     if (tcx_egress_program)
@@ -4901,6 +4905,7 @@ protected:
       tcx_egress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
       tcx_egress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
       tcx_egress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
+      tcx_egress_program->setArrayElement("sb_dev_mtu"_ctv, 0, deviceMTU);
       (void)switchboardPinWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx);
       (void)switchboardPinWormholeFlowMaps(tcx_egress_program, eth.ifidx);
       ensureWormholeFlowGCTickQueued();

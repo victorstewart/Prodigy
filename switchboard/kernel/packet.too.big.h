@@ -336,6 +336,9 @@ enum {
   SWITCHBOARD_TOO_BIG_TO_LOCAL_STACK = 0,
   // Send the reply back out of the interface the refused packet arrived on.
   SWITCHBOARD_TOO_BIG_BACK_OUT = 1,
+  // The caller's own budget already leaves room (container egress, whose
+  // netkit MTU is sized for the underlay less the 40-byte overlay header).
+  SWITCHBOARD_TOO_BIG_UNCHECKED = 2,
 };
 
 // Refuses an over-budget TC packet: counts it and, when the sender can be

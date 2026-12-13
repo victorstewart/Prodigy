@@ -254,7 +254,7 @@ int host_egress(struct __sk_buff *skb)
     {
       return TC_ACT_SHOT;
     }
-    result = switchboardRouteOutboundEthFrame(skb, eth, data_end);
+    result = switchboardRouteOutboundEthFrame(skb, eth, data_end, SWITCHBOARD_TOO_BIG_TO_LOCAL_STACK);
   }
   if (skb->mark == SWITCHBOARD_WORMHOLE_REPLY_VALIDATED_SKB_MARK)
   {

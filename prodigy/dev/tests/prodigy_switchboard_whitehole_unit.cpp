@@ -1764,6 +1764,115 @@ static uint64_t perCPUCounterAt(BPFProgram& program, StringType auto&& mapName, 
   return total;
 }
 
+// Hosted ingress adds a 40-byte IPv6 header toward the prefix owner out of
+// the device the packet arrived on. A packet that fills that device's MTU cannot
+// take it: the sender is told the MTU that leaves room, and the refusal is
+// counted. A packet that leaves room is carried.
+static void exerciseHostIngressHostedIngressBudget(TestSuite& suite, bool ipv6, uint8_t proto)
+{
+  char label[128] = {};
+  std::snprintf(label, sizeof(label), "switchboard_host_ingress_hosted_ingress_budget_ipv%u_%s", ipv6 ? 6u : 4u,
+                proto == IPPROTO_TCP ? "tcp" : "udp");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  // A 1500-byte arrival device, as Neuron records it for the program.
+  const uint32_t deviceMTU = 1500;
+  const uint32_t roomMTU = deviceMTU - uint32_t(sizeof(struct ipv6hdr));
+
+  String ingressObjectPath = {};
+  ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
+  ingressObjectPath.append("/host.ingress.router.ebpf.o"_ctv);
+  BPFProgram ingressProgram = {};
+  expectNamed(ingressProgram.load(ingressObjectPath, "host_ingress"_ctv), "loads_program");
+  if (ingressProgram.prog_fd < 0)
+  {
+    return;
+  }
+  mac localMAC = {.mac = {0x02, 0x42, 0xac, 0x11, 0x00, 0x0a}};
+  mac gatewayMAC = {.mac = {0x02, 0x42, 0xac, 0x11, 0x00, 0x01}};
+  ingressProgram.setArrayElement("mac_map"_ctv, 0, localMAC);
+  ingressProgram.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
+  expectNamed(updateProgramMapElement(ingressProgram, "sb_dev_mtu"_ctv, uint32_t(0), deviceMTU), "sets_device_mtu");
+
+  const uint32_t machineFragment = switchboardMakeOverlayMachineIdentity(1, 0x000002u);
+  if (ipv6)
+  {
+    switchboard_overlay_hosted_ingress_route6 hosted = {};
+    hosted.machine_fragment = machineFragment;
+    expectNamed(updateProgramMapElement(ingressProgram, "ovl_host6"_ctv,
+                                        switchboardMakeOverlayPrefix6Key(makePrefix("2001:db8::1/128")), hosted),
+                "sets_hosted_route");
+  }
+  else
+  {
+    switchboard_overlay_hosted_ingress_route4 hosted = {};
+    hosted.machine_fragment = machineFragment;
+    expectNamed(updateProgramMapElement(ingressProgram, "ovl_host4"_ctv,
+                                        switchboardMakeOverlayPrefix4Key(makePrefix("198.18.0.1/32")), hosted),
+                "sets_hosted_route");
+  }
+  switchboard_overlay_machine_route route = {};
+  route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  route.use_gateway_mac = 1;
+  parseIPv6Bytes("fd00:10::a", route.source6);
+  parseIPv6Bytes("fd00:10::b", route.next_hop6);
+  expectNamed(updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(machineFragment), route),
+              "sets_machine_route");
+
+  auto frameOfL3Bytes = [&](uint32_t l3Bytes) -> std::vector<uint8_t> {
+    const size_t headers = (ipv6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr)) +
+                           (proto == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr));
+    if (ipv6)
+    {
+      uint8_t source[16] = {};
+      uint8_t destination[16] = {};
+      parseIPv6Bytes("2001:db8::77", source);
+      parseIPv6Bytes("2001:db8::1", destination);
+      return markRefusableFrame(makeIPv6L4EthernetFrame(source, destination, proto, 49'152, 443, l3Bytes - headers));
+    }
+    return markRefusableFrame(makeIPv4L4EthernetFrame(parseIPv4Address("198.18.0.77"), parseIPv4Address("198.18.0.1"), proto,
+                                                      49'152, 443, l3Bytes - headers));
+  };
+  auto run = [&](const std::vector<uint8_t>& frame, std::vector<uint8_t>& output) -> uint32_t {
+    output.assign(frame.size() + 128u, 0);
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+                .data_in = frame.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(output.size()),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) != 0)
+    {
+      return UINT32_MAX;
+    }
+    output.resize(opts.data_size_out);
+    return opts.retval;
+  };
+
+  std::vector<uint8_t> output;
+  const std::vector<uint8_t> fitting = frameOfL3Bytes(roomMTU);
+  const uint64_t refusedBefore = perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0);
+  expectNamed(run(fitting, output) == TC_ACT_REDIRECT && output.size() == fitting.size() + sizeof(struct ipv6hdr) &&
+                  std::memcmp(output.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr), fitting.data() + sizeof(struct ethhdr),
+                              fitting.size() - sizeof(struct ethhdr)) == 0,
+              "packet_leaving_room_is_encapsulated_once");
+  expectNamed(perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0) == refusedBefore, "packet_leaving_room_is_not_counted");
+
+  const std::vector<uint8_t> oversized = frameOfL3Bytes(roomMTU + 1u);
+  const uint64_t answeredBefore = perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 1);
+  const uint32_t oversizedVerdict = run(oversized, output);
+  expectNamed(oversizedVerdict == TC_ACT_REDIRECT && tooBigAnswers(output.data(), output.size(), oversized, roomMTU, true),
+              "packet_filling_the_device_is_answered_with_room_mtu");
+  expectNamed(perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1u &&
+                  perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 1) == answeredBefore + 1u,
+              "packet_filling_the_device_is_counted");
+
+  ingressProgram.close();
+}
+
 static void exerciseHostIngressRemotePortalRoute(TestSuite& suite, bool ipv6, uint8_t proto, bool ipv6Underlay)
 {
   char label[128] = {};
@@ -7524,6 +7633,10 @@ int main(int argc, char **argv)
   exerciseHostIngressHostedIngressRoute(suite, false, IPPROTO_TCP);
   exerciseHostIngressHostedIngressRoute(suite, true, IPPROTO_UDP);
   exerciseHostIngressHostedIngressRoute(suite, true, IPPROTO_TCP);
+  exerciseHostIngressHostedIngressBudget(suite, false, IPPROTO_UDP);
+  exerciseHostIngressHostedIngressBudget(suite, false, IPPROTO_TCP);
+  exerciseHostIngressHostedIngressBudget(suite, true, IPPROTO_UDP);
+  exerciseHostIngressHostedIngressBudget(suite, true, IPPROTO_TCP);
   exerciseHostIngressHostedSocketException(suite);
   exerciseHostIngressRemotePortalRoute(suite, false, IPPROTO_UDP, false);
   exerciseHostIngressRemotePortalRoute(suite, false, IPPROTO_TCP, true);

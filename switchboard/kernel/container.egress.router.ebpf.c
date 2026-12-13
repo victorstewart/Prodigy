@@ -502,7 +502,7 @@ forward_to_host: ;
 
   eth->h_proto = protocol;
 
-  int outbound_action = switchboardRouteOutboundEthFrame(skb, eth, data_end);
+  int outbound_action = switchboardRouteOutboundEthFrame(skb, eth, data_end, SWITCHBOARD_TOO_BIG_UNCHECKED);
   if (outbound_action == TC_ACT_REDIRECT) return NETKIT_REDIRECT;
   if (outbound_action != TC_ACT_OK) return NETKIT_DROP;
 
