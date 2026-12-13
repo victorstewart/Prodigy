@@ -295,6 +295,81 @@ static void testVultrFailedPurchase(TestSuite& suite)
   }
 }
 
+static void testVultrAccountInventory(TestSuite& suite)
+{
+  const String emptyMetal = R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv;
+  const String emptyVM = R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv;
+  const String metal = R"json({"bare_metals":[{"id":"m","region":"ewr","plan":"metal","label":"owned","tags":["prodigy","prodigy-cluster-0x1234","prodigy-operation-0x07"]}],"meta":{"total":2,"links":{"next":"a+="}}})json"_ctv;
+  const String other = R"json({"bare_metals":[{"id":"foreign","region":"sfo","tags":["prodigy","prodigy-cluster-0xabcd"]}],"meta":{"total":2,"links":{"next":""}}})json"_ctv;
+  const String untagged = R"json({"instances":[{"id":"unknown","tags":[]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv;
+  const String duplicate = R"json({"instances":[{"id":"m"}],"meta":{"total":1,"links":{"next":""}}})json"_ctv;
+  const String truncated = R"json({"instances":[],"meta":{"total":1,"links":{"next":""}}})json"_ctv;
+
+  enum class Cut { mixed, empty, failedKind, duplicateID, missingRows, missingMetadata };
+  for (auto cut : {Cut::mixed, Cut::empty, Cut::failedKind, Cut::duplicateID, Cut::missingRows, Cut::missingMetadata})
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    std::vector<BrainIaaS::AccountAllocation> rows;
+    String failure = {};
+    CoroutineStack stack = {};
+    provider.getAccountAllocations(&stack, rows, failure);
+    bool withheld = true;
+    auto respond = [&](long status, const String& body) {
+      withheld = withheld && stack.hasSuspendedCoroutines() && rows.empty() && !failure.empty();
+      if (withheld) http.complete(MultiCurlClient::Status::success, status, body);
+    };
+    if (cut == Cut::empty)
+    {
+      respond(200, emptyMetal);
+      respond(200, emptyVM);
+      suite.expect(withheld && !stack.hasSuspendedCoroutines() && rows.empty() && failure.empty() &&
+                       http.requests.size() == 2,
+                   "vultr_inventory_zero_requires_both_kinds");
+      continue;
+    }
+
+    respond(200, metal);
+    respond(200, other);
+    switch (cut)
+    {
+      case Cut::mixed: respond(200, untagged); break;
+      case Cut::failedKind: respond(503, emptyVM); break;
+      case Cut::duplicateID: respond(200, duplicate); break;
+      case Cut::missingRows: respond(200, truncated); break;
+      case Cut::missingMetadata: respond(200, R"json({"instances":[]})json"_ctv); break;
+      case Cut::empty: break;
+    }
+    const bool finished = withheld && !stack.hasSuspendedCoroutines() && http.requests.size() == 3 &&
+        http.requests[0].method == MultiCurlClient::Method::get &&
+        http.requests[1].method == MultiCurlClient::Method::get &&
+        http.requests[2].method == MultiCurlClient::Method::get &&
+        stringContains(http.requests[1].url, "/bare-metals?per_page=200&cursor=a%2B%3D") &&
+        stringContains(http.requests[2].url, "/instances?per_page=200");
+    if (cut == Cut::mixed)
+    {
+      suite.expect(finished && failure.empty() && rows.size() == 3 &&
+                       rows[0].kind == MachineConfig::MachineKind::bareMetal && rows[0].cloudID == "m"_ctv &&
+                       rows[0].prodigyTagged && rows[0].plan == "metal"_ctv && rows[0].label == "owned"_ctv &&
+                       rows[0].clusterTag == "prodigy-cluster-0x1234"_ctv && rows[0].launchToken.empty() &&
+                       rows[1].cloudID == "foreign"_ctv && rows[1].region == "sfo"_ctv &&
+                       rows[1].clusterTag == "prodigy-cluster-0xabcd"_ctv && rows[1].plan.empty() &&
+                       rows[2].kind == MachineConfig::MachineKind::vm && rows[2].cloudID == "unknown"_ctv &&
+                       !rows[2].prodigyTagged && rows[2].clusterTag.empty() && rows[2].region.empty(),
+                   "vultr_inventory_includes_other_metros_and_untagged_without_claiming_ownership");
+    }
+    else
+    {
+      suite.expect(finished && !failure.empty() && rows.empty(),
+                   cut == Cut::failedKind ? "vultr_inventory_failed_kind_withholds_prior_pages" :
+                   cut == Cut::duplicateID ? "vultr_inventory_duplicate_id_rejected_across_kinds" :
+                   cut == Cut::missingRows ? "vultr_inventory_missing_rows_rejected" :
+                                            "vultr_inventory_missing_metadata_rejected");
+    }
+  }
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -302,6 +377,13 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-failed-purchase") == 0)
   {
     testVultrFailedPurchase(suite);
+    std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-account-inventory") == 0)
+  {
+    testVultrAccountInventory(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -447,9 +529,9 @@ int main(void)
     String failure = {};
     bytell_hash_set<Machine *> machines = {};
     provider.getMachines(&stack, "ewr"_ctv, machines, failure);
-    http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[]})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
-                  R"json({"instances":[{"id":"instance-with-vpc","main_ip":"45.76.166.5","v6_main_ip":"2001:19f0:6001:48e4:5400:06ff:fe05:9ea6","internal_ip":"10.1.96.3","region":"ewr","tags":["prodigy"]}]})json"_ctv);
+                  R"json({"instances":[{"id":"instance-with-vpc","main_ip":"45.76.166.5","v6_main_ip":"2001:19f0:6001:48e4:5400:06ff:fe05:9ea6","internal_ip":"10.1.96.3","region":"ewr","plan":"fixture-plan","tags":["prodigy"]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 500);
     bool privateFirst = false;
     bool ondemandLifetime = false;
@@ -477,9 +559,9 @@ int main(void)
     String failure = {};
     bytell_hash_set<Machine *> machines = {};
     provider.getMachines(&stack, "ewr"_ctv, machines, failure);
-    http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[]})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
-                  R"json({"instances":[{"id":"instance-with-late-vpc","main_ip":"45.76.166.6","v6_main_ip":"2001:19f0:6001:48e4:5400:06ff:fe05:9ea7","region":"ewr","tags":["prodigy"]}]})json"_ctv);
+                  R"json({"instances":[{"id":"instance-with-late-vpc","main_ip":"45.76.166.6","v6_main_ip":"2001:19f0:6001:48e4:5400:06ff:fe05:9ea7","region":"ewr","plan":"fixture-plan","tags":["prodigy"]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"ip_address":"10.1.96.4"}]})json"_ctv);
     bool privateFirst = false;
@@ -1181,6 +1263,7 @@ int main(void)
   }
 
   testVultrFailedPurchase(suite);
+  testVultrAccountInventory(suite);
 
   {
     ScriptedVultrHttp http = {};

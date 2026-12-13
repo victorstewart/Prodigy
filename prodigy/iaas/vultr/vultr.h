@@ -18,6 +18,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
+#include <vector>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -2933,80 +2935,175 @@ public:
     call.settle();
   }
 
+  // Account-wide observations are unresolved until the caller independently
+  // matches durable authority. Tags and labels alone never establish ownership.
+  void getAccountAllocations(CoroutineStack *coro, std::vector<AccountAllocation>& unresolved, String& failure) override
+  {
+    listMachines(coro, {}, nullptr, &unresolved, failure);
+  }
+
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
-    failure.clear();
-    VultrHttpTransport client = transport();
-    if (coro == nullptr || client.available() == false)
+    // Legacy synchronous refresh cannot run Vultr I/O. Only the asynchronous
+    // account scan may report a complete inventory for budget reconciliation.
+    if (!coro)
     {
-      co_return;
+      failure.clear();
+      return;
     }
+    listMachines(coro, metro, &machines, nullptr, failure);
+  }
+
+private:
+  void listMachines(CoroutineStack *coro, String metro, bytell_hash_set<Machine *> *machines,
+                    std::vector<AccountAllocation> *unresolved, String& failure)
+  {
+    failure.assign("vultr machine inventory incomplete"_ctv);
+    if (!coro) co_return;
+    VultrHttpTransport client = transport();
+    if (!client.available()) co_return;
+    const auto complete = [](const auto& result) {
+      if (!VultrHttpTransport::succeeded(result) || result.statusCode != 200 || result.curlCode != CURLE_OK)
+        return false;
+      if constexpr (requires { result.bodyTruncated; }) return !result.bodyTruncated;
+      return true;
+    };
+    const auto uniqueObject = [](simdjson::dom::element object) {
+      if (!object.is_object()) return false;
+      bytell_hash_set<String> keys;
+      for (auto field : object.get_object())
+        if (!keys.insert(String(field.key)).second) return false;
+      return true;
+    };
+
+    std::vector<std::unique_ptr<Machine>> staged;
+    std::vector<AccountAllocation> allocations;
+    bytell_hash_set<String> ids;
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
-      String url = {};
-      url.snprintf<"https://api.vultr.com/v2/{}?per_page=200"_ctv>(String(resourcePath(kind)));
-      MultiCurlClient::Result response = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::get, url, nullptr,
-                               VultrHttpTransport::getTimeout));
-      if (VultrHttpTransport::succeeded(response) == false)
+      String cursor = {};
+      bytell_hash_set<String> cursors;
+      uint64_t expected = 0, seen = 0;
+      for (uint32_t page = 0; ; ++page)
       {
-        continue;
-      }
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc;
-      if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
-      {
-        continue;
-      }
-      auto arr = getMachineArray(doc, kind);
-      for (auto v : arr)
-      {
-        if (hasTag(v, "prodigy") == false)
+        if (page >= 10'000) co_return;
+        String url = {};
+        url.snprintf<"https://api.vultr.com/v2/{}?per_page=200"_ctv>(String(resourcePath(kind)));
+        if (!cursor.empty())
         {
-          continue;
+          url.append("&cursor="_ctv);
+          if (!vultrAppendURLEncodedQueryValue(url, cursor)) co_return;
         }
-        std::string_view r;
-        (void)v["region"].get(r);
-        if (metro.size() > 0 && String(r).equals(metro) == false)
+        MultiCurlClient::Result response = co_await client.send(
+            coro, client.request(MultiCurlClient::Method::get, url, nullptr,
+                                 VultrHttpTransport::getTimeout));
+        if (!complete(response)) co_return;
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc = {}, meta = {}, links = {};
+        uint64_t total = 0;
+        std::string_view next;
+        if (parser.parse(response.body.c_str(), response.body.size()).get(doc) || !uniqueObject(doc) ||
+            doc["meta"].get(meta) || !uniqueObject(meta) || meta["total"].get(total) ||
+            meta["links"].get(links) || !uniqueObject(links) || links["next"].get(next)) co_return;
+        if (page == 0) expected = total;
+        if (total != expected) co_return;
+
+        const bool vm = kind == MachineConfig::MachineKind::vm;
+        auto named = doc[vm ? "instances" : "bare_metals"];
+        auto alternate = doc["items"];
+        const bool namedArray = named.is_array() && alternate.error() == simdjson::NO_SUCH_FIELD;
+        const bool itemsArray = alternate.is_array() && named.error() == simdjson::NO_SUCH_FIELD;
+        if ((!namedArray && !itemsArray) ||
+            doc[vm ? "bare_metals" : "instances"].error() != simdjson::NO_SUCH_FIELD) co_return;
+        auto rows = getMachineArray(doc, kind);
+        if (rows.size() > 200 || rows.size() > expected - seen || (!rows.size() && expected)) co_return;
+        seen += rows.size();
+        if (next.empty() != (seen == expected)) co_return;
+        if (!next.empty() && (!vultrExtractPaginationNextCursor(doc, cursor) ||
+                              !cursors.insert(cursor).second)) co_return;
+
+        for (auto row : rows)
         {
-          continue;
-        }
-        Machine *m = buildMachineFromVultr(v, kind);
-        if (m == nullptr)
-        {
-          continue;
-        }
-        (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *m));
-        if (m && prodigyMachineProvisioningReady(*m) == false)
-        {
-          String detailResponse;
-          if (co_await fetchMachineDetail(coro, m->cloudID, kind, detailResponse))
+          std::string_view id, region, plan, label;
+          if (!uniqueObject(row) || row["id"].get(id) || id.empty() || !ids.insert(String(id)).second)
+            co_return;
+          const auto optionalString = [&](const char *key, std::string_view& value) {
+            return row[key].error() == simdjson::NO_SUCH_FIELD || row[key].get(value) == simdjson::SUCCESS;
+          };
+          if (!optionalString("region", region) || !optionalString("plan", plan) ||
+              !optionalString("label", label)) co_return;
+          bool tagged = false;
+          std::string_view clusterTag;
+          if (row["tags"].error() != simdjson::NO_SUCH_FIELD)
           {
-            simdjson::dom::parser detailParser;
-            simdjson::dom::element detailDoc;
-            if (!detailParser.parse(detailResponse.c_str(), detailResponse.size()).get(detailDoc))
+            if (!row["tags"].is_array()) co_return;
+            for (auto tag : row["tags"].get_array())
             {
-              simdjson::dom::element detail = {};
-              if (extractResourceObject(detailDoc, kind, detail))
+              std::string_view value;
+              if (tag.get(value)) co_return;
+              if (value == "prodigy") tagged = true;
+              if (unresolved && vultrIsProdigyClusterMembershipTag(value))
               {
-                delete m;
-                m = buildMachineFromVultr(detail, kind);
-                if (m)
-                {
-                  (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *m));
-                }
+                if (!clusterTag.empty()) co_return;
+                clusterTag = value;
               }
             }
           }
+          if (unresolved)
+          {
+            auto& allocation = allocations.emplace_back();
+            allocation.kind = kind;
+            allocation.cloudID.assign(id);
+            if (!region.empty()) allocation.region.assign(region);
+            if (!plan.empty()) allocation.plan.assign(plan);
+            if (!label.empty()) allocation.label.assign(label);
+            if (!clusterTag.empty()) allocation.clusterTag.assign(clusterTag);
+            allocation.prodigyTagged = tagged;
+            // Vultr emits an operation tag, not a provider-native launch token.
+            continue;
+          }
+          if (!tagged) continue;
+          if (region.empty() || plan.empty()) co_return;
+          if (!metro.empty() && !String(region).equals(metro)) continue;
+          std::unique_ptr<Machine> machine(buildMachineFromVultr(row, kind));
+          if (!machine) co_return;
+          (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+          if (!prodigyMachineProvisioningReady(*machine))
+          {
+            String detailResponse;
+            if (co_await fetchMachineDetail(coro, machine->cloudID, kind, detailResponse))
+            {
+              simdjson::dom::parser detailParser;
+              simdjson::dom::element detailDoc = {}, detail = {};
+              std::string_view detailID, detailRegion, detailPlan;
+              if (detailParser.parse(detailResponse.c_str(), detailResponse.size()).get(detailDoc) ||
+                  !uniqueObject(detailDoc) || !extractResourceObject(detailDoc, kind, detail) ||
+                  !uniqueObject(detail) || detail["id"].get(detailID) || detailID != id ||
+                  detail["region"].get(detailRegion) || detailRegion != region ||
+                  detail["plan"].get(detailPlan) || detailPlan != plan || !hasTag(detail, "prodigy")) co_return;
+              machine.reset(buildMachineFromVultr(detail, kind));
+              if (!machine) co_return;
+              (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+            }
+          }
+          staged.push_back(std::move(machine));
         }
-        if (m)
-        {
-          machines.insert(m);
-        }
+        if (next.empty()) break;
       }
     }
+    if (unresolved)
+    {
+      *unresolved = std::move(allocations);
+    }
+    else
+    {
+      for (auto& machine : staged)
+        machines->insert(machine.release());
+    }
+    failure.clear();
   }
 
+public:
   void getBrains(CoroutineStack *coro, uint128_t selfUUID, bool& selfIsBrain, bytell_hash_set<BrainView *>& brains, String& failure) override
   {
     failure.clear();
