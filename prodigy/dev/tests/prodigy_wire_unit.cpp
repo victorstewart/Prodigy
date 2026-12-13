@@ -3372,6 +3372,55 @@ int main(int argc, char **argv)
                    "budget_provider_receipt_bound_to_environment");
     }
 
+    {
+      using Report = ListMachinePurchases;
+      constexpr auto topic = MothershipTopic::listMachinePurchases;
+      static_assert(uint16_t(topic) == 81 && Report::requestBytes == 30);
+      suite.expect(std::strcmp(prodigyMothershipTopicName(topic), "listMachinePurchases") == 0,
+                   "purchase_wire_topic_name");
+      Report query = {};
+      query.clusterUUID = (uint128_t(0x12) << 120) | 0x34;
+      auto accepts = [&](Report input, bool truncate = false) {
+        String encoded = {};
+        Message::constructSerialized(encoded, input, topic);
+        auto *control = reinterpret_cast<Message *>(encoded.data());
+        return ProdigyIngressValidation::validateMothershipPayload(
+            control->topic, control->args, control->terminal() - (truncate ? 1 : 0));
+      };
+      suite.expect(accepts(query) && !accepts(query, true), "purchase_wire_exact_query");
+      suite.expect(!accepts(Report{}), "purchase_wire_requires_cluster");
+      Report invalid = query;
+      invalid.version = 2;
+      suite.expect(!accepts(invalid), "purchase_wire_requires_version_one");
+      invalid = query;
+      invalid.generation = 1;
+      suite.expect(!accepts(invalid), "purchase_wire_rejects_query_generation");
+      invalid = query;
+      invalid.outcome = Report::unsupportedSize;
+      suite.expect(!accepts(invalid), "purchase_wire_rejects_error_as_query");
+      invalid = query;
+      invalid.rows.push_back({1, 0, 1, Report::heldFailure});
+      suite.expect(!accepts(invalid), "purchase_wire_rejects_query_rows");
+
+      Report reply = query;
+      reply.outcome = Report::complete;
+      reply.generation = 0x0807060504030201ULL;
+      reply.rows.push_back({0x1817161514131211ULL, 0x24232221, 0x34333231, Report::unresolvedIntent});
+      // Pin the little-endian header, compact row count and 17-byte row independently of the decoder.
+      constexpr uint8_t expected[] = {
+          1, 0, 0, 0, 1, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12,
+          1, 2, 3, 4, 5, 6, 7, 8, 1,
+          0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+          0x21, 0x22, 0x23, 0x24, 0x31, 0x32, 0x33, 0x34, 2};
+      String payload = {};
+      BitseryEngine::serialize(payload, reply);
+      Report received = {};
+      suite.expect(payload.size() == sizeof(expected) && !std::memcmp(payload.data(), expected, sizeof(expected)) &&
+                       BitseryEngine::deserializeSafe(payload, received) &&
+                       prodigyMachinePurchaseReportValid(received, query.clusterUUID) && !accepts(received),
+                   "purchase_wire_exact_reply_only");
+    }
+
     String lifecyclePayload;
     for (unsigned index = 0; index < 4096; ++index) lifecyclePayload.append('x');
     for (const auto topic : {MothershipTopic::requestTransportCredentialLifecycle, MothershipTopic::pullTransportCredentialLifecycle})
