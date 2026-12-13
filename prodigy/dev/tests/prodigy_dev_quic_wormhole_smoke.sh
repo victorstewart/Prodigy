@@ -45,10 +45,14 @@ MOTHERSHIP_BIN="$(readlink -f "${MOTHERSHIP_BIN}" 2>/dev/null || printf '%s' "${
 QUIC_PROBE_BIN="$(readlink -f "${QUIC_PROBE_BIN}" 2>/dev/null || printf '%s' "${QUIC_PROBE_BIN}")"
 target_arch="$(prodigy_dev_detect_target_arch)"
 machine_count=1
+machine_shape=""
 if [[ -n "${routable_upload}" ]]
 then
    "${SCRIPT_DIR}/prodigy_dev_test_cluster.sh" --check-boundary
    machine_count=3
+   # The jumbo private overlay Nametag QA uses: a client container's packets
+   # to a routable address must leave room for the wormhole envelope on it.
+   machine_shape=', "interContainerMTU": 9000'
 fi
 
 tmpdir="$(mktemp -d)"
@@ -133,7 +137,7 @@ read -r -d '' CREATE_REQUEST <<EOF || true
   "test": {
     "machineCount": ${machine_count},
     "brainBootstrapFamily": "ipv4",
-    "enableFakeIpv4Boundary": true
+    "enableFakeIpv4Boundary": true${machine_shape}
   }
 }
 EOF
@@ -219,7 +223,8 @@ if len(identities) != 3 or len(set(identities.values())) != 3:
 for index, uuid in sorted(identities.items()):
     print(index, uuid, sep="\t")
 PY
-   read -r _ initial_owner <"${tmpdir}/machine-identities.tsv"
+   # Machine 1 hosts the Brain; start the prefix on a worker.
+   initial_owner="$(awk '$1 == 2 { print $2 }' "${tmpdir}/machine-identities.tsv")"
    register_request="$(printf '{"name":"quic-test-ipv6","kind":"BGP","prefix":"2602:fac0:0:12ab:34cd::3/128","usage":"wormholes","ingressScope":"singleMachine","machineUUID":"%s"}' "${initial_owner}")"
 fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -277,6 +282,16 @@ then
    exit 1
 fi
 
+# The routable-upload server also serves TCP on the same routable address,
+# as App6 does for HTTPS beside QUIC; it echoes every byte.
+container_tcp_port=18444
+tcp_wormhole=""
+if [[ -n "${routable_upload}" ]]
+then
+   tcp_wormhole="$(printf ',\n    {\n      "source": "registeredRoutablePrefix",\n      "routablePrefixUUID": "%s",\n      "externalPort": %s,\n      "containerPort": %s,\n      "layer4": "TCP",\n      "isQuic": false\n    }' \
+      "${routable_uuid}" "${external_quic_port}" "${container_tcp_port}")"
+fi
+
 plan_json="${tmpdir}/quic.plan.json"
 cat > "${plan_json}" <<EOF
 {
@@ -312,7 +327,7 @@ cat > "${plan_json}" <<EOF
       "layer4": "UDP",
       "isQuic": true,
       "quicCidKeyRotationHours": 24
-    }
+    }${tcp_wormhole}
   ],
   "moveConstructively": true,
   "requiresDatacenterUniqueTag": false
@@ -328,9 +343,60 @@ then
    exit 1
 fi
 
-if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-   "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${container_blob}" \
-   >"${deploy_log}" 2>&1
+# A freshly created cluster reports no schedulable capacity until its
+# machines have registered with the Brain; retry only that refusal.
+deploy_when_capacity_ready()
+{
+   local plan="$1" blob="$2" log="$3" attempt
+   for attempt in $(seq 1 120)
+   do
+      if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+         "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "${plan}" "${blob}" >"${log}" 2>&1
+      then
+         return 0
+      fi
+      rg -q 'cluster can only fit 0 total instances' "${log}" || return 1
+      sleep 1
+   done
+   return 1
+}
+
+if [[ -n "${routable_upload}" ]]
+then
+   # As in the routable reachability qualification: a placeholder first
+   # version without wormholes, then a constructive successor carrying them
+   # that the placement policy pins to machine 3, so the server is never the
+   # catch-all machine 1 and the prefix owner starts on machine 2.
+   placeholder_plan="$(python3 - "${plan_json}" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+plan.pop("wormholes")
+print(json.dumps(plan))
+PY
+   )"
+   deploy_when_capacity_ready "${placeholder_plan}" "${container_blob}" "${tmpdir}/deploy-placeholder.log"
+   placeholder_healthy=0
+   for _ in $(seq 1 240)
+   do
+      if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+            "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" >"${application_log}" 2>&1 &&
+         rg -q '^[[:space:]]*nHealthy:[[:space:]]*1$' "${application_log}"
+      then
+         placeholder_healthy=1
+         break
+      fi
+      sleep 0.5
+   done
+   [[ "${placeholder_healthy}" -eq 1 ]]
+   server_uuid="$(awk '$1 == 3 { print $2 }' "${tmpdir}/machine-identities.tsv")"
+   placement_policy="$(printf '{"applicationID":%s,"versionID":2,"operationID":"%s","eligibleMachineUUIDs":["%s"]}' \
+      "${application_id}" "$(python3 -c 'import uuid; print(uuid.uuid4())')" "${server_uuid}")"
+   env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" placementPolicy "${cluster_name}" "${placement_policy}" >"${tmpdir}/placement-policy.log" 2>&1
+   rg -q 'placementPolicy success=1 ' "${tmpdir}/placement-policy.log"
+fi
+
+if ! deploy_when_capacity_ready "$(cat "${plan_json}")" "${container_blob}" "${deploy_log}"
 then
    archive_workspace=1
    echo "FAIL: QUIC wormhole deployment failed"
@@ -373,7 +439,7 @@ read_probe_logs()
    timeout 10s env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
       "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" "${application_name}" 65536 >"${probe_log}" 2>&1
 }
-for _ in $(seq 1 30)
+for _ in $(seq 1 300)
 do
    if read_probe_logs && rg -q 'probe\.cid ' "${probe_log}"
    then
@@ -397,10 +463,14 @@ import sys
 machines = {int(uuid, 16): index for index, uuid in (
     line.split() for line in pathlib.Path(sys.argv[1]).read_text().splitlines()
 )}
-entries = re.findall(
-    r"(?m)^container=\S+ machine=(\S+) state=running capturedAtMs=\d+ truncated=0$",
-    pathlib.Path(sys.argv[2]).read_text(),
-)
+# The serving container is the one that printed a CID; a placeholder
+# predecessor may still be draining beside it.
+entries = [
+    block[0] for block in re.findall(
+        r"(?ms)^container=\S+ machine=(\S+) state=running capturedAtMs=\d+ truncated=0$(.*?)(?=^container=|\Z)",
+        pathlib.Path(sys.argv[2]).read_text(),
+    ) if "probe.cid " in block[1]
+]
 if len(entries) != 1 or int(entries[0], 16) not in machines:
     raise SystemExit("could not witness the single running QUIC container on an approved machine")
 print(machines[int(entries[0], 16)])
@@ -437,7 +507,12 @@ identities = dict(tuple(row.split()) for row in pathlib.Path(sys.argv[1]).read_t
 server = sys.argv[2]
 if server not in identities:
     raise SystemExit("the QUIC probe is not on one of the three approved machines")
-owner, sender = sorted(set(identities) - {server})
+# Public ingress reaches machine 1, the site's catch-all. Keep it off the
+# prefix owner and off the server whenever the server allows, so the relay's
+# arrival shape is exercised on a third machine, and make it the sender.
+others = sorted(set(identities) - {server})
+sender = "1" if "1" in others else others[1]
+owner = next(index for index in others if index != sender)
 print(owner, identities[owner], sender)
 PY
    )
@@ -535,6 +610,150 @@ PY
    read_probe_logs
    rg -q 'probe.success' "${probe_log}"
    echo "PASS: 20 byte-exact UDP uploads through the off-owner IPv6 wormhole"
+
+   # Container clients: the failing QA shape is a client container on one
+   # machine reaching a routable address whose prefix owner is a second
+   # machine and whose server is a third. One client runs on every machine
+   # (the sender's is that shape); each sends 20 bursts of 140 KiB as QUIC-like
+   # UDP flights sized to its own path MTU, and as one TCP upload, and checks
+   # every byte of the echo. Nothing may be lost: the UDP flights have no
+   # retransmission.
+   client_application_id="$(prodigy_dev_harness_application_id 1)"
+   client_application_name="$(prodigy_dev_harness_application_name "${client_application_id}")"
+   client_burst_bytes=143360
+   client_rounds=20
+   client_project_dir="${tmpdir}/client-artifact"
+   client_config_dir="${tmpdir}/client-config"
+   client_blob="${tmpdir}/client.container.zst"
+   mkdir -p "${client_project_dir}" "${client_config_dir}"
+   printf '%s %s %s %s %s %s\n' "${routable_address}" "${external_quic_port}" "${external_quic_port}" "${cid_hex}" \
+      "${client_burst_bytes}" "${client_rounds}" >"${client_config_dir}/client.target"
+   cat > "${client_project_dir}/QuicWormholeClient.DiscombobuFile" <<EOF
+FROM scratch for ${target_arch}
+COPY {bin} ./$(basename "${QUIC_PROBE_BIN}") /root/quic_wormhole_probe_container
+COPY {config} ./client.target /root/client.target
+SURVIVE /root/quic_wormhole_probe_container
+EOF
+   prodigy_dev_write_common_prodigy_assets "${client_project_dir}/QuicWormholeClient.DiscombobuFile"
+   printf 'EXECUTE ["/root/quic_wormhole_probe_container"]\n' >>"${client_project_dir}/QuicWormholeClient.DiscombobuFile"
+   prodigy_dev_run_discombobulator_build \
+      "${client_project_dir}" \
+      "${client_project_dir}/QuicWormholeClient.DiscombobuFile" \
+      "${client_blob}" \
+      "bin=$(dirname "${QUIC_PROBE_BIN}")" \
+      "config=${client_config_dir}" \
+      "ebpf=$(dirname "${PRODIGY_BIN}")"
+   prodigy_dev_reserve_harness_application "${mothership_db_path}" "${MOTHERSHIP_BIN}" "${cluster_name}" \
+      "${client_application_id}" "${tmpdir}/reserve-client.log"
+   client_plan="$(python3 - "${plan_json}" "${client_application_name}" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+plan["name"] = sys.argv[2]
+plan["stateless"].update(nBase=3, maxPerMachineRatio=0.33)
+plan.pop("wormholes")
+print(json.dumps(plan))
+PY
+   )"
+   for index in "${sender_machine}" "${owner_machine}" "${probe_machine}"
+   do
+      observe_machine "${index}" ip -j -s link show dev bond0 >"${tmpdir}/client-bond0-${index}-before.json"
+   done
+   deploy_when_capacity_ready "${client_plan}" "${client_blob}" "${tmpdir}/client-deploy.log"
+   client_log="${tmpdir}/client-container-logs.txt"
+   client_done=0
+   for _ in $(seq 1 600)
+   do
+      if timeout 10s env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+            "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" "${client_application_name}" 65536 >"${client_log}" 2>&1 &&
+         [[ "$(rg -c '^client\.(success|fail) ' "${client_log}" || true)" -ge 3 ]]
+      then
+         client_done=1
+         break
+      fi
+      sleep 0.5
+   done
+   rg '^(container=|client\.)' "${client_log}" | tee "${tmpdir}/client-results.log" || true
+   [[ "${client_done}" -eq 1 ]]
+   for index in "${sender_machine}" "${owner_machine}" "${probe_machine}"
+   do
+      observe_machine "${index}" ip -j -s link show dev bond0 >"${tmpdir}/client-bond0-${index}-after.json"
+   done
+   python3 - "${tmpdir}" "${tmpdir}/machine-identities.tsv" "${client_log}" "${sender_machine}" "${owner_machine}" "${probe_machine}" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+machines = {int(uuid, 16): index for index, uuid in (
+    line.split() for line in pathlib.Path(sys.argv[2]).read_text().splitlines()
+)}
+sender, owner, server = sys.argv[4:7]
+results = {}
+current = None
+for line in pathlib.Path(sys.argv[3]).read_text().splitlines():
+    header = re.match(r"^container=\S+ machine=(\S+) state=", line)
+    if header:
+        current = machines.get(int(header[1], 16))
+        continue
+    if current is not None and line.startswith("client."):
+        results.setdefault(current, []).append(line)
+if sorted(results) != sorted({sender, owner, server}):
+    raise SystemExit(f"expected one client on every machine, saw {sorted(results)}")
+for index, lines in sorted(results.items()):
+    role = {sender: "off-owner-off-server", owner: "prefix-owner", server: "server"}[index]
+    rounds = [line for line in lines if line.startswith("client.round=")]
+    if "client.success rounds=20 bytes=143360" not in lines or len(rounds) != 20:
+        raise SystemExit(f"client on machine {index} ({role}) failed: {lines[-3:]}")
+    datagrams = sorted({re.search(r" datagram=(\d+)", line)[1] for line in rounds})
+    mss = sorted({re.search(r" mss=(\d+)", line)[1] for line in rounds})
+    print(f"client machine={index} role={role} rounds=20 bytes_per_burst=143360 udp_datagram={','.join(datagrams)} tcp_mss={','.join(mss)}")
+for index in (sender, owner, server):
+    before, after = (
+        json.loads((root / f"client-bond0-{index}-{phase}.json").read_text())[0]
+        for phase in ("before", "after")
+    )
+    if before["stats64"]["tx"]["dropped"] != after["stats64"]["tx"]["dropped"]:
+        raise SystemExit(f"machine {index} reported a transmit drop during the client bursts")
+    print(f"machine={index} mtu={after['mtu']} new_tx_drops=0")
+PY
+   echo "PASS: container clients on the sender, prefix owner and server each moved 20 byte-exact 140 KiB UDP flights and TCP uploads"
+
+   # Relay arrival: public ingress reaches the site's catch-all, machine 1,
+   # as plain packets (the relay's tunnel ends before the site). From the
+   # synthetic public parent, TCP to the routable address therefore arrives
+   # unwrapped on machine 1, which neither owns the prefix nor serves it
+   # whenever the server allows.
+   printf 'RELAY_ARRIVAL machine=1 owner=%s server=%s\n' "${owner_machine}" "${probe_machine}" | tee "${tmpdir}/relay-topology.log"
+   nsenter -t "${parent_pid}" -n timeout 300s python3 - "${routable_address}" "${external_quic_port}" <<'PY' | tee "${tmpdir}/relay.log"
+import socket
+import sys
+import threading
+import time
+
+address, port = sys.argv[1], int(sys.argv[2])
+burst = 143360
+start = time.monotonic()
+for round_ in range(1, 21):
+    upload = bytes(((offset * 131 + round_ * 17) ^ (offset >> 8)) & 0xff for offset in range(burst))
+    with socket.create_connection((address, port), timeout=10) as stream:
+        writer = threading.Thread(target=stream.sendall, args=(upload,))
+        writer.start()
+        echoed = bytearray()
+        while len(echoed) < burst:
+            chunk = stream.recv(65536)
+            if not chunk:
+                raise SystemExit(f"relay round {round_}: connection closed after {len(echoed)} bytes")
+            echoed += chunk
+        writer.join()
+        mss = stream.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+    if bytes(echoed) != upload:
+        raise SystemExit(f"relay round {round_}: echo mismatch")
+    print(f"relay.round={round_} bytes={burst} mss={mss}", flush=True)
+print(f"relay.success rounds=20 bytes={burst} elapsed_s={time.monotonic() - start:.3f}")
+PY
+   rg -q '^relay\.success rounds=20 ' "${tmpdir}/relay.log"
+   echo "PASS: 20 byte-exact 140 KiB TCP uploads from the public side through the catch-all machine"
    exit 0
 fi
 

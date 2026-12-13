@@ -21,6 +21,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
+#include <netinet/tcp.h>
 #include <unistd.h>
 
 #include <prodigy/quic.cid.generator.h>
@@ -66,6 +68,87 @@ std::string renderAddress(const sockaddr_storage& address)
   return buffer;
 }
 
+uint8_t clientPatternByte(uint32_t round, uint64_t offset)
+{
+  return uint8_t((offset * 131u + round * 17u) ^ (offset >> 8) ^ (offset >> 16));
+}
+
+bool writeExactly(int fd, const uint8_t *bytes, size_t size)
+{
+  while (size > 0)
+  {
+    const ssize_t written = send(fd, bytes, size, MSG_NOSIGNAL);
+    if (written <= 0)
+    {
+      if (written < 0 && errno == EINTR) continue;
+      return false;
+    }
+    bytes += written;
+    size -= size_t(written);
+  }
+  return true;
+}
+
+bool readExactly(int fd, uint8_t *bytes, size_t size)
+{
+  while (size > 0)
+  {
+    const ssize_t received = recv(fd, bytes, size, 0);
+    if (received <= 0)
+    {
+      if (received < 0 && errno == EINTR) continue;
+      return false;
+    }
+    bytes += received;
+    size -= size_t(received);
+  }
+  return true;
+}
+
+// A client container's target, baked into its Discombobulator artifact: the
+// routable address, the QUIC wormhole's UDP port and CID, the TCP wormhole's
+// port, the bytes per burst and the number of bursts.
+struct ClientTarget
+{
+  std::string address;
+  uint16_t udpPort = 0;
+  uint16_t tcpPort = 0;
+  uint8_t cid[16] = {};
+  uint32_t burstBytes = 0;
+  uint32_t rounds = 0;
+};
+
+bool readClientTarget(ClientTarget& target)
+{
+  FILE *file = std::fopen("/root/client.target", "r");
+  if (file == nullptr)
+  {
+    return false;
+  }
+  char address[INET6_ADDRSTRLEN] = {};
+  char cidHex[33] = {};
+  unsigned udpPort = 0, tcpPort = 0, burstBytes = 0, rounds = 0;
+  const bool parsed = std::fscanf(file, "%45s %u %u %32s %u %u", address, &udpPort, &tcpPort, cidHex, &burstBytes, &rounds) == 6;
+  std::fclose(file);
+  if (parsed == false || std::strlen(cidHex) != 32 || udpPort == 0 || udpPort > 65535 || tcpPort == 0 || tcpPort > 65535 ||
+      burstBytes == 0 || rounds == 0)
+  {
+    return false;
+  }
+  for (size_t index = 0; index < 16; ++index)
+  {
+    unsigned byte = 0;
+    if (std::sscanf(cidHex + index * 2, "%2x", &byte) != 1) return false;
+    target.cid[index] = uint8_t(byte);
+  }
+  target.address = address;
+  target.udpPort = uint16_t(udpPort);
+  target.tcpPort = uint16_t(tcpPort);
+  target.burstBytes = burstBytes;
+  target.rounds = rounds;
+  return true;
+}
+
 void renderCIDHex(const ProdigyQuicCID& cid, std::string& output)
 {
   constexpr static char digits[] = "0123456789abcdef";
@@ -85,8 +168,215 @@ private:
 
   std::unique_ptr<NeuronHub> neuronHub;
   std::thread receiverThread;
+  std::thread tcpThread;
+  std::thread clientThread;
   std::atomic<bool> stopRequested = false;
   int udpFD = -1;
+  int tcpListenFD = -1;
+  ClientTarget clientTarget = {};
+  bool clientMode = false;
+
+  // The server's optional second wormhole is TCP: echo every byte of every
+  // connection back, as an HTTPS upload's peer acknowledges it.
+  bool prepareTCPEchoSocket(std::string& failure)
+  {
+    if (neuronHub->parameters.wormholes.size() < 2)
+    {
+      return true;
+    }
+    const Wormhole& wormhole = neuronHub->parameters.wormholes[1];
+    if (wormhole.layer4 != IPPROTO_TCP || wormhole.containerPort == 0 || wormhole.externalAddress.is6 == false)
+    {
+      failure = "second_wormhole_must_be_ipv6_tcp";
+      return false;
+    }
+    tcpListenFD = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in6 local = {};
+    local.sin6_family = AF_INET6;
+    local.sin6_port = htons(wormhole.containerPort);
+    int enableReuse = 1;
+    if (tcpListenFD < 0 || setsockopt(tcpListenFD, SOL_SOCKET, SO_REUSEADDR, &enableReuse, sizeof(enableReuse)) != 0 ||
+        bind(tcpListenFD, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) != 0 || listen(tcpListenFD, 64) != 0)
+    {
+      failure = "tcp_listen_failed";
+      return false;
+    }
+    tcpThread = std::thread([this]() {
+      while (stopRequested.load() == false)
+      {
+        const int connection = accept4(tcpListenFD, nullptr, nullptr, SOCK_CLOEXEC);
+        if (connection < 0)
+        {
+          if (stopRequested.load()) return;
+          continue;
+        }
+        std::thread([connection]() {
+          uint8_t buffer[65536];
+          for (;;)
+          {
+            const ssize_t received = recv(connection, buffer, sizeof(buffer), 0);
+            if (received <= 0 || writeExactly(connection, buffer, size_t(received)) == false) break;
+          }
+          close(connection);
+        }).detach();
+      }
+    });
+    std::fprintf(stdout, "probe.tcp containerPort=%u\n", unsigned(wormhole.containerPort));
+    std::fflush(stdout);
+    return true;
+  }
+
+  // One UDP burst: QUIC-like flights of datagrams sized to the socket's path
+  // MTU with fragmentation forbidden, each flight echoed in full before the
+  // next, until burstBytes have gone up and come back byte-exact.
+  bool runUDPBurst(uint32_t round, uint32_t& datagramBytes, std::string& failure)
+  {
+    sockaddr_in6 remote = {};
+    remote.sin6_family = AF_INET6;
+    remote.sin6_port = htons(clientTarget.udpPort);
+    if (inet_pton(AF_INET6, clientTarget.address.c_str(), &remote.sin6_addr) != 1)
+    {
+      failure = "udp_address";
+      return false;
+    }
+    const int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int receiveBuffer = 4 << 20;
+    if (fd >= 0) (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, sizeof(receiveBuffer));
+    const int dontFragment = 1;
+    const int discover = IPV6_PMTUDISC_DO;
+    timeval timeout = {.tv_sec = 3, .tv_usec = 0};
+    int pathMTU = 0;
+    socklen_t pathMTULength = sizeof(pathMTU);
+    if (fd < 0 || setsockopt(fd, IPPROTO_IPV6, IPV6_DONTFRAG, &dontFragment, sizeof(dontFragment)) != 0 ||
+        setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &discover, sizeof(discover)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        connect(fd, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) != 0 ||
+        getsockopt(fd, IPPROTO_IPV6, IPV6_MTU, &pathMTU, &pathMTULength) != 0 || pathMTU < 1280)
+    {
+      failure = "udp_socket";
+      if (fd >= 0) close(fd);
+      return false;
+    }
+    datagramBytes = uint32_t(pathMTU) - 40u - 8u;
+    constexpr uint32_t flightDatagrams = 10;
+    std::vector<uint8_t> datagram(datagramBytes);
+    std::vector<uint8_t> echoed(datagramBytes + 1);
+    uint64_t offset = 0;
+    uint32_t sequence = 0;
+    bool ok = true;
+    while (ok && offset < clientTarget.burstBytes)
+    {
+      std::vector<std::vector<uint8_t>> flight;
+      for (uint32_t index = 0; index < flightDatagrams && offset < clientTarget.burstBytes; ++index, ++sequence)
+      {
+        datagram[0] = 0x40;
+        std::memcpy(datagram.data() + 1, clientTarget.cid, sizeof(clientTarget.cid));
+        std::memcpy(datagram.data() + 17, &round, sizeof(round));
+        std::memcpy(datagram.data() + 21, &sequence, sizeof(sequence));
+        for (uint32_t byte = 25; byte < datagramBytes; ++byte)
+        {
+          datagram[byte] = clientPatternByte(round, offset + byte);
+        }
+        offset += datagramBytes;
+        if (send(fd, datagram.data(), datagram.size(), 0) != ssize_t(datagram.size()))
+        {
+          failure = "udp_send errno=" + std::to_string(errno);
+          ok = false;
+          break;
+        }
+        flight.push_back(datagram);
+      }
+      for (size_t index = 0; ok && index < flight.size(); ++index)
+      {
+        const ssize_t received = recv(fd, echoed.data(), echoed.size(), 0);
+        if (received != ssize_t(datagramBytes))
+        {
+          failure = "udp_echo_missing errno=" + std::to_string(errno) + " sequence=" + std::to_string(sequence);
+          ok = false;
+          break;
+        }
+        uint32_t echoedSequence = 0;
+        std::memcpy(&echoedSequence, echoed.data() + 21, sizeof(echoedSequence));
+        const uint32_t first = sequence - uint32_t(flight.size());
+        if (echoedSequence < first || echoedSequence >= sequence ||
+            std::memcmp(echoed.data(), flight[echoedSequence - first].data(), datagramBytes) != 0)
+        {
+          failure = "udp_echo_mismatch";
+          ok = false;
+        }
+      }
+    }
+    close(fd);
+    return ok;
+  }
+
+  // One TCP burst: connect to the routable TCP wormhole, upload burstBytes
+  // and read every byte back.
+  bool runTCPBurst(uint32_t round, int& mss, std::string& failure)
+  {
+    sockaddr_in6 remote = {};
+    remote.sin6_family = AF_INET6;
+    remote.sin6_port = htons(clientTarget.tcpPort);
+    inet_pton(AF_INET6, clientTarget.address.c_str(), &remote.sin6_addr);
+    const int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    timeval timeout = {.tv_sec = 10, .tv_usec = 0};
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        connect(fd, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) != 0)
+    {
+      failure = "tcp_connect errno=" + std::to_string(errno);
+      if (fd >= 0) close(fd);
+      return false;
+    }
+    socklen_t mssLength = sizeof(mss);
+    (void)getsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, &mssLength);
+    std::vector<uint8_t> upload(clientTarget.burstBytes);
+    for (uint64_t offset = 0; offset < upload.size(); ++offset)
+    {
+      upload[offset] = clientPatternByte(round + 1000u, offset);
+    }
+    std::vector<uint8_t> echoed(upload.size());
+    bool uploaded = true;
+    std::thread writer([&]() { uploaded = writeExactly(fd, upload.data(), upload.size()); });
+    const bool downloaded = readExactly(fd, echoed.data(), echoed.size());
+    const int readErrno = errno;
+    writer.join();
+    close(fd);
+    if (uploaded == false || downloaded == false)
+    {
+      failure = "tcp_transfer uploaded=" + std::to_string(int(uploaded)) + " errno=" + std::to_string(readErrno);
+      return false;
+    }
+    if (echoed != upload)
+    {
+      failure = "tcp_echo_mismatch";
+      return false;
+    }
+    return true;
+  }
+
+  void runClient(void)
+  {
+    for (uint32_t round = 1; round <= clientTarget.rounds && stopRequested.load() == false; ++round)
+    {
+      std::string failure;
+      uint32_t datagramBytes = 0;
+      int mss = 0;
+      const bool udp = runUDPBurst(round, datagramBytes, failure);
+      const bool tcp = udp && runTCPBurst(round, mss, failure);
+      std::fprintf(stdout, "client.round=%u udp=%d datagram=%u tcp=%d mss=%d bytes=%u%s%s\n", round, int(udp), datagramBytes,
+                   int(tcp), mss, clientTarget.burstBytes, failure.empty() ? "" : " failure=", failure.c_str());
+      std::fflush(stdout);
+      if (udp == false || tcp == false)
+      {
+        std::fprintf(stdout, "client.fail round=%u\n", round);
+        std::fflush(stdout);
+        return;
+      }
+    }
+    std::fprintf(stdout, "client.success rounds=%u bytes=%u\n", clientTarget.rounds, clientTarget.burstBytes);
+    std::fflush(stdout);
+  }
 
   bool prepareWormholeSocket(std::string& failure)
   {
@@ -188,6 +478,9 @@ private:
 
     int enableReuse = 1;
     (void)setsockopt(udpFD, SOL_SOCKET, SO_REUSEADDR, &enableReuse, sizeof(enableReuse));
+    // Client containers send whole flights of jumbo datagrams at once.
+    int receiveBuffer = 4 << 20;
+    (void)setsockopt(udpFD, SOL_SOCKET, SO_RCVBUF, &receiveBuffer, sizeof(receiveBuffer));
 
     if (bind(udpFD, reinterpret_cast<const sockaddr *>(&bindAddress), bindLength) != 0)
     {
@@ -212,7 +505,8 @@ private:
 
     const bool echoUpload = wormhole.externalAddress.is6;
     receiverThread = std::thread([this, echoUpload]() {
-      char buffer[2048] = {};
+      // Large enough for a jumbo datagram from a client container.
+      static char buffer[65536] = {};
       bool receivedAny = false;
       while (stopRequested.load() == false)
       {
@@ -281,13 +575,28 @@ public:
 
     if (udpFD >= 0)
     {
+      shutdown(udpFD, SHUT_RDWR);
       close(udpFD);
       udpFD = -1;
+    }
+    if (tcpListenFD >= 0)
+    {
+      shutdown(tcpListenFD, SHUT_RDWR);
+      close(tcpListenFD);
+      tcpListenFD = -1;
     }
 
     if (receiverThread.joinable())
     {
       receiverThread.join();
+    }
+    if (tcpThread.joinable())
+    {
+      tcpThread.join();
+    }
+    if (clientThread.joinable())
+    {
+      clientThread.join();
     }
   }
 
@@ -310,7 +619,26 @@ public:
     neuronHub->afterRing();
 
     std::string failure;
-    if (prepareWormholeSocket(failure) == false)
+    clientMode = readClientTarget(clientTarget);
+    if (clientMode)
+    {
+      neuronHub->signalReady();
+      std::fprintf(stdout, "client.ready target=%s udp=%u tcp=%u\n", clientTarget.address.c_str(), unsigned(clientTarget.udpPort),
+                   unsigned(clientTarget.tcpPort));
+      std::fflush(stdout);
+      clientThread = std::thread([this]() { runClient(); });
+      return;
+    }
+    if (neuronHub->parameters.wormholes.size() == 0)
+    {
+      // A placeholder first version: its constructive successor carries the
+      // wormholes and is pinned to the serving machine.
+      neuronHub->signalReady();
+      std::fprintf(stdout, "probe.idle\n");
+      std::fflush(stdout);
+      return;
+    }
+    if (prepareWormholeSocket(failure) == false || prepareTCPEchoSocket(failure) == false)
     {
       appendTrace("probe.fail", failure.c_str());
       basics_log("QuicWormholeProbeContainer::prepare failed detail=%s\n", failure.c_str());
