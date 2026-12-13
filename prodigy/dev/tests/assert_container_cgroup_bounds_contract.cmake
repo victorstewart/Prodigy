@@ -32,6 +32,27 @@ foreach(REQUIRED IN ITEMS
    endif()
 endforeach()
 
+# containers.slice is a root partition: an isolated one has no load balancing
+# and makes every child root partition invalid. A dedicated container's
+# partition is read back, and a shared slice never lists the container set.
+foreach(REQUIRED IN ITEMS
+   "prodigyArrangeContainerCPUPartitions(containersFD, partitionFailure, childPartitionFailures) == false"
+   "prodigyRequireRootPartitionAt(middirfd, partition)"
+   "if (container->plan.usesSharedCPUs() == false)")
+   string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
+   if(POSITION EQUAL -1)
+      message(FATAL_ERROR "container cpuset partitions must be load balanced and verified: missing ${REQUIRED}")
+   endif()
+endforeach()
+foreach(FORBIDDEN IN ITEMS
+   "\"isolated\"_ctv) == false"
+   "prodigyFormatLinuxCPUList(containerCPUSet, path)")
+   string(FIND "${CONTAINERS}" "${FORBIDDEN}" POSITION)
+   if(NOT POSITION EQUAL -1)
+      message(FATAL_ERROR "container cpuset layout regressed: found ${FORBIDDEN}")
+   endif()
+endforeach()
+
 # Every shared-CPU grant (creation above, an in-place core step, adoption
 # after a Neuron restart) goes through the one owner of cpu.max and cpu.weight.
 file(READ "${PRODIGY_ROOT}/prodigy/neuron/neuron.h" NEURON)

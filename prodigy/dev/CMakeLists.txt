@@ -2322,6 +2322,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    target_include_directories(prodigy_shared_cpu_floor_cgroup PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_shared_cpu_floor_cgroup COMMAND prodigy_shared_cpu_floor_cgroup)
    set_tests_properties(prodigy_shared_cpu_floor_cgroup PROPERTIES SKIP_RETURN_CODE 77)
+   # Writes at the cgroup root: a sacrificial host under its cluster lock, with
+   # PRODIGY_CONTAINER_PARTITION_CGROUP=1; skips otherwise.
+   add_executable(prodigy_container_partition_cgroup tests/prodigy_container_partition_cgroup.cpp)
+   target_include_directories(prodigy_container_partition_cgroup PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_container_partition_cgroup COMMAND prodigy_container_partition_cgroup)
+   set_tests_properties(prodigy_container_partition_cgroup PROPERTIES SKIP_RETURN_CODE 77)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(

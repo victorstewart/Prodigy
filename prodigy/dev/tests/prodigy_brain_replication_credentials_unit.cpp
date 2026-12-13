@@ -25636,6 +25636,34 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
   sampleState.lastSampleNs = 1'000'000'000ULL;
   suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 1000000\n"), "neuron_metric_helpers_rewrites_cpu_stat");
   suite.expect(TestNeuron::sampleContainerCpuUtilPctForTest(&container, sampleState, 2'000'000'000ULL, utilPct) && utilPct == 50, "neuron_metric_helpers_cpu_sampling_computes_util_pct");
+
+  // Time a thread waited for a CPU (cpu.pressure "some") counts as demand.
+  // The first pressure reading only primes the baseline.
+  auto cpuPressure = [](uint64_t someTotal) {
+    return "some avg10=0.00 avg60=0.00 avg300=0.00 total=" + std::to_string(someTotal) +
+        "\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+  };
+  auto cpuStep = [&](uint64_t usage, uint64_t someTotal, uint64_t atNs) {
+    sampleState.lastSampleNs = atNs - 1'000'000'000ULL;
+    return writeTextFile(slicePath / "cpu.stat", "usage_usec " + std::to_string(usage) + "\n") &&
+        writeTextFile(slicePath / "cpu.pressure", cpuPressure(someTotal)) &&
+        TestNeuron::sampleContainerCpuUtilPctForTest(&container, sampleState, atNs, utilPct);
+  };
+  suite.expect(cpuStep(1'500'000, 1'000'000, 3'000'000'000ULL) && utilPct == 50,
+               "neuron_metric_helpers_cpu_pressure_first_reading_primes_baseline");
+  suite.expect(cpuStep(2'000'000, 1'400'000, 4'000'000'000ULL) && utilPct == 90,
+               "neuron_metric_helpers_cpu_wait_counts_as_demand");
+  suite.expect(cpuStep(2'500'000, 2'400'000, 5'000'000'000ULL) && utilPct == 100,
+               "neuron_metric_helpers_cpu_starved_container_reads_saturated");
+  suite.expect(cpuStep(3'000'000, 2'400'000, 6'000'000'000ULL) && utilPct == 50,
+               "neuron_metric_helpers_cpu_without_waiting_reads_usage_alone");
+  // Without cpu.pressure (PSI disabled) the sample is usage alone.
+  std::filesystem::remove(slicePath / "cpu.pressure");
+  sampleState.lastSampleNs = 6'000'000'000ULL;
+  suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 3500000\n") &&
+                   TestNeuron::sampleContainerCpuUtilPctForTest(&container, sampleState, 7'000'000'000ULL, utilPct) &&
+                   utilPct == 50 && sampleState.hasLastCpuWait == false,
+               "neuron_metric_helpers_cpu_without_pressure_reads_usage_alone");
   suite.expect(TestNeuron::sampleContainerMemoryUtilPctForTest(&container, utilPct) && utilPct == 25, "neuron_metric_helpers_memory_sampling_computes_util_pct");
 
   // A cache-heavy container: 90% of its 1 MiB limit is charged, but 75% of

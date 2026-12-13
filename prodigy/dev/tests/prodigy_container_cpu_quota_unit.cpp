@@ -67,6 +67,56 @@ int main()
              get("cpu.weight") == "350",
          "a slice without cpu.max fails closed before the weight moves");
 
+  // cpu.pressure parsing for runtime.container.cpu_util_pct.
+  uint64_t total = 0;
+  expect(prodigyParseCpuPressureSomeTotalUsec("some avg10=1.00 avg60=0.50 avg300=0.10 total=123456\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=7\n", total) &&
+             total == 123'456,
+         "the some total is read from cpu.pressure");
+  expect(!prodigyParseCpuPressureSomeTotalUsec("full avg10=0.00 avg60=0.00 avg300=0.00 total=7\n", total) &&
+             !prodigyParseCpuPressureSomeTotalUsec("some avg10=0.00 total=x\n", total),
+         "a cpu.pressure without a numeric some total is refused");
+  expect(prodigyContainerCpuDemandPct(500'000, 0, 1'000'000.0, 1.0) == 50 &&
+             prodigyContainerCpuDemandPct(500'000, 400'000, 1'000'000.0, 1.0) == 90 &&
+             prodigyContainerCpuDemandPct(1'500'000, 1'000'000, 1'000'000.0, 3.0) == 100 &&
+             prodigyContainerCpuDemandPct(1'000'000, 0, 1'000'000.0, 3.0) == 33,
+         "waiting adds its share of wall time to usage against the grant, capped at 100");
+
+  // containers.slice arrangement over a plain-file fixture: a member child's
+  // cpuset.cpus is cleared, the slice and each child partition are written
+  // root and read back.
+  const std::filesystem::path containers = root / "containers.slice";
+  std::filesystem::create_directories(containers / "shared.slice");
+  std::filesystem::create_directories(containers / "dedicated.slice");
+  std::filesystem::create_directories(containers / "empty.slice");
+  auto put = [&](const std::filesystem::path& path, const char *value) { std::ofstream(path) << value << '\n'; };
+  auto take = [&](const std::filesystem::path& path) {
+    std::ifstream file(path);
+    std::string value;
+    std::getline(file, value);
+    return value;
+  };
+  put(containers / "cpuset.cpus.partition", "isolated");
+  put(containers / "shared.slice/cpuset.cpus.partition", "member");
+  put(containers / "shared.slice/cpuset.cpus", "2-7");
+  put(containers / "dedicated.slice/cpuset.cpus.partition", "root invalid (Root partition is not allowed with isolated parent)");
+  put(containers / "dedicated.slice/cpuset.cpus", "6-7");
+  put(containers / "empty.slice/cpuset.cpus.partition", "member");
+  put(containers / "empty.slice/cpuset.cpus", "");
+  const int containersFD = open(containers.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  std::string failure, childFailures;
+  expect(prodigyArrangeContainerCPUPartitions(containersFD, failure, childFailures) && failure.empty() && childFailures.empty(),
+         "the arrangement succeeds over the fixture");
+  expect(take(containers / "cpuset.cpus.partition") == "root", "containers.slice becomes a root partition, not isolated");
+  expect(take(containers / "shared.slice/cpuset.cpus").empty(), "a shared slice from an older Neuron stops listing the container set");
+  expect(take(containers / "dedicated.slice/cpuset.cpus.partition") == "root" && take(containers / "dedicated.slice/cpuset.cpus") == "6-7",
+         "a dedicated slice's partition is rewritten for revalidation and keeps its cores");
+  std::string observed;
+  expect(prodigyRequireRootPartitionAt(containersFD, observed) == nullptr && observed == "root", "a root read-back is valid");
+  std::filesystem::remove(containers / "cpuset.cpus.partition");
+  expect(!prodigyArrangeContainerCPUPartitions(containersFD, failure, childFailures) && !failure.empty(),
+         "a containers.slice that cannot take a root partition fails the arrangement");
+  if (containersFD >= 0) close(containersFD);
+
   if (fd >= 0) close(fd);
   std::filesystem::remove_all(root);
   if (failures == 0) std::puts("PASS: shared CPU ceiling and floor rewrite, readback and refusal");
