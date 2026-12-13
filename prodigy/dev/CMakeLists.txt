@@ -1144,6 +1144,7 @@ target_compile_options(prodigy_mothership_artifact_responsiveness_unit PUBLIC -O
 target_compile_options(prodigy_cluster_topology_unit PUBLIC -O2)
 target_compile_options(prodigy_neuron_hub_unit PUBLIC -O2)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
+target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_ring_recvmsg_multishot_unit PUBLIC -O2)
 target_compile_options(prodigy_machine_pinger_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_routable_prefix_unit PUBLIC -O2)
@@ -2569,6 +2570,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_runtime_persistence_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
    add_test(NAME prodigy_runtime_reservation_profile_snapshot
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=reservation-profile-snapshot ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
+   # An authority commit refused by a full snapshot writer waits for capacity;
+   # only a writer stalled past the bound reports it failed.
+   add_test(NAME prodigy_runtime_authority_commit_backpressure
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=authority-commit-backpressure ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
+   set_tests_properties(prodigy_runtime_authority_commit_backpressure PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_async_persistence_callers
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_async_recovery_unit

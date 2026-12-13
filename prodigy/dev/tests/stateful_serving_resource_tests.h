@@ -1088,6 +1088,23 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   }
   suite.expect(initialDispatch,
                "serving_resource_ack_dispatches_base_delta_without_inventory_or_runtime_rewrite");
+  // A restarted Neuron adopts its retained slices at the grant of the plan
+  // the Brain replays to it. That plan carries the grown grant.
+  auto replayCarries = [&](const ApplicationConfig& expected) -> bool {
+    Vector<String> replay = {};
+    if (!brain.collectNeuronStateUploadBootstraps(&machines[0], replay)) return false;
+    for (const String& serialized : replay)
+    {
+      NeuronContainerBootstrap bootstrap = {};
+      if (!BitseryEngine::deserializeSafe(serialized, bootstrap)) return false;
+      if (bootstrap.plan.uuid != containers[0].uuid) continue;
+      return applicationSharedCPUCoreHint(bootstrap.plan.config) == applicationSharedCPUCoreHint(expected) &&
+          bootstrap.plan.config.nLogicalCores == expected.nLogicalCores &&
+          bootstrap.plan.config.memoryMB == expected.memoryMB && bootstrap.plan.config.storageMB == expected.storageMB;
+    }
+    return false;
+  };
+  suite.expect(replayCarries(desired), "serving_resource_neuron_replay_carries_the_grown_grant");
 
   const int32_t availableAfterDesiredReservation = machines[0].memoryMB_available;
   const int32_t storageAfterDesiredReservation = machines[0].storageMB_available;
@@ -1305,6 +1322,8 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   // DeploymentPlan map and persistent recovery snapshot.
   brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
   brain.statefulServingRuntimeStates.clear();
+  // A store decides growth only from a running, healthy cohort.
+  deployment.state = DeploymentState::running;
   deployment.plan.verticalScalers.clear();
   VerticalScaler legacyMemory = {};
   legacyMemory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
@@ -1371,6 +1390,8 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   suite.expect(memberFrame && memberAcknowledged && memberFrameMemoryMB == legacyTargetMemory &&
                    memberAppliedMemoryMB == legacyTargetMemory,
                "serving_resource_vertical_scaler_round_trips_resource_delta_ack_on_a_stateful_member");
+  suite.expect(replayCarries(deployment.plan.config) && deployment.plan.config.memoryMB == legacyTargetMemory,
+               "serving_resource_neuron_replay_carries_the_uncovered_grown_grant");
 
   for (uint32_t i = 0; i < 3; ++i)
   {

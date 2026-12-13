@@ -6424,7 +6424,6 @@ public:
     const bool currentAuthority = epoch == masterAuthorityEpoch;
     PublicTlsCertificateState *current = findPublicTlsCertificateStateByRuntimeKey(key);
     const bool stillCurrent = current && current->generation == generation && !current->releasePending;
-    if (result == RuntimePersistenceResult::backpressured && currentAuthority && stillCurrent) return;
 
     PendingAcmeLineageImport import = std::move(pending->second);
     pendingAcmeLineageImports.erase(pending);
@@ -7889,17 +7888,8 @@ public:
 
   void erasePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion)
   {
-    erasePendingAddMachinesOperationWithResultAsync(
-        operationID, [completion = std::move(completion)](RuntimePersistenceResult result) {
-          if (completion) completion(result == RuntimePersistenceResult::durable);
-        });
-  }
-
-  void erasePendingAddMachinesOperationWithResultAsync(uint64_t operationID,
-                                                       RuntimePersistenceCompletion completion)
-  {
     auto *operation = findPendingAddMachinesOperation(operationID);
-    if (!operation) { if (completion) completion(RuntimePersistenceResult::durable); return; }
+    if (!operation) { if (completion) completion(true); return; }
     auto previous = *operation;
     Vector<ProdigyPendingAddMachinesProvisioningIntent> previousProvisioningIntents = {};
     uint32_t provisioningIntentIndex = 0;
@@ -7914,12 +7904,12 @@ public:
     const uint64_t epoch = masterAuthorityEpoch;
     erasePendingAddMachinesOperation(operationID, false, false);
     const uint64_t generation = masterAuthorityRuntimeState.generation;
-    commitMasterAuthorityStateChangeWithResultAsync(
+    commitMasterAuthorityStateChangeAsync(
         [this, epoch, generation, previous = std::move(previous),
          previousProvisioningIntents = std::move(previousProvisioningIntents),
          provisioningIntentIndex,
-         completion = std::move(completion)](RuntimePersistenceResult result) mutable {
-          if (result != RuntimePersistenceResult::durable && masterAuthorityEpoch == epoch &&
+         completion = std::move(completion)](bool durable) mutable {
+          if (!durable && masterAuthorityEpoch == epoch &&
               masterAuthorityRuntimeState.generation == generation &&
               !findPendingAddMachinesOperation(previous.operationID))
           {
@@ -7933,51 +7923,19 @@ public:
                   std::make_move_iterator(previousProvisioningIntents.end()));
             }
           }
-          if (completion) completion(result);
+          if (completion) completion(durable);
         }, false);
   }
 
-  static constexpr uint32_t maximumPendingAddMachinesSettlementBackpressureDeferrals = 64;
-
   // Settlement erases an addMachines journal whose topology is already
   // durable, so it is the operation's last receipt and cannot roll back.
-  // Writer backpressure refuses admission synchronously: nothing reached
-  // storage and the erasure restored the journal, so retrying the erasure is
-  // idempotent. Wait for writer capacity rather than reporting a committed
-  // topology as failed. An admitted write that fails latches the writer and
-  // stays terminal, as does authority loss.
-  void settlePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion,
-                                              uint32_t deferrals = 0)
+  // The commit owner waits out writer backpressure, so a committed topology is
+  // reported failed only when the erasure's write fails or stalls, or
+  // authority is lost. The erasure is then not durable and recovery resumes
+  // the journal.
+  void settlePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion)
   {
-    const uint64_t epoch = masterAuthorityEpoch;
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    erasePendingAddMachinesOperationWithResultAsync(operationID,
-        [this, lifetime, epoch, operationID, deferrals,
-         completion = std::move(completion)](RuntimePersistenceResult result) mutable {
-          if (lifetime.expired()) return;
-          if (result == RuntimePersistenceResult::backpressured && masterAuthorityEpoch == epoch &&
-              deferrals < maximumPendingAddMachinesSettlementBackpressureDeferrals &&
-              findPendingAddMachinesOperation(operationID) != nullptr)
-          {
-            auto owner = std::make_shared<PersistenceCompletion>(std::move(completion));
-            auto retry = [this, lifetime, epoch, operationID, deferrals, owner] {
-              if (lifetime.expired() || !*owner) return;
-              PersistenceCompletion resume = std::move(*owner);
-              *owner = {};
-              if (masterAuthorityEpoch != epoch) { resume(false); return; }
-              settlePendingAddMachinesOperationAsync(operationID, std::move(resume), deferrals + 1);
-            };
-            // Prefer the writer's capacity edge; the heartbeat retry owns
-            // hosts whose writer cannot report one.
-            if (deferUpdateSelfPersistenceBackpressureContinuation([retry](bool) { retry(); }) ||
-                deferPersistenceBackpressureContinuation(retry))
-            {
-              return;
-            }
-            completion = std::move(*owner);
-          }
-          if (completion) completion(result == RuntimePersistenceResult::durable);
-        });
+    erasePendingAddMachinesOperationAsync(operationID, std::move(completion));
   }
 
   void updatePendingAddMachinesOperationFailure(uint64_t operationID, const String& failure, bool replicate = true, bool persist = true)
@@ -10049,31 +10007,14 @@ public:
     if (persist)
     {
       masterAuthorityRuntimeStateDurable = false;
-      const uint64_t epoch = masterAuthorityEpoch;
       const uint64_t generation = masterAuthorityRuntimeState.generation;
-      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
       ++masterAuthorityPersistencePending;
-      persistLocalRuntimeStateAsync([this, lifetime, epoch, generation, replicate,
-                                    completion = std::move(completion)](bool durable) mutable {
-        if (lifetime.expired()) return;
-        --masterAuthorityPersistencePending;
-        const bool current = durable && masterAuthorityEpoch == epoch &&
-            masterAuthorityRuntimeState.generation == generation;
-        if (current)
-        {
-          masterAuthorityRuntimeStateDurable = true;
-          durableMasterAuthorityRuntimeStateGeneration = generation;
-          captureDurableElasticAddressOperations();
-          finalizePendingMachineFragmentAssignmentPersistence();
-          if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
-          // Registrations can complete while this authority revision is still
-          // in flight. Its durable receipt is the last proof needed to start
-          // the current-generation bootstrap release.
-          tryReleaseInitialControlPlaneBootstrap();
-        }
-        if (completion) completion(current);
-        if (!lifetime.expired() && masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
-      });
+      persistMasterAuthorityRevisionAsync(masterAuthorityEpoch, replicate, 0,
+          [this, generation, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+            if (completion)
+              completion(result == RuntimePersistenceResult::durable &&
+                         masterAuthorityRuntimeState.generation == generation);
+          });
       return;
     }
 
@@ -10106,6 +10047,7 @@ public:
     finalizePendingMachineFragmentAssignmentPersistence();
     queueMasterAuthorityRuntimeStateReplication(false, false);
     tryReleaseInitialControlPlaneBootstrap();
+    flushDeferredTlsResumptionPushes();
     return true;
   }
 
@@ -10132,27 +10074,156 @@ public:
       ++masterAuthorityRuntimeState.generation;
     }
     masterAuthorityRuntimeStateDurable = false;
-    const uint64_t epoch = masterAuthorityEpoch;
+    ++masterAuthorityPersistencePending;
+    persistMasterAuthorityRevisionAsync(masterAuthorityEpoch, true, 0, std::move(completion));
+  }
+
+  // A backpressured authority write is waiting, not failed: the snapshot
+  // writer refused admission synchronously while earlier writes held its
+  // capacity, so nothing reached storage. The commit owner keeps it pending
+  // and persists the current revision again on each writer capacity edge (the
+  // heartbeat retry stands in where the writer cannot report one). The wait is
+  // bounded in time, not in attempts: a writer that frees no capacity for
+  // masterAuthorityCommitBackpressureLimitMs is stalled, and the commit then
+  // completes failed with its own error log. Callers never see backpressured.
+  struct BackpressuredMasterAuthorityCommit {
+    uint64_t authorityEpoch = 0;
+    bool replicate = true;
+    int64_t firstRefusalMs = 0;
+    uint64_t generation = 0;
+    RuntimePersistenceCompletion completion;
+  };
+
+  static constexpr int64_t masterAuthorityCommitBackpressureLimitMs = 30'000;
+  bytell_hash_map<uint64_t, BackpressuredMasterAuthorityCommit> backpressuredMasterAuthorityCommits;
+  uint64_t nextBackpressuredMasterAuthorityCommitTicket = 0;
+
+  // The caller has already counted this write in masterAuthorityPersistencePending;
+  // it stays counted while the write waits for capacity.
+  void persistMasterAuthorityRevisionAsync(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
+                                           RuntimePersistenceCompletion completion)
+  {
     const uint64_t generation = masterAuthorityRuntimeState.generation;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    ++masterAuthorityPersistencePending;
-    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation,
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation, replicate, firstRefusalMs,
                                             completion = std::move(completion)](RuntimePersistenceResult result) mutable {
       if (lifetime.expired()) return;
-      --masterAuthorityPersistencePending;
       const bool currentAuthority = masterAuthorityEpoch == epoch;
-      if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
+      if (result == RuntimePersistenceResult::backpressured && currentAuthority)
       {
-        masterAuthorityRuntimeStateDurable = true;
-        durableMasterAuthorityRuntimeStateGeneration = generation;
-        captureDurableElasticAddressOperations();
-        finalizePendingMachineFragmentAssignmentPersistence();
-        queueMasterAuthorityRuntimeStateReplication(false, false);
-        tryReleaseInitialControlPlaneBootstrap();
+        const int64_t nowMs = Time::msSinceBoot();
+        if (deferBackpressuredMasterAuthorityCommit(epoch, replicate, firstRefusalMs ? firstRefusalMs : nowMs,
+                                                   generation, nowMs, completion)) return;
+        result = RuntimePersistenceResult::failed;
       }
-      if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
-      if (!lifetime.expired() && currentAuthority) flushProvisioningAcknowledgements();
+      settleMasterAuthorityCommit(epoch, generation, replicate, result, std::move(completion));
     });
+  }
+
+  void settleMasterAuthorityCommit(uint64_t epoch, uint64_t generation, bool replicate,
+                                   RuntimePersistenceResult result, RuntimePersistenceCompletion completion)
+  {
+    --masterAuthorityPersistencePending;
+    const bool currentAuthority = masterAuthorityEpoch == epoch;
+    if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
+    {
+      masterAuthorityRuntimeStateDurable = true;
+      durableMasterAuthorityRuntimeStateGeneration = generation;
+      captureDurableElasticAddressOperations();
+      finalizePendingMachineFragmentAssignmentPersistence();
+      if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
+      // Registrations can complete while this authority revision is still
+      // in flight. Its durable receipt is the last proof needed to start
+      // the current-generation bootstrap release.
+      tryReleaseInitialControlPlaneBootstrap();
+      flushDeferredTlsResumptionPushes();
+    }
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
+    if (!lifetime.expired() && masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
+  }
+
+  bool deferBackpressuredMasterAuthorityCommit(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
+                                               uint64_t generation, int64_t nowMs,
+                                               RuntimePersistenceCompletion& completion)
+  {
+    if (nowMs - firstRefusalMs >= masterAuthorityCommitBackpressureLimitMs)
+    {
+      reportStalledMasterAuthorityCommit(generation, nowMs - firstRefusalMs);
+      return false;
+    }
+    const uint64_t ticket = ++nextBackpressuredMasterAuthorityCommitTicket;
+    backpressuredMasterAuthorityCommits.insert_or_assign(ticket,
+        BackpressuredMasterAuthorityCommit{epoch, replicate, firstRefusalMs, generation, std::move(completion)});
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    auto resume = [this, lifetime, ticket] {
+      if (!lifetime.expired()) resumeBackpressuredMasterAuthorityCommit(ticket);
+    };
+    if (deferUpdateSelfPersistenceBackpressureContinuation([resume](bool) { resume(); }) ||
+        deferPersistenceBackpressureContinuation(resume))
+    {
+      return true;
+    }
+    auto entry = backpressuredMasterAuthorityCommits.find(ticket);
+    completion = std::move(entry->second.completion);
+    backpressuredMasterAuthorityCommits.erase(entry);
+    return false;
+  }
+
+  void resumeBackpressuredMasterAuthorityCommit(uint64_t ticket)
+  {
+    auto entry = backpressuredMasterAuthorityCommits.find(ticket);
+    if (entry == backpressuredMasterAuthorityCommits.end()) return;
+    BackpressuredMasterAuthorityCommit waiting = std::move(entry->second);
+    backpressuredMasterAuthorityCommits.erase(entry);
+    if (masterAuthorityEpoch != waiting.authorityEpoch)
+    {
+      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
+                                  RuntimePersistenceResult::failed, std::move(waiting.completion));
+      return;
+    }
+    // A newer revision of this authority already reached storage, and it
+    // contains this one.
+    if (masterAuthorityRuntimeStateDurable &&
+        durableMasterAuthorityRuntimeStateGeneration >= waiting.generation)
+    {
+      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
+                                  RuntimePersistenceResult::durable, std::move(waiting.completion));
+      return;
+    }
+    persistMasterAuthorityRevisionAsync(waiting.authorityEpoch, waiting.replicate, waiting.firstRefusalMs,
+                                        std::move(waiting.completion));
+  }
+
+  void reportStalledMasterAuthorityCommit(uint64_t generation, int64_t waitedMs)
+  {
+    std::fprintf(stderr, "ProdigyBrain authority commit stalled: generation=%llu waited %lld ms for snapshot writer capacity; reporting it not durable\n",
+                 static_cast<unsigned long long>(generation), static_cast<long long>(waitedMs));
+    std::fflush(stderr);
+  }
+
+  // Heartbeat owner: a writer whose admitted writes never complete reports no
+  // capacity edge, so a waiting commit would otherwise never settle.
+  void expireBackpressuredMasterAuthorityCommits(int64_t nowMs)
+  {
+    Vector<uint64_t> expired = {};
+    for (const auto& [ticket, waiting] : backpressuredMasterAuthorityCommits)
+    {
+      if (waiting.authorityEpoch != masterAuthorityEpoch ||
+          nowMs - waiting.firstRefusalMs >= masterAuthorityCommitBackpressureLimitMs)
+        expired.push_back(ticket);
+    }
+    for (uint64_t ticket : expired)
+    {
+      auto entry = backpressuredMasterAuthorityCommits.find(ticket);
+      if (entry == backpressuredMasterAuthorityCommits.end()) continue;
+      BackpressuredMasterAuthorityCommit waiting = std::move(entry->second);
+      backpressuredMasterAuthorityCommits.erase(entry);
+      if (waiting.authorityEpoch == masterAuthorityEpoch)
+        reportStalledMasterAuthorityCommit(waiting.generation, nowMs - waiting.firstRefusalMs);
+      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
+                                  RuntimePersistenceResult::failed, std::move(waiting.completion));
+    }
   }
 
   void retryMasterAuthorityRuntimeStatePersistence(void)
@@ -16401,12 +16472,99 @@ public:
     return eligibleContainers;
   }
 
+  // A resumption push whose key ring is staged in a revision that is not yet
+  // durable. One record per wormhole; a later push for it replaces the record.
+  struct DeferredTlsResumptionPush {
+    uint64_t authorityEpoch = 0;
+    DeploymentPlan plan;
+    String wormholeName;
+    bool removal = false;
+    uint64_t generation = 0;
+    String reason;
+  };
+  Vector<DeferredTlsResumptionPush> deferredTlsResumptionPushes;
+
+  static const String *tlsResumptionPushWormholeName(const TlsResumptionSnapshot *snapshot,
+                                                     const String *removedWormholeName)
+  {
+    const String *name = snapshot != nullptr ? &snapshot->wormholeName : removedWormholeName;
+    return name != nullptr && name->size() > 0 ? name : nullptr;
+  }
+
+  DeferredTlsResumptionPush *findDeferredTlsResumptionPush(uint64_t deploymentID, const String& wormholeName)
+  {
+    for (DeferredTlsResumptionPush& existing : deferredTlsResumptionPushes)
+    {
+      if (existing.plan.config.deploymentID() == deploymentID && existing.wormholeName.equals(wormholeName))
+        return &existing;
+    }
+    return nullptr;
+  }
+
+  void deferTlsResumptionPush(const DeploymentPlan& deploymentPlan, const TlsResumptionSnapshot *snapshot,
+                              const String *removedWormholeName, uint64_t generation, const String& reason)
+  {
+    const String *name = tlsResumptionPushWormholeName(snapshot, removedWormholeName);
+    if (!weAreMaster || name == nullptr) return;
+    DeferredTlsResumptionPush *record = findDeferredTlsResumptionPush(deploymentPlan.config.deploymentID(), *name);
+    if (record == nullptr) record = &deferredTlsResumptionPushes.emplace_back();
+    record->authorityEpoch = masterAuthorityEpoch;
+    record->plan = deploymentPlan;
+    record->wormholeName = String(name->data(), name->size(), Copy::yes, name->size());
+    record->removal = snapshot == nullptr;
+    record->generation = snapshot != nullptr ? snapshot->generation : generation;
+    record->reason = String(reason.data(), reason.size(), Copy::yes, reason.size());
+  }
+
+  void retireDeferredTlsResumptionPush(uint64_t deploymentID, const String *wormholeName)
+  {
+    if (wormholeName == nullptr || deferredTlsResumptionPushes.empty()) return;
+    if (DeferredTlsResumptionPush *record = findDeferredTlsResumptionPush(deploymentID, *wormholeName))
+      deferredTlsResumptionPushes.erase(deferredTlsResumptionPushes.begin() + (record - deferredTlsResumptionPushes.data()));
+  }
+
+  // Runs once the current authority revision is durable, so everything a
+  // deferred push would send has reached storage. A record whose wormhole
+  // moved to a newer snapshot, or was recreated after removal, is dropped: the
+  // newer change carries its own push.
+  void flushDeferredTlsResumptionPushes(void)
+  {
+    if (deferredTlsResumptionPushes.empty()) return;
+    if (!masterAuthorityRuntimeStateDurable ||
+        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation) return;
+    Vector<DeferredTlsResumptionPush> pushes = std::move(deferredTlsResumptionPushes);
+    deferredTlsResumptionPushes.clear();
+    for (DeferredTlsResumptionPush& push : pushes)
+    {
+      if (!weAreMaster || push.authorityEpoch != masterAuthorityEpoch) continue;
+      const TlsResumptionSnapshot *current =
+          tlsResumptionSnapshotForWormhole(push.plan.config.deploymentID(), push.wormholeName);
+      if (push.removal)
+      {
+        if (current == nullptr)
+          pushTlsResumptionUpdateToLiveContainers(push.plan, nullptr, &push.wormholeName, push.generation, push.reason);
+      }
+      else if (current != nullptr && current->generation == push.generation)
+      {
+        pushTlsResumptionUpdateToLiveContainers(push.plan, current, nullptr, current->generation, push.reason);
+      }
+    }
+  }
+
   uint32_t pushTlsResumptionUpdateToLiveContainers(const DeploymentPlan& deploymentPlan, const TlsResumptionSnapshot *snapshot, const String *removedWormholeName, uint64_t generation, const String& reason)
   {
     // A retry can observe the staged key ring while its write is outstanding.
     // It must obey the same durable-generation gate as the initial publication.
+    // While a newer revision is in flight, remember the push and send it once
+    // that revision is durable.
     if (!masterAuthorityRuntimeStateDurable ||
-        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation) return 0;
+        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation)
+    {
+      deferTlsResumptionPush(deploymentPlan, snapshot, removedWormholeName, generation, reason);
+      return 0;
+    }
+    retireDeferredTlsResumptionPush(deploymentPlan.config.deploymentID(),
+                                    tlsResumptionPushWormholeName(snapshot, removedWormholeName));
     CredentialDelta delta = {};
     delta.bundleGeneration = generation;
     if (snapshot != nullptr)
@@ -17936,10 +18094,7 @@ public:
                                                const RoutableSubnetRegistration& response);
   void sendRoutableSubnetUnregistrationResponse(const PendingElasticAddressControlOperation& operation,
                                                  const RoutableSubnetUnregistration& response);
-  static constexpr uint32_t maximumRoutableSubnetRegistryBackpressureDeferrals = 64;
   void commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion);
-  void persistRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion, bool advanceGeneration,
-                                                uint32_t deferrals);
   bool routableSubnetOperationPending(const String& name, uint128_t uuid = 0) const;
   bool routablePrefixReleasePending(uint128_t uuid) const override;
   bool validatePendingElasticAddressOperations(
@@ -22389,6 +22544,7 @@ public:
     pruneOrphanLateLaunchHealthGraces();
     refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
+    expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
@@ -38386,7 +38542,6 @@ public:
   }
 
   static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
-  uint32_t bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
   bool updateSelfPersistenceBackpressureWakeQueued = false;
   uint64_t updateSelfPersistenceBackpressureWakeTicket = 0;
   size_t updateSelfPersistencePending = 0;
@@ -42427,9 +42582,6 @@ public:
     updateSelfWorkerFreshInventoryAuthorityEpoch = 0;
     const Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> previousWitnesses =
         updateSelfMachineRecoveryWitnesses;
-    const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
-    const bool previousRuntimeStateDurable = masterAuthorityRuntimeStateDurable;
-    const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     const uint128_t previousLocalMachineUUID = updateSelfLocalMachineUUID;
     const uint32_t previousLocalMachineFragment = updateSelfLocalMachineFragment;
     const bool previousLocalBundleRegistered = updateSelfLocalBundleRegistered;
@@ -42445,12 +42597,11 @@ public:
     updateSelfWorkerFailure.clear();
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeWithResultAsync([this, epoch, generation, previousWitnesses, previousRuntimeState,
-        previousRuntimeStateDurable, previousDurableGeneration,
+    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses,
         previousLocalMachineUUID, previousLocalMachineFragment, previousLocalBundleRegistered,
-        previousLocalBootstraps, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+        previousLocalBootstraps, completion = std::move(completion)](bool durable) mutable {
       if (masterAuthorityEpoch != epoch) { completion(false); return; }
-      if (result != RuntimePersistenceResult::durable)
+      if (!durable)
       {
         if (masterAuthorityRuntimeState.generation == generation)
         {
@@ -42459,43 +42610,18 @@ public:
           updateSelfLocalMachineFragment = previousLocalMachineFragment;
           updateSelfLocalBundleRegistered = previousLocalBundleRegistered;
           updateSelfLocalContainerBootstraps = previousLocalBootstraps;
-          if (result == RuntimePersistenceResult::backpressured)
-          {
-            // The writer refused admission synchronously, so nothing of this
-            // revision reached storage. Restore the exact prior authority
-            // revision and boundedly retry the same checkpoint once capacity
-            // returns; an admitted write that fails remains terminal.
-            masterAuthorityRuntimeState = previousRuntimeState;
-            masterAuthorityRuntimeStateDurable = previousRuntimeStateDurable;
-            durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
-            if (++bundleExecRecoveryPersistenceBackpressureDeferrals <=
-                    maximumUpdateSelfPersistenceBackpressureDeferrals)
-            {
-              PersistenceCompletion retryCompletion = completion;
-              if (deferPersistenceBackpressureContinuation(
-                    [this, epoch, completion = std::move(retryCompletion)]() mutable {
-                      if (masterAuthorityEpoch != epoch) { completion(false); return; }
-                      prepareLocalBundleExecRecoveryAsync(std::move(completion));
-                    }))
-              {
-                return;
-              }
-            }
-          }
-          bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
           updateSelfWorkerFailure.assign("bundle-exec recovery state could not be persisted"_ctv);
         }
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
-      bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
       recoveringPersistedNeuronInventory = true;
       persistedMachineInventoryUploaded.clear();
       persistedMachineStateUploadPlansByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
       completion(true);
-    }, true);
+    });
   }
 
   // Synchronous fixture adapter. Live callers use the completion above.
@@ -56205,9 +56331,12 @@ public:
           {
             if (applied && deployment != deployments.end() && deployment->second != nullptr)
             {
+              // Runtime storage is the filesystem plus the grant's backing,
+              // as totalStorageMB() and every state upload report it.
               const uint32_t filesystemMB = deployment->second->plan.config.filesystemMB;
-              if (storageMB <= UINT32_MAX - filesystemMB)
-                deployment->second->observeVerticalResize(container, cores, memoryMB, storageMB + filesystemMB,
+              const uint32_t backingMB = prodigyContainerStorageBackingMB(storageMB);
+              if (backingMB <= UINT32_MAX - filesystemMB)
+                deployment->second->observeVerticalResize(container, cores, memoryMB, backingMB + filesystemMB,
                                                           Time::now<TimeResolution::ms>());
             }
             break;
@@ -56219,7 +56348,7 @@ public:
                 const bool eligible = preparing ? uuid != authority->relocationSourceUUID &&
                     uuid != authority->replacementContainerUUID : !member.isSource;
                 return eligible && member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
-              }) || storageMB > UINT32_MAX - authority->targetConfig.filesystemMB) break;
+              }) || prodigyContainerStorageBackingMB(storageMB) > UINT32_MAX - authority->targetConfig.filesystemMB) break;
           // An old successful reply cannot complete a newer desired revision.
           const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
               memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
@@ -56228,7 +56357,7 @@ public:
           if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) break;
           container->runtime_nLogicalCores = cores;
           container->runtime_memoryMB = memoryMB;
-          container->runtime_storageMB = storageMB + authority->targetConfig.filesystemMB;
+          container->runtime_storageMB = prodigyContainerStorageBackingMB(storageMB) + authority->targetConfig.filesystemMB;
           if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
             deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
                                                       Time::now<TimeResolution::ms>());

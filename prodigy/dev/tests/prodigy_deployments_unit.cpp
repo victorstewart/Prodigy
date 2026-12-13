@@ -4284,7 +4284,7 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     };
 
     // An existing member that is not healthy holds growth. Nothing is
-    // stored: the next tick after the member turns healthy decides again.
+    // stored: once the member is healthy, a fresh sample decides again.
     existing[2].state = ContainerState::crashedRestarting;
     ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
     suite.expect(ready && deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
@@ -4294,10 +4294,17 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
                  "stateful_horizontal_autoscale_holds_growth_while_an_existing_member_is_unhealthy");
     deployment.containerIsHealthy(&existing[2]);
     const bool notOnHealth = deployment.nShardGroups == 1 && !deployment.deployingNewShardGroup;
+    // The first steady tick reopens the gate; samples from before it describe
+    // a cohort that was missing a member.
     ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
-    suite.expect(notOnHealth && deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
+    const bool notOnStaleSample = deployment.nShardGroups == 1 && !deployment.deployingNewShardGroup;
+    const int64_t steadySampleMs = Time::now<TimeResolution::ms>() + 1;
+    brain.metrics.record(deployment.plan.config.deploymentID(), 0x19605300,
+        ProdigyMetrics::runtimeContainerCpuUtilPctKey(), steadySampleMs, .95);
+    ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
+    suite.expect(notOnHealth && notOnStaleSample && deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
                      deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3,
-                 "stateful_horizontal_autoscale_admits_on_the_next_tick_once_every_member_is_healthy");
+                 "stateful_horizontal_autoscale_admits_on_a_fresh_sample_once_every_member_is_healthy");
 
     // Pressure twice more while group 1 is unhealthy yields no group. The
     // growing group owns the cohort: no rule is evaluated until it is culled.
@@ -4317,6 +4324,9 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
                  "stateful_horizontal_autoscale_waits_for_the_new_group_handoff");
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
     TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    // The cull stamps its sample floor with the clock; let it pass the
+    // sample that admitted group 1.
+    while (Time::now<TimeResolution::ms>() <= steadySampleMs + 1) {}
     deployment.dispatchTimeout(&handoffPacket);
     const bool notOnHandoff = deployment.nShardGroups == 2 && !deployment.deployingNewShardGroup;
     // Samples recorded before the cull describe the smaller store. The next
@@ -4829,7 +4839,8 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     Machine machines[6];
     ScopedSocketPair sockets[6];
     ApplicationDeployment deployment;
-    ContainerView existing[3];
+    // Heap members: a failed member is destroyed and freed by the real path.
+    ContainerView *existing[3] = {};
     bool ready = true;
     int64_t tickMs = Time::now<TimeResolution::ms>();
     uint128_t source = 0x19609300;
@@ -4855,7 +4866,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
       deployment.nShardGroups = 1; deployment.recomputeStatefulBaseTargetFromShardGroups();
       brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
       for (uint32_t index = 0; index < 3; ++index) {
-        auto& member = existing[index];
+        auto& member = *(existing[index] = new ContainerView());
         member.uuid = 0x19609200 + index; member.deploymentID = deployment.plan.config.deploymentID();
         member.applicationID = deployment.plan.config.applicationID; member.machine = &machines[index];
         member.isStateful = true; member.shardGroup = 0; member.lifetime = ApplicationLifetime::base;
@@ -4869,6 +4880,8 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
         deployment.racksByShardGroup[0].insert(&racks[index]); brain.containers.insert_or_assign(member.uuid, &member);
         machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &member);
       }
+      // The real path counts a deployed, healthy cohort.
+      deployment.nDeployedBase = 3; deployment.nHealthyBase = 3;
     }
 
     VerticalScaler rule(const char *metric, D resource, uint32_t interval = 1)
@@ -4901,8 +4914,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
       ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
       ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
       Vector<ContainerView *> created;
-      for (auto *container : deployment.containers)
-        if (container != &existing[0] && container != &existing[1] && container != &existing[2]) created.push_back(container);
+      for (auto *container : deployment.containers) created.push_back(container);
       for (auto *container : created)
       {
         deployment.waitingOnContainers.erase(container);
@@ -4913,13 +4925,6 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
         delete container;
       }
       deployment.toSchedule.clear();
-      for (uint32_t index = 0; index < 3; ++index)
-      {
-        deployment.containers.erase(&existing[index]);
-        while (deployment.containersByShardGroup.eraseEntry(0, &existing[index])) {}
-        machines[index].removeContainerIndexEntry(existing[index].deploymentID, &existing[index]);
-        brain.containers.erase(existing[index].uuid);
-      }
       for (uint32_t index = 0; index < 6; ++index)
       {
         brain.machines.erase(&machines[index]);
@@ -4973,7 +4978,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     rule.increment = 32;
     f.deployment.plan.verticalScalers.push_back(rule);
     f.deployment.plan.config.storageMB = 64;
-    for (ContainerView& member : f.existing) member.runtime_storageMB = f.deployment.plan.config.totalStorageMB();
+    for (ContainerView *member : f.existing) member->runtime_storageMB = f.deployment.plan.config.totalStorageMB();
     const int64_t reservedBefore = f.machines[0].storageReserved.dataMB;
     f.high(storage);
     f.tick();
@@ -4981,6 +4986,55 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.containers.size() == 3 && f.deployment.nShardGroups == 1 &&
                      f.machines[0].storageReserved.dataMB == reservedBefore,
                  "small_storage_grant_grows_its_quota_inside_the_backing_in_place");
+  }
+
+  {
+    // A member crashes and restarts while a rule's threshold is exceeded.
+    // The store decides nothing until the member is healthy again and a
+    // sample newer than that arrives.
+    Fixture f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    // Samples taken while the member is down predate the moment the cohort
+    // is seen steady again; stamp them in the past.
+    f.tickMs = Time::now<TimeResolution::ms>() - 60'000;
+    // A step deferred before the crash, waiting on its own capacity.
+    const auto& live = f.deployment.plan.config;
+    f.deployment.requestDeferredStatefulTopologyTarget(uint16_t(live.nLogicalCores + 2), live.memoryMB, live.storageMB);
+    const bool deferred = f.deployment.statefulDeferredScaleIntentPending();
+    f.high(memory);
+    ContainerView *restarting = f.existing[0];
+    f.deployment.containerFailed(restarting, f.tickMs, SIGKILL, "process gone"_ctv, true);
+    const bool down = restarting->state != ContainerState::healthy && f.deployment.containers.contains(restarting);
+    f.high(memory);
+    f.tick();
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && deferred, "stateful_growth_intent_is_deferred_before_the_crash");
+    suite.expect(down, "stateful_growth_member_is_restarting");
+    suite.expect(f.deployment.plan.config.memoryMB == 512 && f.brain.servingResourceCalls == 0 && f.deployment.nShardGroups == 1 &&
+                     !f.deployment.statefulDeferredScaleIntentPending() &&
+                     !f.deployment.machineCapacityDemand(ApplicationLifetime::base, ApplicationDeployment::MachineCapacityDemand::Purpose::resize),
+                 "stateful_growth_decides_nothing_while_a_member_is_down");
+    restarting->runtimeReady = true;
+    f.deployment.containerIsHealthy(restarting);
+    // The old intent rested on samples from the cohort before the crash: it
+    // was dropped, and becoming steady again dispatches nothing.
+    suite.expect(f.deployment.state == DeploymentState::running && restarting->state == ContainerState::healthy,
+                 "stateful_growth_member_is_healthy_again");
+    suite.expect(!f.deployment.statefulDeferredScaleIntentPending() &&
+                     !f.deployment.dispatchDeferredStatefulScaleIntent() &&
+                     !f.deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(),
+                 "stateful_growth_drops_an_intent_deferred_before_the_crash");
+    // The first steady tick only reopens the gate; the samples recorded
+    // while the member was down are older than it.
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 512 && f.brain.servingResourceCalls == 0,
+                 "stateful_growth_waits_for_a_sample_after_the_cohort_is_steady");
+    f.tickMs = Time::now<TimeResolution::ms>() + 1'000;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 640 && f.brain.servingResourceCalls == 1,
+                 "stateful_growth_resumes_on_a_fresh_sample_from_the_steady_cohort");
   }
 
   for (const bool storageRuleFirst : {true, false})
