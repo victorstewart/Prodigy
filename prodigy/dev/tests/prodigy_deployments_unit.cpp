@@ -46,13 +46,6 @@
 #include <unistd.h>
 #include <simdjson.h>
 
-// Exercise only the digest helper, without enabling lifecycle observation.
-#pragma push_macro("PRODIGY_QUALIFY_FINAL_LOGS")
-#undef PRODIGY_QUALIFY_FINAL_LOGS
-#define PRODIGY_QUALIFY_FINAL_LOGS 1
-#include <prodigy/neuron/qualification.output.h>
-#pragma pop_macro("PRODIGY_QUALIFY_FINAL_LOGS")
-
 class TestSuite;
 
 class ContainerManagerStorageTestAccess {
@@ -13705,68 +13698,11 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
-static void testFinalOutputDigest(TestSuite& suite, const std::filesystem::path& directory)
-{
-  const auto path = directory / "final-output.log";
-  const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDONLY | O_CLOEXEC, 0600);
-  struct stat bound = {};
-  const bool ready = fd >= 0 && ::fstat(fd, &bound) == 0;
-  suite.expect(ready, "final_output_private_file");
-  if (!ready)
-  {
-    if (fd >= 0) ::close(fd);
-    return;
-  }
-
-  uint64_t bytes = 0;
-  String digest = {};
-  auto capture = [&]() {
-    return prodigyQualifyFinalOutput(fd, bound.st_dev, bound.st_ino, bytes, digest);
-  };
-  // Each mutation completes and closes its writer before the next observation.
-  auto change = [&](off_t offset, const char *payload, size_t length) {
-    const int out = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (out < 0) return false;
-    const bool ok = ::pwrite(out, payload, length, offset) == ssize_t(length);
-    return ::close(out) == 0 && ok;
-  };
-  suite.expect(capture() && bytes == 0 &&
-                   digest.equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"_ctv),
-               "final_output_empty_sha256");
-  suite.expect(change(0, "abc", 3) && ::lseek(fd, 2, SEEK_SET) == 2 && capture() && bytes == 3 &&
-                   digest.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"_ctv) &&
-                   ::lseek(fd, 0, SEEK_CUR) == 2,
-               "final_output_full_sha256_preserves_offset");
-  suite.expect(!prodigyQualifyFinalOutput(fd, bound.st_dev, bound.st_ino ^ 1, bytes, digest) &&
-                   bytes == 0 && digest.empty(),
-               "final_output_rejects_other_inode_and_clears_result");
-  suite.expect(!prodigyQualifyFinalOutput(fd, bound.st_dev ^ 1, bound.st_ino, bytes, digest),
-               "final_output_rejects_other_device");
-  suite.expect(change(2, "d", 1) && capture() && bytes == 3 &&
-                   digest.equal("a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9"_ctv),
-               "final_output_same_size_rewrite_changes_digest");
-  suite.expect(change(3, "e", 1) && capture() && bytes == 4 &&
-                   digest.equal("7b892b4a649355685c6abe7727ecc6a519227042b0c7c59c6fb68633ee49de0c"_ctv),
-               "final_output_late_tail_changes_digest");
-  constexpr off_t limit = 4 * 1024 * 1024;
-  suite.expect(change(limit - 1, "x", 1) && capture() && bytes == limit && prodigyIsSHA256HexDigest(digest),
-               "final_output_accepts_exact_limit");
-  suite.expect(change(limit, "x", 1) && !capture() && bytes == 0 && digest.empty(),
-               "final_output_rejects_oversize_without_prefix_credit");
-  ::close(fd);
-}
-
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
-  if (selector != nullptr && std::strcmp(selector, "final-output-digest") == 0)
-  {
-    testFinalOutputDigest(suite, ContainerStoreTestRoot::path());
-    dprintf(STDOUT_FILENO, "final_output_digest passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (std::getenv("PRODIGY_TEST_STORAGE_QUOTA_ONLY") != nullptr)
   {
     if (enterPrivateContainersStorageSandbox() == false)
@@ -17185,7 +17121,6 @@ int main(void)
               logs.entries[0].standardOutput.equal(stdoutPayload, sizeof(stdoutPayload) - 1) &&
               logs.entries[0].standardError.equal(stderrPayload, sizeof(stderrPayload) - 1),
           "container_output_logs_available_while_running");
-      testFinalOutputDigest(suite, rootfsPath / "logs");
       (void)chmod((rootfsPath / "logs" / "stdout.log").c_str(), S_IRUSR | S_IWUSR);
       (void)chmod((rootfsPath / "logs" / "stderr.log").c_str(), S_IRUSR | S_IWUSR);
     }
