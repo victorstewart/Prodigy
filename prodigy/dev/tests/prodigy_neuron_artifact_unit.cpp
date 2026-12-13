@@ -1925,6 +1925,73 @@ static void testBtrfsImageInstall(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+// Every external storage command and the image receive pipeline are bounded:
+// a hung child is killed and reaped at its deadline. Stand-in zstd and btrfs
+// programs on PATH stall or trickle the stream.
+static void testBoundedStorageCommands(TestSuite& suite)
+{
+  auto elapsed = [](auto started) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+  };
+  {
+    std::vector<char *> argv = {(char *)"sleep", (char *)"30", nullptr};
+    String failure;
+    const auto started = std::chrono::steady_clock::now();
+    const bool ran = ContainerManager::runExternalCommand("bounded_sleep", "sleep", argv, nullptr, &failure, -1, 200);
+    const auto took = elapsed(started);
+    int status = 0;
+    const bool reaped = ::waitpid(-1, &status, WNOHANG) <= 0;
+    std::fprintf(stderr, "bounded command ran=%d took=%lldms failure=%s\n", ran, (long long)took, failure.c_str());
+    suite.expect(!ran && took >= 200 && took < 5'000 && reaped && failure.size(),
+                 "external_storage_command_is_killed_and_reaped_at_its_deadline");
+  }
+
+  char directory[] = "/tmp/prodigy-receive-bounds-XXXXXX";
+  if (!suite.require(::mkdtemp(directory) != nullptr, "receive_bounds_tempdir")) return;
+  const std::string bin = directory;
+  auto script = [&](const char *name, const char *body) {
+    const std::string path = bin + "/" + name;
+    std::ofstream(path) << "#!/bin/sh\n" << body << "\n";
+    return ::chmod(path.c_str(), 0700) == 0;
+  };
+  const char *savedPath = std::getenv("PATH");
+  const std::string originalPath = savedPath ? savedPath : "/usr/bin:/bin";
+  ::setenv("PATH", (bin + ":" + originalPath).c_str(), 1);
+  auto receive = [&](const char *zstd, int64_t idleMs, int64_t overallMs, String& failure, long long& took) {
+    const int payload = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int store = ::open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    String workspace;
+    workspace.assign(directory);
+    const bool ready = payload >= 0 && store >= 0 && script("zstd", zstd) && script("btrfs", "exec cat >/dev/null");
+    const auto started = std::chrono::steady_clock::now();
+    const bool received = ready &&
+        ContainerManager::receiveCappedImageStream(payload, workspace, 1 << 20, store, &failure, idleMs, overallMs);
+    took = elapsed(started);
+    if (payload >= 0) ::close(payload);
+    if (store >= 0) ::close(store);
+    return ready && !received;
+  };
+  {
+    String failure;
+    long long took = 0;
+    const bool refused = receive("exec sleep 30", 300, 60'000, failure, took);
+    std::fprintf(stderr, "receive idle refused=%d took=%lldms failure=%s\n", refused, took, failure.c_str());
+    suite.expect(refused && took >= 300 && took < 5'000 && failure.equal("image receive exceeded its time bound"_ctv),
+                 "image_receive_idle_timeout_kills_a_stalled_stream");
+  }
+  {
+    String failure;
+    long long took = 0;
+    const bool refused = receive("while :; do printf x; sleep 0.05; done", 5'000, 400, failure, took);
+    std::fprintf(stderr, "receive overall refused=%d took=%lldms failure=%s\n", refused, took, failure.c_str());
+    suite.expect(refused && took >= 400 && took < 5'000 && failure.equal("image receive exceeded its time bound"_ctv),
+                 "image_receive_overall_timeout_stops_a_trickling_stream");
+  }
+  ::setenv("PATH", originalPath.c_str(), 1);
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -1982,6 +2049,7 @@ int main()
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   TestSuite suite = {};
+  testBoundedStorageCommands(suite);
   {
     NeuronContainerBootstrap bootstrap = {};
     auto& plan = bootstrap.plan;

@@ -4900,7 +4900,7 @@ public:
 
   static bool debugCleanupRejectedOrphanedContainerArtifacts(const String& containersRootPath, String *failureReport = nullptr)
   {
-    return cleanupRejectedOrphanedContainerArtifactsAtPath(containersRootPath, failureReport);
+    return cleanupRejectedOrphanedContainerArtifactsAtPath(containersRootPath, retainedContainerArtifactNames(), failureReport);
   }
 
   static bool debugWriteContainerCreatePendingMarker(
@@ -5048,11 +5048,11 @@ public:
   }
 #endif
 
-private:
+public:
 
   static bool runExternalCommand(const char *label, const char *program, std::vector<char *>& argv,
                                  String *capturedStdout = nullptr, String *failureReport = nullptr,
-                                 int keepLock = -1)
+                                 int keepLock = -1, int64_t timeoutMs = externalCommandTimeoutMs)
   {
     ensureSigchldIsWaitable();
 
@@ -5127,7 +5127,7 @@ private:
 
     // Every external storage command is bounded. Past the deadline the
     // child is killed and reaped, and the caller sees a failure.
-    const int64_t deadlineMs = Time::now<TimeResolution::ms>() + externalCommandTimeoutMs;
+    const int64_t deadlineMs = Time::now<TimeResolution::ms>() + timeoutMs;
     bool timedOut = false;
     if (capturing)
     {
@@ -5208,6 +5208,8 @@ private:
 
     return false;
   }
+
+private:
 
   static bool createDirectoryTree(const String& path)
   {
@@ -6013,25 +6015,6 @@ private:
     }
 
     return entryName.equal("store"_ctv) || entryName.equal("storage"_ctv);
-  }
-
-  static bool isActiveContainerArtifactName(const String& entryName)
-  {
-    if (thisNeuron == nullptr)
-    {
-      return false;
-    }
-
-    for (const auto& [uuid, container] : thisNeuron->containers)
-    {
-      (void)uuid;
-      if (container != nullptr && container->name == entryName)
-      {
-        return true;
-      }
-    }
-
-    return false;
   }
 
   static String failedContainerArtifactRootPath(void)
@@ -6901,7 +6884,26 @@ private:
         failureReport);
   }
 
-  static bool cleanupRejectedOrphanedContainerArtifactsAtPath(const String& containersRootPath, String *failureReport = nullptr)
+  // Names of live containers and of held in-place members, captured on Ring
+  // for a janitor pass that runs on the artifact worker.
+  static bytell_hash_set<std::string> retainedContainerArtifactNames(void)
+  {
+    bytell_hash_set<std::string> names;
+    if (thisNeuron)
+      for (const auto& [uuid, container] : thisNeuron->containers)
+        if (container) names.insert(std::string(reinterpret_cast<const char *>(container->name.data()), container->name.size()));
+    for (const auto& [uuid, reason] : heldInPlaceRecoveries)
+    {
+      String name;
+      name.assignItoa(uuid);
+      names.insert(std::string(reinterpret_cast<const char *>(name.data()), name.size()));
+    }
+    return names;
+  }
+
+  static bool cleanupRejectedOrphanedContainerArtifactsAtPath(const String& containersRootPath,
+                                                              const bytell_hash_set<std::string>& retained,
+                                                              String *failureReport = nullptr)
   {
     int containersRootFD = Filesystem::openDirectoryAt(
         -1,
@@ -6933,14 +6935,16 @@ private:
     bool allCleaned = true;
     for (const String& entryName : entries)
     {
-      if (isJanitorExcludedContainerArtifactName(entryName) || isActiveContainerArtifactName(entryName))
+      // A live container's root, and a held member's roots, which stay
+      // untouched until authoritative recovery resolves them.
+      std::string_view name(reinterpret_cast<const char *>(entryName.data()), entryName.size());
+      if (isJanitorExcludedContainerArtifactName(entryName) || retained.contains(std::string(name)))
       {
         continue;
       }
 
       // Only authoritative recovery can classify an in-place pair, even
       // when the received root still has its dead creator's marker.
-      std::string_view name(reinterpret_cast<const char *>(entryName.data()), entryName.size());
       if (name.ends_with(".inplace") || name.ends_with(".inplace.journal")) continue;
 
       String artifactRootPath = {};
@@ -7122,6 +7126,8 @@ private:
              (flags & FS_NOCOW_FL)));
   }
 
+public:
+
   // st_blocks can include allocation beyond the grant and skip holes inside it.
   // Walk precisely the promised prefix. Unwritten fallocate extents are reserved,
   // and so are dirty pages Btrfs reports inside one (delayed, with the
@@ -7176,6 +7182,8 @@ private:
     }
     return true;
   }
+
+private:
 
   static bool verifyStorageBacking(int fd, uint64_t targetBytes, String *failureReport, bool anonymousReceive = false)
   {
@@ -10227,6 +10235,24 @@ public:
     return target <= owner->plan.config.storageMB || resizeContainerStorage(owner, target, failureReport, true);
   }
 
+  // The reservation may fallocate and fsync the grown grant, so it runs on
+  // the artifact worker against a copy of the owner's storage identity: Ring
+  // keeps the live Container, which a kill may retire meanwhile.
+  static ProdigyHostTask<bool> reserveReplacementStorageAsync(Container *owner, ContainerPlan successor, String *failure)
+  {
+    std::unique_ptr<Container> probe = std::make_unique<Container>();
+    probe->name = owner->name;
+    probe->plan = owner->plan;
+    probe->storageUsesLoopFilesystem = owner->storageUsesLoopFilesystem;
+    probe->storageLoopDevices = owner->storageLoopDevices;
+    probe->storageRootPath = owner->storageRootPath;
+    probe->storagePayloadPath = owner->storagePayloadPath;
+    Container *copy = probe.get();
+    const ContainerPlan *target = &successor;
+    co_return co_await runStorageStepOnWorker(
+        [copy, target](String *stepFailure) { return reserveReplacementStorage(copy, *target, stepFailure); }, failure);
+  }
+
   static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr,
                                      bool reserveOnly = false)
   {
@@ -12010,7 +12036,9 @@ public:
     artifactRootPath.assign(container->artifactRootPath);
     container->artifactRootPath.clear();
     container->rootfsPath.clear();
-    return deleteContainerArtifactTree(artifactRootPath, failureReport);
+    (void)failureReport;
+    retireContainerArtifactTree(artifactRootPath);
+    return true;
   }
 
   static void queueQuarantinedContainerNetworkRetry(void)
@@ -12244,7 +12272,8 @@ public:
   // byte and stops both children once the stream exceeds the grant, so an
   // image can never write more than its filesystemMB before it is limited.
   // Both children keep the store descriptor, and with it the receive lock.
-  static bool receiveCappedImageStream(int payload, const String& workspace, uint64_t cap, int store, String *failure)
+  static bool receiveCappedImageStream(int payload, const String& workspace, uint64_t cap, int store, String *failure,
+                                       int64_t idleMs = imageReceiveIdleTimeoutMs, int64_t overallMs = imageReceiveTimeoutMs)
   {
     auto fail = [&](const char *message) { return ProdigyStorageOwnership::fail(failure, message); };
     int decompressed[2] = {-1, -1}, received[2] = {-1, -1};
@@ -12291,7 +12320,7 @@ public:
     while (!problem && !(eof && pending == offset))
     {
       const int64_t now = Time::now<TimeResolution::ms>();
-      if (now - started > imageReceiveTimeoutMs || now - progressed > imageReceiveIdleTimeoutMs)
+      if (now - started > overallMs || now - progressed > idleMs)
       {
         problem = "image receive exceeded its time bound";
         break;
@@ -12647,6 +12676,102 @@ public:
     return true;
   }
 
+  // One filesystem step (fallocate/fsync of a grant, a subvolume delete, a
+  // directory scan) on the artifact worker; Ring resumes with its result and
+  // errno. External commands inside it are bounded by runExternalCommand.
+  static ProdigyHostTask<bool> runStorageStepOnWorker(std::function<bool(String *)> step, String *failure)
+  {
+    NeuronBase *neuron = thisNeuron;
+    ProdigyArtifactIO *io = neuron ? neuron->containerArtifactIO() : nullptr;
+    if (!io || !prodigyEnsureSigchldDefaultWaitable())
+    {
+      if (failure) failure->assign("container artifact worker unavailable"_ctv);
+      co_return false;
+    }
+    // The step is a zero-byte submission; only the job limit can refuse it.
+    while (io->admission(0) == ProdigyArtifactIO::Admission::jobCapacity)
+    {
+      const bool available = co_await ProdigyHostCompletion<bool>(
+          [io](auto resume) { io->whenJobSlotAvailable(std::move(resume)); });
+      if (!available)
+      {
+        if (failure) failure->assign("container artifact worker stopped"_ctv);
+        co_return false;
+      }
+    }
+    struct Result {
+      bool done = false;
+      int error = 0;
+      String failure;
+    };
+    auto result = std::make_shared<Result>();
+    const bool submitted = co_await ProdigyHostCompletion<bool>(
+        [io, step = std::move(step), result](auto complete) {
+          if (!io->submitFinal(0,
+              [step, result] {
+                result->done = step(&result->failure);
+                result->error = errno;
+              },
+              [complete] { complete(true); },
+              [result, complete](std::exception_ptr) {
+                result->failure.assign("container storage step failed"_ctv);
+                complete(true);
+              }))
+          {
+            result->failure.assign("container artifact worker admission rejected"_ctv);
+            complete(false);
+          }
+        });
+    if (failure) *failure = std::move(result->failure);
+    errno = result->error;
+    co_return submitted && result->done;
+  }
+
+  // Destroy and failed-create paths do not wait for the subvolume delete.
+  // The tree's name is a UUID no later launch reuses, so the worker owns its
+  // removal. Only when the worker is unavailable does Ring delete inline,
+  // bounded by externalCommandTimeoutMs.
+  static void retireContainerArtifactTree(String path)
+  {
+    NeuronBase *neuron = thisNeuron;
+    ProdigyArtifactIO *io = neuron ? neuron->containerArtifactIO() : nullptr;
+    auto failed = [path](std::exception_ptr) mutable {
+      basics_log("container artifact tree retirement failed path=%s\n", path.c_str());
+    };
+    if (io && io->admission(0) == ProdigyArtifactIO::Admission::jobCapacity)
+    {
+      // Wait for a slot; a stopped worker resumes with false.
+      io->whenJobSlotAvailable([path](bool available) mutable {
+        if (available) retireContainerArtifactTree(path);
+        else
+        {
+          String failure;
+          if (!deleteContainerArtifactTree(path, &failure))
+            basics_log("container artifact tree retirement failed path=%s reason=%s\n", path.c_str(), failure.c_str());
+        }
+      });
+      return;
+    }
+    if (io && prodigyEnsureSigchldDefaultWaitable() &&
+        io->submitFinal(0,
+            [path]() mutable {
+              String failure;
+              if (!deleteContainerArtifactTree(path, &failure))
+                basics_log("container artifact tree retirement failed path=%s reason=%s\n", path.c_str(), failure.c_str());
+            },
+            [] {}, failed)) return;
+    String failure;
+    if (!deleteContainerArtifactTree(path, &failure))
+      basics_log("container artifact tree retirement failed path=%s reason=%s\n", path.c_str(), failure.c_str());
+  }
+
+  static ProdigyHostTask<bool> deleteContainerArtifactTreeAsync(String path)
+  {
+    String ignored;
+    co_return co_await runStorageStepOnWorker(
+        [path](String *failure) { return deleteContainerArtifactTree(path, failure); }, &ignored);
+  }
+
   static ProdigyHostTask<bool> materializeContainerArtifactAsync(
       Container *container, String compressedContainerPath,
       uint64_t admissionGeneration, String *failure)
@@ -12784,7 +12909,11 @@ public:
     }
 
     String rejectedArtifactJanitorFailure = {};
-    if (cleanupRejectedOrphanedContainerArtifactsAtPath("/containers"_ctv, &rejectedArtifactJanitorFailure) == false && rejectedArtifactJanitorFailure.size() > 0)
+    if (co_await runStorageStepOnWorker(
+            [keep = retainedContainerArtifactNames()](String *janitorFailure) {
+              return cleanupRejectedOrphanedContainerArtifactsAtPath("/containers"_ctv, keep, janitorFailure);
+            },
+            &rejectedArtifactJanitorFailure) == false && rejectedArtifactJanitorFailure.size() > 0)
     {
       basics_log("createContainer rejected/orphaned artifact janitor encountered errors reason=%s\n",
                  rejectedArtifactJanitorFailure.c_str());
@@ -12824,8 +12953,13 @@ public:
 
     if (plan.config.storageMB > 0)
     {
+      // The full grant is fallocated and fsynced; that is disk-bound work.
       String storageFailure;
-      if (prepareGrantedContainerStorage(container, &storageFailure, retained != nullptr, retained) == false)
+      if (co_await runStorageStepOnWorker(
+              [container, retained](String *stepFailure) {
+                return prepareGrantedContainerStorage(container, stepFailure, retained != nullptr, retained);
+              },
+              &storageFailure) == false)
       {
         const int storageErrno = errno;
         if (failure)
@@ -15958,10 +16092,22 @@ public:
     return adopt();
   }
 
-  // Leftover staged roots whose container this Neuron no longer owns.
-  static void sweepOrphanContainerInPlaceStaging(void)
+  // What the worker observed of one orphan's roots. Ring decides from it.
+  struct InPlaceOrphanSample {
+    uint128_t uuid = 0;
+    bool roots = false;
+    uint64_t liveID = 0, stagedID = 0;
+    bool journalRead = false, journalMissing = false;
+    ContainerInPlaceArtifactJournal journal;
+    bool markerSelf = false, markerAbandoned = false;
+  };
+
+  // Filesystem half of the sweep, on the artifact worker: list /containers
+  // and read each orphan's root IDs, journal and creator marker. `owned` is
+  // Ring's snapshot of live, pending and held UUIDs.
+  static void sampleOrphanContainerInPlaceStaging(const bytell_hash_set<uint128_t>& owned,
+                                                  Vector<InPlaceOrphanSample>& samples)
   {
-    if (thisNeuron == nullptr) return;
     DIR *directory = opendir("/containers");
     if (directory == nullptr) return;
     Vector<uint128_t> orphans = {};
@@ -15978,47 +16124,85 @@ public:
         if (*cursor < '0' || *cursor > '9' || uuid > (~uint128_t(0) - uint128_t(*cursor - '0')) / 10) decimal = false;
         else uuid = uuid * 10 + uint128_t(*cursor - '0');
       }
-      if (decimal == false || uuid == 0) continue;
-      // A held member is quarantined, not orphaned.
-      if (thisNeuron->containers.contains(uuid) || thisNeuron->isPendingContainerLaunch(uuid) ||
-          heldInPlaceRecoveries.contains(uuid)) continue;
+      if (decimal == false || uuid == 0 || owned.contains(uuid)) continue;
       if (std::find(orphans.begin(), orphans.end(), uuid) == orphans.end()) orphans.push_back(uuid);
     }
     closedir(directory);
     for (uint128_t uuid : orphans)
     {
-      String livePath, stagingName, stagingPath;
+      InPlaceOrphanSample& sample = samples.emplace_back();
+      sample.uuid = uuid;
+      String livePath, stagingName, stagingPath, name;
       containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
-      if (containerInPlaceRetirementPending(uuid)) continue;
-      ProdigyBundleArtifactFD parent;
-      ContainerInPlaceArtifactJournal journal;
-      String name;
       name.assignItoa(uuid);
-      uint64_t liveID = 0, stagedID = 0;
+      ProdigyBundleArtifactFD parent;
       struct stat status = {};
-      if (openContainerInPlacePool(parent) && readContainerInPlaceRoot(parent, name, liveID) &&
-          readContainerInPlaceRoot(parent, stagingName, stagedID))
+      sample.roots = openContainerInPlacePool(parent) && readContainerInPlaceRoot(parent, name, sample.liveID) &&
+          readContainerInPlaceRoot(parent, stagingName, sample.stagedID);
+      if (!sample.roots) continue;
+      sample.journalRead = readContainerInPlaceJournal(parent, uuid, sample.journal);
+      if (sample.journalRead || !sample.stagedID) continue;
+      sample.journalMissing = ::fstatat(parent, prodigyContainerInPlaceJournalName(uuid).c_str(), &status, AT_SYMLINK_NOFOLLOW) &&
+          errno == ENOENT;
+      bool present = false;
+      pid_t pid = -1;
+      uint64_t start = 0, self = 0;
+      String original;
+      if (!readContainerCreatePendingMarker(stagingPath, present, pid, start, nullptr, &original) || !present ||
+          pid <= 0 || !start || original != ProdigyReceive::pendingCreatePayload(pid, start)) continue;
+      sample.markerSelf = pid == getpid() && ProdigyReceive::readProcessStartTime(pid, self) && self == start;
+      sample.markerAbandoned = !sample.markerSelf && !ProdigyReceive::isLivePendingCreateOwner(pid, start);
+    }
+  }
+
+  // Leftover staged roots whose container this Neuron no longer owns. The
+  // directory scan and reads run on the artifact worker; Ring rechecks
+  // ownership on return, then requests retirement or destroys a stage that
+  // never got its journal (both of which run on the worker).
+  static void sweepOrphanContainerInPlaceStaging(void)
+  {
+    if (thisNeuron == nullptr) return;
+    ProdigyArtifactIO *io = thisNeuron->containerArtifactIO();
+    if (!io) return;
+    // A held member is quarantined, not orphaned.
+    auto owned = std::make_shared<bytell_hash_set<uint128_t>>();
+    for (const auto& [uuid, container] : thisNeuron->containers) owned->insert(uuid);
+    for (const auto& [uuid, reason] : heldInPlaceRecoveries) owned->insert(uuid);
+    auto samples = std::make_shared<Vector<InPlaceOrphanSample>>();
+    auto apply = [samples] {
+      for (const InPlaceOrphanSample& sample : *samples)
       {
-        if (readContainerInPlaceJournal(parent, uuid, journal) && containerInPlaceRetirementMatches(uuid, journal))
+        const uint128_t uuid = sample.uuid;
+        if (!thisNeuron || thisNeuron->containers.contains(uuid) || thisNeuron->isPendingContainerLaunch(uuid) ||
+            heldInPlaceRecoveries.contains(uuid) || containerInPlaceRetirementPending(uuid)) continue;
+        if (sample.roots && sample.journalRead && containerInPlaceRetirementMatches(uuid, sample.journal))
         {
-          const uint64_t expected = liveID == journal.liveRoot ? journal.liveDeploymentID : journal.stagedDeploymentID;
-          if (prodigyResolveContainerInPlaceStaging(&journal, liveID, stagedID, expected, true) ==
+          const uint64_t expected = sample.liveID == sample.journal.liveRoot ? sample.journal.liveDeploymentID
+                                                                             : sample.journal.stagedDeploymentID;
+          if (prodigyResolveContainerInPlaceStaging(&sample.journal, sample.liveID, sample.stagedID, expected, true) ==
               ContainerInPlaceStagingResolution::retireStaging)
           {
-            requestContainerInPlaceRetirement(uuid, journal, expected);
+            requestContainerInPlaceRetirement(uuid, sample.journal, expected);
             continue;
           }
         }
-        else if (stagedID && ::fstatat(parent, prodigyContainerInPlaceJournalName(uuid).c_str(), &status, AT_SYMLINK_NOFOLLOW) &&
-                 errno == ENOENT && stagedCreatorAbandoned(stagingPath, uuid))
+        else if (sample.roots && !sample.journalRead && sample.stagedID && sample.journalMissing &&
+                 (sample.markerAbandoned || sample.markerSelf))
         {
-          destroyJournalLessInPlaceStage(uuid, stagedID);
+          // destroyJournalLessInPlaceStage rechecks the ID and the missing
+          // journal under the receive lock before it destroys anything.
+          destroyJournalLessInPlaceStage(uuid, sample.stagedID);
           continue;
         }
+        std::fprintf(stderr, "neuron in-place orphan staging retained uuid=%llu ownership or retirement unverified\n",
+                     (unsigned long long)uuid);
       }
-      std::fprintf(stderr, "neuron in-place orphan staging retained uuid=%llu ownership or retirement unverified\n",
-                   (unsigned long long)uuid);
-    }
+    };
+    if (io->submitFinal(0, [owned, samples] { sampleOrphanContainerInPlaceStaging(*owned, *samples); }, apply,
+                        [](std::exception_ptr) { std::fprintf(stderr, "neuron in-place orphan sweep failed\n"); }))
+      return;
+    // The job limit is full: sweep after the next slot frees.
+    io->whenJobSlotAvailable([](bool available) { if (available) sweepOrphanContainerInPlaceStaging(); });
   }
 
   // Image turns and callbacks belong to Ring. The worker gets journal values,
@@ -16450,7 +16634,7 @@ public:
             "the member was retired during artifact preparation"_ctv, &failure) == false)
     {
       String ignored = {};
-      if (staging->artifactRootPath == stagingPath) (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      if (staging->artifactRootPath == stagingPath) (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
       if (stillServing() == false) co_return;
       container->inPlaceUpdateInProgress = false;
       receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("container artifact preparation failed"_ctv));
@@ -16458,15 +16642,14 @@ public:
     }
     if (stillServing() == false)
     {
-      String ignored = {};
-      (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
       co_return;
     }
 
-    if (!reserveReplacementStorage(container, plan, &failure))
+    if (!co_await reserveReplacementStorageAsync(container, plan, &failure))
     {
-      String ignored = {};
-      (void)deleteContainerArtifactTree(stagingPath, &ignored);
+      (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
+      if (stillServing() == false) co_return;
       container->inPlaceUpdateInProgress = false;
       receipt(ContainerInPlaceUpdateResult::refused, failure);
       co_return;
@@ -17131,15 +17314,6 @@ public:
     containerSubvolumePath.append('/');
     containerSubvolumePath.append(container->name);
 
-    std::vector<char *> argv;
-    argv.push_back((char *)"btrfs");
-    argv.push_back((char *)"subvolume");
-    argv.push_back((char *)"delete");
-    argv.push_back((char *)containerSubvolumePath.c_str());
-    argv.push_back(nullptr);
-
-    String destroyOutput = {};
-    String destroyFailure = {};
     const bool retainStorageRootfs = retainsRootfsLocalStorageForHandoff(container, containersRoot);
     if (retainStorageRootfs)
     {
@@ -17154,15 +17328,7 @@ public:
       teardownContainerStorage(container);
       return;
     }
-    if (retainStorageRootfs == false &&
-        runExternalCommand("btrfs_container_subvolume_delete", "btrfs", argv, &destroyOutput, &destroyFailure) == false)
-    {
-      basics_log("destroyContainer subvolume delete failed uuid=%llu path=%s reason=%s output=%s\n",
-                 (unsigned long long)container->plan.uuid,
-                 containerSubvolumePath.c_str(),
-                 destroyFailure.c_str(),
-                 destroyOutput.c_str());
-    }
+    if (retainStorageRootfs == false) retireContainerArtifactTree(containerSubvolumePath);
 
     teardownContainerStorage(container);
   }
