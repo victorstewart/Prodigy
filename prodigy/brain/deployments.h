@@ -5731,9 +5731,69 @@ public:
       lastVerticalScalerEvaluationsMs.emplace_back(observedAtMs);
   }
 
+  // An uncovered stateful resize sends every member its grant in the same
+  // tick as the plan's fire-and-forget replication, so a promoted master may
+  // hold the older plan, and members may hold either grant. A stateful store
+  // only grows: the largest of the plan and the members' reported grants is
+  // the newest resize. Finish it forward: adopt it and send it only to the
+  // members that lack it, so no member applies it twice.
+  bool convergeRecoveredStatefulResize(int64_t observedAtMs)
+  {
+    if (!plan.isStateful || thisBrain == nullptr || thisBrain->statefulServingDecisionExists(plan.config.deploymentID()))
+      return false;
+    const bool sharedCPUs = applicationUsesSharedCPUs(plan.config);
+    uint32_t cores = plan.config.nLogicalCores, memoryMB = plan.config.memoryMB, storageMB = plan.config.storageMB;
+    bytell_hash_map<Machine *, uint32_t> containersPerMachine;
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      containersPerMachine[container->machine] += 1;
+      // Only a shared grant moves the core count in place; a dedicated core
+      // change is a topology upgrade, which the serving authority covers.
+      if (sharedCPUs) cores = std::max<uint32_t>(cores, container->runtime_nLogicalCores);
+      memoryMB = std::max(memoryMB, container->runtime_memoryMB);
+      if (container->runtime_storageMB > plan.config.filesystemMB)
+        storageMB = std::max(storageMB, container->runtime_storageMB - plan.config.filesystemMB);
+    }
+    ApplicationConfig target = plan.config;
+    applicationApplyCPUCoreTarget(target, cores);
+    target.memoryMB = memoryMB;
+    target.storageMB = storageMB;
+    if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, plan.config.nLogicalCores, target.nLogicalCores))
+      applicationApplyCPUCoreTarget(target, plan.config.nLogicalCores);
+
+    uint64_t lagging = 0;
+    verticalResizeUnobservedMembers.clear();
+    for (const ContainerView *container : containers)
+    {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      uint64_t missing = 0;
+      if (container->runtime_nLogicalCores != applicationSharedCPUCoreHint(target))
+        missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+      if (container->runtime_memoryMB != target.totalMemoryMB())
+        missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
+      if (container->runtime_storageMB != target.totalStorageMB())
+        missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
+      if (missing == 0) continue;
+      verticalResizeUnobservedMembers.insert(container->uuid);
+      lagging |= missing;
+    }
+    if (lagging == 0 && target.nLogicalCores == plan.config.nLogicalCores && target.memoryMB == plan.config.memoryMB &&
+        target.storageMB == plan.config.storageMB) return false;
+    verticalResizeUnobservedResources |= lagging;
+    autoscaleTrace("autoscale recovered resize deploymentID=%llu cores=%u->%u memMB=%u->%u storMB=%u->%u lagging=%u\n",
+               (unsigned long long)plan.config.deploymentID(), unsigned(plan.config.nLogicalCores), unsigned(target.nLogicalCores),
+               unsigned(plan.config.memoryMB), unsigned(target.memoryMB), unsigned(plan.config.storageMB),
+               unsigned(target.storageMB), unsigned(verticalResizeUnobservedMembers.size()));
+    // A changed plan recomputes the same lagging set; an unchanged one keeps it.
+    commitVerticalInPlace(target, containersPerMachine, observedAtMs);
+    return true;
+  }
+
   void confirmRecoveredScalerResources(int64_t observedAtMs)
   {
     if (plan.verticalScalers.empty()) return;
+    if (convergeRecoveredStatefulResize(observedAtMs)) return;
     for (const ContainerView *container : containers)
     {
       if (container != nullptr && container->machine != nullptr && container->state != ContainerState::destroyed)
@@ -8130,6 +8190,11 @@ private:
     for (ContainerView *container : containers)
     {
       if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      // A member that already holds the grant (a resize finished forward
+      // after failover) is not sent it again.
+      if (container->runtime_nLogicalCores == applicationSharedCPUCoreHint(nextConfig) &&
+          container->runtime_memoryMB == nextConfig.totalMemoryMB() &&
+          container->runtime_storageMB == nextConfig.totalStorageMB()) continue;
 
       container->runtime_nLogicalCores = uint16_t(nextConfig.nLogicalCores);
       container->runtime_memoryMB = nextConfig.totalMemoryMB();

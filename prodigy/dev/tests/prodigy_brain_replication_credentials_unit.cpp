@@ -36421,6 +36421,127 @@ static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& 
                "stateful_vertical_memory_resize_grows_every_member_in_place");
 }
 
+struct ProdigyDeploymentTargetTestAccess {
+  static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
+  static size_t unobservedResizeMembers(const ApplicationDeployment& deployment)
+  {
+    return deployment.verticalResizeUnobservedMembers.size();
+  }
+};
+
+// An uncovered stateful resize sends every member its grant in the same
+// tick as the plan's fire-and-forget replication. Either can be lost when
+// the master fails. The promoted master starts from the replicated plan and
+// the grants its Neurons report, and must finish the resize forward: adopt
+// it, send it once to each member that lacks it, and stop blocking growth
+// once those members confirm it.
+static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
+{
+  for (const bool planReplicated : {false, true})
+  {
+    const char *label = planReplicated ? "plan_replicated_sends_lost" : "plan_lost_one_send_lost";
+    String replicatedPlan = {};
+    uint32_t targetMemoryMB = 0;
+    {
+      // The old master resizes from real Neuron samples.
+      StatefulAutoscaleMetricsFixture old(62'104, true);
+      old.deployment.plan.verticalScalers.push_back(statefulMemoryResizeScaler());
+      ContainerSliceCgroupForTest cgroup;
+      if (!cgroup.valid()) { suite.expect(false, "promoted_resize_creates_slice_layout"); return; }
+      old.adoptSampledMember(cgroup.leafFD);
+      if (!planReplicated) BitseryEngine::serialize(replicatedPlan, old.deployment.plan);
+      (void)old.sampleTwoTicks(cgroup, 0, 0, 90ULL * 1024 * 1024);
+      old.dispatchAutoscale();
+      targetMemoryMB = old.deployment.plan.config.memoryMB;
+      if (planReplicated) BitseryEngine::serialize(replicatedPlan, old.deployment.plan);
+      suite.expect(targetMemoryMB == 100 + statefulMemoryResizeScaler().increment,
+                   "promoted_resize_old_master_commits_the_uncovered_resize");
+    }
+
+    StatefulAutoscaleMetricsFixture promoted(62'104, true);
+    DeploymentPlan plan = {};
+    suite.expect(BitseryEngine::deserializeSafe(replicatedPlan, plan), "promoted_resize_decodes_the_replicated_plan");
+    promoted.deployment.plan = plan;
+    promoted.brain.masterAuthorityEpoch = 5;
+    // What each Neuron's state upload reports: the grant its container holds.
+    // With the plan lost, members 0 and 1 got the resize and member 2's send
+    // was lost; with the plan replicated, every send was lost.
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Machine& machine = promoted.machines[index];
+      machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 63 + int(index);
+      machine.neuron.connected = true;
+      machine.neuron.ioGeneration = 7;
+      machine.neuron.artifactChunksEnabled = true;
+      machine.neuron.verifiedInstalledBundleSHA256.assign("00000000000000000000000000000000"
+                                                       "00000000000000000000000000000000"_ctv);
+      machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
+      machine.neuron.verifiedInstalledBundleAuthorityEpoch = promoted.brain.masterAuthorityEpoch;
+      machine.runtimeReady = true;
+      ContainerView& member = promoted.members[index];
+      member.runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(plan.config));
+      member.runtime_memoryMB = (!planReplicated && index < 2) ? targetMemoryMB : 100;
+      member.runtime_storageMB = plan.config.totalStorageMB();
+    }
+    const uint32_t lagging = planReplicated ? 3 : 1;
+    const int32_t availableBefore = promoted.machines[0].memoryMB_available;
+
+    promoted.brain.recoveringPersistedNeuronInventory = true;
+    String blocker = {};
+    const bool finalized = promoted.brain.finalizePersistedNeuronInventoryRecovery(&blocker);
+    if (!finalized) basics_log("%s: recovery blocked: %s\n", label, blocker.c_str());
+    suite.expect(finalized, "promoted_resize_recovery_finalizes");
+
+    // Each lagging member, and only it, is sent the grant once, asking for
+    // the applied observation.
+    uint32_t sends = 0, wrongSends = 0;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      forEachMessageInBuffer(promoted.machines[index].neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+        uint8_t *args = message->args;
+        uint128_t uuid = 0;
+        uint16_t cores = 0;
+        uint32_t memoryMB = 0, storageMB = 0, graceSeconds = 0;
+        bool downscale = true;
+        uint8_t observationVersion = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractArg<ArgumentNature::fixed>(args, cores);
+        Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+        Message::extractArg<ArgumentNature::fixed>(args, storageMB);
+        Message::extractArg<ArgumentNature::fixed>(args, downscale);
+        Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
+        if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, observationVersion);
+        const bool expected = uuid == promoted.members[index].uuid && memoryMB == targetMemoryMB && !downscale &&
+            (planReplicated || index == 2) && observationVersion == 1;
+        if (expected) ++sends; else ++wrongSends;
+      });
+    }
+    suite.expect(promoted.deployment.plan.config.memoryMB == targetMemoryMB,
+                 "promoted_resize_adopts_the_newest_grant");
+    suite.expect(sends == lagging && wrongSends == 0, "promoted_resize_sends_only_the_lagging_members_once");
+    suite.expect(promoted.machines[0].memoryMB_available ==
+                     availableBefore - (planReplicated ? 0 : int32_t(targetMemoryMB - 100)),
+                 "promoted_resize_charges_the_adopted_grant_once");
+    suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == lagging,
+                 "promoted_resize_waits_for_the_lagging_members");
+
+    // Each lagging Neuron reports the applied grant; growth is unblocked.
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      if (!planReplicated && index < 2) continue;
+      String frame = {};
+      Message *reply = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources, uint8_t(1),
+          promoted.members[index].uuid, uint16_t(applicationSharedCPUCoreHint(plan.config)), targetMemoryMB,
+          plan.config.storageMB, uint8_t(1));
+      promoted.brain.neuronHandler(&promoted.machines[index].neuron, reply);
+    }
+    suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == 0,
+                 "promoted_resize_observations_unblock_growth");
+  }
+}
+
 // A sharded store whose CPU-driven memory rule has reached the largest
 // machine. Sampled CPU load must add a whole shard group. The member runs its
 // work in an isolated child, which only the slice accounts for.
@@ -36471,9 +36592,6 @@ static uint32_t countQueuedNeuronFrames(NeuronView& neuron, NeuronTopic topic)
   return count;
 }
 
-struct ProdigyDeploymentTargetTestAccess {
-  static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
-};
 
 // Item I: the ingress queue-wait composite drives a stateless deployment end
 // to end through the Brain. Neuron containerStatistics frames feed the
@@ -50409,6 +50527,7 @@ int main(void)
     testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
+    testPromotedMasterFinishesUncoveredStatefulResize(suite);
     testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
     testStatelessAutoscaleProviderFailureResumesTicket(suite);
@@ -51774,6 +51893,7 @@ int main(void)
   testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAuthority(suite);
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
+  testPromotedMasterFinishesUncoveredStatefulResize(suite);
   testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
   testStatelessAutoscaleProviderFailureResumesTicket(suite);
