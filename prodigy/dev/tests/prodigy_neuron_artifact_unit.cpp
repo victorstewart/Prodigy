@@ -1767,7 +1767,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
 
   // The quota is enforced: the image cannot write past its grant.
   {
-    String fill = "/containers/6094849/rootfs/fill"_ctv;
+    String fill;
+    fill.assign("/containers/6094849/rootfs/fill"_ctv);
     const int fd = ::open(fill.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     std::vector<char> chunk(1 << 20, 'x');
     int error = 0;
@@ -1795,7 +1796,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
     ProdigyReceive::Intent intent;
     failure.clear();
     bool begun = store >= 0 && !::flock(store, LOCK_EX | LOCK_NB) && ProdigyReceive::begin(store, intent, &failure);
-    String workspace = "/containers/store/"_ctv;
+    String workspace;
+    workspace.assign("/containers/store/"_ctv);
     workspace.append(String(intent.name().c_str()));
     workspace.append("/workspace"_ctv);
     ProdigyBundleArtifactFD work;
@@ -1823,7 +1825,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
         std::fprintf(stderr, "btrfs-install child begin failed: %s errno=%d\n", reason.c_str(), errno);
         _exit(4);
       }
-      String workspace = "/containers/store/"_ctv;
+      String workspace;
+      workspace.assign("/containers/store/"_ctv);
       workspace.append(String(intent.name().c_str()));
       workspace.append("/workspace"_ctv);
       const int work = ::open(workspace.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
