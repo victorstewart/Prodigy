@@ -2,6 +2,7 @@
 #include <ebpf/kernel/containersubnet.h>
 
 #include <switchboard/kernel/egress.routing.h>
+#include <switchboard/kernel/packet.too.big.h>
 #include <switchboard/kernel/portal.routing.h>
 
 enum {
@@ -205,9 +206,20 @@ __attribute__((__always_inline__)) static inline int host_egress_route_wormhole(
   // A TSO super-packet is budgeted per wire segment, as relayed public ingress is.
   __u32 largestInnerPacket = 0;
   if (route == NULL || skb->len <= sizeof(struct ethhdr) || skb->len - sizeof(struct ethhdr) > 0xffffu ||
-      switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false ||
-      largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU ||
-      switchboardEncapWormholeSKB(skb, (__u16)(skb->len - sizeof(struct ethhdr)), isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP,
+      switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false)
+  {
+    return TC_ACT_SHOT;
+  }
+  // The sending stack sized this packet for a route that knows nothing of the
+  // wormhole envelope: the device MTU for a local socket, or the inbound
+  // link's for a packet this machine forwards. Tell the sender the path MTU,
+  // as a router on the path would; this machine's stack delivers the reply to
+  // the local socket or forwards it back toward a remote sender.
+  if (largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
+  {
+    return switchboardRefuseOversizedSKB(skb, isIPv6, WORMHOLE_PUBLIC_INGRESS_L3_MTU, SWITCHBOARD_TOO_BIG_TO_LOCAL_STACK);
+  }
+  if (switchboardEncapWormholeSKB(skb, (__u16)(skb->len - sizeof(struct ethhdr)), isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP,
                                   route, &containerID) == false)
   {
     return TC_ACT_SHOT;

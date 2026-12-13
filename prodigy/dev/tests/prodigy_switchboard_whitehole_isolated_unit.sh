@@ -142,6 +142,13 @@ then
    ip -6 addr add 2602:fac0:0:12ab:34cd::b/128 dev pwhhst1 nodad
    ip -6 route add 2602:fac0:0:12ab:34cd::3/128 dev pwhhst1 mtu 1448
    ip -6 neigh replace 2602:fac0:0:12ab:34cd::3 lladdr "$(ip -br link show pwhhst0 | awk '{print $3}')" dev pwhhst1 nud permanent
+   # ::4's route ends with no MTU, as a machine's routes to routable addresses
+   # have in production: its socket then sizes segments for the 1500-byte
+   # device and must learn the wormhole budget from host egress's Packet Too
+   # Big. It starts at the IPv6 minimum only so the unit's repaired socket can
+   # resynchronise its MSS when the unit lifts it.
+   ip -6 route add 2602:fac0:0:12ab:34cd::4/128 dev pwhhst1 mtu 1280
+   ip -6 neigh replace 2602:fac0:0:12ab:34cd::4 lladdr "$(ip -br link show pwhhst0 | awk '{print $3}')" dev pwhhst1 nud permanent
 else
    echo "SKIP: owner relay and host-stack GRO coverage needs ethtool"
 fi
