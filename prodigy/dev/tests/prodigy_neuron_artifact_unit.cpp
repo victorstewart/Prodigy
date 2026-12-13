@@ -1859,16 +1859,24 @@ static void testBtrfsImageInstall(TestSuite& suite)
     Container staged = {};
     seedImageContainer(staged, member, stagingName.c_str(), version, grantMB);
     failure.clear();
-    return ContainerManager::materializeContainerArtifact(&staged, imagePath, &failure);
+    const bool published = ContainerManager::materializeContainerArtifact(&staged, imagePath, &failure);
+    // A refused stage names its own cause instead of only failing the step.
+    if (!published) std::fprintf(stderr, "btrfs-inplace stage version=%u failure: %s\n", unsigned(version), failure.c_str());
+    return published;
   };
   auto runWorker = [&](const std::function<bool()>& done) {
     ring.timedOut = false;
     runRingUntil(ring, done);
-    return !ring.timedOut && done();
+    const bool finished = !ring.timedOut && done();
+    if (!finished) std::fprintf(stderr, "btrfs-inplace worker timedOut=%d retirements=%zu\n", int(ring.timedOut),
+                                size_t(ContainerManager::inPlaceRetirements.size()));
+    return finished;
   };
   auto adopted = [&](uint64_t expected, String& reason) {
-    return ContainerManager::resolveContainerInPlaceStaging(member, expected, false, [](int) { return false; }, reason) ==
-           ContainerManager::InPlaceRecovery::adopt;
+    const bool adopt = ContainerManager::resolveContainerInPlaceStaging(member, expected, false, [](int) { return false; }, reason) ==
+                       ContainerManager::InPlaceRecovery::adopt;
+    if (!adopt) std::fprintf(stderr, "btrfs-inplace recovery not adopted (expected only for the held pair): %s\n", reason.c_str());
+    return adopt;
   };
   ApplicationConfig v1 = {}, v2 = {};
   v1.applicationID = v2.applicationID = 62'990;
