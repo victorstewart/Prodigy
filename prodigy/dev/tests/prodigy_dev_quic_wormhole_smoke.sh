@@ -640,6 +640,7 @@ FROM scratch for ${target_arch}
 COPY {bin} ./$(basename "${QUIC_PROBE_BIN}") /root/quic_wormhole_probe_container
 COPY {config} ./client.target /root/client.target
 SURVIVE /root/quic_wormhole_probe_container
+SURVIVE /root/client.target
 EOF
    prodigy_dev_write_common_prodigy_assets "${client_project_dir}/QuicWormholeClient.DiscombobuFile"
    printf 'EXECUTE ["/root/quic_wormhole_probe_container"]\n' >>"${client_project_dir}/QuicWormholeClient.DiscombobuFile"
