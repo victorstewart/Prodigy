@@ -9781,6 +9781,42 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
   }
 
   {
+    // Deployment state is not replicated, so a running deployment whose
+    // every member was restarting at the failover looks exactly like an
+    // interrupted rollout to the new master.  The choice is explicit: it is
+    // judged like one.  A member that misses msTilHealthy is held for one
+    // grace; still not healthy at its end, it is killed and the deployment
+    // fails naming it.  Nothing is relaunched in its place.
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, false, 1, 19'705'260);
+    if (h.machineReady)
+    {
+      ContainerView *member = h.member(0);
+      const uint128_t uuid = member ? member->uuid : 0;
+      if (member) h.deployment.containerIsHealthy(member);
+      h.deployment.state = DeploymentState::running;
+      if (member) member->state = ContainerState::crashedRestarting;
+      if (h.deployment.nHealthyBase > 0) h.deployment.nHealthyBase -= 1;
+      promote(h);
+      h.deployment.recoverAfterReboot();
+      const bool awaited = h.deployment.promotionAwaitedLaunches.contains(uuid);
+      if (member) h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+      const bool held = h.member(0) == member && h.deployment.lateLaunchHealthGrace(uuid) != nullptr &&
+          h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0 &&
+          countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == 0;
+      if (auto *grace = h.deployment.lateLaunchHealthGrace(uuid)) grace->dueAtMs = 0;
+      h.deployment.lateLaunchHealthDeadlineExpired();
+      String named = {};
+      named.assignItoh(uuid);
+      suite.expect(awaited && held && h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
+                       routineStatefulTextContains(h.brain.lastFailureMessage, named.c_str()) && h.member(0) == nullptr &&
+                       countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == 1 &&
+                       h.deployment.containers.empty() && h.deployment.toSchedule.empty(),
+                   "late_health_takeover_running_deployment_with_no_healthy_member_is_judged_like_a_rollout");
+    }
+  }
+
+  {
     // A Neuron's in-place recovery hold is no verdict on launch health: a
     // launch awaited since the takeover is not failed by it.
     ScopedFreshRing ring;
@@ -9946,6 +9982,57 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
     h.rack.machines.erase(&spare);
     h.brain.machines.erase(&spare);
   }
+}
+
+static void testLateHealthDeadSurplusRetirement(TestSuite& suite)
+{
+  // A dead member the deployment no longer needs (target already met by
+  // the survivors) is retired, not replaced: its Neuron is told to kill it
+  // before its view is dropped.
+  ScopedFreshRing ring;
+  LateHealthHarness h(suite, false, 3, 19'705'900);
+  ScopedSocketPair spareSocket = {};
+  Machine spare {};
+  const bool spareReady = h.machineReady && spareSocket.create(suite, "retire_dead_surplus_spare_socket") &&
+      seedSchedulableMachine(h.brain, h.rack, spare, uint128_t(19'705'999), 0x0a000599, "late-health-survivor"_ctv, spareSocket);
+  suite.expect(spareReady, "retire_dead_surplus_fixture_ready");
+  if (spareReady)
+  {
+    for (uint32_t index = 0; index < 3; ++index)
+      if (ContainerView *member = h.member(index)) h.deployment.containerIsHealthy(member);
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *member = h.member(index);
+      if (member == nullptr) continue;
+      h.host.removeContainerIndexEntry(member->deploymentID, member);
+      member->machine = &spare;
+      spare.upsertContainerIndexEntry(member->deploymentID, member);
+      h.deployment.countPerMachine[&h.host] -= 1;
+      h.deployment.countPerMachine[&spare] += 1;
+    }
+    h.deployment.state = DeploymentState::running;
+    h.deployment.plan.stateless.nBase = 2;
+    h.deployment.nTargetBase = 2;
+    const uint128_t deadUUID = h.member(2) ? h.member(2)->uuid : 0;
+    const uint32_t killsBefore = countQueuedNeuronTopic(h.host, NeuronTopic::killContainer);
+    h.host.state = MachineState::hardwareFailure;
+    h.deployment.drainMachine(&h.host, true);
+    suite.expect(deadUUID != 0 && h.member(2) == nullptr && !h.brain.containers.contains(deadUUID) &&
+                     h.deployment.containers.size() == 2 && h.deployment.toSchedule.empty() &&
+                     h.member(0) != nullptr && h.member(1) != nullptr &&
+                     countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == killsBefore + 1,
+                 "retire_dead_surplus_kills_the_unneeded_member_before_dropping_its_view");
+    h.host.state = MachineState::healthy;
+    for (uint32_t index = 0; index < 2; ++index)
+      if (ContainerView *member = h.member(index))
+      {
+        spare.removeContainerIndexEntry(member->deploymentID, member);
+        member->machine = &h.host;
+        h.host.upsertContainerIndexEntry(member->deploymentID, member);
+      }
+  }
+  h.rack.machines.erase(&spare);
+  h.brain.machines.erase(&spare);
 }
 
 // An updated member that dies before it is healthy halts the rollout with
@@ -14172,6 +14259,7 @@ int main(void)
   {
     testLateHealthGraceSurvivesPromotion(suite);
     testLateHealthRecoveryGaps(suite);
+    testLateHealthDeadSurplusRetirement(suite);
     dprintf(STDOUT_FILENO, "late_health_promotion passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -14192,6 +14280,7 @@ int main(void)
     testLateHealthAfterDeadline(suite);
     testLateHealthGraceSurvivesPromotion(suite);
     testLateHealthRecoveryGaps(suite);
+    testLateHealthDeadSurplusRetirement(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -26057,6 +26146,7 @@ int main(void)
   testLateHealthAfterDeadline(suite);
   testLateHealthGraceSurvivesPromotion(suite);
   testLateHealthRecoveryGaps(suite);
+  testLateHealthDeadSurplusRetirement(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);
