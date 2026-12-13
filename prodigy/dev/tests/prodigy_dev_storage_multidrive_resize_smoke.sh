@@ -16,15 +16,7 @@ is_handoff=0
 [[ "${storage_devices}" == 0 || "${storage_devices}" == 2 ]] || { echo "error: expected zero or two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != resize || "${storage_devices}" == 2 ]] || { echo "error: resize requires two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != mount-only || "${storage_devices}" == 2 ]] || { echo "error: positive storage requires backing devices" >&2; exit 2; }
-managed_pool="${PRODIGY_DEV_STORAGE_MANAGED_POOL:-0}"
-if [[ "$managed_pool" != 0 ]]
-then
-   [[ "$managed_pool" == 1 && "$storage_devices" == 2 && ( "$test_mode" == mount-only || "$test_mode" == refuse-backing ) &&
-      "${PRODIGY_DEV_TEST_BOUNDARY:-}" == wizard-kvm-guest ]] || {
-      echo "error: managed pool requires an isolated two-drive storage smoke" >&2
-      exit 2
-   }
-fi
+managed_pool=0
 storage_device_mb=1024
 if [[ "${test_mode}" == refuse-backing ]]
 then
