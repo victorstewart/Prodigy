@@ -123,6 +123,11 @@ bool readClientTarget(ClientTarget& target)
   FILE *file = std::fopen("/root/client.target", "r");
   if (file == nullptr)
   {
+    if (errno != ENOENT)
+    {
+      std::fprintf(stdout, "client.fail target-unreadable errno=%d\n", errno);
+      std::fflush(stdout);
+    }
     return false;
   }
   char address[INET6_ADDRSTRLEN] = {};
@@ -133,6 +138,9 @@ bool readClientTarget(ClientTarget& target)
   if (parsed == false || std::strlen(cidHex) != 32 || udpPort == 0 || udpPort > 65535 || tcpPort == 0 || tcpPort > 65535 ||
       burstBytes == 0 || rounds == 0)
   {
+    std::fprintf(stdout, "client.fail target-unparsable address=%s cid=%s udp=%u tcp=%u bytes=%u rounds=%u\n", address, cidHex,
+                 udpPort, tcpPort, burstBytes, rounds);
+    std::fflush(stdout);
     return false;
   }
   for (size_t index = 0; index < 16; ++index)
