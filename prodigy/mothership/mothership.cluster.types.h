@@ -704,41 +704,7 @@ static inline bool mothershipDeltaClusterMachineBudget(
     uint32_t *finalBudget = nullptr,
     String *failure = nullptr)
 {
-  if (finalBudget)
-  {
-    *finalBudget = 0;
-  }
-  if (failure)
-  {
-    failure->clear();
-  }
-
-  MothershipProdigyClusterMachineSchema *existing = mothershipFindClusterMachineSchema(machineSchemas, schema);
-  if (existing == nullptr)
-  {
-    if (failure)
-    {
-      failure->snprintf<"machine schema '{}' not found"_ctv>(schema);
-    }
-    return false;
-  }
-
-  int64_t nextBudget = int64_t(existing->budget) + delta;
-  if (nextBudget < 0)
-  {
-    nextBudget = 0;
-  }
-  else if (nextBudget > INT32_MAX)
-  {
-    nextBudget = INT32_MAX;
-  }
-
-  existing->budget = uint32_t(nextBudget);
-  if (finalBudget)
-  {
-    *finalBudget = existing->budget;
-  }
-  return true;
+  return prodigyDeltaManagedMachineBudget(machineSchemas, schema, delta, finalBudget, failure);
 }
 
 static inline bool mothershipDeleteClusterMachineSchema(

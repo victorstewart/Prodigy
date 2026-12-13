@@ -3226,17 +3226,9 @@ static inline bool prodigyDeltaManagedMachineBudget(
     return false;
   }
 
-  int64_t nextBudget = int64_t(existing->budget) + delta;
-  if (nextBudget < 0)
-  {
-    nextBudget = 0;
-  }
-  else if (nextBudget > INT32_MAX)
-  {
-    nextBudget = INT32_MAX;
-  }
-
-  existing->budget = uint32_t(nextBudget);
+  // Bound the delta before adding it so even INT64_MAX cannot overflow.
+  const int64_t current = existing->budget;
+  existing->budget = uint32_t(current + std::clamp(delta, -current, INT32_MAX - current));
   if (finalBudget)
   {
     *finalBudget = existing->budget;
