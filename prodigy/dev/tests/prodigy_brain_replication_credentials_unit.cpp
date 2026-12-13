@@ -1182,6 +1182,11 @@ public:
   bool failAfterProvisioning = false;
   CoroutineStack *suspendedSpinStack = nullptr;
   bool provisioningSettled = true;
+  uint32_t purchasePreparations = 0;
+  uint32_t purchasePermits = 0;
+  uint32_t purchaseRefusals = 0;
+  bool explicitPurchaseFailure = false;
+  std::function<void()> beforePurchasePermit;
   Vector<uint64_t> provisioningOperationIDs;
   Vector<uint32_t> provisioningInstructionIndices;
   Vector<uint32_t> spinCounts;
@@ -1202,6 +1207,39 @@ public:
 
     spinCalls += 1;
     spinCounts.push_back(count);
+    if (call.purchaseBound())
+    {
+      // Entering a provider coroutine is not an outbound purchase.
+      ++purchasePreparations;
+      std::vector<ProdigyPurchaseAttempt> attempts(1);
+      auto& row = attempts.front();
+      row.provider = "aws"_ctv;
+      row.scope = "test/us-east-1"_ctv;
+      row.count = count;
+      char identity[65] = {};
+      std::snprintf(identity, sizeof(identity), "%048llx%08x%08x",
+                    (unsigned long long)call.operationID, unsigned(call.instructionIndex), unsigned(count));
+      row.requestIdentity.assign(identity, 64);
+      if (!co_await call.preparePurchase(attempts))
+      {
+        ++purchaseRefusals;
+        error.assign("injected purchase preparation refused"_ctv);
+        co_return;
+      }
+      if (beforePurchasePermit) beforePurchasePermit();
+      if (!call.takePurchasePermit(0))
+      {
+        ++purchaseRefusals;
+        error.assign("injected purchase permit refused"_ctv);
+        co_return;
+      }
+      ++purchasePermits;
+      if (explicitPurchaseFailure)
+      {
+        error.assign("injected purchase failure"_ctv);
+        co_return;
+      }
+    }
     if (fail || suspendSpinForResult)
     {
       suspendedSpinStack = coro;
@@ -6435,7 +6473,10 @@ static void testScaleOutRequiresWholeMembers(TestSuite& suite)
   suite.expect(!choose(), "scale_out_rejects_wrapped_storage");
 }
 
-enum class ManagedReceiptCut { immediate, backpressure, failed, superseded, lostAuthority, replacedDelegate };
+enum class ManagedReceiptCut {
+  immediate, backpressure, failed, superseded, lostAuthority, replacedDelegate,
+  attemptAck, attemptFailed, staleEpoch, canceled, changedDemand, explicitFailure
+};
 
 static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
 {
@@ -6443,9 +6484,18 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
   public:
     RuntimePersistenceCompletion deferred;
     bool holdNext = false;
+    bool holdAttempt = false;
 
     void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
     {
+      const auto& intents = masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents;
+      if (holdAttempt && intents.size() == 1 && !intents.front().purchaseAttempts.empty())
+      {
+        holdAttempt = false;
+        persistLocalRuntimeState();
+        deferred = std::move(completion);
+        return;
+      }
       if (!holdNext)
       {
         ResumableAddMachinesBrain::persistLocalRuntimeStateWithResultAsync(std::move(completion));
@@ -6526,10 +6576,63 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     brain.mesh = nullptr;
   };
   schema.budget = 6;
-  brain.holdNext = cut != ManagedReceiptCut::immediate;
+  const bool attemptCut = cut >= ManagedReceiptCut::attemptAck;
+  brain.holdNext = !attemptCut && cut != ManagedReceiptCut::immediate;
+  brain.holdAttempt = attemptCut;
+  provider.explicitPurchaseFailure = cut == ManagedReceiptCut::explicitFailure;
+  bool reachedPermit = false;
+  provider.beforePurchasePermit = [&] {
+    reachedPermit = true;
+    suite.expect(brain.masterAuthorityEpoch && brain.masterAuthorityRuntimeStateDurable &&
+                     brain.durableMasterAuthorityRuntimeStateGeneration == state.generation &&
+                     brain.masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true),
+                 "managed_attempt_current_durable_generation_before_permit");
+    if (cut == ManagedReceiptCut::staleEpoch) brain.advanceMasterAuthorityEpoch();
+    if (cut == ManagedReceiptCut::canceled) deployment.operatorCancellationOwnsTransition = true;
+    if (cut == ManagedReceiptCut::changedDemand) --deployment.nTargetBase;
+  };
   const auto originalID = state.nextPendingAddMachinesOperationID;
   request();
-  if (cut != ManagedReceiptCut::immediate)
+  if (attemptCut)
+  {
+    using Result = BrainBase::RuntimePersistenceResult;
+    brain.flushProvisioningAcknowledgements();
+    const auto& written = brain.lastPersistedMasterAuthorityState;
+    suite.expect(provider.spinCalls == 1 && provider.purchasePreparations == 1 && !reachedPermit &&
+                     !provider.purchasePermits && !provider.purchaseRefusals && brain.deferred &&
+                     !brain.masterAuthorityRuntimeStateDurable && written == state &&
+                     written.pendingAddMachinesOperations.size() == 1 &&
+                     written.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                     written.pendingAddMachinesProvisioningIntents.front().operationID == originalID &&
+                     prodigyPurchaseAttemptsValid(written.pendingAddMachinesOperations.front(),
+                                                   written.pendingAddMachinesProvisioningIntents.front()),
+                 "managed_attempt_waits_for_own_durable_receipt");
+    // A missing member of the current Brain set must block even a local ACK.
+    if (cut == ManagedReceiptCut::attemptAck) brain.nBrains = 2;
+    auto complete = std::move(brain.deferred);
+    if (complete) complete(cut == ManagedReceiptCut::attemptFailed ? Result::failed : Result::durable);
+    if (cut == ManagedReceiptCut::attemptAck)
+    {
+      brain.flushProvisioningAcknowledgements();
+      suite.expect(!reachedPermit && !provider.purchasePermits && !provider.purchaseRefusals &&
+                       brain.purchaseWaiters.contains(originalID),
+                   "managed_attempt_missing_current_peer_blocks_spend");
+      brain.nBrains = 1;
+      brain.flushProvisioningAcknowledgements();
+    }
+    if (cut != ManagedReceiptCut::attemptAck && cut != ManagedReceiptCut::explicitFailure)
+    {
+      auto *intent = brain.findPendingAddMachinesProvisioningIntent(originalID);
+      suite.expect(reachedPermit == (cut != ManagedReceiptCut::attemptFailed) &&
+                       provider.purchaseRefusals == 1 && !provider.purchasePermits &&
+                       !provider.destroyCalls && brain.bootstrappedMachines.empty() &&
+                       intent && intent->purchaseAttempts.size() == 1 && !intent->nextInstructionIndex,
+                   "managed_attempt_failed_or_stale_receipt_preserves_unspent_reservation");
+      cleanup();
+      return;
+    }
+  }
+  else if (cut != ManagedReceiptCut::immediate)
   {
     using Result = BrainBase::RuntimePersistenceResult;
     brain.flushProvisioningAcknowledgements();
@@ -6629,20 +6732,28 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
                        provider.provisioningOperationIDs.front() &&
                    !deployment.machineCapacityDemand(ApplicationLifetime::base),
                "managed_demand_single_funded_operation_unsettled");
+  suite.expect(reachedPermit && provider.purchasePreparations == 1 && provider.purchasePermits == 1 &&
+                   !provider.purchaseRefusals && state.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                   state.pendingAddMachinesProvisioningIntents.front().purchaseAttempts.size() == 1 &&
+                   state.pendingAddMachinesProvisioningIntents.front().purchaseAttempts.front().count == 3,
+               "managed_attempt_one_authorized_batch_for_three_machines");
   // A failed provider call is not an invitation to spend the reservation again.
   // Neither a stale wakeup nor a recovered master may advance that instruction.
   const auto failed = state;
   auto held = [&](ResumableAddMachinesBrain& owner) {
     const auto& current = owner.masterAuthorityRuntimeState;
     uint64_t used = 0, brains = 0;
-    return !provider.accountReads && provider.spinCalls == 1 && provider.provisioningOperationIDs.size() == 1 &&
+    return provider.purchasePreparations == 1 && provider.purchasePermits == 1 && !provider.purchaseRefusals &&
+        !provider.accountReads && provider.spinCalls == 1 && provider.provisioningOperationIDs.size() == 1 &&
         provider.provisioningOperationIDs.front() == originalID && provider.provisioningInstructionIndices.size() == 1 &&
         provider.provisioningInstructionIndices.front() == 0 && current == failed &&
         current.pendingAddMachinesOperations.size() == 1 &&
         current.pendingAddMachinesOperations.front().operationID == originalID &&
         current.pendingAddMachinesOperations.front().resumeAttempts == 1 &&
-        current.pendingAddMachinesOperations.front().lastFailure.equals(
-            "unconfirmed or stale addMachines provisioning result"_ctv) &&
+        (cut == ManagedReceiptCut::explicitFailure
+             ? current.pendingAddMachinesOperations.front().lastFailure.equals("injected purchase failure"_ctv)
+             : current.pendingAddMachinesOperations.front().lastFailure.equals(
+                   "unconfirmed or stale addMachines provisioning result"_ctv)) &&
         current.pendingAddMachinesProvisioningIntents.size() == 1 &&
         current.pendingAddMachinesProvisioningIntents.front().nextInstructionIndex == 0 &&
         current.machineSchemas.size() == 1 &&
@@ -6691,7 +6802,9 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
 static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
 {
   for (auto cut : {ManagedReceiptCut::immediate, ManagedReceiptCut::backpressure, ManagedReceiptCut::failed,
-                   ManagedReceiptCut::superseded, ManagedReceiptCut::lostAuthority, ManagedReceiptCut::replacedDelegate})
+                   ManagedReceiptCut::superseded, ManagedReceiptCut::lostAuthority, ManagedReceiptCut::replacedDelegate,
+                   ManagedReceiptCut::attemptAck, ManagedReceiptCut::attemptFailed, ManagedReceiptCut::staleEpoch,
+                   ManagedReceiptCut::canceled, ManagedReceiptCut::changedDemand, ManagedReceiptCut::explicitFailure})
     runManagedMachineDemand(suite, cut);
 }
 
@@ -6797,6 +6910,187 @@ struct ProvisioningTicketFixture {
     thisBrain = priorBrain;
   }
 };
+
+// Restore a paid instruction, never a first-dispatch wake. Inventory can
+// refine the hold reason, but cannot authorize another purchase or adoption.
+static void testRecoveredPurchaseEvidence(TestSuite& suite)
+{
+  using Result = Brain::PurchaseObservation;
+  using Row = BrainIaaS::AccountAllocation;
+  auto check = [&](bool aws, bool accepted) {
+    String bytes;
+    ProvisioningTicketFixture fixture(62'009);
+    fixture.approveShape();
+    auto& brain = fixture.brain;
+    auto& provider = fixture.provider;
+    auto& environment = brain.brainConfig.runtimeEnvironment;
+    environment.kind = aws ? ProdigyEnvironmentKind::aws : ProdigyEnvironmentKind::vultr;
+    brain.brainConfig.clusterUUID = 0x9902;
+    auto& state = brain.masterAuthorityRuntimeState;
+    const auto schema = state.machineSchemas.front();
+    state.nextPendingAddMachinesOperationID = 18;
+    auto& op = state.pendingAddMachinesOperations.emplace_back();
+    op.operationID = 17;
+    op.request.clusterUUID = brain.brainConfig.clusterUUID;
+    op.request.architecture = brain.brainConfig.architecture;
+    op.plannedTopology = brain.authoritativeTopology;
+    auto& intent = state.pendingAddMachinesProvisioningIntents.emplace_back();
+    intent.operationID = op.operationID;
+    auto& instruction = intent.instructions.emplace_back();
+    instruction.kind = schema.kind;
+    instruction.lifetime = schema.lifetime;
+    instruction.cloud.schema = schema.schema;
+    instruction.cloud.providerMachineType = schema.providerMachineType;
+    instruction.region = schema.region;
+    instruction.count = 2;
+    std::vector<Row> exact(2);
+    String cluster;
+    cluster.assignItoh(op.request.clusterUUID);
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+      auto& row = exact[i];
+      row.kind = schema.kind;
+      if (i) row.cloudID = "synthetic-two"_ctv;
+      else row.cloudID = "synthetic-one"_ctv;
+      row.region = schema.region;
+      row.plan = schema.providerMachineType;
+      if (!aws || !i)
+      {
+        auto& attempt = intent.purchaseAttempts.emplace_back();
+        attempt.operationID = op.operationID;
+        attempt.clusterUUID = op.request.clusterUUID;
+        attempt.instructionIndex = intent.nextInstructionIndex;
+        attempt.ordinal = i;
+        attempt.count = aws ? 2 : 1;
+        attempt.instruction = instruction;
+        if (aws) attempt.provider = "aws"_ctv;
+        else attempt.provider = "vultr"_ctv;
+        attempt.scope = environment.providerScope;
+        for (unsigned j = 0; j < 64; ++j) attempt.requestIdentity.append(i ? 'b' : 'a');
+      }
+      if (aws) row.launchToken = intent.purchaseAttempts.front().requestIdentity;
+      else
+      {
+        row.requestIdentity = intent.purchaseAttempts[i].requestIdentity;
+        row.prodigyTagged = true;
+        row.clusterTag.snprintf<"prodigy-cluster-{}"_ctv>(cluster);
+      }
+    }
+    if (accepted)
+    {
+      auto& member = op.plannedTopology.machines.emplace_back();
+      member.source = ClusterMachineSource::created;
+      member.backing = ClusterMachineBacking::cloud;
+      member.kind = schema.kind;
+      member.lifetime = schema.lifetime;
+      member.uuid = 0x9903;
+      member.hasCloud = true;
+      member.cloud = instruction.cloud;
+      member.cloud.cloudID = exact.front().cloudID;
+    }
+    BitseryEngine::serialize(bytes, state);
+    ProdigyMasterAuthorityRuntimeState restored;
+    if (!suite.require(BitseryEngine::deserializeSafe(bytes, restored) &&
+                       restored.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                       restored.pendingAddMachinesProvisioningIntents.front() == intent &&
+                       restored.pendingAddMachinesOperations.size() == 1 &&
+                       restored.pendingAddMachinesOperations.front() == op, "purchase_attempt_restored")) return;
+    state = std::move(restored);
+    brain.commitMasterAuthorityStateChangeAsync({});
+    const auto charged = state;
+    const auto topology = brain.authoritativeTopology;
+    const auto writes = brain.persistCalls;
+    auto held = [&](Result reason, uint32_t reads) {
+      uint64_t used = 0, reserved = 0;
+      const auto wake = brain.pendingProvisioningAcknowledgements.find(17);
+      return wake != brain.pendingProvisioningAcknowledgements.end() && wake->second.hold == reason &&
+          !wake->second.admissionEpoch && provider.accountReads == reads && !provider.spinCalls &&
+          !provider.machineReads && !provider.destroyCalls && !provider.acceptedCallbacks &&
+          !provider.provisionedCallbacks && brain.activeAddMachinesOperations.empty() &&
+          brain.bootstrappedMachines.empty() && brain.stoppedMachines.empty() &&
+          brain.authoritativeTopology == topology && state == charged && brain.persistCalls == writes &&
+          brain.managedMachineSchemaUsage(topology, schema, used, reserved) &&
+          used == (accepted ? 3u : 2u) && !reserved;
+    };
+    auto observe = [&](std::vector<Row> rows, Result expected, const char *name) {
+      ++provider.inventoryBinding.generation;
+      const auto reads = provider.accountReads;
+      provider.accountRows = std::move(rows);
+      brain.resumePendingAddMachinesOperations();
+      brain.flushProvisioningAcknowledgements();
+      brain.resumePendingAddMachinesOperations();
+      suite.expect(held(expected, reads + 1), name);
+    };
+    if (accepted)
+    {
+      exact.front().launchToken.clear();
+      for (unsigned j = 0; j < 64; ++j) exact.front().launchToken.append('c');
+      observe(exact, Result::conflict, "purchase_known_id_wrong_native_token");
+      return;
+    }
+    const auto matched = aws ? Result::unverifiedAccount : Result::mutableEvidence;
+    provider.accountRows = exact;
+    provider.suspendAccountRead = true;
+    brain.resumePendingAddMachinesOperations();
+    suite.expect(provider.suspendedAccountStack && provider.accountReads == 1 && !provider.spinCalls,
+                 "purchase_interrupted_listing_has_no_permission");
+    ++provider.inventoryBinding.generation;
+    provider.suspendAccountRead = false;
+    provider.finishAccountRead();
+    suite.expect(held(Result::stale, 1), "purchase_replaced_binding_discards_listing");
+    brain.flushProvisioningAcknowledgements();
+    brain.resumePendingAddMachinesOperations();
+    suite.expect(held(matched, 2), aws ? "purchase_native_match_no_account" : "purchase_tags_are_mutable");
+    observe({exact.front()}, Result::missing, "purchase_missing_second_machine");
+    auto rows = exact;
+    rows[1].cloudID = rows[0].cloudID;
+    observe(rows, Result::duplicate, "purchase_duplicate_id");
+    rows = exact;
+    rows.push_back(exact.front());
+    rows.back().cloudID = "synthetic-extra"_ctv;
+    observe(rows, Result::duplicate, "purchase_duplicate_request_coverage");
+    rows.back().requestIdentity.clear();
+    rows.back().launchToken.clear();
+    observe(rows, Result::unowned, "purchase_unattributed_additional_machine");
+    rows = exact;
+    rows[0].plan = "wrong-plan"_ctv;
+    observe(rows, Result::conflict, "purchase_wrong_machine_type");
+    rows = exact;
+    rows[0].region = "other-region"_ctv;
+    observe(rows, Result::conflict, "purchase_wrong_region");
+    if (aws)
+    {
+      rows = exact;
+      rows[0].launchToken.clear();
+      observe(rows, Result::missing, "purchase_native_token_missing");
+    }
+    else
+    {
+      rows = exact;
+      rows[1].requestIdentity = rows[0].requestIdentity;
+      observe(rows, Result::duplicate, "purchase_repeated_vultr_ordinal");
+      rows = exact;
+      rows[0].clusterTag.clear();
+      observe(rows, Result::conflict, "purchase_missing_cluster_tag");
+      rows[0].clusterTag = "prodigy-cluster-0x9903"_ctv;
+      observe(rows, Result::conflict, "purchase_wrong_cluster_tag");
+      rows = exact;
+      rows[0].prodigyTagged = false;
+      observe(rows, Result::conflict, "purchase_missing_provider_tag");
+      rows = exact;
+      rows[0].launchToken = rows[0].requestIdentity;
+      observe(rows, Result::conflict, "purchase_mutable_tag_is_not_native");
+    }
+    environment.kind = aws ? ProdigyEnvironmentKind::vultr : ProdigyEnvironmentKind::aws;
+    observe(exact, Result::conflict, "purchase_wrong_active_provider");
+    environment.kind = aws ? ProdigyEnvironmentKind::aws : ProdigyEnvironmentKind::vultr;
+    environment.providerScope = "other/us-east-1"_ctv;
+    observe(exact, Result::conflict, "purchase_wrong_active_scope");
+  };
+  check(true, false);
+  check(false, false);
+  check(true, true);
+}
 
 static void testLegacyProvisioningReservationSurvivesRestart(TestSuite& suite)
 {
@@ -18232,27 +18526,43 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
   suite.expect(observe(Brain::PurchaseObservation::noAttribution, 2),
                "pending_addmachines_reloaded_intent_observation_only");
 
-  // Model the post-commit first-dispatch wake for the provider result
-  // matrix separately. runManagedMachineDemand covers real admission.
+  using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
+  auto *savedBrain = thisBrain;
   auto prepareFresh = [&](ResumableAddMachinesBrain& candidate, AutoProvisionBrainIaaS& provider,
-                          const ProdigyPendingAddMachinesProvisioningIntent& batch) {
+                          ApplicationDeployment& deployment) {
+    thisBrain = &candidate;
     candidate.iaas = &provider;
     candidate.weAreMaster = true;
     candidate.noMasterYet = false;
     candidate.nBrains = 1;
     candidate.brainConfig.clusterUUID = operation.request.clusterUUID;
-    candidate.brainConfig.configBySlug.insert_or_assign(workerConfig.slug, workerConfig);
+    candidate.brainConfig.architecture = operation.request.architecture;
+    candidate.brainConfig.bootstrapSshUser = operation.request.bootstrapSshUser;
+    candidate.brainConfig.bootstrapSshPrivateKeyPath = operation.request.bootstrapSshPrivateKeyPath;
+    candidate.brainConfig.remoteProdigyPath = operation.request.remoteProdigyPath;
+    candidate.brainConfig.controlSocketPath = operation.request.controlSocketPath;
+    candidate.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
+    candidate.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
     candidate.authoritativeTopology = operation.plannedTopology;
     candidate.providerConfiguredForElection = true;
     provider.inventoryBinding = {1, true};
     auto& state = candidate.masterAuthorityRuntimeState;
     state.machineSchemas = charged.machineSchemas;
-    state.nextPendingAddMachinesOperationID = charged.nextPendingAddMachinesOperationID;
-    state.pendingAddMachinesOperations.push_back(operation);
-    state.pendingAddMachinesProvisioningIntents.push_back(batch);
+    candidate.upsertManagedMachineSchemaConfig(state.machineSchemas.front());
+    state.nextPendingAddMachinesOperationID = operation.operationID;
+    seedStatefulDeployRequestPlan(deployment.plan, 62'007);
+    deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+    deployment.nTargetBase = 2;
+    deployment.nShardGroups = 1;
+    deployment.state = DeploymentState::deploying;
+    candidate.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    candidate.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
     candidate.commitMasterAuthorityStateChangeAsync({});
-    candidate.pendingProvisioningAcknowledgements[operation.operationID] =
-        {state.generation, candidate.masterAuthorityEpoch, provider.inventoryBinding};
+  };
+  auto releaseFresh = [&](ResumableAddMachinesBrain& candidate) {
+    candidate.deployments.clear();
+    candidate.deploymentsByApp.clear();
+    thisBrain = savedBrain;
   };
 
   enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
@@ -18275,7 +18585,8 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     auto batch = intent;
     batch.instructions.pop_back();
     batch.instructions.front().count = 2;
-    prepareFresh(candidate, provider, batch);
+    ApplicationDeployment deployment;
+    prepareFresh(candidate, provider, deployment);
     auto& state = candidate.masterAuthorityRuntimeState;
     provider.provisioningSettled = receipt != Receipt::ambiguous;
     provider.suspendSpinForResult = receipt == Receipt::staleConfig || receipt == Receipt::staleIntent;
@@ -18284,7 +18595,21 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.21"_ctv,
         receipt == Receipt::duplicateCloudID ? String("worker-A"_ctv) : String("worker-B"_ctv),
         receipt == Receipt::duplicateUUID ? 0x9903 : 0x9904));
-    candidate.resumePendingAddMachinesOperations();
+    // Admission may dispatch inline. Capture the exact bound instruction
+    // before the result, including on suspended and rejected calls.
+    provider.beforePurchasePermit = [&] {
+      const auto *bound = candidate.findPendingAddMachinesProvisioningIntent(operation.operationID);
+      const auto *pending = candidate.findPendingAddMachinesOperation(operation.operationID);
+      if (bound && pending && prodigyPurchaseAttemptsValid(*pending, *bound))
+        batch.purchaseAttempts = bound->purchaseAttempts;
+    };
+    const auto admission = candidate.requestManagedSupply(
+        deployment, deployment.plan.config, ApplicationLifetime::base, 2, 2, false);
+    suite.expect(admission == Brain::MachineSupply::journaled &&
+                     deployment.ownsSupplyAdmission(ApplicationLifetime::base, Purpose::launch,
+                                                    operation.operationID, candidate.masterAuthorityEpoch) &&
+                     batch.purchaseAttempts.size() == 1 && provider.purchasePermits == 1,
+                 "fresh_addmachines_binds_live_two_member_demand_before_permit");
     if (receipt == Receipt::staleConfig || receipt == Receipt::staleIntent)
     {
       suite.expect(provider.suspendedSpinStack != nullptr, "resume_pending_addmachines_provider_suspended");
@@ -18294,10 +18619,11 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
       {
         ++batch.nextInstructionIndex;
         if (!state.pendingAddMachinesProvisioningIntents.empty())
-          state.pendingAddMachinesProvisioningIntents.front() = batch;
+          ++state.pendingAddMachinesProvisioningIntents.front().nextInstructionIndex;
       }
       provider.finishSuspendedSpinFailure();
     }
+    releaseFresh(candidate);
     suite.expect(!provider.accountReads && provider.spinCalls == 1 && provider.provisioningOperationIDs.size() == 1 &&
                      provider.provisioningOperationIDs.front() == operation.operationID &&
                      state.pendingAddMachinesOperations.size() == 1 &&
@@ -18321,7 +18647,23 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
 
   ResumableAddMachinesBrain fresh;
   AutoProvisionBrainIaaS freshProvider;
-  prepareFresh(fresh, freshProvider, intent);
+  ApplicationDeployment live;
+  prepareFresh(fresh, freshProvider, live);
+  // Managed supply normally emits one batch. Seed this two-instruction
+  // journal explicitly to exercise ordered advance on the same live demand.
+  auto& freshState = fresh.masterAuthorityRuntimeState;
+  freshState.nextPendingAddMachinesOperationID = charged.nextPendingAddMachinesOperationID;
+  freshState.pendingAddMachinesOperations.push_back(operation);
+  freshState.pendingAddMachinesProvisioningIntents.push_back(intent);
+  fresh.commitMasterAuthorityStateChangeAsync({});
+  live.rememberSupplyAdmission(ApplicationLifetime::base, Purpose::launch, operation.operationID);
+  auto& wake = fresh.pendingProvisioningAcknowledgements[operation.operationID];
+  wake = {freshState.generation, fresh.masterAuthorityEpoch, freshProvider.inventoryBinding};
+  wake.origin = std::make_shared<Brain::ManagedSupplyOrigin>(Brain::ManagedSupplyOrigin{
+      live.plan.config, ApplicationLifetime::base, Purpose::launch, 2});
+  suite.expect(fresh.currentSupplyAdmission(operation.operationID, wake) &&
+                   fresh.provisioningReservationReady(operation.operationID, wake.generation),
+               "fresh_addmachines_two_instructions_owned_by_live_demand");
   Vector<Machine *> firstRecoveredBatch = {};
   firstRecoveredBatch.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.20"_ctv,
                                                       "recovered-worker-17-0"_ctv, 0x9903));
@@ -18331,6 +18673,9 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
                                                        "recovered-worker-17-1"_ctv, 0x9904));
   freshProvider.snapshotBatchesToReturn.push_back(std::move(secondRecoveredBatch));
   fresh.resumePendingAddMachinesOperations();
+  releaseFresh(fresh);
+  suite.expect(freshProvider.purchasePermits == 2 && !freshProvider.purchaseRefusals,
+               "fresh_addmachines_two_independent_permits");
 
   suite.expect(!freshProvider.accountReads && freshProvider.spinCalls == 2 && freshProvider.provisioningOperationIDs.size() == 2 &&
                    freshProvider.provisioningOperationIDs[0] == operation.operationID &&
@@ -49786,6 +50131,7 @@ int main(void)
   {
     TestSuite suite;
     testManagedMachineDemandUsesFundedJournal(suite);
+    testRecoveredPurchaseEvidence(suite);
     std::printf("MANAGED_MACHINE_DEMAND_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -50953,6 +51299,7 @@ int main(void)
   testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTicket(suite);
   testScaleOutRequiresWholeMembers(suite);
   testManagedMachineDemandUsesFundedJournal(suite);
+  testRecoveredPurchaseEvidence(suite);
   testLegacyProvisioningReservationSurvivesRestart(suite);
   testLegacyProvisioningWakesOnlyResidualTicket(suite);
   testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);

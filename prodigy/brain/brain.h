@@ -9049,7 +9049,8 @@ public:
   // journal. No provider call until the same generation is recoverable by
   // the existing Brain peers, including after a change of master.
   enum class PurchaseObservation {
-    waiting, reading, unavailable, stale, duplicate, missing, unowned, conflict, noAttribution
+    waiting, reading, unavailable, stale, duplicate, missing, unowned, conflict, noAttribution,
+    unverifiedAccount, mutableEvidence
   };
 
   // Only requestManagedSupply creates a first-dispatch wakeup.
@@ -9096,6 +9097,7 @@ public:
       bool operator==(const Row&) const = default;
     };
     std::map<std::string, Row> known;
+    std::set<std::string> published;
     std::map<std::string, std::pair<uint64_t, uint64_t>> debits;
     bool liveOnly = false;
     bool operator==(const PurchaseCharges&) const = default;
@@ -9130,7 +9132,12 @@ public:
       return m.source != ClusterMachineSource::created || m.backing != ClusterMachineBacking::cloud ||
              out.debits.contains(purchaseKey(m.cloud.schema));
     };
-    for (const auto& m : topology.machines) if (!accounted(m)) return false;
+    for (const auto& m : topology.machines)
+    {
+      if (!accounted(m)) return false;
+      if (m.backing == ClusterMachineBacking::cloud && !m.cloud.cloudID.empty())
+        out.published.insert(purchaseKey(m.cloud.cloudID));
+    }
     for (const auto& pending : state.pendingAddMachinesOperations)
       for (const auto& m : pending.plannedTopology.machines) if (!accounted(m)) return false;
     for (const auto& [id, retired] : retiredMachineIdentities)
@@ -9157,6 +9164,85 @@ public:
     else complete(std::nullopt);
   }
 
+  // Reconcile the complete listing as one receipt. A native token identifies
+  // an AWS batch, never an ordinal. Vultr tags can be changed after creation.
+  // Neither collector currently attests the caller's account independently.
+  PurchaseObservation classifyPurchaseInventory(
+      const ProdigyPendingAddMachinesOperation& operation,
+      const ProdigyPendingAddMachinesProvisioningIntent& intent,
+      const PurchaseCharges& charges,
+      const std::vector<BrainIaaS::AccountAllocation>& observed) const
+  {
+    using Result = PurchaseObservation;
+    const bool bound = !intent.purchaseAttempts.empty();
+    const auto& environment = brainConfig.runtimeEnvironment;
+    const bool aws = environment.kind == ProdigyEnvironmentKind::aws;
+    std::map<std::string, uint32_t> remaining;
+    std::set<std::string> planned;
+    String clusterTag;
+    if (bound)
+    {
+      if (!prodigyPurchaseAttemptsValid(operation, intent)) return Result::conflict;
+      const auto& first = intent.purchaseAttempts.front();
+      if (!first.scope.equals(environment.providerScope) ||
+          !(aws ? first.provider.equals("aws"_ctv) :
+              environment.kind == ProdigyEnvironmentKind::vultr && first.provider.equals("vultr"_ctv)))
+        return Result::conflict;
+      if (!aws)
+      {
+        String cluster;
+        cluster.assignItoh(operation.request.clusterUUID);
+        clusterTag.snprintf<"prodigy-cluster-{}"_ctv>(cluster);
+      }
+      for (const auto& attempt : intent.purchaseAttempts)
+        remaining.emplace(purchaseKey(attempt.requestIdentity), attempt.count);
+      for (const auto& m : operation.plannedTopology.machines)
+        if (m.source == ClusterMachineSource::created && m.backing == ClusterMachineBacking::cloud &&
+            m.cloud.schema.equals(first.instruction.cloud.schema) && !charges.published.contains(purchaseKey(m.cloud.cloudID)))
+          planned.insert(purchaseKey(m.cloud.cloudID));
+    }
+
+    std::set<std::string> seen;
+    bool unowned = charges.liveOnly;
+    bool unmatchedPlan = false;
+    for (const auto& row : observed)
+    {
+      if (row.cloudID.empty() || row.region.empty() || row.plan.empty()) return Result::conflict;
+      const auto key = purchaseKey(row.cloudID);
+      if (!seen.insert(key).second) return Result::duplicate;
+      const auto known = charges.known.find(key);
+      if (known != charges.known.end())
+      {
+        const auto& recorded = known->second;
+        if (row.kind != recorded.kind || purchaseKey(row.region) != recorded.region ||
+            purchaseKey(row.plan) != recorded.plan) return Result::conflict;
+      }
+      const auto match = remaining.find(purchaseKey(aws ? row.launchToken : row.requestIdentity));
+      if (match == remaining.end())
+      {
+        if (known == charges.known.end()) unowned = true;
+        if (planned.contains(key)) unmatchedPlan = true;
+        continue;
+      }
+      const auto& instruction = intent.instructions.front();
+      if (row.kind != instruction.kind || !row.region.equals(instruction.region) ||
+          !row.plan.equals(instruction.cloud.providerMachineType) || charges.published.contains(key) ||
+          (known != charges.known.end() && (!planned.contains(key) || known->second.brain != instruction.isBrain)) ||
+          (aws ? !row.requestIdentity.empty() :
+              !row.launchToken.empty() || !row.prodigyTagged || !row.clusterTag.equals(clusterTag)))
+        return Result::conflict;
+      if (!match->second) return Result::duplicate;
+      --match->second;
+    }
+    for (const auto& entry : charges.known)
+      if (!seen.contains(entry.first)) return Result::missing;
+    for (const auto& entry : remaining)
+      if (entry.second) return unmatchedPlan ? Result::conflict : Result::missing;
+    if (unowned) return Result::unowned;
+    if (!bound) return Result::noAttribution;
+    return aws ? Result::unverifiedAccount : Result::mutableEvidence;
+  }
+
   // Called only after durable ownership and peer checks. The entire batch is
   // observed together. Neither absence nor a matching count authorizes a send.
   ProdigyHostTask<PurchaseObservation> observeRecoveredPurchase(
@@ -9171,6 +9257,8 @@ public:
     const auto epoch = masterAuthorityEpoch;
     const auto generation = masterAuthorityRuntimeState.generation;
     const auto cluster = brainConfig.clusterUUID;
+    const auto environment = brainConfig.runtimeEnvironment.kind;
+    const String scope = brainConfig.runtimeEnvironment.providerScope;
     String metro;
     metro.assign(thisNeuron->metro);
     const auto operation = *findPendingAddMachinesOperation(id);
@@ -9185,6 +9273,7 @@ public:
     });
     if (lifetime.expired() || epoch != masterAuthorityEpoch || provider != iaas ||
         binding != purchaseBinding() || cluster != brainConfig.clusterUUID ||
+        environment != brainConfig.runtimeEnvironment.kind || !scope.equals(brainConfig.runtimeEnvironment.providerScope) ||
         !thisNeuron || !metro.equals(thisNeuron->metro) || generation != masterAuthorityRuntimeState.generation ||
         !activeAddMachinesOperations.contains(id) || !provisioningReservationReady(id, requiredGeneration) ||
         *findPendingAddMachinesOperation(id) != operation || *findPendingAddMachinesProvisioningIntent(id) != intent)
@@ -9196,22 +9285,7 @@ public:
     }
     PurchaseCharges after;
     if (!projectPurchaseCharges(after) || after != before) co_return Result::stale;
-    std::set<std::string> seen;
-    bool unowned = after.liveOnly;
-    for (const auto& row : *observed)
-    {
-      if (row.cloudID.empty() || row.region.empty() || row.plan.empty()) co_return Result::conflict;
-      const auto key = purchaseKey(row.cloudID);
-      if (!seen.insert(key).second) co_return Result::duplicate;
-      const auto known = after.known.find(key);
-      if (known == after.known.end()) { unowned = true; continue; }
-      const auto& recorded = known->second;
-      if (row.kind != recorded.kind || purchaseKey(row.region) != recorded.region ||
-          purchaseKey(row.plan) != recorded.plan) co_return Result::conflict;
-    }
-    for (const auto& entry : after.known)
-      if (!seen.contains(entry.first)) co_return Result::missing;
-    co_return unowned ? Result::unowned : Result::noAttribution;
+    co_return classifyPurchaseInventory(operation, intent, after, *observed);
   }
 
   // Only the volatile wakeup can be discarded. Keep the failed instruction,
