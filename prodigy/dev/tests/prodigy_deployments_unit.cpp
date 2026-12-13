@@ -12440,6 +12440,8 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1;
     brain.servingRecoveryReady = false;
+    // The target keeps the plan's data grant: below the 128 MiB loop floor
+    // no machine could fund it.
     deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, deployment.plan.config.storageMB);
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
     ContainerView blues[3] = {};
@@ -12486,6 +12488,8 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
     deployment.nShardGroups = 1;
+    // The target keeps the plan's data grant: below the 128 MiB loop floor
+    // no machine could fund it.
     deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, deployment.plan.config.storageMB);
     Rack rack {};
     rack.uuid = 19'991'300;
@@ -19188,26 +19192,21 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
 
-    Rack rack {};
-    rack.uuid = 19'072'001;
-    brain.racks.insert_or_assign(rack.uuid, &rack);
-
-    ScopedSocketPair socket = {};
-    bool socketReady = socket.create(suite, "stateful_worker_topology_upgrade_green_schedule_creates_socketpair");
-
-    Machine machine {};
-    machine.uuid = uint128_t(0x19072001);
-    machine.slug = "topology-green-scheduled"_ctv;
-    machine.rack = &rack;
-    machine.state = MachineState::healthy;
-    machine.lifetime = MachineLifetime::owned;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-    machine.nLogicalCores_available = 8;
-    machine.memoryMB_available = 8192;
-    machine.storageMB_available = 4096;
-    bool machineReady = socketReady && armNeuronControlStream(machine, socket);
-    rack.machines.insert(&machine);
-    brain.machines.insert(&machine);
+    // Arming funds the whole green cohort first (c26bbb7a0): one separated,
+    // inventoried machine per replacement member.
+    Rack racks[3] = {};
+    Machine machines[3] = {};
+    ScopedSocketPair sockets[3] = {};
+    bool machineReady = true;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      racks[index].uuid = 19'072'001 + index;
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+      machineReady = machineReady &&
+          sockets[index].create(suite, "stateful_worker_topology_upgrade_green_schedule_creates_socketpair") &&
+          seedSchedulableMachine(brain, racks[index], machines[index], uint128_t(0x19072001 + index), 0x0a000a01 + index,
+                                 "topology-green-scheduled"_ctv, sockets[index]);
+    }
 
     suite.expect(machineReady, "stateful_worker_topology_upgrade_green_schedule_arms_machine_neuron_control_stream");
 
@@ -19246,7 +19245,9 @@ int main(void)
       source.machine->upsertContainerIndexEntry(source.deploymentID, &source);
     }
 
-    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    // The target keeps the plan's data grant: below the 128 MiB loop floor
+    // no machine could fund it.
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, deployment.plan.config.storageMB);
 
     ContainerView *container = nullptr;
     for (ContainerView *candidate : deployment.containers)
@@ -19275,17 +19276,21 @@ int main(void)
     suite.expect(containerPlan.statefulMeshRoles.topologyBridge == roles.topologyBridge, "stateful_worker_topology_upgrade_green_schedule_plan_preserves_bridge_role");
     suite.expect(containerPlan.statefulTopology.servingMode == StatefulTopologyServingMode::catchupOnly, "stateful_worker_topology_upgrade_green_schedule_plan_preserves_catchup_only");
 
-    if (container)
+    Vector<ContainerView *> greens;
+    for (ContainerView *candidate : deployment.containers)
+      if (candidate < &sourceContainers[0] || candidate > &sourceContainers[2]) greens.push_back(candidate);
+    for (ContainerView *green : greens)
     {
-      deployment.waitingOnContainers.erase(container);
-      deployment.containers.erase(container);
-      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container))
+      deployment.waitingOnContainers.erase(green);
+      deployment.containers.erase(green);
+      while (deployment.containersByShardGroup.eraseEntry(green->shardGroup, green))
       {
       }
-      machine.removeContainerIndexEntry(container->deploymentID, container);
-      brain.containers.erase(container->uuid);
-      delete container;
+      if (green->machine) green->machine->removeContainerIndexEntry(green->deploymentID, green);
+      brain.containers.erase(green->uuid);
+      delete green;
     }
+    deployment.toSchedule.clear();
 
     for (ContainerView& source : sourceContainers)
     {
@@ -19296,9 +19301,11 @@ int main(void)
       source.machine->removeContainerIndexEntry(source.deploymentID, &source);
       brain.containers.erase(source.uuid);
     }
-    rack.machines.erase(&machine);
-    brain.machines.erase(&machine);
-    brain.racks.erase(rack.uuid);
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
     thisBrain = savedBrain;
   }
 
