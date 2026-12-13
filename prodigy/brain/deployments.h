@@ -12577,8 +12577,9 @@ public:
     // about the member's launch health; the late-health grace never claims
     // it.
     static constexpr std::string_view inPlaceRecoveryHeld = "in-place recovery held: ";
-    const bool lateHealthReport = !(signal == 0 && !restarted && report.size() >= inPlaceRecoveryHeld.size() &&
-        std::memcmp(report.data(), inPlaceRecoveryHeld.data(), inPlaceRecoveryHeld.size()) == 0);
+    const bool lateHealthReport = signal != prodigyContainerRecoveryHeldSignal &&
+        !(signal == 0 && !restarted && report.size() >= inPlaceRecoveryHeld.size() &&
+          std::memcmp(report.data(), inPlaceRecoveryHeld.data(), inPlaceRecoveryHeld.size()) == 0);
     const bool wasHeld = lateLaunchHealthGrace(container->uuid) != nullptr;
     const auto waiting = waitingOnContainers.find(container);
     const bool heldAwaitedLaunch = lateHealthReport && wasHeld && canJudgeLateLaunchHealth() &&
@@ -12592,6 +12593,12 @@ public:
         canJudgeLateLaunchHealth() && container->deploymentID == plan.config.deploymentID() &&
         (container->state == ContainerState::scheduled || container->state == ContainerState::crashedRestarting) &&
         (waiting == waitingOnContainers.end() || waiting->second == ContainerState::healthy);
+    // The Neuron holds this member's roots for in-place recovery and runs no
+    // process for it. Take it out of service like a restarting member and
+    // show the hold in its failure report, but never count a crash, kill the
+    // UUID or schedule a replacement: its roots stay untouched.
+    const bool recoveryHeld = signal == prodigyContainerRecoveryHeldSignal;
+    if (recoveryHeld) restarted = true;
 
     // A Neuron reports a process that missed its msTilHealthy with the
     // process still running.  An updated member is rolled back in its own
@@ -12689,8 +12696,11 @@ public:
     {
       ApplicationLifetime lifetime = container->lifetime;
 
-      container->nCrashes += 1;
-      nCrashes += 1; // total crashes across entire deployment
+      if (!recoveryHeld)
+      {
+        container->nCrashes += 1;
+        nCrashes += 1; // total crashes across entire deployment
+      }
 
       if (failureReports.size() >= maxFailureReports)
       {
@@ -12706,7 +12716,7 @@ public:
       failureReport.restarted = restarted;
       failureReport.wasCanary = (lifetime == ApplicationLifetime::canary);
 
-      failedCanary = (lifetime == ApplicationLifetime::canary);
+      failedCanary = !recoveryHeld && lifetime == ApplicationLifetime::canary;
       failedBeforeDeployHealthy = restarted == false && failedCanary == false &&
           (heldAwaitedLaunch || promotionAwaitedLaunch ||
            (state == DeploymentState::deploying && waitingOnContainers.contains(container)));

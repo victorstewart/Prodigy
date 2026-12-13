@@ -278,15 +278,6 @@ protected:
   ProdigyOverlayValueMirror<portal_definition, switchboard_whitehole_binding> installedEgressWhiteholeBindingKeys;
   bytell_hash_subvector<uint32_t, LocalWhiteholeBindingEntry> whiteholeBindingsByContainer;
   bytell_hash_subvector<uint64_t, CoroutineStack *> pendingContainerDownloads;
-  // Coalesced by the ordinary pending-download key. Never retain the blob
-  // or a worker slot while waiting for the next inventory check.
-  struct PendingDownloadSpace {
-    uint64_t bytes = 0;
-    bool probing = false;
-    bool requestSent = false;
-    bool settle = true;
-  };
-  bytell_hash_map<uint64_t, std::shared_ptr<PendingDownloadSpace>> pendingDownloadSpace;
   std::unique_ptr<ProdigyArtifactIO> artifactIO;
   // Storage accounting walks a container filesystem and can take arbitrarily
   // longer than a metric cadence.  Keep it off both the Ring and the artifact
@@ -1952,11 +1943,6 @@ protected:
 
   void pendingContainerInventorySettled()
   {
-    for (const auto& [deploymentID, pending] : pendingDownloadSpace)
-    {
-      (void)pending;
-      checkPendingDownloadSpace(deploymentID);
-    }
     if (withheldInventoryStream == nullptr) return;
     if (brain != withheldInventoryStream || brain->ioGeneration != withheldInventoryGeneration ||
         !streamIsActive(brain) || Ring::socketIsClosing(brain) || brain->commandsRejected ||
@@ -2167,7 +2153,7 @@ protected:
     // outside the boot path.
     hardwareCollectorOptions.allowLocalCommands = true;
     hardwareCollectorOptions.collectOptionalBenchmarks = false;
-    hardwareCollectorOptions.verifyArtifactPool = ContainerManager::verifiedArtifactPoolSample;
+    hardwareCollectorOptions.verifyQuotaRoot = ContainerManager::containerQuotaRootSample;
     prodigyCollectMachineHardwareProfile(result.hardware, hardwareCollectorOptions);
     serializeMachineHardwareProfileForBrainTransport(result.hardware, result.serializedHardwareProfile);
     return result;
@@ -2664,13 +2650,6 @@ protected:
     for (const auto& [deploymentID, coros] : pendingContainerDownloads)
     {
       (void)coros;
-      auto pending = pendingDownloadSpace.find(deploymentID);
-      if (pending != pendingDownloadSpace.end())
-      {
-        pending->second->requestSent = false;
-        checkPendingDownloadSpace(deploymentID);
-        continue;
-      }
       Message::construct(stream->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
     }
     (void)queueMachineHardwareProfileToBrainIfReady("brain-control-accept");
@@ -5403,7 +5382,7 @@ public:
   {
     declared = 0;
     unenforceable = 0;
-    if (!ContainerManager::managedArtifactFilesystem) return false;
+    if (!ContainerManager::containerQuotaFilesystem) return false;
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
@@ -6076,7 +6055,7 @@ public:
     loadOSReleaseMetadata();
     loadTaskAttemptJournal();
     if (!ContainerManager::bootContainerStorage())
-      std::fprintf(stderr, "Neuron container admission unavailable: managed /containers requires active Btrfs simple quotas\n");
+      std::fprintf(stderr, "Neuron container admission unavailable: /containers requires Btrfs with simple quotas, set by the installer\n");
     bootTimeMs = registrationBootTimeMs();
 
     private4.is6 = false;
@@ -6311,13 +6290,7 @@ public:
       containerUUID = container->plan.uuid;
       pendingDestroyBeforeWait = container->pendingDestroy;
       container->switchboardRuntimeIncarnation = 0;
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-      const bool waitedForOutput = container->waitidPending;
-#endif
       container->waitidPending = false;
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-      ContainerManager::qualifyFinalOutput(container, waitedForOutput);
-#endif
       container->pidfdExitStatusUnknown = false;
       if (container->pidfd > 0)
       {
@@ -7114,49 +7087,6 @@ public:
     Ring::queueTimeout(&inventoryRetryTick);
   }
 
-  void checkPendingDownloadSpace(uint64_t deploymentID)
-  {
-    auto entry = pendingDownloadSpace.find(deploymentID);
-    if (entry == pendingDownloadSpace.end() || !streamIsActive(brain)) return;
-    auto pending = entry->second;
-    if (pending->probing || pending->requestSent || brain->transportLifecycleCandidate || brain->commandsRejected) return;
-    struct Observation { bool available = false, present = false; };
-    auto result = std::make_shared<Observation>();
-    const uint64_t generation = brain->ioGeneration;
-    const uint128_t peer = brain->tlsPeerUUID;
-    auto finish = [this, deploymentID, pending, generation, peer](Observation currentStore) {
-      auto current = pendingDownloadSpace.find(deploymentID);
-      if (current == pendingDownloadSpace.end() || current->second != pending) return;
-      pending->probing = false;
-      if (!pendingContainerDownloads.contains(deploymentID)) { pendingDownloadSpace.erase(current); return; }
-      if (!streamIsActive(brain) || brain->ioGeneration != generation || brain->tlsPeerUUID != peer ||
-          brain->transportLifecycleCandidate || brain->commandsRejected) { armInventoryRetry(); return; }
-      if (currentStore.present) { resumeStoredContainerDownload(deploymentID); return; }
-      if (!currentStore.available) { armInventoryRetry(); return; }
-      pending->requestSent = true;
-      Message::construct(brain->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
-      Ring::queueSend(brain);
-    };
-    const uint64_t bytes = pending->bytes;
-    const bool settle = pending->settle;
-    pending->probing = artifactIO && artifactIO->submitFinal(0,
-        [result, bytes, settle, deploymentID] {
-          result->present = prodigyFileReadable(ContainerStore::pathForContainerImage(deploymentID)) &&
-                            ContainerStore::downloadReady(0);
-          if (!result->present) result->available = ContainerStore::downloadReady(bytes, settle);
-        }, [finish, result] { finish(*result); }, [finish](std::exception_ptr) { finish({}); });
-    if (pending->probing) pending->settle = false;
-    else armInventoryRetry();
-  }
-
-  void downloadContainerWhenReady(CoroutineStack *coro, uint64_t deploymentID, uint64_t bytes) override
-  {
-    if (ContainerStore::managedDownloads() && !pendingContainerDownloads.contains(deploymentID))
-      pendingDownloadSpace.insert_or_assign(deploymentID,
-          std::make_shared<PendingDownloadSpace>(PendingDownloadSpace{bytes}));
-    downloadContainer(coro, deploymentID);
-  }
-
   void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) override
   {
     bool alreadyPending = pendingContainerDownloads.contains(deploymentID);
@@ -7168,14 +7098,6 @@ public:
 
     if (alreadyPending == false)
     {
-      if (ContainerStore::managedDownloads())
-      {
-        if (!pendingDownloadSpace.contains(deploymentID))
-          pendingDownloadSpace.insert_or_assign(deploymentID,
-              std::make_shared<PendingDownloadSpace>(PendingDownloadSpace{ProdigyWire::maxControlFrameBytes}));
-        checkPendingDownloadSpace(deploymentID);
-        return;
-      }
       PRODIGY_DEBUG_LOG("neuron downloadContainer request deploymentID=%llu brainPresent=%d brainActive=%d pendingCount=%llu pendingSend=%d pendingRecv=%d tlsNegotiated=%d peerVerified=%d fd=%d fslot=%d\n",
                    (unsigned long long)deploymentID,
                    int(brain != nullptr),
@@ -7220,7 +7142,6 @@ public:
 
     Vector<CoroutineStack *> toResume = std::move(pendingIt->second);
     pendingContainerDownloads.erase(pendingIt);
-    pendingDownloadSpace.erase(deploymentID);
     bytell_hash_set<CoroutineStack *> resumed;
     for (CoroutineStack *coro : toResume)
     {
@@ -7270,15 +7191,14 @@ public:
     {
       if (operation.prepared.downloadBlocked)
       {
-        // A concurrent write may have filled the quota after our request.
-        // Keep the existing waiter alive without recording a refusal.
-        auto waiting = pendingDownloadSpace.find(operation.deploymentID);
-        if (waiting != pendingDownloadSpace.end())
-        {
-          waiting->second->requestSent = false;
-          waiting->second->bytes = std::max(waiting->second->bytes, operation.prepared.retrySpace);
-          armInventoryRetry();
-        }
+        // The store's filesystem has no room for the artifact. Never wait
+        // for space indefinitely: every waiter resumes without the image
+        // and its launch or update reports the failure to the Brain.
+        String reason = operation.failure;
+        std::fprintf(stderr, "neuron requestContainerBlob refused for lack of space deploymentID=%llu bytes=%llu reason=%s\n",
+                     (unsigned long long)operation.deploymentID, (unsigned long long)operation.prepared.retrySpace,
+                     reason.c_str());
+        resumeStoredContainerDownload(operation.deploymentID);
         return;
       }
       std::fprintf(stderr, "neuron requestContainerBlob replaying after artifact failure deploymentID=%llu\n",
@@ -9233,52 +9153,6 @@ protected:
 
 public:
 
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-  void stopQualifyFinalLogsMember(const ProdigyQualifyFinalLogs& request)
-  {
-    if (!request.validRequest() || !brain || brain->commandsRejected || brain->transportLifecycleCandidate ||
-        !streamIsActive(brain) || Ring::socketIsClosing(brain) ||
-        !brain->transportEncryptionEnabled() || !brain->isTransportNegotiated() || !brain->tlsPeerVerified ||
-        !statefulPreparationClusterMatches(request.clusterUUID) ||
-        (controlTransportCredentials.enabled && (uuid != controlTransportCredentials.self.nodeUUID ||
-          !controlPeerCurrentlyAuthorized(brain->tlsPeerUUID))) ||
-        stateUploadRestoresPending() || retainedStateUploadCandidatesPending()) return;
-
-    for (const auto& member : request.members)
-    {
-      if (member.machineUUID != uuid) continue;
-      const auto live = containers.find(member.uuid);
-      if (live == containers.end() || isPendingContainerLaunch(member.uuid) || isContainerLaunchRetired(member.uuid)) return;
-      auto *container = live->second;
-      if (!ContainerManager::containerInPlaceUpdateRunningMember(container, nullptr) ||
-          container->plan.uuid != member.uuid || container->plan.config.deploymentID() != request.deploymentID ||
-          container->plan.config.applicationID != (request.pulse() ? MeshRegistry::Pulse::applicationID : MeshRegistry::Truth::applicationID) ||
-          (request.pulse() &&
-           (container->plan.statefulTopology.servingMode != StatefulTopologyServingMode::serve ||
-            container->plan.statefulMeshRoles.client != MeshServices::constrainPrefixToGroup(MeshRegistry::Pulse::clients, 0) ||
-            !container->plan.advertisements.contains(container->plan.statefulMeshRoles.client))) ||
-          !container->plan.isStateful || container->plan.config.type != ApplicationType::stateful ||
-          container->plan.nShardGroups != 1 || container->plan.shardGroup ||
-          container->plan.lifetime != ApplicationLifetime::base || container->plan.useHostNetworkNamespace ||
-          container->plan.state != ContainerState::healthy || !container->plan.runtimeReady ||
-          !container->healthyReportedSinceStart || container->pendingKillAckToBrain ||
-          !streamIsActive(container) || Ring::socketIsClosing(container) || hasPendingStartupPairings(member.uuid) ||
-          container->pidfd < 0 || container->pidfdExitStatusUnknown || container->nonChildPidfdLiveness) return;
-
-      const auto& launch = container->outputLaunch;
-      uint64_t birth = 0;
-      if (!launch.bound || !launch.parentClosed || launch.uuid != member.uuid ||
-          launch.deployment != request.deploymentID || launch.pid != container->pid ||
-          uint32_t(launch.pid) != member.pid || launch.birth != member.birth ||
-          !launch.group.matches(container->cgroup) ||
-          !ProdigyReceive::readProcessStartTime(container->pid, birth) || birth != member.birth) return;
-      withdrawLocalIngress(container);
-      container->stop();
-      return;
-    }
-  }
-
-#endif
   void neuronHandler(Message *message)
   {
     if (brain != nullptr && brain->commandsRejected)
@@ -9331,15 +9205,6 @@ public:
 
     switch (NeuronTopic(message->topic))
     {
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-      case NeuronTopic::qualifyFinalLogs:
-        {
-          ProdigyQualifyFinalLogs request = {};
-          if (ProdigyIngressValidation::extractQualifyFinalLogs(args, terminal, request))
-            stopQualifyFinalLogsMember(request);
-          break;
-        }
-#endif
       case NeuronTopic::transportCredentialLifecycle:
         {
           uint128_t nonce = 0;
@@ -9713,28 +9578,36 @@ public:
             const bool known = readStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID);
             const bool processPresent = restoredPID > 0;
             ProdigyBundleArtifactFD observedPID;
-            if (!known || !ContainerManager::resolveContainerInPlaceStaging(
+            if (!known)
+            {
+              stateUploadRejection = "restore-cgroup-read";
+              if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
+              delete container;
+              malformedStateUpload = true;
+              break;
+            }
+            String heldReason;
+            if (ContainerManager::resolveContainerInPlaceStaging(
                     container->plan.uuid, container->plan.config.deploymentID(), processPresent,
                     [&](int liveArtifactFD) {
                       observedPID = int(::syscall(SYS_pidfd_open, restoredPID, 0));
                       ProdigyBundleArtifactFD root;
                       root = ::openat(liveArtifactFD, "rootfs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                       return stateUploadProcessUsesRoot(root, container->cgroup, restoredPID, observedPID);
-                    }))
+                    }, heldReason) == ContainerManager::InPlaceRecovery::hold)
             {
-              // No lifecycle owner has been adopted yet. Preserve both roots
-              // and the process for the next authoritative upload.
-              stateUploadRejection = known ? "in-place-restore-pending" : "restore-cgroup-read";
+              // Only this member is held: no lifecycle owner is adopted and
+              // both roots and any process stay untouched. The Brain learns
+              // why; the next authoritative upload re-evaluates it.
+              const uint128_t heldUUID = container->plan.uuid;
               if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
               delete container;
-              malformedStateUpload = true;
-              break;
+              String report;
+              report.snprintf<"in-place recovery held: {}"_ctv>(heldReason);
+              reportContainerFailed(heldUUID, Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal, report, false);
+              continue;
             }
 
-#ifdef PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD
-            // Even a bypassed resolver must not start a real lifecycle in this fixture.
-            if (ContainerManager::pendingUploadWitness) std::abort();
-#endif
             memset(container->lcores, 0, sizeof(container->lcores));
             // A launch that never reached Neuron has no cpuset to recover.
             // Let the existing missing-process failure path resolve its UUID.
@@ -9849,6 +9722,7 @@ public:
               container->setSocketPath(container->neuronListenerPath.c_str());
               restoreLocalIngressAdmission(container);
               pushContainer(container);
+              ContainerManager::adoptContainerInPlaceRetirement(container);
               noteTaskAttemptRunning(container->plan);
               noteContainerLaunched(container->plan.uuid);
               ContainerManager::queueContainerWaitid(container);

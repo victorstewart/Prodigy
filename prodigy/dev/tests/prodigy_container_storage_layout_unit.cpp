@@ -6,9 +6,6 @@
 #define PRODIGY_STORAGE_OWNERSHIP_TESTING 1
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.receive.h>
-#include <prodigy/container.inplace.update.h>
-#include <prodigy/neuron/container.inplace.root.h>
-#include <chrono>
 #include <fstream>
 #include <linux/loop.h>
 #include <sys/wait.h>
@@ -110,7 +107,7 @@ static bool ownershipSnapshot(const String& source, const String& target, String
   return true;
 }
 // Only the freshly formatted, empty loop image owned by the registered
-// fixture may exercise the boot-time quota change.
+// fixture may exercise the installer's quota change.
 static bool testSimpleQuotaBoot(TestSuite& suite, const std::filesystem::path& mount)
 {
   using namespace ProdigyBtrfs;
@@ -132,334 +129,10 @@ static bool testSimpleQuotaBoot(TestSuite& suite, const std::filesystem::path& m
   const bool disabled = owned && readQuotaMode(fd) == QuotaMode::disabled;
   suite.expect(disabled, "fresh Btrfs starts with quotas disabled");
   const bool active = disabled && ensureSimpleQuotaMode(fd) && readQuotaMode(fd) == QuotaMode::simple;
-  suite.expect(active, "Neuron boot activates simple quotas");
+  suite.expect(active, "installer activates simple quotas");
   const bool repeated = active && ensureSimpleQuotaMode(fd) && readQuotaMode(fd) == QuotaMode::simple;
   close(fd);
   return repeated;
-}
-
-// Exercise the actual exchange/rollback sequence on the fixture's private
-// filesystem. Only process start and plan adoption are simulated. A removed
-// pathname alone does not prove the old tree or its data charge is gone.
-struct BtrfsImageSwap {
-  static constexpr uint64_t grant = 64ULL << 20, payload = 32ULL << 20;
-  static constexpr const char *live = "1234", *staged = "1234.inplace";
-  int pool;
-  bool abortStart;
-  uint64_t previous, candidate;
-  bool restoring = false, started = false, requested = false, acknowledged = false;
-
-  static uint64_t image(int pool, const char *name, bool create)
-  {
-    if (create)
-    {
-      struct btrfs_ioctl_vol_args args = {};
-      std::snprintf(args.name, sizeof(args.name), "%s", name);
-      if (ioctl(pool, BTRFS_IOC_SUBVOL_CREATE, &args)) return 0;
-    }
-    ProdigyBundleArtifactFD root, file;
-    root = openat(pool, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (root < 0 || !ProdigyBtrfs::enforceSimpleLimit(root, grant, create)) return 0;
-    const uint64_t id = ProdigyStorageOwnership::subvolumeID(root);
-    if (id < BTRFS_FIRST_FREE_OBJECTID) return 0;
-    file = openat(root, "payload", O_NOFOLLOW | O_CLOEXEC | (create ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY), 0600);
-    if (file < 0 || (create && (fallocate(file, 0, 0, payload) ||
-        pwrite(file, &id, sizeof(id), 0) != sizeof(id) || syncfs(file)))) return 0;
-    uint64_t marker = 0;
-    struct btrfs_qgroup_info_item charge = {};
-    if (pread(file, &marker, sizeof(marker), 0) != sizeof(marker) || marker != id ||
-        ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, id, charge) ||
-        charge.excl != charge.rfer || le64toh(charge.excl) < payload || le64toh(charge.rfer) > grant) return 0;
-    return id;
-  }
-
-  // This freshly formatted fixture has separate data and metadata groups.
-  static bool dataUsed(int pool, uint64_t& used)
-  {
-    constexpr unsigned slots = 64;
-    std::vector<uint64_t> buffer((sizeof(btrfs_ioctl_space_args) + slots * sizeof(btrfs_ioctl_space_info) + 7) / 8);
-    auto *info = reinterpret_cast<btrfs_ioctl_space_args *>(buffer.data());
-    info->space_slots = slots;
-    if (ioctl(pool, BTRFS_IOC_SPACE_INFO, info) || info->total_spaces > slots) return false;
-    used = 0;
-    for (uint64_t i = 0; i < info->total_spaces; ++i)
-    {
-      const auto& group = info->spaces[i];
-      if (!(group.flags & BTRFS_BLOCK_GROUP_DATA)) continue;
-      if (group.flags & BTRFS_BLOCK_GROUP_METADATA) return false;
-      used += group.used_bytes;
-    }
-    return used >= payload;
-  }
-
-  bool both(bool swapped) const
-  {
-    return image(pool, live, false) == (swapped ? candidate : previous) &&
-           image(pool, staged, false) == (swapped ? previous : candidate);
-  }
-  // Recover toward each deployment in turn, ending in the original
-  // orientation. Only the failed syscall is injected.
-  template <typename ReadJournal>
-  bool recoverPair(const ContainerInPlaceArtifactJournal& record, ReadJournal&& readJournal) const
-  {
-    for (bool swapped : {false, true})
-    {
-      const auto target = swapped ? record.liveDeploymentID : record.stagedDeploymentID;
-      for (int fault : {ENOSPC, EDQUOT, 0})
-      {
-        uint64_t current = 0, other = 0;
-        unsigned exchanges = 0, reads = 0, checks = 0;
-        auto readPair = [&] {
-          ++reads;
-          current = image(pool, live, false);
-          other = image(pool, staged, false);
-          return current && other;
-        };
-        auto exchange = [&]() -> long {
-          ++exchanges;
-          if (fault) { errno = fault; return -1; }
-          return ::syscall(SYS_renameat2, pool, staged, pool, live, RENAME_EXCHANGE);
-        };
-        ContainerInPlaceArtifactJournal journal;
-        if (!readJournal(journal) || journal != record || !readPair()) return false;
-        const char *reason = ProdigyInPlaceRetirement::orient(
-            journal, current, other, target, false, [] { return false; }, exchange, readPair,
-            [&](ContainerInPlaceArtifactJournal& check) { ++checks; return readJournal(check); });
-        if (exchanges != 1) return false;
-        if (fault)
-        {
-          if (!reason || errno != fault || std::strcmp(reason, "exchange failed or unverified") ||
-              reads != 1 || checks || !both(swapped)) return false;
-        }
-        else if (reason || reads != 2 || checks != 1 || !both(!swapped)) return false;
-        if (!readJournal(journal) || journal != record) return false;
-      }
-    }
-    return true;
-  }
-  bool exchangeArtifact(String&)
-  {
-    return both(restoring) && renameat2(pool, staged, pool, live, RENAME_EXCHANGE) == 0 && both(!restoring);
-  }
-  bool adoptPlan(String&) { return both(true); }
-  bool restorePlan(String&) { restoring = true; return both(true); }
-  bool startProcess(String&)
-  {
-    if (!both(!restoring) || (abortStart && !restoring)) return false;
-    started = true;
-    return true;
-  }
-  void retireArtifact()
-  {
-    requested = started && both(!restoring);
-  }
-  void reportReceipt(ContainerInPlaceUpdateResult result, const String&)
-  {
-    acknowledged = requested && both(!restoring) &&
-                   result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
-                                         : ContainerInPlaceUpdateResult::applied);
-  }
-
-  bool released(uint64_t baseline) const
-  {
-    const uint64_t removed = abortStart ? candidate : previous;
-    const uint64_t expected = abortStart ? previous : candidate;
-    // A mismatched observation must leave both roots intact for a fresh match.
-    if (!acknowledged || ProdigyInPlaceRetirement::release(pool, removed, expected) ||
-        !both(!restoring) || !ProdigyInPlaceRetirement::release(pool, removed, removed))
-      return false;
-
-    // Observe release before any test-side sync or retry could mask a premature return.
-    auto count = [&](uint64_t tree, uint64_t object, uint32_t type, uint64_t first, uint64_t last) {
-      struct btrfs_ioctl_search_args search = {};
-      search.key.tree_id = tree;
-      search.key.min_objectid = search.key.max_objectid = object;
-      search.key.min_type = search.key.max_type = type;
-      search.key.min_offset = first;
-      search.key.max_offset = last;
-      search.key.max_transid = UINT64_MAX;
-      search.key.nr_items = 1;
-      return ioctl(pool, BTRFS_IOC_TREE_SEARCH, &search) ? -1 : int(search.key.nr_items);
-    };
-    struct stat status = {};
-    const bool stageGone = fstatat(pool, staged, &status, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
-    const bool rootGone = count(BTRFS_ROOT_TREE_OBJECTID, removed, BTRFS_ROOT_ITEM_KEY, 0, UINT64_MAX) == 0;
-    const int quota = count(BTRFS_QUOTA_TREE_OBJECTID, 0, BTRFS_QGROUP_INFO_KEY, removed, removed);
-    struct btrfs_qgroup_info_item charge = {};
-    const bool discharged = quota == 0 ||
-        (quota == 1 && !ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) &&
-         !charge.rfer && !charge.excl);
-    uint64_t used = 0;
-    const bool reclaimed = dataUsed(pool, used) && used == baseline;
-    const uint64_t observed = image(pool, live, false);
-    const bool ok = stageGone && rootGone && discharged && reclaimed && observed == expected;
-    const bool retry = ok && ProdigyInPlaceRetirement::release(pool, removed, 0) &&
-                       image(pool, live, false) == expected;
-    std::fprintf(stderr, "swap-release ok=%d retry=%d removed=%llu live=%llu expected=%llu "
-                 "used=%llu baseline=%llu stage_absent=%d root_absent=%d quota_absent=%d discharged=%d\n",
-                 ok, retry, (unsigned long long)removed, (unsigned long long)observed, (unsigned long long)expected,
-                 (unsigned long long)used, (unsigned long long)baseline, stageGone, rootGone, quota == 0, discharged);
-    return retry;
-  }
-};
-
-// This runs while both imageSwapTests roots exist in the private loop image.
-// Child-only checkpoints bypass destructors. Exiting after link demonstrates
-// process interruption, not persistence across power loss.
-static bool journalPublicationTests(int pool, uint64_t live, uint64_t staged)
-{
-  constexpr const char *final = "1234.inplace.journal", *temporary = "1234.inplace.journal.tmp";
-  const ContainerInPlaceArtifactJournal record {UINT64_MAX - 1, UINT64_MAX, live, staged};
-  String encoded, failure;
-  record.encode(encoded);
-  bool retain = true;
-  if (prodigyPublishContainerInPlaceJournal(pool, 1234, {}, retain, failure) || retain || !failure.size()) return false;
-  retain = true;
-  failure.clear();
-  if (prodigyPublishContainerInPlaceJournal(-1, 1234, record, retain, failure) || retain || !failure.size()) return false;
-
-  auto matches = [&](const char *name, const struct stat& original, const void *data, size_t size,
-                     String *actual = nullptr) {
-    ProdigyBundleArtifactFD file;
-    file = openat(pool, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    struct stat current = {};
-    char bytes[128];
-    const bool ok = file >= 0 && !fstat(file, &current) && S_ISREG(current.st_mode) && current.st_nlink == 1 &&
-                    original.st_dev == current.st_dev && original.st_ino == current.st_ino &&
-                    read(file, bytes, sizeof(bytes)) == ssize_t(size) && !std::memcmp(bytes, data, size);
-    if (ok && actual) actual->assign(reinterpret_cast<const uint8_t *>(bytes), size);
-    return ok;
-  };
-  struct stat stale = {};
-  // Exit before link, after link, after sync, then require a real parent sync failure.
-  for (unsigned phase = 0; phase < 4; ++phase)
-  {
-    std::fprintf(stderr, "journal-publication phase=%u live=%llu staged=%llu\n", phase,
-                 (unsigned long long)live, (unsigned long long)staged);
-    if (phase == 2)
-    {
-      ProdigyBundleArtifactFD file;
-      file = openat(pool, temporary, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-      if (file < 0 || write(file, "stale", 5) != 5 || fsync(file) || fstat(file, &stale) || fsync(pool)) return false;
-    }
-    const pid_t child = fork();
-    if (child < 0) return false;
-    if (!child)
-    {
-      static const int directory = pool;
-      static const unsigned stop = phase;
-      static unsigned step = 0;
-      static struct stat anonymous = {};
-      prodigyInPlaceJournalCheckpoint = [](int fd, bool linked) {
-        struct stat current = {};
-        const int flags = fcntl(fd, F_GETFL);
-        if (step != unsigned(linked) || flags < 0 || (flags & O_TMPFILE) != O_TMPFILE ||
-            fstat(fd, &current) || !S_ISREG(current.st_mode) || current.st_nlink != unsigned(linked)) _exit(1);
-        if (!linked) anonymous = current;
-        else
-        {
-          struct stat named = {};
-          if (fstatat(directory, final, &named, AT_SYMLINK_NOFOLLOW) ||
-              named.st_dev != anonymous.st_dev || named.st_ino != anonymous.st_ino ||
-              current.st_dev != anonymous.st_dev || current.st_ino != anonymous.st_ino) _exit(2);
-        }
-        if (step++ == stop) _exit(100 + stop);
-      };
-      bool keep = false;
-      String error;
-      // O_PATH permits relative creation and linking, but not directory fsync.
-      const int parent = phase == 3 ? openat(pool, ".", O_PATH | O_DIRECTORY | O_CLOEXEC) : pool;
-      const bool published = prodigyPublishContainerInPlaceJournal(parent, 1234, record, keep, error);
-      if (phase < 2 || step != 2 || !keep || published != (phase == 2) || bool(error.size()) != (phase == 3))
-        _exit(3);
-      _exit(100 + phase);
-    }
-    int status = 0;
-    pid_t result;
-    do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
-    if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) != int(100 + phase)) return false;
-
-    ProdigyBundleArtifactFD scan;
-    scan = openat(pool, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    Vector<String> names;
-    if (scan < 0 || !ProdigyReceive::listDirectoryEntriesAt(scan, names) || names.size() != 2u + (phase != 0) + (phase == 2) ||
-        BtrfsImageSwap::image(pool, BtrfsImageSwap::live, false) != live ||
-        BtrfsImageSwap::image(pool, BtrfsImageSwap::staged, false) != staged) return false;
-    if (!phase) continue;
-    struct stat original = {};
-    String actual;
-    ContainerInPlaceArtifactJournal recovered = {};
-    if (fstatat(pool, final, &original, AT_SYMLINK_NOFOLLOW) ||
-        !matches(final, original, encoded.data(), encoded.size(), &actual) || !recovered.decode(actual) ||
-        recovered.liveRoot != live || recovered.stagedRoot != staged ||
-        recovered.liveDeploymentID != record.liveDeploymentID ||
-        recovered.stagedDeploymentID != record.stagedDeploymentID) return false;
-    if (phase == 2)
-    {
-      BtrfsImageSwap pair {pool, false, live, staged};
-      const bool verified = pair.recoverPair(record, [&](ContainerInPlaceArtifactJournal& check) {
-        String bytes;
-        return matches(final, original, encoded.data(), encoded.size(), &bytes) && check.decode(bytes);
-      });
-      std::fprintf(stderr, "journal-exchange enospc-edquot-retry both-orientations ok=%d\n", verified);
-      if (!verified) return false;
-    }
-    // A later attempt with a different deployment cannot replace this owner.
-    auto unrelated = record;
-    unrelated.stagedDeploymentID = 42;
-    failure.clear();
-    retain = false;
-    if (prodigyPublishContainerInPlaceJournal(pool, 1234, unrelated, retain, failure) ||
-        !retain || !failure.size() || !matches(final, original, encoded.data(), encoded.size()) ||
-        (phase == 2 && !matches(temporary, stale, "stale", 5)) || unlinkat(pool, final, 0) ||
-        (phase == 2 && unlinkat(pool, temporary, 0)) || fsync(pool)) return false;
-  }
-  return true;
-}
-
-static bool imageSwapTests(int pool, TestSuite& suite)
-{
-  using Swap = BtrfsImageSwap;
-  uint64_t live = Swap::image(pool, Swap::live, true), baseline = 0;
-  if (!live || !Swap::dataUsed(pool, baseline))
-  {
-    std::fprintf(stderr, "swap-baseline live=%llu used=%llu last_errno=%d\n",
-                 (unsigned long long)live, (unsigned long long)baseline, errno);
-    return false;
-  }
-  for (bool abortStart : {false, true})
-  {
-    uint64_t candidate = Swap::image(pool, Swap::staged, true), overlap = 0;
-    if (!candidate || candidate == live || !Swap::dataUsed(pool, overlap) || overlap != baseline + Swap::payload)
-    {
-      std::fprintf(stderr, "swap-overlap abort=%d candidate=%llu used=%llu baseline=%llu payload=%llu last_errno=%d\n",
-                   abortStart, (unsigned long long)candidate, (unsigned long long)overlap,
-                   (unsigned long long)baseline, (unsigned long long)Swap::payload, errno);
-      return false;
-    }
-    if (!abortStart)
-    {
-      const bool published = journalPublicationTests(pool, live, candidate);
-      std::fprintf(stderr, "journal-result ok=%d last_errno=%d\n", published, errno);
-      suite.expect(published, "anonymous in-place journal survives process exits without replacing unrelated files");
-      if (!published) return false;
-    }
-    Swap swap {pool, abortStart, live, candidate};
-    const auto result = prodigyCompleteContainerInPlaceUpdate(swap);
-    const bool passed = result == (abortStart ? ContainerInPlaceUpdateResult::rolledBack
-                                              : ContainerInPlaceUpdateResult::applied) &&
-                        swap.acknowledged && swap.released(baseline);
-    std::fprintf(stderr, "swap-result abort=%d actual=%u expected=%u started=%d restoring=%d requested=%d ack=%d "
-                 "used_overlap=%llu baseline=%llu ok=%d last_errno=%d\n", abortStart, unsigned(result),
-                 unsigned(abortStart ? ContainerInPlaceUpdateResult::rolledBack : ContainerInPlaceUpdateResult::applied),
-                 swap.started, swap.restoring, swap.requested, swap.acknowledged, (unsigned long long)overlap,
-                 (unsigned long long)baseline, passed, errno);
-    suite.expect(passed, abortStart ? "aborted swap restores the original tree and releases the failed candidate"
-                                    : "applied swap retains the new tree and releases the predecessor");
-    if (!passed) return false;
-    if (!abortStart) live = candidate;
-  }
-  return true;
 }
 
 static int receiveStore(int pool)
@@ -476,60 +149,6 @@ static bool noReceiveOwner(int store)
 
 // Only the child's exact checkpoint exit counts. Do not unwind C++ cleanup.
 // Reopen after waitpid so neither a lease nor a descriptor survives recovery.
-static bool receiveInterruption(int pool, const std::filesystem::path& root, uint8_t phase)
-{
-  using namespace ProdigyReceive;
-  const pid_t child = fork();
-  if (child < 0) return false;
-  if (!child)
-  {
-    const int store = receiveStore(pool);
-    if (store < 0) _exit(1);
-    interruptAfterPhase = phase;
-    interrupt = [](uint8_t at) { _exit(100 + at); };
-    Intent intent = {};
-    if (!begin(store, intent)) _exit(2);
-    const int scratch = openat(store, intent.name().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    struct btrfs_ioctl_vol_args args = {};
-    std::strcpy(args.name, "candidate");
-    if (scratch < 0 || ioctl(scratch, BTRFS_IOC_SUBVOL_CREATE, &args) || syncfs(scratch)) _exit(3);
-    close(scratch);
-    if (!phase) _exit(100); // Prepared, with an unpublished subvolume.
-    (void)finish(store, intent);
-    _exit(4);
-  }
-  int status = 0;
-  pid_t result;
-  do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
-  if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) != 100 + phase)
-  {
-    std::fprintf(stderr, "receive-child phase=%u waited=%d status=%d expected_exit=%d last_errno=%d\n",
-                 unsigned(phase), result == child, status, 100 + phase, errno);
-    return false;
-  }
-  ProdigyBundleArtifactFD store;
-  store = receiveStore(pool);
-  if (store < 0) return false;
-  if (phase < 16)
-  {
-    Intent intent = {};
-    if (fgetxattr(store, attribute, &intent, sizeof(intent)) != sizeof(intent) || intent.pid != uint64_t(child))
-      return false;
-    const auto scratch = root / intent.name();
-    const auto metadata = scratch / ".prodigy-private";
-    const auto marker = metadata / "create.pending";
-    const uint8_t cut = phase ? phase : 8;
-    if (std::filesystem::exists(scratch) != (cut >= 3 && cut < 14) ||
-        std::filesystem::exists(metadata) != (cut >= 4 && cut < 13) ||
-        std::filesystem::exists(scratch / "workspace") != (cut >= 5 && cut < 11) ||
-        std::filesystem::exists(marker) != (cut >= 6 && cut < 12) ||
-        (cut >= 6 && cut < 12 && (std::filesystem::file_size(marker) == 0) != (cut == 6)) ||
-        std::filesystem::exists(scratch / "candidate") != (phase == 0)) return false;
-  }
-  else if (!noReceiveOwner(store)) return false;
-  return recover(store) && noReceiveOwner(store) && std::filesystem::is_empty(root) && recover(store);
-}
-
 static bool receiveRefusals(int store, const std::filesystem::path& root)
 {
   using namespace ProdigyReceive;
@@ -540,7 +159,34 @@ static bool receiveRefusals(int store, const std::filesystem::path& root)
       begin(store, intent) || fgetxattr(store, attribute, retained, sizeof(retained)) != sizeof(retained) ||
       std::memcmp(retained, malformed, sizeof(retained)) || !std::filesystem::is_empty(root) ||
       fremovexattr(store, attribute)) return false;
-  if (!begin(store, intent) || recover(store) || begin(store, other)) return false;
+  // This process holds the store flock for every receive, so its own
+  // leftover intent belongs to a failed finish() and is retired at once.
+  if (!begin(store, intent) || !recover(store) || !noReceiveOwner(store) || !std::filesystem::is_empty(root))
+    return false;
+  // Another live creator's intent is never taken over.
+  int ready[2], release[2];
+  if (pipe(ready) || pipe(release)) return false;
+  const pid_t child = fork();
+  if (child < 0) return false;
+  if (!child)
+  {
+    Intent owned = {};
+    char byte = begin(store, owned) ? 1 : 0;
+    if (write(ready[1], &byte, 1) != 1 || read(release[0], &byte, 1) != 1) _exit(1);
+    _exit(0);
+  }
+  char began = 0;
+  const bool foreignLive = read(ready[0], &began, 1) == 1 && began && !recover(store) &&
+                           fgetxattr(store, attribute, nullptr, 0) > 0;
+  char go = 1;
+  int status = 0;
+  const bool released = write(release[1], &go, 1) == 1 && waitpid(child, &status, 0) == child &&
+                        WIFEXITED(status) && !WEXITSTATUS(status);
+  for (int fd : {ready[0], ready[1], release[0], release[1]}) close(fd);
+  // Once that creator has exited, its intent is retired by the next receiver.
+  if (!foreignLive || !released || !recover(store) || !noReceiveOwner(store) || !std::filesystem::is_empty(root))
+    return false;
+  if (!begin(store, intent) || begin(store, other)) return false;
   other = intent;
   other.generation[0] ^= 1;
   if (finish(store, other)) return false;
@@ -561,92 +207,9 @@ static bool receiveRefusals(int store, const std::filesystem::path& root)
   return std::filesystem::is_empty(root) && noReceiveOwner(store);
 }
 
-// Both installation and in-place upgrade enter the same ownership primitives.
-// Measure only their metadata and synchronous barriers, with no image extraction
-// between begin and finish. Keep the predecessor live throughout the upgrade.
-// The prior schedule uses shared preparation and retirement checks. The
-// durable owner adds store fsyncs before mkdir and after clearing the intent.
-static bool receiveOwnershipCost(int store, const std::filesystem::path& root, uint64_t previous)
+static void ownershipTransferTests(TestSuite& suite, const char *fixture)
 {
-  using namespace ProdigyReceive;
-  using Clock = std::chrono::steady_clock;
-  using Swap = BtrfsImageSwap;
-  const char *entry = previous ? "upgrade" : "install";
-  constexpr unsigned count = 30;
-  for (unsigned pair = 0; pair < count; ++pair)
-  {
-    for (unsigned position = 0; position < 2; ++position)
-    {
-      const bool durable = (pair + position) % 2;
-      Intent intent = {};
-      std::string name;
-      // Common admission sync outside the changed section. Both variants
-      // include their own marker syncfs and final store fsync in the timing.
-      if (syncfs(store))
-      {
-        std::fprintf(stderr, "receive-sync entry=%s pair=%u position=%u last_errno=%d\n", entry, pair, position, errno);
-        return false;
-      }
-      const auto start = Clock::now();
-      const bool began = durable ? begin(store, intent) : baselineBegin(store, name);
-      const auto prepared = Clock::now();
-      const bool finished = began && (durable ? finish(store, intent) : baselineFinish(store, name));
-      const auto end = Clock::now();
-      auto ns = [](Clock::duration d) -> long long {
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
-      };
-      bool ok = finished && noReceiveOwner(store);
-      for (const auto& child : std::filesystem::directory_iterator(root))
-        if (!previous || child.path().filename() != Swap::live) ok = false;
-      if (previous && Swap::image(store, Swap::live, false) != previous) ok = false;
-      std::fprintf(stderr, "receive-cost entry=%s pair=%u position=%u mode=%s begin_ns=%lld retire_ns=%lld total_ns=%lld began=%d ok=%d\n",
-                   entry, pair, position, durable ? "durable" : "prior_schedule", ns(prepared - start), ns(end - prepared),
-                   ns(end - start), int(began), int(ok));
-      if (!ok)
-      {
-        std::fprintf(stderr, "receive-check finished=%d last_errno=%d\n", finished, errno);
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-static bool receiveOwnershipTests(int pool, const std::filesystem::path& parent, TestSuite& suite)
-{
-  const auto root = parent / "receive-store";
-  if (mkdirat(pool, "receive-store", 0700))
-  {
-    std::fprintf(stderr, "receive-mkdir last_errno=%d\n", errno);
-    return false;
-  }
-  for (uint8_t phase = 0; phase <= 17; ++phase)
-  {
-    const bool ok = receiveInterruption(pool, root, phase);
-    if (!ok) std::fprintf(stderr, "receive-cut phase=%u last_errno=%d\n", unsigned(phase), errno);
-    std::fprintf(stderr, "receive-restart phase=%u ok=%d\n", unsigned(phase), int(ok));
-    if (!ok) return false;
-  }
-  ProdigyBundleArtifactFD store;
-  store = receiveStore(pool);
-  const bool protectedStore = store >= 0 && receiveRefusals(store, root);
-  if (!protectedStore) std::fprintf(stderr, "receive-refusals opened=%d last_errno=%d\n", store >= 0, errno);
-  suite.expect(protectedStore, "receive preserves live, malformed, foreign and unowned state");
-  if (!protectedStore || !receiveOwnershipCost(store, root, 0)) return false;
-  const auto previous = BtrfsImageSwap::image(store, BtrfsImageSwap::live, true);
-  if (!previous) std::fprintf(stderr, "receive-previous last_errno=%d\n", errno);
-  return previous && receiveOwnershipCost(store, root, previous);
-}
-
-static bool swapOwnershipTests(TestSuite& suite, const char *fixture, const std::filesystem::path& parent)
-{
-  {
-    ProdigyBundleArtifactFD pool;
-    pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    const bool reclaimed = pool >= 0 && imageSwapTests(pool, suite);
-    suite.expect(reclaimed, "image fixture waits for physical reclamation before reuse");
-    if (!reclaimed) return false;
-  }
+  const std::filesystem::path parent(fixture);
   const String artifact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   for (uint8_t phase = 0; phase != 4; ++phase) {
     auto root = parent / ("phase-" + std::to_string(phase));
@@ -714,8 +277,8 @@ static bool swapOwnershipTests(TestSuite& suite, const char *fixture, const std:
                   ownershipSnapshot, &error), "ownership receipt rejects changed artifact identity");
     close(owner);
   }
-  return true;
 }
+
 
 enum class StorageFixture { combined, receiveOnly, swapOwnership };
 
@@ -723,103 +286,38 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture, St
 {
   const std::filesystem::path parent(fixture);
   const bool ready = testSimpleQuotaBoot(suite, parent);
-  suite.expect(ready, "repeat Neuron boot retains simple quotas");
+  suite.expect(ready, "repeat installer run retains simple quotas");
   if (!ready) return;
-  if (mode != StorageFixture::receiveOnly && !swapOwnershipTests(suite, fixture, parent)) return;
+  if (mode != StorageFixture::receiveOnly) ownershipTransferTests(suite, fixture);
   if (mode == StorageFixture::swapOwnership) return;
-  ProdigyBundleArtifactFD pool;
+  ProdigyBundleArtifactFD pool, store;
   pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  suite.expect(pool >= 0 && receiveOwnershipTests(pool, parent, suite),
-               "receive recovers every process exit and retires both install and upgrade owners");
+  const bool created = pool >= 0 && !mkdirat(pool, "receive-store", 0700);
+  store = created ? receiveStore(pool) : -1;
+  suite.expect(store >= 0 && receiveRefusals(store, parent / "receive-store"),
+               "receive preserves live, malformed, foreign and unowned state");
 }
 
-static void receivedImageTests(TestSuite& suite)
+// Admission charges every unused live grant and the whole next grant until
+// the received bytes are known; publication credits only bytes written.
+static void receiveCapacityTests(TestSuite& suite)
 {
   constexpr uint64_t mib = 1ULL << 20;
-  constexpr uint64_t raw = 16384 * mib, grant = 64 * mib, room = 2048 * mib;
-  suite.expect(prodigyArtifactReceiveFits(raw, room + 2 * grant, 8192 * mib - grant, grant, grant),
-               "receive fits full quota plus physical stage at exact boundary");
-  suite.expect(!prodigyArtifactReceiveFits(raw, raw, 8192 * mib, 0, grant),
-               "receive charges predecessor until actual retirement");
-  suite.expect(prodigyArtifactReceiveFits(raw, room + grant, 8192 * mib, grant, grant, true) &&
-               prodigyArtifactScratchBytes(grant, true) == 1984 * mib &&
-               prodigyArtifactScratchBytes(1024 * mib, true) == 1024 * mib,
-               "equal local predecessor shares the fixed workspace with its temporary replacement");
-  // Recheck after copying into the final pool. Charge all unused live
-  // grants including the rollback root, credit only actual candidate bytes.
-  for (const uint64_t next : {grant, uint64_t(1024 * mib)})
-  {
-    const uint64_t committed = 8192 * mib, unused = committed - next / 2;
-    for (const uint64_t written : {uint64_t(0), next / 2, next})
-    {
-      const uint64_t needed = room + unused - written;
-      suite.expect(prodigyArtifactReceiveFits(raw, needed, committed, unused, next, true, written) &&
-                   !prodigyArtifactReceiveFits(raw, needed - 1, committed, unused, next, true, written) &&
-                   !prodigyArtifactReceiveFits(raw, raw, committed, unused, next, true, next + 1),
-                   "full commitment protects rollback and every unused grant at publish");
-    }
-  }
-  suite.expect(prodigyArtifactBackingBytes(room, 16384) == 2047 * mib &&
-               prodigyArtifactBackingBytes(prodigyArtifactScratchBytes(grant, true), 16384) == 1983 * mib &&
-               prodigyArtifactBackingBytes(prodigyArtifactScratchBytes(1024 * mib, true), 16384) == 1023 * mib,
-               "scratch includes measured top-level metadata and temporary image inside the single allowance");
-  suite.expect(prodigyArtifactBackingBytes(room, mib) == room - mib &&
-               prodigyArtifactBackingBytes(room, mib + 1) == room - 2 * mib &&
-               !prodigyArtifactBackingBytes(room, 0) && !prodigyArtifactBackingBytes(room, room) &&
-               !prodigyArtifactBackingBytes(room, UINT64_MAX) && !prodigyArtifactBackingBytes(UINT64_MAX, 1),
-               "scratch rounds charged overhead up and rejects unknown or overflowing limits");
-  suite.expect(!prodigyArtifactReceiveFits(raw, room + grant - 1, 8192 * mib, grant, grant, true) &&
-               !prodigyArtifactReceiveFits(raw, raw, 0, 0, grant, true) &&
-               !prodigyArtifactReceiveFits(raw, raw, 8192 * mib, 0, 1025 * mib, true),
-               "equal overlap requires every byte, the old grant and the supported cap");
-  suite.expect(!prodigyArtifactReceiveFits(raw, room + 2 * grant - 1, 8192 * mib - grant, grant, grant),
-               "receive protects unused active grants from staging");
-  suite.expect(!prodigyArtifactReceiveFits(raw, room - 1, 0, 0, grant) &&
-               !prodigyArtifactReceiveFits(UINT64_MAX, UINT64_MAX, UINT64_MAX, 0, 1),
-               "receive refuses short or overflowing capacity");
-
-  char path[] = "/tmp/prodigy-receive-copy-XXXXXX";
-  const char *created = mkdtemp(path);
-  suite.expect(created != nullptr, "receive creates private copy fixture");
-  if (!created) return;
-  const std::filesystem::path root(created), source = root / "source", target = root / "copy";
-  std::filesystem::create_directories(source / "rootfs");
-  std::filesystem::create_directory(target);
-  const auto original = source / "rootfs/file", copied = target / "rootfs/file";
-  int fd = open(original.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0755);
-  suite.expect(fd >= 0 && !ftruncate(fd, 8 * mib) && pwrite(fd, "abc", 3, 2 * mib) == 3 &&
-               !fsetxattr(fd, "user.prodigy", "preserve", 8, 0) &&
-               !link(original.c_str(), (source / "rootfs/alias").c_str()) &&
-               !symlink("file", (source / "rootfs/ref").c_str()), "receive fixture has sparse bytes, attributes and links");
-  if (fd >= 0) close(fd);
-  auto run = [](std::vector<char *>& args) {
-    pid_t child = fork();
-    if (!child) { execvp(args[0], args.data()); _exit(127); }
-    int status = 0;
-    pid_t waited;
-    do waited = child > 0 ? waitpid(child, &status, 0) : -1; while (child > 0 && waited < 0 && errno == EINTR);
-    return child > 0 && waited == child && WIFEXITED(status) && !WEXITSTATUS(status);
-  };
-  String failure;
-  using namespace ProdigyStorageOwnership;
-  const bool copiedOK = copyArtifact(source.c_str(), target.c_str(), 4, run, &failure);
-  suite.expect(copiedOK, "receive proves durable logical copy with hardlinks, symlink, sparse extents and xattrs");
-  if (copiedOK) {
-    suite.expect(!verifyArtifactCopy(source.string(), target.string(), 3), "receive enforces entry bound");
-    suite.expect(!removexattr(copied.c_str(), "user.prodigy") &&
-                 !verifyArtifactCopy(source.string(), target.string(), 4), "receive rejects missing xattr");
-    struct stat meta {};
-    suite.expect(!stat(original.c_str(), &meta) && !setxattr(copied.c_str(), "user.prodigy", "preserve", 8, 0),
-                 "receive restores fixture attribute");
-    fd = open(copied.c_str(), O_WRONLY | O_CLOEXEC);
-    const timespec times[] = {meta.st_atim, meta.st_mtim};
-    suite.expect(fd >= 0 && pwrite(fd, "aba", 3, 2 * mib) == 3 && !futimens(fd, times) &&
-                 !verifyArtifactCopy(source.string(), target.string(), 4), "receive rejects changed bytes despite equal metadata");
-    if (fd >= 0) close(fd);
-    std::filesystem::remove(target / "rootfs/alias");
-    suite.expect(!verifyArtifactCopy(source.string(), target.string(), 4), "receive rejects missing linked name");
-  }
-  std::filesystem::remove_all(root);
+  constexpr uint64_t raw = 16384 * mib, grant = 64 * mib, committed = 8192 * mib, unused = 1024 * mib;
+  suite.expect(prodigyArtifactReceiveFits(raw, unused + grant, committed, unused, grant) &&
+               !prodigyArtifactReceiveFits(raw, unused + grant - 1, committed, unused, grant),
+               "receive needs the whole grant beyond every unused live grant");
+  suite.expect(prodigyArtifactReceiveFits(raw, unused + grant / 2, committed, unused, grant, grant / 2) &&
+               !prodigyArtifactReceiveFits(raw, unused + grant / 2 - 1, committed, unused, grant, grant / 2),
+               "publication credits only the bytes already received");
+  suite.expect(!prodigyArtifactReceiveFits(raw, raw, raw - grant + 1, 0, grant) &&
+               prodigyArtifactReceiveFits(raw, raw, raw - grant, 0, grant),
+               "receive cannot overcommit the quota root");
+  suite.expect(!prodigyArtifactReceiveFits(raw, raw, committed, 0, 0) &&
+               !prodigyArtifactReceiveFits(raw, raw, committed, 0, grant, grant + 1) &&
+               !prodigyArtifactReceiveFits(raw, raw, committed, committed + 1, grant) &&
+               !prodigyArtifactReceiveFits(raw, unused - 1, committed, unused, grant),
+               "receive refuses empty, overwritten, inconsistent or short accounting");
 }
 
 int main(int argc, char **argv)
@@ -837,7 +335,7 @@ int main(int argc, char **argv)
     std::fprintf(stderr, "storage-fixture mode=%s ok=1\n", argv[2] + 2);
     return EXIT_SUCCESS;
   }
-  receivedImageTests(suite);
+  receiveCapacityTests(suite);
   storageOwnershipUnitTests(suite);
   if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1], StorageFixture::combined);
 

@@ -39,8 +39,8 @@ class ProdigyMachineHardwareCollectorOptions {
 public:
 
   // Supplied by Neuron's storage owner on the deferred inventory worker.
-  // Size-only statvfs samples must never establish physical eligibility.
-  using ArtifactPoolVerifier = bool (*)(uint64_t rawMB, uint64_t deviceID);
+  // Size-only statvfs samples must never establish image capacity.
+  using QuotaRootVerifier = bool (*)(uint64_t rawMB, uint64_t deviceID);
   bool allowLocalCommands = true;
   uint32_t cpuBenchmarkWarmupSeconds = 1;
   uint32_t cpuBenchmarkSeconds = 3;
@@ -50,7 +50,7 @@ public:
   uint32_t diskBenchmarkLimit = 2;
   uint32_t internetBenchmarkTimeoutSeconds = 30;
   bool collectOptionalBenchmarks = true;
-  ArtifactPoolVerifier verifyArtifactPool = nullptr;
+  QuotaRootVerifier verifyQuotaRoot = nullptr;
 };
 
 enum class MachineNicSubnetKernelOnLinkRoute : uint8_t {
@@ -2240,7 +2240,7 @@ static inline void prodigyBuildDisksFromLsblkRows(const Vector<ProdigyLsblkRow>&
 template <typename StatFilesystem>
 static inline void prodigyAppendContainerStorageFilesystems(
     Vector<MachineDiskHardwareProfile>& disks, StatFilesystem&& statFilesystem,
-    ProdigyMachineHardwareCollectorOptions::ArtifactPoolVerifier verifyArtifactPool = nullptr)
+    ProdigyMachineHardwareCollectorOptions::QuotaRootVerifier verifyQuotaRoot = nullptr)
 {
   Vector<String> dataMounts = {};
   prodigyCollectUniqueContainerStorageMountPaths(disks, dataMounts);
@@ -2268,14 +2268,10 @@ static inline void prodigyAppendContainerStorageFilesystems(
     filesystem.model.assign(prodigyContainerStorageFilesystemModel);
     filesystem.mountPath.assign(path);
     filesystem.sizeMB = sizeMB;
-    // Always start from the fresh physical sample. Withhold the complete
-    // Neuron allowance once, including the permanent upgrade workspace.
-    // Do not debit free space, the data devices or a previous report.
-    if (path == "/containers"_ctv && verifyArtifactPool && verifyArtifactPool(sizeMB, device))
-    {
-      filesystem.model.assign(prodigyContainerReservedUpgradeModel);
-      filesystem.sizeMB = sizeMB > prodigyNeuronStorageAllowanceMB ? sizeMB - prodigyNeuronStorageAllowanceMB : 0;
-    }
+    // Always the fresh physical sample: never debit free space, the data
+    // devices or a previous report. Nothing is withheld by size or role.
+    if (path == "/containers"_ctv && verifyQuotaRoot && verifyQuotaRoot(sizeMB, device))
+      filesystem.model.assign(prodigyContainerQuotaRootModel);
     disks.push_back(std::move(filesystem));
   };
 
@@ -4861,7 +4857,7 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
   prodigyCollectMemoryHardwareProfile(hardware.memory, hardware.cpu, options);
   bool haveDisks = prodigyCollectDiskInventory(hardware.disks, hardware.captures, options);
   prodigyAppendDevContainerStorageMountPaths(hardware.disks);
-  prodigyAppendContainerStorageFilesystems(hardware.disks, prodigyStatContainerStorageFilesystem, options.verifyArtifactPool);
+  prodigyAppendContainerStorageFilesystems(hardware.disks, prodigyStatContainerStorageFilesystem, options.verifyQuotaRoot);
   if (!networkProbe.valid()) prodigyCollectNicInventory(hardware.network, options);
   prodigyCollectGpuInventory(hardware.gpus, options);
   if (networkProbe.valid()) networkProbe.get();

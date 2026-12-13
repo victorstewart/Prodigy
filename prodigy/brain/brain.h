@@ -57034,7 +57034,9 @@ public:
               // A task launch or restore failure reaches Brain here; it is a
               // failed attempt under the task's retry policy, never a crash
               // that leaves the attempt "running".
-              if (restarted == false && deployment->plan.config.deploymentID() == container->deploymentID)
+              // A held in-place recovery is not a terminal attempt.
+              if (restarted == false && signal != prodigyContainerRecoveryHeldSignal &&
+                  deployment->plan.config.deploymentID() == container->deploymentID)
               {
                 noteTaskAttemptTerminal(deployment, container, taskTerminationForContainerFailure(approxTimeMs, signal, report));
               }

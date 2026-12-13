@@ -8,37 +8,15 @@
 
 constexpr static uint32_t prodigyContainerStorageLoopMinimumDeviceMB = 128;
 
-// Physical capacity and current headroom are independent. Even after a
-// scheduler handoff, grants on the old subvolumes remain charged until gone.
-static inline uint64_t prodigyArtifactScratchBytes(uint64_t next, bool equalInPlace)
-{
-  constexpr uint64_t workspace = uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20;
-  if (!equalInPlace) return workspace;
-  if (next & ((1ULL << 20) - 1) || next >= workspace) return 0;
-  const uint32_t imageMB = uint32_t(next >> 20);
-  return uint64_t(prodigyContainerUpgradeScratchMB(imageMB, imageMB, 0, 0)) << 20;
-}
-
-// The scratch budget includes the Btrfs tree that owns the anonymous
-// inode. Round its observed metadata charge up, leaving at least one MiB.
-// Physical admission below still protects the entire budget.
-static inline uint64_t prodigyArtifactBackingBytes(uint64_t budget, uint64_t metadata)
-{
-  constexpr uint64_t mib = 1ULL << 20;
-  if (!metadata || metadata >= budget || budget > (uint64_t(prodigyArtifactUpgradeAllowanceMB) << 20)) return 0;
-  return (budget - metadata) & ~(mib - 1);
-}
-
+// Every image grant stays physically backed. Capacity covers all grants, and
+// free space covers every unused byte of the existing grants plus the next
+// one, less what that candidate already wrote when it is rechecked before
+// publication. Nothing is withheld by size or role.
 static inline bool prodigyArtifactReceiveFits(uint64_t raw, uint64_t free, uint64_t committed,
-                                             uint64_t unused, uint64_t next, bool equalInPlace = false,
-                                             uint64_t written = 0)
+                                             uint64_t unused, uint64_t next, uint64_t written = 0)
 {
-  constexpr uint64_t allowance = uint64_t(prodigyNeuronStorageAllowanceMB) << 20;
-  const uint64_t staging = prodigyArtifactScratchBytes(next, equalInPlace);
-  return next && staging && written <= next && unused <= committed && raw >= allowance && raw - allowance >= committed &&
-         (equalInPlace ? committed >= next : raw - allowance - committed >= next) &&
-         free >= staging && free - staging >= unused &&
-         free - staging - unused >= next - written;
+  return next && written <= next && unused <= committed && committed <= raw && raw - committed >= next &&
+         free >= unused && free - unused >= next - written;
 }
 
 class ProdigyContainerStorageDevicePlan {

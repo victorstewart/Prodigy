@@ -3972,6 +3972,12 @@ static inline uint32_t prodigyRoundUpDivideU64(uint64_t numerator, uint64_t deno
 // decides whether it is replaced, rolled back or held out of service.
 constexpr inline int prodigyContainerHealthDeadlineSignal = -1;
 
+// The signal a Neuron reports for a member whose in-place recovery it holds:
+// it adopted no process and keeps both roots untouched until a later
+// authoritative upload resolves them. Brain records the hold for the
+// operator; it is not a crash, and the member is neither killed nor replaced.
+constexpr inline int prodigyContainerRecoveryHeldSignal = -2;
+
 class ApplicationConfig : public ApplicationConfigBase {
 public:
 

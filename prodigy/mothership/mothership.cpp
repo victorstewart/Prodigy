@@ -14997,36 +14997,6 @@ private:
     return ok && readSingleLineMachineResizeIdentity(output, identity);
   }
 
-  static bool validateContainerPoolClusterHealth(const ClusterStatusReport& report, String& failure)
-  {
-    if (report.nMachines == 0 || report.machineReports.size() != report.nMachines) { failure.assign("container pool report machine inventory incomplete"); return false; }
-    for (const MachineStatusReport& machine : report.machineReports)
-      if (!machine.controlPlaneReachable || !machine.runtimeReady || machine.decommissioning || machine.rebooting || machine.updatingOS || machine.hardwareFailure) { failure.assign("container pool requires every machine healthy"); return false; }
-    for (const ApplicationStatusReport& application : report.applicationReports) for (const DeploymentStatusReport& deployment : application.deploymentReports)
-      if (deployment.state != DeploymentState::running || deployment.nHealthy < deployment.nTarget) { failure.assign("container pool requires every application deployment healthy"); return false; }
-    return true;
-  }
-
-  void runGrowContainerPool(int argc, char *argv[])
-  {
-    if (argc != 3) { basics_log("growContainerPool requires [clusterUUID] [machineUUID] [sizeGiB]\n"); exit(EXIT_FAILURE); }
-    uint32_t sizeGiB = 0; if (!parseU32Arg(argv[2], sizeGiB) || sizeGiB == 0 || std::to_string(sizeGiB) != argv[2]) { basics_log("growContainerPool success=0 failure=sizeGiB invalid\n"); exit(EXIT_FAILURE); }
-    String clusterIdentity = {}; clusterIdentity.assign(argv[0]); String machineIdentity = {}; machineIdentity.assign(argv[1]); String failure = {}; MothershipProdigyCluster cluster = {};
-    if (!loadClusterForScopedMutation("growContainerPool", clusterIdentity, cluster, failure)) { basics_log("growContainerPool success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    const uint128_t machineUUID = String::numberFromHexString<uint128_t>(machineIdentity); MothershipProdigyClusterMachine guest = {}; bool found = false;
-    for (const ClusterMachine& machine : cluster.topology.machines) if (machine.uuid == machineUUID && machine.kind == MachineConfig::MachineKind::vm) { guest.ssh = machine.ssh; guest.addresses = machine.addresses; guest.isBrain = machine.isBrain; mothershipHydrateTopologyRemoteCandidateSSH(cluster, guest); found = true; break; }
-    if (!found || guest.ssh.address.size() == 0 || guest.ssh.privateKeyPath.size() == 0) { basics_log("growContainerPool success=0 failure=target VM ssh identity unavailable\n"); exit(EXIT_FAILURE); }
-    if (!configureControlTarget(argv[0], &failure)) { basics_log("growContainerPool success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    ClusterStatusReport report = {}; if (!pullMachineResizeClusterReport(report, failure) || !validateContainerPoolClusterHealth(report, failure)) { basics_log("growContainerPool success=0 phase=preflight failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    String growthCommand = {}; if (!prodigyBuildRemoteContainerPoolGrowthCommand(uint64_t(sizeGiB) * 1024ULL * 1024ULL * 1024ULL, growthCommand, &failure)) { basics_log("growContainerPool success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    String command = {}; command.assign("set -eu; [ \"$(systemd-detect-virt)\" = kvm ]; "_ctv); command.append(growthCommand);
-    LIBSSH2_SESSION *session = nullptr; int fd = -1; String output = {};
-    if (!mothershipConnectSSHSession(guest, session, fd, &failure) || !mothershipRunSSHCommandCaptureOutput(session, fd, command, output, &failure, 120'000)) { mothershipCloseSSHSession(session, fd); basics_log("growContainerPool success=0 phase=remote-grow failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    mothershipCloseSSHSession(session, fd);
-    if (!pullMachineResizeClusterReport(report, failure) || !validateContainerPoolClusterHealth(report, failure)) { basics_log("growContainerPool success=0 phase=postflight failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
-    basics_log("growContainerPool success=1 targetMachineUUID=%s sizeGiB=%u\n", machineIdentity.c_str(), sizeGiB);
-  }
-
   void runResizeKvmMachine(int argc, char *argv[])
   {
     if (argc != 2) { basics_log("resizeKvmMachine requires [clusterUUID] [json|-|@path]\n"); exit(EXIT_FAILURE); }
@@ -33229,7 +33199,6 @@ public:
         {"faultRemoteCloudMachine",         &Mothership::runFaultRemoteCloudMachine        },
         {"faultTestCluster",                &Mothership::runFaultTestCluster               },
         {"faultTestClusterMemberStorage",   &Mothership::runFaultTestClusterMemberStorage },
-        {"growContainerPool",              &Mothership::runGrowContainerPool              },
         {"inspectLocalVMBoundaries",        &Mothership::runInspectLocalVMBoundaries       },
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
@@ -33474,7 +33443,6 @@ int main(int argc, char *argv[])
     message.append("armTestWorkerExecFault CLUSTER MACHINE_UUID MACHINE_INDEX OPERATION_UUID SOURCE_SHA256 TARGET_SHA256 late-revocation|target-exec-failed\n");
     message.append("\ttest-VDC-only one-shot worker transition fault, bound to one admitted machine and exact protected transition\n");
     message.append("faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
-    message.append("growContainerPool [clusterUUID] [machineUUID] [sizeGiB]\n");
     message.append("\tgrows only the selected VM's Mothership-owned /containers Btrfs loop pool after whole-cluster health checks\n");
     message.append("probeTestCluster [name|clusterUUID] [address] [port] [payload] [expected] [timeoutMs] [sourceMachineIndex: 0=datacenter]\n");
     message.append("\truns a bounded application traffic probe through the Mothership-owned test provider\n");

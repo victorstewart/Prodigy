@@ -12,47 +12,30 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 class ContainerStore {
 public:
-  // Set at Neuron boot, before any worker or colocated Brain starts. A
-  // managed store without its original proof remains unavailable. Never
-  // redirect such a write to the parent used for extraction and recovery.
-  using DownloadVerifier = bool (*)(int, uint64_t&);
-  static constexpr char downloadChildName[] = "images";
-
-  static void selectManagedDownloads(DownloadVerifier verifier)
+  // Worker only. Free space of the store's filesystem, the same answer for
+  // the Neuron and a colocated Brain. The filesystem still has the last
+  // word: an allocation failure is reported, never waited out here.
+  static bool downloadReady(uint64_t bytes)
   {
-    imageDirectory = ContainerStoreRoot::appEntry(String(downloadChildName));
-    verifyDownload = verifier;
-  }
-
-  static bool managedDownloads() { return imageDirectory.size() != 0; }
-
-  // Worker only. The filesystem enforces the shared limit across processes.
-  // This check lets outstanding deletions settle before refusing a request.
-  static bool downloadReady(uint64_t bytes, bool waitForRelease = false)
-  {
-    if (!managedDownloads()) return true;
-    if (!verifyDownload) return false;
-    uint64_t available = 0;
-    if (!verifyDownload(-1, available)) return false;
-    if (available >= bytes) return true;
-    if (!waitForRelease) return false;
-    ProdigyBundleArtifactFD dir;
-    dir = ::open(imageDirectory.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    return dir >= 0 && !::syncfs(dir) && verifyDownload(dir, available) && available >= bytes;
+    struct statvfs fs = {};
+    String root = ContainerStoreRoot::app();
+    while (::statvfs(root.c_str(), &fs) != 0)
+    {
+      if (errno != ENOENT) return false;
+      String parent;
+      prodigyDirname(root, parent);
+      if (parent.size() == 0 || parent == root) return false;
+      root = parent;
+    }
+    return fs.f_frsize && fs.f_bavail <= UINT64_MAX / fs.f_frsize && uint64_t(fs.f_bavail) * fs.f_frsize >= bytes;
   }
 
 private:
-  static inline String imageDirectory;
-  static inline DownloadVerifier verifyDownload = nullptr;
-
-  static const String& imageRoot()
-  {
-    return managedDownloads() ? imageDirectory : ContainerStoreRoot::app();
-  }
 
   static inline bytell_hash_set<uint64_t> contents;
 
@@ -150,8 +133,7 @@ private:
     return ok;
   }
 
-  static bool atomicWriteFile(const String& finalPath, const String& payload, String *failureReport = nullptr,
-                              bool managedBlob = false)
+  static bool atomicWriteFile(const String& finalPath, const String& payload, String *failureReport = nullptr)
   {
     String parentPath = {};
     prodigyDirname(finalPath, parentPath);
@@ -164,7 +146,7 @@ private:
       return false;
     }
 
-    if (managedBlob ? parentPath != imageDirectory : !ensureDirectoryTree(parentPath, 0755, failureReport))
+    if (ensureDirectoryTree(parentPath, 0755, failureReport) == false)
     {
       return false;
     }
@@ -200,20 +182,6 @@ private:
       {
         int err = errno;
         failureReport->snprintf<"failed to chmod temporary blob {} errno={itoa}({})"_ctv>(createdTempPath, uint64_t(err), errnoString(err));
-      }
-    }
-
-    if (ok && managedBlob)
-    {
-      uint64_t available = 0;
-      // This is the actual inode, including during a duplicate publication.
-      // Reserve the payload before copying it. No accounting by filename or
-      // credit for expected unlink, retention or rollback is needed.
-      if (!verifyDownload || !verifyDownload(fd, available) || available < payload.size() ||
-          ::fallocate(fd, 0, 0, off_t(payload.size())))
-      {
-        ok = false;
-        if (failureReport) failureReport->assign("download storage unavailable for full artifact"_ctv);
       }
     }
 
@@ -382,7 +350,7 @@ private:
       return false;
     }
 
-    if (atomicWriteFile(finalPath, containerBlob, failureReport, managedDownloads()) == false)
+    if (atomicWriteFile(finalPath, containerBlob, failureReport) == false)
     {
       return false;
     }
@@ -508,9 +476,8 @@ public:
     bool downloadBlocked = false;
     uint64_t retrySpace = 0;
 
-    // Space may already have returned by the time allocation failure is
-    // reported. The next inventory or peer probe must check the full payload
-    // without requiring another release. Staging still reserves the inode.
+    // The store's filesystem refused the payload. The caller reports it; a
+    // peer source may defer until downloadReady(retrySpace) holds again.
     void waitForStorage(uint64_t requested)
     {
       downloadBlocked = true;
@@ -569,35 +536,10 @@ public:
   {
     prepared = {};
     String path = pathForContainerImage(deploymentID);
-    struct stat existing = {};
-    if (managedDownloads() && !::lstat(path.c_str(), &existing))
+    if (!downloadReady(blob.size()))
     {
-      // A verified duplicate needs neither an extra inode nor a reservation.
-      // Recheck it on the publication worker after Ring authorization.
-      String actual;
-      if (!downloadReady(0))
-      {
-        prepared.downloadBlocked = true;
-        failure.assign("download storage proof unavailable"_ctv);
-        return false;
-      }
-      if (!S_ISREG(existing.st_mode) || expectedBytes != blob.size() ||
-          !validateAppContainerArtifactContract(blob, &failure) ||
-          !prodigyComputeSHA256Hex(blob, actual, &failure) || actual != digest ||
-          !verifyStoredBlobAtPath(path, digest, expectedBytes, nullptr, nullptr, &failure)) return false;
-      prepared.deploymentID = deploymentID;
-      prepared.finalPath = path;
-      prepared.sha256 = digest;
-      prepared.bytes = expectedBytes;
-      prepared.device = existing.st_dev;
-      prepared.inode = existing.st_ino;
-      prepared.prepared = prepared.reusedExisting = true;
-      return true;
-    }
-    if (!downloadReady(blob.size(), true))
-    {
-      prepared.downloadBlocked = true;
-      failure.assign("waiting for download capacity before artifact staging"_ctv);
+      prepared.waitForStorage(blob.size());
+      failure.assign("insufficient download space for the artifact"_ctv);
       return false;
     }
     path.append(stageSuffix);
@@ -605,7 +547,7 @@ public:
     int fd = ::mkstemp(reinterpret_cast<char *>(path.data()));
     if (fd < 0)
     {
-      if (managedDownloads() && (errno == EDQUOT || errno == ENOSPC))
+      if (errno == EDQUOT || errno == ENOSPC)
         prepared.waitForStorage(blob.size());
       failure.assign("container artifact stage creation failed"_ctv);
       return false;
@@ -614,8 +556,7 @@ public:
     if (prepareAppArtifactAtPath(prepared, deploymentID, path, blob, digest, expectedBytes, &failure)) return true;
     const int error = errno;
     (void)::unlink(path.c_str());
-    if (managedDownloads() && (error == EDQUOT || error == ENOSPC ||
-        failure == "download storage unavailable for full artifact"_ctv || !downloadReady(blob.size())))
+    if (error == EDQUOT || error == ENOSPC)
       prepared.waitForStorage(blob.size());
     return false;
   }
@@ -625,23 +566,6 @@ public:
   // replacement artifact. Parent fsync remains off the Ring.
   static bool publishPreparedAppArtifact(PreparedAppArtifact& prepared, String *failureReport = nullptr)
   {
-    if (!downloadReady(0, false))
-    {
-      prepared.downloadBlocked = true;
-      if (failureReport) failureReport->assign("download storage proof changed before publication"_ctv);
-      return false;
-    }
-    if (prepared.prepared && !prepared.published && prepared.reusedExisting && prepared.stagePath.empty())
-    {
-      struct stat actual = {};
-      if (!verifyStoredBlobAtPath(prepared.finalPath, prepared.sha256, prepared.bytes, nullptr, nullptr, failureReport) ||
-          ::lstat(prepared.finalPath.c_str(), &actual) || !S_ISREG(actual.st_mode) ||
-          actual.st_dev != prepared.device || actual.st_ino != prepared.inode) return false;
-      prepared.publishedDevice = actual.st_dev;
-      prepared.publishedInode = actual.st_ino;
-      prepared.published = true;
-      return true;
-    }
     if (prepared.prepared == false || prepared.published ||
         verifyStoredBlobAtPath(prepared.stagePath, prepared.sha256, prepared.bytes, nullptr, nullptr, failureReport) == false)
     {
@@ -658,7 +582,7 @@ public:
     if (::link(prepared.stagePath.c_str(), prepared.finalPath.c_str()) != 0)
     {
       const int linkError = errno;
-      if (managedDownloads() && (linkError == EDQUOT || linkError == ENOSPC))
+      if (linkError == EDQUOT || linkError == ENOSPC)
         prepared.waitForStorage(prepared.bytes);
       errno = linkError;
       // Duplicate stores are idempotent only when the existing immutable
@@ -740,8 +664,7 @@ public:
   static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
   {
     String root = {};
-    if (managedDownloads() && !verifyDownload) return 0;
-    root.assign(imageRoot());
+    root.assign(ContainerStoreRoot::app());
     const int rootFD = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (rootFD < 0) return 0;
     DIR *directory = ::fdopendir(rootFD);
@@ -815,7 +738,7 @@ public:
 
   static String pathForContainerImage(uint64_t deploymentID)
   {
-    return pathForContainerImageWithinRoot(imageRoot(), deploymentID);
+    return pathForContainerImageWithinRoot(ContainerStoreRoot::app(), deploymentID);
   }
 
 #if PRODIGY_DEBUG
@@ -937,6 +860,6 @@ public:
   {
     contents.erase(deploymentID);
     adoptedAppArtifactIdentities.erase(deploymentID);
-    if (!managedDownloads() || verifyDownload) Filesystem::eraseFile(pathForContainerImage(deploymentID));
+    Filesystem::eraseFile(pathForContainerImage(deploymentID));
   }
 };
