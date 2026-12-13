@@ -11823,45 +11823,6 @@ public:
     return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
-#ifdef PRODIGY_TEST_RELOCATION_CAPACITY
-  // Private qualification only. A staged revision is not a durable receipt.
-  // Read the live allocation, never reconstruct free space from plan totals.
-  inline static std::FILE *relocationCapacityOutput = stderr;
-  void observeRelocationCapacity(const char *event, const ProdigyStatefulServingAuthority& move,
-                                 const Machine& machine, const ProdigyStatefulServingAuthority& decision) const
-  {
-    const auto replacement = containers.find(move.replacementContainerUUID);
-    const bool indexed = replacement != containers.end() && replacement->second && replacement->second->machine == &machine;
-    const auto& target = decision.targetConfig;
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    std::fprintf(relocationCapacityOutput,
-        "RELOCATION_CAPACITY event=%s us=%lld epoch=%llu generation=%llu durableGeneration=%llu generationDurable=%u "
-        "deployment=%llu operation=%llu revision=%llu phase=%u cluster=%016llx%016llx machine=%016llx%016llx "
-        "source=%016llx%016llx destination=%016llx%016llx replacement=%016llx%016llx indexed=%u "
-        "ioGeneration=%llu hardwareGeneration=%llu collectedAtMs=%lld current=%u "
-        "targetMemoryMB=%u targetRootMB=%u targetDataMB=%u freeCores=%d freeSharedMillis=%d "
-        "freeMemoryMB=%d freeStorageMB=%d freeRootMB=%lld freeDataMB=%lld mountsFit=%u freshStorageFit=%u\n",
-        event, (long long)us, (unsigned long long)masterAuthorityEpoch, (unsigned long long)masterAuthorityRuntimeState.generation,
-        (unsigned long long)durableMasterAuthorityRuntimeStateGeneration, unsigned(masterAuthorityRuntimeStateDurable),
-        (unsigned long long)move.deploymentID, (unsigned long long)move.operationID,
-        (unsigned long long)decision.revision, unsigned(decision.phase),
-        (unsigned long long)(brainConfig.clusterUUID >> 64), (unsigned long long)brainConfig.clusterUUID,
-        (unsigned long long)(machine.uuid >> 64), (unsigned long long)machine.uuid,
-        (unsigned long long)(move.relocationSourceUUID >> 64), (unsigned long long)move.relocationSourceUUID,
-        (unsigned long long)(move.relocationMachineUUID >> 64), (unsigned long long)move.relocationMachineUUID,
-        (unsigned long long)(move.replacementContainerUUID >> 64), (unsigned long long)move.replacementContainerUUID,
-        unsigned(indexed), (unsigned long long)machine.neuron.ioGeneration,
-        (unsigned long long)machine.neuron.bootstrapHardwareGeneration, (long long)machine.hardware.collectedAtMs,
-        unsigned(machine.hasCurrentStorageInventory()), unsigned(target.totalMemoryMB()), unsigned(target.filesystemMB),
-        unsigned(target.storageMB), machine.nLogicalCores_available, machine.sharedCPUMillis_available,
-        machine.memoryMB_available, machine.storageMB_available,
-        (long long)(machine.storageCapacity.artifactMB - machine.storageReserved.artifactMB),
-        (long long)(machine.storageCapacity.dataMB - machine.storageReserved.dataMB),
-        unsigned(machine.storageReserved.mountsFit()), unsigned(machine.storagePoolFit(target, 1, {})));
-  }
-#endif
-
   bool commitStatefulServingDecision(ProdigyStatefulServingAuthority authority,
                                      Vector<BrainReplicatedContainerRuntimeState> states)
   {
@@ -11880,14 +11841,6 @@ public:
     }
     auto existing = std::find_if(authorities.begin(), authorities.end(),
         [&](const auto& value) { return prodigyStatefulServingAuthoritySameScope(value, authority); });
-#ifdef PRODIGY_TEST_RELOCATION_CAPACITY
-    // The terminal revision clears the move identifiers. Bind it to its predecessor.
-    const auto *move = prodigyMemberRelocationPhase(authority.phase) ? &authority :
-        existing != authorities.end() && prodigyMemberRelocationPhase(existing->phase) ? &*existing : nullptr;
-    if (move)
-      for (const Machine *machine : machines)
-        if (machine) observeRelocationCapacity("stage", *move, *machine, authority);
-#endif
     if (existing == authorities.end()) authorities.push_back(std::move(authority));
     else *existing = std::move(authority);
     std::sort(authorities.begin(), authorities.end(), [](const auto& lhs, const auto& rhs) {
@@ -12125,8 +12078,63 @@ public:
     return true;
   }
 
+  // A move that can no longer finish before its cutover: the destination left
+  // the fleet, or the admitted replacement is gone. Commit the original
+  // members at the source epoch and the deployment's current config, so the
+  // destination's debit and every survivor's grant are released durably. The
+  // rule fires again on fresh samples and picks a new route.
+  bool memberRelocationLost(const ProdigyStatefulServingAuthority& move, bool admitted) const
+  {
+    if (move.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember || recoveringPersistedNeuronInventory)
+      return false;
+    if (Machine *destination = findMachineByUUID(move.relocationMachineUUID);
+        !destination || !machines.contains(destination) || destination->state == MachineState::decommissioning)
+      return true;
+    if (!admitted) return false;
+    auto replacement = containers.find(move.replacementContainerUUID);
+    return replacement == containers.end() || replacement->second == nullptr ||
+           replacement->second->state == ContainerState::destroyed;
+  }
+
+  bool abortMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
+  {
+    auto next = move;
+    next.revision = masterAuthorityRuntimeState.generation + 1;
+    next.phase = StatefulWorkerTopologyUpgradePhase::none;
+    next.targetEpoch = move.sourceEpoch;
+    next.targetConfig = deployment->plan.config;
+    next.replacementContainerUUID = next.relocationSourceUUID = next.relocationMachineUUID = 0;
+    next.pendingRelocations.clear();
+    std::erase_if(next.members, [&](const auto& member) { return member.containerUUID == move.replacementContainerUUID; });
+    Vector<BrainReplicatedContainerRuntimeState> states;
+    for (auto& member : next.members)
+    {
+      auto live = containers.find(member.containerUUID);
+      BrainReplicatedContainerRuntimeState state;
+      if (live == containers.end() || !captureReplicatedContainerRuntimeState(live->second, state)) return false;
+      member.isSource = false;
+      member.advertiseClient = true;
+      auto listener = state.plan.advertisements.find(state.plan.statefulMeshRoles.client);
+      if (listener == state.plan.advertisements.end()) return false;
+      listener->second.startAt = ContainerState::healthy;
+      state.plan.config = next.targetConfig;
+      if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
+      states.push_back(std::move(state));
+    }
+    basics_log("stateful member relocation aborted deploymentID=%llu operationID=%llu\n",
+               (unsigned long long)move.deploymentID, (unsigned long long)move.operationID);
+    sortServingMembers(next);
+    return commitStatefulServingDecision(std::move(next), std::move(states));
+  }
+
   bool resumeMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
   {
+    const bool admittedReplacement = std::any_of(move.members.begin(), move.members.end(), [&](const auto& member) {
+      return member.containerUUID == move.replacementContainerUUID;
+    });
+    if (weAreMaster && statefulServingRecoveryReady() && masterAuthorityRuntimeState.generation < UINT64_MAX - 1 &&
+        memberRelocationLost(move, admittedReplacement))
+      return abortMemberRelocation(deployment, move);
     if (!weAreMaster || !statefulServingRecoveryReady() ||
         !statefulServingPeersCapable(false, true, !move.pendingRelocations.empty()) ||
         deployment->statefulWorkerTopologyUpgradePending ||
@@ -13775,6 +13783,11 @@ public:
               return member.containerUUID == retained.containerUUID && member.machineUUID == retained.machineUUID &&
                      member.shardGroup == retained.shardGroup;
             })) return false;
+        }
+        else if (prodigyMemberRelocationAbort(previous, *next))
+        {
+          // An abort before cutover keeps every original member and retires
+          // nothing, so it carries no retirement witness.
         }
         else
         {
@@ -25185,10 +25198,6 @@ public:
     }
     prodigyRecomputeMachineCPUAvailability(machine, prodigySharedCPUOvercommitPermille(brainConfig.sharedCPUOvercommitPermille));
 
-#ifdef PRODIGY_TEST_RELOCATION_CAPACITY
-    for (const auto& move : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (prodigyMemberRelocationPhase(move.phase)) observeRelocationCapacity("balance", move, *machine, move);
-#endif
     return beforeTotalLogicalCores != machine->totalLogicalCores || beforeTotalMemoryMB != machine->totalMemoryMB || beforeTotalStorageMB != machine->totalStorageMB || beforeOwnedLogicalCores != machine->ownedLogicalCores || beforeOwnedMemoryMB != machine->ownedMemoryMB || beforeOwnedStorageMB != machine->ownedStorageMB || beforeAvailableLogicalCores != machine->nLogicalCores_available || beforeAvailableSharedCPUMillis != machine->sharedCPUMillis_available || beforeAvailableMemoryMB != machine->memoryMB_available || beforeAvailableStorageMB != machine->storageMB_available;
   }
 

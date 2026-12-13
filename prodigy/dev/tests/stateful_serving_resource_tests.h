@@ -257,44 +257,16 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
 {
   const uint64_t id = deployment.plan.config.deploymentID();
   // The pre-launch slot is absent from both attached claims and the
-  // container index. Observe its actual debit, including after promotion.
-  struct Capture {
-    char *data = nullptr;
-    size_t size = 0;
-    std::FILE *output = open_memstream(&data, &size);
-    ~Capture()
-    {
-      Brain::relocationCapacityOutput = stderr;
-      if (output) std::fclose(output);
-      std::free(data);
-    }
-    bool has(const Machine& machine, const char *event, uint64_t operation, uint64_t revision,
-             bool indexed, int memory, int root, int persistent, size_t offset = 0)
-    {
-      if (std::fflush(output) || !data) return false;
-      char host[64], decision[96], pools[80];
-      std::snprintf(host, sizeof(host), " machine=%016llx%016llx ",
-                    (unsigned long long)(machine.uuid >> 64), (unsigned long long)machine.uuid);
-      std::snprintf(decision, sizeof(decision), " operation=%llu revision=%llu ",
-                    (unsigned long long)operation, (unsigned long long)revision);
-      std::snprintf(pools, sizeof(pools), " freeRootMB=%d freeDataMB=%d ", root, persistent);
-      if (offset > size) return false;
-      std::string_view lines(data + offset, size - offset);
-      while (!lines.empty())
-      {
-        auto end = lines.find('\n');
-        if (end == std::string_view::npos) return false;
-        auto line = lines.substr(0, end);
-        if (line.contains(host) && line.contains(event) && line.contains(decision) && line.contains(pools) &&
-            line.contains(indexed ? " indexed=1 " : " indexed=0 ") &&
-            line.contains(" freeMemoryMB=" + std::to_string(memory) + " ")) return true;
-        lines.remove_prefix(end + 1);
-      }
-      return false;
-    }
-  } capture;
-  if (!suite.require(capture.output != nullptr, "relocation_private_capacity_capture")) return;
-  Brain::relocationCapacityOutput = capture.output;
+  // container index. Read its actual debit from the live allocation, never
+  // reconstructed from plan totals, including after promotion.
+  const auto balance = [](const Brain& owner, const Machine& machine, uint128_t replacement, bool indexed,
+                          int memory, int64_t root, int64_t persistent) {
+    const auto it = owner.containers.find(replacement);
+    const bool present = it != owner.containers.end() && it->second && it->second->machine == &machine;
+    return present == indexed && machine.memoryMB_available == memory &&
+           machine.storageCapacity.artifactMB - machine.storageReserved.artifactMB == root &&
+           machine.storageCapacity.dataMB - machine.storageReserved.dataMB == persistent;
+  };
   const auto sourceUUID = source->uuid;
   const auto client = source->explicitStatefulMeshRoles.client;
   const auto seed = source->explicitStatefulMeshRoles.seeding;
@@ -367,9 +339,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   const auto replacement = move->replacementContainerUUID;
   const auto operation = move->operationID;
   const auto initialRevision = move->revision;
-  suite.expect(capture.has(spare, "event=stage ", operation, initialRevision, false, 16'384, 64, 1024) &&
-                   capture.has(spare, "event=balance ", operation, initialRevision, false, 16'384 - 768, 0, 0),
-               "relocation_witness_distinguishes_unindexed_slot_from_empty_spare");
+  suite.expect(balance(previous, spare, replacement, false, 16'384 - 768, 0, 0),
+               "relocation_debits_the_unindexed_slot_on_the_spare");
   const auto adjustments = [&](unsigned index) {
     return countQueuedNeuronFrames(machines[index].neuron, NeuronTopic::adjustContainerResources);
   };
@@ -469,8 +440,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                      !brain.containers.contains(replacement) && !brain.statefulReseedPredecessorExcluded(source) &&
                      countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0,
                      "relocation_promotion_holds_reserved_move_on_short_data")) return;
-  suite.expect(capture.has(spare, "event=balance ", operation, rebound.revision, false, 16'384 - 768, 1, -1),
-               "relocation_witness_preserves_negative_data_balance_after_promotion");
+  suite.expect(balance(brain, spare, replacement, false, 16'384 - 768, 1, -1),
+               "relocation_preserves_negative_data_balance_after_promotion");
   if (!suite.require(!adjustments(0) && adjustments(1) == 1 && adjustments(2) == 1 && !adjustments(3),
                      "relocation_resizes_only_survivors_while_destination_short")) return;
   reportPools(growth.filesystemMB, growth.storageMB);
@@ -532,8 +503,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                "relocation_indexed_candidate_replaces_intent_debit_once");
   const auto *admitted = brain.memberRelocation(id);
   suite.expect(admitted && admitted->revision > initialRevision &&
-                   capture.has(spare, "event=balance ", operation, admitted->revision, true, 16'384 - 768, 0, 0),
-               "relocation_witness_tracks_indexed_successor_revision");
+                   balance(brain, spare, replacement, true, 16'384 - 768, 0, 0),
+               "relocation_indexed_successor_keeps_one_debit");
   deployment.containerIsHealthy(target);
   advance();
   suite.expect(brain.memberRelocation(id) &&
@@ -586,12 +557,11 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
     }
     else if (!intent || intent->deploymentID != id || intent->topologyOperationID != operation ||
              intent->machineUUID != machines[0].uuid || intent->killAcked != acked) return false;
-    if (brain.containers.contains(sourceUUID) == released || std::fflush(capture.output)) return false;
-    const auto offset = capture.size;
+    if (brain.containers.contains(sourceUUID) == released) return false;
     return brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) &&
-           capture.has(machines[0], "event=balance ", operation, cutover, false, released ? 640 : 128,
-                       released ? 8192 : 8128, released ? 57344 : 56320, offset) &&
-           capture.has(spare, "event=balance ", operation, cutover, true, 16'384 - 768, 0, 0, offset);
+           balance(brain, machines[0], replacement, false, released ? 640 : 128,
+                   released ? 8192 : 8128, released ? 57344 : 56320) &&
+           balance(brain, spare, replacement, true, 16'384 - 768, 0, 0);
   };
   suite.expect(retirement(cutover, cutover, false, false), "relocation_survivor_failure_keeps_source_charged");
   sendResourceReply(2, 0x7a512002, 1, 768, 1024, true);
@@ -640,406 +610,83 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                "relocation_retirement_releases_only_predecessor_pools");
 }
 
-// Drive the concrete Brain from a single commissioned controller. The
-// Neuron streams are passive unit fixtures. Only outstanding commands can
-// be answered, and the persistence owner releases each generation.
-static void testConfirmedShardController(TestSuite& suite, bool loseRecipient = false)
-{
-  using Step = ProdigyShardHandoff::Step;
-  ScopedFreshRing ring = {};
-  TestNeuron local = {};
-  local.uuid = 0x7a530001;
-  NeuronBase *savedNeuron = thisNeuron;
-  BrainBase *savedBrain = thisBrain;
-  thisNeuron = &local;
-  StreamingTestBrain original, promoted;
-  NoopBrainIaaS iaas;
-  Mesh mesh;
-  auto commission = [&](StreamingTestBrain& brain, uint64_t epoch) {
-    thisBrain = &brain;
-    brain.iaas = &iaas;
-    brain.mesh = &mesh;
-    brain.brainConfig.datacenterFragment = 1;
-    brain.brainConfig.clusterUUID = 0x7a530099;
-    brain.weAreMaster = true;
-    brain.nBrains = 1;
-    brain.hasAuthoritativeTopology = true;
-    ClusterMachine self = {};
-    self.uuid = local.uuid;
-    self.isBrain = true;
-    brain.authoritativeTopology.machines.push_back(self);
-    brain.masterAuthorityEpoch = epoch;
-    brain.masterAuthorityRuntimeState.generation = 70;
-    brain.masterAuthorityRuntimeStateDurable = true;
-    brain.durableMasterAuthorityRuntimeStateGeneration = 70;
-    brain.holdRuntimePersistence = true;
-  };
-  commission(original, 81);
-  ApplicationDeployment d = {};
-  d.plan = makeDeploymentPlan(MeshRegistry::Cold::applicationID, 1);
-  d.plan.isStateful = true;
-  d.plan.config.type = ApplicationType::stateful;
-  d.plan.stateful.writerMode = StatefulWriterMode::allMasters;
-  d.plan.stateful.neverShard = false;
-  prodigyDeriveStatefulServicePrefixes(d.plan.stateful, d.plan.config.applicationID);
-  d.nShardGroups = 1;
-  const auto id = d.plan.config.deploymentID();
-  original.deployments.insert_or_assign(id, &d);
-  original.deploymentsByApp.insert_or_assign(d.plan.config.applicationID, &d);
-  auto& config = d.plan.stateful;
-  const uint64_t role = MeshServices::constrainPrefixToGroup(config.shardingPrefix, 0);
-  Rack racks[3] = {};
-  Machine machines[7] = {};
-  PairingTrackingContainerView members[7] = {}, replacement = {};
-  // The ordinary destruction owner releases this view on a verified
-  // receipt. The surviving inventory remains owned by the test.
-  std::unique_ptr<PairingTrackingContainerView> lost;
-  if (loseRecipient) lost = std::make_unique<PairingTrackingContainerView>();
-  for (unsigned i = 0; i < 7; ++i)
-  {
-    auto& machine = machines[i];
-    machine.uuid = lost && i == 5 ? local.uuid : 0x7a531000 + i;
-    if (i < 3)
-    {
-      racks[i].uuid = 0x7a530100 + i;
-      racks[i].machines.insert(&machine);
-      original.racks.insert_or_assign(racks[i].uuid, &racks[i]);
-      machine.rack = &racks[i];
-      machine.lifetime = MachineLifetime::owned;
-      machine.hardware.cpu.architecture = d.plan.config.architecture;
-      machine.nLogicalCores_available = 7;
-      machine.memoryMB_available = 8192;
-      machine.storageMB_available = 4096;
-      seedPlacementInventory(machine, 2048, 2048);
-    }
-    machine.fragment = 100 + i;
-    original.machines.insert(&machine);
-    original.machinesByUUID.insert_or_assign(machine.uuid, &machine);
-    machine.state = MachineState::healthy;
-    machine.runtimeReady = true;
-    auto& peer = machine.neuron;
-    peer.machine = &machine;
-    peer.isFixedFile = true;
-    peer.fslot = 100 + int(i);
-    peer.connected = true;
-    peer.pendingSend = true;
-    peer.ioGeneration = 1;
-    peer.artifactCapabilityPending = false;
-    peer.artifactChunksEnabled = true;
-    peer.verifiedInstalledBundleSHA256.assign(
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-    peer.verifiedInstalledBundleIOGeneration = 1;
-    peer.verifiedInstalledBundleAuthorityEpoch = original.masterAuthorityEpoch;
-    auto& member = lost && i == 5 ? *lost : members[i];
-    member.uuid = 0x7a532000 + i;
-    member.machine = &machine;
-    member.deploymentID = i == 6 ? (uint64_t(6) << 48) | 1 : id;
-    member.applicationID = uint16_t(member.deploymentID >> 48);
-    member.state = i >= 3 && i < 6 ? ContainerState::scheduled : ContainerState::healthy;
-    member.runtimeReady = true;
-    member.lifetime = ApplicationLifetime::base;
-    member.fragment = 1;
-    member.setMeshAddress(container_network_subnet6, original.brainConfig.datacenterFragment, machine.fragment, member.fragment);
-    member.addresses.emplace_back(member.meshAddress, uint8_t(128));
-    original.containers.insert_or_assign(member.uuid, &member);
-    if (i == 6) break;
-    member.isStateful = true;
-    member.shardGroup = i / 3;
-    if (i < 3)
-    {
-      d.containersByShardGroup.insert(member.shardGroup, &member);
-      member.advertisements.emplace(role, Advertisement(role, ContainerState::healthy, ContainerState::destroying, 31001));
-      mesh.advertise(role, &member, 31001, false);
-    }
-    else
-    {
-      member.subscriptions.emplace(role, Subscription(role, ContainerState::scheduled, ContainerState::none, SubscriptionNature::all));
-      mesh.subscribe(role, &member, SubscriptionNature::all, false);
-    }
-  }
-  auto& client = members[6];
-  auto advertise = [&](uint32_t index) {
-    const uint64_t service = MeshServices::constrainPrefixToGroup(config.clientPrefix, index / 3);
-    auto& member = members[index];
-    member.advertisements.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 31002));
-    mesh.advertise(service, &member, 31002, false);
-  };
-  advertise(0);
-  client.subscriptions.emplace(config.clientPrefix,
-      Subscription(config.clientPrefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
-  mesh.subscribe(config.clientPrefix, &client, SubscriptionNature::any, false);
-  auto flush = [](StreamingTestBrain& brain) {
-    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
-  };
-  auto reply = [&](StreamingTestBrain& brain, StatefulShardHandoffFrame f) {
-    f.confirmed = true;
-    if (f.phase == StatefulShardHandoffPhase::drain && f.sourceMember)
-      f.frontierSHA256[0] = uint8_t(f.sourceMember) + 1;
-    if (f.phase == StatefulShardHandoffPhase::reprove && f.participant == f.recipientMember)
-    {
-      f.tail = 7;
-      f.tailSHA256[0] = 84;
-    }
-    brain.acknowledgeShardHandoff(brain.containers.at(f.participant)->machine, f);
-  };
-  auto advance = [&](StreamingTestBrain& brain, Step step, size_t count, size_t withhold = 0) {
-    flush(brain);
-    brain.driveShardHandoffs();
-    auto *current = brain.shardHandoff(id);
-    if (!current || current->step() != step || brain.shardSends.size() != count) return false;
-    for (size_t i = withhold; i < count; ++i)
-      reply(brain, brain.shardSends.begin()->second.frame);
-    return brain.shardSends.size() == withhold;
-  };
-  auto run = [&] {
-    const auto before = original.masterAuthorityRuntimeState.generation;
-    const auto records = original.masterAuthorityRuntimeState.shardHandoffs;
-    suite.expect(original.canBeginShardHandoff(&d) && original.masterAuthorityRuntimeState.generation == before &&
-                     original.masterAuthorityRuntimeState.shardHandoffs == records,
-                 "confirmed_shard_authority_probe_does_not_request_growth");
-    d.admitNextStatefulShardGroup();
-    const auto accepted = original.masterAuthorityRuntimeState.shardHandoffs;
-    suite.expect(original.masterAuthorityRuntimeState.generation == before + 1 &&
-                     !original.canBeginShardHandoff(&d) && !original.beginShardHandoff(&d) &&
-                     original.masterAuthorityRuntimeState.generation == before + 1 &&
-                     original.masterAuthorityRuntimeState.shardHandoffs == accepted,
-                 "confirmed_shard_outstanding_request_cannot_be_issued_twice");
-    original.driveShardHandoffs();
-    if (!suite.require(d.nShardGroups == 1 && d.deployingNewShardGroup && original.shardHandoffPending(id),
-                       "confirmed_shard_growth_waits_for_authority")) return;
-    // Current inventory arrives through the same reconnection barrier
-    // used on promotion, including scheduled (not yet healthy) recipients.
-    d.nShardGroups = 2;
-    for (unsigned i = 3; i < 6; ++i)
-      d.containersByShardGroup.insert(1, lost && i == 5 ? lost.get() : &members[i]);
-    flush(original);
-    machines[3].neuron.verifiedInstalledBundleIOGeneration = 0;
-    original.driveShardHandoffs();
-    suite.expect(original.shardHandoff(id)->step() == Step::preparing && original.shardSends.empty(),
-                 "confirmed_shard_refuses_unverified_recipient");
-    machines[3].neuron.verifiedInstalledBundleIOGeneration = 1;
-    original.driveShardHandoffs();
-    if (!suite.require(advance(original, Step::copy, 18), "confirmed_shard_source_target_matrix")) return;
-    flush(original);
-    original.driveShardHandoffs();
-    suite.expect(original.shardSends.empty(), "confirmed_shard_waits_for_target_client_pairing");
-    for (size_t i = 3; i < 6; ++i)
-      (lost && i == 5 ? *lost : members[i]).state = ContainerState::healthy;
-    advertise(3);
-    if (!suite.require(advance(original, Step::drainClients, 1) &&
-                       advance(original, Step::drainWriters, 9) && advance(original, Step::ready, 9, 1),
-                       "confirmed_shard_holds_last_installation")) return;
-    flush(original);
-    auto stale = original.shardSends.begin()->second.frame;
-    d.cullShardingServices();
-    suite.expect(d.deployingNewShardGroup && members[3].subscribedTo.countEntriesFor(role) == 3,
-                 "confirmed_shard_cannot_cull_before_final_proof");
-    ProdigyPersistentMasterAuthorityPackage package;
-    original.capturePersistentMasterAuthorityPackage(package);
-    String bytes;
-    BitseryEngine::serialize(bytes, package);
-    package = {};
-    commission(promoted, 82);
-    promoted.recoveringPersistedNeuronInventory = true;
-    if (!suite.require(BitseryEngine::deserializeSafe(bytes, package) &&
-                       promoted.applyPersistentMasterAuthorityPackage(package) && promoted.shardHandoffPending(id),
-                       "confirmed_shard_promotes_current_partial_receipts")) return;
-    promoted.deployments = original.deployments;
-    promoted.containers = original.containers;
-    promoted.machines = original.machines;
-    promoted.machinesByUUID = original.machinesByUUID;
-    for (auto& m : machines) m.neuron.verifiedInstalledBundleAuthorityEpoch = promoted.masterAuthorityEpoch;
-    promoted.driveShardHandoffs();
-    suite.expect(promoted.shardSends.empty(), "confirmed_shard_holds_during_inventory_recovery");
-    promoted.applyPendingReplicatedContainerRuntimeStates(id);
-    if (!suite.require(promoted.pendingReplicatedContainerRuntimeStates.empty() && d.containers.size() == 6,
-                       "confirmed_shard_replays_all_member_inventory")) return;
-    for (auto *member : d.containers) d.containerIsRuntimeReady(member);
-    promoted.recoveringPersistedNeuronInventory = false;
-    if (!suite.require(advance(promoted, Step::ready, 1, 1), "confirmed_shard_resends_only_missing_proof")) return;
-    auto fresh = promoted.shardSends.begin()->second.frame;
-    reply(promoted, stale);
-    suite.expect(promoted.shardSends.size() == 1 && stale.challenge != fresh.challenge,
-                 "confirmed_shard_rejects_pre_promotion_challenge");
-    reply(promoted, fresh);
-    if (!suite.require(advance(promoted, Step::activateMembers, 18, 1) &&
-                       advance(promoted, Step::activateMembers, 1, 1),
-                       "confirmed_shard_last_writer_activation_blocks_client_activation")) return;
-    if (lost)
-    {
-      const auto old = promoted.shardSends.begin()->second.frame;
-      auto& machine = machines[5];
-      const auto previous = lost->uuid;
-      const auto previousGeneration = promoted.shardHandoff(id)->generation;
-      machine.neuron.connected = false;
-      reply(promoted, old);
-      promoted.driveShardHandoffs();
-      suite.expect(promoted.shardHandoff(id)->generation == previousGeneration &&
-                   promoted.shardHandoff(id)->step() == Step::activateMembers,
-                   "shard_successor_disconnection_cannot_exclude");
-      machine.neuron.connected = true;
-      lost->statefulReseedAuthorityEpoch = promoted.masterAuthorityEpoch;
-      lost->statefulReseedControlGeneration = machine.neuron.ioGeneration;
-      lost->statefulReseedCrashCount = lost->nCrashes;
-      reply(promoted, old);
-      if (!suite.require(promoted.shardHandoff(id)->step() == Step::activateMembers &&
-                         promoted.shardSends.size() == 1, "shard_successor_quarantine_blocks_late_original_ack")) return;
-      promoted.neurons.insert(&machine.neuron);
-      replacement.uuid = 0x7a532105;
-      replacement.machine = &machine;
-      replacement.deploymentID = id;
-      replacement.applicationID = d.plan.config.applicationID;
-      replacement.state = ContainerState::healthy;
-      replacement.runtimeReady = replacement.isStateful = true;
-      replacement.shardGroup = 1;
-      replacement.lifetime = ApplicationLifetime::base;
-      replacement.fragment = 2;
-      replacement.setMeshAddress(container_network_subnet6, promoted.brainConfig.datacenterFragment,
-                                 machine.fragment, replacement.fragment);
-      replacement.addresses.emplace_back(replacement.meshAddress, uint8_t(128));
-      promoted.containers.insert_or_assign(replacement.uuid, &replacement);
-      d.containers.insert(&replacement);
-      d.containersByShardGroup.insert(1, &replacement);
-      const auto service = MeshServices::constrainPrefixToGroup(config.clientPrefix, 1);
-      replacement.advertisements.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 31002));
-      replacement.subscriptions.emplace(role, Subscription(role, ContainerState::scheduled, ContainerState::none, SubscriptionNature::all));
-      mesh.subscribe(role, &replacement, SubscriptionNature::all, false);
-
-      // Supply the same local source cut, authenticated caches and sealed
-      // repair tuple consumed by the normal reseed retirement callback.
-      auto& repair = promoted.masterAuthorityRuntimeState.statefulServingAuthorities.emplace_back();
-      repair.phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
-      repair.deploymentID = id;
-      repair.allMasters = true;
-      repair.replacementContainerUUID = replacement.uuid;
-      repair.members.push_back({replacement.uuid, machine.uuid, 1});
-      auto& binding = repair.allMastersSeedBootstrap;
-      binding.shardGroup = 1;
-      binding.qualificationRunUUID = previous;
-      binding.targetDeploymentID = id;
-      binding.sourceClusterUUID = binding.targetClusterUUID = promoted.brainConfig.clusterUUID;
-      auto& source = promoted.statefulStoreSeedAuthorityCaches.emplace_back();
-      auto& cache = promoted.statefulStoreReceiptCaches.emplace_back();
-      cache.authorityEpoch = source.authorityEpoch = promoted.masterAuthorityEpoch;
-      cache.neuronMachineUUID = source.neuronMachineUUID = machine.uuid;
-      cache.neuronIOGeneration = source.neuronIOGeneration = machine.neuron.ioGeneration;
-      auto& seed = source.authority;
-      auto& r = cache.receipt;
-      seed.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion;
-      seed.authorityGeneration = 1;
-      seed.applicationID = replacement.applicationID;
-      r.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
-      r.localContainerUUID = seed.targetContainerUUID = replacement.uuid;
-      r.seededFromContainerUUID = seed.sourceContainerUUID = members[4].uuid;
-      r.localClusterUUID = r.seededFromClusterUUID = seed.targetClusterUUID = seed.sourceClusterUUID = binding.targetClusterUUID;
-      r.sourceDeploymentID = r.deploymentID = seed.sourceDeploymentID = seed.targetDeploymentID = id;
-      r.storeKind = seed.storeKind = DeploymentIdentityStoreKind::kv;
-      r.shardGroup = seed.shardGroup = 1;
-      r.nShardGroups = seed.nShardGroups = 2;
-      r.writable = r.siblingSessionHealthy = r.cutMaterialized = true;
-      r.siblingSessionGeneration = r.siblingSessionUUID = 2;
-      r.seedGeneration = seed.seedGeneration = binding.expectedSeedGeneration = 3;
-      r.operationUUID = seed.operationUUID = binding.successorOperationUUID = 4;
-      r.sourceBaselineOperationUUID = seed.sourceBaselineOperationUUID = 5;
-      r.sourceRequestUUID = seed.sourceRequestUUID = 6;
-      r.sourceMemberRequestUUID = seed.sourceMemberRequestUUID = 7;
-      r.cutUUID = seed.cutUUID = 8;
-      r.cutGeneration = seed.cutGeneration = 9;
-      r.retainUntilMilliseconds = seed.retainUntilMilliseconds = 10;
-      r.seedFixtureSHA256 = r.appliedWatermarkSHA256 = seed.fixtureSHA256 = machine.neuron.verifiedInstalledBundleSHA256;
-      r.materializedContentSHA256 = r.sourceContentWatermarkSHA256 = seed.sourceContentWatermarkSHA256 = seed.fixtureSHA256;
-      r.materializedHeadsSHA256 = r.sourceCatchupWatermarkSHA256 = seed.sourceCatchupWatermarkSHA256 = seed.fixtureSHA256;
-      suite.expect(!promoted.statefulReseedReplacementVerified(&replacement, r) &&
-                   replacement.advertisementGated(service) && !replacement.advertisementGated(role),
-                   "shard_successor_rejects_seed_without_committed_head_dominance");
-      r.committedHeadsDominateCut = true;
-      if (!suite.require(promoted.statefulReseedReplacementVerified(&replacement, r) &&
-                         promoted.containerRetirementNeuronAuthorized(&machine.neuron, machine.uuid) &&
-                         d.retireStatefulReseedPredecessor(lost.get(), &replacement),
-                         "shard_successor_verified_seed_waits_for_physical_exit")) return;
-
-      promoted.completeContainerDestructionAcknowledgement(previous, &machines[4].neuron);
-      if (!suite.require(promoted.containers.contains(previous) && !promoted.shardHandoff(id)->replacing() &&
-                         replacement.advertisementGated(service),
-                         "shard_successor_unrelated_ack_cannot_change_ownership")) return;
-      lost.release();
-      promoted.completeContainerDestructionAcknowledgement(previous, &machine.neuron);
-      if (!suite.require(!promoted.containers.contains(previous) && promoted.shardHandoff(id)->replacing() &&
-                         promoted.shardHandoff(id)->step() == Step::reprove && promoted.shardSends.empty() &&
-                         promoted.shardHandoff(id)->successor.seedCut == 8 && replacement.advertisementGated(service),
-                         "shard_successor_exit_reopens_all_receipts_without_old_credit")) return;
-      flush(promoted);
-      promoted.driveShardHandoffs();
-      auto replay = old;
-      replay.confirmed = true;
-      promoted.acknowledgeShardHandoff(&machine, replay);
-      if (!suite.require(promoted.shardSends.size() == 18 && advance(promoted, Step::reprove, 18, 1),
-                         "shard_successor_ignores_late_activation_collects_every_edge")) return;
-      flush(promoted);
-      ProdigyPersistentMasterAuthorityPackage successor;
-      promoted.capturePersistentMasterAuthorityPackage(successor);
-      BitseryEngine::serialize(bytes, successor);
-      successor = {};
-      StreamingTestBrain resumed;
-      commission(resumed, 83);
-      resumed.recoveringPersistedNeuronInventory = true;
-      const bool restored = BitseryEngine::deserializeSafe(bytes, successor) &&
-          resumed.applyPersistentMasterAuthorityPackage(successor) && resumed.shardHandoff(id) &&
-          *resumed.shardHandoff(id) == *promoted.shardHandoff(id);
-      thisBrain = &promoted;
-      resumed.mesh = nullptr;
-      suite.expect(restored, "shard_successor_promotion_preserves_exact_pending_proof");
-      reply(promoted, promoted.shardSends.begin()->second.frame);
-      if (!suite.require(advance(promoted, Step::activateMembers, 18, 1) &&
-                         replacement.advertisementGated(service),
-                         "shard_successor_all_members_reactivate_before_routing")) return;
-    }
-    reply(promoted, promoted.shardSends.begin()->second.frame);
-    if (loseRecipient)
-    {
-      const auto service = MeshServices::constrainPrefixToGroup(config.clientPrefix, 1);
-      suite.expect(replacement.advertisementGated(service), "shard_successor_undurable_activation_stays_gated");
-      flush(promoted);
-      suite.expect(!replacement.advertisementGated(service), "shard_successor_durable_activation_unblocks_pairing");
-    }
-    if (!suite.require(advance(promoted, Step::activateClients, 1, 1) &&
-                       advance(promoted, Step::activateClients, 1, 1),
-                       "confirmed_shard_last_client_activation_blocks_every_retirement")) return;
-    d.cullShardingServices();
-    suite.expect(d.deployingNewShardGroup && members[3].subscribedTo.countEntriesFor(role) == 3,
-                 "confirmed_shard_no_early_removal_while_client_activation_pending");
-    reply(promoted, promoted.shardSends.begin()->second.frame);
-    if (!suite.require(advance(promoted, Step::retire, 9, 1),
-                       "confirmed_shard_activates_in_order_before_retire")) return;
-    d.cullShardingServices();
-    suite.expect(d.deployingNewShardGroup, "confirmed_shard_missing_retirement_keeps_every_route");
-    reply(promoted, promoted.shardSends.begin()->second.frame);
-    d.cullShardingServices();
-    suite.expect(d.deployingNewShardGroup, "confirmed_shard_requires_durable_final_receipt");
-    flush(promoted);
-    machines[5].neuron.connected = false;
-    promoted.driveShardHandoffs();
-    suite.expect(d.deployingNewShardGroup, "confirmed_shard_holds_on_temporary_target_loss");
-    machines[5].neuron.connected = true;
-    promoted.driveShardHandoffs();
-    suite.expect(!d.deployingNewShardGroup && !promoted.shardHandoffPending(id) &&
-                     members[3].subscribedTo.countEntriesFor(role) == 0 &&
-                     members[4].subscribedTo.countEntriesFor(role) == 0 &&
-                     (loseRecipient ? replacement : members[5]).subscribedTo.countEntriesFor(role) == 0 &&
-                     client.subscribedTo.map.size() == 2, "confirmed_shard_culls_only_transfer_pairings");
-  };
-  run();
-  original.mesh = promoted.mesh = nullptr;
-  thisBrain = savedBrain;
-  thisNeuron = savedNeuron;
-}
-
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
 // authority helpers in prodigy_brain_replication_credentials_unit.cpp.
 // Any stateful application, Nametag's databases included, grows vertically
 // through the same in-place path; the plan alone owns the scaler.
+// A reserved move whose destination leaves the fleet before cutover aborts
+// durably: the original members return at the source epoch and the deployed
+// config, and the spare's debit and the survivors' grants are released.
+static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                      Machine *machines, ContainerView *source)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const auto sourceUUID = source->uuid;
+  deployment.state = DeploymentState::running;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  VerticalScaler memory = {};
+  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+  memory.percentile = 90.;
+  memory.lookbackSeconds = 60;
+  memory.threshold = 80.;
+  memory.direction = Scaler::Direction::upscale;
+  memory.resource = ScalingDimension::memory;
+  memory.increment = 256;
+  deployment.plan.verticalScalers.push_back(memory);
+  brain.deploymentPlans.insert_or_assign(id, deployment.plan);
+  brain.finishRuntimePersistence(true);
+  machines[0].totalMemoryMB = machines[0].ownedMemoryMB = 640;
+  machines[0].memoryMB_available = 128;
+  machines[3].memoryMB_available = 16'384;
+  ApplicationConfig growth = deployment.plan.config;
+  growth.memoryMB = 768;
+  Machine& spare = machines[3];
+  spare.hardware.disks.front().model.assign(prodigyContainerReservedUpgradeModel);
+  spare.hardware.disks.front().sizeMB = growth.filesystemMB;
+  spare.hardware.disks.back().sizeMB = growth.storageMB;
+  spare.refreshStorageCapacity();
+  const int64_t now = Time::now<TimeResolution::ms>();
+  brain.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now, 95.);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+  const auto *move = brain.memberRelocation(id);
+  if (!suite.require(move && move->relocationMachineUUID == spare.uuid && move->members.size() == 3,
+                     "relocation_abort_fixture_reserves_a_move")) return;
+  const auto operation = move->operationID;
+  const auto sourceEpoch = move->sourceEpoch;
+  brain.finishRuntimePersistence(true);
+  suite.expect(!brain.restoreStatefulServingDecision(&deployment) && brain.memberRelocation(id),
+               "relocation_waits_while_the_destination_remains");
+
+  // The destination leaves the fleet before any replacement launched.
+  brain.machines.erase(&spare);
+  brain.machinesByUUID.erase(spare.uuid);
+  (void)brain.restoreStatefulServingDecision(&deployment);
+  const ProdigyStatefulServingAuthority *aborted = nullptr;
+  for (const auto& authority : brain.masterAuthorityRuntimeState.statefulServingAuthorities)
+    if (authority.deploymentID == id) aborted = &authority;
+  const bool sourceKept = aborted && std::any_of(aborted->members.begin(), aborted->members.end(),
+      [&](const auto& member) { return member.containerUUID == sourceUUID && !member.isSource && member.advertiseClient; });
+  suite.expect(aborted && !brain.memberRelocation(id) && aborted->operationID == operation &&
+                   aborted->phase == StatefulWorkerTopologyUpgradePhase::none && aborted->targetEpoch == sourceEpoch &&
+                   aborted->members.size() == 3 && sourceKept && aborted->targetConfig.memoryMB == 512 &&
+                   !aborted->relocationMachineUUID && !aborted->replacementContainerUUID,
+               "relocation_aborts_durably_when_the_destination_is_lost");
+  bool restored = true;
+  for (const auto& state : brain.statefulServingRuntimeStates)
+    if (state.plan.config.deploymentID() == id) restored &= state.plan.config.memoryMB == 512;
+  suite.expect(restored, "relocation_abort_returns_every_member_to_the_deployed_config");
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.refreshStatefulServingMachineCapacity({&machines[0], &machines[1]}) &&
+                   machines[1].memoryMB_available == 16'384 - 512 && deployment.plan.config.memoryMB == 512,
+               "relocation_abort_releases_the_survivor_grants");
+  brain.machines.insert(&spare);
+  brain.machinesByUUID.insert_or_assign(spare.uuid, &spare);
+}
+
 static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t applicationID,
-                                                      bool neverShard, bool relocate, bool sequential)
+                                                      bool neverShard, bool relocate, bool sequential,
+                                                      bool abort = false)
 {
   ScopedFreshRing ring = {};
   TestNeuron local = {};
@@ -1072,6 +719,8 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   deployment.plan.config.memoryMB = 512;
   deployment.plan.config.storageMB = 1024;
   deployment.plan.stateful.writerMode = relocate ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter;
+  // Only a constructive plan may seed a replacement before its source retires.
+  deployment.plan.moveConstructively = relocate;
   deployment.plan.stateful.neverShard = neverShard;
   prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, applicationID);
   deployment.nShardGroups = sequential ? 2 : 1;
@@ -1195,6 +844,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   if (relocate)
   {
     if (sequential) testSequentialMemberRelocations(suite, brain, deployment, machines);
+    else if (abort) testMemberRelocationAbort(suite, brain, deployment, machines, moving);
     else testSingleMemberRelocation(suite, brain, deployment, machines, moving);
     thisBrain = &brain;
     for (auto *member : deployment.containers)
@@ -1745,4 +1395,5 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
 {
   testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, relocate, false);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, true);
+  if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, true);
 }

@@ -1,4 +1,3 @@
-#define PRODIGY_TEST_RELOCATION_CAPACITY 1
 #include <prodigy/prodigy.h>
 #include <prodigy/neuron.hub.h>
 #include <prodigy/persistent.writer.h>

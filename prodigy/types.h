@@ -5361,6 +5361,31 @@ public:
   bool operator!=(const ProdigyStatefulServingAuthority& other) const { return !(*this == other); }
 };
 
+// An abort before cutover: the same operation returns to the source epoch
+// with every original member, including the source, and without the
+// replacement. Nothing retires, so it needs no retirement witness.
+static inline bool prodigyMemberRelocationAbort(const ProdigyStatefulServingAuthority& previous,
+                                                const ProdigyStatefulServingAuthority& next)
+{
+  if (previous.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember ||
+      next.phase != StatefulWorkerTopologyUpgradePhase::none || next.operationID != previous.operationID ||
+      next.targetEpoch != previous.sourceEpoch || !next.pendingRelocations.empty()) return false;
+  uint32_t retained = 0;
+  for (const auto& member : previous.members)
+  {
+    const bool kept = std::any_of(next.members.begin(), next.members.end(), [&](const auto& candidate) {
+      return candidate.containerUUID == member.containerUUID && candidate.machineUUID == member.machineUUID &&
+             candidate.shardGroup == member.shardGroup;
+    });
+    if (member.containerUUID == previous.replacementContainerUUID ? kept : !kept) return false;
+    retained += kept;
+  }
+  return retained == next.members.size() &&
+         std::any_of(next.members.begin(), next.members.end(), [&](const auto& member) {
+           return member.containerUUID == previous.relocationSourceUUID;
+         });
+}
+
 template <typename S>
 static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority)
 {
