@@ -1174,7 +1174,8 @@ public:
   ResumableAddMachinesBrain *observedBrain = nullptr;
   const Vector<ClusterMachine> *observedAsyncQueuedMachines = nullptr;
   bool sawPendingOperationDuringSpin = false;
-  bool sawAutonomousOperationDuringSpin = false;
+  mutable uint32_t retryIdentityChecks = 0;
+  uint32_t machineReads = 0;
   bool sawBootstrapDuringSpin = false;
   bool suspendSpinWithFailure = false;
   bool suspendSpinForResult = false;
@@ -1212,11 +1213,6 @@ public:
       if (settled) call.settle();
       error.assign("injected suspended provider failure"_ctv);
       co_return;
-    }
-    if (observedBrain != nullptr &&
-        observedBrain->masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty() == false)
-    {
-      sawAutonomousOperationDuringSpin = true;
     }
     error.clear();
     Vector<Machine *> snapshots = {};
@@ -1266,11 +1262,13 @@ public:
 
   bool supportsDurableProvisioningRetryIdentity(void) const override
   {
+    ++retryIdentityChecks;
     return true;
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
+    ++machineReads;
     (void)coro;
     (void)metro;
     for (Machine *snapshot : inventorySnapshots)
@@ -6697,142 +6695,217 @@ static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
     runManagedMachineDemand(suite, cut);
 }
 
-// Only already durable autonomous identities are replayable. Fresh tickets
-// require an approved managed schema even if a raw config appears large.
-static void seedLegacyProvisioningReceipt(TestSuite& suite, ResumableAddMachinesBrain& brain,
-                                          const ApplicationDeployment& deployment, const String& slug, uint32_t count)
-{
-  bool recorded = false;
-  brain.journalAutonomousProvisioningOperationAsync(deployment.plan.config.deploymentID(),
-      ApplicationLifetime::base, slug, count, [&](bool durable, uint64_t id) { recorded = durable && id; });
-  suite.expect(recorded, "legacy_autonomous_receipt_persisted");
-}
-
-static void testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(TestSuite& suite)
-{
+// A legacy receipt has no evidence that billing or launch stopped. Exercise
+// real admission separately from recovery of that older, incomplete record.
+struct ProvisioningTicketFixture {
+  BrainBase *priorBrain = thisBrain;
+  NeuronBase *priorNeuron = thisNeuron;
+  TestNeuron self = {};
+  AutoProvisionBrainIaaS provider;
   ResumableAddMachinesBrain brain;
-  AutoProvisionBrainIaaS iaas;
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-  brain.noMasterYet = false;
-  brain.brainConfig.clusterUUID = 0x62004001;
-  iaas.observedBrain = &brain;
-  iaas.provisioningSettled = false;
-
-  MachineConfig machineConfig;
-  machineConfig.slug.assign("aws-autonomous"_ctv);
-  machineConfig.nLogicalCores = 3;
-  machineConfig.nMemoryMB = 4096;
-  machineConfig.nStorageMB = 4096;
-  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
-
   ApplicationDeployment deployment;
-  seedDeployRequestPlan(deployment.plan, 62'004);
-  deployment.plan.config.nLogicalCores = 2;
-  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
-  // Async provisioning revalidates the owning deployment after its durable
-  // journal receipt, just as it does in the live scheduler.
-  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-  MachineTicket ticket;
-  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 3);
-  suite.expect(!iaas.spinCalls && brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty() &&
-                   brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
-               "raw_config_without_approval_never_funds_capacity");
-  seedLegacyProvisioningReceipt(suite, brain, deployment, machineConfig.slug, 3);
-  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 3);
+  Rack rack = {};
+  Machine machine = {};
 
-  suite.expect(iaas.spinCounts.size() == 1 && iaas.spinCounts[0] == 3,
-               "autonomous_provisioning_requests_whole_member_capacity");
-  suite.expect(iaas.spinCalls == 1, "autonomous_provisioning_ambiguous_launch_attempted_once");
-  suite.expect(iaas.sawAutonomousOperationDuringSpin, "autonomous_provisioning_journal_is_durable_before_provider_io");
-  suite.expect(iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs[0] != 0, "autonomous_provisioning_passes_nonzero_operation_id");
-  suite.expect(brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.size() == 1, "autonomous_provisioning_ambiguous_launch_retains_journal");
-  suite.expect(brain.persistCalls > 0, "autonomous_provisioning_journal_persisted");
-
-  String serializedState;
-  BitseryEngine::serialize(serializedState, brain.masterAuthorityRuntimeState);
-  ProdigyMasterAuthorityRuntimeState restoredState;
-  suite.require(BitseryEngine::deserializeSafe(serializedState, restoredState), "autonomous_provisioning_restart_state_deserializes");
-
-  ResumableAddMachinesBrain restored;
-  AutoProvisionBrainIaaS restoredIaaS;
-  restored.iaas = &restoredIaaS;
-  restored.weAreMaster = true;
-  restored.noMasterYet = false;
-  restored.brainConfig.clusterUUID = brain.brainConfig.clusterUUID;
-  restored.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
-  restored.masterAuthorityRuntimeState = std::move(restoredState);
-  restored.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-  restoredIaaS.observedBrain = &restored;
-  restoredIaaS.provisioningSettled = false;
-
-  restored.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 1);
-  suite.expect(restoredIaaS.spinCalls == 1, "autonomous_provisioning_restart_reconciles_once");
-  suite.expect(iaas.provisioningOperationIDs.size() == 1 &&
-                   restoredIaaS.provisioningOperationIDs.size() == 1 &&
-                   restoredIaaS.provisioningOperationIDs[0] == iaas.provisioningOperationIDs[0],
-               "autonomous_provisioning_restart_reuses_operation_id");
-  suite.expect(restored.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.size() == 1 &&
-                   restored.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations[0].count == 3 &&
-                   restoredIaaS.spinCounts.size() == 1 && restoredIaaS.spinCounts[0] == 3,
-               "autonomous_provisioning_restart_reuses_original_intent");
-
-  restoredIaaS.provisioningSettled = true;
-  restored.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 1);
-  suite.expect(restored.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty(), "autonomous_provisioning_proven_compensation_clears_journal");
-
-  brain.deployments.erase(deployment.plan.config.deploymentID());
-  restored.deployments.erase(deployment.plan.config.deploymentID());
-  delete brain.mesh;
-  brain.mesh = nullptr;
-  delete restored.mesh;
-  restored.mesh = nullptr;
-}
-
-static void testAutonomousProvisioningRetiresSuspendedProviderStack(TestSuite& suite)
-{
-  ResumableAddMachinesBrain brain;
-  AutoProvisionBrainIaaS iaas;
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-  brain.noMasterYet = false;
-  brain.brainConfig.clusterUUID = 0x62004002;
-  iaas.observedBrain = &brain;
-  iaas.suspendSpinWithFailure = true;
-
-  MachineConfig machineConfig;
-  machineConfig.slug.assign("suspended-autonomous"_ctv);
-  machineConfig.nLogicalCores = 4;
-  machineConfig.nMemoryMB = 4096;
-  machineConfig.nStorageMB = 4096;
-  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
-
-  ApplicationDeployment deployment;
-  seedDeployRequestPlan(deployment.plan, 62'005);
-  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
-  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-  MachineTicket ticket;
-  seedLegacyProvisioningReceipt(suite, brain, deployment, machineConfig.slug, 8);
-  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 8);
-
-  if (!suite.require(iaas.spinCalls == 1 && iaas.suspendedSpinStack != nullptr &&
-                         brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.size() == 1,
-                     "autonomous_provisioning_waits_for_suspended_provider_failure"))
+  explicit ProvisioningTicketFixture(uint16_t app)
   {
-    brain.deployments.erase(deployment.plan.config.deploymentID());
-    delete brain.mesh;
-    brain.mesh = nullptr;
-    return;
+    self.uuid = 1;
+    thisNeuron = &self;
+    thisBrain = &brain;
+    brain.iaas = &provider;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.nBrains = 1;
+    brain.providerConfiguredForElection = true;
+    provider.inventoryBinding = {1, true};
+    brain.brainConfig.clusterUUID = 0x62004001;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
+    brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
+    auto& seed = brain.authoritativeTopology.machines.emplace_back();
+    seed.uuid = self.uuid;
+    seed.isBrain = true;
+    seed.source = ClusterMachineSource::adopted;
+    brain.authoritativeTopology.version = 1;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    seedStatefulDeployRequestPlan(deployment.plan, app);
+    deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+    deployment.state = DeploymentState::deploying;
+    deployment.nTargetBase = 3;
+    deployment.nShardGroups = 1;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentsByApp.insert_or_assign(app, &deployment);
   }
 
-  iaas.finishSuspendedSpinFailure();
-  suite.expect(iaas.suspendedSpinStack == nullptr &&
-                   brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty(),
-               "autonomous_provisioning_retires_provider_stack_after_resume");
+  void approveShape()
+  {
+    auto& schema = brain.masterAuthorityRuntimeState.machineSchemas.emplace_back();
+    schema.schema = "ticket-vm"_ctv;
+    schema.kind = MachineConfig::MachineKind::vm;
+    schema.lifetime = MachineLifetime::ondemand;
+    schema.providerMachineType = "test-vm"_ctv;
+    schema.region = "us-east-1"_ctv;
+    schema.cpu.architecture = brain.brainConfig.architecture;
+    schema.deployable = {8, 8192, 4096, 4096};
+    schema.budget = 3;
+    brain.upsertManagedMachineSchemaConfig(schema);
+  }
 
-  brain.deployments.erase(deployment.plan.config.deploymentID());
-  delete brain.mesh;
-  brain.mesh = nullptr;
+  void seedLegacy(TestSuite& suite)
+  {
+    approveShape();
+    bool recorded = false;
+    brain.journalAutonomousProvisioningOperationAsync(deployment.plan.config.deploymentID(),
+        ApplicationLifetime::base, brain.masterAuthorityRuntimeState.machineSchemas.front().schema,
+        3, [&](bool durable, uint64_t id) { recorded = durable && id; });
+    suite.expect(recorded, "legacy_autonomous_receipt_persisted");
+  }
+
+  void offerMachine()
+  {
+    rack.uuid = 62'111;
+    machine.uuid = 0x62111100;
+    machine.private4 = 0x0a006f00;
+    machine.rack = &rack;
+    machine.rackUUID = rack.uuid;
+    machine.state = MachineState::deploying;
+    machine.lifetime = MachineLifetime::owned;
+    machine.hardware.cpu.architecture = brain.brainConfig.architecture;
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 8;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 8192;
+    seedPlacementInventory(machine, 4096, 4096);
+    rack.machines.insert(&machine);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  }
+
+  ~ProvisioningTicketFixture()
+  {
+    machine.claims.clear();
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+    brain.racks.erase(rack.uuid);
+    rack.machines.erase(&machine);
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    delete brain.mesh;
+    brain.mesh = nullptr;
+    thisNeuron = priorNeuron;
+    thisBrain = priorBrain;
+  }
+};
+
+static void testLegacyProvisioningReservationSurvivesRestart(TestSuite& suite)
+{
+  ProvisioningTicketFixture original(62'004);
+  auto& brain = original.brain;
+  MachineConfig raw = {};
+  raw.slug = "ticket-vm"_ctv;
+  raw.kind = MachineConfig::MachineKind::vm;
+  raw.providerMachineType = "test-vm"_ctv;
+  raw.nLogicalCores = 8;
+  raw.nMemoryMB = 8192;
+  raw.nStorageMB = 8192;
+  raw.cpu.architecture = brain.brainConfig.architecture;
+  brain.brainConfig.configBySlug.insert_or_assign(raw.slug, raw);
+  MachineTicket ticket;
+  ticket.nMore = 3;
+  brain.requestMachines(&ticket, &original.deployment, ApplicationLifetime::base, 3);
+  suite.expect(!original.provider.spinCalls && brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty() &&
+                   brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+               "raw_config_without_approval_never_funds_capacity");
+  original.seedLegacy(suite);
+  const auto charged = brain.masterAuthorityRuntimeState;
+  if (!suite.require(charged.pendingAutonomousProvisioningOperations.size() == 1,
+                     "legacy_reservation_recorded_once")) return;
+  const auto& receipt = charged.pendingAutonomousProvisioningOperations.front();
+  auto held = [&](ProvisioningTicketFixture& fixture, uint32_t requested) {
+    auto& owner = fixture.brain;
+    auto& provider = fixture.provider;
+    const auto writes = owner.persistCalls;
+    const auto checks = provider.retryIdentityChecks;
+    MachineTicket next;
+    next.nMore = requested;
+    owner.requestMachines(&next, &fixture.deployment, ApplicationLifetime::base, requested);
+    uint64_t used = 0, reserved = 0;
+    ListMachinePurchases report;
+    report.clusterUUID = owner.brainConfig.clusterUUID;
+    return !next.nMore && owner.masterAuthorityRuntimeState == charged && owner.persistCalls == writes &&
+        !provider.spinCalls && !provider.destroyCalls && !provider.accountReads && !provider.machineReads &&
+        provider.retryIdentityChecks == checks && owner.activeAddMachinesOperations.empty() &&
+        owner.pendingMachineSupply(owner.authoritativeTopology, receipt.machineSchema) &&
+        owner.managedMachineSchemaUsage(owner.authoritativeTopology, charged.machineSchemas.front(), used, reserved) &&
+        used == 3 && !reserved && owner.describeMachinePurchases(report) && report.rows.size() == 1 &&
+        report.generation == charged.generation && report.rows.front().operationID == receipt.operationID &&
+        report.rows.front().count == 3 && report.rows.front().reason == ListMachinePurchases::legacyReservation;
+  };
+  original.provider.provisioningSettled = false;
+  suite.expect(held(original, 3) && held(original, 1), "legacy_repeat_keeps_charge_without_provider_entry");
+  String serialized;
+  BitseryEngine::serialize(serialized, brain.masterAuthorityRuntimeState);
+  ProvisioningTicketFixture restored(62'004);
+  restored.brain.brainConfig = brain.brainConfig;
+  if (!suite.require(BitseryEngine::deserializeSafe(serialized, restored.brain.masterAuthorityRuntimeState),
+                     "autonomous_provisioning_restart_state_deserializes")) return;
+  restored.brain.durableMasterAuthorityRuntimeStateGeneration = restored.brain.masterAuthorityRuntimeState.generation;
+  restored.brain.advanceMasterAuthorityEpoch();
+  restored.brain.providerConfiguredForElection = true;
+  restored.provider.inventoryBinding = {2, true};
+  restored.brain.resumePendingAddMachinesOperations();
+  suite.expect(held(restored, 1) && held(restored, 3),
+               "legacy_promoted_master_cannot_spend_or_clear_an_unknown_outcome");
+}
+
+static void testLegacyProvisioningWakesOnlyResidualTicket(TestSuite& suite)
+{
+  struct Wake final : CoroutineStack {
+    uint32_t calls = 0;
+    std::unique_ptr<MachineTicket> consumed;
+    void co_consume() override
+    {
+      ++calls;
+      consumed.reset();
+    }
+  } wake;
+  ProvisioningTicketFixture fixture(62'005);
+  auto& brain = fixture.brain;
+  auto& deployment = fixture.deployment;
+  fixture.seedLegacy(suite);
+  const auto charged = brain.masterAuthorityRuntimeState;
+  wake.consumed = std::make_unique<MachineTicket>();
+  wake.consumed->nMore = 3;
+  wake.consumed->coro = &wake;
+  wake.consumed->awaitingMachine = true;
+  ApplicationDeployment stale;
+  stale.plan = deployment.plan;
+  brain.requestMachines(wake.consumed.get(), &stale, ApplicationLifetime::base, 3);
+  if (!suite.require(!wake.calls && wake.consumed && wake.consumed->nMore == 3,
+                     "legacy_stale_owner_cannot_consume_waiter")) return;
+  brain.requestMachines(wake.consumed.get(), &deployment, ApplicationLifetime::base, 3);
+  suite.expect(wake.calls == 1 && !wake.consumed, "legacy_current_waiter_can_destroy_ticket_in_callback");
+
+  brain.advanceMasterAuthorityEpoch();
+  brain.providerConfiguredForElection = true;
+  fixture.offerMachine();
+  MachineTicket partial;
+  partial.nMore = 3;
+  partial.coro = &wake;
+  partial.awaitingMachine = true;
+  for (int i = 0; i < 3; ++i) partial.shardGroups.push_back(0);
+  brain.requestMachines(&partial, &deployment, ApplicationLifetime::base, 3);
+  auto& machine = fixture.machine;
+  suite.expect(wake.calls == 1 && machine.claims.size() == 1 && partial.nMore == 1 &&
+                   partial.shardGroups.size() == 2, "legacy_held_remainder_preserves_one_real_claim");
+  machine.state = MachineState::healthy;
+  machine.runtimeReady = true;
+  brain.resumeMachineClaimsIfSchedulingReady(&machine);
+  suite.expect(wake.calls == 2 && machine.claims.empty() && partial.machineNow == &machine && partial.nNow == 1 &&
+                   brain.masterAuthorityRuntimeState == charged && !fixture.provider.spinCalls &&
+                   !fixture.provider.destroyCalls && !fixture.provider.retryIdentityChecks,
+               "legacy_only_ready_claim_wakes_after_promotion");
 }
 
 static void testSpinApplicationFailedFrameCarriesReason(TestSuite& suite)
@@ -35046,87 +35119,58 @@ static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& su
                "machine_healthy_rebalance_moves_a_member_onto_a_machine_free_of_its_group");
 }
 
-// Fail closed without looping: a stateful ticket asks for at least one new
-// machine per member of its largest group, and stops provisioning once a
-// round of new machines accepts nothing.
+// A stateful ticket asks for at least one machine per member of its
+// largest group and keeps a single charge after a failed first dispatch.
 static void testStatefulProvisioningIsSizedAndBoundedBySeparation(TestSuite& suite)
 {
-  ResumableAddMachinesBrain brain;
-  AutoProvisionBrainIaaS iaas;
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-  brain.noMasterYet = false;
-  brain.brainConfig.clusterUUID = 0x62111001;
-  iaas.observedBrain = &brain;
-
-  MachineConfig machineConfig;
-  machineConfig.slug.assign("separation-autonomous"_ctv);
-  machineConfig.nLogicalCores = 64;
-  machineConfig.nMemoryMB = 65'536;
-  machineConfig.nStorageMB = 65'536;
-  machineConfig.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
-
-  ApplicationDeployment deployment;
-  seedStatefulDeployRequestPlan(deployment.plan, 62'111);
-  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
-  deployment.nShardGroups = 1;
-  deployment.nTargetBase = 3;
-  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
-
-  // Every machine the provider returns lands in a rack that already holds the
-  // group, so no new machine can take any member.
-  Rack rack = {};
-  rack.uuid = 62'111;
-  brain.racks.insert_or_assign(rack.uuid, &rack);
-  deployment.racksByShardGroup[0].insert(&rack);
-  Machine provisioned[4] = {};
-  for (uint32_t index = 0; index < 4; ++index)
+  // The same approved shape fits all three small disposable workloads.
+  // A persistent data volume independently limits a machine to one member.
+  enum class Layout { same, mixed, mixedWithData };
+  for (auto layout : {Layout::same, Layout::mixed, Layout::mixedWithData})
   {
-    Machine& machine = provisioned[index];
-    machine.uuid = uint128_t(0x62111100 + index);
-    machine.private4 = 0x0a006f00 + index;
-    machine.slug.assign(machineConfig.slug);
-    machine.rack = &rack;
-    machine.rackUUID = rack.uuid;
-    machine.state = MachineState::deploying;
-    machine.lifetime = MachineLifetime::ondemand;
-    machine.hardware.inventoryComplete = true;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-    machine.hardware.cpu.logicalCores = 64;
-    machine.hardware.memory.totalMB = 65'536;
-    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 64;
-    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 65'536;
-    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 65'536;
-    Vector<Machine *> batch = {};
-    brain.machines.insert(&machine);
-    if (index != 0) continue;
-    batch.push_back(cloneMachineSnapshot(machine));
-    iaas.snapshotBatchesToReturn.push_back(std::move(batch));
+    const bool mixed = layout != Layout::same;
+    const bool persistent = layout == Layout::mixedWithData;
+    ProvisioningTicketFixture fixture(62'111);
+    fixture.approveShape();
+    fixture.offerMachine();
+    auto& brain = fixture.brain;
+    auto& provider = fixture.provider;
+    auto& deployment = fixture.deployment;
+    if (!persistent) deployment.plan.config.storageMB = 0;
+    deployment.nShardGroups = mixed ? 2 : 1;
+    deployment.racksByShardGroup[0].insert(&fixture.rack);
+    if (mixed) deployment.racksByShardGroup[1].insert(&fixture.rack);
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, &fixture.machine, 1) == 1,
+                 "stateful_occupied_rack_has_capacity_before_placement_constraints");
+    const uint32_t expected = mixed && !persistent ? 2 : 3;
+    auto request = [&] {
+      MachineTicket ticket;
+      ticket.nMore = 3;
+      ticket.shardGroups.push_back(0);
+      ticket.shardGroups.push_back(mixed ? 1 : 0);
+      ticket.shardGroups.push_back(mixed ? 1 : 0);
+      brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 3);
+      suite.expect(!ticket.nMore && ticket.shardGroups.size() == 3 && fixture.machine.claims.empty(),
+                   "stateful_occupied_rack_cannot_take_members");
+    };
+    const auto& state = brain.masterAuthorityRuntimeState;
+    const auto id = state.nextPendingAddMachinesOperationID;
+    provider.suspendSpinWithFailure = true;
+    request();
+    request();
+    suite.expect(provider.spinCalls == 1 && provider.spinCounts.size() == 1 && provider.spinCounts.front() == expected &&
+                     provider.suspendedSpinStack && brain.activeAddMachinesOperations.contains(id) &&
+                     state.pendingAutonomousProvisioningOperations.empty(),
+                 "stateful_managed_shape_counts_group_separation_and_data_volumes");
+    provider.finishSuspendedSpinFailure();
+    request();
+    const auto *operation = brain.findPendingAddMachinesOperation(id);
+    const auto *intent = brain.findPendingAddMachinesProvisioningIntent(id);
+    suite.expect(provider.spinCalls == 1 && !provider.suspendedSpinStack && brain.activeAddMachinesOperations.empty() &&
+                     operation && operation->lastFailure.equals("injected suspended provider failure"_ctv) &&
+                     intent && intent->instructions.size() == 1 && intent->instructions.front().count == expected,
+                 "stateful_fresh_stack_retires_without_retry_or_refund");
   }
-
-  MachineTicket ticket;
-  ticket.coro = new CoroutineStack();
-  for (uint32_t count = 0; count < 3; ++count) ticket.shardGroups.push_back(0);
-  seedLegacyProvisioningReceipt(suite, brain, deployment, machineConfig.slug, 3);
-  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 3);
-
-  suite.expect(iaas.spinCounts.size() > 0 && iaas.spinCounts[0] == 3,
-               "stateful_provisioning_asks_one_machine_per_member_of_a_group");
-  suite.expect(iaas.spinCalls == 1 && brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.size() == 1 &&
-                   std::all_of(brain.machines.begin(), brain.machines.end(), [](Machine *m) { return m->claims.empty(); }),
-               "stateful_provisioning_stops_when_new_machines_accept_no_member");
-
-  for (Machine& machine : provisioned)
-  {
-    machine.claims.clear();
-    brain.machines.erase(&machine);
-  }
-  delete ticket.coro;
-  brain.racks.erase(rack.uuid);
-  brain.deployments.erase(deployment.plan.config.deploymentID());
-  delete brain.mesh;
-  brain.mesh = nullptr;
 }
 
 static void testMachineHealthySkipsScheduledStatelessDonorMoveUntilQuiescent(TestSuite& suite)
@@ -50546,8 +50590,8 @@ int main(void)
   {
     testScaleOutRequiresWholeMembers(suite);
     testManagedMachineDemandUsesFundedJournal(suite);
-    testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(suite);
-    testAutonomousProvisioningRetiresSuspendedProviderStack(suite);
+    testLegacyProvisioningReservationSurvivesRestart(suite);
+    testLegacyProvisioningWakesOnlyResidualTicket(suite);
     return suite.failed == 0 ? 0 : 1;
   }
   if (std::getenv("PRODIGY_TEST_FAILED_DEPLOYMENT_RESTART") != nullptr)
@@ -50909,8 +50953,8 @@ int main(void)
   testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTicket(suite);
   testScaleOutRequiresWholeMembers(suite);
   testManagedMachineDemandUsesFundedJournal(suite);
-  testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(suite);
-  testAutonomousProvisioningRetiresSuspendedProviderStack(suite);
+  testLegacyProvisioningReservationSurvivesRestart(suite);
+  testLegacyProvisioningWakesOnlyResidualTicket(suite);
   testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);
   testSpinApplicationFailedFrameCarriesReason(suite);
   testMachineSchemaMutationsQueueRuntimeStateReplication(suite);
