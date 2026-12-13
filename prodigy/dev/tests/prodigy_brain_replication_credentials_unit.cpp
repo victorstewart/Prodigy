@@ -6353,6 +6353,7 @@ static void testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTic
     machine.sharedCPUMillis_available = 0;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 2048, 2048);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
     brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
@@ -23149,6 +23150,7 @@ static void testDNSBindingTopicsReserveAddressAndApplyProvider(TestSuite& suite)
   machine.nLogicalCores_available = 2;
   machine.memoryMB_available = 4096;
   machine.storageMB_available = 65'536;
+  seedPlacementInventory(machine, 32'768, 32'768);
   Rack rack = {};
   rack.uuid = 1;
   machine.rackUUID = rack.uuid;
@@ -32369,6 +32371,7 @@ static void testContainerLaunchWaitsForDurableRuntimeInventory(TestSuite& suite)
     machine.nLogicalCores_available = 4;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 8192;
+    seedPlacementInventory(machine, 4096, 4096);
     machine.neuron.machine = &machine;
     machine.neuron.isFixedFile = true;
     machine.neuron.fslot = 52;
@@ -32530,6 +32533,7 @@ static void checkDeferredStatefulFailedMachineRecoveryKeepsExistingOwner(
         machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
     machines[index].memoryMB_available = 8'192;
     machines[index].storageMB_available = 8'192;
+    seedPlacementInventory(machines[index], 4096, 4096);
     racks[index].machines.insert(&machines[index]);
     brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
     brain.machines.insert(&machines[index]);
@@ -33457,6 +33461,7 @@ static void testBrainNeuronStateUploadRemovesStaleCanonicalMachineContainer(Test
   replacementMachine.nLogicalCores_available = 32;
   replacementMachine.memoryMB_available = 32'768;
   replacementMachine.storageMB_available = 32'768;
+  seedPlacementInventory(replacementMachine, 16'384, 16'384);
 
   rack.machines.insert(&machine);
   replacementRack.machines.insert(&replacementMachine);
@@ -35222,6 +35227,7 @@ static void testMachineHealthyClaimWakePreservesTicketOutstandingCount(TestSuite
   machine.rack = &rack;
   machine.rackUUID = rack.uuid;
   machine.lifetime = MachineLifetime::owned;
+  seedPlacementInventory(machine, 2048, 2048);
   rack.machines.insert(&machine);
   brain.racks.insert_or_assign(rack.uuid, &rack);
   brain.machines.insert(&machine);
@@ -35268,6 +35274,7 @@ static void testMachineHealthyDefersClaimWakeUntilRuntimeReady(TestSuite& suite)
   machine.rackUUID = rack.uuid;
   machine.lifetime = MachineLifetime::owned;
   machine.neuron.machine = &machine;
+  seedPlacementInventory(machine, 2048, 2048);
   rack.machines.insert(&machine);
   brain.racks.insert_or_assign(rack.uuid, &rack);
   brain.machines.insert(&machine);
@@ -43226,6 +43233,7 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
         machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
     machines[index].memoryMB_available = 8'192;
     machines[index].storageMB_available = 8'192;
+    seedPlacementInventory(machines[index], 4096, 4096);
     racks[index].machines.insert(&machines[index]);
     brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
     brain.machines.insert(&machines[index]);
