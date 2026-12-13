@@ -282,7 +282,7 @@ struct ScopedDirectPurchase {
   TestNeuron self = {};
 
   ScopedDirectPurchase(ResumableAddMachinesBrain& brain, AutoProvisionBrainIaaS& provider,
-                       const String& slug, Brain::ManagedAddMachinesWork& work, uint32_t instructions)
+                       const String& slug, Brain::ManagedAddMachinesWork& work, uint32_t instructions, uint32_t count = 1)
   {
     self.uuid = brain.authoritativeTopology.machines.front().uuid;
     thisNeuron = &self;
@@ -301,7 +301,7 @@ struct ScopedDirectPurchase {
     schema.region = "us-east-1"_ctv;
     schema.cpu.architecture = brain.brainConfig.architecture;
     schema.deployable = {2, 4096, 4096, 4096};
-    schema.budget = instructions;
+    schema.budget = instructions * count;
     brain.upsertManagedMachineSchemaConfig(schema);
     for (uint32_t index = 0; index < instructions; ++index)
     {
@@ -312,7 +312,7 @@ struct ScopedDirectPurchase {
       instruction.region = schema.region;
       instruction.cloud.schema = slug;
       instruction.cloud.providerMachineType = schema.providerMachineType;
-      instruction.count = 1;
+      instruction.count = count;
       instruction.isBrain = false;
     }
   }
@@ -323,6 +323,25 @@ struct ScopedDirectPurchase {
     thisNeuron = priorNeuron;
   }
 };
+
+// Check the actual ceiling and both adjacent ceilings. A confirmed machine
+// still consumes its slot, even when its purchase is held for review.
+static bool directPurchaseSlots(ResumableAddMachinesBrain& brain, uint32_t slots)
+{
+  const auto& schemas = brain.masterAuthorityRuntimeState.machineSchemas;
+  if (schemas.size() != 1 || !slots || schemas.front().budget != slots) return false;
+  auto schema = schemas.front();
+  uint64_t used = 0, reserved = 0;
+  auto exact = [&] {
+    return brain.managedMachineSchemaUsage(brain.authoritativeTopology, schema, used, reserved) &&
+           used == slots && reserved == 0;
+  };
+  if (!exact()) return false;
+  schema.budget = slots + 1;
+  if (!exact()) return false;
+  schema.budget = slots - 1;
+  return !brain.managedMachineSchemaUsage(brain.authoritativeTopology, schema, used, reserved);
+}
 
 static void testDirectPurchaseInstructionBoundary(TestSuite& suite)
 {
@@ -342,6 +361,14 @@ static void testDirectPurchaseInstructionBoundary(TestSuite& suite)
     const auto& state = brain.masterAuthorityRuntimeState;
     const auto& persisted = brain.lastPersistedMasterAuthorityState;
     String firstIdentity, secondIdentity;
+    provider.afterPurchaseAccepted = [&] {
+      const auto *intent = brain.findPendingAddMachinesProvisioningIntent(provider.provisioningOperationIDs.back());
+      suite.expect(intent && intent->confirmedCloudIDs.size() == 1 &&
+                       (intent->nextInstructionIndex == 0 ? intent->confirmedCloudIDs.front().equals("direct-82"_ctv) :
+                                                            intent->confirmedCloudIDs.front().equals("direct-83"_ctv)) &&
+                       directPurchaseSlots(brain, 2),
+                   "direct_purchase_current_receipt_and_unfinished_instructions_use_two_slots");
+    };
     bool funded = true;
     provider.beforePurchasePermit = [&] {
       const uint32_t index = provider.spinCalls - 1;
@@ -351,6 +378,7 @@ static void testDirectPurchaseInstructionBoundary(TestSuite& suite)
       uint64_t used = 0, reserved = 0;
       funded = funded && index < 2 && operation && intent && intent->nextInstructionIndex == index &&
           intent->instructions.size() == 2 - index && intent->purchaseAttempts.size() == 1 &&
+          intent->confirmedCloudIDs.empty() &&
           prodigyPurchaseAttemptsValid(*operation, *intent) &&
           persisted.pendingAddMachinesProvisioningIntents.size() == 1 &&
           persisted.pendingAddMachinesProvisioningIntents.front() == *intent &&
@@ -415,20 +443,26 @@ static void testDirectPurchaseInstructionBoundary(TestSuite& suite)
                      persisted.pendingAddMachinesProvisioningIntents.size() == 1 &&
                      persisted.pendingAddMachinesProvisioningIntents.front() == *intent,
                  "direct_purchase_remainder_and_first_identity_persist_for_manual_review");
+    // Same schema, distinct instructions. A failed second purchase cannot
+    // borrow the first confirmed ID to erase its own unresolved debit.
+    suite.expect(intent && intent->confirmedCloudIDs.empty() && directPurchaseSlots(brain, 2),
+                 "direct_purchase_previous_id_and_ambiguous_remainder_are_separate_debits");
   }
 }
 
 static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 {
  testDirectPurchaseInstructionBoundary(suite);
- enum class Outcome { failedReceipt, success, staleReceipt, providerError };
- for (Outcome outcome : {Outcome::failedReceipt, Outcome::success, Outcome::staleReceipt, Outcome::providerError})
+ enum class Outcome { failedReceipt, success, staleReceipt, providerError, partial };
+ for (Outcome outcome : {Outcome::failedReceipt, Outcome::success, Outcome::staleReceipt, Outcome::providerError, Outcome::partial})
  {
   AutoProvisionBrainIaaS iaas = {};
   AsyncQueuedAddMachinesBrain brain = {};
   configureAsyncAddMachinesBrain(brain, iaas, 0xaadd04, 0xaadd41);
   iaas.observedBrain = &brain;
-  iaas.failAfterProvisioning = outcome == Outcome::providerError;
+  const bool providerFailed = outcome == Outcome::providerError || outcome == Outcome::partial;
+  const uint32_t slots = outcome == Outcome::partial ? 2u : 1u;
+  iaas.failAfterProvisioning = providerFailed;
   brain.holdRuntimePersistence = true;
 
   AddMachines request = {};
@@ -437,7 +471,14 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
   request.bootstrapSshPrivateKeyPath.assign("/tmp/test-key"_ctv);
   request.controlSocketPath.assign("/run/prodigy/control.sock"_ctv);
   Brain::ManagedAddMachinesWork work = {};
-  ScopedDirectPurchase scope(brain, iaas, "async-worker-vm"_ctv, work, 1);
+  ScopedDirectPurchase scope(brain, iaas, "async-worker-vm"_ctv, work, 1, slots);
+  iaas.afterPurchaseAccepted = [&] {
+    const auto *intent = brain.findPendingAddMachinesProvisioningIntent(iaas.provisioningOperationIDs.back());
+    suite.expect(!iaas.provisionedCallbacks && brain.asyncQueuedMachines.empty() && intent &&
+                     intent->confirmedCloudIDs.size() == 1 && intent->confirmedCloudIDs.front().equals("async-worker-42"_ctv) &&
+                     directPurchaseSlots(brain, slots),
+                 "async_addmachines_acceptance_before_bootstrap_charges_once");
+  };
   iaas.snapshotsToReturn.push_back(
       makeMachineSnapshot("async-worker-vm"_ctv, "2001:db8:aa::42"_ctv, "async-worker-42"_ctv, 0xaadd42));
 
@@ -458,12 +499,15 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 
   suite.expect(brain.asyncQueuedMachines.empty() && brain.pendingRuntimePersistence.size() == 2,
                "async_addmachines_incremental_identity_holds_bootstrap_before_receipts");
+  suite.expect(iaas.acceptedCallbacks == 1 && iaas.provisionedCallbacks == 1 &&
+                   directPurchaseSlots(brain, slots),
+               "async_addmachines_provisioned_before_durable_bootstrap_charges_once");
   if (outcome == Outcome::staleReceipt) ++brain.masterAuthorityEpoch;
   brain.finishRuntimePersistence(outcome != Outcome::failedReceipt);
   suite.expect(brain.asyncQueuedMachines.empty(),
                "async_addmachines_accepted_identity_receipt_alone_cannot_bootstrap");
   brain.finishRuntimePersistence(outcome != Outcome::failedReceipt);
-  if (outcome == Outcome::success || outcome == Outcome::providerError)
+  if (outcome == Outcome::success || providerFailed)
   {
     suite.expect(brain.asyncQueuedMachines.size() == 1 && brain.pendingBootstrap && !completed,
                  "async_addmachines_provisioned_identity_receipt_queues_bootstrap_once");
@@ -493,6 +537,8 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
                          response.topology.machines.size() == 2 && state.pendingAddMachinesOperations.empty() &&
                          state.pendingAddMachinesProvisioningIntents.empty(),
                      "async_addmachines_incremental_durable_completion_succeeds");
+        suite.expect(directPurchaseSlots(brain, slots),
+                     "async_addmachines_published_worker_still_occupies_one_slot");
       }
       else if (suite.require(iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs.front() != 0,
                              "async_addmachines_provider_error_has_original_operation"))
@@ -508,9 +554,39 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
                          held->plannedTopology.machines.size() == 2 && confirmed && confirmed->uuid == 0xaadd42 &&
                          confirmed->cloud.cloudID.equals("async-worker-42"_ctv) &&
                          intent && intent->nextInstructionIndex == 0 && intent->instructions.size() == 1 &&
-                         intent->instructions.front().count == 1 &&
+                         intent->instructions.front().count == slots && intent->confirmedCloudIDs.size() == 1 &&
+                         intent->confirmedCloudIDs.front().equals("async-worker-42"_ctv) &&
                          prodigyPurchaseAttemptsValid(*held, *intent),
                      "async_addmachines_full_count_provider_failure_holds_identity_and_instruction");
+        auto& saved = brain.lastPersistedMasterAuthorityState;
+        suite.expect(held && intent && saved.pendingAddMachinesOperations.size() == 1 &&
+                         saved.pendingAddMachinesOperations.front() == *held &&
+                         saved.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                         saved.pendingAddMachinesProvisioningIntents.front() == *intent &&
+                         directPurchaseSlots(brain, slots),
+                     "async_addmachines_failed_worker_and_held_instruction_share_one_slot");
+
+        // Restore the actual held journal without granting a new purchase or
+        // booting its confirmed machine again. An unattributed ID gets no credit.
+        String bytes;
+        BitseryEngine::serialize(bytes, saved);
+        auto recovered = std::make_unique<ResumableAddMachinesBrain>();
+        recovered->authoritativeTopology = brain.authoritativeTopology;
+        auto& restored = recovered->masterAuthorityRuntimeState;
+        if (suite.require(BitseryEngine::deserializeSafe(bytes, restored) &&
+                              restored.pendingAddMachinesOperations.size() == 1 && held &&
+                              restored.pendingAddMachinesOperations.front() == *held &&
+                              restored.pendingAddMachinesProvisioningIntents.size() == 1 && intent &&
+                              restored.pendingAddMachinesProvisioningIntents.front() == *intent &&
+                              directPurchaseSlots(*recovered, slots),
+                          "async_addmachines_restore_counts_only_unconfirmed_remainder"))
+        {
+          restored.pendingAddMachinesProvisioningIntents.front().confirmedCloudIDs.clear();
+          uint64_t used = 0, reserved = 0;
+          suite.expect(!recovered->managedMachineSchemaUsage(recovered->authoritativeTopology,
+                           restored.machineSchemas.front(), used, reserved),
+                       "async_addmachines_restore_without_attribution_keeps_full_reservation");
+        }
       }
     }
   }
@@ -562,6 +638,8 @@ static void testAsyncAddMachinesProviderStackRetiresAfterCallback(TestSuite& sui
                    state.pendingAddMachinesProvisioningIntents.size() == 1 &&
                    state.pendingAddMachinesProvisioningIntents.front().operationID == iaas.provisioningOperationIDs.front() &&
                    state.pendingAddMachinesProvisioningIntents.front().nextInstructionIndex == 0 &&
+                   state.pendingAddMachinesProvisioningIntents.front().confirmedCloudIDs.empty() &&
+                   directPurchaseSlots(brain, 1) &&
                    iaas.purchasePermits == 1 && prodigyPurchaseAttemptsValid(
                        state.pendingAddMachinesOperations.front(), state.pendingAddMachinesProvisioningIntents.front()),
                "async_addmachines_initial_retires_provider_stack_and_holds_failure_after_resume");

@@ -1187,6 +1187,7 @@ public:
   uint32_t purchaseRefusals = 0;
   bool explicitPurchaseFailure = false;
   std::function<void()> beforePurchasePermit;
+  std::function<void()> afterPurchaseAccepted;
   Vector<uint64_t> provisioningOperationIDs;
   Vector<uint32_t> provisioningInstructionIndices;
   Vector<uint32_t> spinCounts;
@@ -1270,6 +1271,7 @@ public:
       {
         call.progress.notifyMachineProvisioningAccepted(snapshot->cloudID);
         acceptedCallbacks += 1;
+        if (afterPurchaseAccepted) afterPurchaseAccepted();
         if (observedBrain != nullptr && observedBrain->masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() == false)
         {
           sawPendingOperationDuringSpin = true;

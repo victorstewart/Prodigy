@@ -8827,6 +8827,7 @@ public:
       staged.updatedAtMs = Time::now<TimeResolution::ms>();
       *operation = staged;
       dispatchedIntent.purchaseAttempts.clear();
+      dispatchedIntent.confirmedCloudIDs.clear();
       ++dispatchedIntent.nextInstructionIndex;
       dispatchedIntent.instructions.erase(dispatchedIntent.instructions.begin());
       if (dispatchedIntent.instructions.empty())
@@ -46540,15 +46541,29 @@ public:
     for (const auto& [id, retired] : retiredMachineIdentities)
       if (!retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
           !charge(retired.machine, false)) return false;
-    for (const auto& intent : masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents)
+    const auto& intents = masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents;
+    // A legacy plan or an unrelated machine cannot substitute for a purchase receipt.
+    if (std::any_of(intents.begin(), intents.end(), [](const auto& intent) { return !intent.confirmedCloudIDs.empty(); }) &&
+        !prodigyPendingAddMachinesProvisioningIntentsValid(masterAuthorityRuntimeState.pendingAddMachinesOperations, intents))
+      return false;
+    for (const auto& intent : intents)
       for (const auto& instruction : intent.instructions)
       {
         if (!instruction.cloud.schema.equals(schema.schema)) continue;
         if (instruction.kind != schema.kind || instruction.lifetime != schema.lifetime ||
             !instruction.cloud.providerMachineType.equals(schema.providerMachineType) ||
-            !instruction.region.equals(schema.region) || !instruction.zone.equals(schema.zone) ||
-            (used += instruction.count) > schema.budget) return false;
-        if (instruction.isBrain) reservedBrains += instruction.count;
+            !instruction.region.equals(schema.region) || !instruction.zone.equals(schema.zone)) return false;
+        uint32_t remaining = instruction.count;
+        if (&instruction == &intent.instructions.front())
+          for (const auto& id : intent.confirmedCloudIDs)
+          {
+            // Validation ties each unique ID to this operation's current planned
+            // member. Its published or planned charge above already includes it.
+            if (!remaining || !charged.contains(id)) return false;
+            --remaining;
+          }
+        if ((used += remaining) > schema.budget) return false;
+        if (instruction.isBrain) reservedBrains += remaining;
       }
     for (const auto& pending : masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations)
       if (pending.machineSchema.equals(schema.schema) && (used += pending.count) > schema.budget) return false;
@@ -46861,6 +46876,8 @@ public:
         String *failure = nullptr;
         bool incrementalCreatedBootstrapBlocking = false;
         bool incrementalCreatedBootstrapCoordinator = false;
+        const BrainIaaSProvisioningCall *purchase = nullptr;
+        PurchaseDispatch *dispatch = nullptr;
         uint32_t pendingReceipts = 0;
         bool persistenceFailed = false;
         std::function<void(bool)> persistenceCompletion = {};
@@ -47008,6 +47025,29 @@ public:
 
           (void)owner->upsertPendingAddMachinesOperationMachine(
               *pendingOperationID, createdMachine, queueForBootstrap, false, false);
+          if (!queueForBootstrap)
+          {
+            // Only reportMachineProvisioningAccepted creates a confirmation.
+            // Persist it with the provisional machine, before UUID assignment.
+            auto *intent = owner->findPendingAddMachinesProvisioningIntent(*pendingOperationID);
+            if (!intent || !dispatch || *intent != dispatch->intent)
+            {
+              failure->assign("addMachines acceptance lost its instruction"_ctv);
+              persistenceFailed = true;
+              return;
+            }
+            intent->confirmedCloudIDs.push_back(createdMachine.cloud.cloudID);
+            const auto& state = owner->masterAuthorityRuntimeState;
+            if (!prodigyPendingAddMachinesProvisioningIntentsValid(
+                    state.pendingAddMachinesOperations, state.pendingAddMachinesProvisioningIntents))
+            {
+              intent->confirmedCloudIDs.pop_back();
+              failure->assign("ambiguous addMachines purchase receipt"_ctv);
+              persistenceFailed = true;
+            }
+            else
+              dispatch->intent.confirmedCloudIDs.push_back(createdMachine.cloud.cloudID);
+          }
           const uint64_t authorityEpoch = owner->masterAuthorityEpoch;
           const std::weak_ptr<uint8_t> lifetime = owner->persistenceLifetime;
           const std::weak_ptr<uint8_t> receipt = receiptLifetime;
@@ -47078,8 +47118,16 @@ public:
           incrementalCreatedBootstrapCoordinator = coordinatorEnabled;
         }
 
+        void bindAcceptance(const BrainIaaSProvisioningCall& call, PurchaseDispatch& attempt)
+        {
+          purchase = &call;
+          dispatch = &attempt;
+        }
+
         void clearIncrementalCreatedBootstrap(void)
         {
+          purchase = nullptr;
+          dispatch = nullptr;
           request = nullptr;
           instruction = nullptr;
           machineConfig = nullptr;
@@ -47137,6 +47185,23 @@ public:
                      incrementalCreatedBootstrapCoordinator ? "coordinator" : "blocking");
 #endif
 
+          const auto *operation = owner->findPendingAddMachinesOperation(*pendingOperationID);
+          const auto *intent = owner->findPendingAddMachinesProvisioningIntent(*pendingOperationID);
+          const auto matches = [&](const auto& machine) { return machine.cloud.cloudID.equals(cloudID); };
+          if (!purchase || !dispatch || !purchase->purchaseIssued() ||
+              purchase->operationID != *pendingOperationID || dispatch->epoch != owner->masterAuthorityEpoch ||
+              dispatch->provider != owner->iaas || dispatch->binding != owner->purchaseBinding() ||
+              !owner->isActiveMaster() || !owner->activeAddMachinesOperations.contains(*pendingOperationID) ||
+              !operation || operation->request != dispatch->operation.request || !operation->lastFailure.empty() ||
+              !intent || *intent != dispatch->intent || intent->instructions.empty() ||
+              intent->instructions.front() != *instruction || intent->nextInstructionIndex != purchase->instructionIndex ||
+              std::any_of(operation->plannedTopology.machines.begin(), operation->plannedTopology.machines.end(), matches) ||
+              std::any_of(targetTopology->machines.begin(), targetTopology->machines.end(), matches))
+          {
+            failure->assign("unexpected addMachines acceptance"_ctv);
+            persistenceFailed = true;
+            return;
+          }
           ClusterMachine createdMachine = {};
           prodigyPopulateCreatedClusterMachineFromAcceptance(
               createdMachine,
@@ -47552,6 +47617,7 @@ public:
             response.failure.assign("machine purchase requires operator review"_ctv);
             break;
           }
+          provisioningProgressSink.bindAcceptance(call, *dispatch);
           iaas->spinMachinesForCall(call, coro, instruction.lifetime, machineConfig, instruction.count, instruction.isBrain, createdSnapshots, providerError);
           if (suspendIndex < coro->nextSuspendIndex())
           {
@@ -47731,6 +47797,7 @@ public:
               break;
             }
             intent->purchaseAttempts.clear();
+            intent->confirmedCloudIDs.clear();
             ++intent->nextInstructionIndex;
             intent->instructions.erase(intent->instructions.begin());
             const auto advancedIntent = *intent;
