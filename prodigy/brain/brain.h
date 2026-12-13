@@ -9078,6 +9078,24 @@ public:
     return true;
   }
 
+  using PurchaseInventory = std::optional<std::vector<BrainIaaS::AccountAllocation>>;
+
+  // CoroutineStack accepts a void coroutine. Own the provider outputs here
+  // until completion, even if the observing host task has been cancelled.
+  static void readPurchaseInventory(BrainIaaS *provider, std::function<void(PurchaseInventory)> complete)
+  {
+    std::vector<BrainIaaS::AccountAllocation> observed;
+    String failure;
+    failure.assign("account allocation inventory incomplete"_ctv);
+    auto *coro = new BrainProviderCoroutineStack();
+    const uint32_t suspendIndex = coro->nextSuspendIndex();
+    provider->getAccountAllocations(coro, observed, failure);
+    if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
+    coro->retire();
+    if (failure.empty()) complete(std::move(observed));
+    else complete(std::nullopt);
+  }
+
   // Called only after durable ownership and peer checks. The entire batch is
   // observed together. Neither absence nor a matching count authorizes a send.
   ProdigyHostTask<PurchaseObservation> observeRecoveredPurchase(
@@ -9101,21 +9119,16 @@ public:
 
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     auto *provider = iaas;
-    std::vector<BrainIaaS::AccountAllocation> observed;
-    String failure;
-    failure.assign("account allocation inventory incomplete"_ctv);
-    auto *coro = new BrainProviderCoroutineStack();
-    const uint32_t suspendIndex = coro->nextSuspendIndex();
-    provider->getAccountAllocations(coro, observed, failure);
-    if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
-    coro->retire();
+    auto observed = co_await ProdigyHostCompletion<PurchaseInventory>([provider](auto complete) {
+      readPurchaseInventory(provider, std::move(complete));
+    });
     if (lifetime.expired() || epoch != masterAuthorityEpoch || provider != iaas ||
         binding != purchaseBinding() || cluster != brainConfig.clusterUUID ||
         !thisNeuron || !metro.equals(thisNeuron->metro) || generation != masterAuthorityRuntimeState.generation ||
         !activeAddMachinesOperations.contains(id) || !provisioningReservationReady(id, requiredGeneration) ||
         *findPendingAddMachinesOperation(id) != operation || *findPendingAddMachinesProvisioningIntent(id) != intent)
       co_return Result::stale;
-    if (!failure.empty())
+    if (!observed)
     {
       basics_log("machine purchase inventory failed operation=%llu\n", (unsigned long long)id);
       co_return Result::unavailable;
@@ -9124,7 +9137,7 @@ public:
     if (!projectPurchaseCharges(after) || after != before) co_return Result::stale;
     std::set<std::string> seen;
     bool unowned = after.liveOnly;
-    for (const auto& row : observed)
+    for (const auto& row : *observed)
     {
       if (row.cloudID.empty() || row.region.empty() || row.plan.empty()) co_return Result::conflict;
       const auto key = purchaseKey(row.cloudID);
