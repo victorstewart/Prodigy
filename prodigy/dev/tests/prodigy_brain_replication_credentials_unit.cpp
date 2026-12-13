@@ -35748,13 +35748,11 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
     machine.state = state;
     machine.lifetime = lifetime;
     machine.isBrain = false;
-    machine.hardware.inventoryComplete = true;
     machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-    machine.hardware.cpu.logicalCores = cores;
-    machine.hardware.memory.totalMB = 8192;
     machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = cores;
     machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
     machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 8192;
+    seedPlacementInventory(machine, 4096, 4096);
     machine.neuron.machine = &machine;
     machine.neuron.isFixedFile = true;
     machine.neuron.fslot = 60 + int(index);
