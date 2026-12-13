@@ -3155,8 +3155,11 @@ def pulse_trial(tmp, rows, deadline):
     require(all(type(t) is int for t in (begin, end, elapsed)) and
             0 < begin < end <= deadline - 60_000_000_000 < 2**63 and (end-begin)//1000 <= elapsed and
             0 < container < 2**128 and all(r[1] != container for r in rows), 'probe interval or identity')
+    process = result.get('probe_process')
+    require(type(process) is list and len(process) == 2 and all(type(n) is int for n in process) and
+            1 < process[0] < 2**31 and 0 < process[1] < 2**64, 'invalid probe process')
     return dict(metrics=metrics, plan=plan_id, second=second, width=width, begin=begin, end=end,
-                probe=[machine, container, int(dep)])
+                probe=[machine, container, int(dep)], probe_process=process)
 
 def live_assignment(root, index, uuid, pid, ticks, group, slice_id, domain):
     proc = Path(f'/proc/{pid}')
@@ -3184,6 +3187,7 @@ def assignments(entries, manifest, rows, trial, terminal=None):
                     not groups.intersection((group, sl)) and configured == effective == affinity == mask,
                     'duplicate, inconsistent or late assignment')
             if probe:
+                require(trial['probe_process'] == [pid, ticks], 'changed probe process')
                 require(mask == '-' and all(pid != p for p, _ in members.values()), 'wrong probe')
             else:
                 require(re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{1,3}){0,255}', mask), 'invalid CPU list')
