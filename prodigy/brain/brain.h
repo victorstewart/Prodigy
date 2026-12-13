@@ -22729,6 +22729,7 @@ public:
     flushCommittedAuthorityReplies();
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
+    pruneOrphanLateLaunchHealthGraces();
     flushLateLaunchHealthGraceProgress();
     driveBudgetAlerts();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)

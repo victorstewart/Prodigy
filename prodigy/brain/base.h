@@ -611,6 +611,20 @@ public:
   {
     persistLocalRuntimeStateAsync();
   }
+  // A hold whose deployment is gone has no owner left to resolve it; the
+  // deployment's own erase paths do not all clear their holds.  Only the
+  // master prunes, and only once its recovered inventory is complete.
+  bool pruneOrphanLateLaunchHealthGraces(void)
+  {
+    if (!canControlNeurons() || deploymentLifecycleRecoveryPending() || lateLaunchHealthGraces.empty()) return false;
+    const auto before = lateLaunchHealthGraces.size();
+    lateLaunchHealthGraces.erase(std::remove_if(lateLaunchHealthGraces.begin(), lateLaunchHealthGraces.end(),
+        [&](const ProdigyLateLaunchHealthGrace& grace) { return !deployments.contains(grace.deploymentID); }),
+        lateLaunchHealthGraces.end());
+    if (lateLaunchHealthGraces.size() == before) return false;
+    noteLateLaunchHealthGraceChanged();
+    return true;
+  }
   // Canonical (ascending deploymentID) replicated stateless autoscale state.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;
