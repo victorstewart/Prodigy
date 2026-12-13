@@ -12572,16 +12572,23 @@ public:
                  unsigned(report.size()));
     PRODIGY_DEBUG_FLUSH();
 
+    // A Neuron that holds a member's in-place recovery (a per-member storage
+    // hold) reports it as a failure without restart. That says nothing
+    // about the member's launch health; the late-health grace never claims
+    // it.
+    static constexpr std::string_view inPlaceRecoveryHeld = "in-place recovery held: ";
+    const bool lateHealthReport = !(signal == 0 && !restarted && report.size() >= inPlaceRecoveryHeld.size() &&
+        std::memcmp(report.data(), inPlaceRecoveryHeld.data(), inPlaceRecoveryHeld.size()) == 0);
     const bool wasHeld = lateLaunchHealthGrace(container->uuid) != nullptr;
     const auto waiting = waitingOnContainers.find(container);
-    const bool heldAwaitedLaunch = wasHeld && canJudgeLateLaunchHealth() &&
+    const bool heldAwaitedLaunch = lateHealthReport && wasHeld && canJudgeLateLaunchHealth() &&
         container->deploymentID == plan.config.deploymentID() &&
         (container->state == ContainerState::scheduled || container->state == ContainerState::crashedRestarting) &&
         (waiting == waitingOnContainers.end() || waiting->second == ContainerState::healthy);
     if (heldAwaitedLaunch && signal != prodigyContainerHealthDeadlineSignal) restarted = false;
     // A launch this master awaits only since its promotion is judged like
     // one it launched itself.
-    const bool promotionAwaitedLaunch = !wasHeld && promotionAwaitedLaunches.contains(container->uuid) &&
+    const bool promotionAwaitedLaunch = lateHealthReport && !wasHeld && promotionAwaitedLaunches.contains(container->uuid) &&
         canJudgeLateLaunchHealth() && container->deploymentID == plan.config.deploymentID() &&
         (container->state == ContainerState::scheduled || container->state == ContainerState::crashedRestarting) &&
         (waiting == waitingOnContainers.end() || waiting->second == ContainerState::healthy);

@@ -9781,6 +9781,27 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
   }
 
   {
+    // A Neuron's in-place recovery hold is no verdict on launch health: a
+    // launch awaited since the takeover is not failed by it.
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, false, 1, 19'705'250);
+    if (h.machineReady)
+    {
+      promote(h);
+      h.deployment.recoverAfterReboot();
+      ContainerView *member = h.member(0);
+      const uint128_t uuid = member ? member->uuid : 0;
+      const bool awaited = h.deployment.promotionAwaitedLaunches.contains(uuid);
+      if (member)
+        h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), 0,
+            "in-place recovery held: retirement of a root is still in progress"_ctv, false);
+      suite.expect(awaited && h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0 &&
+                       h.deployment.lateLaunchHealthGrace(uuid) == nullptr,
+                   "late_health_in_place_recovery_hold_is_not_a_late_launch_verdict");
+    }
+  }
+
+  {
     // A held launch whose process exits fails the deployment even when its
     // Neuron reports it as restarting.
     ScopedFreshRing ring;
