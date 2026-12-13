@@ -9608,6 +9608,22 @@ public:
               }
             }
 
+            if (processPresent && container->plan.usesSharedCPUs())
+            {
+              // A container created by an older Neuron may carry another
+              // quota period and no cpu.weight. Reapply the grant it was
+              // admitted with so the adopted slice has today's ceiling and
+              // floor. A failure leaves the process running under its old
+              // settings; it is reported, not fatal.
+              path.snprintf<"{}/{}.slice"_ctv>(cgroupRoot, container->name);
+              const int sliceFD = Filesystem::openDirectoryAt(-1, path);
+              const char *grantFailure = prodigyApplySharedCPUQuotaAt(sliceFD, applicationRequestedCPUMillis(container->plan.config));
+              if (sliceFD >= 0) ::close(sliceFD);
+              if (grantFailure != nullptr)
+                std::fprintf(stderr, "restoreContainer shared CPU grant not reapplied uuid=%llu reason=%s\n",
+                             (unsigned long long)container->plan.uuid, grantFailure);
+            }
+
             if (processPresent)
             {
               // in the future if we ever need to run multiple processes inside a container,

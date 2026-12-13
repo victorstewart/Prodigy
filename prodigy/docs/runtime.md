@@ -10,6 +10,13 @@ Prodigy requires Linux kernel 7.0 or newer and fails closed on older kernels. Fi
 
 Production placement reserves 2 logical CPU cores, 4 GiB memory, and 4 GiB storage by default. Non-production smoke clusters may use `"resourceReservation": "smoke"`. Containers run behind a seccomp floor that denies host-control operations including BPF, mount/namespace mutation, module loading, and host-time control.
 
+An isolated-CPU container owns whole cores: its slice is a cpuset partition, so no other container runs on them. A shared-CPU container is not pinned and may not set its own affinity. It runs on the machine's container cores that no isolated container holds, and its slice carries two limits from its requested millicores:
+
+- `cpu.max` is the ceiling: the request's worth of CPU time in every 100 ms period. A container that spends its quota early stalls until the period ends, at most tens of milliseconds.
+- `cpu.weight` is the floor: 100 per requested core (the kernel default for one core), clamped to the kernel's 1–10000. Requests under 5 millicores count as 10, and requests over 100 cores count as 100 cores.
+
+The Brain admits shared requests on a machine up to its free cores (owned cores minus those held by isolated containers) times the cluster's `sharedCPUOvercommitPermille`, which defaults to 1000 (1.0) and may not exceed 2000 (2.0). Under full contention the shared containers divide those cores in proportion to their requests, so each gets at least its request divided by the ratio. When the machine is quiet it may use up to its request. The kernel applies the weights on each CPU. How evenly a container spreads across CPUs depends on how many runnable threads it has; a single-threaded container never gets more than one core.
+
 ### Container storage
 
 `/containers` must be a root-owned directory on Btrfs with simple quotas (squota). The installer runs `prodigy --container-storage prepare`. It refuses a `/containers` that is not on Btrfs, and it refuses traditional quotas without converting them. Otherwise it enables simple quotas if they are disabled. **Enabling applies to the entire filesystem**, including the native root when that root hosts `/containers`. The installer never creates a loop image. It remounts an existing legacy `/var/lib/prodigy/containers.btrfs.loop` only when `/containers` is not already on Btrfs.

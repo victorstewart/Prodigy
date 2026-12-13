@@ -5401,7 +5401,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
                        machine.sharedCPUMillisCommitted == committedBefore + 2'000 &&
                        machine.sharedCPUMillis_available == availableBefore - 2'000 &&
                        members[0]->runtime_nLogicalCores == 3 && members[1]->runtime_nLogicalCores == 3 &&
-                       prodigySharedCPUQuotaString(applicationRequestedCPUMillis(deployment.plan.config)) == "2500000 1000000",
+                       prodigySharedCPUQuotaString(applicationRequestedCPUMillis(deployment.plan.config)) == "250000 100000",
                    "shared_cpu_stateless_step_up_moves_cores_and_the_shared_budget");
       suite.expect(upCommands, "shared_cpu_stateless_step_up_tells_each_neuron_the_new_cores");
 
@@ -5413,7 +5413,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       suite.expect(deployment.plan.config.nLogicalCores == 2 && deployment.plan.config.sharedCPUMillis == 1'500 &&
                        machine.sharedCPUMillisCommitted == committedBefore &&
                        machine.sharedCPUMillis_available == availableBefore && downCommands &&
-                       prodigySharedCPUQuotaString(applicationRequestedCPUMillis(deployment.plan.config)) == "1500000 1000000",
+                       prodigySharedCPUQuotaString(applicationRequestedCPUMillis(deployment.plan.config)) == "150000 100000",
                    "shared_cpu_stateless_step_down_returns_cores_and_the_shared_budget");
     }
 
