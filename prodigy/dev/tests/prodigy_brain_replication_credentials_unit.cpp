@@ -1157,6 +1157,27 @@ public:
       failure.clear();
   }
 
+  uint32_t purchaseReads = 0;
+  ProdigyPurchaseAttempt observedAttempt;
+  std::vector<AccountAllocation> purchaseRows;
+  bool suspendPurchaseRead = false;
+  CoroutineStack *suspendedPurchaseStack = nullptr;
+
+  void observePurchase(CoroutineStack *coro, const ProdigyPurchaseAttempt& attempt,
+                       std::vector<AccountAllocation>& rows, String& failure) override
+  {
+    ++purchaseReads;
+    if (suspendPurchaseRead)
+    {
+      suspendedPurchaseStack = coro;
+      co_await coro->suspend();
+      suspendedPurchaseStack = nullptr;
+    }
+    observedAttempt = attempt;
+    rows = purchaseRows;
+    failure.clear();
+  }
+
   void finishAccountRead()
   {
     if (auto *stack = suspendedAccountStack)
@@ -7088,6 +7109,61 @@ static void testRecoveredPurchaseEvidence(TestSuite& suite)
     environment.kind = aws ? ProdigyEnvironmentKind::aws : ProdigyEnvironmentKind::vultr;
     environment.providerScope = "other/us-east-1"_ctv;
     observe(exact, Result::conflict, "purchase_wrong_active_scope");
+    if (!aws) return;
+
+    // Only the initial unverified AWS account match permits a direct lookup
+    // above. Neither an empty receipt nor an observed batch releases its debit.
+    const auto& batch = charged.pendingAddMachinesProvisioningIntents.front().purchaseAttempts.front();
+    suite.expect(provider.purchaseReads == 1 && provider.observedAttempt == batch,
+                 "purchase_only_matching_inventory_allowed_scoped_read");
+    environment.providerScope = batch.scope;
+    provider.failAccountRead = true;
+    auto lookup = [&](Result expected, const char *name) {
+      const auto prior = provider.purchaseReads;
+      const auto reads = provider.accountReads;
+      ++provider.inventoryBinding.generation;
+      brain.resumePendingAddMachinesOperations();
+      brain.flushProvisioningAcknowledgements();
+      brain.resumePendingAddMachinesOperations();
+      suite.expect(held(expected, reads + 1) && provider.purchaseReads == prior + 1 &&
+                       provider.observedAttempt == batch, name);
+    };
+    lookup(Result::requestUnavailable, "purchase_empty_read_inconclusive");
+    provider.purchaseRows = exact;
+    for (auto& row : provider.purchaseRows) row.stateName = "running"_ctv;
+    lookup(Result::requestObserved, "purchase_exact_native_batch_held");
+    provider.purchaseRows.front().stateName = "terminated"_ctv;
+    lookup(Result::conflict, "purchase_partial_terminal_not_settled");
+    provider.purchaseRows.back().stateName = "terminated"_ctv;
+    lookup(Result::requestTerminal, "purchase_terminated_batch_still_held");
+    provider.purchaseRows.pop_back();
+    lookup(Result::conflict, "purchase_incomplete_native_batch_held");
+
+    provider.purchaseRows = exact;
+    for (auto& row : provider.purchaseRows) row.stateName = "pending"_ctv;
+    provider.suspendPurchaseRead = true;
+    for (bool lostMaster : {false, true})
+    {
+      const auto reads = provider.accountReads;
+      const auto prior = provider.purchaseReads;
+      ++provider.inventoryBinding.generation;
+      brain.resumePendingAddMachinesOperations();
+      auto *stack = provider.suspendedPurchaseStack;
+      if (!suite.require(stack && provider.purchaseReads == prior + 1 &&
+                         brain.activeAddMachinesOperations.contains(17) && state == charged,
+                         lostMaster ? "purchase_master_read_pending" : "purchase_scope_read_pending")) return;
+      provider.observedAttempt = {};
+      if (lostMaster) brain.weAreMaster = false;
+      else environment.providerScope = "replaced/us-east-1"_ctv;
+      stack->co_consume();
+      suite.expect(!provider.suspendedPurchaseStack && provider.observedAttempt == batch &&
+                       provider.purchaseReads == prior + 1 &&
+                       held(lostMaster ? Result::reading : Result::stale, reads + 1),
+                   lostMaster ? "purchase_inactive_master_discards_reply" : "purchase_changed_scope_discards_reply");
+      environment.providerScope = batch.scope;
+      brain.weAreMaster = true;
+    }
+
   };
   check(true, false);
   check(false, false);

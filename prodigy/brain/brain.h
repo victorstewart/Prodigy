@@ -8642,7 +8642,7 @@ public:
     if (observeGeneration)
     {
       const auto evidence = co_await observeRecoveredPurchase(operationID, observeGeneration);
-      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      if (lifetime.expired() || masterAuthorityEpoch != epoch || !isActiveMaster()) co_return;
       // An inventory cannot establish that a previous request was never sent.
       // Keep only its hold reason on this wake, never the account rows.
       auto current = pendingProvisioningAcknowledgements.find(operationID);
@@ -9051,7 +9051,7 @@ public:
   // the existing Brain peers, including after a change of master.
   enum class PurchaseObservation {
     waiting, reading, unavailable, stale, duplicate, missing, unowned, conflict, noAttribution,
-    unverifiedAccount, mutableEvidence
+    unverifiedAccount, mutableEvidence, requestObserved, requestEnding, requestTerminal, requestUnavailable
   };
 
   // Only requestManagedSupply creates a first-dispatch wakeup.
@@ -9151,14 +9151,16 @@ public:
 
   // CoroutineStack accepts a void coroutine. Own the provider outputs here
   // until completion, even if the observing host task has been cancelled.
-  static void readPurchaseInventory(BrainIaaS *provider, std::function<void(PurchaseInventory)> complete)
+  static void readPurchaseInventory(BrainIaaS *provider, std::function<void(PurchaseInventory)> complete,
+                                    std::optional<ProdigyPurchaseAttempt> request = std::nullopt)
   {
     std::vector<BrainIaaS::AccountAllocation> observed;
     String failure;
     failure.assign("account allocation inventory incomplete"_ctv);
     auto *coro = new BrainProviderCoroutineStack();
     const uint32_t suspendIndex = coro->nextSuspendIndex();
-    provider->getAccountAllocations(coro, observed, failure);
+    if (request) provider->observePurchase(coro, *request, observed, failure);
+    else provider->getAccountAllocations(coro, observed, failure);
     if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
     coro->retire();
     if (failure.empty()) complete(std::move(observed));
@@ -9272,21 +9274,74 @@ public:
     auto observed = co_await ProdigyHostCompletion<PurchaseInventory>([provider](auto complete) {
       readPurchaseInventory(provider, std::move(complete));
     });
-    if (lifetime.expired() || epoch != masterAuthorityEpoch || provider != iaas ||
-        binding != purchaseBinding() || cluster != brainConfig.clusterUUID ||
-        environment != brainConfig.runtimeEnvironment.kind || !scope.equals(brainConfig.runtimeEnvironment.providerScope) ||
-        !thisNeuron || !metro.equals(thisNeuron->metro) || generation != masterAuthorityRuntimeState.generation ||
-        !activeAddMachinesOperations.contains(id) || !provisioningReservationReady(id, requiredGeneration) ||
-        *findPendingAddMachinesOperation(id) != operation || *findPendingAddMachinesProvisioningIntent(id) != intent)
-      co_return Result::stale;
+    auto current = [&] {
+      if (lifetime.expired() || epoch != masterAuthorityEpoch || provider != iaas ||
+          binding != purchaseBinding() || cluster != brainConfig.clusterUUID ||
+          environment != brainConfig.runtimeEnvironment.kind || !scope.equals(brainConfig.runtimeEnvironment.providerScope) ||
+          !thisNeuron || !metro.equals(thisNeuron->metro) || generation != masterAuthorityRuntimeState.generation ||
+          !activeAddMachinesOperations.contains(id) || !provisioningReservationReady(id, requiredGeneration) ||
+          *findPendingAddMachinesOperation(id) != operation || *findPendingAddMachinesProvisioningIntent(id) != intent)
+        return false;
+      PurchaseCharges after;
+      return projectPurchaseCharges(after) && after == before;
+    };
+    if (!current()) co_return Result::stale;
     if (!observed)
-    {
       basics_log("machine purchase inventory failed operation=%llu\n", (unsigned long long)id);
-      co_return Result::unavailable;
+    const auto account = observed ? classifyPurchaseInventory(operation, intent, before, *observed) :
+                                    Result::unavailable;
+    if ((account != Result::unavailable && account != Result::unverifiedAccount) ||
+        environment != ProdigyEnvironmentKind::aws || intent.purchaseAttempts.size() != 1 ||
+        !prodigyPurchaseAttemptsValid(operation, intent)) co_return account;
+
+    // AWS token observation is scoped evidence only. Keep the immutable attempt
+    // in the provider coroutine even if the awaiting host task is cancelled.
+    const auto& attempt = intent.purchaseAttempts.front();
+    if (!attempt.provider.equals("aws"_ctv) || !attempt.scope.equals(scope) ||
+        !attempt.account.empty() || attempt.instruction.kind != MachineConfig::MachineKind::vm)
+      co_return Result::conflict;
+    auto scoped = co_await ProdigyHostCompletion<PurchaseInventory>([provider, &attempt](auto complete) {
+      readPurchaseInventory(provider, std::move(complete), attempt);
+    });
+    if (!current()) co_return Result::stale;
+    if (!scoped || scoped->empty())
+      co_return observed ? account : Result::requestUnavailable;
+    if (scoped->size() != attempt.count) co_return Result::conflict;
+
+    const auto& instruction = attempt.instruction;
+    std::set<std::string> planned, ids;
+    for (const auto& m : operation.plannedTopology.machines)
+      if (m.source == ClusterMachineSource::created && m.backing == ClusterMachineBacking::cloud &&
+          m.cloud.schema.equals(instruction.cloud.schema) && !before.published.contains(purchaseKey(m.cloud.cloudID)))
+        planned.insert(purchaseKey(m.cloud.cloudID));
+    size_t ending = 0, terminal = 0;
+    for (const auto& row : *scoped)
+    {
+      const auto key = purchaseKey(row.cloudID);
+      if (key.empty() || !row.launchToken.equals(attempt.requestIdentity) || !row.requestIdentity.empty() ||
+          row.kind != instruction.kind || !row.region.equals(instruction.region) ||
+          !row.plan.equals(instruction.cloud.providerMachineType) || before.published.contains(key))
+        co_return Result::conflict;
+      if (const auto known = before.known.find(key); known != before.known.end() &&
+          (!planned.contains(key) || known->second.brain != instruction.isBrain ||
+           known->second.kind != row.kind || known->second.region != purchaseKey(row.region) ||
+           known->second.plan != purchaseKey(row.plan))) co_return Result::conflict;
+      if (!ids.insert(key).second) co_return Result::duplicate;
+      if (row.stateName.equals("terminated"_ctv)) ++terminal;
+      else if (row.stateName.equals("shutting-down"_ctv)) ++ending;
+      else if (!row.stateName.equals("running"_ctv) && !row.stateName.equals("pending"_ctv) &&
+               !row.stateName.equals("stopped"_ctv) && !row.stateName.equals("stopping"_ctv))
+        co_return Result::conflict;
     }
-    PurchaseCharges after;
-    if (!projectPurchaseCharges(after) || after != before) co_return Result::stale;
-    co_return classifyPurchaseInventory(operation, intent, after, *observed);
+    if (observed)
+      for (const auto& row : *observed)
+        if (row.launchToken.equals(attempt.requestIdentity) && !ids.contains(purchaseKey(row.cloudID)))
+          co_return Result::conflict;
+    for (const auto& key : planned)
+      if (!ids.contains(key)) co_return Result::conflict;
+    if ((ending || terminal) && ending + terminal != scoped->size()) co_return Result::conflict;
+    if (ending) co_return Result::requestEnding;
+    co_return terminal ? Result::requestTerminal : Result::requestObserved;
   }
 
   // Only the volatile wakeup can be discarded. Keep the failed instruction,
