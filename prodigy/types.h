@@ -3845,6 +3845,62 @@ static void serialize(S&& serializer, BudgetNotificationDevice& device)
   serializer.text1b(device.topic, 255);
 }
 
+// The deployed cluster report is positional. Keep review data in a separate
+// request/reply with numeric fields only. A zero generation is never a receipt.
+struct ListMachinePurchases {
+  enum : uint8_t { heldFailure = 1, unresolvedIntent, legacyReservation, missingIntent };
+  struct Row {
+    uint64_t operationID = 0;
+    uint32_t instruction = 0;
+    uint32_t count = 0;
+    uint8_t reason = 0;
+  };
+  // The two independently serialized journal vectors each admit UINT16_MAX
+  // entries. Each operation contributes at most one current instruction.
+  static constexpr uint32_t limit = 2u * UINT16_MAX;
+  static constexpr uint32_t headerBytes = 4 + 1 + 16 + 8;
+  static constexpr uint32_t requestBytes = headerBytes + 1; // empty Bitsery row count
+  static constexpr uint32_t maximumBytes = headerBytes + 4 + limit * 17;
+  enum : uint8_t { query, complete, unsupportedSize };
+  uint8_t outcome = query;
+  uint32_t version = 1;
+  uint128_t clusterUUID = 0;
+  uint64_t generation = 0;
+  Vector<Row> rows;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ListMachinePurchases& report)
+{
+  serializer.value4b(report.version);
+  serializer.value1b(report.outcome);
+  serializer.value16b(report.clusterUUID);
+  serializer.value8b(report.generation);
+  serializer.container(report.rows, ListMachinePurchases::limit, [](auto& nested, auto& row) {
+    nested.value8b(row.operationID);
+    nested.value4b(row.instruction);
+    nested.value4b(row.count);
+    nested.value1b(row.reason);
+  });
+}
+
+static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases& report, uint128_t cluster)
+{
+  using Status = ListMachinePurchases;
+  if (!cluster || report.clusterUUID != cluster || report.version != 1 || !report.generation ||
+      report.outcome != Status::complete || report.rows.size() > Status::limit) return false;
+  bytell_hash_set<uint64_t> identities;
+  for (const auto& row : report.rows)
+  {
+    if (!row.operationID || row.reason < Status::heldFailure || row.reason > Status::missingIntent ||
+        (row.reason == Status::missingIntent) != (row.count == 0) ||
+        (row.reason >= Status::legacyReservation ? row.instruction != UINT32_MAX : row.instruction == UINT32_MAX))
+      return false;
+    if (!identities.insert(row.operationID).second) return false;
+  }
+  return true;
+}
+
 struct ListBudgetNotificationDevices {
   Vector<BudgetNotificationDevice> devices;
   bool success = false;

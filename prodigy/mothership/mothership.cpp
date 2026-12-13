@@ -12216,7 +12216,13 @@ private:
       return false;
     }
 
-    Message *responseMessage = socket.recvExpectedTopic(topic);
+    Message *responseMessage = nullptr;
+    if constexpr (std::is_same_v<Response, ListMachinePurchases>)
+      // As with clusterReport, a valid large report can exceed the default
+      // number of receive calls. The payload bound is checked separately.
+      responseMessage = socket.recvExpectedTopic(topic, 1024);
+    else
+      responseMessage = socket.recvExpectedTopic(topic);
     if (responseMessage == nullptr)
     {
       if (socket.ioFailureDetail().size() > 0)
@@ -12234,7 +12240,17 @@ private:
 
     uint8_t *responseArgs = responseMessage->args;
     String serializedResponse = {};
-    if constexpr (std::is_same_v<Response, ConfigureBudgetNotification> ||
+    if constexpr (std::is_same_v<Response, ListMachinePurchases>)
+    {
+      if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
+          responseArgs != responseMessage->terminal() || serializedResponse.size() > ListMachinePurchases::maximumBytes)
+      {
+        socket.close();
+        failure.assign("invalid machine purchase status"_ctv);
+        return false;
+      }
+    }
+    else if constexpr (std::is_same_v<Response, ConfigureBudgetNotification> ||
                   std::is_same_v<Response, ConfigureBudgetNotificationProvider> ||
                   std::is_same_v<Response, ListBudgetNotificationDevices>)
     {
@@ -22266,6 +22282,59 @@ LOCAL_RUNTIME
     if (response.devices.empty()) output += "No registered devices.\n";
     else output += "To remove a device, run mothership unregisterBudgetNotificationDevice <cluster> <installationID>\n";
     return true;
+  }
+
+  static bool formatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster, std::string& output)
+  {
+    output.clear();
+    if (!prodigyMachinePurchaseReportValid(report, cluster)) return false;
+    String id = {};
+    id.assignItoh(cluster);
+    output = std::string("listMachinePurchases cluster=") + id.c_str() +
+        " generation=" + std::to_string(report.generation) + " rows=" + std::to_string(report.rows.size()) + "\n";
+    for (const auto& row : report.rows)
+    {
+      output += "operation=" + std::to_string(row.operationID);
+      if (row.instruction != UINT32_MAX) output += " instruction=" + std::to_string(row.instruction);
+      if (row.count) output += " count=" + std::to_string(row.count);
+      switch (row.reason)
+      {
+        case ListMachinePurchases::heldFailure: output += " status=held-recorded-failure\n"; break;
+        case ListMachinePurchases::unresolvedIntent: output += " status=pending-outcome-unknown\n"; break;
+        case ListMachinePurchases::legacyReservation: output += " status=legacy-outcome-unknown\n"; break;
+        case ListMachinePurchases::missingIntent: output += " status=intent-missing\n"; break;
+      }
+    }
+    return true;
+  }
+
+  void runListMachinePurchases(int argc, char *argv[])
+  {
+    String failure = {};
+    ListMachinePurchases request = {}, response = {};
+    MothershipProdigyCluster cluster = {};
+    std::string output;
+    if (argc == 1 && loadRemoteClusterMutationTarget("listMachinePurchases", argv[0], cluster, failure) &&
+        cluster.clusterUUID && socket.configureCluster(cluster, &failure))
+    {
+      request.clusterUUID = cluster.clusterUUID;
+      if (requestTopicRoundTrip(MothershipTopic::listMachinePurchases, request, response, failure))
+      {
+        if (response.version == request.version && response.clusterUUID == request.clusterUUID &&
+            response.outcome == ListMachinePurchases::unsupportedSize && !response.generation && response.rows.empty())
+        {
+          std::fprintf(stderr, "listMachinePurchases unavailable reason=unsupported-size\n");
+          exit(EXIT_FAILURE);
+        }
+        if (formatMachinePurchases(response, cluster.clusterUUID, output))
+        {
+          if (std::fwrite(output.data(), 1, output.size(), stdout) != output.size()) exit(EXIT_FAILURE);
+          return;
+        }
+      }
+    }
+    std::fprintf(stderr, "listMachinePurchases unavailable\n");
+    exit(EXIT_FAILURE);
   }
 
   void runListBudgetNotificationDevices(int argc, char *argv[])
@@ -33361,6 +33430,7 @@ public:
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
         {"listBGPOriginPrefixes",           &Mothership::runListBGPOriginPrefixes          },
+        {"listMachinePurchases",            &Mothership::runListMachinePurchases           },
         {"listBudgetNotificationDevices",   &Mothership::runListBudgetNotificationDevices  },
         {"migrateTidesDB9To10",             &Mothership::runMigrateTidesDB9To10             },
         {"mintClientTlsIdentity",           &Mothership::runMintClientTlsIdentity          },
@@ -33490,7 +33560,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, configureBudgetNotification, configureBudgetNotificationProvider, listBudgetNotificationDevices, unregisterBudgetNotificationDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, configureBudgetNotification, configureBudgetNotificationProvider, listBudgetNotificationDevices, listMachinePurchases, unregisterBudgetNotificationDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33621,6 +33691,7 @@ int main(int argc, char *argv[])
     message.append("configureBudgetNotificationProvider [name|clusterUUID] -\n");
     message.append("\tpipe one JSON line with topic, environment (production or sandbox), teamID and keyID, then unencrypted PKCS#8 PEM\n");
     message.append("\tto remove approval, pipe only a JSON line with topic, environment and remove=true\n");
+    message.append("listMachinePurchases [name|clusterUUID]\n");
     message.append("listBudgetNotificationDevices [name|clusterUUID]\n");
     message.append("unregisterBudgetNotificationDevice [name|clusterUUID] [installationID]\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");

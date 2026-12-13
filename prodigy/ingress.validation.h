@@ -291,6 +291,16 @@ static bool extractBudgetNotificationRequest(uint8_t *cursor, uint8_t *terminal,
          prodigyValidBudgetNotificationRequest(request);
 }
 
+static bool extractMachinePurchasesRequest(uint8_t *cursor, uint8_t *terminal, ListMachinePurchases& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() == ListMachinePurchases::requestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && request.version == 1 &&
+         request.outcome == ListMachinePurchases::query && request.clusterUUID &&
+         !request.generation && request.rows.empty();
+}
+
 static bool extractListBudgetNotificationDevicesRequest(uint8_t *cursor, uint8_t *terminal,
                                                          ListBudgetNotificationDevices& request)
 {
@@ -334,6 +344,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         const bool valid = extractBudgetNotificationProviderRequest(cursor, terminal, request);
         request.provider.clearSigningKey();
         return valid;
+      }
+    case MothershipTopic::listMachinePurchases:
+      {
+        ListMachinePurchases request = {};
+        return extractMachinePurchasesRequest(cursor, terminal, request);
       }
     case MothershipTopic::listBudgetNotificationDevices:
       {

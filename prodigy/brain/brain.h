@@ -8955,6 +8955,65 @@ public:
     return operation.operationID == intent.operationID && !operation.lastFailure.empty();
   }
 
+  // A pending instruction alone is not proof that the provider was called.
+  // Only the existing hold predicate establishes a recorded provisioning hold.
+  bool describeMachinePurchases(ListMachinePurchases& report) const
+  {
+    using Status = ListMachinePurchases;
+    const auto& state = masterAuthorityRuntimeState;
+    const auto& ops = state.pendingAddMachinesOperations;
+    const auto& intents = state.pendingAddMachinesProvisioningIntents;
+    const auto& legacy = state.pendingAutonomousProvisioningOperations;
+    if (!isActiveMaster() || !masterAuthorityEpoch || !budgetAuthorityDurable() ||
+        report.clusterUUID != brainConfig.clusterUUID || !report.clusterUUID ||
+        !masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true)) return false;
+    if (ops.size() > UINT16_MAX || intents.size() > UINT16_MAX || legacy.size() > UINT16_MAX)
+    {
+      report.outcome = Status::unsupportedSize;
+      return true;
+    }
+
+    // The durable state already validated each instruction. Index the join
+    // once so a status read does not rescan the journal for each operation.
+    bytell_hash_map<uint64_t, const ProdigyPendingAddMachinesProvisioningIntent *> remaining;
+    for (const auto& intent : intents)
+      if (!intent.operationID || intent.instructions.empty() ||
+          !remaining.emplace(intent.operationID, &intent).second) return false;
+
+    // Both journal families allocate from nextPendingAddMachinesOperationID.
+    bytell_hash_set<uint64_t> identities;
+    for (const auto& operation : ops)
+    {
+      if (!operation.operationID || !identities.insert(operation.operationID).second) return false;
+      auto found = remaining.find(operation.operationID);
+      if (found != remaining.end())
+      {
+        if (operation.request.clusterUUID != report.clusterUUID) return false;
+        const auto& intent = *found->second;
+        const uint8_t reason = pendingProvisioningRequiresOperator(operation, intent)
+            ? Status::heldFailure : Status::unresolvedIntent;
+        report.rows.push_back(Status::Row{operation.operationID, intent.nextInstructionIndex,
+                                          intent.instructions.front().count, reason});
+        remaining.erase(found);
+      }
+      else if (operation.request.adoptedMachines.empty() && operation.request.readyMachines.empty() &&
+               operation.request.removedMachines.empty() && operation.machinesToBootstrap.empty())
+      {
+        if (operation.request.clusterUUID != report.clusterUUID) return false;
+        report.rows.push_back(Status::Row{operation.operationID, UINT32_MAX, 0, Status::missingIntent});
+      }
+    }
+    if (!remaining.empty()) return false;
+    for (const auto& entry : legacy)
+    {
+      if (!entry.operationID || !identities.insert(entry.operationID).second) return false;
+      report.rows.push_back(Status::Row{entry.operationID, UINT32_MAX, entry.count, Status::legacyReservation});
+    }
+    report.generation = state.generation;
+    report.outcome = Status::complete;
+    return prodigyMachinePurchaseReportValid(report, brainConfig.clusterUUID);
+  }
+
   bool provisioningReservationReady(uint64_t operationID, uint64_t requiredGeneration) const
   {
     const auto *operation = findPendingAddMachinesOperation(operationID);
@@ -49794,7 +49853,8 @@ public:
       return;
     }
 
-    replayLocalMachineHardwareProfileIfReady();
+    if (MothershipTopic(message->topic) != MothershipTopic::listMachinePurchases)
+      replayLocalMachineHardwareProfileIfReady();
 
     switch (MothershipTopic(message->topic))
     {
@@ -52102,6 +52162,20 @@ public:
           String serializedResponse;
           BitseryEngine::serialize(serializedResponse, response);
           Message::construct(mothership->wBuffer, MothershipTopic::reserveDeploymentVersionID, serializedResponse);
+          break;
+        }
+      case MothershipTopic::listMachinePurchases:
+        {
+          ListMachinePurchases report = {};
+          if (!ProdigyIngressValidation::extractMachinePurchasesRequest(args, message->terminal(), report) ||
+              !describeMachinePurchases(report))
+          {
+            queueCloseIfActive(mothership, "machine-purchase-status-unavailable");
+            return;
+          }
+          String bytes = {};
+          BitseryEngine::serialize(bytes, report);
+          Message::construct(mothership->wBuffer, MothershipTopic::listMachinePurchases, bytes);
           break;
         }
       case MothershipTopic::listBudgetNotificationDevices:
