@@ -357,33 +357,13 @@ then
    exit 1
 fi
 
+# Each probe mirrors its evidence to stdout, which Mothership returns through
+# containerLogs for every container of the application; the harness never
+# reads a container's filesystem.
 collect_evidence()
 {
-   : >"${combined_log}"
-   while IFS= read -r stdout_log
-   do
-      if [[ -f "${stdout_log}" ]]
-      then
-         cat "${stdout_log}" >>"${combined_log}" 2>/dev/null || true
-         while IFS= read -r container_pid
-         do
-            if [[ -n "${container_pid}" ]] && kill -0 "${container_pid}" >/dev/null 2>&1
-            then
-               cat "/proc/${container_pid}/root/resumption_readiness_probe_evidence.log" >>"${combined_log}" 2>/dev/null || true
-            fi
-         done < <(
-            rg -o "spinContainer start ok deploymentID=[0-9]+ appID=${application_id} .* pid=[0-9]+" "${stdout_log}" 2>/dev/null \
-               | sed -E 's/.* pid=([0-9]+).*/\1/'
-         )
-      fi
-   done < <(python3 - "${manifest_path}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-for node in manifest["nodes"]:
-    print(node["stdoutLog"])
-PY
-   )
+   timeout 10s env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" "${application_name}" 262144 >"${combined_log}" 2>&1 || true
 }
 
 count_unique_trace_containers()
@@ -411,7 +391,8 @@ evidence_ok=0
 for _ in $(seq 1 160)
 do
    collect_evidence
-   probe_ok_count="$(rg -c 'probe\.all_ok' "${combined_log}" 2>/dev/null || printf '0\n')"
+   # Count containers, not lines: a debug build logs probe.all_ok twice.
+   probe_ok_count="$(awk '/^container=/ { container = $1 } /probe\.all_ok/ { seen[container] = 1 } END { print length(seen) }' "${combined_log}" 2>/dev/null || printf '0\n')"
    tcp_promotion_count="$(count_unique_trace_containers 'probe\.resumption_delta resumption-tcp .*reason=tls-resumption-issue-promotion .*applySuccess=1 issueReady=1')"
    quic_promotion_count="$(count_unique_trace_containers 'probe\.resumption_delta resumption-quic .*reason=tls-resumption-issue-promotion .*applySuccess=1 issueReady=1')"
 

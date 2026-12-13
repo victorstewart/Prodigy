@@ -20453,6 +20453,95 @@ static void testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(TestSuite& 
   suite.expect(response.success == false, "mothership_register_routable_prefix_rejects_ambiguous_single_machine_owner");
 }
 
+static bool extractRoutableSubnetRegistrationResponse(String& buffer,
+                                                       RoutableSubnetRegistration& response);
+
+// The Brain's snapshot writer refuses a snapshot synchronously while an
+// earlier write holds its capacity, as it does right after a test cluster
+// boots. Nothing reached storage, so a routable prefix registration must wait
+// for capacity and persist the same generation, not report the registry
+// transition as failed.
+static void testRoutablePrefixRegistryRetriesWriterBackpressure(TestSuite& suite)
+{
+  class BackpressuredRegistryBrain final : public TestBrain {
+  public:
+    uint32_t backpressureResponses = 0;
+
+    void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
+    {
+      if (backpressureResponses > 0)
+      {
+        --backpressureResponses;
+        if (completion) completion(RuntimePersistenceResult::backpressured);
+        return;
+      }
+      TestBrain::persistLocalRuntimeStateWithResultAsync(std::move(completion));
+    }
+  };
+
+  ScopedFreshRing scopedRing = {};
+  ScopedSocketPair mothershipSockets = {};
+  BackpressuredRegistryBrain brain;
+  Mothership mothership;
+  NoopBrainIaaS iaas;
+  if (suite.require(mothershipSockets.create(suite, "routable_prefix_backpressure_creates_socket"),
+                    "routable_prefix_backpressure_requires_socket") == false)
+  {
+    return;
+  }
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  mothership.isFixedFile = true;
+  mothership.fslot = mothershipSockets.adoptLeftIntoFixedFileSlot();
+  if (suite.require(mothership.fslot >= 0, "routable_prefix_backpressure_adopts_socket") == false ||
+      suite.require(brain.activateMothershipConnection(&mothership), "routable_prefix_backpressure_activates_mothership") == false)
+  {
+    return;
+  }
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x3357);
+  machine.slug.assign("prefix-backpressure-host"_ctv);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  RoutableSubnetRegistration request = {};
+  request.subnet.name.assign("backpressured-prefix"_ctv);
+  request.subnet.subnet = IPPrefix("198.18.0.1", false, 32);
+  request.subnet.usage = ExternalSubnetUsage::wormholes;
+  request.subnet.ingressScope = RoutableIngressScope::singleMachine;
+  String serializedRequest = {};
+  BitseryEngine::serialize(serializedRequest, request);
+  String messageBuffer = {};
+  Message *message = buildMothershipMessage(messageBuffer, MothershipTopic::registerRoutableSubnet, serializedRequest);
+
+  const uint64_t generationBefore = brain.masterAuthorityRuntimeState.generation;
+  const uint32_t persistCallsBefore = brain.persistCalls;
+  brain.backpressureResponses = 2;
+  brain.mothershipHandler(&mothership, message);
+  suite.expect(mothership.wBuffer.empty() && brain.persistCalls == persistCallsBefore,
+               "routable_prefix_backpressure_defers_reply_until_writer_capacity");
+  suite.expect(brain.brainConfig.distributableExternalSubnets.size() == 1 &&
+                   brain.masterAuthorityRuntimeState.generation == generationBefore + 1,
+               "routable_prefix_backpressure_keeps_staged_registry_generation");
+
+  brain.retryDeferredPersistenceBackpressureContinuations();
+  suite.expect(mothership.wBuffer.empty() && brain.persistCalls == persistCallsBefore,
+               "routable_prefix_backpressure_waits_again_while_writer_is_full");
+
+  brain.retryDeferredPersistenceBackpressureContinuations();
+  RoutableSubnetRegistration response = {};
+  suite.expect(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) && response.success &&
+                   response.created && response.failure.empty(),
+               "routable_prefix_backpressure_reports_success_once_durable");
+  suite.expect(brain.persistCalls == persistCallsBefore + 1 &&
+                   brain.masterAuthorityRuntimeState.generation == generationBefore + 1 &&
+                   brain.lastPersistedBrainConfig.distributableExternalSubnets.size() == 1,
+               "routable_prefix_backpressure_persists_the_same_generation_once");
+  brain.activeMotherships.erase(&mothership);
+}
+
 static void testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -50534,6 +50623,19 @@ int main(void)
     std::printf("MACHINE_LOSS_REMEDIATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "routable-prefix-registry") == 0)
+  {
+    TestSuite suite = {};
+    TestNeuron registryTestSelf;
+    registryTestSelf.uuid = uint128_t(0x3360);
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &registryTestSelf;
+    testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
+    testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
+    thisNeuron = previousNeuron;
+    std::printf("ROUTABLE_PREFIX_REGISTRY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
   {
     TestSuite suite = {};
@@ -51841,6 +51943,7 @@ int main(void)
     NeuronBase *previousNeuron = thisNeuron;
     thisNeuron = &elasticTestSelf;
     testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
+    testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
     testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(suite);
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
