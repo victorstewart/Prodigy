@@ -16,7 +16,10 @@ struct ProdigyQualifyFinalLogs {
   };
 
   static constexpr uint32_t wireBytes = 4 + 16 + 8 + 3 * (16 + 16 + 4 + 8) + 1;
-  uint32_t version = 1;
+  // Preserve the Truth-only v1 wire contract. Older receivers reject Pulse.
+  static constexpr uint32_t truthVersion = 1, pulseVersion = 2;
+  uint32_t version = truthVersion;
+  bool pulse() const { return version == pulseVersion; }
   uint128_t clusterUUID = 0;
   uint64_t deploymentID = 0;
   Member members[3] = {};
@@ -25,7 +28,7 @@ struct ProdigyQualifyFinalLogs {
 
   bool validRequest() const
   {
-    if (version != 1 || !clusterUUID || !deploymentID || dispatched) return false;
+    if ((version != truthVersion && !pulse()) || !clusterUUID || !deploymentID || dispatched) return false;
     for (const auto& member : members)
     {
       if (!member.uuid || !member.machineUUID || !member.pid || member.pid > INT32_MAX || !member.birth) return false;

@@ -50492,8 +50492,8 @@ public:
     const auto active = deploymentsByApp.find(plan.config.applicationID);
     if (active == deploymentsByApp.end() || active->second != deployment ||
         plan.config.deploymentID() != id || !plan.isStateful || plan.config.type != ApplicationType::stateful ||
-        plan.config.applicationID != MeshRegistry::Truth::applicationID ||
-        plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
+        plan.config.applicationID != (request.pulse() ? MeshRegistry::Pulse::applicationID : MeshRegistry::Truth::applicationID) ||
+        plan.stateful.writerMode != (request.pulse() ? StatefulWriterMode::allMasters : StatefulWriterMode::localSingleWriter) ||
         plan.useHostNetworkNamespace || deployment->state != DeploymentState::running ||
         deployment->previous || deployment->next || deployment->operatorCancellationOwnsTransition ||
         deployment->statefulWorkerTopologyUpgradePending || !deployment->finalLogsResizeSettled() ||
@@ -50505,6 +50505,12 @@ public:
         deployment->containersByShardGroup[0].size() != 3 || !deployment->statefulShardGroupGrowthReady()) return false;
     for (const auto& change : statefulInPlaceUpdateRuntimeState)
       if (change.predecessorDeploymentID == id || change.successorDeploymentID == id) return false;
+
+    if (request.pulse())
+    {
+      DeploymentIdentityReport cohort = {};
+      if (!observeAllMastersDeploymentIdentityCohort(id, cohort)) return false;
+    }
 
     // Validate every member before queueing any stop. Only the owning Neuron
     // can compare the recorded launch and the live process birth.

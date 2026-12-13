@@ -26118,9 +26118,12 @@ LOCAL_RUNTIME
       field = static_cast<Field>(value);
       return true;
     };
-    if (argc != 5 || !argv[0][0] || std::string_view(argv[0]) == "local" ||
-        !decimal(argv[1], request.deploymentID) ||
-        ApplicationConfig::extractApplicationID(request.deploymentID) != MeshRegistry::Truth::applicationID) return false;
+    if (argc == 6 && std::string_view(argv[5]) == "pulse")
+      request.version = ProdigyQualifyFinalLogs::pulseVersion;
+    else if (argc != 5) return false;
+    if (!argv[0][0] || std::string_view(argv[0]) == "local" || !decimal(argv[1], request.deploymentID) ||
+        ApplicationConfig::extractApplicationID(request.deploymentID) !=
+            (request.pulse() ? MeshRegistry::Pulse::applicationID : MeshRegistry::Truth::applicationID)) return false;
     for (size_t i = 0; i < std::size(request.members); ++i)
     {
       auto& member = request.members[i];
@@ -26151,7 +26154,8 @@ LOCAL_RUNTIME
 
     DeploymentIdentityReport report = {};
     if (!readDeploymentIdentity(cluster, request.deploymentID, report, failure, true, false, false, true) ||
-        report.applicationID != MeshRegistry::Truth::applicationID || !report.isStateful ||
+        report.applicationID != ApplicationConfig::extractApplicationID(request.deploymentID) || !report.isStateful ||
+        (request.pulse() && !report.statefulCohortReady) ||
         report.nShardGroups != 1 || report.nTarget != 3 || report.nDeployed != 3 || report.nHealthy != 3 ||
         report.statefulRuntimeCohort.size() != std::size(request.members)) return false;
     for (const auto& wanted : request.members)
@@ -26160,8 +26164,10 @@ LOCAL_RUNTIME
                         [&](const auto& m) { return m.uuid == wanted.machineUUID; }) != 1 ||
           std::none_of(report.statefulRuntimeCohort.begin(), report.statefulRuntimeCohort.end(), [&](const auto& m) {
             return m.clusterUUID == request.clusterUUID && m.containerUUID == wanted.uuid &&
-                m.machineUUID == wanted.machineUUID && m.shardGroup == 0 && !m.allMasters &&
-                m.storeKind == DeploymentIdentityStoreKind::truth;
+                m.machineUUID == wanted.machineUUID && m.shardGroup == 0 &&
+                (request.pulse() ? m.allMasters && m.clientServing && m.replicaUUID == wanted.uuid &&
+                                       m.storeKind == DeploymentIdentityStoreKind::graph
+                                 : !m.allMasters && m.storeKind == DeploymentIdentityStoreKind::truth);
           })) return false;
     }
 
@@ -26179,7 +26185,9 @@ LOCAL_RUNTIME
       std::fputs("qualifyFinalLogs dispatch unconfirmed\n", stderr);
       exit(EXIT_FAILURE);
     }
-    if (std::fputs("QUALIFY_FINAL_LOGS dispatched=1 members=3\n", stdout) == EOF || std::fflush(stdout)) exit(EXIT_FAILURE);
+    const char *result = argc == 6 ? "QUALIFY_FINAL_LOGS dispatched=1 members=3 mode=pulse\n"
+                                   : "QUALIFY_FINAL_LOGS dispatched=1 members=3\n";
+    if (std::fputs(result, stdout) == EOF || std::fflush(stdout)) exit(EXIT_FAILURE);
   }
 
 #endif
@@ -33828,6 +33836,7 @@ int main(int argc, char *argv[])
     message.append("\tfor stored cluster targets, it also refreshes the cached authoritative topology and refresh metadata in the local cluster registry\n");
 #if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
     message.append("qualifyFinalLogs [test cluster] [Truth deploymentID] [uuid:machineUUID:pid:birth] x3 (positive decimal, dispatch only)\n");
+    message.append("qualifyFinalLogs [test cluster] [Pulse deploymentID] [uuid:machineUUID:pid:birth] x3 pulse (positive decimal, dispatch only)\n");
 #endif
     message.append("containerLogs [target: local|clusterName|clusterUUID] [application name] [maximum bytes]\n");
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");

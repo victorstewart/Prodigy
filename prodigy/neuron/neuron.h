@@ -9252,7 +9252,11 @@ public:
       auto *container = live->second;
       if (!ContainerManager::containerInPlaceUpdateRunningMember(container, nullptr) ||
           container->plan.uuid != member.uuid || container->plan.config.deploymentID() != request.deploymentID ||
-          container->plan.config.applicationID != MeshRegistry::Truth::applicationID ||
+          container->plan.config.applicationID != (request.pulse() ? MeshRegistry::Pulse::applicationID : MeshRegistry::Truth::applicationID) ||
+          (request.pulse() &&
+           (container->plan.statefulTopology.servingMode != StatefulTopologyServingMode::serve ||
+            container->plan.statefulMeshRoles.client != MeshServices::constrainPrefixToGroup(MeshRegistry::Pulse::clients, 0) ||
+            !container->plan.advertisements.contains(container->plan.statefulMeshRoles.client))) ||
           !container->plan.isStateful || container->plan.config.type != ApplicationType::stateful ||
           container->plan.nShardGroups != 1 || container->plan.shardGroup ||
           container->plan.lifetime != ApplicationLifetime::base || container->plan.useHostNetworkNamespace ||
