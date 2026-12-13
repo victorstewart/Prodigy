@@ -35975,14 +35975,12 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
   thisBrain = previousBrain;
 }
 
-// Item 5: when the provider cannot supply the machine an autoscale step asked
-// for, the Brain resumes the waiting ticket with a failure. The scheduler
-// unwinds, the deployment reports the short placement, and the next tick
-// asks again instead of staying parked behind a ticket that never resolves.
+// Fresh supply releases the scheduler ticket before the managed purchase
+// finishes. A failed purchase stays charged until an operator resolves it.
 static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
 {
   ScopedRing ring = {};
-  TestBrain brain = {};
+  ResumableAddMachinesBrain brain = {};
   AutoProvisionBrainIaaS iaas = {};
   iaas.suspendSpinWithFailure = true;
   brain.iaas = &iaas;
@@ -35992,13 +35990,32 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
   BrainBase *previousBrain = thisBrain;
   thisBrain = &brain;
 
-  MachineConfig machineConfig = {};
-  machineConfig.slug.assign("stateless-failover-spot"_ctv);
-  machineConfig.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-  machineConfig.nLogicalCores = 4;
-  machineConfig.nMemoryMB = 8192;
-  machineConfig.nStorageMB = 8192;
-  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
+  TestNeuron self = {};
+  self.uuid = 0x62202000;
+  auto *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+  brain.nBrains = 1;
+  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
+  brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
+  auto& seed = brain.authoritativeTopology.machines.emplace_back();
+  seed.uuid = self.uuid;
+  seed.isBrain = true;
+  seed.source = ClusterMachineSource::adopted;
+  brain.authoritativeTopology.version = 1;
+  auto& state = brain.masterAuthorityRuntimeState;
+  auto& schema = state.machineSchemas.emplace_back();
+  schema.schema = "stateless-failover-spot"_ctv;
+  schema.providerMachineType = "test-vm"_ctv;
+  schema.kind = MachineConfig::MachineKind::vm;
+  schema.lifetime = MachineLifetime::spot;
+  schema.region = "us-east-1"_ctv;
+  schema.cpu.architecture = brain.brainConfig.architecture;
+  schema.deployable = {4, 8192, 64, 4096};
+  schema.budget = 1;
+  brain.upsertManagedMachineSchemaConfig(schema);
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = state.generation;
 
   Rack rack = {};
   rack.uuid = 62'202;
@@ -36084,36 +36101,60 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
     ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, sampleMs);
   };
 
-  // Nothing fits and no machine is coming up: the Brain asks the provider,
-  // whose launch is in flight.
+  const auto originalID = state.nextPendingAddMachinesOperationID;
+  auto reserved = [&] {
+    uint64_t used = 0, brains = 0;
+    const auto *intent = brain.findPendingAddMachinesProvisioningIntent(originalID);
+    return iaas.spinCalls == 1 && iaas.destroyCalls == 0 && iaas.spinCounts.size() == 1 &&
+        iaas.spinCounts.front() == 1 && iaas.provisioningOperationIDs.size() == 1 &&
+        iaas.provisioningOperationIDs.front() == originalID && iaas.provisioningInstructionIndices.size() == 1 &&
+        iaas.provisioningInstructionIndices.front() == 0 && state.pendingAutonomousProvisioningOperations.empty() &&
+        state.pendingAddMachinesOperations.size() == 1 && state.pendingAddMachinesOperations.front().operationID == originalID &&
+        state.pendingAddMachinesProvisioningIntents.size() == 1 && intent && intent->nextInstructionIndex == 0 &&
+        intent->instructions.size() == 1 && intent->instructions.front().count == 1 &&
+        intent->instructions.front().lifetime == MachineLifetime::spot && state.machineSchemas.size() == 1 &&
+        state.machineSchemas.front().budget == 1 &&
+        brain.managedMachineSchemaUsage(brain.authoritativeTopology, state.machineSchemas.front(), used, brains) &&
+        used == 1 && !brains && brain.isActiveMaster() && brain.recoveryAuthoritySnapshotDurable();
+  };
+  auto shortfall = [&](uint32_t target, uint32_t attempts) {
+    return deployment.nTargetSurge == target && deployment.statelessAutoscalePlacementShortfalls == attempts &&
+        !deployment.statelessAutoscaleSpinOutstanding && deployment.nSuspended == 0 &&
+        deployment.toSchedule.empty() && deployment.containers.size() == 1 && deployment.containers.contains(base) &&
+        deployment.nHealthyBase == 1 && deployment.nDeployedSurge == 0;
+  };
+
   highLoadTick(firstTickMs);
-  suite.expect(deployment.nTargetSurge == 1 && iaas.spinCalls == 1 && iaas.suspendedSpinStack != nullptr &&
-                   deployment.statelessAutoscaleSpinOutstanding && deployment.nSuspended > 0,
-               "stateless_provider_failure_upscale_waits_on_provider");
+  suite.expect(shortfall(1, 1) && reserved() && iaas.suspendedSpinStack != nullptr &&
+                   brain.activeAddMachinesOperations.contains(originalID),
+               "stateless_provider_failure_releases_ticket_while_funded_purchase_waits");
 
-  // The provider fails. The ticket resumes with no machine and the spin ends.
   iaas.finishSuspendedSpinFailure();
-  suite.expect(deployment.statelessAutoscaleSpinOutstanding == false && deployment.nSuspended == 0 &&
-                   deployment.statelessAutoscalePlacementShortfalls == 1 && deployment.containers.size() == 1 &&
-                   deployment.toSchedule.empty() &&
-                   brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty(),
-               "stateless_provider_failure_resumes_ticket_and_reports_shortfall");
+  const auto failed = brain.lastPersistedMasterAuthorityState;
+  auto held = [&] {
+    return reserved() && iaas.suspendedSpinStack == nullptr && brain.activeAddMachinesOperations.empty() &&
+        brain.pendingProvisioningAcknowledgements.empty() &&
+        state.nextPendingAddMachinesOperationID == originalID + 1 &&
+        state.pendingAddMachinesOperations == failed.pendingAddMachinesOperations &&
+        state.pendingAddMachinesProvisioningIntents == failed.pendingAddMachinesProvisioningIntents &&
+        state.pendingAddMachinesOperations.front().resumeAttempts == 1 &&
+        state.pendingAddMachinesOperations.front().lastFailure.equals("injected suspended provider failure"_ctv);
+  };
+  suite.expect(shortfall(1, 1) && held(),
+               "stateless_provider_failure_retains_failed_purchase_and_reports_shortfall");
 
-  // A scheduler tick retries placement for the existing target during
-  // the rule's wait. The provider returns no machines and the ticket ends.
+  // Placement retries before the evaluation boundary, without another purchase.
   iaas.suspendSpinWithFailure = false;
   highLoadTick(retryTickMs - 1);
-  suite.expect(iaas.spinCalls == 2 && deployment.statelessAutoscalePlacementShortfalls == 2 &&
-                   deployment.nTargetSurge == 1 && deployment.nSuspended == 0 &&
-                   !deployment.statelessAutoscaleSpinOutstanding,
-               "stateless_provider_failure_next_tick_retries_existing_target");
+  suite.expect(shortfall(1, 2) && held(),
+               "stateless_provider_failure_next_tick_retries_only_placement");
 
-  // At the evaluation boundary, fresh load can increase the target again.
+  // Promotion cannot reissue the instruction, even once fresh load raises the target.
+  ++brain.masterAuthorityEpoch;
+  brain.resumePendingAddMachinesOperations();
   highLoadTick(retryTickMs);
-  suite.expect(iaas.spinCalls == 3 && deployment.statelessAutoscalePlacementShortfalls == 3 &&
-                   deployment.nTargetSurge == 2 && deployment.nSuspended == 0 &&
-                   !deployment.statelessAutoscaleSpinOutstanding && deployment.containers.size() == 1,
-               "stateless_provider_failure_eligible_tick_can_scale_again");
+  suite.expect(shortfall(2, 3) && held(),
+               "stateless_provider_failure_promoted_master_keeps_hold_as_target_grows");
 
   Vector<ContainerView *> remaining = {};
   for (ContainerView *container : deployment.containers) remaining.push_back(container);
@@ -36138,6 +36179,7 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
   brain.machines.erase(&durable);
   rack.machines.erase(&durable);
   brain.racks.erase(rack.uuid);
+  thisNeuron = previousNeuron;
   thisBrain = previousBrain;
 }
 
