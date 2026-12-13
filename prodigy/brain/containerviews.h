@@ -715,7 +715,10 @@ public:
       for (MeshNode *advertiserNode : advertisers)
       {
         ContainerView *advertiser = static_cast<ContainerView *>(advertiserNode);
-        if (advertiser == nullptr || !advertiser->readyForPairingNotifications())
+        // A gate raised after the edge was recorded (a demoted or undurable
+        // single holder, a held shard successor) withdraws it; never resend.
+        if (advertiser == nullptr || !advertiser->readyForPairingNotifications() ||
+            advertiser->advertisementGated(service) || advertiser->advertisementGatedTo(this))
         {
           continue;
         }

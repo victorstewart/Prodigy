@@ -13928,6 +13928,30 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
                "container_runtime_ready_connected_donor_records_successful_initial_hold");
   donorControl.wBuffer.clear();
 
+  // The donor becomes a single holder that does not hold the clients number
+  // after the edge was recorded: a subscriber of another application is gated
+  // from it, so its readiness must not resend the advertisement.
+  const uint16_t subscriberApplicationID = subscriber.applicationID;
+  const ApplicationType originalType = deployment.plan.config.type;
+  donor.isStateful = true;
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  deployment.plan.stateful.clientPrefix =
+      MeshServices::generateStatefulService(deployment.plan.config.applicationID, MeshStatefulRole::clients);
+  subscriber.applicationID = uint16_t(subscriberApplicationID + 1);
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  deployment.containerIsRuntimeReady(&subscriber);
+  suite.expect(donor.advertisementGatedTo(&subscriber) && donorControl.wBuffer.size() == 0 &&
+                   donor.findHeldPairing(donor.heldAdvertisementPairings, address, missedService) == nullptr,
+               "container_runtime_ready_never_retries_a_gated_donor_advertisement");
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  subscriber.applicationID = subscriberApplicationID;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.clientPrefix = 0;
+  deployment.plan.config.type = originalType;
+  donor.isStateful = false;
+  subscriber.runtimeReady = false;
+
   deployment.containerIsRuntimeReady(&subscriber);
 
   String payload, expected;
