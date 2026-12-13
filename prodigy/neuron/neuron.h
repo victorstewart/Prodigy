@@ -6931,8 +6931,6 @@ public:
             Message::extractArg<ArgumentNature::fixed>(args, metricKey);
             Message::extractArg<ArgumentNature::fixed>(args, metricValue);
 
-            if (metricKey == prodigyStatefulShardHandoffCapabilityKey)
-              container->recordShardHandoffSupport(metricValue);
             if (!brain) continue;
             Message::append(brain->wBuffer, metricKey);
             Message::append(brain->wBuffer, metricValue);
@@ -6951,25 +6949,6 @@ public:
         {
           String encoded; Message::extractToStringView(args, encoded);
           (void)relayStatefulStoreReseed(container, encoded, args == terminal);
-          break;
-        }
-      case ContainerTopic::statefulShardHandoff:
-        {
-          String encoded;
-          Message::extractToStringView(args, encoded);
-          StatefulShardHandoffFrame reply;
-          if (args != terminal || !brain || !streamIsActive(brain) || !statefulStoreProofControlCurrent(brain, true) ||
-              container->pendingDestroy || !container->shardHandoffOptedIn() ||
-              !BitseryEngine::deserializeSafe(encoded, reply) || reply.participant != container->plan.uuid) break;
-          auto& commands = container->shardCommands;
-          const auto pending = std::find_if(commands.begin(), commands.end(), [&](const auto& command) {
-            return command.brainGeneration == brain->ioGeneration &&
-                   prodigyStatefulShardHandoffConfirms(command.frame, reply);
-          });
-          if (pending == commands.end()) break;
-          commands.erase(pending);
-          Message::construct(brain->wBuffer, NeuronTopic::statefulShardHandoff, reply.participant, encoded);
-          Ring::queueSend(brain);
           break;
         }
       case ContainerTopic::statefulStoreSourceCut:
@@ -9382,37 +9361,23 @@ public:
           if (streamIsActive(live->second)) Ring::queueSend(live->second);
           break;
         }
-      case NeuronTopic::statefulShardHandoff:
+      case NeuronTopic::statefulShardGroups:
         {
           uint128_t uuid = 0;
           String encoded;
           Message::extractArg<ArgumentNature::fixed>(args, uuid);
           Message::extractToStringView(args, encoded);
           const auto live = containers.find(uuid);
-          StatefulShardHandoffFrame request;
-          if (args != terminal || !brain || !statefulStoreProofControlCurrent(brain, true) ||
-              live == containers.end() || !live->second || !BitseryEngine::deserializeSafe(encoded, request) ||
-              request.participant != uuid || request.confirmed || !request.challenge ||
-              !prodigyStatefulShardHandoffFrameValid(request)) break;
+          StatefulShardGroups frame;
+          if (args != terminal || live == containers.end() || !live->second ||
+              !BitseryEngine::deserializeSafe(encoded, frame) || !prodigyStatefulShardGroupsValid(frame)) break;
           auto *local = live->second;
-          if (local->pendingDestroy || !streamIsActive(local) || !local->shardHandoffOptedIn() ||
-              (request.replacesMember() && local->shardHandoffVersion != prodigyStatefulShardHandoffVersion) ||
-              !local->plan.runtimeReady || hasPendingStartupPairings(uuid)) break;
-          if (request.sourceMember)
-          {
-            const auto group = request.sourceMember == uuid ? request.sourceGroup : request.recipientGroup;
-            if (request.deploymentID != local->plan.config.deploymentID() || group != local->plan.shardGroup) break;
-          }
-          auto& commands = local->shardCommands;
-          std::erase_if(commands, [&](const auto& command) {
-            const auto& f = command.frame;
-            return command.brainGeneration != brain->ioGeneration ||
-                (f.deploymentID == request.deploymentID && (f.generation != request.generation ||
-                 f.phase != request.phase || (f.sourceMember == request.sourceMember && f.recipientMember == request.recipientMember)));
-          });
-          if (commands.size() >= maxStatefulHorizontalInstances) break;
-          commands.push_back(Container::ShardCommand{brain->ioGeneration, request});
-          Message::construct(local->wBuffer, ContainerTopic::statefulShardHandoff, encoded);
+          if (!local->plan.isStateful || frame.deploymentID != local->plan.config.deploymentID() ||
+              frame.shardGroup != local->plan.shardGroup || frame.groups < local->plan.nShardGroups) break;
+          // A restart of this member boots with the current count.
+          local->plan.nShardGroups = frame.groups;
+          if (local->pendingDestroy || !streamIsActive(local)) break;
+          Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, encoded);
           Ring::queueSend(local);
           break;
         }

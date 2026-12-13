@@ -420,7 +420,8 @@ int main(void)
       suite.expect(rejects(seeding), "stateful_seeding_always_is_rejected");
     }
 
-    // Horizontal limits and vertical floors remain unsupported.
+    // Scalers carry no plan bounds: the vertical ceiling is the largest
+    // authorized machine shape.
     const std::string hot = nametagFixtureWithArchitecture("hot.deployment.plan.v1.json");
     for (const char *bound : {"minValue", "maxValue"})
     {
@@ -434,20 +435,15 @@ int main(void)
       replaceOnce(vertical, "\"increment\": 256", std::string("\"increment\": 256, ") + fields);
       return vertical;
     };
-    for (const char *fields : {"\"minValue\": 4096", "\"maxValue\": 767", "\"maxValue\": 1024, \"maxValue\": 1024"})
-      suite.expect(rejects(verticalWith(fields)), "vertical_rejects_floor_or_undersized_or_duplicate_ceiling");
-    DeploymentPlan capped = {};
-    String capFailure = {};
-    suite.expect(mothership.unitTestPrepareDeploymentPlan("local", verticalWith("\"maxValue\": 4096").c_str(), capped, capFailure) &&
-                     capped.verticalScalers.size() == 1 && capped.verticalScalers[0].maxValue == 4096 &&
-                     prodigyValidateDeploymentPlanAdmission(capped, capFailure),
-                 "stateful_vertical_maximum_passes_mothership_and_brain_admission");
+    for (const char *fields : {"\"minValue\": 4096", "\"maxValue\": 4096", "\"maxValue\": 767"})
+      suite.expect(rejects(verticalWith(fields)), "vertical_scaler_bound_is_rejected");
     DeploymentPlan unboundedHot = {}, unboundedTruth = {};
     String unboundedFailure = {};
     suite.expect(mothership.unitTestPrepareDeploymentPlan("local", hot.c_str(), unboundedHot, unboundedFailure) &&
                      unboundedHot.horizontalScalers.size() == 1 &&
                      mothership.unitTestPrepareDeploymentPlan("local", truth.c_str(), unboundedTruth, unboundedFailure) &&
-                     unboundedTruth.verticalScalers.size() == 1 && unboundedTruth.verticalScalers[0].maxValue == 0,
+                     unboundedTruth.verticalScalers.size() == 1 &&
+                     prodigyValidateDeploymentPlanAdmission(unboundedTruth, unboundedFailure),
                  "unbounded_scalers_are_accepted");
 
     // Stateful plans accept empty or populated scaler lists in either family.

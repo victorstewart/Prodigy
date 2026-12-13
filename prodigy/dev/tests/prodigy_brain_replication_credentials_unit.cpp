@@ -36289,16 +36289,18 @@ public:
   }
 };
 
-static HorizontalScaler statefulCpuGrowthScaler(void)
+static VerticalScaler statefulCpuGrowthScaler(void)
 {
-  // Hot's and Cold's checked-in shard-group growth scaler.
-  HorizontalScaler grow = {};
+  // A sharded store on shared CPUs grows memory under CPU pressure; once
+  // memory fills the largest machine, the same rule adds a shard group.
+  VerticalScaler grow = {};
   grow.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
   grow.percentile = 95.0;
   grow.lookbackSeconds = 60;
   grow.threshold = 80.0;
   grow.direction = Scaler::Direction::upscale;
-  grow.lifetime = ApplicationLifetime::base;
+  grow.resource = ScalingDimension::memory;
+  grow.increment = 256;
   return grow;
 }
 
@@ -36395,13 +36397,13 @@ static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& 
                "stateful_vertical_memory_resize_grows_every_member_in_place");
 }
 
-// Hot's shape: a sharded store with a CPU horizontal scaler. Sampled CPU load
-// must add a whole shard group. The member runs its work in an isolated child,
-// which only the slice accounts for.
-static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(TestSuite& suite)
+// A sharded store whose CPU-driven memory rule has reached the largest
+// machine. Sampled CPU load must add a whole shard group. The member runs its
+// work in an isolated child, which only the slice accounts for.
+static void testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(TestSuite& suite)
 {
   StatefulAutoscaleMetricsFixture fixture(62'103, false);
-  fixture.deployment.plan.horizontalScalers.push_back(statefulCpuGrowthScaler());
+  fixture.deployment.plan.verticalScalers.push_back(statefulCpuGrowthScaler());
   fixture.deployment.plan.config.isolatedChildMemoryMB = 32;
   fixture.deployment.plan.config.isolatedChildCgroups = 1;
 
@@ -36417,21 +36419,23 @@ static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(Test
     machine.runtimeReady = true;
     machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
     seedPlacementInventory(machine, 2048, 2048);
+    machine.ownedMemoryMB = fixture.deployment.plan.config.totalMemoryMB();
   }
 
   ContainerSliceCgroupForTest cgroup(1);
-  suite.expect(cgroup.valid(), "stateful_horizontal_cpu_growth_creates_slice_layout");
+  suite.expect(cgroup.valid(), "stateful_cpu_growth_at_ceiling_creates_slice_layout");
   if (cgroup.valid() == false) return;
   fixture.adoptSampledMember(cgroup.leafFD);
 
   // The isolated child burns 4.5 s of the 5 s cadence; the leaf's own process idles.
   const uint32_t delivered = fixture.sampleTwoTicks(cgroup, 4'500'000, 0, 40ULL * 1024 * 1024, 4ULL * 1024 * 1024);
-  suite.expect(delivered == 1, "stateful_horizontal_cpu_growth_neuron_sends_cpu_sample");
+  // The memory rule also samples memory, so the priming tick sends a frame.
+  suite.expect(delivered == 2, "stateful_cpu_growth_at_ceiling_neuron_sends_a_frame_per_tick");
   fixture.dispatchAutoscale();
 
   suite.expect(fixture.deployment.nShardGroups == 2 && fixture.deployment.nTargetBase == 6 &&
                    fixture.deployment.deployingNewShardGroup,
-               "stateful_horizontal_cpu_growth_adds_a_shard_group");
+               "stateful_cpu_growth_at_ceiling_adds_a_shard_group");
 }
 
 static uint32_t countQueuedNeuronFrames(NeuronView& neuron, NeuronTopic topic)
@@ -50357,7 +50361,7 @@ int main(void)
     testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
-    testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
+    testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
     testStatelessAutoscaleProviderFailureResumesTicket(suite);
     std::printf("NEURON_RUNTIME_METRICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -50431,14 +50435,6 @@ int main(void)
     testNametagPlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "confirmed-shard-controller") == 0)
-  {
-    TestSuite suite;
-    testConfirmedShardController(suite);
-    testConfirmedShardController(suite, true);
-    std::fprintf(stderr, "confirmed_shard_controller passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
   {
     TestSuite suite;
@@ -50449,8 +50445,6 @@ int main(void)
     testRestoredRuntimeRequiresFreshInventory(suite);
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
-    testConfirmedShardController(suite);
-    testConfirmedShardController(suite, true);
     testStatefulServingResourceAdjustment(suite);
     // Nametag's stores take the same generic vertical path as any other.
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
@@ -51730,7 +51724,7 @@ int main(void)
   testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAuthority(suite);
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
-  testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
+  testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
   testStatelessAutoscaleProviderFailureResumesTicket(suite);
   testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(suite);

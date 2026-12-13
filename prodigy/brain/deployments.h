@@ -7,6 +7,7 @@
 #include <prodigy/container.services.h>
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/retained.container.recovery.h>
+#include <prodigy/stateful.shard.groups.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <algorithm>
 #include <cstdio>
@@ -4330,8 +4331,6 @@ private:
           return;
         }
         nShardGroups = std::max(nShardGroups, authoritativeGroups);
-        if (requiresShardHandoff() && thisBrain->shardHandoffPending(plan.config.deploymentID()))
-          deployingNewShardGroup = true;
       }
       const uint32_t previousGroups = previous ? std::max(previous->nShardGroups, previous->recoveredStatefulShardGroupCount()) : 0;
       if (!recoveredShardCardinalityValid(std::max(nShardGroups, previousGroups))) {
@@ -4972,7 +4971,6 @@ public:
     if (!thisBrain || !thisBrain->statefulServingRecoveryReady() ||
         thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
         thisBrain->memberRelocation(plan.config.deploymentID()) ||
-        thisBrain->shardHandoffPending(plan.config.deploymentID()) ||
         !completePlacementInventory()) return TopologyFit::pending;
 
     Vector<PlacementHost> hosts;
@@ -5714,21 +5712,10 @@ public:
 
   void recoverScalerEvaluationTime(int64_t observedAtMs)
   {
-    // The old leader's evaluation clocks are not durable. Require fresh
-    // samples after takeover for vertical and combined growth decisions.
+    // The old leader's evaluation clocks are not durable. Every plan needs
+    // fresh samples after takeover before any growth decision.
     verticalLastEffectiveResizeMs = observedAtMs;
-    if (plan.isStateful && !plan.verticalScalers.empty() && !plan.horizontalScalers.empty())
-      lastShardGrowthObservationMs = observedAtMs;
-    // The prior leader's time and evaluation history cannot authorize
-    // a deferred resize ahead of an independent storage reading.
-    deferredTopologyNeedsFreshPressure = statefulDeferredScaleIntentPending() && prioritizesStorage(
-        std::any_of(plan.horizontalScalers.begin(), plan.horizontalScalers.end(), [](const HorizontalScaler& scaler) {
-          return storageUpscale(scaler, BrainBase::metricKeyFromName(scaler.name));
-        }),
-        std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), [](const VerticalScaler& scaler) {
-          return verticalStorageRule(scaler, BrainBase::metricKeyFromName(scaler.name));
-        }));
-    heldStorageRules.clear();
+    lastShardGrowthObservationMs = observedAtMs;
     statefulShardGrowthHeldSinceMs = 0;
     lastHorizontalScalerEvaluationsMs.clear();
     lastVerticalScalerEvaluationsMs.clear();
@@ -6125,7 +6112,6 @@ public:
     deferredStatefulTargetMemoryMB = 0;
     deferredStatefulTargetStorageMB = 0;
     statefulDeferredScaleIntentUpdatedAtMs = 0;
-    deferredTopologyNeedsFreshPressure = false;
     persistDeferredStatefulScaleIntent();
   }
 
@@ -6219,28 +6205,53 @@ public:
     return known ? largest : 0;
   }
 
-  // A limit belongs to the resource, including when the rule declaring it
-  // is cooling and a different rule supplies this tick's increment.
-  uint32_t statefulVerticalMaximum(ScalingDimension resource) const
+  // A stateful member grows until it occupies the largest machine shape it
+  // may use: the approved cloud catalogue, or the largest machine the fleet
+  // already offers (the only ceiling off-cloud and in test clusters). Budget
+  // is never the ceiling; a shape the budget blocks is requested instead.
+  uint32_t statefulVerticalCeiling(ScalingDimension resource) const
   {
-    // Plan validation requires all explicit limits on a resource to agree.
-    const auto approved = approvedCloudVerticalMaximum(resource);
-    for (const VerticalScaler& scaler : plan.verticalScalers)
-      if (scaler.resource == resource && scaler.maxValue)
-        return approved ? std::min(approved, scaler.maxValue) : scaler.maxValue;
-    return approved;
+    const auto& live = plan.config;
+    if (!plan.isStateful || !thisBrain || (resource == ScalingDimension::cpu && applicationUsesSharedCPUs(live))) return 0;
+    uint32_t largest = approvedCloudVerticalMaximum(resource);
+    for (const Machine *machine : thisBrain->machines)
+    {
+      if (!machine || machine->lifetime == MachineLifetime::spot) continue;
+      auto offered = [](uint32_t owned, uint32_t total) { return owned ? owned : total; };
+      uint64_t size = 0;
+      uint64_t overhead = 0;
+      switch (resource)
+      {
+        case ScalingDimension::cpu: size = offered(machine->ownedLogicalCores, machine->totalLogicalCores); break;
+        case ScalingDimension::memory:
+          size = offered(machine->ownedMemoryMB, machine->totalMemoryMB);
+          overhead = live.totalMemoryMB() - live.memoryMB;
+          break;
+        case ScalingDimension::storage:
+          if (machine->storageCapacity.dataMB > 0) size = uint64_t(machine->storageCapacity.dataMB);
+          else
+          {
+            size = offered(machine->ownedStorageMB, machine->totalStorageMB);
+            overhead = live.totalStorageMB() - live.storageMB;
+          }
+          break;
+        default: break;
+      }
+      if (size > overhead) largest = std::max(largest, uint32_t(std::min<uint64_t>(UINT32_MAX, size - overhead)));
+    }
+    return largest;
   }
 
-  bool statefulVerticalAtMaximum(ScalingDimension resource) const
+  bool statefulVerticalAtCeiling(ScalingDimension resource) const
   {
-    const auto maximum = statefulVerticalMaximum(resource);
-    if (!maximum) return false;
+    const auto ceiling = statefulVerticalCeiling(resource);
+    if (!ceiling) return false;
     const auto& live = plan.config;
     switch (resource)
     {
-      case ScalingDimension::cpu: return live.nLogicalCores >= maximum;
-      case ScalingDimension::memory: return live.memoryMB >= maximum;
-      case ScalingDimension::storage: return live.storageMB >= maximum;
+      case ScalingDimension::cpu: return live.nLogicalCores >= ceiling;
+      case ScalingDimension::memory: return live.memoryMB >= ceiling;
+      case ScalingDimension::storage: return live.storageMB >= ceiling;
       default: return false;
     }
   }
@@ -6249,7 +6260,7 @@ public:
                                   uint32_t growth, uint32_t deferred) const
   {
     if (!growth && deferred <= current) return current;
-    const uint32_t maximum = statefulVerticalMaximum(resource);
+    const uint32_t maximum = statefulVerticalCeiling(resource);
     const uint32_t ceiling = maximum ? maximum : UINT32_MAX;
     // A pending request is an absolute target, not another increment.
     const uint64_t requested = std::max<uint64_t>(uint64_t(current) + growth, deferred);
@@ -6296,7 +6307,6 @@ public:
       return false;
     }
     if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled()) return false;
-    if (deferredTopologyNeedsFreshPressure || !heldStorageRules.empty()) return false;
     auto target = live;
     target.nLogicalCores = cores;
     target.memoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, 0, deferredStatefulTargetMemoryMB);
@@ -6369,15 +6379,6 @@ public:
   {
     if (shortfall) *shortfall = false;
     if (deployingNewShardGroup) return false;
-    bool ignored = false;
-    if (requiresShardHandoff())
-    {
-      if (!thisBrain || !thisBrain->canBeginShardHandoff(this) ||
-          !canFundNextStatefulShardGroup(shortfall ? *shortfall : ignored) ||
-          !thisBrain->beginShardHandoff(this)) return false;
-      deployingNewShardGroup = true;
-      return true;
-    }
     return spinNextStatefulShardGroup(shortfall);
   }
 
@@ -6416,6 +6417,21 @@ public:
     return true;
   }
 
+  // Tell one member the deployment's current group count. Prodigy plans no
+  // slot ranges; what the count means for ownership belongs to the database.
+  void sendStatefulShardGroups(ContainerView *member, uint32_t groups)
+  {
+    if (member == nullptr || !plan.isStateful || plan.stateful.neverShard || groups == 0 ||
+        member->deploymentID != plan.config.deploymentID() || member->shardGroup >= groups) return;
+    StatefulShardGroups frame;
+    frame.deploymentID = plan.config.deploymentID();
+    frame.shardGroup = member->shardGroup;
+    frame.groups = groups;
+    String encoded;
+    if (!prodigyStatefulShardGroupsValid(frame) || !BitseryEngine::serialize(encoded, frame)) return;
+    member->proxySend(NeuronTopic::statefulShardGroups, member->uuid, encoded);
+  }
+
   bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
   {
     ShardPlacements selected = {};
@@ -6426,11 +6442,17 @@ public:
     for (Machine *machine : selected) placements.push_back({machine, nShardGroups});
     if (!stageStatefulPlacements(placements, statefulConstructionConfigForShardGroup(nShardGroups), 0)) return false;
 
-    // A preparing handoff has no reservation. Only the staged cohort funds the group.
+    // The staged cohort funds the group; a pending shard request is spent.
     clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::shard);
     deployingNewShardGroup = true;
     statefulShardGrowthHeldSinceMs = 0;
     nShardGroups += 1;
+    // Existing members learn the new count before the new group pairs with them.
+    for (ContainerView *member : containers)
+    {
+      if (member && member->shardGroup + 1 < nShardGroups && member->state != ContainerState::destroying &&
+          member->state != ContainerState::destroyed) sendStatefulShardGroups(member, nShardGroups);
+    }
     recomputeStatefulBaseTargetFromShardGroups();
     autoscaleTrace("autoscale shardGrowthAdmitted deploymentID=%llu shardGroups=%u base=%u\n",
                    (unsigned long long)plan.config.deploymentID(),
@@ -7243,31 +7265,6 @@ private:
   uint64_t verticalResizeUnobservedResources = 0;
   int64_t verticalLastEffectiveResizeMs = 0;
   int64_t lastShardGrowthObservationMs = 0;
-  // A displaced target remains a resource floor, not permission to
-  // dispatch from a lifecycle callback using pre-growth measurements.
-  bool deferredTopologyNeedsFreshPressure = false;
-
-  static bool storageUpscale(const HorizontalScaler& scaler, uint64_t key)
-  {
-    return scaler.direction == Scaler::Direction::upscale && scaler.lifetime == ApplicationLifetime::base &&
-           key == ProdigyMetrics::runtimeContainerStorageUtilPctKey();
-  }
-
-  static bool verticalStorageRule(const VerticalScaler& scaler, uint64_t metric)
-  {
-    return scaler.direction == Scaler::Direction::upscale &&
-           (scaler.resource == ScalingDimension::storage || metric == ProdigyMetrics::runtimeContainerStorageUtilPctKey());
-  }
-
-  bool prioritizesStorage(bool hasStorageUpscale, bool sharesStorageSignal) const
-  {
-    return plan.isStateful && !plan.verticalScalers.empty() && hasStorageUpscale && !sharesStorageSignal &&
-           !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
-  }
-
-  // Like evaluation clocks, these indices belong only to the current plan.
-  // Preserve the reported hold across staggered rules, never replay a fire.
-  bytell_hash_set<uint32_t> heldStorageRules;
 
   void finishVerticalResizeObservation(int64_t observedAtMs)
   {
@@ -7434,39 +7431,32 @@ private:
       return IngressLatencyDimension::none;
     };
 
-    // Count rules before filtering by cooldown, pairing or storage priority.
-    // A skipped rule cannot supply evidence that its demand has subsided.
+    // Count rules before filtering by cooldown. A skipped rule cannot supply
+    // evidence that its demand has subsided.
     struct Pressure {
       size_t rules = 0;
       size_t below = 0;
-    } shardPressure, resizePressure;
+    } growthPressure;
     auto pressureFor = [&]<typename T>(const T& scaler) -> Pressure * {
-      if (!plan.isStateful || scaler.direction != Scaler::Direction::upscale) return nullptr;
-      if constexpr (std::is_same_v<T, HorizontalScaler>)
-        return scaler.lifetime == ApplicationLifetime::base ? &shardPressure : nullptr;
-      return &resizePressure;
+      if constexpr (std::is_same_v<T, VerticalScaler>)
+        if (plan.isStateful && scalerActs(scaler) && scaler.direction == Scaler::Direction::upscale) return &growthPressure;
+      return nullptr;
     };
-    auto withdrawLowDemand = [&](const Pressure& pressure, MachineCapacityDemand::Purpose purpose) {
-      if (!pressure.rules || pressure.below != pressure.rules ||
+    auto withdrawLowDemand = [&](MachineCapacityDemand::Purpose purpose) {
+      if (!growthPressure.rules || growthPressure.below != growthPressure.rules ||
           !machineCapacityDemand(ApplicationLifetime::base, purpose) ||
           deployingNewShardGroup || statefulWorkerTopologyUpgradePending ||
           statefulDeferredScaleIntentPending() || !verticalResizeUnobservedMembers.empty() ||
-          !thisBrain->statefulServingRecoveryReady() || thisBrain->shardHandoffPending(plan.config.deploymentID()) ||
+          !thisBrain->statefulServingRecoveryReady() ||
           !thisBrain->statefulScaleTargetSettled(plan.config)) return;
       clearMachineCapacityDemand(ApplicationLifetime::base, 0, purpose);
     };
 
-    bool hasStorageUpscale = false;
-    bool sharesStorageSignal = false;
     auto countScalers = [&]<typename T>(const Vector<T>& scalers) -> void {
       for (const T& scaler : scalers)
       {
         if (auto *pressure = pressureFor(scaler)) ++pressure->rules;
         const uint64_t metricKey = thisBrain->metricKeyFromName(scaler.name);
-        if constexpr (std::is_same_v<T, HorizontalScaler>)
-          hasStorageUpscale |= storageUpscale(scaler, metricKey);
-        else
-          sharesStorageSignal |= verticalStorageRule(scaler, metricKey);
         const int64_t lookbackMs = int64_t(scaler.lookbackSeconds) * 1000;
         if (lookbackMs <= 0)
         {
@@ -7488,16 +7478,12 @@ private:
 
     const bool hasHorizontalScalers = !plan.horizontalScalers.empty();
     const bool hasVerticalScalers = !plan.verticalScalers.empty();
-    const bool combinesStatefulScalers = plan.isStateful && hasHorizontalScalers && hasVerticalScalers;
-    const bool evaluateVertical = hasVerticalScalers && (!hasHorizontalScalers || plan.isStateful);
-    countScalers(plan.horizontalScalers);
+    // A stateless plan scales either horizontally or vertically. A stateful
+    // plan scales only through its vertical rules.
+    const bool evaluateHorizontal = hasHorizontalScalers && !plan.isStateful;
+    const bool evaluateVertical = hasVerticalScalers && (plan.isStateful || !hasHorizontalScalers);
+    if (evaluateHorizontal) countScalers(plan.horizontalScalers);
     if (evaluateVertical) countScalers(plan.verticalScalers);
-    const bool prioritizeStorage = prioritizesStorage(hasStorageUpscale, sharesStorageSignal);
-    if (!prioritizeStorage && !heldStorageRules.empty())
-    {
-      heldStorageRules.clear();
-      statefulShardGrowthHeldSinceMs = 0;
-    }
 
     auto percentileToBits = [](double percentile) -> uint64_t {
       uint64_t bits = 0;
@@ -7738,32 +7724,21 @@ private:
     // reissue autoscaling evaluation timer
     autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
     Ring::queueTimeout(&autoscaleTimer);
-    // The serving authority heartbeat owns a pending constructive move.
-    // Never open a second growth operation on a partially resized cohort.
-    if (plan.isStateful && thisBrain->memberRelocation(plan.config.deploymentID())) co_return;
-
-    // A handoff owns the cohort until committed. Do not queue topology
-    // changes or charge a vertical evaluation interval while it is moving.
-    if (combinesStatefulScalers && (deployingNewShardGroup || thisBrain->shardHandoffPending(plan.config.deploymentID()))) co_return;
-
-    bool verticalOwnsTick = false;
-    bool shardRequested = false;
-    bool shardShortfall = false;
-    bool sharedCPUFallback = false;
-    bytell_hash_map<uint64_t, uint64_t> firedVerticalResourcesByMetric;
+    reportInertScalers();
+    // The serving authority heartbeat owns a pending constructive move, and a
+    // growing group owns the cohort until its sharding pairings are culled.
+    // Never open a second growth operation on a partially changed cohort.
+    if (plan.isStateful && (deployingNewShardGroup || thisBrain->memberRelocation(plan.config.deploymentID()))) co_return;
 
     auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
-        Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, bool storageOnly, Consumer&& consumer) -> bool {
+        Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> bool {
       bool hasDownscale = false;
       bool allDownscalersCooling = true;
       while (lastEvaluationsMs.size() < scalers.size()) lastEvaluationsMs.emplace_back(0);
       for (uint32_t i = 0; i < scalers.size(); i++)
       {
         const Scaler& scaler = scalers[i];
-        if constexpr (std::is_same_v<Scaler, HorizontalScaler>)
-        {
-          if ((prioritizeStorage && storageUpscale(scaler, thisBrain->metricKeyFromName(scaler.name))) != storageOnly) continue;
-        }
+        if (!scalerActs(scaler)) continue;
         const int64_t intervalMs = int64_t(scaler.minEvaluationIntervalSeconds) * 1000;
         const bool cooling = lastEvaluationsMs[i] > 0 && queryTimeMs - lastEvaluationsMs[i] < intervalMs;
         if (scaler.direction == Scaler::Direction::downscale)
@@ -7771,52 +7746,11 @@ private:
           hasDownscale = true;
           allDownscalersCooling &= cooling && queryTimeMs >= lastEvaluationsMs[i];
         }
+        // reportInertScalers names a rule without an interval; it never acts.
         if (intervalMs == 0 || cooling) continue;
 
-        bool allowUpscale = true;
-        if constexpr (std::is_same_v<Scaler, HorizontalScaler>)
-        {
-          if (combinesStatefulScalers && !storageOnly && scaler.direction == Scaler::Direction::upscale)
-          {
-            const uint64_t metric = thisBrain->metricKeyFromName(scaler.name);
-            const auto fired = firedVerticalResourcesByMetric.find(metric);
-            const uint64_t resources = fired == firedVerticalResourcesByMetric.end() ? 0 : fired->second;
-            // Only a matching fresh fire on an already saturated resource
-            // can promote a paired rule. Other dimensions need not be full.
-            bool paired = false;
-            bool waiting = false;
-            allowUpscale = false;
-            for (size_t j = 0; j < plan.verticalScalers.size(); ++j)
-            {
-              const auto& rule = plan.verticalScalers[j];
-              if (rule.direction != Scaler::Direction::upscale || thisBrain->metricKeyFromName(rule.name) != metric) continue;
-              paired = true;
-              if (ProdigyMetrics::maskHasScalingDimension(resources, rule.resource) &&
-                  (statefulVerticalAtMaximum(rule.resource) || (sharedCPUFallback && rule.resource == ScalingDimension::cpu)))
-              {
-                allowUpscale = true;
-                break;
-              }
-              waiting |= j >= lastVerticalScalerEvaluationsMs.size() || lastVerticalScalerEvaluationsMs[j] != queryTimeMs;
-            }
-            if (!allowUpscale && waiting) continue;
-            if (!paired)
-            {
-              // A built-in utilization signal may name a resource whose
-              // vertical rule listens to a different metric. Custom unpaired
-              // signals have no implied resource.
-              ScalingDimension resource;
-              allowUpscale = !prodigyScalingDimensionForMetricName(scaler.name, resource) ||
-                  !prodigyIsNeuronCollectableScalingDimension(resource) ||
-                  std::none_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), [&](const VerticalScaler& rule) {
-                    return rule.direction == Scaler::Direction::upscale && rule.resource == resource;
-                  }) || statefulVerticalAtMaximum(resource);
-            }
-          }
-        }
-
         double value = 0;
-        bool hasValue = evaluateScaler(static_cast<const Scaler&>(scaler), effectiveResizeMs, value);
+        bool hasValue = evaluateScaler(scaler, effectiveResizeMs, value);
 
         lastScalerStates.emplace_back(scaler.name, value, queryTimeMs);
 
@@ -7827,20 +7761,13 @@ private:
         lastEvaluationsMs[i] = queryTimeMs;
         if (scaler.threshold > 0 && value < scaler.threshold)
           if (auto *pressure = pressureFor(scaler)) ++pressure->below;
-        const bool upscale = allowUpscale && scaler.direction == Scaler::Direction::upscale &&
-                             scaler.threshold > 0 && value >= scaler.threshold;
-        if (storageOnly)
-        {
-          if (upscale) heldStorageRules.insert(i);
-          else heldStorageRules.erase(i);
-        }
 
         if (scaler.threshold <= 0)
         {
           continue;
         }
 
-        if (upscale)
+        if (scaler.direction == Scaler::Direction::upscale && value >= scaler.threshold)
         {
           consumer(scaler, true);
         }
@@ -7871,545 +7798,371 @@ private:
       }
       if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(queryTimeMs);
     }
-    verticalOwnsTick = combinesStatefulScalers &&
-        (statefulWorkerTopologyUpgradePendingForAnyShardGroup() || !verticalResizeUnobservedMembers.empty());
 
-    auto applyHorizontalScalers = [&](bool storageOnly) {
+    if (evaluateHorizontal)
+    {
       bool baseUp = false;
       bool baseDown = false;
 
       bool surgeUp = false;
       bool surgeDown = false;
 
-      const auto effectiveMs = combinesStatefulScalers && !storageOnly
-          ? std::max(verticalLastEffectiveResizeMs, lastShardGrowthObservationMs) : lastShardGrowthObservationMs;
-      const bool downscaleCooling = reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs, effectiveMs, storageOnly,
-          [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
-        if (scaleUp)
+      const bool downscaleCooling = reapResponses(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs,
+          lastShardGrowthObservationMs, [&](const HorizontalScaler& scaler, bool scaleUp) -> void {
+        switch (scaler.lifetime)
         {
-          switch (scaler.lifetime)
-          {
-            case ApplicationLifetime::base:
-              {
-                baseUp = true;
-                break;
-              }
-            case ApplicationLifetime::surge:
-              {
-                surgeUp = true;
-                break;
-              }
-            default:
+          case ApplicationLifetime::base:
+            {
+              (scaleUp ? baseUp : baseDown) = true;
               break;
-          }
-        }
-        else // scaleDown
-        {
-          switch (scaler.lifetime)
-          {
-            case ApplicationLifetime::base:
-              {
-                baseDown = true;
-                break;
-              }
-            case ApplicationLifetime::surge:
-              {
-                surgeDown = true;
-                break;
-              }
-            default:
+            }
+          case ApplicationLifetime::surge:
+            {
+              (scaleUp ? surgeUp : surgeDown) = true;
               break;
-          }
+            }
+          default:
+            break;
         }
       });
 
-      if (plan.isStateful)
-      {
-        if (!baseUp && heldStorageRules.empty())
-          withdrawLowDemand(shardPressure, MachineCapacityDemand::Purpose::shard);
-        if (storageOnly && !baseUp)
-        {
-          if (heldStorageRules.empty()) statefulShardGrowthHeldSinceMs = 0;
-          return;
-        }
-        baseDown = false;
-        // A neverShard store never adds a shard group; it scales vertically.
-        if (statefulHorizontalGrowthRefused()) baseUp = false;
-        // Every stateful member is a base member of a shard group: a surge
-        // target would count containers no group will ever hold.
-        surgeUp = surgeDown = false;
-      }
+      // Stateless scaling owns its own targets, promotion clocks and the
+      // reconciliation of live instances toward them.
+      applyStatelessAutoscaleDecision(baseUp, baseDown, surgeUp, surgeDown, downscaleCooling);
+      co_return;
+    }
 
-      if (plan.isStateful == false)
+    // A pending topology change or unobserved resize means the samples
+    // describe a cohort that no longer exists.
+    if (!evaluateVertical || !verticalResizeUnobservedMembers.empty() ||
+        (plan.isStateful && statefulWorkerTopologyUpgradePendingForAnyShardGroup())) co_return;
+
+    int64_t cpuDiff = 0;
+    int64_t memoryDiff = 0;
+    int64_t storageDiff = 0;
+    uint64_t fired = 0;
+
+    reapResponses(plan.verticalScalers, lastVerticalScalerEvaluationsMs,
+                  std::max(verticalLastEffectiveResizeMs, lastShardGrowthObservationMs),
+                  [&](const VerticalScaler& scaler, bool scaleUp) -> void {
+      int64_t *delta = nullptr;
+      switch (scaler.resource)
       {
-        // Stateless scaling owns its own targets, promotion clocks and the
-        // reconciliation of live instances toward them.
-        applyStatelessAutoscaleDecision(baseUp, baseDown, surgeUp, surgeDown, downscaleCooling);
+        case ScalingDimension::cpu: delta = &cpuDiff; break;
+        case ScalingDimension::memory: delta = &memoryDiff; break;
+        case ScalingDimension::storage: delta = &storageDiff; break;
+        case ScalingDimension::runtimeIngressQueueWaitComposite:
+        case ScalingDimension::runtimeIngressHandlerComposite: return;
+      }
+      fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
+      // Stateful rules only grow. Keep a full unsigned request until the
+      // ceiling is applied, even if several metrics fire together.
+      if (plan.isStateful) *delta = std::min<int64_t>(UINT32_MAX, *delta + scaler.increment);
+      else *delta = int32_t(scaleUp ? *delta + scaler.increment : *delta - scaler.increment);
+    });
+
+    if (verticalResourceBaseInitialized == false)
+    {
+      verticalResourceBase_nLogicalCores = plan.config.nLogicalCores;
+      verticalResourceBase_memoryMB = plan.config.memoryMB;
+      verticalResourceBase_storageMB = plan.config.storageMB;
+      verticalResourceBaseInitialized = true;
+    }
+
+    if (plan.isStateful)
+    {
+      if (fired == 0)
+      {
+        statefulShardGrowthHeldSinceMs = 0;
+        withdrawLowDemand(MachineCapacityDemand::Purpose::resize);
+        withdrawLowDemand(MachineCapacityDemand::Purpose::shard);
+        co_return;
+      }
+      growStatefulStore(fired, cpuDiff, memoryDiff, storageDiff, queryTimeMs);
+      co_return;
+    }
+
+    // Stateless adjustments remain signed and never shrink below the
+    // original plan. Clamp before and after adding to the base. A shared CPU
+    // application steps cores in place: the step moves its core count, its
+    // millicore placement budget and its slice's cpu.max quota together (see
+    // applicationApplyCPUCoreTarget), and admission is the machine's shared
+    // pool rather than its free isolated cores.
+    auto target = [](uint32_t base, int32_t adjustment, int64_t diff) {
+      const int64_t growth = std::clamp<int64_t>(adjustment + diff, 0, INT32_MAX);
+      return uint32_t(std::min<int64_t>(UINT32_MAX, base + growth));
+    };
+    const uint32_t nextCores = target(verticalResourceBase_nLogicalCores, verticalAdjustment_nLogicalCores, cpuDiff);
+    const uint32_t nextMemoryMB = target(verticalResourceBase_memoryMB, verticalAdjustment_memoryMB, memoryDiff);
+    const uint32_t nextStorageMB = target(verticalResourceBase_storageMB, verticalAdjustment_storageMB, storageDiff);
+    if (nextCores == plan.config.nLogicalCores && nextMemoryMB == plan.config.memoryMB && nextStorageMB == plan.config.storageMB)
+      co_return;
+
+    auto nextConfig = plan.config;
+    applicationApplyCPUCoreTarget(nextConfig, nextCores);
+    nextConfig.memoryMB = nextMemoryMB;
+    nextConfig.storageMB = nextStorageMB;
+    bytell_hash_map<Machine *, uint32_t> containersPerMachine;
+    if (verticalHeadroom(nextConfig, containersPerMachine)) commitVerticalInPlace(nextConfig, containersPerMachine, queryTimeMs);
+    else
+    {
+      autoscaleTrace("autoscale verticalInPlace denied deploymentID=%llu cores=%u->%u memMB=%u->%u storMB=%u->%u\n",
+                     (unsigned long long)plan.config.deploymentID(),
+                     unsigned(plan.config.nLogicalCores),
+                     unsigned(nextCores),
+                     unsigned(plan.config.memoryMB),
+                     unsigned(nextMemoryMB),
+                     unsigned(plan.config.storageMB),
+                     unsigned(nextStorageMB));
+    }
+  }
+
+  // A stateful plan scales only through its vertical CPU, memory and storage
+  // rules. A stateful horizontal rule, a stateful CPU rule on shared CPUs
+  // (a placement budget, not a worker count) and a rule without an
+  // evaluation interval never act.
+  template <typename T>
+  bool scalerActs(const T& scaler) const
+  {
+    if (scaler.minEvaluationIntervalSeconds == 0) return false;
+    if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
+    else return !(plan.isStateful && scaler.resource == ScalingDimension::cpu && applicationUsesSharedCPUs(plan.config));
+  }
+
+  bool inertScalersReported = false;
+
+  // Report once, at error level, every rule this plan carries that never acts.
+  void reportInertScalers(void)
+  {
+    if (inertScalersReported) return;
+    inertScalersReported = true;
+    auto report = [&](const auto& scaler, const char *kind) {
+      if (scalerActs(scaler)) return;
+      const char *reason = scaler.minEvaluationIntervalSeconds == 0 ? "it has no minEvaluationIntervalSeconds"
+          : (kind[0] == 'h' ? "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape"
+                            : "a stateful plan on shared CPUs cannot step its worker count");
+      basics_log("autoscale rule disabled deploymentID=%llu %sScalers name=%.*s: %s\n",
+                 (unsigned long long)plan.config.deploymentID(), kind, int(scaler.name.size()),
+                 reinterpret_cast<const char *>(scaler.name.data()), reason);
+    };
+    for (const HorizontalScaler& scaler : plan.horizontalScalers) report(scaler, "horizontal");
+    for (const VerticalScaler& scaler : plan.verticalScalers) report(scaler, "vertical");
+  }
+
+  // Grow the fired resources in place where every member's machine has room,
+  // else by relocating members to machines where the larger shape fits, else
+  // by requesting a larger authorized machine and waiting. Only a fired
+  // resource already at its ceiling adds a shard group; a budget that blocks
+  // a larger authorized shape is a request, never a ceiling.
+  void growStatefulStore(uint64_t fired, int64_t cpuDiff, int64_t memoryDiff, int64_t storageDiff, int64_t nowMs)
+  {
+    for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
+      if (ProdigyMetrics::maskHasScalingDimension(fired, resource) && statefulVerticalAtCeiling(resource))
+      {
+        growStatefulShardGroups(nowMs);
         return;
       }
+    statefulShardGrowthHeldSinceMs = 0;
 
-      // A stateful base step adds a whole shard group; refuse it once the
-      // mesh encoding has no further group to give.
-      if (baseUp && plan.isStateful &&
-          !statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale"))
-      {
-        baseUp = false;
-      }
+    const auto& live = plan.config;
+    const bool retry = cpuDiff > 0 && statefulDeferredScaleIntentPending();
+    const uint32_t nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, uint32_t(cpuDiff),
+                                                      retry ? deferredStatefulTargetLogicalCores : 0);
+    const bool retain = retry && nextCores > live.nLogicalCores;
+    const uint32_t nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, uint32_t(memoryDiff),
+                                                         retain ? deferredStatefulTargetMemoryMB : 0);
+    const uint32_t nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, uint32_t(storageDiff),
+                                                          retain ? deferredStatefulTargetStorageMB : 0);
+    if (nextCores == live.nLogicalCores && nextMemoryMB == live.memoryMB && nextStorageMB == live.storageMB) return;
+    if (!statefulVerticalTargetFitsCounters(nextCores, nextMemoryMB, nextStorageMB)) return;
 
-      // A low or missing sample on another rule cannot clear a storage hold.
-      if (plan.isStateful && !baseUp && heldStorageRules.empty()) statefulShardGrowthHeldSinceMs = 0;
+    auto nextConfig = live;
+    applicationApplyCPUCoreTarget(nextConfig, nextCores);
+    nextConfig.memoryMB = nextMemoryMB;
+    nextConfig.storageMB = nextStorageMB;
 
-      if (baseUp || baseDown || surgeUp || surgeDown)
-      {
-        uint32_t beforeBase = nTargetBase;
-        uint32_t beforeSurge = nTargetSurge;
-        // these are checked often enough that we only need to spin up or down 1 unit at a time
-        // (1 unit = 1 instance for stateless, 1 shard-group worth of replicas for stateful).
-        const uint32_t baseStep = (plan.isStateful ? statefulShardGroupReplicaCount : 1u);
+    if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, live.nLogicalCores, nextCores))
+    {
+      // A worker-count change builds a new cohort beside the old one.
+      if (!thisBrain->statefulTopologyRetirementActivationEnabled() || tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
+        requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
+      autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u\n",
+                     (unsigned long long)live.deploymentID(), unsigned(live.nLogicalCores), unsigned(nextCores),
+                     unsigned(statefulWorkerTopologyUpgradePending));
+      return;
+    }
 
-        if (baseUp)
-        {
-          // A stateful base step is one whole shard group, admitted and spun
-          // here; nTargetBase follows nShardGroups and is never stepped on
-          // its own.
-          shardRequested = true;
-          String heldReason;
-          if (!statefulShardGroupGrowthReady(&heldReason))
-          {
-            holdStatefulShardGroupGrowth(heldReason, queryTimeMs);
-            return;
-          }
-          // Only a proven capacity shortfall permits a concurrent signal
-          // to request a vertical step. Uncertain authority or inventory
-          // must never become capacity-refusal evidence.
-          bool shortfall = false;
-          if (!admitNextStatefulShardGroup(&shortfall))
-          {
-            shardShortfall = shortfall;
-            heldReason.assign(shortfall ? "insufficient capacity for a complete shard group"
-                                        : "shard group admission pending");
-            holdStatefulShardGroupGrowth(heldReason, queryTimeMs);
-            return;
-          }
+    bytell_hash_map<Machine *, uint32_t> containersPerMachine;
+    if (verticalHeadroom(nextConfig, containersPerMachine))
+    {
+      // Covered targets wait for the serving authority's durable peer
+      // acknowledgement; it applies them. Only an uncovered store resizes here.
+      if (thisBrain->prepareStatefulServingResourceAdjustment(this, nextConfig) ==
+          BrainBase::StatefulServingResourceAdjustmentAdmission::ready)
+        commitVerticalInPlace(nextConfig, containersPerMachine, nowMs);
+      return;
+    }
 
-          if (statefulDeferredScaleIntentPending()) deferredTopologyNeedsFreshPressure = true;
-          heldStorageRules.clear();
-          statefulShardGrowthHeldSinceMs = 0;
+    // Moving a member seeds its replacement before the source retires: only a
+    // plan that moves constructively allows it.
+    if (!plan.moveConstructively || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        applicationRequiredWholeGPUs(live) || statefulDeferredScaleIntentPending())
+    {
+      autoscaleTrace("autoscale verticalInPlace denied deploymentID=%llu memMB=%u->%u storMB=%u->%u\n",
+                     (unsigned long long)live.deploymentID(), unsigned(live.memoryMB), unsigned(nextMemoryMB),
+                     unsigned(live.storageMB), unsigned(nextStorageMB));
+      return;
+    }
+    ContainerView *source = nullptr;
+    Machine *destination = nullptr;
+    Vector<ProdigyMemberRelocationReservation> pending;
+    bool shortfall = false;
+    if (selectMemberRelocations(nextConfig, source, destination, pending, &shortfall))
+      (void)thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending);
+    else if (shortfall) requestStatefulShortfall(nextConfig);
+  }
 
-          // reserve up implies surge down, if the application uses surge, since a surge instance would've been spun up earlier
-          if (nTargetSurge > 0)
-          {
-            nTargetSurge -= 1;
-          }
-        }
-        else if (baseDown)
-        {
-          if (nTargetBase > baseStep)
-          {
-            nTargetBase -= baseStep;
-          }
-          else
-          {
-            nTargetBase = 0;
-          }
-        }
+  void growStatefulShardGroups(int64_t nowMs)
+  {
+    if (statefulHorizontalGrowthRefused())
+    {
+      // A never-sharded store keeps one group; it waits for a larger shape.
+      String name;
+      name.assign("stateful.verticalCeiling"_ctv);
+      lastScalerStates.emplace_back(name, 1.0, nowMs);
+      autoscaleTrace("autoscale verticalCeiling deploymentID=%llu neverShard=1\n", (unsigned long long)plan.config.deploymentID());
+      return;
+    }
+    // The mesh service encoding has no further group to give.
+    String reason;
+    if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale")) return;
+    if (!statefulShardGroupGrowthReady(&reason))
+    {
+      holdStatefulShardGroupGrowth(reason, nowMs);
+      return;
+    }
+    bool shortfall = false;
+    if (!admitNextStatefulShardGroup(&shortfall))
+    {
+      reason.assign(shortfall ? "insufficient capacity for a complete shard group" : "shard group admission pending");
+      holdStatefulShardGroupGrowth(reason, nowMs);
+      if (shortfall) requestStatefulShortfall(plan.config);
+      return;
+    }
+    statefulShardGrowthHeldSinceMs = 0;
+    autoscaleTrace("autoscale shardGroupAdded deploymentID=%llu shardGroups=%u\n",
+                   (unsigned long long)plan.config.deploymentID(), unsigned(nShardGroups));
+  }
 
-        if (surgeUp) // you could get base up and surge up, if load keeps trending higher
-        {
-          nTargetSurge += 1;
-        }
-        else if (surgeDown)
-        {
-          if (nTargetSurge > 0)
-          {
-            nTargetSurge -= 1;
-          }
-          else if (!baseUp && !baseDown && !surgeUp)
-          {
-            return;
-          }
-        }
+  // Every live member's machine must fit the step: isolated cores or shared
+  // millicores, memory, and storage at the member's existing device width.
+  bool verticalHeadroom(const ApplicationConfig& nextConfig, bytell_hash_map<Machine *, uint32_t>& containersPerMachine) const
+  {
+    const auto& live = plan.config;
+    const bool sharedCPUs = applicationUsesSharedCPUs(live);
+    const int64_t deltaCores = int64_t(nextConfig.nLogicalCores) - int64_t(live.nLogicalCores);
+    const int64_t deltaSharedCPUMillis = int64_t(applicationRequestedCPUMillis(nextConfig)) - int64_t(applicationRequestedCPUMillis(live));
+    const int64_t deltaMemoryMB = int64_t(nextConfig.totalMemoryMB()) - int64_t(live.totalMemoryMB());
+    const int64_t deltaStorageMB = int64_t(nextConfig.totalStorageMB()) - int64_t(live.totalStorageMB());
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      containersPerMachine[container->machine] += 1;
+    }
 
-        autoscaleTrace("autoscale adjust deploymentID=%llu base=%u->%u surge=%u->%u baseUp=%d baseDown=%d surgeUp=%d surgeDown=%d\n",
-                       (unsigned long long)plan.config.deploymentID(),
-                       unsigned(beforeBase),
-                       unsigned(nTargetBase),
-                       unsigned(beforeSurge),
-                       unsigned(nTargetSurge),
-                       int(baseUp),
-                       int(baseDown),
-                       int(surgeUp),
-                       int(surgeDown));
-      }
-      else if (isDecommissioning())
-      {
-        rollForward(); // there's a new deployment version waiting to be deployed
-      }
+    bool hasHeadroom = true;
+    for (const auto& [machine, count] : containersPerMachine)
+    {
+      const int64_t requiredCores = (!sharedCPUs && deltaCores > 0) ? deltaCores * count : 0;
+      const int64_t requiredSharedCPUMillis = (sharedCPUs && deltaSharedCPUMillis > 0) ? deltaSharedCPUMillis * count : 0;
+      const int64_t requiredMemoryMB = deltaMemoryMB > 0 ? deltaMemoryMB * count : 0;
+      const int64_t requiredStorageMB = deltaStorageMB > 0 ? deltaStorageMB * count : 0;
+      // A shared step that does not fit its machine's shared pool is
+      // refused whole, as a dedicated step that does not fit is.
+      if (requiredCores > machine->nLogicalCores_available ||
+          requiredSharedCPUMillis > machine->sharedCPUMillis_available ||
+          requiredMemoryMB > machine->memoryMB_available ||
+          requiredStorageMB > machine->storageMB_available ||
+          !machine->storageGrowthFits(live, nextConfig, count))
+        hasHeadroom = false;
+    }
+    return hasHeadroom;
+  }
+
+  void commitVerticalInPlace(const ApplicationConfig& nextConfig, const bytell_hash_map<Machine *, uint32_t>& containersPerMachine,
+                             int64_t nowMs)
+  {
+    const ApplicationConfig previous = plan.config;
+    const int64_t deltaMemoryMB = int64_t(nextConfig.totalMemoryMB()) - int64_t(previous.totalMemoryMB());
+    const int64_t deltaStorageMB = int64_t(nextConfig.totalStorageMB()) - int64_t(previous.totalStorageMB());
+    for (const auto& [machine, count] : containersPerMachine)
+    {
+      // Move the machine's CPU commitment, isolated cores or shared
+      // millicores, from the old config to the new one. Both pools'
+      // availability is recomputed from the commitments, so a machine
+      // hosting both modes keeps every step of either.
+      prodigyAdjustMachineCPUCommitment(machine, previous, -int64_t(count));
+      prodigyAdjustMachineCPUCommitment(machine, nextConfig, int64_t(count));
+      machine->memoryMB_available -= int32_t(deltaMemoryMB * int64_t(count));
+      machine->storageMB_available -= int32_t(deltaStorageMB * int64_t(count));
+      machine->storageReserved.adjust(previous, -int64_t(count));
+      machine->storageReserved.adjust(nextConfig, count);
+    }
+
+    plan.config = nextConfig;
+    awaitVerticalResizeObservation(previous, nowMs);
+    auto adjustmentFromTarget = [](uint32_t base, uint32_t target) {
+      return int32_t(std::clamp<int64_t>(int64_t(target) - base, INT32_MIN, INT32_MAX));
     };
+    verticalAdjustment_nLogicalCores = adjustmentFromTarget(verticalResourceBase_nLogicalCores, nextConfig.nLogicalCores);
+    verticalAdjustment_memoryMB = adjustmentFromTarget(verticalResourceBase_memoryMB, nextConfig.memoryMB);
+    verticalAdjustment_storageMB = adjustmentFromTarget(verticalResourceBase_storageMB, nextConfig.storageMB);
 
-    // Independent storage pressure can add a group before a simultaneous
-    // resize. A shared signal is evaluated with its vertical rule below.
-    if (prioritizeStorage && !verticalOwnsTick)
+    const bool isDownscale = nextConfig.nLogicalCores < previous.nLogicalCores || nextConfig.memoryMB < previous.memoryMB ||
+                             nextConfig.storageMB < previous.storageMB;
+    const uint32_t graceSeconds = plan.config.sTilKillable;
+    for (ContainerView *container : containers)
     {
-      applyHorizontalScalers(true);
-      if (shardRequested && !shardShortfall) co_return;
-      // A cooling hold supplies no capacity evidence. Recheck the group
-      // without admitting it or consuming either rule's interval.
-      if (!shardRequested && !heldStorageRules.empty() &&
-          ((requiresShardHandoff() && !thisBrain->canBeginShardHandoff(this)) ||
-           canFundNextStatefulShardGroup(shardShortfall) || !shardShortfall)) co_return;
-    }
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
 
-    if (evaluateVertical && verticalResizeUnobservedMembers.empty())
-    {
-      int64_t cpuDiff = 0;
-      int64_t memoryDiff = 0;
-      int64_t storageDiff = 0;
+      container->runtime_nLogicalCores = uint16_t(nextConfig.nLogicalCores);
+      container->runtime_memoryMB = nextConfig.totalMemoryMB();
+      container->runtime_storageMB = nextConfig.totalStorageMB();
 
-      reapResponses(plan.verticalScalers, lastVerticalScalerEvaluationsMs,
-                    std::max(verticalLastEffectiveResizeMs, lastShardGrowthObservationMs), false,
-                    [&](const VerticalScaler& scaler, bool scaleUp) -> void {
-        if (combinesStatefulScalers && scaleUp)
-          firedVerticalResourcesByMetric[thisBrain->metricKeyFromName(scaler.name)] |=
-              ProdigyMetrics::maskForScalingDimension(scaler.resource);
-        auto addStep = [&](int64_t& delta) {
-          // Stateful rules only grow. Keep a full unsigned request until
-          // the limit is applied, even if several metrics fire together.
-          if (plan.isStateful)
-            delta = std::min<int64_t>(UINT32_MAX, delta + scaler.increment);
-          else
-            delta = int32_t(scaleUp ? delta + scaler.increment : delta - scaler.increment);
-        };
-        switch (scaler.resource)
-        {
-          case ScalingDimension::cpu: addStep(cpuDiff); break;
-          case ScalingDimension::memory: addStep(memoryDiff); break;
-          case ScalingDimension::storage: addStep(storageDiff); break;
-          case ScalingDimension::runtimeIngressQueueWaitComposite:
-          case ScalingDimension::runtimeIngressHandlerComposite: break;
-        }
-      });
-
-      withdrawLowDemand(resizePressure, MachineCapacityDemand::Purpose::resize);
-
-      // A stateless shared CPU application steps cores in place. The
-      // container stays unpinned in the shared pool: the step moves its core
-      // count, its millicore placement budget and its slice's cpu.max quota
-      // together (see applicationApplyCPUCoreTarget), and admission is the
-      // machine's shared pool rather than its free isolated cores.
-      const bool sharedCPUs = applicationUsesSharedCPUs(plan.config);
-      if (sharedCPUs && plan.isStateful)
-      {
-        // Shared CPU is a placement budget. A matching shard rule can
-        // respond to this fire without inventing a capacity refusal.
-        sharedCPUFallback = cpuDiff > 0 && !memoryDiff && !storageDiff;
-        cpuDiff = 0;
-      }
-
-      // Decide from settled grants, before a competing resize can consume
-      // this tick. Only a proven group shortfall leaves room for that resize.
-      if (combinesStatefulScalers && !verticalOwnsTick && !shardRequested && heldStorageRules.empty())
-      {
-        applyHorizontalScalers(false);
-        if (shardRequested && !shardShortfall) co_return;
-      }
-      verticalOwnsTick |= combinesStatefulScalers && statefulDeferredScaleIntentPending();
-
-      const auto& live = plan.config;
-      uint32_t nextCores = live.nLogicalCores;
-      uint32_t nextMemoryMB = live.memoryMB;
-      uint32_t nextStorageMB = live.storageMB;
-      if (plan.isStateful)
-      {
-        const bool retry = cpuDiff > 0 && statefulDeferredScaleIntentPending();
-        nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, uint32_t(cpuDiff),
-                                           retry ? deferredStatefulTargetLogicalCores : 0);
-        const bool retain = retry && nextCores > live.nLogicalCores;
-        nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, uint32_t(memoryDiff),
-                                              retain ? deferredStatefulTargetMemoryMB : 0);
-        nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, uint32_t(storageDiff),
-                                               retain ? deferredStatefulTargetStorageMB : 0);
-        if ((nextCores != live.nLogicalCores || nextMemoryMB != live.memoryMB || nextStorageMB != live.storageMB) &&
-            !statefulVerticalTargetFitsCounters(nextCores, nextMemoryMB, nextStorageMB)) co_return;
-      }
-
-      if (verticalResourceBaseInitialized == false)
-      {
-        verticalResourceBase_nLogicalCores = plan.config.nLogicalCores;
-        verticalResourceBase_memoryMB = plan.config.memoryMB;
-        verticalResourceBase_storageMB = plan.config.storageMB;
-        verticalResourceBaseInitialized = true;
-      }
-
-      if (!plan.isStateful)
-      {
-        // Stateless adjustments remain signed and never shrink below the
-        // original plan. Clamp before and after adding to the base.
-        auto target = [](uint32_t base, int32_t adjustment, int64_t diff) {
-          const int64_t growth = std::clamp<int64_t>(adjustment + diff, 0, INT32_MAX);
-          return uint32_t(std::min<int64_t>(UINT32_MAX, base + growth));
-        };
-        nextCores = target(verticalResourceBase_nLogicalCores, verticalAdjustment_nLogicalCores, cpuDiff);
-        nextMemoryMB = target(verticalResourceBase_memoryMB, verticalAdjustment_memoryMB, memoryDiff);
-        nextStorageMB = target(verticalResourceBase_storageMB, verticalAdjustment_storageMB, storageDiff);
-      }
-
-      auto adjustmentFromTarget = [](uint32_t base, uint32_t target) {
-        return int32_t(std::clamp<int64_t>(int64_t(target) - base, INT32_MIN, INT32_MAX));
+      auto sendResources = [&](auto... observationVersion) {
+        queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid,
+                  uint16_t(nextConfig.nLogicalCores), nextConfig.memoryMB, nextConfig.storageMB, isDownscale, graceSeconds,
+                  observationVersion...);
       };
-      const int32_t nextAdjustment_nLogicalCores = adjustmentFromTarget(verticalResourceBase_nLogicalCores, nextCores);
-      const int32_t nextAdjustment_memoryMB = adjustmentFromTarget(verticalResourceBase_memoryMB, nextMemoryMB);
-      const int32_t nextAdjustment_storageMB = adjustmentFromTarget(verticalResourceBase_storageMB, nextStorageMB);
-
-      if (nextCores != plan.config.nLogicalCores || nextMemoryMB != plan.config.memoryMB || nextStorageMB != plan.config.storageMB)
-      {
-        uint32_t oldCores = plan.config.nLogicalCores;
-        uint32_t oldMemoryMB = plan.config.memoryMB;
-        uint32_t oldStorageMB = plan.config.storageMB;
-        uint32_t oldTotalMemoryMB = plan.config.totalMemoryMB();
-        uint32_t oldTotalStorageMB = plan.config.totalStorageMB();
-
-        auto nextConfig = plan.config;
-        applicationApplyCPUCoreTarget(nextConfig, nextCores);
-        nextConfig.memoryMB = nextMemoryMB;
-        nextConfig.storageMB = nextStorageMB;
-
-        uint32_t nextTotalMemoryMB = nextConfig.totalMemoryMB();
-        uint32_t nextTotalStorageMB = nextConfig.totalStorageMB();
-
-        int32_t deltaCores = int32_t(nextCores) - int32_t(oldCores);
-        int32_t deltaMemoryMB = int32_t(nextTotalMemoryMB) - int32_t(oldTotalMemoryMB);
-        int32_t deltaStorageMB = int32_t(nextTotalStorageMB) - int32_t(oldTotalStorageMB);
-        const int64_t deltaSharedCPUMillis = int64_t(applicationRequestedCPUMillis(nextConfig)) -
-            int64_t(applicationRequestedCPUMillis(plan.config));
-        uint32_t oldWorkerCount = prodigyStatefulWorkerCountForLogicalCores(oldCores);
-        uint32_t nextWorkerCount = prodigyStatefulWorkerCountForLogicalCores(nextCores);
-
-        if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(plan.isStateful, oldCores, nextCores))
-        {
-          if (nextCores > UINT16_MAX) co_return;
-          if (cpuDiff > 0) deferredTopologyNeedsFreshPressure = false;
-          if (deployingNewShardGroup)
-          {
-            requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
-            autoscaleTrace("autoscale topologyUpgradeBlockedByShardGrowth deploymentID=%llu cores=%u->%u workers=%u->%u shardGroups=%u\n",
-                           (unsigned long long)plan.config.deploymentID(),
-                           unsigned(oldCores),
-                           unsigned(nextCores),
-                           unsigned(oldWorkerCount),
-                           unsigned(nextWorkerCount),
-                           unsigned(nShardGroups));
-          }
-          else
-          {
-            if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false &&
-                thisBrain != nullptr && thisBrain->statefulTopologyRetirementActivationEnabled())
-            {
-              if (tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
-                requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
-            }
-            else
-            {
-              requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
-            }
-
-            autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u workers=%u->%u lockedGroups=%u pending=%u\n",
-                           (unsigned long long)plan.config.deploymentID(),
-                           unsigned(oldCores),
-                           unsigned(nextCores),
-                           unsigned(oldWorkerCount),
-                           unsigned(nextWorkerCount),
-                           unsigned(statefulWorkerTopologyLockedShardGroups.size()),
-                           unsigned(statefulWorkerTopologyUpgradePending));
-          }
-        }
-        else if (!combinesStatefulScalers || (!deployingNewShardGroup && !verticalOwnsTick))
-        {
-          bytell_hash_map<Machine *, uint32_t> containersPerMachine;
-          for (ContainerView *container : containers)
-          {
-            if (container == nullptr || container->machine == nullptr)
-            {
-              continue;
-            }
-            if (container->state == ContainerState::destroyed)
-            {
-              continue;
-            }
-
-            containersPerMachine[container->machine] += 1;
-          }
-
-          bool hasHeadroom = true;
-          for (const auto& [machine, count] : containersPerMachine)
-          {
-            if (machine == nullptr || count == 0)
-            {
-              continue;
-            }
-
-            int64_t requiredCores = (!sharedCPUs && deltaCores > 0) ? (int64_t(deltaCores) * int64_t(count)) : 0;
-            int64_t requiredSharedCPUMillis = (sharedCPUs && deltaSharedCPUMillis > 0) ? (deltaSharedCPUMillis * int64_t(count)) : 0;
-            int64_t requiredMemoryMB = (deltaMemoryMB > 0) ? (int64_t(deltaMemoryMB) * int64_t(count)) : 0;
-            int64_t requiredStorageMB = (deltaStorageMB > 0) ? (int64_t(deltaStorageMB) * int64_t(count)) : 0;
-
-            // A shared step that does not fit its machine's shared pool is
-            // refused whole, as a dedicated step that does not fit is.
-            const bool coresFit = requiredCores <= machine->nLogicalCores_available &&
-                                  requiredSharedCPUMillis <= machine->sharedCPUMillis_available;
-            const bool memoryFits = requiredMemoryMB <= machine->memoryMB_available;
-            const bool storageFits = requiredStorageMB <= machine->storageMB_available &&
-                                    machine->storageGrowthFits(plan.config, nextConfig, count);
-            if (!coresFit || !memoryFits || !storageFits)
-            {
-              hasHeadroom = false;
-            }
-          }
-
-          if (!hasHeadroom && plan.isStateful && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
-              !deployingNewShardGroup && !statefulWorkerTopologyUpgradePending &&
-              !applicationRequiredWholeGPUs(plan.config) && !statefulDeferredScaleIntentPending())
-          {
-            ContainerView *source = nullptr;
-            Machine *destination = nullptr;
-            Vector<ProdigyMemberRelocationReservation> pending;
-            bool shortfall = false;
-            if (selectMemberRelocations(nextConfig, source, destination, pending, &shortfall))
-            {
-              if (thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending)) co_return;
-            }
-            else if (shortfall && !shardRequested)
-            {
-              requestStatefulShortfall(nextConfig);
-              co_return;
-            }
-          }
-
-          // An independently funded local resize, or a pending admission,
-          // must not also start provisioning for the competing group.
-          if (hasHeadroom) shardShortfall = false;
-          bool authorityPending = false;
-          bool authorityRejected = false;
-          if (hasHeadroom && plan.isStateful && thisBrain != nullptr)
-          {
-            const auto admission = thisBrain->prepareStatefulServingResourceAdjustment(this, nextConfig);
-            authorityPending = admission == BrainBase::StatefulServingResourceAdjustmentAdmission::pending;
-            authorityRejected = admission == BrainBase::StatefulServingResourceAdjustmentAdmission::rejected;
-            if (authorityPending || authorityRejected)
-            {
-              // The exact desired plans are either retained by the existing
-              // authority commit (pending) or were not admitted (rejected).
-              // Do not charge capacity, mutate plan.config, or send a runtime
-              // delta until the authority owner restores an acknowledged target.
-              hasHeadroom = false;
-              autoscaleTrace("autoscale verticalInPlace authorityDeferred deploymentID=%llu pending=%u rejected=%u cores=%u->%u memMB=%u->%u storMB=%u->%u\n",
-                             (unsigned long long)plan.config.deploymentID(), unsigned(authorityPending), unsigned(authorityRejected),
-                             unsigned(oldCores), unsigned(nextCores), unsigned(oldMemoryMB), unsigned(nextMemoryMB),
-                             unsigned(oldStorageMB), unsigned(nextStorageMB));
-            }
-          }
-
-          if (hasHeadroom)
-          {
-            for (const auto& [machine, count] : containersPerMachine)
-            {
-              if (machine == nullptr || count == 0)
-              {
-                continue;
-              }
-
-              // Move the machine's CPU commitment, isolated cores or shared
-              // millicores, from the old config to the new one. Both pools'
-              // availability is recomputed from the commitments, so a machine
-              // hosting both modes keeps every step of either.
-              prodigyAdjustMachineCPUCommitment(machine, plan.config, -int64_t(count));
-              prodigyAdjustMachineCPUCommitment(machine, nextConfig, int64_t(count));
-              machine->memoryMB_available -= int32_t(int64_t(deltaMemoryMB) * int64_t(count));
-              machine->storageMB_available -= int32_t(int64_t(deltaStorageMB) * int64_t(count));
-              machine->storageReserved.adjust(plan.config, -int64_t(count));
-              machine->storageReserved.adjust(nextConfig, count);
-            }
-
-            const ApplicationConfig previous = plan.config;
-            plan.config = nextConfig;
-            awaitVerticalResizeObservation(previous, queryTimeMs);
-            verticalAdjustment_nLogicalCores = nextAdjustment_nLogicalCores;
-            verticalAdjustment_memoryMB = nextAdjustment_memoryMB;
-            verticalAdjustment_storageMB = nextAdjustment_storageMB;
-
-            bool isDownscale = (nextCores < oldCores || nextMemoryMB < oldMemoryMB || nextStorageMB < oldStorageMB);
-            uint32_t graceSeconds = plan.config.sTilKillable;
-
-            for (ContainerView *container : containers)
-            {
-              if (container == nullptr || container->machine == nullptr)
-              {
-                continue;
-              }
-              if (container->state == ContainerState::destroyed)
-              {
-                continue;
-              }
-
-              container->runtime_nLogicalCores = uint16_t(nextCores);
-              container->runtime_memoryMB = nextTotalMemoryMB;
-              container->runtime_storageMB = nextTotalStorageMB;
-
-              auto sendResources = [&](auto... observationVersion) {
-                queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid,
-                          uint16_t(nextCores), nextMemoryMB, nextStorageMB, isDownscale, graceSeconds,
-                          observationVersion...);
-              };
-              if (verticalResizeUnobservedMembers.contains(container->uuid) &&
-                  thisBrain->statefulServingResourceObservationSupported(container->machine))
-                sendResources(uint8_t(1));
-              else sendResources();
-            }
-
-            // Preserve the existing ordinary DeploymentPlan publication owner
-            // for the legacy in-place path.  This only records the already
-            // applied scalar target; it does not add a second resource
-            // transition or change application/artifact identity.
-            if (thisBrain != nullptr)
-            {
-              thisBrain->deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
-              String serializedPlan = {};
-              BitseryEngine::serialize(serializedPlan, plan);
-              thisBrain->queueBrainDeploymentReplication(serializedPlan, ""_ctv);
-              thisBrain->persistLocalRuntimeStateAsync();
-            }
-
-            autoscaleTrace("autoscale verticalInPlace deploymentID=%llu cores=%u->%u sharedMillis=%lld memMB=%u->%u storMB=%u->%u containers=%u\n",
-                           (unsigned long long)plan.config.deploymentID(),
-                           unsigned(oldCores),
-                           unsigned(nextCores),
-                           (long long)(sharedCPUs ? int64_t(applicationRequestedCPUMillis(plan.config)) : -1),
-                           unsigned(oldMemoryMB),
-                           unsigned(nextMemoryMB),
-                           unsigned(oldStorageMB),
-                           unsigned(nextStorageMB),
-                           unsigned(containers.size()));
-          }
-          else if (!authorityPending && !authorityRejected)
-          {
-            autoscaleTrace("autoscale verticalInPlace denied deploymentID=%llu cores=%u->%u memMB=%u->%u storMB=%u->%u\n",
-                           (unsigned long long)plan.config.deploymentID(),
-                           unsigned(oldCores),
-                           unsigned(nextCores),
-                           unsigned(oldMemoryMB),
-                           unsigned(nextMemoryMB),
-                           unsigned(oldStorageMB),
-                           unsigned(nextStorageMB));
-          }
-        }
-      }
-      else if (isDecommissioning())
-      {
-        rollForward(); // there's a new deployment version waiting to be deployed
-      }
+      if (verticalResizeUnobservedMembers.contains(container->uuid) &&
+          thisBrain->statefulServingResourceObservationSupported(container->machine))
+        sendResources(uint8_t(1));
+      else sendResources();
     }
-    if (hasHorizontalScalers && !combinesStatefulScalers) applyHorizontalScalers(false);
-    if (shardRequested && shardShortfall) requestStatefulShortfall(plan.config);
+
+    // Preserve the existing ordinary DeploymentPlan publication owner
+    // for the legacy in-place path.  This only records the already
+    // applied scalar target; it does not add a second resource
+    // transition or change application/artifact identity.
+    if (thisBrain != nullptr)
+    {
+      thisBrain->deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
+      String serializedPlan = {};
+      BitseryEngine::serialize(serializedPlan, plan);
+      thisBrain->queueBrainDeploymentReplication(serializedPlan, ""_ctv);
+      thisBrain->persistLocalRuntimeStateAsync();
+    }
+
+    autoscaleTrace("autoscale verticalInPlace deploymentID=%llu cores=%u->%u sharedMillis=%lld memMB=%u->%u storMB=%u->%u containers=%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   unsigned(previous.nLogicalCores),
+                   unsigned(nextConfig.nLogicalCores),
+                   (long long)(applicationUsesSharedCPUs(nextConfig) ? int64_t(applicationRequestedCPUMillis(nextConfig)) : -1),
+                   unsigned(previous.memoryMB),
+                   unsigned(nextConfig.memoryMB),
+                   unsigned(previous.storageMB),
+                   unsigned(nextConfig.storageMB),
+                   unsigned(containers.size()));
   }
 
 public:
@@ -11204,20 +10957,12 @@ public:
   // 3) on containers to be created or destroyed in order to continue making scheduling progress
   // 4) on other deployments to complete compactions for us
 
-  bool requiresShardHandoff() const
-  {
-    return plan.isStateful && !plan.stateful.neverShard && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
-        (plan.config.applicationID == MeshRegistry::Hot::applicationID ||
-         plan.config.applicationID == MeshRegistry::Cold::applicationID);
-  }
-
   void cullShardingServices(void)
   {
-    if (requiresShardHandoff() && (!thisBrain || !thisBrain->shardHandoffCommitted(this))) return;
     // The authority may report completion repeatedly. Only the transition
-    // invalidates pre-growth measurements. It never consumes a scaler tick.
-    if (deployingNewShardGroup && !plan.verticalScalers.empty() && !plan.horizontalScalers.empty())
-      lastShardGrowthObservationMs = Time::now<TimeResolution::ms>();
+    // invalidates pre-growth measurements, for every plan. It never consumes
+    // a scaler tick.
+    if (deployingNewShardGroup) lastShardGrowthObservationMs = Time::now<TimeResolution::ms>();
     deployingNewShardGroup = false;
 
     for (ContainerView *container : containersByShardGroup[nShardGroups - 1]) // must be the most recent shard group
@@ -11329,8 +11074,7 @@ public:
             break;
           }
 
-          if (requiresShardHandoff()) thisBrain->driveShardHandoffs();
-          else cullShardingServices();
+          cullShardingServices();
           break;
         }
       case DeploymentTimeoutFlags::autoscale:
@@ -12020,8 +11764,8 @@ public:
     if (plan.isStateful && deployingNewShardGroup && nShardGroups &&
         container->shardGroup == nShardGroups - 1 && newestShardGroupIsHealthy())
     {
-      // For Hot and Cold the timer can only retry the authorized handoff.
-      // Other deployments retain their existing grace period.
+      // Removing these subscriptions authorizes data deletion. Give clients
+      // a full grace period after the new group's last healthy transition.
       // Ring supersedes the old ticket if a recovering target restarts it.
       shardTimer.setTimeoutSeconds(15);
       shardTimer.dispatcher = this;
@@ -12062,6 +11806,8 @@ public:
     noteInPlaceMemberProgress(container);
     container->noteStatefulInPlaceUpdateSettled();
     if (container->isStateful) thisBrain->deliverStatefulMemberRetirementsTo(container);
+    // A restarted or reconnected member relearns a count that grew after its launch.
+    if (container->isStateful && nShardGroups > 1) sendStatefulShardGroups(container, nShardGroups);
     // A routine constructive predecessor waits for its successor's readiness,
     // not only its health; health alone does not fire this wait again.
     if (routineStatefulReadyWaiter != 0 && container->uuid == routineStatefulReadyWaiter)
@@ -16455,12 +16201,12 @@ public:
         statefulWorkerTopologyUpgradePending || statefulDeferredScaleIntentPending() ||
         !verticalResizeUnobservedMembers.empty() || !unlaunchedPlannerReservationsQuiescent() ||
         !thisBrain->statefulServingRecoveryReady() || thisBrain->deploymentLaunchFenced(live.deploymentID()) ||
-        thisBrain->memberRelocation(live.deploymentID()) || thisBrain->shardHandoffPending(live.deploymentID()) ||
+        thisBrain->memberRelocation(live.deploymentID()) ||
         !statefulShardGroupGrowthReady() || !completePlacementInventory()) return false;
 
     if (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB)
     {
-      if (statefulHorizontalGrowthRefused() || (requiresShardHandoff() && !thisBrain->canBeginShardHandoff(this))) return false;
+      if (statefulHorizontalGrowthRefused()) return false;
       ShardPlacements selected = {};
       bool shortfall = false;
       return !selectNextStatefulShardGroup(selected, shortfall) && shortfall &&
@@ -16569,11 +16315,7 @@ public:
     racksByShardGroup[binding.shardGroup].insert(machine->rack);
     // Launch empty and held. Only the exact local pairing activated by the
     // authenticated donor-cut authority may fill the replacement.
-    // A committed handoff also needs its original per-writer Mesh edges
-    // for the replacement's independent confirmations.
-    const auto strategy = thisBrain && thisBrain->shardSuccessorHeld(container)
-        ? DataStrategy::sharding : DataStrategy::genesis;
-    toSchedule.push_back(planStatefulConstruction(machine, container, strategy));
+    toSchedule.push_back(planStatefulConstruction(machine, container, DataStrategy::genesis));
     schedule(nullptr);
     return true;
   }

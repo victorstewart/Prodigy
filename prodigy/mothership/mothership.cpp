@@ -24013,20 +24013,10 @@ LOCAL_RUNTIME
 
               scaler.increment = uint32_t(value);
             }
-            else if (key.equal("maxValue"_ctv))
+            else if (key.equal("minValue"_ctv) || key.equal("maxValue"_ctv))
             {
-              uint64_t value = 0;
-              if (scaler.maxValue || item.value.get(value) != simdjson::SUCCESS || !value || value > UINT32_MAX)
-              {
-                basics_log("verticalScalers.maxValue requires one positive uint32 integer\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-                return false;
-              }
-              scaler.maxValue = uint32_t(value);
-            }
-            else if (key.equal("minValue"_ctv))
-            {
-              basics_log("verticalScalers.minValue is removed\n");
+              // The vertical ceiling is the largest authorized machine shape.
+              basics_log("verticalScalers.%.*s is removed: scalers have no plan bounds\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
               deploymentFailure.assign("deployment request rejected"_ctv);
               return false;
             }
@@ -25620,9 +25610,9 @@ LOCAL_RUNTIME
       return false;
     }
 
-    if (!plan.validVerticalScalerLimits())
+    if (!plan.validVerticalScalerIncrements())
     {
-      basics_log("verticalScalers.maxValue requires a stateful upscale with matching limits at or above the base. Stateful CPU increment and maximum cannot exceed 65535\n");
+      basics_log("verticalScalers stateful cpu increment cannot exceed 65535\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
     }

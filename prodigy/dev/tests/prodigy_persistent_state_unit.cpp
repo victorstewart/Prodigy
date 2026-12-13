@@ -2929,38 +2929,9 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   expected.append(graceSlot);
   suite.expect(encode(combined).equals(expected) && decodes(expected, &combined),
                "authority_v38_extends_holder_reservation_and_scaler_state_with_endpoint_and_grace");
-  ProdigyShardHandoff growth;
-  growth.deploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 2;
-  growth.groups = 2;
-  growth.generation = growth.revision = 2;
-  growth.transition = 71;
-  combined.shardHandoffs.push_back(growth);
-  const auto v39 = encode(combined);
-  String noGrowth = withVersion(expected, 39);
-  String truncated = noGrowth;
-  const uint8_t noRecords = 0;
-  noGrowth.append(&noRecords, 1);
-  suite.expect(masterAuthorityRecordVersion(v39) == 39 && decodes(v39, &combined) &&
-                   !decodes(noGrowth) && !decodes(truncated) && !decodes(withVersion(v39, 38)) &&
-                   !decodes(withVersion(v39, 40)), "authority_v39_requires_complete_growth_and_keeps_every_earlier_slot");
-  auto& pending = combined.shardHandoffs.front();
-  for (unsigned i = 1; i <= 6; ++i) pending.members.push_back({i, 100 + i, 200 + i});
-  pending.clients.push_back({7, 107, 207});
-  pending.clientReceipts.push_back(1);
-  pending.transfers.resize(9);
-  for (auto& edge : pending.transfers)
-  {
-    edge.receipts = ProdigyShardHandoff::sourceCopied | ProdigyShardHandoff::targetCopied |
-                    ProdigyShardHandoff::drained | ProdigyShardHandoff::installed;
-    edge.digest[0] = 1;
-  }
-  const ProdigyShardSuccessor successor{2, 1, 3, 6, {8, 106, 208}, 5, 91, 92, 93};
-  suite.expect(pending.supersede(successor, 4), "authority_admits_only_proven_recipient_replacement");
-  const auto v40 = encode(combined);
-  suite.expect(masterAuthorityRecordVersion(v40) == 40 && decodes(v40, &combined) &&
-                   !decodes(withVersion(v40, 39)) && !decodes(withVersion(v40, 41)),
-               "authority_v40_carries_successor_and_all_previous_slots");
-  combined.shardHandoffs.clear();
+  // 39 and 40 carried the retired Brain-driven shard handoff records.
+  suite.expect(!decodes(withVersion(expected, 39)) && !decodes(withVersion(expected, 40)),
+               "authority_rejects_retired_shard_handoff_versions");
   suite.expect(encode(combined).equals(expected), "authority_without_growth_preserves_exact_v38_bytes");
   combined.mothershipManagementEndpoint = {};
   const String graceOnly = encode(combined);
