@@ -6311,7 +6311,13 @@ public:
       containerUUID = container->plan.uuid;
       pendingDestroyBeforeWait = container->pendingDestroy;
       container->switchboardRuntimeIncarnation = 0;
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+      const bool waitedForOutput = container->waitidPending;
+#endif
       container->waitidPending = false;
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+      ContainerManager::qualifyFinalOutput(container, waitedForOutput);
+#endif
       container->pidfdExitStatusUnknown = false;
       if (container->pidfd > 0)
       {

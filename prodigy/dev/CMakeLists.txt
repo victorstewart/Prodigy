@@ -70,6 +70,7 @@ set(CMAKE_CXX_EXTENSIONS ON)
 
 option(PROJECT_ENABLE_TESTS "Build Prodigy dev tests" ON)
 option(PRODIGY_ENABLE_DEBUG_LOGGING "Compile diagnostic logging and eBPF tracing into Prodigy production targets" OFF)
+option(PRODIGY_QUALIFY_FINAL_LOGS "Record final container log digests on qualification machines" OFF)
 set(
    PRODIGY_UPGRADE_RELEASE_POLICY
    ""
@@ -1056,6 +1057,9 @@ endforeach()
 
 target_compile_definitions(prodigy PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 target_compile_definitions(prodigy PUBLIC NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE=1)
+if (PRODIGY_QUALIFY_FINAL_LOGS)
+   target_compile_definitions(prodigy PRIVATE PRODIGY_QUALIFY_FINAL_LOGS=1)
+endif()
 target_compile_definitions(mothership PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 target_compile_definitions(prodigy_ready_container PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_bundle_artifact_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")

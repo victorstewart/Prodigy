@@ -48,6 +48,9 @@
 #include <prodigy/build.identity.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.contract.h>
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+#include <prodigy/neuron/qualification.output.h>
+#endif
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
@@ -1385,6 +1388,31 @@ public:
   // Read end of this incarnation's startup failure channel (see
   // startup.failure.h); the waitid owner reads and closes it.
   int startupFailureFD = -1;
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  // Qualification never pins an output descriptor across the workload.
+  struct OutputIdentity {
+    dev_t device = {};
+    ino_t inode = {};
+    bool bind(int fd) {
+      struct stat info = {};
+      if (fstat(fd, &info) || !info.st_ino) return false;
+      device = info.st_dev;
+      inode = info.st_ino;
+      return true;
+    }
+    bool matches(int fd) const {
+      OutputIdentity current;
+      return current.bind(fd) && device == current.device && inode == current.inode;
+    }
+  };
+  struct OutputLaunch {
+    OutputIdentity root, out, err, group;
+    uint128_t uuid = 0;
+    uint64_t deployment = 0, birth = 0;
+    pid_t pid = -1;
+    bool bound = false, parentClosed = false;
+  } outputLaunch;
+#endif
   uint64_t switchboardRuntimeIncarnation = 0;
   uint16_t lcores[256] = {};
   int cgroup = -1;
@@ -7973,6 +8001,15 @@ private:
 
     bool opened = openLog("logs/stdout.log"_ctv, stdoutFD) &&
                   openLog("logs/stderr.log"_ctv, stderrFD);
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    auto& launch = container->outputLaunch;
+    launch = {};
+    launch.uuid = container->plan.uuid;
+    launch.deployment = container->plan.config.deploymentID();
+    launch.bound = opened && launch.root.bind(rootfd) && launch.group.bind(container->cgroup) &&
+                   launch.out.bind(stdoutFD) && launch.err.bind(stderrFD) &&
+                   (launch.out.device != launch.err.device || launch.out.inode != launch.err.inode);
+#endif
     close(rootfd);
     if (opened == false)
     {
@@ -8052,6 +8089,54 @@ private:
 
 public:
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  static void qualifyFinalOutput(Container *container, bool waited)
+  {
+    const int saved = errno;
+    const auto launch = container->outputLaunch;
+    container->outputLaunch = {};
+    const auto& info = container->infop;
+    uint64_t outBytes = 0, errBytes = 0;
+    String outHash = {}, errHash = {};
+    const bool ok = [&]() {
+      // Only our direct CLONE_NEWPID init and its now empty original
+      // cgroup qualify. A retained pidfd liveness poll has no exit status.
+      if (!waited || !launch.bound || !launch.parentClosed || !launch.uuid || launch.uuid != container->plan.uuid ||
+          !launch.deployment || launch.deployment != container->plan.config.deploymentID() ||
+          !launch.birth || launch.pid <= 0 || launch.pid != container->pid ||
+          container->pidfdExitStatusUnknown || container->nonChildPidfdLiveness ||
+          info.si_signo != SIGCHLD || info.si_errno ||
+          (info.si_code == CLD_EXITED ? (info.si_status < 0 || info.si_status > 255)
+                                      : (info.si_status <= 0 || info.si_status >= NSIG)) ||
+          !launch.group.matches(container->cgroup) || !storageTargetIsQuiescent(container))
+        return false;
+      int fd = -1;
+      if (!openVerifiedContainerRootfs(container, fd)) return false;
+      ProdigyBundleArtifactFD root;
+      root = fd;
+      if (!launch.root.matches(root)) return false;
+      auto read = [&](const String& path, const Container::OutputIdentity& expected, uint64_t& bytes, String& hash) {
+        ProdigyBundleArtifactFD file;
+        file = Filesystem::openFileAt(root, path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0,
+                                      secureContainerResolveFlags | RESOLVE_NO_XDEV);
+        return file >= 0 && prodigyQualifyFinalOutput(file, expected.device, expected.inode, bytes, hash);
+      };
+      return read("logs/stdout.log"_ctv, launch.out, outBytes, outHash) &&
+             read("logs/stderr.log"_ctv, launch.err, errBytes, errHash);
+    }();
+    String uuid = {}, suffix = {};
+    uuid.snprintf<"{itoa}"_ctv>(container->plan.uuid);
+    if (ok)
+      suffix.snprintf<" stdout_bytes={itoa} stdout_sha256={} stderr_bytes={itoa} stderr_sha256={}"_ctv>(
+          outBytes, outHash, errBytes, errHash);
+    std::fprintf(stderr,
+        "PRODIGY_FINAL_LOGS uuid=%s deployment=%llu pid=%d birth=%llu code=%d status=%d ok=%d%s\n",
+        uuid.c_str(), (unsigned long long)container->plan.config.deploymentID(), int(container->pid),
+        (unsigned long long)launch.birth, info.si_code, info.si_status, int(ok), ok ? suffix.c_str() : "");
+    std::fflush(stderr);
+    errno = saved;
+  }
+#endif
   template <typename... Args>
   static void appendContainerTrace(Container *container, const char *format, Args... args)
   {
@@ -14661,6 +14746,10 @@ public:
     errno = 0;
     if (startContainerProcess(container, isRestart, failure, step))
     {
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+      // StartupOutputLogCleanup has closed both parent writers.
+      container->outputLaunch.parentClosed = true;
+#endif
       return true;
     }
     const int stepErrno = errno;
@@ -15455,6 +15544,14 @@ public:
     else // host, clone doesn't return until child calls exec
     {
       prodigyTraceContainerStage("neuron-process-cloned", container->plan.config.deploymentID(), container->plan.uuid);
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+      // The child cannot cross the startup handshake yet. Bind the PID in
+      // the same namespace as waitid, never from a later lookup after exit.
+      auto& launch = container->outputLaunch;
+      launch.pid = container->pid;
+      launch.bound = launch.bound && container->pidfd >= 0 &&
+                     ProdigyReceive::readProcessStartTime(launch.pid, launch.birth);
+#endif
       seccomp_release(containerSeccomp);
       close(startupSync[0]);
       close(startupFailureChannel[1]);
