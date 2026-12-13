@@ -10033,24 +10033,96 @@ static void testLateHealthTakeoverOfServedDeployment(TestSuite& suite)
                  name("member_is_replaced_and_the_deployment_never_fails").c_str());
 
     // Loop protection: with no member healthy since, each slot is replaced
-    // at most twice; the next unhealthy member is retired without a
-    // replacement, and the deployment still does not fail.
-    if (history == History::served && replacement != nullptr)
+    // at most twice at once.  Then replacement pauses on a backoff that
+    // starts at the plan's health deadline and doubles; the paused
+    // deployment is never reported healthy, never fails, and a replacement
+    // that comes up healthy ends the pause.
+    if (history == History::served)
     {
+      auto onlyMember = [&]() -> ContainerView * {
+        ContainerView *found = nullptr;
+        for (ContainerView *container : h.deployment.containers) if (container != nullptr) found = container;
+        return found;
+      };
+      auto failLaunch = [&](ContainerView *container) {
+        if (container) h.deployment.containerFailed(container, Time::now<TimeResolution::ms>(), SIGKILL, "startup failed"_ctv, false);
+      };
       ContainerView *second = replacement;
-      h.deployment.containerFailed(second, Time::now<TimeResolution::ms>(), SIGKILL, "startup failed"_ctv, false);
-      ContainerView *third = nullptr;
-      for (ContainerView *container : h.deployment.containers) if (container != nullptr) third = container;
-      const bool replacedAgain = third != nullptr && third != second && h.deployment.servedReplacementsWithoutHealth == 2;
-      suite.expect(replacedAgain && h.brain.failureCount == 0,
+      failLaunch(second);
+      ContainerView *third = onlyMember();
+      suite.expect(third != nullptr && third != second && h.deployment.servedReplacementsWithoutHealth == 2 &&
+                       h.brain.failureCount == 0,
                    "late_health_takeover_served_failed_replacement_is_replaced_again");
-      if (third) h.deployment.containerFailed(third, Time::now<TimeResolution::ms>(), SIGKILL, "startup failed"_ctv, false);
-      suite.expect(h.deployment.containers.empty() && h.deployment.state != DeploymentState::failed &&
-                       h.brain.failureCount == 0 && h.deployment.servedReplacementsWithoutHealth == 2 &&
-                       h.deployment.toSchedule.empty(),
-                   "late_health_takeover_served_replacements_are_bounded_without_failing_the_deployment");
+      const uint128_t thirdUUID = third ? third->uuid : 0;
+      failLaunch(third);
+      const int64_t firstPauseMs = h.deployment.servedReplacementTimer.isLive() ? h.deployment.servedReplacementTimer.timeoutMs() : 0;
+      suite.expect(h.deployment.containers.empty() && h.deployment.nDeployed() == 0 && h.deployment.toSchedule.empty() &&
+                       h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 &&
+                       firstPauseMs == int64_t(h.deployment.plan.config.msTilHealthy) &&
+                       routineStatefulTextContains(h.brain.lastProgressMessage, "1 of 1 members missing"),
+                   "late_health_takeover_served_replacement_pauses_at_the_bound");
+      // Paused at zero members, the scheduler's completion never reports it
+      // healthy or running.
+      h.deployment.schedule(nullptr);
+      suite.expect(h.deployment.state == DeploymentState::deploying &&
+                       !routineStatefulTextContains(h.brain.lastProgressMessage, "deployed and healthy"),
+                   "late_health_takeover_paused_deployment_is_never_reported_healthy");
+      // The backoff elapses: one more attempt; failing again doubles it.
+      h.deployment.servedReplacementTimer.clear();
+      h.deployment.servedReplacementBackoffExpired();
+      ContainerView *fourth = onlyMember();
+      suite.expect(fourth != nullptr && fourth->uuid != thirdUUID && h.deployment.waitingOnContainers.contains(fourth) &&
+                       h.deployment.nDeployed() == 1,
+                   "late_health_takeover_served_replacement_resumes_when_the_backoff_elapses");
+      failLaunch(fourth);
+      const int64_t secondPauseMs = h.deployment.servedReplacementTimer.isLive() ? h.deployment.servedReplacementTimer.timeoutMs() : 0;
+      suite.expect(h.deployment.containers.empty() && secondPauseMs == 2 * firstPauseMs && h.brain.failureCount == 0,
+                   "late_health_takeover_served_replacement_backoff_doubles");
+      suite.expect(h.deployment.servedReplacementBackoffMs(20) == ApplicationDeployment::servedReplacementBackoffMaximumMs,
+                   "late_health_takeover_served_replacement_backoff_is_capped");
+      // The dependency is back: the next replacement comes up healthy and
+      // the deployment completes and forgets the pause.
+      h.deployment.servedReplacementTimer.clear();
+      h.deployment.servedReplacementBackoffExpired();
+      ContainerView *fifth = onlyMember();
+      if (fifth) h.deployment.containerIsHealthy(fifth);
+      suite.expect(fifth != nullptr && h.deployment.state == DeploymentState::running && h.deployment.nHealthy() == 1 &&
+                       h.deployment.servedReplacementsWithoutHealth == 0 && h.deployment.servedReplacementBackoffStep == 0 &&
+                       !h.deployment.servedReplacementTimer.isLive(),
+                   "late_health_takeover_served_deployment_recovers_by_itself");
     }
   }
+}
+
+// The scheduler's completion counted deployed members, not healthy ones: a
+// promoted master that rescheduled one missing member of a deployment whose
+// other recovered member was still starting reported it complete and
+// running as soon as the replacement turned healthy.
+static void testDeploymentCompletionRequiresEveryMemberHealthy(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  LateHealthHarness h(suite, false, 2, 19'706'500);
+  if (!h.machineReady) return;
+  ContainerView *first = h.member(0), *second = h.member(1);
+  if (first) h.deployment.containerIsHealthy(first);
+  h.deployment.plan.stateless.nBase = 3;
+  h.deployment.nTargetBase = 3;
+  h.deployment.state = DeploymentState::none;
+  h.deployment.waitingOnContainers.clear();
+  h.deployment.recoverAfterReboot();
+  ContainerView *replacement = nullptr;
+  for (ContainerView *container : h.deployment.containers)
+    if (container != nullptr && container != first && container != second) replacement = container;
+  if (replacement) h.deployment.containerIsHealthy(replacement);
+  suite.expect(replacement != nullptr && second != nullptr && second->state == ContainerState::scheduled &&
+                   h.deployment.state == DeploymentState::deploying && h.deployment.nHealthy() == 2 &&
+                   h.deployment.completionAwaitsHealth &&
+                   !routineStatefulTextContains(h.brain.lastProgressMessage, "deployed and healthy"),
+               "deployment_completion_is_not_reported_while_a_counted_member_is_unhealthy");
+  if (second) h.deployment.containerIsHealthy(second);
+  suite.expect(h.deployment.state == DeploymentState::running &&
+                   routineStatefulTextContains(h.brain.lastProgressMessage, "deployed and healthy"),
+               "deployment_completes_when_its_last_counted_member_turns_healthy");
 }
 
 static void testLateHealthDeadSurplusRetirement(TestSuite& suite)
@@ -14330,6 +14402,7 @@ int main(void)
     testLateHealthRecoveryGaps(suite);
     testLateHealthDeadSurplusRetirement(suite);
     testLateHealthTakeoverOfServedDeployment(suite);
+    testDeploymentCompletionRequiresEveryMemberHealthy(suite);
     dprintf(STDOUT_FILENO, "late_health_promotion passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -14352,6 +14425,7 @@ int main(void)
     testLateHealthRecoveryGaps(suite);
     testLateHealthDeadSurplusRetirement(suite);
     testLateHealthTakeoverOfServedDeployment(suite);
+    testDeploymentCompletionRequiresEveryMemberHealthy(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -26219,6 +26293,7 @@ int main(void)
   testLateHealthRecoveryGaps(suite);
   testLateHealthDeadSurplusRetirement(suite);
   testLateHealthTakeoverOfServedDeployment(suite);
+  testDeploymentCompletionRequiresEveryMemberHealthy(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);

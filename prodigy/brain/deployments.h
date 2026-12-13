@@ -1302,7 +1302,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   statefulTopologyRollbackWindow,
   inPlaceUpdateOutcomeDeadline,
   inPlaceHealthDeadline,
-  lateLaunchHealthDeadline
+  lateLaunchHealthDeadline,
+  servedReplacementBackoff
 };
 
 enum class LifecycleOp {
@@ -8422,6 +8423,7 @@ public:
   ~ApplicationDeployment()
   {
     cancelLateLaunchHealthDeadline();
+    cancelServedReplacementBackoff();
     if (thisBrain == nullptr)
     {
       return;
@@ -11203,8 +11205,61 @@ public:
   int64_t statefulDeferredScaleIntentUpdatedAtMs = 0;
 
   uint32_t nCrashes = 0;
-  // Served-deployment replacements since any member last reported healthy.
+  // Served-deployment replacements since any member last reported healthy,
+  // and the master's own backoff once they pause.  A promoted master starts
+  // the backoff again from its first step.
   uint32_t servedReplacementsWithoutHealth = 0;
+  uint32_t servedReplacementBackoffStep = 0;
+  TimeoutPacket servedReplacementTimer;
+  static constexpr int64_t servedReplacementBackoffMinimumMs = 1'000;
+  static constexpr int64_t servedReplacementBackoffMaximumMs = 300'000;
+
+  // The first pause is the plan's health deadline (at least a second); each
+  // further pause doubles it, up to five minutes.
+  int64_t servedReplacementBackoffMs(uint32_t step) const
+  {
+    int64_t delayMs = std::max<int64_t>(plan.config.msTilHealthy, servedReplacementBackoffMinimumMs);
+    for (uint32_t i = 0; i < step && delayMs < servedReplacementBackoffMaximumMs; ++i) delayMs *= 2;
+    return std::min(delayMs, servedReplacementBackoffMaximumMs);
+  }
+
+  void cancelServedReplacementBackoff(void)
+  {
+    if (!servedReplacementTimer.isLive()) return;
+    if (Ring::getRingFD() > 0) Ring::queueCancelTimeout(&servedReplacementTimer);
+    servedReplacementTimer.clear();
+  }
+
+  void pauseServedReplacement(void)
+  {
+    if (servedReplacementTimer.isLive()) return;
+    const int64_t delayMs = servedReplacementBackoffMs(servedReplacementBackoffStep);
+    servedReplacementBackoffStep += 1;
+    servedReplacementTimer.setTimeoutMs(uint64_t(delayMs));
+    servedReplacementTimer.dispatcher = this;
+    servedReplacementTimer.flags = uint64_t(DeploymentTimeoutFlags::servedReplacementBackoff);
+    Ring::queueTimeout(&servedReplacementTimer);
+    const uint32_t missing = nTarget() > nDeployed() ? nTarget() - nDeployed() : 0;
+    String message = {};
+    message.snprintf<"{itoa} of {itoa} members missing: {itoa} replacements with none healthy since; the next replacement attempt is in {itoa} ms"_ctv>(
+        uint64_t(missing), uint64_t(nTarget()), uint64_t(servedReplacementsWithoutHealth), uint64_t(delayMs));
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  // One more attempt per missing slot; failing again pauses for longer.
+  void servedReplacementBackoffExpired(void)
+  {
+    if (state == DeploymentState::failed || state == DeploymentState::decommissioning || next != nullptr ||
+        nDeployed() >= nTarget() || thisBrain == nullptr || !thisBrain->canControlNeurons()) return;
+    architect(nullptr, false, false, false);
+    if (toSchedule.empty()) return;
+    if (state == DeploymentState::none || state == DeploymentState::running)
+    {
+      state = DeploymentState::deploying;
+      stateChangedAtMs = Time::now<TimeResolution::ms>();
+    }
+    schedule(nullptr);
+  }
 
   bytell_hash_map<Machine *, uint32_t> countPerMachine;
   bytell_hash_map<Rack *, uint32_t> countPerRack;
@@ -11391,6 +11446,12 @@ public:
         {
           lateLaunchHealthTimer.clear();
           lateLaunchHealthDeadlineExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::servedReplacementBackoff:
+        {
+          servedReplacementTimer.clear();
+          servedReplacementBackoffExpired();
           break;
         }
     }
@@ -11923,7 +11984,12 @@ public:
     {
       return;
     }
-    if (container->deploymentID == plan.config.deploymentID()) servedReplacementsWithoutHealth = 0;
+    if (container->deploymentID == plan.config.deploymentID())
+    {
+      servedReplacementsWithoutHealth = 0;
+      servedReplacementBackoffStep = 0;
+      cancelServedReplacementBackoff();
+    }
 
     PRODIGY_DEBUG_LOG(
                  "deployment containerIsHealthy enter deploymentID=%llu appID=%u uuid=%llu stateBefore=%u waitingBefore=%llu nHealthy=%u/%u/%u\n",
@@ -12066,6 +12132,19 @@ public:
     {
       recoverAfterReboot();
     }
+    completeDeploymentAwaitingHealth();
+  }
+
+  // A scheduler that finished with a counted member not yet healthy left
+  // the deployment deploying; the last such member's health completes it.
+  bool completionAwaitsHealth = false;
+  void completeDeploymentAwaitingHealth(void)
+  {
+    if (!completionAwaitsHealth || state != DeploymentState::deploying || !waitingOnContainers.empty() ||
+        !toSchedule.empty() || schedulingStack.execution != nullptr || nDeployed() < nTarget() || nHealthy() < nTarget()) return;
+    completionAwaitsHealth = false;
+    thisBrain->pushSpinApplicationProgressToMothership(this, "all containers are deployed and healthy"_ctv);
+    if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
   }
 
   void containerIsRuntimeReady(ContainerView *container)
@@ -12689,6 +12768,7 @@ public:
     uint64_t reportBytes = std::min<uint64_t>(report.size(), 256);
 
     bool failedBeforeDeployHealthy = false;
+    bool servedReplica = false;
     bool replenishServedReplica = false;
     if (container->deploymentID == plan.config.deploymentID())
     {
@@ -12717,26 +12797,26 @@ public:
            (state == DeploymentState::deploying && waitingOnContainers.contains(container)));
       // A deployment that has served is never failed for one member that
       // does not come back: ordinary scheduling replaces it.  Only a first
-      // rollout fails by name.  The replacements are bounded: without any
-      // member reporting healthy, each slot is replaced at most twice, and
-      // beyond that the member is retired without a replacement.
-      const bool servedReplica = launchFailed && previous == nullptr &&
+      // rollout fails by name.  Without any member reporting healthy, each
+      // slot is replaced at most twice at once; after that replacement
+      // pauses on a capped backoff (servedReplacementBackoffMs) and resumes
+      // by itself, so a deployment whose dependency returns recovers.
+      servedReplica = launchFailed && previous == nullptr &&
           thisBrain->deploymentMayHaveServed(plan.config.deploymentID());
       failedBeforeDeployHealthy = launchFailed && !servedReplica;
       if (servedReplica)
       {
         replenishServedReplica = servedReplacementsWithoutHealth < std::max<uint32_t>(nTarget(), 1) * 2;
-        if (replenishServedReplica) servedReplacementsWithoutHealth += 1;
-        String uuid = {};
-        uuid.assignItoh(container->uuid);
-        String message = {};
         if (replenishServedReplica)
+        {
+          servedReplacementsWithoutHealth += 1;
+          String uuid = {};
+          uuid.assignItoh(container->uuid);
+          String message = {};
           message.snprintf<"container {} did not become healthy; deployment {itoa} has served, so it is replaced, not failed"_ctv>(
               uuid, plan.config.deploymentID());
-        else
-          message.snprintf<"container {} did not become healthy; deployment {itoa} replaced {itoa} members with none healthy since, so it is retired without a replacement"_ctv>(
-              uuid, plan.config.deploymentID(), uint64_t(servedReplacementsWithoutHealth));
-        thisBrain->pushSpinApplicationProgressToMothership(this, message);
+          thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        }
       }
     }
     // else a container from the previous deployment failed
@@ -12794,7 +12874,9 @@ public:
         stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
 
-      if (heldAwaitedLaunch || replenishCanonicalGraphReplica || replenishStatelessReplica || replenishServedReplica)
+      // A served member's slot is open again whether it is replaced now or
+      // after the backoff: the deployment never counts it as deployed.
+      if (heldAwaitedLaunch || replenishCanonicalGraphReplica || replenishStatelessReplica || servedReplica)
       {
         releaseContainerPlacementCounts(container);
       }
@@ -12850,6 +12932,10 @@ public:
           }
           schedule(nullptr);
         }
+      }
+      else if (servedReplica)
+      {
+        pauseServedReplacement();
       }
 
       if (failedCanary)
@@ -13708,6 +13794,17 @@ public:
       if (plan.config.type != ApplicationType::task &&
           nDeployed() < nTarget())
       {
+        co_return;
+      }
+      // Nothing is awaited, yet a member counted as deployed is not
+      // healthy: the deployment is not complete and is never reported so.
+      if (plan.config.type != ApplicationType::task && nHealthy() < nTarget())
+      {
+        String message = {};
+        message.snprintf<"{itoa} of {itoa} members are healthy; the deployment is not complete"_ctv>(
+            uint64_t(nHealthy()), uint64_t(nTarget()));
+        thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        completionAwaitsHealth = true;
         co_return;
       }
 
