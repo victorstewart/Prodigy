@@ -8618,10 +8618,9 @@ public:
     }
 
     // Each instruction stays durable until both its provider result and the
-    // resulting ClusterMachine identities commit together.  A crash in
-    // between therefore retries the exact instruction under this same durable
-    // operation ID; providers use that identity to recover rather than create
-    // another follower.
+    // resulting ClusterMachine identities commit together. Without a recorded
+    // failure, recovery uses the same operation and instruction identity.
+    // A recorded failure with outstanding work requires operator intervention.
     while (true)
     {
       const ProdigyPendingAddMachinesProvisioningIntent *recordedIntent =
@@ -8948,13 +8947,21 @@ public:
   // the existing Brain peers, including after a change of master.
   bytell_hash_map<uint64_t, uint64_t> pendingProvisioningAcknowledgements;
 
+  // Only the volatile wakeup can be discarded. Keep the failed instruction,
+  // its reservation and its original request identity until operator resolution.
+  static bool pendingProvisioningRequiresOperator(const ProdigyPendingAddMachinesOperation& operation,
+                                                  const ProdigyPendingAddMachinesProvisioningIntent& intent)
+  {
+    return operation.operationID == intent.operationID && !operation.lastFailure.empty();
+  }
+
   bool provisioningReservationReady(uint64_t operationID, uint64_t requiredGeneration) const
   {
     const auto *operation = findPendingAddMachinesOperation(operationID);
     const auto *intent = findPendingAddMachinesProvisioningIntent(operationID);
     return isActiveMaster() && requiredGeneration && recoveryAuthoritySnapshotDurable() &&
         operation && operation->request.clusterUUID == brainConfig.clusterUUID &&
-        intent && !intent->instructions.empty() &&
+        intent && !intent->instructions.empty() && !pendingProvisioningRequiresOperator(*operation, *intent) &&
         masterAuthorityGenerationAcknowledgedByTopologyPeers(requiredGeneration, true);
   }
 
@@ -8975,7 +8982,9 @@ public:
     {
       if (masterAuthorityEpoch != epoch || !isActiveMaster()) break;
       if (!pendingProvisioningAcknowledgements.contains(id)) continue;
-      if (!findPendingAddMachinesOperation(id) || !findPendingAddMachinesProvisioningIntent(id))
+      const auto *operation = findPendingAddMachinesOperation(id);
+      const auto *intent = findPendingAddMachinesProvisioningIntent(id);
+      if (!operation || !intent || pendingProvisioningRequiresOperator(*operation, *intent))
         pendingProvisioningAcknowledgements.erase(id);
       else
       {
@@ -9002,12 +9011,15 @@ public:
 
     for (uint64_t operationID : operationIDs)
     {
-      if (findPendingAddMachinesOperation(operationID) == nullptr)
+      const auto *operation = findPendingAddMachinesOperation(operationID);
+      if (!operation) continue;
+      if (const auto *intent = findPendingAddMachinesProvisioningIntent(operationID))
       {
-        continue;
-      }
-      if (findPendingAddMachinesProvisioningIntent(operationID))
-      {
+        if (pendingProvisioningRequiresOperator(*operation, *intent))
+        {
+          pendingProvisioningAcknowledgements.erase(operationID);
+          continue;
+        }
         pendingProvisioningAcknowledgements[operationID] = masterAuthorityRuntimeState.generation;
         continue;
       }

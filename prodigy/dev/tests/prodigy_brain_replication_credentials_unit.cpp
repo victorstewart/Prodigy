@@ -6537,14 +6537,60 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
                        provider.provisioningOperationIDs.front() &&
                    !deployment.machineCapacityDemand(ApplicationLifetime::base),
                "managed_demand_single_funded_operation_unsettled");
+  // A failed provider call is not an invitation to spend the reservation again.
+  // Neither a stale wakeup nor a recovered master may advance that instruction.
+  const auto failed = state;
+  auto held = [&](ResumableAddMachinesBrain& owner) {
+    const auto& current = owner.masterAuthorityRuntimeState;
+    uint64_t used = 0, brains = 0;
+    return provider.spinCalls == 1 && provider.provisioningOperationIDs.size() == 1 &&
+        provider.provisioningOperationIDs.front() == originalID && provider.provisioningInstructionIndices.size() == 1 &&
+        provider.provisioningInstructionIndices.front() == 0 && current == failed &&
+        current.pendingAddMachinesOperations.size() == 1 &&
+        current.pendingAddMachinesOperations.front().operationID == originalID &&
+        current.pendingAddMachinesOperations.front().resumeAttempts == 1 &&
+        current.pendingAddMachinesOperations.front().lastFailure.equals(
+            "unconfirmed or stale addMachines provisioning result"_ctv) &&
+        current.pendingAddMachinesProvisioningIntents.size() == 1 &&
+        current.pendingAddMachinesProvisioningIntents.front().nextInstructionIndex == 0 &&
+        current.machineSchemas.size() == 1 &&
+        owner.managedMachineSchemaUsage(owner.authoritativeTopology, current.machineSchemas.front(), used, brains) &&
+        used == 3 && !brains && owner.isActiveMaster() && owner.recoveryAuthoritySnapshotDurable() &&
+        owner.pendingProvisioningAcknowledgements.empty() && owner.activeAddMachinesOperations.empty();
+  };
   request();
-  suite.expect(provider.spinCalls == 1 && state.pendingAddMachinesOperations.size() == 1,
-               "managed_demand_pending_supply_not_purchased_twice");
+  suite.expect(held(brain), "managed_demand_pending_supply_not_purchased_twice");
   ++brain.masterAuthorityEpoch;
   brain.resumePendingAddMachinesOperations();
-  suite.expect(provider.spinCalls == 2 && provider.provisioningOperationIDs.front() ==
-                   provider.provisioningOperationIDs.back() && state.pendingAddMachinesOperations.size() == 1,
-               "managed_demand_promotion_reuses_original_identity");
+  suite.expect(held(brain), "managed_demand_promotion_holds_failed_reservation");
+
+  String serialized;
+  BitseryEngine::serialize(serialized, state);
+  ResumableAddMachinesBrain restored;
+  if (suite.require(BitseryEngine::deserializeSafe(serialized, restored.masterAuthorityRuntimeState),
+                    "managed_demand_failed_reservation_deserializes"))
+  {
+    thisBrain = &restored;
+    restored.iaas = &provider;
+    restored.weAreMaster = true;
+    restored.noMasterYet = false;
+    restored.nBrains = 1;
+    restored.brainConfig = brain.brainConfig;
+    restored.authoritativeTopology = brain.authoritativeTopology;
+    restored.masterAuthorityRuntimeStateDurable = true;
+    restored.durableMasterAuthorityRuntimeStateGeneration = restored.masterAuthorityRuntimeState.generation;
+    restored.resumePendingAddMachinesOperations();
+    suite.expect(held(restored), "managed_demand_restart_holds_failed_reservation");
+    restored.pendingProvisioningAcknowledgements[originalID] = restored.masterAuthorityRuntimeState.generation;
+    restored.flushProvisioningAcknowledgements();
+    suite.expect(held(restored), "managed_demand_failed_wakeup_cannot_redispatch");
+    bool refused = false;
+    restored.resumePendingAddMachinesOperationAsync(originalID, [&](bool ok) { refused = !ok; });
+    suite.expect(refused && held(restored), "managed_demand_failed_direct_resume_refused");
+    thisBrain = &brain;
+  }
+  delete restored.mesh;
+  restored.mesh = nullptr;
   brain.deployments.clear();
   brain.deploymentsByApp.clear();
   thisNeuron = savedNeuron;
@@ -49375,6 +49421,13 @@ int main(void)
     TestSuite suite;
     testInitialControlPlaneBootstrapBarrier(suite);
     std::printf("INITIAL_BOOTSTRAP_BARRIER_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "managed-machine-demand") == 0)
+  {
+    TestSuite suite;
+    testManagedMachineDemandUsesFundedJournal(suite);
+    std::printf("MANAGED_MACHINE_DEMAND_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "stateless-autoscale") == 0)
