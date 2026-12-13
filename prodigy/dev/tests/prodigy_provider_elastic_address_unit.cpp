@@ -338,6 +338,62 @@ static void testAwsPreflightRequiresInstanceProfile(TestSuite& suite)
   suite.expect(stringContains(error, "instanceProfile"_ctv), "aws_preflight_requires_instance_profile_reason");
 }
 
+static void scriptAwsBootstrapPlacement(FakeAwsElasticIaaS& aws)
+{
+  FakeAwsElasticIaaS::ExpectedCall call = {};
+  call.bodyContains = "Action=DescribeVpcs"_ctv;
+  call.response = "<DescribeVpcsResponse><vpcSet><item><vpcId>vpc-1</vpcId><isDefault>true</isDefault></item></vpcSet></DescribeVpcsResponse>"_ctv;
+  aws.expected.push_back(call);
+
+  call = {};
+  call.bodyContains = "Action=DescribeSubnets"_ctv;
+  call.response = "<DescribeSubnetsResponse><subnetSet><item><subnetId>subnet-1</subnetId><availabilityZone>us-east-1a</availabilityZone><defaultForAz>true</defaultForAz></item></subnetSet></DescribeSubnetsResponse>"_ctv;
+  aws.expected.push_back(call);
+
+  call = {};
+  call.bodyContains = "Action=DescribeSecurityGroups"_ctv;
+  call.response = "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-1</groupId></item></securityGroupInfo></DescribeSecurityGroupsResponse>"_ctv;
+  aws.expected.push_back(call);
+}
+
+static void testAwsFailedLaunchDoesNotResubmit(TestSuite& suite)
+{
+  for (bool transportOk : {false, true})
+  {
+    FakeAwsElasticIaaS aws = {};
+    aws.suite = &suite;
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.aws.bootstrapLaunchTemplateName = "fixture"_ctv;
+    runtime.aws.bootstrapLaunchTemplateVersion = "1"_ctv;
+    aws.configureRuntimeEnvironment(runtime);
+    scriptAwsBootstrapPlacement(aws);
+    aws.expected.push_back({"Action=AuthorizeSecurityGroupIngress"_ctv, 200, true, {}});
+    aws.expected.push_back({"Action=AuthorizeSecurityGroupIngress"_ctv, 200, true, {}});
+    aws.expected.push_back({"Action=DescribeLaunchTemplates"_ctv, 200, true,
+                            "<launchTemplateSet><item><launchTemplateId>lt-1</launchTemplateId></item></launchTemplateSet>"_ctv});
+    // Neither an error body nor a tag-only inventory match proves ownership.
+    aws.expected.push_back({"Action=RunInstances"_ctv, 503, transportOk,
+                            "<instancesSet><item><instanceId>i-unowned</instanceId></item></instancesSet>"_ctv});
+    aws.expected.push_back({"Filter.1.Name=tag%3Aprodigy_launch_token"_ctv, 200, true,
+                            "<instancesSet><item><instanceId>i-other</instanceId></item></instancesSet>"_ctv});
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    CoroutineStack stack = {};
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    bytell_hash_set<Machine *> machines;
+    String failure;
+    aws.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
+                     aws.nextExpected == aws.expected.size() && stringContains(failure, "reconciliation inconclusive"_ctv),
+                 "aws_failed_purchase_holds_after_one_create_and_inventory_only");
+  }
+}
+
 static void testAwsPreflightChecksProfileAndDryRuns(TestSuite& suite)
 {
   FakeAwsElasticIaaS aws = {};
@@ -360,20 +416,7 @@ static void testAwsPreflightChecksProfileAndDryRuns(TestSuite& suite)
   call.response = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv;
   aws.expected.push_back(call);
 
-  call = {};
-  call.bodyContains = "Action=DescribeVpcs"_ctv;
-  call.response = "<DescribeVpcsResponse><vpcSet><item><vpcId>vpc-1</vpcId><isDefault>true</isDefault></item></vpcSet></DescribeVpcsResponse>"_ctv;
-  aws.expected.push_back(call);
-
-  call = {};
-  call.bodyContains = "Action=DescribeSubnets"_ctv;
-  call.response = "<DescribeSubnetsResponse><subnetSet><item><subnetId>subnet-1</subnetId><availabilityZone>us-east-1a</availabilityZone><defaultForAz>true</defaultForAz></item></subnetSet></DescribeSubnetsResponse>"_ctv;
-  aws.expected.push_back(call);
-
-  call = {};
-  call.bodyContains = "Action=DescribeSecurityGroups"_ctv;
-  call.response = "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-1</groupId></item></securityGroupInfo></DescribeSecurityGroupsResponse>"_ctv;
-  aws.expected.push_back(call);
+  scriptAwsBootstrapPlacement(aws);
 
   call = {};
   call.bodyContains = "Action=AuthorizeSecurityGroupIngress"_ctv;
@@ -440,20 +483,7 @@ static void testAwsPreflightListsDryRunFailures(TestSuite& suite)
   call.response = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv;
   aws.expected.push_back(call);
 
-  call = {};
-  call.bodyContains = "Action=DescribeVpcs"_ctv;
-  call.response = "<DescribeVpcsResponse><vpcSet><item><vpcId>vpc-1</vpcId><isDefault>true</isDefault></item></vpcSet></DescribeVpcsResponse>"_ctv;
-  aws.expected.push_back(call);
-
-  call = {};
-  call.bodyContains = "Action=DescribeSubnets"_ctv;
-  call.response = "<DescribeSubnetsResponse><subnetSet><item><subnetId>subnet-1</subnetId><availabilityZone>us-east-1a</availabilityZone><defaultForAz>true</defaultForAz></item></subnetSet></DescribeSubnetsResponse>"_ctv;
-  aws.expected.push_back(call);
-
-  call = {};
-  call.bodyContains = "Action=DescribeSecurityGroups"_ctv;
-  call.response = "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-1</groupId></item></securityGroupInfo></DescribeSecurityGroupsResponse>"_ctv;
-  aws.expected.push_back(call);
+  scriptAwsBootstrapPlacement(aws);
 
   call = {};
   call.bodyContains = "Action=AuthorizeSecurityGroupIngress"_ctv;
@@ -662,6 +692,7 @@ int main(void)
   testAwsParseProcessCredentialMaterial(suite);
   testAwsParseMetadataCredentialMaterial(suite);
   testAwsPreflightRequiresInstanceProfile(suite);
+  testAwsFailedLaunchDoesNotResubmit(suite);
   testAwsPreflightChecksProfileAndDryRuns(suite);
   testAwsPreflightListsDryRunFailures(suite);
   testGcpPreflightRequiresServiceAccount(suite);

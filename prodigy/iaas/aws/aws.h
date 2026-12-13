@@ -2426,39 +2426,14 @@ private:
   }
 
   ProdigyHostTask<bool> compensateRunInstances(CoroutineStack *coro,
-                                               const String& requestBody,
+                                               const Vector<String>& acceptedIDs,
+                                               uint32_t count,
                                                const String& launchToken,
                                                String& failure)
   {
-    Vector<String> instanceIDs;
-    auto appendID = [&](const String& instanceID) -> void {
-      for (const String& existing : instanceIDs)
-      {
-        if (existing == instanceID)
-        {
-          return;
-        }
-      }
-      instanceIDs.push_back(instanceID);
-    };
-
-    String retryResponse;
-    String retryFailure;
-    const bool retryAccepted = co_await request(coro, requestBody, retryResponse, retryFailure);
-    if (retryAccepted)
-    {
-      Vector<String> retryBlocks;
-      awsCollectInstanceBlocks(retryResponse, retryBlocks);
-      for (const String& block : retryBlocks)
-      {
-        String instanceID;
-        if (awsExtractXMLValue(block, "instanceId", instanceID))
-        {
-          appendID(instanceID);
-        }
-      }
-    }
-
+    // Never replay RunInstances after failure. The first response and a
+    // read-only lookup of this launch are the only sources of owned IDs.
+    Vector<String> instanceIDs = acceptedIDs;
     bool first = true;
     String filters;
     awsAppendQueryParam(filters, "Filter.1.Name"_ctv, "tag:prodigy_launch_token"_ctv, first);
@@ -2474,7 +2449,7 @@ private:
                                providerServices.delay,
                                providerServices.operationDeadline);
     String inventoryFailure;
-    for (uint32_t attempt = 0; attempt < 60; ++attempt)
+    for (uint32_t attempt = 0; instanceIDs.size() < count && attempt < 60; ++attempt)
     {
       Vector<String> blocks;
       inventoryFailure.clear();
@@ -2482,10 +2457,12 @@ private:
       {
         for (const String& block : blocks)
         {
-          String instanceID;
-          if (awsExtractXMLValue(block, "instanceId", instanceID))
+          String instanceID, clientToken;
+          if (awsExtractXMLValue(block, "clientToken", clientToken) && clientToken == launchToken &&
+              awsExtractXMLValue(block, "instanceId", instanceID) && !instanceID.empty() &&
+              !instanceIDs.contains(instanceID))
           {
-            appendID(instanceID);
+            instanceIDs.push_back(instanceID);
           }
         }
         if (!instanceIDs.empty())
@@ -2499,21 +2476,9 @@ private:
       }
     }
 
-    if (instanceIDs.empty())
+    if (instanceIDs.empty() || instanceIDs.size() > count)
     {
-      if (retryAccepted)
-      {
-        failure.assign("aws RunInstances reconciliation returned no instances"_ctv);
-      }
-      else
-      {
-        failure.assign("aws RunInstances reconciliation inconclusive"_ctv);
-      }
-      if (!retryFailure.empty())
-      {
-        failure.append(": "_ctv);
-        failure.append(retryFailure);
-      }
+      failure.assign("aws RunInstances reconciliation inconclusive"_ctv);
       co_return false;
     }
     if (!co_await terminateCreatedInstances(coro, instanceIDs))
@@ -2540,18 +2505,25 @@ private:
                                      inventoryFailure) &&
           remaining.size() == instanceIDs.size())
       {
-        bool terminated = true;
+        Vector<String> terminated;
         for (const String& block : remaining)
         {
-          String state;
-          if (!awsExtractInstanceStateName(block, state) || state != "terminated"_ctv)
+          String instanceID, state;
+          if (!awsExtractXMLValue(block, "instanceId", instanceID) || !instanceIDs.contains(instanceID) ||
+              terminated.contains(instanceID) || !awsExtractInstanceStateName(block, state) || state != "terminated"_ctv)
           {
-            terminated = false;
             break;
           }
+          terminated.push_back(instanceID);
         }
-        if (terminated)
+        if (terminated.size() == instanceIDs.size())
         {
+          // A missing member in inventory cannot release the reservation.
+          if (terminated.size() != count)
+          {
+            failure.assign("aws RunInstances reconciliation incomplete"_ctv);
+            co_return false;
+          }
           failure.clear();
           co_return true;
         }
@@ -2585,13 +2557,15 @@ private:
   }
 
   ProdigyHostTask<bool> compensateFailedLaunch(BrainIaaSProvisioningCall& call, CoroutineStack *coro,
-                                               const String& requestBody,
+                                               const Vector<String>& acceptedIDs,
+                                               uint32_t count,
                                                const String& launchToken,
                                                String& operationFailure)
   {
     String compensationFailure;
     if (!co_await compensateRunInstances(coro,
-                                         requestBody,
+                                         acceptedIDs,
+                                         count,
                                          launchToken,
                                          compensationFailure))
     {
@@ -2959,6 +2933,7 @@ public:
     }
 
     Vector<String> createdInstanceIDs = {};
+    Vector<String> ownedInstanceIDs = {};
     Vector<String> provisionedInstanceIDs = {};
     auto provisioningAlreadyReported = [&](const String& instanceID) -> bool {
       for (const String& candidate : provisionedInstanceIDs)
@@ -2971,11 +2946,10 @@ public:
 
       return false;
     };
-    String runInstancesBody;
     String launchToken;
     {
       bool first = true;
-      String& body = runInstancesBody;
+      String body;
       String requestedCount = {};
       requestedCount.assignItoa(count);
       String lifetimeText;
@@ -3047,38 +3021,42 @@ public:
       String response = {};
       if (co_await request(coro, body, response, error) == false)
       {
-        String operationFailure = error;
-        (void)co_await compensateFailedLaunch(call, coro, body, launchToken, operationFailure);
-        error = operationFailure;
+        (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
       }
 
       Vector<String> launchedInstanceBlocks = {};
       awsCollectInstanceBlocks(response, launchedInstanceBlocks);
-      if (launchedInstanceBlocks.size() != count)
+      for (const String& block : launchedInstanceBlocks)
       {
-        error.snprintf<"aws RunInstances returned {itoa} instances but {itoa} were requested"_ctv>(
-            uint32_t(launchedInstanceBlocks.size()),
-            count);
-        String operationFailure = error;
-        (void)co_await compensateFailedLaunch(call, coro, body, launchToken, operationFailure);
-        error = operationFailure;
+        String instanceID, clientToken;
+        if (!awsExtractXMLValue(block, "instanceId", instanceID) || instanceID.empty() ||
+            createdInstanceIDs.contains(instanceID))
+        {
+          continue;
+        }
+        // Preserve accepted IDs even if the service omitted its token echo.
+        // Destructive compensation needs a matching token here or in inventory.
+        if (awsExtractXMLValue(block, "clientToken", clientToken))
+        {
+          if (clientToken != launchToken)
+          {
+            continue;
+          }
+          ownedInstanceIDs.push_back(instanceID);
+        }
+        createdInstanceIDs.push_back(instanceID);
+      }
+      if (launchedInstanceBlocks.size() != count || createdInstanceIDs.size() != count)
+      {
+        error.snprintf<"aws RunInstances returned {itoa} distinct instance IDs but {itoa} were requested"_ctv>(
+            uint32_t(createdInstanceIDs.size()), count);
+        (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
       }
 
-      for (const String& launchedInstanceBlock : launchedInstanceBlocks)
+      for (const String& instanceID : createdInstanceIDs)
       {
-        String instanceID = {};
-        if (awsExtractXMLValue(launchedInstanceBlock, "instanceId", instanceID) == false)
-        {
-          error.assign("aws RunInstances response missing instanceId"_ctv);
-          String operationFailure = error;
-          (void)co_await compensateFailedLaunch(call, coro, body, launchToken, operationFailure);
-          error = operationFailure;
-          co_return;
-        }
-
-        createdInstanceIDs.push_back(instanceID);
         MachineProvisioningProgress& progress = provisioningProgress.upsert(config.slug, config.providerMachineType, instanceID, instanceID);
         progress.status.assign("launch-submitted"_ctv);
         progress.ready = false;
@@ -3120,14 +3098,14 @@ public:
           {
             error.assign("aws instance provisioning wait canceled"_ctv);
             (void)co_await compensateFailedLaunch(
-                call, coro, runInstancesBody, launchToken, error);
+                call, coro, ownedInstanceIDs, count, launchToken, error);
             co_return;
           }
           continue;
         }
 
         (void)co_await compensateFailedLaunch(
-            call, coro, runInstancesBody, launchToken, error);
+            call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
       }
 
@@ -3201,7 +3179,7 @@ public:
       {
         error.assign("aws instance provisioning wait canceled"_ctv);
         (void)co_await compensateFailedLaunch(
-            call, coro, runInstancesBody, launchToken, error);
+            call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
       }
     }
@@ -3210,7 +3188,7 @@ public:
     {
       error.assign("aws instance provisioning timed out"_ctv);
       (void)co_await compensateFailedLaunch(
-          call, coro, runInstancesBody, launchToken, error);
+          call, coro, ownedInstanceIDs, count, launchToken, error);
       co_return;
     }
 
