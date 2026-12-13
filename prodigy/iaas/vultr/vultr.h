@@ -2773,6 +2773,7 @@ public:
     }
     Vector<PendingMachineProvisioning> pendingMachines;
     Vector<Machine *> readyMachines;
+    bool preserveForReview = false;
     auto parseCreateResponse = [&](const String& response, String& createdID, String& parseFailure) -> bool {
       simdjson::dom::parser parser;
       simdjson::dom::element doc = {};
@@ -2830,6 +2831,13 @@ public:
           createdID.clear();
           if (!recoveryFailure.empty()) createFailure = std::move(recoveryFailure);
         }
+        else
+        {
+          // Discovery identifies a possible allocation. Keep its identity for
+          // reconciliation without treating the failed purchase as confirmed.
+          preserveForReview = true;
+          if (error.empty()) error.assign("vultr create unconfirmed after identity recovery"_ctv);
+        }
       }
       if (createdID.empty())
       {
@@ -2866,11 +2874,16 @@ public:
                                     machine,
                                     error,
                                     managedVPCID.empty() ? nullptr : &managedVPCID,
-                                    pending.managedVPCRequestedAtCreate) == false)
+                                    pending.managedVPCRequestedAtCreate) == false || !machine)
         {
+          if (error.empty())
+          {
+            error.assign("vultr machine readiness unconfirmed"_ctv);
+            preserveForReview = true;
+          }
           break;
         }
-        if (machine && pending.requestedStorageMB > 0 && machine->totalStorageMB == 0)
+        if (pending.requestedStorageMB > 0 && machine->totalStorageMB == 0)
         {
           machine->totalStorageMB = pending.requestedStorageMB;
         }
@@ -2885,10 +2898,19 @@ public:
         delete machine;
       }
       readyMachines.clear();
-      if (!expectedSeedID.empty()) co_return;
+      if (preserveForReview || !expectedSeedID.empty()) co_return;
+
+      // Only a unique ID returned by this purchase belongs to its rollback.
+      // Exclude inventory matches and aliases before selecting boot blocks too.
+      bytell_hash_map<String, uint64_t> claims;
+      for (const auto& submission : submissions)
+        if (!submission.recoveredID.empty()) ++claims[submission.recoveredID];
+      for (const auto& pending : pendingMachines) ++claims[pending.createdID];
+
       Vector<String> labels;
       for (const PendingMachineProvisioning& pending : pendingMachines)
       {
+        if (claims[pending.createdID] != 1) continue;
         labels.push_back(pending.hostname);
         String destroyURL;
         destroyURL.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(
