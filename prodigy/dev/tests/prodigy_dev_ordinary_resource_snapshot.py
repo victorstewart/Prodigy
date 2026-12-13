@@ -42,6 +42,19 @@ def cgroup_relative(path):
     if not path.startswith(prefix) or "/../" in path or path.endswith("/.."): raise SnapshotError(f"unsafe cgroup {path}")
     return "/"+path[len(prefix):]
 
+def pulse_assignment_root(manifest):
+    root = pathlib.Path((manifest.parent / 'virtual-datacenter.cgroup').read_text().strip())
+    if root.name == 'prodigy-vdc-' + str(json.loads(manifest.read_bytes())['parentPid']) and root.resolve(strict=True) == root:
+        return root
+    return None
+
+def pulse_assignment_matches(root, index, uuid, pid, group, slice_id, identity):
+    # Unlike the ordinary sampler, require exactly one live PID and its exact leaf.
+    leaf = root / f'machine{index}/containers.slice/{uuid}.slice/leaf'
+    return (leaf.resolve(strict=True) == leaf and identity(leaf) == group and identity(leaf.parent) == slice_id and
+            (leaf / 'cgroup.procs').read_text() == f'{pid}\n' and
+            pathlib.Path(f'/proc/{pid}/cgroup').read_text() == '0::' + cgroup_relative(str(leaf)) + '\n')
+
 def cgroup_files(path):
     out={}
     for name in ("cpu.stat","memory.current","memory.peak","io.stat","cgroup.procs"):

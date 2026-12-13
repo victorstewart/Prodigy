@@ -2963,7 +2963,8 @@ final_log_qualification()
 {
    if [[ "$deploy_final_logs" == pulse ]]
    then
-      set -- "$1" "$deploy_second_receipt_ack_file" "$second_receipt_parent" "$deploy_plan_json"
+      set -- "$1" "$deploy_second_receipt_ack_file" "$second_receipt_parent" "$deploy_plan_json" \
+         "${script_dir}/prodigy_dev_ordinary_resource_snapshot.py"
    fi
    python3 -IB - "$1" "$tmpdir" "$cluster_name" "$provider_manifest" "$mothership_bin" "$deploy_final_logs" "${@:2}" <<'FINAL_LOGS'
 import base64, hashlib, json, os, re, stat, subprocess, sys, time
@@ -2986,6 +2987,14 @@ LINE = re.compile(
 def require(ok, reason):
     if not ok:
         sys.exit('final logs: ' + reason)
+
+if PULSE:
+    import runpy
+    require(len(sys.argv) == 11, 'missing Pulse resource observer')
+    helper = Path(sys.argv.pop())
+    require(helper.is_absolute() and helper.name == 'prodigy_dev_ordinary_resource_snapshot.py' and
+            helper.resolve(strict=True) == helper and helper.is_file(), 'invalid Pulse resource observer')
+    resources = runpy.run_path(str(helper))
 
 def roster(data, cluster):
     lines = data.decode('ascii').split('\n')
@@ -3152,18 +3161,14 @@ def pulse_trial(tmp, rows, deadline):
 def live_assignment(root, index, uuid, pid, ticks, group, slice_id, domain):
     proc = Path(f'/proc/{pid}')
     require(birth(pid) == ticks and clock_domain(proc) == domain, 'clock or birth changed')
-    leaf = root / f'machine{index}/containers.slice/{uuid}.slice/leaf'
-    require(leaf.resolve(strict=True) == leaf and identity(leaf) == group and identity(leaf.parent) == slice_id and
-            (leaf / 'cgroup.procs').read_text() == f'{pid}\n' and
-            (proc / 'cgroup').read_text() == '0::/' + str(leaf.relative_to('/sys/fs/cgroup')) + '\n' and
+    require(resources['pulse_assignment_matches'](root, index, uuid, pid, group, slice_id, identity) and
             birth(pid) == ticks, 'live assignment changed')
 
 def assignments(entries, manifest, rows, trial, terminal=None):
     domain = clock_domain(Path('/proc/self'))
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    root = Path((manifest.parent / 'virtual-datacenter.cgroup').read_text().strip())
-    require(root.name == 'prodigy-vdc-' + str(json.loads(manifest.read_bytes())['parentPid']) and
-            root.resolve(strict=True) == root, 'wrong assignment owner')
+    root = resources['pulse_assignment_root'](manifest)
+    require(root is not None, 'wrong assignment owner')
     members = {(i, u, DEPLOYMENT): (p, b) for i, u, _, p, b in rows}
     launches, exits, groups = {}, set(), set()
     for entry in entries:
