@@ -12409,9 +12409,11 @@ public:
     if (!artifactReceiveCapacity(pool, storageBytesForMB(container->plan.filesystemMB()), failure)) return false;
     ProdigyReceive::Intent intent;
     if (!ProdigyReceive::begin(store, intent, failure)) return false;
-    // The same directory the store descriptor names, never a configured root.
+    // The same directory the store descriptor names, the quota root's store,
+    // never a process root a unit test may have redirected.
     String workspace;
-    workspace.assign("/containers/store/"_ctv);
+    workspace.assign(ContainerStoreRoot::productionApp);
+    workspace.append('/');
     workspace.append(String(intent.name().c_str()));
     workspace.append("/workspace"_ctv);
     const bool completed = materializeInReceiveDirectory(container, compressedContainerPath, workspace, pool, store, failure);
