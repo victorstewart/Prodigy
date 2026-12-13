@@ -10544,8 +10544,9 @@ public:
   }
 
   // Every Brain that may receive this master's authority decodes the v38
-  // late-launch slot: each Brain of the commissioned topology, or before one
-  // exists, each registered peer.
+  // slot (management endpoint and late-launch holds, one capability bit):
+  // each Brain of the commissioned topology, or before one exists, each
+  // registered peer.
   bool lateLaunchHealthGracePeersCapable() const
   {
     ClusterTopology topology = {};
@@ -14411,7 +14412,8 @@ public:
                            [](const auto& h) { return h.replacing(); })))) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
-           (masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() || peer->lateLaunchHealthGraceCapabilityAcknowledged) &&
+           ((masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() && masterAuthorityRuntimeState.mothershipManagementEndpoint.empty()) ||
+            peer->lateLaunchHealthGraceCapabilityAcknowledged) &&
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [](const auto& authority) { return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap; }) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->memberSeedBootstrapCapabilityAcknowledged)) &&
@@ -29737,6 +29739,16 @@ public:
     if (!request.config.empty() && !request.config.configured())
     {
       failure.assign("management endpoint configuration is incomplete"_ctv);
+      return false;
+    }
+    // The endpoint travels in the v38 authority slot. A Brain that cannot
+    // decode it would drop every later generation unacknowledged, stalling
+    // every reply that waits on its receipt, so a new endpoint waits until
+    // each Brain advertises the slot capability. Removal empties the slot.
+    if (!request.config.empty() && !(masterAuthorityRuntimeState.mothershipManagementEndpoint == request.config) &&
+        !lateLaunchHealthGracePeersCapable())
+    {
+      failure.assign("management endpoint configuration requires every Brain to support it"_ctv);
       return false;
     }
     if (masterAuthorityRuntimeState.generation >= UINT64_MAX - 1)

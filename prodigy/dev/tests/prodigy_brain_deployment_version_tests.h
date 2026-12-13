@@ -403,9 +403,44 @@ static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTest
                "late_launch_hold_orphan_record_is_pruned_by_the_master");
 
   brain.lateLaunchHealthGraces.clear();
+  brain.masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
   brain.pendingLateLaunchHealthGraceProgress.clear();
   brain.deployments.erase(deploymentID);
   delete deployment;
+}
+
+// The management endpoint shares the v38 slot: it is configured only once
+// every Brain decodes the slot, and never sent to one that cannot.
+static void testManagementEndpointReplication(TestSuite& suite, StreamingTestBrain& brain, BrainView (&peers)[2])
+{
+  MothershipManagementEndpointConfigureRequest request = {};
+  request.config.address = {0x20, 0x01, 0x0d, 0xb8};
+  request.config.address[15] = 0x38;
+  request.config.port = 8443;
+  request.config.clusterStaticPrivateKey.fill(0x11);
+  request.config.mothershipStaticPublicKey.fill(0x22);
+  request.config.psk.fill(0x33);
+  String failure = {};
+  peers[0].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(request.config.configured() && !brain.applyMothershipManagementEndpointConfigure(request, failure) &&
+                   brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.empty() &&
+                   brain.peerCanReceiveMasterAuthorityState(&peers[1]),
+               "management_endpoint_waits_while_a_peer_cannot_decode_the_slot");
+  MothershipManagementEndpointConfigureRequest removal = {};
+  suite.expect(brain.applyMothershipManagementEndpointConfigure(removal, failure),
+               "management_endpoint_removal_is_accepted_while_a_peer_cannot_decode_the_slot");
+
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  const bool accepted = brain.applyMothershipManagementEndpointConfigure(request, failure);
+  brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = request.config;
+  suite.expect(accepted && brain.peerCanReceiveMasterAuthorityState(&peers[1]),
+               "management_endpoint_is_configured_once_every_peer_decodes_the_slot");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peers[1]) && brain.peerCanReceiveMasterAuthorityState(&peers[0]),
+               "management_endpoint_is_never_sent_to_a_peer_that_cannot_decode_the_slot");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.clear();
 }
 
 // Three Brains: the reply waits for every peer's receipt of the generation
@@ -551,6 +586,7 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
   delete inFlight;
   if (fixtureReady) testBudgetDeviceReplication(suite, brain, mothership, peers);
   if (fixtureReady) testLateLaunchHealthGraceReplication(suite, brain, peers);
+  if (fixtureReady) testManagementEndpointReplication(suite, brain, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;
