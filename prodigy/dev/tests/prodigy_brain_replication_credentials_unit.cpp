@@ -45452,6 +45452,114 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
+static void testMachinePurchaseStatus(TestSuite& suite)
+{
+  using Report = ListMachinePurchases;
+  constexpr auto topic = MothershipTopic::listMachinePurchases;
+  static_assert(uint16_t(topic) == 81);
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  ScopedSoleBrainTopology topology(brain, uint128_t(0x3601));
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.masterAuthorityEpoch = 36;
+  brain.brainConfig.clusterUUID = 0x3600;
+  auto& state = brain.masterAuthorityRuntimeState;
+  state.generation = 360;
+  state.hasCompletedInitialMasterElection = true;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = state.generation;
+  Mothership stream = {};
+  stream.isFixedFile = true;
+  stream.fslot = 12;
+  if (!suite.require(brain.activateMothershipConnection(&stream), "purchase_status_stream")) return;
+
+  Report query = {};
+  query.clusterUUID = brain.brainConfig.clusterUUID;
+  auto empty = query;
+  suite.expect(brain.describeMachinePurchases(empty) && empty.rows.empty() &&
+                   prodigyMachinePurchaseReportValid(empty, query.clusterUUID), "purchase_status_empty_confirmed");
+
+  for (uint64_t id : {1u, 2u, 3u})
+  {
+    auto& operation = state.pendingAddMachinesOperations.emplace_back();
+    operation.operationID = id;
+    operation.request.clusterUUID = query.clusterUUID;
+    if (id == 3) continue; // Legacy pre-create journal with no recoverable instruction.
+    if (id == 1) operation.lastFailure.assign("synthetic private provider detail"_ctv);
+    auto& intent = state.pendingAddMachinesProvisioningIntents.emplace_back();
+    intent.operationID = id;
+    intent.nextInstructionIndex = id == 1 ? 4 : 0;
+    auto& instruction = intent.instructions.emplace_back();
+    instruction.backing = ClusterMachineBacking::cloud;
+    instruction.lifetime = MachineLifetime::ondemand;
+    instruction.cloud.schema.assign("private-schema"_ctv);
+    instruction.count = id == 1 ? 2 : 1;
+  }
+  auto& legacy = state.pendingAutonomousProvisioningOperations.emplace_back();
+  legacy.operationID = 4;
+  legacy.deploymentID = 71;
+  legacy.machineSchema.assign("private-schema"_ctv);
+  legacy.count = 3;
+  state.nextPendingAddMachinesOperationID = 5;
+
+  const auto before = state;
+  const auto writes = brain.persistCalls;
+  auto direct = query;
+  if (!suite.require(brain.describeMachinePurchases(direct) && direct.rows.size() == 4 &&
+                     direct.generation == state.generation && prodigyMachinePurchaseReportValid(direct, query.clusterUUID),
+                     "purchase_status_complete_generation")) return;
+  const auto row = [&](uint64_t id, uint8_t reason, uint32_t instruction, uint32_t count) {
+    const auto& item = direct.rows[id - 1];
+    return item.operationID == id && item.reason == reason && item.instruction == instruction && item.count == count;
+  };
+  suite.expect(row(1, Report::heldFailure, 4, 2) && row(2, Report::unresolvedIntent, 0, 1) &&
+                   row(3, Report::missingIntent, UINT32_MAX, 0) && row(4, Report::legacyReservation, UINT32_MAX, 3),
+               "purchase_status_only_recorded_failure_is_held");
+
+  String bytes, frame;
+  BitseryEngine::serialize(bytes, query);
+  Message *request = buildMothershipMessage(frame, topic, bytes);
+  const auto valid = [](Message *message) {
+    return ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+  };
+  if (!suite.require(bytes.size() == Report::requestBytes && valid(request), "purchase_status_query_framed")) return;
+  brain.mothershipHandler(&stream, request);
+  bool received = false;
+  forEachMessageInBuffer(stream.wBuffer, [&](Message *reply) {
+    if (reply->size != stream.wBuffer.size() || MothershipTopic(reply->topic) != topic || valid(reply)) return;
+    String body;
+    uint8_t *args = reply->args;
+    Report report = {};
+    received = ProdigyIngressValidation::extractVariableStringView(args, reply->terminal(), body) &&
+               args == reply->terminal() && body.size() <= Report::maximumBytes &&
+               BitseryEngine::deserializeSafe(body, report) && equalSerializedObjects(report, direct);
+  });
+  suite.expect(received, "purchase_status_single_reply_matches_projection_and_rejects_query_role");
+  suite.expect(state == before && brain.persistCalls == writes, "purchase_status_read_does_not_change_authority");
+  suite.expect(!valid(buildMothershipMessage(frame, topic, bytes, uint32_t(1))), "purchase_status_rejects_trailing_field");
+
+  state.pendingAddMachinesOperations.front().lastFailure.assign("different private detail"_ctv);
+  auto redacted = query;
+  suite.expect(brain.describeMachinePurchases(redacted) && equalSerializedObjects(redacted, direct),
+               "purchase_status_never_exports_failure_text");
+  auto rejected = [&](Report request) { return !brain.describeMachinePurchases(request); };
+  auto foreign = query;
+  ++foreign.clusterUUID;
+  suite.expect(rejected(foreign), "purchase_status_rejects_foreign_cluster");
+  brain.weAreMaster = false;
+  suite.expect(rejected(query), "purchase_status_rejects_follower");
+  brain.weAreMaster = true;
+  --brain.durableMasterAuthorityRuntimeStateGeneration;
+  suite.expect(rejected(query), "purchase_status_rejects_undurable_generation");
+  ++brain.durableMasterAuthorityRuntimeStateGeneration;
+  brain.nBrains = 2;
+  suite.expect(rejected(query), "purchase_status_rejects_incomplete_peer_roster");
+  brain.nBrains = 1;
+  legacy.operationID = 1;
+  suite.expect(rejected(query), "purchase_status_rejects_cross_journal_id_alias");
+}
+
 static void testUpgradeAdmissionIncompleteReportReplies(TestSuite& suite)
 {
   for (const bool master : {false, true})
@@ -49383,6 +49491,13 @@ int main(void)
   if (pinNeuronWormholeBoundaryAwayFromHost() == false)
   {
     return EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "machine-purchase-status") == 0)
+  {
+    TestSuite suite = {};
+    testMachinePurchaseStatus(suite);
+    std::printf("MACHINE_PURCHASE_STATUS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "explicit-provider-hold") == 0)
   {
