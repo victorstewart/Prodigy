@@ -3106,6 +3106,13 @@ def scan(root, rows, before=None, copies=None, history=None):
         logs.append(stamps)
     return logs, found
 
+def pulse_source(info, inode, *, exited=False):
+    # Teardown may unlink a verified writer's log after its exit digest.
+    # Only the original held descriptor can prove the bytes in that case.
+    require((info.st_dev, info.st_ino) == inode and stat.S_ISREG(info.st_mode) and
+            (info.st_mode & 0o077) == 0 and (info.st_nlink == 1 or (exited and info.st_nlink == 0)),
+            'changed or shared output')
+
 # Machine logs contain the exit digests, not the private Pulse traces.
 # Pin just the two regular output descriptors while each birth is live.
 def pulse_outputs(rows):
@@ -3116,12 +3123,13 @@ def pulse_outputs(rows):
         for fd, name in enumerate(('stdout', 'stderr'), 1):
             source = Path(f'/proc/{pid}/fd/{fd}')
             prior = source.stat()
-            require(stat.S_ISREG(prior.st_mode) and prior.st_nlink == 1, 'non-file output')
-            handle = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
             inode = prior.st_dev, prior.st_ino
-            require(inode not in inodes and os.path.samestat(prior, os.fstat(handle)) and
-                    os.path.samestat(prior, source.stat()), 'changed or shared output')
-            streams[index, name] = handle
+            pulse_source(prior, inode)
+            require(inode not in inodes, 'shared output')
+            handle = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+            pulse_source(os.fstat(handle), inode)
+            pulse_source(source.stat(), inode)
+            streams[index, name] = handle, inode
             inodes.add(inode)
         require(birth(pid) == ticks, 'changed writer')
     return streams
@@ -3156,12 +3164,14 @@ def pulse_copies(tmp, found, streams=None):
             expected.add(path)
             size, digest = int(match[field]), match[field+1].decode()
             if streams is not None:
-                handle = streams[index, name]
+                handle, inode = streams[index, name]
                 before = os.fstat(handle)
+                pulse_source(before, inode, exited=True)
                 data = os.pread(handle, size + 1, 0)
                 after = os.fstat(handle)
+                pulse_source(after, inode, exited=True)
                 require(before.st_size == after.st_size == len(data) == size and
-                        before.st_nlink == after.st_nlink == 1 and
+                        before.st_nlink == after.st_nlink and
                         before.st_ctime_ns == after.st_ctime_ns and before.st_mtime_ns == after.st_mtime_ns and
                         hashlib.sha256(data).hexdigest() == digest, 'output digest mismatch')
                 os.close(handle)
@@ -3170,7 +3180,8 @@ def pulse_copies(tmp, found, streams=None):
             data, stamp = read_file(path, FIRST)
             meta = path.lstat()
             require(stamp == [meta.st_dev, meta.st_ino, size, digest] and
-                    stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_uid == os.geteuid(), 'invalid trace copy')
+                    meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == 0o600 and
+                    meta.st_uid == os.geteuid(), 'invalid trace copy')
             if name == 'stdout':
                 pulse_frame(data)
             else:
