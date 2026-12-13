@@ -33155,6 +33155,11 @@ LOCAL_RUNTIME
 
 public:
 
+  static bool unitTestFormatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster, std::string& output)
+  {
+    return formatMachinePurchases(report, cluster, output);
+  }
+
   // Stand in for Brain's reserveApplicationID and reserveDeploymentVersionID
   // answers during plan preparation.
   std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;

@@ -1,13 +1,16 @@
 #include <networking/includes.h>
 #include <services/debug.h>
 
+#define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
 #define main nametag_mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
+#undef PRODIGY_MOTHERSHIP_TEST_ACCESS
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 
 class TestSuite {
@@ -422,8 +425,71 @@ static bool parseJSON(const char *jsonText, String& storage, simdjson::dom::elem
   return parser.parse(storage.data(), storage.size()).get(doc) == simdjson::SUCCESS;
 }
 
+static void testMachinePurchaseStatus(TestSuite& suite)
+{
+  using Report = ListMachinePurchases;
+  constexpr auto topic = MothershipTopic::listMachinePurchases;
+  static_assert(uint16_t(topic) == 81);
+  constexpr uint128_t cluster = 0x1234;
+  Report report = {};
+  report.clusterUUID = cluster;
+  String frame = {};
+  Message::constructSerialized(frame, report, topic);
+  frame.append('x');
+  auto *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(std::strcmp(prodigyMothershipTopicName(topic), "listMachinePurchases") == 0 &&
+                   ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()) &&
+                   !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal() + 1),
+               "purchase_cli_exact_query");
+
+  std::string output;
+  auto refuses = [&](const char *name) {
+    output = "stale";
+    suite.expect(!Mothership::unitTestFormatMachinePurchases(report, cluster, output) && output.empty(), name);
+  };
+  report.generation = 19;
+  refuses("purchase_cli_no_query_as_report");
+  report.generation = 0;
+  report.outcome = Report::unsupportedSize;
+  refuses("purchase_cli_no_oversize_as_empty");
+  report.outcome = Report::complete;
+  refuses("purchase_cli_no_zero_generation");
+  report.generation = 19;
+  String id = {};
+  id.assignItoh(cluster);
+  const std::string header = std::string("listMachinePurchases cluster=") + id.c_str() + " generation=19 rows=";
+  suite.expect(Mothership::unitTestFormatMachinePurchases(report, cluster, output) && output == header + "0\n",
+               "purchase_cli_empty");
+  report.rows.push_back({10, 0, 2, Report::heldFailure});
+  report.rows.push_back({11, 3, 1, Report::unresolvedIntent});
+  report.rows.push_back({12, UINT32_MAX, 4, Report::legacyReservation});
+  report.rows.push_back({13, UINT32_MAX, 0, Report::missingIntent});
+  suite.expect(Mothership::unitTestFormatMachinePurchases(report, cluster, output) &&
+                   output == header + "4\n"
+                       "operation=10 instruction=0 count=2 status=held-recorded-failure\n"
+                       "operation=11 instruction=3 count=1 status=pending-outcome-unknown\n"
+                       "operation=12 count=4 status=legacy-outcome-unknown\n"
+                       "operation=13 status=intent-missing\n",
+               "purchase_cli_distinct_statuses");
+  report.clusterUUID = cluster + 1;
+  refuses("purchase_cli_no_foreign_cluster");
+  report.clusterUUID = cluster;
+  report.version = 2;
+  refuses("purchase_cli_no_unknown_version");
+  report.version = 1;
+  report.rows.push_back({10, 1, 1, Report::unresolvedIntent});
+  refuses("purchase_cli_no_duplicate_operation");
+}
+
 int main(void)
 {
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "list-machine-purchases") == 0)
+  {
+    TestSuite suite = {};
+    testMachinePurchaseStatus(suite);
+    basics_log("SUMMARY: failed=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
 
