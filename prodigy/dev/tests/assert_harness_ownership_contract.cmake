@@ -389,3 +389,16 @@ if(_kill_command EQUAL -1 OR _kill_parse LESS _kill_command OR _kill_placed LESS
    _kill_selected LESS _kill_parse OR _kill_provider LESS _kill_placed OR _kill_provider LESS _kill_selected)
    message(FATAL_ERROR "Mothership must validate the kill request and prove placement before authorizing the provider")
 endif()
+
+# The manifest's parentPid is the virtual-datacenter provider, which runs in
+# the host network namespace. A harness client or observation entering its
+# network namespace runs on the host, not on the virtual datacenter's public
+# side; prodigy_dev_vdc_parent_netns enters pvd-p-<identity> instead.
+file(GLOB _harness_scripts "${PRODIGY_ROOT}/prodigy/dev/tests/*.sh")
+foreach(_script IN LISTS _harness_scripts)
+   file(STRINGS "${_script}" _parent_net_entries REGEX
+      [[nsenter.*-t[ ]+"?\$[{]?(parent|provider)[A-Za-z_]*[}]?"?[ ]+(-n|--net)]])
+   if(_parent_net_entries)
+      message(FATAL_ERROR "harness enters the manifest parent's network namespace (the host's) in ${_script}: ${_parent_net_entries}")
+   endif()
+endforeach()
