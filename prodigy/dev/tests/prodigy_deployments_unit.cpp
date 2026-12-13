@@ -1254,6 +1254,87 @@ static void testQueuedInPlaceReservation(TestSuite& suite)
   thisBrain = saved;
 }
 
+// A positive grant below the loop minimum launches on one minimum-sized
+// device. Placement, claims, growth and in-place funding all charge that
+// backing, never the smaller grant, so the device cannot be overcommitted.
+static void testSmallStorageGrantChargesBacking(TestSuite& suite)
+{
+  Rack rack = {};
+  const uint32_t grants[] = {1, 64, 127, 128, 129};
+  const uint32_t backing[] = {128, 128, 128, 128, 129};
+  for (size_t index = 0; index < 5; ++index)
+  {
+    Machine machine = {};
+    machine.rack = &rack;
+    machine.slug = "dev-baremetal"_ctv;
+    machine.state = MachineState::healthy;
+    machine.nLogicalCores_available = 64;
+    machine.memoryMB_available = 65'536;
+    machine.storageMB_available = 4096 + 512;
+    seedPlacementInventory(machine, 4096, 512);
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, false);
+    deployment.plan.config.type = ApplicationType::stateless;
+    deployment.plan.config.cpuMode = ApplicationCPUMode::isolated;
+    deployment.plan.config.nLogicalCores = 1;
+    deployment.plan.config.memoryMB = 64;
+    deployment.plan.config.filesystemMB = 64;
+    deployment.plan.config.storageMB = grants[index];
+    const ApplicationConfig& config = deployment.plan.config;
+    const uint32_t expected = 512 / backing[index];
+    Machine::StoragePools reserved = {};
+    reserved.adjust(config, 1);
+    suite.expect(config.totalStorageMB() == 64 + backing[index] && reserved.dataMB == backing[index] &&
+                     machine.storagePoolFit(config, UINT32_MAX, {}) == expected &&
+                     ApplicationDeployment::nFitOnMachine(&deployment, &machine, UINT32_MAX) == expected,
+                 "small_storage_grant_places_and_charges_backing");
+    dprintf(STDOUT_FILENO, "small-grant storageMB=%u charged=%u fit=%u\n", grants[index],
+            unsigned(reserved.dataMB), ApplicationDeployment::nFitOnMachine(&deployment, &machine, UINT32_MAX));
+
+    // Growth inside the backing needs no data; past it, only the excess.
+    ApplicationConfig grown = config;
+    grown.storageMB = 128;
+    machine.storageReserved.dataMB = 512 - 1;
+    suite.expect(machine.storageGrowthFits(config, grown, 1), "small_storage_grant_grows_inside_backing");
+    grown.storageMB = 130;
+    machine.storageReserved.dataMB = 512 - (130 - backing[index]);
+    const bool fitsExcess = machine.storageGrowthFits(config, grown, 1);
+    machine.storageReserved.dataMB += 1;
+    suite.expect(fitsExcess && !machine.storageGrowthFits(config, grown, 1),
+                 "small_storage_grant_growth_charges_only_backing_excess");
+  }
+
+  // With several data mounts, a small grant still takes exactly one device.
+  Machine machine = {};
+  machine.rack = &rack;
+  machine.state = MachineState::healthy;
+  machine.nLogicalCores_available = 64;
+  machine.memoryMB_available = 65'536;
+  seedPlacementInventory(machine, 4096, 200);
+  machine.hardware.disks.push_back(machine.hardware.disks.back());
+  machine.hardware.disks.back().mountPath.assign("/srv/data-b"_ctv);
+  machine.refreshStorageCapacity();
+  machine.storageMB_available = 4096 + 400;
+  ApplicationConfig config = {};
+  config.filesystemMB = 64;
+  config.storageMB = 64;
+  auto pools = machine.storageReserved;
+  pools.adjust(config, 1);
+  suite.expect(machine.storageReserved.mounts.size() == 2 && machine.storagePoolFit(config, UINT32_MAX, {}) == 1 &&
+                   pools.mounts[0].used == 128 && pools.mounts[1].used == 0,
+               "small_storage_grant_takes_one_minimum_device_across_mounts");
+
+  config.storageMB = 0;
+  suite.expect(machine.storagePoolFit(config, 7, {}) == 7 && config.totalStorageMB() == 64,
+               "zero_storage_grant_charges_no_data");
+  Machine bare = {};
+  bare.rack = &rack;
+  bare.state = MachineState::healthy;
+  seedPlacementInventory(bare, 4096, 0);
+  config.storageMB = 64;
+  suite.expect(bare.storagePoolFit(config, UINT32_MAX, {}) == 0, "small_storage_grant_needs_a_data_device");
+}
+
 // A data volume cannot satisfy a rootfs grant, or vice versa. Use the
 // inventory collector's existing stat seam and keep the combined size fixed.
 static void testStoragePoolPlacement(TestSuite& suite)
@@ -1470,10 +1551,10 @@ static void testStoragePoolPlacement(TestSuite& suite)
   machine.storageMB_available = int32_t(small.plan.config.totalStorageMB()) - 1;
   suite.expect(!fits(small), "pool_placement_operator_capacity_still_binds");
   apply();
-  for (uint32_t invalid : {1u, 127u})
+  for (uint32_t below : {1u, 127u})
   {
-    small.plan.config.storageMB = invalid;
-    suite.expect(!fits(small), "pool_placement_positive_below_minimum_refused");
+    small.plan.config.storageMB = below;
+    suite.expect(fits(small), "pool_placement_positive_below_minimum_backed_at_minimum");
   }
   small.plan.config.storageMB = 0;
   suite.expect(fits(small), "pool_placement_no_data_demand_succeeds");
@@ -13389,6 +13470,7 @@ int main(void)
   if (selector != nullptr && std::strcmp(selector, "storage-pool-placement") == 0)
   {
     testStoragePoolPlacement(suite);
+    testSmallStorageGrantChargesBacking(suite);
     dprintf(STDOUT_FILENO, "storage_pool_placement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -15515,7 +15597,9 @@ int main(void)
 
     Vector<ProdigyContainerStorageDevicePlan> plans;
     prodigyBuildContainerStorageDevicePlan(mountPaths, "container-uuid"_ctv, 127, plans);
-    suite.expect(plans.empty(), "storage_plan_builder_requires_minimum_loop_device_size");
+    suite.expect(plans.size() == 1 && plans[0].mountPath == "/archive"_ctv &&
+                     plans[0].sizeMB == prodigyContainerStorageLoopMinimumDeviceMB,
+                 "storage_plan_builder_backs_small_grant_with_one_minimum_device");
 
     prodigyBuildContainerStorageDevicePlan(mountPaths, "container-uuid"_ctv, 256, plans);
     suite.expect(plans.size() == 2, "storage_plan_builder_uses_inventory_mount_paths");
@@ -25434,6 +25518,7 @@ int main(void)
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
   testQueuedInPlaceReservation(suite);
+  testSmallStorageGrantChargesBacking(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);

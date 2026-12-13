@@ -4010,9 +4010,11 @@ public:
   uint32_t filesystemMB = 0;
   uint32_t storageMB = 0; // always mounted at /storage
 
+  // What the machine reserves: the image grant plus the data backing,
+  // which is never below the loop minimum for a positive storageMB.
   uint32_t totalStorageMB(void) const
   {
-    return filesystemMB + storageMB;
+    return filesystemMB + prodigyContainerStorageBackingMB(storageMB);
   }
 
   uint32_t memoryMB = 0; // standard container memory request

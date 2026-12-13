@@ -1806,7 +1806,7 @@ private:
         machine->runtimeReady == false ||
         !machine->storageReservationsFit() ||
         machine->storageCapacity.artifactMB < deferred.launchPlan.config.filesystemMB ||
-        machine->storageCapacity.dataMB < deferred.launchPlan.config.storageMB ||
+        machine->storageCapacity.dataMB < prodigyContainerStorageBackingMB(deferred.launchPlan.config.storageMB) ||
         machine->reportedDatacenterFragment != brain->brainConfig.datacenterFragment ||
         machine->reportedFragment != machine->fragment)
     {
@@ -6192,8 +6192,8 @@ public:
       return false;
     const auto *schemas = thisBrain->approvedMachineSchemas();
     if (!schemas || schemas->empty() || applicationRequiredWholeGPUs(live) || live.nicSpeedGbps ||
-        prodigyApplicationRequiresInternetBenchmark(live) || live.storageMB > UINT32_MAX - live.filesystemMB ||
-        (live.storageMB && live.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) ||
+        prodigyApplicationRequiresInternetBenchmark(live) ||
+        prodigyContainerStorageBackingMB(live.storageMB) > UINT32_MAX - live.filesystemMB ||
         (applicationUsesSharedCPUs(live) && !live.sharedCPUMillis &&
          live.nLogicalCores > UINT32_MAX / prodigyCPUUnitsPerCore)) return false;
 
@@ -6244,7 +6244,7 @@ public:
       }
       const auto& shape = schema.deployable;
       if (!shape.valid()) return false;
-      if (live.filesystemMB > shape.artifactMB || live.storageMB > shape.dataMB ||
+      if (live.filesystemMB > shape.artifactMB || prodigyContainerStorageBackingMB(live.storageMB) > shape.dataMB ||
           !nFitOntoResources(nullptr, shape.logicalCores,
               uint64_t(shape.logicalCores) * prodigyActiveSharedCPUOvercommitPermille(),
               shape.memoryMB, uint64_t(shape.artifactMB) + shape.dataMB, {}, 1, &live)) continue;
@@ -6341,7 +6341,7 @@ public:
     // Worker topology uses 16 bits. Machine headroom is signed and
     // includes the disposable filesystem alongside persistent storage.
     if (cores <= UINT16_MAX && memoryMB <= INT32_MAX &&
-        uint64_t(storageMB) + plan.config.filesystemMB <= INT32_MAX) return true;
+        uint64_t(prodigyContainerStorageBackingMB(storageMB)) + plan.config.filesystemMB <= INT32_MAX) return true;
     std::fprintf(stderr, "Prodigy stateful resize exceeds resource counter range deploymentID=%llu cores=%u memoryMB=%u storageMB=%u filesystemMB=%u\n",
                  (unsigned long long)plan.config.deploymentID(), unsigned(cores), unsigned(memoryMB),
                  unsigned(storageMB), unsigned(plan.config.filesystemMB));
@@ -10770,7 +10770,6 @@ public:
 
     // Only claims for a provisioning machine may estimate capacity. The
     // complete batch is checked against live pools before tickets resume.
-    if (config.storageMB && config.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) return 0;
     if (!providerClaim || machine->state != MachineState::deploying || machine->hasCurrentStorageInventory())
       budget = machine->storagePoolFit(config, budget, deltas.storageReserved);
     uint32_t fit = nFitOntoResources(deployment, uCores, uSharedCPU, uMemory, uStorage, availableGPUMemoryMBs, budget, &config);

@@ -385,7 +385,29 @@ int main(int argc, char **argv)
     }
   }
 
-  suite.expect(prodigySelectContainerStorageDeviceCount(64, 4) == 0, "container_storage_device_count_rejects_too_small_total");
+  // A grant below the loop minimum is backed by exactly one minimum device;
+  // the backing is what every charge and every loop file uses.
+  suite.expect(prodigyContainerStorageBackingMB(0) == 0 && prodigySelectContainerStorageDeviceCount(0, 4) == 0,
+               "container_storage_zero_grant_has_no_backing");
+  {
+    const uint32_t grants[] = {1, 64, 127, 128, 129};
+    const uint32_t backing[] = {128, 128, 128, 128, 129};
+    Vector<String> mountPaths;
+    mountPaths.push_back("/mnt/a"_ctv);
+    mountPaths.push_back("/mnt/b"_ctv);
+    for (size_t index = 0; index < 5; ++index)
+    {
+      Vector<ProdigyContainerStorageDevicePlan> devices;
+      prodigyBuildContainerStorageDevicePlan(mountPaths, "1234"_ctv, grants[index], devices);
+      Vector<uint64_t> split;
+      suite.expect(prodigyContainerStorageBackingMB(grants[index]) == backing[index] &&
+                       prodigySelectContainerStorageDeviceCount(grants[index], 4) == 1 &&
+                       prodigySelectContainerStorageDeviceCount(grants[index], 1) == 1 &&
+                       devices.size() == 1 && devices[0].mountPath == "/mnt/a"_ctv && devices[0].sizeMB == backing[index] &&
+                       prodigySplitContainerStorageBacking(grants[index], 1, split) && split.size() == 1 && split[0] == backing[index],
+                   "container_storage_small_grant_backed_by_one_minimum_device");
+    }
+  }
   suite.expect(prodigySelectContainerStorageDeviceCount(128, 4) == 1, "container_storage_device_count_single_device_floor");
   suite.expect(prodigySelectContainerStorageDeviceCount(300, 3) == 2, "container_storage_device_count_limits_by_minimum_device_size");
   suite.expect(prodigySelectContainerStorageDeviceCount(768, 5) == 5, "container_storage_device_count_uses_all_when_large_enough");

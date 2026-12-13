@@ -346,6 +346,7 @@ static void testPlacementPolicyRestoreAndEligibility(TestSuite& suite)
   target.applyCommittedPlacementPolicy(successor.masterAuthorityRuntimeState.deploymentPlacementPolicies[0]);
   Machine allowed = {}; allowed.uuid = uint128_t(0x3001); allowed.totalLogicalCores = allowed.ownedLogicalCores = 8; allowed.totalMemoryMB = allowed.ownedMemoryMB = 4096; allowed.totalStorageMB = allowed.ownedStorageMB = 4096;
   allowed.nLogicalCores_available = 8; allowed.memoryMB_available = 4096; allowed.storageMB_available = 4096;
+  seedPlacementInventory(allowed, 2048, 2048);
   Machine denied = allowed; denied.uuid = uint128_t(0x3002);
   suite.expect(ApplicationDeployment::nFitOnMachine(&target, &allowed, 1) > 0 &&
                    ApplicationDeployment::nFitOnMachine(&target, &denied, 1) == 0 &&

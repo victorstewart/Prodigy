@@ -30475,8 +30475,8 @@ public:
     selectedConfig = nullptr;
     if (selectedCount) *selectedCount = 0;
 
-    if (nMore == 0 || minimumMachines > nMore || config.storageMB > UINT32_MAX - config.filesystemMB ||
-        (config.storageMB && config.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) ||
+    if (nMore == 0 || minimumMachines > nMore ||
+        prodigyContainerStorageBackingMB(config.storageMB) > UINT32_MAX - config.filesystemMB ||
         (applicationUsesSharedCPUs(config) && !config.sharedCPUMillis &&
          config.nLogicalCores > UINT32_MAX / prodigyCPUUnitsPerCore))
     {

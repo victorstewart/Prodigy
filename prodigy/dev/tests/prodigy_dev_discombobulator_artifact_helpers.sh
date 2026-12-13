@@ -203,6 +203,43 @@ prodigy_dev_resolve_managed_test_workspace()
    printf '%s\n' "${workspace}"
 }
 
+# Usage: prodigy_dev_vdc_parent_netns <workspace-root>
+# A harness's public-side client belongs in the virtual datacenter's parent
+# namespace, pvd-p-<identity>. The manifest's parentPid is the provider, which
+# runs in the host network namespace, so `nsenter -t <parentPid> -n` would put
+# the client on the host. This sets PRODIGY_DEV_VDC_PARENT_NET to a command
+# prefix that enters only the parent's network namespace (the caller keeps its
+# own mounts and files), after proving that namespace is neither the host's
+# nor any machine's. It fails closed when that cannot be proven.
+PRODIGY_DEV_VDC_PARENT_NET=()
+prodigy_dev_vdc_parent_netns()
+{
+   local workspace="$1" provider="" identity="" parent="" parent_inode="" machine=""
+   PRODIGY_DEV_VDC_PARENT_NET=()
+   prodigy_dev_managed_test_workspace_valid "${workspace}" || { echo "FAIL: invalid test workspace ${workspace}" >&2; return 1; }
+   provider="$(<"${workspace}/virtual-datacenter.pid")" || return 1
+   identity="$(<"${workspace}/virtual-datacenter.identity")" || return 1
+   [[ "${provider}" =~ ^[1-9][0-9]*$ && "${identity}" =~ ^[0-9]+$ ]] || { echo "FAIL: unreadable virtual datacenter identity" >&2; return 1; }
+   parent="/proc/${provider}/root/run/netns/pvd-p-${identity}"
+   parent_inode="$(nsenter --net="${parent}" -- readlink /proc/self/ns/net)" || { echo "FAIL: cannot enter ${parent}" >&2; return 1; }
+   if [[ -z "${parent_inode}" || "${parent_inode}" == "$(readlink /proc/self/ns/net)" ||
+         "${parent_inode}" == "$(readlink "/proc/${provider}/ns/net")" ]]
+   then
+      echo "FAIL: virtual datacenter parent namespace is the host's" >&2
+      return 1
+   fi
+   for machine in "/proc/${provider}/root/run/netns/pvd-m"*"-${identity}"
+   do
+      [[ -e "${machine}" ]] || continue
+      if [[ "$(nsenter --net="${machine}" -- readlink /proc/self/ns/net)" == "${parent_inode}" ]]
+      then
+         echo "FAIL: virtual datacenter parent namespace is a machine's" >&2
+         return 1
+      fi
+   done
+   PRODIGY_DEV_VDC_PARENT_NET=(nsenter --net="${parent}" --)
+}
+
 # Usage: prodigy_dev_public_endpoint_wormholes_json <port>
 # Applications run in their own network namespaces, and admission rejects
 # useHostNetworkNamespace, so a harness probe reaches a stateless application
