@@ -25377,16 +25377,6 @@ LOCAL_RUNTIME
 
     if (plan.isStateful)
     {
-      for (const HorizontalScaler& scaler : plan.horizontalScalers)
-      {
-        if (scaler.direction == Scaler::Direction::downscale)
-        {
-          basics_log("stateful deployments cannot set horizontalScalers.direction=downscale\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
-      }
-
       for (const VerticalScaler& scaler : plan.verticalScalers)
       {
         if (scaler.direction == Scaler::Direction::downscale)

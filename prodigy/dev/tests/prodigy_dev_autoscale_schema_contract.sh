@@ -421,7 +421,7 @@ run_case "reject_legacy_threshold" "${plan_reject_legacy_threshold}" "is not sup
 
 plan_stateful_h_down="${tmpdir}/plan.stateful_h_down.json"
 write_stateful_horizontal_downscale_plan "${plan_stateful_h_down}"
-run_case "reject_stateful_horizontal_downscale" "${plan_stateful_h_down}" "stateful deployments cannot set horizontalScalers.direction=downscale"
+run_case "reject_stateful_horizontal_downscale" "${plan_stateful_h_down}" "stateful deployments scale only through verticalScalers"
 
 plan_stateful_v_down="${tmpdir}/plan.stateful_v_down.json"
 write_stateful_vertical_downscale_plan "${plan_stateful_v_down}"
