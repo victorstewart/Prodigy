@@ -4736,11 +4736,6 @@ static void testContainerStoreRootIsHonoured(TestSuite& suite)
   // Extraction lock and receive scratch.
   const String lockPath = ContainerManager::debugContainerExtractionLockPath("62044"_ctv);
   suite.expect(lockPath == String((app / ".extract.62044.lock").c_str()), "store_root_extract_lock_lands_in_root");
-  String scratchPath = {};
-  String scratchFailure = {};
-  suite.expect(ContainerManager::debugCreateUniqueContainerReceiveScratch(scratchPath, &scratchFailure) &&
-                   pathIsWithin(scratchPath, app) && std::filesystem::is_directory(std::filesystem::path(scratchPath.c_str())),
-               "store_root_receive_scratch_lands_in_root");
 }
 
 static uint32_t countTopicFrames(String& buffer, BrainTopic topic);

@@ -642,7 +642,7 @@ static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brai
   ApplicationConfig growth = deployment.plan.config;
   growth.memoryMB = 768;
   Machine& spare = machines[3];
-  spare.hardware.disks.front().model.assign(prodigyContainerReservedUpgradeModel);
+  spare.hardware.disks.front().model.assign(prodigyContainerQuotaRootModel);
   spare.hardware.disks.front().sizeMB = growth.filesystemMB;
   spare.hardware.disks.back().sizeMB = growth.storageMB;
   spare.refreshStorageCapacity();
