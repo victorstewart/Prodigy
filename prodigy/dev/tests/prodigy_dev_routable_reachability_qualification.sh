@@ -101,7 +101,7 @@ observe() {
 }
 
 REQUEST=$(jq -nc --arg name "$CLUSTER" \
-  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,machineSchemas:[{schema:"routable",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:4,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:true,interContainerMTU:9000}}')
+  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,machineSchemas:[{schema:"routable",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:4,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:true,interContainerMTU:9000,storageDeviceCount:1,storageDeviceMB:512}}')
 printf '%s\n' "$REQUEST" >"$ROOT/create-request.json"
 CREATED=1
 m create 300 createCluster "$REQUEST"
@@ -165,7 +165,7 @@ rg -q 'registerRoutableSubnet success=1 .*ingressScope=singleMachine ' "$ROOT/pr
 PREFIX_UUID=$(rg -m1 -o 'uuid=(0x)?[0-9a-fA-F]+' "$ROOT/prefix.log" | cut -d= -f2)
 [[ $PREFIX_UUID =~ ^(0x)?[0-9a-fA-F]{1,32}$ ]]
 BASE_PLAN=$(jq -nc --arg application "$APP" --arg arch "$ARCH" \
-  '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:0,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}')
+  '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:128,memoryMB:256,nLogicalCores:1,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},apiCredentials:{requiredCredentialNames:[]},useHostNetworkNamespace:false,minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},moveConstructively:true,requiresDatacenterUniqueTag:false}')
 wait_app() {
   local version=$1 deadline=$(( $(date +%s) + 180 ))
   while (( $(date +%s) < deadline )); do
