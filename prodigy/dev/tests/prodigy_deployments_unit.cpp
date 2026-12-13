@@ -5435,6 +5435,88 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
 // step of either: both move the machine's CPU commitments, and both pools'
 // availability is recomputed from those commitments, so a shared step cannot
 // hand back the cores a dedicated step took.
+// Dedicated cores and shared millicores are one pool on a machine: a
+// dedicated container takes its cores out of the shared cores, so it may be
+// placed only while the shared requests left stay within the remaining cores
+// times the overcommit ratio. Committed and same-pass planned placements must
+// both keep that bound.
+static void testDedicatedPlacementNeverOvercommitsSharedPool(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  brain.brainConfig.sharedCPUOvercommitPermille = 2'000;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack rack;
+  rack.uuid = 0x19707000;
+  Machine machine;
+  ScopedSocketPair sockets;
+  const bool ready = sockets.create(suite, "cpu_pool_socket") &&
+      seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000d01, "cpu-pool"_ctv, sockets);
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  machine.isolatedLogicalCoresCommitted = 0;
+  machine.sharedCPUMillisCommitted = 0;
+  prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+
+  ApplicationDeployment dedicated {};
+  seedCommonPlan(dedicated, false);
+  dedicated.plan.config.applicationID = 997;
+  dedicated.plan.config.memoryMB = 128;
+  ApplicationDeployment shared {};
+  seedCommonPlan(shared, false);
+  shared.plan.config.applicationID = 996;
+  shared.plan.config.memoryMB = 128;
+  shared.plan.config.cpuMode = ApplicationCPUMode::shared;
+  shared.plan.config.nLogicalCores = 1;
+  shared.plan.config.sharedCPUMillis = 1'000;
+  auto cores = [](uint32_t n) { ApplicationConfig config = {}; config.nLogicalCores = n; return config; };
+  auto millis = [](uint32_t n) {
+    ApplicationConfig config = {};
+    config.cpuMode = ApplicationCPUMode::shared;
+    config.nLogicalCores = 1;
+    config.sharedCPUMillis = n;
+    return config;
+  };
+  auto fit = [&](ApplicationDeployment& deployment, uint32_t nCores, const MachineResourcesDelta& deltas = ApplicationDeployment::noResourceDelta) {
+    if (applicationUsesSharedCPUs(deployment.plan.config) == false) deployment.plan.config.nLogicalCores = nCores;
+    return ApplicationDeployment::nFitOnMachine(&deployment, &machine, 1, deltas, nullptr, false, false);
+  };
+  suite.expect(ready && fit(dedicated, 2) == 1 && fit(shared, 0) == 1, "cpu_pool_empty_machine_places_both_modes");
+
+  // Committed: 12,000 shared millicores at ratio 2.0 hold 6 of the 8 cores.
+  prodigyAdjustMachineCPUCommitment(&machine, millis(12'000), 1);
+  suite.expect(machine.nLogicalCores_available == 2 && machine.sharedCPUMillis_available == 4'000,
+               "cpu_pool_shared_requests_hold_their_cores");
+  suite.expect(fit(dedicated, 3) == 0, "cpu_pool_refuses_dedicated_cores_the_shared_requests_need");
+  suite.expect(fit(dedicated, 2) == 1, "cpu_pool_places_dedicated_cores_the_shared_requests_leave");
+  prodigyAdjustMachineCPUCommitment(&machine, cores(2), 1);
+  suite.expect(int64_t(machine.sharedCPUMillisCommitted) <=
+                       (int64_t(machine.ownedLogicalCores) - int64_t(machine.isolatedLogicalCoresCommitted)) * 2'000 &&
+                   machine.sharedCPUMillis_available == 0 && machine.nLogicalCores_available == 0,
+               "cpu_pool_committed_dedicated_keeps_shared_within_ratio");
+
+  // Planned in one pass, not yet committed.
+  machine.isolatedLogicalCoresCommitted = 0;
+  machine.sharedCPUMillisCommitted = 0;
+  prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+  MachineResourcesDelta plannedShared = {};
+  prodigyApplyPlannedMachineScalarDelta(plannedShared, millis(12'000), 1);
+  suite.expect(fit(dedicated, 3, plannedShared) == 0 && fit(dedicated, 2, plannedShared) == 1,
+               "cpu_pool_planned_shared_requests_hold_their_cores");
+  MachineResourcesDelta plannedFull = {};
+  prodigyApplyPlannedMachineScalarDelta(plannedFull, millis(16'000), 1);
+  suite.expect(fit(dedicated, 1, plannedFull) == 0, "cpu_pool_planned_full_shared_pool_refuses_any_dedicated_core");
+  MachineResourcesDelta plannedCores = {};
+  prodigyApplyPlannedMachineScalarDelta(plannedCores, cores(7), 1);
+  suite.expect(fit(shared, 0, plannedCores) == 1, "cpu_pool_planned_dedicated_leaves_one_core_of_shared");
+  shared.plan.config.sharedCPUMillis = 2'001;
+  suite.expect(fit(shared, 0, plannedCores) == 0, "cpu_pool_planned_dedicated_cores_shrink_shared_capacity");
+
+  brain.machines.erase(&machine);
+  brain.racks.erase(rack.uuid);
+  thisBrain = savedBrain;
+}
+
 static void testMixedCPUModesStepOnOneMachine(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -13780,6 +13862,7 @@ int main(void)
   {
     testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
     testMixedCPUModesStepOnOneMachine(suite);
+    testDedicatedPlacementNeverOvercommitsSharedPool(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
@@ -19093,6 +19176,7 @@ int main(void)
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testAllSubscriberFollowsEveryAllMastersMember(suite);
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
+  testDedicatedPlacementNeverOvercommitsSharedPool(suite);
   testMixedCPUModesStepOnOneMachine(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {

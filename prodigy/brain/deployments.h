@@ -10748,8 +10748,20 @@ public:
       }
     }
 
-    int64_t nCores = static_cast<int64_t>(machine->nLogicalCores_available) + static_cast<int64_t>(deltas.nLogicalCores);
-    int64_t nSharedCPU = static_cast<int64_t>(machine->sharedCPUMillis_available) + static_cast<int64_t>(deltas.sharedCPUMillis);
+    // Dedicated cores and shared millicores come out of one pool: a planned
+    // shared request shrinks the cores a dedicated container may take, and a
+    // planned dedicated core shrinks the shared capacity by the overcommit
+    // ratio. Adding each planned delta to its own pool alone let one pass
+    // place both against the same free cores.
+    const int64_t overcommitPermille = prodigyActiveSharedCPUOvercommitPermille();
+    const int64_t sharedCommitted = int64_t(machine->sharedCPUMillisCommitted);
+    const int64_t plannedShared = std::max<int64_t>(-sharedCommitted, -int64_t(deltas.sharedCPUMillis));
+    const int64_t plannedSharedCores =
+        int64_t(prodigyRoundUpDivideU64(uint64_t(sharedCommitted + plannedShared), uint64_t(overcommitPermille))) -
+        int64_t(prodigyRoundUpDivideU64(uint64_t(sharedCommitted), uint64_t(overcommitPermille)));
+    int64_t nCores = static_cast<int64_t>(machine->nLogicalCores_available) + static_cast<int64_t>(deltas.nLogicalCores) - plannedSharedCores;
+    int64_t nSharedCPU = static_cast<int64_t>(machine->sharedCPUMillis_available) + static_cast<int64_t>(deltas.sharedCPUMillis) +
+        static_cast<int64_t>(deltas.nLogicalCores) * overcommitPermille;
     int64_t nMemory = static_cast<int64_t>(machine->memoryMB_available) + static_cast<int64_t>(deltas.nMemoryMB);
     int64_t nStorage = static_cast<int64_t>(machine->storageMB_available) + static_cast<int64_t>(deltas.nStorageMB);
     Vector<uint32_t> availableGPUMemoryMBs = machine->availableGPUMemoryMBs;
