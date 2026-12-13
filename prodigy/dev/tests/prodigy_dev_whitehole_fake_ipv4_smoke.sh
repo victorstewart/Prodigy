@@ -163,12 +163,15 @@ then
 fi
 manifest_path="${workspace_root}/test-cluster-manifest.json"
 
+# Mothership authorizes a fleet-scope origin only for the datacenter's public
+# IPv6 slice, so this IPv4 prefix belongs to the cluster's single machine.
 read -r -d '' ROUTABLE_SUBNET_REQUEST <<EOF || true
 {
   "name": "whitehole-fake-ipv4",
   "subnet": "198.18.0.0/16",
   "routing": "switchboardBGP",
-  "usage": "whiteholes"
+  "usage": "whiteholes",
+  "ingressScope": "singleMachine"
 }
 EOF
 
@@ -176,6 +179,7 @@ if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
    "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" "${ROUTABLE_SUBNET_REQUEST}" \
    >"${register_log}" 2>&1
 then
+   archive_workspace=1
    echo "FAIL: registerRoutableSubnet for fake whitehole smoke failed"
    sed -n '1,200p' "${register_log}" || true
    exit 1
