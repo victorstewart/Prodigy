@@ -137,7 +137,9 @@ read -r -d '' CREATE_REQUEST <<EOF || true
   "test": {
     "machineCount": ${machine_count},
     "brainBootstrapFamily": "ipv4",
-    "enableFakeIpv4Boundary": true${machine_shape}
+    "enableFakeIpv4Boundary": true,
+    "storageDeviceCount": 1,
+    "storageDeviceMB": 512${machine_shape}
   }
 }
 EOF
@@ -223,8 +225,11 @@ if len(identities) != 3 or len(set(identities.values())) != 3:
 for index, uuid in sorted(identities.items()):
     print(index, uuid, sep="\t")
 PY
-   # Machine 1 hosts the Brain; start the prefix on a worker.
-   initial_owner="$(awk '$1 == 2 { print $2 }' "${tmpdir}/machine-identities.tsv")"
+   # Machine 1 hosts the Brain; start the prefix on machine 3, where the
+   # server is pinned. The prefix then moves off the server's machine to the
+   # owner chosen below: the QA failure shape (owner moved away from the
+   # machine serving the wormhole).
+   initial_owner="$(awk '$1 == 3 { print $2 }' "${tmpdir}/machine-identities.tsv")"
    register_request="$(printf '{"name":"quic-test-ipv6","kind":"BGP","prefix":"2602:fac0:0:12ab:34cd::3/128","usage":"wormholes","ingressScope":"singleMachine","machineUUID":"%s"}' "${initial_owner}")"
 fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -300,7 +305,7 @@ cat > "${plan_json}" <<EOF
     "type": "ApplicationType::stateless",
     "architecture": "${target_arch}",
     "filesystemMB": 64,
-    "storageMB": 0,
+    "storageMB": 128,
     "memoryMB": 256,
     "nLogicalCores": 1,
     "msTilHealthy": 5000,
@@ -366,7 +371,7 @@ then
    # As in the routable reachability qualification: a placeholder first
    # version without wormholes, then a constructive successor carrying them
    # that the placement policy pins to machine 3, so the server is never the
-   # catch-all machine 1 and the prefix owner starts on machine 2.
+   # catch-all machine 1 and the prefix owner starts on the server's machine.
    placeholder_plan="$(python3 - "${plan_json}" <<'PY'
 import json, sys
 plan = json.load(open(sys.argv[1]))
@@ -529,6 +534,8 @@ PY
       "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" "${rebind_request}" \
       >"${tmpdir}/routable-owner.log"
    rg -q "^registerRoutableSubnet success=1 .*machineUUID=${owner_uuid}( |$)" "${tmpdir}/routable-owner.log"
+   # The prefix has moved off the machine it was registered on.
+   [[ "${initial_owner}" != "${owner_uuid}" ]]
 
    provider_pid="$(<"${workspace_root}/virtual-datacenter.pid")"
    runtime_identity="$(<"${workspace_root}/virtual-datacenter.identity")"
@@ -545,8 +552,8 @@ PY
    server_netns="$(observe_machine "${probe_machine}" readlink /proc/self/ns/net)"
    [[ "${sender_netns}" != "${owner_netns}" && "${sender_netns}" != "${server_netns}" &&
       "${owner_netns}" != "${server_netns}" && "${sender_netns}" != "$(readlink /proc/self/ns/net)" ]]
-   printf 'ROUTABLE_UPLOAD source=%s(%s) owner=%s(%s) server=%s(%s)\n' \
-      "${sender_machine}" "${sender_netns}" "${owner_machine}" "${owner_netns}" "${probe_machine}" "${server_netns}" \
+   printf 'ROUTABLE_UPLOAD source=%s(%s) owner=%s(%s) moved_from=%s server=%s(%s)\n' \
+      "${sender_machine}" "${sender_netns}" "${owner_machine}" "${owner_netns}" "${initial_owner}" "${probe_machine}" "${server_netns}" \
       | tee "${tmpdir}/upload-topology.log"
    observe_machine "${sender_machine}" ip -j -6 route get "${routable_address}" >"${tmpdir}/upload-route.json"
    for index in "${sender_machine}" "${owner_machine}" "${probe_machine}"
@@ -633,6 +640,7 @@ FROM scratch for ${target_arch}
 COPY {bin} ./$(basename "${QUIC_PROBE_BIN}") /root/quic_wormhole_probe_container
 COPY {config} ./client.target /root/client.target
 SURVIVE /root/quic_wormhole_probe_container
+SURVIVE /root/client.target
 EOF
    prodigy_dev_write_common_prodigy_assets "${client_project_dir}/QuicWormholeClient.DiscombobuFile"
    printf 'EXECUTE ["/root/quic_wormhole_probe_container"]\n' >>"${client_project_dir}/QuicWormholeClient.DiscombobuFile"
@@ -725,7 +733,15 @@ PY
    # unwrapped on machine 1, which neither owns the prefix nor serves it
    # whenever the server allows.
    printf 'RELAY_ARRIVAL machine=1 owner=%s server=%s\n' "${owner_machine}" "${probe_machine}" | tee "${tmpdir}/relay-topology.log"
-   nsenter -t "${parent_pid}" -n timeout 300s python3 - "${routable_address}" "${external_quic_port}" <<'PY' | tee "${tmpdir}/relay.log"
+   # The public side is the virtual datacenter's parent namespace, never the
+   # host's: the manifest's parentPid lives in the host network namespace.
+   relay_netns="$(nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" readlink /proc/self/ns/net)"
+   [[ -n "${relay_netns}" && "${relay_netns}" != "$(readlink /proc/self/ns/net)" && "${relay_netns}" != "${sender_netns}" &&
+      "${relay_netns}" != "${owner_netns}" && "${relay_netns}" != "${server_netns}" ]]
+   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" ip -6 route get "${routable_address}" \
+      | tee "${tmpdir}/relay-route.log"
+   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" \
+      timeout 300s python3 - "${routable_address}" "${external_quic_port}" <<'PY' | tee "${tmpdir}/relay.log"
 import socket
 import sys
 import threading

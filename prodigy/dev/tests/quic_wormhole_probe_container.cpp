@@ -123,6 +123,11 @@ bool readClientTarget(ClientTarget& target)
   FILE *file = std::fopen("/root/client.target", "r");
   if (file == nullptr)
   {
+    if (errno != ENOENT)
+    {
+      std::fprintf(stdout, "client.fail target-unreadable errno=%d\n", errno);
+      std::fflush(stdout);
+    }
     return false;
   }
   char address[INET6_ADDRSTRLEN] = {};
@@ -133,6 +138,9 @@ bool readClientTarget(ClientTarget& target)
   if (parsed == false || std::strlen(cidHex) != 32 || udpPort == 0 || udpPort > 65535 || tcpPort == 0 || tcpPort > 65535 ||
       burstBytes == 0 || rounds == 0)
   {
+    std::fprintf(stdout, "client.fail target-unparsable address=%s cid=%s udp=%u tcp=%u bytes=%u rounds=%u\n", address, cidHex,
+                 udpPort, tcpPort, burstBytes, rounds);
+    std::fflush(stdout);
     return false;
   }
   for (size_t index = 0; index < 16; ++index)
@@ -359,13 +367,16 @@ private:
   {
     for (uint32_t round = 1; round <= clientTarget.rounds && stopRequested.load() == false; ++round)
     {
-      std::string failure;
+      // Both transports run every round, so a UDP loss does not hide
+      // whether a TCP upload of the same size gets through.
+      std::string udpFailure, tcpFailure;
       uint32_t datagramBytes = 0;
       int mss = 0;
-      const bool udp = runUDPBurst(round, datagramBytes, failure);
-      const bool tcp = udp && runTCPBurst(round, mss, failure);
-      std::fprintf(stdout, "client.round=%u udp=%d datagram=%u tcp=%d mss=%d bytes=%u%s%s\n", round, int(udp), datagramBytes,
-                   int(tcp), mss, clientTarget.burstBytes, failure.empty() ? "" : " failure=", failure.c_str());
+      const bool udp = runUDPBurst(round, datagramBytes, udpFailure);
+      const bool tcp = runTCPBurst(round, mss, tcpFailure);
+      std::fprintf(stdout, "client.round=%u udp=%d datagram=%u tcp=%d mss=%d bytes=%u%s%s%s%s\n", round, int(udp), datagramBytes,
+                   int(tcp), mss, clientTarget.burstBytes, udpFailure.empty() ? "" : " udp_failure=", udpFailure.c_str(),
+                   tcpFailure.empty() ? "" : " tcp_failure=", tcpFailure.c_str());
       std::fflush(stdout);
       if (udp == false || tcp == false)
       {
