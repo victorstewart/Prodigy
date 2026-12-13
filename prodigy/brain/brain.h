@@ -56205,9 +56205,12 @@ public:
           {
             if (applied && deployment != deployments.end() && deployment->second != nullptr)
             {
+              // Runtime storage is the filesystem plus the grant's backing,
+              // as totalStorageMB() and every state upload report it.
               const uint32_t filesystemMB = deployment->second->plan.config.filesystemMB;
-              if (storageMB <= UINT32_MAX - filesystemMB)
-                deployment->second->observeVerticalResize(container, cores, memoryMB, storageMB + filesystemMB,
+              const uint32_t backingMB = prodigyContainerStorageBackingMB(storageMB);
+              if (backingMB <= UINT32_MAX - filesystemMB)
+                deployment->second->observeVerticalResize(container, cores, memoryMB, backingMB + filesystemMB,
                                                           Time::now<TimeResolution::ms>());
             }
             break;
@@ -56219,7 +56222,7 @@ public:
                 const bool eligible = preparing ? uuid != authority->relocationSourceUUID &&
                     uuid != authority->replacementContainerUUID : !member.isSource;
                 return eligible && member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
-              }) || storageMB > UINT32_MAX - authority->targetConfig.filesystemMB) break;
+              }) || prodigyContainerStorageBackingMB(storageMB) > UINT32_MAX - authority->targetConfig.filesystemMB) break;
           // An old successful reply cannot complete a newer desired revision.
           const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
               memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
@@ -56228,7 +56231,7 @@ public:
           if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) break;
           container->runtime_nLogicalCores = cores;
           container->runtime_memoryMB = memoryMB;
-          container->runtime_storageMB = storageMB + authority->targetConfig.filesystemMB;
+          container->runtime_storageMB = prodigyContainerStorageBackingMB(storageMB) + authority->targetConfig.filesystemMB;
           if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
             deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
                                                       Time::now<TimeResolution::ms>());
