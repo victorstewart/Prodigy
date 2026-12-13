@@ -173,6 +173,7 @@ register_address()
       "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" "${request}" \
       >"${log_path}" 2>&1
    then
+      archive_workspace=1
       echo "FAIL: registerRoutableSubnet ${family} failed"
       sed -n '1,160p' "${log_path}" || true
       exit 1
@@ -354,54 +355,30 @@ then
    exit 1
 fi
 
-probe_log=""
-probe_trace_log="${tmpdir}/wormhole_matrix_probe_trace.log"
+# The probe mirrors its trace to stdout, which Mothership returns through
+# containerLogs; the harness never reads a container's filesystem.
+probe_log="${tmpdir}/wormhole_matrix_probe_logs.txt"
+read_probe_logs()
+{
+   timeout 10s env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
+      "${MOTHERSHIP_BIN}" containerLogs "${cluster_name}" "${application_name}" 65536 >"${probe_log}" 2>&1
+}
+probe_listening=0
 for _ in $(seq 1 120)
 do
-   for stdout_log in $(python3 - "${manifest_path}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-for node in manifest["nodes"]:
-    print(node["stdoutLog"])
-PY
-)
-   do
-      if [[ -f "${stdout_log}" ]] && rg -q 'probe\.listen ' "${stdout_log}"
-      then
-         probe_log="${stdout_log}"
-         break
-      fi
-
-      container_pid="$(
-         rg -o "spinContainer start ok deploymentID=[0-9]+ appID=${application_id} .* pid=[0-9]+" "${stdout_log}" 2>/dev/null \
-            | tail -n 1 \
-            | sed -E 's/.* pid=([0-9]+).*/\1/'
-      )"
-      if [[ -n "${container_pid}" ]] && kill -0 "${container_pid}" >/dev/null 2>&1
-      then
-         container_trace_path="/proc/${container_pid}/root/wormhole_matrix_probe_trace.log"
-         if [[ -r "${container_trace_path}" ]] && rg -q 'probe\.listen ' "${container_trace_path}"
-         then
-            probe_log="${container_trace_path}"
-            break
-         fi
-
-         cat "${container_trace_path}" >"${probe_trace_log}" 2>/dev/null || true
-      fi
-   done
-
-   if [[ -n "${probe_log}" ]]
+   if read_probe_logs && rg -q 'probe\.listen ' "${probe_log}"
    then
+      probe_listening=1
       break
    fi
    sleep 0.5
 done
 
-if [[ -z "${probe_log}" ]]
+if [[ "${probe_listening}" -ne 1 ]]
 then
    archive_workspace=1
-   echo "FAIL: unable to locate wormhole matrix probe log"
+   echo "FAIL: wormhole matrix probe never reported listening"
+   sed -n '1,200p' "${probe_log}" || true
    exit 1
 fi
 
@@ -460,7 +437,7 @@ done
 
 for _ in $(seq 1 60)
 do
-   if rg -q 'probe.all_ok' "${probe_log}"
+   if read_probe_logs && rg -q 'probe.all_ok' "${probe_log}"
    then
       break
    fi

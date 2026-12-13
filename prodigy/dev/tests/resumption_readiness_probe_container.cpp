@@ -55,25 +55,29 @@ struct ProbePicoquicTicketKey {
 
 void appendEvidence(const char *stage, const char *detail = nullptr)
 {
+  std::string line;
+  if (stage != nullptr && *stage)
+  {
+    line.append(stage);
+  }
+  if (detail != nullptr && *detail)
+  {
+    line.push_back(' ');
+    line.append(detail);
+  }
+  line.push_back('\n');
+
+  // The harness reads these lines through Mothership's containerLogs,
+  // which returns the container's stdout; the file keeps a local copy.
+  (void)write(STDOUT_FILENO, line.data(), line.size());
+
   int fd = open(kEvidencePath, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
   if (fd < 0)
   {
     return;
   }
 
-  if (stage != nullptr && *stage)
-  {
-    (void)write(fd, stage, std::strlen(stage));
-  }
-  if (detail != nullptr && *detail)
-  {
-    constexpr static char separator = ' ';
-    (void)write(fd, &separator, 1);
-    (void)write(fd, detail, std::strlen(detail));
-  }
-
-  constexpr static char newline = '\n';
-  (void)write(fd, &newline, 1);
+  (void)write(fd, line.data(), line.size());
   close(fd);
 }
 
