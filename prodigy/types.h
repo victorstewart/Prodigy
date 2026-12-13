@@ -10280,6 +10280,43 @@ static void serialize(S&& serializer, ProdigyPendingAddMachinesOperation& operat
   serializer.text1b(operation.lastFailure, UINT32_MAX);
 }
 
+// One provider request covers [ordinal, ordinal + count) in the active
+// instruction. Scope is a configured namespace, never proof of account
+// identity. An empty account cannot authorize post-crash adoption.
+struct ProdigyPurchaseAttempt {
+  uint64_t operationID = 0;
+  uint128_t clusterUUID = 0;
+  uint32_t instructionIndex = 0;
+  uint32_t ordinal = 0;
+  uint32_t count = 0;
+  CreateMachinesInstruction instruction;
+  String provider, scope, account, requestIdentity;
+
+  bool operator==(const ProdigyPurchaseAttempt& other) const
+  {
+    return operationID == other.operationID && clusterUUID == other.clusterUUID &&
+        instructionIndex == other.instructionIndex && ordinal == other.ordinal &&
+        count == other.count && instruction == other.instruction &&
+        provider.equals(other.provider) && scope.equals(other.scope) &&
+        account.equals(other.account) && requestIdentity.equals(other.requestIdentity);
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyPurchaseAttempt& attempt)
+{
+  serializer.value8b(attempt.operationID);
+  serializer.value16b(attempt.clusterUUID);
+  serializer.value4b(attempt.instructionIndex);
+  serializer.value4b(attempt.ordinal);
+  serializer.value4b(attempt.count);
+  serializer.object(attempt.instruction);
+  serializer.text1b(attempt.provider, 64);
+  serializer.text1b(attempt.scope, UINT32_MAX);
+  serializer.text1b(attempt.account, UINT32_MAX);
+  serializer.text1b(attempt.requestIdentity, 64);
+}
+
 // The add-machines journal is durable before a provider accepts a create.  The
 // immutable create work must therefore live outside its legacy positional
 // record: old snapshots cannot be taught an extra field in that record.
@@ -10289,12 +10326,13 @@ public:
   uint64_t operationID = 0;
   uint32_t nextInstructionIndex = 0;
   Vector<CreateMachinesInstruction> instructions;
+  Vector<ProdigyPurchaseAttempt> purchaseAttempts; // Outer v43 tail only.
 
   bool operator==(const ProdigyPendingAddMachinesProvisioningIntent& other) const
   {
     return operationID == other.operationID &&
         nextInstructionIndex == other.nextInstructionIndex &&
-        instructions == other.instructions;
+        instructions == other.instructions && purchaseAttempts == other.purchaseAttempts;
   }
 
   bool operator!=(const ProdigyPendingAddMachinesProvisioningIntent& other) const
@@ -10311,10 +10349,50 @@ static void serialize(S&& serializer, ProdigyPendingAddMachinesProvisioningInten
   serializer.object(intent.instructions);
 }
 
+static inline bool prodigyPurchaseAttemptsValid(
+    const ProdigyPendingAddMachinesOperation& operation,
+    const ProdigyPendingAddMachinesProvisioningIntent& intent,
+    bytell_hash_set<String> *allIdentities = nullptr)
+{
+  if (!operation.operationID || operation.operationID != intent.operationID ||
+      !operation.request.clusterUUID || intent.instructions.empty() || intent.purchaseAttempts.empty())
+    return false;
+  const auto& instruction = intent.instructions.front();
+  const auto& first = intent.purchaseAttempts.front();
+  const bool batch = first.provider.equals("aws"_ctv);
+  if ((!batch && !first.provider.equals("vultr"_ctv)) || first.scope.empty() ||
+      instruction.region.empty() || instruction.cloud.schema.empty() ||
+      instruction.cloud.providerMachineType.empty() || !instruction.cloud.cloudID.empty() ||
+      instruction.backing != ClusterMachineBacking::cloud ||
+      (instruction.kind != MachineConfig::MachineKind::vm &&
+       instruction.kind != MachineConfig::MachineKind::bareMetal) ||
+      (instruction.lifetime != MachineLifetime::ondemand &&
+       instruction.lifetime != MachineLifetime::reserved && instruction.lifetime != MachineLifetime::spot))
+    return false;
+
+  uint32_t next = 0;
+  bytell_hash_set<String> local;
+  auto& identities = allIdentities ? *allIdentities : local;
+  for (const auto& attempt : intent.purchaseAttempts)
+  {
+    if (attempt.operationID != operation.operationID || attempt.clusterUUID != operation.request.clusterUUID ||
+        attempt.instructionIndex != intent.nextInstructionIndex || attempt.instruction != instruction ||
+        attempt.ordinal != next || !attempt.count || attempt.count > instruction.count - next ||
+        attempt.count != (batch ? instruction.count : 1u) ||
+        !attempt.provider.equals(first.provider) || !attempt.scope.equals(first.scope) ||
+        !attempt.account.equals(first.account) || !prodigyIsSHA256HexDigest(attempt.requestIdentity) ||
+        !identities.insert(attempt.requestIdentity).second)
+      return false;
+    next += attempt.count;
+  }
+  return next == instruction.count;
+}
+
 static inline bool prodigyPendingAddMachinesProvisioningIntentsValid(
     const Vector<ProdigyPendingAddMachinesOperation>& operations,
     const Vector<ProdigyPendingAddMachinesProvisioningIntent>& intents)
 {
+  bytell_hash_set<String> identities;
   for (uint32_t index = 0; index < intents.size(); ++index)
   {
     const auto& intent = intents[index];
@@ -10329,12 +10407,11 @@ static inline bool prodigyPendingAddMachinesProvisioningIntentsValid(
     {
       return false;
     }
-    if (std::count_if(operations.begin(), operations.end(), [&](const auto& operation) {
-          return operation.operationID == intent.operationID;
-        }) != 1)
-    {
+    const auto matches = [&](const auto& operation) { return operation.operationID == intent.operationID; };
+    const auto operation = std::find_if(operations.begin(), operations.end(), matches);
+    if (operation == operations.end() || std::any_of(operation + 1, operations.end(), matches) ||
+        (!intent.purchaseAttempts.empty() && !prodigyPurchaseAttemptsValid(*operation, intent, &identities)))
       return false;
-    }
     for (const auto& instruction : intent.instructions)
       if (instruction.backing != ClusterMachineBacking::cloud ||
           instruction.cloud.schema.empty() || instruction.count == 0 ||
@@ -12601,7 +12678,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t shardSuccessorVersion = 40;
   constexpr uint64_t budgetNotificationsVersion = 41;
   constexpr uint64_t budgetProvidersVersion = 42;
-  constexpr uint64_t explicitVersion = budgetProvidersVersion;
+  constexpr uint64_t purchaseAttemptsVersion = 43;
+  constexpr uint64_t explicitVersion = purchaseAttemptsVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12712,7 +12790,14 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
-    if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
+    if (std::any_of(state.pendingAddMachinesProvisioningIntents.begin(),
+                    state.pendingAddMachinesProvisioningIntents.end(),
+                    [](const auto& intent) { return !intent.purchaseAttempts.empty(); }))
+    {
+      version = purchaseAttemptsVersion;
+      applyVersionLayout(version);
+    }
+    else if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
       applyVersionLayout(version);
@@ -13294,9 +13379,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
   }
+  // The v19 positional intent codec remains byte-identical. A v43 frame
+  // carries one vector per intent in the same order, including empty rows.
+  bool hasAttempts = false;
+  for (auto& intent : state.pendingAddMachinesProvisioningIntents)
+  {
+    if (version >= purchaseAttemptsVersion)
+    {
+      serializer.object(intent.purchaseAttempts);
+      hasAttempts |= !intent.purchaseAttempts.empty();
+    }
+    else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      intent.purchaseAttempts.clear();
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    if (!prodigyPendingAddMachinesProvisioningIntentsValid(
+    if ((version == purchaseAttemptsVersion && !hasAttempts) ||
+        !prodigyPendingAddMachinesProvisioningIntentsValid(
             state.pendingAddMachinesOperations,
             state.pendingAddMachinesProvisioningIntents))
     {

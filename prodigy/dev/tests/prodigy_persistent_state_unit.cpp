@@ -1995,9 +1995,7 @@ static void testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(
               restoredV19.pendingAddMachinesProvisioningIntents),
       "master_authority_runtime19_roundtrips_valid_provisioning_intent");
 
-  auto expectMalformedV19RejectedAtDecode = [&suite](
-                                                ProdigyMasterAuthorityRuntimeState malformed,
-                                                const char *name) {
+  auto expectMalformedIntent = [&suite](ProdigyMasterAuthorityRuntimeState malformed, const char *name) {
     String bytes = {};
     BitseryEngine::serialize(bytes, malformed);
     ProdigyMasterAuthorityRuntimeState decoded = {};
@@ -2006,21 +2004,94 @@ static void testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(
 
   ProdigyMasterAuthorityRuntimeState duplicate = v19Runtime;
   duplicate.pendingAddMachinesProvisioningIntents.push_back(intent);
-  expectMalformedV19RejectedAtDecode(
+  expectMalformedIntent(
       std::move(duplicate),
       "master_authority_runtime19_decode_rejects_duplicate_provisioning_intent");
 
   ProdigyMasterAuthorityRuntimeState orphan = v19Runtime;
   orphan.pendingAddMachinesProvisioningIntents[0].operationID = operation.operationID + 1;
-  expectMalformedV19RejectedAtDecode(
+  expectMalformedIntent(
       std::move(orphan),
       "master_authority_runtime19_decode_rejects_orphan_provisioning_intent");
 
   ProdigyMasterAuthorityRuntimeState zeroID = v19Runtime;
   zeroID.pendingAddMachinesProvisioningIntents[0].operationID = 0;
-  expectMalformedV19RejectedAtDecode(
+  expectMalformedIntent(
       std::move(zeroID),
       "master_authority_runtime19_decode_rejects_zero_id_provisioning_intent");
+
+  auto purchase = v19Runtime;
+  purchase.pendingAddMachinesOperations.front().request.clusterUUID = 73;
+  auto& active = purchase.pendingAddMachinesProvisioningIntents.front();
+  active.nextInstructionIndex = 2;
+  active.instructions.front().region.assign("fixture-region"_ctv);
+  active.instructions.front().count = 2;
+  ProdigyPurchaseAttempt row = {};
+  row.operationID = active.operationID;
+  row.clusterUUID = 73;
+  row.instructionIndex = active.nextInstructionIndex;
+  row.instruction = active.instructions.front();
+  row.provider.assign("vultr"_ctv);
+  row.scope.assign("fixture-scope"_ctv);
+  row.count = 1;
+  row.requestIdentity.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  active.purchaseAttempts.push_back(row);
+  expectMalformedIntent(purchase, "purchase_v43_refuses_partial_instruction");
+  row.ordinal = 1;
+  active.purchaseAttempts.push_back(row);
+  expectMalformedIntent(purchase, "purchase_v43_refuses_reused_request_identity");
+  active.purchaseAttempts.back().requestIdentity.assign(
+      "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  String bytes = {};
+  BitseryEngine::serialize(bytes, purchase);
+  uint64_t version = 0;
+  if (bytes.size() >= 16) memcpy(&version, bytes.data() + 8, 8);
+  ProdigyMasterAuthorityRuntimeState recovered = {};
+  suite.expect(version == 43 && BitseryEngine::deserializeSafe(bytes, recovered) && recovered == purchase,
+               "purchase_v43_preserves_all_ordinals_without_inventing_account");
+  suite.expect(BitseryEngine::deserializeSafe(v19Bytes, recovered) && recovered == v19Runtime,
+               "purchase_v43_older_record_clears_attempts");
+  if (!bytes.empty()) bytes.resize(bytes.size() - 1);
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, recovered), "purchase_v43_refuses_truncated_tail");
+  auto reject = [&](auto mutate, const char *name) {
+    auto invalid = purchase;
+    mutate(invalid.pendingAddMachinesProvisioningIntents.front().purchaseAttempts.back());
+    expectMalformedIntent(std::move(invalid), name);
+  };
+  reject([](auto& a) { a.operationID++; }, "purchase_v43_refuses_foreign_operation");
+  reject([](auto& a) { a.clusterUUID++; }, "purchase_v43_refuses_foreign_cluster");
+  reject([](auto& a) { a.instructionIndex--; }, "purchase_v43_refuses_prior_instruction");
+  reject([](auto& a) { a.instruction.region.clear(); }, "purchase_v43_refuses_changed_launch");
+  reject([](auto& a) { a.ordinal = 0; }, "purchase_v43_refuses_overlap");
+  reject([](auto& a) { a.count = UINT32_MAX; }, "purchase_v43_refuses_overflow");
+  reject([](auto& a) { a.scope.clear(); }, "purchase_v43_refuses_missing_scope");
+  reject([](auto& a) { a.account.assign("another"_ctv); }, "purchase_v43_refuses_mixed_account");
+  reject([](auto& a) { a.requestIdentity.clear(); }, "purchase_v43_refuses_missing_identity");
+  reject([](auto& a) { a.provider.assign("other"_ctv); }, "purchase_v43_refuses_changed_provider");
+
+  active.purchaseAttempts.resize(1);
+  auto& batch = active.purchaseAttempts.front();
+  batch.provider.assign("aws"_ctv);
+  batch.account.assign("fixture-account"_ctv);
+  batch.count = 2;
+  bytes.clear();
+  BitseryEngine::serialize(bytes, purchase);
+  suite.expect(BitseryEngine::deserializeSafe(bytes, recovered) && recovered == purchase,
+               "purchase_v43_preserves_single_batch_and_verified_account");
+
+  auto second = active;
+  ++second.operationID;
+  second.purchaseAttempts.front().operationID = second.operationID;
+  auto another = purchase.pendingAddMachinesOperations.front();
+  another.operationID = second.operationID;
+  purchase.pendingAddMachinesOperations.push_back(another);
+  purchase.pendingAddMachinesProvisioningIntents.push_back(second);
+  expectMalformedIntent(purchase, "purchase_v43_refuses_cross_operation_identity_reuse");
+  purchase.pendingAddMachinesProvisioningIntents.back().purchaseAttempts.clear();
+  bytes.clear();
+  BitseryEngine::serialize(bytes, purchase);
+  suite.expect(BitseryEngine::deserializeSafe(bytes, recovered) && recovered == purchase,
+               "purchase_v43_preserves_unbound_neighbor");
 }
 
 static int runPersistentUpdateBundleSnapshotMeasurement(TestSuite& suite, const char *bundlePath)
@@ -3272,6 +3343,12 @@ int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "purchase-attempts") == 0)
+  {
+    testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
+    std::printf("PURCHASE_ATTEMPT_CODEC failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "budget-notifications") == 0)
   {
     testBudgetNotificationRuntimeStateCodec(suite);
