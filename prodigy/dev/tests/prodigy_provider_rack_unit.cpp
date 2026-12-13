@@ -415,7 +415,7 @@ static void testVultrBoundPurchase(TestSuite& suite)
     }
     inventory.append("]}"_ctv);
     const auto lookups = 1 + count;
-    for (unsigned i = 1; i < lookups && http.requests.size() == i &&
+    for (unsigned i = 2; i <= lookups && http.requests.size() == i &&
          http.requests.back().method == MultiCurlClient::Method::get; ++i)
       http.complete(MultiCurlClient::Status::success, 200, inventory);
     if (cut == Cut::existing)
