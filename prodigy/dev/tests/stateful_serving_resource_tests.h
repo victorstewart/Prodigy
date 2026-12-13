@@ -343,7 +343,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   // in-place upgrade workspace can cover a short root grant on another host.
   auto& spare = machines[3];
   const auto reportPools = [&](uint32_t root, uint32_t data) {
-    spare.hardware.disks.front().model.assign(prodigyContainerReservedUpgradeModel);
+    spare.hardware.disks.front().model.assign(prodigyContainerQuotaRootModel);
     spare.hardware.disks.front().sizeMB = root;
     spare.hardware.disks.back().sizeMB = data;
     spare.refreshStorageCapacity();
@@ -355,7 +355,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   reportPools(growth.filesystemMB - 1, growth.storageMB + 1);
   tick(now + 240'002);
   if (!suite.require(!previous.memberRelocation(id) && deployment.containers.size() == 3 &&
-                     spare.reservedUpgradePool && !spare.storageReserved.artifactMB && !spare.storageReserved.dataMB &&
+                     spare.quotaRoot && !spare.storageReserved.artifactMB && !spare.storageReserved.dataMB &&
                      deployment.plan.config.memoryMB == 512, "relocation_refuses_short_root_despite_upgrade_pool")) return;
   reportPools(growth.filesystemMB, growth.storageMB);
   tick(now + 360'003);

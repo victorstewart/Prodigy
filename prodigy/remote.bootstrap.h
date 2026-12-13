@@ -1912,61 +1912,41 @@ static inline bool prodigyBuildRemoteBootstrapTransportTLSState(
   return true;
 }
 
-// Pin the selected executable across the protocol check and exec. Unknown
-// older binaries must not receive a flag they might ignore and start serving.
-static inline void prodigyAppendArtifactPoolInvocation(String& command, uint64_t requestedBytes)
+// /containers must be on Btrfs. A host whose root is not Btrfs mounts one
+// there itself; Prodigy never creates a loop image for it. An image an
+// earlier release created is still mounted so its containers survive.
+static inline void prodigyAppendRemoteContainerMountCommand(String& command, bool systemdUnit)
 {
-  String target;
-  target.assignItoa(requestedBytes);
-  command.append("exec 9<\"$binary\"; LC_ALL=C grep -aFq '"_ctv);
-  command.append(prodigyRemoteContainerPoolProtocol);
-  command.append("' /proc/self/fd/9 || { echo 'installed Prodigy lacks managed pool support' >&2; exit 1; }; receipt=$(LD_LIBRARY_PATH=\"$libraries\" /proc/self/fd/9 --managed-artifact-pool "_ctv);
-  if (requestedBytes) command.append(target);
-  else command.append("prepare"_ctv);
-  command.append(") || exit 1; [ \"$receipt\" = '"_ctv);
-  command.append(prodigyRemoteContainerPoolProtocol);
-  command.append(' ');
-  command.append(target);
-  command.append("' ] || { echo 'container pool verification receipt missing' >&2; exit 1; }; exec 9<&-"_ctv);
+  // /var/lib/prodigy holds boot state, TLS keys, and credentials. install -d
+  // also tightens a directory that an older release created world-readable.
+  command.append("install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; fs=$(stat -f -c "_ctv);
+  command.append(systemdUnit ? "%%T" : "%T");
+  command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then img=/var/lib/prodigy/containers.btrfs.loop; if mountpoint -q /containers || [ ! -f \"$img\" ]; then echo '/containers must be on Btrfs' >&2; exit 1; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi"_ctv);
 }
 
+// Pin the selected executable across the protocol check and exec. Unknown
+// older binaries must not receive a flag they might ignore and start serving.
 static inline void prodigyAppendRemoteContainerRootCommand(String& command, const String& binary, const String& libraries)
 {
-  command.append("set -eu; install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; binary="_ctv);
+  command.append("set -eu; "_ctv);
+  prodigyAppendRemoteContainerMountCommand(command, false);
+  command.append("; binary="_ctv);
   prodigyAppendShellSingleQuoted(command, binary);
   command.append("; libraries="_ctv);
   prodigyAppendShellSingleQuoted(command, libraries);
-  command.append("; "_ctv);
-  prodigyAppendArtifactPoolInvocation(command, 0);
-  command.append("; mkdir -p "_ctv);
+  command.append("; exec 9<\"$binary\"; LC_ALL=C grep -aFq '"_ctv);
+  command.append(prodigyContainerStorageProtocol);
+  command.append("' /proc/self/fd/9 || { echo 'installed Prodigy lacks container storage preparation' >&2; exit 1; }; receipt=$(LD_LIBRARY_PATH=\"$libraries\" /proc/self/fd/9 --container-storage prepare) || exit 1; [ \"$receipt\" = '"_ctv);
+  command.append(prodigyContainerStorageProtocol);
+  command.append("' ] || { echo 'container storage receipt missing' >&2; exit 1; }; exec 9<&-; mkdir -p "_ctv);
   command.append(ContainerStoreRoot::productionApp);
-  command.append(" /containers/storage"_ctv);
-}
-
-// Mothership's explicit KVM expansion uses the installed service's binary.
-// Keep the caller's requested byte target through the final readback.
-static inline bool prodigyBuildRemoteContainerPoolGrowthCommand(
-    uint64_t requestedBytes,
-    String& command,
-    String *failure = nullptr)
-{
-  command.clear();
-  if (failure) failure->clear();
-  if (!ProdigyBtrfs::poolTargetSupported(requestedBytes))
-  {
-    if (failure) failure->assign("requested /containers pool size is outside the supported grow-only range"_ctv);
-    return false;
-  }
-  command.assign("set -eu; pid=$(systemctl show -p MainPID --value prodigy); case \"$pid\" in ''|0|*[!0-9]*) exit 1;; esac; binary=/proc/$pid/exe; installed=$(readlink \"$binary\"); case \"$installed\" in /*/prodigy) ;; *) exit 1;; esac; [ \"$binary\" -ef \"$installed\" ]; libraries=$(dirname \"$installed\")/lib; "_ctv);
-  prodigyAppendArtifactPoolInvocation(command, requestedBytes);
-  return true;
 }
 
 static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, const String& remoteLibraryDirectory, const String& controlSocketDirectory, String& unit)
 {
   String containerRootCommand = {};
   String installRoot = {};
-  prodigyAppendRemoteContainerRootCommand(containerRootCommand, remoteBinaryPath, remoteLibraryDirectory);
+  prodigyAppendRemoteContainerMountCommand(containerRootCommand, true);
   prodigyDirname(remoteBinaryPath, installRoot);
   unit.clear();
   unit.append("[Unit]\n"_ctv);

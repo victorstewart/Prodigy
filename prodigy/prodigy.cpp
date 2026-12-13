@@ -2251,25 +2251,17 @@ int main(int argc, char *argv[])
   ::umask(S_IRWXG | S_IRWXO);
   // This Mothership preflight must never initialize runtime state, enter the
   // event loop, or accept a configurable mount or file path.
-  if (argc > 1 && !strcmp(argv[1], "--managed-artifact-pool"))
+  if (argc > 1 && !strcmp(argv[1], "--container-storage"))
   {
-    if (argc != 3) return EXIT_FAILURE;
-    uint64_t target = 0;
-    if (strcmp(argv[2], "prepare"))
-    {
-      const char *end = argv[2] + strlen(argv[2]);
-      auto parsed = std::from_chars(argv[2], end, target);
-      if (parsed.ec != std::errc{} || parsed.ptr != end || !ProdigyBtrfs::poolTargetSupported(target))
-        return EXIT_FAILURE;
-    }
+    if (argc != 3 || strcmp(argv[2], "prepare")) return EXIT_FAILURE;
     String failure;
     if (!prodigyEnforceSupportedKernel(failure) || !prodigyEnforceDevHostNetnsIsolation(failure) ||
-        !ContainerManager::prepareArtifactPool(target, failure))
+        !ContainerManager::prepareContainerStorageRoot(failure))
     {
-      std::fprintf(stderr, "container pool preparation failed: %s\n", failure.c_str());
+      std::fprintf(stderr, "container storage preparation failed: %s\n", failure.c_str());
       return EXIT_FAILURE;
     }
-    std::printf("%s %llu\n", prodigyRemoteContainerPoolProtocol, (unsigned long long)target);
+    std::printf("%s\n", prodigyContainerStorageProtocol);
     return EXIT_SUCCESS;
   }
   // Claim the predecessor's sealed exec carrier before any runtime work or

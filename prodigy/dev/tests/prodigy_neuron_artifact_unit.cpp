@@ -1,4 +1,3 @@
-#define PRODIGY_TEST_PENDING_RETIREMENT_UPLOAD 1
 #include <includes.h>
 #include <networking/socket.h>
 #include <networking/stream.h>
@@ -26,6 +25,7 @@
 class TestSuite {
 public:
   int failed = 0;
+  int passed = 0;
   void expect(bool value, const char *name)
   {
     if (!value)
@@ -33,6 +33,12 @@ public:
       dprintf(STDERR_FILENO, "FAIL: %s\n", name);
       ++failed;
     }
+    else ++passed;
+  }
+  bool require(bool value, const char *name)
+  {
+    expect(value, name);
+    return value;
   }
 };
 
@@ -344,16 +350,40 @@ public:
   using Neuron::readStateUploadProcess;
   using Neuron::stateUploadProcessUsesRoot;
 
+  bool fixtureCgroupRoot = false;
+
   String containerCgroupInventoryRoot() const override
   {
     // The fresh, empty fixture has no UUID.slice. No host cgroup lookup.
-    if (ContainerManager::pendingUploadWitness) return String(ContainerStoreTestRoot::path().c_str());
+    if (fixtureCgroupRoot) return String(ContainerStoreTestRoot::path().c_str());
     return Neuron::containerCgroupInventoryRoot();
   }
 
-  bool rejectsPendingRetirement(NeuronContainerBootstrap& bootstrap)
+  // The first frame this Neuron queued to the Brain: containerFailed for
+  // the held member, with its hold reason.
+  bool reportedHeld(uint128_t member, String& reason)
   {
-    if (brain || thisNeuron || ContainerManager::pendingUploadWitness || ContainerStoreTestRoot::path().empty())
+    if (!brain || brain->wBuffer.size() < Message::headerBytes) return false;
+    Message *message = reinterpret_cast<Message *>(brain->wBuffer.data());
+    if (message->size > brain->wBuffer.size() || NeuronTopic(message->topic) != NeuronTopic::containerFailed) return false;
+    uint8_t *args = message->args;
+    uint128_t uuid = 0;
+    int64_t approxTimeMs = 0;
+    int signal = -1;
+    bool restarted = true;
+    Message::extractArg<ArgumentNature::fixed>(args, uuid);
+    Message::extractArg<ArgumentNature::fixed>(args, approxTimeMs);
+    Message::extractArg<ArgumentNature::fixed>(args, signal);
+    Message::extractToStringView(args, reason);
+    Message::extractArg<ArgumentNature::fixed>(args, restarted);
+    return uuid == member && !signal && !restarted && reason.size();
+  }
+
+  // A member whose root is still being retired is held alone: the upload
+  // is accepted, nothing is adopted and the Brain is told why.
+  bool holdsPendingRetirement(NeuronContainerBootstrap& bootstrap)
+  {
+    if (brain || thisNeuron || fixtureCgroupRoot || ContainerStoreTestRoot::path().empty())
       return false;
     brain = new NeuronBrainControlStream();
     if (brain->isFixedFile || brain->fd >= 0 || brain->commandsRejected) return false;
@@ -377,14 +407,18 @@ public:
         !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) ||
         std::memcmp(message->args, &lcsubnet6, sizeof(lcsubnet6))) return false;
 
-    uint128_t observed = 0;
-    ContainerManager::pendingUploadWitness = &observed;
+    fixtureCgroupRoot = true;
     neuronHandler(message);
-    ContainerManager::pendingUploadWitness = nullptr;
-    return observed == bootstrap.plan.uuid && brain->commandsRejected && replyBufferEmpty() &&
-           !stateUploadRestoreReplyPending && !withheldInventoryStream && !restoreSubmissions &&
-           !publishedContainers && !restoredWaitidCalls && !killAcknowledgements && containers.empty() &&
-           !pendingStateUploadRestoreForTest(observed) && !stateUploadRestoreOperationExistsForTest(observed);
+    fixtureCgroupRoot = false;
+    String reason;
+    const uint128_t held = bootstrap.plan.uuid;
+    const bool reported = reportedHeld(held, reason);
+    return !brain->commandsRejected && reported &&
+           std::string_view(reinterpret_cast<const char *>(reason.data()), reason.size()).find("in-place recovery held") !=
+               std::string_view::npos &&
+           ContainerManager::heldInPlaceRecoveries.contains(held) &&
+           !restoreSubmissions && !publishedContainers && !restoredWaitidCalls && !killAcknowledgements &&
+           containers.empty() && !pendingStateUploadRestoreForTest(held) && !stateUploadRestoreOperationExistsForTest(held);
   }
 
   bool rejectRestoreForTest()
@@ -528,7 +562,6 @@ public:
     return true;
   }
 
-  void testManagedDownloadReplay(TestSuite& suite, ArtifactRing& ring, String& fixture);
 
   void queueReplacementControl()
   {
@@ -774,85 +807,6 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
   ring.arm(1500);
   Ring::start();
   Ring::exit = false;
-}
-
-void TestNeuron::testManagedDownloadReplay(TestSuite& suite, ArtifactRing& ring, String& fixture)
-{
-  // This is the last store case. The previous worker is quiescent and its
-  // ScopedContainerStoreRoot still owns this private directory. Lose the
-  // download proof between requesting and staging the response.
-  constexpr uint64_t target = 0xE71F03ULL, foreground = target + 1;
-  static std::atomic<bool> verified{true};
-  String images = ContainerStoreRoot::appEntry("images"_ctv);
-  if (::mkdir(images.c_str(), 0700) != 0)
-  {
-    suite.expect(false, "neuron_managed_download_private_directory");
-    return;
-  }
-  ContainerStore::selectManagedDownloads([](int, uint64_t& available) {
-    available = UINT64_MAX;
-    return verified.load();
-  });
-
-  CoroutineStack waiter = {};
-  unsigned resumes = 0;
-  auto suspendWaiter = [](CoroutineStack& stack, unsigned& count) -> void {
-    co_await stack.suspend();
-    ++count;
-  };
-  auto exercise = [&]() -> const char * {
-    if (!startForArtifactTest(ContainerStoreRoot::app())) return "neuron_managed_download_worker_start";
-    brain->pendingSend = true; // Inspect queued frames without sending on the eventfd.
-    suspendWaiter(waiter, resumes);
-    Neuron::downloadContainer(&waiter, target); // Bypass the restore fixture's no-op override.
-    auto requested = [&] { return pendingDownloadRequests(target) == 1; };
-    runRingUntil(ring, requested);
-    if (ring.timedOut || !requested()) return "neuron_managed_download_initial_request";
-    auto deliver = [&](uint64_t id, bool replace = false) {
-      const auto before = artifactFinishes;
-      if (!submit(id, fixture.substr(0, fixture.size(), Copy::yes))) return false;
-      if (replace)
-      {
-        replaceBrainWithoutClosing();
-        queueReplacementControl();
-      }
-      runRingUntil(ring, [&] { return artifactFinishes > before && (!replace || requested()); });
-      return !ring.timedOut && artifactFinishes == before + 1;
-    };
-    auto retainedWaiter = [&] {
-      return !resumes && waiter.hasSuspendedCoroutines() &&
-             pendingContainerDownloads.hasEntryFor(target, &waiter) && pendingDownloadSpace.contains(target);
-    };
-    verified = false;
-    if (!deliver(target) || lastArtifactAdopted || !lastArtifactSourceCurrent || !retainedWaiter() ||
-        !inventoryRetryTickQueued || pendingDownloadSpace.find(target)->second->requestSent ||
-        !std::filesystem::is_empty(images.c_str())) return "neuron_managed_download_retained_after_block";
-
-    verified = true;
-    if (!deliver(foreground) || !lastArtifactAdopted || !stored(foreground, fixture) ||
-        !retainedWaiter() || !requested()) return "neuron_managed_download_foreground_progress";
-    // Settle inventory immediately instead of waiting for the 5s retry timer.
-    brain->wBuffer.clear();
-    pendingContainerInventorySettled();
-    runRingUntil(ring, requested);
-    if (ring.timedOut || !requested()) return "neuron_managed_download_inventory_retry";
-
-    // Replace before the Ring can process the old worker completion.
-    if (!deliver(target, true) || lastArtifactAdopted || lastArtifactSourceCurrent ||
-        !retainedWaiter() || stored(target, fixture) || !requested()) return "neuron_managed_download_stale_after_reconnect";
-    pendingContainerInventorySettled();
-    if (!deliver(target) || !lastArtifactAdopted || !lastArtifactSourceCurrent ||
-        !stored(target, fixture) || !requested() || resumes != 1 || waiter.hasSuspendedCoroutines() ||
-        hasPendingDownload(target) || pendingDownloadSpace.contains(target))
-      return "neuron_managed_download_replay_single_wake";
-    return nullptr;
-  };
-  ring.timedOut = false;
-  if (const char *failure = exercise()) suite.expect(false, failure);
-  runRingUntil(ring, [&] { return quiesceArtifactIOForTest(); });
-  suite.expect(!ring.timedOut, "neuron_managed_download_worker_retired");
-  ring.shutdownRing(); // Retire the pending inventory timeout before its owner.
-  waiter.cancelSuspended();
 }
 
 class ArtifactMaterializationTask final {
@@ -1645,6 +1599,329 @@ static void testPostExecDigestFault(TestSuite& suite)
                "post_exec_digest_fault_cleared_descriptor_is_inactive");
 }
 
+// Runs only under prodigy_container_storage_btrfs_fixture.sh --containers:
+// /containers is then a private-namespace mount of a disposable Btrfs image,
+// either its top level (a native Btrfs root) or a child subvolume bound there
+// (the test-cluster layout). Every step drives the Neuron's own owners.
+struct BtrfsImage {
+  uint64_t id = 0, parent = 0, limit = 0, used = 0;
+  bool writable = false;
+};
+
+static bool readBtrfsImage(const char *path, BtrfsImage& image)
+{
+  image = {};
+  ProdigyBundleArtifactFD root, pool;
+  root = ::open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  pool = ::open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct btrfs_ioctl_get_subvol_info_args volume = {};
+  struct btrfs_qgroup_limit_item limit = {};
+  struct btrfs_qgroup_info_item info = {};
+  uint64_t flags = 0;
+  if (root < 0 || pool < 0 || ::ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) ||
+      ::ioctl(root, BTRFS_IOC_SUBVOL_GETFLAGS, &flags) ||
+      ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_LIMIT_KEY, volume.treeid, limit) ||
+      ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, volume.treeid, info)) return false;
+  image.id = volume.treeid;
+  image.parent = volume.parent_id;
+  image.limit = (le64toh(limit.flags) & BTRFS_QGROUP_LIMIT_MAX_RFER) ? le64toh(limit.max_rfer) : 0;
+  image.used = le64toh(info.rfer);
+  image.writable = !(flags & BTRFS_SUBVOL_RDONLY);
+  return true;
+}
+
+static bool pathAbsent(const char *path)
+{
+  struct stat info = {};
+  return ::lstat(path, &info) != 0 && errno == ENOENT;
+}
+
+// No receive directory or ownership intent survives a finished receive.
+static bool receiveStoreClean(void)
+{
+  ProdigyBundleArtifactFD store;
+  store = ::open("/containers/store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  char intent[64];
+  if (store < 0 || ::fgetxattr(store, ProdigyReceive::attribute, intent, sizeof(intent)) >= 0 || errno != ENODATA)
+    return false;
+  for (const auto& entry : std::filesystem::directory_iterator("/containers/store"))
+    if (entry.path().filename().string().starts_with(ProdigyReceive::prefix)) return false;
+  return true;
+}
+
+static bool destroySubvolume(String path)
+{
+  const std::filesystem::path target(path.c_str());
+  ProdigyBundleArtifactFD parent;
+  parent = ::open(target.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  struct btrfs_ioctl_vol_args args = {};
+  std::strncpy(args.name, target.filename().c_str(), sizeof(args.name) - 1);
+  return parent >= 0 && ::ioctl(parent, BTRFS_IOC_SNAP_DESTROY, &args) == 0;
+}
+
+static bool quotaControl(uint64_t command)
+{
+  ProdigyBundleArtifactFD root;
+  root = ::open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  struct btrfs_ioctl_quota_ctl_args control = {};
+  control.cmd = command;
+  return root >= 0 && ::ioctl(root, BTRFS_IOC_QUOTA_CTL, &control) == 0;
+}
+
+static ProdigyBtrfs::QuotaMode containerQuotaMode(void)
+{
+  ProdigyBundleArtifactFD root;
+  root = ::open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  return root < 0 ? ProdigyBtrfs::QuotaMode::unknown : ProdigyBtrfs::readQuotaMode(root);
+}
+
+static void seedImageContainer(Container& container, uint128_t uuid, const char *name, uint16_t version, uint32_t filesystemMB)
+{
+  container.plan.uuid = uuid;
+  container.plan.config.applicationID = 62'990;
+  container.plan.config.versionID = version;
+  container.plan.config.filesystemMB = filesystemMB;
+  container.name.assign(name);
+  container.userID = 4242;
+}
+
+static void testBtrfsImageInstall(TestSuite& suite)
+{
+  struct statfs fs = {};
+  String blob;
+  if (!suite.require(::statfs("/containers", &fs) == 0 && fs.f_type == BTRFS_SUPER_MAGIC && loadFixture(blob),
+                     "btrfs_install_fixture_mounted_and_artifact_loaded")) return;
+
+  String failure;
+  // The installer refuses traditional qgroups (also while their rescan
+  // leaves the status unclassified) and never converts them.
+  {
+    const bool enabled = quotaControl(BTRFS_QUOTA_CTL_ENABLE);
+    const ProdigyBtrfs::QuotaMode before = containerQuotaMode();
+    const bool refused = !ContainerManager::prepareContainerStorageRoot(failure) && failure.size();
+    const ProdigyBtrfs::QuotaMode after = containerQuotaMode();
+    std::fprintf(stderr, "btrfs-install traditional before=%d after=%d failure=%s\n", int(before), int(after), failure.c_str());
+    suite.expect(enabled && refused && before != ProdigyBtrfs::QuotaMode::disabled && before != ProdigyBtrfs::QuotaMode::simple &&
+                     after != ProdigyBtrfs::QuotaMode::disabled && after != ProdigyBtrfs::QuotaMode::simple,
+                 "btrfs_install_refuses_traditional_qgroups");
+  }
+  // Neuron itself only observes: no quota mode, no admission.
+  suite.expect(quotaControl(BTRFS_QUOTA_CTL_DISABLE) && containerQuotaMode() == ProdigyBtrfs::QuotaMode::disabled &&
+                   !ContainerManager::bootContainerStorage() &&
+                   containerQuotaMode() == ProdigyBtrfs::QuotaMode::disabled,
+               "btrfs_install_neuron_never_enables_quotas");
+  failure.clear();
+  struct stat containers = {};
+  suite.expect(ContainerManager::prepareContainerStorageRoot(failure) &&
+                   containerQuotaMode() == ProdigyBtrfs::QuotaMode::simple &&
+                   std::filesystem::is_directory("/containers/store") && ContainerManager::bootContainerStorage() &&
+                   ::stat("/containers", &containers) == 0 &&
+                   ContainerManager::containerQuotaRootSample(uint64_t(fs.f_blocks) * fs.f_bsize >> 20, containers.st_dev) &&
+                   !ContainerManager::containerQuotaRootSample(uint64_t(fs.f_blocks) * fs.f_bsize >> 20, containers.st_dev + 1),
+               "btrfs_install_installer_sets_simple_quotas_and_neuron_reports_them");
+
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  if (!suite.require(neuron.startForArtifactTest("/containers/store"_ctv), "btrfs_install_worker_started"))
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+  const String imagePath = "/containers/store/btrfs-install-fixture.zst"_ctv;
+  suite.expect(Filesystem::openWriteAtClose(-1, imagePath, blob) >= 0, "btrfs_install_artifact_staged");
+
+  constexpr uint128_t member = 0x5d0001;
+  constexpr uint32_t grantMB = 192;
+  const uint64_t grant = uint64_t(grantMB) << 20;
+
+  // A stream larger than its grant is cut off before it can write more.
+  {
+    Container small = {};
+    seedImageContainer(small, 0x5d00ff, "5d00ff", 1, 1);
+    failure.clear();
+    suite.expect(!ContainerManager::materializeContainerArtifact(&small, imagePath, &failure) &&
+                     std::string_view(failure.c_str()).find("exceeds its filesystemMB grant") != std::string_view::npos &&
+                     pathAbsent("/containers/5d00ff") && receiveStoreClean(),
+                 "btrfs_install_byte_cap_stops_oversized_stream");
+  }
+
+  // The ordinary install: one writable subvolume with its exact quota.
+  Container live = {};
+  seedImageContainer(live, member, "6094849", 1, grantMB);
+  failure.clear();
+  const bool installed = ContainerManager::materializeContainerArtifact(&live, imagePath, &failure);
+  BtrfsImage liveImage;
+  ProdigyBundleArtifactFD pool;
+  pool = ::open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (!installed) std::fprintf(stderr, "btrfs install failure: %s\n", failure.c_str());
+  suite.expect(installed && live.artifactRootPath.equal("/containers/6094849"_ctv) &&
+                   readBtrfsImage("/containers/6094849", liveImage) && liveImage.writable &&
+                   liveImage.limit == grant && liveImage.used > 0 && liveImage.used <= grant &&
+                   liveImage.parent == ProdigyStorageOwnership::subvolumeID(pool) &&
+                   ContainerManager::enforceArtifactQuota(live.artifactRootPath, grantMB, false, nullptr) &&
+                   !ContainerManager::enforceArtifactQuota(live.artifactRootPath, grantMB + 1, false, nullptr) &&
+                   receiveStoreClean(),
+               "btrfs_install_receives_writable_subvolume_with_exact_quota");
+
+  // The quota is enforced: the image cannot write past its grant.
+  {
+    String fill = "/containers/6094849/rootfs/fill"_ctv;
+    const int fd = ::open(fill.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    std::vector<char> chunk(1 << 20, 'x');
+    int error = 0;
+    // A short write at the limit is followed by the write that fails.
+    for (uint64_t written = 0; fd >= 0 && written <= grant + chunk.size();)
+    {
+      const ssize_t wrote = ::write(fd, chunk.data(), chunk.size());
+      if (wrote < 0 || ::fsync(fd))
+      {
+        error = errno;
+        break;
+      }
+      written += uint64_t(wrote);
+    }
+    if (fd >= 0) ::close(fd);
+    ::unlink(fill.c_str());
+    std::fprintf(stderr, "btrfs-install fill errno=%d\n", error);
+    suite.expect(error == EDQUOT, "btrfs_install_quota_stops_writes_past_grant");
+  }
+
+  // A failed finish() is retired by this same process without a restart.
+  {
+    ProdigyBundleArtifactFD store;
+    store = ::open("/containers/store", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ProdigyReceive::Intent intent;
+    failure.clear();
+    bool begun = store >= 0 && !::flock(store, LOCK_EX | LOCK_NB) && ProdigyReceive::begin(store, intent, &failure);
+    String workspace = "/containers/store/"_ctv;
+    workspace.append(String(intent.name().c_str()));
+    workspace.append("/workspace"_ctv);
+    ProdigyBundleArtifactFD work;
+    work = ::open(workspace.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct btrfs_ioctl_vol_args_v2 create = {};
+    std::strcpy(create.name, "interrupted");
+    begun = begun && work >= 0 && ::ioctl(work, BTRFS_IOC_SUBVOL_CREATE_V2, &create) == 0;
+    suite.expect(begun && !receiveStoreClean() && ProdigyReceive::recover(store, &failure) && receiveStoreClean(),
+                 "btrfs_install_own_unfinished_receive_recovers_without_restart");
+  }
+
+  // A receive interrupted by its creator's death is retired by the next one.
+  {
+    const pid_t child = ::fork();
+    if (child == 0)
+    {
+      ProdigyBundleArtifactFD store;
+      store = ::open("/containers/store", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      ProdigyReceive::Intent intent;
+      if (store < 0) _exit(2);
+      if (::flock(store, LOCK_EX | LOCK_NB)) _exit(3);
+      String reason;
+      if (!ProdigyReceive::begin(store, intent, &reason))
+      {
+        std::fprintf(stderr, "btrfs-install child begin failed: %s errno=%d\n", reason.c_str(), errno);
+        _exit(4);
+      }
+      String workspace = "/containers/store/"_ctv;
+      workspace.append(String(intent.name().c_str()));
+      workspace.append("/workspace"_ctv);
+      const int work = ::open(workspace.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      struct btrfs_ioctl_vol_args_v2 create = {};
+      std::strcpy(create.name, "abandoned");
+      if (work < 0) _exit(5);
+      if (::ioctl(work, BTRFS_IOC_SUBVOL_CREATE_V2, &create) == 0) _exit(0);
+      std::fprintf(stderr, "btrfs-install child create errno=%d\n", errno);
+      _exit(6);
+    }
+    int status = -1;
+    const bool died = child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+    Container next = {};
+    seedImageContainer(next, 0x5d0002, "6094850", 1, grantMB);
+    failure.clear();
+    const bool leftover = !receiveStoreClean();
+    const bool reinstalled = ContainerManager::materializeContainerArtifact(&next, imagePath, &failure);
+    std::fprintf(stderr, "btrfs-install dead-creator died=%d status=%d leftover=%d reinstalled=%d failure=%s\n",
+                 died, status, leftover, reinstalled, failure.c_str());
+    suite.expect(died && leftover && reinstalled &&
+                     receiveStoreClean() && !pathAbsent("/containers/6094850"),
+                 "btrfs_install_retires_dead_creators_receive");
+    (void)destroySubvolume("/containers/6094850"_ctv);
+  }
+
+  // Stage the next version beside the live root, as an in-place update does.
+  String livePath, stagingName, stagingPath;
+  ContainerManager::containerInPlaceArtifactPaths(member, livePath, stagingName, stagingPath);
+  auto stage = [&](uint16_t version) {
+    Container staged = {};
+    seedImageContainer(staged, member, stagingName.c_str(), version, grantMB);
+    failure.clear();
+    return ContainerManager::materializeContainerArtifact(&staged, imagePath, &failure);
+  };
+  auto runWorker = [&](const std::function<bool()>& done) {
+    ring.timedOut = false;
+    runRingUntil(ring, done);
+    return !ring.timedOut && done();
+  };
+  auto adopted = [&](uint64_t expected, String& reason) {
+    return ContainerManager::resolveContainerInPlaceStaging(member, expected, false, [](int) { return false; }, reason) ==
+           ContainerManager::InPlaceRecovery::adopt;
+  };
+  ApplicationConfig v1 = {}, v2 = {};
+  v1.applicationID = v2.applicationID = 62'990;
+  v1.versionID = 1;
+  v2.versionID = 2;
+  String reason;
+
+  // Published stage, no journal, creator gone: destroyed by ID on the worker.
+  BtrfsImage stagedImage;
+  suite.expect(stage(2) && readBtrfsImage(stagingPath.c_str(), stagedImage) && stagedImage.limit == grant &&
+                   adopted(v1.deploymentID(), reason) &&
+                   runWorker([&] { return pathAbsent(stagingPath.c_str()); }) &&
+                   readBtrfsImage(livePath.c_str(), liveImage) && liveImage.limit == grant,
+               "btrfs_inplace_journal_less_stage_destroyed_and_live_kept");
+
+  // Journal written, crash before the exchange: the old root stays live.
+  ContainerInPlaceArtifactJournal journal = {};
+  bool retain = false;
+  suite.expect(stage(2) && ContainerManager::containerArtifactRootIdentity(livePath, journal.liveRoot) &&
+                   ContainerManager::containerArtifactRootIdentity(stagingPath, journal.stagedRoot) &&
+                   (journal.liveDeploymentID = v1.deploymentID(), journal.stagedDeploymentID = v2.deploymentID(), true) &&
+                   ContainerManager::writeContainerInPlaceJournal(member, journal, retain, failure) &&
+                   adopted(v1.deploymentID(), reason) &&
+                   runWorker([&] { return ContainerManager::inPlaceRetirements.empty(); }) &&
+                   pathAbsent(stagingPath.c_str()) && pathAbsent(ContainerManager::containerInPlaceJournalPath(member).c_str()) &&
+                   ContainerManager::containerArtifactRootIdentity(livePath, liveImage.id) && liveImage.id == journal.liveRoot,
+               "btrfs_inplace_unexchanged_journal_retires_stage");
+
+  // Exchanged, crash before the old root retired: the new root stays live.
+  suite.expect(stage(2) && ContainerManager::containerArtifactRootIdentity(livePath, journal.liveRoot) &&
+                   ContainerManager::containerArtifactRootIdentity(stagingPath, journal.stagedRoot) &&
+                   ContainerManager::writeContainerInPlaceJournal(member, journal, retain, failure) &&
+                   ContainerManager::exchangeContainerArtifactRoots(stagingPath, livePath, failure) &&
+                   adopted(v2.deploymentID(), reason) &&
+                   runWorker([&] { return ContainerManager::inPlaceRetirements.empty(); }) &&
+                   pathAbsent(stagingPath.c_str()) && pathAbsent(ContainerManager::containerInPlaceJournalPath(member).c_str()) &&
+                   ContainerManager::containerArtifactRootIdentity(livePath, liveImage.id) && liveImage.id == journal.stagedRoot,
+               "btrfs_inplace_exchanged_journal_retires_old_root");
+
+  // An unverifiable pair is held for this member alone; nothing is touched.
+  {
+    suite.expect(stage(3) && Filesystem::openWriteAtClose(-1, ContainerManager::containerInPlaceJournalPath(member), "not a journal\n"_ctv) >= 0 &&
+                     !adopted(v2.deploymentID(), reason) && ContainerManager::heldInPlaceRecoveries.contains(member) &&
+                     !pathAbsent(stagingPath.c_str()) && !pathAbsent(livePath.c_str()),
+                 "btrfs_inplace_unverified_pair_held_alone");
+    ::unlink(ContainerManager::containerInPlaceJournalPath(member).c_str());
+    (void)destroySubvolume(stagingPath);
+    ContainerManager::heldInPlaceRecoveries.clear();
+  }
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut, "btrfs_install_worker_quiesced");
+  thisNeuron = savedNeuron;
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -1655,6 +1932,13 @@ int main()
     testWorkerExecCarrier(suite);
     std::fprintf(stderr, "WORKER_EXEC_CARRIER failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "btrfs-image-install") == 0)
+  {
+    TestSuite suite = {};
+    testBtrfsImageInstall(suite);
+    std::fprintf(stderr, "BTRFS_IMAGE_INSTALL passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 && suite.passed ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "post-exec-digest-fault") == 0)
   {
@@ -1704,20 +1988,23 @@ int main()
     plan.config.versionID = 2;
     const auto expected = plan.config.deploymentID();
     const ContainerInPlaceArtifactJournal journal {expected - 1, expected, 256, 257};
-    auto& active = ContainerManager::inPlaceRetirement;
-    if (active || !journal.valid()) return EXIT_FAILURE;
+    auto& active = ContainerManager::inPlaceRetirements;
+    if (!active.empty() || !journal.valid()) return EXIT_FAILURE;
     auto job = std::make_shared<ContainerManager::InPlaceRetirement>(plan.uuid, journal);
     job->expected = expected;
-    active = job;
-    // A replacement control must reject the same upload until the worker finishes.
+    active.insert_or_assign(plan.uuid, job);
+    // A replacement control holds the same member until the worker finishes,
+    // without rejecting the rest of the upload.
     for (unsigned attempt = 0; attempt < 2; ++attempt)
     {
       TestNeuron control = {};
-      suite.expect(control.rejectsPendingRetirement(bootstrap) && active == job && job->journal == journal &&
-                       job->expected == expected && ContainerManager::containerInPlaceRetirementPending(plan.uuid),
-                   "neuron_state_upload_pending_retirement_rejects_without_adoption_or_inventory");
+      suite.expect(control.holdsPendingRetirement(bootstrap) && ContainerManager::containerInPlaceRetirement(plan.uuid) == job &&
+                       job->journal == journal && job->expected == expected &&
+                       ContainerManager::containerInPlaceRetirementPending(plan.uuid),
+                   "neuron_state_upload_pending_retirement_holds_only_that_member");
     }
-    active.reset();
+    active.clear();
+    ContainerManager::heldInPlaceRecoveries.clear();
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   String fixture = {};
@@ -2302,10 +2589,5 @@ int main()
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(ring.timedOut == false, "neuron_artifact_raw_poll_retired_before_ring_shutdown");
-  if (started && hasArtifactFixture && !ring.timedOut)
-  {
-    auto managed = std::make_unique<TestNeuron>();
-    managed->testManagedDownloadReplay(suite, ring, fixture);
-  }
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

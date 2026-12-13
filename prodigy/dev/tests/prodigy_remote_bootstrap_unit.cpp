@@ -1764,12 +1764,13 @@ int main(void)
   suite.expect(shellSyntaxValid(singleSeedPlan.installCommand), "plan_install_command_shell_syntax_valid");
   suite.expect(stringContains(singleSeedPlan.installCommand, "btrfs-progs"), "plan_install_command_btrfs_install_fallback");
   suite.expect(stringContains(singleSeedPlan.installCommand, "btrfs-progs kmod"), "plan_install_command_kmod_install_fallback");
-  suite.expect(!stringContains(singleSeedPlan.installCommand, "truncate -s 16G") &&
+  suite.expect(!stringContains(singleSeedPlan.installCommand, "truncate -s") &&
+                   !stringContains(singleSeedPlan.installCommand, "mkfs.btrfs -") &&
                    stringContains(singleSeedPlan.installCommand, ".new/prodigy'") &&
-                   stringContains(singleSeedPlan.installCommand, "--managed-artifact-pool prepare") &&
-                   stringContains(singleSeedPlan.installCommand, prodigyRemoteContainerPoolProtocol) &&
-                   stringContains(singleSeedPlan.installCommand, "mkdir -p /containers/store /containers/storage"),
-               "plan_install_verified_container_pool");
+                   stringContains(singleSeedPlan.installCommand, "--container-storage prepare") &&
+                   stringContains(singleSeedPlan.installCommand, prodigyContainerStorageProtocol) &&
+                   stringContains(singleSeedPlan.installCommand, "'/containers must be on Btrfs'"),
+               "plan_install_prepares_simple_quota_container_storage");
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v certbot") == false, "plan_install_command_never_trusts_host_certbot");
   suite.expect(stringContains(singleSeedPlan.installCommand, "apt-get install") && stringContains(singleSeedPlan.installCommand, "certbot") == false, "plan_install_command_no_certbot_without_acme");
   suite.expect(stringContains(acmePlan.installCommand, "prodigy.certbot-5.6.0.wheelhouse.tar.zst"), "plan_acme_install_command_uses_certbot_wheelhouse");
@@ -1825,9 +1826,9 @@ int main(void)
     const auto extract = install.find("tar --no-same-owner --same-permissions --no-overwrite-dir -xf ");
     const auto flush = install.find("sync -f '/opt/prodigy-root.new';");
     const auto candidate = install.find("binary='/opt/prodigy-root.new/prodigy'; libraries='/opt/prodigy-root.new/lib';");
-    const auto prepare = install.find("/proc/self/fd/9 --managed-artifact-pool prepare) || exit 1;");
-    const auto receipt = install.find("[ \"$receipt\" = 'PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0' ] || "
-                                      "{ echo 'container pool verification receipt missing' >&2; exit 1; }");
+    const auto prepare = install.find("/proc/self/fd/9 --container-storage prepare) || exit 1;");
+    const auto receipt = install.find("[ \"$receipt\" = 'PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1' ] || "
+                                      "{ echo 'container storage receipt missing' >&2; exit 1; }");
     const auto publishUnit = install.find("mv '/opt/prodigy.service.tmp'");
     const auto publishRoot = install.find("mv '/opt/prodigy-root.new' '/opt/prodigy-root'");
     suite.expect(extract < flush && flush < candidate && candidate < prepare && prepare < receipt &&
@@ -1847,60 +1848,44 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "python3 -c"), "plan_install_command_waits_for_control_socket_with_python");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/run/prodigy/control.sock"), "plan_install_command_waits_for_control_socket_path");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl restart prodigy && python3 -c"), "plan_install_command_restart_waits_for_socket");
-  String containerPoolGrowthCommand = {};
-  constexpr uint64_t expandedContainerPoolBytes = 128ULL << 30;
-  constexpr uint64_t reserve = prodigyRemoteContainerPoolRootReserveBytes;
-  constexpr uint64_t initial = prodigyRemoteContainerPoolDefaultBytes;
-  suite.expect(!prodigyBuildRemoteContainerPoolGrowthCommand(initial - 1, containerPoolGrowthCommand, &failure) &&
-                   !prodigyBuildRemoteContainerPoolGrowthCommand(initial + 1, containerPoolGrowthCommand, &failure) &&
-                   !prodigyBuildRemoteContainerPoolGrowthCommand(UINT64_MAX, containerPoolGrowthCommand, &failure),
-               "container_pool_growth_rejects_shrink_unaligned_and_overflow");
-  suite.expect(prodigyBuildRemoteContainerPoolGrowthCommand(expandedContainerPoolBytes, containerPoolGrowthCommand, &failure) &&
-                   failure.empty() && shellSyntaxValid(containerPoolGrowthCommand) &&
-                   stringContains(containerPoolGrowthCommand, "--managed-artifact-pool 137438953472") &&
-                   !stringContains(containerPoolGrowthCommand, "du -B1"),
-               "container_pool_growth_calls_native_owner_with_exact_target");
-  suite.expect(ProdigyBtrfs::poolReservationFits(initial, 0, initial + reserve) &&
-                   !ProdigyBtrfs::poolReservationFits(initial, 0, initial + reserve - 1) &&
-                   !ProdigyBtrfs::poolReservationFits(initial, initial + 1, reserve),
-               "container_pool_new_checks_root_reserve");
-  suite.expect(ProdigyBtrfs::poolReservationFits(expandedContainerPoolBytes, initial, expandedContainerPoolBytes - initial + reserve) &&
-                   !ProdigyBtrfs::poolReservationFits(expandedContainerPoolBytes, initial - 4096,
-                                                      expandedContainerPoolBytes - initial + reserve),
-               "container_pool_growth_debits_hidden_holes");
   // Exercise only the command's inert file boundary, never a real daemon,
-  // pool, SSH session or system service.
-  char poolMockScratch[] = "/tmp/prodigy-container-pool-mock-XXXXXX";
-  char *poolMockRoot = ::mkdtemp(poolMockScratch);
-  suite.expect(poolMockRoot != nullptr, "container_pool_mock_root");
-  if (poolMockRoot)
+  // filesystem, SSH session or system service.
+  char storageMockScratch[] = "/tmp/prodigy-container-storage-mock-XXXXXX";
+  char *storageMockRoot = ::mkdtemp(storageMockScratch);
+  suite.expect(storageMockRoot != nullptr, "container_storage_mock_root");
+  if (storageMockRoot)
   {
     String binary, called;
-    binary.snprintf<"{}/prodigy"_ctv>(String(poolMockRoot));
-    called.snprintf<"{}/called"_ctv>(String(poolMockRoot));
+    binary.snprintf<"{}/prodigy"_ctv>(String(storageMockRoot));
+    called.snprintf<"{}/called"_ctv>(String(storageMockRoot));
     ScopedEnvVar invocation("MOCK_CALLED", called);
-    auto invoke = [&](uint64_t target, const String& content) {
+    String command;
+    prodigyAppendRemoteContainerRootCommand(command, binary, String());
+    // Only the receipt and its preflight; the mount step needs a real host.
+    std::string_view full(reinterpret_cast<const char *>(command.data()), command.size());
+    const size_t preparation = full.find("; binary=");
+    String preparationCommand;
+    preparationCommand.assign("set -eu"_ctv);
+    if (preparation != std::string_view::npos)
+      preparationCommand.append(command.data() + preparation, uint64_t(full.find("; mkdir -p", preparation) - preparation));
+    auto invoke = [&](const String& content) {
       if (!writeFileWithMode(binary, content, 0700)) return -1;
-      String command;
-      command.assign("set -eu; libraries=; binary="_ctv);
-      prodigyAppendShellSingleQuoted(command, binary);
-      command.append("; "_ctv);
-      prodigyAppendArtifactPoolInvocation(command, target);
       int status = -1;
-      return runShellCommand(command, status) ? status : -1;
+      return runShellCommand(preparationCommand, status) ? status : -1;
     };
-    suite.expect(invoke(0, "#!/bin/sh\ntouch \"$MOCK_CALLED\"\n"_ctv) > 0 && !std::filesystem::exists(called.c_str()),
-                 "container_pool_old_binary_never_invoked");
-    suite.expect(invoke(0, "#!/bin/sh\necho PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0\nexit 1\n"_ctv) > 0,
-                 "container_pool_failed_operation_not_masked");
-    suite.expect(invoke(expandedContainerPoolBytes, "#!/bin/sh\necho PRODIGY_ARTIFACT_POOL_VERIFIED_V1 0\n"_ctv) > 0,
-                 "container_pool_wrong_capacity_rejected");
-    String verified = "#!/bin/sh\n[ \"$1\" = --managed-artifact-pool ] || exit 2\n"
-                      "if [ \"$2\" = prepare ]; then set -- \"$1\" 0; fi\n"
-                      "echo PRODIGY_ARTIFACT_POOL_VERIFIED_V1 \"$2\"\n"_ctv;
-    suite.expect(invoke(0, verified) == 0 && invoke(expandedContainerPoolBytes, verified) == 0,
-                 "container_pool_fresh_and_growth_receipts");
-    std::filesystem::remove_all(poolMockRoot);
+    suite.expect(preparation != std::string_view::npos && shellSyntaxValid(command),
+                 "container_storage_command_shape");
+    suite.expect(invoke("#!/bin/sh\ntouch \"$MOCK_CALLED\"\n"_ctv) > 0 && !std::filesystem::exists(called.c_str()),
+                 "container_storage_old_binary_never_invoked");
+    suite.expect(invoke("#!/bin/sh\necho PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\nexit 1\n"_ctv) > 0,
+                 "container_storage_failed_preparation_not_masked");
+    suite.expect(invoke("#!/bin/sh\necho PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V0\n# PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"_ctv) > 0,
+                 "container_storage_wrong_receipt_rejected");
+    String verified = "#!/bin/sh\n# PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"
+                      "[ \"$1\" = --container-storage ] && [ \"$2\" = prepare ] || exit 2\n"
+                      "echo PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"_ctv;
+    suite.expect(invoke(verified) == 0, "container_storage_verified_receipt");
+    std::filesystem::remove_all(storageMockRoot);
   }
   String expectedPlanDiagnosticsNeedle = {};
   expectedPlanDiagnosticsNeedle.snprintf<"|| { timeout {itoa}s sh -lc"_ctv>(uint64_t(prodigyRemoteBootstrapSocketDiagnosticsTimeoutSeconds));
@@ -1940,10 +1925,10 @@ int main(void)
                      recoveryAt < containerRootAt && recoveryAt < execAt,
                  "plan_systemd_restores_interrupted_install_swap_first");
   }
-  suite.expect(stringContains(plan.systemdUnit, "--managed-artifact-pool prepare") &&
-                   stringContains(plan.systemdUnit, prodigyRemoteContainerPoolProtocol) &&
-                   stringContains(plan.systemdUnit, "set -eu") && !stringContains(plan.systemdUnit, "truncate -s 16G"),
-               "plan_systemd_rechecks_managed_container_pool");
+  suite.expect(stringContains(plan.systemdUnit, "/containers must be on Btrfs") &&
+                   !stringContains(plan.systemdUnit, "--container-storage") &&
+                   !stringContains(plan.systemdUnit, "truncate -s") && !stringContains(plan.systemdUnit, "mkfs.btrfs"),
+               "plan_systemd_mounts_existing_container_storage_only");
   suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/usr/bin/mkdir -p /run/prodigy /opt/prodigy-root/lib"), "plan_systemd_execstartpre");
   suite.expect(stringContains(plan.systemdUnit, "ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/prodigy\n"), "plan_systemd_private_state_directory");
   suite.expect(stringContains(plan.systemdUnit, "\nUMask=0077\n"), "plan_systemd_owner_only_umask");

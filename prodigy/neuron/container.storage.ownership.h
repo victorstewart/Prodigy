@@ -14,8 +14,6 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -336,114 +334,5 @@ static bool transfer(int root, const String& rootPath, uint128_t container, uint
   } else ready = false;
   close(data); close(copy);
   return ready || fail(error, "storage ownership atomic publication failed");
-}
-
-// The receiver owns a read-only tree and a private empty, quota-limited
-// subvolume. Neither is visible to a container. Compare the copy before the
-// normal launch owner changes credentials, modes or mount targets.
-static inline bool sameArtifactAttributes(const char *from, const char *to) {
-  ssize_t size = llistxattr(from, nullptr, 0);
-  if (size < 0 || llistxattr(to, nullptr, 0) != size) return false;
-  if (!size) return true;
-  std::vector<char> names(size);
-  if (llistxattr(from, names.data(), size) != size) return false;
-  for (const char *key = names.data(); key < names.data() + size; key += strlen(key) + 1) {
-    ssize_t n = lgetxattr(from, key, nullptr, 0);
-    if (n < 0 || lgetxattr(to, key, nullptr, 0) != n) return false;
-    std::vector<char> a(n), b(n);
-    if (lgetxattr(from, key, a.data(), n) != n || lgetxattr(to, key, b.data(), n) != n || a != b) return false;
-  }
-  return true;
-}
-
-static inline bool sameArtifactFile(const char *from, const char *to, off_t size) {
-  ProdigyBundleArtifactFD source, target;
-  source = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  target = open(to, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (source < 0 || target < 0 || size < 0) return false;
-  std::array<uint8_t, 65536> a, b;
-  off_t offset = 0;
-  while (offset < size) {
-    off_t begin = lseek(source, offset, SEEK_DATA);
-    if (begin < 0) return errno == ENXIO && lseek(target, offset, SEEK_DATA) < 0 && errno == ENXIO;
-    if (begin < offset || begin >= size || lseek(target, offset, SEEK_DATA) != begin) return false;
-    const off_t end = lseek(source, begin, SEEK_HOLE);
-    if (end <= begin || end > size || lseek(target, begin, SEEK_HOLE) != end) return false;
-    offset = begin;
-    while (offset < end) {
-      const ssize_t amount = std::min<off_t>(end - offset, a.size());
-      if (pread(source, a.data(), amount, offset) != amount || pread(target, b.data(), amount, offset) != amount ||
-          memcmp(a.data(), b.data(), amount)) return false;
-      offset += amount;
-    }
-  }
-  return true;
-}
-
-static inline bool verifyArtifactCopy(const std::string& source, const std::string& target, uint32_t limit) {
-  std::vector<std::string> entries {""};
-  std::map<ino_t, ino_t> links;
-  std::set<ino_t> destinations;
-  dev_t original = 0, copied = 0;
-  for (size_t i = 0; i < entries.size(); ++i) {
-    const std::string a = source + entries[i], b = target + entries[i];
-    struct stat x {}, y {};
-    if (lstat(a.c_str(), &x) || lstat(b.c_str(), &y) || x.st_mode != y.st_mode || x.st_uid != y.st_uid ||
-        x.st_gid != y.st_gid || x.st_mtim.tv_sec != y.st_mtim.tv_sec || x.st_mtim.tv_nsec != y.st_mtim.tv_nsec ||
-        !sameArtifactAttributes(a.c_str(), b.c_str())) return false;
-    if (!i) {
-      if (!S_ISDIR(x.st_mode)) return false;
-      original = x.st_dev;
-      copied = y.st_dev;
-    }
-    if (x.st_dev != original || y.st_dev != copied) return false;
-    if (S_ISDIR(x.st_mode)) {
-      auto list = [&](const char *path, std::vector<std::string>& names) {
-        DIR *dir = opendir(path);
-        if (!dir) return false;
-        errno = 0;
-        while (auto *entry = readdir(dir)) {
-          if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-          if (entries.size() + names.size() > limit) { closedir(dir); return false; }
-          names.emplace_back(entry->d_name);
-          errno = 0;
-        }
-        const int readError = errno;
-        std::sort(names.begin(), names.end());
-        return closedir(dir) == 0 && !readError;
-      };
-      std::vector<std::string> left, right;
-      if (!list(a.c_str(), left) || !list(b.c_str(), right) || left != right) return false;
-      for (const auto& name : left) entries.emplace_back(entries[i] + "/" + name);
-      continue;
-    }
-    if (x.st_size != y.st_size || x.st_nlink != y.st_nlink) return false;
-    const auto [link, first] = links.emplace(x.st_ino, y.st_ino);
-    if (link->second != y.st_ino) return false;
-    if (!first) continue;
-    if (!destinations.insert(y.st_ino).second) return false;
-    if (S_ISLNK(x.st_mode)) {
-      std::array<char, PATH_MAX> left, right;
-      ssize_t n = readlink(a.c_str(), left.data(), left.size());
-      if (n < 0 || size_t(n) >= left.size() || readlink(b.c_str(), right.data(), right.size()) != n ||
-          memcmp(left.data(), right.data(), n)) return false;
-    } else if (!S_ISREG(x.st_mode) || !sameArtifactFile(a.c_str(), b.c_str(), x.st_size)) return false;
-  }
-  return true;
-}
-
-// Use the existing archive-copy tool without reflinks or symlink traversal.
-// An archive exit status alone is insufficient (e.g. missing optional xattrs).
-template<class Run>
-static inline bool copyArtifact(const char *source, const char *target, uint32_t limit, Run&& run, String *error) {
-  std::vector<char *> args = {(char *)"cp", (char *)"--archive", (char *)"--one-file-system",
-      (char *)"--reflink=never", (char *)"--sparse=auto", (char *)"--no-target-directory",
-      (char *)"--", (char *)source, (char *)target, nullptr};
-  if (!run(args)) return fail(error, "could not copy received image into its quota");
-  ProdigyBundleArtifactFD root;
-  root = open(target, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY);
-  if (root < 0 || syncfs(root) || !verifyArtifactCopy(source, target, limit))
-    return fail(error, "received image copy failed durable content or metadata verification");
-  return true;
 }
 } // namespace ProdigyStorageOwnership

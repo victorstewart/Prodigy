@@ -737,46 +737,21 @@ static inline bool prodigyMachineInternetBenchmarkMeasured(const MachineInternet
 // block device. Its sizeMB is that filesystem's capacity.
 constexpr static char prodigyContainerStorageFilesystemModel[] = "prodigy container storage filesystem";
 
-// The protected artifact pool reports net allocatable capacity. Neuron
-// withholds its allowance once, including permanent space for one upgrade.
-// The machine's ordinary OS reserve remains a separate aggregate limit.
-constexpr static uint32_t prodigyNeuronStorageAllowanceMB = 8 * 1024;
-constexpr static uint32_t prodigyArtifactUpgradeAllowanceMB = 2 * 1024;
-static_assert(prodigyArtifactUpgradeAllowanceMB <= prodigyNeuronStorageAllowanceMB);
+// /containers on a Btrfs filesystem in simple quota mode, verified by the
+// Neuron that reports it. Every image root there is a subvolume limited to
+// its filesystemMB, so the entry's whole size is image capacity. A plain
+// storage filesystem entry at /containers carries no image capacity.
+constexpr static char prodigyContainerQuotaRootModel[] = "prodigy quota-backed container root";
 
-// Older size-only reports remain usable for inventory totals only.
-constexpr static char prodigyContainerArtifactPoolModel[] = "prodigy reserved artifact pool";
-
-// The stronger report additionally proves local serialized admission and
-// cleanup for a same-member root exchange. Both reports carry net capacity.
-constexpr static char prodigyContainerReservedUpgradeModel[] = "prodigy reserved upgrade pool";
-
-static inline bool prodigyDiskIsContainerReservedUpgrade(const MachineDiskHardwareProfile& disk)
+static inline bool prodigyDiskIsContainerQuotaRoot(const MachineDiskHardwareProfile& disk)
 {
-  return disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerReservedUpgradeModel) - 1 &&
-         memcmp(disk.model.data(), prodigyContainerReservedUpgradeModel, sizeof(prodigyContainerReservedUpgradeModel) - 1) == 0;
-}
-
-static inline bool prodigyDiskIsContainerArtifactPool(const MachineDiskHardwareProfile& disk)
-{
-  return prodigyDiskIsContainerReservedUpgrade(disk) ||
-         (disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerArtifactPoolModel) - 1 &&
-          memcmp(disk.model.data(), prodigyContainerArtifactPoolModel, sizeof(prodigyContainerArtifactPoolModel) - 1) == 0);
-}
-
-// Keep one full root in the steady grant. The other root and the entire
-// scratch filesystem must fit inside the withheld upgrade allowance.
-static inline uint32_t prodigyContainerUpgradeScratchMB(uint32_t oldFilesystemMB, uint32_t newFilesystemMB,
-                                                       uint32_t oldStorageMB, uint32_t newStorageMB)
-{
-  if (!oldFilesystemMB || oldFilesystemMB != newFilesystemMB || oldStorageMB != newStorageMB ||
-      newFilesystemMB > prodigyArtifactUpgradeAllowanceMB / 2) return 0;
-  return prodigyArtifactUpgradeAllowanceMB - newFilesystemMB;
+  return disk.mountPath == "/containers"_ctv && disk.model.size() == sizeof(prodigyContainerQuotaRootModel) - 1 &&
+         memcmp(disk.model.data(), prodigyContainerQuotaRootModel, sizeof(prodigyContainerQuotaRootModel) - 1) == 0;
 }
 
 static inline bool prodigyDiskIsContainerStorageFilesystem(const MachineDiskHardwareProfile& disk)
 {
-  return prodigyDiskIsContainerArtifactPool(disk) ||
+  return prodigyDiskIsContainerQuotaRoot(disk) ||
          (disk.model.size() == sizeof(prodigyContainerStorageFilesystemModel) - 1 &&
           memcmp(disk.model.data(), prodigyContainerStorageFilesystemModel, sizeof(prodigyContainerStorageFilesystemModel) - 1) == 0);
 }

@@ -8,6 +8,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// Linux 6.8 added the wait for one deleted subvolume to be cleaned. Older
+// userspace headers omit it; the kernel ABI is fixed.
+#if !defined(BTRFS_IOC_SUBVOL_SYNC_WAIT)
+struct prodigy_btrfs_ioctl_subvol_wait {
+  __u64 subvolid;
+  __u32 mode;
+  __u32 count;
+};
+#define BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE (0)
+#define BTRFS_IOC_SUBVOL_SYNC_WAIT _IOW(BTRFS_IOCTL_MAGIC, 65, struct prodigy_btrfs_ioctl_subvol_wait)
+#define PRODIGY_BTRFS_SUBVOL_WAIT prodigy_btrfs_ioctl_subvol_wait
+#else
+#define PRODIGY_BTRFS_SUBVOL_WAIT btrfs_ioctl_subvol_wait
+#endif
+
 // Reads the identity an in-place artifact root keeps across rename
 // (prodigyContainerArtifactRootIdentity) from the filesystem.
 static inline bool prodigyReadContainerArtifactRootIdentity(const char *path, uint64_t& identity)
@@ -33,10 +48,6 @@ static inline String prodigyContainerInPlaceJournalName(uint128_t uuid)
   name.append(".inplace.journal"_ctv);
   return name;
 }
-
-#if defined(PRODIGY_STORAGE_OWNERSHIP_TESTING)
-inline void (*prodigyInPlaceJournalCheckpoint)(int fd, bool linked) = nullptr;
-#endif
 
 // Publish only a fully synced v1 record. Before link the inode has no name
 // to recover. Once publication is uncertain, preserve both roots and any
@@ -64,18 +75,12 @@ static inline bool prodigyPublishContainerInPlaceJournal(int parent, uint128_t u
         uint64_t(written >= 0 && written != ssize_t(encoded.size()) ? EIO : errno));
     return false;
   }
-#if defined(PRODIGY_STORAGE_OWNERSHIP_TESTING)
-  if (prodigyInPlaceJournalCheckpoint) prodigyInPlaceJournalCheckpoint(file, false);
-#endif
   retainStaging = true;
   if (linkat(file, "", parent, name.c_str(), AT_EMPTY_PATH))
   {
     failure.snprintf<"in-place artifact journal link failed errno={itoa}"_ctv>(uint64_t(errno));
     return false;
   }
-#if defined(PRODIGY_STORAGE_OWNERSHIP_TESTING)
-  if (prodigyInPlaceJournalCheckpoint) prodigyInPlaceJournalCheckpoint(file, true);
-#endif
   if (fsync(parent))
   {
     failure.snprintf<"in-place artifact journal directory sync failed errno={itoa}"_ctv>(uint64_t(errno));
@@ -87,10 +92,7 @@ static inline bool prodigyPublishContainerInPlaceJournal(int parent, uint128_t u
 // The owner verifies pool identity and matches the journal and names under
 // the store lock. A missing name on retry still requires physical proof.
 class ProdigyInPlaceRetirement {
-  friend class ContainerManager;
-#if defined(PRODIGY_STORAGE_OWNERSHIP_TESTING)
-  friend struct BtrfsImageSwap;
-#endif
+public:
 
   // Called with a verified pool and pair. readPair refreshes both IDs
   // in place. Only a revalidated orientation is eligible for retirement.
@@ -130,8 +132,7 @@ class ProdigyInPlaceRetirement {
       args.subvolid = removed;
       if (ioctl(pool, BTRFS_IOC_SNAP_DESTROY_V2, &args)) return false;
     }
-#if defined(BTRFS_IOC_SUBVOL_SYNC_WAIT) && defined(BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE)
-    struct btrfs_ioctl_subvol_wait wait = {};
+    struct PRODIGY_BTRFS_SUBVOL_WAIT wait = {};
     wait.subvolid = removed;
     wait.mode = BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE;
     if (ioctl(pool, BTRFS_IOC_SYNC) ||
@@ -156,10 +157,5 @@ class ProdigyInPlaceRetirement {
     struct btrfs_qgroup_info_item charge = {};
     return !ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, removed, charge) &&
            !charge.rfer && !charge.excl;
-#else
-    (void)pool;
-    (void)removed;
-    return false;
-#endif
   }
 };
