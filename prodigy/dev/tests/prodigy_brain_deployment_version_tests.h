@@ -330,6 +330,8 @@ static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTest
   brain.deployments.insert_or_assign(deploymentID, deployment);
   const uint128_t uuid = uint128_t(0x3638);
   brain.lateLaunchHealthGraces.push_back({uuid, deploymentID, Time::now<TimeResolution::ms>() + 30'000});
+  // The record of completed rollouts travels in the same slot.
+  brain.adoptServedDeploymentRecord(Vector<uint64_t>{deploymentID - 1}, true);
 
   String digest = {};
   auto commit = [&]() {
@@ -361,6 +363,9 @@ static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTest
                    brain.peerCanReceiveMasterAuthorityState(&peers[0]) &&
                    brain.peerCanReceiveMasterAuthorityState(&peers[1]),
                "late_launch_hold_stays_local_while_a_peer_cannot_decode_it");
+  suite.expect(brain.masterAuthorityRuntimeState.servedDeployments.empty() &&
+                   !brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown,
+               "served_deployment_history_is_replicated_as_unknown_while_a_peer_cannot_decode_it");
   ack(peers[0]);
   ack(peers[1]);
   brain.pendingLateLaunchHealthGraceProgress.clear();
@@ -372,6 +377,9 @@ static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTest
       brain.lastPersistedMasterAuthorityState.lateLaunchHealthGraces == brain.lateLaunchHealthGraces;
   suite.expect(replicated && brain.pendingLateLaunchHealthGraceProgress.contains(uuid),
                "late_launch_hold_is_replicated_once_every_peer_decodes_it");
+  suite.expect(brain.masterAuthorityRuntimeState.servedDeployments == Vector<uint64_t>{deploymentID - 1} &&
+                   brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown,
+               "served_deployment_history_is_replicated_once_every_peer_decodes_it");
   peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
   suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peers[1]) && brain.peerCanReceiveMasterAuthorityState(&peers[0]),
                "late_launch_hold_is_never_sent_to_a_peer_that_cannot_decode_it");
@@ -393,7 +401,8 @@ static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTest
   }
   ProdigyMasterAuthorityRuntimeState adopted = {};
   suite.expect(BitseryEngine::deserializeSafe(replicatedBytes, adopted) &&
-                   adopted.lateLaunchHealthGraces == brain.lateLaunchHealthGraces,
+                   adopted.lateLaunchHealthGraces == brain.lateLaunchHealthGraces &&
+                   adopted.servedDeployments == Vector<uint64_t>{deploymentID - 1} && adopted.servedDeploymentHistoryKnown,
                "late_launch_hold_promoted_peer_decodes_the_acknowledged_hold");
 
   // A record whose deployment is gone is pruned on the master's tick.
@@ -404,6 +413,9 @@ static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTest
 
   brain.lateLaunchHealthGraces.clear();
   brain.masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
+  brain.adoptServedDeploymentRecord({}, true);
+  brain.masterAuthorityRuntimeState.servedDeployments.clear();
+  brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown = false;
   brain.pendingLateLaunchHealthGraceProgress.clear();
   brain.deployments.erase(deploymentID);
   delete deployment;

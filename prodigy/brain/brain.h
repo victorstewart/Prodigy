@@ -4306,8 +4306,20 @@ public:
     // A pre-v38 follower cannot decode the slot and would stop acknowledging
     // every later generation.  While one is in the topology the holds stay
     // on this master only; a successor re-awaits those launches itself.
-    if (lateLaunchHealthGracePeersCapable()) masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
-    else masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
+    if (lateLaunchHealthGracePeersCapable())
+    {
+      masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
+      masterAuthorityRuntimeState.servedDeployments = servedDeploymentRecord();
+      masterAuthorityRuntimeState.servedDeploymentHistoryKnown = servedDeploymentHistoryKnown;
+    }
+    else
+    {
+      // A successor adopts an unknown history and prefers replacing a
+      // member to failing a deployment that may have served.
+      masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
+      masterAuthorityRuntimeState.servedDeployments.clear();
+      masterAuthorityRuntimeState.servedDeploymentHistoryKnown = false;
+    }
     masterAuthorityRuntimeState.statelessAutoscaleStates = statelessAutoscaleRuntimeState;
     masterAuthorityRuntimeState.singleHolders = singleHolderRuntimeState;
     masterAuthorityRuntimeState.routableResourceLeases = routableResourceLeaseRuntimeState;
@@ -10543,6 +10555,30 @@ public:
     return true;
   }
 
+  // Drop deployments that are gone, and once every deployment left has
+  // served, the history is complete again.  Master only, after recovery.
+  bool refreshServedDeploymentHistory(void)
+  {
+    if (!canControlNeurons() || deploymentLifecycleRecoveryPending()) return false;
+    bool changed = false;
+    Vector<uint64_t> gone = {};
+    for (uint64_t deploymentID : servedDeploymentIDs)
+      if (!deployments.contains(deploymentID)) gone.push_back(deploymentID);
+    for (uint64_t deploymentID : gone) servedDeploymentIDs.erase(deploymentID);
+    changed = !gone.empty();
+    if (!servedDeploymentHistoryKnown &&
+        std::all_of(deployments.begin(), deployments.end(), [&](const auto& entry) {
+          return entry.second == nullptr || entry.second->plan.config.type == ApplicationType::task ||
+                 servedDeploymentIDs.contains(entry.first);
+        }))
+    {
+      servedDeploymentHistoryKnown = true;
+      changed = true;
+    }
+    if (changed) noteLateLaunchHealthGraceChanged(nullptr, 0);
+    return changed;
+  }
+
   // Every Brain that may receive this master's authority decodes the v38
   // slot (management endpoint and late-launch holds, one capability bit):
   // each Brain of the commissioned topology, or before one exists, each
@@ -13311,6 +13347,8 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     lateLaunchHealthGraces = masterAuthorityRuntimeState.lateLaunchHealthGraces;
+    adoptServedDeploymentRecord(masterAuthorityRuntimeState.servedDeployments,
+                                masterAuthorityRuntimeState.servedDeploymentHistoryKnown);
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     loadSingleHolderRuntimeState(masterAuthorityRuntimeState.singleHolders);
     reconcileMothershipManagementEndpoint();
@@ -13845,6 +13883,8 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     lateLaunchHealthGraces = masterAuthorityRuntimeState.lateLaunchHealthGraces;
+    adoptServedDeploymentRecord(masterAuthorityRuntimeState.servedDeployments,
+                                masterAuthorityRuntimeState.servedDeploymentHistoryKnown);
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
     loadSingleHolderRuntimeState(masterAuthorityRuntimeState.singleHolders);
     reconcileMothershipManagementEndpoint();
@@ -14412,7 +14452,8 @@ public:
                            [](const auto& h) { return h.replacing(); })))) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
-           ((masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() && masterAuthorityRuntimeState.mothershipManagementEndpoint.empty()) ||
+           ((masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() && masterAuthorityRuntimeState.mothershipManagementEndpoint.empty() &&
+             masterAuthorityRuntimeState.servedDeployments.empty() && !masterAuthorityRuntimeState.servedDeploymentHistoryKnown) ||
             peer->lateLaunchHealthGraceCapabilityAcknowledged) &&
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [](const auto& authority) { return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap; }) ||
@@ -22758,6 +22799,7 @@ public:
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
     pruneOrphanLateLaunchHealthGraces();
+    refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
     driveBudgetAlerts();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)

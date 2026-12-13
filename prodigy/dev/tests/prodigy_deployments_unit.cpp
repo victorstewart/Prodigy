@@ -2268,6 +2268,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     return deployment.deferredDurableContainerSpins.size();
   }
+  static bool setDeploymentRunning(ApplicationDeployment& deployment)
+  {
+    return deployment.setDeploymentRunning();
+  }
   static bool onlyDeferredSpinWaitsForMachineIdentity(const ApplicationDeployment& deployment)
   {
     return deployment.deferredDurableContainerSpins.size() == 1 &&
@@ -9781,42 +9785,6 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
   }
 
   {
-    // Deployment state is not replicated, so a running deployment whose
-    // every member was restarting at the failover looks exactly like an
-    // interrupted rollout to the new master.  The choice is explicit: it is
-    // judged like one.  A member that misses msTilHealthy is held for one
-    // grace; still not healthy at its end, it is killed and the deployment
-    // fails naming it.  Nothing is relaunched in its place.
-    ScopedFreshRing ring;
-    LateHealthHarness h(suite, false, 1, 19'705'260);
-    if (h.machineReady)
-    {
-      ContainerView *member = h.member(0);
-      const uint128_t uuid = member ? member->uuid : 0;
-      if (member) h.deployment.containerIsHealthy(member);
-      h.deployment.state = DeploymentState::running;
-      if (member) member->state = ContainerState::crashedRestarting;
-      if (h.deployment.nHealthyBase > 0) h.deployment.nHealthyBase -= 1;
-      promote(h);
-      h.deployment.recoverAfterReboot();
-      const bool awaited = h.deployment.promotionAwaitedLaunches.contains(uuid);
-      if (member) h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
-      const bool held = h.member(0) == member && h.deployment.lateLaunchHealthGrace(uuid) != nullptr &&
-          h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0 &&
-          countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == 0;
-      if (auto *grace = h.deployment.lateLaunchHealthGrace(uuid)) grace->dueAtMs = 0;
-      h.deployment.lateLaunchHealthDeadlineExpired();
-      String named = {};
-      named.assignItoh(uuid);
-      suite.expect(awaited && held && h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
-                       routineStatefulTextContains(h.brain.lastFailureMessage, named.c_str()) && h.member(0) == nullptr &&
-                       countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == 1 &&
-                       h.deployment.containers.empty() && h.deployment.toSchedule.empty(),
-                   "late_health_takeover_running_deployment_with_no_healthy_member_is_judged_like_a_rollout");
-    }
-  }
-
-  {
     // A Neuron's in-place recovery hold is no verdict on launch health: a
     // launch awaited since the takeover is not failed by it.
     ScopedFreshRing ring;
@@ -9981,6 +9949,107 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
     }
     h.rack.machines.erase(&spare);
     h.brain.machines.erase(&spare);
+  }
+}
+
+// Deployment state is not replicated, so the former master's authority
+// record says which deployments have completed a rollout.  A promoted master
+// fails an interrupted first rollout by name, but replaces a member of a
+// deployment that has served (or may have: history unknown) and never fails
+// that deployment for it.
+static void testLateHealthTakeoverOfServedDeployment(TestSuite& suite)
+{
+  enum class History { firstRollout, served, unknown };
+  const String missed = "container missed its first health deadline"_ctv;
+  for (History history : {History::firstRollout, History::served, History::unknown})
+  {
+    const char *label = history == History::firstRollout ? "first_rollout" : history == History::served ? "served" : "unknown_history";
+    auto name = [&](const char *what) { return std::string("late_health_takeover_") + label + "_" + what; };
+    const uint32_t seed = 19'706'000 + 100 * uint32_t(history);
+    String handoff = {};
+    {
+      // The former master: the deployment either completed its rollout or
+      // never did.  Its record is replicated with the authority state.
+      ScopedFreshRing ring;
+      LateHealthHarness former(suite, false, 1, seed);
+      if (!former.machineReady) continue;
+      if (history != History::firstRollout)
+      {
+        former.deployment.containerIsHealthy(former.member(0));
+        if (former.deployment.state != DeploymentState::running) ProdigyDeploymentTargetTestAccess::setDeploymentRunning(former.deployment);
+      }
+      ProdigyMasterAuthorityRuntimeState authority = {};
+      authority.servedDeployments = former.brain.servedDeploymentRecord();
+      authority.servedDeploymentHistoryKnown = history != History::unknown;
+      // A record kept from replicating by a Brain that cannot decode it
+      // carries neither the list nor the flag.
+      if (history == History::unknown) authority.servedDeployments.clear();
+      if (history != History::unknown)
+        suite.expect((history == History::firstRollout) == authority.servedDeployments.empty(),
+                     name("former_master_records_completed_rollouts").c_str());
+      BitseryEngine::serialize(handoff, authority);
+    }
+
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, false, 1, seed);
+    if (!h.machineReady) continue;
+    ProdigyMasterAuthorityRuntimeState authority = {};
+    const bool decoded = BitseryEngine::deserializeSafe(handoff, authority) &&
+        authority.servedDeploymentHistoryKnown == (history != History::unknown);
+    suite.expect(decoded, name("promoted_master_decodes_the_record").c_str());
+    if (!decoded) continue;
+    h.brain.adoptServedDeploymentRecord(authority.servedDeployments, authority.servedDeploymentHistoryKnown);
+    // Every member was restarting at the failover: none is healthy.
+    ContainerView *member = h.member(0);
+    const uint128_t uuid = member ? member->uuid : 0;
+    if (member && history != History::firstRollout) member->state = ContainerState::crashedRestarting;
+    h.deployment.state = DeploymentState::none;
+    h.deployment.waitingOnContainers.clear();
+    h.deployment.recoverAfterReboot();
+    const bool awaited = h.deployment.promotionAwaitedLaunches.contains(uuid);
+    if (member) h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+    const bool held = awaited && h.member(0) == member && h.deployment.lateLaunchHealthGrace(uuid) != nullptr &&
+        h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0;
+    suite.expect(held, name("member_is_held_for_one_grace").c_str());
+    if (auto *grace = h.deployment.lateLaunchHealthGrace(uuid)) grace->dueAtMs = 0;
+    h.deployment.lateLaunchHealthDeadlineExpired();
+    String named = {};
+    named.assignItoh(uuid);
+    if (history == History::firstRollout)
+    {
+      suite.expect(h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1 &&
+                       routineStatefulTextContains(h.brain.lastFailureMessage, named.c_str()) && h.member(0) == nullptr &&
+                       countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == 1 && h.deployment.containers.empty(),
+                   name("interrupted_rollout_fails_by_name_after_its_grace").c_str());
+      continue;
+    }
+    ContainerView *replacement = nullptr;
+    for (ContainerView *container : h.deployment.containers)
+      if (container != nullptr && container->uuid != uuid) replacement = container;
+    suite.expect(h.deployment.state != DeploymentState::failed && h.brain.failureCount == 0 && h.member(0) == nullptr &&
+                     countQueuedNeuronTopic(h.host, NeuronTopic::killContainer) == 1 && replacement != nullptr &&
+                     h.deployment.nDeployed() == 1 && h.deployment.waitingOnContainers.contains(replacement) &&
+                     h.brain.lateLaunchHealthGraces.empty(),
+                 name("member_is_replaced_and_the_deployment_never_fails").c_str());
+
+    // Loop protection: with no member healthy since, each slot is replaced
+    // at most twice; the next unhealthy member is retired without a
+    // replacement, and the deployment still does not fail.
+    if (history == History::served && replacement != nullptr)
+    {
+      ContainerView *second = replacement;
+      h.deployment.containerFailed(second, Time::now<TimeResolution::ms>(), SIGKILL, "startup failed"_ctv, false);
+      ContainerView *third = nullptr;
+      for (ContainerView *container : h.deployment.containers) if (container != nullptr) third = container;
+      const bool replacedAgain = third != nullptr && third != second && h.deployment.servedReplacementsWithoutHealth == 2;
+      suite.expect(replacedAgain && h.brain.failureCount == 0,
+                   "late_health_takeover_served_failed_replacement_is_replaced_again");
+      if (third) h.deployment.containerFailed(third, Time::now<TimeResolution::ms>(), SIGKILL, "startup failed"_ctv, false);
+      suite.expect(h.deployment.containers.empty() && h.deployment.state != DeploymentState::failed &&
+                       h.brain.failureCount == 0 && h.deployment.servedReplacementsWithoutHealth == 2 &&
+                       h.deployment.toSchedule.empty(),
+                   "late_health_takeover_served_replacements_are_bounded_without_failing_the_deployment");
+    }
   }
 }
 
@@ -14260,6 +14329,7 @@ int main(void)
     testLateHealthGraceSurvivesPromotion(suite);
     testLateHealthRecoveryGaps(suite);
     testLateHealthDeadSurplusRetirement(suite);
+    testLateHealthTakeoverOfServedDeployment(suite);
     dprintf(STDOUT_FILENO, "late_health_promotion passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -14281,6 +14351,7 @@ int main(void)
     testLateHealthGraceSurvivesPromotion(suite);
     testLateHealthRecoveryGaps(suite);
     testLateHealthDeadSurplusRetirement(suite);
+    testLateHealthTakeoverOfServedDeployment(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -26147,6 +26218,7 @@ int main(void)
   testLateHealthGraceSurvivesPromotion(suite);
   testLateHealthRecoveryGaps(suite);
   testLateHealthDeadSurplusRetirement(suite);
+  testLateHealthTakeoverOfServedDeployment(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);
