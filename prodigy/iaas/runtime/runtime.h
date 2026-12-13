@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <functional>
 #include <services/debug.h>
@@ -119,6 +120,18 @@ private:
   AsyncBootStatePersistence asyncBootStatePersistence = {};
   BootstrapBrainIaaS bootstrapDelegate;
   std::unique_ptr<BrainIaaS> providerDelegate;
+  uint64_t inventoryGeneration = 0;
+  bool inventoryRefreshDeclined = false;
+
+  void advanceInventoryGeneration()
+  {
+    // A replacement wrapper may reuse the same address. Never recycle a stamp.
+    static std::atomic<uint64_t> next{1};
+    uint64_t value = next.load(std::memory_order_relaxed);
+    while (value && !next.compare_exchange_weak(value, value + 1, std::memory_order_relaxed)) {}
+    inventoryGeneration = value;
+  }
+
   uint32_t activeDelegatedOperations = 0;
   bool providerReconfigurationPending = false;
   bool elasticAddressOperationBatchActive = false;
@@ -137,11 +150,13 @@ private:
 
   void applyRuntimeEnvironment(void)
   {
+    inventoryGeneration = 0;
     providerDelegate = prodigyCreateProviderBrainIaaS(runtimeEnvironment, providerServices);
     if (providerDelegate)
     {
       providerDelegate->configureRuntimeEnvironment(runtimeEnvironment);
     }
+    advanceInventoryGeneration();
     providerReconfigurationPending = false;
   }
 
@@ -245,6 +260,7 @@ public:
 #ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
   void installProviderDelegateForTest(std::unique_ptr<BrainIaaS> delegate)
   {
+    advanceInventoryGeneration();
     providerDelegate = std::move(delegate);
   }
 
@@ -273,9 +289,16 @@ public:
 
   void configureBootstrapTopology(const ProdigyBootstrapConfig& bootstrap)
   {
+    if (!providerDelegate) advanceInventoryGeneration();
     bootstrapConfig = bootstrap;
     bootstrapDelegate = BootstrapBrainIaaS(bootstrapConfig);
     persistBootState();
+  }
+
+  MachineInventoryBinding machineInventoryBinding() const override
+  {
+    if (providerDelegate && (providerReconfigurationPending || inventoryRefreshDeclined)) return {};
+    return {inventoryGeneration, inventoryGeneration != 0 && providerDelegate != nullptr};
   }
 
   void boot(void) override
@@ -307,8 +330,11 @@ public:
   {
     if (elasticAddressReleaseFenceActive || providerReconfigurationFenceActive)
     {
+      // Releasing a fence cannot attest a configuration we never applied.
+      inventoryRefreshDeclined = true;
       return;
     }
+    inventoryRefreshDeclined = false;
     ProdigyRuntimeEnvironmentConfig requestedEnvironment;
     prodigyOwnRuntimeEnvironmentConfig(config, requestedEnvironment);
     prodigyStripManagedCloudBootstrapCredentials(requestedEnvironment);
@@ -421,6 +447,39 @@ public:
   {
     return providerDelegate &&
            providerDelegate->validateProviderElasticAddressPlan(plan, request, transactionNonce);
+  }
+
+  void getAccountAllocations(CoroutineStack *coro, std::vector<AccountAllocation>& allocations, String& failure) override
+  {
+    allocations.clear();
+    failure.assign("account allocation inventory incomplete"_ctv);
+    const auto binding = machineInventoryBinding();
+    if (!coro || !binding.cloud || !binding.generation) co_return;
+
+    BrainIaaS *delegate = activeDelegate();
+    DelegatedOperation operation(*this, delegate);
+    std::vector<AccountAllocation> staged;
+    String listingFailure = failure;
+    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+          delegate->getAccountAllocations(coro, staged, listingFailure);
+        }))
+    {
+      co_await coro->suspendAtIndex(suspendIndex);
+    }
+    // Completion can apply a queued provider change and destroy the delegate.
+    operation.complete();
+    if (binding != machineInventoryBinding())
+    {
+      failure.assign("account allocation inventory scope changed"_ctv);
+      co_return;
+    }
+    if (!listingFailure.empty())
+    {
+      failure = std::move(listingFailure);
+      co_return;
+    }
+    allocations = std::move(staged);
+    failure.clear();
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override

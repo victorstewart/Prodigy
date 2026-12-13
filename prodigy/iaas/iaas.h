@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <mutex>
+#include <vector>
 
 class CoroutineStack;
 class Machine;
@@ -359,6 +360,34 @@ protected:
   ProdigyProviderServices providerServices;
 
 public:
+
+  struct MachineInventoryBinding {
+    uint64_t generation = 0;
+    bool cloud = false;
+    bool operator==(const MachineInventoryBinding&) const = default;
+  };
+
+  // An uninstrumented provider can supply local data only.
+  virtual MachineInventoryBinding machineInventoryBinding() const { return {1, false}; }
+
+  struct AccountAllocation {
+    MachineConfig::MachineKind kind = MachineConfig::MachineKind::bareMetal;
+    String cloudID;
+    String region;
+    String plan;
+    String label;
+    String launchToken;
+    String clusterTag;
+    bool prodigyTagged = false;
+  };
+
+  // Only clear failure after a complete account listing, including a proven
+  // empty account. A metro or cluster listing cannot establish this.
+  virtual void getAccountAllocations(CoroutineStack *, std::vector<AccountAllocation>& allocations, String& failure)
+  {
+    allocations.clear();
+    failure.assign("account allocation inventory unavailable"_ctv);
+  }
 
   virtual ~BrainIaaS() = default;
 
