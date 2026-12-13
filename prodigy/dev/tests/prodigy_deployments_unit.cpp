@@ -5272,6 +5272,51 @@ static void testStatefulCombinedScalerArbitration(TestSuite& suite)
       suite.expect(deny(2) && held() && !brain.servingResourceCalls && !deployment.deployingNewShardGroup &&
                        deployment.nShardGroups == 1 && deployment.plan.config.memoryMB == 512,
                    "combined_fresh_high_renotifies_after_recovery");
+
+      // The next master retains this deployment. Even enough local capacity
+      // for both actions cannot make the old request or metric authoritative.
+      machines[0].memoryMB_available = 8192;
+      ++brain.launchEpoch;
+      deployment.recoverScalerEvaluationTime(now + 540'001);
+      auto quiet = [&] {
+        return !deployment.machineCapacityDemand(base) && !deployment.generateReport().rolloutHold.size() &&
+               brain.scaleRequests == 2 && brain.budgetDemandChanges == 2 && !brain.servingResourceCalls &&
+               !deployment.deployingNewShardGroup && deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
+               deployment.plan.config.memoryMB == 512 && !deployment.statefulDeferredScaleIntentPending() &&
+               deployment.toSchedule.empty() && machines[0].memoryMB_available == 8192;
+      };
+      tick(540'002, -1);
+      suite.expect(quiet(), "combined_promotion_ignores_cached_pressure_with_capacity");
+      tick(660'001, 60'001, true);
+      suite.expect(quiet(), "combined_promotion_stale_high_neither_reports_nor_grants");
+
+      machines[0].memoryMB_available = 255;
+      tick(780'001, 0, true);
+      const char *detail = recoverShard
+          ? "purpose=shard perMember cores=2 memoryMB=512 filesystemMB=64 storageMB=128"
+          : "purpose=resize perMember cores=2 memoryMB=768 filesystemMB=64 storageMB=128";
+      suite.expect(deny(3) && held() && std::strstr(deployment.generateReport().rolloutHold.c_str(), detail) &&
+                       deployment.machineCapacityDemand(base, purpose)->authorityEpoch == brain.launchEpoch &&
+                       !brain.servingResourceCalls && !deployment.deployingNewShardGroup,
+                   "combined_promotion_fresh_shortfall_reports_current_member_target");
+
+      // On another takeover only the opposite signal fires. 256 MiB
+      // funds the memory delta but cannot fit a new 512 MiB member.
+      ++brain.launchEpoch;
+      deployment.recoverScalerEvaluationTime(now + 780'002);
+      machines[0].memoryMB_available = recoverShard ? 256 : 8192;
+      const auto freshAt = now + 900'002;
+      brain.metrics.record(deploymentID, members[0].uuid, verticalSampleKey, freshAt, recoverShard ? 100. : 10.);
+      brain.metrics.record(deploymentID, members[0].uuid, ProdigyMetrics::runtimeContainerStorageUtilPctKey(),
+                           freshAt, recoverShard ? .1 : .95);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, freshAt);
+      suite.expect(!deployment.machineCapacityDemand(base) && !deployment.generateReport().rolloutHold.size() &&
+                       brain.scaleRequests == 3 && brain.budgetDemandChanges == 3 &&
+                       brain.servingResourceCalls == (recoverShard ? 1 : 0) &&
+                       deployment.nShardGroups == (recoverShard ? 1 : 2) && deployment.nTargetBase == (recoverShard ? 3 : 6) &&
+                       deployment.deployingNewShardGroup == !recoverShard &&
+                       deployment.plan.config.memoryMB == (recoverShard ? 768 : 512),
+                   "combined_promotion_funds_only_the_new_independent_signal");
     }
     if (storageDemand)
     {
