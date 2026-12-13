@@ -6608,7 +6608,15 @@ static void testStatefulInplaceCapacity(TestSuite& suite)
     ++deployment.plan.config.filesystemMB;
     suite.expect(!deployment.measure(), "reserved_upgrade_permanent_growth_requires_steady_capacity");
     deployment.plan.config.filesystemMB -= 2;
+    // The staged root is charged in full beside the live one. Free image
+    // space one MiB short of it refuses, whatever the shrink would free.
+    auto& imageRoot = machine.hardware.disks.front();
+    imageRoot.sizeMB = previous.plan.config.filesystemMB + deployment.plan.config.filesystemMB - 1;
+    machine.refreshStorageCapacity();
     suite.expect(!deployment.measure(), "reserved_upgrade_shrinking_root_has_no_speculative_credit");
+    imageRoot.sizeMB = 2 * previous.plan.config.filesystemMB;
+    machine.refreshStorageCapacity();
+    suite.expect(deployment.measure() == 1, "reserved_upgrade_shrinking_root_fits_in_real_free_space");
     ++deployment.plan.config.filesystemMB;
     ++deployment.plan.config.storageMB;
     suite.expect(!deployment.measure(), "reserved_upgrade_storage_change_cannot_borrow");
@@ -15317,6 +15325,7 @@ int main(void)
     closedMachine.nLogicalCores_available = 8;
     closedMachine.memoryMB_available = 8192;
     closedMachine.storageMB_available = 4096;
+    seedPlacementInventory(closedMachine, 4096, 4096);
     closedMachine.neuron.machine = &closedMachine;
     rackA.machines.insert(&closedMachine);
     brain.machines.insert(&closedMachine);
@@ -15333,6 +15342,7 @@ int main(void)
     targetMachine.nLogicalCores_available = 8;
     targetMachine.memoryMB_available = 8192;
     targetMachine.storageMB_available = 4096;
+    seedPlacementInventory(targetMachine, 4096, 4096);
     bool targetReady = socketReady && armNeuronControlStream(targetMachine, socket);
     rackB.machines.insert(&targetMachine);
     brain.machines.insert(&targetMachine);
@@ -19175,6 +19185,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
@@ -19610,6 +19621,7 @@ int main(void)
       machine.nLogicalCores_available = 4;
       machine.memoryMB_available = 7680;
       machine.storageMB_available = 4032;
+      seedPlacementInventory(machine, 4032, 4032);
       rack.machines.insert(&machine);
       brain.machines.insert(&machine);
     };
@@ -19795,6 +19807,7 @@ int main(void)
       prodigyRecomputeMachineCPUAvailability(&machine, 1000);
       machine.memoryMB_available = 7680;
       machine.storageMB_available = 4032;
+      seedPlacementInventory(machine, 4032, 4032);
       rack.machines.insert(&machine);
       brain.machines.insert(&machine);
     };
@@ -19910,6 +19923,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
@@ -19951,7 +19965,7 @@ int main(void)
       source.machine->upsertContainerIndexEntry(source.deploymentID, &source);
     }
 
-    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, prodigyContainerStorageLoopMinimumDeviceMB);
 
     ContainerView *container = nullptr;
     for (ContainerView *candidate : deployment.containers)
@@ -21914,6 +21928,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     uint32_t fit = ApplicationDeployment::nFitOnMachine(&deployment, &machine, 20);
     suite.expect(fit == 4, "nFitOnMachine_resource_bound");
@@ -21939,6 +21954,7 @@ int main(void)
     machine.nLogicalCores_available = 32;
     machine.memoryMB_available = 64'000;
     machine.storageMB_available = 64'000;
+    seedPlacementInventory(machine, 64'000, 64'000);
     machine.hardware.gpus.push_back(MachineGpuHardwareProfile {.memoryMB = 16 * 1024u});
     machine.hardware.gpus.push_back(MachineGpuHardwareProfile {.memoryMB = 16 * 1024u});
     machine.resetAvailableGPUMemoryMBsFromHardware();
@@ -21973,6 +21989,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     machine.hasInternetAccess = true;
     machine.hardware.network.nics.push_back(MachineNicHardwareProfile {.linkSpeedMbps = 25'000});
     machine.hardware.network.internet.attempted = true;
@@ -22017,6 +22034,8 @@ int main(void)
       machine.nLogicalCores_available = 8;
       machine.memoryMB_available = 4096;
       machine.storageMB_available = 4096;
+      machine.hardware.disks.clear();
+      seedPlacementInventory(machine, 4096, 4096);
       machine.hasInternetAccess = true;
       machine.hardware.network.internet = {};
       machine.hardware.network.internet.attempted = true;
@@ -22114,6 +22133,7 @@ int main(void)
     worker.nLogicalCores_available = 8;
     worker.memoryMB_available = 4096;
     worker.storageMB_available = 4096;
+    seedPlacementInventory(worker, 4096, 4096);
 
     worker.hasInternetAccess = true;
     worker.hardware.network.internet.sourceAddress = IPAddress("192.168.50.10", false);
@@ -22197,6 +22217,7 @@ int main(void)
     worker.nLogicalCores_available = 8;
     worker.memoryMB_available = 4096;
     worker.storageMB_available = 4096;
+    seedPlacementInventory(worker, 4096, 4096);
     worker.hasInternetAccess = true;
     brain.machines.insert(&worker);
 
@@ -22278,6 +22299,7 @@ int main(void)
     worker.nLogicalCores_available = 8;
     worker.memoryMB_available = 4096;
     worker.storageMB_available = 4096;
+    seedPlacementInventory(worker, 4096, 4096);
     worker.hasInternetAccess = true;
     worker.publicAddress = "2602:fac0:0:12ab:34cd::1"_ctv;
     worker.private4 = IPAddress("198.18.1.1", false).v4;
@@ -22383,6 +22405,7 @@ int main(void)
     host.nLogicalCores_available = 8;
     host.memoryMB_available = 4096;
     host.storageMB_available = 4096;
+    seedPlacementInventory(host, 4096, 4096);
     brain.machines.insert(&host);
 
     Machine other {};
@@ -22394,6 +22417,7 @@ int main(void)
     other.nLogicalCores_available = 8;
     other.memoryMB_available = 4096;
     other.storageMB_available = 4096;
+    seedPlacementInventory(other, 4096, 4096);
     brain.machines.insert(&other);
 
     DistributableExternalSubnet registered = {};
@@ -22439,6 +22463,7 @@ int main(void)
     machine.nLogicalCores_available = 10'000;
     machine.memoryMB_available = 10'000'000;
     machine.storageMB_available = 10'000'000;
+    seedPlacementInventory(machine, 10'000'000, 10'000'000);
 
     Vector<ContainerView *> seededContainers;
     for (uint32_t index = 0;
@@ -22482,6 +22507,7 @@ int main(void)
     machine.nLogicalCores_available = 10'000;
     machine.memoryMB_available = 10'000'000;
     machine.storageMB_available = 10'000'000;
+    seedPlacementInventory(machine, 10'000'000, 10'000'000);
 
     Machine::Claim claim {};
     claim.nFit = Machine::maxSchedulableContainers - 1;
@@ -22585,6 +22611,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     MachineTicket ticket {};
     suite.expect(deployment.nFitOnMachineClaim(&ticket, &machine, 1) == 1,
@@ -22606,6 +22633,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     MachineTicket ticket {};
     uint32_t fit = deployment.nFitOnMachineClaim(&ticket, &machine, 3);
@@ -22637,6 +22665,7 @@ int main(void)
     host.nLogicalCores_available = 8;
     host.memoryMB_available = 4096;
     host.storageMB_available = 4096;
+    seedPlacementInventory(host, 4096, 4096);
 
     Machine other {};
     other.uuid = uint128_t(0x2202);
@@ -22647,6 +22676,7 @@ int main(void)
     other.nLogicalCores_available = 8;
     other.memoryMB_available = 4096;
     other.storageMB_available = 4096;
+    seedPlacementInventory(other, 4096, 4096);
 
     DistributableExternalSubnet registered = {};
     registered.uuid = uint128_t(0x2203);
@@ -23498,6 +23528,7 @@ int main(void)
     machine.nLogicalCores_available = 10'000;
     machine.memoryMB_available = 10'000'000;
     machine.storageMB_available = 10'000'000;
+    seedPlacementInventory(machine, 10'000'000, 10'000'000);
 
     Vector<ContainerView *> seededContainers;
     for (uint32_t index = 0;
@@ -23542,6 +23573,7 @@ int main(void)
     machine.nLogicalCores_available = 64;
     machine.memoryMB_available = 128'000;
     machine.storageMB_available = 128'000;
+    seedPlacementInventory(machine, 128'000, 128'000);
     MachineGpuHardwareProfile firstGPU = {};
     firstGPU.vendor = "nvidia"_ctv;
     firstGPU.model = "A10"_ctv;
@@ -23742,6 +23774,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     MachineTicket ticket {};
     ticket.shardGroups.push_back(11);
@@ -23767,6 +23800,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     MachineTicket ticket {};
     ticket.shardGroups.push_back(11);
@@ -23796,6 +23830,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     deployment.countPerMachine[&machine] = 1;
     deployment.countPerRack[&rack] = 0;
@@ -23817,6 +23852,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 4096;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
 
     MachineTicket ticket {};
     uint32_t fit = deployment.nFitOnMachineClaim(&ticket, &machine, 2);
@@ -24093,6 +24129,7 @@ int main(void)
     staleMachine.nLogicalCores_available = 8;
     staleMachine.memoryMB_available = 8192;
     staleMachine.storageMB_available = 4096;
+    seedPlacementInventory(staleMachine, 4096, 4096);
     staleMachine.neuron.machine = &staleMachine;
 
     Machine readyMachine = {};
@@ -24106,6 +24143,7 @@ int main(void)
     readyMachine.nLogicalCores_available = 8;
     readyMachine.memoryMB_available = 8192;
     readyMachine.storageMB_available = 4096;
+    seedPlacementInventory(readyMachine, 4096, 4096);
 
     ScopedSocketPair socket = {};
     bool machineReady = socket.create(suite, "recoverAfterReboot_terminal_stateless_fixture_socketpair") && armNeuronControlStream(readyMachine, socket);
@@ -24303,6 +24341,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
@@ -24623,6 +24662,7 @@ int main(void)
     machineA.nLogicalCores_available = 8;
     machineA.memoryMB_available = 8192;
     machineA.storageMB_available = 4096;
+    seedPlacementInventory(machineA, 4096, 4096);
     bool machineAReady = socketsReady && armNeuronControlStream(machineA, socketA);
     rackA.machines.insert(&machineA);
     brain.machines.insert(&machineA);
@@ -24636,6 +24676,7 @@ int main(void)
     machineB.nLogicalCores_available = 8;
     machineB.memoryMB_available = 8192;
     machineB.storageMB_available = 4096;
+    seedPlacementInventory(machineB, 4096, 4096);
     bool machineBReady = socketsReady && armNeuronControlStream(machineB, socketB);
     rackB.machines.insert(&machineB);
     brain.machines.insert(&machineB);
@@ -24649,6 +24690,7 @@ int main(void)
     machineC.nLogicalCores_available = 8;
     machineC.memoryMB_available = 8192;
     machineC.storageMB_available = 4096;
+    seedPlacementInventory(machineC, 4096, 4096);
     bool machineCReady = socketsReady && armNeuronControlStream(machineC, socketC);
     rackC.machines.insert(&machineC);
     brain.machines.insert(&machineC);
@@ -24711,6 +24753,7 @@ int main(void)
     brainMachine.nLogicalCores_available = 8;
     brainMachine.memoryMB_available = 8192;
     brainMachine.storageMB_available = 4096;
+    seedPlacementInventory(brainMachine, 4096, 4096);
     bool brainMachineArmed = socketsReady && armNeuronControlStream(brainMachine, socketBrain);
     rackA.machines.insert(&brainMachine);
     brain.machines.insert(&brainMachine);
@@ -24723,6 +24766,7 @@ int main(void)
     workerA.nLogicalCores_available = 8;
     workerA.memoryMB_available = 8192;
     workerA.storageMB_available = 4096;
+    seedPlacementInventory(workerA, 4096, 4096);
     bool workerAReady = socketsReady && armNeuronControlStream(workerA, socketWorkerA);
     rackB.machines.insert(&workerA);
     brain.machines.insert(&workerA);
@@ -24735,6 +24779,7 @@ int main(void)
     workerB.nLogicalCores_available = 8;
     workerB.memoryMB_available = 8192;
     workerB.storageMB_available = 4096;
+    seedPlacementInventory(workerB, 4096, 4096);
     bool workerBReady = socketsReady && armNeuronControlStream(workerB, socketWorkerB);
     workerB.runtimeReady = false;
     rackC.machines.insert(&workerB);
@@ -24791,6 +24836,7 @@ int main(void)
     brainMachine.nLogicalCores_available = 8;
     brainMachine.memoryMB_available = 8192;
     brainMachine.storageMB_available = 4096;
+    seedPlacementInventory(brainMachine, 4096, 4096);
     bool brainMachineArmed = socketsReady && armNeuronControlStream(brainMachine, socketBrain);
     brainMachine.neuron.connected = false;
     rackA.machines.insert(&brainMachine);
@@ -24804,6 +24850,7 @@ int main(void)
     workerA.nLogicalCores_available = 8;
     workerA.memoryMB_available = 8192;
     workerA.storageMB_available = 4096;
+    seedPlacementInventory(workerA, 4096, 4096);
     bool workerAReady = socketsReady && armNeuronControlStream(workerA, socketWorkerA);
     rackB.machines.insert(&workerA);
     brain.machines.insert(&workerA);
@@ -24816,6 +24863,7 @@ int main(void)
     workerB.nLogicalCores_available = 8;
     workerB.memoryMB_available = 8192;
     workerB.storageMB_available = 4096;
+    seedPlacementInventory(workerB, 4096, 4096);
     bool workerBReady = socketsReady && armNeuronControlStream(workerB, socketWorkerB);
     rackC.machines.insert(&workerB);
     brain.machines.insert(&workerB);
@@ -25077,6 +25125,7 @@ int main(void)
     machineA.nLogicalCores_available = 8;
     machineA.memoryMB_available = 8192;
     machineA.storageMB_available = 4096;
+    seedPlacementInventory(machineA, 4096, 4096);
     rackA.machines.insert(&machineA);
     brain.machines.insert(&machineA);
 
@@ -25089,6 +25138,7 @@ int main(void)
     machineB.nLogicalCores_available = 8;
     machineB.memoryMB_available = 8192;
     machineB.storageMB_available = 4096;
+    seedPlacementInventory(machineB, 4096, 4096);
     bool machineBReady = socketReady && armNeuronControlStream(machineB, socketB);
     rackB.machines.insert(&machineB);
     brain.machines.insert(&machineB);
@@ -25165,6 +25215,7 @@ int main(void)
     machineA.nLogicalCores_available = 8;
     machineA.memoryMB_available = 8192;
     machineA.storageMB_available = 4096;
+    seedPlacementInventory(machineA, 4096, 4096);
     rackA.machines.insert(&machineA);
     brain.machines.insert(&machineA);
 
@@ -25177,6 +25228,7 @@ int main(void)
     machineB.nLogicalCores_available = 8;
     machineB.memoryMB_available = 8192;
     machineB.storageMB_available = 4096;
+    seedPlacementInventory(machineB, 4096, 4096);
     bool machineBReady = socketReady && armNeuronControlStream(machineB, socketB);
     rackB.machines.insert(&machineB);
     brain.machines.insert(&machineB);
@@ -25256,6 +25308,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
@@ -25313,6 +25366,7 @@ int main(void)
     brainMachine.nLogicalCores_available = 8;
     brainMachine.memoryMB_available = 8192;
     brainMachine.storageMB_available = 4096;
+    seedPlacementInventory(brainMachine, 4096, 4096);
     bool brainMachineReady = socketReady && armNeuronControlStream(brainMachine, socket);
     rack.machines.insert(&brainMachine);
     brain.machines.insert(&brainMachine);
@@ -25371,6 +25425,7 @@ int main(void)
     brainMachine.nLogicalCores_available = 8;
     brainMachine.memoryMB_available = 8192;
     brainMachine.storageMB_available = 4096;
+    seedPlacementInventory(brainMachine, 4096, 4096);
     bool brainMachineReady = socketsReady && armNeuronControlStream(brainMachine, socketBrain);
     rackA.machines.insert(&brainMachine);
     brain.machines.insert(&brainMachine);
@@ -25383,6 +25438,7 @@ int main(void)
     workerA.nLogicalCores_available = 8;
     workerA.memoryMB_available = 8192;
     workerA.storageMB_available = 4096;
+    seedPlacementInventory(workerA, 4096, 4096);
     bool workerAReady = socketsReady && armNeuronControlStream(workerA, socketWorkerA);
     rackB.machines.insert(&workerA);
     brain.machines.insert(&workerA);
@@ -25395,6 +25451,7 @@ int main(void)
     workerB.nLogicalCores_available = 8;
     workerB.memoryMB_available = 8192;
     workerB.storageMB_available = 4096;
+    seedPlacementInventory(workerB, 4096, 4096);
     bool workerBReady = socketsReady && armNeuronControlStream(workerB, socketWorkerB);
     rackC.machines.insert(&workerB);
     brain.machines.insert(&workerB);
@@ -25818,6 +25875,7 @@ int main(void)
       machine.sharedCPUMillis_available = 0;
       machine.memoryMB_available = 8192;
       machine.storageMB_available = 4096;
+      seedPlacementInventory(machine, 4096, 4096);
       machine.neuron.machine = &machine;
       machine.neuron.fd = 150 + int(private4 & 0xffu);
       machine.neuron.isFixedFile = true;
@@ -25918,6 +25976,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.racks.insert_or_assign(rack.uuid, &rack);
@@ -26018,6 +26077,7 @@ int main(void)
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.racks.insert_or_assign(rack.uuid, &rack);
@@ -26280,6 +26340,7 @@ int main(void)
       machine.nLogicalCores_available = 16;
       machine.memoryMB_available = 16'384;
       machine.storageMB_available = 4'096;
+      seedPlacementInventory(machine, 4'096, 4'096);
       rack.machines.insert(&machine);
       brain.machines.insert(&machine);
       return socketsReady && armNeuronControlStream(machine, socket);
