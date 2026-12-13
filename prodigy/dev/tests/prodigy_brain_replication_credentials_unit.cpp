@@ -1147,6 +1147,7 @@ public:
   bool sawBootstrapDuringSpin = false;
   bool suspendSpinWithFailure = false;
   bool suspendSpinForResult = false;
+  bool failAfterProvisioning = false;
   CoroutineStack *suspendedSpinStack = nullptr;
   bool provisioningSettled = true;
   Vector<uint64_t> provisioningOperationIDs;
@@ -1219,6 +1220,7 @@ public:
 
       newMachines.insert(snapshot);
     }
+    if (failAfterProvisioning) error.assign("injected failure after provisioning"_ctv);
     if (settled) call.settle();
   }
 
@@ -49339,6 +49341,15 @@ int main(void)
   if (pinNeuronWormholeBoundaryAwayFromHost() == false)
   {
     return EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "explicit-provider-hold") == 0)
+  {
+    TestSuite suite = {};
+    ScopedRing ring;
+    testAsyncAddMachinesProviderJournalDurability(suite);
+    testAsyncAddMachinesProviderStackRetiresAfterCallback(suite);
+    std::printf("EXPLICIT_PROVIDER_HOLD_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "primary-balancer-journal-path") == 0)
   {

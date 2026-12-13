@@ -277,12 +277,14 @@ static void testAsyncAddMachinesSettlementRetriesWriterBackpressure(TestSuite& s
 
 static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 {
- for (int outcome = 0; outcome < 3; ++outcome)
+ enum class Outcome { failedReceipt, success, staleReceipt, providerError };
+ for (Outcome outcome : {Outcome::failedReceipt, Outcome::success, Outcome::staleReceipt, Outcome::providerError})
  {
   AutoProvisionBrainIaaS iaas = {};
   AsyncQueuedAddMachinesBrain brain = {};
   configureAsyncAddMachinesBrain(brain, iaas, 0xaadd04, 0xaadd41);
   iaas.observedBrain = &brain;
+  iaas.failAfterProvisioning = outcome == Outcome::providerError;
   brain.holdRuntimePersistence = true;
 
   MachineConfig workerConfig = {};
@@ -311,9 +313,10 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
   iaas.snapshotsToReturn.push_back(
       makeMachineSnapshot("async-worker-vm"_ctv, "2001:db8:aa::42"_ctv, "async-worker-42"_ctv, 0xaadd42));
 
-  bool completed = false; bool succeeded = false;
+  bool completed = false;
+  AddMachines response = {};
   brain.addMachines(nullptr, std::move(request), std::move(work), nullptr,
-                    [&](AddMachines response) { completed = true; succeeded = response.success; });
+                    [&](AddMachines value) { completed = true; response = std::move(value); });
   suite.expect(iaas.spinCalls == 0 && brain.pendingRuntimePersistence.size() == 1,
                "async_addmachines_provider_does_not_spin_before_initial_journal_receipt");
   brain.finishRuntimePersistence(true);
@@ -322,16 +325,19 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 
   suite.expect(brain.asyncQueuedMachines.empty() && brain.pendingRuntimePersistence.size() == 2,
                "async_addmachines_incremental_identity_holds_bootstrap_before_receipts");
-  if (outcome == 2) ++brain.masterAuthorityEpoch;
-  brain.finishRuntimePersistence(outcome != 0);
+  if (outcome == Outcome::staleReceipt) ++brain.masterAuthorityEpoch;
+  brain.finishRuntimePersistence(outcome != Outcome::failedReceipt);
   suite.expect(brain.asyncQueuedMachines.empty(),
                "async_addmachines_accepted_identity_receipt_alone_cannot_bootstrap");
-  brain.finishRuntimePersistence(outcome != 0);
-  if (outcome == 1)
+  brain.finishRuntimePersistence(outcome != Outcome::failedReceipt);
+  if (outcome == Outcome::success || outcome == Outcome::providerError)
   {
     suite.expect(brain.asyncQueuedMachines.size() == 1 && brain.pendingBootstrap && !completed,
                  "async_addmachines_provisioned_identity_receipt_queues_bootstrap_once");
-    brain.finishRuntimePersistence(true);
+    // Only a successful batch advances to the bootstrap-intent receipt.
+    if (outcome == Outcome::success) brain.finishRuntimePersistence(true);
+    else suite.expect(brain.pendingRuntimePersistence.empty(),
+                      "async_addmachines_provider_error_waits_for_confirmed_bootstrap");
     auto *coordinator = brain.pendingBootstrap;
     if (suite.require(coordinator && coordinator->tasks.size() == 1,
                       "async_addmachines_incremental_coordinator_is_owned_until_completion"))
@@ -340,16 +346,45 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
       task->complete(true, String(), false);
       coordinator->closeHandler(task);
       suite.expect(!completed && brain.pendingRuntimePersistence.size() == 1,
-                   "async_addmachines_incremental_success_waits_for_final_erase");
+                   "async_addmachines_incremental_waits_for_final_journal_receipt");
       brain.finishRuntimePersistence(true);
-      suite.expect(completed && succeeded, "async_addmachines_incremental_durable_completion_succeeds");
+      const auto& state = brain.masterAuthorityRuntimeState;
+      suite.expect(completed && iaas.spinCalls == 1 && iaas.destroyCalls == 0 &&
+                       brain.stoppedMachines.empty() && brain.asyncQueuedMachines.size() == 1 &&
+                       brain.asyncQueuedMachines.front().uuid == 0xaadd42 &&
+                       brain.asyncQueuedMachines.front().cloud.cloudID.equals("async-worker-42"_ctv),
+                   "async_addmachines_confirmed_worker_bootstraps_once_without_rollback");
+      if (outcome == Outcome::success)
+      {
+        suite.expect(response.success && response.failure.empty() && response.hasTopology &&
+                         response.topology.machines.size() == 2 && state.pendingAddMachinesOperations.empty() &&
+                         state.pendingAddMachinesProvisioningIntents.empty(),
+                     "async_addmachines_incremental_durable_completion_succeeds");
+      }
+      else if (suite.require(iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs.front() != 0,
+                             "async_addmachines_provider_error_has_original_operation"))
+      {
+        const auto id = iaas.provisioningOperationIDs.front();
+        const auto *held = brain.findPendingAddMachinesOperation(id);
+        const auto *intent = brain.findPendingAddMachinesProvisioningIntent(id);
+        const auto *confirmed = held && !brain.asyncQueuedMachines.empty()
+            ? prodigyFindClusterMachineByIdentity(held->plannedTopology.machines, brain.asyncQueuedMachines.front()) : nullptr;
+        suite.expect(!response.success && response.failure.equals("injected failure after provisioning"_ctv) &&
+                         brain.authoritativeTopology.machines.size() == 1 &&
+                         held && held->lastFailure.equals(response.failure) &&
+                         held->plannedTopology.machines.size() == 2 && confirmed && confirmed->uuid == 0xaadd42 &&
+                         confirmed->cloud.cloudID.equals("async-worker-42"_ctv) &&
+                         intent && intent->nextInstructionIndex == 0 && intent->instructions.size() == 1 &&
+                         intent->instructions.front().count == 1,
+                     "async_addmachines_full_count_provider_failure_holds_identity_and_instruction");
+      }
     }
   }
   else
   {
     for (unsigned count = 0; count < 8 && !brain.pendingRuntimePersistence.empty(); ++count)
       brain.finishRuntimePersistence(false);
-    suite.expect(brain.asyncQueuedMachines.empty() && !succeeded && (outcome == 2 ? !completed : completed),
+    suite.expect(brain.asyncQueuedMachines.empty() && !response.success && (outcome == Outcome::staleReceipt ? !completed : completed),
                  "async_addmachines_failed_or_stale_identity_receipts_cannot_bootstrap_or_succeed");
   }
  }
@@ -400,10 +435,16 @@ static void testAsyncAddMachinesProviderStackRetiresAfterCallback(TestSuite& sui
   // co_consume().  Completion may retire that stack, but deletion must wait
   // until the active consumer has returned.
   iaas.finishSuspendedSpinFailure();
+  const auto& state = brain.masterAuthorityRuntimeState;
   suite.expect(completed && !response.success && iaas.suspendedSpinStack == nullptr &&
                    response.failure.equals("injected suspended provider failure"_ctv) &&
-                   brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
-               "async_addmachines_initial_retires_provider_stack_after_resume");
+                   iaas.provisioningOperationIDs.size() == 1 && state.pendingAddMachinesOperations.size() == 1 &&
+                   state.pendingAddMachinesOperations.front().operationID == iaas.provisioningOperationIDs.front() &&
+                   state.pendingAddMachinesOperations.front().lastFailure.equals(response.failure) &&
+                   state.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                   state.pendingAddMachinesProvisioningIntents.front().operationID == iaas.provisioningOperationIDs.front() &&
+                   state.pendingAddMachinesProvisioningIntents.front().nextInstructionIndex == 0,
+               "async_addmachines_initial_retires_provider_stack_and_holds_failure_after_resume");
 }
 
 static void testAsyncAddMachinesReconcilesStaleTopologyAfterBootstrap(TestSuite& suite);
