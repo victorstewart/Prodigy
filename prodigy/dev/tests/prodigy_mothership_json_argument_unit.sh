@@ -348,7 +348,7 @@ binary, directory = sys.argv[1:]
 directory = Path(directory)
 base = {'name': 'must-not-create', 'deploymentMode': 'remote', 'provider': 'vultr',
         'providerCredentialName': 'not-registered',
-        'machineSchemas': [{'schema': 'plan', 'kind': 'vm',
+        'machineSchemas': [{'schema': 'plan', 'kind': 'vm', 'lifetime': 'ondemand', 'budget': 3,
                             'providerMachineType': 'vhp-8c-16gb-amd'}]}
 cases = []
 for field in ('providerCredentialOverride', 'dnsProviderCredentialOverride'):

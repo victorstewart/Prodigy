@@ -29239,6 +29239,23 @@ LOCAL_RUNTIME
       }
     }
 
+    // A plan check refuses unsupported inputs and shapes before judging
+    // whether the plan funds its Brains.
+    if (checkProviderPlan)
+    {
+      if (hasProviderCredentialOverride || hasDNSProviderCredentialOverride ||
+          request.test.specified || hasTestInitialBundleInput)
+      {
+        basics_log("checkClusterProviderPlan success=0 failure=inline credentials and test inputs are not supported\n");
+        exit(EXIT_FAILURE);
+      }
+      if (request.deploymentMode != MothershipClusterDeploymentMode::remote ||
+          request.provider != MothershipClusterProvider::vultr || request.machineSchemas.empty())
+      {
+        basics_log("checkClusterProviderPlan success=0 failure=requires remote Vultr and nonempty machineSchemas\n");
+        exit(EXIT_FAILURE);
+      }
+    }
     String failure;
     if (!mothershipPrepareNewCloudBrainSchema(request, hasBrainCount, brainMachineSchema, failure))
     {
@@ -29262,18 +29279,6 @@ LOCAL_RUNTIME
     }
     if (checkProviderPlan)
     {
-      if (hasProviderCredentialOverride || hasDNSProviderCredentialOverride ||
-          request.test.specified || hasTestInitialBundleInput)
-      {
-        basics_log("checkClusterProviderPlan success=0 failure=inline credentials and test inputs are not supported\n");
-        exit(EXIT_FAILURE);
-      }
-      if (request.deploymentMode != MothershipClusterDeploymentMode::remote ||
-          request.provider != MothershipClusterProvider::vultr || request.machineSchemas.empty())
-      {
-        basics_log("checkClusterProviderPlan success=0 failure=requires remote Vultr and nonempty machineSchemas\n");
-        exit(EXIT_FAILURE);
-      }
       MothershipProviderCredential credential = {};
       if (validateClusterProviderCredentialReference(request, failure, &credential) == false ||
           inferClusterMachineSchemaCpuCapabilities(request, &credential, failure) == false)
