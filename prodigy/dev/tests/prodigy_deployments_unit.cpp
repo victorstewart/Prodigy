@@ -4145,7 +4145,7 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
 // waits until no prior group is still taking over its shard and every member
 // of every existing group is healthy; repeated fires on the same pressure keep
 // exactly one step pending, and that step is admitted once the wait clears.
-static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite, bool cappedSecondGroup = false)
+static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite, bool cappedSecondGroup = false, bool raiseMemoryOnPromotion = false)
 {
     ScopedFreshRing ring;
     TestBrain brain;
@@ -4232,6 +4232,88 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
     deployment.dispatchTimeout(&handoffPacket);
     const bool notOnHandoff = deployment.nShardGroups == 2 && !deployment.deployingNewShardGroup;
+    if (raiseMemoryOnPromotion && groupOne.size() == 3)
+    {
+      auto& horizontal = deployment.plan.horizontalScalers.front();
+      horizontal.minEvaluationIntervalSeconds = 120;
+      horizontal.lookbackSeconds = 300;
+      VerticalScaler memory = {};
+      memory.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+      memory.percentile = horizontal.percentile;
+      memory.threshold = horizontal.threshold;
+      memory.lookbackSeconds = horizontal.lookbackSeconds;
+      memory.resource = ScalingDimension::memory;
+      memory.increment = 128;
+      memory.maxValue = 512;
+      deployment.plan.verticalScalers.push_back(memory);
+      const auto& live = deployment.plan.config;
+      auto high = [&] {
+        brain.metrics.record(live.deploymentID(), existing[0].uuid, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), tickMs, .95);
+      };
+      high();
+      suite.expect(notOnHandoff && deployment.statefulVerticalAtMaximum(ScalingDimension::memory),
+                   "promoted_two_groups_old_memory_limit_reached");
+
+      // The new authority receives a higher plan limit, but one recovered
+      // member still reports the wrong grant. Keep the prior sample in range.
+      ++brain.launchEpoch;
+      deployment.plan.verticalScalers.front().maxValue = 640;
+      deployment.recoverScalerEvaluationTime(++tickMs);
+      for (auto *member : deployment.containers)
+      {
+        member->runtime_nLogicalCores = 2;
+        member->runtime_memoryMB = live.totalMemoryMB();
+        member->runtime_storageMB = live.totalStorageMB();
+      }
+      auto *last = groupOne.back();
+      --last->runtime_memoryMB;
+      deployment.confirmRecoveredScalerResources(tickMs);
+      deployment.observeVerticalResize(last, 2, last->runtime_memoryMB, live.totalStorageMB(), tickMs);
+      auto evaluate = [&] { ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs); };
+      auto idle = [&] {
+        return deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && live.memoryMB == 512 &&
+               !deployment.deployingNewShardGroup && !brain.servingResourceCalls && !brain.scaleRequests;
+      };
+      tickMs += 120'000;
+      high();
+      evaluate();
+      suite.expect(idle(), "promoted_two_groups_wait_for_sixth_recovered_grant");
+      last->runtime_memoryMB = live.totalMemoryMB();
+      deployment.observeVerticalResize(last, 2, live.totalMemoryMB(), live.totalStorageMB(), tickMs);
+      tickMs += 120'000;
+      evaluate();
+      suite.expect(idle(), "promoted_two_groups_require_pressure_after_grant");
+
+      int64_t freeBefore[3];
+      for (unsigned i = 0; i < 3; ++i) freeBefore[i] = machines[i].memoryMB_available;
+      tickMs += 120'000;
+      high();
+      evaluate();
+      unsigned resized[2] = {};
+      for (auto *member : deployment.containers)
+      {
+        if (member->shardGroup < 2 && member->runtime_memoryMB == live.totalMemoryMB())
+          ++resized[member->shardGroup];
+        if (member != last)
+          deployment.observeVerticalResize(member, 2, live.totalMemoryMB(), live.totalStorageMB(), tickMs);
+      }
+      bool charged = true;
+      for (unsigned i = 0; i < 3; ++i)
+        charged &= machines[i].memoryMB_available == freeBefore[i] - 2 * 128;
+      suite.expect(charged && resized[0] == 3 && resized[1] == 3 && live.memoryMB == 640 &&
+                       deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && !deployment.deployingNewShardGroup &&
+                       brain.servingResourceCalls == 1 && !brain.scaleRequests,
+                   "promoted_raised_limit_funds_both_groups_once");
+      tickMs += 120'000;
+      high();
+      evaluate();
+      suite.expect(deployment.nShardGroups == 2 && !deployment.deployingNewShardGroup && brain.servingResourceCalls == 1,
+                   "promoted_raised_limit_no_shard_before_sixth_grant");
+      deployment.observeVerticalResize(last, 2, live.totalMemoryMB(), live.totalStorageMB(), tickMs);
+      // The original assertion below evaluates one second later.
+      tickMs += 119'000;
+      high();
+    }
     if (cappedSecondGroup)
     {
       // Fresh pressure on the two-group deployment. CPU has no step left
@@ -13670,6 +13752,7 @@ int main(void)
     testStatefulVerticalLimits(suite);
     testApprovedVerticalMaximum(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite, true);
+    testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite, false, true);
     testConcurrentStatefulBudgetHolds(suite);
     testStatefulCombinedScalerArbitration(suite);
     testContestedTopologyPlacement(suite);
