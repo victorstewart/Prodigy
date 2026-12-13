@@ -66,6 +66,7 @@ public:
     long httpStatus = 200;
     bool transportOk = true;
     String response;
+    bool exact = false;
   };
 
   TestSuite *suite = nullptr;
@@ -120,6 +121,10 @@ protected:
                         stringContains(bodyText, "&LaunchTemplate.LaunchTemplateId=lt-1&"_ctv) &&
                         stringContains(bodyText, native) && stringContains(bodyText, mirror),
                     "aws_bound_submission_matches_prepared_request");
+    }
+    else if (suite && call.exact)
+    {
+      suite->expect(bodyText == call.bodyContains, "aws_observe_exact_request");
     }
     else if (suite)
     {
@@ -852,9 +857,109 @@ static void testAwsInventoryCompleteness(TestSuite& suite)
   check(more, page({}, {}), false, 0, "aws_inventory_duplicate_across_pages");
 }
 
+static void testAwsPurchaseObservation(TestSuite& suite)
+{
+  ProdigyPurchaseAttempt attempt = {};
+  attempt.operationID = 7;
+  attempt.clusterUUID = 0x1234;
+  attempt.provider = "aws"_ctv;
+  attempt.scope = "fixture/us-east-1"_ctv;
+  attempt.requestIdentity = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
+  attempt.count = attempt.instruction.count = 2;
+  attempt.instruction.kind = MachineConfig::MachineKind::vm;
+  attempt.instruction.cloud.schema = "fixture"_ctv;
+  attempt.instruction.region = "us-east-1"_ctv;
+  attempt.instruction.cloud.providerMachineType = "t3.micro"_ctv;
+  auto page = [&](const String& id, const String& token, const String& state, bool more,
+                  const String& zone = "us-east-1a"_ctv, const String& plan = "t3.micro"_ctv) {
+    String xml;
+    xml.append("<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>"_ctv);
+    xml.append(id);
+    xml.append("</instanceId><instanceType>"_ctv);
+    xml.append(plan);
+    xml.append("</instanceType><placement><availabilityZone>"_ctv);
+    xml.append(zone);
+    xml.append("</availabilityZone></placement><instanceState><name>"_ctv);
+    xml.append(state);
+    xml.append("</name></instanceState>"_ctv);
+    if (!token.empty())
+    {
+      xml.append("<clientToken>"_ctv);
+      xml.append(token);
+      xml.append("</clientToken>"_ctv);
+    }
+    xml.append("</item></instancesSet></item></reservationSet>"_ctv);
+    if (more) xml.append("<nextToken>more</nextToken>"_ctv);
+    xml.append("</DescribeInstancesResponse>"_ctv);
+    return xml;
+  };
+  const auto& token = attempt.requestIdentity;
+  const String first = page("i-a"_ctv, token, "pending"_ctv, true);
+  const String last = page("i-b"_ctv, token, "running"_ctv, false);
+  const String empty = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv;
+  auto check = [&](const String& one, const String& two, bool success, const char *label,
+                   const String& lastState = "running"_ctv) {
+    FakeAwsElasticIaaS aws;
+    aws.suite = &suite;
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.providerScope = "fixture/us-east-1"_ctv;
+    aws.configureRuntimeEnvironment(runtime);
+    String query;
+    query.append("Action=DescribeInstances&Version=2016-11-15&Filter.1.Name=client-token&Filter.1.Value.1="_ctv);
+    query.append(token);
+    if (!one.empty()) aws.expected.push_back({query, 200, true, one, true});
+    if (!two.empty())
+    {
+      query.append("&NextToken=more"_ctv);
+      aws.expected.push_back({query, 200, true, two, true});
+    }
+    CoroutineStack coro = {};
+    std::vector<BrainIaaS::AccountAllocation> rows(1);
+    String failure = "incomplete"_ctv;
+    aws.observePurchase(&coro, attempt, rows, failure);
+    while (coro.hasSuspendedCoroutines()) coro.co_consume();
+    bool ok = aws.nextExpected == aws.expected.size() && failure.empty() == success;
+    if (success)
+    {
+      ok = ok && rows.size() == 2 && rows[0].cloudID == "i-a"_ctv && rows[1].cloudID == "i-b"_ctv &&
+           rows[0].stateName == "pending"_ctv && rows[1].stateName == lastState;
+      for (const auto& row : rows)
+        ok = ok && row.kind == attempt.instruction.kind && row.region == attempt.instruction.region &&
+             row.plan == attempt.instruction.cloud.providerMachineType && row.launchToken == token &&
+             row.requestIdentity.empty();
+    }
+    else ok = ok && rows.empty();
+    suite.expect(ok, label);
+  };
+  check(first, last, true, "aws_observe_complete_native_batch");
+  check(first, page("i-b"_ctv, token, "terminated"_ctv, false), true, "aws_observe_preserves_terminated", "terminated"_ctv);
+  check(empty, {}, false, "aws_observe_eventual_empty_inconclusive");
+  check(first, empty, false, "aws_observe_partial_batch_inconclusive");
+  check(first, page("i-a"_ctv, token, "running"_ctv, false), false, "aws_observe_duplicate_id");
+  check(first, page("i-b"_ctv, {}, "running"_ctv, false), false, "aws_observe_missing_token");
+  check(first, page("i-b"_ctv, "other"_ctv, "running"_ctv, false), false, "aws_observe_foreign_token");
+  check(first, page("i-b"_ctv, token, "unknown"_ctv, false), false, "aws_observe_invalid_state");
+  check(first, page("i-b"_ctv, token, "running"_ctv, false, "us-west-2a"_ctv), false, "aws_observe_foreign_zone");
+  check(first, page("i-b"_ctv, token, "running"_ctv, false, "us-east-1a"_ctv, "other"_ctv), false, "aws_observe_foreign_plan");
+  check(first, "<DescribeInstancesResponse>"_ctv, false, "aws_observe_malformed_second_page");
+  check(first, page("i-b"_ctv, token, "running"_ctv, false, "us-east-10a"_ctv), false, "aws_observe_region_prefix");
+  attempt.count = attempt.instruction.count = 1;
+  check(first, last, false, "aws_observe_overfull_batch");
+  attempt.scope = "other/us-east-1"_ctv;
+  check({}, {}, false, "aws_observe_changed_scope_before_read");
+}
+
 int main(void)
 {
   TestSuite suite = {};
+
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-observe-purchase") == 0)
+  {
+    testAwsPurchaseObservation(suite);
+    std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
 
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-failed-purchase") == 0)
   {

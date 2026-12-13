@@ -344,15 +344,15 @@ static inline bool awsExtractXMLValue(const String& text, const char *tag, Strin
 
 struct AwsInventoryIdentity
 {
-  String instanceID, instanceType, availabilityZone, launchToken;
+  String instanceID, instanceType, availabilityZone, launchToken, stateName;
 };
 
 struct AwsInstanceInventory
 {
-  // Only the launch path needs strict native echo evidence. A normal list
-  // also includes older instances created without a ClientToken.
+  // Only launch and exact purchase observation require the native echo.
   const String *expectedToken = nullptr;
   bool launchResponse = false;
+  bool observePurchase = false;
   bytell_hash_set<String> ids;
   Vector<AwsInventoryIdentity> identities;
   String nextToken;
@@ -505,7 +505,9 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
         }
         else
         {
-          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped")) return false;
+          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped" &&
+                        !(inventory->observePurchase && (value == "shutting-down" || value == "terminated")))) return false;
+          if (inventory->observePurchase) member.stateName = xml.substr(cursor, close - cursor, Copy::yes);
           state = true;
         }
         cursor = close;
@@ -3462,6 +3464,60 @@ public:
       newMachines.insert(machine);
     }
     call.settle();
+  }
+
+  // A complete regional observation is neither an account receipt nor proof
+  // of usable capacity. No match, including eventual visibility lag, is unknown.
+  void observePurchase(CoroutineStack *coro, const ProdigyPurchaseAttempt& attempt,
+                       std::vector<AccountAllocation>& observed, String& failure) override
+  {
+    observed.clear();
+    failure.reset();
+    failure.assign("aws purchase observation inconclusive"_ctv);
+    const auto& instruction = attempt.instruction;
+    String scopedRegion;
+    if (!attempt.operationID || !attempt.clusterUUID || attempt.ordinal || !attempt.count ||
+        attempt.count != instruction.count || instruction.kind != MachineConfig::MachineKind::vm ||
+        instruction.backing != ClusterMachineBacking::cloud || instruction.cloud.providerMachineType.empty() ||
+        attempt.provider != "aws"_ctv || !attempt.account.empty() || !prodigyIsSHA256HexDigest(attempt.requestIdentity) ||
+        runtimeEnvironment.providerScope != attempt.scope || !awsScopeRegion(attempt.scope, scopedRegion) ||
+        instruction.region != scopedRegion || !co_await ensureRegion(coro) || region != scopedRegion)
+      co_return;
+
+    String filters, error;
+    bool first = true;
+    awsAppendQueryParam(filters, "Filter.1.Name"_ctv, "client-token"_ctv, first);
+    awsAppendQueryParam(filters, "Filter.1.Value.1"_ctv, attempt.requestIdentity, first);
+    Vector<String> blocks;
+    AwsInstanceInventory inventory;
+    inventory.expectedToken = &attempt.requestIdentity;
+    inventory.observePurchase = true;
+    if (!co_await describeInstances(coro, filters, blocks, error, &inventory) || !error.empty() ||
+        runtimeEnvironment.providerScope != attempt.scope || region != scopedRegion ||
+        inventory.identities.size() != attempt.count)
+      co_return;
+
+    for (const auto& member : inventory.identities)
+    {
+      const auto& zone = member.availabilityZone;
+      if (member.instanceType != instruction.cloud.providerMachineType || member.stateName.empty() ||
+          zone.size() <= region.size() || memcmp(zone.data(), region.data(), region.size()) != 0 ||
+          (zone[region.size()] >= '0' && zone[region.size()] <= '9') ||
+          (!instruction.zone.empty() && instruction.zone != zone))
+        co_return;
+    }
+    observed.reserve(attempt.count);
+    for (auto& member : inventory.identities)
+    {
+      auto& row = observed.emplace_back();
+      row.kind = instruction.kind;
+      row.cloudID = std::move(member.instanceID);
+      row.region = scopedRegion;
+      row.plan = std::move(member.instanceType);
+      row.launchToken = std::move(member.launchToken);
+      row.stateName = std::move(member.stateName);
+    }
+    failure.clear();
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override

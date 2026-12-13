@@ -482,6 +482,41 @@ public:
     failure.clear();
   }
 
+  void observePurchase(CoroutineStack *coro, const ProdigyPurchaseAttempt& attempt,
+                       std::vector<AccountAllocation>& observed, String& failure) override
+  {
+    observed.clear();
+    failure.reset();
+    failure.assign("purchase observation incomplete"_ctv);
+    const auto binding = machineInventoryBinding();
+    if (!coro || !binding.cloud || !binding.generation) co_return;
+
+    BrainIaaS *delegate = activeDelegate();
+    DelegatedOperation operation(*this, delegate);
+    std::vector<AccountAllocation> staged;
+    String observationFailure = failure;
+    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+          delegate->observePurchase(coro, attempt, staged, observationFailure);
+        }))
+    {
+      co_await coro->suspendAtIndex(suspendIndex);
+    }
+    operation.complete();
+    if (binding != machineInventoryBinding())
+    {
+      failure.assign("purchase observation scope changed"_ctv);
+      co_return;
+    }
+    if (!observationFailure.empty())
+    {
+      failure = std::move(observationFailure);
+      co_return;
+    }
+    if (staged.empty()) co_return;
+    observed = std::move(staged);
+    failure.clear();
+  }
+
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
     BrainIaaS *delegate = activeDelegate();

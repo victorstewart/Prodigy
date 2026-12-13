@@ -445,6 +445,7 @@ public:
     bool prodigyTagged = false;
     // Mutable provider metadata, never an independent receipt of ownership.
     String requestIdentity;
+    String stateName;
   };
 
   // Only clear failure after a complete account listing, including a proven
@@ -453,6 +454,15 @@ public:
   {
     allocations.clear();
     failure.assign("account allocation inventory unavailable"_ctv);
+  }
+
+  // A scoped observation supplies evidence only. Empty results never establish absence.
+  virtual void observePurchase(CoroutineStack *, const ProdigyPurchaseAttempt&,
+                               std::vector<AccountAllocation>& observed, String& failure)
+  {
+    observed.clear();
+    failure.reset();
+    failure.assign("purchase observation unavailable"_ctv);
   }
 
   virtual ~BrainIaaS() = default;
