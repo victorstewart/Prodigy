@@ -460,53 +460,133 @@ static void testMachinePurchaseStatus(TestSuite& suite)
   const std::string header = std::string("listMachinePurchases cluster=") + id.c_str() + " generation=19 rows=";
   suite.expect(Mothership::unitTestFormatMachinePurchases(report, cluster, output) && output == header + "0\n",
                "purchase_cli_empty");
-  report.rows.push_back({10, 0, 2, Report::heldFailure});
-  report.rows.push_back({11, 3, 1, Report::unresolvedIntent});
-  report.rows.push_back({12, UINT32_MAX, 4, Report::legacyReservation});
-  report.rows.push_back({13, UINT32_MAX, 0, Report::missingIntent});
+  const String token(std::string(64, 'a').c_str());
+  const String other(std::string(64, 'b').c_str());
+  auto row = [&](uint64_t operation, uint32_t instruction, uint32_t count, uint8_t reason) -> Report::Row& {
+    auto& added = report.rows.emplace_back();
+    added.operationID = operation;
+    added.instruction = instruction;
+    added.count = count;
+    added.reason = reason;
+    if (instruction != UINT32_MAX)
+    {
+      added.schema = "aws-worker"_ctv;
+      added.region = "us-east-1"_ctv;
+    }
+    return added;
+  };
+  row(9, 0, 3, Report::pending);
+  row(10, 0, 2, Report::notPurchased);
+  {
+    auto& held = row(11, 3, 2, Report::unresolvedPurchase);
+    held.provider = "aws"_ctv;
+    held.launchTokens.push_back(token);
+  }
+  {
+    auto& partial = row(12, 1, 2, Report::partiallyConfirmed);
+    partial.provider = "vultr"_ctv;
+    partial.launchTokens.push_back(token);
+    partial.launchTokens.push_back(other);
+    partial.cloudIDs.push_back("cb676a46-66fd-4dfb-b839-443f2e6c0b60"_ctv);
+  }
+  row(13, UINT32_MAX, 4, Report::legacyReservation);
+  row(14, UINT32_MAX, 0, Report::missingIntent);
+  const std::string a(64, 'a'), b(64, 'b');
   suite.expect(Mothership::unitTestFormatMachinePurchases(report, cluster, output) &&
-                   output == header + "4\n"
-                       "operation=10 instruction=0 count=2 status=held-recorded-failure\n"
-                       "operation=11 instruction=3 count=1 status=pending-outcome-unknown\n"
-                       "operation=12 count=4 status=legacy-outcome-unknown\n"
-                       "operation=13 status=intent-missing\n",
-               "purchase_cli_distinct_statuses");
+                   output == header + "6\n"
+                       "operation=9 instruction=0 count=3 status=pending schema=aws-worker region=us-east-1\n"
+                       "operation=10 instruction=0 count=2 status=held-no-recorded-request resolve=release|adopt|retry schema=aws-worker region=us-east-1\n"
+                       "operation=11 instruction=3 count=2 status=held-outcome-unknown resolve=release|adopt|retry schema=aws-worker region=us-east-1 provider=aws launchTokens=" + a + "\n"
+                       "operation=12 instruction=1 count=2 status=held-partially-confirmed resolve=adopt schema=aws-worker region=us-east-1 provider=vultr launchTokens=" + a + "," + b +
+                       " cloudIDs=cb676a46-66fd-4dfb-b839-443f2e6c0b60\n"
+                       "operation=13 count=4 status=legacy-outcome-unknown resolve=release\n"
+                       "operation=14 status=intent-missing resolve=release\n",
+               "purchase_cli_names_each_hold");
+  String bytes;
+  BitseryEngine::serialize(bytes, report);
+  Report decoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) && prodigyMachinePurchaseReportValid(decoded, cluster) &&
+                   decoded.rows.size() == 6 && decoded.rows[3].cloudIDs.size() == 1 && decoded.rows[3].launchTokens.size() == 2,
+               "purchase_report_round_trips_identities");
   report.clusterUUID = cluster + 1;
   refuses("purchase_cli_no_foreign_cluster");
   report.clusterUUID = cluster;
-  report.version = 3;
-  refuses("purchase_cli_no_unknown_version");
-
-  const char *args[] = {"cluster", "--last-observed", "extra"};
-  const char *bad[] = {"cluster", "--last-observed-extra"};
-  suite.expect(Mothership::unitTestMachinePurchasesVersion(1, args) == 1 &&
-                   Mothership::unitTestMachinePurchasesVersion(2, args) == 2 &&
-                   !Mothership::unitTestMachinePurchasesVersion(0, args) &&
-                   !Mothership::unitTestMachinePurchasesVersion(3, args) &&
-                   !Mothership::unitTestMachinePurchasesVersion(2, bad),
-               "purchase_cli_explicit_observation_only");
-  report.version = 2;
-  refuses("purchase_cli_no_unrequested_upgrade");
-  report.version = 1;
-  suite.expect(!Mothership::unitTestFormatMachinePurchases(report, cluster, output, 2) && output.empty(),
-               "purchase_cli_no_silent_downgrade");
-  report.rows.push_back({10, 1, 1, Report::unresolvedIntent});
+  for (uint32_t version : {1u, 2u, 4u})
+  {
+    report.version = version;
+    refuses("purchase_cli_no_unknown_version");
+  }
+  report.version = Report::currentVersion;
+  report.rows[1].launchTokens.push_back(token);
+  refuses("purchase_cli_not_purchased_has_no_request");
+  report.rows[1].launchTokens.clear();
+  report.rows[2].cloudIDs.push_back("i-0123456789abcdef0"_ctv);
+  refuses("purchase_cli_confirmed_ids_are_partial");
+  report.rows[2].cloudIDs.clear();
+  report.rows[2].launchTokens.front() = "not-a-token"_ctv;
+  refuses("purchase_cli_tokens_are_digests");
+  report.rows[2].launchTokens.front() = token;
+  row(10, 1, 1, Report::notPurchased);
   refuses("purchase_cli_no_duplicate_operation");
-  report.version = 2;
-  report.rows.clear();
-  report.rows.push_back({20, 1, 2, Report::requestObserved});
-  report.rows.push_back({21, 2, 1, Report::requestEnding});
-  report.rows.push_back({22, 4, 1, Report::requestTerminal});
-  report.rows.push_back({23, 0, 1, Report::requestUnavailable});
-  suite.expect(Mothership::unitTestFormatMachinePurchases(report, cluster, output, 2) &&
-                   output == header + "4\n"
-                       "operation=20 instruction=1 count=2 status=held last-observed=request-seen\n"
-                       "operation=21 instruction=2 count=1 status=held last-observed=request-ending\n"
-                       "operation=22 instruction=4 count=1 status=held last-observed=request-terminal retry=blocked\n"
-                       "operation=23 instruction=0 count=1 status=held last-observed=unavailable\n",
-               "purchase_cli_last_observed_keeps_all_holds");
-  report.version = 1;
-  refuses("purchase_cli_no_observations_in_legacy_report");
+}
+
+static void testMachinePurchaseResolutionCli(TestSuite& suite)
+{
+  using Request = ResolveMachinePurchase;
+  static_assert(uint16_t(MothershipTopic::resolveMachinePurchase) == 83);
+  Request request = {};
+  const char *release[] = {"cluster", "42", "release"};
+  const char *adopt[] = {"cluster", "42", "adopt", "i-0123456789abcdef0", "i-0fedcba9876543210"};
+  const char *retry[] = {"cluster", "7", "retry"};
+  suite.expect(Mothership::unitTestParseMachinePurchaseResolution(3, release, request) &&
+                   request.operationID == 42 && request.action == Request::release && request.cloudIDs.empty() &&
+                   !request.clusterUUID,
+               "purchase_resolve_cli_release");
+  suite.expect(Mothership::unitTestParseMachinePurchaseResolution(5, adopt, request) &&
+                   request.action == Request::adopt && request.cloudIDs.size() == 2,
+               "purchase_resolve_cli_adopt_ids");
+  suite.expect(Mothership::unitTestParseMachinePurchaseResolution(3, retry, request) && request.action == Request::retry,
+               "purchase_resolve_cli_retry");
+  const char *adoptNone[] = {"cluster", "42", "adopt"};
+  const char *releaseIDs[] = {"cluster", "42", "release", "i-1"};
+  const char *duplicate[] = {"cluster", "42", "adopt", "i-1", "i-1"};
+  const char *zero[] = {"cluster", "0", "release"};
+  const char *signedID[] = {"cluster", "-4", "release"};
+  const char *trailing[] = {"cluster", "4x", "release"};
+  const char *unknown[] = {"cluster", "4", "forget"};
+  for (auto [argc, argv, name] : {std::tuple{3, adoptNone, "purchase_resolve_cli_adopt_requires_ids"},
+                                  std::tuple{4, releaseIDs, "purchase_resolve_cli_ids_only_for_adopt"},
+                                  std::tuple{5, duplicate, "purchase_resolve_cli_unique_ids"},
+                                  std::tuple{3, zero, "purchase_resolve_cli_operation_required"},
+                                  std::tuple{3, signedID, "purchase_resolve_cli_unsigned_operation"},
+                                  std::tuple{3, trailing, "purchase_resolve_cli_exact_operation"},
+                                  std::tuple{3, unknown, "purchase_resolve_cli_known_action"}})
+    suite.expect(!Mothership::unitTestParseMachinePurchaseResolution(argc, argv, request), name);
+
+  // The Brain accepts only a well-formed request frame on topic 83.
+  request = {};
+  request.clusterUUID = 0x1234;
+  request.operationID = 42;
+  request.action = Request::adopt;
+  request.cloudIDs.push_back("i-0123456789abcdef0"_ctv);
+  String frame = {};
+  Message::constructSerialized(frame, request, MothershipTopic::resolveMachinePurchase);
+  auto *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
+               "purchase_resolve_wire_accepts_request");
+  request.success = true;
+  frame.clear();
+  Message::constructSerialized(frame, request, MothershipTopic::resolveMachinePurchase);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()),
+               "purchase_resolve_wire_rejects_response_shape");
+  Request response = request;
+  response.success = false;
+  response.failure = "refused"_ctv;
+  request.success = false;
+  suite.expect(prodigyResolveMachinePurchaseResponseValid(request, response), "purchase_resolve_response_failure_valid");
+  response.operationID = 43;
+  suite.expect(!prodigyResolveMachinePurchaseResponseValid(request, response), "purchase_resolve_response_same_operation");
 }
 
 int main(void)
@@ -515,6 +595,7 @@ int main(void)
   {
     TestSuite suite = {};
     testMachinePurchaseStatus(suite);
+    testMachinePurchaseResolutionCli(suite);
     basics_log("SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -522,6 +603,8 @@ int main(void)
   TestSuite suite = {};
 
   testGcpPricingHttp(suite);
+  testMachinePurchaseStatus(suite);
+  testMachinePurchaseResolutionCli(suite);
 
   {
     ProviderMachineOfferSurveyRequest request = {};

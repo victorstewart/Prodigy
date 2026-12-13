@@ -17381,9 +17381,7 @@ public:
     auto& current = machineCapacityDemands[index];
     if (current == nextDemand) return false;
     current = std::move(nextDemand);
-    const uint64_t deploymentID = current.deploymentID;
     thisBrain->pushSpinApplicationProgressToMothership(this, current.message());
-    thisBrain->machineCapacityDemandChanged(deploymentID, lifetime, epoch);
     return true;
   }
 

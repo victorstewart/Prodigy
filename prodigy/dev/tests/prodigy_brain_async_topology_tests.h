@@ -80,7 +80,8 @@ static void testAsyncTopologyCallers(TestSuite& suite)
     patch.hasProviderMachineType = true; patch.providerMachineType = "c7i.large"_ctv;
     patch.hasRegion = true; patch.region = "us-east-1"_ctv;
     patch.hasZone = true; patch.zone = "us-east-1a"_ctv;
-    patch.hasBudget = true; patch.budget = 0;
+    // A budget delta below zero is refused, so the delta case starts at one.
+    patch.hasBudget = true; patch.budget = topic == MothershipTopic::deltaMachineBudget ? 1 : 0;
     if (topic != MothershipTopic::upsertMachineSchemas)
     {
       bool created = false; String failure;

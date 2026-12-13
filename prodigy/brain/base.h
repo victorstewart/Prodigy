@@ -753,7 +753,6 @@ public:
   virtual void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFin(ApplicationDeployment *deployment) = 0;
-  virtual void machineCapacityDemandChanged(uint64_t, ApplicationLifetime, uint64_t) {}
   virtual void operatorCancellationContainersTerminated(ApplicationDeployment *deployment)
   {
     (void)deployment;

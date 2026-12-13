@@ -82,8 +82,9 @@ foreach(REQUIRED IN ITEMS
       "awsParseRFC3339Ms(timestamp, timestampMs)"
       "String desiredData"
       "pendingAutonomousProvisioningOperations"
-      "BrainIaaSProvisioningCall call{brainConfig.clusterUUID, provisioningOperationID, 0}"
-      "masterAuthorityEpoch != requestEpoch || !call.settled()")
+      "BrainIaaSProvisioningCall call{brainConfig.clusterUUID, operationID, instructionIndex}"
+      "!call.purchaseIssued() || !call.settled()"
+      "awsRunInstancesRejected(httpCode, response, code)")
    string(FIND "${AWS}${ROUTE53}${PRICING}${BRAIN}${TYPES}" "${REQUIRED}" FOUND)
    if(FOUND EQUAL -1)
       message(FATAL_ERROR "AWS provider integration contract missing: ${REQUIRED}")
