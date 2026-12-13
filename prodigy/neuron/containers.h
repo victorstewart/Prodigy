@@ -7127,9 +7127,10 @@ public:
   // Walk precisely the promised prefix. Unwritten fallocate extents are reserved.
   // Btrfs (7.3) reports dirty pages as delalloc with no physical address,
   // whether they sit inside a preallocated extent or over a hole, so such a
-  // range is written back alone (sync_file_range) and mapped once more. The
-  // map is never read with FIEMAP_FLAG_SYNC, which would flush the whole file
-  // of a live volume. Shared, encoded or still-uncertain extents are refused.
+  // range is written back alone (sync_file_range) and mapped again until its
+  // ordered extent reports an address, for at most about a second. The map is
+  // never read with FIEMAP_FLAG_SYNC, which would flush the whole file of a
+  // live volume. Shared, encoded or still-uncertain extents are refused.
   static bool measureStorageBacking(int fd, uint64_t targetBytes, uint64_t& backed, String *failureReport,
                                     bool anonymousReceive = false)
   {
@@ -7137,6 +7138,30 @@ public:
     auto fail = [&](const char *reason) {
       if (failureReport) failureReport->assign(reason);
       return false;
+    };
+    constexpr unsigned batch = 64;
+    alignas(struct fiemap) unsigned char buffer[sizeof(struct fiemap) + batch * sizeof(struct fiemap_extent)] = {};
+    auto *map = reinterpret_cast<struct fiemap *>(buffer);
+    uint64_t covered = 0;
+    uint64_t flushedAt = UINT64_MAX;
+    constexpr uint32_t maxSettleWaits = 1000;
+    uint32_t settleWaits = 0;
+    // A refused map names the rule and every extent it was judged on.
+    auto refuse = [&](const char *rule, const char *reason) {
+#if PRODIGY_DEBUG
+      std::fprintf(stderr, "storage-backing refused rule=%s covered=%llu flushedAt=%lld mapped=%u\n", rule,
+                   (unsigned long long)covered, flushedAt == UINT64_MAX ? -1LL : (long long)flushedAt, map->fm_mapped_extents);
+      for (uint32_t index = 0; index < map->fm_mapped_extents && index < batch; ++index)
+      {
+        const auto& extent = map->fm_extents[index];
+        std::fprintf(stderr, "storage-backing extent logical=%llu physical=%llu length=%llu flags=0x%x\n",
+                     (unsigned long long)extent.fe_logical, (unsigned long long)extent.fe_physical,
+                     (unsigned long long)extent.fe_length, extent.fe_flags);
+      }
+#else
+      (void)rule;
+#endif
+      return fail(reason);
     };
     struct stat file = {};
     const int mode = anonymousReceive ? fcntl(fd, F_GETFL) : 0;
@@ -7147,11 +7172,6 @@ public:
       return fail("storage backing requires a supported non-CoW file");
     targetBytes = std::min(targetBytes, uint64_t(file.st_size));
 
-    constexpr unsigned batch = 64;
-    alignas(struct fiemap) unsigned char buffer[sizeof(struct fiemap) + batch * sizeof(struct fiemap_extent)] = {};
-    auto *map = reinterpret_cast<struct fiemap *>(buffer);
-    uint64_t covered = 0;
-    uint64_t flushedAt = UINT64_MAX;
     while (covered < targetBytes)
     {
       map->fm_start = covered;
@@ -7169,21 +7189,38 @@ public:
         constexpr uint32_t pending = FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
         const uint32_t flags = extent.fe_flags & ~reserved;
         if (flags == pending && !extent.fe_physical && extent.fe_logical >= covered && extent.fe_length &&
-            extent.fe_length <= UINT64_MAX - extent.fe_logical && flushedAt != extent.fe_logical)
+            extent.fe_length <= UINT64_MAX - extent.fe_logical)
         {
-          // Write back only this delayed range, then map from it again.
+          // Btrfs records a written range's address only when its ordered
+          // extent finishes, which can follow the end of page writeback. A
+          // range still pending after its write back is waited for, bounded,
+          // and counted only once the map reports where it lives.
+          if (flushedAt == extent.fe_logical)
+          {
+            if (++settleWaits > maxSettleWaits)
+              return refuse("unsettled", "storage backing has a delayed range that did not settle after write back");
+            struct timespec pause = {0, 1'000'000};
+            (void)nanosleep(&pause, nullptr);
+          }
+          else
+          {
+            flushedAt = extent.fe_logical;
+            settleWaits = 0;
+          }
+          // Write back only this delayed range (again, if a writer dirtied
+          // it meanwhile), then map from it again.
           const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
           if (sync_file_range(fd, off_t(extent.fe_logical), off_t(end - extent.fe_logical),
                               SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER))
             return fail("storage backing could not write back a delayed range");
-          flushedAt = extent.fe_logical;
           covered = extent.fe_logical;
           break;
         }
         if ((flags && flags != pending) ||
             !extent.fe_physical || extent.fe_logical < covered || !extent.fe_length ||
             extent.fe_length > UINT64_MAX - extent.fe_logical)
-          return fail("storage backing has ambiguous or non-exclusive physical extents");
+          return refuse((flags && flags != pending) ? "flags" : !extent.fe_physical ? "no-physical" : "range",
+                        "storage backing has ambiguous or non-exclusive physical extents");
         if (extent.fe_logical >= targetBytes) return true;
         covered = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
         backed += covered - extent.fe_logical;
