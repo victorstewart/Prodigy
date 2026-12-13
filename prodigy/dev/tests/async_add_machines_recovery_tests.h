@@ -220,35 +220,23 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     brain.commitMasterAuthorityStateChangeAsync({});
     if (recovered)
     {
-      // Restart retains only the durable operation and instruction. Even an
-      // apparently matching allocation cannot establish ownership or absence.
-      auto& row = iaas.accountRows.emplace_back();
-      row.kind = instruction.kind;
-      row.cloudID.assign("unattributed-vm"_ctv);
-      row.region = instruction.region;
-      row.plan = instruction.cloud.providerMachineType;
-      row.prodigyTagged = true;
-      row.clusterTag.assignItoh(brain.brainConfig.clusterUUID);
-      iaas.suspendAccountRead = true;
-      brain.resumePendingAddMachinesOperations();
-      suite.expect(iaas.accountReads == 1 && iaas.suspendedAccountStack && !iaas.spinCalls &&
-                       brain.activeAddMachinesOperations.contains(6) && brain.bootstrappedMachines.empty(),
-                   "async_addmachines_restart_waits_for_inventory_without_dispatch");
-      iaas.finishAccountRead();
+      // Restart retains only the durable operation and instruction. An earlier
+      // master may have sent it, so the promoted master holds it for the
+      // operator instead of dispatching, releasing or reading the account.
       brain.resumePendingAddMachinesOperations();
       thisNeuron = savedNeuron;
-      const auto wake = brain.pendingProvisioningAcknowledgements.find(6);
       const auto *held = brain.findPendingAddMachinesOperation(6);
       const auto *remaining = brain.findPendingAddMachinesProvisioningIntent(6);
       uint64_t used = 0, reservedBrains = 0;
-      suite.expect(wake != brain.pendingProvisioningAcknowledgements.end() &&
-                       wake->second.hold == Brain::PurchaseObservation::unowned &&
-                       wake->second.observedGeneration == iaas.inventoryBinding.generation &&
-                       !wake->second.admissionEpoch && iaas.accountReads == 1 && !iaas.suspendedAccountStack &&
-                       !iaas.spinCalls && !iaas.destroyCalls && !brain.activeAddMachinesOperations.contains(6) &&
-                       brain.bootstrappedMachines.empty() && brain.authoritativeTopology.machines.size() == 1,
-                   "async_addmachines_restart_unowned_allocation_holds_without_replay");
-      suite.expect(held && *held == operation && remaining && *remaining == intent &&
+      suite.expect(!brain.pendingProvisioningAcknowledgements.contains(6) && !iaas.spinCalls && !iaas.destroyCalls &&
+                       !brain.activeAddMachinesOperations.contains(6) && brain.bootstrappedMachines.empty() &&
+                       brain.authoritativeTopology.machines.size() == 1,
+                   "async_addmachines_restart_holds_without_replay");
+      auto expected = operation;
+      expected.lastFailure.assign(
+          "machine purchase outcome unknown; resolve it with resolveMachinePurchase"_ctv);
+      suite.expect(held && held->lastFailure.equals(expected.lastFailure) && held->resumeAttempts == 1 &&
+                       held->plannedTopology == operation.plannedTopology && remaining && *remaining == intent &&
                        brain.managedMachineSchemaUsage(brain.authoritativeTopology, state.machineSchemas.front(),
                                                        used, reservedBrains) && used == 1 && !reservedBrains,
                    "async_addmachines_restart_preserves_exact_instruction_and_debit");
@@ -266,7 +254,6 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     });
     suite.expect(!completed && iaas.suspendedSpinStack != nullptr && iaas.spinCalls == 1 &&
                      iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs.front() == 5 &&
-                     !iaas.accountReads &&
                      brain.activeAddMachinesOperations.contains(5),
                  "async_addmachines_recovery_waits_for_suspended_provider_failure");
 

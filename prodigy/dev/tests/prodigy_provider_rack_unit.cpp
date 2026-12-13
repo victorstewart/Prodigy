@@ -295,85 +295,11 @@ static void testVultrFailedPurchase(TestSuite& suite)
   }
 }
 
-static void testVultrAccountInventory(TestSuite& suite)
-{
-  const String emptyMetal = R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv;
-  const String emptyVM = R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv;
-  const String metal = R"json({"bare_metals":[{"id":"m","region":"ewr","plan":"metal","label":"owned","tags":["prodigy","prodigy-cluster-0x1234","prodigy-operation-0x07"]}],"meta":{"total":2,"links":{"next":"a+="}}})json"_ctv;
-  const String other = R"json({"bare_metals":[{"id":"foreign","region":"sfo","tags":["prodigy","prodigy-cluster-0xabcd"]}],"meta":{"total":2,"links":{"next":""}}})json"_ctv;
-  const String untagged = R"json({"instances":[{"id":"unknown","tags":[]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv;
-  const String duplicate = R"json({"instances":[{"id":"m"}],"meta":{"total":1,"links":{"next":""}}})json"_ctv;
-  const String truncated = R"json({"instances":[],"meta":{"total":1,"links":{"next":""}}})json"_ctv;
-
-  enum class Cut { mixed, empty, failedKind, duplicateID, missingRows, missingMetadata };
-  for (auto cut : {Cut::mixed, Cut::empty, Cut::failedKind, Cut::duplicateID, Cut::missingRows, Cut::missingMetadata})
-  {
-    ScriptedVultrHttp http = {};
-    VultrBrainIaaS provider = {};
-    configureVultrProviderForTest(provider, http, "ewr"_ctv);
-    std::vector<BrainIaaS::AccountAllocation> rows;
-    String failure = {};
-    CoroutineStack stack = {};
-    provider.getAccountAllocations(&stack, rows, failure);
-    bool withheld = true;
-    auto respond = [&](long status, const String& body) {
-      withheld = withheld && stack.hasSuspendedCoroutines() && rows.empty() && !failure.empty();
-      if (withheld) http.complete(MultiCurlClient::Status::success, status, body);
-    };
-    if (cut == Cut::empty)
-    {
-      respond(200, emptyMetal);
-      respond(200, emptyVM);
-      suite.expect(withheld && !stack.hasSuspendedCoroutines() && rows.empty() && failure.empty() &&
-                       http.requests.size() == 2,
-                   "vultr_inventory_zero_requires_both_kinds");
-      continue;
-    }
-
-    respond(200, metal);
-    respond(200, other);
-    switch (cut)
-    {
-      case Cut::mixed: respond(200, untagged); break;
-      case Cut::failedKind: respond(503, emptyVM); break;
-      case Cut::duplicateID: respond(200, duplicate); break;
-      case Cut::missingRows: respond(200, truncated); break;
-      case Cut::missingMetadata: respond(200, R"json({"instances":[]})json"_ctv); break;
-      case Cut::empty: break;
-    }
-    const bool finished = withheld && !stack.hasSuspendedCoroutines() && http.requests.size() == 3 &&
-        http.requests[0].method == MultiCurlClient::Method::get &&
-        http.requests[1].method == MultiCurlClient::Method::get &&
-        http.requests[2].method == MultiCurlClient::Method::get &&
-        stringContains(http.requests[1].url, "/bare-metals?per_page=200&cursor=a%2B%3D") &&
-        stringContains(http.requests[2].url, "/instances?per_page=200");
-    if (cut == Cut::mixed)
-    {
-      suite.expect(finished && failure.empty() && rows.size() == 3 &&
-                       rows[0].kind == MachineConfig::MachineKind::bareMetal && rows[0].cloudID == "m"_ctv &&
-                       rows[0].prodigyTagged && rows[0].plan == "metal"_ctv && rows[0].label == "owned"_ctv &&
-                       rows[0].clusterTag == "prodigy-cluster-0x1234"_ctv && rows[0].launchToken.empty() &&
-                       rows[1].cloudID == "foreign"_ctv && rows[1].region == "sfo"_ctv &&
-                       rows[1].clusterTag == "prodigy-cluster-0xabcd"_ctv && rows[1].plan.empty() &&
-                       rows[2].kind == MachineConfig::MachineKind::vm && rows[2].cloudID == "unknown"_ctv &&
-                       !rows[2].prodigyTagged && rows[2].clusterTag.empty() && rows[2].region.empty(),
-                   "vultr_inventory_includes_other_metros_and_untagged_without_claiming_ownership");
-    }
-    else
-    {
-      suite.expect(finished && !failure.empty() && rows.empty(),
-                   cut == Cut::failedKind ? "vultr_inventory_failed_kind_withholds_prior_pages" :
-                   cut == Cut::duplicateID ? "vultr_inventory_duplicate_id_rejected_across_kinds" :
-                   cut == Cut::missingRows ? "vultr_inventory_missing_rows_rejected" :
-                                            "vultr_inventory_missing_metadata_rejected");
-    }
-  }
-}
-
 static void testVultrBoundPurchase(TestSuite& suite)
 {
   enum class Cut { existing, refused, stale, lastPermit, uncertain, missingID };
   String previous;
+  uint64_t previousConnection = 0;
   for (auto cut : {Cut::existing, Cut::refused, Cut::stale, Cut::lastPermit, Cut::uncertain, Cut::missingID})
   {
     ScriptedVultrHttp http = {};
@@ -462,6 +388,13 @@ static void testVultrBoundPurchase(TestSuite& suite)
           previous = rows[0].requestIdentity;
         }
         suite.expect(sent && tagged && checks == 1 && call.purchaseIssued(), "vultr_bound_single_exact_request_tag");
+        // libcurl resends a request on a reused connection that dies before
+        // replying. Each create must own a fresh connection identity.
+        const uint64_t connection = sent ? http.requests.back().identityGeneration : 0;
+        suite.expect(sent && connection >= (uint64_t(1) << 63) && connection != previousConnection &&
+                         http.requests.front().identityGeneration == 0,
+                     "vultr_bound_create_never_reuses_a_connection");
+        previousConnection = connection;
         if (sent)
         {
           if (cut == Cut::uncertain) http.complete(MultiCurlClient::Status::transportFailure, 503);
@@ -479,47 +412,11 @@ static void testVultrBoundPurchase(TestSuite& suite)
                      "vultr_bound_no_partial_batch_on_refusal_or_lost_authority");
       }
     }
-    suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && !progress.acceptedCalls && machines.empty(),
+    suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && !progress.acceptedCalls && machines.empty() &&
+                     call.purchaseUnsent() == (cut != Cut::uncertain && cut != Cut::missingID && cut != Cut::lastPermit),
                  "vultr_bound_no_implicit_acceptance_or_rollback");
   }
 
-  // Read the actual sent identity through both account listing paths. Mutable
-  // evidence must never become a provider-native token or a partial inventory.
-  enum class Tag { exact, shortID, longID, duplicate };
-  for (auto tag : {Tag::exact, Tag::shortID, Tag::longID, Tag::duplicate})
-  {
-    ScriptedVultrHttp http = {};
-    VultrBrainIaaS provider = {};
-    configureVultrProviderForTest(provider, http, "ewr"_ctv);
-    std::vector<BrainIaaS::AccountAllocation> rows;
-    String failure = {};
-    CoroutineStack stack = {};
-    provider.getAccountAllocations(&stack, rows, failure);
-    for (bool vm : {false, true})
-    {
-      String page = {};
-      if (vm) page.append(R"json({"instances":[{"id":"vm","tags":["prodigy-request-)json"_ctv);
-      else page.append(R"json({"bare_metals":[{"id":"metal","tags":["prodigy-request-)json"_ctv);
-      if (vm && tag == Tag::shortID && !previous.empty()) page.append(previous.data(), previous.size() - 1);
-      else page.append(previous);
-      if (vm && tag == Tag::longID) page.append('0');
-      if (vm && tag == Tag::duplicate)
-      {
-        page.append(R"json(","prodigy-request-)json"_ctv);
-        page.append(previous);
-      }
-      page.append(R"json("]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
-      if (stack.hasSuspendedCoroutines()) http.complete(MultiCurlClient::Status::success, 200, page);
-    }
-    const bool complete = !stack.hasSuspendedCoroutines() && http.requests.size() == 2;
-    if (tag == Tag::exact)
-      suite.expect(complete && failure.empty() && rows.size() == 2 && previous.size() == 64 &&
-                       rows[0].requestIdentity.equals(previous) && rows[1].requestIdentity.equals(previous) &&
-                       rows[0].launchToken.empty() && rows[1].launchToken.empty(),
-                   "vultr_bound_request_tags_are_evidence_only");
-    else
-      suite.expect(complete && !failure.empty() && rows.empty(), "vultr_bound_bad_tag_withholds_all_kinds");
-  }
 }
 
 int main(void)
@@ -530,13 +427,6 @@ int main(void)
   {
     testVultrFailedPurchase(suite);
     testVultrBoundPurchase(suite);
-    std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
-    return suite.failed == 0 ? 0 : 1;
-  }
-
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-account-inventory") == 0)
-  {
-    testVultrAccountInventory(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -1417,7 +1307,6 @@ int main(void)
 
   testVultrFailedPurchase(suite);
   testVultrBoundPurchase(suite);
-  testVultrAccountInventory(suite);
 
   {
     ScriptedVultrHttp http = {};

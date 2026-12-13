@@ -420,8 +420,11 @@ static void testAwsFailedLaunchDoesNotResubmit(TestSuite& suite)
 
 static void testAwsBoundPurchase(TestSuite& suite)
 {
-  enum class Scenario { accept, reject, lostAuthority };
-  for (Scenario scenario : {Scenario::accept, Scenario::reject, Scenario::lostAuthority})
+  // reject is a refused durable receipt. rejected and the remaining provider
+  // replies cover what RunInstances returned once the request was sent.
+  enum class Scenario { accept, reject, lostAuthority, rejected, serverError, tokenMismatch, unparsed, noReply };
+  for (Scenario scenario : {Scenario::accept, Scenario::reject, Scenario::lostAuthority, Scenario::rejected,
+                            Scenario::serverError, Scenario::tokenMismatch, Scenario::unparsed, Scenario::noReply})
   {
     FakeAwsElasticIaaS aws;
     aws.suite = &suite;
@@ -481,15 +484,40 @@ static void testAwsBoundPurchase(TestSuite& suite)
           "<placement><availabilityZone>us-east-1a</availabilityZone></placement></item></instancesSet></item>"
           "</reservationSet></DescribeInstancesResponse>"_ctv});
       }
+      const auto error = [](const char *code) {
+        String reply;
+        reply.append("<Response><Errors><Error><Code>"_ctv);
+        reply.append(code);
+        reply.append("</Code><Message>fixture</Message></Error></Errors></Response>"_ctv);
+        return reply;
+      };
+      if (scenario == Scenario::rejected)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 400, true, error("InstanceLimitExceeded")});
+      if (scenario == Scenario::serverError)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 500, true, error("InternalError")});
+      if (scenario == Scenario::tokenMismatch)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 400, true, error("IdempotentParameterMismatch")});
+      if (scenario == Scenario::unparsed)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 400, true, "<Response><Errors>"_ctv});
+      if (scenario == Scenario::noReply)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 0, false, {}});
       receipt(scenario != Scenario::reject);
     }, [&] { ++validated; return scenario != Scenario::lostAuthority; });
     aws.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
-    const bool sent = scenario == Scenario::accept;
-    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && !call.settled() && machines.empty() &&
+    const bool sent = scenario != Scenario::reject && scenario != Scenario::lostAuthority;
+    const bool rejected = scenario == Scenario::rejected;
+    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && call.settled() == rejected && machines.empty() &&
                      saved == 1 && validated == unsigned(scenario != Scenario::reject) &&
-                     call.purchaseIssued() == sent && progress.accepted == unsigned(sent) && !progress.ready &&
+                     call.purchaseIssued() == sent && call.purchaseUnsent() == !sent &&
+                     progress.accepted == unsigned(scenario == Scenario::accept) && !progress.ready &&
                      aws.nextExpected == aws.expected.size() && !call.takePurchasePermit(0),
                  "aws_bound_issue_once_or_hold");
+    // Only a complete client error naming a code settles the purchase. Every
+    // other reply keeps the outcome unknown and names nothing it echoed.
+    if (scenario != Scenario::accept && sent)
+      suite.expect(rejected ? failure == "aws RunInstances rejected code=InstanceLimitExceeded"_ctv
+                            : failure == "aws RunInstances dispatch failed or unconfirmed"_ctv,
+                   rejected ? "aws_bound_definitive_rejection_settles" : "aws_bound_ambiguous_reply_stays_unsettled");
   }
 }
 
@@ -857,109 +885,9 @@ static void testAwsInventoryCompleteness(TestSuite& suite)
   check(more, page({}, {}), false, 0, "aws_inventory_duplicate_across_pages");
 }
 
-static void testAwsPurchaseObservation(TestSuite& suite)
-{
-  ProdigyPurchaseAttempt attempt = {};
-  attempt.operationID = 7;
-  attempt.clusterUUID = 0x1234;
-  attempt.provider = "aws"_ctv;
-  attempt.scope = "fixture/us-east-1"_ctv;
-  attempt.requestIdentity = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-  attempt.count = attempt.instruction.count = 2;
-  attempt.instruction.kind = MachineConfig::MachineKind::vm;
-  attempt.instruction.cloud.schema = "fixture"_ctv;
-  attempt.instruction.region = "us-east-1"_ctv;
-  attempt.instruction.cloud.providerMachineType = "t3.micro"_ctv;
-  auto page = [&](const String& id, const String& token, const String& state, bool more,
-                  const String& zone = "us-east-1a"_ctv, const String& plan = "t3.micro"_ctv) {
-    String xml;
-    xml.append("<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>"_ctv);
-    xml.append(id);
-    xml.append("</instanceId><instanceType>"_ctv);
-    xml.append(plan);
-    xml.append("</instanceType><placement><availabilityZone>"_ctv);
-    xml.append(zone);
-    xml.append("</availabilityZone></placement><instanceState><name>"_ctv);
-    xml.append(state);
-    xml.append("</name></instanceState>"_ctv);
-    if (!token.empty())
-    {
-      xml.append("<clientToken>"_ctv);
-      xml.append(token);
-      xml.append("</clientToken>"_ctv);
-    }
-    xml.append("</item></instancesSet></item></reservationSet>"_ctv);
-    if (more) xml.append("<nextToken>more</nextToken>"_ctv);
-    xml.append("</DescribeInstancesResponse>"_ctv);
-    return xml;
-  };
-  const auto& token = attempt.requestIdentity;
-  const String first = page("i-a"_ctv, token, "pending"_ctv, true);
-  const String last = page("i-b"_ctv, token, "running"_ctv, false);
-  const String empty = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv;
-  auto check = [&](const String& one, const String& two, bool success, const char *label,
-                   const String& lastState = "running"_ctv) {
-    FakeAwsElasticIaaS aws;
-    aws.suite = &suite;
-    ProdigyRuntimeEnvironmentConfig runtime = {};
-    runtime.kind = ProdigyEnvironmentKind::aws;
-    runtime.providerScope = "fixture/us-east-1"_ctv;
-    aws.configureRuntimeEnvironment(runtime);
-    String query;
-    query.append("Action=DescribeInstances&Version=2016-11-15&Filter.1.Name=client-token&Filter.1.Value.1="_ctv);
-    query.append(token);
-    if (!one.empty()) aws.expected.push_back({query, 200, true, one, true});
-    if (!two.empty())
-    {
-      query.append("&NextToken=more"_ctv);
-      aws.expected.push_back({query, 200, true, two, true});
-    }
-    CoroutineStack coro = {};
-    std::vector<BrainIaaS::AccountAllocation> rows(1);
-    String failure = "incomplete"_ctv;
-    aws.observePurchase(&coro, attempt, rows, failure);
-    while (coro.hasSuspendedCoroutines()) coro.co_consume();
-    bool ok = aws.nextExpected == aws.expected.size() && failure.empty() == success;
-    if (success)
-    {
-      ok = ok && rows.size() == 2 && rows[0].cloudID == "i-a"_ctv && rows[1].cloudID == "i-b"_ctv &&
-           rows[0].stateName == "pending"_ctv && rows[1].stateName == lastState;
-      for (const auto& row : rows)
-        ok = ok && row.kind == attempt.instruction.kind && row.region == attempt.instruction.region &&
-             row.plan == attempt.instruction.cloud.providerMachineType && row.launchToken == token &&
-             row.requestIdentity.empty();
-    }
-    else ok = ok && rows.empty();
-    suite.expect(ok, label);
-  };
-  check(first, last, true, "aws_observe_complete_native_batch");
-  check(first, page("i-b"_ctv, token, "terminated"_ctv, false), true, "aws_observe_preserves_terminated", "terminated"_ctv);
-  check(empty, {}, false, "aws_observe_eventual_empty_inconclusive");
-  check(first, empty, false, "aws_observe_partial_batch_inconclusive");
-  check(first, page("i-a"_ctv, token, "running"_ctv, false), false, "aws_observe_duplicate_id");
-  check(first, page("i-b"_ctv, {}, "running"_ctv, false), false, "aws_observe_missing_token");
-  check(first, page("i-b"_ctv, "other"_ctv, "running"_ctv, false), false, "aws_observe_foreign_token");
-  check(first, page("i-b"_ctv, token, "unknown"_ctv, false), false, "aws_observe_invalid_state");
-  check(first, page("i-b"_ctv, token, "running"_ctv, false, "us-west-2a"_ctv), false, "aws_observe_foreign_zone");
-  check(first, page("i-b"_ctv, token, "running"_ctv, false, "us-east-1a"_ctv, "other"_ctv), false, "aws_observe_foreign_plan");
-  check(first, "<DescribeInstancesResponse>"_ctv, false, "aws_observe_malformed_second_page");
-  check(first, page("i-b"_ctv, token, "running"_ctv, false, "us-east-10a"_ctv), false, "aws_observe_region_prefix");
-  attempt.count = attempt.instruction.count = 1;
-  check(first, last, false, "aws_observe_overfull_batch");
-  attempt.scope = "other/us-east-1"_ctv;
-  check({}, {}, false, "aws_observe_changed_scope_before_read");
-}
-
 int main(void)
 {
   TestSuite suite = {};
-
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-observe-purchase") == 0)
-  {
-    testAwsPurchaseObservation(suite);
-    std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
-    return suite.failed == 0 ? 0 : 1;
-  }
 
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-failed-purchase") == 0)
   {

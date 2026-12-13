@@ -15,7 +15,6 @@
 #include <prodigy/brain/shard.handoff.h>
 #include <services/vault.h>
 #include <prodigy/container.contract.h>
-#include <prodigy/budget.notification.h>
 #include <prodigy/persistent.codec.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
@@ -3226,9 +3225,20 @@ static inline bool prodigyDeltaManagedMachineBudget(
     return false;
   }
 
-  // Bound the delta before adding it so even INT64_MAX cannot overflow.
+  // A reduction below zero is an operator error, never a silent clamp: the
+  // budget is a ceiling and must not land somewhere the operator did not ask.
+  // Bound an increase before adding it so even INT64_MAX cannot overflow.
   const int64_t current = existing->budget;
-  existing->budget = uint32_t(current + std::clamp(delta, -current, INT32_MAX - current));
+  if (delta < -current)
+  {
+    if (failure)
+    {
+      failure->snprintf<"machine schema '{}' budget {itoa} cannot be reduced by {itoa}"_ctv>(
+          schema, uint64_t(current), uint64_t(0) - uint64_t(delta));
+    }
+    return false;
+  }
+  existing->budget = uint32_t(current + std::min(delta, INT32_MAX - current));
   if (finalBudget)
   {
     *finalBudget = existing->budget;
@@ -3739,128 +3749,42 @@ static void serialize(S&& serializer, UpsertMachineSchemas& payload)
   serializer.text1b(payload.failure, UINT32_MAX);
 }
 
-// A response echoes only the installation and action. Registration data is
-// never part of the receipt, including on rejection.
-struct ConfigureBudgetNotification {
-  BudgetNotificationDestination destination;
-  bool remove = false;
-  bool success = false;
-};
-
-template <typename S>
-static void serialize(S&& serializer, BudgetNotificationDestination& destination)
-{
-  serializer.text1b(destination.installationID, 128);
-  serializer.value1b(destination.environment);
-  serializer.text1b(destination.topic, 255);
-  serializer.text1b(destination.deviceToken, 512);
-  serializer.text1b(destination.deviceName, 128);
-  serializer.value8b(destination.registeredAtUnixMs);
-}
-
-template <typename S>
-static void serialize(S&& serializer, BudgetNotificationProvider& provider)
-{
-  serializer.text1b(provider.topic, 255);
-  serializer.value1b(provider.environment);
-  serializer.text1b(provider.teamID, 10);
-  serializer.text1b(provider.keyID, 10);
-  serializer.text1b(provider.signingKeyPKCS8, prodigyBudgetProviderSigningKeyLimit);
-}
-
-template <typename S>
-static void prodigySerializeBudgetConfigurationFlags(S& serializer, bool& removal, bool& succeeded)
-{
-  uint8_t remove = removal, success = succeeded;
-  serializer.value1b(remove);
-  serializer.value1b(success);
-  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
-  {
-    if (remove > 1 || success > 1) serializer.adapter().error(bitsery::ReaderError::InvalidData);
-    removal = remove == 1;
-    succeeded = success == 1;
-  }
-}
-
-template <typename S>
-static void serialize(S&& serializer, ConfigureBudgetNotification& payload)
-{
-  serializer.object(payload.destination);
-  prodigySerializeBudgetConfigurationFlags(serializer, payload.remove, payload.success);
-}
-
-static inline bool prodigyBudgetNotificationIdentityOnly(const BudgetNotificationDestination& destination)
-{
-  return prodigyValidBudgetNotificationInstallationID(destination.installationID) &&
-         destination.environment == BudgetNotificationEnvironment::none &&
-         destination.topic.empty() && destination.deviceToken.empty() &&
-         destination.deviceName.empty() && !destination.registeredAtUnixMs;
-}
-
-static inline bool prodigyValidBudgetNotificationRequest(const ConfigureBudgetNotification& request)
-{
-  if (request.success || request.destination.registeredAtUnixMs) return false;
-  return request.remove ? prodigyBudgetNotificationIdentityOnly(request.destination)
-                        : prodigyValidBudgetNotificationDestination(request.destination) &&
-                          prodigyValidBudgetNotificationDeviceName(request.destination.deviceName);
-}
-
-static inline bool prodigyValidBudgetNotificationResponse(const ConfigureBudgetNotification& request,
-                                                         const ConfigureBudgetNotification& response)
-{
-  return prodigyBudgetNotificationIdentityOnly(response.destination) && response.remove == request.remove &&
-         response.destination.installationID.equal(request.destination.installationID);
-}
-
-// A directory row has no slot for the APNs address or provider data.
-struct BudgetNotificationDevice {
-  String installationID;
-  String deviceName;
-  uint64_t registeredAtUnixMs = 0;
-  BudgetNotificationEnvironment environment = BudgetNotificationEnvironment::none;
-  String topic;
-};
-
-static inline BudgetNotificationDevice prodigyBudgetNotificationDevice(const BudgetNotificationDestination& destination)
-{
-  return {destination.installationID, destination.deviceName, destination.registeredAtUnixMs,
-          destination.environment, destination.topic};
-}
-
-template <typename S>
-static void serialize(S&& serializer, BudgetNotificationDevice& device)
-{
-  serializer.text1b(device.installationID, 128);
-  serializer.text1b(device.deviceName, 128);
-  serializer.value8b(device.registeredAtUnixMs);
-  serializer.value1b(device.environment);
-  serializer.text1b(device.topic, 255);
-}
-
 // The deployed cluster report is positional. Keep review data in a separate
 // request/reply with numeric fields only. A zero generation is never a receipt.
+// Version 3 names each held purchase so an operator can match it in the
+// provider console before resolving it. Versions 1 and 2 were never released;
+// version 2's last-observed reasons left with the parked purchase observation.
 struct ListMachinePurchases {
   enum : uint8_t {
-    heldFailure = 1, unresolvedIntent, legacyReservation, missingIntent,
-    // Version 2 only. A last observation neither resolves the intent nor releases its reservation.
-    requestObserved, requestEnding, requestTerminal, requestUnavailable
+    pending = 1,        // reserved; no recorded failure, still owned by the master
+    notPurchased,       // recorded failure; no request was recorded in this reservation
+    unresolvedPurchase, // recorded failure; a recorded request may have been accepted
+    partiallyConfirmed, // recorded failure; the provider confirmed some machines
+    legacyReservation, missingIntent
   };
-  static constexpr bool supportsVersion(uint32_t value) { return value == 1 || value == 2; }
+  static constexpr uint32_t currentVersion = 3;
+  static constexpr bool supportsVersion(uint32_t value) { return value == currentVersion; }
+  // Per-row identity and text bounds. A larger journal reports unsupportedSize.
+  static constexpr uint32_t identityLimit = 1024;
+  static constexpr uint32_t textLimit = 256;
   struct Row {
     uint64_t operationID = 0;
     uint32_t instruction = 0;
     uint32_t count = 0;
     uint8_t reason = 0;
+    String schema, region, provider;
+    Vector<String> launchTokens; // recorded request identities in ordinal order
+    Vector<String> cloudIDs;     // provider IDs confirmed for this instruction
   };
   // The two independently serialized journal vectors each admit UINT16_MAX
   // entries. Each operation contributes at most one current instruction.
   static constexpr uint32_t limit = 2u * UINT16_MAX;
   static constexpr uint32_t headerBytes = 4 + 1 + 16 + 8;
   static constexpr uint32_t requestBytes = headerBytes + 1; // empty Bitsery row count
-  static constexpr uint32_t maximumBytes = headerBytes + 4 + limit * 17;
+  static constexpr uint32_t maximumBytes = 64u << 20;
   enum : uint8_t { query, complete, unsupportedSize };
   uint8_t outcome = query;
-  uint32_t version = 1;
+  uint32_t version = currentVersion;
   uint128_t clusterUUID = 0;
   uint64_t generation = 0;
   Vector<Row> rows;
@@ -3869,15 +3793,21 @@ struct ListMachinePurchases {
 template <typename S>
 static void serialize(S&& serializer, ListMachinePurchases& report)
 {
+  using Status = ListMachinePurchases;
   serializer.value4b(report.version);
   serializer.value1b(report.outcome);
   serializer.value16b(report.clusterUUID);
   serializer.value8b(report.generation);
-  serializer.container(report.rows, ListMachinePurchases::limit, [](auto& nested, auto& row) {
+  serializer.container(report.rows, Status::limit, [](auto& nested, auto& row) {
     nested.value8b(row.operationID);
     nested.value4b(row.instruction);
     nested.value4b(row.count);
     nested.value1b(row.reason);
+    nested.text1b(row.schema, Status::textLimit);
+    nested.text1b(row.region, Status::textLimit);
+    nested.text1b(row.provider, 64);
+    nested.container(row.launchTokens, Status::identityLimit, [](auto& item, String& token) { item.text1b(token, 64); });
+    nested.container(row.cloudIDs, Status::identityLimit, [](auto& item, String& id) { item.text1b(id, Status::textLimit); });
   });
 }
 
@@ -3890,88 +3820,78 @@ static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases&
   for (const auto& row : report.rows)
   {
     const bool noInstruction = row.reason == Status::legacyReservation || row.reason == Status::missingIntent;
-    if (!row.operationID || row.reason < Status::heldFailure ||
-        row.reason > (report.version == 1 ? Status::missingIntent : Status::requestUnavailable) ||
+    if (!row.operationID || row.reason < Status::pending || row.reason > Status::missingIntent ||
         (row.reason == Status::missingIntent) != (row.count == 0) ||
-        noInstruction != (row.instruction == UINT32_MAX))
+        noInstruction != (row.instruction == UINT32_MAX) ||
+        noInstruction != row.schema.empty() || (noInstruction && (!row.region.empty() || !row.provider.empty())) ||
+        row.launchTokens.size() > row.count || row.cloudIDs.size() > row.count ||
+        (row.reason == Status::notPurchased && (!row.launchTokens.empty() || !row.cloudIDs.empty())) ||
+        (row.reason == Status::unresolvedPurchase && (row.launchTokens.empty() || !row.cloudIDs.empty())) ||
+        (row.reason == Status::partiallyConfirmed && (row.launchTokens.empty() || row.cloudIDs.empty())) ||
+        (!row.cloudIDs.empty() && row.launchTokens.empty()) || row.provider.empty() != row.launchTokens.empty())
       return false;
+    bytell_hash_set<String> seen;
+    for (const auto& token : row.launchTokens)
+      if (!prodigyIsSHA256HexDigest(token) || !seen.insert(token).second) return false;
+    for (const auto& id : row.cloudIDs)
+      if (id.empty() || !seen.insert(id).second) return false;
     if (!identities.insert(row.operationID).second) return false;
   }
   return true;
 }
 
-struct ListBudgetNotificationDevices {
-  Vector<BudgetNotificationDevice> devices;
+// One topic and one payload: Mothership sends the resolution and the Brain
+// returns the same payload with success or failure once every current Brain
+// holds the result.
+struct ResolveMachinePurchase {
+  enum : uint8_t { release = 1, adopt, retry };
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  uint64_t operationID = 0;
+  uint8_t action = 0;
+  Vector<String> cloudIDs; // adopt only
   bool success = false;
+  String failure;
 };
 
 template <typename S>
-static void serialize(S&& serializer, ListBudgetNotificationDevices& payload)
+static void serialize(S&& serializer, ResolveMachinePurchase& payload)
 {
-  serializer.container(payload.devices, prodigyBudgetDestinationLimit,
-                       [](auto& nested, auto& device) { nested.object(device); });
-  uint8_t success = payload.success;
-  serializer.value1b(success);
-  if constexpr (requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
-  {
-    if (success > 1) serializer.adapter().error(bitsery::ReaderError::InvalidData);
-    payload.success = success == 1;
-  }
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.value8b(payload.operationID);
+  serializer.value1b(payload.action);
+  serializer.container(payload.cloudIDs, ListMachinePurchases::identityLimit, [](auto& item, String& id) {
+    item.text1b(id, ListMachinePurchases::textLimit);
+  });
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, ResolveMachinePurchase::failureLimit);
 }
 
-static inline bool prodigyValidBudgetNotificationDirectory(const ListBudgetNotificationDevices& response)
+static inline bool prodigyResolveMachinePurchaseRequestValid(const ResolveMachinePurchase& request)
 {
-  if (!response.success || response.devices.size() > prodigyBudgetDestinationLimit) return false;
-  for (uint32_t i = 0; i < response.devices.size(); ++i)
-  {
-    const auto& device = response.devices[i];
-    if (!prodigyValidBudgetNotificationInstallationID(device.installationID) ||
-        !prodigyValidBudgetNotificationDeviceName(device.deviceName) ||
-        !device.registeredAtUnixMs || device.registeredAtUnixMs > 253402300799999ULL ||
-        (device.environment != BudgetNotificationEnvironment::production &&
-         device.environment != BudgetNotificationEnvironment::sandbox) ||
-        !prodigyValidBudgetNotificationTopic(device.topic)) return false;
-    for (uint32_t j = 0; j < i; ++j)
-      if (response.devices[j].installationID.equal(device.installationID)) return false;
-  }
+  using Request = ResolveMachinePurchase;
+  if (request.version != Request::currentVersion || !request.clusterUUID || !request.operationID ||
+      request.action < Request::release || request.action > Request::retry || request.success ||
+      !request.failure.empty() || (request.action == Request::adopt) == request.cloudIDs.empty()) return false;
+  bytell_hash_set<String> seen;
+  for (const auto& id : request.cloudIDs)
+    if (id.empty() || !seen.insert(id).second) return false;
   return true;
 }
 
-struct ConfigureBudgetNotificationProvider {
-  BudgetNotificationProvider provider;
-  bool remove = false;
-  bool success = false;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ConfigureBudgetNotificationProvider& payload)
+static inline bool prodigyResolveMachinePurchaseResponseValid(const ResolveMachinePurchase& request,
+                                                              const ResolveMachinePurchase& response)
 {
-  serializer.object(payload.provider);
-  prodigySerializeBudgetConfigurationFlags(serializer, payload.remove, payload.success);
-}
-
-static inline bool prodigyBudgetNotificationProviderIdentityOnly(const BudgetNotificationProvider& provider)
-{
-  return prodigyValidBudgetNotificationProviderIdentity(provider) && provider.teamID.empty() &&
-         provider.keyID.empty() && provider.signingKeyPKCS8.empty();
-}
-
-// The Master validates the actual signing key before accepting a change.
-static inline bool prodigyValidBudgetNotificationProviderRequest(const ConfigureBudgetNotificationProvider& request)
-{
-  if (request.success) return false;
-  if (request.remove) return prodigyBudgetNotificationProviderIdentityOnly(request.provider);
-  return prodigyValidBudgetNotificationProviderMetadata(request.provider) &&
-         !request.provider.signingKeyPKCS8.empty() &&
-         request.provider.signingKeyPKCS8.size() <= prodigyBudgetProviderSigningKeyLimit;
-}
-
-static inline bool prodigyValidBudgetNotificationProviderResponse(const ConfigureBudgetNotificationProvider& request,
-                                                                 const ConfigureBudgetNotificationProvider& response)
-{
-  return prodigyBudgetNotificationProviderIdentityOnly(response.provider) && request.remove == response.remove &&
-         request.provider.environment == response.provider.environment &&
-         request.provider.topic.equal(response.provider.topic);
+  if (response.version != request.version || response.clusterUUID != request.clusterUUID ||
+      response.operationID != request.operationID || response.action != request.action ||
+      response.cloudIDs.size() != request.cloudIDs.size() || response.success != response.failure.empty())
+    return false;
+  for (uint32_t index = 0; index < request.cloudIDs.size(); ++index)
+    if (!response.cloudIDs[index].equals(request.cloudIDs[index])) return false;
+  return true;
 }
 
 class DeltaMachineBudget {
@@ -10243,6 +10163,8 @@ public:
   Vector<CreateMachinesInstruction> instructions;
   Vector<ProdigyPurchaseAttempt> purchaseAttempts; // Outer v43 tail only.
   Vector<String> confirmedCloudIDs; // Outer v44 tail, current instruction only.
+  // Provider IDs are short (EC2 i-..., Vultr UUIDs). Bound them on read.
+  static constexpr uint32_t cloudIDLimit = ListMachinePurchases::textLimit;
 
   bool operator==(const ProdigyPendingAddMachinesProvisioningIntent& other) const
   {
@@ -10285,7 +10207,8 @@ static inline bool prodigyConfirmedCloudIDsValid(
   auto& confirmed = allConfirmed ? *allConfirmed : local;
   for (const auto& id : intent.confirmedCloudIDs)
   {
-    if (id.empty() || !confirmed.insert(id).second) return false;
+    if (id.empty() || id.size() > ProdigyPendingAddMachinesProvisioningIntent::cloudIDLimit ||
+        !confirmed.insert(id).second) return false;
     const ClusterMachine *found = nullptr;
     for (const auto& machine : machines)
     {
@@ -11220,84 +11143,6 @@ static void serialize(S&& serializer, ProdigyLateLaunchHealthGrace& grace)
   serializer.value8b(grace.dueAtMs);
 }
 
-// Installation identity is stable when Apple rotates a device token. Only
-// the public snapshot projection may omit all tokens at once.
-static inline bool prodigyBudgetInstallationBefore(const String& a, const String& b)
-{
-  return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
-}
-
-// Structural validation for the shared codec. The authority and private
-// sidecar additionally require a usable signing key on every active entry.
-static inline bool prodigyBudgetProvidersValid(const Vector<BudgetNotificationProvider>& entries,
-                                                bool redacted = false)
-{
-  if (entries.size() > prodigyBudgetProviderLimit) return false;
-  for (size_t i = 0; i < entries.size(); ++i)
-  {
-    const auto& entry = entries[i];
-    if ((i && !prodigyBudgetProviderBefore(entries[i-1], entry)) ||
-        !prodigyValidBudgetNotificationProviderMetadata(entry) ||
-        entry.signingKeyPKCS8.empty() != redacted ||
-        entry.signingKeyPKCS8.size() > prodigyBudgetProviderSigningKeyLimit) return false;
-  }
-  return true;
-}
-
-static inline bool prodigyBudgetDestinationsValid(const Vector<BudgetNotificationDestination>& entries,
-                                                  bool redacted = false)
-{
-  if (entries.size() > prodigyBudgetDestinationLimit) return false;
-  for (size_t i = 0; i < entries.size(); ++i)
-  {
-    const auto& entry = entries[i];
-    if (i && !prodigyBudgetInstallationBefore(entries[i-1].installationID, entry.installationID)) return false;
-    if (!prodigyValidBudgetNotificationAddress(entry) ||
-        !prodigyValidBudgetNotificationDeviceName(entry.deviceName) || !entry.registeredAtUnixMs ||
-        entry.registeredAtUnixMs > 253402300799999ULL) return false;
-    if (redacted)
-    {
-      if (!entry.deviceToken.empty()) return false;
-      continue;
-    }
-    if (!prodigyValidBudgetNotificationDeviceToken(entry.deviceToken)) return false;
-    for (size_t j = 0; j < i; ++j)
-      if (entries[j].environment == entry.environment && entries[j].topic.equal(entry.topic) &&
-          entries[j].deviceToken.equal(entry.deviceToken)) return false;
-  }
-  return true;
-}
-
-static inline bool prodigyUpdateBudgetDestination(Vector<BudgetNotificationDestination>& entries,
-                                                  const ConfigureBudgetNotification& request,
-                                                  uint64_t nowUnixMs)
-{
-  if (!prodigyValidBudgetNotificationRequest(request)) return false;
-  const auto& destination = request.destination;
-  auto it = std::lower_bound(entries.begin(), entries.end(), destination.installationID,
-      [](const auto& row, const auto& id) { return prodigyBudgetInstallationBefore(row.installationID, id); });
-  const bool existing = it != entries.end() && it->installationID.equal(destination.installationID);
-  if (request.remove)
-  {
-    if (existing) entries.erase(it);
-    return true;
-  }
-  for (const auto& row : entries)
-    if (row.environment == destination.environment && row.topic.equal(destination.topic) &&
-        row.deviceToken.equal(destination.deviceToken) && !row.installationID.equal(destination.installationID))
-      return false;
-  auto registered = destination;
-  registered.registeredAtUnixMs = existing ? it->registeredAtUnixMs : nowUnixMs;
-  if (!registered.registeredAtUnixMs || registered.registeredAtUnixMs > 253402300799999ULL) return false;
-  if (existing) *it = std::move(registered);
-  else
-  {
-    if (entries.size() >= prodigyBudgetDestinationLimit) return false;
-    entries.insert(it, std::move(registered));
-  }
-  return true;
-}
-
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -11336,12 +11181,6 @@ public:
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
   // Version 39: canonical growth and ownership receipts by deployment.
   Vector<ProdigyShardHandoff> shardHandoffs;
-  // Version 41 persists destinations, never the provider signing key.
-  Vector<BudgetNotificationDestination> budgetNotificationDestinations;
-  // Version 42: one provider per environment and topic. Only the public
-  // snapshot holds bindings, in place of the corresponding private keys.
-  Vector<BudgetNotificationProvider> budgetNotificationProviders;
-  Vector<String> budgetNotificationProviderBindings;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -11386,9 +11225,6 @@ public:
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         shardHandoffs != other.shardHandoffs ||
-        budgetNotificationDestinations != other.budgetNotificationDestinations ||
-        budgetNotificationProviders != other.budgetNotificationProviders ||
-        budgetNotificationProviderBindings != other.budgetNotificationProviderBindings ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -12768,16 +12604,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       version = legacyWriteVersion;
       applyVersionLayout(version);
     }
-    else if (!state.budgetNotificationProviders.empty() || !state.budgetNotificationProviderBindings.empty())
-    {
-      version = budgetProvidersVersion;
-      applyVersionLayout(version);
-    }
-    else if (!state.budgetNotificationDestinations.empty())
-    {
-      version = budgetNotificationsVersion;
-      applyVersionLayout(version);
-    }
     else if (!state.shardHandoffs.empty())
     {
       version = std::any_of(state.shardHandoffs.begin(), state.shardHandoffs.end(),
@@ -13305,43 +13131,27 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.shardHandoffs.clear();
+  // v41 and v42 carried the parked operator notification directories. Their
+  // slots stay in every later frame and must be empty: nothing in this build
+  // can interpret a destination, provider or provider binding.
   if (version >= budgetNotificationsVersion)
   {
-    auto& destinations = state.budgetNotificationDestinations;
-    serializer.container(destinations, prodigyBudgetDestinationLimit,
-        [](auto& nested, BudgetNotificationDestination& destination) { nested.object(destination); });
+    Vector<String> retired;
+    serializer.container(retired, 0, [](auto& nested, String& value) { nested.text1b(value, 0); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      if (destinations.empty() ? version == budgetNotificationsVersion :
-          !prodigyBudgetDestinationsValid(destinations, destinations.front().deviceToken.empty()))
+      if (version == budgetNotificationsVersion || version == budgetProvidersVersion || !retired.empty())
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
   }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-    state.budgetNotificationDestinations.clear();
-
-  auto& providers = state.budgetNotificationProviders;
-  auto& bindings = state.budgetNotificationProviderBindings;
-  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  {
-    providers.clear();
-    bindings.clear();
-  }
   if (version >= budgetProvidersVersion)
   {
-    serializer.container(providers, prodigyBudgetProviderLimit,
-        [](auto& nested, BudgetNotificationProvider& row) { nested.object(row); });
-    serializer.container(bindings, prodigyBudgetProviderLimit,
-        [](auto& nested, String& digest) { nested.text1b(digest, 64); });
+    Vector<String> retiredProviders, retiredBindings;
+    serializer.container(retiredProviders, 0, [](auto& nested, String& value) { nested.text1b(value, 0); });
+    serializer.container(retiredBindings, 0, [](auto& nested, String& value) { nested.text1b(value, 0); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      const bool redacted = !bindings.empty();
-      if ((version == budgetProvidersVersion && providers.empty()) ||
-          !prodigyBudgetProvidersValid(providers, redacted) ||
-          (redacted && (bindings.size() != providers.size() ||
-              !std::all_of(bindings.begin(), bindings.end(), prodigyIsSHA256HexDigest))) ||
-          (!providers.empty() && !state.budgetNotificationDestinations.empty() &&
-              state.budgetNotificationDestinations.front().deviceToken.empty() != redacted))
+      if (!retiredProviders.empty() || !retiredBindings.empty())
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
     }
   }
@@ -13367,7 +13177,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     {
       const uint32_t limit = intent.instructions.empty() ? 0 : intent.instructions.front().count;
       serializer.container(intent.confirmedCloudIDs, limit, [](auto& nested, String& id) {
-        nested.text1b(id, UINT32_MAX);
+        nested.text1b(id, ProdigyPendingAddMachinesProvisioningIntent::cloudIDLimit);
       });
       hasConfirmed |= !intent.confirmedCloudIDs.empty();
     }

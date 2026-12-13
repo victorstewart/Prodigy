@@ -1321,9 +1321,14 @@ int main(void)
     suite.expect(machineSchemas[0].zone.equals("us-east-1b"_ctv), "machine_schema_upsert_partial_zone_overwritten");
     suite.expect(machineSchemas[0].region.equals("us-east-1"_ctv), "machine_schema_upsert_partial_region_preserved");
 
+    // A reduction below zero is an operator error, never silently clamped.
     uint32_t finalBudget = 0;
-    suite.expect(mothershipDeltaClusterMachineBudget(machineSchemas, "schema-a"_ctv, -99, &finalBudget, &schemaFailure), "machine_schema_delta_clamps");
-    suite.expect(finalBudget == 0, "machine_schema_delta_clamps_to_zero");
+    suite.expect(!mothershipDeltaClusterMachineBudget(machineSchemas, "schema-a"_ctv, -99, &finalBudget, &schemaFailure) &&
+                     schemaFailure.size() && machineSchemas[0].budget == 3,
+                 "machine_schema_delta_rejects_reduction_below_zero");
+    schemaFailure.clear();
+    suite.expect(mothershipDeltaClusterMachineBudget(machineSchemas, "schema-a"_ctv, -3, &finalBudget, &schemaFailure), "machine_schema_delta_reduces");
+    suite.expect(finalBudget == 0, "machine_schema_delta_reduces_to_zero");
     suite.expect(machineSchemas[0].budget == 0, "machine_schema_delta_updates_budget");
 
     bool removedSchema = false;

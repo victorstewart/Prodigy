@@ -71,6 +71,19 @@ public:
     return request;
   }
 
+  // libcurl transparently resends a request, POST body included, when a
+  // reused connection dies before any response byte arrives. Vultr creates
+  // are not idempotent, so each one opens its own connection: a fresh
+  // connection identity makes MultiCurlClient set CURLOPT_FRESH_CONNECT,
+  // and libcurl retries only reused connections.
+  MultiCurlClient::Request createRequest(const String& url, const String& body) const
+  {
+    static uint64_t nextCreateConnection = uint64_t(1) << 63;
+    MultiCurlClient::Request created = request(MultiCurlClient::Method::post, url, &body, createTimeout);
+    created.identityGeneration = nextCreateConnection++;
+    return created;
+  }
+
   ProdigyHostTask<MultiCurlClient::Result> send(CoroutineStack *coro,
                                                 MultiCurlClient::Request request) const
   {

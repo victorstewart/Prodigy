@@ -412,6 +412,10 @@ public:
 
   bool purchaseIssued() const { return permitted && taken == ordinals.size(); }
 
+  // No permit was consumed, so no purchase request left this call. A provider
+  // takes a permit immediately before its single send of each request.
+  bool purchaseUnsent() const { return taken == 0; }
+
   // An error alone is not a settlement. Only a known outcome (including
   // confirmed compensation) releases the matching durable reservation.
   void settle() { completed = true; }
@@ -433,37 +437,6 @@ public:
 
   // An uninstrumented provider can supply local data only.
   virtual MachineInventoryBinding machineInventoryBinding() const { return {1, false}; }
-
-  struct AccountAllocation {
-    MachineConfig::MachineKind kind = MachineConfig::MachineKind::bareMetal;
-    String cloudID;
-    String region;
-    String plan;
-    String label;
-    String launchToken;
-    String clusterTag;
-    bool prodigyTagged = false;
-    // Mutable provider metadata, never an independent receipt of ownership.
-    String requestIdentity;
-    String stateName;
-  };
-
-  // Only clear failure after a complete account listing, including a proven
-  // empty account. A metro or cluster listing cannot establish this.
-  virtual void getAccountAllocations(CoroutineStack *, std::vector<AccountAllocation>& allocations, String& failure)
-  {
-    allocations.clear();
-    failure.assign("account allocation inventory unavailable"_ctv);
-  }
-
-  // A scoped observation supplies evidence only. Empty results never establish absence.
-  virtual void observePurchase(CoroutineStack *, const ProdigyPurchaseAttempt&,
-                               std::vector<AccountAllocation>& observed, String& failure)
-  {
-    observed.clear();
-    failure.reset();
-    failure.assign("purchase observation unavailable"_ctv);
-  }
 
   virtual ~BrainIaaS() = default;
 

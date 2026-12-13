@@ -3219,152 +3219,25 @@ int main(int argc, char **argv)
 
     {
       static_assert(uint16_t(MothershipTopic::configureManagementEndpoint) == 77);
-      static_assert(uint16_t(MothershipTopic::configureBudgetNotification) == 78);
-      ConfigureBudgetNotification registration = {};
-      registration.destination.installationID.assign("synthetic-test"_ctv);
-      registration.destination.environment = BudgetNotificationEnvironment::sandbox;
-      registration.destination.topic.assign("test.mothership"_ctv);
-      registration.destination.deviceToken.assign("0afe"_ctv);
-      registration.destination.deviceName.assign("Test Mac"_ctv);
-      auto ingress = [&](ConfigureBudgetNotification value, bool badFlag = false) {
-        String payload = {};
-        BitseryEngine::serialize(payload, value);
-        if (badFlag) payload.data()[payload.size() - 1] = 2;
+      static_assert(uint16_t(MothershipTopic::reserved78) == 78 && uint16_t(MothershipTopic::reserved80) == 80 &&
+                    uint16_t(MothershipTopic::reserved82) == 82);
+      // Parked notification and retired qualification slots reject every payload.
+      for (auto topic : {MothershipTopic::reserved78, MothershipTopic::reserved79, MothershipTopic::reserved80,
+                         MothershipTopic::reserved82})
+      {
         String encoded = {};
-        Message::construct(encoded, MothershipTopic::configureBudgetNotification, payload);
+        Message::construct(encoded, topic, String());
         auto *control = reinterpret_cast<Message *>(encoded.data());
-        ConfigureBudgetNotification received = {};
-        return ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal()) &&
-               !ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal() - 1) &&
-               ProdigyIngressValidation::extractBudgetNotificationRequest(control->args, control->terminal(), received) &&
-               received.destination == value.destination && received.remove == value.remove;
-      };
-      suite.expect(ingress(registration) && !ingress(registration, true), "budget_notification_round_trip_and_exact_flags");
-      auto malformed = registration;
-      malformed.destination.registeredAtUnixMs = 1;
-      suite.expect(!ingress(malformed), "budget_notification_master_assigns_registration_date");
-      malformed = registration;
-      malformed.destination.deviceName.clear();
-      suite.expect(!ingress(malformed) && prodigyValidBudgetNotificationDestination(malformed.destination),
-                   "budget_notification_name_required_only_for_registration");
-      malformed.destination.deviceName.assign("Mac\nother"_ctv);
-      suite.expect(!ingress(malformed), "budget_notification_rejects_multiline_name");
-      malformed = registration;
-      malformed.destination.deviceToken.assign("0AFE"_ctv);
-      suite.expect(!ingress(malformed), "budget_notification_only_canonical_hex");
-      malformed = registration;
-      malformed.destination.environment = BudgetNotificationEnvironment(9);
-      suite.expect(!ingress(malformed), "budget_notification_rejects_unknown_environment");
-      malformed = registration;
-      malformed.remove = true;
-      suite.expect(!ingress(malformed), "budget_notification_no_device_fields_on_removal");
-      ConfigureBudgetNotification removal = {};
-      removal.destination.installationID = registration.destination.installationID;
-      removal.remove = true;
-      suite.expect(ingress(removal), "budget_notification_remove_by_installation");
-      auto receipt = removal;
-      receipt.success = true;
-      suite.expect(!ingress(receipt) && prodigyValidBudgetNotificationResponse(removal, receipt) &&
-                       !prodigyValidBudgetNotificationResponse(registration, receipt),
-                   "budget_notification_receipt_bound_to_action");
-      receipt.remove = false;
-      suite.expect(prodigyValidBudgetNotificationResponse(registration, receipt) &&
-                       !prodigyValidBudgetNotificationResponse(registration, registration),
-                   "budget_notification_no_registration_echo");
-      receipt.destination.installationID.assign("other"_ctv);
-      suite.expect(!prodigyValidBudgetNotificationResponse(registration, receipt), "budget_notification_wrong_installation");
-    }
-
-    {
-      static_assert(uint16_t(MothershipTopic::listBudgetNotificationDevices) == 79);
-      ListBudgetNotificationDevices directory = {};
-      auto listIngress = [&]() {
-        String payload = {}, encoded = {};
-        BitseryEngine::serialize(payload, directory);
-        Message::construct(encoded, MothershipTopic::listBudgetNotificationDevices, payload);
-        auto *control = reinterpret_cast<Message *>(encoded.data());
-        return ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal()) &&
-               !ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal() - 1);
-      };
-      suite.expect(listIngress(), "budget_directory_empty_request");
-      directory.success = true;
-      suite.expect(!listIngress() && prodigyValidBudgetNotificationDirectory(directory),
-                   "budget_directory_success_only_on_response");
-      BudgetNotificationDestination device = {};
-      device.installationID.assign("unit-phone"_ctv);
-      device.deviceName.assign("Phone"_ctv);
-      device.environment = BudgetNotificationEnvironment::production;
-      device.topic.assign("test.phone"_ctv);
-      device.deviceToken.assign("aabbccdd"_ctv);
-      device.registeredAtUnixMs = 1700000000123ULL;
-      directory.devices.push_back(prodigyBudgetNotificationDevice(device));
-      String original = {}, changed = {};
-      BitseryEngine::serialize(original, directory);
-      device.deviceToken.assign("11"_ctv);
-      directory.devices[0] = prodigyBudgetNotificationDevice(device);
-      BitseryEngine::serialize(changed, directory);
-      ListBudgetNotificationDevices received = {};
-      suite.expect(original.equal(changed) && BitseryEngine::deserializeSafe(changed, received) &&
-                       prodigyValidBudgetNotificationDirectory(received) && received.devices.size() == 1 &&
-                       received.devices[0].registeredAtUnixMs == device.registeredAtUnixMs &&
-                       received.devices[0].deviceName.equal(device.deviceName),
-                   "budget_directory_preserves_name_and_date_independent_of_device_token");
-      directory.devices.push_back(prodigyBudgetNotificationDevice(device));
-      suite.expect(!prodigyValidBudgetNotificationDirectory(directory), "budget_directory_requires_distinct_installations");
-    }
-
-    {
-      static_assert(uint16_t(MothershipTopic::configureBudgetNotificationProvider) == 80);
-      ConfigureBudgetNotificationProvider install = {};
-      install.provider.topic.assign("test.mac"_ctv);
-      install.provider.environment = BudgetNotificationEnvironment::sandbox;
-      install.provider.teamID.assign("TEST000001"_ctv);
-      install.provider.keyID.assign("TEST000002"_ctv);
-      // Synthetic opaque bytes exercise the envelope only. The Master must
-      // separately authenticate signing material before accepting it.
-      for (uint32_t i = 0; i < prodigyBudgetProviderSigningKeyLimit; ++i)
-        install.provider.signingKeyPKCS8.append('x');
-      auto accepts = [](ConfigureBudgetNotificationProvider input) {
-        String encoded = {};
-        Message::constructSerialized(encoded, input, MothershipTopic::configureBudgetNotificationProvider);
-        auto *frame = reinterpret_cast<Message *>(encoded.data());
-        ConfigureBudgetNotificationProvider decoded = {};
-        const bool accepted =
-            ProdigyIngressValidation::validateMothershipPayload(frame->topic, frame->args, frame->terminal()) &&
-            !ProdigyIngressValidation::validateMothershipPayload(frame->topic, frame->args, frame->terminal() - 1) &&
-            ProdigyIngressValidation::extractBudgetNotificationProviderRequest(frame->args, frame->terminal(), decoded) &&
-            decoded.provider == input.provider && decoded.remove == input.remove;
-        encoded.secureReset();
-        return accepted;
-      };
-      suite.expect(accepts(install), "budget_provider_bounded_install_frame");
-      auto malformed = install;
-      malformed.provider.clearSigningKey();
-      suite.expect(!accepts(malformed), "budget_provider_install_requires_signing_material");
-      malformed = install;
-      malformed.remove = true;
-      suite.expect(!accepts(malformed), "budget_provider_remove_rejects_private_fields");
-      ConfigureBudgetNotificationProvider receipt = {};
-      receipt.provider.topic = install.provider.topic;
-      receipt.provider.environment = install.provider.environment;
-      receipt.remove = true;
-      suite.expect(accepts(receipt), "budget_provider_identity_only_removal");
-      receipt.success = true;
-      suite.expect(!accepts(receipt) && !prodigyValidBudgetNotificationProviderResponse(install, receipt),
-                   "budget_provider_receipt_not_request_or_other_action");
-      receipt.remove = false;
-      suite.expect(prodigyValidBudgetNotificationProviderResponse(install, receipt) &&
-                       !prodigyValidBudgetNotificationProviderResponse(install, install),
-                   "budget_provider_receipt_does_not_echo_material");
-      receipt.provider.environment = BudgetNotificationEnvironment::production;
-      suite.expect(!prodigyValidBudgetNotificationProviderResponse(install, receipt),
-                   "budget_provider_receipt_bound_to_environment");
+        suite.expect(!ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal()),
+                     "parked_mothership_topic_rejected");
+      }
     }
 
     {
       using Report = ListMachinePurchases;
       constexpr auto topic = MothershipTopic::listMachinePurchases;
       static_assert(uint16_t(topic) == 81 && Report::requestBytes == 30);
+      static_assert(uint16_t(MothershipTopic::resolveMachinePurchase) == 83);
       suite.expect(std::strcmp(prodigyMothershipTopicName(topic), "listMachinePurchases") == 0,
                    "purchase_wire_topic_name");
       Report query = {};
@@ -3378,13 +3251,12 @@ int main(int argc, char **argv)
       };
       suite.expect(accepts(query) && !accepts(query, true), "purchase_wire_exact_query");
       suite.expect(!accepts(Report{}), "purchase_wire_requires_cluster");
-      Report observed = query;
-      observed.version = 2;
-      suite.expect(query.version == 1 && accepts(observed) && !accepts(observed, true),
-                   "purchase_wire_opt_in_v2");
       Report invalid = query;
-      invalid.version = 3;
-      suite.expect(!accepts(invalid), "purchase_wire_rejects_unknown_version");
+      for (uint32_t version : {1u, 2u, 4u})
+      {
+        invalid.version = version;
+        suite.expect(query.version == 3 && !accepts(invalid), "purchase_wire_rejects_unknown_version");
+      }
       invalid = query;
       invalid.generation = 1;
       suite.expect(!accepts(invalid), "purchase_wire_rejects_query_generation");
@@ -3392,19 +3264,21 @@ int main(int argc, char **argv)
       invalid.outcome = Report::unsupportedSize;
       suite.expect(!accepts(invalid), "purchase_wire_rejects_error_as_query");
       invalid = query;
-      invalid.rows.push_back({1, 0, 1, Report::heldFailure});
+      invalid.rows.push_back({1, 0, 1, Report::notPurchased});
       suite.expect(!accepts(invalid), "purchase_wire_rejects_query_rows");
 
       Report reply = query;
       reply.outcome = Report::complete;
       reply.generation = 0x0807060504030201ULL;
-      reply.rows.push_back({0x1817161514131211ULL, 0x24232221, 0x34333231, Report::unresolvedIntent});
-      // Pin the little-endian header, compact row count and 17-byte row independently of the decoder.
+      reply.rows.push_back({0x1817161514131211ULL, 0x24232221, 0x34333231, Report::pending});
+      reply.rows[0].schema = "s"_ctv;
+      // Pin the little-endian header, compact row count and row layout independently of the decoder.
       constexpr uint8_t expected[] = {
-          1, 0, 0, 0, 1, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12,
+          3, 0, 0, 0, 1, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12,
           1, 2, 3, 4, 5, 6, 7, 8, 1,
           0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
-          0x21, 0x22, 0x23, 0x24, 0x31, 0x32, 0x33, 0x34, 2};
+          0x21, 0x22, 0x23, 0x24, 0x31, 0x32, 0x33, 0x34, 1,
+          1, 's', 0, 0, 0, 0};
       String payload = {};
       BitseryEngine::serialize(payload, reply);
       Report received = {};
@@ -3412,27 +3286,9 @@ int main(int argc, char **argv)
                        BitseryEngine::deserializeSafe(payload, received) &&
                        prodigyMachinePurchaseReportValid(received, query.clusterUUID) && !accepts(received),
                    "purchase_wire_exact_reply_only");
-
-      for (const auto reason : {Report::requestObserved, Report::requestEnding,
-                                Report::requestTerminal, Report::requestUnavailable})
-      {
-        reply.rows[0].reason = reason;
-        reply.version = 1;
-        suite.expect(!prodigyMachinePurchaseReportValid(reply, query.clusterUUID),
-                     "purchase_wire_v1_rejects_observations");
-        reply.version = 2;
-        String bytes = {};
-        BitseryEngine::serialize(bytes, reply);
-        Report decoded = {};
-        suite.expect(bytes.size() == sizeof(expected) && BitseryEngine::deserializeSafe(bytes, decoded) &&
-                         decoded.version == 2 && decoded.rows.size() == 1 && decoded.rows[0].reason == reason &&
-                         prodigyMachinePurchaseReportValid(decoded, query.clusterUUID) && !accepts(decoded),
-                     "purchase_wire_v2_observation_round_trip");
-        reply.rows[0].instruction = UINT32_MAX;
-        suite.expect(!prodigyMachinePurchaseReportValid(reply, query.clusterUUID),
-                     "purchase_wire_observation_requires_instruction");
-        reply.rows[0].instruction = 0;
-      }
+      // A row bound to an instruction must name its schema.
+      reply.rows[0].schema.clear();
+      suite.expect(!prodigyMachinePurchaseReportValid(reply, query.clusterUUID), "purchase_wire_instruction_names_schema");
     }
 
     String lifecyclePayload;

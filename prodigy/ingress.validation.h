@@ -5,9 +5,6 @@
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/single.holder.wire.h>
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-#include <prodigy/qualification.final.logs.h>
-#endif
 #include <prodigy/stateful.shard.handoff.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
@@ -286,14 +283,6 @@ static bool consumeNeuronPairingControlPayload(uint8_t *& cursor, uint8_t *termi
   return ok;
 }
 
-static bool extractBudgetNotificationRequest(uint8_t *cursor, uint8_t *terminal, ConfigureBudgetNotification& request)
-{
-  String encoded = {};
-  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
-         cursor == terminal && encoded.size() <= 1152 && BitseryEngine::deserializeSafe(encoded, request) &&
-         prodigyValidBudgetNotificationRequest(request);
-}
-
 static bool extractMachinePurchasesRequest(uint8_t *cursor, uint8_t *terminal, ListMachinePurchases& request)
 {
   String bytes = {};
@@ -304,37 +293,19 @@ static bool extractMachinePurchasesRequest(uint8_t *cursor, uint8_t *terminal, L
          !request.generation && request.rows.empty();
 }
 
-static bool extractListBudgetNotificationDevicesRequest(uint8_t *cursor, uint8_t *terminal,
-                                                         ListBudgetNotificationDevices& request)
+// Bounded by the id list: header, one action byte and at most identityLimit
+// IDs of textLimit bytes with their one-byte (or short) length prefixes.
+static constexpr uint32_t resolveMachinePurchaseMaximumBytes =
+    4 + 16 + 8 + 1 + 4 + ListMachinePurchases::identityLimit * (ListMachinePurchases::textLimit + 2) + 1 + 4;
+
+static bool extractResolveMachinePurchaseRequest(uint8_t *cursor, uint8_t *terminal, ResolveMachinePurchase& request)
 {
-  String encoded = {};
-  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
-         cursor == terminal && encoded.size() <= 8 && BitseryEngine::deserializeSafe(encoded, request) &&
-         !request.success && request.devices.empty();
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= resolveMachinePurchaseMaximumBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyResolveMachinePurchaseRequestValid(request);
 }
 
-static bool extractBudgetNotificationProviderRequest(uint8_t *cursor, uint8_t *terminal,
-                                                      ConfigureBudgetNotificationProvider& request)
-{
-  String encoded = {};
-  if (cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, encoded) &&
-      cursor == terminal && encoded.size() <= prodigyBudgetProviderSigningKeyLimit + 320 &&
-      BitseryEngine::deserializeSafe(encoded, request) && prodigyValidBudgetNotificationProviderRequest(request))
-    return true;
-  request.provider.clearSigningKey();
-  return false;
-}
-
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-static bool extractQualifyFinalLogs(uint8_t *cursor, uint8_t *terminal, ProdigyQualifyFinalLogs& request)
-{
-  String encoded = {};
-  return extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
-      encoded.size() == ProdigyQualifyFinalLogs::wireBytes &&
-      BitseryEngine::deserializeSafe(encoded, request) && request.validRequest();
-}
-
-#endif
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -346,39 +317,20 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
 
   switch (MothershipTopic(rawTopic))
   {
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-    case MothershipTopic::qualifyFinalLogs:
-      {
-        ProdigyQualifyFinalLogs request = {};
-        return extractQualifyFinalLogs(cursor, terminal, request);
-      }
-#endif
     case MothershipTopic::statefulStoreProofRecovery:
     case MothershipTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case MothershipTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
-    case MothershipTopic::configureBudgetNotificationProvider:
-      {
-        ConfigureBudgetNotificationProvider request = {};
-        const bool valid = extractBudgetNotificationProviderRequest(cursor, terminal, request);
-        request.provider.clearSigningKey();
-        return valid;
-      }
     case MothershipTopic::listMachinePurchases:
       {
         ListMachinePurchases request = {};
         return extractMachinePurchasesRequest(cursor, terminal, request);
       }
-    case MothershipTopic::listBudgetNotificationDevices:
+    case MothershipTopic::resolveMachinePurchase:
       {
-        ListBudgetNotificationDevices request = {};
-        return extractListBudgetNotificationDevicesRequest(cursor, terminal, request);
-      }
-    case MothershipTopic::configureBudgetNotification:
-      {
-        ConfigureBudgetNotification request = {};
-        return extractBudgetNotificationRequest(cursor, terminal, request);
+        ResolveMachinePurchase request = {};
+        return extractResolveMachinePurchaseRequest(cursor, terminal, request);
       }
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
@@ -517,6 +469,12 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved70:
     case MothershipTopic::reserved71:
     case MothershipTopic::reserved72:
+    // Parked operator push notification directories and providers.
+    case MothershipTopic::reserved78:
+    case MothershipTopic::reserved79:
+    case MothershipTopic::reserved80:
+    // Retired qualification final-log dispatch.
+    case MothershipTopic::reserved82:
       {
         return false;
       }
@@ -1300,13 +1258,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-    case NeuronTopic::qualifyFinalLogs:
-      {
-        ProdigyQualifyFinalLogs request = {};
-        return extractQualifyFinalLogs(cursor, terminal, request);
-      }
-#endif
     case NeuronTopic::nametagSourceBaseline:
       {
         uint128_t containerUUID = 0;

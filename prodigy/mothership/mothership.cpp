@@ -41,9 +41,6 @@
 #include <prodigy/mothership/mothership.upgrade.workload.h>
 #include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/upgrade.qualification.h>
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-#include <prodigy/qualification.final.logs.h>
-#endif
 #include <prodigy/container.contract.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dns.providers.h>
@@ -7826,7 +7823,6 @@ private:
   Vault::SSHKeyPackage clusterBootstrapSshKeyPackage;
   String clusterBootstrapSshPrivateKeyPath;
   String matchedFrameBuffer;
-  bool privateProviderExchange = false;
   uint128_t expectedClusterUUID = 0;
   String localClusterUUIDResolutionFailure;
   // A local cluster can retain the local machine while its active master moves
@@ -8480,7 +8476,6 @@ private:
         ssize_t rc = libssh2_channel_read(sshChannel, reinterpret_cast<char *>(buffer), len);
         if (rc > 0)
         {
-          if (privateProviderExchange) return rc;
           uint8_t sample[16] = {0};
           size_t sampleCount = (size_t(rc) < sizeof(sample) ? size_t(rc) : sizeof(sample));
           if (sampleCount > 0)
@@ -9336,12 +9331,10 @@ public:
     {
       const Message *pending = reinterpret_cast<const Message *>(wBuffer.data());
       const MothershipTopic pendingTopic = MothershipTopic(pending->topic);
-      privateProviderExchange = pendingTopic == MothershipTopic::configureBudgetNotificationProvider;
       if (pendingTopic != MothershipTopic::configure &&
           pendingTopic != MothershipTopic::credentialExpiryNotices &&
           sendCredentialExpirySnapshotRequest(false) == false)
       {
-        if (privateProviderExchange) Vault::secureClearString(wBuffer);
         return false;
       }
     }
@@ -9358,7 +9351,7 @@ public:
       messageSize = message->size;
       messagePadding = message->padding;
       messageHeaderSize = message->headerSize;
-      if (!privateProviderExchange) sampleCount = std::min<size_t>(wBuffer.size(), sizeof(sample));
+      sampleCount = (wBuffer.size() < sizeof(sample) ? size_t(wBuffer.size()) : sizeof(sample));
       if (sampleCount > 0)
       {
         memcpy(sample, wBuffer.data(), sampleCount);
@@ -9401,8 +9394,7 @@ public:
           unsigned(sample[15]));
     }
     bool result = sendTransport(reinterpret_cast<const uint8_t *>(wBuffer.data()), wBuffer.size());
-    if (privateProviderExchange) Vault::secureClearString(wBuffer);
-    else wBuffer.clear();
+    wBuffer.clear();
 
     if (result == false)
     {
@@ -9517,7 +9509,6 @@ public:
           {
             memmove(rBuffer.data(), rBuffer.data() + consumedBytes, remaining);
           }
-          if (privateProviderExchange) OPENSSL_cleanse(rBuffer.data() + remaining, consumedBytes);
           rBuffer.resize(remaining);
           basics_log("mothership control recv-topic mode=%s target=%s topic=%s(%u) expected=%s(%u) size=%u attempt=%u\n",
                      transportModeName(),
@@ -9548,11 +9539,10 @@ public:
       {
         uint64_t remaining = rBuffer.size() - cursorOffset;
         memmove(rBuffer.data(), rBuffer.data() + cursorOffset, remaining);
-        if (privateProviderExchange) OPENSSL_cleanse(rBuffer.data() + remaining, cursorOffset);
         rBuffer.resize(remaining);
       }
 
-      if (!privateProviderExchange && (awaitingMoreBytes || rBuffer.size() < wireHeaderBytes))
+      if (awaitingMoreBytes || rBuffer.size() < wireHeaderBytes)
       {
         uint32_t peekSize = 0;
         uint16_t peekTopic = 0;
@@ -10014,12 +10004,6 @@ public:
 
   void disconnect(void)
   {
-    if (privateProviderExchange)
-    {
-      Vault::secureClearString(matchedFrameBuffer);
-      Vault::secureClearString(rBuffer);
-      privateProviderExchange = false;
-    }
     disconnectLocal();
     disconnectSSH();
   }
@@ -12198,19 +12182,10 @@ private:
       return false;
     }
 
+    String serializedRequest = {};
     Request requestCopy = request;
-    if constexpr (std::is_same_v<Request, ConfigureBudgetNotificationProvider>)
-    {
-      // Serialize once directly into the command buffer, scrubbed by send().
-      Message::constructSerialized(socket.wBuffer, requestCopy, topic);
-      requestCopy.provider.clearSigningKey();
-    }
-    else
-    {
-      String serializedRequest = {};
-      BitseryEngine::serialize(serializedRequest, requestCopy);
-      Message::construct(socket.wBuffer, topic, serializedRequest);
-    }
+    BitseryEngine::serialize(serializedRequest, requestCopy);
+    Message::construct(socket.wBuffer, topic, serializedRequest);
 
     if (socket.send() == false)
     {
@@ -12253,32 +12228,6 @@ private:
         return false;
       }
     }
-    else if constexpr (std::is_same_v<Response, ConfigureBudgetNotification> ||
-                  std::is_same_v<Response, ConfigureBudgetNotificationProvider> ||
-                  std::is_same_v<Response, ListBudgetNotificationDevices>)
-    {
-      constexpr uint32_t maximum = std::is_same_v<Response, ConfigureBudgetNotification> ?
-          256 : std::is_same_v<Response, ConfigureBudgetNotificationProvider> ? 320 : 8 + 544 * prodigyBudgetDestinationLimit;
-      if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
-          responseArgs != responseMessage->terminal() || serializedResponse.size() > maximum)
-      {
-        socket.close();
-        failure.assign("invalid budget notification receipt"_ctv);
-        return false;
-      }
-    }
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-    else if constexpr (std::is_same_v<Response, ProdigyQualifyFinalLogs>)
-    {
-      if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
-          responseArgs != responseMessage->terminal() || serializedResponse.size() != ProdigyQualifyFinalLogs::wireBytes)
-      {
-        socket.close();
-        failure.assign("invalid final log dispatch receipt"_ctv);
-        return false;
-      }
-    }
-#endif
     else Message::extractToStringView(responseArgs, serializedResponse);
     if (BitseryEngine::deserializeSafe(serializedResponse, response) == false)
     {
@@ -22122,133 +22071,28 @@ LOCAL_RUNTIME
     printManagedCluster(desiredCluster);
   }
 
-  static bool parseBudgetNotification(String& json, ConfigureBudgetNotification& request)
-  {
-    if (json.empty() || json.size() > 4096) return false;
-    json.need(simdjson::SIMDJSON_PADDING);
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc) || doc.type() != simdjson::dom::element_type::OBJECT)
-      return false;
-
-    ConfigureBudgetNotification parsed = {};
-    auto& destination = parsed.destination;
-    for (auto field : doc.get_object())
-    {
-      if (field.key == "remove")
-      {
-        if (parsed.remove || field.value.get(parsed.remove) || !parsed.remove) return false;
-        continue;
-      }
-      std::string_view value = {};
-      if (field.value.get(value) || value.empty()) return false;
-      if (field.key == "installationID" && destination.installationID.empty()) destination.installationID.assign(value);
-      else if (field.key == "deviceName" && destination.deviceName.empty()) destination.deviceName.assign(value);
-      else if (field.key == "topic" && destination.topic.empty()) destination.topic.assign(value);
-      else if (field.key == "deviceToken" && destination.deviceToken.empty())
-      {
-        destination.deviceToken.assign(value);
-        for (auto& c : destination.deviceToken)
-          if (c >= 'A' && c <= 'F') c += 'a' - 'A';
-      }
-      else if (field.key == "environment" && destination.environment == BudgetNotificationEnvironment::none)
-      {
-        if (value == "production") destination.environment = BudgetNotificationEnvironment::production;
-        else if (value == "sandbox") destination.environment = BudgetNotificationEnvironment::sandbox;
-        else return false;
-      }
-      else return false;
-    }
-    if (!prodigyValidBudgetNotificationRequest(parsed)) return false;
-    request = std::move(parsed);
-    return true;
-  }
-
-  void configureBudgetNotification(const char *target, const ConfigureBudgetNotification& request)
-  {
-    String failure = {};
-    ConfigureBudgetNotification response = {};
-    MothershipProdigyCluster cluster = {};
-    if (!prodigyValidBudgetNotificationRequest(request) ||
-        !loadRemoteClusterMutationTarget("configureBudgetNotification", target, cluster, failure) ||
-        !socket.configureCluster(cluster, &failure) ||
-        !requestTopicRoundTrip(MothershipTopic::configureBudgetNotification, request, response, failure) ||
-        !prodigyValidBudgetNotificationResponse(request, response) || !response.success)
-    {
-      basics_log("configureBudgetNotification success=0\n");
-      exit(EXIT_FAILURE);
-    }
-    basics_log("configureBudgetNotification success=1 remove=%d\n", int(request.remove));
-  }
-
-  void runConfigureBudgetNotification(int argc, char *argv[])
-  {
-    String json = {};
-    ConfigureBudgetNotification request = {};
-    if (argc != 2 || std::strcmp(argv[1], "-") != 0 || ::isatty(STDIN_FILENO) ||
-        !resolveJSONArgument("configureBudgetNotification", "-", json) || !parseBudgetNotification(json, request))
-    {
-      basics_log("configureBudgetNotification requires a cluster and - with private JSON on stdin\n");
-      exit(EXIT_FAILURE);
-    }
-    configureBudgetNotification(argv[0], request);
-  }
-
-  void runUnregisterBudgetNotificationDevice(int argc, char *argv[])
-  {
-    if (argc != 2)
-    {
-      basics_log("unregisterBudgetNotificationDevice requires a cluster and installationID\n");
-      exit(EXIT_FAILURE);
-    }
-    ConfigureBudgetNotification request = {};
-    request.remove = true;
-    request.destination.installationID.assign(argv[1]);
-    configureBudgetNotification(argv[0], request);
-  }
-
-  static bool formatBudgetNotificationDirectory(const ListBudgetNotificationDevices& response, std::string& output)
-  {
-    if (!prodigyValidBudgetNotificationDirectory(response)) return false;
-    output = "Installation ID\tRegistered (UTC)\tEnvironment\tTopic\tDevice name\n";
-    for (const auto& device : response.devices)
-    {
-      const auto seconds = device.registeredAtUnixMs / 1000;
-      const time_t raw = time_t(seconds);
-      std::tm utc = {};
-      char date[32] = {};
-      if (uint64_t(raw) != seconds || !::gmtime_r(&raw, &utc) ||
-          std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &utc) != 19) return false;
-      std::snprintf(date + 19, sizeof(date) - 19, ".%03u", unsigned(device.registeredAtUnixMs % 1000));
-      output.append(reinterpret_cast<const char *>(device.installationID.data()), device.installationID.size());
-      output += '\t';
-      output += date;
-      output += device.environment == BudgetNotificationEnvironment::production ? "\tproduction\t" : "\tsandbox\t";
-      output.append(reinterpret_cast<const char *>(device.topic.data()), device.topic.size());
-      output += '\t';
-      output.append(reinterpret_cast<const char *>(device.deviceName.data()), device.deviceName.size());
-      output += '\n';
-    }
-    if (response.devices.empty()) output += "No registered devices.\n";
-    else output += "To remove a device, run mothership unregisterBudgetNotificationDevice <cluster> <installationID>\n";
-    return true;
-  }
-
-  static uint32_t machinePurchasesVersion(int argc, const char *const argv[])
-  {
-    if (argc == 1) return 1;
-    return argc == 2 && std::strcmp(argv[1], "--last-observed") == 0 ? 2 : 0;
-  }
-
-  static bool formatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster,
-                                     std::string& output, uint32_t requestedVersion)
+  static bool formatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster, std::string& output)
   {
     output.clear();
-    if (report.version != requestedVersion || !prodigyMachinePurchaseReportValid(report, cluster)) return false;
+    if (!prodigyMachinePurchaseReportValid(report, cluster)) return false;
     String id = {};
     id.assignItoh(cluster);
     output = std::string("listMachinePurchases cluster=") + id.c_str() +
         " generation=" + std::to_string(report.generation) + " rows=" + std::to_string(report.rows.size()) + "\n";
+    const auto list = [&](const char *name, const Vector<String>& values) {
+      if (values.empty()) return;
+      output += std::string(" ") + name + "=";
+      for (uint32_t index = 0; index < values.size(); ++index)
+      {
+        if (index) output += ",";
+        output.append(reinterpret_cast<const char *>(values[index].data()), values[index].size());
+      }
+    };
+    const auto text = [&](const char *name, const String& value) {
+      if (value.empty()) return;
+      output += std::string(" ") + name + "=";
+      output.append(reinterpret_cast<const char *>(value.data()), value.size());
+    };
     for (const auto& row : report.rows)
     {
       output += "operation=" + std::to_string(row.operationID);
@@ -22256,15 +22100,46 @@ LOCAL_RUNTIME
       if (row.count) output += " count=" + std::to_string(row.count);
       switch (row.reason)
       {
-        case ListMachinePurchases::heldFailure: output += " status=held-recorded-failure\n"; break;
-        case ListMachinePurchases::unresolvedIntent: output += " status=pending-outcome-unknown\n"; break;
-        case ListMachinePurchases::legacyReservation: output += " status=legacy-outcome-unknown\n"; break;
-        case ListMachinePurchases::missingIntent: output += " status=intent-missing\n"; break;
-        case ListMachinePurchases::requestObserved: output += " status=held last-observed=request-seen\n"; break;
-        case ListMachinePurchases::requestEnding: output += " status=held last-observed=request-ending\n"; break;
-        case ListMachinePurchases::requestTerminal: output += " status=held last-observed=request-terminal retry=blocked\n"; break;
-        case ListMachinePurchases::requestUnavailable: output += " status=held last-observed=unavailable\n"; break;
+        case ListMachinePurchases::pending: output += " status=pending"; break;
+        case ListMachinePurchases::notPurchased: output += " status=held-no-recorded-request resolve=release|adopt|retry"; break;
+        case ListMachinePurchases::unresolvedPurchase: output += " status=held-outcome-unknown resolve=release|adopt|retry"; break;
+        case ListMachinePurchases::partiallyConfirmed: output += " status=held-partially-confirmed resolve=adopt"; break;
+        case ListMachinePurchases::legacyReservation: output += " status=legacy-outcome-unknown resolve=release"; break;
+        case ListMachinePurchases::missingIntent: output += " status=intent-missing resolve=release"; break;
       }
+      text("schema", row.schema);
+      text("region", row.region);
+      text("provider", row.provider);
+      list("launchTokens", row.launchTokens);
+      list("cloudIDs", row.cloudIDs);
+      output += "\n";
+    }
+    return true;
+  }
+
+  // Read-only purchase commands also serve test clusters, whose virtual
+  // provider holds the same journal.
+  bool loadRemoteClusterReadTarget(const char *operationName, const char *identityArg, MothershipProdigyCluster& controlCluster,
+                                   String& failure)
+  {
+    failure.clear();
+    controlCluster = {};
+    String operation = {};
+    operation.assign(operationName);
+    if (!identityArg || !identityArg[0])
+    {
+      failure.snprintf<"{}.identity required"_ctv>(operation);
+      return false;
+    }
+    String identity = {};
+    identity.assign(identityArg);
+    MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+    if (!clusterRegistry.getClusterByIdentity(identity, controlCluster, &failure)) return false;
+    if (controlCluster.deploymentMode != MothershipClusterDeploymentMode::remote &&
+        controlCluster.deploymentMode != MothershipClusterDeploymentMode::test)
+    {
+      failure.snprintf<"{} only supports remote and test clusters"_ctv>(operation);
+      return false;
     }
     return true;
   }
@@ -22275,8 +22150,7 @@ LOCAL_RUNTIME
     ListMachinePurchases request = {}, response = {};
     MothershipProdigyCluster cluster = {};
     std::string output;
-    request.version = machinePurchasesVersion(argc, argv);
-    if (request.version && loadRemoteClusterMutationTarget("listMachinePurchases", argv[0], cluster, failure) &&
+    if (argc == 1 && loadRemoteClusterReadTarget("listMachinePurchases", argv[0], cluster, failure) &&
         cluster.clusterUUID && socket.configureCluster(cluster, &failure))
     {
       request.clusterUUID = cluster.clusterUUID;
@@ -22288,115 +22162,74 @@ LOCAL_RUNTIME
           std::fprintf(stderr, "listMachinePurchases unavailable reason=unsupported-size\n");
           exit(EXIT_FAILURE);
         }
-        if (formatMachinePurchases(response, cluster.clusterUUID, output, request.version))
+        if (formatMachinePurchases(response, cluster.clusterUUID, output))
         {
           if (std::fwrite(output.data(), 1, output.size(), stdout) != output.size()) exit(EXIT_FAILURE);
           return;
         }
       }
     }
-    std::fprintf(stderr, "listMachinePurchases unavailable\n");
+    if (!failure.empty()) std::fprintf(stderr, "listMachinePurchases unavailable failure=%s\n", failure.c_str());
+    else std::fprintf(stderr, "listMachinePurchases unavailable\n");
     exit(EXIT_FAILURE);
   }
 
-  void runListBudgetNotificationDevices(int argc, char *argv[])
+  static bool parseMachinePurchaseResolution(int argc, const char *const argv[], ResolveMachinePurchase& request)
+  {
+    request = {};
+    if (argc < 3 || !argv[1] || !argv[2]) return false;
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long operationID = std::strtoull(argv[1], &end, 10);
+    if (errno || !end || *end || argv[1][0] < '1' || argv[1][0] > '9') return false;
+    request.operationID = operationID;
+    if (std::strcmp(argv[2], "release") == 0) request.action = ResolveMachinePurchase::release;
+    else if (std::strcmp(argv[2], "adopt") == 0) request.action = ResolveMachinePurchase::adopt;
+    else if (std::strcmp(argv[2], "retry") == 0) request.action = ResolveMachinePurchase::retry;
+    else return false;
+    for (int index = 3; index < argc; ++index)
+    {
+      const size_t length = argv[index] ? std::strlen(argv[index]) : 0;
+      if (!length || length > ListMachinePurchases::textLimit || request.cloudIDs.size() >= ListMachinePurchases::identityLimit)
+        return false;
+      String cloudID = {};
+      cloudID.assign(argv[index]);
+      request.cloudIDs.push_back(std::move(cloudID));
+    }
+    request.clusterUUID = 1; // Replaced by the selected cluster; validates the shape now.
+    const bool valid = prodigyResolveMachinePurchaseRequestValid(request);
+    request.clusterUUID = 0;
+    return valid;
+  }
+
+  void runResolveMachinePurchase(int argc, char *argv[])
   {
     String failure = {};
-    ListBudgetNotificationDevices request = {}, response = {};
+    ResolveMachinePurchase request = {}, response = {};
     MothershipProdigyCluster cluster = {};
-    std::string output;
-    if (argc != 1 || !loadRemoteClusterMutationTarget("listBudgetNotificationDevices", argv[0], cluster, failure) ||
-        !socket.configureCluster(cluster, &failure) ||
-        !requestTopicRoundTrip(MothershipTopic::listBudgetNotificationDevices, request, response, failure) ||
-        !formatBudgetNotificationDirectory(response, output))
+    if (!parseMachinePurchaseResolution(argc, argv, request))
     {
-      basics_log("listBudgetNotificationDevices success=0\n");
+      basics_log("ex: resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
       exit(EXIT_FAILURE);
     }
-    if (std::fwrite(output.data(), 1, output.size(), stdout) != output.size()) exit(EXIT_FAILURE);
-  }
-
-  // Keep the PEM out of JSON parser storage. Read one bounded metadata line,
-  // followed by the raw signing material only for an installation or update.
-  static bool readBudgetNotificationProvider(ConfigureBudgetNotificationProvider& request)
-  {
-    constexpr size_t metadataLimit = 1024;
-    struct PrivateInput {
-      uint8_t bytes[metadataLimit + 1 + prodigyBudgetProviderSigningKeyLimit + 1];
-      ~PrivateInput() { OPENSSL_cleanse(bytes, sizeof(bytes)); }
-    } input;
-    size_t used = 0;
-    while (used < sizeof(input.bytes))
+    if (loadRemoteClusterMutationTarget("resolveMachinePurchase", argv[0], cluster, failure) &&
+        cluster.clusterUUID && socket.configureCluster(cluster, &failure))
     {
-      const ssize_t count = ::read(STDIN_FILENO, input.bytes + used, sizeof(input.bytes) - used);
-      if (count < 0 && errno == EINTR) continue;
-      if (count < 0) return false;
-      if (count == 0) break;
-      used += size_t(count);
-    }
-    if (!used || used == sizeof(input.bytes)) return false;
-    const auto *newline = std::find(input.bytes, input.bytes + used, '\n');
-    const size_t metadataBytes = size_t(newline - input.bytes);
-    if (!metadataBytes || metadataBytes > metadataLimit) return false;
-    const size_t offset = metadataBytes + size_t(metadataBytes < used);
-    if (used - offset > prodigyBudgetProviderSigningKeyLimit) return false;
-
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    // Give the parser an owned copy of the metadata line only.
-    if (parser.parse(input.bytes, metadataBytes, true).get(doc) || doc.type() != simdjson::dom::element_type::OBJECT)
-      return false;
-    auto& provider = request.provider;
-    for (auto field : doc.get_object())
-    {
-      if (field.key == "remove")
+      request.clusterUUID = cluster.clusterUUID;
+      if (requestTopicRoundTrip(MothershipTopic::resolveMachinePurchase, request, response, failure) &&
+          prodigyResolveMachinePurchaseResponseValid(request, response))
       {
-        if (request.remove || field.value.get(request.remove) || !request.remove) return false;
-        continue;
+        if (response.success)
+        {
+          basics_log("resolveMachinePurchase success=1 operation=%llu\n", (unsigned long long)request.operationID);
+          return;
+        }
+        failure = response.failure;
       }
-      std::string_view value = {};
-      if (field.value.get(value) || value.empty()) return false;
-      if (field.key == "topic" && provider.topic.empty()) provider.topic.assign(value);
-      else if (field.key == "environment" && provider.environment == BudgetNotificationEnvironment::none)
-      {
-        if (value == "production") provider.environment = BudgetNotificationEnvironment::production;
-        else if (value == "sandbox") provider.environment = BudgetNotificationEnvironment::sandbox;
-        else return false;
-      }
-      else if (field.key == "teamID" && provider.teamID.empty()) provider.teamID.assign(value);
-      else if (field.key == "keyID" && provider.keyID.empty()) provider.keyID.assign(value);
-      else return false;
+      else if (failure.empty()) failure.assign("invalid resolveMachinePurchase response"_ctv);
     }
-    if (request.remove) return offset == used && prodigyValidBudgetNotificationProviderRequest(request);
-    if (offset == used || !prodigyValidBudgetNotificationProviderMetadata(provider)) return false;
-    provider.signingKeyPKCS8.assign(input.bytes + offset, used - offset);
-    return prodigyValidBudgetNotificationProviderRequest(request);
-  }
-
-  bool configureBudgetNotificationProvider(const char *target)
-  {
-    String failure = {};
-    MothershipProdigyCluster cluster = {};
-    ConfigureBudgetNotificationProvider request = {}, response = {};
-    const bool accepted = readBudgetNotificationProvider(request) &&
-        loadRemoteClusterMutationTarget("configureBudgetNotificationProvider", target, cluster, failure) &&
-        socket.configureCluster(cluster, &failure) &&
-        requestTopicRoundTrip(MothershipTopic::configureBudgetNotificationProvider, request, response, failure) &&
-        prodigyValidBudgetNotificationProviderResponse(request, response) && response.success;
-    request.provider.clearSigningKey();
-    response.provider.clearSigningKey();
-    return accepted;
-  }
-
-  void runConfigureBudgetNotificationProvider(int argc, char *argv[])
-  {
-    if (argc != 2 || std::strcmp(argv[1], "-") != 0 || ::isatty(STDIN_FILENO) ||
-        !configureBudgetNotificationProvider(argv[0]))
-    {
-      basics_log("configureBudgetNotificationProvider success=0\n");
-      exit(EXIT_FAILURE);
-    }
-    basics_log("configureBudgetNotificationProvider success=1\n");
+    basics_log("resolveMachinePurchase success=0 failure=%s\n", failure.c_str());
+    exit(EXIT_FAILURE);
   }
 
   void runDeltaMachineBudget(int argc, char *argv[])
@@ -26042,90 +25875,6 @@ LOCAL_RUNTIME
                prodigyTaskExecutionReportOutcome(record).c_str());
   }
 
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-  static bool parseFinalLogSurvivors(int argc, char *argv[], ProdigyQualifyFinalLogs& request)
-  {
-    auto decimal = [](std::string_view text, auto& field) {
-      using Field = std::remove_reference_t<decltype(field)>;
-      uint128_t value;
-      if (text.empty() || text.front() == '0' || !prodigyParseDecimal128(text, value) ||
-          value > std::numeric_limits<Field>::max()) return false;
-      field = static_cast<Field>(value);
-      return true;
-    };
-    if (argc == 6 && std::string_view(argv[5]) == "pulse")
-      request.version = ProdigyQualifyFinalLogs::pulseVersion;
-    else if (argc != 5) return false;
-    if (!argv[0][0] || std::string_view(argv[0]) == "local" || !decimal(argv[1], request.deploymentID) ||
-        ApplicationConfig::extractApplicationID(request.deploymentID) !=
-            (request.pulse() ? MeshRegistry::Pulse::applicationID : MeshRegistry::Truth::applicationID)) return false;
-    for (size_t i = 0; i < std::size(request.members); ++i)
-    {
-      auto& member = request.members[i];
-      std::string_view remaining(argv[i + 2]);
-      auto next = [&](auto& field) {
-        auto separator = remaining.find(':');
-        if (separator == std::string_view::npos || !decimal(remaining.substr(0, separator), field)) return false;
-        remaining.remove_prefix(separator + 1);
-        return true;
-      };
-      if (!next(member.uuid) || !next(member.machineUUID) || !next(member.pid) || !decimal(remaining, member.birth))
-        return false;
-    }
-    return true;
-  }
-
-  bool dispatchFinalLogQualification(int argc, char *argv[])
-  {
-    ProdigyQualifyFinalLogs request = {}, response = {};
-    if (!parseFinalLogSurvivors(argc, argv, request)) return false;
-    MothershipProdigyCluster cluster = {};
-    String failure;
-    if (!loadClusterForScopedMutation("qualifyFinalLogs", String(argv[0]), cluster, failure) ||
-        cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.name.empty() ||
-        cluster.name == "local"_ctv) return false;
-    request.clusterUUID = cluster.clusterUUID;
-    if (!request.validRequest()) return false;
-
-    DeploymentIdentityReport report = {};
-    if (!readDeploymentIdentity(cluster, request.deploymentID, report, failure, true, false, false, true) ||
-        report.applicationID != ApplicationConfig::extractApplicationID(request.deploymentID) || !report.isStateful ||
-        (request.pulse() && !report.statefulCohortReady) ||
-        report.nShardGroups != 1 || report.nTarget != 3 || report.nDeployed != 3 || report.nHealthy != 3 ||
-        report.statefulRuntimeCohort.size() != std::size(request.members)) return false;
-    for (const auto& wanted : request.members)
-    {
-      if (std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
-                        [&](const auto& m) { return m.uuid == wanted.machineUUID; }) != 1 ||
-          std::none_of(report.statefulRuntimeCohort.begin(), report.statefulRuntimeCohort.end(), [&](const auto& m) {
-            return m.clusterUUID == request.clusterUUID && m.containerUUID == wanted.uuid &&
-                m.machineUUID == wanted.machineUUID && m.shardGroup == 0 &&
-                (request.pulse() ? m.allMasters && m.clientServing && m.replicaUUID == wanted.uuid &&
-                                       m.storeKind == DeploymentIdentityStoreKind::graph
-                                 : !m.allMasters && m.storeKind == DeploymentIdentityStoreKind::truth);
-          })) return false;
-    }
-
-    // The live identity pull closes its socket. Bind the mutation to the same
-    // admitted test cluster. Only the Neurons can check PID and birth at stop.
-    return socket.configureCluster(cluster, &failure) &&
-        requestTopicRoundTrip(MothershipTopic::qualifyFinalLogs, request, response, failure) &&
-        response.matchesDispatch(request);
-  }
-
-  void runQualifyFinalLogs(int argc, char *argv[])
-  {
-    if (!dispatchFinalLogQualification(argc, argv))
-    {
-      std::fputs("qualifyFinalLogs dispatch unconfirmed\n", stderr);
-      exit(EXIT_FAILURE);
-    }
-    const char *result = argc == 6 ? "QUALIFY_FINAL_LOGS dispatched=1 members=3 mode=pulse\n"
-                                   : "QUALIFY_FINAL_LOGS dispatched=1 members=3\n";
-    if (std::fputs(result, stdout) == EOF || std::fflush(stdout)) exit(EXIT_FAILURE);
-  }
-
-#endif
   void runContainerLogs(int argc, char *argv[])
   {
     if (argc < 2)
@@ -29420,6 +29169,23 @@ LOCAL_RUNTIME
       }
     }
 
+    // A plan check refuses unsupported inputs and shapes before judging
+    // whether the plan funds its Brains.
+    if (checkProviderPlan)
+    {
+      if (hasProviderCredentialOverride || hasDNSProviderCredentialOverride ||
+          request.test.specified || hasTestInitialBundleInput)
+      {
+        basics_log("checkClusterProviderPlan success=0 failure=inline credentials and test inputs are not supported\n");
+        exit(EXIT_FAILURE);
+      }
+      if (request.deploymentMode != MothershipClusterDeploymentMode::remote ||
+          request.provider != MothershipClusterProvider::vultr || request.machineSchemas.empty())
+      {
+        basics_log("checkClusterProviderPlan success=0 failure=requires remote Vultr and nonempty machineSchemas\n");
+        exit(EXIT_FAILURE);
+      }
+    }
     String failure;
     if (!mothershipPrepareNewCloudBrainSchema(request, hasBrainCount, brainMachineSchema, failure))
     {
@@ -29443,18 +29209,6 @@ LOCAL_RUNTIME
     }
     if (checkProviderPlan)
     {
-      if (hasProviderCredentialOverride || hasDNSProviderCredentialOverride ||
-          request.test.specified || hasTestInitialBundleInput)
-      {
-        basics_log("checkClusterProviderPlan success=0 failure=inline credentials and test inputs are not supported\n");
-        exit(EXIT_FAILURE);
-      }
-      if (request.deploymentMode != MothershipClusterDeploymentMode::remote ||
-          request.provider != MothershipClusterProvider::vultr || request.machineSchemas.empty())
-      {
-        basics_log("checkClusterProviderPlan success=0 failure=requires remote Vultr and nonempty machineSchemas\n");
-        exit(EXIT_FAILURE);
-      }
       MothershipProviderCredential credential = {};
       if (validateClusterProviderCredentialReference(request, failure, &credential) == false ||
           inferClusterMachineSchemaCpuCapabilities(request, &credential, failure) == false)
@@ -33196,15 +32950,15 @@ LOCAL_RUNTIME
 
 public:
 
-  static uint32_t unitTestMachinePurchasesVersion(int argc, const char *const argv[])
+  static bool unitTestFormatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster,
+                                             std::string& output)
   {
-    return machinePurchasesVersion(argc, argv);
+    return formatMachinePurchases(report, cluster, output);
   }
 
-  static bool unitTestFormatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster,
-                                             std::string& output, uint32_t requestedVersion = 1)
+  static bool unitTestParseMachinePurchaseResolution(int argc, const char *const argv[], ResolveMachinePurchase& request)
   {
-    return formatMachinePurchases(report, cluster, output, requestedVersion);
+    return parseMachinePurchaseResolution(argc, argv, request);
   }
 
   // Stand in for Brain's reserveApplicationID and reserveDeploymentVersionID
@@ -33455,8 +33209,6 @@ public:
         {"checkClusterProviderPlan",        &Mothership::runCheckClusterProviderPlan       },
         {"clusterReport",                   &Mothership::runClusterReport                  },
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
-        {"configureBudgetNotification",     &Mothership::runConfigureBudgetNotification    },
-        {"configureBudgetNotificationProvider", &Mothership::runConfigureBudgetNotificationProvider},
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
         {"containerLogs",                   &Mothership::runContainerLogs                  },
@@ -33482,7 +33234,6 @@ public:
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
         {"listBGPOriginPrefixes",           &Mothership::runListBGPOriginPrefixes          },
-        {"listBudgetNotificationDevices",   &Mothership::runListBudgetNotificationDevices  },
         {"listMachinePurchases",            &Mothership::runListMachinePurchases           },
         {"migrateTidesDB9To10",             &Mothership::runMigrateTidesDB9To10             },
         {"mintClientTlsIdentity",           &Mothership::runMintClientTlsIdentity          },
@@ -33501,9 +33252,6 @@ public:
         {"pullProviderCredentials",         &Mothership::runPullProviderCredentials        },
         {"pullRoutableResourceLeases",      &Mothership::runPullRoutableResourceLeases     },
         {"pullRoutableSubnets",             &Mothership::runPullRoutableSubnets            },
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-        {"qualifyFinalLogs",                &Mothership::runQualifyFinalLogs               },
-#endif
         {"queryDelegatedPublicIPv6Origin",  &Mothership::runQueryDelegatedPublicIPv6Origin },
         {"queryPublicIPv6FleetPool",        &Mothership::runQueryPublicIPv6FleetPool       },
         {"recommendClusterForApplications", &Mothership::runRecommendClusterForApplications},
@@ -33531,6 +33279,7 @@ public:
         {"reserveApplicationID",            &Mothership::runReserveApplicationID           },
         {"reserveServiceID",                &Mothership::runReserveServiceID               },
         {"resizeKvmMachine",               &Mothership::runResizeKvmMachine               },
+        {"resolveMachinePurchase",          &Mothership::runResolveMachinePurchase         },
         {"restoreTestClusterLegacyControllerSource", &Mothership::runRestoreTestClusterLegacyControllerSource},
         {"resumeBrainStateCaptureLocal",    &Mothership::runResumeBrainStateCaptureLocal   },
         {"resumeClusterCreation",           &Mothership::runResumeClusterCreation          },
@@ -33545,7 +33294,6 @@ public:
         {"surveyProviderMachineOffers",     &Mothership::runSurveyProviderMachineOffers    },
         {"taskReport",                      &Mothership::runTaskReport                     },
         {"transportCredentialLifecycle",    &Mothership::runTransportCredentialLifecycle   },
-        {"unregisterBudgetNotificationDevice", &Mothership::runUnregisterBudgetNotificationDevice},
         {"unregisterRoutableSubnet",        &Mothership::runUnregisterRoutableSubnet       },
         {"updateACMEAccount",               &Mothership::runUpdateACMEAccount              },
         {"updateAdoptedMachineRacks",       &Mothership::runUpdateAdoptedMachineRacks      },
@@ -33615,7 +33363,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, configureBudgetNotification, configureBudgetNotificationProvider, listBudgetNotificationDevices, listMachinePurchases, unregisterBudgetNotificationDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33740,17 +33488,15 @@ int main(int argc, char *argv[])
     message.append("\tverifies the exact three active local-VM owners and their sealed immutable executor state without lifecycle mutation\n");
     message.append("upsertMachineSchemas [name|clusterUUID] [json object|array]\n");
     message.append("\tremote clusters only; creates or partially overwrites machine schema budget rows keyed by schema, then reconciles created capacity to match\n");
-    message.append("configureBudgetNotification [name|clusterUUID] -\n");
-    message.append("\tpipe private JSON with installationID, deviceName, environment (production or sandbox), topic and hex deviceToken to register or update\n");
-    message.append("\tto remove a destination, pipe only installationID and remove=true. No machine budget is changed.\n");
-    message.append("configureBudgetNotificationProvider [name|clusterUUID] -\n");
-    message.append("\tpipe one JSON line with topic, environment (production or sandbox), teamID and keyID, then unencrypted PKCS#8 PEM\n");
-    message.append("\tto remove approval, pipe only a JSON line with topic, environment and remove=true\n");
-    message.append("listMachinePurchases [name|clusterUUID] [--last-observed]\n");
-    message.append("listBudgetNotificationDevices [name|clusterUUID]\n");
-    message.append("unregisterBudgetNotificationDevice [name|clusterUUID] [installationID]\n");
+    message.append("listMachinePurchases [name|clusterUUID]\n");
+    message.append("\tremote and test clusters; read-only list of machine reservations with schema, region, recorded launch tokens and confirmed provider IDs\n");
+    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
+    message.append("\tremote clusters only; settles one held purchase after you check the provider console. release forgets the reservation\n");
+    message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
+    message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
+    message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
-    message.append("\tremote clusters only; requires an existing schema row, adds a signed delta to its budget, clamps the final budget to zero, and reconciles\n");
+    message.append("\tremote clusters only; requires an existing schema row, adds a signed delta to its budget, rejects a reduction below zero, and reconciles\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
     message.append("removeCluster [name|clusterUUID]\n");
@@ -33764,10 +33510,6 @@ int main(int argc, char *argv[])
     message.append("clusterReport [target: local|clusterName|clusterUUID]\n");
     message.append("\tfetches the current cluster-wide machine and application status report from the master brain\n");
     message.append("\tfor stored cluster targets, it also refreshes the cached authoritative topology and refresh metadata in the local cluster registry\n");
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-    message.append("qualifyFinalLogs [test cluster] [Truth deploymentID] [uuid:machineUUID:pid:birth] x3 (positive decimal, dispatch only)\n");
-    message.append("qualifyFinalLogs [test cluster] [Pulse deploymentID] [uuid:machineUUID:pid:birth] x3 pulse (positive decimal, dispatch only)\n");
-#endif
     message.append("containerLogs [target: local|clusterName|clusterUUID] [application name] [maximum bytes]\n");
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");
     message.append("credentialExpiryNotifications [target: clusterName|clusterUUID]\n");

@@ -16360,13 +16360,6 @@ public:
         waitingOnContainers.empty() && !waitingOnCompactions && !canaryStack;
   }
 
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-  bool finalLogsResizeSettled() const
-  {
-    return verticalResizeUnobservedMembers.empty() && !statefulDeferredScaleIntentPending();
-  }
-
-#endif
   bool unlaunchedPlannerReservationsQuiescent(void) const
   {
     return schedulingExecutionQuiescent() && toSchedule.empty() &&
@@ -17499,9 +17492,7 @@ public:
     auto& current = machineCapacityDemands[index];
     if (current == nextDemand) return false;
     current = std::move(nextDemand);
-    const uint64_t deploymentID = current.deploymentID;
     thisBrain->pushSpinApplicationProgressToMothership(this, current.message());
-    thisBrain->machineCapacityDemandChanged(deploymentID, lifetime, epoch);
     return true;
   }
 

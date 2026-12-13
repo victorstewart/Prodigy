@@ -211,112 +211,6 @@ static void testDeploymentVersionReservationSingleBrain(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
-// Exercise the same authority transition and peer ACK path as reservations.
-// Neither local persistence nor a majority may confirm a device change.
-static void testBudgetDeviceReplication(TestSuite& suite, StreamingTestBrain& brain, Mothership& mothership,
-                                        BrainView (&peers)[2])
-{
-  auto send = [&](MothershipTopic topic, auto& request) {
-    String bytes, frame;
-    BitseryEngine::serialize(bytes, request);
-    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, topic, bytes));
-  };
-  const String original = deploymentVersionDigest('a'), rotated = deploymentVersionDigest('b');
-  auto receive = [&](MothershipTopic topic, auto& result) {
-    auto& buffer = mothership.wBuffer;
-    const auto absent = [&](const String& token) {
-      return std::search(buffer.begin(), buffer.end(), token.begin(), token.end()) == buffer.end();
-    };
-    bool valid = false;
-    forEachMessageInBuffer(buffer, [&](Message *message) {
-      if (message->size != buffer.size() || MothershipTopic(message->topic) != topic) return;
-      String bytes;
-      uint8_t *args = message->args;
-      Message::extractToStringView(args, bytes);
-      valid = args == message->terminal() && absent(original) && absent(rotated) &&
-              BitseryEngine::deserializeSafe(bytes, result);
-    });
-    buffer.clear();
-    return valid;
-  };
-  auto change = [&](ConfigureBudgetNotification& request, bool loseAuthority = false) {
-    const auto before = brain.masterAuthorityRuntimeState.generation;
-    brain.holdRuntimePersistence = true;
-    send(MothershipTopic::configureBudgetNotification, request);
-    const auto generation = brain.masterAuthorityRuntimeState.generation;
-    if (!suite.require(generation > before && brain.pendingRuntimePersistence.size() == 1 &&
-                       mothership.wBuffer.empty(), "budget_device_waits_for_local_save")) return false;
-    brain.finishRuntimePersistence(true);
-    String bytes, digest;
-    if (!suite.require(brain.durableMasterAuthorityRuntimeStateGeneration == generation &&
-                       brain.serializeCurrentMasterAuthorityTransition(bytes, digest) && mothership.wBuffer.empty(),
-                       "budget_device_local_save_alone_cannot_confirm")) return false;
-    for (auto& peer : peers)
-      brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
-    auto ack = [&](BrainView& peer) {
-      ProdigyMasterAuthorityStateTransitionAck receipt = {};
-      receipt.generation = generation;
-      receipt.peerUUID = peer.uuid;
-      receipt.peerBootNs = peer.boottimens;
-      receipt.transitionDigest.assign(digest);
-      brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
-    };
-    ack(peers[0]);
-    suite.expect(mothership.wBuffer.empty() && brain.pendingBudgetNotificationReplies.size() == 1,
-                 "budget_device_majority_cannot_confirm");
-    // A directory read cannot reveal an unconfirmed add, rotation or removal.
-    ListBudgetNotificationDevices query = {}, directory = {};
-    send(MothershipTopic::listBudgetNotificationDevices, query);
-    suite.expect(receive(MothershipTopic::listBudgetNotificationDevices, directory) && !directory.success &&
-                 directory.devices.empty() && brain.pendingBudgetNotificationReplies.size() == 1,
-                 "budget_device_pending_directory_refused_without_consuming_reply");
-    if (loseAuthority) ++brain.masterAuthorityEpoch;
-    ack(peers[1]);
-    if (loseAuthority)
-      return suite.require(mothership.wBuffer.empty() && brain.pendingBudgetNotificationReplies.empty(),
-                           "budget_device_stale_epoch_cannot_confirm");
-    ConfigureBudgetNotification response = {};
-    return suite.require(brain.pendingBudgetNotificationReplies.empty() &&
-                         receive(MothershipTopic::configureBudgetNotification, response) && response.success &&
-                         prodigyValidBudgetNotificationResponse(request, response),
-                         "budget_device_final_receipt_confirms_only_requested_action_and_id");
-  };
-
-  ConfigureBudgetNotification request = {};
-  auto& device = request.destination;
-  device.installationID.assign("install-36"_ctv);
-  device.deviceName.assign("Test tablet"_ctv);
-  device.environment = BudgetNotificationEnvironment::sandbox;
-  device.topic.assign("test.invalid"_ctv);
-  device.deviceToken.assign(original);
-  const auto& rows = brain.masterAuthorityRuntimeState.budgetNotificationDestinations;
-  if (!change(request) || !suite.require(rows.size() == 1 && rows.front().deviceToken.equal(original) &&
-      rows.front().registeredAtUnixMs, "budget_device_first_registration_dated")) return;
-  const auto registered = rows.front().registeredAtUnixMs;
-  device.deviceToken.assign(rotated);
-  if (!change(request)) return;
-  suite.expect(rows.size() == 1 && rows.front().deviceToken.equal(rotated) &&
-               rows.front().registeredAtUnixMs == registered, "budget_device_rotation_preserves_date");
-
-  auto list = [&](bool removed) {
-    ListBudgetNotificationDevices query = {}, result = {};
-    send(MothershipTopic::listBudgetNotificationDevices, query);
-    return receive(MothershipTopic::listBudgetNotificationDevices, result) &&
-           prodigyValidBudgetNotificationDirectory(result) &&
-           (removed ? result.devices.empty() :
-            result.devices.size() == 1 && result.devices.front().installationID.equal(device.installationID) &&
-            result.devices.front().deviceName.equal(device.deviceName) &&
-            result.devices.front().registeredAtUnixMs == registered);
-  };
-  suite.expect(list(false), "budget_device_directory_has_name_and_date_without_tokens");
-  ConfigureBudgetNotification revoke = {};
-  revoke.remove = true;
-  revoke.destination.installationID.assign(device.installationID);
-  if (!change(revoke)) return;
-  suite.expect(rows.empty() && list(true), "budget_device_revoked_by_stable_id_and_absent_from_directory");
-  (void)change(request, true);
-}
-
 // A held launch is replicated only to Brains that decode its v38 slot, and
 // its progress notice waits for every peer's receipt of that generation, so
 // a promoted peer recovers exactly the hold the notice promised.
@@ -584,7 +478,6 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
 
   brain.deployments.clear();
   delete inFlight;
-  if (fixtureReady) testBudgetDeviceReplication(suite, brain, mothership, peers);
   if (fixtureReady) testLateLaunchHealthGraceReplication(suite, brain, peers);
   if (fixtureReady) testManagementEndpointReplication(suite, brain, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);

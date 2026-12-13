@@ -145,14 +145,17 @@ enum class MothershipTopic : uint16_t {
   // Mothership management endpoint pinned at createCluster. Appended so an
   // older Brain rejects the request instead of decoding it.
   configureManagementEndpoint,
-  // Registration and removal share one frame. Never reuse older topic slots.
-  configureBudgetNotification,
-  listBudgetNotificationDevices,
-  configureBudgetNotificationProvider,
-  listMachinePurchases
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-  , qualifyFinalLogs = 82
-#endif
+  // 78-80 carried the parked operator push notification directory and
+  // provider frames. The slots stay reserved (never reuse or renumber);
+  // Brain ingress rejects them.
+  reserved78,
+  reserved79,
+  reserved80,
+  listMachinePurchases,
+  // 82 carried the retired qualification final-log dispatch. The slot stays
+  // reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved82,
+  resolveMachinePurchase
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -233,18 +236,18 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserveDeploymentVersionID";
     case MothershipTopic::configureManagementEndpoint:
       return "configureManagementEndpoint";
-    case MothershipTopic::configureBudgetNotification:
-      return "configureBudgetNotification";
-    case MothershipTopic::listBudgetNotificationDevices:
-      return "listBudgetNotificationDevices";
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-    case MothershipTopic::qualifyFinalLogs:
-      return "qualifyFinalLogs";
-#endif
+    case MothershipTopic::reserved78:
+      return "reserved78";
+    case MothershipTopic::reserved79:
+      return "reserved79";
+    case MothershipTopic::reserved80:
+      return "reserved80";
     case MothershipTopic::listMachinePurchases:
       return "listMachinePurchases";
-    case MothershipTopic::configureBudgetNotificationProvider:
-      return "configureBudgetNotificationProvider";
+    case MothershipTopic::reserved82:
+      return "reserved82";
+    case MothershipTopic::resolveMachinePurchase:
+      return "resolveMachinePurchase";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:
@@ -508,9 +511,7 @@ enum class NeuronTopic : uint16_t {
   // it; an empty payload removes both. Appended; an older Neuron rejects it.
   configureManagementEndpointDelivery = 86,
   statefulShardHandoff = 87
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-  , qualifyFinalLogs = 88
-#endif
+  // 88 carried the retired qualification final-log stop. Never reuse it.
 };
 
 enum class ContainerTopic : uint16_t {

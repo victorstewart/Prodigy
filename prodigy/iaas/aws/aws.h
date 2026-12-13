@@ -342,17 +342,48 @@ static inline bool awsExtractXMLValue(const String& text, const char *tag, Strin
   return true;
 }
 
+// Only a 4xx with a well-formed EC2 error code is a definitive rejection.
+// IdempotentParameterMismatch means an earlier request already owns this
+// ClientToken, and anything else (no reply, 5xx, throttling or an unparsable
+// body) leaves the outcome unknown.
+static inline bool awsRunInstancesRejected(long httpCode, const String& response, String& code)
+{
+  code.clear();
+  if (httpCode < 400 || httpCode >= 500 || httpCode == 429 || !awsExtractXMLValue(response, "Code", code) ||
+      code.empty() || code.size() > 64)
+  {
+    code.clear();
+    return false;
+  }
+  for (uint64_t index = 0; index < code.size(); ++index)
+  {
+    const char c = char(code[index]);
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.'))
+    {
+      code.clear();
+      return false;
+    }
+  }
+  if (code == "IdempotentParameterMismatch"_ctv || code == "RequestLimitExceeded"_ctv ||
+      code == "Throttling"_ctv || code == "RequestExpired"_ctv)
+  {
+    code.clear();
+    return false;
+  }
+  return true;
+}
+
 struct AwsInventoryIdentity
 {
-  String instanceID, instanceType, availabilityZone, launchToken, stateName;
+  String instanceID, instanceType, availabilityZone, launchToken;
 };
 
 struct AwsInstanceInventory
 {
-  // Only launch and exact purchase observation require the native echo.
+  // Only the launch path needs strict native echo evidence. A normal list
+  // also includes older instances created without a ClientToken.
   const String *expectedToken = nullptr;
   bool launchResponse = false;
-  bool observePurchase = false;
   bytell_hash_set<String> ids;
   Vector<AwsInventoryIdentity> identities;
   String nextToken;
@@ -505,9 +536,7 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
         }
         else
         {
-          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped" &&
-                        !(inventory->observePurchase && (value == "shutting-down" || value == "terminated")))) return false;
-          if (inventory->observePurchase) member.stateName = xml.substr(cursor, close - cursor, Copy::yes);
+          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped")) return false;
           state = true;
         }
         cursor = close;
@@ -3224,12 +3253,21 @@ public:
       }
 
       String response = {};
-      if (!co_await sendElasticEC2Request(coro, body, response, error, nullptr, bound ? &fence : nullptr))
+      long httpCode = 0;
+      if (!co_await sendElasticEC2Request(coro, body, response, error, &httpCode, bound ? &fence : nullptr))
       {
         if (bound)
         {
           error.secureReset();
-          error.assign("aws RunInstances dispatch failed or unconfirmed"_ctv);
+          String code;
+          if (awsRunInstancesRejected(httpCode, response, code))
+          {
+            // EC2 applies RunInstances atomically. A complete client error
+            // for this ClientToken means no instance was launched under it.
+            error.snprintf<"aws RunInstances rejected code={}"_ctv>(code);
+            call.settle();
+          }
+          else error.assign("aws RunInstances dispatch failed or unconfirmed"_ctv);
         }
         else (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
@@ -3464,60 +3502,6 @@ public:
       newMachines.insert(machine);
     }
     call.settle();
-  }
-
-  // A complete regional observation is neither an account receipt nor proof
-  // of usable capacity. No match, including eventual visibility lag, is unknown.
-  void observePurchase(CoroutineStack *coro, const ProdigyPurchaseAttempt& attempt,
-                       std::vector<AccountAllocation>& observed, String& failure) override
-  {
-    observed.clear();
-    failure.reset();
-    failure.assign("aws purchase observation inconclusive"_ctv);
-    const auto& instruction = attempt.instruction;
-    String scopedRegion;
-    if (!attempt.operationID || !attempt.clusterUUID || attempt.ordinal || !attempt.count ||
-        attempt.count != instruction.count || instruction.kind != MachineConfig::MachineKind::vm ||
-        instruction.backing != ClusterMachineBacking::cloud || instruction.cloud.providerMachineType.empty() ||
-        attempt.provider != "aws"_ctv || !attempt.account.empty() || !prodigyIsSHA256HexDigest(attempt.requestIdentity) ||
-        runtimeEnvironment.providerScope != attempt.scope || !awsScopeRegion(attempt.scope, scopedRegion) ||
-        instruction.region != scopedRegion || !co_await ensureRegion(coro) || region != scopedRegion)
-      co_return;
-
-    String filters, error;
-    bool first = true;
-    awsAppendQueryParam(filters, "Filter.1.Name"_ctv, "client-token"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.1.Value.1"_ctv, attempt.requestIdentity, first);
-    Vector<String> blocks;
-    AwsInstanceInventory inventory;
-    inventory.expectedToken = &attempt.requestIdentity;
-    inventory.observePurchase = true;
-    if (!co_await describeInstances(coro, filters, blocks, error, &inventory) || !error.empty() ||
-        runtimeEnvironment.providerScope != attempt.scope || region != scopedRegion ||
-        inventory.identities.size() != attempt.count)
-      co_return;
-
-    for (const auto& member : inventory.identities)
-    {
-      const auto& zone = member.availabilityZone;
-      if (member.instanceType != instruction.cloud.providerMachineType || member.stateName.empty() ||
-          zone.size() <= region.size() || memcmp(zone.data(), region.data(), region.size()) != 0 ||
-          (zone[region.size()] >= '0' && zone[region.size()] <= '9') ||
-          (!instruction.zone.empty() && instruction.zone != zone))
-        co_return;
-    }
-    observed.reserve(attempt.count);
-    for (auto& member : inventory.identities)
-    {
-      auto& row = observed.emplace_back();
-      row.kind = instruction.kind;
-      row.cloudID = std::move(member.instanceID);
-      row.region = scopedRegion;
-      row.plan = std::move(member.instanceType);
-      row.launchToken = std::move(member.launchToken);
-      row.stateName = std::move(member.stateName);
-    }
-    failure.clear();
   }
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
