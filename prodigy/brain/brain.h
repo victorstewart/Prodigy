@@ -25559,6 +25559,23 @@ public:
           reserved.storageMB = std::max(reserved.storageMB, observedStorage);
         }
         prodigyDebitMachineScalarResources(machine, reserved, 1);
+
+        // A queued in-place update still owns the successor's scalar debit.
+        // Adoption transfers it to the index. Both versions share the GPU.
+        if (auto *planned = container->plannedWork;
+            planned && container->isStateful && container->machine == machine && container->deploymentID == deploymentID)
+        {
+          auto *successor = deploymentIt->second->next;
+          if (successor && successor->previous == deploymentIt->second &&
+              std::find(successor->toSchedule.begin(), successor->toSchedule.end(), planned) != successor->toSchedule.end())
+          {
+            const auto *work = std::get_if<StatefulWork>(planned);
+            if (work && work->lifecycle == LifecycleOp::updateInPlace && work->inPlaceReservationHeld &&
+                work->machine == machine && work->container == container && work->oldContainer == container)
+              prodigyDebitMachineScalarResources(machine, successor->plan.config, 1);
+          }
+        }
+
         prodigyConsumeAssignedGPUsFromMachineAvailability(machine, container->assignedGPUMemoryMBs, container->assignedGPUDevices);
       }
     }

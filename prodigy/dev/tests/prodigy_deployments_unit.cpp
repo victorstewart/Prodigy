@@ -1138,6 +1138,132 @@ public:
   bool statefulServingRecoveryReady() const override { return false; }
 };
 
+// A profile refresh may run while another sibling is being updated. The
+// indexed predecessor and its queued successor still own distinct debits.
+static void testQueuedInPlaceReservation(TestSuite& suite)
+{
+  BrainBase *saved = thisBrain;
+  AuthorityBrain brain;
+  thisBrain = &brain;
+  ApplicationDeployment previous = {}, next = {}, probe = {};
+  seedCommonPlan(previous, true);
+  previous.plan.config.type = ApplicationType::stateful;
+  previous.plan.config.storageMB = 8192;
+  previous.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  previous.plan.stateful.allowUpdateInPlace = true;
+  next.plan = previous.plan;
+  next.plan.config.versionID = 2;
+  next.plan.config.memoryMB = 768;
+  next.plan.config.nLogicalCores = 3;
+  next.previous = &previous;
+  previous.next = &next;
+  seedCommonPlan(probe, false);
+  probe.plan.config.applicationID = 1000;
+  probe.plan.config.nLogicalCores = 1;
+  probe.plan.config.storageMB = 128;
+
+  Rack rack = {};
+  Machine m = {};
+  m.uuid = 7;
+  m.rack = &rack;
+  m.state = MachineState::healthy;
+  m.runtimeReady = true;
+  m.ownedLogicalCores = m.totalLogicalCores = m.nLogicalCores_available = 8;
+  m.ownedMemoryMB = m.totalMemoryMB = m.memoryMB_available = 8192;
+  m.ownedStorageMB = m.totalStorageMB = 12544;
+  seedPlacementInventory(m, 2304, 5120);
+  m.hardware.disks.front().model.assign(prodigyContainerReservedUpgradeModel);
+  auto second = m.hardware.disks.back();
+  second.mountPath.assign("/srv/data2"_ctv);
+  m.hardware.disks.push_back(second);
+  m.refreshStorageCapacity();
+  auto& neuron = m.neuron;
+  neuron.machine = &m;
+  neuron.connected = true;
+  neuron.ioGeneration = 9;
+  neuron.bootstrapHardwareGeneration = neuron.bootstrapRegistrationGeneration = neuron.ioGeneration;
+  neuron.reportedBinaryVersionIOGeneration = neuron.ioGeneration;
+  neuron.reportedBinaryVersion = ProdigyBinaryVersion;
+
+  ContainerView member = {}, other = {};
+  auto index = [&](ApplicationDeployment& owner, ContainerView& view, uint128_t uuid) {
+    view.uuid = uuid;
+    view.machine = &m;
+    view.applicationID = owner.plan.config.applicationID;
+    view.deploymentID = owner.plan.config.deploymentID();
+    view.state = ContainerState::healthy;
+    view.runtimeReady = true;
+    view.isStateful = owner.plan.isStateful;
+    view.lifetime = ApplicationLifetime::base;
+    view.runtime_storageMB = owner.plan.config.totalStorageMB();
+    owner.containers.insert(&view);
+    owner.nDeployedBase = owner.nHealthyBase = 1;
+    brain.containers.insert_or_assign(uuid, &view);
+    brain.deployments.insert_or_assign(view.deploymentID, &owner);
+    m.upsertContainerIndexEntry(view.deploymentID, &view);
+  };
+  index(previous, member, 101);
+  index(probe, other, 102);
+  member.shardGroup = 0;
+  previous.containersByShardGroup.insert(0, &member);
+  brain.deployments.insert_or_assign(next.plan.config.deploymentID(), &next);
+
+  // The probe always uses one core, 512 MiB and only the first data mount.
+  auto exact = [&](int old, int replacement) {
+    const int cores = 1 + 2 * old + 3 * replacement;
+    const int root = 64 * (1 + old + replacement);
+    const int data = 128 + 8192 * (old + replacement);
+    const auto& pools = m.storageReserved;
+    return m.nLogicalCores_available == 8 - cores && m.isolatedLogicalCoresCommitted == uint32_t(cores) &&
+        !m.sharedCPUMillisCommitted && m.memoryMB_available == 8192 - 512 - 512 * old - 768 * replacement &&
+        m.storageMB_available == 12544 - root - data && pools.artifactMB == root && pools.dataMB == data &&
+        pools.mounts.size() == 2 && pools.mounts[0].used == 128 + 4096 * (old + replacement) &&
+        pools.mounts[1].used == 4096 * (old + replacement) &&
+        m.containersByDeploymentID.hasEntryFor(other.deploymentID, &other);
+  };
+  auto rebuild = [&] { brain.applyConfiguredMachineCapacity(&m, {}, false); };
+  rebuild();
+  suite.expect(exact(1, 0) && next.reservedUpgradeEligible(&member), "queued_inplace_indexed_probe_and_predecessor");
+  for (bool cancel : {true, false})
+  {
+    prodigyDebitMachineScalarResources(&m, next.plan.config, 1);
+    ++next.nDeployedBase;
+    next.scheduleStatefulUpdateInPlace(&member, true, m.uuid);
+    suite.expect(exact(1, 1) && next.inPlaceReservationsHeld() == 1, "queued_inplace_planned_once");
+    rebuild();
+    suite.expect(exact(1, 1), "queued_inplace_first_rebuild_preserves_successor");
+    rebuild();
+    suite.expect(exact(1, 1), "queued_inplace_second_rebuild_does_not_duplicate");
+    if (cancel)
+    {
+      next.cancelStatefulWorkForContainer(&member);
+      suite.expect(exact(1, 0) && !member.plannedWork && next.toSchedule.empty() && !next.nDeployedBase,
+                   "queued_inplace_cancel_returns_only_successor");
+      rebuild();
+      suite.expect(exact(1, 0), "queued_inplace_cancel_stays_released");
+      continue;
+    }
+    auto *work = std::get_if<StatefulWork>(member.plannedWork);
+    const bool adopted = work && next.adoptPredecessorMemberForInPlaceUpdate(&member, *work);
+    suite.expect(adopted && !work->inPlaceReservationHeld && exact(0, 1) &&
+                     m.containersByDeploymentID.hasEntryFor(next.plan.config.deploymentID(), &member),
+                 "queued_inplace_transfer_releases_only_predecessor");
+    const auto record = next.inPlaceAdoptions.find(member.uuid);
+    const auto supported = [&] {
+      return record != next.inPlaceAdoptions.end() && next.inPlaceCommandSupported(&member, record->second);
+    };
+    suite.expect(supported(), "queued_inplace_funded_before_any_repair");
+    rebuild();
+    suite.expect(exact(0, 1) && supported(), "queued_inplace_index_is_sole_owner_after_transfer");
+    neuron.bootstrapHardwareGeneration = 8;
+    suite.expect(adopted && !supported(), "queued_inplace_never_authorizes_stale_hardware");
+    next.cancelStatefulWorkForContainer(&member);
+  }
+  brain.containers.clear();
+  brain.deployments.clear();
+  thisBrain = saved;
+}
+
 // A data volume cannot satisfy a rootfs grant, or vice versa. Use the
 // inventory collector's existing stat seam and keep the combined size fixed.
 static void testStoragePoolPlacement(TestSuite& suite)
@@ -13430,6 +13556,12 @@ int main(void)
     dprintf(STDOUT_FILENO, "storage_backing passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (selector != nullptr && std::strcmp(selector, "queued-inplace-reservation") == 0)
+  {
+    testQueuedInPlaceReservation(suite);
+    dprintf(STDOUT_FILENO, "queued_inplace_reservation passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector != nullptr && std::strcmp(selector, "storage-pool-placement") == 0)
   {
     testStoragePoolPlacement(suite);
@@ -13521,6 +13653,7 @@ int main(void)
   {
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
     testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+    testQueuedInPlaceReservation(suite);
     testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
     testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
     testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
@@ -25383,6 +25516,7 @@ int main(void)
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+  testQueuedInPlaceReservation(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
