@@ -29,13 +29,15 @@
 #define SWITCHBOARD_TOO_BIG_IPV4_FRAME_BYTES (ETH_HLEN + SWITCHBOARD_TOO_BIG_IPV4_ADDED_BYTES + SWITCHBOARD_TOO_BIG_IPV4_QUOTE_BYTES)
 
 // Per program object, per CPU: packets a routable path refused for exceeding
-// its packet budget, and how many of them were answered with Packet Too Big or
-// Fragmentation Needed. The difference is refusals that could not be answered
-// (IPv4 without DF, an unusable source, or a failed rewrite).
+// its packet budget, how many of them were answered with Packet Too Big or
+// Fragmentation Needed, and how many the reply rate limit suppressed. The
+// rest are refusals that could not be answered (IPv4 without DF, an unusable
+// source, or a failed rewrite).
 enum {
   SWITCHBOARD_MTU_REFUSED = 0,
   SWITCHBOARD_MTU_TOO_BIG_SENT = 1,
-  SWITCHBOARD_MTU_COUNTER_COUNT = 2,
+  SWITCHBOARD_MTU_TOO_BIG_SUPPRESSED = 2,
+  SWITCHBOARD_MTU_COUNTER_COUNT = 3,
 };
 
 struct {
@@ -52,6 +54,53 @@ __attribute__((__always_inline__)) static inline void switchboardCountMTU(__u32 
   {
     *value += 1;
   }
+}
+
+// Replies are rate limited per CPU, as a router limits the ICMP errors it
+// originates (RFC 4443 2.4(f)): a token bucket of SWITCHBOARD_TOO_BIG_BURST
+// replies refilled at one per SWITCHBOARD_TOO_BIG_REFILL_NS. A refusal
+// without a token is dropped and counted as suppressed; its sender retries
+// into the next token, so a flood cannot turn a machine into a reflector.
+#define SWITCHBOARD_TOO_BIG_BURST 32u
+#define SWITCHBOARD_TOO_BIG_REFILL_NS 1000000ull // 1000 replies per second per CPU
+
+struct switchboard_too_big_bucket {
+  __u64 refilledAtNs;
+  __u32 tokens;
+  __u32 padding;
+};
+
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct switchboard_too_big_bucket);
+} sb_ptb_bucket SEC(".maps");
+
+__attribute__((__always_inline__)) static inline bool switchboardTooBigTakeToken(void)
+{
+  __u32 zero = 0;
+  struct switchboard_too_big_bucket *bucket = bpf_map_lookup_elem(&sb_ptb_bucket, &zero);
+  if (bucket == NULL)
+  {
+    return false;
+  }
+  __u64 now = bpf_ktime_get_ns();
+  __u64 elapsed = now > bucket->refilledAtNs ? now - bucket->refilledAtNs : 0;
+  __u64 refill = elapsed / SWITCHBOARD_TOO_BIG_REFILL_NS;
+  if (refill > 0)
+  {
+    __u64 tokens = (__u64)bucket->tokens + refill;
+    bucket->tokens = tokens > SWITCHBOARD_TOO_BIG_BURST ? SWITCHBOARD_TOO_BIG_BURST : (__u32)tokens;
+    bucket->refilledAtNs = tokens > SWITCHBOARD_TOO_BIG_BURST ? now : bucket->refilledAtNs + refill * SWITCHBOARD_TOO_BIG_REFILL_NS;
+  }
+  if (bucket->tokens == 0)
+  {
+    switchboardCountMTU(SWITCHBOARD_MTU_TOO_BIG_SUPPRESSED);
+    return false;
+  }
+  bucket->tokens -= 1;
+  return true;
 }
 
 struct switchboard_too_big_ipv6_pseudo_header {
@@ -295,6 +344,10 @@ enum {
 __attribute__((__always_inline__)) static inline int switchboardRefuseOversizedSKB(struct __sk_buff *skb, bool isIPv6, __u32 mtu, int delivery)
 {
   switchboardCountMTU(SWITCHBOARD_MTU_REFUSED);
+  if (switchboardTooBigTakeToken() == false)
+  {
+    return TC_ACT_SHOT;
+  }
   bool rewritten = isIPv6 ? switchboardRewriteSKBAsTooBigIPv6(skb, mtu) : switchboardRewriteSKBAsTooBigIPv4(skb, mtu);
   if (rewritten == false)
   {
@@ -312,6 +365,10 @@ __attribute__((__always_inline__)) static inline int switchboardRefuseOversizedS
 __attribute__((__always_inline__)) static inline int switchboardRefuseOversizedXDP(struct xdp_md *xdp, bool isIPv6, __u32 mtu)
 {
   switchboardCountMTU(SWITCHBOARD_MTU_REFUSED);
+  if (switchboardTooBigTakeToken() == false)
+  {
+    return XDP_DROP;
+  }
 
   void *data = (void *)(long)xdp->data;
   void *data_end = (void *)(long)xdp->data_end;

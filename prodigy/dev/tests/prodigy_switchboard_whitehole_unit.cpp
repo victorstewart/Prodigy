@@ -36,6 +36,8 @@
 #include <linux/if_packet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
+#include <chrono>
 #include <ifaddrs.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -5589,6 +5591,42 @@ static void exerciseHostEgressEncapsulatesWormholeOnce(TestSuite& suite, uint8_t
     expectNamed(perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1u &&
                     perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1) == answeredBefore + 1u,
                 "oversized_host_packet_is_counted");
+
+    // A flood of refusals from one CPU is answered at the reply rate limit:
+    // at most the burst plus what the bucket refilled while the flood ran,
+    // and every other refusal is dropped and counted as suppressed.
+    cpu_set_t previousAffinity = {};
+    cpu_set_t pinned = {};
+    CPU_ZERO(&pinned);
+    const bool hadAffinity = sched_getaffinity(0, sizeof(previousAffinity), &previousAffinity) == 0;
+    int pinnedCPU = -1;
+    for (int cpu = 0; hadAffinity && cpu < CPU_SETSIZE && pinnedCPU < 0; ++cpu)
+    {
+      if (CPU_ISSET(cpu, &previousAffinity)) pinnedCPU = cpu;
+    }
+    if (pinnedCPU >= 0) CPU_SET(pinnedCPU, &pinned);
+    const bool isPinned = pinnedCPU >= 0 && sched_setaffinity(0, sizeof(pinned), &pinned) == 0;
+    const uint64_t floodAnsweredBefore = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1);
+    const uint64_t floodSuppressedBefore = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 2);
+    constexpr uint32_t flood = 400;
+    uint32_t redirected = 0, shot = 0;
+    const auto floodStart = std::chrono::steady_clock::now();
+    for (uint32_t index = 0; index < flood; ++index)
+    {
+      const uint32_t verdict = run(oversized, output);
+      redirected += verdict == TC_ACT_REDIRECT ? 1u : 0u;
+      shot += verdict == TC_ACT_SHOT ? 1u : 0u;
+    }
+    const uint64_t floodMilliseconds = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - floodStart).count());
+    if (hadAffinity) (void)sched_setaffinity(0, sizeof(previousAffinity), &previousAffinity);
+    const uint64_t floodAnswered = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1) - floodAnsweredBefore;
+    const uint64_t floodSuppressed = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 2) - floodSuppressedBefore;
+    std::fprintf(stderr, "%s: flood=%u answered=%llu suppressed=%llu elapsedMs=%llu\n", label, flood,
+                 (unsigned long long)floodAnswered, (unsigned long long)floodSuppressed, (unsigned long long)floodMilliseconds);
+    expectNamed(isPinned && floodAnswered == redirected && floodSuppressed == shot && redirected + shot == flood &&
+                    floodSuppressed > 0 && floodAnswered <= 32u + floodMilliseconds + 1u,
+                "oversized_host_packet_flood_is_answered_at_the_reply_rate_limit");
   }
 
   expectNamed(run(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 444, 32), output) == TC_ACT_REDIRECT,
