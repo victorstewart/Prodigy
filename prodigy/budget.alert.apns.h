@@ -99,7 +99,14 @@ public:
     const auto response = operation->takeResult();
     operation.reset();
     // APNs acceptance says nothing about delivery or the administrator's decision.
-    if (!response.succeeded() || response.httpVersion != CURL_HTTP_VERSION_2_0 || response.bodyTruncated)
+    // Basics rc.5 rejects overflow. Prefix-capable transports can report
+    // success after a short write, so require a complete transfer as well.
+    const auto complete = [](const auto& result) {
+      if (result.curlCode != CURLE_OK) return false;
+      if constexpr (requires { result.bodyTruncated; }) return !result.bodyTruncated;
+      return true;
+    };
+    if (!response.succeeded() || response.httpVersion != CURL_HTTP_VERSION_2_0 || !complete(response))
       return Outcome::indeterminate;
     switch (response.statusCode)
     {

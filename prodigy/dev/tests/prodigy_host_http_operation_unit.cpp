@@ -882,6 +882,28 @@ static void testBudgetAlertAPNs(TestSuite& suite)
     suite.expect(alert.takeResult() == expected && client.submissions == count + 1,
                  "APNs reports a typed failure without implicit retry");
   }
+  auto incomplete = [&](Http::Result result) {
+    suite.expect(send() == Send::submitted, "APNs submit for incomplete response");
+    result.httpVersion = CURL_HTTP_VERSION_2_0;
+    result.statusCode = 200;
+    client.callback.function(client.callback.context, client.ticket, std::move(result));
+    suite.expect(alert.takeResult() == Outcome::indeterminate, "APNs refuses incomplete HTTP/2 200");
+  };
+  Http::Result overflow;
+  overflow.status = Http::Status::responseTooLarge;
+  incomplete(std::move(overflow));
+  Http::Result partial;
+  partial.status = Http::Status::success;
+  partial.curlCode = CURLE_WRITE_ERROR;
+  incomplete(std::move(partial));
+  [&](auto result) {
+    if constexpr (requires { result.bodyTruncated; })
+    {
+      result.status = Http::Status::success;
+      result.bodyTruncated = true;
+      incomplete(std::move(result));
+    }
+  }(Http::Result{});
   suite.expect(send() == Send::submitted, "APNs submit for protocol failure");
   complete(200, CURL_HTTP_VERSION_1_1);
   suite.expect(alert.takeResult() == Outcome::indeterminate, "APNs refuses HTTP/1 success");
