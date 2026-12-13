@@ -25326,6 +25326,15 @@ LOCAL_RUNTIME
       plan.config.sTilHealthcheck = 0;
     }
 
+    // A stateful store grows only vertically; a shard group follows from a
+    // vertical rule at its ceiling, never from a horizontal rule.
+    if (plan.isStateful && !plan.horizontalScalers.empty())
+    {
+      basics_log("stateful deployments scale only through verticalScalers\n");
+      deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
     if (!plan.isStateful && !plan.horizontalScalers.empty() && !plan.verticalScalers.empty())
     {
       basics_log("stateless deployments can't submit both horizontal and vertical scalers\n");

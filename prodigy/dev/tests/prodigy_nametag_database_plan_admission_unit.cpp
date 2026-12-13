@@ -158,8 +158,8 @@ int main(void)
   ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath.c_str(), 1);
 
   const NametagDatabasePlanFixture fixtures[] = {
-      {"hot.deployment.plan.v1.json", MeshRegistry::Hot::applicationID, StatefulWriterMode::allMasters, false, 1, 0},
-      {"cold.deployment.plan.v1.json", MeshRegistry::Cold::applicationID, StatefulWriterMode::allMasters, false, 1, 0},
+      {"hot.deployment.plan.v1.json", MeshRegistry::Hot::applicationID, StatefulWriterMode::allMasters, false, 0, 0},
+      {"cold.deployment.plan.v1.json", MeshRegistry::Cold::applicationID, StatefulWriterMode::allMasters, false, 0, 0},
       {"radar.deployment.plan.v1.json", MeshRegistry::Radar::applicationID, StatefulWriterMode::allMasters, true, 0, 2},
       {"pulse.deployment.plan.v1.json", MeshRegistry::Pulse::applicationID, StatefulWriterMode::allMasters, true, 0, 1},
       {"truth.deployment.plan.v1.json", MeshRegistry::Truth::applicationID, StatefulWriterMode::localSingleWriter, true, 0, 1},
@@ -208,12 +208,6 @@ int main(void)
                      plan.horizontalScalers.size() == fixture.horizontalScalers &&
                      plan.verticalScalers.size() == fixture.verticalScalers,
                  "nametag_database_plan_keeps_its_declared_shape_scalers_and_update_policy");
-    if (fixture.horizontalScalers)
-    {
-      const HorizontalScaler& scaler = plan.horizontalScalers[0];
-      suite.expect(scaler.lifetime == ApplicationLifetime::base && scaler.direction == Scaler::Direction::upscale,
-                   "nametag_hot_cold_plan_keeps_its_unbounded_base_horizontal_scaler");
-    }
 
     // Brain admits it through the plan admission spinApplication runs
     // (Brain::validateDeploymentPlanAdmission), then across the Bitsery wire
@@ -421,15 +415,9 @@ int main(void)
     }
 
     // Scalers carry no plan bounds: the vertical ceiling is the largest
-    // authorized machine shape.
+    // authorized machine shape. The schema contract script covers the
+    // horizontal bounds on a stateless plan.
     const std::string hot = nametagFixtureWithArchitecture("hot.deployment.plan.v1.json");
-    for (const char *bound : {"minValue", "maxValue"})
-    {
-      std::string horizontal = hot;
-      replaceOnce(horizontal, "\"lifetime\": \"ApplicationLifetime::base\"",
-                  std::string("\"lifetime\": \"ApplicationLifetime::base\",\n      \"") + bound + "\": 3");
-      suite.expect(rejects(horizontal), "horizontal_scaler_bound_is_rejected");
-    }
     auto verticalWith = [&](const char *fields) {
       std::string vertical = truth;
       replaceOnce(vertical, "\"increment\": 256", std::string("\"increment\": 256, ") + fields);
@@ -437,16 +425,25 @@ int main(void)
     };
     for (const char *fields : {"\"minValue\": 4096", "\"maxValue\": 4096", "\"maxValue\": 767"})
       suite.expect(rejects(verticalWith(fields)), "vertical_scaler_bound_is_rejected");
-    DeploymentPlan unboundedHot = {}, unboundedTruth = {};
+
+    // A stateful store grows only vertically: a horizontal rule is refused
+    // before anything is reserved, whatever its vertical rules.
+    std::string statefulHorizontal = truth;
+    replaceOnce(statefulHorizontal, "\"horizontalScalers\": [],",
+                R"("horizontalScalers": [{"name": "runtime.container.cpu_util_pct", "percentile": 95.0, )"
+                R"("lookbackSeconds": 60, "minEvaluationIntervalSeconds": 120, "threshold": 80.0, )"
+                R"("direction": "upscale", "lifetime": "ApplicationLifetime::base"}],)");
+    suite.expect(statefulHorizontal != truth && rejects(statefulHorizontal),
+                 "stateful_horizontal_scaler_is_rejected");
+    DeploymentPlan unboundedTruth = {};
     String unboundedFailure = {};
-    suite.expect(mothership.unitTestPrepareDeploymentPlan("local", hot.c_str(), unboundedHot, unboundedFailure) &&
-                     unboundedHot.horizontalScalers.size() == 1 &&
-                     mothership.unitTestPrepareDeploymentPlan("local", truth.c_str(), unboundedTruth, unboundedFailure) &&
+    suite.expect(mothership.unitTestPrepareDeploymentPlan("local", truth.c_str(), unboundedTruth, unboundedFailure) &&
                      unboundedTruth.verticalScalers.size() == 1 &&
                      prodigyValidateDeploymentPlanAdmission(unboundedTruth, unboundedFailure),
                  "unbounded_scalers_are_accepted");
 
-    // Stateful plans accept empty or populated scaler lists in either family.
+    // Stateful plans accept an empty list of either family in any position,
+    // and a populated vertical list.
     auto accepts = [&](const std::string& json, DeploymentPlan& plan) {
       String failure = {};
       return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
@@ -469,23 +466,20 @@ int main(void)
     suite.expect(hot.find("\"verticalScalers\": [],") != std::string::npos &&
                      horizontalLast.find("\"verticalScalers\": [],\n  \"moveConstructively\"") != std::string::npos &&
                      accepts(hot, emptyVerticalAfter) && emptyVerticalAfter.verticalScalers.empty() &&
-                     emptyVerticalAfter.horizontalScalers.size() == 1 &&
+                     emptyVerticalAfter.horizontalScalers.empty() &&
                      accepts(horizontalLast, emptyVerticalBefore) && emptyVerticalBefore.verticalScalers.empty() &&
-                     emptyVerticalBefore.horizontalScalers.size() == 1,
-                 "empty_vertical_scalers_accompany_populated_horizontal_scalers");
-    std::string bothScalers = hot;
-    replaceOnce(bothScalers, "\"verticalScalers\": [],", memoryScalerField);
+                     emptyVerticalBefore.horizontalScalers.empty(),
+                 "empty_vertical_scalers_accompany_empty_horizontal_scalers");
+    std::string verticalOnly = hot;
+    replaceOnce(verticalOnly, "\"verticalScalers\": [],", memoryScalerField);
     DeploymentPlan combined = {};
-    suite.expect(bothScalers != hot && accepts(bothScalers, combined) && combined.isStateful &&
-                     combined.horizontalScalers.size() == 1 && combined.verticalScalers.size() == 1 &&
-                     combined.horizontalScalers[0].name.equal("runtime.container.cpu_util_pct"_ctv) &&
-                     combined.horizontalScalers[0].lifetime == ApplicationLifetime::base &&
-                     combined.horizontalScalers[0].direction == Scaler::Direction::upscale &&
+    suite.expect(verticalOnly != hot && accepts(verticalOnly, combined) && combined.isStateful &&
+                     combined.horizontalScalers.empty() && combined.verticalScalers.size() == 1 &&
                      combined.verticalScalers[0].name.equal("runtime.container.memory_util_pct"_ctv) &&
                      combined.verticalScalers[0].resource == ScalingDimension::memory &&
                      combined.verticalScalers[0].direction == Scaler::Direction::upscale &&
                      combined.verticalScalers[0].increment == 256,
-                 "stateful_plan_keeps_both_scaler_families");
+                 "stateful_plan_keeps_its_vertical_rule");
 
     // canariesMustLiveForMinutes 0 restates the default: accepted without
     // canaries, rejected with them, and a graph plan that states it is the

@@ -297,6 +297,8 @@ elif mutation == "vertical-max":
    plan["verticalScalers"][0]["maxValue"] = 4
 elif mutation == "stateful-vertical-max":
    plan["verticalScalers"][0].update(direction="upscale", maxValue=4)
+elif mutation == "stateful-horizontal-upscale":
+   plan["horizontalScalers"][0]["direction"] = "upscale"
 elif mutation == "stateful-seeding-always":
    plan["stateful"]["seedingAlways"] = False
 else:
@@ -452,6 +454,10 @@ run_case "reject_stateful_vertical_max_value" "${plan_reject_stateful_vertical_m
 plan_reject_vertical_max="${tmpdir}/plan.reject_vertical_max.json"
 mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_max}" "vertical-max"
 run_case "reject_vertical_max_value" "${plan_reject_vertical_max}" "verticalScalers.maxValue is removed: scalers have no plan bounds"
+
+plan_reject_stateful_horizontal="${tmpdir}/plan.reject_stateful_horizontal.json"
+mutate_plan "${plan_stateful_h_down}" "${plan_reject_stateful_horizontal}" "stateful-horizontal-upscale"
+run_case "reject_stateful_horizontal_upscale" "${plan_reject_stateful_horizontal}" "stateful deployments scale only through verticalScalers"
 
 plan_reject_seeding_always="${tmpdir}/plan.reject_seeding_always.json"
 mutate_plan "${plan_stateful_h_down}" "${plan_reject_seeding_always}" "stateful-seeding-always"
