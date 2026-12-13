@@ -1411,7 +1411,13 @@ public:
     uint64_t deployment = 0, birth = 0;
     pid_t pid = -1;
     bool bound = false, parentClosed = false;
+    struct Assignment {
+      char binding[1280] = {};
+      uint64_t end = 0;
+      bool started = false, changed = false;
+    } assignment;
   } outputLaunch;
+  void invalidatePulseAssignment() { if (outputLaunch.assignment.started) outputLaunch.assignment.changed = true; }
 #endif
   uint64_t switchboardRuntimeIncarnation = 0;
   uint16_t lcores[256] = {};
@@ -8090,10 +8096,133 @@ private:
 public:
 
 #if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  // Endpoint evidence only. Never poll the workload or infer departed thread affinity.
+  static void qualifyPulseAssignment(Container *container, Container::OutputLaunch& launch, bool starting, bool logsOK)
+  {
+    auto& state = launch.assignment;
+    const auto& plan = container->plan;
+    const bool member = plan.config.applicationID == MeshRegistry::Pulse::applicationID;
+    const bool probe = !plan.isStateful && plan.config.type == ApplicationType::stateless &&
+                       container->executePath.equals(String("/root/pulse_battery_probe"_ctv));
+    if (!member && !probe && !state.started) return;
+    const int saved = errno;
+    auto now = []() -> uint64_t {
+      timespec t = {};
+      if (clock_gettime(CLOCK_MONOTONIC, &t) || t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000 ||
+          uint64_t(t.tv_sec) > (UINT64_MAX - uint64_t(t.tv_nsec)) / 1000000000) return 0;
+      return uint64_t(t.tv_sec) * 1000000000 + uint64_t(t.tv_nsec);
+    };
+    const uint64_t begin = now();
+    const bool first = !state.started;
+    state.started = true;
+    std::string fields;
+    const bool sampled = [&]() {
+      if (!begin || starting != first || !logsOK || state.changed || member == probe ||
+          !launch.bound || !launch.uuid || launch.uuid != plan.uuid || !launch.deployment ||
+          launch.deployment != plan.config.deploymentID() || launch.pid <= 0 || launch.pid != container->pid ||
+          !launch.birth || !launch.group.matches(container->cgroup) ||
+          (!starting && (!state.end || begin <= state.end))) return false;
+      auto text = [](int base, const char *path, String& out) {
+        ProdigyBundleArtifactFD fd;
+        fd = openat(base, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        return fd >= 0 && readOpenFileDescriptorIntoString(fd, out, 8192) &&
+               out.size() && out[out.size()-1] == '\n' && !std::memchr(out.c_str(), 0, out.size());
+      };
+      auto id = [](const Container::OutputIdentity& x) {
+        return std::to_string(x.device) + ":" + std::to_string(x.inode);
+      };
+      ProdigyBundleArtifactFD slice, leaf, timeNS;
+      int directory = -1;
+      if (!openContainerSliceFD(container, directory)) return false;
+      slice = directory;
+      leaf = openat(slice, "leaf", O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      timeNS = open("/proc/self/ns/time", O_RDONLY | O_CLOEXEC);
+      Container::OutputIdentity sliceID, clockID;
+      if (!launch.group.matches(leaf) || !sliceID.bind(slice) || !clockID.bind(timeNS)) return false;
+      auto sameClock = [&](const std::string& path) {
+        ProdigyBundleArtifactFD ns;
+        ns = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        return ns >= 0 && clockID.matches(ns);
+      };
+      // timens_offsets describes time_for_children. Bind it to the actual reader's
+      // clock and the blocked child's clock, never a later lookup of a recycled PID.
+      if (!sameClock("/proc/self/ns/time_for_children")) return false;
+      if (starting)
+      {
+        uint64_t birth = 0;
+        const auto pid = std::to_string(launch.pid);
+        String procs = {};
+        if (container->pidfd < 0 || !ProdigyReceive::readProcessStartTime(launch.pid, birth) ||
+            birth != launch.birth || !sameClock("/proc/" + pid + "/ns/time") ||
+            !sameClock("/proc/" + pid + "/ns/time_for_children") ||
+            !text(leaf, "cgroup.procs", procs) || std::string(procs.c_str()) != pid + "\n") return false;
+      }
+      String boot = {}, offsets = {};
+      if (!text(AT_FDCWD, "/proc/sys/kernel/random/boot_id", boot) || boot.size() != 37 ||
+          !text(AT_FDCWD, "/proc/self/timens_offsets", offsets)) return false;
+      for (unsigned i = 0; i < 36; ++i)
+        if ((i == 8 || i == 13 || i == 18 || i == 23) ? boot[i] != '-' :
+            !std::strchr("0123456789abcdef", boot[i])) return false;
+      long long sec = 0;
+      unsigned nsec = 0;
+      int consumed = 0;
+      if (std::sscanf(offsets.c_str(), "monotonic %lld %u%n", &sec, &nsec, &consumed) != 2 ||
+          consumed <= 0 || offsets[consumed] != '\n' || nsec >= 1000000000) return false;
+      std::string cpus = "-";
+      if (member)
+      {
+        const auto count = plan.logicalCores();
+        if (!plan.isStateful || !plan.usesIsolatedCPUs() || !count || count > 256) return false;
+        String configured = {}, effective = {};
+        ProdigyLinuxCPUList requested, available;
+        if (!text(slice, "cpuset.cpus", configured) || !text(slice, "cpuset.cpus.effective", effective) ||
+            !prodigyParseLinuxCPUList(configured, requested) || !prodigyParseLinuxCPUList(effective, available) ||
+            requested.count != count || requested.contains != available.contains) return false;
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        if (starting && (sched_getaffinity(launch.pid, sizeof(mask), &mask) || CPU_COUNT(&mask) != int(count)))
+          return false;
+        cpus.clear();
+        for (unsigned i = 0; i < count; ++i)
+        {
+          const auto cpu = container->lcores[i];
+          if (cpu >= requested.contains.size() || !requested.contains[cpu] ||
+              (i && container->lcores[i-1] >= cpu) || (starting && !CPU_ISSET(cpu, &mask))) return false;
+          if (i) cpus += ',';
+          cpus += std::to_string(cpu);
+        }
+      }
+      const auto clock = " boot=" + std::string(boot.c_str(), 36) + " timens=" + id(clockID) +
+                         " offset=" + std::to_string(sec) + ":" + std::to_string(nsec);
+      const auto groups = " group=" + id(launch.group) + " slice=" + id(sliceID);
+      const auto binding = groups + " cpus=" + cpus + clock;
+      if (binding.size() >= sizeof(state.binding)) return false;
+      if (starting) std::memcpy(state.binding, binding.c_str(), binding.size()+1);
+      else if (binding != state.binding) return false;
+      // Emit expanded masks only after exact equality with the ordered assignment.
+      fields = groups + " cpus=" + cpus + " configured=" + cpus + " effective=" + cpus +
+               " affinity=" + (starting ? cpus : "-") + clock;
+      return true;
+    }();
+    const uint64_t end = now();
+    if (!sampled || end < begin) state.changed = true;
+    if (starting) state.end = end;
+    String uuid = {};
+    uuid.snprintf<"{itoa}"_ctv>(launch.uuid);
+    if (!state.changed)
+      fields += " begin=" + std::to_string(begin) + " end=" + std::to_string(end);
+    if (std::fprintf(stderr,
+        "PRODIGY_PULSE_ASSIGNMENT_V1 phase=%s uuid=%s deployment=%llu pid=%d birth=%llu ok=%d%s\n",
+        starting ? "launch" : "exit", uuid.c_str(), (unsigned long long)launch.deployment, int(launch.pid),
+        (unsigned long long)launch.birth, int(!state.changed), state.changed ? "" : fields.c_str()) < 0 ||
+        std::fflush(stderr)) state.changed = true;
+    errno = saved;
+  }
+
   static void qualifyFinalOutput(Container *container, bool waited)
   {
     const int saved = errno;
-    const auto launch = container->outputLaunch;
+    auto launch = container->outputLaunch;
     container->outputLaunch = {};
     const auto& info = container->infop;
     uint64_t outBytes = 0, errBytes = 0;
@@ -8124,6 +8253,7 @@ public:
       return read("logs/stdout.log"_ctv, launch.out, outBytes, outHash) &&
              read("logs/stderr.log"_ctv, launch.err, errBytes, errHash);
     }();
+    qualifyPulseAssignment(container, launch, false, ok);
     String uuid = {}, suffix = {};
     uuid.snprintf<"{itoa}"_ctv>(container->plan.uuid);
     if (ok)
@@ -11660,6 +11790,10 @@ public:
           uint16_t ownerCores = uint16_t(ownerRequestedCores);
           if (index != holeIndex)
           {
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+            // Latch the moved owner before bookkeeping, even if the cpuset write fails.
+            owner->invalidatePulseAssignment();
+#endif
             uint16_t nShift = index - holeIndex;
             String workingString;
 
@@ -11785,6 +11919,10 @@ public:
   static bool applyContainerCPUCoreTarget(Container *container, uint16_t currentCores, uint16_t targetCores,
                                           String *failureReport = nullptr)
   {
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    // Both forward and rollback attempts invalidate a continuous assignment.
+    if (currentCores != targetCores) container->invalidatePulseAssignment();
+#endif
     if (targetCores == 0 || targetCores > 256)
     {
       if (failureReport)
@@ -15781,6 +15919,9 @@ public:
         control->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(control), &idmappedRootTreeFD, sizeof(int));
       }
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+      qualifyPulseAssignment(container, launch, true, true);
+#endif
       step = ContainerStartupStep::startupSync;
       ssize_t startupWrite = sendmsg(startupSync[1], &startupMessage, MSG_NOSIGNAL);
       const int startupWriteErrno = errno;
