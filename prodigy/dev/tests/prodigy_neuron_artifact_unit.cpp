@@ -1919,6 +1919,60 @@ static void testBtrfsImageInstall(TestSuite& suite)
     ContainerManager::heldInPlaceRecoveries.clear();
   }
 
+  // Btrfs reports dirty pages as delalloc with no physical address, inside a
+  // preallocated extent or over a hole alike. The measure writes back only the
+  // delayed ranges inside the measured prefix, never the whole file (which
+  // FIEMAP_FLAG_SYNC would): dirty pages past it stay delalloc. Fallocated
+  // space then counts as backed, and a hole is still a hole.
+  {
+    auto delallocAt = [](int fd, uint64_t offset) {
+      alignas(struct fiemap) unsigned char buffer[sizeof(struct fiemap) + 16 * sizeof(struct fiemap_extent)] = {};
+      auto *map = reinterpret_cast<struct fiemap *>(buffer);
+      map->fm_start = offset;
+      map->fm_length = 1 << 20;
+      map->fm_extent_count = 16;
+      if (::ioctl(fd, FS_IOC_FIEMAP, map)) return false;
+      for (uint32_t index = 0; index < map->fm_mapped_extents; ++index)
+        if (map->fm_extents[index].fe_flags & FIEMAP_EXTENT_DELALLOC) return true;
+      return false;
+    };
+    auto nocow = [](const char *path) {
+      const int fd = ::open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+      int flags = 0;
+      if (fd >= 0 && (::ioctl(fd, FS_IOC_GETFLAGS, &flags) || (flags |= FS_NOCOW_FL, ::ioctl(fd, FS_IOC_SETFLAGS, &flags))))
+      {
+        ::close(fd);
+        return -1;
+      }
+      return fd;
+    };
+    constexpr uint64_t size = 8 << 20, prefix = 4 << 20, beyond = 6 << 20;
+    std::vector<char> page(1 << 20, 'd');
+    const int hole = nocow("/containers/fiemap-hole");
+    const int reserved = nocow("/containers/fiemap-reserved");
+    uint64_t holeBacked = 0, reservedBacked = 0;
+    String holeFailure, reservedFailure;
+    const bool prepared = hole >= 0 && reserved >= 0 && !::ftruncate(hole, size) && !::fallocate(reserved, 0, 0, size) &&
+        ::pwrite(hole, page.data(), page.size(), 0) == ssize_t(page.size()) &&
+        ::pwrite(reserved, page.data(), page.size(), 0) == ssize_t(page.size()) &&
+        ::pwrite(reserved, page.data(), page.size(), beyond) == ssize_t(page.size());
+    const bool dirty = prepared && delallocAt(hole, 0) && delallocAt(reserved, 0) && delallocAt(reserved, beyond);
+    const bool holeMeasured = prepared && ContainerManager::measureStorageBacking(hole, size, holeBacked, &holeFailure);
+    const bool reservedMeasured = prepared && ContainerManager::measureStorageBacking(reserved, prefix, reservedBacked, &reservedFailure);
+    const bool beyondStillDirty = prepared && delallocAt(reserved, beyond);
+    std::fprintf(stderr, "btrfs-install fiemap prepared=%d dirty=%d beyond_dirty=%d hole=%d/%llu (%s) reserved=%d/%llu (%s)\n",
+                 prepared, dirty, beyondStillDirty, holeMeasured, (unsigned long long)holeBacked, holeFailure.c_str(),
+                 reservedMeasured, (unsigned long long)reservedBacked, reservedFailure.c_str());
+    suite.expect(dirty && reservedMeasured && reservedBacked == prefix,
+                 "btrfs_storage_fiemap_counts_dirty_pages_in_fallocated_space");
+    suite.expect(dirty && beyondStillDirty, "btrfs_storage_fiemap_never_flushes_outside_the_measured_prefix");
+    suite.expect(holeMeasured && holeBacked == page.size(), "btrfs_storage_fiemap_still_refuses_a_hole_under_dirty_pages");
+    if (hole >= 0) ::close(hole);
+    if (reserved >= 0) ::close(reserved);
+    ::unlink("/containers/fiemap-hole");
+    ::unlink("/containers/fiemap-reserved");
+  }
+
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(!ring.timedOut, "btrfs_install_worker_quiesced");

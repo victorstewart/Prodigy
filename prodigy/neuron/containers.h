@@ -7129,11 +7129,12 @@ private:
 public:
 
   // st_blocks can include allocation beyond the grant and skip holes inside it.
-  // Walk precisely the promised prefix. Unwritten fallocate extents are reserved,
-  // and so are dirty pages Btrfs reports inside one (delayed, with the
-  // preallocated physical address). Shared, encoded, delayed ranges over a
-  // hole or otherwise uncertain extents are not. The map is read without
-  // FIEMAP_FLAG_SYNC so a live volume is never flushed to be measured.
+  // Walk precisely the promised prefix. Unwritten fallocate extents are reserved.
+  // Btrfs (7.3) reports dirty pages as delalloc with no physical address,
+  // whether they sit inside a preallocated extent or over a hole, so such a
+  // range is written back alone (sync_file_range) and mapped once more. The
+  // map is never read with FIEMAP_FLAG_SYNC, which would flush the whole file
+  // of a live volume. Shared, encoded or still-uncertain extents are refused.
   static bool measureStorageBacking(int fd, uint64_t targetBytes, uint64_t& backed, String *failureReport,
                                     bool anonymousReceive = false)
   {
@@ -7155,6 +7156,7 @@ public:
     alignas(struct fiemap) unsigned char buffer[sizeof(struct fiemap) + batch * sizeof(struct fiemap_extent)] = {};
     auto *map = reinterpret_cast<struct fiemap *>(buffer);
     uint64_t covered = 0;
+    uint64_t flushedAt = UINT64_MAX;
     while (covered < targetBytes)
     {
       map->fm_start = covered;
@@ -7171,6 +7173,18 @@ public:
         constexpr uint32_t reserved = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_UNWRITTEN;
         constexpr uint32_t pending = FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
         const uint32_t flags = extent.fe_flags & ~reserved;
+        if (flags == pending && !extent.fe_physical && extent.fe_logical >= covered && extent.fe_length &&
+            extent.fe_length <= UINT64_MAX - extent.fe_logical && flushedAt != extent.fe_logical)
+        {
+          // Write back only this delayed range, then map from it again.
+          const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
+          if (sync_file_range(fd, off_t(extent.fe_logical), off_t(end - extent.fe_logical),
+                              SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER))
+            return fail("storage backing could not write back a delayed range");
+          flushedAt = extent.fe_logical;
+          covered = extent.fe_logical;
+          break;
+        }
         if ((flags && flags != pending) ||
             !extent.fe_physical || extent.fe_logical < covered || !extent.fe_length ||
             extent.fe_length > UINT64_MAX - extent.fe_logical)
