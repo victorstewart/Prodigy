@@ -733,7 +733,15 @@ PY
    # unwrapped on machine 1, which neither owns the prefix nor serves it
    # whenever the server allows.
    printf 'RELAY_ARRIVAL machine=1 owner=%s server=%s\n' "${owner_machine}" "${probe_machine}" | tee "${tmpdir}/relay-topology.log"
-   nsenter -t "${parent_pid}" -n timeout 300s python3 - "${routable_address}" "${external_quic_port}" <<'PY' | tee "${tmpdir}/relay.log"
+   # The public side is the virtual datacenter's parent namespace, never the
+   # host's: the manifest's parentPid lives in the host network namespace.
+   relay_netns="$(nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" readlink /proc/self/ns/net)"
+   [[ -n "${relay_netns}" && "${relay_netns}" != "$(readlink /proc/self/ns/net)" && "${relay_netns}" != "${sender_netns}" &&
+      "${relay_netns}" != "${owner_netns}" && "${relay_netns}" != "${server_netns}" ]]
+   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" ip -6 route get "${routable_address}" \
+      | tee "${tmpdir}/relay-route.log"
+   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" \
+      timeout 300s python3 - "${routable_address}" "${external_quic_port}" <<'PY' | tee "${tmpdir}/relay.log"
 import socket
 import sys
 import threading
