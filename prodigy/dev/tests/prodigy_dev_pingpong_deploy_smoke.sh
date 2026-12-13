@@ -18,7 +18,8 @@ fi
 
 case "${mode}" in
    standard)
-      storage_mb=64
+      # The 128 MiB Btrfs loop floor, on one data device per machine.
+      storage_mb=128
       read_only_root=false
       run_as_id=0
       skip_probe=0
@@ -113,6 +114,8 @@ public_args=()
    --test-machine-logical-cores=4 \
    --test-machine-memory-mb=8192 \
    --test-machine-storage-mb=8192 \
+   --test-storage-device-count="$(( storage_mb ? 1 : 0 ))" \
+   --test-storage-device-mb="$(( storage_mb ? 512 : 0 ))" \
    --deploy-plan-json="${plan}" \
    --deploy-container-zstd="${container_artifact}" \
    --deploy-report-application=PingPongSmoke \
