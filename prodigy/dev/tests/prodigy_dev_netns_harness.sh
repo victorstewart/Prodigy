@@ -98,6 +98,8 @@ deploy_plan_json=
 deploy_container_zstd=
 deploy_expect_accept=1
 deploy_expect_text=
+# Application|token|field= ... : a primary container log line to wait for.
+deploy_container_log_receipt=
 deploy_second_plan_json=
 deploy_second_container_zstd=
 deploy_second_start=0
@@ -253,7 +255,7 @@ do
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
-      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--test-storage-device-count=*|--test-storage-device-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-report-after-permanent-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-state=*|--deploy-report-deployment=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
+      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--test-storage-device-count=*|--test-storage-device-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-container-log-receipt=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-report-after-permanent-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-state=*|--deploy-report-deployment=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -1243,6 +1245,7 @@ container_log_receipt_until()
             if [[ "${receipt_matches}" == 1 ]]
             then
                marker="CONTAINER_LOG_RECEIPT_ASSERT success label=${label} application=${application}"
+               echo "CONTAINER_LOG_RECEIPT_LINE label=${label} ${receipt_line}"
                if [[ "$label" == second && -n "$deploy_second_receipt_ack_file" ]]
                then
                   if grep -aEq '(^|[[:space:]])truncated=1([[:space:]]|$)' "$output"
@@ -1366,6 +1369,15 @@ if [[ -n "${deploy_plan_json}" || -n "${deploy_container_zstd}" ]]
 then
    [[ -n "${deploy_plan_json}" && -n "${deploy_container_zstd}" ]] || fail "primary deployment requires both plan and container"
    deploy_one primary "${deploy_plan_json}" "${deploy_container_zstd}" "${deploy_expect_accept}" "${deploy_expect_text}"
+fi
+if [[ -n "${deploy_container_log_receipt}" ]]
+then
+   container_log_receipt_until primary "${deploy_container_log_receipt}" || fail "primary deployment container receipt did not arrive"
+   # Read-only: what each machine's capacity line charges for that member.
+   if cluster_report "${tmpdir}/primary-receipt-report.log"
+   then
+      sed -n 's/^[[:space:]]*\(capacity active .*\)/CLUSTER_CAPACITY \1/p' "${tmpdir}/primary-receipt-report.log"
+   fi
 fi
 # Read-only through Mothership: the primary task must reach its terminal
 # state on its own; the report line carries the deciding attempt's reason.

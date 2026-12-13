@@ -29,6 +29,7 @@
 #include <thread>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/random.h>
 #include <unistd.h>
 
@@ -1472,6 +1473,45 @@ private:
     std::fflush(stderr);
   }
 
+  // A grant below the loop minimum sits on a larger loop device, so only the
+  // data subvolume's simple quota can stop a write at the grant. Write until
+  // the filesystem refuses, require that refusal at the grant on a larger
+  // device, then free the space. One line reports the result.
+  static bool proveSmallStorageQuota(uint32_t grantMB)
+  {
+    if (grantMB == 0 || grantMB >= prodigyContainerStorageLoopMinimumDeviceMB) return true;
+    constexpr uint64_t MiB = 1024ULL * 1024ULL;
+    struct statvfs storage = {};
+    if (statvfs("/storage", &storage) != 0) return false;
+    const uint64_t deviceMB = uint64_t(storage.f_blocks) * storage.f_frsize / MiB;
+    const char *path = "/storage/.pingpong-quota-probe";
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, S_IRUSR | S_IWUSR);
+    if (fd < 0) return false;
+    static char chunk[1 << 20];
+    std::memset(chunk, 0xA5, sizeof(chunk));
+    uint64_t written = 0;
+    int refused = 0;
+    while (written < uint64_t(grantMB + 16) * MiB)
+    {
+      const ssize_t wrote = pwrite(fd, chunk, sizeof(chunk), off_t(written));
+      if (wrote <= 0)
+      {
+        refused = wrote < 0 ? errno : ENOSPC;
+        break;
+      }
+      written += uint64_t(wrote);
+    }
+    if (!refused && fsync(fd) != 0) refused = errno;
+    close(fd);
+    unlink(path);
+    const bool held = (refused == EDQUOT || refused == ENOSPC) && written <= uint64_t(grantMB) * MiB &&
+                      written + 4 * MiB >= uint64_t(grantMB) * MiB && deviceMB > grantMB;
+    std::fprintf(stderr, "pingpong-storage-quota grantMB=%u deviceMB=%llu wroteBytes=%llu errno=%d result=%s\n",
+                 grantMB, (unsigned long long)deviceMB, (unsigned long long)written, refused, held ? "held" : "violated");
+    std::fflush(stderr);
+    return held;
+  }
+
   bool applyStorageTarget(uint32_t storageMB)
   {
     const uint64_t bytes = uint64_t(storageMB) * 1024ULL * 1024ULL;
@@ -1887,6 +1927,11 @@ public:
     currentLogicalCores = neuronHub->parameters.nLogicalCores;
     currentMemoryMB = neuronHub->parameters.memoryMB;
     currentStorageMB = neuronHub->parameters.storageMB;
+    if (!proveSmallStorageQuota(currentStorageMB))
+    {
+      basics_log("pingpong storage quota did not hold at the grant\n");
+      std::exit(EXIT_FAILURE);
+    }
     {
       String metricName;
       metricName.assign("pingpong.requests"_ctv);

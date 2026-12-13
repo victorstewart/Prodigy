@@ -18,8 +18,9 @@ fi
 
 case "${mode}" in
    standard)
-      # The 128 MiB Btrfs loop floor, on one data device per machine.
-      storage_mb=128
+      # A grant below the 128 MiB loop minimum: one 128 MiB loop device on the
+      # machine's data device, with a 64 MiB quota the container proves.
+      storage_mb=64
       read_only_root=false
       run_as_id=0
       skip_probe=0
@@ -105,6 +106,9 @@ jq -n \
    }
 ' > "${plan}"
 
+# The container proves its quota at the grant; wait for that line.
+receipt_args=()
+(( storage_mb )) && receipt_args=(--deploy-container-log-receipt="PingPongSmoke|pingpong-storage-quota|grantMB=${storage_mb}|result=held")
 public_args=()
 (( skip_probe )) || public_args=("${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}")
 "${launcher}" "${prodigy_bin}" \
@@ -126,4 +130,5 @@ public_args=()
    --deploy-ping-port=19090 \
    --deploy-ping-payload=ping \
    --deploy-ping-expect=pong \
-   --deploy-skip-probe="${skip_probe}"
+   --deploy-skip-probe="${skip_probe}" \
+   "${receipt_args[@]}"
