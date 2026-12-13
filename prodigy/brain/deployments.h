@@ -4108,6 +4108,7 @@ private:
     {
       return true;
     }
+    if (thisBrain != nullptr) thisBrain->noteDeploymentServed(plan.config.deploymentID());
     autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
     autoscaleTimer.dispatcher = this;
     autoscaleTimer.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
@@ -11202,6 +11203,8 @@ public:
   int64_t statefulDeferredScaleIntentUpdatedAtMs = 0;
 
   uint32_t nCrashes = 0;
+  // Served-deployment replacements since any member last reported healthy.
+  uint32_t servedReplacementsWithoutHealth = 0;
 
   bytell_hash_map<Machine *, uint32_t> countPerMachine;
   bytell_hash_map<Rack *, uint32_t> countPerRack;
@@ -11920,6 +11923,7 @@ public:
     {
       return;
     }
+    if (container->deploymentID == plan.config.deploymentID()) servedReplacementsWithoutHealth = 0;
 
     PRODIGY_DEBUG_LOG(
                  "deployment containerIsHealthy enter deploymentID=%llu appID=%u uuid=%llu stateBefore=%u waitingBefore=%llu nHealthy=%u/%u/%u\n",
@@ -12692,6 +12696,7 @@ public:
     uint64_t reportBytes = std::min<uint64_t>(report.size(), 256);
 
     bool failedBeforeDeployHealthy = false;
+    bool replenishServedReplica = false;
     if (container->deploymentID == plan.config.deploymentID())
     {
       ApplicationLifetime lifetime = container->lifetime;
@@ -12717,9 +12722,32 @@ public:
       failureReport.wasCanary = (lifetime == ApplicationLifetime::canary);
 
       failedCanary = !recoveryHeld && lifetime == ApplicationLifetime::canary;
-      failedBeforeDeployHealthy = restarted == false && failedCanary == false &&
+      const bool launchFailed = restarted == false && failedCanary == false &&
           (heldAwaitedLaunch || promotionAwaitedLaunch ||
            (state == DeploymentState::deploying && waitingOnContainers.contains(container)));
+      // A deployment that has served is never failed for one member that
+      // does not come back: ordinary scheduling replaces it.  Only a first
+      // rollout fails by name.  The replacements are bounded: without any
+      // member reporting healthy, each slot is replaced at most twice, and
+      // beyond that the member is retired without a replacement.
+      const bool servedReplica = launchFailed && previous == nullptr &&
+          thisBrain->deploymentMayHaveServed(plan.config.deploymentID());
+      failedBeforeDeployHealthy = launchFailed && !servedReplica;
+      if (servedReplica)
+      {
+        replenishServedReplica = servedReplacementsWithoutHealth < std::max<uint32_t>(nTarget(), 1) * 2;
+        if (replenishServedReplica) servedReplacementsWithoutHealth += 1;
+        String uuid = {};
+        uuid.assignItoh(container->uuid);
+        String message = {};
+        if (replenishServedReplica)
+          message.snprintf<"container {} did not become healthy; deployment {itoa} has served, so it is replaced, not failed"_ctv>(
+              uuid, plan.config.deploymentID());
+        else
+          message.snprintf<"container {} did not become healthy; deployment {itoa} replaced {itoa} members with none healthy since, so it is retired without a replacement"_ctv>(
+              uuid, plan.config.deploymentID(), uint64_t(servedReplacementsWithoutHealth));
+        thisBrain->pushSpinApplicationProgressToMothership(this, message);
+      }
     }
     // else a container from the previous deployment failed
 
@@ -12776,7 +12804,7 @@ public:
         stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
 
-      if (heldAwaitedLaunch || replenishCanonicalGraphReplica || replenishStatelessReplica)
+      if (heldAwaitedLaunch || replenishCanonicalGraphReplica || replenishStatelessReplica || replenishServedReplica)
       {
         releaseContainerPlacementCounts(container);
       }
@@ -12815,6 +12843,21 @@ public:
         architect(nullptr, false, false, false);
         if (toSchedule.size() > 0)
         {
+          schedule(nullptr);
+        }
+      }
+      else if (replenishServedReplica)
+      {
+        // The same path a promoted master takes for an underprovisioned
+        // deployment it recovers.
+        architect(nullptr, false, false, false);
+        if (toSchedule.size() > 0)
+        {
+          if (state == DeploymentState::none)
+          {
+            state = DeploymentState::deploying;
+            stateChangedAtMs = Time::now<TimeResolution::ms>();
+          }
           schedule(nullptr);
         }
       }

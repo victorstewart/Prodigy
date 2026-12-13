@@ -11140,6 +11140,7 @@ struct ProdigyLateLaunchHealthGrace {
 };
 
 inline constexpr size_t prodigyLateLaunchHealthGraceMaximumRecords = 65536;
+inline constexpr size_t prodigyServedDeploymentMaximumRecords = 65536;
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyLateLaunchHealthGrace& grace)
@@ -11185,6 +11186,11 @@ public:
   MothershipManagementEndpointConfig mothershipManagementEndpoint;
   // Held launches follow the endpoint in v38, canonical by container UUID.
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
+  // Then every deployment that has completed a rollout, ascending.  Known
+  // says the list is complete; without it (an older record, or one a Brain
+  // that cannot decode v38 kept from replicating) it is only a lower bound.
+  Vector<uint64_t> servedDeployments;
+  bool servedDeploymentHistoryKnown = false;
   // Version 39: canonical growth and ownership receipts by deployment.
   Vector<ProdigyShardHandoff> shardHandoffs;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
@@ -11230,6 +11236,8 @@ public:
         deploymentVersionReservations != other.deploymentVersionReservations ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
+        servedDeployments != other.servedDeployments ||
+        servedDeploymentHistoryKnown != other.servedDeploymentHistoryKnown ||
         shardHandoffs != other.shardHandoffs ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
@@ -12616,7 +12624,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
           [](const auto& h) { return h.replacing(); }) ? shardSuccessorVersion : shardHandoffVersion;
       applyVersionLayout(version);
     }
-    else if (!state.mothershipManagementEndpoint.empty() || !state.lateLaunchHealthGraces.empty())
+    else if (!state.mothershipManagementEndpoint.empty() || !state.lateLaunchHealthGraces.empty() ||
+             !state.servedDeployments.empty() || state.servedDeploymentHistoryKnown)
     {
       version = endpointAndGraceVersion;
       applyVersionLayout(version);
@@ -13077,9 +13086,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     for (uint8_t& byte : endpoint.mothershipStaticPublicKey) serializer.value1b(byte);
     for (uint8_t& byte : endpoint.psk) serializer.value1b(byte);
     serializer.container(state.lateLaunchHealthGraces, prodigyLateLaunchHealthGraceMaximumRecords);
+    serializer.value1b(state.servedDeploymentHistoryKnown);
+    serializer.container(state.servedDeployments, prodigyServedDeploymentMaximumRecords,
+        [](auto& s, uint64_t& deploymentID) { s.value8b(deploymentID); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      if (endpoint.empty() ? (version == endpointAndGraceVersion && state.lateLaunchHealthGraces.empty())
+      if (endpoint.empty() ? (version == endpointAndGraceVersion && state.lateLaunchHealthGraces.empty() &&
+                              state.servedDeployments.empty() && !state.servedDeploymentHistoryKnown)
                            : !prodigyMothershipManagementEndpointPublicPartsValid(endpoint))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -13095,12 +13108,24 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         }
         previousUUID = grace.containerUUID;
       }
+      uint64_t previousDeploymentID = 0;
+      for (uint64_t deploymentID : state.servedDeployments)
+      {
+        if (deploymentID <= previousDeploymentID)
+        {
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+        previousDeploymentID = deploymentID;
+      }
     }
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     state.mothershipManagementEndpoint = {};
     state.lateLaunchHealthGraces.clear();
+    state.servedDeployments.clear();
+    state.servedDeploymentHistoryKnown = false;
   }
   if (version >= shardHandoffVersion)
   {

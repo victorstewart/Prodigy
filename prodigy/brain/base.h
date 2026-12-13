@@ -627,6 +627,36 @@ public:
     noteLateLaunchHealthGraceChanged();
     return true;
   }
+  // Every deployment that has completed a rollout.  Deployment state is not
+  // replicated, so this is how a promoted master tells a deployment that
+  // has served from an interrupted first rollout.  While the history is not
+  // known (adopted from a record that lacked it) the set is a lower bound
+  // and any deployment may have served.
+  bytell_hash_set<uint64_t> servedDeploymentIDs;
+  bool servedDeploymentHistoryKnown = true;
+  bool deploymentMayHaveServed(uint64_t deploymentID) const
+  {
+    return !servedDeploymentHistoryKnown || servedDeploymentIDs.contains(deploymentID);
+  }
+  void noteDeploymentServed(uint64_t deploymentID)
+  {
+    if (servedDeploymentIDs.contains(deploymentID)) return;
+    servedDeploymentIDs.insert(deploymentID);
+    noteLateLaunchHealthGraceChanged();
+  }
+  Vector<uint64_t> servedDeploymentRecord(void) const
+  {
+    Vector<uint64_t> record = {};
+    for (uint64_t deploymentID : servedDeploymentIDs) record.push_back(deploymentID);
+    std::sort(record.begin(), record.end());
+    return record;
+  }
+  void adoptServedDeploymentRecord(const Vector<uint64_t>& record, bool known)
+  {
+    servedDeploymentIDs.clear();
+    for (uint64_t deploymentID : record) servedDeploymentIDs.insert(deploymentID);
+    servedDeploymentHistoryKnown = known;
+  }
   // Canonical (ascending deploymentID) replicated stateless autoscale state.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;

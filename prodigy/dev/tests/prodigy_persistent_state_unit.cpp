@@ -2927,6 +2927,9 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   String expected = withVersion(heldV36Bytes, 38);
   expected.append(endpointSlot);
   expected.append(graceSlot);
+  // Then the completed-rollout history: not known, no deployments.
+  const uint8_t historyUnknownAndEmpty[2] = {0, 0};
+  expected.append(historyUnknownAndEmpty, 2);
   suite.expect(encode(combined).equals(expected) && decodes(expected, &combined),
                "authority_v38_extends_holder_reservation_and_scaler_state_with_endpoint_and_grace");
   ProdigyShardHandoff growth;
@@ -2975,7 +2978,24 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   emptySlots.append(emptyEndpoint);
   const uint8_t zeroCount = 0;
   emptySlots.append(&zeroCount, 1);
+  emptySlots.append(&zeroCount, 1);
+  emptySlots.append(&zeroCount, 1);
   suite.expect(!decodes(emptySlots), "authority_v38_rejects_two_empty_slots");
+
+  // The completed-rollout history alone keeps v38: known with no
+  // deployment yet, or a lower bound.  Out-of-order IDs are rejected.
+  ProdigyMasterAuthorityRuntimeState history = combined;
+  history.servedDeploymentHistoryKnown = true;
+  const String knownEmpty = encode(history);
+  history.servedDeploymentHistoryKnown = false;
+  history.servedDeployments = {0x38B1000000000001, 0x38B1000000000002};
+  const String lowerBound = encode(history);
+  ProdigyMasterAuthorityRuntimeState decodedHistory = {};
+  const bool historyDecodes = masterAuthorityRecordVersion(knownEmpty) == 38 && masterAuthorityRecordVersion(lowerBound) == 38 &&
+      decodes(lowerBound, &history) && BitseryEngine::deserializeSafe(knownEmpty, decodedHistory) &&
+      decodedHistory.servedDeploymentHistoryKnown && decodedHistory.servedDeployments.empty();
+  history.servedDeployments = {0x38B1000000000002, 0x38B1000000000001};
+  suite.expect(historyDecodes && !decodes(encode(history)), "authority_v38_carries_the_completed_rollout_history_in_order");
 
   String emptyTail = {};
   emptyTail.assign(reservationOnlyBytes.data(), reservationOnlyBytes.size() - encodedReservationBytes - 1);
