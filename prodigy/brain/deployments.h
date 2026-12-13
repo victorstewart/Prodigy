@@ -17278,6 +17278,15 @@ private:
   // One launch per lifetime. Only base members can request shard growth or resize.
   static constexpr size_t launchDemandCount = 3;
   std::array<MachineCapacityDemand, launchDemandCount + 2> machineCapacityDemands = {};
+  // An outstanding operation belongs to this object only. Copying a plan or
+  // reconstructing its deployment never transfers permission to spend.
+  struct AdmissionReceipt {
+    uint64_t operationID = 0;
+    AdmissionReceipt() = default;
+    AdmissionReceipt(const AdmissionReceipt&) {}
+    AdmissionReceipt& operator=(const AdmissionReceipt&) { operationID = 0; return *this; }
+  };
+  std::array<AdmissionReceipt, launchDemandCount + 2> supplyAdmissions = {};
 
   size_t machineDemandIndex(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose) const
   {
@@ -17301,6 +17310,20 @@ private:
   }
 
 public:
+  void rememberSupplyAdmission(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose, uint64_t id)
+  {
+    const auto index = machineDemandIndex(lifetime, purpose);
+    if (index < supplyAdmissions.size()) supplyAdmissions[index].operationID = id;
+  }
+
+  bool ownsSupplyAdmission(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose,
+                           uint64_t id, uint64_t epoch) const
+  {
+    const auto index = machineDemandIndex(lifetime, purpose);
+    return index < supplyAdmissions.size() && id && supplyAdmissions[index].operationID == id &&
+           epoch && machineDemandEpoch() == epoch;
+  }
+
   const MachineCapacityDemand *machineCapacityDemand(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose) const
   {
     const size_t index = machineDemandIndex(lifetime, purpose);

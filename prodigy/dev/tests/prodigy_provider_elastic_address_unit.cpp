@@ -73,6 +73,7 @@ public:
   Vector<ExpectedCall> expectedIAM = {};
   uint32_t nextExpected = 0;
   uint32_t nextExpectedIAM = 0;
+  String prepared;
 
 protected:
 
@@ -80,8 +81,9 @@ protected:
                                               const String& actionBody,
                                               String& response,
                                               String& failure,
-                                              long *httpCode = nullptr) override
+                                              long *httpCode = nullptr, const PurchaseFence *purchase = nullptr) override
   {
+    if (purchase && !purchase->consume("fixture/us-east-1"_ctv, "us-east-1"_ctv)) co_return false;
     response.clear();
     failure.clear();
     if (httpCode)
@@ -104,7 +106,22 @@ protected:
     String bodyText = {};
     bodyText.assign(actionBody);
 
-    if (suite)
+    if (purchase)
+    {
+      // Compare the native field and its tag to the exact prepared digest.
+      // Never print a launch body, even in a failed synthetic expectation.
+      String native, mirror;
+      native.append("&ClientToken="_ctv);
+      native.append(prepared);
+      native.append('&');
+      mirror.append("&TagSpecification.1.Tag.3.Value="_ctv);
+      mirror.append(prepared);
+      suite->expect(prepared.size() == 64 && stringContains(bodyText, "Action=RunInstances&"_ctv) &&
+                        stringContains(bodyText, "&LaunchTemplate.LaunchTemplateId=lt-1&"_ctv) &&
+                        stringContains(bodyText, native) && stringContains(bodyText, mirror),
+                    "aws_bound_submission_matches_prepared_request");
+    }
+    else if (suite)
     {
       const bool bodyMatches = call.bodyContains.size() == 0 || stringContains(bodyText, call.bodyContains);
       if (bodyMatches == false)
@@ -393,6 +410,81 @@ static void testAwsFailedLaunchDoesNotResubmit(TestSuite& suite)
     suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
                      aws.nextExpected == aws.expected.size() && stringContains(failure, "reconciliation inconclusive"_ctv),
                  "aws_failed_purchase_holds_after_one_create_and_inventory_only");
+  }
+}
+
+static void testAwsBoundPurchase(TestSuite& suite)
+{
+  enum class Scenario { accept, reject, lostAuthority };
+  for (Scenario scenario : {Scenario::accept, Scenario::reject, Scenario::lostAuthority})
+  {
+    FakeAwsElasticIaaS aws;
+    aws.suite = &suite;
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.providerScope = "fixture/us-east-1"_ctv;
+    runtime.aws.bootstrapLaunchTemplateName = "fixture"_ctv;
+    runtime.aws.bootstrapLaunchTemplateVersion = "1"_ctv;
+    aws.configureRuntimeEnvironment(runtime);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines;
+    String failure;
+    // Resolve the configured region without any metadata or credential calls.
+    aws.expected.push_back({"Action=DescribeInstances"_ctv, 200, true,
+                            "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv});
+    aws.getMachines(&stack, "us-east-1"_ctv, machines, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && machines.empty() &&
+                     aws.nextExpected == 1, "aws_bound_fixture_region");
+    scriptAwsBootstrapPlacement(aws);
+    aws.expected.push_back({"Action=AuthorizeSecurityGroupIngress"_ctv, 200, true, {}});
+    aws.expected.push_back({"Action=AuthorizeSecurityGroupIngress"_ctv, 200, true, {}});
+    aws.expected.push_back({"Action=DescribeLaunchTemplates"_ctv, 200, true,
+                            "<launchTemplateSet><item><launchTemplateId>lt-1</launchTemplateId></item></launchTemplateSet>"_ctv});
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    struct Progress : BrainIaaSMachineProvisioningProgressSink {
+      uint32_t accepted = 0, ready = 0;
+      void reportMachineProvisioningAccepted(const String& id) override { accepted += id == "i-fixture"_ctv; }
+      void reportMachineProvisioned(const Machine&) override { ++ready; }
+      void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>&) override {}
+    } progress;
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
+    unsigned saved = 0, validated = 0;
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      ++saved;
+      const bool shape = attempts.size() == 1 && attempts.front().ordinal == 0 && attempts.front().count == 1 &&
+                         attempts.front().provider == "aws"_ctv && attempts.front().scope == runtime.providerScope &&
+                         attempts.front().account.empty() && attempts.front().instruction.region == "us-east-1"_ctv &&
+                         attempts.front().requestIdentity.size() == 64 && aws.nextExpected == aws.expected.size();
+      suite.expect(shape, "aws_bound_single_batch_before_dispatch");
+      if (!shape) { receipt(false); return; }
+      aws.prepared = attempts.front().requestIdentity;
+      if (scenario == Scenario::accept)
+      {
+        String reply;
+        reply.append("<RunInstancesResponse><instancesSet><item><instanceId>i-fixture</instanceId><clientToken>"_ctv);
+        reply.append(aws.prepared);
+        reply.append("</clientToken></item></instancesSet></RunInstancesResponse>"_ctv);
+        aws.expected.push_back({"Action=RunInstances"_ctv, 200, true, reply});
+        // End before readiness checks. A conflicting inventory cannot start a machine.
+        aws.expected.push_back({"Action=DescribeInstances"_ctv, 200, true,
+          "<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>i-fixture</instanceId>"
+          "<clientToken>different</clientToken><instanceType>t3.micro</instanceType><instanceState><name>pending</name></instanceState>"
+          "<placement><availabilityZone>us-east-1a</availabilityZone></placement></item></instancesSet></item>"
+          "</reservationSet></DescribeInstancesResponse>"_ctv});
+      }
+      receipt(scenario != Scenario::reject);
+    }, [&] { ++validated; return scenario != Scenario::lostAuthority; });
+    aws.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    const bool sent = scenario == Scenario::accept;
+    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && !call.settled() && machines.empty() &&
+                     saved == 1 && validated == unsigned(scenario != Scenario::reject) &&
+                     call.purchaseIssued() == sent && progress.accepted == unsigned(sent) && !progress.ready &&
+                     aws.nextExpected == aws.expected.size() && !call.takePurchasePermit(0),
+                 "aws_bound_issue_once_or_hold");
   }
 }
 
@@ -725,6 +817,33 @@ static void testAwsInventoryCompleteness(TestSuite& suite)
       delete machine;
     }
   };
+  const String expected = "fixture-native"_ctv;
+  auto matches = [&](const String& echo, bool launch)
+  {
+    String xml;
+    if (launch) xml.append("<RunInstancesResponse><instancesSet><item>"_ctv);
+    else xml.append("<DescribeInstancesResponse><reservationSet><item><instancesSet><item>"_ctv);
+    xml.append("<instanceId>i-a</instanceId><instanceType>type-a</instanceType><instanceState><name>running</name></instanceState>"
+               "<placement><availabilityZone>test-a</availabilityZone></placement>"_ctv);
+    xml.append(echo);
+    if (launch) xml.append("</item></instancesSet></RunInstancesResponse>"_ctv);
+    else xml.append("</item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv);
+    AwsInstanceInventory inventory;
+    inventory.launchResponse = launch;
+    inventory.expectedToken = &expected;
+    Vector<String> blocks;
+    return awsCollectSetItemBlocks(xml, "instancesSet", blocks, &inventory) && inventory.identities.size() == 1;
+  };
+  for (bool launch : {false, true})
+  {
+    suite.expect(matches("<clientToken>fixture-native</clientToken>"_ctv, launch), "aws_native_echo");
+    suite.expect(!matches("<clientToken>other</clientToken>"_ctv, launch), "aws_wrong_native_echo");
+    suite.expect(!matches("<clientToken>fixture-native</clientToken><clientToken>fixture-native</clientToken>"_ctv, launch),
+                 "aws_duplicate_native_echo");
+    suite.expect(matches({}, launch) == launch, "aws_inventory_requires_native_echo");
+  }
+  suite.expect(!matches("<metadata><clientToken>fixture-native</clientToken></metadata>"_ctv, false),
+               "aws_nested_echo_is_not_native");
   const String more = page({}, "<nextToken>more</nextToken>"_ctv);
   check(empty, {}, true, 0, "aws_inventory_empty");
   check(more, empty, true, 1, "aws_inventory_complete");
@@ -740,6 +859,7 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-failed-purchase") == 0)
   {
     testAwsFailedLaunchDoesNotResubmit(suite);
+    testAwsBoundPurchase(suite);
     testAwsInventoryCompleteness(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
@@ -749,6 +869,7 @@ int main(void)
   testAwsParseMetadataCredentialMaterial(suite);
   testAwsPreflightRequiresInstanceProfile(suite);
   testAwsFailedLaunchDoesNotResubmit(suite);
+  testAwsBoundPurchase(suite);
   testAwsInventoryCompleteness(suite);
   testAwsPreflightChecksProfileAndDryRuns(suite);
   testAwsPreflightListsDryRunFailures(suite);

@@ -348,6 +348,70 @@ public:
 
   ~BrainIaaSProvisioningCall() { progress.configureSink(nullptr); }
 
+  // The provider resolves the final body first. Persist the whole instruction
+  // once and give each outbound request exactly one last authority check.
+  using PurchaseRows = std::vector<ProdigyPurchaseAttempt>;
+  using PurchaseReceipt = std::function<void(bool)>;
+  using PreparePurchase = std::function<void(const PurchaseRows&, PurchaseReceipt)>;
+
+private:
+  CoroutineStack *purchaseStack = nullptr;
+  PreparePurchase prepare;
+  std::function<bool()> current;
+  std::vector<uint32_t> ordinals;
+  size_t taken = 0;
+  bool submitted = false;
+  bool permitted = false;
+
+public:
+  void bindPurchase(CoroutineStack& stack, PreparePurchase save, std::function<bool()> validate)
+  {
+    purchaseStack = &stack;
+    prepare = std::move(save);
+    current = std::move(validate);
+  }
+
+  bool purchaseBound() const { return purchaseStack != nullptr; }
+
+  ProdigyHostTask<bool> preparePurchase(const PurchaseRows& attempts)
+  {
+    if (!purchaseBound() || !prepare || !current || submitted || attempts.empty()) co_return false;
+    submitted = true;
+    for (const auto& attempt : attempts) ordinals.push_back(attempt.ordinal);
+    // Register the actual provider stack before returning to its caller.
+    // A naked HostCompletion would not increment its suspension generation.
+    struct Receipt { bool done = false, ok = false; CoroutineStack *wake = nullptr; };
+    auto receipt = std::make_shared<Receipt>();
+    prepare(attempts, [weak = std::weak_ptr<Receipt>(receipt)](bool ok) {
+      auto pending = weak.lock();
+      if (!pending || pending->done) return;
+      pending->done = true;
+      pending->ok = ok;
+      if (pending->wake) pending->wake->co_consume();
+    });
+    if (!receipt->done)
+    {
+      receipt->wake = purchaseStack;
+      co_await ProdigyHostSuspend(*purchaseStack);
+      receipt->wake = nullptr;
+    }
+    permitted = receipt->done && receipt->ok;
+    co_return permitted;
+  }
+
+  bool takePurchasePermit(uint32_t ordinal)
+  {
+    if (!permitted || taken >= ordinals.size() || ordinals[taken] != ordinal || !current())
+    {
+      permitted = false;
+      return false;
+    }
+    ++taken;
+    return true;
+  }
+
+  bool purchaseIssued() const { return permitted && taken == ordinals.size(); }
+
   // An error alone is not a settlement. Only a known outcome (including
   // confirmed compensation) releases the matching durable reservation.
   void settle() { completed = true; }
@@ -379,6 +443,8 @@ public:
     String launchToken;
     String clusterTag;
     bool prodigyTagged = false;
+    // Mutable provider metadata, never an independent receipt of ownership.
+    String requestIdentity;
   };
 
   // Only clear failure after a complete account listing, including a proven

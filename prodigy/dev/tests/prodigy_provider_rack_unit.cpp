@@ -370,6 +370,158 @@ static void testVultrAccountInventory(TestSuite& suite)
   }
 }
 
+static void testVultrBoundPurchase(TestSuite& suite)
+{
+  enum class Cut { existing, refused, stale, lastPermit, uncertain, missingID };
+  String previous;
+  for (auto cut : {Cut::existing, Cut::refused, Cut::stale, Cut::lastPermit, Cut::uncertain, Cut::missingID})
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    CountingProvisioningProgressSink progress = {};
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &progress};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    const uint32_t count = cut == Cut::lastPermit ? 2 : 1;
+    unsigned saves = 0, checks = 0;
+    BrainIaaSProvisioningCall::PurchaseRows rows;
+    BrainIaaSProvisioningCall::PurchaseReceipt saved;
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      ++saves;
+      rows = attempts;
+      saved = std::move(receipt);
+    }, [&] {
+      ++checks;
+      return cut != Cut::stale && !(cut == Cut::lastPermit && checks == 2);
+    });
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, count, false, machines, failure);
+    if (http.requests.size() == 1)
+      http.complete(MultiCurlClient::Status::success, 200,
+          R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json"_ctv);
+    String inventory = {};
+    inventory.append(R"json({"bare_metals":[)json"_ctv);
+    if (cut == Cut::existing)
+    {
+      inventory.append(R"json({"id":"other","label":)json"_ctv);
+      prodigyAppendEscapedJSONStringLiteral(inventory, scriptedVultrRecoveryLabel());
+      inventory.append('}');
+    }
+    inventory.append("]}"_ctv);
+    const auto lookups = 1 + count;
+    for (unsigned i = 1; i < lookups && http.requests.size() == i &&
+         http.requests.back().method == MultiCurlClient::Method::get; ++i)
+      http.complete(MultiCurlClient::Status::success, 200, inventory);
+    if (cut == Cut::existing)
+    {
+      suite.expect(!saved && !saves && !checks && !call.purchaseIssued() && http.requests.size() == lookups &&
+                       failure == "vultr existing allocation requires independent confirmation"_ctv,
+                   "vultr_bound_matching_label_is_not_ownership");
+    }
+    else
+    {
+      bool exact = rows.size() == count;
+      for (unsigned i = 0; exact && i < count; ++i)
+      {
+        const auto& row = rows[i];
+        exact = row.ordinal == i && row.count == 1 && row.provider == "vultr"_ctv &&
+                row.scope == "ewr"_ctv && row.instruction.region == "ewr"_ctv && row.account.empty() &&
+                prodigyIsSHA256HexDigest(row.requestIdentity) &&
+                (i == 0 || !row.requestIdentity.equals(rows[0].requestIdentity));
+      }
+      suite.expect(exact && saves == 1 && saved && !checks && !call.purchaseIssued() &&
+                       http.requests.size() == lookups && stack.hasSuspendedCoroutines(),
+                   "vultr_bound_all_ordinals_wait_for_durable_funding");
+      if (saved)
+      {
+        saved(cut != Cut::refused);
+        saved(true); // A duplicate cannot reverse refusal or trigger another dispatch.
+      }
+      if (cut == Cut::uncertain || cut == Cut::missingID)
+      {
+        const bool sent = http.requests.size() == lookups + 1 && http.requests.back().method == MultiCurlClient::Method::post;
+        bool tagged = false;
+        if (sent && exact)
+        {
+          const auto& body = http.requests.back().body;
+          std::string_view wire(reinterpret_cast<const char *>(body.data()), body.size());
+          String marker = {};
+          marker.append("\"prodigy-request-"_ctv);
+          marker.append(rows[0].requestIdentity);
+          marker.append('"');
+          const auto first = wire.find("\"prodigy-request-");
+          tagged = first != wire.npos && wire.find(marker.c_str()) == first &&
+                   wire.find("\"prodigy-request-", first + 1) == wire.npos &&
+                   (previous.empty() || previous.equals(rows[0].requestIdentity));
+          previous = rows[0].requestIdentity;
+        }
+        suite.expect(sent && tagged && checks == 1 && call.purchaseIssued(), "vultr_bound_single_exact_request_tag");
+        if (sent)
+        {
+          if (cut == Cut::uncertain) http.complete(MultiCurlClient::Status::transportFailure, 503);
+          else http.complete(MultiCurlClient::Status::success, 202, "{}"_ctv);
+        }
+        suite.expect(http.requests.size() == lookups + 1 && failure == "vultr create unconfirmed"_ctv,
+                     "vultr_bound_ambiguous_create_never_retries_or_adopts_by_label");
+      }
+      else
+      {
+        const bool refused = cut == Cut::refused;
+        suite.expect(!call.purchaseIssued() && http.requests.size() == lookups && checks == (refused ? 0u : count) &&
+                         (refused ? failure == "vultr purchase not confirmed"_ctv :
+                                    failure == "vultr purchase authority changed"_ctv),
+                     "vultr_bound_no_partial_batch_on_refusal_or_lost_authority");
+      }
+    }
+    suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && !progress.acceptedCalls && machines.empty(),
+                 "vultr_bound_no_implicit_acceptance_or_rollback");
+  }
+
+  // Read the actual sent identity through both account listing paths. Mutable
+  // evidence must never become a provider-native token or a partial inventory.
+  enum class Tag { exact, shortID, longID, duplicate };
+  for (auto tag : {Tag::exact, Tag::shortID, Tag::longID, Tag::duplicate})
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    std::vector<BrainIaaS::AccountAllocation> rows;
+    String failure = {};
+    CoroutineStack stack = {};
+    provider.getAccountAllocations(&stack, rows, failure);
+    for (bool vm : {false, true})
+    {
+      String page = {};
+      if (vm) page.append(R"json({"instances":[{"id":"vm","tags":["prodigy-request-)json"_ctv);
+      else page.append(R"json({"bare_metals":[{"id":"metal","tags":["prodigy-request-)json"_ctv);
+      if (vm && tag == Tag::shortID && !previous.empty()) page.append(previous.data(), previous.size() - 1);
+      else page.append(previous);
+      if (vm && tag == Tag::longID) page.append('0');
+      if (vm && tag == Tag::duplicate)
+      {
+        page.append(R"json(","prodigy-request-)json"_ctv);
+        page.append(previous);
+      }
+      page.append(R"json("]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
+      if (stack.hasSuspendedCoroutines()) http.complete(MultiCurlClient::Status::success, 200, page);
+    }
+    const bool complete = !stack.hasSuspendedCoroutines() && http.requests.size() == 2;
+    if (tag == Tag::exact)
+      suite.expect(complete && failure.empty() && rows.size() == 2 && previous.size() == 64 &&
+                       rows[0].requestIdentity.equals(previous) && rows[1].requestIdentity.equals(previous) &&
+                       rows[0].launchToken.empty() && rows[1].launchToken.empty(),
+                   "vultr_bound_request_tags_are_evidence_only");
+    else
+      suite.expect(complete && !failure.empty() && rows.empty(), "vultr_bound_bad_tag_withholds_all_kinds");
+  }
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -377,6 +529,7 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-failed-purchase") == 0)
   {
     testVultrFailedPurchase(suite);
+    testVultrBoundPurchase(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -1263,6 +1416,7 @@ int main(void)
   }
 
   testVultrFailedPurchase(suite);
+  testVultrBoundPurchase(suite);
   testVultrAccountInventory(suite);
 
   {

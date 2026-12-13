@@ -7,6 +7,7 @@
 #include <prodigy/brain/base.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/json.h>
+#include <prodigy/sha256.digest.h>
 #include <prodigy/netdev.detect.h>
 #include <networking/bgp.h>
 #include <services/base64.h>
@@ -359,6 +360,38 @@ static inline void vultrAccumulateMachineIDsByLabel(simdjson::dom::element doc,
 static inline bool vultrRecoverySeedIdentityMatches(const String& expectedID, uint32_t matches, const String& recoveredID)
 {
   return expectedID.empty() || (matches == 1 && recoveredID == expectedID);
+}
+
+// Bind the resolved create body before adding its own correlation tag.
+// The label already includes cluster, operation, instruction, role and ordinal.
+// The scope is a namespace only. No verified Vultr account ID is available.
+static inline bool vultrBindCreateRequest(const String& scope, const String& schema,
+                                          MachineLifetime lifetime, const String& endpoint,
+                                          uint32_t ordinal, uint64_t tagsEnd, String& body,
+                                          ProdigyPurchaseAttempt& attempt)
+{
+  if (scope.empty() || schema.empty() || endpoint.empty() || tagsEnd >= body.size() ||
+      body[tagsEnd] != ']') return false;
+  String identity = {};
+  identity.snprintf<"vultr-create-v1:{itoa}:{itoa}:"_ctv>(uint8_t(lifetime), ordinal);
+  prodigyAppendEscapedJSONStringLiteral(identity, scope);
+  prodigyAppendEscapedJSONStringLiteral(identity, schema);
+  prodigyAppendEscapedJSONStringLiteral(identity, endpoint);
+  identity.append(body);
+  attempt.ordinal = ordinal;
+  attempt.count = 1;
+  attempt.provider.assign("vultr"_ctv);
+  attempt.scope = scope;
+  if (!prodigyComputeSHA256Hex(identity, attempt.requestIdentity)) return false;
+
+  String tagged = {};
+  tagged.append(body.data(), tagsEnd);
+  tagged.append(",\"prodigy-request-"_ctv);
+  tagged.append(attempt.requestIdentity);
+  tagged.append('"');
+  tagged.append(body.data() + tagsEnd, body.size() - tagsEnd);
+  body = std::move(tagged);
+  return true;
 }
 
 static inline bool vultrBuildProvisioningMachineIdentity(const String& clusterUUID,
@@ -2605,6 +2638,16 @@ public:
       co_return;
     }
 
+    const bool bound = call.purchaseBound();
+    const String scope = runtimeEnvironment.providerScope;
+    if (bound && (scope.empty() || !count))
+    {
+      error.assign("vultr purchase scope or count missing"_ctv);
+      co_return;
+    }
+    std::vector<ProdigyPurchaseAttempt> attempts;
+    if (bound) attempts.reserve(count);
+
     if (!expectedSeedID.empty())
     {
       if (count != 1 || config.slug.empty())
@@ -2711,6 +2754,7 @@ public:
       operationTag.snprintf<"prodigy-operation-{itoh}"_ctv>(call.operationID);
       body.append(","_ctv);
       prodigyAppendEscapedJSONStringLiteral(body, operationTag);
+      const auto tagsEnd = body.size();
       body.append("]"_ctv);
       if (appendCreateImageFields(config, body, error) == false)
       {
@@ -2737,6 +2781,16 @@ public:
         prodigyAppendEscapedJSONStringLiteral(body, userData);
       }
       body.append("}"_ctv);
+      if (bound)
+      {
+        auto& attempt = attempts.emplace_back();
+        attempt.instruction.region = region;
+        if (!vultrBindCreateRequest(scope, config.slug, lifetime, url, i, tagsEnd, body, attempt))
+        {
+          error.assign("vultr create request identity unavailable"_ctv);
+          co_return;
+        }
+      }
       submission.body = std::move(body);
     }
 
@@ -2758,6 +2812,11 @@ public:
       }
       if (labelMatches == 1)
       {
+        if (bound)
+        {
+          error.assign("vultr existing allocation requires independent confirmation"_ctv);
+          co_return;
+        }
         continue;
       }
 
@@ -2771,6 +2830,22 @@ public:
     Vector<MultiCurlClient::Result> results = {};
     if (requests.empty() == false)
     {
+      if (bound)
+      {
+        if (attempts.size() != count || requests.size() != count ||
+            !runtimeEnvironment.providerScope.equals(scope) || !co_await call.preparePurchase(attempts) ||
+            !runtimeEnvironment.providerScope.equals(scope))
+        {
+          error.assign("vultr purchase not confirmed"_ctv);
+          co_return;
+        }
+        for (uint32_t i = 0; i < count; ++i)
+          if (!call.takePurchasePermit(i))
+          {
+            error.assign("vultr purchase authority changed"_ctv);
+            co_return;
+          }
+      }
       results = co_await client.sendBatch(coro, std::move(requests));
     }
     Vector<PendingMachineProvisioning> pendingMachines;
@@ -2821,6 +2896,13 @@ public:
         }
       }
 
+      // A mutable label after an uncertain POST is not an accepted ID.
+      if (bound && createdID.empty())
+      {
+        preserveForReview = true;
+        if (error.empty()) error.assign("vultr create unconfirmed"_ctv);
+        continue;
+      }
       if (createdID.empty())
       {
         String recoveryFailure = {};
@@ -3034,6 +3116,7 @@ private:
               !optionalString("label", label)) co_return;
           bool tagged = false;
           std::string_view clusterTag;
+          String requestIdentity;
           if (row["tags"].error() != simdjson::NO_SUCH_FIELD)
           {
             if (!row["tags"].is_array()) co_return;
@@ -3042,6 +3125,13 @@ private:
               std::string_view value;
               if (tag.get(value)) co_return;
               if (value == "prodigy") tagged = true;
+              constexpr std::string_view requestPrefix = "prodigy-request-";
+              if (unresolved && value.starts_with(requestPrefix))
+              {
+                if (!requestIdentity.empty()) co_return;
+                requestIdentity.assign(value.substr(requestPrefix.size()));
+                if (!prodigyIsSHA256HexDigest(requestIdentity)) co_return;
+              }
               if (unresolved && vultrIsProdigyClusterMembershipTag(value))
               {
                 if (!clusterTag.empty()) co_return;
@@ -3059,7 +3149,8 @@ private:
             if (!label.empty()) allocation.label.assign(label);
             if (!clusterTag.empty()) allocation.clusterTag.assign(clusterTag);
             allocation.prodigyTagged = tagged;
-            // Vultr emits an operation tag, not a provider-native launch token.
+            allocation.requestIdentity = std::move(requestIdentity);
+            // Neither the operation tag nor the request tag is a native launch token.
             continue;
           }
           if (!tagged) continue;

@@ -344,17 +344,21 @@ static inline bool awsExtractXMLValue(const String& text, const char *tag, Strin
 
 struct AwsInventoryIdentity
 {
-  String instanceID, instanceType, availabilityZone;
+  String instanceID, instanceType, availabilityZone, launchToken;
 };
 
 struct AwsInstanceInventory
 {
+  // Only the launch path needs strict native echo evidence. A normal list
+  // also includes older instances created without a ClientToken.
+  const String *expectedToken = nullptr;
+  bool launchResponse = false;
   bytell_hash_set<String> ids;
   Vector<AwsInventoryIdentity> identities;
   String nextToken;
 };
 
-// Only getMachines needs a complete DescribeInstances inventory. Other queries
+// Only structured inventory and purchase responses require complete XML. Other queries
 // also consume response fragments, including partial launch evidence.
 static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag, Vector<String>& blocks,
                                            AwsInstanceInventory *inventory = nullptr)
@@ -367,6 +371,9 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
   size_t depth = 0, setDepth = 0, start = 0, cursor = 0;
   bool root = false, reservations = false, instances = false, state = false;
   AwsInventoryIdentity member;
+  const bool launch = inventory && inventory->launchResponse;
+  const size_t itemDepth = launch ? 3 : 5;
+  const View responseName = launch ? "RunInstancesResponse" : "DescribeInstancesResponse";
   String closeSet;
   if (!inventory) closeSet.snprintf<"</{}>"_ctv>(String(setTag));
   if (inventory)
@@ -383,7 +390,7 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
   while (cursor < text.size())
   {
     const size_t open = text.find('<', cursor);
-    if (inventory && (depth < 4 || (setDepth && depth <= 5)) &&
+    if (inventory && (depth < itemDepth - 1 || (setDepth && depth <= itemDepth)) &&
         !(depth == 2 && path[1] == "requestId") && text.find_first_not_of(space, cursor) < open) return false;
     if (open == View::npos) break;
     const size_t end = text.find('>', open);
@@ -411,13 +418,17 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
     if (closing)
     {
       if (!depth || (inventory && path[depth - 1] != tag)) return !inventory;
-      if (inventory && depth == 3 && !instances) return false;
+      if (inventory && !launch && depth == 3 && !instances) return false;
       if (setDepth && depth == setDepth + 1 && tag == "item")
       {
         if (inventory)
         {
-          if (!state || member.instanceID.empty() || member.instanceType.empty() || member.availabilityZone.empty() ||
+          if (member.instanceID.empty() || (!launch && (!state || member.instanceType.empty() || member.availabilityZone.empty())) ||
               !inventory->ids.insert(member.instanceID).second) return false;
+          // A successful launch can omit the echo. Only a direct, exact
+          // native field in the subsequent inventory can establish readiness.
+          if (inventory->expectedToken && (!launch || !member.launchToken.empty()) &&
+              member.launchToken != *inventory->expectedToken) return false;
           inventory->identities.push_back(std::move(member));
         }
         blocks.push_back(xml.substr(start, open - start, Copy::yes));
@@ -435,15 +446,25 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
     }
     if (inventory)
     {
-      if (!depth && tag.starts_with("DescribeInstancesResponse xmlns=\"") && tag.ends_with("\"") &&
-          tag.find_first_of("<\"", sizeof("DescribeInstancesResponse xmlns=\"") - 1) == tag.size() - 1)
-        tag = "DescribeInstancesResponse";
+      if (!depth && tag.starts_with(responseName) && tag.substr(responseName.size()).starts_with(" xmlns=\"") &&
+          tag.ends_with("\"") && tag.find_first_of("<\"", responseName.size() + 8) == tag.size() - 1)
+        tag = responseName;
       if (depth == 32 || tag.empty() ||
           tag.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.:") != View::npos) return false;
       if (!depth)
       {
-        if (root || tag != "DescribeInstancesResponse" || empty) return false;
+        if (root || tag != responseName || empty) return false;
         root = true;
+      }
+      else if (launch)
+      {
+        if (tag == setTag)
+        {
+          if (depth != 1 || instances || empty) return false;
+          instances = true;
+        }
+        else if ((depth == 2 && setDepth && (tag != "item" || empty)) ||
+                 tag == "nextToken" || tag == responseName) return false;
       }
       else if (depth == 1)
       {
@@ -466,10 +487,11 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
       // Match the direct instance fields, never names inside unrelated metadata.
       String *field = nullptr;
       if (depth == 1 && tag == "nextToken") field = &inventory->nextToken;
-      if (setDepth && depth == 5 && tag == "instanceId") field = &member.instanceID;
-      if (setDepth && depth == 5 && tag == "instanceType") field = &member.instanceType;
-      if (setDepth && depth == 6 && path[5] == "placement" && tag == "availabilityZone") field = &member.availabilityZone;
-      const bool stateName = setDepth && depth == 6 && path[5] == "instanceState" && tag == "name";
+      if (setDepth && depth == itemDepth && tag == "instanceId") field = &member.instanceID;
+      if (inventory->expectedToken && setDepth && depth == itemDepth && tag == "clientToken") field = &member.launchToken;
+      if (!launch && setDepth && depth == 5 && tag == "instanceType") field = &member.instanceType;
+      if (!launch && setDepth && depth == 6 && path[5] == "placement" && tag == "availabilityZone") field = &member.availabilityZone;
+      const bool stateName = !launch && setDepth && depth == 6 && path[5] == "instanceState" && tag == "name";
       if (field || stateName)
       {
         const size_t close = text.find('<', cursor);
@@ -503,7 +525,7 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
     }
     ++depth;
   }
-  return !inventory || (root && reservations && !depth);
+  return !inventory || (root && (launch ? instances : reservations) && !depth);
 }
 
 static inline void awsCollectInstanceBlocks(const String& xml, Vector<String>& blocks)
@@ -1064,11 +1086,22 @@ private:
 
 protected:
 
+  struct PurchaseFence {
+    BrainIaaSProvisioningCall& call;
+    String scope, region;
+
+    bool consume(const String& currentScope, const String& currentRegion) const
+    {
+      return scope == currentScope && region == currentRegion && call.takePurchasePermit(0);
+    }
+  };
+
   virtual ProdigyHostTask<bool> sendElasticEC2Request(CoroutineStack *coro,
                                                       const String& actionBody,
                                                       String& response,
                                                       String& failure,
-                                                      long *httpCode = nullptr)
+                                                      long *httpCode = nullptr,
+                                                      const PurchaseFence *purchase = nullptr)
   {
     if (!co_await ensureRegion(coro))
     {
@@ -1078,6 +1111,14 @@ protected:
 
     if (!co_await ensureCredential(coro, failure))
     {
+      co_return false;
+    }
+
+    // Region discovery and provider preparation may suspend. Consume the
+    // single batch permit only after both, before synchronous submission.
+    if (purchase && !purchase->consume(runtimeEnvironment.providerScope, region))
+    {
+      failure.assign("aws purchase authority changed"_ctv);
       co_return false;
     }
 
@@ -2154,7 +2195,8 @@ private:
     co_return co_await request(coro, body, response, failure);
   }
 
-  ProdigyHostTask<bool> ensureBootstrapLaunchTemplate(CoroutineStack *coro, String& launchTemplateName, String& launchTemplateVersion, String& failure)
+  ProdigyHostTask<bool> ensureBootstrapLaunchTemplate(CoroutineStack *coro, String& launchTemplateName, String& launchTemplateVersion,
+                                                            String& launchTemplateID, String& failure)
   {
     launchTemplateName = runtimeEnvironment.aws.bootstrapLaunchTemplateName;
     launchTemplateVersion = runtimeEnvironment.aws.bootstrapLaunchTemplateVersion;
@@ -2179,7 +2221,7 @@ private:
       co_return false;
     }
 
-    String launchTemplateID = {};
+    launchTemplateID.clear();
     String defaultVersionNumber = {};
     String latestVersionNumber = {};
     if (co_await describeBootstrapLaunchTemplate(coro, launchTemplateName, launchTemplateID, defaultVersionNumber, latestVersionNumber, failure) == false)
@@ -2675,6 +2717,8 @@ private:
                                                const String& launchToken,
                                                String& operationFailure)
   {
+    // A tag lookup cannot prove an ambiguous batch belongs to this attempt.
+    if (call.purchaseBound() && acceptedIDs.size() != count) co_return false;
     String compensationFailure;
     if (!co_await compensateRunInstances(coro,
                                          acceptedIDs,
@@ -2981,7 +3025,7 @@ public:
     String provisioningClusterUUIDTagValue;
     if (call.clusterUUID) provisioningClusterUUIDTagValue.assignItoh(call.clusterUUID);
     auto& provisioningProgress = call.progress;
-    (void)isBrain;
+    const bool bound = call.purchaseBound();
     if (lifetime == MachineLifetime::owned)
     {
       error.assign("aws auto provisioning does not support MachineLifetime::owned"_ctv);
@@ -3032,7 +3076,8 @@ public:
 
     String launchTemplateName = {};
     String launchTemplateVersion = {};
-    if (co_await ensureBootstrapLaunchTemplate(coro, launchTemplateName, launchTemplateVersion, error) == false)
+    String launchTemplateID;
+    if (co_await ensureBootstrapLaunchTemplate(coro, launchTemplateName, launchTemplateVersion, launchTemplateID, error) == false)
     {
       co_return;
     }
@@ -3059,6 +3104,7 @@ public:
 
       return false;
     };
+    PurchaseFence fence{call, runtimeEnvironment.providerScope, region};
     String launchToken;
     {
       bool first = true;
@@ -3085,19 +3131,20 @@ public:
       tokenComponents.push_back(storageText);
       tokenComponents.push_back(operationIDText);
       tokenComponents.push_back(instructionIndexText);
-      if (!AwsHttpRequest::idempotencyToken(tokenComponents, launchToken))
+      if (!bound && !AwsHttpRequest::idempotencyToken(tokenComponents, launchToken))
       {
         error.assign("aws RunInstances ClientToken generation failed"_ctv);
         co_return;
       }
       awsAppendQueryParam(body, "Action"_ctv, "RunInstances"_ctv, first);
       awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
-      awsAppendQueryParam(body, "ClientToken"_ctv, launchToken, first);
+      if (!bound) awsAppendQueryParam(body, "ClientToken"_ctv, launchToken, first);
       awsAppendQueryParam(body, "ImageId"_ctv, imageID, first);
       awsAppendQueryParam(body, "InstanceType"_ctv, config.providerMachineType, first);
       awsAppendQueryParam(body, "MinCount"_ctv, requestedCount, first);
       awsAppendQueryParam(body, "MaxCount"_ctv, requestedCount, first);
-      awsAppendQueryParam(body, "LaunchTemplate.LaunchTemplateName"_ctv, launchTemplateName, first);
+      if (bound) awsAppendQueryParam(body, "LaunchTemplate.LaunchTemplateId"_ctv, launchTemplateID, first);
+      else awsAppendQueryParam(body, "LaunchTemplate.LaunchTemplateName"_ctv, launchTemplateName, first);
       awsAppendQueryParam(body, "LaunchTemplate.Version"_ctv, launchTemplateVersion, first);
       awsAppendQueryParam(body, "TagSpecification.1.ResourceType"_ctv, "instance"_ctv, first);
       awsAppendQueryParam(body, "TagSpecification.1.Tag.1.Key"_ctv, "app"_ctv, first);
@@ -3105,7 +3152,7 @@ public:
       awsAppendQueryParam(body, "TagSpecification.1.Tag.2.Key"_ctv, "prodigy_cluster_uuid"_ctv, first);
       awsAppendQueryParam(body, "TagSpecification.1.Tag.2.Value"_ctv, provisioningClusterUUIDTagValue, first);
       awsAppendQueryParam(body, "TagSpecification.1.Tag.3.Key"_ctv, "prodigy_launch_token"_ctv, first);
-      awsAppendQueryParam(body, "TagSpecification.1.Tag.3.Value"_ctv, launchToken, first);
+      if (!bound) awsAppendQueryParam(body, "TagSpecification.1.Tag.3.Value"_ctv, launchToken, first);
       if (userData.size() > 0)
       {
         awsAppendQueryParam(body, "UserData"_ctv, userData, first);
@@ -3131,41 +3178,109 @@ public:
         awsAppendQueryParam(body, "BlockDeviceMapping.1.Ebs.DeleteOnTermination"_ctv, "true"_ctv, first);
       }
 
-      String response = {};
-      if (co_await request(coro, body, response, error) == false)
+      if (bound)
       {
-        (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
+        String scopedRegion;
+        bool numericVersion = !launchTemplateVersion.empty() && launchTemplateVersion[0] != '0';
+        for (uint64_t i = 0; i < launchTemplateVersion.size(); ++i)
+          if (launchTemplateVersion[i] < '0' || launchTemplateVersion[i] > '9') numericVersion = false;
+        if (!awsScopeRegion(fence.scope, scopedRegion) || scopedRegion != fence.region ||
+            launchTemplateID.empty() || !numericVersion)
+        {
+          error.assign("aws purchase scope or launch template unresolved"_ctv);
+          co_return;
+        }
+        // Bind resolved launch bytes before signing. Persist only the digest,
+        // never the request body or its bootstrap data.
+        tokenComponents.push_back(fence.scope);
+        tokenComponents.push_back(fence.region);
+        tokenComponents.push_back(isBrain ? String("brain"_ctv) : String("worker"_ctv));
+        tokenComponents.push_back(std::move(body));
+        const bool hashed = AwsHttpRequest::idempotencyToken(tokenComponents, launchToken);
+        body = std::move(tokenComponents[tokenComponents.size() - 1]);
+        if (!hashed)
+        {
+          error.assign("aws RunInstances ClientToken generation failed"_ctv);
+          co_return;
+        }
+        awsAppendQueryParam(body, "ClientToken"_ctv, launchToken, first);
+        awsAppendQueryParam(body, "TagSpecification.1.Tag.3.Value"_ctv, launchToken, first);
+
+        std::vector<ProdigyPurchaseAttempt> attempts(1);
+        auto& attempt = attempts.front();
+        attempt.ordinal = 0;
+        attempt.count = count;
+        attempt.provider = "aws"_ctv;
+        attempt.scope = fence.scope; // Configured namespace only. Account identity is unknown.
+        attempt.instruction.region = fence.region;
+        attempt.requestIdentity = launchToken;
+        if (!co_await call.preparePurchase(attempts))
+        {
+          error.assign("aws purchase preparation not confirmed"_ctv);
+          co_return;
+        }
+      }
+
+      String response = {};
+      if (!co_await sendElasticEC2Request(coro, body, response, error, nullptr, bound ? &fence : nullptr))
+      {
+        if (bound)
+        {
+          error.secureReset();
+          error.assign("aws RunInstances dispatch failed or unconfirmed"_ctv);
+        }
+        else (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
       }
 
       Vector<String> launchedInstanceBlocks = {};
-      awsCollectInstanceBlocks(response, launchedInstanceBlocks);
-      for (const String& block : launchedInstanceBlocks)
+      if (bound)
       {
-        String instanceID, clientToken;
-        if (!awsExtractXMLValue(block, "instanceId", instanceID) || instanceID.empty() ||
-            createdInstanceIDs.contains(instanceID))
+        AwsInstanceInventory launch;
+        launch.expectedToken = &launchToken;
+        launch.launchResponse = true;
+        if (!awsCollectSetItemBlocks(response, "instancesSet", launchedInstanceBlocks, &launch) ||
+            launch.identities.size() != count)
         {
-          continue;
+          error.assign("aws RunInstances identity incomplete"_ctv);
+          co_return;
         }
-        // Preserve accepted IDs even if the service omitted its token echo.
-        // Destructive compensation needs a matching token here or in inventory.
-        if (awsExtractXMLValue(block, "clientToken", clientToken))
+        for (const auto& member : launch.identities)
         {
-          if (clientToken != launchToken)
+          createdInstanceIDs.push_back(member.instanceID);
+          if (!member.launchToken.empty()) ownedInstanceIDs.push_back(member.instanceID);
+        }
+      }
+      else
+      {
+        awsCollectInstanceBlocks(response, launchedInstanceBlocks);
+        for (const String& block : launchedInstanceBlocks)
+        {
+          String instanceID, clientToken;
+          if (!awsExtractXMLValue(block, "instanceId", instanceID) || instanceID.empty() ||
+              createdInstanceIDs.contains(instanceID))
           {
             continue;
           }
-          ownedInstanceIDs.push_back(instanceID);
+          // Preserve accepted IDs even if the service omitted its token echo.
+          // Destructive compensation needs a matching token here or in inventory.
+          if (awsExtractXMLValue(block, "clientToken", clientToken))
+          {
+            if (clientToken != launchToken)
+            {
+              continue;
+            }
+            ownedInstanceIDs.push_back(instanceID);
+          }
+          createdInstanceIDs.push_back(instanceID);
         }
-        createdInstanceIDs.push_back(instanceID);
-      }
-      if (launchedInstanceBlocks.size() != count || createdInstanceIDs.size() != count)
-      {
-        error.snprintf<"aws RunInstances returned {itoa} distinct instance IDs but {itoa} were requested"_ctv>(
-            uint32_t(createdInstanceIDs.size()), count);
-        (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
-        co_return;
+        if (launchedInstanceBlocks.size() != count || createdInstanceIDs.size() != count)
+        {
+          error.snprintf<"aws RunInstances returned {itoa} distinct instance IDs but {itoa} were requested"_ctv>(
+              uint32_t(createdInstanceIDs.size()), count);
+          (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, error);
+          co_return;
+        }
       }
 
       for (const String& instanceID : createdInstanceIDs)
@@ -3198,9 +3313,21 @@ public:
     const MultiCurlClient::TimePoint deadline = providerServices.operationDeadline < localDeadline ?
                                                     providerServices.operationDeadline : localDeadline;
     AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
+    AwsInstanceInventory inventory;
     while (MultiCurlClient::Clock::now() < deadline)
     {
-      co_await describeInstances(coro, describeFilters, instanceBlocks, error);
+      if (bound)
+      {
+        inventory = {};
+        inventory.expectedToken = &launchToken;
+      }
+      co_await describeInstances(coro, describeFilters, instanceBlocks, error, bound ? &inventory : nullptr);
+      if (bound && (region != fence.region || runtimeEnvironment.providerScope != fence.scope))
+      {
+        error.secureReset();
+        error.assign("aws purchase scope changed"_ctv);
+        co_return;
+      }
       if (error.size() > 0)
       {
         if (awsContainsCString(error, "InvalidInstanceID.NotFound") || awsContainsCString(error, "does not exist") || awsContainsCString(error, "do not exist"))
@@ -3217,9 +3344,32 @@ public:
           continue;
         }
 
-        (void)co_await compensateFailedLaunch(
+        if (bound)
+        {
+          error.secureReset();
+          error.assign("aws purchase inventory unconfirmed"_ctv);
+        }
+        else (void)co_await compensateFailedLaunch(
             call, coro, ownedInstanceIDs, count, launchToken, error);
         co_return;
+      }
+
+      if (bound)
+      {
+        if (inventory.identities.size() != count)
+        {
+          error.assign("aws purchase inventory incomplete"_ctv);
+          co_return;
+        }
+        for (const auto& member : inventory.identities)
+        {
+          if (!createdInstanceIDs.contains(member.instanceID) || member.instanceType != config.providerMachineType)
+          {
+            error.assign("aws purchase inventory mismatch"_ctv);
+            co_return;
+          }
+        }
+        ownedInstanceIDs = createdInstanceIDs;
       }
 
       for (const String& instanceID : createdInstanceIDs)
@@ -3232,15 +3382,15 @@ public:
       bool ready = (instanceBlocks.size() == createdInstanceIDs.size());
       if (ready)
       {
-        for (const String& block : instanceBlocks)
+        for (uint32_t i = 0; i < instanceBlocks.size(); ++i)
         {
           String stateName;
-          Machine *machine = buildMachineFromInstanceBlock(block);
+          Machine *machine = buildMachineFromInstanceBlock(instanceBlocks[i], bound ? &inventory.identities[i] : nullptr);
           MachineProvisioningProgress& progress = provisioningProgress.upsert(config.slug, config.providerMachineType, machine->cloudID, machine->cloudID);
           prodigyPopulateMachineProvisioningProgressFromMachine(progress, *machine);
           bool addressesReady = prodigyMachineProvisioningReady(*machine);
           bool sshReady = addressesReady && prodigyMachineSSHSocketAcceptingConnections(*machine, 2000);
-          if (awsExtractInstanceStateName(block, stateName) == false || stateName != "running"_ctv || sshReady == false)
+          if (awsExtractInstanceStateName(instanceBlocks[i], stateName) == false || stateName != "running"_ctv || sshReady == false)
           {
             if (stateName != "running"_ctv)
             {
@@ -3305,9 +3455,9 @@ public:
       co_return;
     }
 
-    for (const String& block : instanceBlocks)
+    for (uint32_t i = 0; i < instanceBlocks.size(); ++i)
     {
-      Machine *machine = buildMachineFromInstanceBlock(block);
+      Machine *machine = buildMachineFromInstanceBlock(instanceBlocks[i], bound ? &inventory.identities[i] : nullptr);
       machine->lifetime = lifetime;
       newMachines.insert(machine);
     }
