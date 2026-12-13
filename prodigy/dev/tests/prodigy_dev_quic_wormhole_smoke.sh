@@ -223,8 +223,11 @@ if len(identities) != 3 or len(set(identities.values())) != 3:
 for index, uuid in sorted(identities.items()):
     print(index, uuid, sep="\t")
 PY
-   # Machine 1 hosts the Brain; start the prefix on a worker.
-   initial_owner="$(awk '$1 == 2 { print $2 }' "${tmpdir}/machine-identities.tsv")"
+   # Machine 1 hosts the Brain; start the prefix on machine 3, where the
+   # server is pinned. The prefix then moves off the server's machine to the
+   # owner chosen below: the QA failure shape (owner moved away from the
+   # machine serving the wormhole).
+   initial_owner="$(awk '$1 == 3 { print $2 }' "${tmpdir}/machine-identities.tsv")"
    register_request="$(printf '{"name":"quic-test-ipv6","kind":"BGP","prefix":"2602:fac0:0:12ab:34cd::3/128","usage":"wormholes","ingressScope":"singleMachine","machineUUID":"%s"}' "${initial_owner}")"
 fi
 if ! env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -366,7 +369,7 @@ then
    # As in the routable reachability qualification: a placeholder first
    # version without wormholes, then a constructive successor carrying them
    # that the placement policy pins to machine 3, so the server is never the
-   # catch-all machine 1 and the prefix owner starts on machine 2.
+   # catch-all machine 1 and the prefix owner starts on the server's machine.
    placeholder_plan="$(python3 - "${plan_json}" <<'PY'
 import json, sys
 plan = json.load(open(sys.argv[1]))
@@ -529,6 +532,8 @@ PY
       "${MOTHERSHIP_BIN}" registerRoutableSubnet "${cluster_name}" "${rebind_request}" \
       >"${tmpdir}/routable-owner.log"
    rg -q "^registerRoutableSubnet success=1 .*machineUUID=${owner_uuid}( |$)" "${tmpdir}/routable-owner.log"
+   # The prefix has moved off the machine it was registered on.
+   [[ "${initial_owner}" != "${owner_uuid}" ]]
 
    provider_pid="$(<"${workspace_root}/virtual-datacenter.pid")"
    runtime_identity="$(<"${workspace_root}/virtual-datacenter.identity")"
@@ -545,8 +550,8 @@ PY
    server_netns="$(observe_machine "${probe_machine}" readlink /proc/self/ns/net)"
    [[ "${sender_netns}" != "${owner_netns}" && "${sender_netns}" != "${server_netns}" &&
       "${owner_netns}" != "${server_netns}" && "${sender_netns}" != "$(readlink /proc/self/ns/net)" ]]
-   printf 'ROUTABLE_UPLOAD source=%s(%s) owner=%s(%s) server=%s(%s)\n' \
-      "${sender_machine}" "${sender_netns}" "${owner_machine}" "${owner_netns}" "${probe_machine}" "${server_netns}" \
+   printf 'ROUTABLE_UPLOAD source=%s(%s) owner=%s(%s) moved_from=%s server=%s(%s)\n' \
+      "${sender_machine}" "${sender_netns}" "${owner_machine}" "${owner_netns}" "${initial_owner}" "${probe_machine}" "${server_netns}" \
       | tee "${tmpdir}/upload-topology.log"
    observe_machine "${sender_machine}" ip -j -6 route get "${routable_address}" >"${tmpdir}/upload-route.json"
    for index in "${sender_machine}" "${owner_machine}" "${probe_machine}"
