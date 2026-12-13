@@ -474,11 +474,39 @@ static void testMachinePurchaseStatus(TestSuite& suite)
   report.clusterUUID = cluster + 1;
   refuses("purchase_cli_no_foreign_cluster");
   report.clusterUUID = cluster;
-  report.version = 2;
+  report.version = 3;
   refuses("purchase_cli_no_unknown_version");
+
+  const char *args[] = {"cluster", "--last-observed", "extra"};
+  const char *bad[] = {"cluster", "--last-observed-extra"};
+  suite.expect(Mothership::unitTestMachinePurchasesVersion(1, args) == 1 &&
+                   Mothership::unitTestMachinePurchasesVersion(2, args) == 2 &&
+                   !Mothership::unitTestMachinePurchasesVersion(0, args) &&
+                   !Mothership::unitTestMachinePurchasesVersion(3, args) &&
+                   !Mothership::unitTestMachinePurchasesVersion(2, bad),
+               "purchase_cli_explicit_observation_only");
+  report.version = 2;
+  refuses("purchase_cli_no_unrequested_upgrade");
   report.version = 1;
+  suite.expect(!Mothership::unitTestFormatMachinePurchases(report, cluster, output, 2) && output.empty(),
+               "purchase_cli_no_silent_downgrade");
   report.rows.push_back({10, 1, 1, Report::unresolvedIntent});
   refuses("purchase_cli_no_duplicate_operation");
+  report.version = 2;
+  report.rows.clear();
+  report.rows.push_back({20, 1, 2, Report::requestObserved});
+  report.rows.push_back({21, 2, 1, Report::requestEnding});
+  report.rows.push_back({22, 4, 1, Report::requestTerminal});
+  report.rows.push_back({23, 0, 1, Report::requestUnavailable});
+  suite.expect(Mothership::unitTestFormatMachinePurchases(report, cluster, output, 2) &&
+                   output == header + "4\n"
+                       "operation=20 instruction=1 count=2 status=held last-observed=request-seen\n"
+                       "operation=21 instruction=2 count=1 status=held last-observed=request-ending\n"
+                       "operation=22 instruction=4 count=1 status=held last-observed=request-terminal retry=blocked\n"
+                       "operation=23 instruction=0 count=1 status=held last-observed=unavailable\n",
+               "purchase_cli_last_observed_keeps_all_holds");
+  report.version = 1;
+  refuses("purchase_cli_no_observations_in_legacy_report");
 }
 
 int main(void)

@@ -7781,6 +7781,9 @@ public:
     });
     if (it == intents.end()) return false;
     intents.erase(it, intents.end());
+    if (auto wake = pendingProvisioningAcknowledgements.find(operationID);
+        wake != pendingProvisioningAcknowledgements.end())
+      wake->second.observedAuthorityGeneration = 0;
     return true;
   }
 
@@ -8610,6 +8613,7 @@ public:
           co_return;
         }
         wake.observedGeneration = dispatchBinding.generation;
+        wake.observedAuthorityGeneration = 0;
         wake.hold = PurchaseObservation::reading;
         observeGeneration = requiredGeneration;
       }
@@ -8619,6 +8623,7 @@ public:
         // turn this invalidated admission back into a fresh purchase.
         wake.admissionEpoch = 0;
         wake.origin.reset();
+        wake.observedAuthorityGeneration = 0;
         wake.hold = PurchaseObservation::stale;
         wake.observedGeneration = dispatchBinding.generation;
         if (completion) completion(false);
@@ -8650,6 +8655,7 @@ public:
           current->second.observedGeneration == dispatchBinding.generation)
       {
         current->second.hold = evidence;
+        current->second.observedAuthorityGeneration = masterAuthorityRuntimeState.generation;
         PRODIGY_DEBUG_LOG("prodigy purchase inventory held operation=%llu reason=%u\n",
                           (unsigned long long)operationID, unsigned(evidence));
       }
@@ -9068,6 +9074,9 @@ public:
     uint64_t admissionEpoch;
     BrainIaaS::MachineInventoryBinding admitted;
     uint64_t observedGeneration = 0;
+    // The reservation generation advances on resume. A completed observation
+    // belongs only to the exact authority revision that validated the reply.
+    uint64_t observedAuthorityGeneration = 0;
     PurchaseObservation hold = PurchaseObservation::waiting;
     ProvisioningWakeup(uint64_t g = 0, uint64_t e = 0, BrainIaaS::MachineInventoryBinding binding = {})
         : generation(g), admissionEpoch(e), admitted(binding) {}
@@ -9354,7 +9363,7 @@ public:
 
   // A pending instruction alone is not proof that the provider was called.
   // Only the existing hold predicate establishes a recorded provisioning hold.
-  bool describeMachinePurchases(ListMachinePurchases& report) const
+  bool describeMachinePurchases(ListMachinePurchases& report)
   {
     using Status = ListMachinePurchases;
     const auto& state = masterAuthorityRuntimeState;
@@ -9370,6 +9379,7 @@ public:
       return true;
     }
 
+    const auto binding = report.version == 2 ? purchaseBinding() : BrainIaaS::MachineInventoryBinding{};
     // The durable state already validated each instruction. Index the join
     // once so a status read does not rescan the journal for each operation.
     bytell_hash_map<uint64_t, const ProdigyPendingAddMachinesProvisioningIntent *> remaining;
@@ -9387,8 +9397,32 @@ public:
       {
         if (operation.request.clusterUUID != report.clusterUUID) return false;
         const auto& intent = *found->second;
-        const uint8_t reason = pendingProvisioningRequiresOperator(operation, intent)
+        uint8_t reason = pendingProvisioningRequiresOperator(operation, intent)
             ? Status::heldFailure : Status::unresolvedIntent;
+        if (reason == Status::unresolvedIntent && binding.cloud && binding.generation &&
+            state.generation != UINT64_MAX && intent.purchaseAttempts.size() == 1 &&
+            brainConfig.runtimeEnvironment.kind == ProdigyEnvironmentKind::aws)
+        {
+          const auto& attempt = intent.purchaseAttempts.front();
+          const auto wake = pendingProvisioningAcknowledgements.find(operation.operationID);
+          if (wake != pendingProvisioningAcknowledgements.end() && !wake->second.admissionEpoch &&
+              wake->second.observedGeneration == binding.generation &&
+              wake->second.observedAuthorityGeneration == state.generation &&
+              !activeAddMachinesOperations.contains(operation.operationID) &&
+              attempt.provider.equals("aws"_ctv) && attempt.account.empty() &&
+              attempt.scope.equals(brainConfig.runtimeEnvironment.providerScope) &&
+              prodigyPurchaseAttemptsValid(operation, intent))
+          {
+            switch (wake->second.hold)
+            {
+              case PurchaseObservation::requestObserved: reason = Status::requestObserved; break;
+              case PurchaseObservation::requestEnding: reason = Status::requestEnding; break;
+              case PurchaseObservation::requestTerminal: reason = Status::requestTerminal; break;
+              case PurchaseObservation::requestUnavailable: reason = Status::requestUnavailable; break;
+              default: break;
+            }
+          }
+        }
         report.rows.push_back(Status::Row{operation.operationID, intent.nextInstructionIndex,
                                           intent.instructions.front().count, reason});
         remaining.erase(found);

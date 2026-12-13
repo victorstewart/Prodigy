@@ -46170,6 +46170,67 @@ static void testMachinePurchaseStatus(TestSuite& suite)
   brain.nBrains = 2;
   suite.expect(rejected(query), "purchase_status_rejects_incomplete_peer_roster");
   brain.nBrains = 1;
+  // Synthetic completed wake. The status query itself must never contact a provider.
+  AutoProvisionBrainIaaS provider;
+  auto *originalProvider = brain.iaas;
+  brain.iaas = &provider;
+  provider.inventoryBinding = {10, true};
+  brain.providerConfiguredForElection = true;
+  auto& environment = brain.brainConfig.runtimeEnvironment;
+  environment.kind = ProdigyEnvironmentKind::aws;
+  environment.providerScope = "fixture/us-east-1"_ctv;
+  auto& intent = state.pendingAddMachinesProvisioningIntents.back();
+  auto& instruction = intent.instructions.front();
+  instruction.region = "us-east-1"_ctv;
+  instruction.cloud.providerMachineType = "fixture-vm"_ctv;
+  auto& attempt = intent.purchaseAttempts.emplace_back();
+  attempt.operationID = intent.operationID;
+  attempt.clusterUUID = query.clusterUUID;
+  attempt.instruction = instruction;
+  attempt.count = instruction.count;
+  attempt.provider = "aws"_ctv;
+  attempt.scope = environment.providerScope;
+  for (unsigned i = 0; i < 64; ++i) attempt.requestIdentity.append('a');
+  auto& wake = brain.pendingProvisioningAcknowledgements[intent.operationID];
+  wake.generation = wake.observedAuthorityGeneration = state.generation;
+  wake.observedGeneration = provider.inventoryBinding.generation;
+  using Hold = Brain::PurchaseObservation;
+  auto shows = [&](uint8_t reason) {
+    auto report = query;
+    report.version = 2;
+    return brain.describeMachinePurchases(report) && report.rows.size() == 4 &&
+        report.rows[0].reason == Report::heldFailure && report.rows[1].reason == reason &&
+        report.rows[1].count == 1 && report.rows[1].instruction == 0 &&
+        report.rows[2].reason == Report::missingIntent && report.rows[3].reason == Report::legacyReservation;
+  };
+  const auto snapshot = state;
+  wake.hold = Hold::requestObserved;
+  auto v1 = query;
+  suite.expect(shows(Report::requestObserved) && brain.describeMachinePurchases(v1) &&
+                   equalSerializedObjects(v1, direct), "purchase_status_observation_opt_in");
+  wake.hold = Hold::requestEnding;
+  suite.expect(shows(Report::requestEnding), "purchase_status_ending");
+  wake.hold = Hold::requestUnavailable;
+  suite.expect(shows(Report::requestUnavailable), "purchase_status_unavailable");
+  wake.hold = Hold::requestTerminal;
+  suite.expect(shows(Report::requestTerminal), "purchase_status_terminal_still_reserved");
+  --wake.observedAuthorityGeneration;
+  suite.expect(shows(Report::unresolvedIntent), "purchase_status_old_observation_after_resume");
+  ++wake.observedAuthorityGeneration;
+  ++provider.inventoryBinding.generation;
+  suite.expect(shows(Report::unresolvedIntent), "purchase_status_replaced_provider");
+  ++wake.observedGeneration;
+  environment.providerScope = "other/us-east-1"_ctv;
+  suite.expect(shows(Report::unresolvedIntent), "purchase_status_changed_scope");
+  environment.providerScope = attempt.scope;
+  ++attempt.instructionIndex;
+  suite.expect(shows(Report::unresolvedIntent), "purchase_status_mismatched_instruction");
+  --attempt.instructionIndex;
+  wake.hold = Hold::reading;
+  suite.expect(shows(Report::unresolvedIntent) && state == snapshot && brain.persistCalls == writes &&
+                   !provider.accountReads && !provider.purchaseReads && !provider.spinCalls && !provider.destroyCalls,
+               "purchase_status_no_effects_during_read");
+  brain.iaas = originalProvider;
   legacy.operationID = 1;
   suite.expect(rejected(query), "purchase_status_rejects_cross_journal_id_alias");
 }

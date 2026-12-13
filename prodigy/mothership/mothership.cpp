@@ -22284,10 +22284,17 @@ LOCAL_RUNTIME
     return true;
   }
 
-  static bool formatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster, std::string& output)
+  static uint32_t machinePurchasesVersion(int argc, const char *const argv[])
+  {
+    if (argc == 1) return 1;
+    return argc == 2 && std::strcmp(argv[1], "--last-observed") == 0 ? 2 : 0;
+  }
+
+  static bool formatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster,
+                                     std::string& output, uint32_t requestedVersion)
   {
     output.clear();
-    if (!prodigyMachinePurchaseReportValid(report, cluster)) return false;
+    if (report.version != requestedVersion || !prodigyMachinePurchaseReportValid(report, cluster)) return false;
     String id = {};
     id.assignItoh(cluster);
     output = std::string("listMachinePurchases cluster=") + id.c_str() +
@@ -22303,6 +22310,10 @@ LOCAL_RUNTIME
         case ListMachinePurchases::unresolvedIntent: output += " status=pending-outcome-unknown\n"; break;
         case ListMachinePurchases::legacyReservation: output += " status=legacy-outcome-unknown\n"; break;
         case ListMachinePurchases::missingIntent: output += " status=intent-missing\n"; break;
+        case ListMachinePurchases::requestObserved: output += " status=held last-observed=request-seen\n"; break;
+        case ListMachinePurchases::requestEnding: output += " status=held last-observed=request-ending\n"; break;
+        case ListMachinePurchases::requestTerminal: output += " status=held last-observed=request-terminal retry=blocked\n"; break;
+        case ListMachinePurchases::requestUnavailable: output += " status=held last-observed=unavailable\n"; break;
       }
     }
     return true;
@@ -22314,7 +22325,8 @@ LOCAL_RUNTIME
     ListMachinePurchases request = {}, response = {};
     MothershipProdigyCluster cluster = {};
     std::string output;
-    if (argc == 1 && loadRemoteClusterMutationTarget("listMachinePurchases", argv[0], cluster, failure) &&
+    request.version = machinePurchasesVersion(argc, argv);
+    if (request.version && loadRemoteClusterMutationTarget("listMachinePurchases", argv[0], cluster, failure) &&
         cluster.clusterUUID && socket.configureCluster(cluster, &failure))
     {
       request.clusterUUID = cluster.clusterUUID;
@@ -22326,7 +22338,7 @@ LOCAL_RUNTIME
           std::fprintf(stderr, "listMachinePurchases unavailable reason=unsupported-size\n");
           exit(EXIT_FAILURE);
         }
-        if (formatMachinePurchases(response, cluster.clusterUUID, output))
+        if (formatMachinePurchases(response, cluster.clusterUUID, output, request.version))
         {
           if (std::fwrite(output.data(), 1, output.size(), stdout) != output.size()) exit(EXIT_FAILURE);
           return;
@@ -33155,9 +33167,15 @@ LOCAL_RUNTIME
 
 public:
 
-  static bool unitTestFormatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster, std::string& output)
+  static uint32_t unitTestMachinePurchasesVersion(int argc, const char *const argv[])
   {
-    return formatMachinePurchases(report, cluster, output);
+    return machinePurchasesVersion(argc, argv);
+  }
+
+  static bool unitTestFormatMachinePurchases(const ListMachinePurchases& report, uint128_t cluster,
+                                             std::string& output, uint32_t requestedVersion = 1)
+  {
+    return formatMachinePurchases(report, cluster, output, requestedVersion);
   }
 
   // Stand in for Brain's reserveApplicationID and reserveDeploymentVersionID
@@ -33696,7 +33714,7 @@ int main(int argc, char *argv[])
     message.append("configureBudgetNotificationProvider [name|clusterUUID] -\n");
     message.append("\tpipe one JSON line with topic, environment (production or sandbox), teamID and keyID, then unencrypted PKCS#8 PEM\n");
     message.append("\tto remove approval, pipe only a JSON line with topic, environment and remove=true\n");
-    message.append("listMachinePurchases [name|clusterUUID]\n");
+    message.append("listMachinePurchases [name|clusterUUID] [--last-observed]\n");
     message.append("listBudgetNotificationDevices [name|clusterUUID]\n");
     message.append("unregisterBudgetNotificationDevice [name|clusterUUID] [installationID]\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
