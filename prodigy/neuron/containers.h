@@ -10289,10 +10289,12 @@ public:
       return refuseUnquotedContainerStorage(failureReport);
     }
 
+    // A grant below the loop minimum grows inside its backing first; only
+    // a larger backing grows the devices. The quota always takes the grant.
     Vector<uint64_t> newSizes;
-    if (targetStorageMB > currentStorageMB)
+    if (prodigyContainerStorageBackingMB(targetStorageMB) > prodigyContainerStorageBackingMB(currentStorageMB))
     {
-      if (prodigySplitContainerStorageAcrossDevices(targetStorageMB, uint32_t(container->storageLoopDevices.size()), newSizes) == false)
+      if (prodigySplitContainerStorageBacking(targetStorageMB, uint32_t(container->storageLoopDevices.size()), newSizes) == false)
       {
         if (failureReport)
         {
@@ -15501,11 +15503,6 @@ public:
     }
     if (plan.config.storageMB > 0)
     {
-      if (plan.config.storageMB < prodigyContainerStorageLoopMinimumDeviceMB)
-      {
-        reportSpinContainerFailure(plan, "storageMB below 128 MiB Btrfs loop device minimum"_ctv);
-        co_return;
-      }
       String successorName;
       successorName.assignItoa(plan.uuid);
       Vector<ProdigyContainerStorageDevicePlan> quotaDevices;

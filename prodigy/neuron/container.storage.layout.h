@@ -6,8 +6,6 @@
 
 #include <prodigy/machine.hardware.types.h>
 
-constexpr static uint32_t prodigyContainerStorageLoopMinimumDeviceMB = 128;
-
 // Every image grant stays physically backed. Capacity covers all grants, and
 // free space covers every unused byte of the existing grants plus the next
 // one, less what that candidate already wrote when it is rechecked before
@@ -87,6 +85,8 @@ static inline void prodigyCollectUniqueContainerStorageMountPaths(const Vector<M
   });
 }
 
+// Devices for a grant: each carries at least the loop minimum of the
+// grant's backing, so a grant at or below the minimum gets exactly one.
 static inline uint32_t prodigySelectContainerStorageDeviceCount(uint32_t targetStorageMB, uint32_t availableMountCount)
 {
   if (targetStorageMB == 0 || availableMountCount == 0)
@@ -94,12 +94,7 @@ static inline uint32_t prodigySelectContainerStorageDeviceCount(uint32_t targetS
     return 0;
   }
 
-  uint32_t maxDevicesByMinimumSize = targetStorageMB / prodigyContainerStorageLoopMinimumDeviceMB;
-  if (maxDevicesByMinimumSize == 0)
-  {
-    return 0;
-  }
-
+  uint32_t maxDevicesByMinimumSize = prodigyContainerStorageBackingMB(targetStorageMB) / prodigyContainerStorageLoopMinimumDeviceMB;
   return std::min(availableMountCount, maxDevicesByMinimumSize);
 }
 
@@ -131,6 +126,13 @@ static inline bool prodigySplitContainerStorageAcrossDevices(uint32_t targetStor
   return true;
 }
 
+// Per-device loop sizes for a grant: its backing, split as evenly as
+// possible with the first devices taking one extra MiB.
+static inline bool prodigySplitContainerStorageBacking(uint32_t targetStorageMB, uint32_t deviceCount, Vector<uint64_t>& perDeviceMB)
+{
+  return prodigySplitContainerStorageAcrossDevices(prodigyContainerStorageBackingMB(targetStorageMB), deviceCount, perDeviceMB);
+}
+
 static inline void prodigyContainerStorageRootPathForName(const String& containerName, String& path)
 {
   path.snprintf<"/containers/storage/{}"_ctv>(containerName);
@@ -157,7 +159,7 @@ static inline void prodigyBuildContainerStorageDevicePlan(const Vector<String>& 
   }
 
   Vector<uint64_t> perDeviceMB;
-  if (prodigySplitContainerStorageAcrossDevices(targetStorageMB, deviceCount, perDeviceMB) == false)
+  if (prodigySplitContainerStorageBacking(targetStorageMB, deviceCount, perDeviceMB) == false)
   {
     return;
   }

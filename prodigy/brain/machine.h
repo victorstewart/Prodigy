@@ -246,10 +246,12 @@ public:
     struct Mount { int64_t capacity, used, prefixFree; };
     Vector<Mount> mounts;
 
+    // Data is charged at its backing, prodigyContainerStorageBackingMB:
+    // a grant below the loop minimum still occupies the minimum on a device.
     void project(const ApplicationConfig& config, int64_t count)
     {
       artifactMB += count * config.filesystemMB;
-      dataMB += count * config.storageMB;
+      dataMB += count * prodigyContainerStorageBackingMB(config.storageMB);
       if (!config.storageMB) return;
       if (!projected.empty() && projected.back().size == config.storageMB)
         projected.back().count += count;
@@ -257,11 +259,12 @@ public:
         projected.push_back({config.storageMB, count});
     }
 
-    void adjustData(uint32_t size, int64_t count, uint32_t retainedMB = 0)
+    void adjustData(uint32_t grantMB, int64_t count, uint32_t retainedMB = 0)
     {
       // A single mounted volume is already covered by dataMB.
-      if (!size || mounts.size() < 2) return;
-      const uint32_t n = prodigySelectContainerStorageDeviceCount(retainedMB ? retainedMB : size, mounts.size());
+      if (!grantMB || mounts.size() < 2) return;
+      const uint32_t size = prodigyContainerStorageBackingMB(grantMB);
+      const uint32_t n = prodigySelectContainerStorageDeviceCount(retainedMB ? retainedMB : grantMB, mounts.size());
       if (!n) return;
       int64_t minimum = INT32_MAX;
       for (size_t rank = 0; rank < mounts.size(); ++rank)
@@ -276,7 +279,7 @@ public:
     void adjust(const ApplicationConfig& config, int64_t count)
     {
       artifactMB += count * config.filesystemMB;
-      dataMB += count * config.storageMB;
+      dataMB += count * prodigyContainerStorageBackingMB(config.storageMB);
       adjustData(config.storageMB, count);
     }
 
@@ -302,10 +305,11 @@ public:
 
     // At most two prefix minima determine a fresh split. The first r
     // mounts take one extra MiB, just as in the Neuron layout owner.
-    uint32_t freshStorageFit(uint32_t size, uint32_t budget) const
+    uint32_t freshStorageFit(uint32_t grantMB, uint32_t budget) const
     {
-      if (!size) return budget;
-      const uint32_t n = prodigySelectContainerStorageDeviceCount(size, mounts.size());
+      if (!grantMB) return budget;
+      const uint32_t size = prodigyContainerStorageBackingMB(grantMB);
+      const uint32_t n = prodigySelectContainerStorageDeviceCount(grantMB, mounts.size());
       if (!n || !mountsFit()) return 0;
       if (n == 1 && mounts.size() == 1) return budget;
       const uint32_t base = size / n, extra = size % n;
@@ -604,13 +608,14 @@ public:
   bool canFundInPlaceUpgrade(const ApplicationConfig& current, const ApplicationConfig& target) const
   {
     const auto generation = neuron.ioGeneration;
-    const int64_t dataGrowth = int64_t(target.storageMB) - int64_t(current.storageMB);
+    const int64_t dataGrowth = int64_t(prodigyContainerStorageBackingMB(target.storageMB)) -
+        int64_t(prodigyContainerStorageBackingMB(current.storageMB));
     return quotaRoot && hasCurrentStorageInventory() && uuid && runtimeReady && target.filesystemMB &&
            state == MachineState::healthy && neuron.machine == this && neuron.connected && generation &&
            neuron.bootstrapRegistrationGeneration == generation && neuron.bootstrapHardwareGeneration == generation &&
            neuron.reportedBinaryVersionIOGeneration == generation && neuron.reportedBinaryVersion >= ProdigyBinaryVersion &&
            storageCapacity.artifactMB >= current.filesystemMB && storageReserved.artifactMB >= current.filesystemMB &&
-           storageReserved.dataMB >= current.storageMB &&
+           storageReserved.dataMB >= prodigyContainerStorageBackingMB(current.storageMB) &&
            storageCapacity.artifactMB - storageReserved.artifactMB >= int64_t(target.filesystemMB) &&
            (dataGrowth <= 0 || storageReserved.dataMB + dataGrowth <= storageCapacity.dataMB);
   }
@@ -635,7 +640,7 @@ public:
       budget = fitResourceBudget(budget, needed, capacity > occupied ? capacity - occupied : 0);
     };
     fit(request.filesystemMB, storageCapacity.artifactMB, storageReserved.artifactMB, planned.artifactMB);
-    fit(request.storageMB, storageCapacity.dataMB, storageReserved.dataMB, planned.dataMB);
+    fit(prodigyContainerStorageBackingMB(request.storageMB), storageCapacity.dataMB, storageReserved.dataMB, planned.dataMB);
     if (!budget || !request.storageMB) return budget;
     if (storageReserved.mounts.size() < 2 || planned.projected.empty())
       return storageReserved.freshStorageFit(request.storageMB, budget);
@@ -648,9 +653,11 @@ public:
   {
     if (!count) return true;
     const int64_t artifactGrowth = int64_t(target.filesystemMB) - current.filesystemMB;
-    const int64_t dataGrowth = int64_t(target.storageMB) - current.storageMB;
+    // A grant below the loop minimum grows inside its backing first.
+    const int64_t dataGrowth = int64_t(prodigyContainerStorageBackingMB(target.storageMB)) -
+        int64_t(prodigyContainerStorageBackingMB(current.storageMB));
     if (artifactGrowth <= 0 && dataGrowth <= 0) return true;
-    if (dataGrowth > 0 && current.storageMB < prodigyContainerStorageLoopMinimumDeviceMB) return false;
+    if (dataGrowth > 0 && !current.storageMB) return false;
     if (dataGrowth > 0 && storageReserved.mounts.size() > 1)
     {
       // Growth retains its established layout. For an unchanged roster,

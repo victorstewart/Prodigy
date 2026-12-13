@@ -737,6 +737,17 @@ static inline bool prodigyMachineInternetBenchmarkMeasured(const MachineInternet
 // block device. Its sizeMB is that filesystem's capacity.
 constexpr static char prodigyContainerStorageFilesystemModel[] = "prodigy container storage filesystem";
 
+// A positive data grant is its own Btrfs loop filesystem, and mkfs.btrfs
+// needs about 114 MiB for one. A smaller grant is backed at this minimum;
+// its simple quota stays at exactly the requested storageMB. Brain charges
+// devices, and the Neuron sizes loop files, from this one function.
+constexpr static uint32_t prodigyContainerStorageLoopMinimumDeviceMB = 128;
+
+static inline uint32_t prodigyContainerStorageBackingMB(uint32_t storageMB)
+{
+  return storageMB ? std::max(storageMB, prodigyContainerStorageLoopMinimumDeviceMB) : 0;
+}
+
 // /containers on a Btrfs filesystem in simple quota mode, verified by the
 // Neuron that reports it. Every image root there is a subvolume limited to
 // its filesystemMB, so the entry's whole size is image capacity. A plain
