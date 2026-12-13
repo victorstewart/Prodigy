@@ -376,7 +376,7 @@ public:
     Message::extractArg<ArgumentNature::fixed>(args, signal);
     Message::extractToStringView(args, reason);
     Message::extractArg<ArgumentNature::fixed>(args, restarted);
-    return uuid == member && !signal && !restarted && reason.size();
+    return uuid == member && signal == prodigyContainerRecoveryHeldSignal && !restarted && reason.size();
   }
 
   // A member whose root is still being retired is held alone: the upload

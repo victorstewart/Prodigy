@@ -9127,6 +9127,99 @@ static void testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(TestSuite& 
   fixture.source = nullptr;
 }
 
+// A Neuron that holds a member's in-place recovery reports it through
+// containerFailed with prodigyContainerRecoveryHeldSignal. Brain takes the
+// member out of service and shows the hold to the operator, but neither
+// counts a crash nor kills, destroys or replaces it, so nothing can take over
+// its retained roots.
+static void testInPlaceRecoveryHoldKeepsMember(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.brainConfig.runtimeEnvironment.test.enabled = true;
+  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  Rack rack {};
+  rack.uuid = 19'604'071;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  ScopedSocketPair socket = {};
+  Machine host {};
+  const bool machineReady = socket.create(suite, "inplace_hold_socket") &&
+      seedSchedulableMachine(brain, rack, host, uint128_t(0x19604071), 0x0a000372, "inplace-hold-host"_ctv, socket);
+  suite.expect(machineReady, "inplace_hold_seeds_machine");
+  host.fragment = 0x72;
+
+  ApplicationDeployment deployment;
+  seedCommonPlan(deployment, false);
+  deployment.plan.config.applicationID = 19'672;
+  deployment.plan.config.versionID = 1;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.nLogicalCores = 1;
+  deployment.plan.stateless.nBase = 3;
+  deployment.plan.stateless.maxPerRackRatio = 1.0f;
+  deployment.plan.stateless.maxPerMachineRatio = 1.0f;
+  deployment.state = DeploymentState::running;
+  deployment.nTargetBase = 3;
+  deployment.nDeployedBase = 3;
+  deployment.nHealthyBase = 3;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  ContainerView *replicas[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *replica = new ContainerView();
+    replica->uuid = uint128_t(0x19604072 + index);
+    replica->deploymentID = deployment.plan.config.deploymentID();
+    replica->applicationID = deployment.plan.config.applicationID;
+    replica->machine = &host;
+    replica->lifetime = ApplicationLifetime::base;
+    replica->state = ContainerState::healthy;
+    deployment.containers.insert(replica);
+    deployment.countPerMachine[&host] += 1;
+    deployment.countPerRack[&rack] += 1;
+    brain.containers.insert_or_assign(replica->uuid, replica);
+    host.upsertContainerIndexEntry(replica->deploymentID, replica);
+    replicas[index] = replica;
+  }
+
+  if (machineReady)
+  {
+    const uint128_t heldUUID = replicas[0]->uuid;
+    const uint64_t queuedBefore = host.neuron.wBuffer.size();
+    deployment.containerFailed(replicas[0], Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal,
+                               "in-place recovery held: retirement of a root is still in progress"_ctv, false);
+    suite.expect(brain.containers.contains(heldUUID) && deployment.containers.contains(replicas[0]) &&
+                     replicas[0]->state == ContainerState::crashedRestarting && !replicas[0]->runtimeReady &&
+                     deployment.nHealthyBase == 2,
+                 "inplace_hold_takes_the_member_out_of_service");
+    suite.expect(replicas[0]->nCrashes == 0 && deployment.nCrashes == 0 && deployment.nDeployedBase == 3 &&
+                     deployment.countPerMachine[&host] == 3 && deployment.state == DeploymentState::running &&
+                     deployment.toSchedule.empty() && host.neuron.wBuffer.size() == queuedBefore,
+                 "inplace_hold_neither_counts_a_crash_nor_kills_destroys_or_replaces");
+    suite.expect(deployment.failureReports.size() == 1 &&
+                     deployment.failureReports.back().containerUUID == heldUUID &&
+                     deployment.failureReports.back().signal == prodigyContainerRecoveryHeldSignal &&
+                     routineStatefulTextContains(deployment.failureReports.back().report, "in-place recovery held"),
+                 "inplace_hold_is_visible_in_the_deployment_failure_reports");
+  }
+
+  Vector<ContainerView *> owned = {};
+  for (ContainerView *container : deployment.containers) owned.push_back(container);
+  for (ContainerView *container : owned)
+  {
+    host.removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+  }
+  deployment.containers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  rack.machines.erase(&host);
+  brain.machines.erase(&host);
+  brain.racks.erase(rack.uuid);
+  thisBrain = savedBrain;
+}
+
 // A Neuron reports a process that missed msTilHealthy through the ordinary
 // failure path, with the process still running.  What Brain does next, for
 // each kind of start, never loops: a fresh spin and a routine successor are
@@ -13750,6 +13843,7 @@ int main(void)
     testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
     testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
     testContainerHealthDeadlineFailureByKind(suite);
+    testInPlaceRecoveryHoldKeepsMember(suite);
     testLateHealthAfterDeadline(suite);
     testLateHealthGraceSurvivesPromotion(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
@@ -25660,6 +25754,7 @@ int main(void)
   testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
   testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
   testContainerHealthDeadlineFailureByKind(suite);
+  testInPlaceRecoveryHoldKeepsMember(suite);
   testLateHealthAfterDeadline(suite);
   testLateHealthGraceSurvivesPromotion(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);

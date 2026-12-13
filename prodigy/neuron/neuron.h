@@ -9604,7 +9604,7 @@ public:
               delete container;
               String report;
               report.snprintf<"in-place recovery held: {}"_ctv>(heldReason);
-              reportContainerFailed(heldUUID, Time::now<TimeResolution::ms>(), 0, report, false);
+              reportContainerFailed(heldUUID, Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal, report, false);
               continue;
             }
 
