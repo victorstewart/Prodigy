@@ -4883,6 +4883,46 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
   suite.expect(!deployment.machineCapacityDemand(base) && resize() &&
                    !deployment.machineCapacityDemand(base, Purpose::shard) && only(Purpose::resize),
                "combined_new_epoch_resize_does_not_revive_old_shard_hold");
+
+  // Same schema and shortfall, but two different per-member targets.
+  auto quote = [&](uint32_t memory) {
+    target.memoryMB = memory;
+    return deployment.setMachineCapacityDemand(base, 0, schema, 2, 1, target, Purpose::resize);
+  };
+  const bool first = quote(640);
+  auto smaller = deployment.generateReport().rolloutHold;
+  suite.expect(first && smaller.equal(brain.lastProgressMessage) &&
+                   std::strstr(smaller.c_str(), "additionalMachines=1 ") &&
+                   std::strstr(smaller.c_str(), "schema=B needed=2 available=1 purpose=resize perMember cores=2 memoryMB=640 filesystemMB=64 storageMB=128"),
+               "combined_resize_reports_member_target_and_exact_budget_delta");
+  const bool changed = quote(768);
+  auto larger = deployment.generateReport().rolloutHold;
+  suite.expect(changed && !quote(768) && !smaller.equal(larger) && larger.equal(brain.lastProgressMessage) &&
+                   std::strstr(larger.c_str(), "schema=B needed=2 available=1 purpose=resize perMember cores=2 memoryMB=768 filesystemMB=64 storageMB=128") &&
+                   !std::strstr(larger.c_str(), "memoryMB=640") &&
+                   brain.budgetDemandChanges == 7 && brain.progressCount == 7,
+               "combined_resize_replaces_old_target_once_without_stale_detail");
+
+  // At the wire limit keep both demands. One more byte must not displace
+  // either original shortfall just to retain the optional resource detail.
+  const bool paired = shard();
+  auto full = deployment.generateReport().rolloutHold;
+  std::string prefix(full.size() < 4094 ? 4094 - full.size() : 0, 'x');
+  deployment.inPlaceRolloutHold.assign(prefix.data(), prefix.size());
+  auto exact = deployment.generateReport().rolloutHold;
+  suite.expect(paired && exact.size() == 4096 && prefix + "; " + full.c_str() == exact.c_str() &&
+                   std::strstr(exact.c_str(), "purpose=shard perMember cores=2 memoryMB=512 ") &&
+                   std::strstr(exact.c_str(), "purpose=resize perMember cores=2 memoryMB=768 "),
+               "combined_crowded_hold_preserves_both_targets_at_exact_limit");
+  deployment.inPlaceRolloutHold.append("x"_ctv);
+  auto crowded = deployment.generateReport().rolloutHold;
+  suite.expect(crowded.size() <= 4096 && std::string(crowded.c_str()).starts_with(prefix + "x; ") &&
+                   std::strstr(crowded.c_str(), "additionalMachines=3 ") &&
+                   std::strstr(crowded.c_str(), "schema=B needed=3 available=0 purpose=shard; ") &&
+                   std::strstr(crowded.c_str(), "additionalMachines=1 ") &&
+                   std::strstr(crowded.c_str(), "schema=B needed=2 available=1 purpose=resize") &&
+                   !std::strstr(crowded.c_str(), "perMember") && brain.budgetDemandChanges == 8 && brain.progressCount == 8,
+               "combined_crowded_hold_preserves_original_shortfalls_without_partial_detail");
   brain.deployments.erase(config.deploymentID());
   thisBrain = savedBrain;
 }

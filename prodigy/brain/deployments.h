@@ -17234,7 +17234,7 @@ public:
     bool operator==(const MachineCapacityDemand&) const = default;
     uint32_t shortfall() const { return machinesNeeded - machinesAvailable; }
 
-    String message() const
+    String message(bool includeResources = true) const
     {
       String text = {};
       String phase = {};
@@ -17254,10 +17254,18 @@ public:
       if (operationID) text.snprintf_add<" operationID={itoa}"_ctv>(operationID);
       if (purpose == Purpose::shard) text.append(" purpose=shard"_ctv);
       if (purpose == Purpose::resize) text.append(" purpose=resize"_ctv);
+      if (includeResources)
+      {
+        if (sharedCPUMillis) text.snprintf_add<" perMember sharedCPUMillis={itoa}"_ctv>(sharedCPUMillis);
+        else text.snprintf_add<" perMember cores={itoa}"_ctv>(cores);
+        text.snprintf_add<" memoryMB={itoa} filesystemMB={itoa} storageMB={itoa}"_ctv>(memoryMB, filesystemMB, storageMB);
+        if (minGPUs || gpuMemoryGB)
+          text.snprintf_add<" minGPUs={itoa} gpuMemoryGB={itoa}"_ctv>(minGPUs, gpuMemoryGB);
+      }
       return text;
     }
 
-    String reportMessage(const ApplicationConfig& member) const
+    String reportMessage(const ApplicationConfig& member, bool includeResources = true) const
     {
       // A resize can invalidate a shard quote before the next storage sample.
       // Keep the hold visible without recommending machines for the old grant.
@@ -17266,7 +17274,7 @@ public:
            sharedCPUMillis == (applicationUsesSharedCPUs(member) ? applicationRequestedCPUMillis(member) : 0) &&
            memoryMB == member.memoryMB && filesystemMB == member.filesystemMB && storageMB == member.storageMB &&
            minGPUs == member.minGPUs && gpuMemoryGB == member.gpuMemoryGB))
-        return message();
+        return message(includeResources);
 
       String text = {};
       text.snprintf<"Machine budget refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
@@ -17424,15 +17432,28 @@ public:
       report.separationBlockedShardGroup = separationBlockedShardGroup;
       report.separationMachinesNeeded = separationMachinesNeeded;
     }
-    for (const auto& demand : machineCapacityDemands)
+    // Preserve every previously visible approval count when the 4096-byte
+    // report cannot fit all the per-member details alongside existing holds.
+    const auto holdSize = report.rolloutHold.size();
+    auto appendDemands = [&](bool includeResources) {
+      for (const auto& demand : machineCapacityDemands)
+      {
+        if (!demand.authorityEpoch || machineCapacityDemand(demand.lifetime, demand.purpose) != &demand) continue;
+        const String message = demand.reportMessage(plan.config, includeResources);
+        if (report.rolloutHold.size() + 2 + message.size() > 4096)
+        {
+          if (includeResources) return false;
+          continue;
+        }
+        if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+        report.rolloutHold.append(message);
+      }
+      return true;
+    };
+    if (!appendDemands(true))
     {
-      if (!demand.authorityEpoch || machineCapacityDemand(demand.lifetime, demand.purpose) != &demand) continue;
-      const String message = demand.reportMessage(plan.config);
-      // DeploymentStatusReport serializes at most 4096 bytes. Never replace
-      // an existing hold or append a partial request.
-      if (report.rolloutHold.size() + 2 + message.size() > 4096) continue;
-      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
-      report.rolloutHold.append(message);
+      report.rolloutHold.resize(holdSize);
+      appendDemands(false);
     }
     reportRecoveryPendingInventory(report);
 
