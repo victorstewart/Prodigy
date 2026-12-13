@@ -36156,11 +36156,14 @@ static uint32_t deliverNeuronContainerStatisticsToBrain(TestNeuron& neuron, Test
 // One stateful member observed end to end: the Neuron samples the member's
 // real cgroup layout under the metric policy the Brain derives from the
 // deployment plan, and the Brain ingests the frames the Neuron queued.
-class StatefulAutoscaleMetricsFixture final {
+// A promoted-master scenario supplies a Brain that loads an authoritative
+// topology; every other scenario uses the plain test Brain.
+template <typename FixtureBrain>
+class StatefulAutoscaleMetricsFixtureOf final {
 public:
 
   ScopedFreshRing ring = {};
-  TestBrain brain = {};
+  FixtureBrain brain = {};
   NoopBrainIaaS iaas = {};
   BrainBase *previousBrain = nullptr;
   Rack racks[3] = {};
@@ -36170,7 +36173,7 @@ public:
   TestNeuron neuron = {};
   Container sampled = {};
 
-  StatefulAutoscaleMetricsFixture(uint16_t applicationID, bool neverShard)
+  StatefulAutoscaleMetricsFixtureOf(uint16_t applicationID, bool neverShard)
   {
     previousBrain = thisBrain;
     thisBrain = &brain;
@@ -36264,7 +36267,7 @@ public:
     deployment.dispatchTimeout(&autoscale);
   }
 
-  ~StatefulAutoscaleMetricsFixture()
+  ~StatefulAutoscaleMetricsFixtureOf()
   {
     sampled.cgroup = -1;
     neuron.unregisterContainerForTest(sampled.plan.uuid);
@@ -36307,6 +36310,8 @@ public:
     thisBrain = previousBrain;
   }
 };
+
+using StatefulAutoscaleMetricsFixture = StatefulAutoscaleMetricsFixtureOf<TestBrain>;
 
 static VerticalScaler statefulCpuGrowthScaler(void)
 {
@@ -36453,11 +36458,20 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
                    "promoted_resize_old_master_commits_the_uncovered_resize");
     }
 
-    StatefulAutoscaleMetricsFixture promoted(62'104, true);
+    StatefulAutoscaleMetricsFixtureOf<StreamingTestBrain> promoted(62'104, true);
     DeploymentPlan plan = {};
     suite.expect(BitseryEngine::deserializeSafe(replicatedPlan, plan), "promoted_resize_decodes_the_replicated_plan");
     promoted.deployment.plan = plan;
+    // A promoted master recovering persisted inventory: durable authority,
+    // enumerated inventory and the recovered mesh, as election leaves them.
     promoted.brain.masterAuthorityEpoch = 5;
+    promoted.brain.ignited = true;
+    promoted.brain.masterAuthorityRuntimeStateDurable = true;
+    promoted.brain.durableMasterAuthorityRuntimeStateGeneration = promoted.brain.masterAuthorityRuntimeState.generation;
+    promoted.brain.persistedMachineInventoryEnumerated = true;
+    Mesh mesh = {};
+    promoted.brain.mesh = &mesh;
+    ScopedSoleBrainTopology soleBrain(promoted.brain, uint128_t(0xA604));
     // What each Neuron's state upload reports: the grant its container holds.
     // With the plan lost, members 0 and 1 got the resize and member 2's send
     // was lost; with the plan replicated, every send was lost.
@@ -36478,6 +36492,7 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
       member.runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(plan.config));
       member.runtime_memoryMB = (!planReplicated && index < 2) ? targetMemoryMB : 100;
       member.runtime_storageMB = plan.config.totalStorageMB();
+      promoted.brain.persistedMachineInventoryUploaded.insert(machine.uuid);
     }
     const uint32_t lagging = planReplicated ? 3 : 1;
     const int32_t availableBefore = promoted.machines[0].memoryMB_available;
@@ -36485,7 +36500,7 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
     promoted.brain.recoveringPersistedNeuronInventory = true;
     String blocker = {};
     const bool finalized = promoted.brain.finalizePersistedNeuronInventoryRecovery(&blocker);
-    if (!finalized) basics_log("%s: recovery blocked: %s\n", label, blocker.c_str());
+    if (!finalized) std::fprintf(stderr, "%s: recovery blocked: %s\n", label, blocker.c_str());
     suite.expect(finalized, "promoted_resize_recovery_finalizes");
 
     // Each lagging member, and only it, is sent the grant once, asking for
@@ -36534,6 +36549,7 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
     }
     suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == 0,
                  "promoted_resize_observations_unblock_growth");
+    promoted.brain.mesh = nullptr;
   }
 }
 
