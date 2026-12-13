@@ -296,7 +296,7 @@ static bool extractMachinePurchasesRequest(uint8_t *cursor, uint8_t *terminal, L
   String bytes = {};
   return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
          cursor == terminal && bytes.size() == ListMachinePurchases::requestBytes &&
-         BitseryEngine::deserializeSafe(bytes, request) && request.version == 1 &&
+         BitseryEngine::deserializeSafe(bytes, request) && ListMachinePurchases::supportsVersion(request.version) &&
          request.outcome == ListMachinePurchases::query && request.clusterUUID &&
          !request.generation && request.rows.empty();
 }

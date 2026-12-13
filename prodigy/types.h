@@ -3840,7 +3840,12 @@ static void serialize(S&& serializer, BudgetNotificationDevice& device)
 // The deployed cluster report is positional. Keep review data in a separate
 // request/reply with numeric fields only. A zero generation is never a receipt.
 struct ListMachinePurchases {
-  enum : uint8_t { heldFailure = 1, unresolvedIntent, legacyReservation, missingIntent };
+  enum : uint8_t {
+    heldFailure = 1, unresolvedIntent, legacyReservation, missingIntent,
+    // Version 2 only. A last observation neither resolves the intent nor releases its reservation.
+    requestObserved, requestEnding, requestTerminal, requestUnavailable
+  };
+  static constexpr bool supportsVersion(uint32_t value) { return value == 1 || value == 2; }
   struct Row {
     uint64_t operationID = 0;
     uint32_t instruction = 0;
@@ -3879,14 +3884,16 @@ static void serialize(S&& serializer, ListMachinePurchases& report)
 static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases& report, uint128_t cluster)
 {
   using Status = ListMachinePurchases;
-  if (!cluster || report.clusterUUID != cluster || report.version != 1 || !report.generation ||
+  if (!cluster || report.clusterUUID != cluster || !Status::supportsVersion(report.version) || !report.generation ||
       report.outcome != Status::complete || report.rows.size() > Status::limit) return false;
   bytell_hash_set<uint64_t> identities;
   for (const auto& row : report.rows)
   {
-    if (!row.operationID || row.reason < Status::heldFailure || row.reason > Status::missingIntent ||
+    const bool noInstruction = row.reason == Status::legacyReservation || row.reason == Status::missingIntent;
+    if (!row.operationID || row.reason < Status::heldFailure ||
+        row.reason > (report.version == 1 ? Status::missingIntent : Status::requestUnavailable) ||
         (row.reason == Status::missingIntent) != (row.count == 0) ||
-        (row.reason >= Status::legacyReservation ? row.instruction != UINT32_MAX : row.instruction == UINT32_MAX))
+        noInstruction != (row.instruction == UINT32_MAX))
       return false;
     if (!identities.insert(row.operationID).second) return false;
   }

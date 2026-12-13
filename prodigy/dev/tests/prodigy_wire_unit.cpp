@@ -3389,9 +3389,13 @@ int main(int argc, char **argv)
       };
       suite.expect(accepts(query) && !accepts(query, true), "purchase_wire_exact_query");
       suite.expect(!accepts(Report{}), "purchase_wire_requires_cluster");
+      Report observed = query;
+      observed.version = 2;
+      suite.expect(query.version == 1 && accepts(observed) && !accepts(observed, true),
+                   "purchase_wire_opt_in_v2");
       Report invalid = query;
-      invalid.version = 2;
-      suite.expect(!accepts(invalid), "purchase_wire_requires_version_one");
+      invalid.version = 3;
+      suite.expect(!accepts(invalid), "purchase_wire_rejects_unknown_version");
       invalid = query;
       invalid.generation = 1;
       suite.expect(!accepts(invalid), "purchase_wire_rejects_query_generation");
@@ -3419,6 +3423,27 @@ int main(int argc, char **argv)
                        BitseryEngine::deserializeSafe(payload, received) &&
                        prodigyMachinePurchaseReportValid(received, query.clusterUUID) && !accepts(received),
                    "purchase_wire_exact_reply_only");
+
+      for (const auto reason : {Report::requestObserved, Report::requestEnding,
+                                Report::requestTerminal, Report::requestUnavailable})
+      {
+        reply.rows[0].reason = reason;
+        reply.version = 1;
+        suite.expect(!prodigyMachinePurchaseReportValid(reply, query.clusterUUID),
+                     "purchase_wire_v1_rejects_observations");
+        reply.version = 2;
+        String bytes = {};
+        BitseryEngine::serialize(bytes, reply);
+        Report decoded = {};
+        suite.expect(bytes.size() == sizeof(expected) && BitseryEngine::deserializeSafe(bytes, decoded) &&
+                         decoded.version == 2 && decoded.rows.size() == 1 && decoded.rows[0].reason == reason &&
+                         prodigyMachinePurchaseReportValid(decoded, query.clusterUUID) && !accepts(decoded),
+                     "purchase_wire_v2_observation_round_trip");
+        reply.rows[0].instruction = UINT32_MAX;
+        suite.expect(!prodigyMachinePurchaseReportValid(reply, query.clusterUUID),
+                     "purchase_wire_observation_requires_instruction");
+        reply.rows[0].instruction = 0;
+      }
     }
 
     String lifecyclePayload;
