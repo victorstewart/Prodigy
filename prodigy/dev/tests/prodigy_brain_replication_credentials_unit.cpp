@@ -35678,6 +35678,20 @@ static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(Test
   fixture.deployment.plan.config.isolatedChildMemoryMB = 32;
   fixture.deployment.plan.config.isolatedChildCgroups = 1;
 
+  // Growth must fund the whole second group on ready, inventoried machines.
+  fixture.deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    Machine& machine = fixture.machines[index];
+    machine.lifetime = MachineLifetime::owned;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 60 + int(index);
+    machine.neuron.connected = true;
+    machine.runtimeReady = true;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    seedPlacementInventory(machine, 2048, 2048);
+  }
+
   ContainerSliceCgroupForTest cgroup(1);
   suite.expect(cgroup.valid(), "stateful_horizontal_cpu_growth_creates_slice_layout");
   if (cgroup.valid() == false) return;
