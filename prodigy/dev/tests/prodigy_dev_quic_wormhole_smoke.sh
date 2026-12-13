@@ -300,7 +300,7 @@ cat > "${plan_json}" <<EOF
     "type": "ApplicationType::stateless",
     "architecture": "${target_arch}",
     "filesystemMB": 64,
-    "storageMB": 64,
+    "storageMB": 0,
     "memoryMB": 256,
     "nLogicalCores": 1,
     "msTilHealthy": 5000,
