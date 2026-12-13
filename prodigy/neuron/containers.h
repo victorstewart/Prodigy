@@ -505,14 +505,9 @@ static void installContainerMeshRoutes(NetDevice& device)
   addContainerNetworkRoute(container_network_subnet6);
 }
 
-static bool installContainerWormholeDefaultRouteMTU(NetDevice& device, bool hasWormholes)
+static bool installContainerPublicDefaultRouteMTU(NetDevice& device, uint32_t netkitMTU, bool hasWormholes)
 {
-  if (hasWormholes == false)
-  {
-    return true;
-  }
-
-  return installContainerDefaultRouteMTU(device, WORMHOLE_PUBLIC_INGRESS_L3_MTU);
+  return installContainerDefaultRouteMTU(device, containerPublicDefaultRouteMTU(netkitMTU, hasWormholes));
 }
 
 template <typename Key>
@@ -2994,7 +2989,7 @@ public:
       if (failureReport) failureReport->snprintf<"failed to restore deprecated ipv6 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
-    if (installContainerWormholeDefaultRouteMTU(netdevs.peer, plan.wormholes.empty() == false) == false)
+    if (installContainerPublicDefaultRouteMTU(netdevs.peer, desiredInterContainerMTU(failureReport), plan.wormholes.empty() == false) == false)
     {
       if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
       co_return false;
@@ -3179,7 +3174,7 @@ public:
     // Mesh subscriptions target datacenter-scoped container IPv6s (prefix11 + dpfx + machine + fragment).
     // Add datacenter-wide /96 routes so cross-machine container traffic is routable from this netns.
     installContainerMeshRoutes(peer);
-    if (installContainerWormholeDefaultRouteMTU(peer, plan.wormholes.empty() == false) == false)
+    if (installContainerPublicDefaultRouteMTU(peer, desiredInterContainerMTU(failureReport), plan.wormholes.empty() == false) == false)
     {
       if (failureReport)
       {

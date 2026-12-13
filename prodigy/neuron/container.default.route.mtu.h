@@ -8,6 +8,25 @@
 
 #include <prodigy/types.h>
 #include <networking/netlink.h>
+#include <switchboard/common/structs.h>
+
+// Every container's default routes carry the wormhole envelope's budget. A
+// container reaches a routable address this cluster serves on another machine
+// through its default route, and Switchboard wraps that packet once in the
+// 52-byte wormhole envelope; sized for the netkit MTU it would no longer fit
+// the underlay and would be refused, and the container admits no Packet Too
+// Big to say so. A wormhole server's public replies also leave by the default
+// route and keep the 1448-byte public contract. The more-specific container
+// routes keep the private overlay's jumbo budget.
+static inline uint32_t containerPublicDefaultRouteMTU(uint32_t netkitMTU, bool hasWormholes)
+{
+  const uint32_t requestMTU = switchboardPacketBudgetContainerWormholeRequestMTU(netkitMTU);
+  if (hasWormholes && requestMTU > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
+  {
+    return WORMHOLE_PUBLIC_INGRESS_L3_MTU;
+  }
+  return requestMTU;
+}
 
 // Netlink owns route construction. The pinned Netlink API intentionally
 // exposes addRoute rather than route metrics, so append the standard nested
