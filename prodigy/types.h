@@ -10327,12 +10327,14 @@ public:
   uint32_t nextInstructionIndex = 0;
   Vector<CreateMachinesInstruction> instructions;
   Vector<ProdigyPurchaseAttempt> purchaseAttempts; // Outer v43 tail only.
+  Vector<String> confirmedCloudIDs; // Outer v44 tail, current instruction only.
 
   bool operator==(const ProdigyPendingAddMachinesProvisioningIntent& other) const
   {
     return operationID == other.operationID &&
         nextInstructionIndex == other.nextInstructionIndex &&
-        instructions == other.instructions && purchaseAttempts == other.purchaseAttempts;
+        instructions == other.instructions && purchaseAttempts == other.purchaseAttempts &&
+        prodigyStringVectorsEqual(confirmedCloudIDs, other.confirmedCloudIDs);
   }
 
   bool operator!=(const ProdigyPendingAddMachinesProvisioningIntent& other) const
@@ -10349,10 +10351,50 @@ static void serialize(S&& serializer, ProdigyPendingAddMachinesProvisioningInten
   serializer.object(intent.instructions);
 }
 
+// Only the provider acceptance callback can bind a planned machine to the
+// current instruction. An ID may be confirmed before a boot assigns its UUID.
+static inline bool prodigyConfirmedCloudIDsValid(
+    const ProdigyPendingAddMachinesOperation& operation,
+    const ProdigyPendingAddMachinesProvisioningIntent& intent,
+    bytell_hash_set<String> *allConfirmed = nullptr)
+{
+  if (intent.confirmedCloudIDs.empty()) return true;
+  if (!intent.operationID || operation.operationID != intent.operationID ||
+      intent.purchaseAttempts.empty() || intent.instructions.empty()) return false;
+  const auto& instruction = intent.instructions.front();
+  const auto& machines = operation.plannedTopology.machines;
+  if (intent.confirmedCloudIDs.size() > instruction.count ||
+      intent.confirmedCloudIDs.size() > machines.size()) return false;
+
+  bytell_hash_set<String> local;
+  auto& confirmed = allConfirmed ? *allConfirmed : local;
+  for (const auto& id : intent.confirmedCloudIDs)
+  {
+    if (id.empty() || !confirmed.insert(id).second) return false;
+    const ClusterMachine *found = nullptr;
+    for (const auto& machine : machines)
+    {
+      if (!machine.cloud.cloudID.equals(id)) continue;
+      if (found || machine.source != ClusterMachineSource::created ||
+          machine.backing != ClusterMachineBacking::cloud || machine.kind != instruction.kind ||
+          machine.lifetime != instruction.lifetime || machine.isBrain != instruction.isBrain ||
+          !machine.cloud.schema.equals(instruction.cloud.schema) ||
+          !machine.cloud.providerMachineType.equals(instruction.cloud.providerMachineType))
+        return false;
+      found = &machine;
+    }
+    if (!found || (found->uuid && std::any_of(machines.begin(), machines.end(), [&](const auto& machine) {
+          return &machine != found && machine.uuid == found->uuid;
+        }))) return false;
+  }
+  return true;
+}
+
 static inline bool prodigyPurchaseAttemptsValid(
     const ProdigyPendingAddMachinesOperation& operation,
     const ProdigyPendingAddMachinesProvisioningIntent& intent,
-    bytell_hash_set<String> *allIdentities = nullptr)
+    bytell_hash_set<String> *allIdentities = nullptr,
+    bytell_hash_set<String> *allConfirmed = nullptr)
 {
   if (!operation.operationID || operation.operationID != intent.operationID ||
       !operation.request.clusterUUID || intent.instructions.empty() || intent.purchaseAttempts.empty())
@@ -10385,14 +10427,14 @@ static inline bool prodigyPurchaseAttemptsValid(
       return false;
     next += attempt.count;
   }
-  return next == instruction.count;
+  return next == instruction.count && prodigyConfirmedCloudIDsValid(operation, intent, allConfirmed);
 }
 
 static inline bool prodigyPendingAddMachinesProvisioningIntentsValid(
     const Vector<ProdigyPendingAddMachinesOperation>& operations,
     const Vector<ProdigyPendingAddMachinesProvisioningIntent>& intents)
 {
-  bytell_hash_set<String> identities;
+  bytell_hash_set<String> identities, confirmed;
   for (uint32_t index = 0; index < intents.size(); ++index)
   {
     const auto& intent = intents[index];
@@ -10410,7 +10452,8 @@ static inline bool prodigyPendingAddMachinesProvisioningIntentsValid(
     const auto matches = [&](const auto& operation) { return operation.operationID == intent.operationID; };
     const auto operation = std::find_if(operations.begin(), operations.end(), matches);
     if (operation == operations.end() || std::any_of(operation + 1, operations.end(), matches) ||
-        (!intent.purchaseAttempts.empty() && !prodigyPurchaseAttemptsValid(*operation, intent, &identities)))
+        ((!intent.purchaseAttempts.empty() || !intent.confirmedCloudIDs.empty()) &&
+         !prodigyPurchaseAttemptsValid(*operation, intent, &identities, &confirmed)))
       return false;
     for (const auto& instruction : intent.instructions)
       if (instruction.backing != ClusterMachineBacking::cloud ||
@@ -12679,7 +12722,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t budgetNotificationsVersion = 41;
   constexpr uint64_t budgetProvidersVersion = 42;
   constexpr uint64_t purchaseAttemptsVersion = 43;
-  constexpr uint64_t explicitVersion = purchaseAttemptsVersion;
+  constexpr uint64_t confirmedCloudIDsVersion = 44;
+  constexpr uint64_t explicitVersion = confirmedCloudIDsVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12791,6 +12835,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
     if (std::any_of(state.pendingAddMachinesProvisioningIntents.begin(),
+                    state.pendingAddMachinesProvisioningIntents.end(),
+                    [](const auto& intent) { return !intent.confirmedCloudIDs.empty(); }))
+    {
+      version = confirmedCloudIDsVersion;
+      applyVersionLayout(version);
+    }
+    else if (std::any_of(state.pendingAddMachinesProvisioningIntents.begin(),
                     state.pendingAddMachinesProvisioningIntents.end(),
                     [](const auto& intent) { return !intent.purchaseAttempts.empty(); }))
     {
@@ -13392,9 +13443,26 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       intent.purchaseAttempts.clear();
   }
+  // Append all confirmations after every v43 row. Earlier frames cannot
+  // attribute an existing machine to this purchase, even on object reuse.
+  bool hasConfirmed = false;
+  for (auto& intent : state.pendingAddMachinesProvisioningIntents)
+  {
+    if (version >= confirmedCloudIDsVersion)
+    {
+      const uint32_t limit = intent.instructions.empty() ? 0 : intent.instructions.front().count;
+      serializer.container(intent.confirmedCloudIDs, limit, [](auto& nested, String& id) {
+        nested.text1b(id, UINT32_MAX);
+      });
+      hasConfirmed |= !intent.confirmedCloudIDs.empty();
+    }
+    else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      intent.confirmedCloudIDs.clear();
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    if ((version == purchaseAttemptsVersion && !hasAttempts) ||
+    if ((version >= purchaseAttemptsVersion && !hasAttempts) ||
+        (version == confirmedCloudIDsVersion && !hasConfirmed) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             state.pendingAddMachinesOperations,
             state.pendingAddMachinesProvisioningIntents))

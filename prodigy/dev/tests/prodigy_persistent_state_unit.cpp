@@ -2092,6 +2092,84 @@ static void testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(
   BitseryEngine::serialize(bytes, purchase);
   suite.expect(BitseryEngine::deserializeSafe(bytes, recovered) && recovered == purchase,
                "purchase_v43_preserves_unbound_neighbor");
+
+  // The early acceptance has no boot UUID. Its provider ID and exact current
+  // instruction must survive a restore independently of every other intent.
+  auto confirmed = purchase;
+  auto& current = confirmed.pendingAddMachinesProvisioningIntents.front();
+  auto& plan = confirmed.pendingAddMachinesOperations.front().plannedTopology.machines;
+  const auto& item = current.instructions.front();
+  auto& accepted = plan.emplace_back();
+  accepted.source = ClusterMachineSource::created;
+  accepted.backing = item.backing;
+  accepted.kind = item.kind;
+  accepted.lifetime = item.lifetime;
+  accepted.isBrain = item.isBrain;
+  accepted.hasCloud = true;
+  accepted.cloud = item.cloud;
+  accepted.cloud.cloudID.assign("boot-one"_ctv);
+  current.confirmedCloudIDs.push_back(accepted.cloud.cloudID);
+  String v44;
+  BitseryEngine::serialize(v44, confirmed);
+  if (v44.size() >= 16) memcpy(&version, v44.data() + 8, 8);
+  suite.expect(version == 44 && BitseryEngine::deserializeSafe(v44, recovered) && recovered == confirmed,
+               "purchase_v44_provisional_id_and_empty_neighbor");
+  auto unconfirmed = confirmed;
+  unconfirmed.pendingAddMachinesProvisioningIntents.front().confirmedCloudIDs.clear();
+  String sameV43;
+  BitseryEngine::serialize(sameV43, unconfirmed);
+  suite.expect(BitseryEngine::deserializeSafe(sameV43, recovered) && recovered == unconfirmed &&
+               recovered != confirmed, "purchase_v43_clears_v44_no_inference");
+  suite.expect(BitseryEngine::deserializeSafe(v44, recovered) &&
+               BitseryEngine::deserializeSafe(v19Bytes, recovered) && recovered == v19Runtime,
+               "purchase_v19_clears_v44_no_inference");
+  if (!v44.empty()) v44.resize(v44.size() - 1);
+  suite.expect(!BitseryEngine::deserializeSafe(v44, recovered), "purchase_v44_refuses_truncated_neighbor");
+  auto badConfirmation = [&](auto change, const char *name) {
+    auto trial = confirmed;
+    change(trial.pendingAddMachinesOperations.front().plannedTopology.machines,
+           trial.pendingAddMachinesProvisioningIntents.front());
+    expectMalformedIntent(trial, name);
+  };
+  badConfirmation([](auto& p, auto&) { p.clear(); }, "purchase_v44_no_plan");
+  badConfirmation([](auto&, auto& i) { i.purchaseAttempts.clear(); }, "purchase_v44_no_attempt");
+  badConfirmation([](auto&, auto& i) { i.confirmedCloudIDs.front().clear(); }, "purchase_v44_empty_id");
+  badConfirmation([](auto& p, auto&) { p.front().source = ClusterMachineSource::adopted; }, "purchase_v44_adopted");
+  badConfirmation([](auto& p, auto&) { p.front().kind = MachineConfig::MachineKind::bareMetal; }, "purchase_v44_kind");
+  badConfirmation([](auto& p, auto&) { p.front().isBrain = true; }, "purchase_v44_role");
+  badConfirmation([](auto& p, auto&) { p.front().lifetime = MachineLifetime::spot; }, "purchase_v44_lifetime");
+  badConfirmation([](auto& p, auto&) { p.front().cloud.schema.clear(); }, "purchase_v44_schema");
+  badConfirmation([](auto& p, auto&) { p.front().cloud.providerMachineType.clear(); }, "purchase_v44_provider_type");
+  badConfirmation([](auto& p, auto&) { p.front().cloud.cloudID.clear(); }, "purchase_v44_missing_id");
+  badConfirmation([](auto&, auto& i) { i.instructions.front().zone.assign("other"_ctv); }, "purchase_v44_zone");
+  badConfirmation([](auto&, auto& i) { i.instructions.front().region.assign("other"_ctv); }, "purchase_v44_region");
+  badConfirmation([](auto& p, auto&) { auto m = p.front(); p.push_back(m); }, "purchase_v44_duplicate_plan_id");
+  accepted.uuid = 77;
+  auto anotherBoot = accepted;
+  anotherBoot.cloud.cloudID.assign("boot-two"_ctv);
+  anotherBoot.uuid = 78;
+  plan.push_back(anotherBoot);
+  current.confirmedCloudIDs.push_back(anotherBoot.cloud.cloudID);
+  String full;
+  BitseryEngine::serialize(full, confirmed);
+  suite.expect(BitseryEngine::deserializeSafe(full, recovered) && recovered == confirmed,
+               "purchase_v44_two_distinct_boots");
+  badConfirmation([](auto& p, auto&) { p.back().uuid = p.front().uuid; }, "purchase_v44_duplicate_uuid");
+  badConfirmation([](auto&, auto& i) { i.confirmedCloudIDs.back() = i.confirmedCloudIDs.front(); },
+                  "purchase_v44_duplicate_receipt_id");
+  auto reused = confirmed;
+  auto& other = reused.pendingAddMachinesProvisioningIntents.back();
+  other.purchaseAttempts = current.purchaseAttempts;
+  other.purchaseAttempts.front().operationID = other.operationID;
+  other.purchaseAttempts.front().requestIdentity.assign(
+      "2123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  other.confirmedCloudIDs = current.confirmedCloudIDs;
+  reused.pendingAddMachinesOperations.back().plannedTopology.machines = plan;
+  expectMalformedIntent(reused, "purchase_v44_duplicate_across_intents");
+  auto extra = confirmed;
+  extra.pendingAddMachinesProvisioningIntents.front().confirmedCloudIDs.push_back(anotherBoot.cloud.cloudID);
+  suite.expect(!prodigyPendingAddMachinesProvisioningIntentsValid(extra.pendingAddMachinesOperations,
+      extra.pendingAddMachinesProvisioningIntents), "purchase_v44_more_than_count");
 }
 
 static int runPersistentUpdateBundleSnapshotMeasurement(TestSuite& suite, const char *bundlePath)
