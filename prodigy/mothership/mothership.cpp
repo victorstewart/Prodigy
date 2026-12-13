@@ -41,6 +41,9 @@
 #include <prodigy/mothership/mothership.upgrade.workload.h>
 #include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/upgrade.qualification.h>
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+#include <prodigy/qualification.final.logs.h>
+#endif
 #include <prodigy/container.contract.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dns.providers.h>
@@ -12264,6 +12267,18 @@ private:
         return false;
       }
     }
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    else if constexpr (std::is_same_v<Response, ProdigyQualifyFinalLogs>)
+    {
+      if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
+          responseArgs != responseMessage->terminal() || serializedResponse.size() != ProdigyQualifyFinalLogs::wireBytes)
+      {
+        socket.close();
+        failure.assign("invalid final log dispatch receipt"_ctv);
+        return false;
+      }
+    }
+#endif
     else Message::extractToStringView(responseArgs, serializedResponse);
     if (BitseryEngine::deserializeSafe(serializedResponse, response) == false)
     {
@@ -26092,6 +26107,82 @@ LOCAL_RUNTIME
                prodigyTaskExecutionReportOutcome(record).c_str());
   }
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  static bool parseFinalLogSurvivors(int argc, char *argv[], ProdigyQualifyFinalLogs& request)
+  {
+    auto decimal = [](std::string_view text, auto& field) {
+      using Field = std::remove_reference_t<decltype(field)>;
+      uint128_t value;
+      if (text.empty() || text.front() == '0' || !prodigyParseDecimal128(text, value) ||
+          value > std::numeric_limits<Field>::max()) return false;
+      field = static_cast<Field>(value);
+      return true;
+    };
+    if (argc != 5 || !argv[0][0] || std::string_view(argv[0]) == "local" ||
+        !decimal(argv[1], request.deploymentID) ||
+        ApplicationConfig::extractApplicationID(request.deploymentID) != MeshRegistry::Truth::applicationID) return false;
+    for (size_t i = 0; i < std::size(request.members); ++i)
+    {
+      auto& member = request.members[i];
+      std::string_view remaining(argv[i + 2]);
+      auto next = [&](auto& field) {
+        auto separator = remaining.find(':');
+        if (separator == std::string_view::npos || !decimal(remaining.substr(0, separator), field)) return false;
+        remaining.remove_prefix(separator + 1);
+        return true;
+      };
+      if (!next(member.uuid) || !next(member.machineUUID) || !next(member.pid) || !decimal(remaining, member.birth))
+        return false;
+    }
+    return true;
+  }
+
+  bool dispatchFinalLogQualification(int argc, char *argv[])
+  {
+    ProdigyQualifyFinalLogs request = {}, response = {};
+    if (!parseFinalLogSurvivors(argc, argv, request)) return false;
+    MothershipProdigyCluster cluster = {};
+    String failure;
+    if (!loadClusterForScopedMutation("qualifyFinalLogs", String(argv[0]), cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.name.empty() ||
+        cluster.name == "local"_ctv) return false;
+    request.clusterUUID = cluster.clusterUUID;
+    if (!request.validRequest()) return false;
+
+    DeploymentIdentityReport report = {};
+    if (!readDeploymentIdentity(cluster, request.deploymentID, report, failure, true, false, false, true) ||
+        report.applicationID != MeshRegistry::Truth::applicationID || !report.isStateful ||
+        report.nShardGroups != 1 || report.nTarget != 3 || report.nDeployed != 3 || report.nHealthy != 3 ||
+        report.statefulRuntimeCohort.size() != std::size(request.members)) return false;
+    for (const auto& wanted : request.members)
+    {
+      if (std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+                        [&](const auto& m) { return m.uuid == wanted.machineUUID; }) != 1 ||
+          std::none_of(report.statefulRuntimeCohort.begin(), report.statefulRuntimeCohort.end(), [&](const auto& m) {
+            return m.clusterUUID == request.clusterUUID && m.containerUUID == wanted.uuid &&
+                m.machineUUID == wanted.machineUUID && m.shardGroup == 0 && !m.allMasters &&
+                m.storeKind == DeploymentIdentityStoreKind::truth;
+          })) return false;
+    }
+
+    // The live identity pull closes its socket. Bind the mutation to the same
+    // admitted test cluster. Only the Neurons can check PID and birth at stop.
+    return socket.configureCluster(cluster, &failure) &&
+        requestTopicRoundTrip(MothershipTopic::qualifyFinalLogs, request, response, failure) &&
+        response.matchesDispatch(request);
+  }
+
+  void runQualifyFinalLogs(int argc, char *argv[])
+  {
+    if (!dispatchFinalLogQualification(argc, argv))
+    {
+      std::fputs("qualifyFinalLogs dispatch unconfirmed\n", stderr);
+      exit(EXIT_FAILURE);
+    }
+    if (std::fputs("QUALIFY_FINAL_LOGS dispatched=1 members=3\n", stdout) == EOF || std::fflush(stdout)) exit(EXIT_FAILURE);
+  }
+
+#endif
   void runContainerLogs(int argc, char *argv[])
   {
     if (argc < 2)
@@ -33472,6 +33563,9 @@ public:
         {"pullProviderCredentials",         &Mothership::runPullProviderCredentials        },
         {"pullRoutableResourceLeases",      &Mothership::runPullRoutableResourceLeases     },
         {"pullRoutableSubnets",             &Mothership::runPullRoutableSubnets            },
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+        {"qualifyFinalLogs",                &Mothership::runQualifyFinalLogs               },
+#endif
         {"queryDelegatedPublicIPv6Origin",  &Mothership::runQueryDelegatedPublicIPv6Origin },
         {"queryPublicIPv6FleetPool",        &Mothership::runQueryPublicIPv6FleetPool       },
         {"recommendClusterForApplications", &Mothership::runRecommendClusterForApplications},
@@ -33732,6 +33826,9 @@ int main(int argc, char *argv[])
     message.append("clusterReport [target: local|clusterName|clusterUUID]\n");
     message.append("\tfetches the current cluster-wide machine and application status report from the master brain\n");
     message.append("\tfor stored cluster targets, it also refreshes the cached authoritative topology and refresh metadata in the local cluster registry\n");
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    message.append("qualifyFinalLogs [test cluster] [Truth deploymentID] [uuid:machineUUID:pid:birth] x3 (positive decimal, dispatch only)\n");
+#endif
     message.append("containerLogs [target: local|clusterName|clusterUUID] [application name] [maximum bytes]\n");
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");
     message.append("credentialExpiryNotifications [target: clusterName|clusterUUID]\n");

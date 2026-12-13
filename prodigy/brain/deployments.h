@@ -16226,6 +16226,13 @@ public:
         waitingOnContainers.empty() && !waitingOnCompactions && !canaryStack;
   }
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  bool finalLogsResizeSettled() const
+  {
+    return verticalResizeUnobservedMembers.empty() && !statefulDeferredScaleIntentPending();
+  }
+
+#endif
   bool unlaunchedPlannerReservationsQuiescent(void) const
   {
     return schedulingExecutionQuiescent() && toSchedule.empty() &&

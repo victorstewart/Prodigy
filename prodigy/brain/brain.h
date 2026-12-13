@@ -50474,6 +50474,66 @@ public:
     return true;
   }
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  bool dispatchQualifyFinalLogs(Mothership *stream, ProdigyQualifyFinalLogs& request)
+  {
+    if (!stream || !activeMotherships.contains(stream) || !stream->connectionIncarnation ||
+        !streamIsActive(stream) || Ring::socketIsClosing(stream) || stream->closeAfterSendDrain ||
+        !isActiveMaster() || !masterAuthorityEpoch || !brainConfig.runtimeEnvironment.test.enabled ||
+        !request.validRequest() || request.clusterUUID != brainConfig.clusterUUID ||
+        !statefulServingRecoveryReady() || masterAuthorityPersistencePending ||
+        !containerRetirementAuthorityAcknowledged()) return false;
+
+    const auto id = request.deploymentID;
+    const auto found = deployments.find(id);
+    if (found == deployments.end() || !found->second) return false;
+    auto *deployment = found->second;
+    const auto& plan = deployment->plan;
+    const auto active = deploymentsByApp.find(plan.config.applicationID);
+    if (active == deploymentsByApp.end() || active->second != deployment ||
+        plan.config.deploymentID() != id || !plan.isStateful || plan.config.type != ApplicationType::stateful ||
+        plan.config.applicationID != MeshRegistry::Truth::applicationID ||
+        plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
+        plan.useHostNetworkNamespace || deployment->state != DeploymentState::running ||
+        deployment->previous || deployment->next || deployment->operatorCancellationOwnsTransition ||
+        deployment->statefulWorkerTopologyUpgradePending || !deployment->finalLogsResizeSettled() ||
+        !deployment->unlaunchedPlannerReservationsQuiescent() || deploymentLaunchFenced(id) ||
+        memberRelocation(id) || shardHandoffPending(id) || !statefulScaleTargetSettled(plan.config) ||
+        deployment->nShardGroups != 1 || deployment->containers.size() != 3 ||
+        deployment->nTarget() != 3 || deployment->nDeployed() != 3 || deployment->nHealthy() != 3 ||
+        !deployment->containersByShardGroup.hasEntriesFor(0) ||
+        deployment->containersByShardGroup[0].size() != 3 || !deployment->statefulShardGroupGrowthReady()) return false;
+    for (const auto& change : statefulInPlaceUpdateRuntimeState)
+      if (change.predecessorDeploymentID == id || change.successorDeploymentID == id) return false;
+
+    // Validate every member before queueing any stop. Only the owning Neuron
+    // can compare the recorded launch and the live process birth.
+    Machine *targets[3] = {};
+    size_t index = 0;
+    for (const auto& member : request.members)
+    {
+      const auto live = containers.find(member.uuid);
+      if (live == containers.end() || !live->second) return false;
+      auto *view = live->second;
+      if (view->uuid != member.uuid || view->deploymentID != id || view->applicationID != plan.config.applicationID ||
+          !view->isStateful || view->shardGroup ||
+          view->lifetime != ApplicationLifetime::base || view->plannedWork || view->processLost ||
+          view->singleHolderStreamDemoted || view->inPlaceUpdateReceiptPending ||
+          !deployment->containers.contains(view) || !deployment->containersByShardGroup.hasEntryFor(0, view) ||
+          !shardParticipantAvailable(view) || singleHolderReseedFenced(view) ||
+          view->machine->uuid != member.machineUUID ||
+          view->machine->state != MachineState::healthy || !view->machine->runtimeReady ||
+          !view->machine->neuron.transportEncryptionEnabled() ||
+          !containerRetirementNeuronAuthorized(&view->machine->neuron, member.machineUUID)) return false;
+      targets[index++] = view->machine;
+    }
+    String encoded = {};
+    if (!BitseryEngine::serialize(encoded, request) || encoded.size() != ProdigyQualifyFinalLogs::wireBytes) return false;
+    for (auto *target : targets) target->queueSend(NeuronTopic::qualifyFinalLogs, encoded);
+    return true;
+  }
+
+#endif
   void mothershipHandler(Mothership *mothership, Message *message)
   {
     uint8_t *args = message->args;
@@ -50505,6 +50565,16 @@ public:
       return;
     }
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    if (MothershipTopic(message->topic) == MothershipTopic::qualifyFinalLogs)
+    {
+      ProdigyQualifyFinalLogs request = {};
+      if (!ProdigyIngressValidation::extractQualifyFinalLogs(args, message->terminal(), request)) return;
+      request.dispatched = dispatchQualifyFinalLogs(mothership, request);
+      Message::constructSerialized(mothership->wBuffer, request, MothershipTopic::qualifyFinalLogs);
+      return;
+    }
+#endif
     if (MothershipTopic(message->topic) != MothershipTopic::listMachinePurchases)
       replayLocalMachineHardwareProfileIfReady();
 

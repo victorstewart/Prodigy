@@ -5,6 +5,9 @@
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/single.holder.wire.h>
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+#include <prodigy/qualification.final.logs.h>
+#endif
 #include <prodigy/stateful.shard.handoff.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
@@ -322,6 +325,16 @@ static bool extractBudgetNotificationProviderRequest(uint8_t *cursor, uint8_t *t
   return false;
 }
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+static bool extractQualifyFinalLogs(uint8_t *cursor, uint8_t *terminal, ProdigyQualifyFinalLogs& request)
+{
+  String encoded = {};
+  return extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
+      encoded.size() == ProdigyQualifyFinalLogs::wireBytes &&
+      BitseryEngine::deserializeSafe(encoded, request) && request.validRequest();
+}
+
+#endif
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -333,6 +346,13 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
 
   switch (MothershipTopic(rawTopic))
   {
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    case MothershipTopic::qualifyFinalLogs:
+      {
+        ProdigyQualifyFinalLogs request = {};
+        return extractQualifyFinalLogs(cursor, terminal, request);
+      }
+#endif
     case MothershipTopic::statefulStoreProofRecovery:
     case MothershipTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
@@ -1280,6 +1300,13 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    case NeuronTopic::qualifyFinalLogs:
+      {
+        ProdigyQualifyFinalLogs request = {};
+        return extractQualifyFinalLogs(cursor, terminal, request);
+      }
+#endif
     case NeuronTopic::nametagSourceBaseline:
       {
         uint128_t containerUUID = 0;

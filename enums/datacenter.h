@@ -150,6 +150,9 @@ enum class MothershipTopic : uint16_t {
   listBudgetNotificationDevices,
   configureBudgetNotificationProvider,
   listMachinePurchases
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  , qualifyFinalLogs = 82
+#endif
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -234,6 +237,10 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "configureBudgetNotification";
     case MothershipTopic::listBudgetNotificationDevices:
       return "listBudgetNotificationDevices";
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+    case MothershipTopic::qualifyFinalLogs:
+      return "qualifyFinalLogs";
+#endif
     case MothershipTopic::listMachinePurchases:
       return "listMachinePurchases";
     case MothershipTopic::configureBudgetNotificationProvider:
@@ -501,6 +508,9 @@ enum class NeuronTopic : uint16_t {
   // it; an empty payload removes both. Appended; an older Neuron rejects it.
   configureManagementEndpointDelivery = 86,
   statefulShardHandoff = 87
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  , qualifyFinalLogs = 88
+#endif
 };
 
 enum class ContainerTopic : uint16_t {

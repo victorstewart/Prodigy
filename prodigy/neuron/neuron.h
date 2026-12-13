@@ -9233,6 +9233,48 @@ protected:
 
 public:
 
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+  void stopQualifyFinalLogsMember(const ProdigyQualifyFinalLogs& request)
+  {
+    if (!request.validRequest() || !brain || brain->commandsRejected || brain->transportLifecycleCandidate ||
+        !streamIsActive(brain) || Ring::socketIsClosing(brain) ||
+        !brain->transportEncryptionEnabled() || !brain->isTransportNegotiated() || !brain->tlsPeerVerified ||
+        !statefulPreparationClusterMatches(request.clusterUUID) ||
+        (controlTransportCredentials.enabled && (uuid != controlTransportCredentials.self.nodeUUID ||
+          !controlPeerCurrentlyAuthorized(brain->tlsPeerUUID))) ||
+        stateUploadRestoresPending() || retainedStateUploadCandidatesPending()) return;
+
+    for (const auto& member : request.members)
+    {
+      if (member.machineUUID != uuid) continue;
+      const auto live = containers.find(member.uuid);
+      if (live == containers.end() || isPendingContainerLaunch(member.uuid) || isContainerLaunchRetired(member.uuid)) return;
+      auto *container = live->second;
+      if (!ContainerManager::containerInPlaceUpdateRunningMember(container, nullptr) ||
+          container->plan.uuid != member.uuid || container->plan.config.deploymentID() != request.deploymentID ||
+          container->plan.config.applicationID != MeshRegistry::Truth::applicationID ||
+          !container->plan.isStateful || container->plan.config.type != ApplicationType::stateful ||
+          container->plan.nShardGroups != 1 || container->plan.shardGroup ||
+          container->plan.lifetime != ApplicationLifetime::base || container->plan.useHostNetworkNamespace ||
+          container->plan.state != ContainerState::healthy || !container->plan.runtimeReady ||
+          !container->healthyReportedSinceStart || container->pendingKillAckToBrain ||
+          !streamIsActive(container) || Ring::socketIsClosing(container) || hasPendingStartupPairings(member.uuid) ||
+          container->pidfd < 0 || container->pidfdExitStatusUnknown || container->nonChildPidfdLiveness) return;
+
+      const auto& launch = container->outputLaunch;
+      uint64_t birth = 0;
+      if (!launch.bound || !launch.parentClosed || launch.uuid != member.uuid ||
+          launch.deployment != request.deploymentID || launch.pid != container->pid ||
+          uint32_t(launch.pid) != member.pid || launch.birth != member.birth ||
+          !launch.group.matches(container->cgroup) ||
+          !ProdigyReceive::readProcessStartTime(container->pid, birth) || birth != member.birth) return;
+      withdrawLocalIngress(container);
+      container->stop();
+      return;
+    }
+  }
+
+#endif
   void neuronHandler(Message *message)
   {
     if (brain != nullptr && brain->commandsRejected)
@@ -9285,6 +9327,15 @@ public:
 
     switch (NeuronTopic(message->topic))
     {
+#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
+      case NeuronTopic::qualifyFinalLogs:
+        {
+          ProdigyQualifyFinalLogs request = {};
+          if (ProdigyIngressValidation::extractQualifyFinalLogs(args, terminal, request))
+            stopQualifyFinalLogsMember(request);
+          break;
+        }
+#endif
       case NeuronTopic::transportCredentialLifecycle:
         {
           uint128_t nonce = 0;
