@@ -27,6 +27,7 @@
 #include <arpa/inet.h>
 #include <linux/bpf.h>
 #include <linux/if_link.h>
+#include <netinet/ip_icmp.h>
 #include <netinet/icmp6.h>
 #include <netinet/ip.h>
 #include <linux/pkt_cls.h>
@@ -35,6 +36,8 @@
 #include <linux/if_packet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sched.h>
+#include <chrono>
 #include <ifaddrs.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -1599,6 +1602,277 @@ static void exerciseHostIngressHostedIngressRoute(TestSuite& suite, bool ipv6, u
   ingressProgram.close();
 }
 
+// Gives a test frame distinct Ethernet addresses and a patterned payload, so a
+// reply can be checked for exchanged addresses and an exact quote. IPv4 frames
+// also forbid fragmentation, as TCP and QUIC senders do.
+static std::vector<uint8_t> markRefusableFrame(std::vector<uint8_t> frame)
+{
+  struct ethhdr *eth = reinterpret_cast<struct ethhdr *>(frame.data());
+  const uint8_t receiver[ETH_ALEN] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x0a};
+  const uint8_t sender[ETH_ALEN] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x0b};
+  std::memcpy(eth->h_dest, receiver, ETH_ALEN);
+  std::memcpy(eth->h_source, sender, ETH_ALEN);
+  size_t transport = sizeof(struct ethhdr);
+  uint8_t protocol = 0;
+  if (eth->h_proto == htons(ETH_P_IP))
+  {
+    struct iphdr *ip4 = reinterpret_cast<struct iphdr *>(frame.data() + sizeof(struct ethhdr));
+    ip4->frag_off = htons(IP_DF);
+    transport += sizeof(struct iphdr);
+    protocol = ip4->protocol;
+  }
+  else
+  {
+    transport += sizeof(struct ipv6hdr);
+    protocol = reinterpret_cast<struct ipv6hdr *>(frame.data() + sizeof(struct ethhdr))->nexthdr;
+  }
+  const size_t payload = transport + (protocol == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr));
+  for (size_t index = payload; index < frame.size(); index += 1)
+  {
+    frame[index] = uint8_t(index * 7u + 3u);
+  }
+  return frame;
+}
+
+static uint32_t onesComplementSum(const uint8_t *bytes, size_t size, uint32_t sum = 0)
+{
+  for (size_t index = 0; index + 1 < size; index += 2)
+  {
+    sum += uint32_t(bytes[index]) << 8 | bytes[index + 1];
+  }
+  if (size & 1u)
+  {
+    sum += uint32_t(bytes[size - 1]) << 8;
+  }
+  while (sum >> 16)
+  {
+    sum = (sum & 0xffffu) + (sum >> 16);
+  }
+  return sum;
+}
+
+// An ICMPv6 Packet Too Big or ICMP Fragmentation Needed reply to `refused`:
+// addressed back to its sender from the address it named, carrying the MTU,
+// with valid checksums and the refused packet quoted byte for byte. A TC reply
+// may hold a different quoted transport checksum: the value a pending
+// checksum fill would reproduce, so its own checksum stays valid either way.
+static bool tooBigAnswers(const uint8_t *reply, size_t replySize, const std::vector<uint8_t>& refused, uint32_t mtu, bool settledTransportChecksum)
+{
+  const auto *refusedEth = reinterpret_cast<const struct ethhdr *>(refused.data());
+  const auto *eth = reinterpret_cast<const struct ethhdr *>(reply);
+  const bool ipv6 = refusedEth->h_proto == htons(ETH_P_IPV6);
+  const size_t added = ipv6 ? 48u : 28u;
+  const size_t quoteBytes = ipv6 ? 1232u : 548u;
+  if (replySize != sizeof(struct ethhdr) + added + quoteBytes || refused.size() < sizeof(struct ethhdr) + quoteBytes ||
+      eth->h_proto != refusedEth->h_proto ||
+      std::memcmp(eth->h_dest, refusedEth->h_source, ETH_ALEN) != 0 ||
+      std::memcmp(eth->h_source, refusedEth->h_dest, ETH_ALEN) != 0)
+  {
+    return false;
+  }
+
+  const uint8_t *icmp = reply + sizeof(struct ethhdr) + added - 8u;
+  const uint8_t *quote = icmp + 8;
+  const uint8_t *refusedL3 = refused.data() + sizeof(struct ethhdr);
+  uint8_t protocol = 0;
+  if (ipv6)
+  {
+    const auto *ip6 = reinterpret_cast<const struct ipv6hdr *>(reply + sizeof(struct ethhdr));
+    const auto *original = reinterpret_cast<const struct ipv6hdr *>(refusedL3);
+    protocol = original->nexthdr;
+    uint8_t pseudo[40] = {};
+    std::memcpy(pseudo, ip6->saddr.s6_addr, 16);
+    std::memcpy(pseudo + 16, ip6->daddr.s6_addr, 16);
+    pseudo[34] = uint8_t((8u + quoteBytes) >> 8);
+    pseudo[35] = uint8_t(8u + quoteBytes);
+    pseudo[39] = IPPROTO_ICMPV6;
+    if (ip6->version != 6 || ntohs(ip6->payload_len) != 8u + quoteBytes || ip6->nexthdr != IPPROTO_ICMPV6 ||
+        std::memcmp(ip6->saddr.s6_addr, original->daddr.s6_addr, 16) != 0 ||
+        std::memcmp(ip6->daddr.s6_addr, original->saddr.s6_addr, 16) != 0 ||
+        icmp[0] != ICMP6_PACKET_TOO_BIG || icmp[1] != 0 ||
+        (uint32_t(icmp[4]) << 24 | uint32_t(icmp[5]) << 16 | uint32_t(icmp[6]) << 8 | icmp[7]) != mtu ||
+        onesComplementSum(icmp, 8u + quoteBytes, onesComplementSum(pseudo, sizeof(pseudo))) != 0xffffu)
+    {
+      return false;
+    }
+  }
+  else
+  {
+    const auto *ip4 = reinterpret_cast<const struct iphdr *>(reply + sizeof(struct ethhdr));
+    const auto *original = reinterpret_cast<const struct iphdr *>(refusedL3);
+    protocol = original->protocol;
+    if (ip4->version != 4 || ip4->ihl != 5 || ntohs(ip4->tot_len) != added + quoteBytes || ip4->protocol != IPPROTO_ICMP ||
+        ip4->saddr != original->daddr || ip4->daddr != original->saddr ||
+        onesComplementSum(reinterpret_cast<const uint8_t *>(ip4), sizeof(*ip4)) != 0xffffu ||
+        icmp[0] != ICMP_DEST_UNREACH || icmp[1] != ICMP_FRAG_NEEDED ||
+        (uint32_t(icmp[6]) << 8 | icmp[7]) != mtu ||
+        onesComplementSum(icmp, 8u + quoteBytes) != 0xffffu)
+    {
+      return false;
+    }
+  }
+
+  const size_t transport = ipv6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+  const size_t field = transport + (protocol == IPPROTO_TCP ? 16u : 6u);
+  for (size_t index = 0; index < quoteBytes; index += 1)
+  {
+    if ((index == field || index == field + 1) && settledTransportChecksum)
+    {
+      continue;
+    }
+    if (quote[index] != refusedL3[index])
+    {
+      return false;
+    }
+  }
+  if (settledTransportChecksum)
+  {
+    // A late CHECKSUM_PARTIAL fill writes ~sum(quoted transport bytes) into the
+    // field; the field already holds that value, up to 0x0000 == 0xffff.
+    const uint16_t held = uint16_t(quote[field] << 8 | quote[field + 1]);
+    std::vector<uint8_t> range(quote + transport, quote + quoteBytes);
+    const uint16_t filled = uint16_t(~onesComplementSum(range.data(), range.size()) & 0xffffu);
+    if (!(held == filled || (held == 0 && filled == 0xffffu) || (held == 0xffffu && filled == 0)))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static uint64_t perCPUCounterAt(BPFProgram& program, StringType auto&& mapName, uint32_t key)
+{
+  const int cpus = libbpf_num_possible_cpus();
+  if (cpus <= 0)
+  {
+    return UINT64_MAX;
+  }
+  std::vector<uint64_t> values(size_t(cpus), 0);
+  bool found = false;
+  program.openMap(mapName, [&](int mapFD) -> void {
+    found = mapFD >= 0 && bpf_map_lookup_elem(mapFD, &key, values.data()) == 0;
+  });
+  if (!found)
+  {
+    return UINT64_MAX;
+  }
+  uint64_t total = 0;
+  for (uint64_t value : values)
+  {
+    total += value;
+  }
+  return total;
+}
+
+// Hosted ingress adds a 40-byte IPv6 header toward the prefix owner out of
+// the device the packet arrived on. A packet that fills that device's MTU cannot
+// take it: the sender is told the MTU that leaves room, and the refusal is
+// counted. A packet that leaves room is carried.
+static void exerciseHostIngressHostedIngressBudget(TestSuite& suite, bool ipv6, uint8_t proto)
+{
+  char label[128] = {};
+  std::snprintf(label, sizeof(label), "switchboard_host_ingress_hosted_ingress_budget_ipv%u_%s", ipv6 ? 6u : 4u,
+                proto == IPPROTO_TCP ? "tcp" : "udp");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  // A 1500-byte arrival device, as Neuron records it for the program.
+  const uint32_t deviceMTU = 1500;
+  const uint32_t roomMTU = deviceMTU - uint32_t(sizeof(struct ipv6hdr));
+
+  String ingressObjectPath = {};
+  ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
+  ingressObjectPath.append("/host.ingress.router.ebpf.o"_ctv);
+  BPFProgram ingressProgram = {};
+  expectNamed(ingressProgram.load(ingressObjectPath, "host_ingress"_ctv), "loads_program");
+  if (ingressProgram.prog_fd < 0)
+  {
+    return;
+  }
+  mac localMAC = {.mac = {0x02, 0x42, 0xac, 0x11, 0x00, 0x0a}};
+  mac gatewayMAC = {.mac = {0x02, 0x42, 0xac, 0x11, 0x00, 0x01}};
+  ingressProgram.setArrayElement("mac_map"_ctv, 0, localMAC);
+  ingressProgram.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
+  expectNamed(updateProgramMapElement(ingressProgram, "sb_dev_mtu"_ctv, uint32_t(0), deviceMTU), "sets_device_mtu");
+
+  const uint32_t machineFragment = switchboardMakeOverlayMachineIdentity(1, 0x000002u);
+  if (ipv6)
+  {
+    switchboard_overlay_hosted_ingress_route6 hosted = {};
+    hosted.machine_fragment = machineFragment;
+    expectNamed(updateProgramMapElement(ingressProgram, "ovl_host6"_ctv,
+                                        switchboardMakeOverlayPrefix6Key(makePrefix("2001:db8::1/128")), hosted),
+                "sets_hosted_route");
+  }
+  else
+  {
+    switchboard_overlay_hosted_ingress_route4 hosted = {};
+    hosted.machine_fragment = machineFragment;
+    expectNamed(updateProgramMapElement(ingressProgram, "ovl_host4"_ctv,
+                                        switchboardMakeOverlayPrefix4Key(makePrefix("198.18.0.1/32")), hosted),
+                "sets_hosted_route");
+  }
+  switchboard_overlay_machine_route route = {};
+  route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  route.use_gateway_mac = 1;
+  parseIPv6Bytes("fd00:10::a", route.source6);
+  parseIPv6Bytes("fd00:10::b", route.next_hop6);
+  expectNamed(updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(machineFragment), route),
+              "sets_machine_route");
+
+  auto frameOfL3Bytes = [&](uint32_t l3Bytes) -> std::vector<uint8_t> {
+    const size_t headers = (ipv6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr)) +
+                           (proto == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr));
+    if (ipv6)
+    {
+      uint8_t source[16] = {};
+      uint8_t destination[16] = {};
+      parseIPv6Bytes("2001:db8::77", source);
+      parseIPv6Bytes("2001:db8::1", destination);
+      return markRefusableFrame(makeIPv6L4EthernetFrame(source, destination, proto, 49'152, 443, l3Bytes - headers));
+    }
+    return markRefusableFrame(makeIPv4L4EthernetFrame(parseIPv4Address("198.18.0.77"), parseIPv4Address("198.18.0.1"), proto,
+                                                      49'152, 443, l3Bytes - headers));
+  };
+  auto run = [&](const std::vector<uint8_t>& frame, std::vector<uint8_t>& output) -> uint32_t {
+    output.assign(frame.size() + 128u, 0);
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+                .data_in = frame.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(output.size()),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) != 0)
+    {
+      return UINT32_MAX;
+    }
+    output.resize(opts.data_size_out);
+    return opts.retval;
+  };
+
+  std::vector<uint8_t> output;
+  const std::vector<uint8_t> fitting = frameOfL3Bytes(roomMTU);
+  const uint64_t refusedBefore = perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0);
+  expectNamed(run(fitting, output) == TC_ACT_REDIRECT && output.size() == fitting.size() + sizeof(struct ipv6hdr) &&
+                  std::memcmp(output.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr), fitting.data() + sizeof(struct ethhdr),
+                              fitting.size() - sizeof(struct ethhdr)) == 0,
+              "packet_leaving_room_is_encapsulated_once");
+  expectNamed(perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0) == refusedBefore, "packet_leaving_room_is_not_counted");
+
+  const std::vector<uint8_t> oversized = frameOfL3Bytes(roomMTU + 1u);
+  const uint64_t answeredBefore = perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 1);
+  const uint32_t oversizedVerdict = run(oversized, output);
+  expectNamed(oversizedVerdict == TC_ACT_REDIRECT && tooBigAnswers(output.data(), output.size(), oversized, roomMTU, true),
+              "packet_filling_the_device_is_answered_with_room_mtu");
+  expectNamed(perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1u &&
+                  perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 1) == answeredBefore + 1u,
+              "packet_filling_the_device_is_counted");
+
+  ingressProgram.close();
+}
+
 static void exerciseHostIngressRemotePortalRoute(TestSuite& suite, bool ipv6, uint8_t proto, bool ipv6Underlay)
 {
   char label[128] = {};
@@ -1764,14 +2038,20 @@ static void exerciseHostIngressRemotePortalRoute(TestSuite& suite, bool ipv6, ui
     }
   }
 
-  auto runRemoteBoundary = [&](size_t l3Bytes, uint32_t expectedAction, const char *suffix) -> void {
+  auto runRemoteBoundary = [&](size_t l3Bytes, uint32_t expectedAction, const char *suffix, bool fragmentable = false) -> void {
     const size_t ipBytes = ipv6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
     const size_t transportBytes = proto == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr);
     const size_t payloadBytes = l3Bytes - ipBytes - transportBytes;
-    std::vector<uint8_t> boundaryFrame = ipv6
+    std::vector<uint8_t> boundaryFrame = markRefusableFrame(ipv6
                                              ? makeIPv6L4EthernetFrame(client6, external6, proto, 49'153, externalPortHost, payloadBytes)
-                                             : makeIPv4L4EthernetFrame(client4, external4, proto, 49'153, externalPortHost, payloadBytes);
+                                             : makeIPv4L4EthernetFrame(client4, external4, proto, 49'153, externalPortHost, payloadBytes));
+    if (fragmentable)
+    {
+      reinterpret_cast<struct iphdr *>(boundaryFrame.data() + sizeof(struct ethhdr))->frag_off = 0;
+    }
     std::vector<uint8_t> boundaryOutput(boundaryFrame.size() + outerBytes + sizeof(struct switchboard_wormhole_overlay_header) + 64u);
+    const uint64_t refusedBefore = perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0);
+    const uint64_t answeredBefore = perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 1);
     LIBBPF_OPTS(bpf_test_run_opts, boundaryOpts,
                 .data_in = boundaryFrame.data(),
                 .data_out = boundaryOutput.data(),
@@ -1791,13 +2071,34 @@ static void exerciseHostIngressRemotePortalRoute(TestSuite& suite, bool ipv6, ui
       std::snprintf(budgetName, sizeof(budgetName), "%s_outer_l3_fits_standard_underlay", suffix);
       expectNamed(boundaryOpts.data_size_out <= sizeof(struct ethhdr) + 1500u, budgetName);
     }
+    const bool aboveBudget = l3Bytes > WORMHOLE_PUBLIC_INGRESS_L3_MTU;
+    char replyName[256] = {};
+    std::snprintf(replyName, sizeof(replyName), "%s_%s", suffix,
+                  aboveBudget ? "answers_sender_with_packet_too_big_and_counts" : "counts_no_refusal");
+    expectNamed(boundaryResult == 0 &&
+                    perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 0) == refusedBefore + (aboveBudget ? 1u : 0u) &&
+                    perCPUCounterAt(ingressProgram, "sb_mtu_drop"_ctv, 1) == answeredBefore + (aboveBudget && !fragmentable ? 1u : 0u) &&
+                    (!aboveBudget || fragmentable || tooBigAnswers(boundaryOutput.data(), boundaryOpts.data_size_out, boundaryFrame,
+                                                   WORMHOLE_PUBLIC_INGRESS_L3_MTU, true)),
+                replyName);
   };
   runRemoteBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU,
                     TC_ACT_REDIRECT,
                     "accepts_exact_1448_byte_host_remote_encap_boundary");
+  // Above the budget the sender learns the path MTU back out of the link it
+  // used, instead of losing the packet silently.
   runRemoteBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU + 1u,
-                    TC_ACT_SHOT,
-                    "rejects_host_remote_encap_above_supported_boundary");
+                    TC_ACT_REDIRECT,
+                    "answers_host_remote_encap_above_supported_boundary");
+  runRemoteBoundary(1500u,
+                    TC_ACT_REDIRECT,
+                    "answers_full_size_public_packet");
+  if (!ipv6)
+  {
+    // Switchboard cannot fragment: an IPv4 packet that allows it is refused
+    // and counted without a reply.
+    runRemoteBoundary(1500u, TC_ACT_SHOT, "refuses_and_counts_fragmentable_ipv4_without_reply", true);
+  }
 
   String targetObjectPath = {};
   targetObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
@@ -2011,10 +2312,13 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
     bool allFit = true;
     bool allTunnels = true;
     bool contiguous = true;
+    std::vector<uint8_t> sent = {};
+    std::vector<std::vector<uint8_t>> replies = {};
   };
 
-  // Sends one virtio-net TCP GSO super-packet and reads back every segment.
-  auto sendSuperPacket = [&](uint16_t gsoSize, uint32_t segmentCount) -> Capture {
+  // Sends one virtio-net TCP GSO super-packet and reads back every segment,
+  // and any ICMP reply to its sender, separately.
+  auto sendSuperPacket = [&](uint16_t gsoSize, uint32_t segmentCount, bool forbidFragmentation = false) -> Capture {
     Capture captured = {};
     const size_t headerBytes = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr);
     const size_t payloadBytes = size_t(gsoSize) * segmentCount;
@@ -2040,6 +2344,10 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
     ip4->tot_len = htons(uint16_t(headerBytes - sizeof(struct ethhdr) + payloadBytes));
     ip4->saddr = client4.s_addr;
     ip4->daddr = external4.s_addr;
+    if (forbidFragmentation)
+    {
+      ip4->frag_off = htons(IP_DF);
+    }
     struct tcphdr *tcp = reinterpret_cast<struct tcphdr *>(ip4 + 1);
     tcp->source = htons(49'300);
     tcp->dest = htons(externalPort);
@@ -2052,6 +2360,7 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
     {
       frame[headerBytes + index] = uint8_t(index);
     }
+    captured.sent.assign(frame, frame + headerBytes + payloadBytes);
 
     if (sendto(sender, packet.data(), packet.size(), 0, reinterpret_cast<struct sockaddr *>(&senderAddress),
                sizeof(senderAddress)) != ssize_t(packet.size()))
@@ -2078,9 +2387,15 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
       {
         continue;
       }
+      const struct ethhdr *outEth = reinterpret_cast<const struct ethhdr *>(buffer.data());
+      if (size_t(received) >= sizeof(*outEth) + sizeof(struct iphdr) && outEth->h_proto == htons(ETH_P_IP) &&
+          reinterpret_cast<const struct iphdr *>(outEth + 1)->protocol == IPPROTO_ICMP)
+      {
+        captured.replies.emplace_back(buffer.data(), buffer.data() + received);
+        continue;
+      }
       captured.segments += 1;
       captured.allFit = captured.allFit && size_t(received) <= underlayFrameLimit;
-      const struct ethhdr *outEth = reinterpret_cast<const struct ethhdr *>(buffer.data());
       const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(outEth + 1);
       const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
       const struct iphdr *inner = reinterpret_cast<const struct iphdr *>(provenance + 1);
@@ -2113,9 +2428,19 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
     suite.expect(fits.allFit, "switchboard_host_ingress_gro_segments_fit_public_budget_and_underlay");
     suite.expect(fits.contiguous, "switchboard_host_ingress_gro_segments_keep_tcp_sequence");
 
-    // One byte over the per-segment budget is still refused.
+    // One byte over the per-segment budget is still refused. A sender that
+    // allows fragmentation gets no reply: Switchboard cannot fragment.
     Capture oversized = sendSuperPacket(1'409, segmentCount);
-    suite.expect(oversized.segments == 0, "switchboard_host_ingress_gro_rejects_segments_above_public_budget");
+    suite.expect(oversized.segments == 0 && oversized.replies.empty(), "switchboard_host_ingress_gro_rejects_segments_above_public_budget");
+
+    // One that forbids it learns the path MTU: the whole super-packet becomes
+    // one Fragmentation Needed back out of the link it arrived on. Its pending
+    // TCP checksum (CHECKSUM_PARTIAL) leaves the reply's checksum valid.
+    Capture answered = sendSuperPacket(1'409, segmentCount, true);
+    suite.expect(answered.segments == 0 && answered.replies.size() == 1 &&
+                     tooBigAnswers(answered.replies[0].data(), answered.replies[0].size(), answered.sent,
+                                   WORMHOLE_PUBLIC_INGRESS_L3_MTU, true),
+                 "switchboard_host_ingress_gro_answers_segments_above_public_budget_with_fragmentation_needed");
   }
 
   if (sender >= 0) close(sender);
@@ -2497,7 +2822,9 @@ static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
 
   auto runBoundary = [&](size_t l3Bytes, uint32_t expectedAction, const char *suffix) -> void {
     size_t payloadBytes = l3Bytes - sizeof(struct iphdr) - sizeof(struct tcphdr);
-    std::vector<uint8_t> boundaryFrame = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'153, 443, payloadBytes);
+    std::vector<uint8_t> boundaryFrame = markRefusableFrame(makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'153, 443, payloadBytes));
+    const uint64_t refusedBefore = perCPUCounterAt(balancerProgram, "sb_mtu_drop"_ctv, 0);
+    const uint64_t answeredBefore = perCPUCounterAt(balancerProgram, "sb_mtu_drop"_ctv, 1);
     std::vector<uint8_t> boundaryOutput(boundaryFrame.size() + switchboardPacketBudgetExternalIngressRemoteDeliveryAddedBytes() + 64u);
     LIBBPF_OPTS(bpf_test_run_opts, boundaryOpts,
                 .data_in = boundaryFrame.data(),
@@ -2512,15 +2839,27 @@ static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
     char actionName[256] = {};
     std::snprintf(actionName, sizeof(actionName), "%s_action_matches", suffix);
     expectNamed(boundaryOpts.retval == expectedAction, actionName);
-    if (boundaryResult == 0 && expectedAction == XDP_TX)
+    const bool aboveBudget = l3Bytes > WORMHOLE_PUBLIC_INGRESS_L3_MTU;
+    if (boundaryResult == 0 && expectedAction == XDP_TX && !aboveBudget)
     {
       char budgetName[256] = {};
       std::snprintf(budgetName, sizeof(budgetName), "%s_outer_l3_fits_standard_underlay", suffix);
       expectNamed(boundaryOpts.data_size_out == sizeof(struct ethhdr) + 1500u, budgetName);
     }
+    char replyName[256] = {};
+    std::snprintf(replyName, sizeof(replyName), "%s_%s", suffix,
+                  aboveBudget ? "answers_sender_with_fragmentation_needed_and_counts" : "counts_no_refusal");
+    expectNamed(boundaryResult == 0 &&
+                    perCPUCounterAt(balancerProgram, "sb_mtu_drop"_ctv, 0) == refusedBefore + (aboveBudget ? 1u : 0u) &&
+                    perCPUCounterAt(balancerProgram, "sb_mtu_drop"_ctv, 1) == answeredBefore + (aboveBudget ? 1u : 0u) &&
+                    (!aboveBudget || tooBigAnswers(boundaryOutput.data(), boundaryOpts.data_size_out, boundaryFrame,
+                                                   WORMHOLE_PUBLIC_INGRESS_L3_MTU, false)),
+                replyName);
   };
   runBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU, XDP_TX, "accepts_exact_1448_byte_public_l3_boundary");
-  runBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU + 1u, XDP_DROP, "rejects_public_l3_above_supported_boundary");
+  // Above the budget the public sender learns the path MTU from this link.
+  runBoundary(WORMHOLE_PUBLIC_INGRESS_L3_MTU + 1u, XDP_TX, "answers_public_l3_above_supported_boundary");
+  runBoundary(1500u, XDP_TX, "answers_full_size_public_packet");
 
   // Without an exact route, the low-8 alias may serve only this machine's own
   // datacenter: it cannot prove which datacenter owns the target.
@@ -4032,6 +4371,42 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
                deliveredFlights, flightFrames, flightMatched, (unsigned long long)(droppedAfter - droppedBefore));
   expectNamed(deliveredFlights == flights, "quic_upload_every_flight_reaches_server_byte_exact_in_one_gre");
   expectNamed(droppedAfter == droppedBefore, "quic_upload_netkit_tx_dropped_zero");
+
+  // The netkit MTU (9000) is sized for the private overlay's 40-byte envelope
+  // on a 9040-byte underlay. The wormhole envelope is 52 bytes, so a request
+  // fills the underlay at 8988 bytes; Neuron's default-route MTU stops the
+  // stack there. A larger one (a sender that overrides path MTU) is refused
+  // and counted at the netkit rather than handed to a link that would drop it
+  // uncounted.
+  auto jumboRequest = [&](uint16_t l3, uint16_t port) -> NetkitSegmentCapture {
+    const uint16_t datagramBytes = uint16_t(l3 - sizeof(struct ipv6hdr) - sizeof(struct udphdr));
+    std::vector<uint8_t> datagram(datagramBytes);
+    for (size_t index = 0; index < datagram.size(); ++index)
+    {
+      datagram[index] = uint8_t((index * 29u) ^ (index >> 8));
+    }
+    datagram[0] = 0x40;
+    std::memcpy(datagram.data() + 1, cid.id, QUIC_CID_LEN);
+    return sendUDPSegmentsThroughContainerNetkit(
+        clientEgress, clientAddress, port, routable, 443, datagramBytes, datagram,
+        [&](const uint8_t *l3Bytes, size_t bytes) -> bool {
+          const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(l3Bytes);
+          const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
+          const uint8_t *inner = reinterpret_cast<const uint8_t *>(provenance + 1);
+          return bytes == sizeof(*outer) + sizeof(*provenance) + l3 && outer->nexthdr == IPPROTO_GRE &&
+                 std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0 &&
+                 std::memcmp(inner + sizeof(struct ipv6hdr) + sizeof(struct udphdr), datagram.data(), datagramBytes) == 0;
+        },
+        false);
+  };
+  const uint64_t refusedBefore = perCPUCounterAt(clientEgress, "sb_mtu_drop"_ctv, 0);
+  const NetkitSegmentCapture fills = jumboRequest(9000u - 12u, uint16_t(clientPort + 20));
+  expectNamed(fills.sent && fills.frames == 1 && fills.matched == 1 &&
+                  perCPUCounterAt(clientEgress, "sb_mtu_drop"_ctv, 0) == refusedBefore,
+              "jumbo_request_filling_the_underlay_reaches_server_in_one_gre");
+  const NetkitSegmentCapture over = jumboRequest(9000u - 11u, uint16_t(clientPort + 21));
+  expectNamed(over.sent && over.frames == 0 && perCPUCounterAt(clientEgress, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1,
+              "jumbo_request_beyond_the_underlay_is_refused_and_counted");
 }
 
 // declaredBehindPrefixOwner reproduces the live victor16h shape: a
@@ -5311,6 +5686,58 @@ static void exerciseHostEgressEncapsulatesWormholeOnce(TestSuite& suite, uint8_t
                                               request.size() - sizeof(struct ethhdr)) == 0,
               "remote_wormhole_keeps_original_packet_unchanged");
 
+  // The host stack sized this packet for its device, not for the envelope. Its
+  // sender learns the path MTU from a reply handed to this machine's own stack.
+  {
+    const size_t transportBytes = proto == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr);
+    const std::vector<uint8_t> oversized = markRefusableFrame(makeIPv6L4EthernetFrame(
+        senderPublic, routable, proto, 49'152, 443, 1500u - sizeof(struct ipv6hdr) - transportBytes));
+    const uint64_t refusedBefore = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 0);
+    const uint64_t answeredBefore = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1);
+    const uint32_t action = run(oversized, output);
+    expectNamed(action == TC_ACT_REDIRECT && tooBigAnswers(output.data(), output.size(), oversized, WORMHOLE_PUBLIC_INGRESS_L3_MTU, true),
+                "oversized_host_packet_is_answered_with_packet_too_big");
+    expectNamed(perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 0) == refusedBefore + 1u &&
+                    perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1) == answeredBefore + 1u,
+                "oversized_host_packet_is_counted");
+
+    // A flood of refusals from one CPU is answered at the reply rate limit:
+    // at most the burst plus what the bucket refilled while the flood ran,
+    // and every other refusal is dropped and counted as suppressed.
+    cpu_set_t previousAffinity = {};
+    cpu_set_t pinned = {};
+    CPU_ZERO(&pinned);
+    const bool hadAffinity = sched_getaffinity(0, sizeof(previousAffinity), &previousAffinity) == 0;
+    int pinnedCPU = -1;
+    for (int cpu = 0; hadAffinity && cpu < CPU_SETSIZE && pinnedCPU < 0; ++cpu)
+    {
+      if (CPU_ISSET(cpu, &previousAffinity)) pinnedCPU = cpu;
+    }
+    if (pinnedCPU >= 0) CPU_SET(pinnedCPU, &pinned);
+    const bool isPinned = pinnedCPU >= 0 && sched_setaffinity(0, sizeof(pinned), &pinned) == 0;
+    const uint64_t floodAnsweredBefore = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1);
+    const uint64_t floodSuppressedBefore = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 2);
+    constexpr uint32_t flood = 400;
+    uint32_t redirected = 0, shot = 0;
+    const auto floodStart = std::chrono::steady_clock::now();
+    for (uint32_t index = 0; index < flood; ++index)
+    {
+      const uint32_t verdict = run(oversized, output);
+      redirected += verdict == TC_ACT_REDIRECT ? 1u : 0u;
+      shot += verdict == TC_ACT_SHOT ? 1u : 0u;
+    }
+    const uint64_t floodMilliseconds = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - floodStart).count());
+    if (hadAffinity) (void)sched_setaffinity(0, sizeof(previousAffinity), &previousAffinity);
+    const uint64_t floodAnswered = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 1) - floodAnsweredBefore;
+    const uint64_t floodSuppressed = perCPUCounterAt(sender, "sb_mtu_drop"_ctv, 2) - floodSuppressedBefore;
+    std::fprintf(stderr, "%s: flood=%u answered=%llu suppressed=%llu elapsedMs=%llu\n", label, flood,
+                 (unsigned long long)floodAnswered, (unsigned long long)floodSuppressed, (unsigned long long)floodMilliseconds);
+    expectNamed(isPinned && floodAnswered == redirected && floodSuppressed == shot && redirected + shot == flood &&
+                    floodSuppressed > 0 && floodAnswered <= 32u + floodMilliseconds + 1u,
+                "oversized_host_packet_flood_is_answered_at_the_reply_rate_limit");
+  }
+
   expectNamed(run(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 444, 32), output) == TC_ACT_REDIRECT,
               "local_wormhole_is_handed_to_host_ingress");
   expectNamed(run(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 445, 32), output) == TC_ACT_SHOT,
@@ -5468,6 +5895,17 @@ static WormholeSegmentCapture captureWormholeSegments(int capture,
   for (bool segment : filled)
   {
     result.everyByte = result.everyByte && segment;
+  }
+  if (result.everyByte == false)
+  {
+    size_t firstMissing = 0, missing = 0, firstWrong = received.size();
+    for (size_t offset = 0; offset < received.size(); ++offset)
+    {
+      if (filled[offset] == false && missing++ == 0) firstMissing = offset;
+      if (filled[offset] && received[offset] != payloadByte(uint32_t(offset)) && firstWrong == received.size()) firstWrong = offset;
+    }
+    std::fprintf(stderr, "wormhole capture: expected=%zu missing=%zu firstMissing=%zu firstWrong=%zu\n", received.size(), missing,
+                 firstMissing, firstWrong);
   }
   return result;
 }
@@ -5732,7 +6170,13 @@ static void exerciseOwnerRelayGROSuperPacket(TestSuite& suite, bool tunnelled)
 // and every segment arrives on pwhhst0 byte-exact with a valid TCP checksum.
 // TCP_REPAIR puts the socket straight into ESTABLISHED with a known sequence
 // and window, so no handshake with the absent server is needed.
-static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
+//
+// learnsPathMTU: the route carries no MTU, as a machine's routes to routable
+// addresses do in production, so the stack sizes segments for the 1500-byte
+// device. Host egress cannot fit those in the envelope; it answers with
+// Packet Too Big through the stack, the socket lowers its MSS and resends, and
+// the stream still arrives byte-exact in single tunnels.
+static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite, bool learnsPathMTU)
 {
   const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
   if (isolated == nullptr || std::strcmp(isolated, "1") != 0)
@@ -5740,7 +6184,7 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
     std::printf("SKIP: host-stack wormhole segmentation needs the isolated whitehole wrapper\n");
     return;
   }
-  const char *label = "switchboard_host_stack_tcp_wormhole_once";
+  const char *label = learnsPathMTU ? "switchboard_host_stack_tcp_wormhole_learns_path_mtu" : "switchboard_host_stack_tcp_wormhole_once";
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
     std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
@@ -5782,7 +6226,7 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
   uint8_t senderPublic[16] = {};
   parseIPv6Bytes("fd00:10::4", senderUnderlay);
   parseIPv6Bytes("fd00:10::1", serverUnderlay);
-  parseIPv6Bytes("2602:fac0:0:12ab:34cd::3", routable);
+  parseIPv6Bytes(learnsPathMTU ? "2602:fac0:0:12ab:34cd::4" : "2602:fac0:0:12ab:34cd::3", routable);
   parseIPv6Bytes("2602:fac0:0:12ab:34cd::b", senderPublic);
 
   int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
@@ -5837,11 +6281,16 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
   }
 
   const uint64_t txDroppedBefore = linkTxDropped("pwhhst1");
-  // pwhhst1's 1448-byte route MTU bounds every segment by the public budget;
-  // the socket's own MSS is read back once it is established. Ten segments
-  // fit the initial congestion window.
-  const uint32_t segmentCount = 10;
-  uint16_t segmentPayload = 1'388;
+  const uint64_t refusedBefore = perCPUCounterAt(egress, "sb_mtu_drop"_ctv, 0);
+  const uint64_t answeredBefore = perCPUCounterAt(egress, "sb_mtu_drop"_ctv, 1);
+  // pwhhst1's 1448-byte route MTU to ::3 bounds every segment by the public
+  // budget; ::4's route has none, so its MSS fills the 1500-byte device. The
+  // socket's own MSS is read back once it is established. Ten segments fit
+  // the initial congestion window; six full-size ones still do once they are
+  // cut again at the learned path MTU (no peer ever opens the window).
+  const uint32_t segmentCount = learnsPathMTU ? 6 : 10;
+  const uint16_t repairedMSS = learnsPathMTU ? 1'440 : 1'388;
+  uint16_t segmentPayload = repairedMSS;
   const uint32_t firstSeq = 11'000;
   const uint16_t sourcePort = 49'402;
 
@@ -5863,7 +6312,7 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
   remote.sin6_family = AF_INET6;
   remote.sin6_port = htons(443);
   std::memcpy(remote.sin6_addr.s6_addr, routable, 16);
-  struct tcp_repair_opt mss = {.opt_code = TCPOPT_MAXSEG, .opt_val = 1'388};
+  struct tcp_repair_opt mss = {.opt_code = TCPOPT_MAXSEG, .opt_val = repairedMSS};
   struct tcp_repair_window window = {.snd_wl1 = receiveSeq, .snd_wnd = 65'535, .max_window = 65'535,
                                      .rcv_wnd = 65'535, .rcv_wup = receiveSeq};
   bool established = stream >= 0 && option(TCP_REPAIR, &repairOn, sizeof(repairOn)) &&
@@ -5879,7 +6328,17 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
   int socketMSS = 0;
   socklen_t socketMSSLength = sizeof(socketMSS);
   established = established && getsockopt(stream, IPPROTO_TCP, TCP_MAXSEG, &socketMSS, &socketMSSLength) == 0 &&
-                socketMSS > 0 && socketMSS <= 1'388;
+                socketMSS > 0 && socketMSS <= repairedMSS;
+  if (established && learnsPathMTU)
+  {
+    // A socket connected under TCP_REPAIR keeps the IPv6 minimum MSS clamp it
+    // connected with until its path MTU changes. ::4's route was installed at
+    // the IPv6 minimum; lifting it to the bare device MTU, as production
+    // routes have, makes the socket resynchronise to its repaired 1440-byte
+    // MSS once it has re-routed, and so emit full 1500-byte segments.
+    established = runIpCommand("ip -6 route replace %s/128 dev %s", "2602:fac0:0:12ab:34cd::4", "pwhhst1");
+    socketMSS = int(repairedMSS);
+  }
   if (established)
   {
     segmentPayload = uint16_t(socketMSS);
@@ -5897,7 +6356,19 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
     {
       payload[offset] = relayPayloadByte(offset);
     }
-    expectNamed(send(stream, payload.data(), payload.size(), 0) == ssize_t(payload.size()), "sends_payload");
+    if (learnsPathMTU)
+    {
+      // The first byte's transmission re-routes the socket over the lifted
+      // route; the rest is then cut at the full device MSS.
+      const int noDelay = 1;
+      const bool sentFirst = option(TCP_NODELAY, &noDelay, sizeof(noDelay)) && send(stream, payload.data(), 1, 0) == 1;
+      expectNamed(sentFirst && send(stream, payload.data() + 1, payload.size() - 1, 0) == ssize_t(payload.size() - 1),
+                  "sends_payload");
+    }
+    else
+    {
+      expectNamed(send(stream, payload.data(), payload.size(), 0) == ssize_t(payload.size()), "sends_payload");
+    }
 
     const WormholeSegmentCapture seenOnWire = captureWormholeSegments(capture, senderUnderlay, serverUnderlay, server, senderPublic,
                                                                       routable, firstSeq, segmentCount, segmentPayload,
@@ -5912,13 +6383,26 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite)
                  int(seenOnWire.everyByte), int(seenOnWire.allChecksums), (unsigned long long)txDropped, seen.superPackets, seen.gsoSize, seen.len,
                  seen.state.gsoType, seen.state.encapsulation);
 
+    if (learnsPathMTU)
+    {
+      int learnedMSS = 0;
+      socklen_t learnedMSSLength = sizeof(learnedMSS);
+      const uint64_t refused = perCPUCounterAt(egress, "sb_mtu_drop"_ctv, 0) - refusedBefore;
+      const uint64_t answered = perCPUCounterAt(egress, "sb_mtu_drop"_ctv, 1) - answeredBefore;
+      std::fprintf(stderr, "%s: refused=%llu answered=%llu\n", label, (unsigned long long)refused, (unsigned long long)answered);
+      // The first full-size segments were refused and answered, not lost.
+      expectNamed(refused >= 1 && answered == refused, "answers_every_refused_segment_with_packet_too_big");
+      expectNamed(getsockopt(stream, IPPROTO_TCP, TCP_MAXSEG, &learnedMSS, &learnedMSSLength) == 0 &&
+                      learnedMSS > 0 && learnedMSS <= int(WORMHOLE_PUBLIC_INGRESS_L3_MTU - sizeof(struct ipv6hdr) - sizeof(struct tcphdr)),
+                  "socket_learns_the_wormhole_path_mtu");
+    }
     // The stack really handed host egress a plain TCPv6 super-packet.
     // Its gso_size is the stack's own segment size (MSS less TCP options),
     // bounded by the route's public budget.
-    expectNamed(observed && seen.superPackets >= 1 && seen.gsoSize > 0 &&
+    expectNamed(learnsPathMTU || (observed && seen.superPackets >= 1 && seen.gsoSize > 0 &&
                     seen.gsoSize <= WORMHOLE_PUBLIC_INGRESS_L3_MTU - sizeof(struct ipv6hdr) - sizeof(struct tcphdr) &&
                     seen.state.encapsulation == 0 && (seen.state.gsoType & relaySKBGSOTCPv6) != 0 &&
-                    (seen.state.gsoType & relaySKBGSOTunnelMask) == 0,
+                    (seen.state.gsoType & relaySKBGSOTunnelMask) == 0),
                 "host_egress_receives_plain_tcp_super_packet");
     expectNamed(txDropped == 0, "drops_nothing_at_segmentation");
     expectNamed(seenOnWire.dataSegments >= segmentCount, "delivers_every_segment");
@@ -6644,7 +7128,8 @@ int main(int argc, char **argv)
     libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
     exerciseOwnerRelayGROSuperPacket(suite, false);
     exerciseOwnerRelayGROSuperPacket(suite, true);
-    exerciseHostStackTCPReachesRemoteWormholeOnce(suite);
+    exerciseHostStackTCPReachesRemoteWormholeOnce(suite, false);
+    exerciseHostStackTCPReachesRemoteWormholeOnce(suite, true);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -6660,7 +7145,8 @@ int main(int argc, char **argv)
     exerciseHostEgressEncapsulatesWormholeOnce(suite, IPPROTO_TCP);
     exerciseOwnerRelayGROSuperPacket(suite, false);
     exerciseOwnerRelayGROSuperPacket(suite, true);
-    exerciseHostStackTCPReachesRemoteWormholeOnce(suite);
+    exerciseHostStackTCPReachesRemoteWormholeOnce(suite, false);
+    exerciseHostStackTCPReachesRemoteWormholeOnce(suite, true);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -7147,6 +7633,10 @@ int main(int argc, char **argv)
   exerciseHostIngressHostedIngressRoute(suite, false, IPPROTO_TCP);
   exerciseHostIngressHostedIngressRoute(suite, true, IPPROTO_UDP);
   exerciseHostIngressHostedIngressRoute(suite, true, IPPROTO_TCP);
+  exerciseHostIngressHostedIngressBudget(suite, false, IPPROTO_UDP);
+  exerciseHostIngressHostedIngressBudget(suite, false, IPPROTO_TCP);
+  exerciseHostIngressHostedIngressBudget(suite, true, IPPROTO_UDP);
+  exerciseHostIngressHostedIngressBudget(suite, true, IPPROTO_TCP);
   exerciseHostIngressHostedSocketException(suite);
   exerciseHostIngressRemotePortalRoute(suite, false, IPPROTO_UDP, false);
   exerciseHostIngressRemotePortalRoute(suite, false, IPPROTO_TCP, true);
@@ -7178,7 +7668,8 @@ int main(int argc, char **argv)
   exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(suite, IPPROTO_TCP);
   exerciseOwnerRelayGROSuperPacket(suite, false);
   exerciseOwnerRelayGROSuperPacket(suite, true);
-  exerciseHostStackTCPReachesRemoteWormholeOnce(suite);
+  exerciseHostStackTCPReachesRemoteWormholeOnce(suite, false);
+  exerciseHostStackTCPReachesRemoteWormholeOnce(suite, true);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);
