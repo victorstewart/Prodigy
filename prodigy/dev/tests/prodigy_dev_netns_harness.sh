@@ -101,7 +101,6 @@ deploy_second_expect_accept=1
 deploy_second_expect_text=
 deploy_second_container_log_receipt=
 deploy_second_receipt_ack_file=
-deploy_final_logs=0
 deploy_second_expect_in_place=0
 # For a task primary deployment: poll Mothership's taskReport for the assigned
 # version until it reaches this TaskExecutionState name (for example
@@ -234,10 +233,6 @@ do
       --tunnel-ebpf=*|--host-ingress-ebpf=*|--host-egress-ebpf=*|--fake-ipv4-boundary-ebpf=*|--private-ipv4-prefix=*|--switchboard-gateway-index=*)
          fail "runtime-owned artifact and network overrides are no longer harness options: ${1%%=*}"
          ;;
-      --deploy-final-logs=1|--deploy-final-logs=pulse)
-         [[ "$deploy_final_logs" == 0 ]] || fail "duplicate final log request"
-         deploy_final_logs="${1#*=}"
-         ;;
       --deploy-second-receipt-ack-file=*)
          [[ -z "$deploy_second_receipt_ack_file" && -n "${1#*=}" ]] || fail "expected one nonempty second receipt acknowledgement path"
          deploy_second_receipt_ack_file="${1#*=}"
@@ -273,10 +268,10 @@ done
 # the name still to be absent immediately before announcing the receipt.
 second_receipt_ack()
 {
-   python3 -IB - "${deploy_second_receipt_ack_file}" "${second_receipt_parent:-}" "${1:-}" "$deploy_final_logs" "${tmpdir:-}" <<'RECEIPT_ACK'
+   python3 -IB - "${deploy_second_receipt_ack_file}" "${second_receipt_parent:-}" "${1:-}" <<'RECEIPT_ACK'
 import os, stat, sys, time
 
-path, expected, marker, final, tmp = sys.argv[1:]
+path, expected, marker = sys.argv[1:]
 parts = path.split('/')
 if parts[0] or any(part in ('', '.', '..') for part in parts[1:]):
     sys.exit('expected an absolute acknowledgement path without aliases')
@@ -293,15 +288,6 @@ def parent():
 directory = parent()
 identity = os.fstat(directory)
 name = parts[-1]
-if final in ('1', 'pulse'):
-    if identity.st_uid != os.geteuid() or stat.S_IMODE(identity.st_mode) != 0o700:
-        sys.exit('expected private roster directory')
-    try:
-        os.stat(name + '.roster', dir_fd=directory, follow_symlinks=False)
-    except FileNotFoundError:
-        pass
-    else:
-        sys.exit('roster must be fresh')
 try:
     os.stat(name, dir_fd=directory, follow_symlinks=False)
 except FileNotFoundError:
@@ -330,38 +316,12 @@ while time.monotonic() < deadline:
             not os.path.samestat(info, os.stat(name, dir_fd=directory, follow_symlinks=False)) or
             os.fstat(fd).st_ctime_ns != info.st_ctime_ns):
         sys.exit('invalid acknowledgement')
-    if final in ('1', 'pulse'):
-        roster = name + '.roster'
-        source = os.open(roster, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        meta = os.fstat(source)
-        data = os.read(source, 1025)
-        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or
-                meta.st_uid != identity.st_uid or stat.S_IMODE(meta.st_mode) != 0o600 or
-                not 0 < len(data) == meta.st_size <= 1024 or
-                not os.path.samestat(meta, os.stat(roster, dir_fd=directory, follow_symlinks=False)) or
-                os.fstat(source).st_ctime_ns != meta.st_ctime_ns or
-                not os.path.samestat(identity, os.fstat(parent()))):
-            sys.exit('invalid terminal roster')
-        with os.fdopen(os.open(tmp + '/final-logs.ack', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
-            out.write(f'{int(deadline * 1e9)} {time.monotonic_ns()}\n'.encode() + data)
     if time.monotonic() < deadline:
         sys.exit(0)
 sys.exit('timed out waiting for receipt acknowledgement')
 RECEIPT_ACK
 }
 
-if [[ "$deploy_final_logs" != 0 ]]
-then
-   [[ -n "$deploy_second_receipt_ack_file" && (
-         ( "$deploy_final_logs" == 1 && "$deploy_report_application" == Truth && "$machines" == 4 ) ||
-         ( "$deploy_final_logs" == pulse && "$deploy_report_application" == Pulse &&
-           "$machines" == 3 && "$deploy_report_min_healthy" == 3 )
-      ) && "$brains" == 3 && "$runner_mode" == oneshot &&
-      -z "$existing_cluster_name$existing_workspace_root$existing_manifest_path$runtime_qualification" &&
-      "$two_cluster_coexistence" == 0 &&
-      "${PRODIGY_DEV_KEEP_TMP:-0}" == 1 && -z "$deploy_third_plan_json$deploy_fourth_plan_json" ]] ||
-      fail "final logs require a fresh Truth (4) or Pulse (3) qualification with acknowledgement and kept evidence"
-fi
 if [[ -n "$deploy_second_receipt_ack_file" ]]
 then
    [[ -n "$deploy_second_container_log_receipt" ]] || fail "acknowledgement requires a second container log receipt"
@@ -666,7 +626,6 @@ update_command_pid=
 upgrade_fault_pid=
 upgrade_public_address=
 
-final_logs_copied=0
 copy_observation_logs()
 {
    if [[ -n "${management_state_dir:-}" && -r "${PRODIGY_MOTHERSHIP_TIDESDB_PATH}/daemon/daemon.log" ]]
@@ -689,7 +648,7 @@ cleanup()
    local preserve_tmp="${keep_tmp}"
    local cleanup_failure=
    local remove_status=0
-   local observation_logs_copied="$final_logs_copied"
+   local observation_logs_copied=0
    trap - EXIT HUP INT TERM
    set +e
    if [[ -n "${management_fault_pid:-}" ]]
@@ -2274,11 +2233,6 @@ wait_application_report()
          [[ "${deploy_report_final_deployed_max}" == -1 || "${deployed}" -le "${deploy_report_final_deployed_max}" ]] || current_ok=0
          [[ "${deploy_report_final_shard_groups_max}" == -1 || "${shards}" -le "${deploy_report_final_shard_groups_max}" ]] || current_ok=0
          [[ "${deploy_report_max_crashes_max}" == -1 || "${crashes}" -le "${deploy_report_max_crashes_max}" ]] || current_ok=0
-         if [[ "$deploy_final_logs" == pulse ]]
-         then
-            [[ "$healthy" == 3 && "$target" == 3 && "$deployed" == 3 && "$crashes" == 0 ]] &&
-               rg -q '^[[:space:]]*nCrashes: 0$' "$block" || current_ok=0
-         fi
          runtime_resources_satisfied "${block}" || current_ok=0
          [[ -z "${deploy_report_state}" ]] || rg -q "^[[:space:]]*state: ${deploy_report_state}\$" "${block}" || current_ok=0
          scaler_satisfied "${block}" || current_ok=0
@@ -2956,479 +2910,5 @@ fi
 if [[ "${expect_master_available}" == 1 && -z "${final_master}" ]]
 then
    fail "final cluster report has no master"
-fi
-# Stop only after every ordinary health assertion. The capture handshake,
-# Mothership dispatch and receipt collection share one monotonic deadline.
-final_log_qualification()
-{
-   if [[ "$deploy_final_logs" == pulse ]]
-   then
-      set -- "$1" "$deploy_second_receipt_ack_file" "$second_receipt_parent" "$deploy_plan_json" \
-         "${script_dir}/prodigy_dev_ordinary_resource_snapshot.py"
-   fi
-   python3 -IB - "$1" "$tmpdir" "$cluster_name" "$provider_manifest" "$mothership_bin" "$deploy_final_logs" "${@:2}" <<'FINAL_LOGS'
-import base64, hashlib, json, os, re, stat, subprocess, sys, time
-from pathlib import Path
-
-PULSE = sys.argv[6:7] == ['pulse']
-APPLICATION = 2 if PULSE else 10
-DEPLOYMENT = (APPLICATION << 48) | 1
-CRASHES = 0 if PULSE else 1
-COUNT = 3 + CRASHES
-SEGMENT = 64 << 20
-FIRST = 4 << 20
-TOKEN = b'PRODIGY_FINAL_LOGS'
-LINE = re.compile(
-    rb'PRODIGY_FINAL_LOGS uuid=([1-9][0-9]{0,38}) deployment=([1-9][0-9]{0,19}) '
-    rb'pid=([1-9][0-9]{0,9}) birth=([1-9][0-9]{0,19}) code=([123]) status=(0|[1-9][0-9]{0,2}) '
-    rb'ok=1 stdout_bytes=(0|[1-9][0-9]{0,6}) stdout_sha256=([a-f0-9]{64}) '
-    rb'stderr_bytes=(0|[1-9][0-9]{0,6}) stderr_sha256=([a-f0-9]{64})\n')
-
-def require(ok, reason):
-    if not ok:
-        sys.exit('final logs: ' + reason)
-
-if PULSE:
-    import runpy
-    require(len(sys.argv) == 11, 'missing Pulse resource observer')
-    helper = Path(sys.argv.pop())
-    require(helper.is_absolute() and helper.name == 'prodigy_dev_ordinary_resource_snapshot.py' and
-            helper.resolve(strict=True) == helper and helper.is_file(), 'invalid Pulse resource observer')
-    resources = runpy.run_path(str(helper))
-
-def roster(data, cluster):
-    lines = data.decode('ascii').split('\n')
-    require(len(lines) == COUNT + 3 and lines[-1] == '' and
-            lines[:2] == ['cluster=' + cluster, f'deploymentID={DEPLOYMENT}'], 'wrong run')
-    rows = []
-    for label, line in zip(['crash'] * CRASHES + ['survivor'] * 3, lines[2:-1]):
-        require(re.fullmatch(label + r'=[1-4](:[1-9][0-9]{0,38}){4}', line), 'malformed roster')
-        row = list(map(int, line.split('=')[1].split(':')))
-        require(max(row[1:3]) < 2**128 and 1 < row[3] < 2**31 and row[4] < 2**64, 'identity range')
-        rows.append(row)
-    require(all(len(set(col)) == 3 for col in list(zip(*rows[CRASHES:]))[:4]), 'ambiguous survivors')
-    if PULSE:
-        require([r[0] for r in rows] == [1, 2, 3], 'wrong Pulse placement')
-    else:
-        require(any(row[:3] == rows[0][:3] and row[4] > rows[0][4] for row in rows[1:]),
-                'ambiguous replacement')
-    return rows
-
-def birth(pid):
-    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-    require(fields[0] not in ('Z', 'X', 'x'), 'dead process')
-    return int(fields[19])
-
-def machines(manifest, rows, live):
-    root = manifest.parent
-    doc = json.loads(manifest.read_bytes())
-    owner = doc['parentPid']
-    nodes = doc['nodes']
-    require(manifest.name == 'test-cluster-manifest.json' and doc['manifestPath'] == str(manifest) and
-            doc['workspaceRoot'] == str(root) and doc['machineCount'] == len(nodes) == COUNT and
-            doc['brainCount'] == 3 and owner > 1 and doc['parentNamespace'] == f'pvd-p-{owner}' and
-            (root / 'virtual-datacenter.runtime').read_text() == ''.join(f"{n['pid']}\n" for n in nodes),
-            'provider changed')
-    result = []
-    for index, node in enumerate(nodes, 1):
-        pid = node['pid']
-        ns = f'pvd-m{index}-{owner}'
-        net = Path(f'/proc/{pid}/ns/net')
-        require(node['index'] == index and node['namespace'] == ns and
-                node['role'] == ('brain' if index <= 3 else 'neuron') and
-                node['stdoutLog'] == str(root / f'machine{index}.log') and
-                net.samefile('/run/netns/' + ns) and not net.samefile('/proc/self/ns/net') and
-                os.path.samefile(f'/proc/{pid}/ns/pid', '/proc/self/ns/pid'), 'machine scope')
-        result.append([pid, birth(pid), net.stat().st_ino])
-    require(len({m[2] for m in result}) == COUNT, 'shared namespace')
-    if live:
-        for index, uuid, _, pid, ticks in rows[CRASHES:]:
-            group = Path(f'/proc/{pid}/cgroup').read_text()
-            require(group.endswith(f'/prodigy-vdc-{owner}/machine{index}/containers.slice/{uuid}.slice/leaf\n')
-                    and birth(pid) == ticks, 'stale survivor')
-    return result
-
-def read_file(path, limit, prior=None):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
-        info = os.fstat(f.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= limit, 'log shape')
-        data = f.read(info.st_size)
-        require(len(data) == info.st_size and os.path.samestat(info, path.lstat()), 'log replaced')
-    stamp = [info.st_dev, info.st_ino, len(data), hashlib.sha256(data).hexdigest()]
-    if prior:
-        require(stamp[:2] == prior[:2] and len(data) >= prior[2] and
-                hashlib.sha256(memoryview(data)[:prior[2]]).hexdigest() == prior[3], 'log discontinuity')
-    return data, stamp
-
-def records(data, index, rows, found, start, watermark):
-    for token in re.finditer(TOKEN, data):
-        pos = token.start()
-        require(pos == 0 or data[pos-1] == 10, 'partial receipt')
-        end = data.find(b'\n', pos, pos + 512)
-        require(end != -1, 'torn receipt')
-        line = data[pos:end+1]
-        scope = re.match(rb'PRODIGY_FINAL_LOGS uuid=[1-9][0-9]{0,38} deployment=([1-9][0-9]{0,19}) ', line)
-        require(scope, 'unscoped receipt')
-        if int(scope[1]) != DEPLOYMENT:
-            require(not PULSE, 'unexpected deployment exit')
-            continue
-        match = LINE.fullmatch(line)
-        require(match and max(int(match[7]), int(match[9])) <= FIRST, 'failed or invalid receipt')
-        uuid, _, pid, ticks, code, status = map(int, match.groups()[:6])
-        key = next((i for i, row in enumerate(rows) if [row[0], row[1], *row[3:]] ==
-                    [index, uuid, pid, ticks]), None)
-        require(key is not None and found[key] is None, 'unknown or duplicate receipt')
-        require((code, status) == ((2, 9) if key < CRASHES else (1, 0)), 'unexpected exit')
-        require(key < CRASHES or (watermark is not None and start + pos >= watermark), 'premature survivor')
-        found[key] = [start + pos, line.decode('ascii')]
-
-# The probe remains live. Its launch, ACK and final-copy observations bracket
-# the measurement. Only the three Pulse members have terminal receipts.
-ASSIGN = b'PRODIGY_PULSE_ASSIGNMENT'
-ASSIGN_LINE = re.compile(
-    rb'PRODIGY_PULSE_ASSIGNMENT_V1 phase=(launch|exit) uuid=([1-9][0-9]{0,38}) '
-    rb'deployment=([1-9][0-9]{0,19}) pid=([1-9][0-9]{0,9}) birth=([1-9][0-9]{0,19}) ok=1 '
-    rb'group=([1-9][0-9]{0,19}:[1-9][0-9]{0,19}) slice=([1-9][0-9]{0,19}:[1-9][0-9]{0,19}) '
-    rb'cpus=([^ ]+) configured=([^ ]+) effective=([^ ]+) affinity=([^ ]+) '
-    rb'boot=([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) timens=([1-9][0-9]{0,19}:[1-9][0-9]{0,19}) '
-    rb'offset=((?:0|-?[1-9][0-9]{0,18}):(?:0|[1-9][0-9]{0,8})) '
-    rb'begin=([1-9][0-9]{0,18}) end=([1-9][0-9]{0,18})')
-
-def assignment_lines(data, index, start, mark, entries):
-    for token in re.finditer(ASSIGN, data):
-        pos = token.start()
-        end = data.find(b'\n', pos, pos + 4608)
-        require((not pos or data[pos-1] == 10) and end > pos and len(entries) < 7, 'assignment framing')
-        line = ASSIGN_LINE.fullmatch(data[pos:end])
-        require(line and (line[1] == b'launch') == (mark is None or start + pos < mark),
-                'invalid or mistimed assignment')
-        entries.append([index, start + pos, *[x.decode('ascii') for x in line.groups()]])
-
-def identity(path):
-    info = path.stat()
-    return f'{info.st_dev}:{info.st_ino}'
-
-def clock_domain(proc):
-    namespace = identity(proc / 'ns/time')
-    require(identity(proc / 'ns/time_for_children') == namespace, 'split time domain')
-    offset, = re.findall(r'^monotonic\s+(-?\d+)\s+(\d+)$', (proc / 'timens_offsets').read_text(), re.M)
-    return namespace, ':'.join(offset)
-
-def pulse_trial(tmp, rows, deadline):
-    ack_path, parent, plan = sys.argv[7:]
-    directory = Path(ack_path).parent
-    require(directory.resolve(strict=True) == directory and identity(directory) == parent and
-            Path(ack_path).name == 'compact.ack' and Path(plan) == directory / 'pulse.database.plan.json',
-            'unbound compact trial')
-    def unique(pairs):
-        require(len(dict(pairs)) == len(pairs), 'duplicate trial field')
-        return dict(pairs)
-    def private(name):
-        path = directory / name
-        info = path.lstat()
-        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600, 'trial mode')
-        return read_file(path, 2 << 20)
-    raw, metrics = private('metrics')
-    result = json.loads(raw, object_pairs_hook=unique)
-    for name, key in (('first', 'envelope_sha256'), ('second', 'witness_sha256')):
-        data, stamp = private(name)
-        header = (f"container={result['container']} machine={result['machine']} state=running capturedAtMs=").encode()
-        require(stamp[3] == result[key] and data.startswith(header), 'compact witness changed')
-    require(identity(directory) == parent, 'changed compact trial')
-    raw, plan_id = read_file(Path(plan), 1 << 20)
-    config = json.loads(raw, object_pairs_hook=unique)['config']
-    width = config['nLogicalCores']
-    require(config['isolateCPUs'] is True and type(width) is int and 1 <= width <= 256, 'Pulse width')
-    raw, second = read_file(tmp / 'deploy-second.log', 1 << 20)
-    assigned = re.findall(rb'deploy assigned applicationID=([1-9][0-9]*) versionID=1 deploymentID=([1-9][0-9]*) newVersion=1\n', raw)
-    require(len(assigned) == 1, 'probe deployment count')
-    app, dep = assigned[0]
-    require(raw.count(b'deploy assigned ') == 1 and 0 < int(app) < 2**16 and
-            int(dep) == (int(app) << 48) + 1 != DEPLOYMENT and dep.decode() == result['deployment'],
-            'probe deployment')
-    for name in ('machine', 'container'):
-        require(re.fullmatch(r'0x(?:[0-9a-f]{2}){1,16}', result[name]) and
-                not result[name].startswith('0x00'), 'invalid probe identity')
-    machine, = (i for i, _, m, _, _ in rows if m == int(result['machine'], 16))
-    container = int(result['container'], 16)
-    begin, end, elapsed = (result[k] for k in ('first_begin_ns', 'last_return_ns', 'elapsed_us'))
-    require(all(type(t) is int for t in (begin, end, elapsed)) and
-            0 < begin < end <= deadline - 60_000_000_000 < 2**63 and (end-begin)//1000 <= elapsed and
-            0 < container < 2**128 and all(r[1] != container for r in rows), 'probe interval or identity')
-    process = result.get('probe_process')
-    require(type(process) is list and len(process) == 2 and all(type(n) is int for n in process) and
-            1 < process[0] < 2**31 and 0 < process[1] < 2**64, 'invalid probe process')
-    return dict(metrics=metrics, plan=plan_id, second=second, width=width, begin=begin, end=end,
-                probe=[machine, container, int(dep)], probe_process=process)
-
-def live_assignment(root, index, uuid, pid, ticks, group, slice_id, domain):
-    proc = Path(f'/proc/{pid}')
-    require(birth(pid) == ticks and clock_domain(proc) == domain, 'clock or birth changed')
-    require(resources['pulse_assignment_matches'](root, index, uuid, pid, group, slice_id, identity) and
-            birth(pid) == ticks, 'live assignment changed')
-
-def assignments(entries, manifest, rows, trial, terminal=None):
-    domain = clock_domain(Path('/proc/self'))
-    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    root = resources['pulse_assignment_root'](manifest)
-    require(root is not None, 'wrong assignment owner')
-    members = {(i, u, DEPLOYMENT): (p, b) for i, u, _, p, b in rows}
-    launches, exits, groups = {}, set(), set()
-    for entry in entries:
-        i, pos, phase, uid, dep, process, birth_id, group, sl, mask, configured, effective, affinity, epoch, ns, offset, lo, hi = entry
-        key = i, int(uid), int(dep)
-        pid, ticks = int(process), int(birth_id)
-        probe = list(key) == trial['probe']
-        require((probe or members.get(key) == (pid, ticks)) and epoch == boot and (ns, offset) == domain and
-                1 < pid < 2**31 and 0 < ticks < 2**64 and 0 < int(lo) <= int(hi) < 2**63,
-                'unbound assignment')
-        if phase == 'launch':
-            require(key not in launches and int(hi) <= trial['begin'] and group != sl and
-                    not groups.intersection((group, sl)) and configured == effective == affinity == mask,
-                    'duplicate, inconsistent or late assignment')
-            if probe:
-                require(trial['probe_process'] == [pid, ticks], 'changed probe process')
-                require(mask == '-' and all(pid != p for p, _ in members.values()), 'wrong probe')
-            else:
-                require(re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{1,3}){0,255}', mask), 'invalid CPU list')
-                cpus = list(map(int, mask.split(',')))
-                require(len(cpus) == trial['width'] and 0 <= min(cpus) <= max(cpus) < 256 and
-                        mask == ','.join(map(str, sorted(set(cpus)))), 'invalid CPU assignment')
-            if probe or terminal is None:
-                live_assignment(root, i, key[1], pid, ticks, group, sl, domain)
-            groups.update((group, sl))
-            launches[key] = entry
-        else:
-            require(terminal and not probe and key in launches and key not in exits and
-                    entry[3:12] == launches[key][3:12] and affinity == '-' and
-                    terminal['start_ns'] <= terminal['captured'][str(i)] <= int(lo) <= int(hi) <= terminal['seen_ns'] and
-                    pos < terminal['lines'][i-1][0], 'changed or premature assignment exit')
-            exits.add(key)
-    require(len(launches) == 4 and len(exits) == (3 if terminal else 0), 'missing assignment')
-
-
-# The bounded relay retains two full segments and a prefix alongside the
-# current segment. A prefix gap or dropped inode invalidates the entire run.
-def scan(root, rows, before=None, copies=None, history=None, entries=None):
-    logs, found = [], [None] * COUNT
-    for i in range(1, COUNT + 1):
-        path = root / f'machine{i}.log'
-        prev = before[i-1] if before else []
-        mark = None if before is None else sum(s[2] for s in (history or before)[i-1])
-        stamps, carry, offset = [], b'', 0
-        for suffix in ('.2', '.1', ''):
-            part = Path(str(path) + suffix)
-            if suffix and not os.path.lexists(part):
-                require(not stamps, 'missing segment')
-                continue
-            old = prev[len(stamps)] if len(stamps) < len(prev) else None
-            block, stamp = read_file(part, SEGMENT, old)
-            require(not suffix or len(block) == SEGMENT, 'short rotated segment')
-            if not stamps:
-                head = read_file(Path(str(path) + '.first'), FIRST)[0]
-                require(head == block[:FIRST], 'lost prefix')
-            stamps.append(stamp)
-            if copies and not suffix:
-                role = 'brain' if i <= 3 else 'neuron'
-                copied = read_file(copies / f'machine{i}.{role}.stdout.log', SEGMENT)[0]
-                require(old and len(copied) >= old[2] and block.startswith(copied), 'copy discontinuity')
-                del copied
-            joined = carry + block
-            cut = joined.rfind(b'\n') + 1
-            records(joined[:cut], i, rows, found, offset - len(carry), mark)
-            if PULSE:
-                assignment_lines(joined[:cut], i, offset - len(carry), mark, entries)
-            carry = joined[cut:]
-            require(len(carry) <= 1 << 20, 'unbounded line')
-            offset += len(block)
-            del block, joined
-        require(len(stamps) >= len(prev) and TOKEN not in carry and (not PULSE or ASSIGN not in carry), 'incomplete log')
-        require(not copies or len(stamps) == len(prev), 'rotated during copy')
-        logs.append(stamps)
-    return logs, found
-
-def pulse_source(info, inode, *, exited=False):
-    # Teardown may unlink a verified writer's log after its exit digest.
-    # Only the original held descriptor can prove the bytes in that case.
-    require((info.st_dev, info.st_ino) == inode and stat.S_ISREG(info.st_mode) and
-            (info.st_mode & 0o077) == 0 and (info.st_nlink == 1 or (exited and info.st_nlink == 0)),
-            'changed or shared output')
-
-# Machine logs contain the exit digests, not the private Pulse traces.
-# Pin just the two regular output descriptors while each birth is live.
-def pulse_outputs(rows):
-    streams = {}
-    inodes = set()
-    for index, _, _, pid, ticks in rows:
-        require(birth(pid) == ticks, 'changed writer')
-        for fd, name in enumerate(('stdout', 'stderr'), 1):
-            source = Path(f'/proc/{pid}/fd/{fd}')
-            prior = source.stat()
-            inode = prior.st_dev, prior.st_ino
-            pulse_source(prior, inode)
-            require(inode not in inodes, 'shared output')
-            handle = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
-            pulse_source(os.fstat(handle), inode)
-            pulse_source(source.stat(), inode)
-            streams[index, name] = handle, inode
-            inodes.add(inode)
-        require(birth(pid) == ticks, 'changed writer')
-    return streams
-
-def pulse_frame(data):
-    token = b'PULSE_PARTICIPATION_V1'
-    start = data.find(token)
-    require(start > 0 and data[start-1] == 10 and data.count(token) == 1 and
-            len(data) - start + 1 <= 427408, 'missing or repeated Pulse trace')
-    frame = re.fullmatch(rb'PULSE_PARTICIPATION_V1 ([1-9][0-9]{0,19}) (0|[1-9][0-9]{0,4}) (\S+) END\n',
-                         data[start:])
-    require(frame and int(frame[1]) < 2**64 and int(frame[2]) <= 10016, 'invalid Pulse trace')
-    count, encoded = int(frame[2]), frame[3]
-    if not count:
-        require(encoded == b'-', 'nonempty zero trace')
-    else:
-        raw = base64.b64decode(encoded, validate=True)
-        require(len(raw) == 32 * count and base64.b64encode(raw) == encoded, 'invalid Pulse event bytes')
-
-    return int(frame[1])
-
-def pulse_copies(tmp, found, streams=None):
-    captured = {}
-    folder = tmp / 'pulse-final'
-    if streams is not None:
-        folder.mkdir(mode=0o700)
-    info = folder.lstat()
-    require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and
-            info.st_uid == os.geteuid(), 'unsafe trace directory')
-    expected = set()
-    for index, (_, receipt) in enumerate(found, 1):
-        match = LINE.fullmatch(receipt.encode('ascii'))
-        for name, field in (('stdout', 7), ('stderr', 9)):
-            path = folder / f'machine{index}.{name}.log'
-            expected.add(path)
-            size, digest = int(match[field]), match[field+1].decode()
-            if streams is not None:
-                handle, inode = streams[index, name]
-                before = os.fstat(handle)
-                pulse_source(before, inode, exited=True)
-                data = os.pread(handle, size + 1, 0)
-                after = os.fstat(handle)
-                pulse_source(after, inode, exited=True)
-                require(before.st_size == after.st_size == len(data) == size and
-                        before.st_nlink == after.st_nlink and
-                        before.st_ctime_ns == after.st_ctime_ns and before.st_mtime_ns == after.st_mtime_ns and
-                        hashlib.sha256(data).hexdigest() == digest, 'output digest mismatch')
-                os.close(handle)
-                with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
-                    out.write(data)
-            data, stamp = read_file(path, FIRST)
-            meta = path.lstat()
-            require(stamp == [meta.st_dev, meta.st_ino, size, digest] and
-                    meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == 0o600 and
-                    meta.st_uid == os.geteuid(), 'invalid trace copy')
-            if name == 'stdout':
-                captured[str(index)] = pulse_frame(data)
-            else:
-                require(b'PULSE_PARTICIPATION_V1' not in data, 'unexpected stderr trace')
-    require(set(folder.iterdir()) == expected and os.path.samestat(info, folder.lstat()), 'changed trace set')
-
-    return captured
-
-def qualify(mode, tmp, cluster, manifest, cli):
-    deadline, payload = read_file(tmp / 'final-logs.ack', 2048)[0].split(b'\n', 1)
-    deadline, ack = map(int, deadline.split())
-    def remaining():
-        seconds = (deadline - time.monotonic_ns()) / 1e9
-        require(0 < seconds <= 60, 'receipt deadline')
-        return seconds
-    remaining()
-    rows = roster(payload, cluster)
-    report = tmp / 'final-logs.json'
-    deployment = read_file(tmp / 'deploy-primary.log', 1 << 20)[0]
-    assigned = re.findall(rb'deploy assigned applicationID=(\d+) versionID=(\d+) deploymentID=(\d+) newVersion=\d+\n', deployment)
-    require(assigned == [(str(APPLICATION).encode(), b'1', str(DEPLOYMENT).encode())], 'primary assignment')
-    runtime = machines(manifest, rows, False)
-    binding = dict(cluster=cluster, deployment=DEPLOYMENT, roster=rows, machines=runtime, ack_ns=ack,
-                   manifest=read_file(manifest, 1 << 20)[1], pid_namespace=os.stat('/proc/self/ns/pid').st_ino)
-    entries = []
-    if PULSE:
-        binding['trial'] = pulse_trial(tmp, rows, deadline)
-    if mode == 'stop':
-        first, previous = scan(manifest.parent, rows, entries=entries)
-        require(all(previous[:CRASHES]) and not any(previous[CRASHES:]), 'missing crash or early stop')
-        if PULSE:
-            require(deadline - 60_000_000_000 < ack <= time.monotonic_ns(), 'Pulse acknowledgement time')
-            require(machines(manifest, rows, True) == runtime, 'machine changed')
-            assignments(entries, manifest, rows, binding['trial'])
-            streams = pulse_outputs(rows)
-        require(machines(manifest, rows, True) == runtime, 'machine changed')
-        command = [cli, 'qualifyFinalLogs', cluster, str(DEPLOYMENT)]
-        command.extend(':'.join(map(str, row[1:])) for row in rows[CRASHES:])
-        if PULSE:
-            command.append('pulse')
-        start = time.monotonic_ns()
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=remaining())
-        dispatched = time.monotonic_ns()
-        require(done.returncode == 0 and done.stdout == (
-                b'QUALIFY_FINAL_LOGS dispatched=1 members=3 mode=pulse\n' if PULSE else
-                b'QUALIFY_FINAL_LOGS dispatched=1 members=3\n')
-                and not done.stderr, 'dispatch refused')
-        last = first
-        while True:
-            remaining()
-            entries = []
-            last, found = scan(manifest.parent, rows, last, history=first, entries=entries)
-            require(found[:CRASHES] == previous[:CRASHES], 'crash changed')
-            if all(found):
-                break
-            time.sleep(min(0.1, remaining()))
-        seen = time.monotonic_ns()
-        proof = dict(binding=binding, first=first, last=last, lines=found,
-                     start_ns=start, dispatched_ns=dispatched, seen_ns=seen)
-        if PULSE:
-            proof['assignments'] = entries
-            proof['captured'] = pulse_copies(tmp, found, streams)
-            assignments(entries, manifest, rows, binding['trial'], proof)
-        evidence = json.dumps(proof, separators=(',', ':')).encode() + b'\n'
-        require(len(evidence) <= 16384, 'receipt budget')
-        with os.fdopen(os.open(report, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as out:
-            out.write(evidence)
-        remaining()
-        return
-    proof = json.loads(read_file(report, 16384)[0])
-    require(mode == 'verify' and binding == proof['binding'] and
-            read_file(tmp / manifest.name, 1 << 20)[1][3] == binding['manifest'][3], 'changed copy scope')
-    _, found = scan(manifest.parent, rows, proof['last'], tmp / 'logs', proof['first'], entries)
-    require(found == proof['lines'], 'receipt changed during copy')
-    if PULSE:
-        remaining()
-        require(entries == proof['assignments'] and pulse_copies(tmp, found) == proof['captured'],
-                'assignment or capture changed')
-        assignments(entries, manifest, rows, binding['trial'], proof)
-        copied = time.monotonic_ns()
-        require(deadline - 60_000_000_000 < ack <= proof['start_ns'] < proof['dispatched_ns'] <
-                proof['seen_ns'] <= copied < deadline, 'Pulse timing')
-        print('PRODIGY_PULSE_LOGS_VERIFIED receipts=3 dispatch_ns=%d collect_ns=%d ack_to_copy_ns=%d marker_to_ack_ns=%d' %
-              (proof['dispatched_ns'] - proof['start_ns'], proof['seen_ns'] - proof['dispatched_ns'],
-               copied - ack, ack + 60_000_000_000 - deadline))
-        return
-    remaining()
-    print('PRODIGY_FINAL_LOGS_VERIFIED receipts=4 dispatch_ns=%d collect_ns=%d ack_to_copy_ns=%d' %
-          (proof['dispatched_ns'] - proof['start_ns'], proof['seen_ns'] - proof['dispatched_ns'],
-           time.monotonic_ns() - ack))
-
-mode, tmp, cluster, manifest, cli = sys.argv[1:6]
-qualify(mode, Path(tmp), cluster, Path(manifest), cli)
-FINAL_LOGS
-}
-
-if [[ "$deploy_final_logs" != 0 ]]
-then
-   [[ "$owned_mothership_state" == 1 && "$deploy_assigned_version_primary" == 1 ]] ||
-      fail "unowned or unexpected final log deployment"
-   final_log_qualification stop
-   copy_observation_logs
-   final_log_qualification verify
-   final_logs_copied=1
 fi
 echo "PRODIGY_DEV_HARNESS_PASS cluster=${cluster_name} masterIndex=${final_master:-0}"
