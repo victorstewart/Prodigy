@@ -2290,6 +2290,8 @@ struct ProdigyDeploymentTargetTestAccess {
   }
 };
 
+static uint32_t countQueuedNeuronTopic(Machine& machine, NeuronTopic topic);
+
 static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestSuite& suite, bool allMasters)
 {
   ScopedFreshRing ring;
@@ -2435,7 +2437,9 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
     {
       const uint128_t failedUUID = replacement->uuid;
       brain->holdRuntimePersistence = true;
-      const uint32_t launchBytesBeforeFailure = machines[2].neuron.wBuffer.size();
+      // The failure itself queues a kill for the failed UUID; only launches
+      // count toward dispatch.
+      const uint32_t launchesBeforeFailure = countQueuedNeuronTopic(machines[2], NeuronTopic::spinContainer);
       successor.containerFailed(replacement, 1234, SIGKILL, String("retained storage unavailable"_ctv), false);
       replacement = nullptr;
       for (ContainerView *container : successor.containers)
@@ -2501,11 +2505,11 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
       suite.expect(bool(retry), "running_all_masters_graph_rebind_defers_until_persistence_turn");
       if (retry) retry();
       suite.expect(brain->pendingRuntimePersistence.size() == 1 &&
-                       machines[2].neuron.wBuffer.size() == launchBytesBeforeFailure,
+                       countQueuedNeuronTopic(machines[2], NeuronTopic::spinContainer) == launchesBeforeFailure,
                    "running_all_masters_graph_inflight_rebind_repersistence_precedes_dispatch");
       brain->finishRuntimePersistence(true);
       suite.expect(ProdigyDeploymentTargetTestAccess::deferredSpinCount(successor) == 0 &&
-                       machines[2].neuron.wBuffer.size() > launchBytesBeforeFailure,
+                       countQueuedNeuronTopic(machines[2], NeuronTopic::spinContainer) == launchesBeforeFailure + 1,
                    "running_all_masters_graph_replacement_dispatches_once_after_fragment_reattestation");
       brain->holdRuntimePersistence = false;
       const auto currentReplacement = brain->containers.find(replacementUUID);
