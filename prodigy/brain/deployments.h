@@ -5753,7 +5753,10 @@ public:
       // change is a topology upgrade, which the serving authority covers.
       if (sharedCPUs) cores = std::max<uint32_t>(cores, container->runtime_nLogicalCores);
       memoryMB = std::max(memoryMB, container->runtime_memoryMB);
-      if (container->runtime_storageMB > plan.config.filesystemMB)
+      // Runtime storage is the backing, max(grant, 128 MB). Only above the
+      // plan's backing does it name a larger grant.
+      if (container->runtime_storageMB > plan.config.filesystemMB &&
+          container->runtime_storageMB - plan.config.filesystemMB > prodigyContainerStorageBackingMB(plan.config.storageMB))
         storageMB = std::max(storageMB, container->runtime_storageMB - plan.config.filesystemMB);
     }
     ApplicationConfig target = plan.config;
@@ -6369,6 +6372,9 @@ public:
       clearDeferredStatefulScaleIntent();
       return false;
     }
+    // An intent rests on samples from a steady cohort. While a member is
+    // missing or unhealthy nothing dispatches; loadStress drops the intent.
+    if (!statefulGrowthCohortSteady()) return false;
 
     const auto& live = plan.config;
     const uint32_t cores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, 0, deferredStatefulTargetLogicalCores);
@@ -7420,11 +7426,59 @@ private:
   }
 
 
+  // A stateful store decides growth only from a steady cohort: running, every
+  // member healthy, nothing waiting or queued. A replacement returns the
+  // deployment to deploying while the timer keeps firing.
+  bool statefulGrowthCohortSteady(void)
+  {
+    if (state != DeploymentState::running || !waitingOnContainers.empty() || !toSchedule.empty()) return false;
+    for (uint32_t group = 0; group < nShardGroups; ++group)
+      if (!shardGroupIsHealthy(group)) return false;
+    return true;
+  }
+
+  bool statefulGrowthPaused = false;
+
   void loadStress(int64_t queryTimeMs)
   {
     if (isDecommissioning())
     {
       co_return; // if we're decommissoning we obviously aren't going to spin up more instances due to load
+    }
+    if (plan.isStateful)
+    {
+      // Samples from an unsteady cohort describe members that are gone or
+      // not yet serving. Decide nothing, defer nothing, and on resumption
+      // require fresh samples exactly as after a promotion.
+      if (!statefulGrowthCohortSteady())
+      {
+        statefulGrowthPaused = true;
+        // An intent deferred before the pause rests on samples from the old
+        // cohort. Drop it; a fresh sample after the pause decides again.
+        if (deferredStatefulTargetLogicalCores || deferredStatefulTargetMemoryMB || deferredStatefulTargetStorageMB)
+          clearDeferredStatefulScaleIntent();
+        const bool growthRule = std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), [](const VerticalScaler& scaler) {
+          return scaler.direction == Scaler::Direction::upscale;
+        });
+        if (!growthRule) statefulShardGrowthHeldSinceMs = 0;
+        else
+        {
+          lastScalerStates.clear();
+          String reason = {};
+          if (statefulShardGroupGrowthReady(&reason)) reason.assign("the deployment is not running"_ctv);
+          holdStatefulShardGroupGrowth(reason, queryTimeMs);
+        }
+        autoscaleTrace("autoscale paused deploymentID=%llu state=%u\n",
+                       (unsigned long long)plan.config.deploymentID(), unsigned(state));
+        co_return;
+      }
+      if (statefulGrowthPaused)
+      {
+        statefulGrowthPaused = false;
+        // The sample floor is the moment the cohort is seen steady again, on
+        // the metrics' own clock, as after a shard group's handoff.
+        recoverScalerEvaluationTime(Time::now<TimeResolution::ms>());
+      }
     }
     thisBrain->trimContainerMetrics(queryTimeMs);
     lastScalerStates.clear();
