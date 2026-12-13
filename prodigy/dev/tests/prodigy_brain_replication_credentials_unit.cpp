@@ -30888,105 +30888,6 @@ static void testBrainStatefulSourceCutHandler(TestSuite& suite)
   thisNeuron = previousNeuron; thisBrain = previousBrain;
 }
 
-static void testBrainTruthReseedKeepsExactDonorAndFencesReplacement(TestSuite& suite)
-{
-  StreamingTestBrain brain = {};
-  auto *previous = thisBrain;
-  thisBrain = &brain;
-  brain.weAreMaster = true;
-  brain.masterAuthorityEpoch = 9;
-  brain.brainConfig.clusterUUID = 0x8470;
-  Machine machine = {};
-  machine.uuid = 0x8475;
-  machine.neuron.machine = &machine;
-  machine.neuron.connected = machine.neuron.isFixedFile = true;
-  machine.neuron.fslot = 19;
-  machine.neuron.ioGeneration = machine.neuron.verifiedInstalledBundleIOGeneration = 7;
-  machine.neuron.artifactChunksEnabled = true;
-  machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
-  machine.neuron.verifiedInstalledBundleSHA256.assign(
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  brain.machines.insert(&machine);
-
-  ApplicationDeployment deployment = {};
-  deployment.plan = makeDeploymentPlan(MeshRegistry::Truth::applicationID, 1);
-  deployment.plan.isStateful = true;
-  deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, MeshRegistry::Truth::applicationID);
-  deployment.nShardGroups = 1;
-  const auto deploymentID = deployment.plan.config.deploymentID();
-  brain.deployments.insert_or_assign(deploymentID, &deployment);
-  ContainerView donor = {}, replacement = {};
-  const auto service = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, MeshRegistry::Truth::applicationID, 0).client;
-  auto add = [&](ContainerView& member, uint128_t uuid) {
-    member.uuid = uuid;
-    member.applicationID = MeshRegistry::Truth::applicationID;
-    member.deploymentID = deploymentID;
-    member.shardGroup = 0;
-    member.machine = &machine;
-    member.runtimeReady = member.isStateful = true;
-    member.state = ContainerState::healthy;
-    member.advertisements.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 18000));
-    deployment.containers.insert(&member);
-    brain.containers.insert_or_assign(uuid, &member);
-  };
-  add(donor, 0x8471);
-  add(replacement, 0x8472);
-  brain.singleHolderRuntimeState.push_back({service, 6, donor.uuid});
-  brain.singleHolderAnnouncedGeneration.insert_or_assign(service, 6);
-  suite.expect(brain.truthReseedSourceCurrent(deploymentID, 0, donor.uuid, 6) &&
-      !brain.truthReseedSourceCurrent(deploymentID, 0, replacement.uuid, 6) &&
-      !brain.truthReseedSourceCurrent(deploymentID, 0, donor.uuid, 5), "truth_reseed_requires_current_durable_donor");
-
-  ProdigyStatefulServingAuthority repair = {};
-  repair.phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
-  repair.deploymentID = deploymentID;
-  repair.allMasters = false;
-  repair.replacementContainerUUID = replacement.uuid;
-  auto& bootstrap = repair.allMastersSeedBootstrap;
-  bootstrap.qualificationRunUUID = 0x8473;
-  bootstrap.sourceContainerUUID = donor.uuid;
-  bootstrap.sourceHolderGeneration = 6;
-  bootstrap.successorOperationUUID = 0x8474;
-  bootstrap.expectedSeedGeneration = 1;
-  repair.members.emplace_back().containerUUID = replacement.uuid;
-  replacement.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, MeshRegistry::Truth::applicationID, 0);
-  replacement.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::singleHolderSeedBootstrap;
-  brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(repair);
-  ProdigyStatefulStoreSeedAuthority authority;
-  authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::singleHolderVersion;
-  authority.targetDeploymentID = authority.sourceDeploymentID = deploymentID;
-  authority.targetContainerUUID = replacement.uuid;
-  authority.sourceContainerUUID = donor.uuid;
-  authority.sourceHolderGeneration = 6;
-  authority.staleContainerUUID = bootstrap.qualificationRunUUID;
-  authority.operationUUID = bootstrap.successorOperationUUID;
-  authority.shardGroup = 0;
-  authority.seedGeneration = 1;
-  suite.expect(brain.truthReseedSeedAuthorityCurrent(authority) &&
-      !brain.singleHolderEligible(&replacement, service, false),
-      "truth_reseed_target_stays_fenced_with_current_exact_seed_authority");
-  const auto roles = replacement.explicitStatefulMeshRoles;
-  suite.expect(replacement.advertisementGated(roles.sibling) && replacement.subscriptionGated(roles.sibling) &&
-      !replacement.subscriptionGated(roles.seeding), "truth_reseed_staged_target_may_only_receive_its_seed_pairing");
-  ++brain.singleHolderRuntimeState.front().generation;
-  brain.singleHolderAnnouncedGeneration.insert_or_assign(service, 7);
-  suite.expect(!brain.truthReseedSeedAuthorityCurrent(authority) &&
-      !brain.singleHolderEligible(&replacement, service, false),
-      "truth_reseed_holder_change_revokes_previous_cut_without_admitting_target");
-  brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
-  suite.expect(brain.singleHolderEligible(&replacement, service, false) &&
-      !replacement.advertisementGated(roles.sibling) && !replacement.subscriptionGated(roles.sibling),
-      "truth_reseed_completed_target_can_enter_ordinary_holder_election");
-
-  deployment.containers.clear();
-  brain.containers.clear();
-  brain.deployments.clear();
-  brain.machines.erase(&machine);
-  thisBrain = previous;
-}
-
 // Operator reseed: Mothership restores a member's storage, the member's
 // process restarts, detects the authenticated history gap and republishes its
 // quarantine. The master records it from the member's own authenticated
@@ -51386,7 +51287,6 @@ int main(void)
   {
     testBrainStatefulSourceCutHandler(suite);
     testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
-    testBrainTruthReseedKeepsExactDonorAndFencesReplacement(suite);
     testBrainStatefulMemberRetirementDurableDelivery(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -51685,7 +51585,6 @@ int main(void)
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
   testBrainStatefulSourceCutHandler(suite);
   testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
-  testBrainTruthReseedKeepsExactDonorAndFencesReplacement(suite);
   testBrainStatefulMemberRetirementDurableDelivery(suite);
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);

@@ -5255,29 +5255,6 @@ public:
         db.write(nametagAllMastersColumnFamily, key, encoded, failure);
   }
 
-  // Brain has already acknowledged disposal of the old fenced replacement.
-  // Its durable stage stays the exact retry key until the new intent is saved.
-  bool replaceSupersededTruthReseedStage(const MothershipStatefulReseedStageRecord& previous,
-      const MothershipStatefulReseedStageRecord& next, String *failure)
-  {
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure) || !statefulReseedStageAuthorized(next, failure) ||
-        next.replacementContainerUUID || !mothershipTruthReseedSupersedes(previous.intent, next.intent)) return false;
-    const auto target = next.intent.stale.targetContainerUUID;
-    MothershipStatefulReseedStageRecord current;
-    bool found = false;
-    if (!loadStatefulReseedStage(target, current, found, failure) || !found ||
-        current.intent != previous.intent || current.replacementContainerUUID != previous.replacementContainerUUID) return false;
-    MothershipStatefulReseedRecord oldJob;
-    if (!loadStatefulReseed(target, oldJob, found, failure)) return false;
-    if (found && (oldJob.retirementConfirmed || !mothershipStatefulReseedStageMatchesIntent(previous, oldJob.intent) ||
-        !db.remove(nametagAllMastersColumnFamily, statefulReseedRecordKey(target), failure))) return false;
-    auto copy = next;
-    String encoded;
-    return BitseryEngine::serialize(encoded, copy) &&
-        db.write(nametagAllMastersColumnFamily, statefulReseedStageKey(target), encoded, failure);
-  }
-
 private:
 
 public:

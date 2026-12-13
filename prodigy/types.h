@@ -4978,8 +4978,7 @@ enum class StatefulTopologyServingMode : uint8_t {
   // Retired cross-cluster application data authority. Never reuse; decoding
   // it fails closed.
   reserved4,
-  allMastersSeedBootstrap,
-  singleHolderSeedBootstrap
+  allMastersSeedBootstrap
 };
 
 enum class StatefulTopologyBridgeMode : uint8_t {
@@ -5023,10 +5022,12 @@ public:
   uint32_t shardGroup = 0;
   uint64_t expectedSeedGeneration = 0;
 
-  uint128_t sourceContainerUUID = 0;
-  uint64_t sourceHolderGeneration = 0;
-
-  bool operator==(const ProdigyAllMastersSeedBootstrap&) const = default;
+  bool operator==(const ProdigyAllMastersSeedBootstrap& o) const {
+    return sourceClusterUUID == o.sourceClusterUUID && targetClusterUUID == o.targetClusterUUID &&
+        targetDeploymentID == o.targetDeploymentID && qualificationRunUUID == o.qualificationRunUUID &&
+        successorOperationUUID == o.successorOperationUUID && shardGroup == o.shardGroup &&
+        expectedSeedGeneration == o.expectedSeedGeneration;
+  }
 };
 
 template <typename S>
@@ -5040,11 +5041,11 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrap& v)
 
 static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 21;
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
-static constexpr uint64_t ProdigySingleHolderSeedBootstrapCapability = uint64_t(1) << 26;
 static constexpr uint64_t ProdigyMemberRelocationCapability = uint64_t(1) << 27;
 static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) << 30;
-// A Truth seed receipt must never authorize an all-writer relocation.
-static_assert((ProdigyMemberRelocationCapability & (ProdigySingleHolderSeedBootstrapCapability |
+// Bit 26 was a retired single-holder seed bootstrap capability; never reuse
+// it. Mixed builds must never count that receipt as relocation support.
+static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
     ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability)) == 0);
 
 class StatefulTopology {
@@ -5086,14 +5087,9 @@ static void serialize(S&& serializer, StatefulTopology& topology)
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
     if (topology.servingMode == StatefulTopologyServingMode::reserved4)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  const bool singleHolder = topology.servingMode == StatefulTopologyServingMode::singleHolderSeedBootstrap;
-  if (topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap || singleHolder)
+  if (topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap)
   {
     serializer.object(topology.allMastersSeedBootstrap);
-    if (singleHolder) {
-      serializer.value16b(topology.allMastersSeedBootstrap.sourceContainerUUID);
-      serializer.value8b(topology.allMastersSeedBootstrap.sourceHolderGeneration);
-    }
     // A binding across two clusters was the retired remote all-masters seed
     // bootstrap; it fails closed.
     if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
@@ -5110,20 +5106,12 @@ static inline bool prodigyStatefulTopologyIsAllMastersSeedBootstrap(const Statef
   return topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap &&
       v.sourceClusterUUID != 0 && v.targetClusterUUID == v.sourceClusterUUID &&
       v.targetDeploymentID != 0 && v.qualificationRunUUID != 0 && v.successorOperationUUID != 0 &&
-      v.shardGroup == topology.shardGroup && v.expectedSeedGeneration != 0 &&
-      !v.sourceContainerUUID && !v.sourceHolderGeneration;
+      v.shardGroup == topology.shardGroup && v.expectedSeedGeneration != 0;
 }
 
 static inline bool prodigyStatefulTopologyIsLocalMemberSeedBootstrap(const StatefulTopology& topology)
 {
-  if (topology.servingMode != StatefulTopologyServingMode::singleHolderSeedBootstrap)
-    return prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology);
-  const auto& v = topology.allMastersSeedBootstrap;
-  return v.sourceClusterUUID && v.targetClusterUUID == v.sourceClusterUUID && v.targetDeploymentID &&
-      ApplicationConfig::extractApplicationID(v.targetDeploymentID) == MeshRegistry::Truth::applicationID &&
-      v.qualificationRunUUID && v.successorOperationUUID && v.shardGroup == topology.shardGroup &&
-      v.expectedSeedGeneration && v.sourceContainerUUID && v.sourceContainerUUID != v.qualificationRunUUID &&
-      v.sourceHolderGeneration;
+  return prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology);
 }
 
 static inline void prodigyPopulateDefaultStatefulTopology(StatefulTopology& topology, uint32_t shardGroup, const ApplicationConfig& config)
@@ -5159,7 +5147,7 @@ static inline void prodigyPopulateDefaultStatefulTopology(StatefulTopology& topo
 static inline bool prodigyStatefulTopologyServesClients(const StatefulTopology& topology)
 {
   return topology.servingMode == StatefulTopologyServingMode::serve ||
-      prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology);
+      prodigyStatefulTopologyIsAllMastersSeedBootstrap(topology);
 }
 
 static inline bool prodigyStatefulTopologyShouldAdvertiseBridge(const StatefulTopology& topology)
@@ -5423,10 +5411,6 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);
     serializer.value16b(authority.replacementContainerUUID);
-    if (!authority.allMasters) {
-      serializer.value16b(authority.allMastersSeedBootstrap.sourceContainerUUID);
-      serializer.value8b(authority.allMastersSeedBootstrap.sourceHolderGeneration);
-    }
     if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
       if (authority.allMastersSeedBootstrap.sourceClusterUUID != authority.allMastersSeedBootstrap.targetClusterUUID)
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -6242,7 +6226,6 @@ struct ProdigyStatefulStoreReseed {
   static constexpr uint32_t bootstrapQueryVersion = 2;
   static constexpr uint32_t memberStageVersion = 3;
   static constexpr uint32_t memberRetirementVersion = 4;
-  static constexpr uint32_t memberAbandonmentVersion = 5;
   uint32_t protocolVersion = version;
   bool response = false;
   bool required = false;
@@ -6259,14 +6242,10 @@ struct ProdigyStatefulStoreReseed {
   bool staged = false;
   bool completed = false;
   uint128_t replacementContainerUUID = 0;
-  uint128_t bootstrapSourceContainerUUID = 0;
-  uint128_t staleContainerUUID = 0;
-  uint64_t sourceHolderGeneration = 0;
 
   bool checksBootstrap() const { return protocolVersion == bootstrapQueryVersion; }
   bool stagesMember() const { return protocolVersion == memberStageVersion; }
   bool retiresMember() const { return protocolVersion == memberRetirementVersion; }
-  bool abandonsMember() const { return protocolVersion == memberAbandonmentVersion; }
   bool operator==(const ProdigyStatefulStoreReseed&) const = default;
 };
 
@@ -6274,43 +6253,27 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreReseed& v
   s.value4b(value.protocolVersion); s.value1b(value.response); s.value1b(value.required);
   s.value16b(value.targetClusterUUID); s.value8b(value.targetDeploymentID); s.value16b(value.targetContainerUUID);
   s.value2b(value.applicationID); s.value1b(value.storeKind); s.value4b(value.shardGroup); s.value4b(value.nShardGroups);
-  if (value.checksBootstrap() || value.stagesMember() || value.retiresMember() || value.abandonsMember()) {
+  if (value.checksBootstrap() || value.stagesMember() || value.retiresMember()) {
     s.value16b(value.bootstrapSourceClusterUUID); s.value16b(value.bootstrapOperationUUID);
     s.value8b(value.bootstrapSeedGeneration); s.value1b(value.staged);
     if (value.stagesMember()) s.value16b(value.replacementContainerUUID);
-    if (value.retiresMember() || value.abandonsMember()) s.value1b(value.completed);
-    if (value.storeKind == DeploymentIdentityStoreKind::truth) {
-      s.value16b(value.bootstrapSourceContainerUUID); s.value16b(value.staleContainerUUID);
-      s.value8b(value.sourceHolderGeneration);
-    }
+    if (value.retiresMember()) s.value1b(value.completed);
   }
 }
 
 static inline bool prodigyStatefulStoreReseedValid(const ProdigyStatefulStoreReseed& value,
                                                    bool fromLocalContainer = false) {
-  const bool bootstrap = value.checksBootstrap() || value.stagesMember() || value.retiresMember() || value.abandonsMember();
-  const bool truth = value.applicationID == MeshRegistry::Truth::applicationID &&
-      value.storeKind == DeploymentIdentityStoreKind::truth;
-  const bool kv = (value.applicationID == MeshRegistry::Hot::applicationID ||
-      value.applicationID == MeshRegistry::Cold::applicationID) && value.storeKind == DeploymentIdentityStoreKind::kv;
-  return (value.protocolVersion == value.version || bootstrap) && (truth || kv) && value.targetDeploymentID != 0 &&
-      (!value.abandonsMember() || truth) && (!value.completed || (value.response && (value.retiresMember() || value.abandonsMember()))) &&
-      (truth && bootstrap
-        ? value.bootstrapSourceContainerUUID && value.staleContainerUUID &&
-            value.bootstrapSourceContainerUUID != value.staleContainerUUID && value.sourceHolderGeneration &&
-            (value.stagesMember() ? value.staleContainerUUID == value.targetContainerUUID :
-                (value.abandonsMember() || value.staleContainerUUID != value.targetContainerUUID) &&
-                value.bootstrapSourceContainerUUID != value.targetContainerUUID) &&
-            (!value.replacementContainerUUID || value.replacementContainerUUID != value.bootstrapSourceContainerUUID)
-        : !value.bootstrapSourceContainerUUID && !value.staleContainerUUID && !value.sourceHolderGeneration) &&
+  return (value.protocolVersion == value.version || value.checksBootstrap() || value.stagesMember() || value.retiresMember()) &&
+      (value.applicationID == 3 || value.applicationID == 4) &&
+      value.storeKind == DeploymentIdentityStoreKind::kv && value.targetDeploymentID != 0 &&
       uint16_t(value.targetDeploymentID >> 48) == value.applicationID && value.targetContainerUUID != 0 &&
       value.shardGroup < value.nShardGroups && (value.response || (!value.required && !value.staged)) &&
       ((value.stagesMember() && value.response && value.staged)
         ? value.replacementContainerUUID && value.replacementContainerUUID != value.targetContainerUUID
         : !value.replacementContainerUUID) &&
-      (bootstrap
+      (value.checksBootstrap() || value.stagesMember() || value.retiresMember()
         ? !fromLocalContainer && !value.required && value.bootstrapSeedGeneration && value.targetClusterUUID &&
-            value.bootstrapSourceClusterUUID == value.targetClusterUUID && value.bootstrapOperationUUID
+            value.bootstrapSourceClusterUUID == value.targetClusterUUID && value.bootstrapOperationUUID && (!value.retiresMember() || !value.completed || value.response)
         : !value.staged && !value.bootstrapSeedGeneration && !value.bootstrapSourceClusterUUID && !value.bootstrapOperationUUID &&
             (fromLocalContainer ? value.response && value.required && !value.targetClusterUUID : value.targetClusterUUID != 0));
 }
@@ -6322,7 +6285,6 @@ class ProdigyStatefulStoreSourceCut {
 public:
   static constexpr uint32_t version = 1;
   static constexpr uint32_t manifestVersion = 2;
-  static constexpr uint32_t singleHolderVersion = 3;
   uint32_t protocolVersion = version;
   ProdigyStatefulStoreSourceCutAction action = ProdigyStatefulStoreSourceCutAction::prepare;
   bool response = false;
@@ -6340,17 +6302,10 @@ public:
   String contentSHA256, headsSHA256;
   // v2: native immutable snapshot manifest, emitted only by the source.
   String manifestSHA256;
-  uint64_t sourceHolderGeneration = 0;
-  uint128_t staleContainerUUID = 0;
   bool ready = false, released = false;
   String failure;
   bool operator==(const ProdigyStatefulStoreSourceCut&) const = default;
 };
-static inline bool prodigyStatefulStoreSourceCutHasManifest(uint32_t version) {
-  return version == ProdigyStatefulStoreSourceCut::manifestVersion ||
-      version == ProdigyStatefulStoreSourceCut::singleHolderVersion;
-}
-
 template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSourceCut& v) {
   s.value4b(v.protocolVersion); s.value1b(v.action); s.value1b(v.response);
   s.value16b(v.operationUUID); s.value16b(v.requestUUID); s.value16b(v.memberRequestUUID);
@@ -6358,23 +6313,14 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSourceCut
   s.value2b(v.applicationID); s.value1b(v.storeKind); s.value4b(v.shardGroup); s.value4b(v.nShardGroups);
   s.value1b(v.scope); s.value8b(v.retainUntilMilliseconds); s.value16b(v.cutUUID); s.value8b(v.cutGeneration);
   s.text1b(v.contentSHA256, 64); s.text1b(v.headsSHA256, 64);
-  if (prodigyStatefulStoreSourceCutHasManifest(v.protocolVersion)) s.text1b(v.manifestSHA256, 64);
-  if (v.protocolVersion == ProdigyStatefulStoreSourceCut::singleHolderVersion) {
-    s.value8b(v.sourceHolderGeneration); s.value16b(v.staleContainerUUID);
-  }
+  if (v.protocolVersion >= ProdigyStatefulStoreSourceCut::manifestVersion) s.text1b(v.manifestSHA256, 64);
   s.value1b(v.ready); s.value1b(v.released);
   s.text1b(v.failure, 1024);
 }
 static inline bool prodigyStatefulStoreSourceCutValid(const ProdigyStatefulStoreSourceCut& v) {
-  const bool singleHolder = v.protocolVersion == v.singleHolderVersion;
-  const bool kind = singleHolder
-      ? v.applicationID == MeshRegistry::Truth::applicationID && v.storeKind == DeploymentIdentityStoreKind::truth &&
-          v.sourceHolderGeneration && v.staleContainerUUID && v.staleContainerUUID != v.sourceContainerUUID
-      : !v.sourceHolderGeneration && !v.staleContainerUUID &&
-          (((v.applicationID == 2 || v.applicationID == 5) && v.storeKind == DeploymentIdentityStoreKind::graph) ||
-           ((v.applicationID == 3 || v.applicationID == 4) && v.storeKind == DeploymentIdentityStoreKind::kv));
-  if ((v.protocolVersion != v.version && !prodigyStatefulStoreSourceCutHasManifest(v.protocolVersion)) || !kind ||
-      v.operationUUID == 0 || v.requestUUID == 0 ||
+  const bool kind = ((v.applicationID == 2 || v.applicationID == 5) && v.storeKind == DeploymentIdentityStoreKind::graph) ||
+      ((v.applicationID == 3 || v.applicationID == 4) && v.storeKind == DeploymentIdentityStoreKind::kv);
+  if (((v.protocolVersion != v.version && v.protocolVersion != v.manifestVersion) || !kind) || v.operationUUID == 0 || v.requestUUID == 0 ||
       v.sourceClusterUUID == 0 || v.sourceContainerUUID == 0 || v.sourceDeploymentID == 0 ||
       uint16_t(v.sourceDeploymentID >> 48) != v.applicationID || v.nShardGroups == 0 || v.shardGroup >= v.nShardGroups ||
       v.scope != ProdigyStatefulStoreSourceCutScope::fullShardGroup || v.retainUntilMilliseconds <= 0 ||
@@ -6400,8 +6346,7 @@ static inline bool prodigyStatefulStoreSourceCutContextEqual(const ProdigyStatef
       a.requestUUID == b.requestUUID && a.memberRequestUUID == b.memberRequestUUID && a.sourceClusterUUID == b.sourceClusterUUID &&
       a.sourceDeploymentID == b.sourceDeploymentID && a.sourceContainerUUID == b.sourceContainerUUID && a.applicationID == b.applicationID &&
       a.storeKind == b.storeKind && a.shardGroup == b.shardGroup && a.nShardGroups == b.nShardGroups && a.scope == b.scope &&
-      a.retainUntilMilliseconds == b.retainUntilMilliseconds &&
-      a.sourceHolderGeneration == b.sourceHolderGeneration && a.staleContainerUUID == b.staleContainerUUID;
+      a.retainUntilMilliseconds == b.retainUntilMilliseconds;
 }
 static inline bool prodigyStatefulStoreSourceCutResponseMatches(const ProdigyStatefulStoreSourceCut& request, const ProdigyStatefulStoreSourceCut& response) {
   return !request.response && response.response && prodigyStatefulStoreSourceCutValid(request) &&
@@ -6461,7 +6406,6 @@ public:
   static constexpr uint32_t candidateAuthorizationVersion = 7;
   // v8 names the paired donor pool only; the receiving store owns its pieces.
   static constexpr uint32_t donorPoolVersion = 8;
-  static constexpr uint32_t singleHolderVersion = 9;
   uint32_t protocolVersion = version;
   uint64_t authorityGeneration = 0;
   uint128_t operationUUID = 0;
@@ -6494,14 +6438,11 @@ public:
   // v7 is the actual native snapshot manifest, not a content watermark.
   String manifestSHA256;
   Vector<ProdigyStatefulStoreSeedCandidateAuthorization> candidateAuthorizations;
-  uint64_t sourceHolderGeneration = 0;
-  uint128_t staleContainerUUID = 0;
 };
-// The retired v7 roster is decoded but never authorizes a seed.
+// v7 and v8 both carry a candidate donor list on the wire; only v8 is valid.
 static inline bool prodigyStatefulStoreSeedAuthorityHasCandidates(uint32_t version) {
   return version == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion ||
-      version == ProdigyStatefulStoreSeedAuthority::donorPoolVersion ||
-      version == ProdigyStatefulStoreSeedAuthority::singleHolderVersion;
+      version == ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
 }
 static inline bool prodigyStatefulStoreSeedAuthorityHasSourceCut(uint32_t version) {
   return version == ProdigyStatefulStoreSeedAuthority::sourceCutVersion ||
@@ -6541,9 +6482,6 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAutho
       serializeStatefulStoreSeedCandidate(nested, candidate, version);
     });
   }
-  if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::singleHolderVersion) {
-    s.value8b(value.sourceHolderGeneration); s.value16b(value.staleContainerUUID);
-  }
 }
 // Only a local seed remains: the source cluster and every donor's cluster are
 // the target cluster. Versions 3 and 4, a remote primary and a remote donor
@@ -6551,16 +6489,7 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSeedAutho
 static inline bool prodigyStatefulStoreSeedAuthorityValid(const ProdigyStatefulStoreSeedAuthority& value) {
   if (!prodigyStatefulStoreSeedPrimaryIsLocal(value)) return false;
   if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::candidateAuthorizationVersion) return false;
-  const bool singleHolder = value.protocolVersion == ProdigyStatefulStoreSeedAuthority::singleHolderVersion;
-  if (singleHolder) {
-    if (value.applicationID != MeshRegistry::Truth::applicationID || value.storeKind != DeploymentIdentityStoreKind::truth ||
-        ApplicationConfig::extractApplicationID(value.targetDeploymentID) != value.applicationID ||
-        value.sourceDeploymentID != value.targetDeploymentID || !value.sourceHolderGeneration ||
-        !value.staleContainerUUID || value.staleContainerUUID == value.sourceContainerUUID ||
-        value.staleContainerUUID == value.targetContainerUUID || value.candidateAuthorizations.size() != 1) return false;
-  } else if (value.applicationID == MeshRegistry::Truth::applicationID || value.storeKind == DeploymentIdentityStoreKind::truth ||
-             value.sourceHolderGeneration || value.staleContainerUUID) return false;
-  if (prodigyStatefulStoreSeedAuthorityHasCandidates(value.protocolVersion)) {
+  if (value.protocolVersion == ProdigyStatefulStoreSeedAuthority::donorPoolVersion) {
     if (!prodigyIsSHA256HexDigest(value.manifestSHA256) || value.candidateAuthorizations.empty() || value.candidateAuthorizations.size() > 64) return false;
     bytell_hash_set<uint128_t> pairings, containers;
     for (const auto& candidate : value.candidateAuthorizations) {
@@ -6611,7 +6540,6 @@ public:
   static constexpr uint32_t sourceCutVersion = 4;
   static constexpr uint32_t localSourceCutVersion = 5;
   static constexpr uint32_t localHandoffSeedVersion = 6;
-  static constexpr uint32_t singleHolderVersion = 7;
   uint32_t protocolVersion = version;
   ProdigyStatefulStoreReceiptState state = ProdigyStatefulStoreReceiptState::active;
   uint128_t localContainerUUID = 0;
@@ -6652,13 +6580,10 @@ public:
   bool committedHeadsDominateCut = false;
   uint128_t seedJobUUID = 0;
   String seedManifestSHA256, seedReceiptSHA256, terminalFrontierSHA256;
-  uint64_t sourceHolderGeneration = 0;
-  uint128_t staleContainerUUID = 0;
 
   bool usesLocalSeedPairing() const
   {
-    return protocolVersion == localSourceCutVersion || protocolVersion == localHandoffSeedVersion ||
-        protocolVersion == singleHolderVersion;
+    return protocolVersion == localSourceCutVersion || protocolVersion == localHandoffSeedVersion;
   }
 
   bool operator==(const ProdigyStatefulStoreReceipt&) const = default;
@@ -6690,9 +6615,6 @@ static void serialize(S&& serializer, ProdigyStatefulStoreReceipt& value)
   if (value.protocolVersion >= ProdigyStatefulStoreReceipt::localHandoffSeedVersion) {
     serializer.value16b(value.seedJobUUID); serializer.text1b(value.seedManifestSHA256,64); serializer.text1b(value.seedReceiptSHA256,64); serializer.text1b(value.terminalFrontierSHA256,64);
   }
-  if (value.protocolVersion == ProdigyStatefulStoreReceipt::singleHolderVersion) {
-    serializer.value8b(value.sourceHolderGeneration); serializer.value16b(value.staleContainerUUID);
-  }
 }
 
 static inline uint128_t prodigyLocalStatefulSeedPairingID(uint128_t secret)
@@ -6711,16 +6633,7 @@ static inline uint128_t prodigyLocalStatefulSeedPairingID(uint128_t secret)
 static inline bool prodigyStatefulStoreReceiptValid(const ProdigyStatefulStoreReceipt& value)
 {
   const bool local = value.protocolVersion == ProdigyStatefulStoreReceipt::localSourceCutVersion;
-  const bool singleHolder = value.protocolVersion == ProdigyStatefulStoreReceipt::singleHolderVersion;
-  const bool localHandoff = value.protocolVersion == ProdigyStatefulStoreReceipt::localHandoffSeedVersion || singleHolder;
-  if (singleHolder) {
-    if (value.storeKind != DeploymentIdentityStoreKind::truth ||
-        ApplicationConfig::extractApplicationID(value.deploymentID) != MeshRegistry::Truth::applicationID ||
-        value.sourceDeploymentID != value.deploymentID || !value.sourceHolderGeneration ||
-        !value.staleContainerUUID || value.staleContainerUUID == value.localContainerUUID ||
-        value.staleContainerUUID == value.seededFromContainerUUID) return false;
-  } else if (value.storeKind == DeploymentIdentityStoreKind::truth || value.sourceHolderGeneration ||
-             value.staleContainerUUID) return false;
+  const bool localHandoff = value.protocolVersion == ProdigyStatefulStoreReceipt::localHandoffSeedVersion;
   return (value.protocolVersion == ProdigyStatefulStoreReceipt::version || value.protocolVersion == ProdigyStatefulStoreReceipt::sourceCutVersion || local || localHandoff) &&
       (value.state == ProdigyStatefulStoreReceiptState::active || value.state == ProdigyStatefulStoreReceiptState::withdrawn) &&
       value.localContainerUUID != 0 && value.localClusterUUID != 0 && value.deploymentID != 0 &&
@@ -6751,14 +6664,9 @@ static inline bool prodigyStatefulStoreReceiptMatchesSourceCutAuthority(
   const bool local = prodigyStatefulStoreSeedPrimaryIsLocal(authority);
   if (handoffStaging && (!local || authority.sourceDeploymentID != authority.targetDeploymentID ||
                          receipt.seedJobUUID != authority.cutUUID)) return false;
-  const bool singleHolder = authority.protocolVersion == ProdigyStatefulStoreSeedAuthority::singleHolderVersion;
-  const auto requiredVersion = singleHolder ? ProdigyStatefulStoreReceipt::singleHolderVersion :
-      (handoffStaging ? ProdigyStatefulStoreReceipt::localHandoffSeedVersion :
-       (local ? ProdigyStatefulStoreReceipt::localSourceCutVersion : ProdigyStatefulStoreReceipt::sourceCutVersion));
+  const auto requiredVersion = handoffStaging ? ProdigyStatefulStoreReceipt::localHandoffSeedVersion :
+      (local ? ProdigyStatefulStoreReceipt::localSourceCutVersion : ProdigyStatefulStoreReceipt::sourceCutVersion);
   return receipt.protocolVersion == requiredVersion &&
-      (!singleHolder || (receipt.sourceHolderGeneration == authority.sourceHolderGeneration &&
-        receipt.staleContainerUUID == authority.staleContainerUUID && receipt.seedJobUUID == authority.cutUUID &&
-        receipt.seedManifestSHA256 == authority.manifestSHA256)) &&
       prodigyStatefulStoreSeedAuthorityHasSourceCut(authority.protocolVersion) &&
       prodigyStatefulStoreReceiptValid(receipt) && prodigyStatefulStoreSeedAuthorityValid(authority) &&
       receipt.operationUUID == authority.operationUUID && receipt.sourceBaselineOperationUUID == authority.sourceBaselineOperationUUID &&
@@ -6983,7 +6891,6 @@ public:
   String sourceCatchupWatermarkSHA256;
   // v5 carries the authenticated native receipt, not an inferred projection.
   ProdigyStatefulStoreReceipt nativeSourceCutReceipt = {.protocolVersion = 0};
-  uint64_t singleHolderGeneration = 0;
 };
 
 template <typename S>
@@ -7059,8 +6966,7 @@ public:
 // Version 8 is v7 without the retired cross-cluster app6 Truth mesh receipt
 // container. Versions 3-7 keep that container's position and must carry it
 // empty (one zero count byte); a report with receipts fails to decode.
-inline constexpr uint32_t ProdigyDeploymentIdentitySingleHolderVersion = 9;
-inline constexpr uint32_t ProdigyDeploymentIdentityReportCurrentVersion = ProdigyDeploymentIdentitySingleHolderVersion;
+inline constexpr uint32_t ProdigyDeploymentIdentityReportCurrentVersion = 8;
 
 // Supported versions are additive; consumers still enforce the minimum
 // version containing the fields on which their specific decision depends.
@@ -7111,7 +7017,6 @@ static void serialize(S&& serializer, DeploymentIdentityReport& report)
       else serialize(nested, member);
       if (report.version >= 5) nested.object(member.nativeSourceCutReceipt);
       if (report.version >= 7) nested.value16b(member.clientMeshAddress);
-      if (report.version >= ProdigyDeploymentIdentitySingleHolderVersion) nested.value8b(member.singleHolderGeneration);
     });
     serializer.value1b(report.statefulRuntimeCohortConverged);
     if (report.version < 8)

@@ -75,12 +75,6 @@ public:
     return false;
   }
 
-  virtual bool subscriptionGated(uint64_t service) const
-  {
-    (void)service;
-    return false;
-  }
-
   // True when this advertiser may not be paired with `subscriber`: a member
   // of a single-holder deployment that is not its shard group's durable
   // holder is never paired with a subscriber of another application.

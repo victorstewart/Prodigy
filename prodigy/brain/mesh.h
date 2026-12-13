@@ -673,7 +673,7 @@ private:
 
   void createPairing(MeshNode *advertiser, MeshNode *subscriber, uint64_t service, bool notifyAdvertiser, bool notifySubscriber)
   {
-    if (advertiser == subscriber || subscriber->subscriptionGated(service) || advertiser->advertisementGated(service) ||
+    if (advertiser == subscriber || advertiser->advertisementGated(service) ||
         pairingExcludedByReplacementWaiter(advertiser, subscriber))
     {
       return;
@@ -976,10 +976,6 @@ public:
 
   void logSubscriptionPairing(uint128_t secret, MeshNode *subscriber, const SubscriptionPairing& pairing)
   {
-    if (subscriber->subscriptionGated(pairing.service)) {
-      subscriber->subscriptionPairing(secret, pairing.address, pairing.service, pairing.port, subscriber->applicationID, false);
-      return;
-    }
     auto& saved = bootingPairings[secret];
     if (saved.subscriber && (saved.subscriber != subscriber || saved.subscriptionService != pairing.service ||
         saved.advertiserAddress != pairing.address || saved.advertisingPort != pairing.port)) {
@@ -1169,7 +1165,6 @@ public:
 
   void logSubscription(MeshNode *subscriber, uint64_t service, SubscriptionNature nature, bool deferPairing = false)
   {
-    if (subscriber->subscriptionGated(service)) return;
     switch (nature)
     {
       case SubscriptionNature::any:
@@ -1273,7 +1268,6 @@ public:
 
   void subscribe(uint64_t service, MeshNode *subscriber, SubscriptionNature nature, bool notifySubscriber)
   {
-    if (subscriber->subscriptionGated(service)) return;
     Vector<MeshNode *>& advertisers = advertising.entriesFor(service);
     if (advertisers.empty())
     {

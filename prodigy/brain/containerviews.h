@@ -459,21 +459,10 @@ public:
     return machine;
   }
 
-  bool truthReseedMeshHeld() const
-  {
-    return explicitStatefulTopology.servingMode == StatefulTopologyServingMode::singleHolderSeedBootstrap &&
-        thisBrain != nullptr && thisBrain->singleHolderReseedFenced(this);
-  }
-
   bool advertisementGated(uint64_t service) const override
   {
-    return singleHolderStreamDemoted || truthReseedMeshHeld() ||
+    return singleHolderStreamDemoted ||
            (isStateful && thisBrain && thisBrain->shardSuccessorHeld(this, service));
-  }
-
-  bool subscriptionGated(uint64_t service) const override
-  {
-    return truthReseedMeshHeld() && service != explicitStatefulMeshRoles.seeding;
   }
 
   bool advertisementGatedTo(const MeshNode *subscriber) const override

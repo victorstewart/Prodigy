@@ -2383,7 +2383,7 @@ int main(int argc, char **argv)
     // Version 8 drops the retired app6 Truth mesh receipt container. Version
     // 7 still writes it as one zero count byte and rejects a receipt.
     DeploymentIdentityReport identity = {};
-    identity.version = 8;
+    identity.version = ProdigyDeploymentIdentityReportCurrentVersion;
     identity.found = true;
     identity.deploymentID = (uint64_t(42) << 48) | 7;
     String v8Bytes = {}, v7Bytes = {};
@@ -2392,7 +2392,7 @@ int main(int argc, char **argv)
     v7Identity.version = 7;
     BitseryEngine::serialize(v7Bytes, v7Identity);
     DeploymentIdentityReport identityDecoded = {};
-    suite.expect(v7Bytes.size() == v8Bytes.size() + 1 &&
+    suite.expect(ProdigyDeploymentIdentityReportCurrentVersion == 8 && v7Bytes.size() == v8Bytes.size() + 1 &&
                      v7Bytes[v7Bytes.size() - 1] == 0 &&
                      BitseryEngine::deserializeSafe(v8Bytes, identityDecoded) && identityDecoded.version == 8 &&
                      BitseryEngine::deserializeSafe(v7Bytes, identityDecoded) && identityDecoded.version == 7,
@@ -2401,17 +2401,7 @@ int main(int argc, char **argv)
     liveV7[liveV7.size() - 1] = 1;
     suite.expect(!BitseryEngine::deserializeSafe(liveV7, identityDecoded),
                  "deployment_identity_v7_rejects_retired_truth_mesh_receipts");
-    identity.version = ProdigyDeploymentIdentitySingleHolderVersion;
-    auto& member = identity.statefulRuntimeCohort.emplace_back();
-    member.storeKind = DeploymentIdentityStoreKind::truth;
-    member.singleHolderGeneration = 7;
-    String holderReport;
-    suite.expect(BitseryEngine::serialize(holderReport, identity) &&
-                     BitseryEngine::deserializeSafe(holderReport, identityDecoded) &&
-                     identityDecoded.statefulRuntimeCohort.size() == 1 &&
-                     identityDecoded.statefulRuntimeCohort[0].singleHolderGeneration == 7,
-                 "deployment_identity_preserves_exact_truth_holder_generation");
-    suite.expect(!prodigyDeploymentIdentityReportVersionSupported(ProdigyDeploymentIdentityReportCurrentVersion + 1),
+    suite.expect(!prodigyDeploymentIdentityReportVersionSupported(9),
                  "deployment_identity_rejects_unknown_future_version");
 
     // A failed-deployment record carrying the retired qualification
@@ -3154,12 +3144,11 @@ int main(int argc, char **argv)
     ProdigyStatefulStoreReceipt storeReceipt;
     // A native catch-up receipt uses the authenticated local control stream
     // in a cluster with no enrolled cousins. Routed proofs keep their carrier.
-    for (uint32_t version = 1; version <= ProdigyStatefulStoreReceipt::singleHolderVersion + 1; ++version) {
+    for (uint32_t version = 1; version <= 7; ++version) {
       auto receipt = storeReceipt;
       receipt.protocolVersion = version;
-      const bool local = version == ProdigyStatefulStoreReceipt::localSourceCutVersion ||
-          version == ProdigyStatefulStoreReceipt::localHandoffSeedVersion || version == ProdigyStatefulStoreReceipt::singleHolderVersion;
-      suite.expect(receipt.usesLocalSeedPairing() == local, "store_receipt_uses_authenticated_local_control_for_local_seed");
+      suite.expect(receipt.usesLocalSeedPairing() == (version == 5 || version == 6),
+                   "store_receipt_uses_local_control_only_for_local_cut_and_native_handoff");
     }
     storeReceipt.protocolVersion = ProdigyStatefulStoreReceipt::localSourceCutVersion;
     suite.expect(BitseryEngine::serialize(storeReceiptPayload, storeReceipt), "local_store_receipt_fixture_encodes");

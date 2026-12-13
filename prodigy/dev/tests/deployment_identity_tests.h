@@ -191,25 +191,14 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
     populatedRetiredReceipts.data()[populatedRetiredReceipts.size() - 1] = 1;
     suite.expect(!BitseryEngine::deserializeSafe(populatedRetiredReceipts, rejected),
                  "deployment_identity_v4_rejects_populated_retired_receipt_container");
-    DeploymentIdentityReport report = runtime;
-    report.statefulRuntimeCohort.front().storeKind = DeploymentIdentityStoreKind::truth;
-    constexpr uint64_t generation = 0x1'0000'0007ULL;
-    report.statefulRuntimeCohort.front().singleHolderGeneration = generation;
-    auto roundTrip = [&](uint32_t version, uint64_t expectedGeneration, String& bytes) {
-      report.version = version;
-      DeploymentIdentityReport decoded = {};
-      return BitseryEngine::serialize(bytes, report) && BitseryEngine::deserializeSafe(bytes, decoded) &&
-             decoded.version == version && decoded.statefulRuntimeCohortConverged &&
-             decoded.statefulRuntimeCohort.size() == 1 &&
-             decoded.statefulRuntimeCohort.front().singleHolderGeneration == expectedGeneration;
-    };
-    String v7 = {}, v8 = {}, v9 = {};
-    suite.expect(roundTrip(7, 0, v7) && v7.size() > 0 && v7.data()[v7.size() - 1] == 0,
-                 "deployment_identity_v7_retains_empty_receipt_without_holder_generation");
-    suite.expect(roundTrip(8, 0, v8) && v8.size() + 1 == v7.size(),
-                 "deployment_identity_v8_removes_only_retired_receipt_count");
-    suite.expect(ProdigyDeploymentIdentitySingleHolderVersion == 9 &&
-                     roundTrip(9, generation, v9) && v9.size() == v8.size() + sizeof(generation),
+    DeploymentIdentityReport legacy = runtime, current = runtime;
+    legacy.version = 7;
+    current.version = ProdigyDeploymentIdentityReportCurrentVersion;
+    String legacyBytes = {}, currentBytes = {}; DeploymentIdentityReport decodedCurrent = {};
+    suite.expect(current.version == 8 && BitseryEngine::serialize(legacyBytes, legacy) &&
+                     BitseryEngine::serialize(currentBytes, current) && currentBytes.size() + 1 == legacyBytes.size() &&
+                     BitseryEngine::deserializeSafe(currentBytes, decodedCurrent) && decodedCurrent.version == current.version &&
+                     decodedCurrent.statefulRuntimeCohort.size() == 1 && decodedCurrent.statefulRuntimeCohortConverged,
                  "deployment_identity_current_version_omits_retired_receipt_container");
   }
 
@@ -217,9 +206,7 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
       prodigyDeploymentIdentityReportVersionSupported(4, 2) && prodigyDeploymentIdentityReportVersionSupported(5, 2) &&
       prodigyDeploymentIdentityReportVersionSupported(6, 2) && prodigyDeploymentIdentityReportVersionSupported(7, 2) &&
       prodigyDeploymentIdentityReportVersionSupported(8, 2) &&
-      prodigyDeploymentIdentityReportVersionSupported(9, 2) && prodigyDeploymentIdentityReportVersionSupported(9, 9) &&
-      !prodigyDeploymentIdentityReportVersionSupported(8, 9) && !prodigyDeploymentIdentityReportVersionSupported(1, 2) &&
-      !prodigyDeploymentIdentityReportVersionSupported(ProdigyDeploymentIdentityReportCurrentVersion + 1, 2) &&
+      !prodigyDeploymentIdentityReportVersionSupported(1, 2) && !prodigyDeploymentIdentityReportVersionSupported(9, 2) &&
       !prodigyDeploymentIdentityReportVersionSupported(3, 4) && prodigyDeploymentIdentityReportVersionSupported(5, 4),
       "deployment_identity_versions_keep_required_field_gates");
 

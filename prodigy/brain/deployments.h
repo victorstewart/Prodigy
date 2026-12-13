@@ -16558,8 +16558,7 @@ public:
     if (!container) return false;
     container->shardGroup = binding.shardGroup;
     prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, binding.shardGroup, plan.config);
-    container->explicitStatefulTopology.servingMode = binding.sourceHolderGeneration
-        ? StatefulTopologyServingMode::singleHolderSeedBootstrap : StatefulTopologyServingMode::allMastersSeedBootstrap;
+    container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     container->explicitStatefulTopology.allMastersSeedBootstrap = binding;
     containersByShardGroup.insert(binding.shardGroup, container);
     prodigyDebitMachineScalarResources(machine, plan.config, 1);
@@ -16575,28 +16574,6 @@ public:
         ? DataStrategy::sharding : DataStrategy::genesis;
     toSchedule.push_back(planStatefulConstruction(machine, container, strategy));
     schedule(nullptr);
-    return true;
-  }
-
-  bool discardSupersededTruthReseedReplacement(ContainerView *replacement)
-  {
-    if (!replacement || !thisBrain || !containers.contains(replacement) || !replacement->machine ||
-        (replacement->plannedWork && replacement->plannedWork == currentlyExecutingWork) ||
-        replacement->state == ContainerState::aboutToDestroy || replacement->state == ContainerState::destroying || replacement->state == ContainerState::destroyed ||
-        !thisBrain->singleHolderReseedFenced(replacement)) return false;
-    auto *machine = replacement->machine;
-    const auto uuid = replacement->uuid;
-    const bool planned = replacement->state == ContainerState::none || replacement->state == ContainerState::planned;
-    if (replacement->state == ContainerState::healthy) replacement->state = ContainerState::aboutToDestroy;
-    releaseContainerPlacementCounts(replacement);
-    destructContainer(replacement);
-    if (planned) {
-      containerDestroyed(replacement);
-      return true;
-    }
-    replacement->destructionWaiterDeploymentID = plan.config.deploymentID();
-    queueSend(machine, NeuronTopic::killContainer, uuid);
-    waitingOnContainers.insert_or_assign(replacement, ContainerState::destroyed);
     return true;
   }
 
