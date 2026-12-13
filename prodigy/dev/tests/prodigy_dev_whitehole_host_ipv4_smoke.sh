@@ -131,7 +131,9 @@ read -r -d '' CREATE_REQUEST <<EOF || true
   "test": {
     "machineCount": 2,
     "brainBootstrapFamily": "ipv4",
-    "enableFakeIpv4Boundary": true
+    "enableFakeIpv4Boundary": true,
+    "storageDeviceCount": 1,
+    "storageDeviceMB": 512
   }
 }
 EOF
@@ -259,7 +261,7 @@ cat > "${plan_json}" <<EOF
     "type": "ApplicationType::stateless",
     "architecture": "${target_arch}",
     "filesystemMB": 64,
-    "storageMB": 64,
+    "storageMB": 128,
     "memoryMB": 256,
     "nLogicalCores": 1,
     "msTilHealthy": 10000,
