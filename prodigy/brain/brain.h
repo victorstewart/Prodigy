@@ -11439,7 +11439,7 @@ public:
     auto owner = deployments.find(config.deploymentID());
     if (owner == deployments.end() || owner->second != deployment ||
         deployment->containers.size() != 3u * deployment->nShardGroups ||
-        prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, config.nLogicalCores, target.nLogicalCores))
+        prodigyStatefulCPUStepRequiresTopologyUpgrade(config, target.nLogicalCores))
       return false;
     for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (previous.deploymentID == config.deploymentID() &&
@@ -11578,8 +11578,7 @@ public:
     permitted.memoryMB = targetConfig.memoryMB;
     permitted.storageMB = targetConfig.storageMB;
     if (!prodigyStatefulServingApplicationConfigEqual(permitted, targetConfig) ||
-        prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, current->targetConfig.nLogicalCores,
-                                                       targetConfig.nLogicalCores))
+        prodigyStatefulCPUStepRequiresTopologyUpgrade(current->targetConfig, targetConfig.nLogicalCores))
       return StatefulServingResourceAdjustmentAdmission::rejected;
     // This also closes admission while any previously submitted authority
     // revision is awaiting persistence, replication, peer ACK, or recovery.

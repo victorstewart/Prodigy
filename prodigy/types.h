@@ -4123,6 +4123,17 @@ static inline bool prodigyStatefulCoreChangeRequiresTopologyUpgrade(bool isState
   return (isStateful && currentLogicalCores != targetLogicalCores);
 }
 
+// A dedicated stateful core is pinned, so every dedicated core change is a
+// worker topology upgrade. A shared grant is its slice's cpu.max quota: it
+// steps in place while the worker count it implies holds.
+static inline bool prodigyStatefulCPUStepRequiresTopologyUpgrade(const ApplicationConfig& live, uint32_t targetLogicalCores)
+{
+  if (!applicationUsesSharedCPUs(live))
+    return prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, live.nLogicalCores, targetLogicalCores);
+  return prodigyStatefulWorkerCountForLogicalCores(live.nLogicalCores) !=
+         prodigyStatefulWorkerCountForLogicalCores(targetLogicalCores);
+}
+
 template <typename S>
 static void serialize(S&& serializer, ApplicationConfig& config)
 {

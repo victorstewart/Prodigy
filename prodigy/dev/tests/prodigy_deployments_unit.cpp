@@ -5171,18 +5171,20 @@ static void downscaleAfterCPUResize(TestSuite& suite, TestBrain& brain, Applicat
   ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, eligibleAt);
 }
 
-// A stateless shared-CPU deployment steps cores in place: the core count, the
+// A shared-CPU deployment steps cores in place: the core count, the
 // millicore budget charged to the machine's shared pool and the Neuron's
-// cpu.max rewrite all move by whole cores, up and back down. A step its
-// machine's shared pool cannot hold is refused whole. A stateful shared-CPU
-// deployment keeps today's behaviour: its core count does not step, and the
-// step is neither armed as a topology upgrade nor deferred as a target.
+// cpu.max rewrite all move by whole cores, up (and, stateless, back down). A
+// step its machine's shared pool cannot hold is refused whole. A stateful
+// store steps its shared grant in place while its worker count holds; a step
+// that changes the worker count builds a new cohort instead, and that cohort
+// carries the larger millicore grant.
 static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
 {
-  for (const int variant : {0, 1, 2})
+  for (const int variant : {0, 1, 2, 3})
   {
     const bool exhausted = (variant == 1);
-    const bool stateful = (variant == 2);
+    const bool stateful = (variant >= 2);
+    const bool workersChange = (variant == 3);
     ScopedFreshRing ring;
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;
@@ -5199,6 +5201,8 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     seedCommonPlan(deployment, stateful);
     deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
     deployment.plan.config.sharedCPUMillis = 1'500;
+    // Three cores run one worker, four run two.
+    if (workersChange) applicationApplyCPUCoreTarget(deployment.plan.config, 3);
     deployment.state = DeploymentState::running;
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
 
@@ -5237,14 +5241,31 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     deployment.dispatchTimeout(&autoscalePacket);
     Vector<SharedCPUResourceCommand> commands = sharedCPUResourceCommands(machine);
 
-    if (stateful)
+    if (workersChange)
     {
-      suite.expect(ready && deployment.plan.config.nLogicalCores == 2 && deployment.plan.config.sharedCPUMillis == 1'500 &&
-                       machine.sharedCPUMillisCommitted == committedBefore && machine.sharedCPUMillis_available == availableBefore &&
-                       commands.empty() && members[0]->runtime_nLogicalCores == 0 &&
-                       !deployment.statefulWorkerTopologyUpgradePending &&
-                       deployment.deferredStatefulTargetLogicalCores != 3,
-                   "shared_cpu_stateful_core_change_keeps_todays_path");
+      // The step is a new cohort, never an in-place step: the live plan and
+      // the members do not move.
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 3 && deployment.plan.config.sharedCPUMillis == 2'500 &&
+                       commands.empty() && members[0]->runtime_nLogicalCores == 0,
+                   "shared_cpu_stateful_worker_change_is_not_stepped_in_place");
+      deployment.statefulWorkerTopologyUpgradeTargetLogicalCores = 4;
+      deployment.statefulWorkerTopologyUpgradeTargetMemoryMB = deployment.plan.config.memoryMB;
+      deployment.statefulWorkerTopologyUpgradeTargetStorageMB = deployment.plan.config.storageMB;
+      const ApplicationConfig green = deployment.statefulWorkerTopologyUpgradeTargetConfig();
+      suite.expect(green.nLogicalCores == 4 && green.sharedCPUMillis == 3'500,
+                   "shared_cpu_stateful_new_cohort_carries_the_larger_millicore_grant");
+      deployment.statefulWorkerTopologyUpgradeTargetLogicalCores = 0;
+    }
+    else if (stateful)
+    {
+      bool upCommands = commands.size() == 2;
+      for (const SharedCPUResourceCommand& command : commands) upCommands &= command.cores == 3 && !command.isDownscale;
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 3 && deployment.plan.config.sharedCPUMillis == 2'500 &&
+                       machine.sharedCPUMillisCommitted == committedBefore + 2'000 &&
+                       machine.sharedCPUMillis_available == availableBefore - 2'000 &&
+                       members[0]->runtime_nLogicalCores == 3 && members[1]->runtime_nLogicalCores == 3 &&
+                       upCommands && !deployment.statefulWorkerTopologyUpgradePending,
+                   "shared_cpu_stateful_step_grows_the_shared_grant_in_place");
     }
     else if (exhausted)
     {

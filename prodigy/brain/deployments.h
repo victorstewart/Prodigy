@@ -4618,7 +4618,8 @@ public:
       return;
     }
 
-    config.nLogicalCores = statefulWorkerTopologyUpgradeTargetLogicalCores;
+    // A shared grant's millicores move with its core count.
+    applicationApplyCPUCoreTarget(config, statefulWorkerTopologyUpgradeTargetLogicalCores);
     config.memoryMB = statefulWorkerTopologyUpgradeTargetMemoryMB;
     config.storageMB = statefulWorkerTopologyUpgradeTargetStorageMB;
   }
@@ -5748,7 +5749,7 @@ public:
     {
       if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
       containersPerMachine[container->machine] += 1;
-      // Only a shared grant moves the core count in place; a dedicated core
+      // Only a shared grant moves the core count in place; any other core
       // change is a topology upgrade, which the serving authority covers.
       if (sharedCPUs) cores = std::max<uint32_t>(cores, container->runtime_nLogicalCores);
       memoryMB = std::max(memoryMB, container->runtime_memoryMB);
@@ -5759,7 +5760,7 @@ public:
     applicationApplyCPUCoreTarget(target, cores);
     target.memoryMB = memoryMB;
     target.storageMB = storageMB;
-    if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, plan.config.nLogicalCores, target.nLogicalCores))
+    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(plan.config, target.nLogicalCores))
       applicationApplyCPUCoreTarget(target, plan.config.nLogicalCores);
 
     uint64_t lagging = 0;
@@ -6256,7 +6257,7 @@ public:
   // purchase headroom nor current free space changes the approved maximum.
   uint32_t approvedCloudVerticalMaximum(ScalingDimension resource) const
   {
-    if (!plan.isStateful || (resource == ScalingDimension::cpu && applicationUsesSharedCPUs(plan.config))) return 0;
+    if (!plan.isStateful) return 0;
     uint32_t largest = 0;
     const bool known = visitApprovedMachineShapes(plan.config, false, [&](const auto& schema) {
       const auto& shape = schema.deployable;
@@ -6278,7 +6279,9 @@ public:
   uint32_t statefulVerticalCeiling(ScalingDimension resource) const
   {
     const auto& live = plan.config;
-    if (!plan.isStateful || !thisBrain || (resource == ScalingDimension::cpu && applicationUsesSharedCPUs(live))) return 0;
+    // A shared grant is bounded by the machine's cores, as a dedicated one
+    // is; the shared pool's overcommit only decides whether a step fits.
+    if (!plan.isStateful || !thisBrain) return 0;
     uint32_t largest = approvedCloudVerticalMaximum(resource);
     for (const Machine *machine : thisBrain->machines)
     {
@@ -7984,15 +7987,15 @@ private:
   }
 
   // A stateful plan scales only through its vertical CPU, memory and storage
-  // rules. A stateful horizontal rule, a stateful CPU rule on shared CPUs
-  // (a placement budget, not a worker count) and a rule without an
-  // evaluation interval never act.
+  // rules. A stateful horizontal rule (Mothership refuses one; an older
+  // replicated plan may still carry it) and a rule without an evaluation
+  // interval never act.
   template <typename T>
   bool scalerActs(const T& scaler) const
   {
     if (scaler.minEvaluationIntervalSeconds == 0) return false;
     if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
-    else return !(plan.isStateful && scaler.resource == ScalingDimension::cpu && applicationUsesSharedCPUs(plan.config));
+    else return true;
   }
 
   bool inertScalersReported = false;
@@ -8005,8 +8008,7 @@ private:
     auto report = [&](const auto& scaler, const char *kind) {
       if (scalerActs(scaler)) return;
       const char *reason = scaler.minEvaluationIntervalSeconds == 0 ? "it has no minEvaluationIntervalSeconds"
-          : (kind[0] == 'h' ? "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape"
-                            : "a stateful plan on shared CPUs cannot step its worker count");
+          : "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape";
       basics_log("autoscale rule disabled deploymentID=%llu %sScalers name=%.*s: %s\n",
                  (unsigned long long)plan.config.deploymentID(), kind, int(scaler.name.size()),
                  reinterpret_cast<const char *>(scaler.name.data()), reason);
@@ -8047,7 +8049,7 @@ private:
     nextConfig.memoryMB = nextMemoryMB;
     nextConfig.storageMB = nextStorageMB;
 
-    if (prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, live.nLogicalCores, nextCores))
+    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores))
     {
       // A worker-count change builds a new cohort beside the old one.
       if (!thisBrain->statefulTopologyRetirementActivationEnabled() || tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)

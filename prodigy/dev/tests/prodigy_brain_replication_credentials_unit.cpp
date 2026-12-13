@@ -36553,6 +36553,76 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
   }
 }
 
+// Hot's shape: a sharded store on a quarter of a shared core with a CPU
+// rule. Sampled CPU load raises every member's shared grant in place by one
+// core's worth of millicores, charged to each machine's shared pool. Once the
+// grant fills the largest machine's cores, the same rule adds a shard group.
+static void testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(TestSuite& suite)
+{
+  for (const bool atCeiling : {false, true})
+  {
+    StatefulAutoscaleMetricsFixture fixture(atCeiling ? 62'106 : 62'105, false);
+    ApplicationConfig& config = fixture.deployment.plan.config;
+    config.cpuMode = ApplicationCPUMode::shared;
+    config.sharedCPUMillis = 250;
+    config.nLogicalCores = 1;
+    config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+    VerticalScaler cores = statefulMemoryResizeScaler();
+    cores.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    cores.resource = ScalingDimension::cpu;
+    cores.increment = 1;
+    fixture.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Machine& machine = fixture.machines[index];
+      machine.lifetime = MachineLifetime::owned;
+      machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 66 + int(index);
+      machine.neuron.connected = true;
+      machine.runtimeReady = true;
+      machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      seedPlacementInventory(machine, 2048, 2048);
+      // At the ceiling every machine offers one core: the grant already fills it.
+      machine.ownedLogicalCores = machine.totalLogicalCores = atCeiling ? 1 : 8;
+      machine.isolatedLogicalCoresCommitted = 0;
+      machine.sharedCPUMillisCommitted = 0;
+      prodigyAdjustMachineCPUCommitment(&machine, config, 1);
+      prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+    }
+    const int32_t sharedAvailableBefore = fixture.machines[0].sharedCPUMillis_available;
+
+    ContainerSliceCgroupForTest cgroup;
+    suite.expect(cgroup.valid(), "stateful_shared_cpu_growth_creates_slice_layout");
+    if (cgroup.valid() == false) return;
+    fixture.adoptSampledMember(cgroup.leafFD);
+    (void)fixture.sampleTwoTicks(cgroup, 4'500'000, 4'500'000, 40ULL * 1024 * 1024);
+    fixture.dispatchAutoscale();
+
+    if (atCeiling)
+    {
+      suite.expect(config.nLogicalCores == 1 && config.sharedCPUMillis == 250 && fixture.deployment.nShardGroups == 2 &&
+                       fixture.deployment.deployingNewShardGroup,
+                   "stateful_shared_cpu_growth_at_the_machine_cores_adds_a_shard_group");
+      continue;
+    }
+    uint32_t steps = 0;
+    for (Machine& machine : fixture.machines)
+      forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+        uint8_t *args = message->args;
+        uint128_t uuid = 0;
+        uint16_t stepped = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractArg<ArgumentNature::fixed>(args, stepped);
+        if (stepped == 2) ++steps;
+      });
+    suite.expect(config.nLogicalCores == 2 && config.sharedCPUMillis == 1'250 && steps == 3 &&
+                     fixture.deployment.nShardGroups == 1 && !fixture.deployment.statefulWorkerTopologyUpgradePending &&
+                     fixture.machines[0].sharedCPUMillis_available == sharedAvailableBefore - 1'000,
+                 "stateful_shared_cpu_growth_raises_every_members_grant_in_place");
+  }
+}
+
 // A sharded store whose CPU-driven memory rule has reached the largest
 // machine. Sampled CPU load must add a whole shard group. The member runs its
 // work in an isolated child, which only the slice accounts for.
@@ -50539,6 +50609,7 @@ int main(void)
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testPromotedMasterFinishesUncoveredStatefulResize(suite);
+    testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
     testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
     testStatelessAutoscaleProviderFailureResumesTicket(suite);
@@ -51905,6 +51976,7 @@ int main(void)
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
   testPromotedMasterFinishesUncoveredStatefulResize(suite);
+  testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
   testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
   testStatelessAutoscaleProviderFailureResumesTicket(suite);
