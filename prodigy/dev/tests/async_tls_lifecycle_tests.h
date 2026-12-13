@@ -82,3 +82,128 @@ static void testAsyncTlsLifecyclePersistenceGate(TestSuite& suite)
     cleanup(brain, machine, deployment, container, enabled);
   }
 }
+
+// promoteTlsResumptionIssueEpochIfAcked commits each wormhole's promotion as
+// its own authority revision, back to back. The first receipt arrives while
+// the second revision is still in flight, so its push cannot go out yet: the
+// current revision is not durable. It must be remembered and sent once that
+// revision is durable, with its own reason, and never before.
+static void testTlsResumptionPromotionPushSurvivesBackToBackCommits(TestSuite& suite)
+{
+  ScopedRing ring;
+  auto promotedWormholes = [](Machine& machine, Vector<String>& names) {
+    names.clear();
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::refreshContainerCredentials) return;
+      uint8_t *args = message->args;
+      uint128_t containerUUID = 0;
+      String serialized = {};
+      CredentialDelta delta = {};
+      if (!Message::extractArg<ArgumentNature::fixed>(args, containerUUID)) return;
+      Message::extractToStringView(args, serialized);
+      if (!ProdigyWire::deserializeCredentialDelta(serialized, delta)) return;
+      for (const TlsResumptionSnapshot& snapshot : delta.updatedResumptionSnapshots)
+      {
+        String entry = {};
+        entry.snprintf<"{}:{}"_ctv>(snapshot.wormholeName, delta.reason);
+        names.push_back(entry);
+      }
+    });
+  };
+  auto contains = [](const Vector<String>& names, const String& needle) {
+    for (const String& name : names)
+      if (name.equals(needle)) return true;
+    return false;
+  };
+  for (const bool newerRevisionFails : {false, true})
+  {
+    Machine machine; ApplicationDeployment deployment; ContainerView container; TestBrain brain;
+    brain.weAreMaster = true; brain.nBrains = 1;
+    DeploymentPlan plan = makeDeploymentPlan(60'240 + newerRevisionFails, 991);
+    plan.wormholes.push_back(makeTlsResumptionTestWormhole());
+    Wormhole second = makeTlsResumptionTestWormhole();
+    second.name.assign("public-api-quic-second"_ctv);
+    second.externalPort = 444;
+    second.containerPort = 8444;
+    plan.wormholes.push_back(second);
+    deployment.plan = plan;
+    machine.uuid = 60'240 + newerRevisionFails; container.uuid = uint128_t(machine.uuid) + 1; container.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 14;
+    container.deploymentID = plan.config.deploymentID(); container.state = ContainerState::healthy;
+    deployment.containers.insert(&container); brain.deployments.insert_or_assign(plan.config.deploymentID(), &deployment);
+    brain.containers.insert_or_assign(container.uuid, &container);
+
+    String failure = {};
+    for (const Wormhole& wormhole : plan.wormholes)
+    {
+      TlsResumptionSnapshot *snapshot = brain.beginTlsResumptionAcceptOnlyRollout(plan, wormhole, 1'700'200'010'000, false, &failure);
+      if (snapshot) (void)brain.recordTlsResumptionApplyAck(container.uuid, makeTlsResumptionAck(wormhole.name, snapshot->generation));
+    }
+    suite.expect(brain.masterAuthorityRuntimeStateDurable, "tls_back_to_back_promotion_seed_is_durable");
+    machine.neuron.wBuffer.clear();
+    brain.holdRuntimePersistence = true;
+    const bool first = brain.promoteTlsResumptionIssueEpochIfAcked(plan, plan.wormholes[0], 1'700'200'011'000, true, &failure);
+    const bool next = brain.promoteTlsResumptionIssueEpochIfAcked(plan, plan.wormholes[1], 1'700'200'011'000, true, &failure);
+    suite.expect(first && next && brain.pendingRuntimePersistence.size() == 2 && machine.neuron.wBuffer.empty(),
+                 "tls_back_to_back_promotions_commit_two_revisions");
+
+    brain.finishRuntimePersistence(true);
+    suite.expect(machine.neuron.wBuffer.empty() && !brain.masterAuthorityRuntimeStateDurable,
+                 "tls_first_promotion_receipt_sends_nothing_while_the_newer_revision_is_in_flight");
+
+    Vector<String> pushed = {};
+    if (newerRevisionFails)
+    {
+      brain.finishRuntimePersistence(false);
+      suite.expect(machine.neuron.wBuffer.empty(),
+                   "tls_promotion_push_waits_while_no_revision_containing_it_is_current_and_durable");
+      brain.retryMasterAuthorityRuntimeStatePersistence();
+      suite.expect(brain.pendingRuntimePersistence.size() == 1, "tls_promotion_retry_persists_the_current_revision");
+      brain.finishRuntimePersistence(true);
+      promotedWormholes(machine, pushed);
+      // The failed revision's own promotion was never acknowledged durable to
+      // its caller, so it pushes nothing; reconcile delivers that wormhole.
+      suite.expect(pushed.size() == 1 && contains(pushed, "public-api-quic:tls-resumption-issue-promotion"_ctv),
+                   "tls_remembered_promotion_push_waits_for_the_next_durable_revision_after_a_failed_one");
+    }
+    else
+    {
+      brain.finishRuntimePersistence(true);
+      promotedWormholes(machine, pushed);
+      suite.expect(pushed.size() == 2 &&
+                       contains(pushed, "public-api-quic:tls-resumption-issue-promotion"_ctv) &&
+                       contains(pushed, "public-api-quic-second:tls-resumption-issue-promotion"_ctv),
+                   "tls_back_to_back_promotions_both_push_once_the_newer_revision_is_durable");
+    }
+    suite.expect(brain.deferredTlsResumptionPushes.empty(), "tls_promotion_deferred_pushes_drain");
+
+    brain.containers.erase(container.uuid); brain.deployments.erase(plan.config.deploymentID()); deployment.containers.erase(&container);
+  }
+
+  {
+    // A deployment's first snapshot is staged in a revision that is not yet
+    // durable when advanceTlsResumptionLifecycleForDeployment pushes it.
+    Machine machine; ApplicationDeployment deployment; ContainerView container; TestBrain brain;
+    brain.weAreMaster = true; brain.nBrains = 1;
+    DeploymentPlan plan = makeDeploymentPlan(60'250, 991);
+    plan.wormholes.push_back(makeTlsResumptionTestWormhole());
+    deployment.plan = plan;
+    machine.uuid = 60'250; container.uuid = uint128_t(machine.uuid) + 1; container.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 14;
+    container.deploymentID = plan.config.deploymentID(); container.state = ContainerState::healthy;
+    deployment.containers.insert(&container); brain.deployments.insert_or_assign(plan.config.deploymentID(), &deployment);
+    brain.containers.insert_or_assign(container.uuid, &container);
+    brain.holdRuntimePersistence = true;
+    (void)brain.advanceTlsResumptionLifecycleForDeployment(plan, 1'700'200'020'000, false, true);
+    suite.expect(machine.neuron.wBuffer.empty() && brain.pendingRuntimePersistence.size() == 1,
+                 "tls_initial_snapshot_push_waits_for_its_revision");
+    brain.finishRuntimePersistence(true);
+    Vector<String> pushed = {};
+    promotedWormholes(machine, pushed);
+    suite.expect(pushed.size() == 1 && contains(pushed, "public-api-quic:tls-resumption-initial-snapshot"_ctv),
+                 "tls_initial_snapshot_push_goes_out_once_its_revision_is_durable");
+    brain.containers.erase(container.uuid); brain.deployments.erase(plan.config.deploymentID()); deployment.containers.erase(&container);
+  }
+}

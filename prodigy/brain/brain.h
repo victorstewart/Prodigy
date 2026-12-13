@@ -10047,6 +10047,7 @@ public:
     finalizePendingMachineFragmentAssignmentPersistence();
     queueMasterAuthorityRuntimeStateReplication(false, false);
     tryReleaseInitialControlPlaneBootstrap();
+    flushDeferredTlsResumptionPushes();
     return true;
   }
 
@@ -10135,6 +10136,7 @@ public:
       // in flight. Its durable receipt is the last proof needed to start
       // the current-generation bootstrap release.
       tryReleaseInitialControlPlaneBootstrap();
+      flushDeferredTlsResumptionPushes();
     }
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
@@ -16470,12 +16472,99 @@ public:
     return eligibleContainers;
   }
 
+  // A resumption push whose key ring is staged in a revision that is not yet
+  // durable. One record per wormhole; a later push for it replaces the record.
+  struct DeferredTlsResumptionPush {
+    uint64_t authorityEpoch = 0;
+    DeploymentPlan plan;
+    String wormholeName;
+    bool removal = false;
+    uint64_t generation = 0;
+    String reason;
+  };
+  Vector<DeferredTlsResumptionPush> deferredTlsResumptionPushes;
+
+  static const String *tlsResumptionPushWormholeName(const TlsResumptionSnapshot *snapshot,
+                                                     const String *removedWormholeName)
+  {
+    const String *name = snapshot != nullptr ? &snapshot->wormholeName : removedWormholeName;
+    return name != nullptr && name->size() > 0 ? name : nullptr;
+  }
+
+  DeferredTlsResumptionPush *findDeferredTlsResumptionPush(uint64_t deploymentID, const String& wormholeName)
+  {
+    for (DeferredTlsResumptionPush& existing : deferredTlsResumptionPushes)
+    {
+      if (existing.plan.config.deploymentID() == deploymentID && existing.wormholeName.equals(wormholeName))
+        return &existing;
+    }
+    return nullptr;
+  }
+
+  void deferTlsResumptionPush(const DeploymentPlan& deploymentPlan, const TlsResumptionSnapshot *snapshot,
+                              const String *removedWormholeName, uint64_t generation, const String& reason)
+  {
+    const String *name = tlsResumptionPushWormholeName(snapshot, removedWormholeName);
+    if (!weAreMaster || name == nullptr) return;
+    DeferredTlsResumptionPush *record = findDeferredTlsResumptionPush(deploymentPlan.config.deploymentID(), *name);
+    if (record == nullptr) record = &deferredTlsResumptionPushes.emplace_back();
+    record->authorityEpoch = masterAuthorityEpoch;
+    record->plan = deploymentPlan;
+    record->wormholeName = String(name->data(), name->size(), Copy::yes, name->size());
+    record->removal = snapshot == nullptr;
+    record->generation = snapshot != nullptr ? snapshot->generation : generation;
+    record->reason = String(reason.data(), reason.size(), Copy::yes, reason.size());
+  }
+
+  void retireDeferredTlsResumptionPush(uint64_t deploymentID, const String *wormholeName)
+  {
+    if (wormholeName == nullptr || deferredTlsResumptionPushes.empty()) return;
+    if (DeferredTlsResumptionPush *record = findDeferredTlsResumptionPush(deploymentID, *wormholeName))
+      deferredTlsResumptionPushes.erase(deferredTlsResumptionPushes.begin() + (record - deferredTlsResumptionPushes.data()));
+  }
+
+  // Runs once the current authority revision is durable, so everything a
+  // deferred push would send has reached storage. A record whose wormhole
+  // moved to a newer snapshot, or was recreated after removal, is dropped: the
+  // newer change carries its own push.
+  void flushDeferredTlsResumptionPushes(void)
+  {
+    if (deferredTlsResumptionPushes.empty()) return;
+    if (!masterAuthorityRuntimeStateDurable ||
+        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation) return;
+    Vector<DeferredTlsResumptionPush> pushes = std::move(deferredTlsResumptionPushes);
+    deferredTlsResumptionPushes.clear();
+    for (DeferredTlsResumptionPush& push : pushes)
+    {
+      if (!weAreMaster || push.authorityEpoch != masterAuthorityEpoch) continue;
+      const TlsResumptionSnapshot *current =
+          tlsResumptionSnapshotForWormhole(push.plan.config.deploymentID(), push.wormholeName);
+      if (push.removal)
+      {
+        if (current == nullptr)
+          pushTlsResumptionUpdateToLiveContainers(push.plan, nullptr, &push.wormholeName, push.generation, push.reason);
+      }
+      else if (current != nullptr && current->generation == push.generation)
+      {
+        pushTlsResumptionUpdateToLiveContainers(push.plan, current, nullptr, current->generation, push.reason);
+      }
+    }
+  }
+
   uint32_t pushTlsResumptionUpdateToLiveContainers(const DeploymentPlan& deploymentPlan, const TlsResumptionSnapshot *snapshot, const String *removedWormholeName, uint64_t generation, const String& reason)
   {
     // A retry can observe the staged key ring while its write is outstanding.
     // It must obey the same durable-generation gate as the initial publication.
+    // While a newer revision is in flight, remember the push and send it once
+    // that revision is durable.
     if (!masterAuthorityRuntimeStateDurable ||
-        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation) return 0;
+        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation)
+    {
+      deferTlsResumptionPush(deploymentPlan, snapshot, removedWormholeName, generation, reason);
+      return 0;
+    }
+    retireDeferredTlsResumptionPush(deploymentPlan.config.deploymentID(),
+                                    tlsResumptionPushWormholeName(snapshot, removedWormholeName));
     CredentialDelta delta = {};
     delta.bundleGeneration = generation;
     if (snapshot != nullptr)
