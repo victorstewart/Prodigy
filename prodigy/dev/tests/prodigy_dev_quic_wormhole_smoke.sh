@@ -184,19 +184,10 @@ then
    exit 1
 fi
 
-read -r parent_pid <<EOF
-$(python3 - "${manifest_path}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-print(manifest["parentPid"])
-PY
-)
-EOF
-
-if [[ -z "${parent_pid}" || "${parent_pid}" == "0" ]]
+# Public-side clients run in the virtual datacenter's parent namespace.
+if ! prodigy_dev_vdc_parent_netns "${workspace_root}"
 then
-   echo "FAIL: unable to parse persistent harness parent pid"
+   echo "FAIL: unable to enter the virtual datacenter parent namespace"
    exit 1
 fi
 
@@ -733,14 +724,14 @@ PY
    # unwrapped on machine 1, which neither owns the prefix nor serves it
    # whenever the server allows.
    printf 'RELAY_ARRIVAL machine=1 owner=%s server=%s\n' "${owner_machine}" "${probe_machine}" | tee "${tmpdir}/relay-topology.log"
-   # The public side is the virtual datacenter's parent namespace, never the
-   # host's: the manifest's parentPid lives in the host network namespace.
-   relay_netns="$(nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" readlink /proc/self/ns/net)"
-   [[ -n "${relay_netns}" && "${relay_netns}" != "$(readlink /proc/self/ns/net)" && "${relay_netns}" != "${sender_netns}" &&
-      "${relay_netns}" != "${owner_netns}" && "${relay_netns}" != "${server_netns}" ]]
-   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" ip -6 route get "${routable_address}" \
-      | tee "${tmpdir}/relay-route.log"
-   nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" \
+   # The public side is the virtual datacenter's parent namespace, entered
+   # through PRODIGY_DEV_VDC_PARENT_NET, whose check also excludes these.
+   for machine_netns in "${sender_netns}" "${owner_netns}" "${server_netns}"
+   do
+      [[ "$("${PRODIGY_DEV_VDC_PARENT_NET[@]}" readlink /proc/self/ns/net)" != "${machine_netns}" ]]
+   done
+   "${PRODIGY_DEV_VDC_PARENT_NET[@]}" ip -6 route get "${routable_address}" | tee "${tmpdir}/relay-route.log"
+   "${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
       timeout 300s python3 - "${routable_address}" "${external_quic_port}" <<'PY' | tee "${tmpdir}/relay.log"
 import socket
 import sys
@@ -773,7 +764,7 @@ PY
    exit 0
 fi
 
-if ! nsenter -t "${parent_pid}" -n \
+if ! "${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
    env QUIC_WORMHOLE_TARGET="${routable_address}" \
    QUIC_WORMHOLE_PORT="${external_quic_port}" \
    QUIC_WORMHOLE_CID="${cid_hex}" \

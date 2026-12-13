@@ -148,19 +148,10 @@ then
    exit 1
 fi
 
-read -r parent_pid <<EOF
-$(python3 - "${manifest_path}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-print(manifest["parentPid"])
-PY
-)
-EOF
-
-if [[ -z "${parent_pid}" || "${parent_pid}" == "0" ]]
+# Public-side clients run in the virtual datacenter's parent namespace.
+if ! prodigy_dev_vdc_parent_netns "${workspace_root}"
 then
-   echo "FAIL: unable to parse persistent harness parent pid"
+   echo "FAIL: unable to enter the virtual datacenter parent namespace"
    exit 1
 fi
 
@@ -412,7 +403,7 @@ then
    exit 1
 fi
 
-if ! nsenter -t "${parent_pid}" -n \
+if ! "${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
    env WORMHOLE_V4="${routable4_address}" WORMHOLE_V6="${routable6_address}" \
    python3 - <<'PY' >"${sender_log}" 2>&1
 import os

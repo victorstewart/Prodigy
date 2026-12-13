@@ -159,19 +159,10 @@ then
    fail_with_log "test cluster manifest did not become ready" "${create_log}" 200
 fi
 
-read -r parent_pid <<EOF
-$(python3 - "${manifest_path}" <<'PY'
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-print(manifest["parentPid"])
-PY
-)
-EOF
-
-if [[ -z "${parent_pid}" || "${parent_pid}" == "0" ]]
+# Public-side clients run in the virtual datacenter's parent namespace.
+if ! prodigy_dev_vdc_parent_netns "${workspace_root}"
 then
-   echo "FAIL: unable to parse persistent harness parent pid"
+   echo "FAIL: unable to enter the virtual datacenter parent namespace"
    exit 1
 fi
 
@@ -465,7 +456,7 @@ run_tcp_tls_client()
    fi
 
    if ! printf '%s' "${payload}" |
-      timeout 30 nsenter -t "${parent_pid}" -n openssl "${openssl_args[@]}" >"${output_log}" 2>&1
+      timeout 30 "${PRODIGY_DEV_VDC_PARENT_NET[@]}" openssl "${openssl_args[@]}" >"${output_log}" 2>&1
    then
       archive_workspace=1
       echo "FAIL: TCP TLS client command failed"
@@ -532,7 +523,7 @@ run_picoquic_client()
    local payload="$2"
    local mode="$3"
 
-   timeout 45 nsenter -t "${parent_pid}" -n \
+   timeout 45 "${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
       "${RESUMPTION_PROBE_BIN}" \
          --picoquic-client \
          "${routable_address}" \

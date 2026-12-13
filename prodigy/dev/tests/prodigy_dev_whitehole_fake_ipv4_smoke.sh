@@ -195,24 +195,31 @@ then
    exit 1
 fi
 
-read -r parent_pid control_socket_path <<EOF
+read -r control_socket_path <<EOF
 $(python3 - "${manifest_path}" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     manifest = json.load(fh)
-print(manifest["parentPid"], manifest["controlSocketPath"])
+print(manifest["controlSocketPath"])
 PY
 )
 EOF
 
-if [[ -z "${parent_pid}" || "${parent_pid}" == "0" || -z "${control_socket_path}" || ! -S "${control_socket_path}" ]]
+if [[ -z "${control_socket_path}" || ! -S "${control_socket_path}" ]]
 then
    echo "FAIL: unable to parse persistent harness manifest or control socket path"
    exit 1
 fi
 
+# Public-side clients run in the virtual datacenter's parent namespace.
+if ! prodigy_dev_vdc_parent_netns "${workspace_root}"
+then
+   echo "FAIL: unable to enter the virtual datacenter parent namespace"
+   exit 1
+fi
+
 parent_edge_ip="$(
-   nsenter -t "${parent_pid}" -n ip -4 -o addr show | python3 -c '
+   "${PRODIGY_DEV_VDC_PARENT_NET[@]}" ip -4 -o addr show | python3 -c '
 import sys
 
 for line in sys.stdin:
@@ -230,7 +237,7 @@ for line in sys.stdin:
 )"
 if [[ -z "${parent_edge_ip}" ]]
 then
-   echo "FAIL: unable to resolve parent edge IPv4 from pid ${parent_pid}"
+   echo "FAIL: unable to resolve the virtual datacenter parent edge IPv4"
    exit 1
 fi
 
@@ -306,7 +313,7 @@ cat > "${plan_json}" <<EOF
 }
 EOF
 
-nsenter -t "${parent_pid}" -n \
+"${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
    env WHITEHOLE_TARGET_IP="${parent_edge_ip}" \
    WHITEHOLE_TARGET_PORT=32101 \
    WHITEHOLE_SPOOF_PORT=32102 \
