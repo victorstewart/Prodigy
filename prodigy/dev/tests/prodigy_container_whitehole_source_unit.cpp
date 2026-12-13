@@ -709,6 +709,24 @@ int main(int argc, char **argv)
                    metric4.answered && metric4.oif == peer.ifidx && metric4.mtu == 1448,
                "default_route_mtu_install_sets_both_default_routes");
 
+  // Every container's default route leaves room for the wormhole envelope,
+  // wormholes or not: a client reaches a routable address served on another
+  // machine through it, and the 52-byte envelope must fit the underlay that
+  // the netkit MTU was sized for (netkit + 40). Before, a client container's
+  // default route had no MTU, so its 9000-byte segments became 9052-byte
+  // envelopes on a 9040-byte underlay. A wormhole server's own public replies
+  // keep the 1448-byte public contract.
+  suite.expect(containerPublicDefaultRouteMTU(9000, false) == 9000u - 12u,
+               "default_route_mtu_jumbo_client_leaves_envelope_room");
+  suite.expect(containerPublicDefaultRouteMTU(9000, false) + 52u <= 9040u,
+               "default_route_mtu_jumbo_client_envelope_fits_underlay");
+  suite.expect(containerPublicDefaultRouteMTU(9000, true) == WORMHOLE_PUBLIC_INGRESS_L3_MTU,
+               "default_route_mtu_jumbo_wormhole_server_keeps_public_contract");
+  suite.expect(containerPublicDefaultRouteMTU(1460, false) == 1448u && containerPublicDefaultRouteMTU(1460, true) == 1448u,
+               "default_route_mtu_standard_underlay_leaves_envelope_room");
+  suite.expect(containerPublicDefaultRouteMTU(1360, true) == 1348u,
+               "default_route_mtu_small_underlay_leaves_envelope_room");
+
   std::printf("SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }

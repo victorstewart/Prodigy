@@ -107,9 +107,9 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
-  bool singleHolderSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
+  bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -205,9 +205,9 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
-    singleHolderSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
+    lateLaunchHealthGraceCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -609,6 +609,50 @@ public:
   {
     persistLocalRuntimeStateAsync();
   }
+  // A hold whose deployment is gone has no owner left to resolve it; the
+  // deployment's own erase paths do not all clear their holds.  Only the
+  // master prunes, and only once its recovered inventory is complete.
+  bool pruneOrphanLateLaunchHealthGraces(void)
+  {
+    if (!canControlNeurons() || deploymentLifecycleRecoveryPending() || lateLaunchHealthGraces.empty()) return false;
+    const auto before = lateLaunchHealthGraces.size();
+    lateLaunchHealthGraces.erase(std::remove_if(lateLaunchHealthGraces.begin(), lateLaunchHealthGraces.end(),
+        [&](const ProdigyLateLaunchHealthGrace& grace) { return !deployments.contains(grace.deploymentID); }),
+        lateLaunchHealthGraces.end());
+    if (lateLaunchHealthGraces.size() == before) return false;
+    noteLateLaunchHealthGraceChanged();
+    return true;
+  }
+  // Every deployment that has completed a rollout.  Deployment state is not
+  // replicated, so this is how a promoted master tells a deployment that
+  // has served from an interrupted first rollout.  While the history is not
+  // known (adopted from a record that lacked it) the set is a lower bound
+  // and any deployment may have served.
+  bytell_hash_set<uint64_t> servedDeploymentIDs;
+  bool servedDeploymentHistoryKnown = true;
+  bool deploymentMayHaveServed(uint64_t deploymentID) const
+  {
+    return !servedDeploymentHistoryKnown || servedDeploymentIDs.contains(deploymentID);
+  }
+  void noteDeploymentServed(uint64_t deploymentID)
+  {
+    if (servedDeploymentIDs.contains(deploymentID)) return;
+    servedDeploymentIDs.insert(deploymentID);
+    noteLateLaunchHealthGraceChanged();
+  }
+  Vector<uint64_t> servedDeploymentRecord(void) const
+  {
+    Vector<uint64_t> record = {};
+    for (uint64_t deploymentID : servedDeploymentIDs) record.push_back(deploymentID);
+    std::sort(record.begin(), record.end());
+    return record;
+  }
+  void adoptServedDeploymentRecord(const Vector<uint64_t>& record, bool known)
+  {
+    servedDeploymentIDs.clear();
+    for (uint64_t deploymentID : record) servedDeploymentIDs.insert(deploymentID);
+    servedDeploymentHistoryKnown = known;
+  }
   // Canonical (ascending deploymentID) replicated stateless autoscale state.
   Vector<ProdigyStatelessAutoscaleState> statelessAutoscaleRuntimeState;
   Vector<RoutableResourceLease> routableResourceLeaseRuntimeState;
@@ -749,7 +793,6 @@ public:
   virtual void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFin(ApplicationDeployment *deployment) = 0;
-  virtual void machineCapacityDemandChanged(uint64_t, ApplicationLifetime, uint64_t) {}
   virtual void operatorCancellationContainersTerminated(ApplicationDeployment *deployment)
   {
     (void)deployment;
@@ -1005,6 +1048,8 @@ public:
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
+  // A member whose stale store the master has recorded never holds a
+  // single-holder role and is never paired as one.
   virtual bool singleHolderReseedFenced(const ContainerView *) const { return false; }
   // The master records a stateful member's permanent retirement when its
   // view is finally destroyed, and delivers outstanding notices to a member

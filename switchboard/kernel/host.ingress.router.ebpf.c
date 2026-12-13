@@ -11,6 +11,7 @@
 #include <switchboard/kernel/overlay.encap.h>
 #include <switchboard/kernel/overlay.ingress.auth.h>
 #include <switchboard/kernel/overlay.routing.h>
+#include <switchboard/kernel/packet.too.big.h>
 #include <switchboard/kernel/portal.routing.h>
 #include <switchboard/kernel/whitehole.routing.h>
 #include <switchboard/kernel/wormhole.flow.h>
@@ -431,9 +432,18 @@ __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWor
   __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
   // GRO merges bulk TCP into one skb; budget each wire segment, not the merge.
   __u32 largestInnerPacket = 0;
-  if (switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false ||
-      largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU || route == NULL ||
-      switchboardEncapWormholeSKB(skb, innerBytes, isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP, route, containerID) == false)
+  if (switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false || route == NULL)
+  {
+    return TC_ACT_SHOT;
+  }
+  // Public ingress arrives sized for an ordinary 1500-byte path. A packet the
+  // wormhole envelope cannot carry is answered back out of the interface it
+  // arrived on, as a router on the path would.
+  if (largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
+  {
+    return switchboardRefuseOversizedSKB(skb, isIPv6, WORMHOLE_PUBLIC_INGRESS_L3_MTU, SWITCHBOARD_TOO_BIG_BACK_OUT);
+  }
+  if (switchboardEncapWormholeSKB(skb, innerBytes, isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP, route, containerID) == false)
   {
     return TC_ACT_SHOT;
   }
@@ -1022,8 +1032,8 @@ __attribute__((__always_inline__)) static inline int maybe_route_hosted_ingress_
   // hook TC_ACT_OK would hand a frame carrying this host's own outer source
   // to the host stack, which drops it as a martian, so transmit it here. The
   // shared egress path keeps TC_ACT_OK: egress already transmits.
-  if ((eth->h_proto == BE_ETH_P_IP && switchboardMaybeRouteHostedIngressIPv4(skb, eth, data_end, &action)) ||
-      (eth->h_proto == BE_ETH_P_IPV6 && switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &action)))
+  if ((eth->h_proto == BE_ETH_P_IP && switchboardMaybeRouteHostedIngressIPv4(skb, eth, data_end, &action, SWITCHBOARD_TOO_BIG_BACK_OUT)) ||
+      (eth->h_proto == BE_ETH_P_IPV6 && switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &action, SWITCHBOARD_TOO_BIG_BACK_OUT)))
   {
     *handled = true;
     return action == TC_ACT_OK ? bpf_redirect(skb->ifindex, 0) : action;

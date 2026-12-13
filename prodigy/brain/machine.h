@@ -544,7 +544,7 @@ public:
   int32_t sharedCPUMillis_available = 0;
   int32_t memoryMB_available = 0;
   int32_t storageMB_available = 0;
-  bool reservedUpgradePool = false;
+  bool quotaRoot = false;
   StoragePools storageCapacity;
   StoragePools storageReserved;
 
@@ -558,7 +558,7 @@ public:
   // An aliased data mount therefore supplies no additional capacity.
   void refreshStorageCapacity()
   {
-    reservedUpgradePool = false;
+    quotaRoot = false;
     storageCapacity = {};
     storageReserved.mounts.clear();
     if (!hasCurrentStorageInventory()) return;
@@ -566,9 +566,9 @@ public:
     for (const auto& disk : hardware.disks)
     {
       if (!prodigyDiskIsContainerStorageFilesystem(disk)) continue;
-      if (prodigyDiskIsContainerArtifactPool(disk))
+      if (prodigyDiskIsContainerQuotaRoot(disk))
       {
-        reservedUpgradePool = prodigyDiskIsContainerReservedUpgrade(disk);
+        quotaRoot = true;
         storageCapacity.artifactMB = int64_t(std::min<uint64_t>(disk.sizeMB, INT32_MAX));
       }
       else if (!prodigyContainerStorageMountPathIsReserved(disk.mountPath))
@@ -598,16 +598,21 @@ public:
 
   // A retained profile or a registration alone cannot prove that the
   // current process bounds receives and waits for physical retirement.
+  // The plan's allowUpdateInPlace decides whether to try; this only checks
+  // that the staged image's full grant fits beside the live one until that
+  // root retires, and that any data growth fits. No size threshold applies.
   bool canFundInPlaceUpgrade(const ApplicationConfig& current, const ApplicationConfig& target) const
   {
     const auto generation = neuron.ioGeneration;
-    return reservedUpgradePool && hasCurrentStorageInventory() && uuid && runtimeReady &&
+    const int64_t dataGrowth = int64_t(target.storageMB) - int64_t(current.storageMB);
+    return quotaRoot && hasCurrentStorageInventory() && uuid && runtimeReady && target.filesystemMB &&
            state == MachineState::healthy && neuron.machine == this && neuron.connected && generation &&
            neuron.bootstrapRegistrationGeneration == generation && neuron.bootstrapHardwareGeneration == generation &&
            neuron.reportedBinaryVersionIOGeneration == generation && neuron.reportedBinaryVersion >= ProdigyBinaryVersion &&
            storageCapacity.artifactMB >= current.filesystemMB && storageReserved.artifactMB >= current.filesystemMB &&
            storageReserved.dataMB >= current.storageMB &&
-           prodigyContainerUpgradeScratchMB(current.filesystemMB, target.filesystemMB, current.storageMB, target.storageMB);
+           storageCapacity.artifactMB - storageReserved.artifactMB >= int64_t(target.filesystemMB) &&
+           (dataGrowth <= 0 || storageReserved.dataMB + dataGrowth <= storageCapacity.dataMB);
   }
 
   // Both factors are 32-bit. Only divide when the whole budget cannot

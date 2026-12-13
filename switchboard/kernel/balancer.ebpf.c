@@ -11,6 +11,7 @@
 
 #include <switchboard/kernel/jhash.h>
 #include <switchboard/kernel/csum.h>
+#include <switchboard/kernel/packet.too.big.h>
 #include <switchboard/kernel/services.h>
 #include <switchboard/kernel/structs.h>
 #include <switchboard/kernel/maps.h>
@@ -401,10 +402,11 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
     // Public portals support an ordinary 1500-byte external L3 path. The
     // userspace admission boundary requires another 52 bytes on every host
     // before a wormhole can open; enforce the paired inner bound before the
-    // worst-case IPv6-underlay encapsulation.
+    // worst-case IPv6-underlay encapsulation. A larger packet is answered
+    // with Packet Too Big (or Fragmentation Needed) back out of this link.
     if (portal_meta != NULL && packet_len > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
     {
-      return XDP_DROP;
+      return switchboardRefuseOversizedXDP(xdp, is_ipv6, WORMHOLE_PUBLIC_INGRESS_L3_MTU);
     }
 
     struct switchboard_overlay_machine_route *overlayRoute = balancerLookupOverlayMachineRouteForContainer(&containerID, localcontainersubnet6);

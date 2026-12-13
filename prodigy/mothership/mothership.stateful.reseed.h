@@ -67,42 +67,8 @@ static inline bool mothershipStatefulReseedTransportValid(const Intent& intent)
 {
   return mothershipStatefulReseedUsesLocalDonor(intent.stale, intent.source) &&
       intent.source.sourceDeploymentID == intent.stale.targetDeploymentID &&
-      (intent.stale.storeKind != DeploymentIdentityStoreKind::truth ||
-       (intent.source.staleContainerUUID == intent.stale.targetContainerUUID &&
-        intent.replacementDeploymentID == intent.stale.targetDeploymentID)) &&
       mothershipStatefulReseedLocalTransportBindingValid(intent.seedRouteUUID,
           intent.targetGatewayMachineUUID, intent.sourceGatewayMachineUUID);
-}
-
-static inline StatefulWriterMode mothershipStatefulReseedWriterMode(DeploymentIdentityStoreKind storeKind)
-{
-  return storeKind == DeploymentIdentityStoreKind::truth
-      ? StatefulWriterMode::localSingleWriter : StatefulWriterMode::allMasters;
-}
-
-static inline uint32_t mothershipStatefulReseedManifestVersion(const ProdigyStatefulStoreSourceCut& source)
-{
-  return source.storeKind == DeploymentIdentityStoreKind::truth
-      ? ProdigyStatefulStoreSourceCut::singleHolderVersion : ProdigyStatefulStoreSourceCut::manifestVersion;
-}
-
-static inline uint32_t mothershipStatefulReseedAuthorityVersion(DeploymentIdentityStoreKind storeKind)
-{
-  return storeKind == DeploymentIdentityStoreKind::truth
-      ? ProdigyStatefulStoreSeedAuthority::singleHolderVersion : ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
-}
-
-static inline void mothershipBindStatefulReseedBootstrap(ProdigyStatefulStoreReseed& query,
-    const ProdigyStatefulStoreSourceCut& source, uint64_t seedGeneration)
-{
-  query.bootstrapSourceClusterUUID = source.sourceClusterUUID;
-  query.bootstrapOperationUUID = source.operationUUID;
-  query.bootstrapSeedGeneration = seedGeneration;
-  if (source.storeKind == DeploymentIdentityStoreKind::truth) {
-    query.bootstrapSourceContainerUUID = source.sourceContainerUUID;
-    query.staleContainerUUID = source.staleContainerUUID;
-    query.sourceHolderGeneration = source.sourceHolderGeneration;
-  }
 }
 
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedStageIntent& value) {
@@ -127,7 +93,7 @@ static inline bool mothershipStatefulReseedStageIntentValid(const MothershipStat
   return BitseryEngine::deserializeSafe(value.replacementPlan, plan) &&
       prodigyComputeSHA256Hex(value.replacementPlan, digest) && digest == value.replacementPlanSHA256 &&
       plan.config.deploymentID() == value.replacementDeploymentID && plan.config.applicationID == value.stale.applicationID &&
-      plan.isStateful && plan.config.type == ApplicationType::stateful && plan.stateful.writerMode == mothershipStatefulReseedWriterMode(value.stale.storeKind) &&
+      plan.isStateful && plan.config.type == ApplicationType::stateful && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
       !plan.useHostNetworkNamespace;
 }
 
@@ -138,14 +104,6 @@ struct MothershipStatefulReseedStageRecord {
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedStageRecord& value) {
   s.object(value.intent); s.value16b(value.replacementContainerUUID);
 }
-static inline bool mothershipTruthReseedSupersedes(
-    const MothershipStatefulReseedStageIntent& previous, const MothershipStatefulReseedStageIntent& next)
-{
-  return previous.stale.storeKind == DeploymentIdentityStoreKind::truth && previous.stale == next.stale &&
-      next.source.sourceHolderGeneration > previous.source.sourceHolderGeneration &&
-      next.source.operationUUID != previous.source.operationUUID && next.seedGeneration > previous.seedGeneration;
-}
-
 static inline bool mothershipStatefulReseedStageMatchesIntent(
     const MothershipStatefulReseedStageRecord& stage, const MothershipStatefulReseedIntent& intent)
 {
@@ -200,7 +158,9 @@ static inline ProdigyStatefulStoreReseed mothershipStatefulReseedStagingQuery(co
   query.protocolVersion = query.bootstrapQueryVersion;
   query.targetDeploymentID = intent.replacementDeploymentID;
   query.targetContainerUUID = intent.replacementContainerUUID;
-  mothershipBindStatefulReseedBootstrap(query, intent.source, intent.seedGeneration);
+  query.bootstrapSourceClusterUUID = intent.source.sourceClusterUUID;
+  query.bootstrapOperationUUID = intent.source.operationUUID;
+  query.bootstrapSeedGeneration = intent.seedGeneration;
   return query;
 }
 
@@ -231,7 +191,6 @@ template <typename S> static void serialize(S&& s, MothershipStatefulReseedDonor
 static inline bool mothershipStatefulReseedDonorValid(const MothershipStatefulReseedDonor& value,
                                                       const MothershipStatefulReseedIntent& intent) {
   return mothershipStatefulReseedUsesLocalDonor(intent.stale, value.source) &&
-      (intent.stale.storeKind != DeploymentIdentityStoreKind::truth || value.source == intent.source) &&
       prodigyStatefulStoreSourceCutValid(value.source) && !value.source.response &&
       !value.source.memberRequestUUID && value.source.action == ProdigyStatefulStoreSourceCutAction::prepare &&
       value.source.operationUUID == intent.source.operationUUID && value.source.applicationID == intent.stale.applicationID &&
@@ -298,12 +257,10 @@ static inline bool mothershipStatefulReseedAuthority(const MothershipStatefulRes
   if (record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
     if (record.donors.empty() || record.donors.size() != record.donorEvidence.size()) return false;
     const auto& first = record.donors[0]; const auto& firstEvidence = record.donorEvidence[0];
-    auto firstRequest = first.source; firstRequest.protocolVersion = mothershipStatefulReseedManifestVersion(first.source); firstRequest.memberRequestUUID = firstEvidence.cut.memberRequestUUID;
-    if (!firstEvidence.pairingID || !firstEvidence.cut.ready || firstEvidence.cut.protocolVersion != firstRequest.protocolVersion ||
+    auto firstRequest = first.source; firstRequest.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; firstRequest.memberRequestUUID = firstEvidence.cut.memberRequestUUID;
+    if (!firstEvidence.pairingID || !firstEvidence.cut.ready || firstEvidence.cut.protocolVersion != ProdigyStatefulStoreSourceCut::manifestVersion ||
         !prodigyStatefulStoreSourceCutResponseMatches(firstRequest, firstEvidence.cut)) return false;
-    authority = {}; authority.protocolVersion = mothershipStatefulReseedAuthorityVersion(intent.stale.storeKind);
-    authority.sourceHolderGeneration = first.source.sourceHolderGeneration;
-    authority.staleContainerUUID = first.source.staleContainerUUID;
+    authority = {}; authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
     authority.authorityGeneration = authority.seedGeneration = intent.seedGeneration;
     authority.operationUUID = authority.sourceBaselineOperationUUID = first.source.operationUUID;
     authority.sourceRequestUUID = first.source.requestUUID; authority.sourceMemberRequestUUID = firstEvidence.cut.memberRequestUUID;
@@ -313,12 +270,11 @@ static inline bool mothershipStatefulReseedAuthority(const MothershipStatefulRes
     authority.cutUUID = firstEvidence.cut.cutUUID; authority.cutGeneration = firstEvidence.cut.cutGeneration; authority.sourceCutScope = firstEvidence.cut.scope; authority.retainUntilMilliseconds = firstEvidence.cut.retainUntilMilliseconds;
     authority.fixtureSHA256 = authority.sourceContentWatermarkSHA256 = firstEvidence.cut.contentSHA256; authority.sourceCatchupWatermarkSHA256 = firstEvidence.cut.headsSHA256; authority.manifestSHA256 = firstEvidence.cut.manifestSHA256;
     const uint32_t count = record.donors.size();
-    for (uint32_t index = 0; index < count; ++index) { const auto& donor = record.donors[index]; const auto& evidence = record.donorEvidence[index]; auto request = donor.source; request.protocolVersion = mothershipStatefulReseedManifestVersion(request); request.memberRequestUUID = evidence.cut.memberRequestUUID;
-      if (!evidence.pairingID || !evidence.cut.ready || evidence.cut.protocolVersion != request.protocolVersion || !prodigyStatefulStoreSourceCutResponseMatches(request, evidence.cut) || evidence.cut.manifestSHA256 != authority.manifestSHA256 || evidence.cut.retainUntilMilliseconds != authority.retainUntilMilliseconds) return false;
+    for (uint32_t index = 0; index < count; ++index) { const auto& donor = record.donors[index]; const auto& evidence = record.donorEvidence[index]; auto request = donor.source; request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; request.memberRequestUUID = evidence.cut.memberRequestUUID;
+      if (!evidence.pairingID || !evidence.cut.ready || evidence.cut.protocolVersion != ProdigyStatefulStoreSourceCut::manifestVersion || !prodigyStatefulStoreSourceCutResponseMatches(request, evidence.cut) || evidence.cut.manifestSHA256 != authority.manifestSHA256 || evidence.cut.retainUntilMilliseconds != authority.retainUntilMilliseconds) return false;
       ProdigyStatefulStoreSeedCandidateAuthorization candidate = {}; candidate.sourceClusterUUID = donor.source.sourceClusterUUID; candidate.sourceDeploymentID = donor.source.sourceDeploymentID; candidate.sourceContainerUUID = donor.source.sourceContainerUUID; candidate.pairingID = evidence.pairingID; candidate.sourceRequestUUID = donor.source.requestUUID; candidate.sourceMemberRequestUUID = evidence.cut.memberRequestUUID; candidate.cutUUID = evidence.cut.cutUUID; candidate.cutGeneration = evidence.cut.cutGeneration; candidate.leaseGeneration = evidence.leaseGeneration; authority.candidateAuthorizations.push_back(std::move(candidate)); }
     return prodigyStatefulStoreSeedAuthorityValid(authority);
   }
-  if (intent.stale.storeKind == DeploymentIdentityStoreKind::truth) return false;
   const auto& cut = record.cut;
   auto request = intent.source;
   request.memberRequestUUID = cut.memberRequestUUID;
@@ -352,7 +308,6 @@ static inline bool mothershipStatefulReseedRecordValid(const MothershipStatefulR
   if (!mothershipStatefulReseedIntentValid(value.intent) ||
       (value.manifestVersion != 0 && value.manifestVersion != MothershipStatefulReseedRecord::donorManifestVersion &&
        value.manifestVersion != MothershipStatefulReseedRecord::donorEvidenceVersion)) return false;
-  if (value.intent.stale.storeKind == DeploymentIdentityStoreKind::truth && value.donors.size() != 1) return false;
   if (value.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion ||
       value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
     if (value.donors.empty() || value.donors.size() > 64) return false;
@@ -366,10 +321,10 @@ static inline bool mothershipStatefulReseedRecordValid(const MothershipStatefulR
     String manifest;
     for (uint32_t index = 0; index < value.donors.size(); ++index) {
       auto request = value.donors[index].source; const auto& evidence = value.donorEvidence[index];
-      request.protocolVersion = mothershipStatefulReseedManifestVersion(request); request.memberRequestUUID = evidence.cut.memberRequestUUID;
+      request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; request.memberRequestUUID = evidence.cut.memberRequestUUID;
       if (!evidence.pairingID || evidence.leaseGeneration != 0) return false;
       if (!evidence.cut.protocolVersion) continue;
-      if (!evidence.cut.ready || evidence.cut.protocolVersion != request.protocolVersion ||
+      if (!evidence.cut.ready || evidence.cut.protocolVersion != ProdigyStatefulStoreSourceCut::manifestVersion ||
           !prodigyStatefulStoreSourceCutResponseMatches(request, evidence.cut) ||
           (!manifest.empty() && evidence.cut.manifestSHA256 != manifest)) return false;
       manifest = evidence.cut.manifestSHA256;

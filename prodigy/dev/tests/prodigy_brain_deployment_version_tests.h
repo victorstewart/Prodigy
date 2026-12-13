@@ -211,110 +211,142 @@ static void testDeploymentVersionReservationSingleBrain(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
-// Exercise the same authority transition and peer ACK path as reservations.
-// Neither local persistence nor a majority may confirm a device change.
-static void testBudgetDeviceReplication(TestSuite& suite, StreamingTestBrain& brain, Mothership& mothership,
-                                        BrainView (&peers)[2])
+// A held launch is replicated only to Brains that decode its v38 slot, and
+// its progress notice waits for every peer's receipt of that generation, so
+// a promoted peer recovers exactly the hold the notice promised.
+static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTestBrain& brain, BrainView (&peers)[2])
 {
-  auto send = [&](MothershipTopic topic, auto& request) {
-    String bytes, frame;
-    BitseryEngine::serialize(bytes, request);
-    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, topic, bytes));
-  };
-  const String original = deploymentVersionDigest('a'), rotated = deploymentVersionDigest('b');
-  auto receive = [&](MothershipTopic topic, auto& result) {
-    auto& buffer = mothership.wBuffer;
-    const auto absent = [&](const String& token) {
-      return std::search(buffer.begin(), buffer.end(), token.begin(), token.end()) == buffer.end();
-    };
-    bool valid = false;
-    forEachMessageInBuffer(buffer, [&](Message *message) {
-      if (message->size != buffer.size() || MothershipTopic(message->topic) != topic) return;
-      String bytes;
-      uint8_t *args = message->args;
-      Message::extractToStringView(args, bytes);
-      valid = args == message->terminal() && absent(original) && absent(rotated) &&
-              BitseryEngine::deserializeSafe(bytes, result);
-    });
-    buffer.clear();
-    return valid;
-  };
-  auto change = [&](ConfigureBudgetNotification& request, bool loseAuthority = false) {
-    const auto before = brain.masterAuthorityRuntimeState.generation;
+  auto *deployment = new ApplicationDeployment();
+  deployment->plan.config.applicationID = 36'201;
+  deployment->plan.config.versionID = 40;
+  deployment->plan.config.msTilHealthy = 2000;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, deployment);
+  const uint128_t uuid = uint128_t(0x3638);
+  brain.lateLaunchHealthGraces.push_back({uuid, deploymentID, Time::now<TimeResolution::ms>() + 30'000});
+  // The record of completed rollouts travels in the same slot.
+  brain.adoptServedDeploymentRecord(Vector<uint64_t>{deploymentID - 1}, true);
+
+  String digest = {};
+  auto commit = [&]() {
     brain.holdRuntimePersistence = true;
-    send(MothershipTopic::configureBudgetNotification, request);
-    const auto generation = brain.masterAuthorityRuntimeState.generation;
-    if (!suite.require(generation > before && brain.pendingRuntimePersistence.size() == 1 &&
-                       mothership.wBuffer.empty(), "budget_device_waits_for_local_save")) return false;
+    brain.noteLateLaunchHealthGraceChanged(deployment, uuid);
     brain.finishRuntimePersistence(true);
-    String bytes, digest;
-    if (!suite.require(brain.durableMasterAuthorityRuntimeStateGeneration == generation &&
-                       brain.serializeCurrentMasterAuthorityTransition(bytes, digest) && mothership.wBuffer.empty(),
-                       "budget_device_local_save_alone_cannot_confirm")) return false;
-    for (auto& peer : peers)
+    String bytes = {};
+    digest.clear();
+    const bool serialized = brain.serializeCurrentMasterAuthorityTransition(bytes, digest);
+    for (BrainView& peer : peers)
       brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
-    auto ack = [&](BrainView& peer) {
-      ProdigyMasterAuthorityStateTransitionAck receipt = {};
-      receipt.generation = generation;
-      receipt.peerUUID = peer.uuid;
-      receipt.peerBootNs = peer.boottimens;
-      receipt.transitionDigest.assign(digest);
-      brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
-    };
-    ack(peers[0]);
-    suite.expect(mothership.wBuffer.empty() && brain.pendingBudgetNotificationReplies.size() == 1,
-                 "budget_device_majority_cannot_confirm");
-    // A directory read cannot reveal an unconfirmed add, rotation or removal.
-    ListBudgetNotificationDevices query = {}, directory = {};
-    send(MothershipTopic::listBudgetNotificationDevices, query);
-    suite.expect(receive(MothershipTopic::listBudgetNotificationDevices, directory) && !directory.success &&
-                 directory.devices.empty() && brain.pendingBudgetNotificationReplies.size() == 1,
-                 "budget_device_pending_directory_refused_without_consuming_reply");
-    if (loseAuthority) ++brain.masterAuthorityEpoch;
-    ack(peers[1]);
-    if (loseAuthority)
-      return suite.require(mothership.wBuffer.empty() && brain.pendingBudgetNotificationReplies.empty(),
-                           "budget_device_stale_epoch_cannot_confirm");
-    ConfigureBudgetNotification response = {};
-    return suite.require(brain.pendingBudgetNotificationReplies.empty() &&
-                         receive(MothershipTopic::configureBudgetNotification, response) && response.success &&
-                         prodigyValidBudgetNotificationResponse(request, response),
-                         "budget_device_final_receipt_confirms_only_requested_action_and_id");
+    return serialized;
+  };
+  auto ack = [&](BrainView& peer) {
+    ProdigyMasterAuthorityStateTransitionAck receipt = {};
+    receipt.generation = brain.masterAuthorityRuntimeState.generation;
+    receipt.peerUUID = peer.uuid;
+    receipt.peerBootNs = peer.boottimens;
+    receipt.transitionDigest.assign(digest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
   };
 
-  ConfigureBudgetNotification request = {};
-  auto& device = request.destination;
-  device.installationID.assign("install-36"_ctv);
-  device.deviceName.assign("Test tablet"_ctv);
-  device.environment = BudgetNotificationEnvironment::sandbox;
-  device.topic.assign("test.invalid"_ctv);
-  device.deviceToken.assign(original);
-  const auto& rows = brain.masterAuthorityRuntimeState.budgetNotificationDestinations;
-  if (!change(request) || !suite.require(rows.size() == 1 && rows.front().deviceToken.equal(original) &&
-      rows.front().registeredAtUnixMs, "budget_device_first_registration_dated")) return;
-  const auto registered = rows.front().registeredAtUnixMs;
-  device.deviceToken.assign(rotated);
-  if (!change(request)) return;
-  suite.expect(rows.size() == 1 && rows.front().deviceToken.equal(rotated) &&
-               rows.front().registeredAtUnixMs == registered, "budget_device_rotation_preserves_date");
+  // One peer predates the slot: it would fail to decode every later
+  // generation. The hold stays on this master and replication continues.
+  peers[0].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(commit() && brain.masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() &&
+                   brain.lastPersistedMasterAuthorityState.lateLaunchHealthGraces.empty() &&
+                   brain.peerCanReceiveMasterAuthorityState(&peers[0]) &&
+                   brain.peerCanReceiveMasterAuthorityState(&peers[1]),
+               "late_launch_hold_stays_local_while_a_peer_cannot_decode_it");
+  suite.expect(brain.masterAuthorityRuntimeState.servedDeployments.empty() &&
+                   !brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown,
+               "served_deployment_history_is_replicated_as_unknown_while_a_peer_cannot_decode_it");
+  ack(peers[0]);
+  ack(peers[1]);
+  brain.pendingLateLaunchHealthGraceProgress.clear();
 
-  auto list = [&](bool removed) {
-    ListBudgetNotificationDevices query = {}, result = {};
-    send(MothershipTopic::listBudgetNotificationDevices, query);
-    return receive(MothershipTopic::listBudgetNotificationDevices, result) &&
-           prodigyValidBudgetNotificationDirectory(result) &&
-           (removed ? result.devices.empty() :
-            result.devices.size() == 1 && result.devices.front().installationID.equal(device.installationID) &&
-            result.devices.front().deviceName.equal(device.deviceName) &&
-            result.devices.front().registeredAtUnixMs == registered);
-  };
-  suite.expect(list(false), "budget_device_directory_has_name_and_date_without_tokens");
-  ConfigureBudgetNotification revoke = {};
-  revoke.remove = true;
-  revoke.destination.installationID.assign(device.installationID);
-  if (!change(revoke)) return;
-  suite.expect(rows.empty() && list(true), "budget_device_revoked_by_stable_id_and_absent_from_directory");
-  (void)change(request, true);
+  // Every peer decodes it: the hold is replicated, and its progress notice
+  // waits for the last receipt.
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  const bool replicated = commit() && brain.masterAuthorityRuntimeState.lateLaunchHealthGraces == brain.lateLaunchHealthGraces &&
+      brain.lastPersistedMasterAuthorityState.lateLaunchHealthGraces == brain.lateLaunchHealthGraces;
+  suite.expect(replicated && brain.pendingLateLaunchHealthGraceProgress.contains(uuid),
+               "late_launch_hold_is_replicated_once_every_peer_decodes_it");
+  suite.expect(brain.masterAuthorityRuntimeState.servedDeployments == Vector<uint64_t>{deploymentID - 1} &&
+                   brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown,
+               "served_deployment_history_is_replicated_once_every_peer_decodes_it");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peers[1]) && brain.peerCanReceiveMasterAuthorityState(&peers[0]),
+               "late_launch_hold_is_never_sent_to_a_peer_that_cannot_decode_it");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  ack(peers[0]);
+  brain.flushLateLaunchHealthGraceProgress();
+  suite.expect(brain.pendingLateLaunchHealthGraceProgress.contains(uuid),
+               "late_launch_hold_progress_waits_for_every_peer_receipt");
+  ack(peers[1]);
+  brain.flushLateLaunchHealthGraceProgress();
+  suite.expect(brain.pendingLateLaunchHealthGraceProgress.empty(),
+               "late_launch_hold_progress_follows_the_final_peer_receipt");
+
+  // A peer promoted from the acknowledged generation holds the same launch.
+  String replicatedBytes = {};
+  {
+    ProdigyMasterAuthorityRuntimeState acknowledged = brain.masterAuthorityRuntimeState;
+    BitseryEngine::serialize(replicatedBytes, acknowledged);
+  }
+  ProdigyMasterAuthorityRuntimeState adopted = {};
+  suite.expect(BitseryEngine::deserializeSafe(replicatedBytes, adopted) &&
+                   adopted.lateLaunchHealthGraces == brain.lateLaunchHealthGraces &&
+                   adopted.servedDeployments == Vector<uint64_t>{deploymentID - 1} && adopted.servedDeploymentHistoryKnown,
+               "late_launch_hold_promoted_peer_decodes_the_acknowledged_hold");
+
+  // A record whose deployment is gone is pruned on the master's tick.
+  brain.lateLaunchHealthGraces.push_back({uuid + 1, deploymentID + 1, Time::now<TimeResolution::ms>() + 30'000});
+  suite.expect(brain.pruneOrphanLateLaunchHealthGraces() && brain.lateLaunchHealthGraces.size() == 1 &&
+                   brain.lateLaunchHealthGraces[0].containerUUID == uuid,
+               "late_launch_hold_orphan_record_is_pruned_by_the_master");
+
+  brain.lateLaunchHealthGraces.clear();
+  brain.masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
+  brain.adoptServedDeploymentRecord({}, true);
+  brain.masterAuthorityRuntimeState.servedDeployments.clear();
+  brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown = false;
+  brain.pendingLateLaunchHealthGraceProgress.clear();
+  brain.deployments.erase(deploymentID);
+  delete deployment;
+}
+
+// The management endpoint shares the v38 slot: it is configured only once
+// every Brain decodes the slot, and never sent to one that cannot.
+static void testManagementEndpointReplication(TestSuite& suite, StreamingTestBrain& brain, BrainView (&peers)[2])
+{
+  MothershipManagementEndpointConfigureRequest request = {};
+  request.config.address = {0x20, 0x01, 0x0d, 0xb8};
+  request.config.address[15] = 0x38;
+  request.config.port = 8443;
+  request.config.clusterStaticPrivateKey.fill(0x11);
+  request.config.mothershipStaticPublicKey.fill(0x22);
+  request.config.psk.fill(0x33);
+  String failure = {};
+  peers[0].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(request.config.configured() && !brain.applyMothershipManagementEndpointConfigure(request, failure) &&
+                   brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.empty() &&
+                   brain.peerCanReceiveMasterAuthorityState(&peers[1]),
+               "management_endpoint_waits_while_a_peer_cannot_decode_the_slot");
+  MothershipManagementEndpointConfigureRequest removal = {};
+  suite.expect(brain.applyMothershipManagementEndpointConfigure(removal, failure),
+               "management_endpoint_removal_is_accepted_while_a_peer_cannot_decode_the_slot");
+
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  const bool accepted = brain.applyMothershipManagementEndpointConfigure(request, failure);
+  brain.masterAuthorityRuntimeState.mothershipManagementEndpoint = request.config;
+  suite.expect(accepted && brain.peerCanReceiveMasterAuthorityState(&peers[1]),
+               "management_endpoint_is_configured_once_every_peer_decodes_the_slot");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peers[1]) && brain.peerCanReceiveMasterAuthorityState(&peers[0]),
+               "management_endpoint_is_never_sent_to_a_peer_that_cannot_decode_the_slot");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.clear();
 }
 
 // Three Brains: the reply waits for every peer's receipt of the generation
@@ -458,7 +490,8 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
 
   brain.deployments.clear();
   delete inFlight;
-  if (fixtureReady) testBudgetDeviceReplication(suite, brain, mothership, peers);
+  if (fixtureReady) testLateLaunchHealthGraceReplication(suite, brain, peers);
+  if (fixtureReady) testManagementEndpointReplication(suite, brain, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;

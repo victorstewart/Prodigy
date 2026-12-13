@@ -101,15 +101,12 @@ static inline bool prodigyValidateStatefulServingAuthority(
   if (bootstrap) {
     const auto& binding = authority.allMastersSeedBootstrap;
     StatefulTopology topology;
-    topology.servingMode = authority.allMasters ? StatefulTopologyServingMode::allMastersSeedBootstrap :
-        StatefulTopologyServingMode::singleHolderSeedBootstrap;
+    topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     topology.shardGroup = binding.shardGroup;
     topology.allMastersSeedBootstrap = binding;
-    if ((authority.allMasters && authority.applicationID != MeshRegistry::Hot::applicationID &&
-         authority.applicationID != MeshRegistry::Cold::applicationID) ||
+    if (!authority.allMasters || (authority.applicationID != 3 && authority.applicationID != 4) ||
         !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) || binding.targetDeploymentID != authority.deploymentID ||
         !authority.replacementContainerUUID || authority.replacementContainerUUID == binding.qualificationRunUUID ||
-        authority.replacementContainerUUID == binding.sourceContainerUUID ||
         authority.members.size() > 1 || (!authority.members.empty() && authority.members.front().containerUUID != authority.replacementContainerUUID))
       return false;
   }

@@ -428,6 +428,16 @@ static inline __u32 switchboardPacketBudgetRemoteInnerMTU(__u32 underlayMTU, boo
   return underlayMTU > overhead ? underlayMTU - overhead : 0u;
 }
 
+// A container reaches a routable address served on another machine through
+// its default route; its egress wraps the packet once in the wormhole
+// envelope straight to the serving machine. Neuron sizes the netkit pair for
+// the private overlay (underlay less 40), so the wormhole envelope fits the
+// underlay only for packets 12 bytes below the netkit MTU.
+static inline __u32 switchboardPacketBudgetContainerWormholeRequestMTU(__u32 interContainerMTU)
+{
+  return switchboardPacketBudgetRemoteInnerMTU(interContainerMTU + switchboardPacketBudgetPrivateOverlayIPv6AddedBytes(), true);
+}
+
 static inline __u32 switchboardPacketBudgetWormholeInnerMTU(__u32 underlayMTU)
 {
   const __u32 underlaySafeMTU = switchboardPacketBudgetRemoteInnerMTU(underlayMTU, true);

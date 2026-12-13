@@ -2927,6 +2927,9 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   String expected = withVersion(heldV36Bytes, 38);
   expected.append(endpointSlot);
   expected.append(graceSlot);
+  // Then the completed-rollout history: not known, no deployments.
+  const uint8_t historyUnknownAndEmpty[2] = {0, 0};
+  expected.append(historyUnknownAndEmpty, 2);
   suite.expect(encode(combined).equals(expected) && decodes(expected, &combined),
                "authority_v38_extends_holder_reservation_and_scaler_state_with_endpoint_and_grace");
   // 39 and 40 carried the retired Brain-driven shard handoff records.
@@ -2946,7 +2949,24 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   emptySlots.append(emptyEndpoint);
   const uint8_t zeroCount = 0;
   emptySlots.append(&zeroCount, 1);
+  emptySlots.append(&zeroCount, 1);
+  emptySlots.append(&zeroCount, 1);
   suite.expect(!decodes(emptySlots), "authority_v38_rejects_two_empty_slots");
+
+  // The completed-rollout history alone keeps v38: known with no
+  // deployment yet, or a lower bound.  Out-of-order IDs are rejected.
+  ProdigyMasterAuthorityRuntimeState history = combined;
+  history.servedDeploymentHistoryKnown = true;
+  const String knownEmpty = encode(history);
+  history.servedDeploymentHistoryKnown = false;
+  history.servedDeployments = {0x38B1000000000001, 0x38B1000000000002};
+  const String lowerBound = encode(history);
+  ProdigyMasterAuthorityRuntimeState decodedHistory = {};
+  const bool historyDecodes = masterAuthorityRecordVersion(knownEmpty) == 38 && masterAuthorityRecordVersion(lowerBound) == 38 &&
+      decodes(lowerBound, &history) && BitseryEngine::deserializeSafe(knownEmpty, decodedHistory) &&
+      decodedHistory.servedDeploymentHistoryKnown && decodedHistory.servedDeployments.empty();
+  history.servedDeployments = {0x38B1000000000002, 0x38B1000000000001};
+  suite.expect(historyDecodes && !decodes(encode(history)), "authority_v38_carries_the_completed_rollout_history_in_order");
 
   String emptyTail = {};
   emptyTail.assign(reservationOnlyBytes.data(), reservationOnlyBytes.size() - encodedReservationBytes - 1);
@@ -3073,319 +3093,18 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
                    BitseryEngine::deserializeSafe(plainSecretBytes, plainDecoded) &&
                    plainDecoded.managementEndpointSecrets.empty() && plainSecretBytes.size() < secretBytes.size(),
                "management_endpoint_absent_writes_no_secret_trailer");
-}
 
-// Ephemeral test fixtures only. Neither the key nor the encoded sidecar is
-// printed or persisted, even on an assertion failure.
-static bool syntheticBudgetProviderKey(BudgetNotificationProvider& provider, const char *curve = "prime256v1")
-{
-  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
-      EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", curve), EVP_PKEY_free);
-  std::unique_ptr<BIO, decltype(&BIO_free)> output(BIO_new(BIO_s_mem()), BIO_free);
-  if (!key || !output) return false;
-  const int written = PEM_write_bio_PrivateKey(output.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr);
-  char *data = nullptr;
-  const long size = BIO_get_mem_data(output.get(), &data);
-  provider.clearSigningKey();
-  if (written == 1 && size > 0) provider.signingKeyPKCS8.assign(data, size);
-  if (size > 0) OPENSSL_cleanse(data, size);
-  return prodigyValidBudgetNotificationProvider(provider);
-}
-
-static void testBudgetProviderUpdates(TestSuite& suite, const BudgetNotificationProvider& phone,
-                                      const BudgetNotificationProvider& sandbox)
-{
-  Vector<BudgetNotificationProvider> entries;
-  auto install = [&](const auto& provider) { return prodigyUpdateBudgetProvider(entries, provider, false); };
-  auto remove = [&](const auto& provider) { return prodigyUpdateBudgetProvider(entries, provider, true); };
-  BudgetNotificationProvider identity = {};
-  identity.topic = phone.topic;
-  identity.environment = phone.environment;
-  auto mac = phone;
-  mac.topic.assign("test.mac"_ctv);
-  suite.expect(remove(identity) && entries.empty(), "budget_provider_remove_absent_is_idempotent");
-  const bool installed = install(sandbox) && install(phone) && install(mac);
-  suite.expect(installed && entries.size() == 3 && entries[0] == mac && entries[1] == phone &&
-                   entries[2] == sandbox && prodigyBudgetProvidersValid(entries),
-               "budget_provider_orders_and_separates_apps_and_environments");
-  if (!installed || entries.size() != 3) return;
-
-  const auto before = entries;
-  const auto *retained = entries.data();
-  suite.expect(install(phone) && install(mac) && entries.data() == retained && entries == before,
-               "budget_provider_duplicate_approval_is_a_noop");
-  auto invalidRemoval = identity;
-  invalidRemoval.keyID = phone.keyID;
-  suite.expect(!remove(phone) && !remove(invalidRemoval) && entries == before,
-               "budget_provider_remove_requires_only_topic_and_environment");
-  auto rejects = [&](auto mutate) {
-    auto invalid = phone;
-    invalid.clearSigningKey();
-    if (!invalid.signingKeyPKCS8.reserve(prodigyBudgetProviderSigningKeyLimit + 1)) return false;
-    invalid.signingKeyPKCS8.assign(phone.signingKeyPKCS8);
-    mutate(invalid);
-    return !install(invalid) && entries == before;
-  };
-  suite.expect(rejects([](auto& p) { p.topic.assign("test..app"_ctv); }) &&
-                   rejects([](auto& p) { p.environment = BudgetNotificationEnvironment::none; }) &&
-                   rejects([](auto& p) { p.teamID.assign("short"_ctv); }) &&
-                   rejects([](auto& p) { p.keyID.assign("lowercase0"_ctv); }) &&
-                   rejects([](auto& p) { p.clearSigningKey(); }) &&
-                   rejects([&](auto& p) { p.clearSigningKey(); p.signingKeyPKCS8.assign(phone.signingKeyPKCS8.data(), 30); }) &&
-                   rejects([](auto& p) { p.signingKeyPKCS8.append("trailing"_ctv); }) &&
-                   rejects([&](auto& p) { p.signingKeyPKCS8.append(sandbox.signingKeyPKCS8); }) &&
-                   rejects([](auto& p) { p.signingKeyPKCS8.append(uint8_t(0)); }) &&
-                   rejects([](auto& p) {
-                     p.clearSigningKey();
-                     for (uint32_t i = 0; i <= prodigyBudgetProviderSigningKeyLimit; ++i) p.signingKeyPKCS8.append('x');
-                   }), "budget_provider_rejects_invalid_updates_without_changing_approvals");
-  auto wrongCurve = phone;
-  suite.expect(!syntheticBudgetProviderKey(wrongCurve, "secp384r1") && !wrongCurve.signingKeyPKCS8.empty() &&
-                   !install(wrongCurve) && entries == before, "budget_provider_rejects_non_p256_without_replacing_signer");
-
-  // The two independent synthetic keys share the same team, key ID and topic.
-  auto rotated = sandbox;
-  rotated.environment = phone.environment;
-  suite.expect(rotated.keyID.equal(phone.keyID) && !rotated.signingKeyPKCS8.equal(phone.signingKeyPKCS8) &&
-                   install(rotated) && entries.size() == 3 && entries[0] == mac && entries[1] == rotated &&
-                   entries[2] == sandbox, "budget_provider_same_id_rotation_changes_only_matching_approval");
-  suite.expect(remove(identity) && remove(identity) && entries.size() == 2 && entries[0] == mac &&
-                   entries[1] == sandbox, "budget_provider_repeated_removal_preserves_other_approvals");
-
-  // Keep the phone as the final production approval in a full directory.
-  bool filled = install(phone);
-  for (uint32_t i = 3; filled && i < prodigyBudgetProviderLimit; ++i)
+  // The parked notification directories appended trailers after the
+  // endpoint slot. This build must refuse such a sidecar, not drop them.
+  for (uint8_t trailer : {uint8_t(0), uint8_t(1)})
   {
-    auto extra = sandbox;
-    extra.topic.snprintf<"fixture.app{itoa}"_ctv>(i);
-    filled = install(extra);
+    String parked = {};
+    parked.assign(secretBytes.data(), secretBytes.size());
+    parked.append(trailer);
+    ProdigyPersistentBrainSnapshotSecrets parkedDecoded = {};
+    suite.expect(!BitseryEngine::deserializeSafe(parked, parkedDecoded),
+                 "parked_notification_sidecar_trailer_is_rejected");
   }
-  suite.expect(filled && entries.size() == prodigyBudgetProviderLimit && prodigyBudgetProvidersValid(entries),
-               "budget_provider_exact_approval_limit");
-  if (!filled || entries.size() != prodigyBudgetProviderLimit) return;
-  auto expected = entries;
-  auto extra = phone;
-  extra.topic.assign("test.extra"_ctv);
-  suite.expect(!install(extra) && install(phone) && entries == expected,
-               "budget_provider_full_table_rejects_growth_and_accepts_repeat");
-  expected[1].clearSigningKey();
-  expected[1] = rotated;
-  suite.expect(install(rotated) && entries == expected, "budget_provider_full_table_still_rotates");
-  suite.expect(remove(identity) && install(extra) && entries.size() == prodigyBudgetProviderLimit &&
-                   prodigyBudgetProvidersValid(entries), "budget_provider_reuses_vacated_slot");
-}
-
-static void testBudgetProviderRuntimeStateCodec(TestSuite& suite)
-{
-  BudgetNotificationProvider first = {};
-  first.environment = BudgetNotificationEnvironment::production;
-  first.topic.assign("test.phone"_ctv);
-  first.teamID.assign("UNIT000001"_ctv);
-  first.keyID.assign("UNIT000002"_ctv);
-  auto second = first;
-  second.environment = BudgetNotificationEnvironment::sandbox;
-  const bool ready = syntheticBudgetProviderKey(first) && syntheticBudgetProviderKey(second);
-  suite.expect(ready, "budget_v42_ephemeral_signers");
-  if (!ready) return;
-  testBudgetProviderUpdates(suite, first, second);
-
-  for (bool withDevice : {false, true})
-  {
-    ProdigyPersistentBrainSnapshot snapshot = {}, projected = {}, decoded = {};
-    auto& state = snapshot.masterAuthority.runtimeState;
-    state.generation = 420;
-    if (withDevice)
-    {
-      BudgetNotificationDestination device = {};
-      device.environment = first.environment;
-      device.topic = first.topic;
-      device.installationID.assign("unit-phone"_ctv);
-      device.deviceName.assign("Phone"_ctv);
-      device.registeredAtUnixMs = 1'800'000'000'001ULL;
-      device.deviceToken.assign("0123456789abcdef"_ctv);
-      state.budgetNotificationDestinations.push_back(device);
-    }
-    String prior, active, published, privateBytes, failure;
-    BitseryEngine::serialize(prior, state);
-    state.budgetNotificationProviders.push_back(first);
-    state.budgetNotificationProviders.push_back(second);
-    BitseryEngine::serialize(active, state);
-    ProdigyMasterAuthorityRuntimeState restored = {};
-    suite.expect(masterAuthorityRecordVersion(active) == 42 &&
-                     BitseryEngine::deserializeSafe(active, restored) && restored == state &&
-                     prodigyBudgetProviderRuntimeValid(restored) &&
-                     BitseryEngine::deserializeSafe(prior, restored) && restored.budgetNotificationProviders.empty() &&
-                     restored.budgetNotificationProviderBindings.empty(),
-                 "budget_v42_active_then_older_clears_signers");
-    prodigyClearPersistentSecretString(active);
-
-    ProdigyPersistentBrainSnapshotSecrets secrets = {}, recovered = {};
-    const bool split = prodigyExtractPersistentBrainSnapshotSecrets(snapshot, projected, secrets, &failure);
-    BitseryEngine::serialize(published, projected);
-    BitseryEngine::serialize(privateBytes, secrets);
-    const bool read = split && !secrets.empty() &&
-        !stringContains(published, first.signingKeyPKCS8) && !stringContains(published, second.signingKeyPKCS8) &&
-        stringContains(privateBytes, first.signingKeyPKCS8) && stringContains(privateBytes, second.signingKeyPKCS8) &&
-        BitseryEngine::deserializeSafe(published, decoded) && BitseryEngine::deserializeSafe(privateBytes, recovered) &&
-        decoded.masterAuthority.runtimeState.budgetNotificationProviderBindings.size() == 2 &&
-        !prodigyBudgetProviderRuntimeValid(decoded.masterAuthority.runtimeState) &&
-        recovered.budgetNotificationProviderSecrets.size() == 2;
-    prodigyClearPersistentSecretString(privateBytes);
-    auto merged = decoded;
-    suite.expect(read && prodigyApplyPersistentBrainSnapshotSecrets(merged, recovered, &failure) &&
-                     merged.masterAuthority.runtimeState == state,
-                 withDevice ? "budget_v42_restore_with_devices" : "budget_v42_restore_provider_only");
-    if (!read) return;
-    auto missingBinding = decoded;
-    missingBinding.masterAuthority.runtimeState.budgetNotificationProviderBindings.clear();
-    suite.expect(!prodigyApplyPersistentBrainSnapshotSecrets(missingBinding, recovered, &failure),
-                 "budget_v42_refuses_missing_bindings");
-    auto rejects = [&](auto mutate) {
-      auto candidate = decoded;
-      auto wrong = recovered;
-      mutate(wrong.budgetNotificationProviderSecrets);
-      return !prodigyApplyPersistentBrainSnapshotSecrets(candidate, wrong, &failure) &&
-             !stringContains(failure, first.signingKeyPKCS8) && !stringContains(failure, second.signingKeyPKCS8);
-    };
-    suite.expect(rejects([](auto& rows) { rows.clear(); }) &&
-                     rejects([](auto& rows) { rows[0].teamID.assign("UNIT000003"_ctv); }) &&
-                     rejects([](auto& rows) { rows[0].keyID.assign("UNIT000003"_ctv); }) &&
-                     rejects([](auto& rows) { rows[0].topic.assign("test.other"_ctv); }) &&
-                     rejects([](auto& rows) { rows[0].environment = rows[1].environment; }) &&
-                     rejects([](auto& rows) { rows[0].clearSigningKey(); }) &&
-                     rejects([](auto& rows) {
-                       rows[0].clearSigningKey();
-                       rows[0].signingKeyPKCS8 = rows[1].signingKeyPKCS8;
-                     }), "budget_v42_rejects_mismatched_sidecar_and_same_id_rotation");
-    state.budgetNotificationProviders.push_back(first);
-    suite.expect(!prodigyExtractPersistentBrainSnapshotSecrets(snapshot, projected, secrets, &failure) &&
-                     projected.masterAuthority.runtimeState.budgetNotificationProviders.empty(),
-                 "budget_v42_refuses_duplicate_provider_before_projection");
-    state.budgetNotificationProviders.clear();
-    state.budgetNotificationProviders.push_back(first);
-    auto& invalid = state.budgetNotificationProviders.front();
-    invalid.clearSigningKey();
-    invalid.signingKeyPKCS8.assign("invalid-synthetic-fixture"_ctv);
-    suite.expect(!prodigyExtractPersistentBrainSnapshotSecrets(snapshot, projected, secrets, &failure) &&
-                     !stringContains(failure, invalid.signingKeyPKCS8),
-                 "budget_v42_refuses_malformed_provider_without_reporting_material");
-  }
-}
-
-static void testBudgetNotificationRuntimeStateCodec(TestSuite& suite)
-{
-  auto encode = [](auto& value) {
-    String bytes = {};
-    BitseryEngine::serialize(bytes, value);
-    return bytes;
-  };
-  LegacyRuntimeStateWire legacy = {};
-  legacy.state.generation = 410;
-  ProdigyMasterAuthorityRuntimeState state = legacy.state;
-  const String legacyBytes = encode(legacy);
-  suite.expect(encode(state).equals(legacyBytes), "budget_empty_directory_preserves_legacy_bytes");
-
-  ConfigureBudgetNotification phone = {}, mac = {};
-  phone.destination.installationID.assign("unit-phone"_ctv);
-  phone.destination.deviceName.assign("Shared name"_ctv);
-  phone.destination.topic.assign("test.phone"_ctv);
-  phone.destination.environment = BudgetNotificationEnvironment::sandbox;
-  phone.destination.deviceToken.assign("0123456789abcdef0123456789abcdef"_ctv);
-  mac.destination.installationID.assign("unit-mac"_ctv);
-  mac.destination.deviceName = phone.destination.deviceName;
-  mac.destination.topic.assign("test.mac"_ctv);
-  mac.destination.environment = BudgetNotificationEnvironment::production;
-  mac.destination.deviceToken.assign("fedcba9876543210fedcba9876543210"_ctv);
-  constexpr uint64_t first = 1'800'000'000'001ULL;
-  auto& devices = state.budgetNotificationDestinations;
-  const bool installed = prodigyUpdateBudgetDestination(devices, phone, first) &&
-                         prodigyUpdateBudgetDestination(devices, mac, first + 1);
-  suite.expect(installed && devices.size() == 2 && devices[0].installationID.equal(mac.destination.installationID) &&
-                   devices[1].registeredAtUnixMs == first && devices[0].registeredAtUnixMs == first + 1,
-               "budget_same_name_installations_are_independent_and_ordered");
-  if (!installed || devices.size() != 2) return;
-  phone.destination.deviceName.assign("Renamed phone"_ctv);
-  suite.expect(prodigyUpdateBudgetDestination(devices, phone, first + 2) &&
-                   devices[1].registeredAtUnixMs == first && devices[1].deviceName.equal(phone.destination.deviceName),
-               "budget_rename_preserves_original_registration_date");
-
-  auto splitRoundTrip = [&](bool endpoint) {
-    ProdigyPersistentBrainSnapshot snapshot = {}, publicSnapshot = {};
-    snapshot.masterAuthority.runtimeState = state;
-    ProdigyPersistentBrainSnapshotSecrets secrets = {};
-    String failure = {};
-    const bool split = prodigyExtractPersistentBrainSnapshotSecrets(snapshot, publicSnapshot, secrets, &failure);
-    const String publicBytes = encode(publicSnapshot);
-    const String secretBytes = encode(secrets);
-    suite.expect(split && secrets.managementEndpointSecrets.size() == size_t(endpoint) &&
-                     secrets.budgetNotificationSecrets.size() == 2 &&
-                     prodigyBudgetDestinationsValid(publicSnapshot.masterAuthority.runtimeState.budgetNotificationDestinations, true) &&
-                     !stringContains(publicBytes, phone.destination.deviceToken) &&
-                     !stringContains(publicBytes, mac.destination.deviceToken) &&
-                     stringContains(secretBytes, phone.destination.deviceToken) &&
-                     stringContains(secretBytes, mac.destination.deviceToken),
-                 endpoint ? "budget_v41_endpoint_split_keeps_tokens_private" : "budget_v41_only_split_keeps_tokens_private");
-
-    ProdigyPersistentBrainSnapshot decoded = {};
-    ProdigyPersistentBrainSnapshotSecrets decodedSecrets = {};
-    const bool read = split && BitseryEngine::deserializeSafe(publicBytes, decoded) &&
-                      BitseryEngine::deserializeSafe(secretBytes, decodedSecrets);
-    auto merged = decoded;
-    suite.expect(read && prodigyApplyPersistentBrainSnapshotSecrets(merged, decodedSecrets, &failure) &&
-                     merged.masterAuthority.runtimeState == state,
-                 endpoint ? "budget_v41_restores_devices_and_v38_endpoint" : "budget_v41_restores_without_endpoint");
-    if (!read || decodedSecrets.budgetNotificationSecrets.size() != 2) return;
-
-    auto rejects = [&](auto mutate) {
-      auto candidate = decoded;
-      auto wrong = decodedSecrets;
-      mutate(wrong.budgetNotificationSecrets);
-      return !prodigyApplyPersistentBrainSnapshotSecrets(candidate, wrong, &failure);
-    };
-    suite.expect(rejects([](auto& rows) { rows.clear(); }) &&
-                     rejects([](auto& rows) { rows[0].deviceToken.clear(); }) &&
-                     rejects([](auto& rows) { rows[0].installationID.assign("other"_ctv); }) &&
-                     rejects([](auto& rows) { rows[0].deviceName.assign("Other"_ctv); }) &&
-                     rejects([](auto& rows) { ++rows[0].registeredAtUnixMs; }) &&
-                     rejects([](auto& rows) { rows[0].topic.assign("other.app"_ctv); }) &&
-                     rejects([](auto& rows) { rows[0].environment = BudgetNotificationEnvironment::sandbox; }),
-                 endpoint ? "budget_v41_endpoint_rejects_wrong_device_sidecar" : "budget_v41_rejects_wrong_device_sidecar");
-  };
-
-  const String directoryBytes = encode(state);
-  ProdigyMasterAuthorityRuntimeState decoded = {};
-  suite.expect(masterAuthorityRecordVersion(directoryBytes) == 41 &&
-                   BitseryEngine::deserializeSafe(directoryBytes, decoded) && decoded == state,
-               "budget_directory_alone_selects_v41");
-  splitRoundTrip(false);
-  state.mothershipManagementEndpoint = managementEndpointFixture();
-  state.lateLaunchHealthGraces.push_back({uint128_t(0x38A1), 0x38A2000000000001, 1'800'000'000'001});
-  auto prior = state;
-  prior.budgetNotificationDestinations.clear();
-  const String endpointBytes = encode(prior);
-  const String combined = encode(state);
-  suite.expect(masterAuthorityRecordVersion(endpointBytes) == 38 && masterAuthorityRecordVersion(combined) == 41 &&
-                   combined.size() > endpointBytes.size() && endpointBytes.size() >= 16 &&
-                   std::memcmp(combined.data() + 16, endpointBytes.data() + 16, endpointBytes.size() - 16) == 0 &&
-                   BitseryEngine::deserializeSafe(combined, decoded) && decoded == state &&
-                   BitseryEngine::deserializeSafe(endpointBytes, decoded) && decoded == prior,
-               "budget_v41_and_v38_decode_without_retaining_stale_devices");
-  splitRoundTrip(true);
-
-  ConfigureBudgetNotification removal = {};
-  removal.remove = true;
-  removal.destination.installationID = mac.destination.installationID;
-  suite.expect(prodigyUpdateBudgetDestination(devices, removal, first + 3) && devices.size() == 1 &&
-                   devices[0].installationID.equal(phone.destination.installationID) &&
-                   BitseryEngine::deserializeSafe(encode(state), decoded) && decoded == state,
-               "budget_remove_one_keeps_only_named_survivor");
-  removal.destination.installationID = phone.destination.installationID;
-  suite.expect(prodigyUpdateBudgetDestination(devices, removal, first + 4) && devices.empty() &&
-                   encode(state).equals(endpointBytes), "budget_remove_last_restores_exact_v38_bytes");
-  state.mothershipManagementEndpoint = {};
-  state.lateLaunchHealthGraces.clear();
-  suite.expect(encode(state).equals(legacyBytes) && BitseryEngine::deserializeSafe(legacyBytes, decoded) &&
-                   decoded == legacy.state, "budget_remove_last_restores_exact_legacy_bytes");
 }
 
 int main(void)
@@ -3396,13 +3115,6 @@ int main(void)
   {
     testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
     std::printf("PURCHASE_ATTEMPT_CODEC failed_assertions=%d\n", suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "budget-notifications") == 0)
-  {
-    testBudgetNotificationRuntimeStateCodec(suite);
-    testBudgetProviderRuntimeStateCodec(suite);
-    std::printf("BUDGET_NOTIFICATION_CODEC failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "deployment-version") == 0)
@@ -3450,8 +3162,6 @@ int main(void)
   testStatelessAutoscaleRuntimeStateCodec(suite);
   testDeploymentVersionReservationRuntimeStateCodec(suite);
   testManagementEndpointRuntimeStateCodec(suite);
-  testBudgetNotificationRuntimeStateCodec(suite);
-  testBudgetProviderRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);

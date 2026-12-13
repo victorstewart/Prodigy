@@ -602,6 +602,8 @@ static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 
 static void testAsyncAddMachinesProviderStackRetiresAfterCallback(TestSuite& suite)
 {
+ for (const bool settled : {false, true})
+ {
   AutoProvisionBrainIaaS iaas = {};
   ResumableAddMachinesBrain brain = {};
   configureAsyncAddMachinesBrain(brain, iaas, 0xaadd06, 0xaadd61);
@@ -614,7 +616,10 @@ static void testAsyncAddMachinesProviderStackRetiresAfterCallback(TestSuite& sui
   Brain::ManagedAddMachinesWork work = {};
   ScopedDirectPurchase scope(brain, iaas, "suspended-worker-vm"_ctv, work, 1);
 
+  // An unsettled failure is ambiguous and stays held; a settled one is a
+  // definitive rejection that releases the unbought first instruction.
   iaas.suspendSpinWithFailure = true;
+  iaas.provisioningSettled = settled;
   bool completed = false;
   AddMachines response = {};
   brain.addMachines(nullptr, std::move(request), std::move(work), nullptr,
@@ -630,6 +635,15 @@ static void testAsyncAddMachinesProviderStackRetiresAfterCallback(TestSuite& sui
   // until the active consumer has returned.
   iaas.finishSuspendedSpinFailure();
   const auto& state = brain.masterAuthorityRuntimeState;
+  if (settled)
+  {
+    suite.expect(completed && !response.success && iaas.suspendedSpinStack == nullptr &&
+                     response.failure.equals("injected suspended provider failure"_ctv) &&
+                     iaas.purchasePermits == 1 && state.pendingAddMachinesOperations.empty() &&
+                     state.pendingAddMachinesProvisioningIntents.empty(),
+                 "async_addmachines_initial_definitive_rejection_releases_reservation");
+    continue;
+  }
   suite.expect(completed && !response.success && iaas.suspendedSpinStack == nullptr &&
                    response.failure.equals("injected suspended provider failure"_ctv) &&
                    iaas.provisioningOperationIDs.size() == 1 && state.pendingAddMachinesOperations.size() == 1 &&
@@ -643,6 +657,7 @@ static void testAsyncAddMachinesProviderStackRetiresAfterCallback(TestSuite& sui
                    iaas.purchasePermits == 1 && prodigyPurchaseAttemptsValid(
                        state.pendingAddMachinesOperations.front(), state.pendingAddMachinesProvisioningIntents.front()),
                "async_addmachines_initial_retires_provider_stack_and_holds_failure_after_resume");
+ }
 }
 
 static void testAsyncAddMachinesReconcilesStaleTopologyAfterBootstrap(TestSuite& suite);

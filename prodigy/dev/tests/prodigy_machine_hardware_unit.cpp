@@ -1364,12 +1364,11 @@ int main(void)
       Vector<MachineDiskHardwareProfile> sample = {root, dataA, dataB, sameDevice};
       prodigyAppendContainerStorageFilesystems(sample, stat, verified);
       hardware.disks = sample;
-      suite.expect(sample.size() == 6 && prodigyDiskIsContainerArtifactPool(sample[4]) &&
-                       prodigyDiskIsContainerReservedUpgrade(sample[4]) &&
-                       sample[4].sizeMB == 1'800'000 - 8192 && sample[5].sizeMB == 3'700'000 &&
-                       !prodigyDiskIsContainerArtifactPool(sample[5]) &&
-                       prodigyMachineHardwareContainerStorageMB(hardware) == 5'500'000 - 8192,
-                   "verified_artifact_pool_deducts_once_per_fresh_sample_only");
+      suite.expect(sample.size() == 6 && prodigyDiskIsContainerQuotaRoot(sample[4]) &&
+                       sample[4].sizeMB == 1'800'000 && sample[5].sizeMB == 3'700'000 &&
+                       !prodigyDiskIsContainerQuotaRoot(sample[5]) &&
+                       prodigyMachineHardwareContainerStorageMB(hardware) == 5'500'000,
+                   "verified_quota_root_reports_its_whole_fresh_sample");
     }
   }
 
@@ -1385,14 +1384,13 @@ int main(void)
       MachineHardwareProfile hardware = {};
       prodigyAppendContainerStorageFilesystems(hardware.disks, read,
           [](uint64_t, uint64_t device) { return device == 5; });
-      uint64_t expected = physical > 8192 ? physical - 8192 : 0;
-      suite.expect(hardware.disks.size() == 1 && prodigyDiskIsContainerArtifactPool(hardware.disks[0]) &&
-                       prodigyMachineHardwareContainerStorageMB(hardware) == expected,
-                   "verified_artifact_pool_saturates_and_includes_upgrade_allowance");
+      suite.expect(hardware.disks.size() == 1 && prodigyDiskIsContainerQuotaRoot(hardware.disks[0]) &&
+                       prodigyMachineHardwareContainerStorageMB(hardware) == physical,
+                   "verified_quota_root_withholds_nothing_by_size");
       hardware.disks.clear();
       prodigyAppendContainerStorageFilesystems(hardware.disks, read,
           [](uint64_t, uint64_t device) { return device == 9; });
-      suite.expect(hardware.disks.size() == 1 && !prodigyDiskIsContainerArtifactPool(hardware.disks[0]) &&
+      suite.expect(hardware.disks.size() == 1 && !prodigyDiskIsContainerQuotaRoot(hardware.disks[0]) &&
                        hardware.disks[0].sizeMB == physical, "unverified_sample_never_publishes_artifact_grant");
     }
   }

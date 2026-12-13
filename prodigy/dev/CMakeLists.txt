@@ -70,7 +70,6 @@ set(CMAKE_CXX_EXTENSIONS ON)
 
 option(PROJECT_ENABLE_TESTS "Build Prodigy dev tests" ON)
 option(PRODIGY_ENABLE_DEBUG_LOGGING "Compile diagnostic logging and eBPF tracing into Prodigy production targets" OFF)
-option(PRODIGY_QUALIFY_FINAL_LOGS "Record final container log digests on qualification machines" OFF)
 set(
    PRODIGY_UPGRADE_RELEASE_POLICY
    ""
@@ -1057,10 +1056,6 @@ endforeach()
 
 target_compile_definitions(prodigy PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 target_compile_definitions(prodigy PUBLIC NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE=1)
-if (PRODIGY_QUALIFY_FINAL_LOGS)
-   target_compile_definitions(prodigy PRIVATE PRODIGY_QUALIFY_FINAL_LOGS=1)
-   target_compile_definitions(mothership PRIVATE PRODIGY_QUALIFY_FINAL_LOGS=1)
-endif()
 target_compile_definitions(mothership PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 target_compile_definitions(prodigy_ready_container PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_bundle_artifact_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
@@ -2374,6 +2369,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --split-receive
    )
    set_tests_properties(prodigy_container_storage_btrfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
+      NAME prodigy_container_image_install_btrfs_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit> --containers
+   )
+   set_tests_properties(prodigy_container_image_install_btrfs_fixture PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+      ENVIRONMENT "PRODIGY_TEST_APP_ARTIFACT=${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}")
    # In-place update journal on real Btrfs subvolume roots (every subvolume
    # root is inode 256), on the same private loop-mounted fixture.
    add_test(

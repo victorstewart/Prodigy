@@ -227,56 +227,14 @@ int main()
                          retained.st_dev == publishedDevice && retained.st_ino == publishedInode,
                      "artifact_io_stale_cleanup_never_removes_published_temporary_inode");
 
-        // The kernel pressure fixture separately exercises the real 0/257
-        // limit. Here the admission result is controlled, the packaged blob,
-        // inode transitions, journal durability and readback are real.
-        static uint64_t freeBytes = 0;
-        auto capacity = [](int, uint64_t& available) { available = freeBytes; return true; };
-        String child = ContainerStoreRoot::appEntry("images"_ctv);
-        suite.expect(!::mkdir(child.c_str(), 0700), "artifact_io_private_download_owner");
-        ContainerStore::selectManagedDownloads(capacity);
-        // A competing stage can be reclaimed after allocation failed but
-        // before the worker records the shortage. No further release is due.
-        constexpr uint64_t requested = 4096;
+        // Admission reads the store filesystem's real free space. A refused
+        // payload is reported with its size; nothing waits for space.
         ContainerStore::PreparedAppArtifact blocked = {};
-        freeBytes = requested;
-        blocked.waitForStorage(requested);
-        const uint64_t retry = std::max(requested, blocked.retrySpace);
-        suite.expect(blocked.downloadBlocked && ContainerStore::downloadReady(retry),
-                     "artifact_io_reclaimed_before_wait_needs_no_second_release");
-        freeBytes = requested - 1;
-        suite.expect(!ContainerStore::downloadReady(retry), "artifact_io_retry_requires_full_capacity");
-        freeBytes = 0;
-        constexpr uint64_t incomingID = publishDeploymentID + 1;
-        ContainerStore::PreparedAppArtifact incoming = {};
-        auto prepare = [&](uint64_t id) {
-          return ContainerStore::prepareDownloadedAppArtifact(incoming, id, ".neuron-incoming.XXXXXX"_ctv,
-                                                              blob, artifactDigest, blob.size(), fixtureFailure);
-        };
-        suite.expect(!prepare(incomingID) && incoming.downloadBlocked &&
-                         std::filesystem::is_empty(child.c_str()), "artifact_io_full_store_defers_without_stage");
-        String journal = ContainerStoreRoot::appEntry("1.inplace.journal"_ctv);
-        String record = "inplace-journal-v1 1 2 258 259\n"_ctv;
-        String actual = {};
-        const bool durable = ContainerStore::atomicWriteRuntimeFile(journal, record, &fixtureFailure);
-        Filesystem::openReadAtClose(-1, journal, actual);
-        suite.expect(durable && actual == record, "artifact_io_journal_stays_writable_at_download_limit");
-        freeBytes = blob.size();
-        suite.expect(prepare(incomingID) && !incoming.downloadBlocked &&
-                         ContainerStore::publishPreparedAppArtifact(incoming, &fixtureFailure) &&
-                         ContainerStore::adoptPreparedAppArtifact(incoming), "artifact_io_download_after_reclamation");
-        const ino_t published = incoming.publishedInode;
-        freeBytes = 0;
-        suite.expect(prepare(incomingID) && incoming.reusedExisting && incoming.stagePath.empty() &&
-                         ContainerStore::publishPreparedAppArtifact(incoming, &fixtureFailure) &&
-                         incoming.publishedInode == published && ContainerStore::adoptPreparedAppArtifact(incoming),
-                     "artifact_io_full_store_verified_duplicate_no_second_inode");
-        ContainerStore::discardPreparedAppArtifact(incoming);
-        suite.expect(!prepare(incomingID + 1) && incoming.downloadBlocked &&
-                         ContainerStore::contains(incomingID), "artifact_io_full_store_retains_previous_image");
-        ContainerStore::selectManagedDownloads(nullptr);
-        suite.expect(!ContainerStore::downloadReady(1) && !prepare(incomingID) &&
-                         incoming.downloadBlocked, "artifact_io_no_uncapped_store_on_lost_proof");
+        blocked.waitForStorage(4096);
+        suite.expect(blocked.downloadBlocked && blocked.retrySpace == 4096 &&
+                         ContainerStore::downloadReady(0) && ContainerStore::downloadReady(blob.size()) &&
+                         !ContainerStore::downloadReady(UINT64_MAX / 2),
+                     "artifact_io_download_admission_reads_real_free_space");
       }
     }
   }

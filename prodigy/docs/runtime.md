@@ -12,29 +12,23 @@ Production placement reserves 2 logical CPU cores, 4 GiB memory, and 4 GiB stora
 
 ### Container storage
 
-Neuron requires Btrfs simple quotas (squota) on the machine's managed, root-owned `/containers`. On boot, it enables simple quotas only when it can prove quotas are disabled. **Enabling applies to the entire filesystem**, including the native root when it hosts `/containers`. Already active simple mode needs no change. Traditional quotas, uncertain status or failed readback block new service while existing processes remain supervised. Neuron never disables or converts existing quotas.
+`/containers` must be a root-owned directory on Btrfs with simple quotas (squota). The installer runs `prodigy --container-storage prepare`. It refuses a `/containers` that is not on Btrfs, and it refuses traditional quotas without converting them. Otherwise it enables simple quotas if they are disabled. **Enabling applies to the entire filesystem**, including the native root when that root hosts `/containers`. The installer never creates a loop image. It remounts an existing legacy `/var/lib/prodigy/containers.btrfs.loop` only when `/containers` is not already on Btrfs.
 
-For the Prodigy-managed image pool, bootstrap reserves the entire 16 GiB loop file and leaves at least 16 GiB free on its backing filesystem when allocating space. Mothership growth checks the same margin. Preparation and reopening verify the loop identity and physical extents. Ordinary startup never formats a retained image, shrinks the pool or takes over an unrelated mount. Use an installed release that supports the storage preflight before requesting growth.
+Neuron itself never enables, disables or converts quotas. At boot it only observes the quota mode. While simple quotas are absent or the filesystem has changed, it admits no new images and existing processes remain supervised. It reports `/containers` as quota-backed image capacity only after re-verifying the mode on the same filesystem. That report carries the filesystem's full size.
 
-Neuron reports dedicated image capacity only after rechecking the mounted private loop, simple quotas and physical backing. Each fresh inventory withholds 8 GiB from the image filesystem, with a floor of zero. This **includes** 2 GiB designated for upgrades. A 16 GiB verified image filesystem therefore reports 8 GiB for container images. This leaves the separate data devices unchanged. The ordinary 4 GiB aggregate production machine reserve still applies once. Native shared roots and operator mounts do not gain the dedicated-pool marker from their size alone.
+Each container's writable root is its own subvolume directly under `/containers`, with a simple-quota limit equal to its `filesystemMB`. The image goes through the following steps:
 
-The stock receiver creates its own subvolume before Neuron can apply a limit. Neuron therefore isolates one temporary Btrfs filesystem per machine. It reserves and verifies every byte before receiving. Only its new empty anonymous backing file uses NOCOW, which disables the outer checksum for that disposable file. Inner checksumming remains enabled. The verified transfer goes into a new subvolume on the managed image pool with its full simple quota already set. Neuron compares metadata, links, attributes, sparse extents and bytes before normal ownership setup and publication.
+1. Neuron checks the Discombobulator contract header.
+2. It decompresses the payload with `zstd`. Neuron relays the stream into `btrfs receive` with a byte cap equal to the grant and with idle and overall deadlines.
+3. The receive runs inside a private directory under `/containers/store`, which a durable ownership intent on the store records.
+4. Neuron checks the received read-only subvolume's referenced bytes against the grant, makes the subvolume writable and sets its limit.
+5. Neuron renames the subvolume into place.
 
-Fresh managed pools enable simple quotas before the first store write. The 8 GiB reservation covers three independent limits.
+Admission and publication both check that the grant fits beside the unused grants of the other roots.
 
-| Tree | Budget | Contents |
-| --- | ---: | --- |
-| Top level (0/5) | 1 GiB | Recovery journals, provenance, extraction locks, pending markers and other ordinary files |
-| `/containers/.prodigy-receive` (0/256) | 2 GiB | One anonymous temporary receive filesystem |
-| `/containers/store/images` (0/257) | 5 GiB | Compressed app images, temporary downloads and interrupted stages |
+An interrupted receive is retired by the next receive in the same process, or after its creator has exited. An in-place update stages the new root beside the live one and swaps the two through a journal that names both roots by subvolume ID. A staged root left without a journal is destroyed once its creator is gone. A member whose roots cannot be verified, or whose old root is still being retired, is held alone and reported to the Brain. Its subvolumes stay untouched.
 
-Reopening and growth verify all three limits, both child identities and the original quota epoch. The installer preserves retained data. It neither migrates an older layout nor redirects downloads to an uncapped parent on a managed pool. A layout without proof cannot admit new images.
-
-The Neuron checks space before requesting a missing image. It keeps the existing waiter during a shortage and rechecks on inventory settlement or the five-second retry. A receiving Brain defers peer reconciliation while capacity is unavailable. A new Mothership submission can report insufficient capacity. The storage worker checks again and allocates the full payload before copying. A verified identical final image needs no second allocation. A failed or interrupted private copy continues to consume space until the filesystem releases it. There is no automatic eviction of retained images.
-
-Ordinary receives need the entire 2 GiB allowance and a funded final image. Staging includes its outer tree metadata, rounded up to at least 1 MiB. With a 16 KiB tree this leaves a 2047 MiB temporary filesystem. A verified equal-size in-place update on the same machine and member also pays for the second image from that allowance. A 64 MiB image then leaves 1983 MiB for the temporary filesystem, including its inner metadata. The predecessor stays charged. New updates queue locally and must prove physical headroom, a restored scratch baseline and resolution of any unfinished exchange or journal before reusing space.
-
-New downloads cannot spend the 1 GiB reserved for recovery and administration. This budget is shared among those records and can itself fill. It does not guarantee unlimited journal retention. Quotas cover their own trees. Other mounts, separate data devices, OS logs and state outside the pool have their own capacity needs. Btrfs also needs global metadata and free space, so a quota alone cannot establish physical fit.
+The Brain funds an in-place update only when the plan's `allowUpdateInPlace` asks for one, the staged root's whole grant fits in free image capacity, and any data growth fits. A download blocked for space fails its waiters and is reported. It is not retried in the background. There is no automatic eviction of retained images. Btrfs also needs global metadata and free space, so a quota alone cannot establish physical fit.
 
 The deployer declares the full budgets in MiB. `filesystemMB` caps the writable artifact subvolume containing `rootfs` and launch metadata. It also bounds regular-file bytes at receive time. A positive `storageMB` requires a separate loop-backed Btrfs filesystem and an exact simple quota on its `data` subvolume mounted at `/storage`. The declared storage includes filesystem metadata, workload peaks, recovery space and reserve. Allow for those costs when sizing. The grant covers raw backing bytes, so a workload cannot fill the entire grant with application data.
 

@@ -2,6 +2,7 @@
 
 #include <switchboard/kernel/csum.h>
 #include <switchboard/kernel/overlay.routing.h>
+#include <switchboard/kernel/packet.too.big.h>
 #include <switchboard/kernel/services.h>
 
 __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV6Internal(struct __sk_buff *skb,
@@ -372,7 +373,58 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapWormholeSK
   return false;
 }
 
-__attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHostedIngressIPv4(struct __sk_buff *skb, struct ethhdr *eth, void *data_end, int *action)
+// The MTU of the device this host program is attached to, written by the
+// program's owner at attach. bpf_check_mtu would read it, but that helper is
+// GPL-only. Zero leaves hosted ingress unchecked, as it was before the owner
+// wrote it.
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, __u32);
+} sb_dev_mtu SEC(".maps");
+
+// Hosted ingress wraps the whole packet in one more IPv6 (40) or IPv4 (20)
+// header toward the prefix owner, out of the device this program is attached
+// to. A packet, or any segment of a GSO packet, that the envelope would push
+// past that device's MTU is refused with Packet Too Big (or Fragmentation
+// Needed) carrying the MTU that leaves room. Otherwise a single packet fails
+// encapsulation and a GSO segment is lost on the wire, both uncounted and
+// unanswered.
+__attribute__((__always_inline__)) static inline bool switchboardHostedIngressFits(struct __sk_buff *skb,
+                                                                                    const struct switchboard_overlay_machine_route *route,
+                                                                                    int tooBigDelivery,
+                                                                                    bool isIPv6,
+                                                                                    int *action)
+{
+  if (tooBigDelivery == SWITCHBOARD_TOO_BIG_UNCHECKED)
+  {
+    return true;
+  }
+  __u32 zero = 0;
+  const __u32 *configuredMTU = bpf_map_lookup_elem(&sb_dev_mtu, &zero);
+  const __u32 deviceMTU = configuredMTU != NULL ? *configuredMTU : 0;
+  if (deviceMTU == 0)
+  {
+    return true;
+  }
+  const __u32 added = route->family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+  __u32 largestPacket = 0;
+  if (deviceMTU <= added || switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestPacket) == false)
+  {
+    switchboardCountMTU(SWITCHBOARD_MTU_REFUSED);
+    *action = TC_ACT_SHOT;
+    return false;
+  }
+  if (largestPacket <= deviceMTU - added)
+  {
+    return true;
+  }
+  *action = switchboardRefuseOversizedSKB(skb, isIPv6, deviceMTU - added, tooBigDelivery);
+  return false;
+}
+
+__attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHostedIngressIPv4(struct __sk_buff *skb, struct ethhdr *eth, void *data_end, int *action, int tooBigDelivery)
 {
   if (action == NULL)
   {
@@ -399,6 +451,11 @@ __attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHoste
     return true;
   }
 
+  if (switchboardHostedIngressFits(skb, route, tooBigDelivery, false, action) == false)
+  {
+    return true;
+  }
+
   __u16 inner_packet_len = (__u16)(skb->len - sizeof(struct ethhdr));
   if (switchboardEncapSKBV6(skb, inner_packet_len, IPPROTO_IPIP, route) || switchboardEncapSKBV4(skb, inner_packet_len, IPPROTO_IPIP, route))
   {
@@ -410,7 +467,7 @@ __attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHoste
   return true;
 }
 
-__attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHostedIngressIPv6(struct __sk_buff *skb, struct ethhdr *eth, void *data_end, int *action)
+__attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHostedIngressIPv6(struct __sk_buff *skb, struct ethhdr *eth, void *data_end, int *action, int tooBigDelivery)
 {
   if (action == NULL)
   {
@@ -434,6 +491,11 @@ __attribute__((__always_inline__)) static inline bool switchboardMaybeRouteHoste
   if (route == NULL)
   {
     *action = TC_ACT_SHOT;
+    return true;
+  }
+
+  if (switchboardHostedIngressFits(skb, route, tooBigDelivery, true, action) == false)
+  {
     return true;
   }
 

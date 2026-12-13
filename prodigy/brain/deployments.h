@@ -1303,7 +1303,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   statefulTopologyRollbackWindow,
   inPlaceUpdateOutcomeDeadline,
   inPlaceHealthDeadline,
-  lateLaunchHealthDeadline
+  lateLaunchHealthDeadline,
+  servedReplacementBackoff
 };
 
 enum class LifecycleOp {
@@ -3407,6 +3408,9 @@ private:
                              (unsigned long long)waitingOnContainers.size(),
                              (void *)schedulingStack.execution);
                   container->plannedWork = nullptr;
+                  // Retire the UUID at its Neuron before dropping the view,
+                  // as every other terminal path does.
+                  queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
                   destructContainer(container);
                   containerDestroyed(container);
                 }
@@ -3522,6 +3526,7 @@ private:
                    (unsigned long long)plan.config.deploymentID(),
                    (unsigned long long)container->uuid,
                    unsigned(container->lifetime));
+        queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
         destructContainer(container);
         containerDestroyed(container);
       }
@@ -4105,6 +4110,7 @@ private:
     {
       return true;
     }
+    if (thisBrain != nullptr) thisBrain->noteDeploymentServed(plan.config.deploymentID());
     autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
     autoscaleTimer.dispatcher = this;
     autoscaleTimer.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
@@ -8170,6 +8176,7 @@ public:
   ~ApplicationDeployment()
   {
     cancelLateLaunchHealthDeadline();
+    cancelServedReplacementBackoff();
     if (thisBrain == nullptr)
     {
       return;
@@ -8929,6 +8936,9 @@ public:
                  unsigned(container->machine ? container->machine->private4 : 0u),
                  unsigned(container->state),
                  (reason ? reason : "unspecified"));
+      // Retire the UUID at its Neuron first: a host that returns must not
+      // resurrect a process this master no longer tracks.
+      queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
       destructContainer(container);
       containerDestroyed(container);
     }
@@ -9032,14 +9042,25 @@ public:
   // Reconcile pending work and close target deficits after master/brain recovery.
   void recoverAfterReboot(void)
   {
-    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return;
+    // Every path that leaves recovery unfinished still re-awaits the launches
+    // this master must judge and arms their timer: none waits for a later
+    // recheck that may never come.
+    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID()))
+    {
+      restoreLateLaunchHealthWaiters();
+      return;
+    }
     if (!recoveredShardCardinalityValid(std::max(nShardGroups,
             thisBrain->desiredStatefulShardGroupCount(plan.config.deploymentID())))) {
       state = DeploymentState::failed;
       return;
     }
     if (thisBrain != nullptr && thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) &&
-        !thisBrain->restoreStatefulServingDecision(this)) return;
+        !thisBrain->restoreStatefulServingDecision(this))
+    {
+      restoreLateLaunchHealthWaiters();
+      return;
+    }
     autoscaleTrace("deployment recovery inspect deploymentID=%llu state=%u containers=%llu topologyPhase=%u lockedGroups=%llu\n",
                    (unsigned long long)plan.config.deploymentID(), unsigned(state),
                    (unsigned long long)containers.size(), unsigned(statefulWorkerTopologyUpgradePhase),
@@ -9084,6 +9105,7 @@ public:
       {
         // Resume once that transition settles; nothing else may re-enter.
         if (state == DeploymentState::none) thisBrain->armDeploymentRecoveryRecheck();
+        restoreLateLaunchHealthWaiters();
         return;
       }
 
@@ -9102,11 +9124,13 @@ public:
     // work is planned or resumed.
     if (reconcileRecoveredInPlaceUpdates() == false)
     {
+      restoreLateLaunchHealthWaiters();
       return;
     }
 
     if (toSchedule.size() > 0)
     {
+      restoreLateLaunchHealthWaiters();
 #if PRODIGY_DEBUG
       PRODIGY_DEBUG_LOG(
                    "deployment recoverAfterReboot reschedule-pending deploymentID=%llu appID=%u toSchedule=%llu waiting=%llu\n",
@@ -10896,6 +10920,13 @@ public:
   // The authority record carries the absolute expiry; this timer is local to
   // the current master and is rebuilt from recovered inventory on promotion.
   TimeoutPacket lateLaunchHealthTimer;
+  // A promoted master has no record of a launch still inside msTilHealthy,
+  // nor of a first hold its predecessor had not yet replicated.  It awaits
+  // each such launch of an incomplete head deployment from the takeover:
+  // msTilHealthy later it holds the launch for the full grace as if its
+  // Neuron had reported the deadline.  Local to this master; the expiry by
+  // container UUID.
+  bytell_hash_map<uint128_t, int64_t> promotionAwaitedLaunches;
 
 
   DeploymentPlan plan;
@@ -10927,6 +10958,61 @@ public:
   int64_t statefulDeferredScaleIntentUpdatedAtMs = 0;
 
   uint32_t nCrashes = 0;
+  // Served-deployment replacements since any member last reported healthy,
+  // and the master's own backoff once they pause.  A promoted master starts
+  // the backoff again from its first step.
+  uint32_t servedReplacementsWithoutHealth = 0;
+  uint32_t servedReplacementBackoffStep = 0;
+  TimeoutPacket servedReplacementTimer;
+  static constexpr int64_t servedReplacementBackoffMinimumMs = 1'000;
+  static constexpr int64_t servedReplacementBackoffMaximumMs = 300'000;
+
+  // The first pause is the plan's health deadline (at least a second); each
+  // further pause doubles it, up to five minutes.
+  int64_t servedReplacementBackoffMs(uint32_t step) const
+  {
+    int64_t delayMs = std::max<int64_t>(plan.config.msTilHealthy, servedReplacementBackoffMinimumMs);
+    for (uint32_t i = 0; i < step && delayMs < servedReplacementBackoffMaximumMs; ++i) delayMs *= 2;
+    return std::min(delayMs, servedReplacementBackoffMaximumMs);
+  }
+
+  void cancelServedReplacementBackoff(void)
+  {
+    if (!servedReplacementTimer.isLive()) return;
+    if (Ring::getRingFD() > 0) Ring::queueCancelTimeout(&servedReplacementTimer);
+    servedReplacementTimer.clear();
+  }
+
+  void pauseServedReplacement(void)
+  {
+    if (servedReplacementTimer.isLive()) return;
+    const int64_t delayMs = servedReplacementBackoffMs(servedReplacementBackoffStep);
+    servedReplacementBackoffStep += 1;
+    servedReplacementTimer.setTimeoutMs(uint64_t(delayMs));
+    servedReplacementTimer.dispatcher = this;
+    servedReplacementTimer.flags = uint64_t(DeploymentTimeoutFlags::servedReplacementBackoff);
+    Ring::queueTimeout(&servedReplacementTimer);
+    const uint32_t missing = nTarget() > nDeployed() ? nTarget() - nDeployed() : 0;
+    String message = {};
+    message.snprintf<"{itoa} of {itoa} members missing: {itoa} replacements with none healthy since; the next replacement attempt is in {itoa} ms"_ctv>(
+        uint64_t(missing), uint64_t(nTarget()), uint64_t(servedReplacementsWithoutHealth), uint64_t(delayMs));
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  // One more attempt per missing slot; failing again pauses for longer.
+  void servedReplacementBackoffExpired(void)
+  {
+    if (state == DeploymentState::failed || state == DeploymentState::decommissioning || next != nullptr ||
+        nDeployed() >= nTarget() || thisBrain == nullptr || !thisBrain->canControlNeurons()) return;
+    architect(nullptr, false, false, false);
+    if (toSchedule.empty()) return;
+    if (state == DeploymentState::none || state == DeploymentState::running)
+    {
+      state = DeploymentState::deploying;
+      stateChangedAtMs = Time::now<TimeResolution::ms>();
+    }
+    schedule(nullptr);
+  }
 
   bytell_hash_map<Machine *, uint32_t> countPerMachine;
   bytell_hash_map<Rack *, uint32_t> countPerRack;
@@ -11104,6 +11190,12 @@ public:
         {
           lateLaunchHealthTimer.clear();
           lateLaunchHealthDeadlineExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::servedReplacementBackoff:
+        {
+          servedReplacementTimer.clear();
+          servedReplacementBackoffExpired();
           break;
         }
     }
@@ -11636,6 +11728,12 @@ public:
     {
       return;
     }
+    if (container->deploymentID == plan.config.deploymentID())
+    {
+      servedReplacementsWithoutHealth = 0;
+      servedReplacementBackoffStep = 0;
+      cancelServedReplacementBackoff();
+    }
 
     PRODIGY_DEBUG_LOG(
                  "deployment containerIsHealthy enter deploymentID=%llu appID=%u uuid=%llu stateBefore=%u waitingBefore=%llu nHealthy=%u/%u/%u\n",
@@ -11686,6 +11784,7 @@ public:
     container->state = ContainerState::healthy;
     const bool resolvedGrace = eraseLateLaunchHealthGrace(container->uuid);
     if (resolvedGrace) thisBrain->noteLateLaunchHealthGraceChanged();
+    const bool resolvedPromotionWait = promotionAwaitedLaunches.erase(container->uuid) > 0;
     noteInPlaceMemberProgress(container);
     container->noteStatefulInPlaceUpdateSettled();
     prodigyTraceContainerStage("brain-healthy", container->deploymentID, container->uuid);
@@ -11772,10 +11871,24 @@ public:
       shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
       Ring::queueTimeout(&shardTimer);
     }
-    if (resolvedGrace && state == DeploymentState::none && !thisBrain->deploymentLifecycleRecoveryPending())
+    if ((resolvedGrace || resolvedPromotionWait) && state == DeploymentState::none &&
+        !thisBrain->deploymentLifecycleRecoveryPending())
     {
       recoverAfterReboot();
     }
+    completeDeploymentAwaitingHealth();
+  }
+
+  // A scheduler that finished with a counted member not yet healthy left
+  // the deployment deploying; the last such member's health completes it.
+  bool completionAwaitsHealth = false;
+  void completeDeploymentAwaitingHealth(void)
+  {
+    if (!completionAwaitsHealth || state != DeploymentState::deploying || !waitingOnContainers.empty() ||
+        !toSchedule.empty() || schedulingStack.execution != nullptr || nDeployed() < nTarget() || nHealthy() < nTarget()) return;
+    completionAwaitsHealth = false;
+    thisBrain->pushSpinApplicationProgressToMothership(this, "all containers are deployed and healthy"_ctv);
+    if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
   }
 
   void containerIsRuntimeReady(ContainerView *container)
@@ -11955,6 +12068,7 @@ public:
     rejectedStatefulWhiteholeTransfers.erase(container);
     releaseInPlaceUpdateForPermanentDestruction(container);
     const bool resolvedGrace = !preserveLateLaunchHealthGrace && eraseLateLaunchHealthGrace(container->uuid);
+    promotionAwaitedLaunches.erase(container->uuid);
     inPlaceUpdatedMembers.erase(container->uuid);
     RoutableResourceLeaseOwner owner = {};
     owner.applicationID = container->applicationID;
@@ -12287,13 +12401,33 @@ public:
                  unsigned(report.size()));
     PRODIGY_DEBUG_FLUSH();
 
+    // A Neuron that holds a member's in-place recovery (a per-member storage
+    // hold) reports it as a failure without restart. That says nothing
+    // about the member's launch health; the late-health grace never claims
+    // it.
+    static constexpr std::string_view inPlaceRecoveryHeld = "in-place recovery held: ";
+    const bool lateHealthReport = signal != prodigyContainerRecoveryHeldSignal &&
+        !(signal == 0 && !restarted && report.size() >= inPlaceRecoveryHeld.size() &&
+          std::memcmp(report.data(), inPlaceRecoveryHeld.data(), inPlaceRecoveryHeld.size()) == 0);
     const bool wasHeld = lateLaunchHealthGrace(container->uuid) != nullptr;
     const auto waiting = waitingOnContainers.find(container);
-    const bool heldAwaitedLaunch = wasHeld && canJudgeLateLaunchHealth() &&
+    const bool heldAwaitedLaunch = lateHealthReport && wasHeld && canJudgeLateLaunchHealth() &&
         container->deploymentID == plan.config.deploymentID() &&
         (container->state == ContainerState::scheduled || container->state == ContainerState::crashedRestarting) &&
         (waiting == waitingOnContainers.end() || waiting->second == ContainerState::healthy);
     if (heldAwaitedLaunch && signal != prodigyContainerHealthDeadlineSignal) restarted = false;
+    // A launch this master awaits only since its promotion is judged like
+    // one it launched itself.
+    const bool promotionAwaitedLaunch = lateHealthReport && !wasHeld && promotionAwaitedLaunches.contains(container->uuid) &&
+        canJudgeLateLaunchHealth() && container->deploymentID == plan.config.deploymentID() &&
+        (container->state == ContainerState::scheduled || container->state == ContainerState::crashedRestarting) &&
+        (waiting == waitingOnContainers.end() || waiting->second == ContainerState::healthy);
+    // The Neuron holds this member's roots for in-place recovery and runs no
+    // process for it. Take it out of service like a restarting member and
+    // show the hold in its failure report, but never count a crash, kill the
+    // UUID or schedule a replacement: its roots stay untouched.
+    const bool recoveryHeld = signal == prodigyContainerRecoveryHeldSignal;
+    if (recoveryHeld) restarted = true;
 
     // A Neuron reports a process that missed its msTilHealthy with the
     // process still running.  An updated member is rolled back in its own
@@ -12331,7 +12465,7 @@ public:
         }
       }
       const auto waitingForHealth = waitingOnContainers.find(container);
-      const bool awaitedLaunch = heldAwaitedLaunch ||
+      const bool awaitedLaunch = heldAwaitedLaunch || promotionAwaitedLaunch ||
           (container->deploymentID == plan.config.deploymentID() && waitingForHealth != waitingOnContainers.end() &&
            waitingForHealth->second == ContainerState::healthy &&
            (state == DeploymentState::deploying || state == DeploymentState::canaries));
@@ -12387,12 +12521,17 @@ public:
     uint64_t reportBytes = std::min<uint64_t>(report.size(), 256);
 
     bool failedBeforeDeployHealthy = false;
+    bool servedReplica = false;
+    bool replenishServedReplica = false;
     if (container->deploymentID == plan.config.deploymentID())
     {
       ApplicationLifetime lifetime = container->lifetime;
 
-      container->nCrashes += 1;
-      nCrashes += 1; // total crashes across entire deployment
+      if (!recoveryHeld)
+      {
+        container->nCrashes += 1;
+        nCrashes += 1; // total crashes across entire deployment
+      }
 
       if (failureReports.size() >= maxFailureReports)
       {
@@ -12408,9 +12547,33 @@ public:
       failureReport.restarted = restarted;
       failureReport.wasCanary = (lifetime == ApplicationLifetime::canary);
 
-      failedCanary = (lifetime == ApplicationLifetime::canary);
-      failedBeforeDeployHealthy = restarted == false && failedCanary == false &&
-          (heldAwaitedLaunch || (state == DeploymentState::deploying && waitingOnContainers.contains(container)));
+      failedCanary = !recoveryHeld && lifetime == ApplicationLifetime::canary;
+      const bool launchFailed = restarted == false && failedCanary == false &&
+          (heldAwaitedLaunch || promotionAwaitedLaunch ||
+           (state == DeploymentState::deploying && waitingOnContainers.contains(container)));
+      // A deployment that has served is never failed for one member that
+      // does not come back: ordinary scheduling replaces it.  Only a first
+      // rollout fails by name.  Without any member reporting healthy, each
+      // slot is replaced at most twice at once; after that replacement
+      // pauses on a capped backoff (servedReplacementBackoffMs) and resumes
+      // by itself, so a deployment whose dependency returns recovers.
+      servedReplica = launchFailed && previous == nullptr &&
+          thisBrain->deploymentMayHaveServed(plan.config.deploymentID());
+      failedBeforeDeployHealthy = launchFailed && !servedReplica;
+      if (servedReplica)
+      {
+        replenishServedReplica = servedReplacementsWithoutHealth < std::max<uint32_t>(nTarget(), 1) * 2;
+        if (replenishServedReplica)
+        {
+          servedReplacementsWithoutHealth += 1;
+          String uuid = {};
+          uuid.assignItoh(container->uuid);
+          String message = {};
+          message.snprintf<"container {} did not become healthy; deployment {itoa} has served, so it is replaced, not failed"_ctv>(
+              uuid, plan.config.deploymentID());
+          thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        }
+      }
     }
     // else a container from the previous deployment failed
 
@@ -12467,7 +12630,9 @@ public:
         stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
 
-      if (heldAwaitedLaunch || replenishCanonicalGraphReplica || replenishStatelessReplica)
+      // A served member's slot is open again whether it is replaced now or
+      // after the backoff: the deployment never counts it as deployed.
+      if (heldAwaitedLaunch || replenishCanonicalGraphReplica || replenishStatelessReplica || servedReplica)
       {
         releaseContainerPlacementCounts(container);
       }
@@ -12509,6 +12674,25 @@ public:
           schedule(nullptr);
         }
       }
+      else if (replenishServedReplica)
+      {
+        // The same path a promoted master takes for an underprovisioned
+        // deployment it recovers.
+        architect(nullptr, false, false, false);
+        if (toSchedule.size() > 0)
+        {
+          if (state == DeploymentState::none)
+          {
+            state = DeploymentState::deploying;
+            stateChangedAtMs = Time::now<TimeResolution::ms>();
+          }
+          schedule(nullptr);
+        }
+      }
+      else if (servedReplica)
+      {
+        pauseServedReplacement();
+      }
 
       if (failedCanary)
       {
@@ -12518,7 +12702,7 @@ public:
       if (failedBeforeDeployHealthy)
       {
         String reason = report.size() ? report : String("container failed before becoming healthy"_ctv);
-        if (heldAwaitedLaunch)
+        if (heldAwaitedLaunch || promotionAwaitedLaunch)
         {
           String uuid = {};
           uuid.assignItoh(failedUUID);
@@ -12552,6 +12736,8 @@ public:
       thisBrain->noteSingleHolderMemberChanged(container);
       if (!wasHeld && lateLaunchHealthGrace(container->uuid) != nullptr)
       {
+        // The replicated hold now owns the launch's deadline.
+        promotionAwaitedLaunches.erase(container->uuid);
         thisBrain->noteLateLaunchHealthGraceChanged(this, container->uuid);
         armLateLaunchHealthDeadline();
       }
@@ -13364,6 +13550,17 @@ public:
       if (plan.config.type != ApplicationType::task &&
           nDeployed() < nTarget())
       {
+        co_return;
+      }
+      // Nothing is awaited, yet a member counted as deployed is not
+      // healthy: the deployment is not complete and is never reported so.
+      if (plan.config.type != ApplicationType::task && nHealthy() < nTarget())
+      {
+        String message = {};
+        message.snprintf<"{itoa} of {itoa} members are healthy; the deployment is not complete"_ctv>(
+            uint64_t(nHealthy()), uint64_t(nTarget()));
+        thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        completionAwaitsHealth = true;
         co_return;
       }
 
@@ -14411,6 +14608,7 @@ public:
 
   bool clearLateLaunchHealthGraces(void)
   {
+    promotionAwaitedLaunches.clear();
     auto& graces = thisBrain->lateLaunchHealthGraces;
     const uint64_t deploymentID = plan.config.deploymentID();
     const auto end = std::remove_if(graces.begin(), graces.end(),
@@ -14434,7 +14632,14 @@ public:
     auto found = lateLaunchHealthGracePosition(container->uuid);
     if (found != graces.end() && found->containerUUID == container->uuid)
       return found->deploymentID == container->deploymentID && nowMs < found->dueAtMs;
-    if (graces.size() >= prodigyLateLaunchHealthGraceMaximumRecords) return false;
+    if (graces.size() >= prodigyLateLaunchHealthGraceMaximumRecords)
+    {
+      // Records naming a deployment that no longer exists cannot be resolved
+      // by any owner; they never hold the cap against a live launch.
+      if (!thisBrain->pruneOrphanLateLaunchHealthGraces() || graces.size() >= prodigyLateLaunchHealthGraceMaximumRecords)
+        return false;
+      found = lateLaunchHealthGracePosition(container->uuid);
+    }
     graces.insert(found, ProdigyLateLaunchHealthGrace{container->uuid, container->deploymentID, nowMs + healthGraceMs});
     return true;
   }
@@ -14466,12 +14671,15 @@ public:
     int64_t soonest = INT64_MAX;
     for (const auto& grace : thisBrain->lateLaunchHealthGraces)
       if (grace.deploymentID == plan.config.deploymentID()) soonest = std::min(soonest, grace.dueAtMs);
+    for (const auto& [uuid, dueAtMs] : promotionAwaitedLaunches) soonest = std::min(soonest, dueAtMs);
     if (soonest == INT64_MAX)
     {
       cancelLateLaunchHealthDeadline();
       return;
     }
-    const int64_t delayMs = std::max<int64_t>(1, soonest - Time::now<TimeResolution::ms>());
+    // Expiries are wall-clock; never sleep longer than one grace, so a clock
+    // step cannot leave a hold unjudged.
+    const int64_t delayMs = std::clamp<int64_t>(soonest - Time::now<TimeResolution::ms>(), 1, healthGraceMs);
     const bool queued = lateLaunchHealthTimer.isLive();
     lateLaunchHealthTimer.setTimeoutMs(uint64_t(delayMs));
     lateLaunchHealthTimer.dispatcher = this;
@@ -14488,24 +14696,74 @@ public:
     return found->second;
   }
 
-  void recoverLateLaunchHealthGraces(void)
+  // Whether this deployment is a rollout a promoted master must finish
+  // judging: the newest of its application, materialized with state none,
+  // and either still replacing a predecessor or with no member serving yet.
+  // Deployment state is not replicated, so a running deployment that had
+  // lost every member, or was replacing one, cannot be told apart and is
+  // judged the same way.  A plan with no msTilHealthy sets no health
+  // deadline at its Neuron, so there is no launch deadline to inherit.
+  bool lateLaunchHealthRecoveryOwnsLaunches(void) const
   {
-    if (!thisBrain->canControlNeurons() || thisBrain->deploymentLifecycleRecoveryPending()) return;
+    if (next != nullptr || state != DeploymentState::none || plan.config.type == ApplicationType::task ||
+        plan.config.msTilHealthy == 0) return false;
+    if (previous != nullptr) return true;
+    for (const ContainerView *member : containers)
+      if (member != nullptr && member->deploymentID == plan.config.deploymentID() && member->state == ContainerState::healthy)
+        return false;
+    return true;
+  }
+
+  // Restore what a promoted master needs to judge every launch it awaits:
+  // the waiter for each recorded hold, each not-yet-healthy launch of an
+  // incomplete head deployment, and the timer.  Judges nothing.
+  void restoreLateLaunchHealthWaiters(void)
+  {
+    if (thisBrain == nullptr || !thisBrain->canControlNeurons() || thisBrain->deploymentLifecycleRecoveryPending() ||
+        !canJudgeLateLaunchHealth()) return;
     const uint64_t deploymentID = plan.config.deploymentID();
-    auto& graces = thisBrain->lateLaunchHealthGraces;
-    if (!canJudgeLateLaunchHealth())
-    {
-      if (clearLateLaunchHealthGraces()) thisBrain->noteLateLaunchHealthGraceChanged();
-      return;
-    }
-    for (const auto& grace : graces)
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    bool clamped = false;
+    for (auto& grace : thisBrain->lateLaunchHealthGraces)
     {
       if (grace.deploymentID != deploymentID) continue;
+      // The expiry was recorded on another master's clock.  One running
+      // behind it must not extend the hold past a full grace from now.
+      if (grace.dueAtMs > nowMs + healthGraceMs)
+      {
+        grace.dueAtMs = nowMs + healthGraceMs;
+        clamped = true;
+      }
       ContainerView *member = lateLaunchHealthMember(grace.containerUUID);
       if (member != nullptr && (member->state == ContainerState::scheduled || member->state == ContainerState::crashedRestarting) &&
           !waitingOnContainers.contains(member))
         waitingOnContainers.insert_or_assign(member, ContainerState::healthy);
     }
+    if (clamped) thisBrain->noteLateLaunchHealthGraceChanged();
+    if (lateLaunchHealthRecoveryOwnsLaunches())
+    {
+      for (ContainerView *member : containers)
+      {
+        if (member == nullptr || member->deploymentID != deploymentID ||
+            (member->state != ContainerState::scheduled && member->state != ContainerState::crashedRestarting) ||
+            lateLaunchHealthGrace(member->uuid) != nullptr || inPlaceUpdateOwnsMember(member)) continue;
+        if (!promotionAwaitedLaunches.contains(member->uuid))
+          promotionAwaitedLaunches.insert_or_assign(member->uuid, nowMs + int64_t(plan.config.msTilHealthy));
+        if (!waitingOnContainers.contains(member)) waitingOnContainers.insert_or_assign(member, ContainerState::healthy);
+      }
+    }
+    armLateLaunchHealthDeadline();
+  }
+
+  void recoverLateLaunchHealthGraces(void)
+  {
+    if (!thisBrain->canControlNeurons() || thisBrain->deploymentLifecycleRecoveryPending()) return;
+    if (!canJudgeLateLaunchHealth())
+    {
+      if (clearLateLaunchHealthGraces()) thisBrain->noteLateLaunchHealthGraceChanged();
+      return;
+    }
+    restoreLateLaunchHealthWaiters();
     // The same decision path handles a deadline that expired during takeover.
     lateLaunchHealthDeadlineExpired();
   }
@@ -14558,6 +14816,32 @@ public:
       ++it;
     }
     if (pruned) thisBrain->noteLateLaunchHealthGraceChanged();
+    // A launch awaited since this master's takeover that is still not
+    // healthy msTilHealthy later is held for the full grace, exactly as its
+    // Neuron's deadline report would have held it.
+    Vector<uint128_t> promotionOverdue = {};
+    for (auto it = promotionAwaitedLaunches.begin(); it != promotionAwaitedLaunches.end();)
+    {
+      ContainerView *member = lateLaunchHealthMember(it->first);
+      if (member == nullptr || lateLaunchHealthGrace(it->first) != nullptr ||
+          (member->state != ContainerState::scheduled && member->state != ContainerState::crashedRestarting))
+      {
+        it = promotionAwaitedLaunches.erase(it);
+        continue;
+      }
+      if (nowMs >= it->second) promotionOverdue.push_back(it->first);
+      ++it;
+    }
+    for (uint128_t uuid : promotionOverdue)
+    {
+      ContainerView *member = lateLaunchHealthMember(uuid);
+      if (member == nullptr || !promotionAwaitedLaunches.contains(uuid)) continue;
+      String report = {};
+      report.snprintf<"container did not report healthy within {itoa} ms of this Brain taking over deployment {itoa}"_ctv>(
+          uint64_t(plan.config.msTilHealthy), deploymentID);
+      containerFailed(member, nowMs, prodigyContainerHealthDeadlineSignal, report, false);
+      if (state == DeploymentState::failed) return;
+    }
     for (uint128_t uuid : overdue)
     {
       ContainerView *member = lateLaunchHealthMember(uuid);
@@ -15972,13 +16256,6 @@ public:
         waitingOnContainers.empty() && !waitingOnCompactions && !canaryStack;
   }
 
-#if defined(PRODIGY_QUALIFY_FINAL_LOGS) && PRODIGY_QUALIFY_FINAL_LOGS
-  bool finalLogsResizeSettled() const
-  {
-    return verticalResizeUnobservedMembers.empty() && !statefulDeferredScaleIntentPending();
-  }
-
-#endif
   bool unlaunchedPlannerReservationsQuiescent(void) const
   {
     return schedulingExecutionQuiescent() && toSchedule.empty() &&
@@ -16304,8 +16581,7 @@ public:
     if (!container) return false;
     container->shardGroup = binding.shardGroup;
     prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, binding.shardGroup, plan.config);
-    container->explicitStatefulTopology.servingMode = binding.sourceHolderGeneration
-        ? StatefulTopologyServingMode::singleHolderSeedBootstrap : StatefulTopologyServingMode::allMastersSeedBootstrap;
+    container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     container->explicitStatefulTopology.allMastersSeedBootstrap = binding;
     containersByShardGroup.insert(binding.shardGroup, container);
     prodigyDebitMachineScalarResources(machine, plan.config, 1);
@@ -16317,28 +16593,6 @@ public:
     // authenticated donor-cut authority may fill the replacement.
     toSchedule.push_back(planStatefulConstruction(machine, container, DataStrategy::genesis));
     schedule(nullptr);
-    return true;
-  }
-
-  bool discardSupersededTruthReseedReplacement(ContainerView *replacement)
-  {
-    if (!replacement || !thisBrain || !containers.contains(replacement) || !replacement->machine ||
-        (replacement->plannedWork && replacement->plannedWork == currentlyExecutingWork) ||
-        replacement->state == ContainerState::aboutToDestroy || replacement->state == ContainerState::destroying || replacement->state == ContainerState::destroyed ||
-        !thisBrain->singleHolderReseedFenced(replacement)) return false;
-    auto *machine = replacement->machine;
-    const auto uuid = replacement->uuid;
-    const bool planned = replacement->state == ContainerState::none || replacement->state == ContainerState::planned;
-    if (replacement->state == ContainerState::healthy) replacement->state = ContainerState::aboutToDestroy;
-    releaseContainerPlacementCounts(replacement);
-    destructContainer(replacement);
-    if (planned) {
-      containerDestroyed(replacement);
-      return true;
-    }
-    replacement->destructionWaiterDeploymentID = plan.config.deploymentID();
-    queueSend(machine, NeuronTopic::killContainer, uuid);
-    waitingOnContainers.insert_or_assign(replacement, ContainerState::destroyed);
     return true;
   }
 
@@ -17130,9 +17384,7 @@ public:
     auto& current = machineCapacityDemands[index];
     if (current == nextDemand) return false;
     current = std::move(nextDemand);
-    const uint64_t deploymentID = current.deploymentID;
     thisBrain->pushSpinApplicationProgressToMothership(this, current.message());
-    thisBrain->machineCapacityDemandChanged(deploymentID, lifetime, epoch);
     return true;
   }
 

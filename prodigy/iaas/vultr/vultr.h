@@ -2821,10 +2821,7 @@ public:
       }
 
       submission.requestIndex = requests.size();
-      requests.push_back(client.request(MultiCurlClient::Method::post,
-                                        url,
-                                        &submission.body,
-                                        VultrHttpTransport::createTimeout));
+      requests.push_back(client.createRequest(url, submission.body));
     }
 
     Vector<MultiCurlClient::Result> results = {};
@@ -3017,13 +3014,6 @@ public:
     call.settle();
   }
 
-  // Account-wide observations are unresolved until the caller independently
-  // matches durable authority. Tags and labels alone never establish ownership.
-  void getAccountAllocations(CoroutineStack *coro, std::vector<AccountAllocation>& unresolved, String& failure) override
-  {
-    listMachines(coro, {}, nullptr, &unresolved, failure);
-  }
-
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
     // Legacy synchronous refresh cannot run Vultr I/O. Only the asynchronous
@@ -3033,12 +3023,11 @@ public:
       failure.clear();
       return;
     }
-    listMachines(coro, metro, &machines, nullptr, failure);
+    listMachines(coro, metro, machines, failure);
   }
 
 private:
-  void listMachines(CoroutineStack *coro, String metro, bytell_hash_set<Machine *> *machines,
-                    std::vector<AccountAllocation> *unresolved, String& failure)
+  void listMachines(CoroutineStack *coro, String metro, bytell_hash_set<Machine *>& machines, String& failure)
   {
     failure.assign("vultr machine inventory incomplete"_ctv);
     if (!coro) co_return;
@@ -3059,7 +3048,6 @@ private:
     };
 
     std::vector<std::unique_ptr<Machine>> staged;
-    std::vector<AccountAllocation> allocations;
     bytell_hash_set<String> ids;
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
@@ -3115,8 +3103,6 @@ private:
           if (!optionalString("region", region) || !optionalString("plan", plan) ||
               !optionalString("label", label)) co_return;
           bool tagged = false;
-          std::string_view clusterTag;
-          String requestIdentity;
           if (row["tags"].error() != simdjson::NO_SUCH_FIELD)
           {
             if (!row["tags"].is_array()) co_return;
@@ -3125,33 +3111,7 @@ private:
               std::string_view value;
               if (tag.get(value)) co_return;
               if (value == "prodigy") tagged = true;
-              constexpr std::string_view requestPrefix = "prodigy-request-";
-              if (unresolved && value.starts_with(requestPrefix))
-              {
-                if (!requestIdentity.empty()) co_return;
-                requestIdentity.assign(value.substr(requestPrefix.size()));
-                if (!prodigyIsSHA256HexDigest(requestIdentity)) co_return;
-              }
-              if (unresolved && vultrIsProdigyClusterMembershipTag(value))
-              {
-                if (!clusterTag.empty()) co_return;
-                clusterTag = value;
-              }
             }
-          }
-          if (unresolved)
-          {
-            auto& allocation = allocations.emplace_back();
-            allocation.kind = kind;
-            allocation.cloudID.assign(id);
-            if (!region.empty()) allocation.region.assign(region);
-            if (!plan.empty()) allocation.plan.assign(plan);
-            if (!label.empty()) allocation.label.assign(label);
-            if (!clusterTag.empty()) allocation.clusterTag.assign(clusterTag);
-            allocation.prodigyTagged = tagged;
-            allocation.requestIdentity = std::move(requestIdentity);
-            // Neither the operation tag nor the request tag is a native launch token.
-            continue;
           }
           if (!tagged) continue;
           if (region.empty() || plan.empty()) co_return;
@@ -3182,15 +3142,8 @@ private:
         if (next.empty()) break;
       }
     }
-    if (unresolved)
-    {
-      *unresolved = std::move(allocations);
-    }
-    else
-    {
-      for (auto& machine : staged)
-        machines->insert(machine.release());
-    }
+    for (auto& machine : staged)
+      machines.insert(machine.release());
     failure.clear();
   }
 

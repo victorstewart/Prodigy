@@ -4,6 +4,7 @@
 #include <switchboard/kernel/egress.routing.h>
 #include <switchboard/kernel/container.egress.policy.h>
 #include <switchboard/kernel/overlay.egress.device.h>
+#include <switchboard/kernel/packet.too.big.h>
 #include <switchboard/kernel/portal.routing.h>
 
 __attribute__((__always_inline__)) static inline bool switchboardPrivateDirectLinkLocalRouteMatches(
@@ -72,6 +73,23 @@ __attribute__((__always_inline__)) static inline int containerEncapRemoteWormhol
   {
     return NETKIT_DROP;
   }
+  // The container's default route carries the wormhole request budget, so its
+  // stack sizes these packets to fit (Neuron's container default-route MTU).
+  // Only a sender that overrides path MTU, such as a PMTU probe, exceeds it;
+  // the envelope would no longer fit the underlay, so refuse and count it.
+  // The container ingress policy admits no ICMP to the container address, so
+  // the route MTU, not Packet Too Big, is what leaves room here.
+  const __u32 interContainerMTU = containerInterContainerMTU();
+  __u32 largestInnerPacket = 0;
+  if (switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false)
+  {
+    return NETKIT_DROP;
+  }
+  if (interContainerMTU != 0 && largestInnerPacket > switchboardPacketBudgetContainerWormholeRequestMTU(interContainerMTU))
+  {
+    switchboardCountMTU(SWITCHBOARD_MTU_REFUSED);
+    return NETKIT_DROP;
+  }
   __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
   if (switchboardEncapWormholeSKB(skb, innerBytes, isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP, route, containerID) == false)
   {
@@ -117,6 +135,7 @@ int ct_egress(struct __sk_buff *skb)
   __u32 l3Length = ((__u32)skb->len > l3Offset) ? ((__u32)skb->len - l3Offset) : 0u;
   if (interContainerMTU != 0 && l3Length > interContainerMTU)
   {
+    switchboardCountMTU(SWITCHBOARD_MTU_REFUSED);
     return NETKIT_DROP;
   }
 
@@ -206,6 +225,7 @@ int ct_egress(struct __sk_buff *skb)
     }
     if (privateOverlayReply == false)
     {
+      switchboardCountMTU(SWITCHBOARD_MTU_REFUSED);
       return NETKIT_DROP;
     }
   }
@@ -482,7 +502,7 @@ forward_to_host: ;
 
   eth->h_proto = protocol;
 
-  int outbound_action = switchboardRouteOutboundEthFrame(skb, eth, data_end);
+  int outbound_action = switchboardRouteOutboundEthFrame(skb, eth, data_end, SWITCHBOARD_TOO_BIG_UNCHECKED);
   if (outbound_action == TC_ACT_REDIRECT) return NETKIT_REDIRECT;
   if (outbound_action != TC_ACT_OK) return NETKIT_DROP;
 
