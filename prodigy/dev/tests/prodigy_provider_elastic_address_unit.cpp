@@ -687,6 +687,52 @@ static void testUnprovenElasticProvidersFailClosed(TestSuite& suite)
                "azure_transactional_elastic_addresses_fail_closed");
 }
 
+static void testAwsInventoryCompleteness(TestSuite& suite)
+{
+  const String empty = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv;
+  const String row = "<item><metadata><instanceId>i-other</instanceId><instanceType>other</instanceType>"
+                     "<availabilityZone>elsewhere</availabilityZone></metadata><instanceId>i-a</instanceId><instanceType>type-a</instanceType>"
+                     "<instanceState><name>running</name></instanceState>"
+                     "<placement><availabilityZone>test-a</availabilityZone></placement></item>"_ctv;
+  auto page = [&](const String& tail, const String& continuation)
+  {
+    String xml;
+    xml.append("<DescribeInstancesResponse><reservationSet><item><instancesSet>"_ctv);
+    xml.append(row);
+    xml.append(tail);
+    xml.append("</instancesSet></item></reservationSet>"_ctv);
+    xml.append(continuation);
+    xml.append("</DescribeInstancesResponse>"_ctv);
+    return xml;
+  };
+  auto check = [&](const String& first, const String& second, bool success, uint32_t count, const char *label)
+  {
+    FakeAwsElasticIaaS aws = {};
+    aws.suite = &suite;
+    aws.expected.push_back({"Action=DescribeInstances"_ctv, 200, true, first});
+    if (!second.empty()) aws.expected.push_back({"NextToken=more"_ctv, 200, true, second});
+    CoroutineStack coro = {};
+    bytell_hash_set<Machine *> machines;
+    String failure;
+    aws.getMachines(&coro, {}, machines, failure);
+    while (coro.hasSuspendedCoroutines()) coro.co_consume();
+    suite.expect(failure.empty() == success && machines.size() == count &&
+                     aws.nextExpected == aws.expected.size(), label);
+    for (Machine *machine : machines)
+    {
+      suite.expect(machine->cloudID == "i-a"_ctv && machine->type == "type-a"_ctv && machine->zone == "test-a"_ctv,
+                   "aws_inventory_uses_direct_identity");
+      delete machine;
+    }
+  };
+  const String more = page({}, "<nextToken>more</nextToken>"_ctv);
+  check(empty, {}, true, 0, "aws_inventory_empty");
+  check(more, empty, true, 1, "aws_inventory_complete");
+  check(page({}, "<nextToken>more"_ctv), {}, false, 0, "aws_inventory_truncated_token");
+  check(more, page("<item>"_ctv, {}), false, 0, "aws_inventory_partial_later_page");
+  check(more, page({}, {}), false, 0, "aws_inventory_duplicate_across_pages");
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -694,6 +740,7 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-failed-purchase") == 0)
   {
     testAwsFailedLaunchDoesNotResubmit(suite);
+    testAwsInventoryCompleteness(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -702,6 +749,7 @@ int main(void)
   testAwsParseMetadataCredentialMaterial(suite);
   testAwsPreflightRequiresInstanceProfile(suite);
   testAwsFailedLaunchDoesNotResubmit(suite);
+  testAwsInventoryCompleteness(suite);
   testAwsPreflightChecksProfileAndDryRuns(suite);
   testAwsPreflightListsDryRunFailures(suite);
   testGcpPreflightRequiresServiceAccount(suite);

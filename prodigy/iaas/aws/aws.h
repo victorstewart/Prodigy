@@ -342,74 +342,168 @@ static inline bool awsExtractXMLValue(const String& text, const char *tag, Strin
   return true;
 }
 
-static inline void awsCollectSetItemBlocks(const String& xml, const char *setTag, Vector<String>& blocks)
+struct AwsInventoryIdentity
+{
+  String instanceID, instanceType, availabilityZone;
+};
+
+struct AwsInstanceInventory
+{
+  bytell_hash_set<String> ids;
+  Vector<AwsInventoryIdentity> identities;
+  String nextToken;
+};
+
+// Only getMachines needs a complete DescribeInstances inventory. Other queries
+// also consume response fragments, including partial launch evidence.
+static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag, Vector<String>& blocks,
+                                           AwsInstanceInventory *inventory = nullptr)
 {
   blocks.clear();
-
-  String openSet = {};
-  openSet.snprintf<"<{}>"_ctv>(String(setTag));
-  String closeSet = {};
-  closeSet.snprintf<"</{}>"_ctv>(String(setTag));
-
-  uint64_t search = 0;
-  while (true)
+  using View = std::string_view;
+  const View text(reinterpret_cast<const char *>(xml.data()), xml.size());
+  constexpr View space = " \t\r\n";
+  View path[32];
+  size_t depth = 0, setDepth = 0, start = 0, cursor = 0;
+  bool root = false, reservations = false, instances = false, state = false;
+  AwsInventoryIdentity member;
+  String closeSet;
+  if (!inventory) closeSet.snprintf<"</{}>"_ctv>(String(setTag));
+  if (inventory)
   {
-    uint64_t setStart = awsFindToken(xml, openSet.c_str(), search);
-    if (setStart == uint64_t(-1))
+    inventory->nextToken.clear();
+    if (text.starts_with("<?xml "))
     {
-      break;
+      cursor = text.find("?>");
+      if (cursor == View::npos || text.find('<', 1) < cursor) return false;
+      cursor += 2;
     }
-
-    uint64_t setEnd = awsFindToken(xml, closeSet.c_str(), setStart);
-    if (setEnd == uint64_t(-1))
-    {
-      break;
-    }
-
-    uint64_t cursor = setStart + openSet.size();
-    uint32_t depth = 0;
-    uint64_t itemContentStart = 0;
-
-    while (cursor < setEnd)
-    {
-      uint64_t nextOpen = awsFindToken(xml, "<item>", cursor, setEnd);
-      uint64_t nextClose = awsFindToken(xml, "</item>", cursor, setEnd);
-      if (nextOpen == uint64_t(-1) && nextClose == uint64_t(-1))
-      {
-        break;
-      }
-
-      if (nextOpen != uint64_t(-1) && (nextClose == uint64_t(-1) || nextOpen < nextClose))
-      {
-        depth += 1;
-        if (depth == 1)
-        {
-          itemContentStart = nextOpen + strlen("<item>");
-        }
-
-        cursor = nextOpen + strlen("<item>");
-        continue;
-      }
-
-      if (nextClose != uint64_t(-1))
-      {
-        if (depth == 1 && nextClose >= itemContentStart)
-        {
-          blocks.push_back(xml.substr(itemContentStart, nextClose - itemContentStart, Copy::yes));
-        }
-
-        if (depth > 0)
-        {
-          depth -= 1;
-        }
-
-        cursor = nextClose + strlen("</item>");
-        continue;
-      }
-    }
-
-    search = setEnd + closeSet.size();
   }
+
+  while (cursor < text.size())
+  {
+    const size_t open = text.find('<', cursor);
+    if (inventory && (depth < 4 || (setDepth && depth <= 5)) &&
+        !(depth == 2 && path[1] == "requestId") && text.find_first_not_of(space, cursor) < open) return false;
+    if (open == View::npos) break;
+    const size_t end = text.find('>', open);
+    if (end == View::npos || end == open + 1) return !inventory;
+    cursor = end + 1;
+    View tag = text.substr(open + 1, end - open - 1);
+    const bool closing = tag.front() == '/';
+    if (closing) tag.remove_prefix(1);
+    if (!inventory)
+    {
+      // Fragment consumers collect only items inside a closed set.
+      if (!setDepth)
+      {
+        if (closing || tag != setTag) continue;
+        if (awsFindToken(xml, closeSet.c_str(), cursor) == uint64_t(-1)) break;
+      }
+      else if (closing && tag == setTag)
+      {
+        depth = setDepth = 0;
+        continue;
+      }
+      else if (tag != "item" || (closing && depth == setDepth)) continue;
+    }
+
+    if (closing)
+    {
+      if (!depth || (inventory && path[depth - 1] != tag)) return !inventory;
+      if (inventory && depth == 3 && !instances) return false;
+      if (setDepth && depth == setDepth + 1 && tag == "item")
+      {
+        if (inventory)
+        {
+          if (!state || member.instanceID.empty() || member.instanceType.empty() || member.availabilityZone.empty() ||
+              !inventory->ids.insert(member.instanceID).second) return false;
+          inventory->identities.push_back(std::move(member));
+        }
+        blocks.push_back(xml.substr(start, open - start, Copy::yes));
+      }
+      if (tag == setTag) setDepth = 0;
+      --depth;
+      continue;
+    }
+
+    const bool empty = tag.back() == '/';
+    if (empty)
+    {
+      tag.remove_suffix(1);
+      tag = tag.substr(0, tag.find_last_not_of(space) + 1);
+    }
+    if (inventory)
+    {
+      if (!depth && tag.starts_with("DescribeInstancesResponse xmlns=\"") && tag.ends_with("\"") &&
+          tag.find_first_of("<\"", sizeof("DescribeInstancesResponse xmlns=\"") - 1) == tag.size() - 1)
+        tag = "DescribeInstancesResponse";
+      if (depth == 32 || tag.empty() ||
+          tag.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.:") != View::npos) return false;
+      if (!depth)
+      {
+        if (root || tag != "DescribeInstancesResponse" || empty) return false;
+        root = true;
+      }
+      else if (depth == 1)
+      {
+        if (tag == "reservationSet" && !reservations) reservations = true;
+        else if (tag != "requestId" && tag != "nextToken") return false;
+      }
+      else if (depth == 2)
+      {
+        if (path[1] != "reservationSet" || tag != "item" || empty) return false;
+        instances = false;
+      }
+      else if (tag == setTag)
+      {
+        if (depth != 3 || instances) return false;
+        instances = true;
+      }
+      else if ((depth == 4 && setDepth && (tag != "item" || empty)) ||
+               tag == "nextToken" || tag == "reservationSet" || tag == "DescribeInstancesResponse") return false;
+
+      // Match the direct instance fields, never names inside unrelated metadata.
+      String *field = nullptr;
+      if (depth == 1 && tag == "nextToken") field = &inventory->nextToken;
+      if (setDepth && depth == 5 && tag == "instanceId") field = &member.instanceID;
+      if (setDepth && depth == 5 && tag == "instanceType") field = &member.instanceType;
+      if (setDepth && depth == 6 && path[5] == "placement" && tag == "availabilityZone") field = &member.availabilityZone;
+      const bool stateName = setDepth && depth == 6 && path[5] == "instanceState" && tag == "name";
+      if (field || stateName)
+      {
+        const size_t close = text.find('<', cursor);
+        if (empty || close == View::npos || close == cursor || text.substr(close, 2) != "</") return false;
+        const View value = text.substr(cursor, close - cursor);
+        if (value.find_first_of("& \t\r\n") != View::npos) return false;
+        if (field)
+        {
+          if (!field->empty()) return false;
+          *field = xml.substr(cursor, close - cursor, Copy::yes);
+        }
+        else
+        {
+          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped")) return false;
+          state = true;
+        }
+        cursor = close;
+      }
+      path[depth] = tag;
+    }
+    if (empty) continue;
+    if (tag == setTag) setDepth = depth + 1;
+    if (setDepth && depth == setDepth && tag == "item")
+    {
+      start = cursor;
+      if (inventory)
+      {
+        member = {};
+        state = false;
+      }
+    }
+    ++depth;
+  }
+  return !inventory || (root && reservations && !depth);
 }
 
 static inline void awsCollectInstanceBlocks(const String& xml, Vector<String>& blocks)
@@ -1336,13 +1430,14 @@ private:
     co_return true;
   }
 
-  Machine *buildMachineFromInstanceBlock(const String& block)
+  Machine *buildMachineFromInstanceBlock(const String& block, const AwsInventoryIdentity *inventory = nullptr)
   {
     Machine *machine = new Machine();
 
-    String instanceID;
-    if (awsExtractXMLValue(block, "instanceId", instanceID))
+    String parsedInstanceID;
+    if (inventory || awsExtractXMLValue(block, "instanceId", parsedInstanceID))
     {
+      const String& instanceID = inventory ? inventory->instanceID : parsedInstanceID;
       machine->cloudID = instanceID;
       for (uint64_t index = 0; index < instanceID.size(); ++index)
       {
@@ -1362,16 +1457,18 @@ private:
       machine->currentImageURI = imageID;
     }
 
-    String instanceType;
-    if (awsExtractXMLValue(block, "instanceType", instanceType))
+    String parsedInstanceType;
+    if (inventory || awsExtractXMLValue(block, "instanceType", parsedInstanceType))
     {
+      const String& instanceType = inventory ? inventory->instanceType : parsedInstanceType;
       machine->type = instanceType;
       machine->slug = instanceType;
     }
 
-    String availabilityZone;
-    if (awsExtractXMLValue(block, "availabilityZone", availabilityZone))
+    String parsedAvailabilityZone;
+    if (inventory || awsExtractXMLValue(block, "availabilityZone", parsedAvailabilityZone))
     {
+      const String& availabilityZone = inventory ? inventory->availabilityZone : parsedAvailabilityZone;
       machine->region = region;
       machine->zone = availabilityZone;
       machine->rackUUID = awsRackUUIDFromAvailabilityZone(availabilityZone);
@@ -1445,7 +1542,8 @@ private:
                                      const char *setTag,
                                      const char *fallbackSetTag,
                                      Vector<String>& blocks,
-                                     String& failure)
+                                     String& failure,
+                                     AwsInstanceInventory *inventory = nullptr)
   {
     blocks.clear();
     String nextToken;
@@ -1471,7 +1569,11 @@ private:
       }
 
       Vector<String> pageBlocks;
-      awsCollectSetItemBlocks(response, setTag, pageBlocks);
+      if (!awsCollectSetItemBlocks(response, setTag, pageBlocks, inventory))
+      {
+        failure.assign("aws incomplete or ambiguous DescribeInstances inventory"_ctv);
+        co_return false;
+      }
       if (pageBlocks.empty() && fallbackSetTag)
       {
         awsCollectSetItemBlocks(response, fallbackSetTag, pageBlocks);
@@ -1482,7 +1584,8 @@ private:
       }
 
       nextToken.clear();
-      (void)awsExtractXMLValue(response, "nextToken", nextToken);
+      if (inventory) nextToken = std::move(inventory->nextToken);
+      else (void)awsExtractXMLValue(response, "nextToken", nextToken);
       if (nextToken.empty())
       {
         co_return true;
@@ -1493,7 +1596,8 @@ private:
     co_return false;
   }
 
-  ProdigyHostTask<bool> describeInstances(CoroutineStack *coro, const String& filterBody, Vector<String>& instanceBlocks, String& failure)
+  ProdigyHostTask<bool> describeInstances(CoroutineStack *coro, const String& filterBody, Vector<String>& instanceBlocks, String& failure,
+                                           AwsInstanceInventory *inventory = nullptr)
   {
     instanceBlocks.clear();
     String body = {};
@@ -1504,8 +1608,17 @@ private:
       body.append(filterBody);
     }
 
-    co_return co_await requestPages(
-        coro, body, "instancesSet", nullptr, instanceBlocks, failure);
+    if (!co_await requestPages(coro, body, "instancesSet", nullptr, instanceBlocks, failure, inventory))
+    {
+      if (inventory)
+      {
+        instanceBlocks.clear();
+        inventory->identities.clear();
+        if (failure.empty()) failure.assign("aws inventory request failed"_ctv);
+      }
+      co_return false;
+    }
+    co_return true;
   }
 
   ProdigyHostTask<bool> describeVpcs(CoroutineStack *coro, Vector<String>& vpcBlocks, String& failure)
@@ -3221,15 +3334,12 @@ public:
     awsAppendQueryParam(filters, "Filter.2.Value.4"_ctv, "stopped"_ctv, first);
 
     Vector<String> instanceBlocks;
-    co_await describeInstances(coro, filters, instanceBlocks, failure);
-    if (failure.size() > 0)
-    {
-      co_return;
-    }
+    AwsInstanceInventory inventory;
+    if (!co_await describeInstances(coro, filters, instanceBlocks, failure, &inventory) || !failure.empty()) co_return;
 
-    for (const String& block : instanceBlocks)
+    for (size_t index = 0; index < instanceBlocks.size(); ++index)
     {
-      machines.insert(buildMachineFromInstanceBlock(block));
+      machines.insert(buildMachineFromInstanceBlock(instanceBlocks[index], &inventory.identities[index]));
     }
   }
 
