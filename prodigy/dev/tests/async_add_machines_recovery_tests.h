@@ -163,6 +163,7 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
                  "async_addmachines_recovery_topology_failure_retains_replay_journal");
   }
 
+  for (bool recovered : {false, true})
   {
     ScopedRing ring;
     AsyncAddMachinesRecoveryBrain brain;
@@ -173,16 +174,23 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     brain.nBrains = 1;
     brain.brainConfig.clusterUUID = 0xadd50;
 
-    MachineConfig config = {};
-    config.slug.assign("suspended-provider-vm"_ctv);
-    config.kind = MachineConfig::MachineKind::vm;
-    config.providerMachineType.assign("test-vm"_ctv);
-    brain.brainConfig.configBySlug.insert_or_assign(config.slug, config);
+    iaas.inventoryBinding = {17, true};
+    brain.providerConfiguredForElection = true;
+    auto& state = brain.masterAuthorityRuntimeState;
+    auto& schema = state.machineSchemas.emplace_back();
+    schema.schema.assign("suspended-provider-vm"_ctv);
+    schema.kind = MachineConfig::MachineKind::vm;
+    schema.providerMachineType.assign("test-vm"_ctv);
+    schema.lifetime = MachineLifetime::ondemand;
+    schema.region.assign("us-east-1"_ctv);
+    schema.cpu.architecture = MachineCpuArchitecture::x86_64;
+    schema.budget = 1;
+    brain.upsertManagedMachineSchemaConfig(schema);
 
-    ProdigyPendingAddMachinesOperation operation = makeAsyncRecoveryOperation(5);
+    ProdigyPendingAddMachinesOperation operation = makeAsyncRecoveryOperation(recovered ? 6 : 5);
+    state.nextPendingAddMachinesOperationID = operation.operationID + 1;
     operation.request.clusterUUID = brain.brainConfig.clusterUUID;
     operation.machinesToBootstrap.clear();
-    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
 
     ProdigyPendingAddMachinesProvisioningIntent intent = {};
     intent.operationID = operation.operationID;
@@ -190,12 +198,13 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     instruction.kind = MachineConfig::MachineKind::vm;
     instruction.lifetime = MachineLifetime::ondemand;
     instruction.backing = ClusterMachineBacking::cloud;
-    instruction.cloud.schema = config.slug;
-    instruction.cloud.providerMachineType = config.providerMachineType;
+    instruction.cloud.schema = schema.schema;
+    instruction.cloud.providerMachineType = schema.providerMachineType;
+    instruction.region = schema.region;
     instruction.count = 1;
-    instruction.isBrain = true;
+    instruction.isBrain = !recovered;
     intent.instructions.push_back(instruction);
-    brain.masterAuthorityRuntimeState.pendingAddMachinesProvisioningIntents.push_back(intent);
+    state.pendingAddMachinesProvisioningIntents.push_back(intent);
 
     TestNeuron self = {};
     self.uuid = 0xadd51;
@@ -204,7 +213,50 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     auto& seed = brain.authoritativeTopology.machines.emplace_back();
     seed.uuid = self.uuid;
     seed.isBrain = true;
+    seed.source = ClusterMachineSource::adopted;
+    brain.authoritativeTopology.version = 1;
+    if (recovered) operation.plannedTopology = brain.authoritativeTopology;
+    state.pendingAddMachinesOperations.push_back(operation);
     brain.commitMasterAuthorityStateChangeAsync({});
+    if (recovered)
+    {
+      // Restart retains only the durable operation and instruction. Even an
+      // apparently matching allocation cannot establish ownership or absence.
+      auto& row = iaas.accountRows.emplace_back();
+      row.kind = instruction.kind;
+      row.cloudID.assign("unattributed-vm"_ctv);
+      row.region = instruction.region;
+      row.plan = instruction.cloud.providerMachineType;
+      row.prodigyTagged = true;
+      row.clusterTag.assignItoh(brain.brainConfig.clusterUUID);
+      iaas.suspendAccountRead = true;
+      brain.resumePendingAddMachinesOperations();
+      suite.expect(iaas.accountReads == 1 && iaas.suspendedAccountStack && !iaas.spinCalls &&
+                       brain.activeAddMachinesOperations.contains(6) && brain.bootstrappedMachines.empty(),
+                   "async_addmachines_restart_waits_for_inventory_without_dispatch");
+      iaas.finishAccountRead();
+      brain.resumePendingAddMachinesOperations();
+      thisNeuron = savedNeuron;
+      const auto wake = brain.pendingProvisioningAcknowledgements.find(6);
+      const auto *held = brain.findPendingAddMachinesOperation(6);
+      const auto *remaining = brain.findPendingAddMachinesProvisioningIntent(6);
+      uint64_t used = 0, reservedBrains = 0;
+      suite.expect(wake != brain.pendingProvisioningAcknowledgements.end() &&
+                       wake->second.hold == Brain::PurchaseObservation::unowned &&
+                       wake->second.observedGeneration == iaas.inventoryBinding.generation &&
+                       !wake->second.admissionEpoch && iaas.accountReads == 1 && !iaas.suspendedAccountStack &&
+                       !iaas.spinCalls && !iaas.destroyCalls && !brain.activeAddMachinesOperations.contains(6) &&
+                       brain.bootstrappedMachines.empty() && brain.authoritativeTopology.machines.size() == 1,
+                   "async_addmachines_restart_unowned_allocation_holds_without_replay");
+      suite.expect(held && *held == operation && remaining && *remaining == intent &&
+                       brain.managedMachineSchemaUsage(brain.authoritativeTopology, state.machineSchemas.front(),
+                                                       used, reservedBrains) && used == 1 && !reservedBrains,
+                   "async_addmachines_restart_preserves_exact_instruction_and_debit");
+      continue;
+    }
+    // Supply the same volatile first-dispatch wake as requestManagedSupply.
+    // Keep this callback fixture separate from the recovered journal case.
+    brain.pendingProvisioningAcknowledgements[5] = {state.generation, brain.masterAuthorityEpoch, brain.purchaseBinding()};
     iaas.suspendSpinWithFailure = true;
     bool completed = false;
     bool success = true;
@@ -212,7 +264,9 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
       completed = true;
       success = durable;
     });
-    suite.expect(!completed && iaas.suspendedSpinStack != nullptr &&
+    suite.expect(!completed && iaas.suspendedSpinStack != nullptr && iaas.spinCalls == 1 &&
+                     iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs.front() == 5 &&
+                     !iaas.accountReads &&
                      brain.activeAddMachinesOperations.contains(5),
                  "async_addmachines_recovery_waits_for_suspended_provider_failure");
 

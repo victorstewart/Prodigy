@@ -13,6 +13,9 @@
 #include <macros/time.h>
 #include <map>
 #include <memory>
+#include <set>
+#include <string>
+#include <type_traits>
 #include <tuple>
 #include <net/if.h>
 #include <openssl/x509v3.h>
@@ -8550,17 +8553,41 @@ public:
       co_return;
     }
 
+    uint64_t observeGeneration = 0;
+    BrainIaaS::MachineInventoryBinding dispatchBinding;
     if (findPendingAddMachinesProvisioningIntent(operationID))
     {
       const auto waiting = pendingProvisioningAcknowledgements.find(operationID);
       const uint64_t requiredGeneration = waiting == pendingProvisioningAcknowledgements.end()
-          ? masterAuthorityRuntimeState.generation : waiting->second;
-      if (!provisioningReservationReady(operationID, requiredGeneration))
+          ? masterAuthorityRuntimeState.generation : waiting->second.generation;
+      if (!masterAuthorityEpoch || !provisioningReservationReady(operationID, requiredGeneration))
       {
         if (completion) completion(false);
         co_return;
       }
-      pendingProvisioningAcknowledgements.erase(operationID);
+      dispatchBinding = purchaseBinding();
+      if (!dispatchBinding.cloud || !dispatchBinding.generation)
+      {
+        if (completion) completion(false);
+        co_return;
+      }
+      auto& wake = pendingProvisioningAcknowledgements[operationID];
+      if (wake.admissionEpoch != masterAuthorityEpoch || wake.admitted != dispatchBinding)
+      {
+        // Retain only a read wake. A replaced provider cannot inherit the
+        // previous connection's permission to make even a first dispatch.
+        wake.admissionEpoch = 0;
+        wake.generation = requiredGeneration;
+        if (wake.observedGeneration == dispatchBinding.generation)
+        {
+          if (completion) completion(false);
+          co_return;
+        }
+        wake.observedGeneration = dispatchBinding.generation;
+        wake.hold = PurchaseObservation::reading;
+        observeGeneration = requiredGeneration;
+      }
+      else pendingProvisioningAcknowledgements.erase(operationID);
     }
 
     const uint64_t epoch = masterAuthorityEpoch;
@@ -8571,6 +8598,24 @@ public:
           delete id;
         });
     activeAddMachinesOperations.insert(operationID);
+    if (observeGeneration)
+    {
+      const auto evidence = co_await observeRecoveredPurchase(operationID, observeGeneration);
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      // An inventory cannot establish that a previous request was never sent.
+      // Keep only its hold reason on this wake, never the account rows.
+      auto current = pendingProvisioningAcknowledgements.find(operationID);
+      if (current != pendingProvisioningAcknowledgements.end() &&
+          current->second.observedGeneration == dispatchBinding.generation)
+      {
+        current->second.hold = evidence;
+        PRODIGY_DEBUG_LOG("prodigy purchase inventory held operation=%llu reason=%u\n",
+                          (unsigned long long)operationID, unsigned(evidence));
+      }
+      // Retain the active lease through any synchronous completion callback.
+      if (completion) completion(false);
+      co_return;
+    }
     auto finish = [this, lifetime, operationID, completion = std::move(completion)](bool success) mutable {
       if (lifetime.expired()) return;
       activeAddMachinesOperations.erase(operationID);
@@ -8653,6 +8698,11 @@ public:
         co_return;
       }
 
+      if (dispatchBinding != purchaseBinding())
+      {
+        finish(false);
+        co_return;
+      }
       auto dispatchedIntent = *recordedIntent;
       auto staged = *persistedOperation;
       const MachineConfig config = configIt->second;
@@ -8690,7 +8740,7 @@ public:
       }
       const auto current = brainConfig.configBySlug.find(instruction.cloud.schema);
       if (providerFailure.empty() &&
-          (!call.settled() || createdSnapshots.size() != instruction.count ||
+          (dispatchBinding != purchaseBinding() || !call.settled() || createdSnapshots.size() != instruction.count ||
            current == brainConfig.configBySlug.end() || !samePendingProvisioningConfig(config, current->second) ||
            !(reserves == brainConfig.machineReservedResources)))
         providerFailure.assign("unconfirmed or stale addMachines provisioning result"_ctv);
@@ -8945,7 +8995,150 @@ public:
   // Volatile wakeups only. Promotion rebuilds these from the original
   // journal. No provider call until the same generation is recoverable by
   // the existing Brain peers, including after a change of master.
-  bytell_hash_map<uint64_t, uint64_t> pendingProvisioningAcknowledgements;
+  enum class PurchaseObservation {
+    waiting, reading, unavailable, stale, duplicate, missing, unowned, conflict, noAttribution
+  };
+
+  // Only requestManagedSupply creates a first-dispatch wakeup.
+  struct ProvisioningWakeup {
+    uint64_t generation;
+    uint64_t admissionEpoch;
+    BrainIaaS::MachineInventoryBinding admitted;
+    uint64_t observedGeneration = 0;
+    PurchaseObservation hold = PurchaseObservation::waiting;
+    ProvisioningWakeup(uint64_t g = 0, uint64_t e = 0, BrainIaaS::MachineInventoryBinding binding = {})
+        : generation(g), admissionEpoch(e), admitted(binding) {}
+  };
+  bytell_hash_map<uint64_t, ProvisioningWakeup> pendingProvisioningAcknowledgements;
+
+  // Local restoration and already-confirmed boots do not wait for a cloud list.
+  bool providerConfiguredForElection = false;
+
+  BrainIaaS::MachineInventoryBinding purchaseBinding()
+  {
+    if (!providerConfiguredForElection || !iaas || !thisNeuron || !brainConfig.clusterUUID ||
+        brainInventoryCoroutine.hasSuspendedCoroutines()) return {};
+    return iaas->machineInventoryBinding();
+  }
+
+  static std::string purchaseKey(const String& value)
+  {
+    return value.empty() ? std::string{} : std::string(reinterpret_cast<const char *>(value.data()), value.size());
+  }
+
+  struct PurchaseCharges {
+    struct Row {
+      uint128_t uuid;
+      MachineConfig::MachineKind kind;
+      std::string schema, region, plan;
+      bool brain;
+      bool operator==(const Row&) const = default;
+    };
+    std::map<std::string, Row> known;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> debits;
+    bool liveOnly = false;
+    bool operator==(const PurchaseCharges&) const = default;
+  };
+
+  bool projectPurchaseCharges(PurchaseCharges& out) const
+  {
+    ClusterTopology topology;
+    if (!loadAuthoritativeClusterTopology(topology)) return false;
+    const auto& state = masterAuthorityRuntimeState;
+    std::set<uint128_t> uuids;
+    for (const auto& schema : state.machineSchemas)
+    {
+      uint64_t used = 0, reserved = 0;
+      auto collect = [&](const ClusterMachine *m) {
+        if (!m) { out.liveOnly = true; return true; }
+        if (!m->uuid || !uuids.insert(m->uuid).second) return false;
+        return out.known.emplace(purchaseKey(m->cloud.cloudID), PurchaseCharges::Row{
+            m->uuid, m->kind, purchaseKey(schema.schema), purchaseKey(schema.region),
+            purchaseKey(schema.providerMachineType), m->isBrain}).second;
+      };
+      if (schema.schema.empty() || !managedMachineSchemaUsage(topology, schema, used, reserved, collect) ||
+          !out.debits.emplace(purchaseKey(schema.schema), std::make_pair(used, schema.budget)).second) return false;
+    }
+    // A removed schema or unresolvable held instruction cannot disappear from the projection.
+    for (const auto& intent : state.pendingAddMachinesProvisioningIntents)
+      for (const auto& item : intent.instructions)
+        if (!item.count || !out.debits.contains(purchaseKey(item.cloud.schema))) return false;
+    for (const auto& legacy : state.pendingAutonomousProvisioningOperations)
+      if (!legacy.count || !out.debits.contains(purchaseKey(legacy.machineSchema))) return false;
+    auto accounted = [&](const ClusterMachine& m) {
+      return m.source != ClusterMachineSource::created || m.backing != ClusterMachineBacking::cloud ||
+             out.debits.contains(purchaseKey(m.cloud.schema));
+    };
+    for (const auto& m : topology.machines) if (!accounted(m)) return false;
+    for (const auto& pending : state.pendingAddMachinesOperations)
+      for (const auto& m : pending.plannedTopology.machines) if (!accounted(m)) return false;
+    for (const auto& [id, retired] : retiredMachineIdentities)
+      if (!retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
+          !accounted(retired.machine)) return false;
+    return true;
+  }
+
+  // Called only after durable ownership and peer checks. The entire batch is
+  // observed together. Neither absence nor a matching count authorizes a send.
+  ProdigyHostTask<PurchaseObservation> observeRecoveredPurchase(
+      uint64_t id, uint64_t requiredGeneration)
+  {
+    using Result = PurchaseObservation;
+    if (!id || !iaas || !thisNeuron || !brainConfig.clusterUUID || !masterAuthorityEpoch ||
+        !activeAddMachinesOperations.contains(id) || !provisioningReservationReady(id, requiredGeneration))
+      co_return Result::unavailable;
+    const auto binding = purchaseBinding();
+    if (!binding.generation || !binding.cloud) co_return Result::unavailable;
+    const auto epoch = masterAuthorityEpoch;
+    const auto generation = masterAuthorityRuntimeState.generation;
+    const auto cluster = brainConfig.clusterUUID;
+    String metro;
+    metro.assign(thisNeuron->metro);
+    const auto operation = *findPendingAddMachinesOperation(id);
+    const auto intent = *findPendingAddMachinesProvisioningIntent(id);
+    PurchaseCharges before;
+    if (!projectPurchaseCharges(before)) co_return Result::conflict;
+
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    auto *provider = iaas;
+    std::vector<BrainIaaS::AccountAllocation> observed;
+    String failure;
+    failure.assign("account allocation inventory incomplete"_ctv);
+    auto *coro = new BrainProviderCoroutineStack();
+    const uint32_t suspendIndex = coro->nextSuspendIndex();
+    provider->getAccountAllocations(coro, observed, failure);
+    if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
+    coro->retire();
+    if (lifetime.expired() || epoch != masterAuthorityEpoch || provider != iaas ||
+        binding != purchaseBinding() || cluster != brainConfig.clusterUUID ||
+        !thisNeuron || !metro.equals(thisNeuron->metro) || generation != masterAuthorityRuntimeState.generation ||
+        !activeAddMachinesOperations.contains(id) || !provisioningReservationReady(id, requiredGeneration) ||
+        *findPendingAddMachinesOperation(id) != operation || *findPendingAddMachinesProvisioningIntent(id) != intent)
+      co_return Result::stale;
+    if (!failure.empty())
+    {
+      basics_log("machine purchase inventory failed operation=%llu\n", (unsigned long long)id);
+      co_return Result::unavailable;
+    }
+    PurchaseCharges after;
+    if (!projectPurchaseCharges(after) || after != before) co_return Result::stale;
+    std::set<std::string> seen;
+    bool unowned = after.liveOnly;
+    for (const auto& row : observed)
+    {
+      if (row.cloudID.empty() || row.region.empty() || row.plan.empty()) co_return Result::conflict;
+      const auto key = purchaseKey(row.cloudID);
+      if (!seen.insert(key).second) co_return Result::duplicate;
+      const auto known = after.known.find(key);
+      if (known == after.known.end()) { unowned = true; continue; }
+      const auto& recorded = known->second;
+      if (row.kind != recorded.kind || purchaseKey(row.region) != recorded.region ||
+          purchaseKey(row.plan) != recorded.plan) co_return Result::conflict;
+    }
+    for (const auto& entry : after.known)
+      if (!seen.contains(entry.first)) co_return Result::missing;
+    co_return unowned ? Result::unowned : Result::noAttribution;
+  }
 
   // Only the volatile wakeup can be discarded. Keep the failed instruction,
   // its reservation and its original request identity until operator resolution.
@@ -9040,13 +9233,17 @@ public:
     for (uint64_t id : waiting)
     {
       if (masterAuthorityEpoch != epoch || !isActiveMaster()) break;
-      if (!pendingProvisioningAcknowledgements.contains(id)) continue;
+      auto wake = pendingProvisioningAcknowledgements.find(id);
+      if (wake == pendingProvisioningAcknowledgements.end()) continue;
       const auto *operation = findPendingAddMachinesOperation(id);
       const auto *intent = findPendingAddMachinesProvisioningIntent(id);
       if (!operation || !intent || pendingProvisioningRequiresOperator(*operation, *intent))
         pendingProvisioningAcknowledgements.erase(id);
       else
       {
+        // An unchanged observed binding needs no new quorum or topology scan.
+        if (wake->second.observedGeneration &&
+            wake->second.observedGeneration == purchaseBinding().generation) continue;
         resumePendingAddMachinesOperationAsync(id);
         if (lifetime.expired()) return;
       }
@@ -9079,7 +9276,10 @@ public:
           pendingProvisioningAcknowledgements.erase(operationID);
           continue;
         }
-        pendingProvisioningAcknowledgements[operationID] = masterAuthorityRuntimeState.generation;
+        // Re-entry in this epoch must not erase a completed observation
+        // or turn an original still-unsubmitted wake into a recovered one.
+        auto& wake = pendingProvisioningAcknowledgements[operationID];
+        wake.generation = std::max(wake.generation, masterAuthorityRuntimeState.generation);
         continue;
       }
       resumePendingAddMachinesOperationAsync(operationID);
@@ -24989,6 +25189,7 @@ public:
     if (iaas != nullptr)
     {
       iaas->configureRuntimeEnvironment(brainConfig.runtimeEnvironment);
+      providerConfiguredForElection = weAreMaster;
     }
     for (Machine *machine : machines)
     {
@@ -29534,6 +29735,7 @@ public:
     machineFragmentAssignmentContinuationPending = false;
     clearDeferredMachineFragmentAssignment();
     pendingProvisioningAcknowledgements.clear();
+    providerConfiguredForElection = false;
     auto canceledCohortWaiters = std::move(addMachinesCohortReadinessWaiters);
     addMachinesCohortReadinessWaiters.clear();
     for (auto& [operationID, waiters] : canceledCohortWaiters)
@@ -30648,6 +30850,8 @@ public:
     }
     const auto *schema = prodigyFindManagedMachineSchema(state.machineSchemas, slug);
     if (!schema || !count || count > available[slug]) return MachineSupply::unknown;
+    const auto admissionBinding = purchaseBinding();
+    if (!admissionBinding.cloud || !admissionBinding.generation) return MachineSupply::unknown;
     auto& instruction = work.createdMachines.emplace_back();
     instruction.kind = schema->kind;
     instruction.lifetime = schema->lifetime;
@@ -30665,7 +30869,7 @@ public:
     // Keep the wakeup even if this write is backpressured or superseded.
     // The existing authority writer retries the same journal and a later
     // durable generation can include this reservation under the same ID.
-    pendingProvisioningAcknowledgements[operationID] = state.generation + 1;
+    pendingProvisioningAcknowledgements[operationID] = {state.generation + 1, masterAuthorityEpoch, admissionBinding};
     commitMasterAuthorityStateChangeAsync({});
     return MachineSupply::journaled;
   }
@@ -46147,8 +46351,9 @@ public:
   // Charge a provider identity once, even while its bootstrap topology and
   // its live Machine overlap. An unfulfilled provider instruction is a debit
   // too. Its replacement with planned identities is journaled atomically.
+  template <typename Projection = std::nullptr_t>
   bool managedMachineSchemaUsage(const ClusterTopology& topology, const ProdigyManagedMachineSchema& schema,
-                                 uint64_t& used, uint64_t& reservedBrains) const
+                                 uint64_t& used, uint64_t& reservedBrains, Projection project = nullptr) const
   {
     used = reservedBrains = 0;
     bytell_hash_map<String, const ClusterMachine *> charged;
@@ -46159,6 +46364,8 @@ public:
       auto [it, inserted] = charged.emplace(machine.cloud.cloudID, &machine);
       if (!inserted)
         return machine.isBrain == it->second->isBrain && machine.sameIdentityAs(*it->second);
+      if constexpr (!std::is_same_v<Projection, std::nullptr_t>)
+        if (!project(&machine)) return false;
       if (pending && machine.isBrain) ++reservedBrains;
       return ++used <= schema.budget;
     };
@@ -46191,6 +46398,8 @@ public:
       if (std::any_of(topology.machines.begin(), topology.machines.end(), [&](const ClusterMachine& member) {
             return member.source == ClusterMachineSource::adopted && member.cloud.cloudID.equals(machine->cloudID);
           })) continue;
+      if constexpr (!std::is_same_v<Projection, std::nullptr_t>)
+        if (!project(nullptr)) return false;
       if (++used > schema.budget) return false;
     }
     return true;
