@@ -11025,10 +11025,19 @@ public:
 
     if (container->plan.usesSharedCPUs())
     {
+      // The ceiling (cpu.max) and the floor (cpu.weight) come from the one
+      // owner in container.cpu.quota.h, written and read back together.
       String cpuMax;
-      if (prodigySharedCPUQuotaText(container->plan.config, cpuMax) == false ||
-          requireCgroupSetting("cpu.max"_ctv, cpuMax) == false)
+      const char *grantFailure = prodigySharedCPUQuotaText(container->plan.config, cpuMax)
+          ? prodigyApplySharedCPUQuotaAt(middirfd, applicationRequestedCPUMillis(container->plan.config))
+          : "shared CPU request is empty";
+      if (grantFailure != nullptr)
       {
+        if (failureReport)
+        {
+          failureReport->snprintf<"required container cgroup setting cpu.max={} failed: {}"_ctv>(
+              cpuMax, String(grantFailure));
+        }
         Filesystem::close(middirfd);
         return -1;
       }

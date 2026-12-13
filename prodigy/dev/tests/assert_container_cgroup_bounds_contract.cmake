@@ -7,7 +7,7 @@ foreach(REQUIRED IN ITEMS
    "requireCgroupSetting(\"cgroup.max.depth\"_ctv, \"1\"_ctv)"
    "pidsMax.assignItoa(prodigyContainerRuntimeLimits.maxPids);"
    "requireCgroupSetting(\"pids.max\"_ctv, pidsMax)"
-   "requireCgroupSetting(\"cpu.max\"_ctv, cpuMax)"
+   "? prodigyApplySharedCPUQuotaAt(middirfd, applicationRequestedCPUMillis(container->plan.config))"
    "container->cgroup = create_cgroupv2(container, &cgroupFailure)")
    string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
    if(POSITION EQUAL -1)
@@ -31,6 +31,21 @@ foreach(REQUIRED IN ITEMS
       message(FATAL_ERROR "cpuset partition roots must preserve production isolation and shared CPU semantics: missing ${REQUIRED}")
    endif()
 endforeach()
+
+# Every shared-CPU grant (creation above, an in-place core step, adoption
+# after a Neuron restart) goes through the one owner of cpu.max and cpu.weight.
+file(READ "${PRODIGY_ROOT}/prodigy/neuron/neuron.h" NEURON)
+foreach(REQUIRED IN ITEMS
+   "prodigyApplySharedCPUQuotaAt(sliceFD, applicationRequestedCPUMillis(target))")
+   string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)
+   if(POSITION EQUAL -1)
+      message(FATAL_ERROR "an in-place shared CPU step must apply the whole grant: missing ${REQUIRED}")
+   endif()
+endforeach()
+string(FIND "${NEURON}" "prodigyApplySharedCPUQuotaAt(sliceFD, applicationRequestedCPUMillis(container->plan.config))" POSITION)
+if(POSITION EQUAL -1)
+   message(FATAL_ERROR "adoption after a Neuron restart must reapply the shared CPU grant")
+endif()
 
 string(FIND "${VIRTUAL_DATACENTER_PROVIDER}" "PRODIGY_DEV_TEST_OVERCOMMIT_CPUS=1" POSITION)
 if(POSITION EQUAL -1)

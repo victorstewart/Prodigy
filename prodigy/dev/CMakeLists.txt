@@ -2317,6 +2317,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_executable(prodigy_container_cpu_quota_unit tests/prodigy_container_cpu_quota_unit.cpp)
    target_include_directories(prodigy_container_cpu_quota_unit PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_container_cpu_quota_unit COMMAND prodigy_container_cpu_quota_unit)
+   # Needs a delegated cgroup scope and PRODIGY_SHARED_CPU_FLOOR_CGROUP=1; skips otherwise.
+   add_executable(prodigy_shared_cpu_floor_cgroup tests/prodigy_shared_cpu_floor_cgroup.cpp)
+   target_include_directories(prodigy_shared_cpu_floor_cgroup PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_shared_cpu_floor_cgroup COMMAND prodigy_shared_cpu_floor_cgroup)
+   set_tests_properties(prodigy_shared_cpu_floor_cgroup PROPERTIES SKIP_RETURN_CODE 77)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(

@@ -765,11 +765,11 @@ int main(int argc, char **argv)
   sharedCPUConfig.sharedCPUMillis = 1'250;
   String cpuMax;
   suite.expect(prodigySharedCPUQuotaText(sharedCPUConfig, cpuMax), "shared_cpu_quota_formats");
-  suite.expect(cpuMax == "1250000 1000000"_ctv, "shared_cpu_quota_preserves_fractional_request");
+  suite.expect(cpuMax == "125000 100000"_ctv, "shared_cpu_quota_preserves_fractional_request");
 
   sharedCPUConfig.sharedCPUMillis = 0;
   suite.expect(prodigySharedCPUQuotaText(sharedCPUConfig, cpuMax), "shared_cpu_quota_falls_back_to_core_hint");
-  suite.expect(cpuMax == "2000000 1000000"_ctv, "shared_cpu_quota_core_hint_value");
+  suite.expect(cpuMax == "200000 100000"_ctv, "shared_cpu_quota_core_hint_value");
 
   sharedCPUConfig.nLogicalCores = 0;
   suite.expect(prodigySharedCPUQuotaText(sharedCPUConfig, cpuMax) == false, "shared_cpu_quota_rejects_zero_request");
