@@ -6297,11 +6297,14 @@ public:
           overhead = live.totalMemoryMB() - live.memoryMB;
           break;
         case ScalingDimension::storage:
+          // Data is charged at its backing, never below the minimum loop
+          // device, so the ceiling is the whole data pool net only of the
+          // disposable filesystem; the grant's rounding is not overhead.
           if (machine->storageCapacity.dataMB > 0) size = uint64_t(machine->storageCapacity.dataMB);
           else
           {
             size = offered(machine->ownedStorageMB, machine->totalStorageMB);
-            overhead = live.totalStorageMB() - live.storageMB;
+            overhead = live.filesystemMB;
           }
           break;
         default: break;
@@ -6320,7 +6323,8 @@ public:
     {
       case ScalingDimension::cpu: return live.nLogicalCores >= ceiling;
       case ScalingDimension::memory: return live.memoryMB >= ceiling;
-      case ScalingDimension::storage: return live.storageMB >= ceiling;
+      // A grant below the minimum backing already reserves the backing.
+      case ScalingDimension::storage: return prodigyContainerStorageBackingMB(live.storageMB) >= ceiling;
       default: return false;
     }
   }

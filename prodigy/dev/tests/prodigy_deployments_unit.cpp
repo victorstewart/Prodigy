@@ -4791,6 +4791,25 @@ static void testApprovedVerticalMaximum(TestSuite& suite)
   suite.expect(deployment.statefulVerticalAtCeiling(D::memory) && !deployment.statefulVerticalAtCeiling(D::storage) &&
                    deployment.statefulVerticalTarget(D::memory, 512, 1u << 20, 0) == live.memoryMB,
                "fleet_ceiling_saturates_only_its_resource_and_caps_a_step");
+
+  // Storage is charged at its backing, max(grant, 128 MB). A small grant's
+  // rounding is not overhead, and a data pool no larger than the backing is
+  // already full.
+  brain.machines.clear();
+  brain.machines.insert(&large);
+  const uint32_t savedStorageMB = live.storageMB;
+  live.storageMB = 64;
+  suite.expect(maximum(D::storage) == 1024 && !deployment.statefulVerticalAtCeiling(D::storage) &&
+                   deployment.statefulVerticalTarget(D::storage, 64, 32, 0) == 96,
+               "small_storage_grant_ceiling_is_the_data_pool");
+  Machine tiny = {};
+  tiny.lifetime = MachineLifetime::owned;
+  seedPlacementInventory(tiny, 2048, 100);
+  brain.machines.clear();
+  brain.machines.insert(&tiny);
+  suite.expect(maximum(D::storage) == 100 && deployment.statefulVerticalAtCeiling(D::storage),
+               "small_storage_grant_at_ceiling_by_its_backing");
+  live.storageMB = savedStorageMB;
   brain.machines.clear();
   thisBrain = saved;
 }
@@ -4943,6 +4962,25 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.storageMB == prodigyContainerStorageLoopMinimumDeviceMB + 128 &&
                      f.deployment.nShardGroups == 1 && f.brain.servingResourceCalls == 1,
                  "stateful_vertical_rules_sharing_a_metric_grow_both_resources_once");
+  }
+
+  {
+    // A grant below the minimum backing already reserves the backing, so a
+    // step that stays inside it raises only the quota, in place, with no
+    // data charge and no relocation.
+    Fixture f(suite);
+    auto rule = f.rule(storage, D::storage);
+    rule.increment = 32;
+    f.deployment.plan.verticalScalers.push_back(rule);
+    f.deployment.plan.config.storageMB = 64;
+    for (ContainerView& member : f.existing) member.runtime_storageMB = f.deployment.plan.config.totalStorageMB();
+    const int64_t reservedBefore = f.machines[0].storageReserved.dataMB;
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && f.deployment.plan.config.storageMB == 96 && f.brain.servingResourceCalls == 1 &&
+                     f.deployment.containers.size() == 3 && f.deployment.nShardGroups == 1 &&
+                     f.machines[0].storageReserved.dataMB == reservedBefore,
+                 "small_storage_grant_grows_its_quota_inside_the_backing_in_place");
   }
 
   for (const bool storageRuleFirst : {true, false})
