@@ -4303,7 +4303,11 @@ public:
     masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations = statefulWorkerTopologyUpgradeRuntimeState;
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
-    masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
+    // A pre-v38 follower cannot decode the slot and would stop acknowledging
+    // every later generation.  While one is in the topology the holds stay
+    // on this master only; a successor re-awaits those launches itself.
+    if (lateLaunchHealthGracePeersCapable()) masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
+    else masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
     masterAuthorityRuntimeState.statelessAutoscaleStates = statelessAutoscaleRuntimeState;
     masterAuthorityRuntimeState.singleHolders = singleHolderRuntimeState;
     masterAuthorityRuntimeState.routableResourceLeases = routableResourceLeaseRuntimeState;
@@ -10539,6 +10543,27 @@ public:
     return true;
   }
 
+  // Every Brain that may receive this master's authority decodes the v38
+  // late-launch slot: each Brain of the commissioned topology, or before one
+  // exists, each registered peer.
+  bool lateLaunchHealthGracePeersCapable() const
+  {
+    ClusterTopology topology = {};
+    if (loadAuthoritativeClusterTopology(topology))
+    {
+      for (const ClusterMachine& member : topology.machines)
+      {
+        if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
+        const BrainView *peer = brainPeerForTopologyMember(member);
+        if (peer == nullptr || !peer->lateLaunchHealthGraceCapabilityAcknowledged) return false;
+      }
+      return true;
+    }
+    return std::all_of(brains.begin(), brains.end(), [](const BrainView *peer) {
+      return peer == nullptr || peer->lateLaunchHealthGraceCapabilityAcknowledged;
+    });
+  }
+
   bool memberSeedBootstrapPeersCapable() const
   {
     if (!statefulServingPeersCapable()) return false;
@@ -14386,6 +14411,7 @@ public:
                            [](const auto& h) { return h.replacing(); })))) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
+           (masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() || peer->lateLaunchHealthGraceCapabilityAcknowledged) &&
            (std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [](const auto& authority) { return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap; }) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->memberSeedBootstrapCapabilityAcknowledged)) &&
@@ -44036,7 +44062,7 @@ public:
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability |
-        ProdigyShardHandoffCapability | ProdigyShardSuccessorCapability;
+        ProdigyShardHandoffCapability | ProdigyShardSuccessorCapability | ProdigyLateLaunchHealthGraceCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
@@ -44703,6 +44729,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
+          bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
           bv->shardHandoffCapabilityAcknowledged = false;
           bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -45445,6 +45472,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
+          bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
           bv->shardHandoffCapabilityAcknowledged = false;
           bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -45469,6 +45497,8 @@ public:
                 bv->memberRelocationCapabilityAcknowledged && (capabilities & ProdigySequentialRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberSeedBootstrapCapability) != 0;
+            bv->lateLaunchHealthGraceCapabilityAcknowledged =
+                bv->transportAEGISEnabled() && (capabilities & ProdigyLateLaunchHealthGraceCapability) != 0;
             bv->transportCredentialLifecycleCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & uint64_t(2048)) != 0;
             bv->authorityElectionCapabilityAcknowledged =

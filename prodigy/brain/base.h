@@ -109,6 +109,7 @@ public:
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
+  bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool shardHandoffCapabilityAcknowledged = false;
   bool shardSuccessorCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -208,6 +209,7 @@ public:
     memberSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
+    lateLaunchHealthGraceCapabilityAcknowledged = false;
     shardHandoffCapabilityAcknowledged = false;
     shardSuccessorCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;

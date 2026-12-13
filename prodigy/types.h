@@ -5043,6 +5043,8 @@ static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
 static constexpr uint64_t ProdigyMemberRelocationCapability = uint64_t(1) << 27;
 static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) << 30;
+// The peer decodes the v38 authority slot that carries late-launch holds.
+static constexpr uint64_t ProdigyLateLaunchHealthGraceCapability = uint64_t(1) << 31;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |

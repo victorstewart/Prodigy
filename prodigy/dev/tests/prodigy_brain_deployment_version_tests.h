@@ -317,6 +317,97 @@ static void testBudgetDeviceReplication(TestSuite& suite, StreamingTestBrain& br
   (void)change(request, true);
 }
 
+// A held launch is replicated only to Brains that decode its v38 slot, and
+// its progress notice waits for every peer's receipt of that generation, so
+// a promoted peer recovers exactly the hold the notice promised.
+static void testLateLaunchHealthGraceReplication(TestSuite& suite, StreamingTestBrain& brain, BrainView (&peers)[2])
+{
+  auto *deployment = new ApplicationDeployment();
+  deployment->plan.config.applicationID = 36'201;
+  deployment->plan.config.versionID = 40;
+  deployment->plan.config.msTilHealthy = 2000;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, deployment);
+  const uint128_t uuid = uint128_t(0x3638);
+  brain.lateLaunchHealthGraces.push_back({uuid, deploymentID, Time::now<TimeResolution::ms>() + 30'000});
+
+  String digest = {};
+  auto commit = [&]() {
+    brain.holdRuntimePersistence = true;
+    brain.noteLateLaunchHealthGraceChanged(deployment, uuid);
+    brain.finishRuntimePersistence(true);
+    String bytes = {};
+    digest.clear();
+    const bool serialized = brain.serializeCurrentMasterAuthorityTransition(bytes, digest);
+    for (BrainView& peer : peers)
+      brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+    return serialized;
+  };
+  auto ack = [&](BrainView& peer) {
+    ProdigyMasterAuthorityStateTransitionAck receipt = {};
+    receipt.generation = brain.masterAuthorityRuntimeState.generation;
+    receipt.peerUUID = peer.uuid;
+    receipt.peerBootNs = peer.boottimens;
+    receipt.transitionDigest.assign(digest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
+  };
+
+  // One peer predates the slot: it would fail to decode every later
+  // generation. The hold stays on this master and replication continues.
+  peers[0].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(commit() && brain.masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() &&
+                   brain.lastPersistedMasterAuthorityState.lateLaunchHealthGraces.empty() &&
+                   brain.peerCanReceiveMasterAuthorityState(&peers[0]) &&
+                   brain.peerCanReceiveMasterAuthorityState(&peers[1]),
+               "late_launch_hold_stays_local_while_a_peer_cannot_decode_it");
+  ack(peers[0]);
+  ack(peers[1]);
+  brain.pendingLateLaunchHealthGraceProgress.clear();
+
+  // Every peer decodes it: the hold is replicated, and its progress notice
+  // waits for the last receipt.
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  const bool replicated = commit() && brain.masterAuthorityRuntimeState.lateLaunchHealthGraces == brain.lateLaunchHealthGraces &&
+      brain.lastPersistedMasterAuthorityState.lateLaunchHealthGraces == brain.lateLaunchHealthGraces;
+  suite.expect(replicated && brain.pendingLateLaunchHealthGraceProgress.contains(uuid),
+               "late_launch_hold_is_replicated_once_every_peer_decodes_it");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = false;
+  suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peers[1]) && brain.peerCanReceiveMasterAuthorityState(&peers[0]),
+               "late_launch_hold_is_never_sent_to_a_peer_that_cannot_decode_it");
+  peers[1].lateLaunchHealthGraceCapabilityAcknowledged = true;
+  ack(peers[0]);
+  brain.flushLateLaunchHealthGraceProgress();
+  suite.expect(brain.pendingLateLaunchHealthGraceProgress.contains(uuid),
+               "late_launch_hold_progress_waits_for_every_peer_receipt");
+  ack(peers[1]);
+  brain.flushLateLaunchHealthGraceProgress();
+  suite.expect(brain.pendingLateLaunchHealthGraceProgress.empty(),
+               "late_launch_hold_progress_follows_the_final_peer_receipt");
+
+  // A peer promoted from the acknowledged generation holds the same launch.
+  String replicatedBytes = {};
+  {
+    ProdigyMasterAuthorityRuntimeState acknowledged = brain.masterAuthorityRuntimeState;
+    BitseryEngine::serialize(replicatedBytes, acknowledged);
+  }
+  ProdigyMasterAuthorityRuntimeState adopted = {};
+  suite.expect(BitseryEngine::deserializeSafe(replicatedBytes, adopted) &&
+                   adopted.lateLaunchHealthGraces == brain.lateLaunchHealthGraces,
+               "late_launch_hold_promoted_peer_decodes_the_acknowledged_hold");
+
+  // A record whose deployment is gone is pruned on the master's tick.
+  brain.lateLaunchHealthGraces.push_back({uuid + 1, deploymentID + 1, Time::now<TimeResolution::ms>() + 30'000});
+  suite.expect(brain.pruneOrphanLateLaunchHealthGraces() && brain.lateLaunchHealthGraces.size() == 1 &&
+                   brain.lateLaunchHealthGraces[0].containerUUID == uuid,
+               "late_launch_hold_orphan_record_is_pruned_by_the_master");
+
+  brain.lateLaunchHealthGraces.clear();
+  brain.pendingLateLaunchHealthGraceProgress.clear();
+  brain.deployments.erase(deploymentID);
+  delete deployment;
+}
+
 // Three Brains: the reply waits for every peer's receipt of the generation
 // that holds the reservation, so a promoted master already knows it.
 static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
@@ -459,6 +550,7 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
   brain.deployments.clear();
   delete inFlight;
   if (fixtureReady) testBudgetDeviceReplication(suite, brain, mothership, peers);
+  if (fixtureReady) testLateLaunchHealthGraceReplication(suite, brain, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;
