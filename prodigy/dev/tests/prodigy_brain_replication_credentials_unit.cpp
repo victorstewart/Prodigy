@@ -91,8 +91,31 @@ static std::string testName(const char *prefix, const char *suffix)
   return name;
 }
 
+static void createFreshTestRing()
+{
+  if (Ring::getRingFD() > 0)
+  {
+    Ring::shutdownForExec();
+  }
+  Ring::lifecycler = nullptr;
+  Ring::createRing(8, 8, 64, 32, -1, -1, 0);
+}
+
 class TestBrain : public Brain {
 public:
+
+  // A failed deployment leaves a 90 s cleanup timer on the shared Ring.
+  // Even a cancelled timeout completes against the packet, so retire the
+  // Ring and its tracking before destroying this stack fixture.
+  ~TestBrain()
+  {
+    if (failedDeploymentCleanerArmed && Ring::getRingFD() > 0)
+    {
+      RingLifecycle *savedLifecycler = Ring::lifecycler;
+      createFreshTestRing();
+      Ring::lifecycler = savedLifecycler;
+    }
+  }
 
   void timeoutHandlerForTest(TimeoutPacket *packet, int result)
   {
@@ -2575,13 +2598,7 @@ public:
   {
     hadRing = (Ring::getRingFD() > 0);
     savedLifecycler = hadRing ? Ring::lifecycler : nullptr;
-    if (hadRing)
-    {
-      Ring::shutdownForExec();
-    }
-
-    Ring::lifecycler = nullptr;
-    Ring::createRing(8, 8, 64, 32, -1, -1, 0);
+    createFreshTestRing();
   }
 
   ~ScopedFreshRing()
@@ -2725,31 +2742,33 @@ static bool quiesceArtifactIOForTest(ProdigyArtifactIO *artifactIO)
   return waiter.wait();
 }
 
+// Check the deadline on the tick. A separate deadline packet would outlive
+// this stack waiter when the artifact completes early.
 class ArtifactIOCompletionWaiter final : public TimeoutDispatcher {
 public:
   std::function<bool()> done = {};
   TimeoutPacket tick = {};
-  TimeoutPacket deadline = {};
+  std::chrono::steady_clock::time_point deadline = {};
   bool completed = false;
   bool timedOut = false;
 
   explicit ArtifactIOCompletionWaiter(std::function<bool()> completion) : done(std::move(completion))
   {
     tick.dispatcher = this;
-    deadline.dispatcher = this;
   }
 
   void dispatchTimeout(TimeoutPacket *packet) override
   {
-    if (packet == &deadline)
-    {
-      timedOut = true;
-      Ring::exit = true;
-      return;
-    }
+    if (packet != &tick) return;
     if (done())
     {
       completed = true;
+      Ring::exit = true;
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      timedOut = true;
       Ring::exit = true;
       return;
     }
@@ -2761,15 +2780,17 @@ public:
   bool wait(void)
   {
     if (done()) return true;
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     tick.setTimeoutMs(5);
-    deadline.setTimeoutMs(1500);
     Ring::queueTimeout(&tick);
-    Ring::queueTimeout(&deadline);
+    // Another completion may stop the Ring first; keep pumping until the tick
+    // itself has finished, so it is not left armed.
+    while (completed == false && timedOut == false)
+    {
+      Ring::exit = false;
+      Ring::start();
+    }
     Ring::exit = false;
-    Ring::start();
-    Ring::exit = false;
-    tick.clear();
-    deadline.clear();
     return completed && timedOut == false;
   }
 };
@@ -2778,6 +2799,34 @@ static bool pumpArtifactIOForTest(const std::function<bool()>& done)
 {
   ArtifactIOCompletionWaiter waiter(done);
   return waiter.wait();
+}
+
+static void testStackTimeoutLifetimes(TestSuite& suite)
+{
+  {
+    ScopedFreshRing ring;
+    const auto space = Ring::submissionQueueSpaceLeft();
+    {
+      TestBrain brain = {};
+      brain.failedDeployments[1].failedAtMs = Time::now<TimeResolution::ms>();
+      brain.armFailedDeploymentCleaner();
+      suite.expect(brain.failedDeploymentCleanerArmed && Ring::submissionQueueSpaceLeft() < space,
+                   "stack_brain_queues_failed_deployment_cleaner");
+    }
+    // Check the unsubmitted timer without waiting 90 s or dispatching stale memory.
+    suite.expect(Ring::getRingFD() > 0 && Ring::submissionQueueSpaceLeft() == space,
+                 "stack_brain_retires_failed_deployment_cleaner");
+  }
+
+  ScopedAsyncMothershipRing ring;
+  unsigned checks = 0;
+  const bool completed = pumpArtifactIOForTest([&]() {
+    ++checks;
+    if (checks == 2) Ring::exit = true; // Interrupt the pump before the final tick.
+    return checks == 3;
+  });
+  suite.expect(completed && checks == 3 && Ring::exit == false,
+               "artifact_wait_drains_tick_after_interrupted_ring");
 }
 
 static void testBrainBundleExecRetryRoutesThroughDispatcher(TestSuite& suite)
@@ -53864,6 +53913,7 @@ int main(void)
       only != nullptr && strcmp(only, "brain-timeout-cancellation") == 0)
   {
     testBrainTimeoutCancellationDoesNotDereferenceRetiredPacket(suite);
+    testStackTimeoutLifetimes(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -54453,6 +54503,7 @@ int main(void)
   testRecoveredWormholeFleetReplayWaitsForAssignedIdentity(suite);
   testApplyReplicatedDeploymentPlanLiveStateRetainsAllocatedWhiteholes(suite);
   testApplyReplicatedDeploymentPlanCleansTlsResumptionState(suite);
+  testStackTimeoutLifetimes(suite);
   testBrainBundleExecRetryRoutesThroughDispatcher(suite);
   testUpdateSelfPeerTrackingUsesKnownUUIDsAndUnambiguousLegacyKeys(suite);
   testSharedPrivate4PeersParticipateInQuorumAndElectOneMaster(suite);
