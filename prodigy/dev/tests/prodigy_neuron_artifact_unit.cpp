@@ -793,7 +793,7 @@ static bool loadFixture(String& blob)
 // published artifact can take seconds.
 static constexpr uint64_t artifactRingHangGuardMs = 60'000;
 
-static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
+static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done, uint64_t guardMs = artifactRingHangGuardMs)
 {
   Ring::exit = false;
   TimeoutPacket tick = {};
@@ -814,7 +814,7 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
   tickDispatcher.done = done;
   tick.setTimeoutMs(5);
   Ring::queueTimeout(&tick);
-  ring.arm(artifactRingHangGuardMs);
+  ring.arm(guardMs);
   Ring::start();
   Ring::exit = false;
 }
@@ -1835,7 +1835,7 @@ static void testFramesDeferredBehindRestart(TestSuite& suite)
 
 // Ticks every 5 ms while `done` is false and records the longest gap
 // between ticks: how long the Ring went without serving anything.
-static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool()>& done)
+static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool()>& done, uint64_t guardMs = 1500)
 {
   double worstGapMs = 0;
   auto last = std::chrono::steady_clock::now();
@@ -1844,8 +1844,147 @@ static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool(
     worstGapMs = std::max(worstGapMs, std::chrono::duration<double, std::milli>(now - last).count());
     last = now;
     return done();
-  });
+  }, guardMs);
   return worstGapMs;
+}
+
+static double millisecondsSince(std::chrono::steady_clock::time_point began)
+{
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+}
+
+// N9: a cloned child that never writes its startup handshake byte must not
+// hold the Neuron's Ring. The start waits for the byte on a Ring poll bounded
+// by a Ring timer, so the Ring keeps serving (here its 5 ms tick, standing in
+// for another container) and the start fails when the timer fires. The
+// legacy inline wait (the base behavior, kept only for synchronous callers)
+// is measured on the same descriptor for comparison.
+static void testStartupHandshakeWaitsOnTheRing(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  int pair[2] = {-1, -1};
+  if (!suite.require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0, "startup_handshake_socketpair")) return;
+
+  bool settled = false;
+  ProdigyRingReadableWait::Outcome outcome = ProdigyRingReadableWait::Outcome::readable;
+  auto waitFor = [&](uint64_t timeoutMs) -> void {
+    outcome = co_await ContainerManager::awaitStartupReadable(pair[1], timeoutMs, false);
+    settled = true;
+  };
+  auto began = std::chrono::steady_clock::now();
+  waitFor(300);
+  const double callMs = millisecondsSince(began);
+  const double gapMs = runRingMeasuringGaps(ring, [&] { return settled && ProdigyRingReadableWait::live() == 0; }, 5000);
+  const double totalMs = millisecondsSince(began);
+  std::fprintf(stderr, "STARTUP_HANDSHAKE silent-writer ring callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f outcome=%d\n",
+               callMs, gapMs, totalMs, int(outcome));
+  suite.expect(settled && outcome == ProdigyRingReadableWait::Outcome::timedOut && totalMs >= 250 && !ring.timedOut,
+               "startup_handshake_silent_writer_fails_at_the_ring_timer");
+  suite.expect(callMs < 5 && gapMs < 50, "startup_handshake_silent_writer_keeps_the_ring_serving");
+
+  settled = false;
+  began = std::chrono::steady_clock::now();
+  waitFor(5000);
+  const uint8_t byte = 1;
+  suite.expect(write(pair[0], &byte, 1) == 1, "startup_handshake_writer_writes");
+  runRingUntil(ring, [&] { return settled && ProdigyRingReadableWait::live() == 0; }, 5000);
+  uint8_t received = 0;
+  suite.expect(settled && outcome == ProdigyRingReadableWait::Outcome::readable && millisecondsSince(began) < 1000 &&
+                   recv(pair[1], &received, 1, MSG_DONTWAIT) == 1 && received == 1,
+               "startup_handshake_byte_resumes_the_start_at_once");
+
+  settled = false;
+  auto legacy = [&]() -> void {
+    outcome = co_await ContainerManager::awaitStartupReadable(pair[1], 300, true);
+    settled = true;
+  };
+  began = std::chrono::steady_clock::now();
+  legacy();
+  std::fprintf(stderr, "STARTUP_HANDSHAKE silent-writer legacy-inline callMs=%.1f (the Ring is held for the whole wait)\n",
+               millisecondsSince(began));
+  suite.expect(settled && outcome == ProdigyRingReadableWait::Outcome::timedOut, "startup_handshake_legacy_wait_still_times_out");
+  close(pair[0]);
+  close(pair[1]);
+}
+
+// N10: a start that fails after clone hands its child to the Ring's reaper
+// and does not wait for it on the caller's thread. The child here dies slowly
+// (it has touched 512 MiB, which the kernel must free on exit).
+static pid_t forkSlowDyingChild(void)
+{
+  int ready[2] = {-1, -1};
+  if (pipe2(ready, O_CLOEXEC) != 0) return -1;
+  const pid_t child = fork();
+  if (child == 0)
+  {
+    const size_t bytes = size_t(512) << 20;
+    char *memory = static_cast<char *>(std::malloc(bytes));
+    if (memory) for (size_t offset = 0; offset < bytes; offset += 4096) memory[offset] = 1;
+    (void)!write(ready[1], "r", 1);
+    for (;;) pause();
+  }
+  close(ready[1]);
+  char byte = 0;
+  const bool started = child > 1 && read(ready[0], &byte, 1) == 1;
+  close(ready[0]);
+  return started ? child : -1;
+}
+
+static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  const pid_t legacyChild = forkSlowDyingChild();
+  if (!suite.require(legacyChild > 1, "failed_start_legacy_child_started")) return;
+  auto began = std::chrono::steady_clock::now();
+  (void)prodigySignalProcess(legacyChild, SIGKILL);
+  (void)waitpid(legacyChild, nullptr, 0);
+  std::fprintf(stderr, "FAILED_START_CHILD legacy kill+waitpid callMs=%.2f\n", millisecondsSince(began));
+
+  const pid_t child = forkSlowDyingChild();
+  if (!suite.require(child > 1, "failed_start_child_started")) return;
+  int pidfd = int(syscall(SYS_pidfd_open, child, 0));
+  began = std::chrono::steady_clock::now();
+  errno = ETIMEDOUT;
+  ContainerManager::abandonStartupChild(child, pidfd);
+  const double callMs = millisecondsSince(began);
+  const int preservedErrno = errno;
+  std::fprintf(stderr, "FAILED_START_CHILD ring handoff callMs=%.3f\n", callMs);
+  suite.expect(callMs < 5 && pidfd == -1 && preservedErrno == ETIMEDOUT && ProdigyKilledChildReaper::live() == 1,
+               "failed_start_hands_its_child_to_the_reaper_without_waiting");
+  runRingUntil(ring, [&] { return ProdigyKilledChildReaper::live() == 0; }, 5000);
+  siginfo_t info = {};
+  suite.expect(!ring.timedOut && ::waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG) == -1 && errno == ECHILD,
+               "failed_start_child_is_reaped_on_the_ring");
+}
+
+// N12: the host netkit peer's udev wait (udevadm wait --timeout=5) runs on
+// the command owner and the Ring keeps serving. The synchronous helper the
+// base used (runExternalCommand) is measured on the same command.
+static void testNetkitUdevWaitRunsOnTheRing(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  std::vector<char *> argv = {const_cast<char *>("sh"), const_cast<char *>("-c"), const_cast<char *>("sleep 1"), nullptr};
+  auto began = std::chrono::steady_clock::now();
+  String legacyFailure = {};
+  const bool legacy = ContainerManager::runExternalCommand("netkit_udev_initialization", "sh", argv, nullptr, &legacyFailure);
+  std::fprintf(stderr, "NETKIT_UDEV legacy runExternalCommand ok=%d callMs=%.1f\n", int(legacy), millisecondsSince(began));
+
+  CoroutineStack stack = {};
+  bool settled = false;
+  bool waited = false;
+  String failure = {};
+  auto wait = [&]() -> void {
+    waited = co_await Container::runNetkitUdevWait(&stack, "sleep 1"_ctv, &failure);
+    settled = true;
+  };
+  began = std::chrono::steady_clock::now();
+  wait();
+  const double callMs = millisecondsSince(began);
+  const double gapMs = runRingMeasuringGaps(ring, [&] { return settled; }, 5000);
+  const double totalMs = millisecondsSince(began);
+  std::fprintf(stderr, "NETKIT_UDEV ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f\n", int(waited), callMs, gapMs, totalMs);
+  suite.expect(settled && waited && totalMs >= 900 && !ring.timedOut, "netkit_udev_wait_completes_on_the_ring");
+  suite.expect(callMs < 10 && gapMs < 50, "netkit_udev_wait_keeps_the_ring_serving");
 }
 
 class StorageStepTask final {
@@ -2478,6 +2617,15 @@ int main()
         "storage-telemetry",
         "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "container-start-ring") == 0)
+  {
+    TestSuite suite = {};
+    testStartupHandshakeWaitsOnTheRing(suite);
+    testFailedStartChildIsReapedOnTheRing(suite);
+    testNetkitUdevWaitRunsOnTheRing(suite);
+    std::fprintf(stderr, "CONTAINER_START_RING passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *mode = std::getenv(workerExecFixtureMode)) return verifyWorkerExecSuccessor(mode);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-exec-carrier") == 0)
   {
@@ -2574,6 +2722,9 @@ int main()
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);
   testCgroupTreeRemovalRetriesOnTheRing(suite);
+  testStartupHandshakeWaitsOnTheRing(suite);
+  testFailedStartChildIsReapedOnTheRing(suite);
+  testNetkitUdevWaitRunsOnTheRing(suite);
   String fixture = {};
   bool hasArtifactFixture = false;
   ScopedArtifactStore store = {};

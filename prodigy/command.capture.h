@@ -664,3 +664,151 @@ private:
       destroyIfDone();
    }
 };
+
+// Waits on the Ring for a descriptor to become readable (or hang up), or for
+// a Ring timer to expire, whichever comes first. It completes only once both
+// the poll and the timer have retired, so the caller may close the descriptor
+// as soon as it resumes. The descriptor is only polled, never read: the
+// caller reads it without blocking. Ring-thread only.
+class ProdigyRingReadableWait final : public RingMultiplexer,
+                                      public TimeoutDispatcher
+{
+public:
+
+   enum class Outcome : uint8_t
+   {
+      readable,
+      timedOut,
+      failed
+   };
+
+   static void start(int fd, uint64_t timeoutMs, std::function<void(Outcome)> done)
+   {
+      (new ProdigyRingReadableWait(std::move(done)))->begin(fd, timeoutMs);
+   }
+
+   // The awaitable form; a coroutine destroyed while waiting leaves the wait
+   // to retire on its own.
+   static ProdigyHostCompletion<Outcome> await(int fd, uint64_t timeoutMs)
+   {
+      return ProdigyHostCompletion<Outcome>([fd, timeoutMs](std::function<void(Outcome)> done) {
+         start(fd, timeoutMs, std::move(done));
+      });
+   }
+
+   // Live waits, for tests and shutdown diagnostics.
+   static uint32_t& live(void)
+   {
+      static uint32_t count = 0;
+      return count;
+   }
+
+private:
+
+   std::function<void(Outcome)> done;
+   Ring::RawPollTicket poll = Ring::invalidRawPollTicket;
+   TimeoutPacket timer = {};
+   Outcome outcome = Outcome::failed;
+   bool settled = false;
+   bool timerPending = false;
+   bool timerCancellationRequested = false;
+   bool installed = false;
+
+   explicit ProdigyRingReadableWait(std::function<void(Outcome)> onDone)
+       : done(std::move(onDone))
+   {
+      live() += 1;
+   }
+
+   ~ProdigyRingReadableWait()
+   {
+      if (installed)
+      {
+         RingDispatcher::eraseMultiplexee(this);
+      }
+      live() -= 1;
+   }
+
+   void begin(int fd, uint64_t timeoutMs)
+   {
+      if (fd < 0 || Ring::getRingFD() <= 0)
+      {
+         settle(Outcome::failed);
+         finishIfRetired();
+         return;
+      }
+      RingDispatcher::installMultiplexee(this, this);
+      installed = true;
+      poll = Ring::queueRawFDPoll(this, 1, fd, POLLIN | POLLHUP | POLLERR);
+      if (poll == Ring::invalidRawPollTicket)
+      {
+         settle(Outcome::failed);
+         finishIfRetired();
+         return;
+      }
+      timer.dispatcher = this;
+      timer.setTimeoutMs(std::max<uint64_t>(1, timeoutMs));
+      timerPending = true;
+      Ring::queueTimeout(&timer);
+   }
+
+   void settle(Outcome observed)
+   {
+      if (!settled)
+      {
+         settled = true;
+         outcome = observed;
+      }
+   }
+
+   void finishIfRetired(void)
+   {
+      if (poll != Ring::invalidRawPollTicket || timerPending)
+      {
+         return;
+      }
+      auto notify = std::move(done);
+      const Outcome observed = outcome;
+      delete this;
+      if (notify)
+      {
+         notify(observed);
+      }
+   }
+
+   void rawFDPollHandler(void *pollOwner, uint64_t generation, uint64_t ticket, int result) override
+   {
+      if (pollOwner != this || generation != 1 || ticket != poll)
+      {
+         return;
+      }
+      poll = Ring::invalidRawPollTicket;
+      settle(result < 0 ? Outcome::failed : Outcome::readable);
+      if (timerPending && !timerCancellationRequested)
+      {
+         timerCancellationRequested = true;
+         Ring::queueCancelTimeout(&timer);
+      }
+      finishIfRetired();
+   }
+
+   void dispatchTimeout(TimeoutPacket *packet) override
+   {
+      if (packet != &timer || !timerPending)
+      {
+         return;
+      }
+      timerPending = false;
+      if (!timerCancellationRequested)
+      {
+         settle(Outcome::timedOut);
+         // The poll's own completion (-ECANCELED, or readiness that won the
+         // race) is its sole terminal event and retires it.
+         if (poll != Ring::invalidRawPollTicket)
+         {
+            (void)Ring::cancelRawFDPoll(poll);
+         }
+      }
+      finishIfRetired();
+   }
+};

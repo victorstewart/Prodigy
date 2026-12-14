@@ -2625,16 +2625,6 @@ public:
 
   // configuration
 
-  bool applyHostNetkitIPv4SourceValidationPolicy(String *failureReport = nullptr)
-  {
-    if (waitForHostNetkitUdevInitialization(failureReport) == false)
-    {
-      return false;
-    }
-
-    return applyHostNetkitIPv4SourceValidationValues(failureReport);
-  }
-
   bool applyHostNetkitIPv4SourceValidationValues(String *failureReport = nullptr)
   {
     // L3 netkit host peers intentionally have no IPv4 address. A reply from a
@@ -2707,7 +2697,31 @@ public:
     return true;
   }
 
+  // Blocking form, kept only for ContainerManager::startContainer's legacy
+  // synchronous callers; the Ring paths await the asynchronous form below.
   bool waitForHostNetkitUdevInitialization(String *failureReport = nullptr);
+
+  // systemd-udevd applies per-interface sysctls asynchronously on netdev
+  // creation; the source-validation values are written only after it has
+  // initialized the host peer. Hosts without udev retain the direct policy
+  // path. The wait runs through the command owner, which bounds output and
+  // deadline, reaps with the Ring's waitid and kills the child if the awaiting
+  // coroutine goes away, so the Ring keeps serving meanwhile.
+  static ProdigyHostTask<bool> runNetkitUdevWait(CoroutineStack *coro, const String& command, String *failureReport)
+  {
+    String output;
+    co_return co_await ProdigyCommandCapture::run(coro, command, output,
+        ProdigyCommandCapture::Clock::now() + std::chrono::seconds(6), failureReport);
+  }
+
+  ProdigyHostTask<bool> waitForHostNetkitUdevInitializationAsync(CoroutineStack *coro, String *failureReport)
+  {
+    if (access("/run/udev/control", F_OK) != 0) co_return true;
+    // Netkit names are generated from the numeric fragment, not shell input.
+    String command = {};
+    command.snprintf<"exec udevadm wait --initialized=yes --timeout=5 /sys/class/net/{}"_ctv>(netdevs.host.name);
+    co_return co_await runNetkitUdevWait(coro, command, failureReport);
+  }
 
   // Keep kernel-program adoption on its existing Ring owner. The asynchronous
   // preparation below must complete all Netlink acknowledgments before this
@@ -3008,18 +3022,7 @@ public:
     }
     netdevs.host.mtu = netdevs.peer.mtu = desiredMTU;
 
-    if (access("/run/udev/control", F_OK) == 0)
-    {
-      // Netkit names are generated from the numeric fragment, not shell input.
-      // The existing command owner bounds output/deadline, reaps with waitid,
-      // and cancels the child before retiring its Ring operations.
-      String command = {};
-      command.snprintf<"exec udevadm wait --initialized=yes --timeout=5 /sys/class/net/{}"_ctv>(netdevs.host.name);
-      String output;
-      if (co_await ProdigyCommandCapture::run(coro, command, output,
-          ProdigyCommandCapture::Clock::now() + std::chrono::seconds(6), failureReport) == false)
-        co_return false;
-    }
+    if (co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport) == false) co_return false;
     if (!isCurrent()) co_return false;
     if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false) co_return false;
     // A retained namespace may predate host-scope IPv4 whitehole addresses.
@@ -3051,7 +3054,15 @@ public:
     co_return finishNetworkRestore(failureReport);
   }
 
-  bool setupNetwork(String *failureReport = nullptr)
+  // Suspends once, for the host peer's udev initialization (see
+  // waitForHostNetkitUdevInitializationAsync); coro carries that wait. On
+  // resumption nothing of this container is touched if it was destroyed
+  // meanwhile, and the setup fails if `current` says the start is no longer
+  // wanted; either way the caller's failure path tears down what was built.
+  // blockingLegacy (ContainerManager::startContainer's synchronous callers
+  // only) waits for udev inline instead and never suspends.
+  ProdigyHostTask<bool> setupNetworkAsync(CoroutineStack *coro, String *failureReport = nullptr,
+      std::function<bool()> current = {}, bool blockingLegacy = false)
   {
     int hostnetnsfd = Filesystem::openFileAt(-1, "/proc/self/ns/net"_ctv, O_RDONLY);
     if (hostnetnsfd < 0)
@@ -3062,7 +3073,7 @@ public:
       }
       basics_log("setupNetwork failed uuid=%llu reason=open-host-netns errno=%d(%s)\n",
                  (unsigned long long)plan.uuid, errno, strerror(errno));
-      return false;
+      co_return false;
     }
 
     String path;
@@ -3080,7 +3091,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     const uint32_t existingHostIfidx = if_nametoindex(netdevs.host.name.c_str());
@@ -3099,7 +3110,7 @@ public:
                  unsigned(existingHostIfidx));
       ::close(peernetnsfd);
       ::close(hostnetnsfd);
-      return false;
+      co_return false;
     }
 
     netdevs.createPair(pid, NETKIT_SCRUB_NONE, NETKIT_SCRUB_NONE);
@@ -3114,7 +3125,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
     netdevs.getInfo();
     netdevs.peer.getInfo();
@@ -3136,7 +3147,7 @@ public:
                  unsigned(netdevs.peer.ifidx));
       ::close(peernetnsfd);
       ::close(hostnetnsfd);
-      return false;
+      co_return false;
     }
 
     prodigyTraceContainerStage("neuron-netkit-created", plan.config.deploymentID(), plan.uuid);
@@ -3153,17 +3164,43 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     host.bringUp();
     peer.bringUp();
 
-    if (applyHostNetkitIPv4SourceValidationPolicy(failureReport) == false)
+    bool udevInitialized = false;
+    if (blockingLegacy)
+    {
+      udevInitialized = waitForHostNetkitUdevInitialization(failureReport);
+    }
+    else
+    {
+      const std::weak_ptr<uint8_t> lifetime = storageLifetime;
+      udevInitialized = co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport);
+      if (lifetime.expired())
+      {
+        // Destroyed while udev ran: its destroy path owns the netkit pair.
+        ::close(peernetnsfd);
+        ::close(hostnetnsfd);
+        co_return false;
+      }
+      if (udevInitialized && current && current() == false)
+      {
+        if (failureReport)
+        {
+          failureReport->snprintf<"container {itoa} start was superseded during network setup"_ctv>(plan.uuid);
+        }
+        udevInitialized = false;
+        errno = ECANCELED;
+      }
+    }
+    if (udevInitialized == false || applyHostNetkitIPv4SourceValidationValues(failureReport) == false)
     {
       ::close(peernetnsfd);
       ::close(hostnetnsfd);
-      return false;
+      co_return false;
     }
 
 
@@ -3195,7 +3232,7 @@ public:
       }
       ::close(peernetnsfd);
       ::close(hostnetnsfd);
-      return false;
+      co_return false;
     }
 
     if (installContainerWhiteholeIPv6Addresses(peer, plan.whiteholes) == false)
@@ -3206,7 +3243,7 @@ public:
       }
       ::close(peernetnsfd);
       ::close(hostnetnsfd);
-      return false;
+      co_return false;
     }
 
     for (const Wormhole& wormhole : plan.wormholes)
@@ -3236,7 +3273,7 @@ public:
       }
       ::close(peernetnsfd);
       ::close(hostnetnsfd);
-      return false;
+      co_return false;
     }
 
     struct container_network_policy networkPolicy = {};
@@ -3250,7 +3287,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     // add us to host map
@@ -3265,7 +3302,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     if (thisNeuron->tcx_ingress_program == nullptr || thisNeuron->tcx_egress_program == nullptr)
@@ -3286,7 +3323,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     if (prodigyResolveContainerRouterBPFPath(plan.networkAccess, false, path, failureReport) == false)
@@ -3299,7 +3336,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
     prodigyTraceContainerStage("neuron-host-router-ready", plan.config.deploymentID(), plan.uuid);
     peer_program = host.attachBPF(prodigyContainerEgressNetkitAttachType(), path, "ct_egress"_ctv,
@@ -3331,7 +3368,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     prodigyTraceContainerStage("neuron-egress-attached", plan.config.deploymentID(), plan.uuid);
@@ -3346,7 +3383,7 @@ public:
       host.detachBPF(prodigyContainerEgressNetkitAttachType());
       peer_program = nullptr;
       if (failureReport) failureReport->assign("failed to attach container netkit ingress handoff"_ctv);
-      return false;
+      co_return false;
     }
 
     thisNeuron->syncWhiteholeBindingsForContainerPeer(this);
@@ -3367,7 +3404,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     if (prodigyResolveContainerRouterBPFPath(plan.networkAccess, true, path, failureReport) == false)
@@ -3380,7 +3417,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
     bool tcpFlowMapReused = false;
     if (attachContainerIngressProgram(host, path, tcpFlowMapReused, !plan.wormholes.empty()) == false)
@@ -3403,7 +3440,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
     prodigyTraceContainerStage("neuron-ingress-attached", plan.config.deploymentID(), plan.uuid);
     primary_program->setArrayElement("lc_subnet"_ctv, 0, thisNeuron->lcsubnet6);
@@ -3425,7 +3462,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     if (syncDeclaredNetworkPolicy() == false)
@@ -3443,7 +3480,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     if (syncContainerDeviceMaps(this, false, failureReport) == false)
@@ -3460,7 +3497,7 @@ public:
       {
         ::close(hostnetnsfd);
       }
-      return false;
+      co_return false;
     }
 
     syncPeerOverlayRoutingProgram();
@@ -3474,7 +3511,7 @@ public:
     {
       ::close(hostnetnsfd);
     }
-    return true;
+    co_return true;
   }
 
   bool removeVerifiedResidualColdRestartNetkit(String *failureReport = nullptr)
@@ -14894,7 +14931,7 @@ public:
     formatContainerStartupFailure(reason, ContainerStartupStep::none, 0, crashReport, prodigyContainerStartupFailureReasonMaxBytes);
   }
 
-  // startContainerProcess's failure paths set errno to the failed step's
+  // startContainerProcessAsync's failure paths set errno to the failed step's
   // cause and return; these cleanups run after that, while startContainer
   // reads errno. Their own close, mkdir or unlink failures (EBADF, EEXIST,
   // ENOENT) must never replace the step's errno, or a report names a cause
@@ -14941,29 +14978,112 @@ public:
   };
 
   // Every Neuron-side step before the child execs names itself and its errno
-  // in failureReport (see startContainerProcess for the steps); the child's
-  // own steps arrive later over the startup failure channel.
-  static bool startContainer(Container *container, bool isRestart = false, String *failureReport = nullptr)
+  // in failureReport (see startContainerProcessAsync for the steps); the
+  // child's own steps arrive later over the startup failure channel.
+  //
+  // The start suspends on the Ring (see startContainerProcessAsync). When it
+  // resumes false, the caller must check that the container still exists
+  // before touching it: a start abandoned because the container was destroyed
+  // meanwhile reports ECANCELED and leaves it alone.
+  static ProdigyHostTask<bool> startContainerAsync(Container *container, bool isRestart = false, String *failureReport = nullptr,
+                                                   std::function<bool()> current = {}, bool blockingLegacy = false)
   {
     ContainerStartupStep step = ContainerStartupStep::admission;
     String localFailure = {};
     String *failure = failureReport ? failureReport : &localFailure;
+    const std::weak_ptr<uint8_t> lifetime = container ? container->storageLifetime : std::weak_ptr<uint8_t> {};
     errno = 0;
-    if (startContainerProcess(container, isRestart, failure, step))
+    if (co_await startContainerProcessAsync(container, isRestart, failure, step, std::move(current), blockingLegacy))
     {
-      return true;
+      co_return true;
     }
     const int stepErrno = errno;
-    closeContainerStartupFailureChannel(container);
+    if (lifetime.expired() == false)
+    {
+      closeContainerStartupFailureChannel(container);
+    }
     if (failure->size() == 0)
     {
       failure->assign("container start failed"_ctv);
     }
     nameContainerStartupFailure(failure, step, stepErrno);
-    return false;
+    co_return false;
   }
 
-  static bool startContainerProcess(Container *container, bool isRestart, String *failureReport, ContainerStartupStep& step)
+  // Synchronous entry for the callers not yet converted to
+  // startContainerAsync (restartContainer and the in-place update's process
+  // start). It runs the same steps but waits for the startup handshake and
+  // udev inline, as before, so it never suspends.
+  static bool startContainer(Container *container, bool isRestart = false, String *failureReport = nullptr)
+  {
+    bool settled = false;
+    bool started = false;
+    auto drive = [&]() -> void {
+      started = co_await startContainerAsync(container, isRestart, failureReport, {}, true);
+      settled = true;
+    };
+    drive();
+    if (settled == false)
+    {
+      basics_log("error: synchronous container start suspended uuid=%llu\n",
+                 (unsigned long long)(container ? container->plan.uuid : 0));
+      std::abort();
+    }
+    return started;
+  }
+
+  // A child cloned for a start that then failed: kill it and hand it to the
+  // Ring's reaper instead of waiting for it here, and close the start's
+  // pidfd. Preserves errno, which names the failed step.
+  static void abandonStartupChild(pid_t childPid, int& pidfd)
+  {
+    const int stepErrno = errno;
+    (void)ProdigyKilledChildReaper::killAndReap(childPid, "container startup child");
+    if (pidfd > 0)
+    {
+      close(pidfd);
+      pidfd = -1;
+    }
+    errno = stepErrno;
+  }
+
+  // Waits for a startup descriptor to become readable: on the Ring, or inline
+  // for the legacy synchronous start (which never suspends).
+  static ProdigyHostCompletion<ProdigyRingReadableWait::Outcome> awaitStartupReadable(int fd, uint64_t timeoutMs, bool blockingLegacy)
+  {
+    if (blockingLegacy == false)
+    {
+      return ProdigyRingReadableWait::await(fd, timeoutMs);
+    }
+    return ProdigyHostCompletion<ProdigyRingReadableWait::Outcome>([fd, timeoutMs](std::function<void(ProdigyRingReadableWait::Outcome)> done) {
+      pollfd ready = {.fd = fd, .events = POLLIN, .revents = 0};
+      int polled = 0;
+      do polled = poll(&ready, 1, int(timeoutMs));
+      while (polled < 0 && errno == EINTR);
+      done(polled > 0 ? ProdigyRingReadableWait::Outcome::readable
+                      : (polled == 0 ? ProdigyRingReadableWait::Outcome::timedOut : ProdigyRingReadableWait::Outcome::failed));
+    });
+  }
+
+  // Starts the container's process. It suspends at most three times, each on
+  // the Ring and never blocking it:
+  //   1. the child's first startup handshake byte (a Ring poll bounded by
+  //      containerStartupHandshakeTimeoutMs);
+  //   2. only if that handshake failed, up to 200 ms for the child's exit, to
+  //      name how it ended;
+  //   3. the host netkit peer's udev initialization, inside setupNetworkAsync.
+  // After each, the container is re-checked:
+  //   - destroyed (its lifetime token expired): nothing of it is touched. The
+  //     child is handed to the reaper, the start's own descriptors close, and
+  //     the neuron listener, unix pair half, pidfd and network are left to the
+  //     destroy path that already owns them. errno = ECANCELED.
+  //   - pending destroy, or `current` says the start is no longer wanted: the
+  //     ordinary failure path for that step runs, in its existing order, with
+  //     errno = ECANCELED.
+  // A child of any failed start is killed and reaped on the Ring without
+  // waiting for it here (abandonStartupChild).
+  static ProdigyHostTask<bool> startContainerProcessAsync(Container *container, bool isRestart, String *failureReport, ContainerStartupStep& step,
+                                                          std::function<bool()> current = {}, bool blockingLegacy = false)
   {
     step = ContainerStartupStep::admission;
     if (container == nullptr)
@@ -14973,8 +15093,13 @@ public:
         failureReport->assign("container is unavailable"_ctv);
       }
       errno = EINVAL;
-      return false;
+      co_return false;
     }
+    const std::weak_ptr<uint8_t> lifetime = container->storageLifetime;
+    // Valid only while lifetime has not expired.
+    auto stillWanted = [&]() -> bool {
+      return container->pendingDestroy == false && (!current || current());
+    };
     closeContainerStartupFailureChannel(container);
     container->networkCleanupComplete = false;
     container->networkCleanupPending = false;
@@ -14989,7 +15114,7 @@ public:
             "host network namespace or requested capability is not approved"_ctv);
       }
       errno = EPERM;
-      return false;
+      co_return false;
     }
     step = ContainerStartupStep::cgroup;
     if (container->cgroup < 0)
@@ -14999,15 +15124,15 @@ public:
         failureReport->assign("container cgroup is unavailable"_ctv);
       }
       errno = EBADF;
-      return false;
+      co_return false;
     }
-    if (!ensureIsolatedChildCgroupDescriptors(container, failureReport)) return false;
+    if (!ensureIsolatedChildCgroupDescriptors(container, failureReport)) co_return false;
     ensureSigchldIsWaitable();
 
     step = ContainerStartupStep::mkdir;
     if (prepareContainerArtifactParent(failureReport) == false)
     {
-      return false;
+      co_return false;
     }
 
     if (container->artifactRootPath.size() == 0)
@@ -15029,7 +15154,7 @@ public:
     container->artifactQuotaVerified = enforceArtifactQuota(container->artifactRootPath, container->plan.filesystemMB(),
                                                             false, failureReport);
     if (!container->artifactQuotaVerified)
-      return false;
+      co_return false;
     if (container->executePath.size() == 0 || container->executeArchitecture == MachineCpuArchitecture::unknown)
     {
       String launchMetadataFailure = {};
@@ -15044,7 +15169,7 @@ public:
         }
 
         errno = launchMetadataErrno;
-        return false;
+        co_return false;
       }
     }
 
@@ -15058,7 +15183,7 @@ public:
             container->plan.uuid,
             String(strerror(errno)));
       }
-      return false;
+      co_return false;
     }
     if (parentSupplementaryGroupCount > 0)
     {
@@ -15069,7 +15194,7 @@ public:
             uint64_t(uint32_t(parentSupplementaryGroupCount)));
       }
       errno = EPERM;
-      return false;
+      co_return false;
     }
 
     int containerOutputLogFDs[2] = {-1, -1};
@@ -15077,7 +15202,7 @@ public:
     step = ContainerStartupStep::output;
     if (prepareContainerOutputLogs(container, containerOutputLogFDs[0], containerOutputLogFDs[1], failureReport) == false)
     {
-      return false;
+      co_return false;
     }
 
     int neuronListenerFD = -1;
@@ -15087,7 +15212,7 @@ public:
     step = ContainerStartupStep::descriptors;
     if (prepareContainerNeuronListener(container, neuronListenerFD, failureReport) == false)
     {
-      return false;
+      co_return false;
     }
 
     int socs[2] = {-1, -1};
@@ -15110,7 +15235,7 @@ public:
       {
         failureReport->snprintf<"socketpair failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(errno)));
       }
-      return false;
+      co_return false;
     }
 
     // The child's one failure packet (step, errno, bounded text) travels on
@@ -15126,7 +15251,7 @@ public:
       }
       closeNeuronSocketPair();
       errno = channelErrno;
-      return false;
+      co_return false;
     }
     container->startupFailureFD = startupFailureChannel[0];
 
@@ -15141,7 +15266,7 @@ public:
       close(startupFailureChannel[1]);
       closeNeuronSocketPair();
       errno = syncErrno;
-      return false;
+      co_return false;
     }
 
     step = ContainerStartupStep::securityPolicy;
@@ -15167,7 +15292,7 @@ public:
       close(startupFailureChannel[1]);
       closeNeuronSocketPair();
       errno = seccompErrno;
-      return false;
+      co_return false;
     }
 
     struct StartupSyncPayload {
@@ -15214,7 +15339,7 @@ public:
         close(startupFailureChannel[1]);
         closeNeuronSocketPair();
         errno = cgroupErrno;
-        return false;
+        co_return false;
       }
       close(cgroupEvents);
       args.flags |= CLONE_INTO_CGROUP;
@@ -15242,7 +15367,7 @@ public:
       close(startupFailureChannel[1]);
       closeNeuronSocketPair();
       errno = cloneErrno;
-      return false;
+      co_return false;
     }
 
     if (container->pid == 0) // child
@@ -15771,25 +15896,61 @@ public:
         neuronListenerFD = -1;
       }
       step = ContainerStartupStep::identity;
+      const pid_t childPid = container->pid;
       uint8_t groupsCleared = 0;
       errno = 0;
       // The cloned child runs between clone and this write in a copy of a
       // multithreaded process; if it stalls there (a lock another Neuron
       // thread held at clone time), a plain read would hold this Ring
-      // forever. Wait a bounded time, then take the failure path below,
-      // which reports and kills the child.
-      pollfd groupsReady = {.fd = startupSync[1], .events = POLLIN, .revents = 0};
-      int groupsPolled = 0;
-      do groupsPolled = poll(&groupsReady, 1, int(containerStartupHandshakeTimeoutMs));
-      while (groupsPolled < 0 && errno == EINTR);
-      if (groupsPolled == 0) errno = ETIMEDOUT;
-      if (groupsPolled <= 0 ||
-          read(startupSync[1], &groupsCleared, sizeof(groupsCleared)) != ssize_t(sizeof(groupsCleared)) || groupsCleared != 1)
+      // forever. Wait for the byte on a Ring poll bounded by a Ring timer,
+      // then take the failure path below, which reports and kills the child.
+      const ProdigyRingReadableWait::Outcome groupsReady =
+          co_await awaitStartupReadable(startupSync[1], uint64_t(containerStartupHandshakeTimeoutMs), blockingLegacy);
+      if (lifetime.expired())
+      {
+        // Destroyed while waiting: the destroy path owns the container's
+        // pidfd and neuron listener; the pair halves are still the start's.
+        neuronListenerCleanup.released = true;
+        close(startupSync[1]);
+        if (socs[0] >= 0) close(socs[0]);
+        int unownedPidfd = -1;
+        errno = ECANCELED;
+        abandonStartupChild(childPid, unownedPidfd);
+        co_return false;
+      }
+      bool handshakeCompleted = false;
+      if (stillWanted() == false)
+      {
+        errno = ECANCELED;
+      }
+      else if (groupsReady == ProdigyRingReadableWait::Outcome::timedOut)
+      {
+        errno = ETIMEDOUT;
+      }
+      else if (groupsReady == ProdigyRingReadableWait::Outcome::failed)
+      {
+        errno = EIO;
+      }
+      else
+      {
+        ssize_t received = -1;
+        do received = recv(startupSync[1], &groupsCleared, sizeof(groupsCleared), MSG_DONTWAIT);
+        while (received < 0 && errno == EINTR);
+        handshakeCompleted = received == ssize_t(sizeof(groupsCleared)) && groupsCleared == 1;
+      }
+      if (handshakeCompleted == false)
       {
         const int groupsErrno = (errno != 0) ? errno : EPROTO;
         if (failureReport)
         {
-          failureReport->snprintf<"supplementary group handshake failed for container {itoa}"_ctv>(container->plan.uuid);
+          if (groupsErrno == ECANCELED)
+          {
+            failureReport->snprintf<"container {itoa} start was superseded during the supplementary group handshake"_ctv>(container->plan.uuid);
+          }
+          else
+          {
+            failureReport->snprintf<"supplementary group handshake failed for container {itoa}"_ctv>(container->plan.uuid);
+          }
           // A child that failed before the handshake wrote its stage to the
           // workload's stderr log: name it, or the report says only that the
           // child is gone.
@@ -15802,17 +15963,26 @@ public:
             failureReport->append(": child: "_ctv);
             failureReport->append(stage, uint64_t(end));
           }
-          // Name how the child ended (or that it still runs) before the
-          // kill below hides it.
-          siginfo_t ended = {};
-          bool reaped = false;
-          for (uint32_t attempt = 0; attempt < 200 && reaped == false; attempt += 1)
+          // Name how the child ended (or that it still runs) before the kill
+          // below hides it. Its pidfd turns readable when it exits; give it
+          // up to 200 ms on the Ring.
+          if (container->pidfd > 0)
           {
-            ended = {};
-            reaped = waitid(P_PID, id_t(container->pid), &ended, WEXITED | WNOHANG | WNOWAIT | __WALL) == 0 && ended.si_pid == container->pid;
-            if (reaped == false) usleep(1'000);
+            (void)co_await awaitStartupReadable(container->pidfd, 200, blockingLegacy);
+            if (lifetime.expired())
+            {
+              neuronListenerCleanup.released = true;
+              close(startupSync[1]);
+              if (socs[0] >= 0) close(socs[0]);
+              int unownedPidfd = -1;
+              errno = ECANCELED;
+              abandonStartupChild(childPid, unownedPidfd);
+              co_return false;
+            }
           }
-          if (reaped == false) failureReport->append("; child still running"_ctv);
+          siginfo_t ended = {};
+          const bool exited = waitid(P_PID, id_t(childPid), &ended, WEXITED | WNOHANG | WNOWAIT | __WALL) == 0 && ended.si_pid == childPid;
+          if (exited == false) failureReport->append("; child still running"_ctv);
           else if (ended.si_code == CLD_EXITED) failureReport->snprintf_add<"; child exited with code {itoa}"_ctv>(int64_t(ended.si_status));
           else failureReport->snprintf_add<"; child killed by signal {itoa}"_ctv>(int64_t(ended.si_status));
         }
@@ -15821,15 +15991,9 @@ public:
         {
           close(socs[0]);
         }
-        kill(container->pid, SIGKILL);
-        waitpid(container->pid, nullptr, 0);
-        if (container->pidfd > 0)
-        {
-          close(container->pidfd);
-          container->pidfd = -1;
-        }
         errno = groupsErrno;
-        return false;
+        abandonStartupChild(childPid, container->pidfd);
+        co_return false;
       }
       step = ContainerStartupStep::idmap;
       if (useUserNamespace && mapIDs(container, failureReport) == false)
@@ -15841,17 +16005,10 @@ public:
           close(socs[0]);
         }
 
-        kill(container->pid, SIGKILL);
-        waitpid(container->pid, nullptr, 0);
-
-        if (container->pidfd > 0)
-        {
-          close(container->pidfd);
-          container->pidfd = -1;
-        }
+        abandonStartupChild(childPid, container->pidfd);
 
         errno = mapErrno;
-        return false;
+        co_return false;
       }
 
       // Build the rootfs's idmapped tree for the child's namespace (it cannot
@@ -15874,15 +16031,9 @@ public:
           {
             close(socs[0]);
           }
-          kill(container->pid, SIGKILL);
-          waitpid(container->pid, nullptr, 0);
-          if (container->pidfd > 0)
-          {
-            close(container->pidfd);
-            container->pidfd = -1;
-          }
+          abandonStartupChild(childPid, container->pidfd);
           errno = ownershipErrno;
-          return false;
+          co_return false;
         }
       }
 
@@ -15897,7 +16048,27 @@ public:
       if (container->plan.useHostNetworkNamespace == false)
       {
         step = ContainerStartupStep::network;
-        if (container->setupNetwork(failureReport) == false)
+        // The udev wait inside resumes through this stack; it is retired
+        // once its last consumer returns (see ReplacementWaitStack).
+        struct NetworkWaitStack {
+          ReplacementWaitStack *stack = new ReplacementWaitStack();
+          ~NetworkWaitStack() { stack->finish(); }
+        } networkWait;
+        const bool networkReady = co_await container->setupNetworkAsync(networkWait.stack, failureReport,
+            [&]() -> bool { return stillWanted(); }, blockingLegacy);
+        if (lifetime.expired())
+        {
+          // Destroyed during the udev wait: its destroy path owns the
+          // container's pidfd, neuron listener, unix pair half and network.
+          neuronListenerCleanup.released = true;
+          if (idmappedRootTreeFD >= 0) close(idmappedRootTreeFD);
+          close(startupSync[1]);
+          int unownedPidfd = -1;
+          errno = ECANCELED;
+          abandonStartupChild(childPid, unownedPidfd);
+          co_return false;
+        }
+        if (networkReady == false)
         {
           const int networkErrno = errno;
           if (idmappedRootTreeFD >= 0) close(idmappedRootTreeFD);
@@ -15915,17 +16086,10 @@ public:
             container->isPair = false;
           }
 
-          kill(container->pid, SIGKILL);
-          waitpid(container->pid, nullptr, 0);
-
-          if (container->pidfd > 0)
-          {
-            close(container->pidfd);
-            container->pidfd = -1;
-          }
+          abandonStartupChild(childPid, container->pidfd);
 
           errno = networkErrno;
-          return false;
+          co_return false;
         }
       }
       else
@@ -16014,11 +16178,9 @@ public:
           failureReport->snprintf<"startup sync write failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(startupWriteErrno)));
         }
         thisNeuron->popContainer(container); releaseUnpublishedContainerSocket(container);
-        kill(container->pid, SIGKILL);
-        waitpid(container->pid, nullptr, 0);
-        if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
+        abandonStartupChild(childPid, container->pidfd);
         errno = startupWriteErrno;
-        return false;
+        co_return false;
       }
 
       appendContainerTrace(container,
@@ -16066,10 +16228,10 @@ public:
                            container->fslot,
                            (container->isFixedFile && container->fslot >= 0 ? Ring::getFDFromFixedFileSlot(container->fslot) : container->fd));
       neuronListenerCleanup.released = true;
-      return true;
+      co_return true;
     }
 
-    return false;
+    co_return false;
   }
 
   // Coroutine arguments must own every value used after suspension. Callers
