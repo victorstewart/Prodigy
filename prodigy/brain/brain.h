@@ -19,6 +19,7 @@
 #include <string>
 #include <type_traits>
 #include <tuple>
+#include <vector>
 #include <net/if.h>
 #include <openssl/x509v3.h>
 #include <openssl/x509_vfy.h>
@@ -10348,6 +10349,127 @@ public:
   }
 #endif
 
+  // Observe majority durability without changing the release policy of any
+  // caller. The first explicit wait (or a debug trace) enables observation
+  // for this epoch, including late receipts after a caller timed out.
+  // Before switching policy, gate promotion and Mothership replies, provider
+  // purchases/provisioning, address and DNS changes, TLS, reservations,
+  // resize and Neuron actions here. Preserve stronger capability fences.
+  enum class AuthorityCommitOutcome { committed, indeterminate };
+  using AuthorityCommitCompletion = std::function<void(AuthorityCommitOutcome, const String&)>;
+  struct AuthorityCommitWaiter {
+    int64_t startedMs;
+    uint32_t timeoutMs;
+    AuthorityCommitCompletion completion;
+  };
+  uint64_t committedAuthorityGeneration = 0;
+  std::multimap<uint64_t, AuthorityCommitWaiter> authorityCommitWaiters;
+  bool observingAuthorityCommits = false;
+
+  // A disconnected Brain retains its seat. Only a verified transition ack
+  // from its current registration can supply that seat's generation.
+  std::vector<uint64_t> authorityCommitVotes() const
+  {
+    ClusterTopology topology = {};
+    const uint128_t local = selfBrainUUID();
+    if (!weAreMaster || !local || !nBrains || !loadAuthoritativeClusterTopology(topology)) return {};
+    std::vector<uint64_t> votes;
+    bytell_hash_set<uint128_t> identities;
+    for (const auto& member : topology.machines)
+    {
+      if (!member.isBrain) continue;
+      if (!member.uuid || !identities.insert(member.uuid).second) return {};
+      if (member.uuid == local)
+      {
+        votes.push_back(durableMasterAuthorityRuntimeStateGeneration);
+        continue;
+      }
+      votes.push_back(0);
+      BrainView *peer = brainPeerForTopologyMember(member);
+      if (!peerCanReceiveMasterAuthorityState(peer)) continue;
+      auto tracking = masterAuthorityReplicationByPeer.find(peer);
+      if (tracking == masterAuthorityReplicationByPeer.end() || !tracking->second.matchesPeer(peer) ||
+          tracking->second.acknowledgedTransitionDigest.size() != 64) continue;
+      const uint64_t generation = tracking->second.acknowledgedGeneration;
+      if (generation <= masterAuthorityRuntimeState.generation) votes.back() = generation;
+    }
+    if (!identities.contains(local) || votes.size() != nBrains) return {};
+    return votes;
+  }
+
+  void observeAuthorityCommits(int64_t nowMs = -1)
+  {
+#if PRODIGY_DEBUG
+    if (prodigyRuntimeTraceEnabled()) observingAuthorityCommits = true;
+#endif
+    if (!observingAuthorityCommits || !weAreMaster) return;
+    if (nowMs < 0) nowMs = Time::msSinceBoot();
+    const uint64_t epoch = masterAuthorityEpoch;
+    auto votes = authorityCommitVotes();
+    if (!votes.empty() && highestWrittenMasterAuthorityGenerationEpoch == epoch)
+    {
+      // The lower median has a strict majority at or above it. The master
+      // must be one of those votes, and an earlier term alone never commits.
+      auto majority = votes.begin() + (votes.size() - 1) / 2;
+      std::nth_element(votes.begin(), majority, votes.end());
+      const uint64_t candidate = std::min(*majority, durableMasterAuthorityRuntimeStateGeneration);
+      const uint64_t term = prodigyMasterAuthorityTerm(masterAuthorityRuntimeState.generation);
+      if (candidate > committedAuthorityGeneration && candidate <= masterAuthorityRuntimeState.generation &&
+          term < prodigyMasterAuthorityTermLimit && candidate > (term << prodigyMasterAuthorityTermShift))
+      {
+        committedAuthorityGeneration = candidate;
+#if PRODIGY_DEBUG
+        traceAuthorityCommit("majority-durable", candidate);
+#endif
+      }
+    }
+
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    for (auto it = authorityCommitWaiters.begin(); it != authorityCommitWaiters.end();)
+    {
+      const uint64_t generation = it->first;
+      const auto& waiter = it->second;
+      const bool expired = nowMs - waiter.startedMs >= waiter.timeoutMs;
+      if (!expired && generation > committedAuthorityGeneration) { ++it; continue; }
+      String failure;
+      if (expired)
+      {
+        if (votes.empty())
+          failure.assign("control-plane change not committed: authoritative topology unavailable. The outcome is indeterminate"_ctv);
+        else
+        {
+          const auto count = std::count_if(votes.begin(), votes.end(),
+              [generation](uint64_t vote) { return vote >= generation; });
+          failure.snprintf<"control-plane change not committed: {itoa} of {itoa} Brains acknowledged within {itoa} ms. The outcome is indeterminate"_ctv>(
+              uint32_t(count), uint32_t(votes.size()), waiter.timeoutMs);
+          if (votes.size() == 2) failure.append(". A two-Brain cluster requires both Brains online to commit"_ctv);
+        }
+      }
+      auto completion = std::move(it->second.completion);
+      authorityCommitWaiters.erase(it);
+      completion(expired ? AuthorityCommitOutcome::indeterminate : AuthorityCommitOutcome::committed, failure);
+      if (lifetime.expired() || epoch != masterAuthorityEpoch) return;
+      // A callback may have registered or completed another wait.
+      it = authorityCommitWaiters.begin();
+    }
+  }
+
+  void awaitAuthorityCommit(uint64_t epoch, uint64_t generation, uint32_t timeoutMs,
+                            AuthorityCommitCompletion completion)
+  {
+    if (!completion) return;
+    if (!weAreMaster || epoch != masterAuthorityEpoch || !generation ||
+        generation > masterAuthorityRuntimeState.generation || !timeoutMs)
+    {
+      completion(AuthorityCommitOutcome::indeterminate, "control-plane change not committed: invalid authority wait. The outcome is indeterminate"_ctv);
+      return;
+    }
+    const int64_t nowMs = Time::msSinceBoot();
+    observingAuthorityCommits = true;
+    authorityCommitWaiters.emplace(generation, AuthorityCommitWaiter{nowMs, timeoutMs, std::move(completion)});
+    observeAuthorityCommits(nowMs);
+  }
+
   bool commitMasterAuthorityStateChange(bool advanceGeneration = true)
   {
     if (advanceGeneration)
@@ -10376,6 +10498,7 @@ public:
     tryReleaseInitialControlPlaneBootstrap();
     flushDeferredTlsResumptionPushes();
     settleMasterAuthorityGenerationWaiters();
+    observeAuthorityCommits();
     return true;
   }
 
@@ -10478,6 +10601,8 @@ public:
     if (lifetime.expired()) return;
     settleMasterAuthorityGenerationWaiters();
     if (masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
+    if (!lifetime.expired() && masterAuthorityEpoch == epoch && result == RuntimePersistenceResult::durable)
+      observeAuthorityCommits();
   }
 
   void noteMasterAuthorityGenerationWritten(uint64_t epoch, uint64_t generation)
@@ -23478,6 +23603,7 @@ public:
     refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
     expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+    if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
@@ -30819,6 +30945,10 @@ public:
     {
       masterAuthorityEpoch = 1;
     }
+    committedAuthorityGeneration = 0;
+    observingAuthorityCommits = false;
+    auto abandoned = std::move(authorityCommitWaiters);
+    authorityCommitWaiters.clear();
     pendingPeerMasterElectionPersistence = {};
     pendingLateLaunchHealthGraceProgress.clear();
     // Detached fragment candidates belong to the exact authority epoch that
@@ -30840,6 +30970,9 @@ public:
       (void)operationID;
       for (auto& waiter : waiters) if (waiter) waiter(false);
     }
+    for (auto& entry : abandoned)
+      entry.second.completion(AuthorityCommitOutcome::indeterminate,
+          "control-plane change not committed: authority changed. The outcome is indeterminate"_ctv);
   }
 
   void forfeitMasterStatus(void)

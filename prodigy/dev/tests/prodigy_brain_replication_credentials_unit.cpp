@@ -21950,6 +21950,137 @@ static void testCombinedMasterAuthorityAuthorizationAndAckBinding(TestSuite& sui
 
 }
 
+static void testAuthorityMajorityCommit(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  ScopedSocketPair sockets;
+  if (!sockets.create(suite, "majority_authority_peer_socket")) return;
+  ResumableAddMachinesBrain brain;
+  NoopBrainIaaS iaas;
+  brain.iaas = &iaas;
+  TestNeuron self;
+  self.uuid = 0x7631;
+  NeuronBase *previous = thisNeuron;
+  thisNeuron = &self;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.clusterUUID = 0x7610;
+  auto addVoter = [&](uint128_t uuid) {
+    ClusterMachine member;
+    member.uuid = uuid;
+    member.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(member);
+    brain.nBrains = uint8_t(brain.authoritativeTopology.machines.size());
+  };
+  addVoter(self.uuid);
+  using Outcome = Brain::AuthorityCommitOutcome;
+  std::vector<uint64_t> released;
+  std::vector<std::string> failures;
+  auto wait = [&](uint64_t generation) {
+    brain.awaitAuthorityCommit(brain.masterAuthorityEpoch, generation, 30'000,
+        [&, generation](Outcome outcome, const String& failure) {
+          if (outcome == Outcome::committed) released.push_back(generation);
+          else failures.emplace_back(failure.c_str());
+        });
+  };
+  auto stage = [&] {
+    brain.holdRuntimePersistence = true;
+    brain.noteMasterAuthorityRuntimeStateChanged(false, true);
+    return brain.masterAuthorityRuntimeState.generation;
+  };
+
+  brain.durableMasterAuthorityRuntimeStateGeneration = 17;
+  brain.noteMasterAuthorityGenerationWritten(brain.masterAuthorityEpoch, 17);
+  brain.openMasterAuthorityTerm(1);
+  const uint64_t promotion = stage();
+  wait(17);
+  wait(promotion);
+  suite.expect(released.empty() && brain.committedAuthorityGeneration == 0,
+               "majority_authority_inherited_local_revision_cannot_commit_before_promotion");
+  brain.finishRuntimePersistence(true);
+  suite.expect(released == std::vector<uint64_t>{17, promotion} && failures.empty(),
+               "majority_authority_one_brain_promotion_releases_prior_term_in_order");
+
+  BrainView peer;
+  peer.uuid = 0x7632;
+  peer.boottimens = 7632;
+  peer.connected = true;
+  peer.registrationFresh = true;
+  peer.isFixedFile = true;
+  peer.isMasterBrain = false;
+  peer.fslot = sockets.adoptLeftIntoFixedFileSlot();
+  peer.existingMasterUUID = self.uuid;
+  peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+  brain.brains.insert(&peer);
+  addVoter(peer.uuid);
+  auto acknowledge = [&](bool valid) {
+    String serialized, digest;
+    serializeMasterAuthorityTransition(serialized, brain.masterAuthorityRuntimeState, brain.brainConfig);
+    suite.require(prodigyComputeSHA256Hex(serialized, digest), "majority_authority_digest");
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+    ProdigyMasterAuthorityStateTransitionAck ack;
+    ack.generation = brain.masterAuthorityRuntimeState.generation;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    ack.transitionDigest.assign(digest);
+    if (!valid && ack.transitionDigest.size()) ack.transitionDigest[0] ^= 1;
+    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+  };
+
+  const uint64_t two = stage();
+  wait(two);
+  brain.finishRuntimePersistence(true);
+  acknowledge(false);
+  peer.connected = false;
+  brain.observeAuthorityCommits(Time::msSinceBoot() + 30'000);
+  suite.expect(brain.committedAuthorityGeneration == promotion && failures.size() == 1 &&
+                   failures[0].find("1 of 2 Brains") != std::string::npos &&
+                   failures[0].find("indeterminate") != std::string::npos &&
+                   failures[0].find("both Brains") != std::string::npos,
+               "majority_authority_two_requires_both_and_times_out_indeterminate");
+  peer.connected = true;
+  acknowledge(true);
+  suite.expect(brain.committedAuthorityGeneration == two && released.size() == 2 &&
+                   brain.authorityCommitWaiters.empty(),
+               "majority_authority_late_commit_never_completes_timed_out_wait_twice");
+
+  addVoter(0x7633); // No registration for the third voter.
+  const uint64_t first = stage();
+  brain.finishRuntimePersistence(true);
+  const uint64_t second = stage();
+  wait(second);
+  wait(first);
+  acknowledge(true);
+  suite.expect(brain.committedAuthorityGeneration == first && released.size() == 3 && released.back() == first,
+               "majority_authority_three_newer_peer_receipt_is_capped_by_local_durability");
+  ++peer.transportEpoch;
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.committedAuthorityGeneration == first && brain.authorityCommitWaiters.size() == 1,
+               "majority_authority_reused_transport_does_not_supply_a_vote");
+  acknowledge(true);
+  suite.expect(brain.committedAuthorityGeneration == second && released.size() == 4 && released.back() == second,
+               "majority_authority_three_commits_with_one_current_peer");
+
+  const uint64_t lost = stage();
+  wait(lost);
+  brain.finishRuntimePersistence(true);
+  brain.authoritativeTopology.machines.back().uuid = peer.uuid;
+  acknowledge(true);
+  suite.expect(brain.committedAuthorityGeneration == second,
+               "majority_authority_duplicate_voter_invalidates_electorate");
+  peer.connected = false;
+  brain.authoritativeTopology.machines.back().uuid = 0x7633;
+  brain.observeAuthorityCommits(Time::msSinceBoot());
+  suite.expect(brain.committedAuthorityGeneration == second && brain.authorityCommitWaiters.size() == 1,
+               "majority_authority_quorum_loss_preserves_only_previous_commit");
+  brain.advanceMasterAuthorityEpoch();
+  suite.expect(!brain.committedAuthorityGeneration && brain.authorityCommitWaiters.empty() &&
+                   failures.size() == 2 && failures.back().find("authority changed") != std::string::npos,
+               "majority_authority_epoch_loss_fences_pending_waits");
+  brain.brains.erase(&peer);
+  thisNeuron = previous;
+}
+
 static void testOrdinaryUpgradeAuthorityAdmission(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -54297,12 +54428,18 @@ int main(void)
     testAsyncTopologyCallers(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-majority") == 0)
+  {
+    testAuthorityMajorityCommit(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
   {
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, true);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
+    testAuthorityMajorityCommit(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -55159,6 +55296,7 @@ int main(void)
     testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(suite);
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
+    testAuthorityMajorityCommit(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
     testOrdinaryUpgradeAuthorityAdmission(suite);
     testDurableAuthorityReplayAcknowledgesReconnectedMasterPeer(suite);
