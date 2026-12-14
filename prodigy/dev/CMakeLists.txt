@@ -2651,6 +2651,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=host-path-isolation ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_replication_unit_host_path_isolation PROPERTIES TIMEOUT 60)
+   # NeuronTopic 91 across a master failover: the Neuron's held refusal
+   # follows its state upload to the new master, which then reports it.
+   add_test(NAME prodigy_pairing_refusal_failover_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=pairing-refusal-failover ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_pairing_refusal_failover_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_brain_routable_prefix_registry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-prefix-registry ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_routable_prefix_registry PROPERTIES TIMEOUT 60)

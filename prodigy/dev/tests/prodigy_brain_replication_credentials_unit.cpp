@@ -1852,6 +1852,11 @@ public:
     neuronHandler(message);
   }
 
+  void queueNeuronStateUploadForTest(void)
+  {
+    queueNeuronStateUpload();
+  }
+
   void sendBrainForTest(int result)
   {
     sendHandler(brain, result);
@@ -29952,6 +29957,140 @@ static void testNeuronSpinContainerRejectReportsFailure(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// NeuronTopic::pairingActivationRefused across a master failover. Refusals
+// are not replicated: the Neuron holds them and sends them again after each
+// state upload. Brain A, the old master, records the refusal live; Brain B,
+// a follower that never saw it, takes over; the Neuron's state upload to B
+// carries the held refusal, and B then holds and reports it.
+static void testPairingRefusalReachesTheNewMasterAfterFailover(TestSuite& suite)
+{
+  constexpr uint16_t gatewayID = 0x2D01, storeID = 0x2D02;
+  const uint64_t storeClients = MeshServices::generateStatefulService(storeID, 1);
+  const uint128_t containerUUID = uint128_t(0x2D0101);
+
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  Container *member = new Container();
+  member->plan.uuid = containerUUID;
+  member->name.assignItoa(member->plan.uuid);
+  member->plan.config.applicationID = gatewayID;
+  member->plan.config.versionID = 1;
+  member->plan.applicationName.assign("Gateway"_ctv);
+  member->plan.state = ContainerState::healthy;
+  member->plan.runtimeReady = true;
+  neuron.containers.insert_or_assign(member->plan.uuid, member);
+
+  // The Brain asks the Neuron to pair the gateway with a Store member it
+  // could not name; the Neuron refuses the activation as a whole.
+  ProdigyWire::NeuronPairingControl control = {};
+  control.secret = 0x2D51;
+  control.address = 0x2D61;
+  control.service = storeClients;
+  control.port = 4100;
+  control.peerShardGroup = ProdigySDK::NoShardGroup;
+  control.activate = true;
+  String payload = {};
+  String frame = {};
+  const bool serialized = ProdigyWire::serializeNeuronPairingControlPayload(payload, control);
+  const uint32_t offset = Message::appendHeader(frame, NeuronTopic::subscriptionPairing);
+  Message::append(frame, member->plan.uuid);
+  Message::append<Alignment::one>(frame, payload.data(), uint32_t(payload.size()));
+  Message::finish(frame, offset);
+  neuron.dispatchBrainMessageForTest(reinterpret_cast<Message *>(frame.data()));
+  suite.expect(serialized && ContainerPlan::findPairing(member->plan.subscriptionPairings,
+                   SubscriptionPairing(control.secret, control.address, storeClients, 4100)) == nullptr,
+               "failover_refusal_neuron_refuses_the_unnamed_activation");
+
+  // Every refusal frame in the Neuron's outbound stream, through the Brain's
+  // ingress check, into one Brain's handler. Returns how many it saw and
+  // whether each followed a state upload when one is required.
+  auto deliver = [&](TestBrain& brain, Machine& machine, bool afterUpload) {
+    uint32_t refusals = 0, uploads = 0;
+    bool ordered = true;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
+      if (NeuronTopic(message->topic) == NeuronTopic::stateUpload) uploads += 1;
+      if (NeuronTopic(message->topic) != NeuronTopic::pairingActivationRefused) return;
+      if (!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()))
+        return;
+      ordered = ordered && (!afterUpload || uploads == 1);
+      refusals += 1;
+      brain.neuronHandler(&machine.neuron, message);
+    });
+    neuron.brainOutboundForTest().clear();
+    return std::pair<uint32_t, bool>(refusals, ordered);
+  };
+
+  auto seedBrain = [&](TestBrain& brain, Machine& machine, ContainerView& view, ApplicationDeployment& gateway) {
+    brain.reservedApplicationNamesByID.insert_or_assign(gatewayID, "Gateway"_ctv);
+    brain.reservedApplicationNamesByID.insert_or_assign(storeID, "Store"_ctv);
+    machine.state = MachineState::healthy;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    brain.machines.insert(&machine);
+    view.uuid = containerUUID;
+    view.machine = &machine;
+    view.state = ContainerState::healthy;
+    brain.containers.insert_or_assign(view.uuid, &view);
+    gateway.plan.config.applicationID = gatewayID;
+    gateway.containers.insert(&view);
+    brain.deploymentsByApp.insert_or_assign(gatewayID, &gateway);
+  };
+  auto unseedBrain = [&](TestBrain& brain, Machine& machine, ContainerView& view, ApplicationDeployment& gateway) {
+    gateway.containers.clear();
+    brain.deploymentsByApp.erase(gatewayID);
+    brain.containers.erase(view.uuid);
+    brain.machines.erase(&machine);
+  };
+
+  NoopBrainIaaS iaas = {};
+  TestBrain oldMaster = {};
+  oldMaster.iaas = &iaas;
+  oldMaster.weAreMaster = true;
+  Machine oldMachine = {};
+  oldMachine.uuid = uint128_t(0x2D0A);
+  ContainerView oldView = {};
+  ApplicationDeployment oldGateway = {};
+  seedBrain(oldMaster, oldMachine, oldView, oldGateway);
+  const auto [liveRefusals, liveOrdered] = deliver(oldMaster, oldMachine, false);
+  const Vector<RefusedPairing> heldByOld = oldMaster.refusedPairingsOf(&oldGateway);
+  suite.expect(liveRefusals == 1 && liveOrdered && heldByOld.size() == 1 && heldByOld[0].applicationName.equals("Store"_ctv),
+               "failover_refusal_old_master_records_it_live");
+
+  // Failover: the old master is gone; the follower that takes over has the
+  // replicated container view but no refusal, because none is replicated.
+  oldMaster.weAreMaster = false;
+  unseedBrain(oldMaster, oldMachine, oldView, oldGateway);
+  TestBrain newMaster = {};
+  newMaster.iaas = &iaas;
+  Machine newMachine = {};
+  newMachine.uuid = uint128_t(0x2D0A);
+  ContainerView newView = {};
+  ApplicationDeployment newGateway = {};
+  seedBrain(newMaster, newMachine, newView, newGateway);
+  suite.expect(newMaster.refusedPairingsOf(&newGateway).empty(), "failover_refusal_new_master_starts_without_it");
+  newMaster.weAreMaster = true;
+
+  // The Neuron's control stream now reaches the new master, which requests
+  // its state; the held refusal follows the upload.
+  neuron.queueNeuronStateUploadForTest();
+  const auto [resentRefusals, resentOrdered] = deliver(newMaster, newMachine, true);
+  const Vector<RefusedPairing> heldByNew = newMaster.refusedPairingsOf(&newGateway);
+  DeploymentStatusReport report = {};
+  report.refusedPairings = heldByNew;
+  String text = {};
+  report.stringify(text, 0);
+  suite.expect(resentRefusals == 1 && resentOrdered && heldByNew.size() == 1 &&
+                   heldByNew[0].applicationName.equals("Store"_ctv) && heldByNew[0].role == 1 &&
+                   heldByNew[0].advertisement == false && heldByNew[0].containers == 1 &&
+                   std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(
+                       "refusedPairing: subscription Store clients on 1 containers") != std::string_view::npos,
+               "failover_refusal_new_master_holds_and_reports_it");
+
+  unseedBrain(newMaster, newMachine, newView, newGateway);
+  neuron.containers.erase(member->plan.uuid);
+  delete member;
+}
+
 static void testNeuronStateUploadSkipsExistingLiveContainer(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -52737,6 +52876,7 @@ int main(void)
         "operator-cancellation",
         "ordinary-upgrade-authority",
         "ownerless-authenticated-upload",
+        "pairing-refusal-failover",
         "pending-addmachines-provisioning-intent",
         "pending-launch-fence",
         "persisted-inventory-absent-owner-race",
@@ -52853,6 +52993,13 @@ int main(void)
     TestSuite suite = {};
     testReplicationUnitHostPathsStayPrivate(suite);
     std::printf("HOST_PATH_ISOLATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "pairing-refusal-failover") == 0)
+  {
+    TestSuite suite = {};
+    testPairingRefusalReachesTheNewMasterAfterFailover(suite);
+    std::printf("PAIRING_REFUSAL_FAILOVER_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-wormholes") == 0)
@@ -54260,6 +54407,7 @@ int main(void)
   testContainerStoreEvictsExternallyRemovedCachedImage(suite);
   testNeuronSpinContainerRejectReportsFailure(suite);
   testNeuronStateUploadSkipsExistingLiveContainer(suite);
+  testPairingRefusalReachesTheNewMasterAfterFailover(suite);
   testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(suite);
   testStatelessStopTimeoutIsBounded(suite);
   testNeuronDrainStopsEveryStatelessApplicationWithinBound(suite);
