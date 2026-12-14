@@ -5928,6 +5928,36 @@ public:
   // late reap after this Brain is gone touches only the counter.
   std::shared_ptr<uint32_t> publicTlsCertbotChildrenReaping = std::make_shared<uint32_t>(0);
 
+  int64_t publicTlsCertbotReapingHeldSinceMs = 0;
+  int64_t publicTlsCertbotReapingNextLogMs = 0;
+
+  // A killed Certbot child that the kernel never lets exit holds every
+  // renewal. Say so at error level once a minute for as long as it lasts; a
+  // Brain restart starts with no held children (the stuck child keeps only
+  // its own certificate's lock, which certonly already reports as busy).
+  void notePublicTlsRenewalHeldByUnreapedCertbot(int64_t nowMs)
+  {
+    const uint32_t reaping = *publicTlsCertbotChildrenReaping;
+    if (reaping == 0)
+    {
+      publicTlsCertbotReapingHeldSinceMs = 0;
+      publicTlsCertbotReapingNextLogMs = 0;
+      return;
+    }
+    if (publicTlsCertbotReapingHeldSinceMs == 0)
+    {
+      publicTlsCertbotReapingHeldSinceMs = nowMs;
+      return;
+    }
+    const int64_t heldMs = nowMs - publicTlsCertbotReapingHeldSinceMs;
+    if (heldMs >= int64_t(ProdigyKilledChildReaper::overdueMs) && nowMs >= publicTlsCertbotReapingNextLogMs)
+    {
+      basics_log("error: public TLS certificate renewal held for %lld ms: %u killed certbot child(ren) not yet reaped\n",
+                 (long long)heldMs, unsigned(reaping));
+      publicTlsCertbotReapingNextLogMs = nowMs + 60'000;
+    }
+  }
+
   void handOffKilledPublicTlsCertbotChild(pid_t pid, int& lockFD, const char *what)
   {
     std::shared_ptr<uint32_t> reaping = publicTlsCertbotChildrenReaping;
@@ -18177,6 +18207,7 @@ public:
     (void)reapPublicTlsCertbotProcesses(nowMs);
     const bool accountContactUpdateRunning =
         advancePublicTlsACMEAccountContact(nowMs, paths) || *publicTlsCertbotChildrenReaping != 0;
+    notePublicTlsRenewalHeldByUnreapedCertbot(nowMs);
     for (PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
     {
       if (certificate.releasePending)
