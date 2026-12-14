@@ -10056,6 +10056,23 @@ public:
     if (completion) completion(true);
   }
 
+#if PRODIGY_DEBUG
+  // All three edges are observed on this Brain's Ring, so a sample never
+  // subtracts timestamps from different machines. Local durability includes
+  // the ordered boot-state receipt. Retries keep the initial enqueue time.
+  void traceAuthorityCommit(const char *stage, uint64_t generation, uint128_t peer = 0)
+  {
+    if (!prodigyRuntimeTraceEnabled()) return;
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const uint128_t node = selfBrainUUID();
+    PRODIGY_DEBUG_LOG("prodigy.authority.commit stage=%s monotonicNs=%lld node=%016llx%016llx bootNs=%lld epoch=%llu generation=%llu peer=%016llx%016llx\n",
+        stage, (long long)ns, (unsigned long long)(node >> 64), (unsigned long long)node,
+        (long long)boottimens, (unsigned long long)masterAuthorityEpoch, (unsigned long long)generation,
+        (unsigned long long)(peer >> 64), (unsigned long long)peer);
+  }
+#endif
+
   bool commitMasterAuthorityStateChange(bool advanceGeneration = true)
   {
     if (advanceGeneration)
@@ -10068,6 +10085,9 @@ public:
       masterAuthorityRuntimeState.generation += 1;
     }
     masterAuthorityRuntimeStateDurable = false;
+#if PRODIGY_DEBUG
+    traceAuthorityCommit("enqueue", masterAuthorityRuntimeState.generation);
+#endif
     if (persistLocalRuntimeState() == false)
     {
       return false;
@@ -10137,6 +10157,9 @@ public:
                                            RuntimePersistenceCompletion completion)
   {
     const uint64_t generation = masterAuthorityRuntimeState.generation;
+#if PRODIGY_DEBUG
+    traceAuthorityCommit(firstRefusalMs ? "retry" : "enqueue", generation);
+#endif
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation, replicate, firstRefusalMs,
                                             completion = std::move(completion)](RuntimePersistenceResult result) mutable {
@@ -10184,6 +10207,9 @@ public:
 
   void noteMasterAuthorityGenerationWritten(uint64_t epoch, uint64_t generation)
   {
+#if PRODIGY_DEBUG
+    traceAuthorityCommit("local-durable", generation);
+#endif
     if (highestWrittenMasterAuthorityGenerationEpoch != epoch ||
         highestWrittenMasterAuthorityGeneration < generation)
     {
