@@ -1260,6 +1260,7 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
         suite.expect(admitted, "runtime_authority_commit_backpressure_fills_artifact_slots");
       }
 
+      brain.authorityWriterStallLimitMs = 500;
       brain.brainConfig.bootstrapSshUser.assign("backpressured-authority-commit"_ctv);
       brain.commitMasterAuthorityStateChangeAsync([&](bool result) {
         ++receipts;
@@ -1270,6 +1271,8 @@ static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
                        brain.backpressuredMasterAuthorityCommits.size() == 1 && !brain.masterAuthorityRuntimeStateDurable,
                    stall ? "runtime_authority_commit_stall_waits_before_its_bound"
                          : "runtime_authority_commit_backpressure_waits_instead_of_failing");
+      suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 500) && brain.weAreMaster,
+                   "runtime_authority_commit_capacity_refusal_is_not_an_admitted_stalled_write");
 
       if (stall)
       {

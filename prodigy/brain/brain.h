@@ -10434,6 +10434,9 @@ public:
       String failure;
       if (expired)
       {
+#if PRODIGY_DEBUG
+        traceAuthorityCommit("wait-expired", generation);
+#endif
         if (votes.empty())
           failure.assign("control-plane change not committed: authoritative topology unavailable. The outcome is indeterminate"_ctv);
         else
@@ -10458,7 +10461,7 @@ public:
                             AuthorityCommitCompletion completion)
   {
     if (!completion) return;
-    if (!weAreMaster || epoch != masterAuthorityEpoch || !generation ||
+    if (!weAreMaster || authorityWriterFenced || epoch != masterAuthorityEpoch || !generation ||
         generation > masterAuthorityRuntimeState.generation || !timeoutMs)
     {
       completion(AuthorityCommitOutcome::indeterminate, "control-plane change not committed: invalid authority wait. The outcome is indeterminate"_ctv);
@@ -10549,12 +10552,43 @@ public:
   bytell_hash_map<uint64_t, BackpressuredMasterAuthorityCommit> backpressuredMasterAuthorityCommits;
   uint64_t nextBackpressuredMasterAuthorityCommitTicket = 0;
 
+  // Opt in before submitting writes. Leave this disabled until the commit
+  // latency measurements establish a budget. A command's majority deadline
+  // is independent: missing peers are not evidence of a stuck local writer.
+  uint32_t authorityWriterStallLimitMs = 0;
+  int64_t authorityWriterProgressMs = 0;
+  bool authorityWriterFenced = false;
+
+  bool stepDownForStalledAuthorityWriter(int64_t nowMs)
+  {
+    if (!authorityWriterStallLimitMs || !weAreMaster || authorityWriterFenced ||
+        masterAuthorityPersistencePending <= backpressuredMasterAuthorityCommits.size() ||
+        nowMs - authorityWriterProgressMs < authorityWriterStallLimitMs) return false;
+#if PRODIGY_DEBUG
+    traceAuthorityCommit("writer-stalled", masterAuthorityRuntimeState.generation);
+#endif
+    std::fprintf(stderr, "ProdigyBrain stepping down after %lld ms without an authority writer receipt generation=%llu\n",
+                 (long long)(nowMs - authorityWriterProgressMs), (unsigned long long)masterAuthorityRuntimeState.generation);
+    // The worker still owns the outstanding writes. Fence their callbacks
+    // with the normal epoch change and bar re-election until they drain.
+    authorityWriterFenced = true;
+    forfeitMasterStatus();
+    settleMasterAuthorityGenerationWaiters();
+    expireBackpressuredMasterAuthorityCommits(nowMs);
+    return true;
+  }
+
   // The caller has already counted this write in masterAuthorityPersistencePending;
   // it stays counted while the write waits for capacity.
   void persistMasterAuthorityRevisionAsync(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
                                            RuntimePersistenceCompletion completion)
   {
     const uint64_t generation = masterAuthorityRuntimeState.generation;
+    // Start the clock on the first submission only. More enqueues cannot
+    // disguise a stall. Synchronous capacity refusals rejoin the wait map.
+    if (authorityWriterStallLimitMs &&
+        masterAuthorityPersistencePending == backpressuredMasterAuthorityCommits.size() + 1)
+      authorityWriterProgressMs = Time::msSinceBoot();
 #if PRODIGY_DEBUG
     traceAuthorityCommit(firstRefusalMs ? "retry" : "enqueue", generation);
 #endif
@@ -10570,6 +10604,8 @@ public:
                                                    generation, nowMs, completion)) return;
         result = RuntimePersistenceResult::failed;
       }
+      if (authorityWriterStallLimitMs && result == RuntimePersistenceResult::durable)
+        authorityWriterProgressMs = Time::msSinceBoot();
       settleMasterAuthorityCommit(epoch, generation, replicate, result, std::move(completion));
     });
   }
@@ -10578,6 +10614,7 @@ public:
                                    RuntimePersistenceResult result, RuntimePersistenceCompletion completion)
   {
     --masterAuthorityPersistencePending;
+    if (!masterAuthorityPersistencePending) authorityWriterFenced = false;
     const bool currentAuthority = masterAuthorityEpoch == epoch;
     if (result == RuntimePersistenceResult::durable && currentAuthority)
       noteMasterAuthorityGenerationWritten(epoch, generation);
@@ -23589,6 +23626,7 @@ public:
 
   void runBrainPeerHeartbeatTick(void)
   {
+    if (authorityWriterStallLimitMs && stepDownForStalledAuthorityWriter(Time::msSinceBoot())) return;
     // This fence owns an ArtifactIO wake that might otherwise never arrive
     // after the old authority loses its stream. It is independent of whether
     // peer heartbeats themselves are configured.
@@ -29367,7 +29405,7 @@ public:
 
   bool localBrainEligibleForMasterElection(void) const
   {
-    if (!localInternalTransportCredentialCurrent()) return false;
+    if (authorityWriterFenced || !localInternalTransportCredentialCurrent()) return false;
     for (const auto& operation : masterAuthorityRuntimeState.transportCredentialEnrollmentOperations)
       if (operation.lifecycle() && operation.valid() && operation.predecessor.nodeUUID == selfBrainUUID() &&
           operation.predecessor.role == ProdigyTransportCredentialNodeRole::brain &&
@@ -30971,8 +31009,14 @@ public:
       for (auto& waiter : waiters) if (waiter) waiter(false);
     }
     for (auto& entry : abandoned)
-      entry.second.completion(AuthorityCommitOutcome::indeterminate,
-          "control-plane change not committed: authority changed. The outcome is indeterminate"_ctv);
+    {
+      if (authorityWriterFenced)
+        entry.second.completion(AuthorityCommitOutcome::indeterminate,
+            "control-plane change not committed: local authority writer stalled. The outcome is indeterminate"_ctv);
+      else
+        entry.second.completion(AuthorityCommitOutcome::indeterminate,
+            "control-plane change not committed: authority changed. The outcome is indeterminate"_ctv);
+    }
   }
 
   void forfeitMasterStatus(void)
@@ -34030,7 +34074,7 @@ public:
 
   bool isActiveMaster(void) const
   {
-    return weAreMaster && localInternalTransportCredentialCurrent();
+    return weAreMaster && !authorityWriterFenced && localInternalTransportCredentialCurrent();
   }
 
   bool shouldReconnectNeuronControl(NeuronView *neuron) const

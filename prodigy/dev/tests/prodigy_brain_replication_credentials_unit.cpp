@@ -21993,6 +21993,8 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
   brain.noteMasterAuthorityGenerationWritten(brain.masterAuthorityEpoch, 17);
   brain.openMasterAuthorityTerm(1);
   const uint64_t promotion = stage();
+  suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 60'000) && brain.weAreMaster,
+               "majority_authority_writer_step_down_disabled_by_default");
   wait(17);
   wait(promotion);
   suite.expect(released.empty() && brain.committedAuthorityGeneration == 0,
@@ -22027,12 +22029,16 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
     brain.acknowledgeMasterAuthorityTransition(&peer, ack);
   };
 
+  // A synthetic budget proves the boundary without choosing a production value.
+  brain.authorityWriterStallLimitMs = 500;
   const uint64_t two = stage();
   wait(two);
   brain.finishRuntimePersistence(true);
   acknowledge(false);
   peer.connected = false;
   brain.observeAuthorityCommits(Time::msSinceBoot() + 30'000);
+  suite.expect(!brain.stepDownForStalledAuthorityWriter(Time::msSinceBoot() + 30'000) && brain.weAreMaster,
+               "majority_authority_peer_timeout_is_not_a_local_writer_stall");
   suite.expect(brain.committedAuthorityGeneration == promotion && failures.size() == 1 &&
                    failures[0].find("1 of 2 Brains") != std::string::npos &&
                    failures[0].find("indeterminate") != std::string::npos &&
@@ -22078,6 +22084,42 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
                    failures.size() == 2 && failures.back().find("authority changed") != std::string::npos,
                "majority_authority_epoch_loss_fences_pending_waits");
   brain.brains.erase(&peer);
+
+  const uint64_t epoch = brain.masterAuthorityEpoch;
+  brain.openMasterAuthorityTerm(2);
+  const uint64_t predecessor = stage();
+  const uint64_t stalled = stage();
+  brain.authorityWriterProgressMs -= 400;
+  const int64_t prior = brain.authorityWriterProgressMs;
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.authorityWriterProgressMs > prior &&
+                   brain.highestWrittenMasterAuthorityGeneration == predecessor,
+               "majority_authority_older_local_receipt_counts_as_writer_progress");
+  wait(stalled);
+  bool localFailed = false;
+  brain.awaitMasterAuthorityGeneration(epoch, stalled, [&](bool durable) { localFailed = !durable; });
+  brain.authorityWriterProgressMs -= 500;
+  const int64_t started = brain.authorityWriterProgressMs;
+  const uint64_t newest = stage();
+  wait(newest);
+  suite.expect(brain.authorityWriterProgressMs == started &&
+                   !brain.stepDownForStalledAuthorityWriter(started + 499) && brain.weAreMaster,
+               "majority_authority_more_enqueues_do_not_extend_stall_deadline");
+  brain.runBrainPeerHeartbeatTick();
+  suite.expect(!brain.weAreMaster && brain.masterAuthorityEpoch != epoch && localFailed &&
+                   !brain.localBrainEligibleForMasterElection() && brain.authorityCommitWaiters.empty() &&
+                   failures.size() == 4 && failures[2].find("writer stalled") != std::string::npos &&
+                   failures[3].find("indeterminate") != std::string::npos,
+               "majority_authority_stall_steps_down_and_fails_bounded_waits");
+  brain.finishRuntimePersistence(true);
+  suite.expect(!brain.localBrainEligibleForMasterElection() && brain.masterAuthorityPersistencePending == 1,
+               "majority_authority_first_late_receipt_cannot_unfence_a_busy_writer");
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.localBrainEligibleForMasterElection() && !brain.weAreMaster &&
+                   !brain.masterAuthorityPersistencePending && !brain.committedAuthorityGeneration &&
+                   brain.highestWrittenMasterAuthorityGeneration == predecessor &&
+                   failures.size() == 4 && released.size() == 4,
+               "majority_authority_drained_old_writer_does_not_publish_stale_receipts");
   thisNeuron = previous;
 }
 
