@@ -21462,7 +21462,8 @@ static void testTakeoverTermSupersedesCrashedMasterRevisions(TestSuite& suite)
     else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
   }
   // Term one starts at 2^40: every revision of it orders after term zero's.
-  suite.expect(successorGeneration == (uint64_t(1) << 40),
+  // The promotion commit is the term's first revision.
+  suite.expect(successorGeneration == (uint64_t(1) << 40) + 1,
                "takeover_term_successor_opens_the_next_term");
 
   TestBrain returning = {};
@@ -21482,6 +21483,26 @@ static void testTakeoverTermSupersedesCrashedMasterRevisions(TestSuite& suite)
   suite.expect(returning.applyReplicatedMasterAuthorityTransition(sameTermStale, true) == false &&
                    returning.masterAuthorityRuntimeState.generation == successorGeneration,
                "takeover_term_returning_master_refuses_older_term");
+
+  // The last in-term revision never carries into the next term: the master
+  // refuses the commit and steps down instead.
+  TestBrain exhausted = {};
+  exhausted.weAreMaster = true;
+  exhausted.masterAuthorityRuntimeState.generation = (uint64_t(2) << prodigyMasterAuthorityTermShift) - 1;
+  const uint64_t last = exhausted.masterAuthorityRuntimeState.generation;
+  bool completed = true;
+  exhausted.noteMasterAuthorityRuntimeStateChanged(true, true, [&](bool durable) { completed = durable; });
+  suite.expect(!completed && exhausted.masterAuthorityRuntimeState.generation == last &&
+                   prodigyMasterAuthorityTerm(exhausted.masterAuthorityRuntimeState.generation) == 1 &&
+                   !exhausted.weAreMaster &&
+                   exhausted.commitMasterAuthorityStateChange() == false &&
+                   exhausted.masterAuthorityRuntimeState.generation == last,
+               "takeover_term_exhausted_term_refuses_commit_and_steps_down");
+  exhausted.masterAuthorityRuntimeState.generation = last - 1;
+  exhausted.weAreMaster = true;
+  suite.expect(exhausted.commitMasterAuthorityStateChange() &&
+                   exhausted.masterAuthorityRuntimeState.generation == last && exhausted.weAreMaster,
+               "takeover_term_last_in_term_revision_commits");
 }
 
 static void testElasticSnapshotPersistenceRetriesSameGeneration(TestSuite& suite)
