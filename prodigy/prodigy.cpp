@@ -1380,9 +1380,15 @@ public:
   bool persistMasterAuthorityTransitionCandidate(
       const ProdigyMasterAuthorityStateTransition& candidate, PersistenceCompletion completion) override
   {
+    if (candidate.version == 12)
+    {
+      if (!authorityCommitTimeoutMs || !candidate.applicationIDs.cursor ||
+          !canInstallApplicationIDFrontier(candidate.applicationIDs)) return false;
+    }
+    else if (candidate.applicationIDs.cursor || !candidate.applicationIDs.entries.empty()) return false;
+
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(nullptr, &candidate.brainConfig);
-    snapshot.masterAuthority.runtimeState = candidate.runtimeState;
-    snapshot.masterAuthority.servingRuntimeStates = candidate.servingRuntimeStates;
+    prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
     return submitPersistentBrainSnapshotCandidate(std::move(snapshot), requireConfirmedSnapshot(std::move(completion))) ==
            UpdateSelfPersistenceAdmission::admitted;
   }
