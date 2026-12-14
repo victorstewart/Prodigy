@@ -37003,9 +37003,16 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
     if (!finalized) std::fprintf(stderr, "%s: recovery blocked: %s\n", label, blocker.c_str());
     suite.expect(finalized, "promoted_resize_recovery_finalizes");
 
-    // Each lagging member, and only it, is sent the grant once, asking for
-    // the applied observation.
+    // A request leaves the master only once its deltaID is durable.
+    auto settle = [&] {
+      while (!promoted.brain.pendingRuntimePersistence.empty()) promoted.brain.finishRuntimePersistence(true);
+    };
+    settle();
+
+    // Each lagging member, and only it, is sent the grant once, as a resize
+    // adoption request under its own deltaID.
     uint32_t sends = 0, wrongSends = 0;
+    uint64_t deltaIDs[3] = {};
     for (uint32_t index = 0; index < 3; ++index)
     {
       forEachMessageInBuffer(promoted.machines[index].neuron.wBuffer, [&](Message *message) {
@@ -37016,6 +37023,7 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
         uint32_t memoryMB = 0, storageMB = 0, graceSeconds = 0;
         bool downscale = true;
         uint8_t observationVersion = 0;
+        uint64_t deltaID = 0;
         Message::extractArg<ArgumentNature::fixed>(args, uuid);
         Message::extractArg<ArgumentNature::fixed>(args, cores);
         Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
@@ -37023,9 +37031,12 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
         Message::extractArg<ArgumentNature::fixed>(args, downscale);
         Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
         if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, observationVersion);
+        if (observationVersion == ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion &&
+            args < message->terminal())
+          Message::extractArg<ArgumentNature::fixed>(args, deltaID);
         const bool expected = uuid == promoted.members[index].uuid && memoryMB == targetMemoryMB && !downscale &&
-            (planReplicated || index == 2) && observationVersion == 1;
-        if (expected) ++sends; else ++wrongSends;
+            (planReplicated || index == 2) && deltaID != 0 && deltaIDs[index] == 0 && args == message->terminal();
+        if (expected) { ++sends; deltaIDs[index] = deltaID; } else ++wrongSends;
       });
     }
     suite.expect(promoted.deployment.plan.config.memoryMB == targetMemoryMB,
@@ -37037,16 +37048,20 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
     suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == lagging,
                  "promoted_resize_waits_for_the_lagging_members");
 
-    // Each lagging Neuron reports the applied grant; growth is unblocked.
+    // Each lagging member's store adopts the grant under its deltaID; once
+    // the recorded answers are durable, growth is unblocked.
     for (uint32_t index = 0; index < 3; ++index)
     {
       if (!planReplicated && index < 2) continue;
       String frame = {};
-      Message *reply = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources, uint8_t(1),
+      Message *reply = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources,
+          uint8_t(ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion),
           promoted.members[index].uuid, uint16_t(applicationSharedCPUCoreHint(plan.config)), targetMemoryMB,
-          plan.config.storageMB, uint8_t(1));
+          plan.config.storageMB, uint8_t(1), deltaIDs[index], uint8_t(ProdigyResizeOutcome::adopted), uint8_t(0),
+          String());
       promoted.brain.neuronHandler(&promoted.machines[index].neuron, reply);
     }
+    settle();
     suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == 0,
                  "promoted_resize_observations_unblock_growth");
     promoted.brain.mesh = nullptr;
