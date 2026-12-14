@@ -483,6 +483,29 @@ public:
     return submit(std::move(request), retainedBytes);
   }
 
+  // As submitSnapshot, but the records travel into the request by move
+  // and come back to the Ring completion, so a caller that keeps them after
+  // a durable write does not hold a second detached copy.
+  using RecordsCompletion =
+      std::function<void(Result&&, ProdigyPersistentBrainSnapshot&&, ProdigyPersistentBootState&&)>;
+  bool submitSnapshotReturningRecords(ProdigyPersistentBrainSnapshot snapshot, ProdigyPersistentBootState bootState,
+                                      uint64_t retainedBytes, RecordsCompletion completion)
+  {
+    if (!completion) return false;
+    auto request = std::make_shared<Request>();
+    request->result.sequence = nextSequence++;
+    request->snapshot = std::move(snapshot);
+    request->bootState = std::move(bootState);
+    if (!detach(request->snapshot) || !detach(request->bootState)) return false;
+    request->writeSnapshot = true;
+    // The request outlives its completion call, as in the local mutation.
+    Request *const published = request.get();
+    request->completion = [published, completion = std::move(completion)](Result&& result) mutable {
+      completion(std::move(result), std::move(published->snapshot), std::move(published->bootState));
+    };
+    return submit(std::move(request), retainedBytes);
+  }
+
   // See submitSnapshot's retainedBytes contract.
   bool submitBootState(ProdigyPersistentBootState bootState, uint64_t retainedBytes, Completion completion)
   {

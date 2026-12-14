@@ -2261,8 +2261,14 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
                                           uint32_t statefulCount = 0)
 {
   PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  if (!io) { suite.expect(false, "snapshot_scale_worker_starts"); return; }
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
   ProdigyHostControlNetwork network;
-  ProdigyBrain brain(network, {});
+  auto brainOwner = std::make_unique<ProdigyBrain>(network, writer);
+  ProdigyBrain& brain = *brainOwner;
   brain.weAreMaster = true;
   brain.brainConfig.clusterUUID = 0xB9B11;
   std::vector<std::unique_ptr<Machine>> machines;
@@ -2382,7 +2388,7 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
   }
 
   constexpr uint32_t samples = 30;
-  std::vector<int64_t> snapshotUs, buildUs, packageUs, transitionUs;
+  std::vector<int64_t> snapshotUs, buildUs, packageUs, plansUs, transitionUs;
   uint64_t retained = 0, capturedContainers = 0, plans = 0, transitionBytes = 0;
   bool ok = true;
   for (uint32_t sample = 0; sample < samples; ++sample)
@@ -2406,21 +2412,53 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     packageUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
     began = std::chrono::steady_clock::now();
     {
+      bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans = {};
+      brain.captureAuthoritativeDeploymentPlans(deploymentPlans);
+    }
+    plansUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    began = std::chrono::steady_clock::now();
+    {
       String serialized = {}, digest = {};
       ok = ok && brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
       transitionBytes = serialized.size();
     }
     transitionUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
   }
+  // The whole Ring-side persist call (build, accounting, admission and
+  // hand-off to the writer), one durable write at a time.
+  std::vector<int64_t> persistUs;
+  uint32_t durableWrites = 0;
+  bool inFlight = false, persistOK = true;
+  ring.tickAction = [&] {
+    if (!inFlight)
+    {
+      if (persistUs.size() == 10) { Ring::exit = true; return; }
+      inFlight = true;
+      const auto began = std::chrono::steady_clock::now();
+      brain.persistLocalRuntimeStateAsync([&](bool durable) {
+        persistOK = persistOK && durable;
+        ++durableWrites;
+        inFlight = false;
+      });
+      persistUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    }
+    ring.armTick(1);
+  };
+  ring.armTick(1);
+  ring.armDeadline(120'000);
+  Ring::start();
+  Ring::exit = false;
+  ring.tickAction = {};
+  ok = ok && persistOK && durableWrites == 10 && !ring.timedOut;
   auto percentile = [](std::vector<int64_t> values, uint32_t rank) {
     std::sort(values.begin(), values.end());
     return values[std::min<size_t>(values.size() - 1, (values.size() * rank + 99) / 100 - 1)];
   };
-  std::printf("SNAPSHOT_SCALE stateful=%u servingValid=%d enrollments=%u deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
-              "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld buildP95Us=%lld authorityPackageP95Us=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
-              statefulCount, int(servingValid), machineCount, deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
+  std::printf("SNAPSHOT_SCALE persistP50Us=%lld persistP95Us=%lld stateful=%u servingValid=%d enrollments=%u deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
+              "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld buildP95Us=%lld authorityPackageP95Us=%lld deploymentPlansP95Us=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
+              (long long)percentile(persistUs, 50), (long long)percentile(persistUs, 95), statefulCount, int(servingValid), machineCount, deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
               (unsigned long long)retained, (long long)percentile(snapshotUs, 50), (long long)percentile(snapshotUs, 95),
-              (long long)percentile(snapshotUs, 100), (long long)percentile(buildUs, 95), (long long)percentile(packageUs, 95), (unsigned long long)transitionBytes, (long long)percentile(transitionUs, 50),
+              (long long)percentile(snapshotUs, 100), (long long)percentile(buildUs, 95), (long long)percentile(packageUs, 95), (long long)percentile(plansUs, 95), (unsigned long long)transitionBytes, (long long)percentile(transitionUs, 50),
               (long long)percentile(transitionUs, 95), (long long)percentile(transitionUs, 100));
   std::fflush(stdout);
   suite.expect(ok && servingValid && plans == deploymentCount && capturedContainers == containerCount,
@@ -2436,7 +2474,10 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     brain.machinesByUUID.erase(machine->uuid);
     brain.machines.erase(machine.get());
   }
+  brainOwner.reset();
+  writer.reset(); io->stop(); ring.drainStoppedIO(); io.reset();
   (void)network.shutdown();
+  store.close();
   persistentLocalBrainState = {};
   persistentBootState = {};
   persistedBrainSnapshot = {};

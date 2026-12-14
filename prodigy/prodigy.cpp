@@ -1320,25 +1320,20 @@ public:
     {
       return UpdateSelfPersistenceAdmission::rejected;
     }
-    auto cachedSnapshot = std::make_shared<ProdigyPersistentBrainSnapshot>(std::move(snapshot));
-    auto cachedBootState = std::make_shared<ProdigyPersistentBootState>(std::move(bootState));
-    if (!ProdigyPersistentStateWriter::detach(*cachedSnapshot) ||
-        !ProdigyPersistentStateWriter::detach(*cachedBootState))
-    {
-      return UpdateSelfPersistenceAdmission::rejected;
-    }
+    // The writer detaches the records once and hands them back on its Ring
+    // completion; no second whole-snapshot copy is made here.
     auto callback = std::make_shared<PersistenceCompletion>(std::move(completion));
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    const bool admitted = persistentWriter->submitSnapshot(
-        *cachedSnapshot, *cachedBootState, retainedBytes,
-        [cachedSnapshot, cachedBootState, callback, lifetime](auto&& result) mutable {
+    const bool admitted = persistentWriter->submitSnapshotReturningRecords(
+        std::move(snapshot), std::move(bootState), retainedBytes,
+        [callback, lifetime](auto&& result, ProdigyPersistentBrainSnapshot&& written, ProdigyPersistentBootState&& writtenBootState) mutable {
           if (lifetime.expired()) return;
           if (result.snapshotDurable)
           {
-            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(*cachedSnapshot));
+            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(written));
             havePersistedBrainSnapshot = true;
           }
-          if (result.bootStateDurable) persistentBootState = std::move(*cachedBootState);
+          if (result.bootStateDurable) persistentBootState = std::move(writtenBootState);
           if (result.snapshotDurable && !result.bootStateDurable)
             basics_log("ProdigyBrain candidate snapshot committed but boot-state follow-up failed: %s\n", result.failure.c_str());
           if (!result.snapshotDurable)
@@ -1957,22 +1952,19 @@ public:
     bootState.bootstrapConfig.bootstrapPeers = snapshot.brainPeers;
     const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
     if (!retainedBytes || !ensurePersistentWriter()) { if (completion) completion(false); return; }
-    auto cachedSnapshot = std::make_shared<ProdigyPersistentBrainSnapshot>(std::move(snapshot));
-    auto cachedBootState = std::make_shared<ProdigyPersistentBootState>(std::move(bootState));
-    if (!ProdigyPersistentStateWriter::detach(*cachedSnapshot) ||
-        !ProdigyPersistentStateWriter::detach(*cachedBootState)) { if (completion) completion(false); return; }
     auto waiters = std::make_shared<Vector<PersistenceCompletion>>();
     if (completion) waiters->push_back(std::move(completion));
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    const bool admitted = persistentWriter->submitSnapshot(*cachedSnapshot, *cachedBootState, retainedBytes,
-        [this, cachedSnapshot, cachedBootState, waiters, lifetime, topology](auto&& result) mutable {
+    const bool admitted = persistentWriter->submitSnapshotReturningRecords(std::move(snapshot), std::move(bootState), retainedBytes,
+        [this, waiters, lifetime, topology](auto&& result, ProdigyPersistentBrainSnapshot&& written,
+                                            ProdigyPersistentBootState&& writtenBootState) mutable {
           if (lifetime.expired()) return;
           if (result.snapshotDurable)
           {
-            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(*cachedSnapshot));
+            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(written));
             havePersistedBrainSnapshot = true;
           }
-          if (result.bootStateDurable) persistentBootState = std::move(*cachedBootState);
+          if (result.bootStateDurable) persistentBootState = std::move(writtenBootState);
           const bool durable = result.snapshotDurable && result.bootStateDurable;
           if (durable && !lifetime.expired() && thisBrain) thisBrain->sendNeuronSwitchboardOverlayRoutes();
           // A newer admitted topology can be queued before this Ring receipt.
