@@ -39,6 +39,8 @@ sed \
    -e "s#/usr/bin/sudo#${mock_bin}/sudo#g" \
    -e "s#/sbin/route#${mock_bin}/route#g" \
    "${source_launcher}" > "${subject}"
+# The launcher sources its signal helper from its own directory.
+cp "$(dirname "${source_launcher}")/prodigy_test_signal.sh" "$(dirname "${subject}")/"
 
 jq -n '{name:"nametag-prodigy",labels:{"dev.prodigy.bpf-authorized":"guest-only"},environment:{PRODIGY_DEV_ALLOW_BPF_ATTACH:"1",PRODIGY_BPF_AUTHORIZATION:"guest-only"}}' > "${instance}"
 jq -n --arg source "${fixture_repo}" '[{configuration:{platform:{os:"linux"},capAdd:["ALL"],mounts:[{source:$source,destination:"/root/prodigy"}]},status:{networks:[{network:"default",ipv4Address:"192.168.64.4/24",mtu:1280}]}}]' > "${inspection}"
