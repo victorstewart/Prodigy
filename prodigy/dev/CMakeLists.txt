@@ -3551,3 +3551,13 @@ if (PROJECT_ENABLE_TESTS)
       set_tests_properties(${prodigy_selector_unit}_unknown_selector PROPERTIES TIMEOUT 60)
    endforeach()
 endif()
+
+# ProdigyTestOwnedScratch refuses a scratch root it cannot prove is this
+# user's own real directory, and deletes nothing when it refuses.
+if (PROJECT_ENABLE_TESTS)
+   add_executable(prodigy_test_owned_scratch_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_owned_scratch_unit.cpp)
+   target_include_directories(prodigy_test_owned_scratch_unit PRIVATE "${PRODIGY_ROOT}")
+   target_sources(prodigy_test_owned_scratch_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pid_namespace_guard.c)
+   add_test(NAME prodigy_test_owned_scratch_unit COMMAND prodigy_test_owned_scratch_unit)
+   set_tests_properties(prodigy_test_owned_scratch_unit PROPERTIES TIMEOUT 60)
+endif()

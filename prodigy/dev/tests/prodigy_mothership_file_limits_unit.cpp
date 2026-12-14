@@ -227,8 +227,10 @@ int main(int argc, char *argv[])
               "actionable limit diagnostic");
     });
 
-    std::string descriptorFixturePath = prodigyTestScratchTemplate("prodigy-mothership-file-limits-vlog-XXXXXX"); char *descriptorFixture = descriptorFixturePath.data();
-    require(mkdtemp(descriptorFixture) != nullptr, "create descriptor fixture directory");
+    // The fixtures below reach gigabytes; the owned scratch removes them on
+    // exit or signal, and the next run reclaims them after a SIGKILL.
+    const ProdigyTestOwnedScratch scratch("prodigy-mothership-file-limits");
+    std::string descriptorFixturePath = scratch.directory("vlog"); char *descriptorFixture = descriptorFixturePath.data();
     try
     {
       inChild([&] {
@@ -245,8 +247,7 @@ int main(int argc, char *argv[])
 
     if (policyOnly == false)
     {
-      std::string registryRootPath = prodigyTestScratchTemplate("prodigy-mothership-file-limits-registry-XXXXXX"); char *registryRoot = registryRootPath.data();
-      require(mkdtemp(registryRoot) != nullptr, "create isolated mothership registry root");
+      std::string registryRootPath = scratch.directory("registry"); char *registryRoot = registryRootPath.data();
       try
       {
         const ProcessResult mothership = runMothershipWithLimit(

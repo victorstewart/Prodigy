@@ -270,6 +270,23 @@ foreach(_literal_test IN LISTS _literal_tests)
    endif()
 endforeach()
 
+# Mothership units get TMPDIR under the build tree, so their scratch never
+# fills /tmp. A mkdtemp template under a literal /tmp bypasses that; only a
+# short Unix socket directory, or the two units CMake keeps on /tmp for their
+# sockets (unix_connect, daemon), may use one.
+file(GLOB _tmpdir_tests "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_*_unit.cpp")
+foreach(_tmpdir_test IN LISTS _tmpdir_tests)
+   if(_tmpdir_test MATCHES "prodigy_mothership_(unix_connect|daemon)_unit\\.cpp$")
+      continue()
+   endif()
+   file(STRINGS "${_tmpdir_test}" _tmp_lines REGEX "\"/tmp/[^\"]*XXXXXX\"")
+   foreach(_tmp_line IN LISTS _tmp_lines)
+      if(NOT _tmp_line MATCHES "[Ss]ocket")
+         string(APPEND _failures "\n  ${_tmpdir_test} makes scratch under a literal /tmp instead of TMPDIR: ${_tmp_line}")
+      endif()
+   endforeach()
+endforeach()
+
 # A test that builds a Unix socket path at run time checks it against
 # sun_path, so an overlong path fails with its real cause instead of a
 # fallback (tests/test_scratch.h).
