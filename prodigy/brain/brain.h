@@ -3156,11 +3156,46 @@ public:
     return 0;
   }
 
-  // The authority transition omits both reservation maps and the cursor.
-  // Only the local full snapshot can prove these fields with today's wire.
-  bool soleApplicationIDAuthority() const
+  // Only v12 binds the reservation indexes and cursor. Validate every
+  // configured voter and pin the set across the write, including the local
+  // member. A change of ordering alone does not invalidate the proof.
+  template <typename Acknowledged>
+  static std::vector<uint128_t> applicationIDVoters(const ClusterTopology& topology, uint128_t local,
+                                                    size_t expected, const String& transition,
+                                                    const String& digest, Acknowledged acknowledged)
   {
-    return isActiveMaster() && nBrains == 1 && authorityCommitVotes().size() == 1;
+    if (!local || !expected || (expected > 1 &&
+        (transition.empty() || reinterpret_cast<const uint8_t *>(transition.data())[0] != 12 || digest.size() != 64))) return {};
+    std::vector<uint128_t> voters;
+    for (const auto& member : topology.machines)
+    {
+      if (!member.isBrain) continue;
+      if (!member.uuid || voters.size() == expected ||
+          (member.uuid != local && !acknowledged(member, digest))) return {};
+      voters.push_back(member.uuid);
+    }
+    if (voters.size() != expected) return {};
+    std::sort(voters.begin(), voters.end());
+    if (std::adjacent_find(voters.begin(), voters.end()) != voters.end() ||
+        !std::binary_search(voters.begin(), voters.end(), local)) return {};
+    return voters;
+  }
+
+  std::vector<uint128_t> confirmedApplicationIDVoters() const
+  {
+    ClusterTopology topology = {};
+    if (!boundedAuthorityEffects() || !isActiveMaster() || !nBrains ||
+        !loadAuthoritativeClusterTopology(topology)) return {};
+    String transition, digest;
+    if (nBrains > 1 &&
+        (!masterAuthorityRuntimeState.generation || !masterAuthorityRuntimeStateDurable ||
+         durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation ||
+         highestWrittenMasterAuthorityGenerationEpoch != masterAuthorityEpoch ||
+         !serializeCurrentMasterAuthorityTransition(transition, digest))) return {};
+    return applicationIDVoters(topology, selfBrainUUID(), nBrains, transition, digest,
+        [this](const ClusterMachine& member, const String& required) {
+          return peerHasAcknowledgedCurrentMasterAuthority(brainPeerForTopologyMember(member), required);
+        });
   }
 
   void reserveBoundedApplicationID(const ApplicationIDReserveRequest& request,
@@ -3172,12 +3207,18 @@ public:
       response.failure.assign(reason);
       complete(std::move(response));
     };
-    if (!soleApplicationIDAuthority())
-      return reject("application ID allocation requires a verified sole voter until peers confirm the mapping and cursor"_ctv);
     // Serialize changes to the shared cursor. An indeterminate write leaves
     // its ID unavailable for use, but an exact retry can obtain a new proof.
     if (applicationIDWritePending)
       return reject("application reservation durability pending. Retry after confirmation"_ctv);
+    const auto voters = confirmedApplicationIDVoters();
+    if (voters.empty())
+    {
+      if (pendingReservedApplicationNames.contains(request.applicationName))
+        return reject("application ID reservation remains indeterminate pending durable topology confirmation"_ctv);
+      return reject("application ID allocation requires a verified sole voter or every Brain to confirm the current v12 mapping and cursor"_ctv);
+    }
+    const auto cluster = brainConfig.clusterUUID;
     const auto byName = reservedApplicationIDsByName.find(request.applicationName);
     const bool created = byName == reservedApplicationIDsByName.end();
     uint16_t id = request.requestedApplicationID;
@@ -3197,6 +3238,8 @@ public:
       if (!id) return reject("applicationID allocation exhausted"_ctv);
       String failure;
       if (!reserveApplicationIDMapping(request.applicationName, id, &failure)) return reject(failure);
+      // Reconciliation must not send the new frontier under the old generation.
+      masterAuthorityRuntimeStateDurable = false;
       pendingReservedApplicationNames.insert(response.applicationName);
       pendingReservedApplicationIDs.insert(id);
     }
@@ -3228,7 +3271,10 @@ public:
           }
           else response.failure.assign(failure);
           complete(std::move(response));
-        }, [this, written, matches] { return *written && soleApplicationIDAuthority() && matches(); });
+        }, [this, written, matches, voters, cluster] {
+          return *written && matches() && brainConfig.clusterUUID == cluster &&
+                 confirmedApplicationIDVoters() == voters;
+        }, voters.size() > 1);
   }
 
   uint8_t takeNextReservableServiceSlot(uint16_t applicationID)
