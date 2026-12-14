@@ -3313,7 +3313,7 @@ protected:
     }
     else
     {
-      storagePath.snprintf<"/containers/storage/{itoa}"_ctv>(container->plan.uuid);
+      storagePath.snprintf<"{}/{itoa}"_ctv>(ContainerStoreRoot::containersPath("storage"), container->plan.uuid);
     }
 
     return true;
@@ -6536,7 +6536,7 @@ public:
         // That way you guarantee that all the symbol addresses are identical between the released executable and your full-debug copy.
 
         String path;
-        path.snprintf<"/containers/{}/crashreport.txt"_ctv>(containerName);
+        (void)ContainerStoreRoot::containersEntry(containerName, path, "crash report", "/crashreport.txt");
 
         Filesystem::openReadAtClose(-1, path, crashReport);
         Filesystem::eraseFile(path);
@@ -6544,7 +6544,7 @@ public:
         if (crashReport.size() == 0)
         {
           String stagePath;
-          stagePath.snprintf<"/containers/{}/bootstage.txt"_ctv>(containerName);
+          (void)ContainerStoreRoot::containersEntry(containerName, stagePath, "boot stage", "/bootstage.txt");
 
           String bootStage;
           Filesystem::openReadAtClose(-1, stagePath, bootStage);
@@ -6581,7 +6581,7 @@ public:
       else
       {
         String path;
-        path.snprintf<"/containers/{}/crashreport.txt"_ctv>(containerName);
+        (void)ContainerStoreRoot::containersEntry(containerName, path, "crash report", "/crashreport.txt");
         Filesystem::openReadAtClose(-1, path, crashReport);
         if (crashReport.size() > 0)
         {
@@ -9980,7 +9980,7 @@ public:
               // then we'd need to check /proc/{pid}/status and line NSpid: 12345 1 to get the pid mapping to select pid 1
               container->pid = restoredPID;
               String observedArtifact;
-              observedArtifact.snprintf<"/containers/{}"_ctv>(container->name);
+              (void)ContainerStoreRoot::containersEntry(container->name, observedArtifact, "restored artifact");
               container->artifactQuotaVerified = ContainerManager::enforceArtifactQuota(
                   observedArtifact, container->plan.filesystemMB(), false, nullptr);
               if (!container->artifactQuotaVerified)

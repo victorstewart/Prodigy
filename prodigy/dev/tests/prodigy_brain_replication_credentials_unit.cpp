@@ -1479,6 +1479,9 @@ public:
 
   TestNeuron()
   {
+    // Neuron fixtures launch, fail and destroy containers; never against the
+    // host's /containers.
+    if (ContainerStoreTestRoot::requireIsolated("TestNeuron") == false) std::abort();
     iaas = &localIaaS;
   }
 
@@ -29883,7 +29886,7 @@ static void testContainerStoreEvictsExternallyRemovedCachedImage(TestSuite& suit
   }
 
   {
-  ScopedContainerStoreRoot storeRoot(String(scratchPath));
+  ScopedContainerStoreRoot storeRoot{String(scratchPath)};
   const uint64_t deploymentID = 0x6201200000000101ull;
   String imagePath = ContainerStore::pathForContainerImage(deploymentID);
   String containerBlob = prodigyDiscombobulatorBlobHeaderText();
@@ -29969,6 +29972,7 @@ static void testNeuronStateUploadSkipsExistingLiveContainer(TestSuite& suite)
 
   Container *container = new Container();
   container->plan.uuid = uint128_t(0x5104);
+  container->name.assignItoa(container->plan.uuid);
   container->plan.config.applicationID = 62'013;
   container->plan.config.versionID = 1;
   container->plan.state = ContainerState::healthy;
@@ -30053,6 +30057,7 @@ static void testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(TestSuite
   // aggregate plan explicitly before this fake runtime container is retired.
   container->plan = ContainerPlan{};
   container->plan.uuid = uint128_t(0x5103);
+  container->name.assignItoa(container->plan.uuid);
   container->plan.config.applicationID = 62'012;
   container->plan.config.versionID = 11;
   container->plan.config.cpuMode = ApplicationCPUMode::shared;
@@ -30131,6 +30136,7 @@ static Container *makeDrainedReplacementContainerForTest(TestNeuron& neuron, uin
   Container *container = new Container();
   container->plan = ContainerPlan{};
   container->plan.uuid = uuid;
+  container->name.assignItoa(uuid);
   container->plan.config.applicationID = drainTestApplicationID;
   container->plan.config.versionID = 1;
   container->plan.config.type = ApplicationType::stateless;
@@ -30929,6 +30935,7 @@ static void testNeuronHealthDeadlineReportsAMissedStart(TestSuite& suite)
     Container *container = new Container();
     container->plan = ContainerPlan{};
     container->plan.uuid = uuid;
+    container->name.assignItoa(uuid);
     container->plan.config.applicationID = 62'014;
     container->plan.config.versionID = 3;
     container->plan.config.msTilHealthy = msTilHealthy;
@@ -31364,6 +31371,7 @@ static void testNeuronHandlerKillContainerCancelsPendingRestart(TestSuite& suite
   // member after Container gained its explicit socket constructor.
   container->plan = ContainerPlan{};
   container->plan.uuid = uint128_t(0x5104);
+  container->name.assignItoa(container->plan.uuid);
   container->plan.config.applicationID = 62'012;
   container->plan.config.versionID = 12;
   container->plan.config.cpuMode = ApplicationCPUMode::shared;
@@ -31419,6 +31427,174 @@ static void testNeuronHandlerKillContainerCancelsPendingRestart(TestSuite& suite
   thisNeuron = previousNeuron;
 }
 
+// Every entry below a containers root, recursively, with inode, mode and
+// mtime, sorted; equal listings mean the tree was left untouched.
+static bool snapshotContainersTreeForTest(const std::filesystem::path& root, std::string& listing)
+{
+  std::vector<std::string> lines;
+  auto describe = [&](const std::filesystem::path& path) -> bool {
+    struct stat metadata = {};
+    if (::lstat(path.c_str(), &metadata) != 0) return false;
+    lines.push_back(path.lexically_relative(root).string() + " ino=" + std::to_string(metadata.st_ino) +
+                    " mode=" + std::to_string(metadata.st_mode) + " size=" + std::to_string(metadata.st_size) +
+                    " mtime=" + std::to_string(metadata.st_mtim.tv_sec) + "." + std::to_string(metadata.st_mtim.tv_nsec));
+    return true;
+  };
+  if (describe(root) == false) return false;
+  std::error_code error;
+  for (auto entry = std::filesystem::recursive_directory_iterator(root, error);
+       !error && entry != std::filesystem::recursive_directory_iterator(); entry.increment(error))
+  {
+    if (describe(entry->path()) == false) return false;
+  }
+  std::sort(lines.begin(), lines.end());
+  listing.clear();
+  for (const std::string& line : lines) listing += line + "\n";
+  return !error;
+}
+
+// The /containers removal: killing a Container whose name was never set,
+// with a restart pending, destroyed it and removed "/containers/" + "" --
+// the containers root itself, recursively. Container names come from the
+// plan UUID in production, but no path below a containers root may be
+// derived from an empty, ".", ".." or slash-holding name, and no removal may
+// take a root or a shared parent. Each path below runs against a private
+// root and must leave it byte-identical.
+static void testNamelessContainerNeverReachesTheContainersRoot(TestSuite& suite)
+{
+  ScopedTempDir scratch = {};
+  if (!suite.require(scratch.valid(), "nameless_container_scratch_created")) return;
+  const std::filesystem::path root = scratch.path / "containers";
+  std::error_code createError;
+  for (const char *child : {"storage/7", "store", ".storage-handoffs", ".storage-provenance", "1/rootfs"})
+  {
+    std::filesystem::create_directories(root / child, createError);
+  }
+  {
+    std::ofstream canary(root / "canary");
+    canary << "canary";
+  }
+  if (!suite.require(!createError && std::filesystem::exists(root / "canary"), "nameless_container_root_populated")) return;
+  ScopedContainersRoot containersRoot(String(root.c_str()));
+  std::string before;
+  if (!suite.require(snapshotContainersTreeForTest(root, before), "nameless_container_root_snapshot_before")) return;
+  const std::string rootText = root.string();
+
+  // The owner refuses every invalid name at derivation...
+  bool refusedNames = true;
+  for (const char *invalid : {"", ".", "..", "a/b", "/", "../1"})
+  {
+    String name = {};
+    name.assign(invalid);
+    String derived = {};
+    derived.assign("stale"_ctv);
+    refusedNames = refusedNames && ContainerStoreRoot::containersEntry(name, derived, "unit") == false && derived.size() == 0;
+    derived.assign("stale"_ctv);
+    refusedNames = refusedNames && ContainerStoreRoot::storageEntry(name, derived, "unit") == false && derived.size() == 0;
+    prodigyContainerStorageRootPathForName(name, derived);
+    refusedNames = refusedNames && derived.size() == 0;
+  }
+  suite.expect(refusedNames, "nameless_container_owner_refuses_invalid_names");
+  String valid = {};
+  suite.expect(ContainerStoreRoot::containersEntry("42"_ctv, valid, "unit") && valid.equal(String((rootText + "/42").c_str())),
+               "nameless_container_owner_derives_valid_name_below_root");
+
+  // ...and every root or shared parent at removal, however it is spelled.
+  bool refusedPaths = true;
+  for (const std::string& path : {rootText, rootText + "/", rootText + "//", rootText + "/storage", rootText + "/storage/",
+                                  rootText + "//storage//", rootText + "/.storage-handoffs", rootText + "/.storage-provenance",
+                                  rootText + "/./1", rootText + "/1/..", rootText + "/1/../..", std::string("/"),
+                                  std::string("containers/1"), std::string("/containers"), std::string("/containers/")})
+  {
+    refusedPaths = refusedPaths && ContainerStoreRoot::removable(String(path.c_str()), "unit") == false;
+  }
+  suite.expect(refusedPaths, "nameless_container_owner_refuses_roots_and_shared_parents");
+  suite.expect(ContainerStoreRoot::removable(String((rootText + "/1").c_str()), "unit") &&
+                   ContainerStoreRoot::removable(String((rootText + "//1/").c_str()), "unit") &&
+                   ContainerStoreRoot::removable(String((rootText + "/storage/7").c_str()), "unit"),
+               "nameless_container_owner_allows_entries_below_root");
+
+  // Destroy: the original fault, through the Neuron's killContainer.
+  {
+    ScopedAsyncMothershipRing scopedRing = {};
+    TestNeuron neuron = {};
+    neuron.seedBrainStreamForTest(false);
+    RingDispatcher::installMultiplexee(&neuron, &neuron);
+    Container *container = new Container();
+    container->plan = ContainerPlan{};
+    container->plan.uuid = uint128_t(0x5115);
+    container->plan.config.applicationID = 62'012;
+    container->plan.config.versionID = 12;
+    container->plan.config.cpuMode = ApplicationCPUMode::shared;
+    container->plan.config.nLogicalCores = 1;
+    container->plan.config.sharedCPUMillis = 1'000;
+    container->plan.config.sTilKillable = 30;
+    container->plan.lifetime = ApplicationLifetime::base;
+    container->plan.state = ContainerState::scheduled;
+    container->pid = -1;
+    container->restartTimer = new TimeoutPacket();
+    container->restartTimer->identifier = container->plan.uuid;
+    container->restartTimer->flags = uint64_t(NeuronTimeoutFlags::restartContainer);
+    container->restartTimer->originator = &neuron;
+    container->restartTimer->setTimeoutMs(30'000);
+    Ring::queueTimeout(container->restartTimer);
+    neuron.containers.insert_or_assign(container->plan.uuid, container);
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &neuron;
+    String buffer = {};
+    neuron.neuronHandler(buildNeuronMessage(buffer, NeuronTopic::killContainer, uint128_t(0x5115)));
+    for (uint32_t attempt = 0; attempt < 200 && neuron.cancelledRestartTimeoutsForTest == 0; ++attempt)
+    {
+      scopedRing.runFor(10);
+    }
+    suite.expect(neuron.containers.contains(uint128_t(0x5115)) == false && neuron.cancelledRestartTimeoutsForTest == 1,
+                 "nameless_container_kill_still_retires_the_container");
+    RingDispatcher::eraseMultiplexee(&neuron);
+    thisNeuron = previousNeuron;
+  }
+
+  // Failure cleanup, storage teardown, direct destroy and replacement
+  // reservation, each handed the paths the old derivation produced.
+  {
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = nullptr; // retire inline, so the check sees the result now
+    Container failed = {};
+    failed.plan.uuid = uint128_t(0x5116);
+    failed.artifactRootPath.assign(String((rootText + "/").c_str()));
+    String failure = {};
+    suite.expect(ContainerManager::cleanupFailedCreateArtifactRoot(&failed, &failure),
+                 "nameless_container_failed_create_cleanup_returns");
+
+    Container storage = {};
+    storage.plan.uuid = uint128_t(0x5117);
+    storage.plan.config.storageMB = 64;
+    storage.deleteStorageOnCleanUp = true;
+    storage.storageRootPath.assign(String((rootText + "/storage/").c_str()));
+    storage.storagePayloadPath.assign(storage.storageRootPath);
+    ContainerManager::teardownContainerStorage(&storage);
+    storage.storageUsesLoopFilesystem = true;
+    ContainerManager::teardownContainerStorage(&storage);
+
+    Container destroyed = {};
+    destroyed.plan.uuid = uint128_t(0x5118);
+    ContainerManager::releaseContainerFiles(&destroyed, ContainerManager::DestroyCause::lifecycle);
+
+    Container owner = {};
+    owner.plan.uuid = uint128_t(0x5119);
+    ContainerPlan successor = {};
+    String reserveFailure = {};
+    suite.expect(ContainerManager::reserveReplacementStorage(&owner, successor, &reserveFailure) == false &&
+                     reserveFailure.size() > 0,
+                 "nameless_container_replacement_reservation_refused");
+    thisNeuron = previousNeuron;
+  }
+
+  std::string after;
+  suite.expect(snapshotContainersTreeForTest(root, after) && after == before,
+               "nameless_container_paths_leave_the_containers_root_untouched");
+  if (after != before) std::fprintf(stderr, "containers root before:\n%safter:\n%s", before.c_str(), after.c_str());
+}
+
 // faultTestCluster kill: an externally SIGKILLed stateful member is restarted
 // in place by its Neuron. The same Container object (same UUID, same storage
 // subvolume and payload paths) is retained, the Brain is told it is
@@ -31444,8 +31620,8 @@ static void testNeuronRestartsSigkilledStatefulContainerInPlace(TestSuite& suite
   container->plan.state = ContainerState::healthy;
   container->plan.restartOnFailure = true;
   container->name.assign("unit-sigkill-inplace"_ctv);
-  container->storageRootPath.assign("/containers/storage/unit-sigkill-inplace"_ctv);
-  container->storagePayloadPath.assign("/containers/storage/unit-sigkill-inplace/payload"_ctv);
+  container->storageRootPath.assign(ContainerStoreRoot::containersPath("storage/unit-sigkill-inplace"));
+  container->storagePayloadPath.assign(ContainerStoreRoot::containersPath("storage/unit-sigkill-inplace/payload"));
   container->pid = 0x7fff0001;
   container->killedOnPurpose = false;
   container->waitidPending = true;
@@ -31478,8 +31654,8 @@ static void testNeuronRestartsSigkilledStatefulContainerInPlace(TestSuite& suite
   suite.expect(retained != neuron.containers.end() && retained->second == container &&
                    container->plan.uuid == uint128_t(0x5105) && container->pendingDestroy == false,
                "neuron_sigkilled_stateful_container_is_retained_with_same_uuid");
-  suite.expect(container->storageRootPath.equal("/containers/storage/unit-sigkill-inplace"_ctv) &&
-                   container->storagePayloadPath.equal("/containers/storage/unit-sigkill-inplace/payload"_ctv),
+  suite.expect(container->storageRootPath.equal(ContainerStoreRoot::containersPath("storage/unit-sigkill-inplace")) &&
+                   container->storagePayloadPath.equal(ContainerStoreRoot::containersPath("storage/unit-sigkill-inplace/payload")),
                "neuron_sigkilled_stateful_container_keeps_its_storage_subvolume");
   suite.expect(restartingReports == 1 && terminalReports == 0,
                "neuron_sigkilled_stateful_container_reports_restarting_failure_to_brain");
@@ -53218,6 +53394,7 @@ int main(void)
   {
     testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(suite);
     testNeuronHandlerKillContainerCancelsPendingRestart(suite);
+    testNamelessContainerNeverReachesTheContainersRoot(suite);
     testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
     testNeuronHealthDeadlineReportsAMissedStart(suite);
     testContainerCgroupKillSignalsOnlyPidsStillInTheTree(suite);
@@ -53966,6 +54143,7 @@ int main(void)
   testLocalIngressAdmissionFollowsHealth(suite);
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
+  testNamelessContainerNeverReachesTheContainersRoot(suite);
   testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
   testNeuronHealthDeadlineReportsAMissedStart(suite);
   testContainerCgroupKillSignalsOnlyPidsStillInTheTree(suite);

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs a unit's real-Btrfs fixture on a private loop-mounted Btrfs image.
 # The mount exists only in a private mount namespace, and the loop device is
-# released when it is unmounted. With --containers the image is mounted at
-# /containers inside that namespace, first as a native Btrfs root and then as
-# a child subvolume bound there, the layout of a test-cluster machine.
+# released when it is unmounted. With --containers the unit's containers
+# root is that mount, first the image's top level (a native Btrfs root) and
+# then a child subvolume (the layout of a test-cluster machine); the unit is
+# told its path and never names the host's /containers.
 # Privileged: only as root on a disposable Linux guest or sacrificial host.
 set -euo pipefail
 
@@ -44,8 +45,8 @@ run_fixture()
    ' _ "$dir" "$unit" "$@"
 }
 
-# The unit sees /containers as either the filesystem's top level or a child
-# subvolume. Nothing outside this mount namespace sees either mount.
+# The unit's containers root is either the filesystem's top level or a child
+# subvolume. Nothing outside this mount namespace sees the mount.
 run_containers_fixture()
 {
    local dir="$1" layout="$2"
@@ -55,16 +56,14 @@ run_containers_fixture()
    unshare --mount --propagation private -- bash -c '
       set -euo pipefail
       mount -o loop "$1/fixture.btrfs" "$1/mount"
+      root="$1/mount"
       if [[ "$3" == child ]]; then
          btrfs subvolume create "$1/mount/machine" >/dev/null
-         mount --bind "$1/mount/machine" /containers
-      else
-         mount --bind "$1/mount" /containers
+         root="$1/mount/machine"
       fi
-      [[ "$(stat -f -c %T /containers)" == btrfs ]]
+      [[ "$(stat -f -c %T "$root")" == btrfs ]]
       status=0
-      PRODIGY_TEST_ONLY=btrfs-image-install "$2" || status=$?
-      umount /containers
+      PRODIGY_TEST_ONLY=btrfs-image-install PRODIGY_TEST_BTRFS_CONTAINERS_ROOT="$root" "$2" || status=$?
       umount "$1/mount"
       echo "STORAGE_BTRFS stage=containers-$3 complete status=$status" >&2
       exit "$status"
@@ -74,7 +73,6 @@ run_containers_fixture()
 work="$(mktemp -d)"
 trap 'rm -rf -- "${work}"' EXIT
 if [[ "${2:-}" == --containers ]]; then
-   [[ -d /containers && ! -L /containers ]] || { echo "SKIP: no /containers mount point to cover privately"; exit 77; }
    trap 'rc=$?; rm -rf -- "${work}"; if (( rc == 77 )); then exit 1; fi' EXIT
    for layout in native child; do
       echo "STORAGE_BTRFS stage=containers-$layout start" >&2

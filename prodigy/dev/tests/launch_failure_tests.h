@@ -44,6 +44,7 @@ public:
 
   explicit ScopedLaunchTestNeuron(NeuronBase *neuron)
   {
+    if (ContainerStoreTestRoot::requireIsolated("launch failure fixture") == false) std::abort();
     saved = thisNeuron;
     thisNeuron = neuron;
   }

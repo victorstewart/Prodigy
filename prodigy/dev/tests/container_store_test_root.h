@@ -11,8 +11,11 @@
 
 // A unit test never touches the host's /containers.  Its main() calls
 // ContainerStoreTestRoot::install() before anything reaches the container
-// store: the process-wide app and system roots move to a fresh mkdtemp
-// directory, which is removed when the process exits.
+// store: the process-wide containers, app and system roots move to a fresh
+// mkdtemp directory (laid out like /containers), which is removed when the
+// process exits.  A fixture that launches, fails or destroys a container
+// first calls ContainerStoreTestRoot::requireIsolated(), which refuses to go
+// on while any root still resolves to the host's /containers.
 class ContainerStoreTestRoot {
 public:
 
@@ -38,8 +41,30 @@ public:
       remove();
       return false;
     }
-    ContainerStoreRoot::set(String((base() + "/store").c_str()), String((base() + "/system-store").c_str()));
+    ContainerStoreRoot::set(String(base().c_str()), String((base() + "/store").c_str()),
+                            String((base() + "/system-store").c_str()));
     std::atexit(remove);
+    return true;
+  }
+
+  // Fails closed: true only while no process-wide root is, or lies below,
+  // the host's /containers.  Prints why it refused.
+  static bool requireIsolated(const char *fixture)
+  {
+    const String productionRoot = String(ContainerStoreRoot::productionContainers);
+    const std::string production(reinterpret_cast<const char *>(productionRoot.data()), productionRoot.size());
+    for (const String *root : {&ContainerStoreRoot::containers(), &ContainerStoreRoot::app(), &ContainerStoreRoot::system()})
+    {
+      std::error_code error = {};
+      const std::string text(reinterpret_cast<const char *>(root->data()), root->size());
+      const std::string resolved = std::filesystem::weakly_canonical(std::filesystem::path(text), error).lexically_normal().string();
+      const std::string checked = error ? std::filesystem::path(text).lexically_normal().string() : resolved;
+      if (checked == production || checked == production + "/" || checked.rfind(production + "/", 0) == 0)
+      {
+        std::fprintf(stderr, "%s refused: container root %s resolves to the host's %s\n", fixture, text.c_str(), production.c_str());
+        return false;
+      }
+    }
     return true;
   }
 
@@ -117,4 +142,28 @@ private:
 
   String previousApp = {};
   String previousSystem = {};
+};
+
+// Points only the containers root at a fixture directory for one scope, for
+// fixtures that lay out their own /containers tree, then restores it.
+class ScopedContainersRoot {
+public:
+
+  explicit ScopedContainersRoot(const String& root)
+  {
+    previous.assign(ContainerStoreRoot::containers());
+    ContainerStoreRoot::set(root, ContainerStoreRoot::app(), ContainerStoreRoot::system());
+  }
+
+  ~ScopedContainersRoot()
+  {
+    ContainerStoreRoot::set(previous, ContainerStoreRoot::app(), ContainerStoreRoot::system());
+  }
+
+  ScopedContainersRoot(const ScopedContainersRoot&) = delete;
+  ScopedContainersRoot& operator=(const ScopedContainersRoot&) = delete;
+
+private:
+
+  String previous = {};
 };
