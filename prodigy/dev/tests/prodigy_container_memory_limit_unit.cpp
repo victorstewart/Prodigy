@@ -104,6 +104,9 @@ int main()
   expect(prodigyApplyBackgroundChildMemoryLimitAt(fd, 128) != nullptr,
          "background child limits fail closed when memory.max cannot be read back");
 
+  expect(get("memory.high") == "88080384",
+         "a missing child hard limit leaves the prior soft limit intact");
+
   uint64_t kills = 0;
   expect(prodigyCgroupOOMKills("low 0\nhigh 3\nmax 2\noom 1\noom_kill 1\noom_group_kill 0", kills) && kills == 1,
          "background child oom_kill count is read from memory.events, not oom_group_kill");

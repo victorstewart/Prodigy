@@ -140,10 +140,20 @@ inline const char *prodigyApplyContainerMemoryLimitAt(int sliceFD, uint32_t memo
 inline const char *prodigyApplyBackgroundChildMemoryLimitAt(int childFD, uint32_t childMemoryMiB)
 {
   if (childFD < 0 || childMemoryMiB == 0) return "the background child cgroup is unavailable";
+  const auto oldHigh = prodigyReadCgroupTextAt(childFD, "memory.high");
+  const auto oldMax = prodigyReadCgroupTextAt(childFD, "memory.max");
+  if (oldHigh.empty() || oldMax.empty()) return "cannot read the background child memory limits";
   const uint64_t maxBytes = uint64_t(childMemoryMiB) * 1024 * 1024;
   if (prodigyWriteVerifiedCgroupFileAt(childFD, "memory.high", std::to_string((maxBytes / 8) * 7)) &&
       prodigyWriteVerifiedCgroupFileAt(childFD, "memory.max", std::to_string(maxBytes)))
     return nullptr;
+  // A failed readback can follow a successful write. Restore both controls
+  // before the caller rolls the slice back to its previous limit.
+  const bool restoredMax = prodigyReadCgroupTextAt(childFD, "memory.max") == oldMax ||
+                           prodigyWriteVerifiedCgroupFileAt(childFD, "memory.max", oldMax);
+  const bool restoredHigh = prodigyReadCgroupTextAt(childFD, "memory.high") == oldHigh ||
+                            prodigyWriteVerifiedCgroupFileAt(childFD, "memory.high", oldHigh);
+  if (!restoredMax || !restoredHigh) return "could not restore the background child memory limits";
   return "could not apply and verify the background child memory limits";
 }
 
@@ -179,8 +189,9 @@ inline const char *prodigyApplyContainerMemoryWithBackgroundChildAt(int sliceFD,
   const char *failure = prodigyApplyContainerMemoryLimitAt(sliceFD, memoryMiB);
   if (failure != nullptr || backgroundPercent == 0) return failure;
   failure = prodigyApplyBackgroundChildMemoryLimitAt(childFD, uint32_t((uint64_t(memoryMiB) * backgroundPercent) / 100));
-  if (failure != nullptr && memoryMiB != previousMemoryMiB)
-    (void)prodigyApplyContainerMemoryLimitAt(sliceFD, previousMemoryMiB);
+  if (failure != nullptr && memoryMiB != previousMemoryMiB &&
+      prodigyApplyContainerMemoryLimitAt(sliceFD, previousMemoryMiB) != nullptr)
+    return "background child memory update failed and the container limit could not be restored";
   return failure;
 }
 
