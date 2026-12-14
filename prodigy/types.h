@@ -4118,8 +4118,8 @@ static inline uint32_t prodigyStatefulWorkerCountForLogicalCores(uint32_t nLogic
   return (nLogicalCores - 2);
 }
 
-// A stateful member adopts a larger core grant live: Hot and Cold add a
-// worker in the running process, Pulse and Radar widen their GraphBLAS pool.
+// A stateful member adopts a larger core grant live: the store decides in
+// its running process what the extra cores do (more workers, a wider pool).
 // Prodigy delivers cores; the database owns its worker count. So a plan that
 // allows in-place updates steps every core change in place, dedicated or
 // shared. Only a plan that forbids it needs a new cohort.

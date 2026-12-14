@@ -5766,16 +5766,97 @@ public:
         totalStorageMB != plan.config.totalStorageMB())
       return;
     verticalResizeUnobservedMembers.erase(container->uuid);
+    std::erase_if(statefulResizeRefusals, [&](const StatefulResizeRefusal& refusal) {
+      return refusal.containerUUID == container->uuid;
+    });
     if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
   }
 
   // A member's Neuron could not apply the grant (for example, an isolated
-  // range not free contiguously from its low CPU) and reported the grant
-  // its cgroup still has. The member is not resized: record that grant,
-  // return the step's capacity on its machine when this deployment holds it,
-  // and stop waiting for the member, so growth is not blocked while it lives.
-  // Reported once per deployment.
-  bool statefulResizeRefusalReported = false;
+  // range not free contiguously from its low CPU, or a dedicated partition
+  // the kernel reports invalid) and reported the grant its cgroup still has.
+  // The member is not resized: record that grant, return the step's capacity
+  // on its machine when this deployment holds it, and stop waiting for the
+  // member, so growth is not blocked while it lives. Each refused grant of
+  // each member is reported once. A plan that moves constructively then
+  // moves the member to a machine where the grant fits.
+  struct StatefulResizeRefusal {
+    uint128_t containerUUID = 0;
+    // The plan grant the Neuron refused.
+    uint32_t grantLogicalCores = 0, grantMemoryMB = 0, grantStorageMB = 0;
+    // What the member's cgroup and backing still hold.
+    uint16_t cores = 0;
+    uint32_t memoryMB = 0, storageMB = 0;
+    bool releasedCapacity = false;
+    bool relocationPrepared = false;
+    bool shortfallRequested = false;
+  };
+  Vector<StatefulResizeRefusal> statefulResizeRefusals;
+  uint32_t statefulResizeRefusalReports = 0;
+
+  bool statefulResizeRefusalCurrent(const StatefulResizeRefusal& refusal) const
+  {
+    return refusal.grantLogicalCores == plan.config.nLogicalCores && refusal.grantMemoryMB == plan.config.memoryMB &&
+        refusal.grantStorageMB == plan.config.storageMB;
+  }
+
+  StatefulResizeRefusal *currentStatefulResizeRefusal(uint128_t containerUUID)
+  {
+    for (auto& refusal : statefulResizeRefusals)
+      if (refusal.containerUUID == containerUUID && statefulResizeRefusalCurrent(refusal)) return &refusal;
+    return nullptr;
+  }
+
+  // The machine capacity rebuild charges a member whose refused step this
+  // deployment returned for the grant its cgroup still has.
+  bool refusedResizeReservation(const ContainerView *container, ApplicationConfig& reserved) const
+  {
+    if (container == nullptr) return false;
+    for (const auto& refusal : statefulResizeRefusals)
+      if (refusal.containerUUID == container->uuid && refusal.releasedCapacity && statefulResizeRefusalCurrent(refusal))
+        return refusedResizeReservationFor(refusal, reserved);
+    return false;
+  }
+
+  // A new step sends every member the next grant, a refused one included:
+  // its machine is charged the current grant again before the step is priced,
+  // so the step's delta applies to it like to every other member.
+  void restoreRefusedResizeReservations(void)
+  {
+    for (auto& refusal : statefulResizeRefusals)
+    {
+      if (!refusal.releasedCapacity || !statefulResizeRefusalCurrent(refusal)) continue;
+      refusal.releasedCapacity = false;
+      ContainerView *member = nullptr;
+      for (ContainerView *candidate : containers)
+        if (candidate && candidate->uuid == refusal.containerUUID) member = candidate;
+      if (member == nullptr || member->machine == nullptr) continue;
+      ApplicationConfig held = {};
+      (void)refusedResizeReservationFor(refusal, held);
+      Machine *machine = member->machine;
+      prodigyAdjustMachineCPUCommitment(machine, held, -1);
+      prodigyAdjustMachineCPUCommitment(machine, plan.config, 1);
+      machine->memoryMB_available -= int32_t(int64_t(plan.config.totalMemoryMB()) - int64_t(held.totalMemoryMB()));
+      machine->storageMB_available -= int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(held.totalStorageMB()));
+      machine->storageReserved.adjust(held, -1);
+      machine->storageReserved.adjust(plan.config, 1);
+    }
+  }
+
+  bool refusedResizeReservationFor(const StatefulResizeRefusal& refusal, ApplicationConfig& held) const
+  {
+    held = plan.config;
+    applicationApplyCPUCoreTarget(held, refusal.cores);
+    held.memoryMB = refusal.memoryMB;
+    held.storageMB = refusal.storageMB;
+    return true;
+  }
+
+  bool statefulRefusalMovesMember(void) const
+  {
+    return plan.moveConstructively && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+        !applicationRequiredWholeGPUs(plan.config);
+  }
 
   void refuseVerticalResize(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
                             bool releaseCapacity, int64_t observedAtMs)
@@ -5799,16 +5880,83 @@ public:
     container->runtime_memoryMB = actual.totalMemoryMB();
     container->runtime_storageMB = actual.totalStorageMB();
     verticalResizeUnobservedMembers.erase(container->uuid);
-    if (!statefulResizeRefusalReported)
-    {
-      statefulResizeRefusalReported = true;
-      String message;
-      message.snprintf<"a member's Neuron could not apply the grant ({itoa} cores, {itoa} MB memory, {itoa} MB storage); it keeps {itoa} cores, {itoa} MB, {itoa} MB"_ctv>(
-          uint64_t(applicationSharedCPUCoreHint(plan.config)), uint64_t(plan.config.memoryMB), uint64_t(plan.config.storageMB),
-          uint64_t(cores), uint64_t(memoryMB), uint64_t(storageMB));
-      if (thisBrain) thisBrain->pushSpinApplicationProgressToMothership(this, message);
-    }
+
+    // A member has at most one refusal: the one for the plan's current grant.
+    std::erase_if(statefulResizeRefusals, [&](const StatefulResizeRefusal& refusal) {
+      return refusal.containerUUID == container->uuid;
+    });
+    StatefulResizeRefusal refusal = {};
+    refusal.containerUUID = container->uuid;
+    refusal.grantLogicalCores = plan.config.nLogicalCores;
+    refusal.grantMemoryMB = plan.config.memoryMB;
+    refusal.grantStorageMB = plan.config.storageMB;
+    refusal.cores = cores;
+    refusal.memoryMB = memoryMB;
+    refusal.storageMB = storageMB;
+    refusal.releasedCapacity = releaseCapacity;
+    statefulResizeRefusals.push_back(refusal);
+
+    ++statefulResizeRefusalReports;
+    String outcome, message;
+    if (statefulRefusalMovesMember()) outcome.assign("it moves to a machine where the grant fits"_ctv);
+    else outcome.assign("the plan does not move members, so it stays on that grant"_ctv);
+    message.snprintf<"a member's Neuron could not apply the grant ({itoa} cores, {itoa} MB memory, {itoa} MB storage); it keeps {itoa} cores, {itoa} MB, {itoa} MB; {}"_ctv>(
+        uint64_t(applicationSharedCPUCoreHint(plan.config)), uint64_t(plan.config.memoryMB), uint64_t(plan.config.storageMB),
+        uint64_t(cores), uint64_t(memoryMB), uint64_t(storageMB), outcome);
+    if (thisBrain) thisBrain->pushSpinApplicationProgressToMothership(this, message);
     if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
+  }
+
+  // Move one member whose in-place step was refused to a machine where the
+  // plan's grant fits, through the constructive member relocation: its
+  // replacement seeds before it retires. One member at a time and one move
+  // per refused grant; when no machine fits, request one once.
+  // Returns true while a refused member is waiting to move or moving, so
+  // growth waits for it.
+  bool relocateRefusedStatefulMember(void)
+  {
+    std::erase_if(statefulResizeRefusals, [&](const StatefulResizeRefusal& refusal) {
+      if (!statefulResizeRefusalCurrent(refusal)) return true;
+      for (ContainerView *member : containers)
+        if (member && member->uuid == refusal.containerUUID && member->state != ContainerState::destroyed) return false;
+      return true;
+    });
+    if (statefulResizeRefusals.empty() || !statefulRefusalMovesMember() || thisBrain == nullptr) return false;
+    if (thisBrain->memberRelocation(plan.config.deploymentID())) return true;
+    std::sort(statefulResizeRefusals.begin(), statefulResizeRefusals.end(), [](const auto& a, const auto& b) {
+      return a.containerUUID < b.containerUUID;
+    });
+    StatefulResizeRefusal *next = nullptr;
+    for (auto& refusal : statefulResizeRefusals)
+      if (!refusal.relocationPrepared) { next = &refusal; break; }
+    // Every refused member was moved once for this grant; a second refusal
+    // of the same grant stays where it is until the plan changes.
+    if (next == nullptr) return false;
+    ContainerView *source = nullptr;
+    for (ContainerView *member : containers)
+      if (member && member->uuid == next->containerUUID) source = member;
+    if (source == nullptr || !verticalResizeUnobservedMembers.empty()) return true;
+
+    Vector<Machine *> machines;
+    for (Machine *machine : thisBrain->machines)
+      if (machine && machine != source->machine) machines.push_back(machine);
+    std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+    for (Machine *destination : machines)
+    {
+      if (!memberRelocationFits(source, destination, plan.config)) continue;
+      if (thisBrain->prepareMemberRelocations(this, source, destination, plan.config, {}))
+      {
+        next->relocationPrepared = true;
+        autoscaleTrace("autoscale refusedMemberMove deploymentID=%llu\n", (unsigned long long)plan.config.deploymentID());
+      }
+      return true;
+    }
+    if (!next->shortfallRequested)
+    {
+      next->shortfallRequested = true;
+      thisBrain->requestStatefulScaleCapacity(this, plan.config, 1);
+    }
+    return true;
   }
 
   void recoverScalerEvaluationTime(int64_t observedAtMs)
@@ -7573,6 +7721,13 @@ private:
         // the metrics' own clock, as after a shard group's handoff.
         recoverScalerEvaluationTime(Time::now<TimeResolution::ms>());
       }
+      // A member whose step was refused moves first; samples from the cohort
+      // decide again once it serves at the plan's grant.
+      if (relocateRefusedStatefulMember())
+      {
+        autoscaleTrace("autoscale waiting on refused member deploymentID=%llu\n", (unsigned long long)plan.config.deploymentID());
+        co_return;
+      }
     }
     thisBrain->trimContainerMetrics(queryTimeMs);
     lastScalerStates.clear();
@@ -8221,6 +8376,7 @@ private:
       if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
     }
 
+    restoreRefusedResizeReservations();
     bytell_hash_map<Machine *, uint32_t> containersPerMachine;
     if (verticalHeadroom(nextConfig, containersPerMachine))
     {

@@ -622,6 +622,95 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
 // A reserved move whose destination leaves the fleet before cutover aborts
 // durably: the original members return at the source epoch and the deployed
 // config, and the spare's debit and the survivors' grants are released.
+// A constrained member's Neuron refuses an in-place step. On a plan that moves
+// constructively, the next evaluation moves that member to a machine where
+// the plan's grant fits, once, and decides no further growth meanwhile.
+static void testRefusedMemberRelocation(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                        Machine *machines, ContainerView *source)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const auto sourceUUID = source->uuid;
+  deployment.state = DeploymentState::running;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  VerticalScaler memory = {};
+  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+  memory.percentile = 90.;
+  memory.lookbackSeconds = 60;
+  memory.threshold = 80.;
+  memory.direction = Scaler::Direction::upscale;
+  memory.resource = ScalingDimension::memory;
+  memory.increment = 256;
+  deployment.plan.verticalScalers.push_back(memory);
+
+  // The step to 768 MB is committed in place; every member but the source
+  // applied it.
+  const ApplicationConfig before = deployment.plan.config;
+  deployment.plan.config.memoryMB = 768;
+  brain.deploymentPlans.insert_or_assign(id, deployment.plan);
+  brain.finishRuntimePersistence(true);
+  for (auto *member : deployment.containers)
+    if (member != source) member->runtime_memoryMB = deployment.plan.config.totalMemoryMB();
+  machines[3].memoryMB_available = 16'384;
+  Machine& spare = machines[3];
+  spare.hardware.disks.front().model.assign(prodigyContainerQuotaRootModel);
+  spare.hardware.disks.front().sizeMB = deployment.plan.config.filesystemMB;
+  spare.hardware.disks.back().sizeMB = deployment.plan.config.storageMB;
+  spare.refreshStorageCapacity();
+  ProdigyDeploymentTargetTestAccess::expectResize(deployment, sourceUUID);
+  const int64_t now = Time::now<TimeResolution::ms>();
+  const uint32_t reportsBefore = deployment.statefulResizeRefusalReports;
+  deployment.refuseVerticalResize(source, uint16_t(applicationSharedCPUCoreHint(before)), before.memoryMB, before.storageMB,
+                                  true, now);
+  suite.expect(deployment.statefulResizeRefusalReports == reportsBefore + 1 && source->runtime_memoryMB == before.totalMemoryMB() &&
+                   ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0,
+               "refused_member_is_recorded_on_its_old_grant");
+
+  brain.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now, 95.);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+  const auto *move = brain.memberRelocation(id);
+  suite.expect(move && move->relocationSourceUUID == sourceUUID && move->relocationMachineUUID == spare.uuid &&
+                   move->targetConfig.memoryMB == 768 && deployment.plan.config.memoryMB == 768,
+               "refused_member_moves_to_a_machine_where_the_grant_fits");
+  const auto operation = move ? move->operationID : 0;
+  brain.finishRuntimePersistence(true);
+  brain.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now + 1, 95.);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now + 1);
+  const auto *still = brain.memberRelocation(id);
+  suite.expect(still && still->operationID == operation && deployment.plan.config.memoryMB == 768,
+               "refused_member_move_is_one_at_a_time_and_growth_waits");
+
+  // Leave the fixture's teardown a steady deployment.
+  brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+  deployment.statefulResizeRefusals.clear();
+  deployment.plan.config = before;
+  for (auto *member : deployment.containers) member->runtime_memoryMB = before.totalMemoryMB();
+}
+
+// A plan that does not move members leaves a refused member on its grant and
+// says so once.
+static void testRefusedMemberStaysWithoutConstructiveMoves(TestSuite& suite, StreamingTestBrain& brain,
+                                                           ApplicationDeployment& deployment, ContainerView *source)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  deployment.plan.moveConstructively = false;
+  deployment.state = DeploymentState::running;
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  const ApplicationConfig before = deployment.plan.config;
+  deployment.plan.config.memoryMB = 768;
+  ProdigyDeploymentTargetTestAccess::expectResize(deployment, source->uuid);
+  const int64_t now = Time::now<TimeResolution::ms>();
+  const uint32_t reportsBefore = deployment.statefulResizeRefusalReports;
+  deployment.refuseVerticalResize(source, uint16_t(applicationSharedCPUCoreHint(before)), before.memoryMB, before.storageMB,
+                                  false, now);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+  suite.expect(deployment.statefulResizeRefusalReports == reportsBefore + 1 && !brain.memberRelocation(id),
+               "refused_member_stays_when_the_plan_does_not_move_members");
+  deployment.statefulResizeRefusals.clear();
+  deployment.plan.config = before;
+  deployment.plan.moveConstructively = true;
+}
+
 static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                       Machine *machines, ContainerView *source)
 {
@@ -691,7 +780,7 @@ static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brai
 
 static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t applicationID,
                                                       bool neverShard, bool relocate, bool sequential,
-                                                      bool abort = false)
+                                                      bool abort = false, bool refused = false)
 {
   ScopedFreshRing ring = {};
   TestNeuron local = {};
@@ -850,6 +939,11 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   {
     if (sequential) testSequentialMemberRelocations(suite, brain, deployment, machines);
     else if (abort) testMemberRelocationAbort(suite, brain, deployment, machines, moving);
+    else if (refused)
+    {
+      testRefusedMemberStaysWithoutConstructiveMoves(suite, brain, deployment, moving);
+      testRefusedMemberRelocation(suite, brain, deployment, machines, moving);
+    }
     else testSingleMemberRelocation(suite, brain, deployment, machines, moving);
     thisBrain = &brain;
     for (auto *member : deployment.containers)
@@ -1398,7 +1492,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   suite.expect(replayCarries(deployment.plan.config) && deployment.plan.config.memoryMB == legacyTargetMemory,
                "serving_resource_neuron_replay_carries_the_uncovered_grown_grant");
 
-  // Hot's shape: four shared cores on a plan that allows in-place updates.
+  // A four-shared-core store on a plan that allows in-place updates.
   // Each CPU step raises every member's grant in place and delivers the new
   // core count; the database adds its workers live. Prodigy asserts nothing
   // about workers, and a member's topology stays as launched.
@@ -1448,7 +1542,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
       sendResourceReply(i, containers[i].uuid, step, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
     steppedInPlace &= ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0;
   }
-  suite.expect(steppedInPlace, "serving_resource_hot_shape_steps_four_to_five_to_six_cores_in_place");
+  suite.expect(steppedInPlace, "serving_resource_four_core_store_steps_to_five_and_six_cores_in_place");
 
   // The third member's Neuron cannot apply six cores and reports the five it
   // still has. The Brain records five for it, returns the step's capacity on
@@ -1460,8 +1554,32 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   suite.expect(waitingOnRefusing && ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0 &&
                    containers[2].runtime_nLogicalCores == 5 && containers[0].runtime_nLogicalCores == 6 &&
                    machines[2].sharedCPUMillis_available == sharedBeforeSteps - 1'000 &&
-                   deployment.statefulResizeRefusalReported,
+                   deployment.statefulResizeRefusalReports == 1,
                "serving_resource_refused_grant_releases_the_member_and_records_what_its_cgroup_has");
+
+  // The machine capacity rebuild charges the refused member for the grant its
+  // cgroup still has, not the plan's: both machines host one member, and the
+  // refused one holds a core less.
+  (void)brain.refreshStatefulServingMachineCapacity({&machines[1], &machines[2]});
+  suite.expect(machines[2].sharedCPUMillis_available - machines[1].sharedCPUMillis_available == 1'000,
+               "serving_resource_capacity_rebuild_charges_a_refused_member_what_it_holds");
+
+  // Each refused grant is reported. The next step to seven cores reaches
+  // every member; the formerly refused one applies it, another refuses it.
+  clearNeuronBuffers();
+  deployment.recoverScalerEvaluationTime(Time::now<TimeResolution::ms>() - 600'000);
+  brain.metrics.record(deployment.plan.config.deploymentID(), containers[0].uuid,
+                       ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), 1.0);
+  deployment.dispatchTimeout(&legacyAutoscale);
+  const bool steppedToSeven = deployment.plan.config.nLogicalCores == 7;
+  sendResourceReply(0, containers[0].uuid, 7, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
+  sendResourceReply(2, containers[2].uuid, 7, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
+  const uint32_t reportsBeforeSecond = deployment.statefulResizeRefusalReports;
+  sendResourceReply(1, containers[1].uuid, 6, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, false);
+  suite.expect(steppedToSeven && reportsBeforeSecond == 1 && deployment.statefulResizeRefusalReports == 2 &&
+                   containers[2].runtime_nLogicalCores == 7 && containers[1].runtime_nLogicalCores == 6 &&
+                   ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0,
+               "serving_resource_reports_each_refused_grant_once");
 
   // The container hub installs the delivered core count on an accepted
   // delta. An isolated grant extends its range contiguously from the
@@ -1503,4 +1621,5 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, relocate, false);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, true);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, true);
+  if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, true);
 }

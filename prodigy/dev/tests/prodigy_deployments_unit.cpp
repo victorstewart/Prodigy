@@ -5361,14 +5361,14 @@ static bool sameStatefulTopology(const StatefulTopology& a, const StatefulTopolo
 
 static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
 {
-  // Variants 3 to 5 have Hot's shape, four shared cores; the plan decides
+  // Variants 3 to 5 are a four-shared-core store; the plan decides
   // how a core step lands: 3 moves constructively with in-place updates
   // forbidden, 4 allows in-place updates, 5 allows neither.
   for (const int variant : {0, 1, 2, 3, 4, 5})
   {
     const bool exhausted = (variant == 1);
     const bool stateful = (variant >= 2);
-    const bool hotShape = (variant >= 3);
+    const bool fourCoreStore = (variant >= 3);
     const bool greenCohort = (variant == 3);
     const bool liveInPlace = (variant == 4);
     const bool refused = (variant == 5);
@@ -5388,7 +5388,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     seedCommonPlan(deployment, stateful);
     deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
     deployment.plan.config.sharedCPUMillis = 1'500;
-    if (hotShape) applicationApplyCPUCoreTarget(deployment.plan.config, 4);
+    if (fourCoreStore) applicationApplyCPUCoreTarget(deployment.plan.config, 4);
     deployment.plan.moveConstructively = greenCohort;
     deployment.plan.stateful.allowUpdateInPlace = (variant == 2 || liveInPlace);
     deployment.state = DeploymentState::running;
@@ -5410,9 +5410,9 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
       members[index] = member;
     }
-    // Two Hot-shaped members and two steps of one core each need a larger
+    // Two four-core members and two steps of one core each need a larger
     // machine than the eight-core default.
-    if (hotShape)
+    if (fourCoreStore)
       machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
     machine.isolatedLogicalCoresCommitted = 0;
     machine.sharedCPUMillisCommitted = 0;
@@ -5467,7 +5467,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       stepped &= launched.configured() && sameStatefulTopology(members[0]->explicitStatefulTopology, launched) &&
           sameStatefulTopology(members[1]->explicitStatefulTopology, launched);
       suite.expect(ready && stepped && deployment.containers.size() == 2,
-                   "shared_cpu_stateful_hot_shape_steps_four_to_five_to_six_cores_in_place");
+                   "shared_cpu_stateful_four_core_store_steps_to_five_and_six_cores_in_place");
 
       // A replacement launches with the grown grant and joins the cohort's
       // epoch; its worker count is its own.

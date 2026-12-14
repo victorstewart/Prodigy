@@ -36528,6 +36528,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     return deployment.verticalResizeUnobservedMembers.contains(uuid);
   }
+  static void expectResize(ApplicationDeployment& deployment, uint128_t uuid)
+  {
+    deployment.verticalResizeUnobservedMembers.insert(uuid);
+  }
 };
 
 // An uncovered stateful resize sends every member its grant in the same
@@ -36654,7 +36658,7 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
   }
 }
 
-// Hot's shape: a sharded store on a quarter of a shared core with a CPU
+// A sharded store on a quarter of a shared core with a CPU
 // rule. Sampled CPU load raises every member's shared grant in place by one
 // core's worth of millicores, charged to each machine's shared pool. Once the
 // grant fills the largest machine's cores, the same rule adds a shard group.
