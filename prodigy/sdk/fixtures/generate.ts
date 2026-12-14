@@ -104,6 +104,20 @@ interface FixtureEntry
    topic?: string
 }
 
+// The strict decoder each malformed fixture targets; every SDK maps these
+// names onto its own decoder and must reject the bytes.
+type MalformedDecoder = "pairingPayload" | "containerParameters" | "singleHolderNotice" | "statefulMemberRetiredNotice"
+
+interface MalformedEntry
+{
+   decoder: MalformedDecoder
+   file: string
+   name: string
+   reason: string
+   sha256: string
+   size: number
+}
+
 interface FixtureManifest
 {
    manifestVersion: number
@@ -115,6 +129,7 @@ interface FixtureManifest
    credentialDeltaMagic: string
    policy: VersioningPolicy["policy"]
    fixtures: FixtureEntry[]
+   malformed: MalformedEntry[]
 }
 
 const VERSIONING = JSON.parse(fs.readFileSync(VERSIONING_PATH, "utf8")) as VersioningPolicy
@@ -636,6 +651,71 @@ function writeFixture(
    })
 }
 
+const MALFORMED_DIR = path.join(FIXTURE_DIR, "malformed")
+
+function withByte(bytes: Buffer, offset: number, value: number): Buffer
+{
+   const copy = Buffer.from(bytes)
+   assert.ok(offset < copy.length)
+   copy[offset] = value
+   return copy
+}
+
+// Each defect derives from one valid fixture and breaks exactly one rule of
+// the strict decoders in WIRE.md, so every SDK must reject every file.
+function writeMalformedFixtures(
+   entries: MalformedEntry[],
+   subscriptionPairingPayload: Buffer,
+   containerParametersBytes: Buffer,
+   singleHolderPayload: Buffer,
+   statefulMemberRetirementPayload: Buffer): void
+{
+   const startupTailOffset = containerParametersBytes.indexOf(encodePairingTail(SUBSCRIPTION_PAIRING_FIXTURE))
+   assert.ok(startupTailOffset > 0)
+   const renamed = (peerApplicationName: string): Buffer =>
+      encodePairingPayload({ ...SUBSCRIPTION_PAIRING_FIXTURE, peerApplicationName })
+   const defects: Array<[string, MalformedDecoder, string, Buffer]> = [
+      ["pairing.version_2", "pairingPayload", "version is 2, not 1", withByte(subscriptionPairingPayload, 0, 2)],
+      ["pairing.activate_2", "pairingPayload", "activate is 2, not 0 or 1", withByte(subscriptionPairingPayload, 1, 2)],
+      ["pairing.role_0", "pairingPayload", "role is 0, below clients", withByte(subscriptionPairingPayload, 2, 0)],
+      ["pairing.role_6", "pairingPayload", "role is 6, above sharding", withByte(subscriptionPairingPayload, 2, 6)],
+      ["pairing.reserved_1", "pairingPayload", "reserved byte is 1, not 0", withByte(subscriptionPairingPayload, 3, 1)],
+      ["pairing.name_length_0", "pairingPayload", "peer name is empty (55 bytes)", renamed("")],
+      ["pairing.name_length_97", "pairingPayload", "peer name is 97 bytes, above 96", renamed("A".repeat(97))],
+      ["pairing.name_byte_invalid", "pairingPayload", "peer name byte '@' is outside [A-Za-z0-9_.-]", renamed("Invent@ry")],
+      ["pairing.name_digit_first", "pairingPayload", "peer name 9lives starts with a digit", renamed("9lives")],
+      ["pairing.truncated", "pairingPayload", "one byte short of 55 + n", subscriptionPairingPayload.subarray(0, subscriptionPairingPayload.length - 1)],
+      ["pairing.trailing_byte", "pairingPayload", "one byte follows the name", Buffer.concat([subscriptionPairingPayload, Buffer.from([0])])],
+      ["startup.magic_prdpar01", "containerParameters", "retired PRDPAR01 magic", Buffer.concat([Buffer.from("PRDPAR01", "ascii"), containerParametersBytes.subarray(8)])],
+      ["startup.pairing_role_6", "containerParameters", "subscription pairing tail role is 6", withByte(containerParametersBytes, startupTailOffset, 6)],
+      ["startup.truncated", "containerParameters", "one byte short of task_attempt_number", containerParametersBytes.subarray(0, containerParametersBytes.length - 1)],
+      ["startup.trailing_byte", "containerParameters", "one byte follows task_attempt_number", Buffer.concat([containerParametersBytes, Buffer.from([0])])],
+      ["single_holder.version_1", "singleHolderNotice", "version is 1, not 2", withByte(singleHolderPayload, 0, 1)],
+      ["single_holder.length_15", "singleHolderNotice", "15 bytes, not 16", singleHolderPayload.subarray(0, 15)],
+      ["stateful_member_retired.length_76", "statefulMemberRetiredNotice", "76 bytes, not 77", statefulMemberRetirementPayload.subarray(0, 76)]
+   ]
+
+   fs.rmSync(MALFORMED_DIR, { recursive: true, force: true })
+   fs.mkdirSync(MALFORMED_DIR)
+   for (const [name, decoder, reason, bytes] of defects)
+   {
+      const file = `malformed/${name}.bin`
+      fs.writeFileSync(path.join(FIXTURE_DIR, file), bytes)
+      entries.push({ decoder, file, name, reason, sha256: sha256(bytes), size: bytes.length })
+   }
+}
+
+function decodeMalformed(decoder: MalformedDecoder, bytes: Buffer): unknown
+{
+   switch (decoder)
+   {
+      case "pairingPayload": return decodePairingPayload(bytes)
+      case "containerParameters": return decodeContainerParameters(bytes)
+      case "singleHolderNotice": return decodeSingleHolderNotice(bytes)
+      case "statefulMemberRetiredNotice": return decodeStatefulMemberRetirementPayload(bytes)
+   }
+}
+
 function main(): void
 {
    const entries: FixtureEntry[] = []
@@ -909,7 +989,16 @@ function main(): void
       }
    }
 
+   const malformed: MalformedEntry[] = []
+   writeMalformedFixtures(malformed, subscriptionPairingPayload, containerParametersBytes, singleHolderPayload, statefulMemberRetirementPayload)
+   for (const entry of malformed)
+   {
+      const bytes = fs.readFileSync(path.join(FIXTURE_DIR, entry.file))
+      assert.throws(() => decodeMalformed(entry.decoder, bytes), `${entry.name} must be rejected`)
+   }
+
    entries.sort((left, right) => left.name.localeCompare(right.name))
+   malformed.sort((left, right) => left.name.localeCompare(right.name))
    const manifest: FixtureManifest = {
       manifestVersion: VERSIONING.fixtureManifestVersion,
       wireSeries: VERSIONING.wireSeries,
@@ -919,10 +1008,11 @@ function main(): void
       credentialBundleMagic: VERSIONING.credentialBundleMagic,
       credentialDeltaMagic: VERSIONING.credentialDeltaMagic,
       policy: VERSIONING.policy,
-      fixtures: entries
+      fixtures: entries,
+      malformed
    }
    fs.writeFileSync(path.join(FIXTURE_DIR, "manifest.json"), `${JSON.stringify(manifest, null, 3)}\n`)
-   console.log(`generated ${entries.length} fixtures in ${FIXTURE_DIR}`)
+   console.log(`generated ${entries.length} fixtures and ${malformed.length} malformed fixtures in ${FIXTURE_DIR}`)
 }
 
 main()

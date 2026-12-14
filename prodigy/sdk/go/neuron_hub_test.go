@@ -6,6 +6,7 @@ package neuronhub
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -302,6 +303,48 @@ func TestPairingFramesMatchTheSpecAndFixtures(t *testing.T) {
 	}
 	if len(recorder.advertisements) != 1 || recorder.advertisements[0] != advertisement {
 		t.Fatalf("advertisements = %#v", recorder.advertisements)
+	}
+}
+
+// Every shared malformed fixture must be rejected by the decoder it targets.
+func TestMalformedFixturesAreRejected(t *testing.T) {
+	var manifest struct {
+		Malformed []struct {
+			Decoder string
+			File    string
+			Name    string
+			Size    int
+		}
+	}
+	if err := json.Unmarshal(fixtureBytes(t, "manifest.json"), &manifest); err != nil {
+		t.Fatalf("prodigy: parse fixture manifest: %v", err)
+	}
+	if len(manifest.Malformed) == 0 {
+		t.Fatal("fixture manifest has no malformed fixtures")
+	}
+
+	for _, entry := range manifest.Malformed {
+		data := fixtureBytes(t, entry.File)
+		if len(data) != entry.Size {
+			t.Fatalf("%s: size %d, manifest says %d", entry.Name, len(data), entry.Size)
+		}
+
+		var err error
+		switch entry.Decoder {
+		case "pairingPayload":
+			_, err = DecodePairingPayload(data)
+		case "containerParameters":
+			_, err = DecodeContainerParameters(data)
+		case "singleHolderNotice":
+			_, err = DecodeSingleHolderNotice(data)
+		case "statefulMemberRetiredNotice":
+			_, err = DecodeStatefulMemberRetirementPayload(data)
+		default:
+			t.Fatalf("unknown malformed decoder %s", entry.Decoder)
+		}
+		if err == nil {
+			t.Fatalf("%s was accepted", entry.Name)
+		}
 	}
 }
 

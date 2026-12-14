@@ -820,6 +820,29 @@ function testContainerParametersRejections(): void
    assert.throws(() => sdk.decodeContainerParameters(mutated(74, 6)), sdk.ProtocolError, "own service role 6")
 }
 
+// Every shared malformed fixture must be rejected by the decoder it targets.
+function testMalformedFixtures(): void
+{
+   const manifest = JSON.parse(fixtureBytes("manifest.json").toString("utf8")) as {
+      malformed: Array<{ decoder: string, file: string, name: string, size: number }>
+   }
+   const decoders: Record<string, (bytes: Buffer) => unknown> = {
+      pairingPayload: sdk.decodePairingPayload,
+      containerParameters: sdk.decodeContainerParameters,
+      singleHolderNotice: sdk.decodeSingleHolderNotice,
+      statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
+   }
+   assert.ok(manifest.malformed.length > 0)
+   for (const entry of manifest.malformed)
+   {
+      const decode = decoders[entry.decoder]
+      assert.ok(decode, `unknown malformed decoder ${entry.decoder}`)
+      const bytes = fixtureBytes(entry.file)
+      assert.equal(bytes.length, entry.size, entry.name)
+      assert.throws(() => decode(bytes), sdk.ProtocolError, entry.name)
+   }
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -876,6 +899,7 @@ async function main(): Promise<void>
    assert.equal(currentParameters.justCrashed, false)
    assert.equal(currentParameters.taskAttemptNumber, 2)
    testContainerParametersRejections()
+   testMalformedFixtures()
 
    const frame = fixtureBytes("frame.resource_delta.request_dedicated.bin")
    assert.equal(frame.readUInt32LE(0), frame.length)

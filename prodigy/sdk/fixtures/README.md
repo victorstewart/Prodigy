@@ -7,7 +7,7 @@ This directory holds the shared binary fixture corpus for the native SDK runtime
 - `manifest.json` is the versioned index.
 - `.bin` files are raw wire bytes.
 - `../versioning.json` is the source of truth for fixture and wire version metadata.
-- The manifest records `manifestVersion`, `wireSeries`, `wireProtocolVersion`, `fixtureCorpusVersion`, the startup object magic tags, the declared bump policy, and the per-fixture kind/topic/size/`sha256` entries.
+- The manifest records `manifestVersion`, `wireSeries`, `wireProtocolVersion`, `fixtureCorpusVersion`, the startup object magic tags, the declared bump policy, the per-fixture kind/topic/size/`sha256` entries, and a `malformed` list of decoder/file/name/reason/size/`sha256` entries.
 
 ## Scope
 
@@ -18,6 +18,7 @@ The corpus currently includes:
 - control-topic payloads
 - full outer frames with deterministic zero-filled padding
 - deterministic Aegis vectors for paired-service SDK layers
+- `malformed/*.bin`: invalid pairing payloads, `PRDPAR02` startup records, single-holder notices and stateful-member-retired notices, each derived from a valid fixture with one defect; every SDK's tests iterate the manifest's `malformed` list and assert the named decoder (`pairingPayload`, `containerParameters`, `singleHolderNotice` or `statefulMemberRetiredNotice`) rejects each file
 
 ## Canonical Values
 

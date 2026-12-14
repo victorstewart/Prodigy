@@ -904,6 +904,89 @@ static void test_application_name_rule(void)
   expect_true(prodigy_application_name_valid((const uint8_t *)"12345", 5u) == 0, "numeric name accepted");
 }
 
+/* Every shared malformed fixture must be rejected by the decoder it targets. */
+static void test_malformed_fixtures(void)
+{
+  static const char decoder_key[] = "\"decoder\": \"";
+  static const char file_key[] = "\"file\": \"";
+  size_t manifest_size = 0;
+  uint8_t *manifest_bytes = read_fixture_named("manifest.json", &manifest_size);
+  char *manifest = (char *)realloc(manifest_bytes, manifest_size + 1u);
+  const char *cursor = NULL;
+  int count = 0;
+
+  expect_true(manifest != NULL, "failed to allocate manifest buffer");
+  manifest[manifest_size] = '\0';
+  cursor = strstr(manifest, "\"malformed\"");
+  expect_true(cursor != NULL, "fixture manifest has no malformed list");
+  while ((cursor = strstr(cursor, decoder_key)) != NULL)
+  {
+    char decoder[64];
+    char file[256];
+    const char *decoder_start = cursor + sizeof(decoder_key) - 1u;
+    const char *decoder_end = strchr(decoder_start, '"');
+    const char *file_start = NULL;
+    const char *file_end = NULL;
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    prodigy_result result = PRODIGY_RESULT_OK;
+
+    expect_true(decoder_end != NULL && (size_t)(decoder_end - decoder_start) < sizeof(decoder), "malformed fixture decoder unreadable");
+    memcpy(decoder, decoder_start, (size_t)(decoder_end - decoder_start));
+    decoder[decoder_end - decoder_start] = '\0';
+    file_start = strstr(decoder_end, file_key);
+    expect_true(file_start != NULL, "malformed fixture has no file");
+    file_start += sizeof(file_key) - 1u;
+    file_end = strchr(file_start, '"');
+    expect_true(file_end != NULL && (size_t)(file_end - file_start) < sizeof(file), "malformed fixture file unreadable");
+    memcpy(file, file_start, (size_t)(file_end - file_start));
+    file[file_end - file_start] = '\0';
+
+    bytes = read_fixture_named(file, &size);
+    if (strcmp(decoder, "pairingPayload") == 0)
+    {
+      prodigy_pairing pairing;
+      result = prodigy_decode_pairing_payload(bytes, size, &pairing);
+    }
+    else if (strcmp(decoder, "containerParameters") == 0)
+    {
+      prodigy_container_parameters parameters;
+      memset(&parameters, 0, sizeof(parameters));
+      result = prodigy_decode_container_parameters(bytes, size, &parameters);
+      if (result == PRODIGY_RESULT_OK)
+      {
+        prodigy_container_parameters_free(&parameters);
+      }
+    }
+    else if (strcmp(decoder, "singleHolderNotice") == 0)
+    {
+      prodigy_single_holder_notice notice;
+      result = prodigy_decode_single_holder_notice(bytes, size, &notice);
+    }
+    else if (strcmp(decoder, "statefulMemberRetiredNotice") == 0)
+    {
+      prodigy_stateful_member_retirement retirement;
+      result = prodigy_decode_stateful_member_retirement_payload(bytes, size, &retirement);
+    }
+    else
+    {
+      fail_message("unknown malformed fixture decoder");
+    }
+
+    if (result == PRODIGY_RESULT_OK)
+    {
+      fprintf(stderr, "%s: ", file);
+      fail_message("malformed fixture accepted");
+    }
+    free(bytes);
+    cursor = file_end;
+    count += 1;
+  }
+
+  expect_true(count > 0, "fixture manifest lists no malformed fixtures");
+  free(manifest);
+}
+
 static void test_frame_size_limit(void)
 {
   static const uint8_t hello[5] = {'h', 'e', 'l', 'l', 'o'};
@@ -2179,6 +2262,7 @@ int main(void)
 
   test_collection_limits();
   test_application_name_rule();
+  test_malformed_fixtures();
   test_frame_size_limit();
   test_single_holder();
 

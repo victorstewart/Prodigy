@@ -1,8 +1,8 @@
 {
-   "manifestVersion": 1,
+   "manifestVersion": 2,
    "wireSeries": "WIRE_V1",
    "wireProtocolVersion": 4,
-   "fixtureCorpusVersion": 5,
+   "fixtureCorpusVersion": 6,
    "containerParametersMagic": "PRDPAR02",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -351,6 +351,152 @@
          "name": "startup.credential_delta.full",
          "sha256": "5c8c103e1cee51a1aecbfec2752fb8c7d20a505078785320dbf3a9cb1676b68a",
          "size": 666
+      }
+   ],
+   "malformed": [
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.activate_2.bin",
+         "name": "pairing.activate_2",
+         "reason": "activate is 2, not 0 or 1",
+         "sha256": "8a1369e983527409e6c147e8f3552db7c35d76a796c8cdead672653aefa662b1",
+         "size": 64
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.name_byte_invalid.bin",
+         "name": "pairing.name_byte_invalid",
+         "reason": "peer name byte '@' is outside [A-Za-z0-9_.-]",
+         "sha256": "f9652dd9b9454eeacf4f4fcf34637e432a29141014f11018a5404e9cffc99f2c",
+         "size": 64
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.name_digit_first.bin",
+         "name": "pairing.name_digit_first",
+         "reason": "peer name 9lives starts with a digit",
+         "sha256": "78c0279b1b2b3489e51e1616b0ccf0f91a1ee8bfc3a58b822740c15142647d8c",
+         "size": 61
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.name_length_0.bin",
+         "name": "pairing.name_length_0",
+         "reason": "peer name is empty (55 bytes)",
+         "sha256": "c0e9e399226a3e370d4d64852ba12f488bbedc4a1515309592c1d5bc61871358",
+         "size": 55
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.name_length_97.bin",
+         "name": "pairing.name_length_97",
+         "reason": "peer name is 97 bytes, above 96",
+         "sha256": "95d2bca9de32e4602ba1e98cd9e730244e8b174a1f389eb62fba6801a9301406",
+         "size": 152
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.reserved_1.bin",
+         "name": "pairing.reserved_1",
+         "reason": "reserved byte is 1, not 0",
+         "sha256": "9d7b5c8e4e48a099a037eb15bc4d83fb97385813573ef54c5d4d2a3a9b3952ba",
+         "size": 64
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.role_0.bin",
+         "name": "pairing.role_0",
+         "reason": "role is 0, below clients",
+         "sha256": "87fdd0a306f9f488eda491181008bc1b356b32690707ad7490f28753b3864f13",
+         "size": 64
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.role_6.bin",
+         "name": "pairing.role_6",
+         "reason": "role is 6, above sharding",
+         "sha256": "70e2c4bef690686671871d25019b887fb84cbbddce2b95b40f8900a544b1b5f3",
+         "size": 64
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.trailing_byte.bin",
+         "name": "pairing.trailing_byte",
+         "reason": "one byte follows the name",
+         "sha256": "4b9fd32162fe261d1fa7adda0888e630b71eb4473f9bdb9964b9eb8b37c24c7d",
+         "size": 65
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.truncated.bin",
+         "name": "pairing.truncated",
+         "reason": "one byte short of 55 + n",
+         "sha256": "91d21448fed95a5caaa85492801fcf76531b77b01dd6324354c7a50d87e0ec09",
+         "size": 63
+      },
+      {
+         "decoder": "pairingPayload",
+         "file": "malformed/pairing.version_2.bin",
+         "name": "pairing.version_2",
+         "reason": "version is 2, not 1",
+         "sha256": "83321c5108012340236b938cda8728d8663c77351290837903421767a65818cf",
+         "size": 64
+      },
+      {
+         "decoder": "singleHolderNotice",
+         "file": "malformed/single_holder.length_15.bin",
+         "name": "single_holder.length_15",
+         "reason": "15 bytes, not 16",
+         "sha256": "1509f58054cd5abf0aa38a20d3d6fbe3d7a07dc3d025e9c4fc591231acf8a531",
+         "size": 15
+      },
+      {
+         "decoder": "singleHolderNotice",
+         "file": "malformed/single_holder.version_1.bin",
+         "name": "single_holder.version_1",
+         "reason": "version is 1, not 2",
+         "sha256": "61a4799d7628283e1062ea37e7bf54f62e0a0813e65836c98346aab5836922ef",
+         "size": 16
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.magic_prdpar01.bin",
+         "name": "startup.magic_prdpar01",
+         "reason": "retired PRDPAR01 magic",
+         "sha256": "c91b16c29e16e166e5b36dbfb203d02a9e6a424f619c460cf4ffb2803900e6ca",
+         "size": 848
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.pairing_role_6.bin",
+         "name": "startup.pairing_role_6",
+         "reason": "subscription pairing tail role is 6",
+         "sha256": "71c6e0d8a085f6daaec1cfd3b1ee81a3283bea0d779e899e9312173cbba04de0",
+         "size": 848
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.trailing_byte.bin",
+         "name": "startup.trailing_byte",
+         "reason": "one byte follows task_attempt_number",
+         "sha256": "5f2bdfc2992233e3c1474b9463ef329cc4f5a67e8114c78d01193af5fb33abda",
+         "size": 849
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.truncated.bin",
+         "name": "startup.truncated",
+         "reason": "one byte short of task_attempt_number",
+         "sha256": "5355c5dfa8c8c87a7c766c315e4add2627549931a4e04b5474973f779ddf6ed6",
+         "size": 847
+      },
+      {
+         "decoder": "statefulMemberRetiredNotice",
+         "file": "malformed/stateful_member_retired.length_76.bin",
+         "name": "stateful_member_retired.length_76",
+         "reason": "76 bytes, not 77",
+         "sha256": "29fd22f4e57fb682644cb86a2d9ee2cfeaf40e19532d6c7a7a8ec407d8515dbf",
+         "size": 76
       }
    ]
 }

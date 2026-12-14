@@ -2727,6 +2727,45 @@ mod tests {
       assert_eq!(*advertisements.borrow(), vec![advertisement]);
    }
 
+   // The string values of `key` in manifest.json's "malformed" list, in order.
+   fn malformed_manifest_values(manifest: &str, key: &str) -> Vec<String>
+   {
+      let start = manifest.find("\"malformed\"").expect("manifest has no malformed list");
+      let pattern = format!("\"{key}\": \"");
+      manifest[start..]
+         .match_indices(&pattern)
+         .map(|(index, _)| {
+            let value = &manifest[start + index + pattern.len()..];
+            value[..value.find('"').unwrap()].to_string()
+         })
+         .collect()
+   }
+
+   // Every shared malformed fixture must be rejected by the decoder it targets.
+   #[test]
+   fn malformed_fixtures_are_rejected()
+   {
+      let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+      let manifest = std::fs::read_to_string(directory.join("manifest.json")).unwrap();
+      let decoders = malformed_manifest_values(&manifest, "decoder");
+      let files = malformed_manifest_values(&manifest, "file");
+      assert!(!files.is_empty());
+      assert_eq!(decoders.len(), files.len());
+      for (decoder, file) in decoders.iter().zip(&files)
+      {
+         let bytes = std::fs::read(directory.join(file)).unwrap();
+         let rejected = match decoder.as_str()
+         {
+            "pairingPayload" => Pairing::decode_payload(&bytes).is_err(),
+            "containerParameters" => ContainerParameters::decode(&bytes).is_err(),
+            "singleHolderNotice" => SingleHolderNotice::decode_payload(&bytes).is_err(),
+            "statefulMemberRetiredNotice" => decode_stateful_member_retirement_payload(&bytes).is_err(),
+            other => panic!("unknown malformed decoder {other}"),
+         };
+         assert!(rejected, "{file} was accepted");
+      }
+   }
+
    #[test]
    fn pairing_frames_reject_malformed_bodies()
    {

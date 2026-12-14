@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
 from pathlib import Path
 import socket
@@ -184,6 +185,22 @@ def test_container_parameters_rejections() -> None:
       ("own service role 6", 74, 6),
    ):
       _expect_protocol_error(decode, mutated(offset, value), label)
+
+
+# Every shared malformed fixture must be rejected by the decoder it targets.
+def test_malformed_fixtures() -> None:
+   decoders = {
+      "pairingPayload": prodigy.decode_pairing_payload,
+      "containerParameters": prodigy.decode_container_parameters,
+      "singleHolderNotice": prodigy.decode_single_holder_notice,
+      "statefulMemberRetiredNotice": prodigy.decode_stateful_member_retirement_payload,
+   }
+   malformed = json.loads(fixture_bytes("manifest.json"))["malformed"]
+   assert malformed
+   for entry in malformed:
+      data = fixture_bytes(entry["file"])
+      assert len(data) == entry["size"], entry["name"]
+      _expect_protocol_error(decoders[entry["decoder"]], data, entry["name"])
 
 
 def test_pairings(params: prodigy.ContainerParameters) -> None:
@@ -989,6 +1006,7 @@ def main() -> None:
    params = test_fixture_decoders()
    test_application_name_rule()
    test_container_parameters_rejections()
+   test_malformed_fixtures()
    test_pairings(params)
    test_frame_helpers(params)
    test_single_holder(params)

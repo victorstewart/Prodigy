@@ -182,6 +182,25 @@ if (PRODIGY_SDK_ENABLE_TESTS)
       COMMAND prodigy_sdk_cpp_single_holder
    )
 
+   add_executable(
+      prodigy_sdk_cpp_malformed_fixtures
+      cpp/tests/malformed_fixtures.cpp
+   )
+   target_link_libraries(
+      prodigy_sdk_cpp_malformed_fixtures
+      PRIVATE
+         Prodigy::SdkCpp
+   )
+   target_compile_definitions(
+      prodigy_sdk_cpp_malformed_fixtures
+      PRIVATE
+         PRODIGY_SDK_FIXTURES_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures"
+   )
+   add_test(
+      NAME prodigy_sdk_cpp_malformed_fixtures
+      COMMAND prodigy_sdk_cpp_malformed_fixtures
+   )
+
    # A release refuses a Depos version crates.io does not have (no network).
    add_test(
       NAME prodigy_sdk_release_depos_check
