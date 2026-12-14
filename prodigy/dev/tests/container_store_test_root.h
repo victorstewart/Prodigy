@@ -117,7 +117,9 @@ private:
   static void remove(void)
   {
     if (base().empty() || owner() != ::getpid()) return;
-    ContainerStoreRoot::restoreProduction();
+    // The roots keep naming the removed private directories: a late worker
+    // or static destructor then fails on a missing path instead of reaching
+    // the host's /containers or /run.
     std::error_code error = {};
     std::filesystem::remove_all(std::filesystem::path(base()), error);
     base().clear();

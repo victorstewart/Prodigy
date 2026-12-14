@@ -138,6 +138,72 @@ foreach(_source IN LISTS _neuron_sources _test_sources)
    endforeach()
 endforeach()
 
+# Test scripts and unit sources never delete, create or mount a fixed host
+# path outside a proven private boundary.
+#  - A shell rm -r whose operand starts with a variable uses ${VAR:?}, so an
+#    empty variable cannot collapse the path onto the host's root.
+#  - A shell script that runs rm -r, rmdir, mkdir, mount or umount on a literal
+#    host path (/containers, /etc, /var, /run, /mnt, /sys/fs, /proc/sys, /root,
+#    /usr, /opt, /srv, /home) first proves a private mount namespace (it
+#    compares ns/mnt) or a disposable Linux boundary (prodigy-disposable-linux-v1).
+#  - A unit source never hands such a literal path to a call that removes,
+#    creates or mounts it, and never runs rm -r or rmdir on one through a shell,
+#    except inside removalSandboxCommand(), whose read-only sandbox the
+#    cluster-removal unit proves before it runs anything.
+set(_host_paths "/(containers|etc|var|run|mnt|sys/fs|proc/sys|root|usr|opt|srv|home)([/\" ')]|$)")
+file(GLOB _host_scripts LIST_DIRECTORIES false
+   "${PRODIGY_ROOT}/prodigy/dev/tests/*.sh" "${PRODIGY_ROOT}/prodigy/mothership/*.sh")
+list(LENGTH _host_scripts _host_script_count)
+if(_host_script_count LESS 50)
+   message(FATAL_ERROR "container store root contract found only ${_host_script_count} test scripts")
+endif()
+foreach(_source IN LISTS _host_scripts)
+   file(STRINGS "${_source}" _lines REGEX "rm[ ]+-[a-zA-Z]*[rR]")
+   foreach(_line IN LISTS _lines)
+      string(STRIP "${_line}" _stripped)
+      if(_stripped MATCHES "^#")
+         continue()
+      endif()
+      if(_line MATCHES "rm[ ]+-[a-zA-Z]*[rR][^|;&]*\"?\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?\"?/")
+         string(APPEND _failures "\n  ${_source} removes below a variable that may be empty; use \${VAR:?}: ${_stripped}")
+      endif()
+   endforeach()
+   file(STRINGS "${_source}" _lines REGEX "(^|[ ;&|(\"'])(rm[ ]+-[a-zA-Z]*[rR][a-zA-Z]*|rmdir|mkdir|mount|umount)[ ]([^#]*[ ])?${_host_paths}")
+   set(_host_lines "")
+   foreach(_line IN LISTS _lines)
+      string(STRIP "${_line}" _stripped)
+      if(NOT _stripped MATCHES "^#")
+         list(APPEND _host_lines "${_stripped}")
+      endif()
+   endforeach()
+   if(NOT _host_lines STREQUAL "")
+      file(READ "${_source}" _text)
+      string(FIND "${_text}" "ns/mnt" _mntns)
+      string(FIND "${_text}" "prodigy-disposable-linux-v1" _marker)
+      if(_mntns EQUAL -1 AND _marker EQUAL -1)
+         foreach(_line IN LISTS _host_lines)
+            string(APPEND _failures "\n  ${_source} operates on a host path without proving a private mount namespace or disposable boundary: ${_line}")
+         endforeach()
+      endif()
+   endif()
+endforeach()
+file(GLOB _host_units LIST_DIRECTORIES false
+   "${PRODIGY_ROOT}/prodigy/dev/tests/*.cpp" "${PRODIGY_ROOT}/prodigy/dev/tests/*.h" "${PRODIGY_ROOT}/prodigy/dev/tests/*.c")
+foreach(_source IN LISTS _host_units)
+   file(STRINGS "${_source}" _lines REGEX "(remove_all|remove|rmdir|unlink|unlinkat|mkdir|mkdirat|mount|umount|umount2|create_directory|create_directories)[ ]*\\([^\"]*\"${_host_paths}")
+   foreach(_line IN LISTS _lines)
+      string(STRIP "${_line}" _line)
+      string(APPEND _failures "\n  ${_source} removes, creates or mounts a fixed host path: ${_line}")
+   endforeach()
+   file(STRINGS "${_source}" _lines REGEX "(rm[ ]+-[a-zA-Z]*[rR][a-zA-Z]*|rmdir)[ ]+${_host_paths}")
+   foreach(_line IN LISTS _lines)
+      if(_line MATCHES "(system|popen|exec[lv]p?e?|Command)[ ]*\\(" AND NOT _line MATCHES "removalSandboxCommand\\(")
+         string(STRIP "${_line}" _line)
+         string(APPEND _failures "\n  ${_source} runs a shell removal of a fixed host path: ${_line}")
+      endif()
+   endforeach()
+endforeach()
+
 # A container keeps /crashreport.txt, /bootstage.txt and /readytrace.log at
 # the root of its own filesystem.  Only code that has proved it is inside its
 # container root writes them by absolute name: the container child after

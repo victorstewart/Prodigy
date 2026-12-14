@@ -8,6 +8,16 @@ then
    exit 0
 fi
 
+# The fake target shares this machine's filesystem: the real install command
+# creates /containers, /run/prodigy and /usr/lib/prodigy and may install
+# packages. Run it only inside a disposable Linux boundary.
+marker="${PRODIGY_DEV_DISPOSABLE_LINUX_MARKER:-/run/prodigy-disposable-linux}"
+if [[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" != apple-container && "$(cat "${marker}" 2>/dev/null)" != prodigy-disposable-linux-v1 ]]
+then
+   echo "SKIP: the SSH bootstrap smoke installs onto this machine's filesystem; run it inside a disposable Linux boundary"
+   exit 77
+fi
+
 for cmd in ip sshd timeout unshare mount mktemp stat bash df getconf sed tr cut cp chmod cat
 do
    if ! command -v "${cmd}" >/dev/null 2>&1

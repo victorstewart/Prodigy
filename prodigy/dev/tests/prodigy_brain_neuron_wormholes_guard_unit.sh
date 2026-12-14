@@ -42,6 +42,9 @@ if [[ "${PRODIGY_NEURON_WORMHOLES_GUARD_PRIVATE:-0}" == 1 ]]
 then
    # Private netns half: lo exists here but is not a dummy device.
    [[ "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ]]
+   # The bpffs mount and its unmount must stay in a private mount namespace.
+   [[ -n "${PRODIGY_NEURON_WORMHOLES_GUARD_PARENT_MNTNS:-}" &&
+      "$(readlink /proc/self/ns/mnt)" != "${PRODIGY_NEURON_WORMHOLES_GUARD_PARENT_MNTNS}" ]]
    mount -t bpf bpf /sys/fs/bpf
    trap 'umount /sys/fs/bpf >/dev/null 2>&1 || true' EXIT
    ip link set lo up
@@ -78,7 +81,7 @@ output="$(probe SWITCHBOARD_NETDEV=lo 2>&1)" || status=$?
 expect_refusal neuron_wormholes_refuse_host_netns_named_boundary "${output}" "${status}"
 
 status=0
-output="$(PRODIGY_NEURON_WORMHOLES_GUARD_PRIVATE=1 unshare --mount --net --propagation private -- bash "$0" "${unit}")" || status=$?
+output="$(PRODIGY_NEURON_WORMHOLES_GUARD_PRIVATE=1 PRODIGY_NEURON_WORMHOLES_GUARD_PARENT_MNTNS="$(readlink /proc/self/ns/mnt)" unshare --mount --net --propagation private -- bash "$0" "${unit}")" || status=$?
 # The private half exits 0 itself; judge the unit's own output.
 if [[ "${output}" == "${refusal}"* && "${output}" != *NEURON_WORMHOLES_RESULT* ]]
 then

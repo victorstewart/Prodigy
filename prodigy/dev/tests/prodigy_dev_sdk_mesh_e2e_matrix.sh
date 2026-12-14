@@ -575,7 +575,7 @@ stage_typescript_sdk_dependencies()
       return 0
    fi
 
-   rm -rf "${TYPESCRIPT_DEPENDENCY_CACHE_ROOT}/${cache_key}.tmp."* "${cache_tmp}"
+   rm -rf "${TYPESCRIPT_DEPENDENCY_CACHE_ROOT:?}/${cache_key}.tmp."* "${cache_tmp}"
    mkdir -p "${cache_tmp}" "${npm_cache}"
    cp -aL "${TYPESCRIPT_SDK_PROJECT}/package.json" "${cache_tmp}/package.json"
 
@@ -1025,7 +1025,7 @@ run_language_suite()
          mkdir -p "${archive_root}" >/dev/null 2>&1 || true
          if [[ -n "${workspace_root}" && -d "${workspace_root}" ]]
          then
-            rm -rf "${archive_root}/workspace" >/dev/null 2>&1 || true
+            rm -rf "${archive_root:?}/workspace" >/dev/null 2>&1 || true
             cp -a "${workspace_root}" "${archive_root}/workspace" >/dev/null 2>&1 || true
          fi
 

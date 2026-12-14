@@ -37,14 +37,14 @@ then
       echo "SKIP: managed Certbot wheelhouse is not available"
       exit 77
    fi
-   rm -rf "${RUN_ROOT}/certbot.prev" "${RUN_ROOT}/certbot.wheels"
+   rm -rf "${RUN_ROOT:?}/certbot.prev" "${RUN_ROOT:?}/certbot.wheels"
    mkdir -p "${RUN_ROOT}/certbot.wheels"
    tar --zstd -xf "${CERTBOT_WHEELHOUSE}" -C "${RUN_ROOT}/certbot.wheels"
    [[ ! -d "${RUN_ROOT}/certbot" ]] || mv "${RUN_ROOT}/certbot" "${RUN_ROOT}/certbot.prev"
    python3 -m venv "${RUN_ROOT}/certbot"
    "${RUN_ROOT}/certbot/bin/pip" install --no-index --no-cache-dir --disable-pip-version-check --find-links "${RUN_ROOT}/certbot.wheels" 'certbot==5.6.0'
    "${RUN_ROOT}/certbot/bin/certbot" --version | grep -F '5.6.0' >/dev/null
-   rm -rf "${RUN_ROOT}/certbot.wheels"
+   rm -rf "${RUN_ROOT:?}/certbot.wheels"
 fi
 if [[ ! -x "${CERTBOT_BIN}" ]]
 then

@@ -127,7 +127,7 @@ cleanup()
 
    if [[ "${archive_workspace}" -eq 1 && -d "${workspace_root}" ]]
    then
-      rm -rf "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
+      rm -rf "${tmpdir:?}/workspace-archive" >/dev/null 2>&1 || true
       mkdir -p "${tmpdir}/workspace-archive"
       env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
          timeout 15s "${MOTHERSHIP_BIN}" clusterReport "${cluster_name}" >"${tmpdir}/precleanup-cluster.log" 2>&1

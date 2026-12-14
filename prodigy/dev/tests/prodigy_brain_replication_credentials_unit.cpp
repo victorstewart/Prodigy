@@ -52455,8 +52455,8 @@ static bool privateHostRootHolds(const char *relative, const char *namePrefix)
 }
 
 // The two fixtures that write host paths by default must write only into the
-// private root. A leak found here is removed again so even a regressed run of
-// this check leaves the host clean.
+// private root. A leak found here is reported, never removed: the unit cannot
+// prove it created an entry that appeared on the host while it ran.
 static void testReplicationUnitHostPathsStayPrivate(TestSuite& suite)
 {
   const std::set<std::string> before = hostLeakSnapshot();
@@ -52477,14 +52477,6 @@ static void testReplicationUnitHostPathsStayPrivate(TestSuite& suite)
   {
     std::fprintf(stderr, "host path leak: %s\n", entry.c_str());
   }
-  // Remove deepest entries first; a parent directory this run created goes last.
-  std::sort(leaked.begin(), leaked.end(), std::greater<std::string>());
-  for (const std::string& entry : leaked)
-  {
-    std::error_code ignored = {};
-    std::filesystem::remove_all(entry, ignored);
-  }
-
   suite.expect(leaked.empty(), "replication_unit_leaves_no_host_bundle_or_failed_container_entries");
   suite.expect(replicationUnitPrivateHostRoot.empty() == false &&
                    privateHostRootHolds(".", "prodigy.bundle.new.tar.zst.incoming."),
