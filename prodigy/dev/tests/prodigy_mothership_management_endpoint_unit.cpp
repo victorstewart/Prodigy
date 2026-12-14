@@ -6,7 +6,9 @@
 #include <prodigy/brain/mothership.management.runtime.h>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <vector>
 
 static int failures = 0;
 static void expect(bool ok, const char *name)
@@ -181,6 +183,107 @@ static bool waitCounter(const std::atomic<uint64_t>& counter, uint64_t atLeast, 
   const int64_t deadline = prodigyManagementSteadyMs() + waitMs;
   while (counter.load() < atLeast && prodigyManagementSteadyMs() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   return counter.load() >= atLeast;
+}
+
+// A stand-in for a Brain whose Ring is not draining its Mothership control
+// socket (it is busy, or it is the thread calling stop()). With
+// acceptConnections the listener accepts and never reads; without, it never
+// accepts and its backlog is filled, so further connects would block.
+class StalledControlSocket {
+public:
+  String path;
+
+  bool start(const char *name, bool acceptConnections)
+  {
+    path.snprintf<"/tmp/prodigy-mme-unit-{}-{itoa}.sock"_ctv>(String(name), uint64_t(::getpid()));
+    (void)::unlink(path.c_str());
+    fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.data(), path.size());
+    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(fd, acceptConnections ? 16 : 0) != 0) return false;
+    if (acceptConnections)
+    {
+      thread = std::thread([this] {
+        for (;;)
+        {
+          const int client = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+          if (client < 0) return;
+          std::lock_guard<std::mutex> guard(lock);
+          held.push_back(client);
+        }
+      });
+      return true;
+    }
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+      const int filler = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (filler < 0) return false;
+      if (::connect(filler, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+      {
+        ::close(filler);
+        return errno == EAGAIN;
+      }
+      held.push_back(filler);
+    }
+    return false;
+  }
+
+  void stop(void)
+  {
+    if (fd >= 0) { ::shutdown(fd, SHUT_RDWR); ::close(fd); fd = -1; }
+    if (thread.joinable()) thread.join();
+    std::lock_guard<std::mutex> guard(lock);
+    for (int descriptor : held) ::close(descriptor);
+    held.clear();
+    (void)::unlink(path.c_str());
+  }
+
+  ~StalledControlSocket() { stop(); }
+
+private:
+  int fd = -1;
+  std::thread thread;
+  std::mutex lock;
+  std::vector<int> held;
+};
+
+// stop() runs on the Brain's Ring; it must return while that Ring is the
+// thread not draining the control socket. A hang here is the deadlock, so the
+// test reports it and exits rather than waiting forever.
+static bool stopsWithin(ProdigyManagementEndpointRuntime& runtime, int64_t waitMs, const char *name)
+{
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  std::thread stopper([&runtime, done] { runtime.stop(); done->store(true); });
+  const int64_t deadline = prodigyManagementSteadyMs() + waitMs;
+  while (!done->load() && prodigyManagementSteadyMs() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  if (done->load())
+  {
+    stopper.join();
+    return true;
+  }
+  std::printf("FAIL: %s (stop() still blocked after %lld ms)\n", name, (long long)waitMs);
+  std::fflush(stdout);
+  std::_Exit(1);
+}
+
+// Authenticate, then send application records until the server stops taking
+// them (its write to the stalled control socket is blocked) or `limit` bytes.
+static int floodAuthenticatedSession(uint16_t port, const ProdigyManagementBinding& binding, uint64_t limit)
+{
+  const int fd = connectLoopback(port);
+  if (fd < 0) return -1;
+  ProdigyAegisSession session;
+  if (!prodigyManagementClientHandshake(fd, session, binding, prodigyManagementSteadyMs() + 3000, nullptr)) { ::close(fd); return -1; }
+  std::vector<uint8_t> payload(ProdigyAegisSession::maximumPayloadBytes, 'x');
+  String record = {};
+  for (uint64_t sent = 0; sent < limit; sent += payload.size())
+  {
+    if (!session.encrypt(ProdigyAegisSession::Record::application, payload.data(), uint32_t(payload.size()), record) ||
+        !prodigyManagementWriteAll(fd, record.data(), record.size(), prodigyManagementSteadyMs() + 300))
+      break;
+  }
+  return fd;
 }
 
 static ProdigyManagementEndpointRuntime::Config runtimeConfig(const Pins& pins, const String& socketPath)
@@ -427,6 +530,38 @@ int main(void)
     expect(waitCounter(limited.counters.rejectedRate, 2), "runtime rate-limits handshakes beyond the burst");
     for (int fd : fds) if (fd >= 0) ::close(fd);
     limited.stop();
+  }
+
+  // --- stop() on the Ring while the control socket is not drained ---
+  {
+    // A session's pump is blocked writing to a control socket that only the
+    // (now stopping) Ring would drain.
+    StalledControlSocket stalled;
+    expect(stalled.start("stalled-reader", true), "stalled control socket starts");
+    ProdigyManagementEndpointRuntime runtime;
+    expect(runtime.start(runtimeConfig(pins, stalled.path), &failure), "runtime over a stalled control socket starts");
+    runtime.setMaster(true);
+    const int client = floodAuthenticatedSession(runtime.boundPort(), pins.client(), 16ull << 20);
+    expect(client >= 0 && runtime.counters.authenticated.load() == 1, "flooding session authenticated");
+    expect(stopsWithin(runtime, 3000, "stop() returns while a session is blocked writing to the control socket"),
+           "stop() returns while a session is blocked writing to the control socket");
+    if (client >= 0) ::close(client);
+  }
+  {
+    // The control socket's backlog is full: connecting to it would block.
+    StalledControlSocket full;
+    expect(full.start("full-backlog", false), "full-backlog control socket starts");
+    ProdigyManagementEndpointRuntime runtime;
+    expect(runtime.start(runtimeConfig(pins, full.path), &failure), "runtime over a full control backlog starts");
+    runtime.setMaster(true);
+    const int client = connectLoopback(runtime.boundPort());
+    ProdigyAegisSession session;
+    const bool handshaken = client >= 0 &&
+        prodigyManagementClientHandshake(client, session, pins.client(), prodigyManagementSteadyMs() + 3000, nullptr);
+    expect(handshaken && serverClosesWithin(client, 2000), "session closes when the control socket refuses a connection");
+    expect(stopsWithin(runtime, 3000, "stop() returns with a full control socket backlog"),
+           "stop() returns with a full control socket backlog");
+    if (client >= 0) ::close(client);
   }
 
   master.stop();
