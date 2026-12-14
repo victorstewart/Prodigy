@@ -1,6 +1,7 @@
 #include <string_view>
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/persistent.state.h>
+#include <prodigy/persistent.writer.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
@@ -3439,6 +3440,25 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
   }
 }
 
+static void testSnapshotReceipts(TestSuite& suite)
+{
+  using Outcome = ProdigyBrainSnapshotCommitResult;
+  ProdigyPersistentStateWriter::Result receipt;
+  suite.expect(receipt.snapshotCommitResult() == Outcome::snapshotFailed,
+               "snapshot_receipt_requires_snapshot");
+  receipt.durable = true;
+  receipt.bootStateDurable = true;
+  suite.expect(receipt.snapshotCommitResult() == Outcome::snapshotFailed,
+               "snapshot_receipt_boot_alone_cannot_confirm_snapshot");
+  receipt.snapshotDurable = true;
+  receipt.bootStateDurable = false;
+  suite.expect(receipt.snapshotCommitResult() == Outcome::snapshotCommittedBootStateFailed,
+               "snapshot_receipt_durable_snapshot_with_unconfirmed_boot_is_partial");
+  receipt.bootStateDurable = true;
+  suite.expect(receipt.snapshotCommitResult() == Outcome::snapshotAndBootStateCommitted,
+               "snapshot_receipt_both_records_confirmed");
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -3447,10 +3467,16 @@ int main(void)
         "inline-values",
         "management-endpoint",
         "purchase-attempts",
+        "snapshot-receipts",
         "stateless-autoscale",
         "worker-transition-binding"}) == false) return 2;
-  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "snapshot-receipts") == 0)
+  {
+    testSnapshotReceipts(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "purchase-attempts") == 0)
   {
     testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
@@ -3508,6 +3534,7 @@ int main(void)
   }
   testPersistentStateCrashDurabilityFixture(suite);
 #endif
+  testSnapshotReceipts(suite);
   testWorkerBundleTransitionPersistentBinding(suite);
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
   testStatelessAutoscaleRuntimeStateCodec(suite);

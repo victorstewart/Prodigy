@@ -29,6 +29,13 @@ public:
     bool snapshotDurable = false;
     bool bootStateDurable = false;
     String failure;
+
+    ProdigyBrainSnapshotCommitResult snapshotCommitResult() const
+    {
+      if (!snapshotDurable) return ProdigyBrainSnapshotCommitResult::snapshotFailed;
+      return bootStateDurable ? ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted
+                              : ProdigyBrainSnapshotCommitResult::snapshotCommittedBootStateFailed;
+    }
   };
   using Completion = std::function<void(Result&&)>;
 
@@ -234,7 +241,8 @@ private:
 
   static bool commitFailed(const Request& request)
   {
-    if (request.writeSnapshot) return !request.result.snapshotDurable || !request.result.bootStateDurable;
+    if (request.writeSnapshot)
+      return request.result.snapshotCommitResult() != ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted;
     if (request.writeLocalState) return !request.result.durable;
     return !request.result.bootStateDurable;
   }

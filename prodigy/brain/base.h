@@ -881,7 +881,9 @@ public:
   // Called when a Neuron registers: rollouts held by
   // neuronsBehindBinaryVersion re-check it.
   void resumeInPlaceRolloutsHeldForNeuronVersions(void);
-  enum class RuntimePersistenceResult : uint8_t { durable, backpressured, failed };
+  // A durable snapshot can outlive its unconfirmed boot-state follow-up.
+  // A bounded authority caller cannot safely treat that as a rejected write.
+  enum class RuntimePersistenceResult : uint8_t { durable, backpressured, failed, indeterminate };
   using RuntimePersistenceCompletion = std::function<void(RuntimePersistenceResult)>;
   virtual void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion)
   {
