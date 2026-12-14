@@ -15,6 +15,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -1993,6 +1994,69 @@ static void testBtrfsImageInstall(TestSuite& suite)
   suite.expect(fiemapCounted == fiemapRounds, "btrfs_storage_fiemap_counts_dirty_pages_in_fallocated_space");
   suite.expect(fiemapBeyond == fiemapRounds, "btrfs_storage_fiemap_never_flushes_outside_the_measured_prefix");
   suite.expect(fiemapHole == fiemapRounds, "btrfs_storage_fiemap_still_refuses_a_hole_under_dirty_pages");
+
+  // A busy member keeps writing through its mounted loop while the Neuron
+  // adopts it. The loop writes its backing through the page cache, so every
+  // first write into the fallocated grant reads as a delayed range until
+  // written back. Adoption opens the backing read-only, as verifyMountedStorage
+  // does, and must accept the healthy file every time, in bounded time.
+  {
+    constexpr uint64_t size = 128ull << 20;
+    constexpr int busyRounds = 32;
+    constexpr int64_t boundMs = 3'000;
+    const char *busyPath = "/containers/fiemap-busy";
+    const int writer = ::open(busyPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int flags = 0;
+    const bool prepared = writer >= 0 && !::ioctl(writer, FS_IOC_GETFLAGS, &flags) &&
+        (flags |= FS_NOCOW_FL, !::ioctl(writer, FS_IOC_SETFLAGS, &flags)) && !::fallocate(writer, 0, 0, size) && !::fsync(writer);
+    std::atomic<bool> stop = false;
+    std::atomic<uint64_t> writes = 0;
+    auto sequential = [&] {
+      std::vector<char> block(64 << 10, 's');
+      for (uint64_t offset = 0; !stop.load(std::memory_order_relaxed); offset = (offset + block.size()) % size)
+        if (::pwrite(writer, block.data(), block.size(), off_t(offset)) == ssize_t(block.size())) writes.fetch_add(1, std::memory_order_relaxed);
+    };
+    auto scattered = [&] {
+      std::vector<char> block(4096, 'r');
+      for (uint64_t state = 0x9e3779b97f4a7c15ull; !stop.load(std::memory_order_relaxed);)
+      {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        if (::pwrite(writer, block.data(), block.size(), off_t((state % (size / block.size())) * block.size())) == ssize_t(block.size()))
+          writes.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    int accepted = 0;
+    int64_t worstMs = 0;
+    String busyFailure;
+    if (prepared)
+    {
+      std::thread first(sequential), second(scattered);
+      for (int round = 0; round < busyRounds; ++round)
+      {
+        const int adopter = ::open(busyPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        uint64_t backed = 0;
+        String failure;
+        const auto started = std::chrono::steady_clock::now();
+        const bool measured = adopter >= 0 && ContainerManager::measureStorageBacking(adopter, size, backed, &failure);
+        const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        if (adopter >= 0) ::close(adopter);
+        worstMs = std::max(worstMs, elapsedMs);
+        if (measured && backed == size) ++accepted;
+        else if (busyFailure.size() == 0) busyFailure.snprintf<"round {itoa} backed {itoa}: {}"_ctv>(round, backed, failure);
+      }
+      stop = true;
+      first.join();
+      second.join();
+    }
+    if (writer >= 0) ::close(writer);
+    ::unlink(busyPath);
+    std::fprintf(stderr, "btrfs-install fiemap busy prepared=%d rounds=%d accepted=%d writes=%llu worstMs=%lld failure=%s\n",
+                 prepared, busyRounds, accepted, (unsigned long long)writes.load(), (long long)worstMs, busyFailure.c_str());
+    suite.expect(prepared && accepted == busyRounds, "btrfs_storage_fiemap_accepts_a_busy_backing");
+    suite.expect(prepared && worstMs < boundMs, "btrfs_storage_fiemap_measures_a_busy_backing_in_bounded_time");
+  }
 
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });

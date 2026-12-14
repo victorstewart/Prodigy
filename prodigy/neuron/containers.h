@@ -7128,7 +7128,8 @@ public:
   // Btrfs (7.3) reports dirty pages as delalloc with no physical address,
   // whether they sit inside a preallocated extent or over a hole, so such a
   // range is written back alone (sync_file_range) and mapped again until its
-  // ordered extent reports an address, for at most about a second. The map is
+  // ordered extent reports an address; all such waits of one call share a
+  // 500 ms budget, beyond the write back itself. The map is
   // never read with FIEMAP_FLAG_SYNC, which would flush the whole file of a
   // live volume. Shared, encoded or still-uncertain extents are refused.
   static bool measureStorageBacking(int fd, uint64_t targetBytes, uint64_t& backed, String *failureReport,
@@ -7144,8 +7145,8 @@ public:
     auto *map = reinterpret_cast<struct fiemap *>(buffer);
     uint64_t covered = 0;
     uint64_t flushedAt = UINT64_MAX;
-    constexpr uint32_t maxSettleWaits = 1000;
-    uint32_t settleWaits = 0;
+    constexpr int64_t settleBudgetMs = 500;
+    int64_t settleDeadlineMs = 0;
     // A refused map names the rule and every extent it was judged on.
     auto refuse = [&](const char *rule, const char *reason) {
 #if PRODIGY_DEBUG
@@ -7188,42 +7189,46 @@ public:
         constexpr uint32_t reserved = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_UNWRITTEN;
         constexpr uint32_t pending = FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
         const uint32_t flags = extent.fe_flags & ~reserved;
-        if (flags == pending && !extent.fe_physical && extent.fe_logical >= covered && extent.fe_length &&
-            extent.fe_length <= UINT64_MAX - extent.fe_logical)
+        // FIEMAP returns the extent overlapping fm_start, so a map read from
+        // inside the file can begin earlier: Btrfs merges a written-back range
+        // into the extent before it. Only that first extent may start before
+        // covered, and only its part from covered counts.
+        if (!extent.fe_length || extent.fe_length > UINT64_MAX - extent.fe_logical ||
+            (extent.fe_logical < covered && (index || extent.fe_logical + extent.fe_length <= covered)))
+          return refuse("range", "storage backing has ambiguous or non-exclusive physical extents");
+        const uint64_t from = std::max(covered, uint64_t(extent.fe_logical));
+        if (from >= targetBytes) return true;
+        const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
+        if (flags == pending && !extent.fe_physical)
         {
           // Btrfs records a written range's address only when its ordered
           // extent finishes, which can follow the end of page writeback. A
-          // range still pending after its write back is waited for, bounded,
-          // and counted only once the map reports where it lives.
-          if (flushedAt == extent.fe_logical)
+          // range still pending after its write back is waited for and
+          // counted only once the map reports where it lives. The waits of
+          // one call share a single deadline, since callers include Ring.
+          if (flushedAt == from)
           {
-            if (++settleWaits > maxSettleWaits)
+            const int64_t now = Time::now<TimeResolution::ms>();
+            if (!settleDeadlineMs) settleDeadlineMs = now + settleBudgetMs;
+            if (now >= settleDeadlineMs)
               return refuse("unsettled", "storage backing has a delayed range that did not settle after write back");
             struct timespec pause = {0, 1'000'000};
             (void)nanosleep(&pause, nullptr);
           }
-          else
-          {
-            flushedAt = extent.fe_logical;
-            settleWaits = 0;
-          }
+          flushedAt = from;
           // Write back only this delayed range (again, if a writer dirtied
           // it meanwhile), then map from it again.
-          const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
-          if (sync_file_range(fd, off_t(extent.fe_logical), off_t(end - extent.fe_logical),
+          if (sync_file_range(fd, off_t(from), off_t(end - from),
                               SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER))
             return fail("storage backing could not write back a delayed range");
-          covered = extent.fe_logical;
+          covered = from;
           break;
         }
-        if ((flags && flags != pending) ||
-            !extent.fe_physical || extent.fe_logical < covered || !extent.fe_length ||
-            extent.fe_length > UINT64_MAX - extent.fe_logical)
-          return refuse((flags && flags != pending) ? "flags" : !extent.fe_physical ? "no-physical" : "range",
+        if ((flags && flags != pending) || !extent.fe_physical)
+          return refuse(flags && flags != pending ? "flags" : "no-physical",
                         "storage backing has ambiguous or non-exclusive physical extents");
-        if (extent.fe_logical >= targetBytes) return true;
-        covered = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
-        backed += covered - extent.fe_logical;
+        covered = end;
+        backed += covered - from;
       }
     }
     return true;
