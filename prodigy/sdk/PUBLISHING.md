@@ -44,6 +44,8 @@ The tarballs are intentionally SDK-only:
 
 They do not contain the full Prodigy repo or runtime source tree.
 
+Their CMake package configs tell an SDK user to `cargo install` the Depos version named in the `cli/Cargo.toml` of the Depos main the release was built from, so cut a C or C++ SDK release only after that Depos version is published to crates.io.
+
 ## Rust
 
 Publish [`rust/Cargo.toml`](./rust/Cargo.toml) to `crates.io`.
