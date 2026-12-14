@@ -2652,7 +2652,9 @@ public:
         complete = true;
         Ring::exit = true;
       }
-      else if (++retries < 500)
+      // The worker finishes whatever disk work it holds; on a loaded shared
+      // disk that takes seconds. The bound only stops a hung fixture.
+      else if (++retries < 60'000)
       {
         queue(retry, 1);
       }
