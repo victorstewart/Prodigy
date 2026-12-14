@@ -188,10 +188,12 @@ public:
     if (machine) renewedNeuronControlFragments.push_back(machine->fragment);
   }
 
+  Vector<String> spinApplicationProgressMessages = {};
+
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) override
   {
     (void)deployment;
-    (void)message;
+    spinApplicationProgressMessages.push_back(message);
   }
 
   void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) override
@@ -14564,12 +14566,77 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
 
+  // The restarted member's routes are published to every router; the
+  // deployment runs once their receipts settle. This fixture's routers have
+  // no live control stream, so emulate each coming up: Brain replays the
+  // member's routes on the new stream (as its reconnect path does) and the
+  // Neuron confirms them. The stream fields are restored afterwards so the
+  // fixture stays outside a live Neuron socket.
+  struct EmulatedRouterStream {
+    Machine *router;
+    Machine *savedMachine;
+    bool savedConnected;
+    bool savedFixedFile;
+    decltype(router->neuron.fslot) savedSlot;
+    bool savedPendingSend;
+
+    explicit EmulatedRouterStream(Machine *target)
+        : router(target), savedMachine(target->neuron.machine), savedConnected(target->neuron.connected),
+          savedFixedFile(target->neuron.isFixedFile), savedSlot(target->neuron.fslot),
+          savedPendingSend(target->neuron.pendingSend)
+    {
+      router->neuron.machine = router;
+      router->neuron.connected = true;
+      router->neuron.isFixedFile = true;
+      router->neuron.fslot = 12;
+      router->neuron.pendingSend = true;
+    }
+
+    ~EmulatedRouterStream()
+    {
+      router->neuron.wBuffer.clear();
+      router->neuron.machine = savedMachine;
+      router->neuron.connected = savedConnected;
+      router->neuron.isFixedFile = savedFixedFile;
+      router->neuron.fslot = savedSlot;
+      router->neuron.pendingSend = savedPendingSend;
+    }
+  };
+  auto pendingRouters = [&]() {
+    Vector<Machine *> routers = {};
+    for (Machine *router : brain.machines)
+      if (router != nullptr && container.wormholeRuntimePendingMachines.contains(router->fragment)) routers.push_back(router);
+    return routers;
+  };
+  auto answerRoutes = [&](Machine *router, SwitchboardWormholeOperationStatus status) {
+    String inbound = {};
+    brain.neuronHandler(&router->neuron,
+                        buildNeuronSwitchboardWormholeAcknowledgement(inbound,
+                                                                      container.generateContainerID(),
+                                                                      container.wormholeRuntimeRevision,
+                                                                      status,
+                                                                      pendingWormholeRequestGeneration(container, router->fragment)));
+  };
+  auto settleReplayedRoutes = [&]() {
+    for (Machine *router : pendingRouters())
+    {
+      EmulatedRouterStream stream(router);
+      brain.sendNeuronOpenSwitchboardWormholes(&container, deployment.plan.wormholes);
+    }
+    for (Machine *router : pendingRouters())
+    {
+      EmulatedRouterStream stream(router);
+      answerRoutes(router, SwitchboardWormholeOperationStatus::applied);
+    }
+  };
+
   // A restarted retained container brings the complete, one-container target
   // back.  The health receipt is the only new recovery signal.
   deployment.containerFailed(&container, 1'700'000'000'071LL, 11, "retained restart"_ctv, true);
   suite.expect(container.state == ContainerState::crashedRestarting && deployment.nHealthy() == 0,
                "retained_health_restart_leaves_stateless_deployment_unhealthy");
   brain.noteLocalContainerHealthy(container.uuid);
+  settleReplayedRoutes();
   suite.expect(deployment.state == DeploymentState::running,
                "retained_health_complete_stateless_target_reenters_recovery_and_runs");
   const uint32_t recoveryRoutingArms = brain.wormholeRuntimeAckDeadlineArmCalls;
@@ -14578,6 +14645,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   const size_t recoveryScheduled = deployment.toSchedule.size();
   const size_t recoveryWaiting = deployment.waitingOnContainers.size();
   brain.noteLocalContainerHealthy(container.uuid);
+  settleReplayedRoutes();
   suite.expect(deployment.state == DeploymentState::running &&
                    brain.wormholeRuntimeAckDeadlineArmCalls == recoveryRoutingArms &&
                    deployment.toSchedule.size() == recoveryScheduled &&
@@ -14593,6 +14661,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   deployment.nHealthyBase = deployment.nHealthyCanary = deployment.nHealthySurge = 0;
   container.state = ContainerState::crashedRestarting;
   brain.noteLocalContainerHealthy(container.uuid);
+  settleReplayedRoutes();
   suite.expect(deployment.state == DeploymentState::running &&
                    deployment.nTarget() == 1 && deployment.nDeployed() == 1 &&
                    deployment.nHealthy() == 1 && deployment.containers.size() == 1 &&
@@ -14646,6 +14715,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   brain.updateSelfLocalContainerBootstraps.push_back(std::move(serializedRetainedBootstrap));
   brain.persistedMachineInventoryUploaded.insert(machine.uuid);
   brain.noteWorkerStateUpload(&successorWorker.neuron);
+  settleReplayedRoutes();
   suite.expect(!brain.capturePersistentUpdateSelfState().active() &&
                    deployment.state == DeploymentState::running &&
                    deployment.nTarget() == 1 && deployment.nDeployed() == 1 &&
@@ -14711,6 +14781,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   Message::finish(localInventoryUpload, localInventoryHeader);
   brain.neuronHandler(
       &machine.neuron, reinterpret_cast<Message *>(localInventoryUpload.data()));
+  settleReplayedRoutes();
   suite.expect(!brain.capturePersistentUpdateSelfState().active() &&
                    brain.masterAuthorityRuntimeStateDurable &&
                    deployment.state == DeploymentState::running &&
@@ -14762,6 +14833,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
                 "retained_health_final_clear_retries_same_authority_revision");
   brain.finishRuntimePersistence(true);
   brain.retryDeferredRecoveryPersistence();
+  settleReplayedRoutes();
   suite.expect(brain.recoveryAuthoritySnapshotDurable() &&
                    !brain.recoveryPersistenceRetryPending &&
                    deployment.state == DeploymentState::running &&
@@ -14797,6 +14869,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
   brain.recoveringPersistedNeuronInventory = false;
   brain.persistedMachineInventoryEnumerated = false;
   brain.noteLocalContainerHealthy(container.uuid);
+  settleReplayedRoutes();
   suite.expect(deployment.state == DeploymentState::running,
                "retained_health_inventory_completion_allows_existing_recovery_owner");
 
@@ -14808,6 +14881,7 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
                "retained_health_persistence_barrier_keeps_stateless_deployment_none");
   brain.recoveryPersistencePending = false;
   brain.noteLocalContainerHealthy(container.uuid);
+  settleReplayedRoutes();
   suite.expect(deployment.state == DeploymentState::running,
                "retained_health_durable_inventory_receipt_allows_existing_recovery_owner");
 
@@ -14914,6 +14988,78 @@ static void testRetainedStatelessHealthRestoresRunning(TestSuite& suite)
     stateful.containersByShardGroup.eraseEntry(current.shardGroup, &current);
     stateful.containers.erase(&current);
   }
+
+  // A restarted member whose replayed route receipts never arrive cannot
+  // hold the deployment out of running silently. A router whose control
+  // stream stays down is neither retried nor failed; the restore wait ends
+  // at its bound with an error naming the member and router, and the routes
+  // stay pending for the router's return.
+  deployment.state = DeploymentState::none;
+  deployment.nTargetBase = 1;
+  deployment.nDeployedBase = 1;
+  deployment.nHealthyBase = 1;
+  deployment.containerFailed(&container, 1'700'000'000'075LL, 11, "silent routes"_ctv, true);
+  brain.noteLocalContainerHealthy(container.uuid);
+  suite.expect(deployment.state == DeploymentState::none && deployment.restoredRunningAwaitsWormholeRoutes &&
+                   container.wormholeRuntimePendingMachines.contains(machine.fragment),
+               "retained_health_restart_awaits_its_replayed_route_receipts");
+  const int64_t waitStartMs = deployment.restoredRunningAwaitingSinceMs;
+  const size_t progressBefore = brain.spinApplicationProgressMessages.size();
+  suite.expect(deployment.expireRestoredRunningRouteWait(waitStartMs + brain.restoredRunningRouteWaitLimitMs - 1,
+                                                         brain.restoredRunningRouteWaitLimitMs) == false &&
+                   deployment.state == DeploymentState::none,
+               "retained_health_route_wait_holds_until_its_bound");
+  brain.expireRestoredRunningRouteWaits(waitStartMs + brain.restoredRunningRouteWaitLimitMs);
+  bool namedWait = false;
+  if (brain.spinApplicationProgressMessages.size() > progressBefore)
+  {
+    const String& last = brain.spinApplicationProgressMessages.back();
+    std::string_view text(reinterpret_cast<const char *>(last.data()), last.size());
+    String fragment = {};
+    fragment.snprintf<" unconfirmed on machine fragments {itoa}"_ctv>(uint64_t(machine.fragment));
+    namedWait = text.find("without confirmed wormhole routes") != std::string_view::npos &&
+                text.find(std::string_view(reinterpret_cast<const char *>(fragment.data()), fragment.size())) != std::string_view::npos;
+  }
+  suite.expect(deployment.state == DeploymentState::running && deployment.restoredRunningAwaitsWormholeRoutes == false &&
+                   namedWait && container.wormholeRuntimePendingMachines.contains(machine.fragment) &&
+                   brain.containers.contains(container.uuid),
+               "retained_health_silent_router_route_wait_ends_loudly_at_its_bound");
+  settleReplayedRoutes();
+  suite.expect(container.wormholeRuntimePendingMachines.empty() && deployment.state == DeploymentState::running,
+               "retained_health_returning_router_confirms_routes_after_the_bound");
+
+  // Machine-failure handling normally ends the wait first: a router whose
+  // control stream stays down escalates (missing, SSH restart, hard reboot,
+  // then hardware failure after the reboot watchdog) well inside the bound,
+  // and a router that leaves the target set no longer has to apply anything.
+  deployment.state = DeploymentState::none;
+  deployment.containerFailed(&container, 1'700'000'000'076LL, 11, "router lost"_ctv, true);
+  brain.noteLocalContainerHealthy(container.uuid);
+  const size_t progressBeforeRetire = brain.spinApplicationProgressMessages.size();
+  suite.expect(deployment.state == DeploymentState::none && deployment.restoredRunningAwaitsWormholeRoutes &&
+                   container.wormholeRuntimePendingMachines.contains(machine.fragment),
+               "retained_health_router_loss_case_awaits_receipts");
+  const MachineState routerState = machine.state;
+  brain.handleMachineStateChange(&machine, MachineState::hardwareFailure);
+  bool expiredLoudly = false;
+  for (size_t index = progressBeforeRetire; index < brain.spinApplicationProgressMessages.size(); ++index)
+  {
+    const String& note = brain.spinApplicationProgressMessages[index];
+    expiredLoudly = expiredLoudly ||
+        std::string_view(reinterpret_cast<const char *>(note.data()), note.size()).find("without confirmed wormhole routes") !=
+            std::string_view::npos;
+  }
+  suite.expect(deployment.state == DeploymentState::running && deployment.restoredRunningAwaitsWormholeRoutes == false &&
+                   container.wormholeRuntimePendingMachines.empty() && expiredLoudly == false &&
+                   brain.containers.contains(container.uuid),
+               "retained_health_failed_router_releases_the_wait_before_the_bound");
+  machine.state = routerState;
+
+  // A router that answers but never applies the routes fails the member
+  // through the ack deadline and bounded retries instead; the
+  // wormhole-runtime-ack-retry suite pins that path
+  // (wormhole_routes_restore_never_replayed_fails_member_bounded) on a member
+  // it owns, since failing this fixture's member would destroy it.
 
   brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
   brain.deployments.erase(deployment.plan.config.deploymentID());

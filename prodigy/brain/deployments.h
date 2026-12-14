@@ -4331,6 +4331,51 @@ private:
     if (isDecommissioning()) rollForward();
   }
 
+  // A restore held on route receipts is bounded. Past limitMs the remaining
+  // wait is a router that cannot answer (its control stream is down; such a
+  // router is neither retried nor failed). Report every member and router
+  // still unconfirmed as an error and restore running: the deployment served
+  // before, and killing a healthy member cannot help, since its replacement
+  // would wait on the same router. Those routes stay pending and are replayed
+  // when the router's stream returns; a router that is retired clears them.
+  bool expireRestoredRunningRouteWait(int64_t nowMs, int64_t limitMs)
+  {
+    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none ||
+        nowMs - restoredRunningAwaitingSinceMs < limitMs) return false;
+    String message = {};
+    message.snprintf<"restored running after {itoa} ms without confirmed wormhole routes"_ctv>(
+        uint64_t(nowMs - restoredRunningAwaitingSinceMs));
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->state != ContainerState::healthy ||
+          containerWormholeRoutesApplied(container)) continue;
+      String member = {};
+      member.snprintf<"; member {} unconfirmed on machine fragments"_ctv>(inPlaceMemberName(container));
+      for (uint32_t fragment : container->wormholeRuntimePendingMachines)
+      {
+        String one = {};
+        one.snprintf<" {itoa}"_ctv>(uint64_t(fragment));
+        member.append(one);
+      }
+      for (uint32_t fragment : container->wormholeRuntimeFailedMachines)
+      {
+        String one = {};
+        one.snprintf<" {itoa}"_ctv>(uint64_t(fragment));
+        member.append(one);
+      }
+      message.append(member);
+    }
+    // Always compiled: an operator-visible failure, not a diagnostic.
+    std::fprintf(stderr, "brain deployment wormhole route wait expired deploymentID=%llu: %.*s\n",
+                 (unsigned long long)plan.config.deploymentID(), int(message.size()),
+                 reinterpret_cast<const char *>(message.data()));
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    restoredRunningAwaitsWormholeRoutes = false;
+    setDeploymentRunning();
+    if (isDecommissioning()) rollForward();
+    return true;
+  }
+
   // Status for a deployment held on unapplied routes: the count, and each
   // member a machine failed with the machine named.
   void describeHealthyAwaitingWormholeRoutes(String& message) const
@@ -10025,10 +10070,13 @@ public:
       }
       // Running means reachable: a promoted master learns that a member's
       // routes are applied only from their replayed receipts, so it restores
-      // running once those arrive (the ack deadline and bounded retries end
-      // a Neuron that never replays).
+      // running once those arrive. A router that answers but never applies
+      // them fails the member through the ack deadline and bounded retries; a
+      // router whose control stream stays down is neither retried nor failed,
+      // so expireRestoredRunningRouteWait ends that wait loudly.
       if (nHealthyAwaitingWormholeRoutes() > 0)
       {
+        if (restoredRunningAwaitsWormholeRoutes == false) restoredRunningAwaitingSinceMs = Time::msSinceBoot();
         restoredRunningAwaitsWormholeRoutes = true;
         String message = {};
         describeHealthyAwaitingWormholeRoutes(message);
@@ -10046,6 +10094,7 @@ public:
   // A recovered deployment whose healthy inventory is complete but whose
   // members' routes are not yet confirmed by the promoted master.
   bool restoredRunningAwaitsWormholeRoutes = false;
+  int64_t restoredRunningAwaitingSinceMs = 0;
 
   // Set once recoverAfterReboot has rebuilt the owner counters from the
   // recovered members; see lifecycleAwaitingPromotionResume().

@@ -23046,6 +23046,7 @@ public:
       ++it;
       driveReplacementTCPRetirement(live->second);
     }
+    expireRestoredRunningRouteWaits(Time::msSinceBoot());
     retryDeferredMachineFragmentAssignments();
     retryDeferredRecoveryPersistence();
     retryDeferredPersistenceBackpressureContinuations();
@@ -33820,9 +33821,13 @@ public:
       return;
     }
     ApplicationDeployment *deployment = owner->second;
-    basics_log("brain member failed on unapplied wormhole routes containerID=%u deploymentID=%llu\n",
-               container->generateContainerID(),
-               (unsigned long long)container->deploymentID);
+    // Always compiled: a member held out of service by routes that never
+    // applied is an operator-visible failure, not a diagnostic.
+    std::fprintf(stderr, "brain member failed on unapplied wormhole routes containerUUID=%llu containerID=%u deploymentID=%llu: %.*s\n",
+                 (unsigned long long)container->uuid,
+                 container->generateContainerID(),
+                 (unsigned long long)container->deploymentID,
+                 int(report.size()), reinterpret_cast<const char *>(report.data()));
     pushSpinApplicationProgressToMothership(deployment, report);
     Machine *machine = container->machine;
     if (machine != nullptr)
@@ -55421,6 +55426,24 @@ public:
       if (!covered) return false;
     }
     return sawTCP;
+  }
+
+  // A restored deployment waits for its members' replayed route receipts at
+  // most as long as a router that answers can take to be failed: the ack
+  // deadline plus every bounded retry.
+  constexpr static int64_t restoredRunningRouteWaitLimitMs =
+      int64_t(prodigyWormholeRuntimeMaximumRetryAttempts + 1) * int64_t(wormholeRuntimeAckTimeoutMs);
+
+  void expireRestoredRunningRouteWaits(int64_t nowMs)
+  {
+    if (!isActiveMaster()) return;
+    // Ending one wait can roll a deployment forward; look each up again.
+    Vector<uint64_t> held = {};
+    for (const auto& [deploymentID, deployment] : deployments)
+      if (deployment != nullptr && deployment->restoredRunningAwaitsWormholeRoutes) held.push_back(deploymentID);
+    for (uint64_t deploymentID : held)
+      if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second != nullptr)
+        (void)it->second->expireRestoredRunningRouteWait(nowMs, restoredRunningRouteWaitLimitMs);
   }
 
   // Close a router's control stream so its Neuron reconnects on a fresh one.
