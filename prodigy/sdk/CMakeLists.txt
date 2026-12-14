@@ -162,6 +162,12 @@ if (PRODIGY_SDK_ENABLE_TESTS)
       NAME prodigy_sdk_cpp_single_holder
       COMMAND prodigy_sdk_cpp_single_holder
    )
+
+   # A release refuses a Depos version crates.io does not have (no network).
+   add_test(
+      NAME prodigy_sdk_release_depos_check
+      COMMAND bash "${CMAKE_CURRENT_LIST_DIR}/tools/depos_release_check.test.sh"
+   )
 endif()
 
 if (TARGET basics::basics)
