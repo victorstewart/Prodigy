@@ -2930,7 +2930,10 @@ static void testSnapshotReservationProfileNormalizesTopologyCapacity(TestSuite& 
   staleMachine.totalLogicalCores = 4;
   staleMachine.totalMemoryMB = 8192;
   staleMachine.totalStorageMB = 32'768;
-  staleMachine.ownedLogicalCores = 2;
+  // Under any profile a 4-core machine owns 2 cores: the Neuron keeps the
+  // first 2 (prodigyNeuronReservedLogicalCoreCount). The stale value is 0, so
+  // only a re-derivation reaches 2.
+  staleMachine.ownedLogicalCores = 0;
   staleMachine.ownedMemoryMB = 4096;
   staleMachine.ownedStorageMB = 28'672;
   persistedBrainSnapshot.topology.machines.push_back(staleMachine);
@@ -2954,8 +2957,8 @@ static void testSnapshotReservationProfileNormalizesTopologyCapacity(TestSuite& 
     if (candidate.topology.machines.size() == 1)
     {
       const ClusterMachine& normalized = candidate.topology.machines[0];
-      suite.expect(normalized.ownedLogicalCores == 4,
-                   "reservation_profile_snapshot_normalizes_owned_cores");
+      suite.expect(normalized.ownedLogicalCores == 2,
+                   "reservation_profile_snapshot_normalizes_owned_cores_leaving_the_neurons_cores");
       suite.expect(normalized.ownedMemoryMB == 8192,
                    "reservation_profile_snapshot_normalizes_owned_memory");
       suite.expect(normalized.ownedStorageMB == 32'768,
