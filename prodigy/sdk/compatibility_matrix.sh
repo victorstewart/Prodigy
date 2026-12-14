@@ -7,8 +7,14 @@ set -euo pipefail
 SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SDK_DIR}/../.." && pwd)"
 BUILD_DIR="${1:-${ROOT_DIR}/.run/prodigy-sdk-compat-build}"
-mkdir -p "${ROOT_DIR}/.run"
-TMP_DIR="$(mktemp -d "${ROOT_DIR}/.run/prodigy-sdk-compat-tmp.XXXXXX")"
+mkdir -p "$(dirname "${BUILD_DIR}")"
+# Scratch sits beside the build directory, not under the source tree: the
+# consumer projects below run Depos, which otherwise keeps its state in the
+# enclosing repository's .depos.
+TMP_DIR="$(mktemp -d "$(dirname "${BUILD_DIR}")/prodigy-sdk-compat-tmp.XXXXXX")"
+# Every configure here, including the installed-SDK consumers, uses this
+# build's one Depos root.
+export DEPOS_ROOT="${BUILD_DIR}/depos-root"
 TYPESCRIPT_NODE_MODULES_CREATED=0
 PYTHON_VENV_DIR="${TMP_DIR}/python-venv"
 INSTALL_PREFIX="${TMP_DIR}/prodigy-sdk-install"
