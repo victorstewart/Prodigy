@@ -208,6 +208,38 @@ static void testDeploymentVersionReservationSingleBrain(TestSuite& suite)
     brain.deployments.erase(inFlightID);
     delete inFlight;
   }
+
+  // The reservation survives a reply timeout. A late receipt can satisfy
+  // an exact retry without allocating or persisting a second ID.
+  {
+    StreamingTestBrain brain; Mothership mothership;
+    configureDeploymentVersionBrain(suite, brain, mothership, self, uint128_t(0x3601), applicationID);
+    brain.nBrains = 1;
+    brain.hasCompletedInitialMasterElection = true;
+    brain.authorityCommitTimeoutMs = 30'000;
+    brain.holdRuntimePersistence = true;
+    sendDeploymentVersionReservation(brain, mothership, applicationID, 'b', 'c');
+    const auto generation = brain.masterAuthorityRuntimeState.generation;
+    suite.require(brain.pendingRuntimePersistence.size() == 1 && brain.authorityCommitWaiters.size() == 1 &&
+                      brain.pendingDeploymentVersionReservationReplies.empty(),
+                  "bounded_deployment_version_registers_one_wait_before_local_receipt");
+    brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+    auto replies = takeDeploymentVersionReplies(mothership);
+    suite.expect(replies.size() == 1 && !replies.front().success && !replies.front().failure.empty() &&
+                     !replies.front().created && replies.front().versionID == 0 &&
+                     brain.authorityCommitWaiters.empty(),
+                 "bounded_deployment_version_timeout_withholds_id");
+    brain.finishRuntimePersistence(true);
+    suite.expect(takeDeploymentVersionReplies(mothership).empty(),
+                 "bounded_deployment_version_late_receipt_cannot_reply_twice");
+    sendDeploymentVersionReservation(brain, mothership, applicationID, 'b', 'c');
+    replies = takeDeploymentVersionReplies(mothership);
+    suite.expect(replies.size() == 1 && replies.front().success && !replies.front().created &&
+                     replies.front().applicationID == applicationID && replies.front().versionID == 1 &&
+                     brain.pendingRuntimePersistence.empty() && brain.authorityCommitWaiters.empty() &&
+                     brain.masterAuthorityRuntimeState.generation == generation,
+                 "bounded_deployment_version_retry_recovers_exact_id_without_second_write");
+  }
   thisNeuron = savedNeuron;
 }
 
