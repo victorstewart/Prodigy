@@ -1300,8 +1300,42 @@ public:
     return true;
   }
 
+  RuntimePersistenceResult applySnapshotReceipt(
+      const ProdigyPersistentStateWriter::Result& result,
+      ProdigyPersistentBrainSnapshot&& written, ProdigyPersistentBootState&& writtenBootState)
+  {
+    const auto outcome = result.snapshotCommitResult();
+    if (outcome == ProdigyBrainSnapshotCommitResult::snapshotFailed)
+    {
+      std::fprintf(stderr, "ProdigyBrain snapshot persistence failed: %s\n", result.failure.c_str());
+      return RuntimePersistenceResult::failed;
+    }
+    prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(written));
+    havePersistedBrainSnapshot = true;
+    if (outcome == ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted)
+    {
+      persistentBootState = std::move(writtenBootState);
+      return RuntimePersistenceResult::durable;
+    }
+
+    basics_log("ProdigyBrain candidate snapshot committed but boot-state follow-up failed: %s\n", result.failure.c_str());
+    // The writer has already fenced later writes. Withdraw before any
+    // continuation can act on this receipt. Withdrawal can retire this Brain.
+    const bool bounded = authorityCommitTimeoutMs != 0;
+    fenceUnconfirmedSnapshot();
+    return bounded ? RuntimePersistenceResult::indeterminate : RuntimePersistenceResult::failed;
+  }
+
+  static RuntimePersistenceCompletion requireConfirmedSnapshot(PersistenceCompletion completion)
+  {
+    if (!completion) return {};
+    return [completion = std::move(completion)](RuntimePersistenceResult result) {
+      completion(result == RuntimePersistenceResult::durable);
+    };
+  }
+
   UpdateSelfPersistenceAdmission submitPersistentBrainSnapshotCandidate(
-      ProdigyPersistentBrainSnapshot snapshot, PersistenceCompletion completion)
+      ProdigyPersistentBrainSnapshot snapshot, RuntimePersistenceCompletion completion)
   {
     prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
     ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
@@ -1322,23 +1356,14 @@ public:
     }
     // The writer detaches the records once and hands them back on its Ring
     // completion; no second whole-snapshot copy is made here.
-    auto callback = std::make_shared<PersistenceCompletion>(std::move(completion));
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     const bool admitted = persistentWriter->submitSnapshotReturningRecords(
         std::move(snapshot), std::move(bootState), retainedBytes,
-        [callback, lifetime](auto&& result, ProdigyPersistentBrainSnapshot&& written, ProdigyPersistentBootState&& writtenBootState) mutable {
+        [this, completion = std::move(completion), lifetime](auto&& result, ProdigyPersistentBrainSnapshot&& written,
+                                                            ProdigyPersistentBootState&& writtenBootState) mutable {
           if (lifetime.expired()) return;
-          if (result.snapshotDurable)
-          {
-            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(written));
-            havePersistedBrainSnapshot = true;
-          }
-          if (result.bootStateDurable) persistentBootState = std::move(writtenBootState);
-          if (result.snapshotDurable && !result.bootStateDurable)
-            basics_log("ProdigyBrain candidate snapshot committed but boot-state follow-up failed: %s\n", result.failure.c_str());
-          if (!result.snapshotDurable)
-            std::fprintf(stderr, "ProdigyBrain snapshot persistence failed: %s\n", result.failure.c_str());
-          if (*callback) (*callback)(result.snapshotDurable && result.bootStateDurable);
+          const auto outcome = applySnapshotReceipt(result, std::move(written), std::move(writtenBootState));
+          if (!lifetime.expired() && completion) completion(outcome);
         });
     return admitted ? UpdateSelfPersistenceAdmission::admitted
                     : UpdateSelfPersistenceAdmission::rejected;
@@ -1349,7 +1374,7 @@ public:
   {
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot();
     snapshot.masterAuthority.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
-    return submitPersistentBrainSnapshotCandidate(std::move(snapshot), std::move(completion));
+    return submitPersistentBrainSnapshotCandidate(std::move(snapshot), requireConfirmedSnapshot(std::move(completion)));
   }
 
   bool persistMasterAuthorityTransitionCandidate(
@@ -1358,7 +1383,7 @@ public:
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(nullptr, &candidate.brainConfig);
     snapshot.masterAuthority.runtimeState = candidate.runtimeState;
     snapshot.masterAuthority.servingRuntimeStates = candidate.servingRuntimeStates;
-    return submitPersistentBrainSnapshotCandidate(std::move(snapshot), std::move(completion)) ==
+    return submitPersistentBrainSnapshotCandidate(std::move(snapshot), requireConfirmedSnapshot(std::move(completion))) ==
            UpdateSelfPersistenceAdmission::admitted;
   }
 
@@ -1452,14 +1477,7 @@ public:
 
   void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
   {
-    if (!completion)
-    {
-      persistLocalRuntimeStateWithResultAsync({});
-      return;
-    }
-    persistLocalRuntimeStateWithResultAsync([completion = std::move(completion)](RuntimePersistenceResult result) {
-      completion(result == RuntimePersistenceResult::durable);
-    });
+    persistLocalRuntimeStateWithResultAsync(requireConfirmedSnapshot(std::move(completion)));
   }
 
   void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
@@ -1477,14 +1495,7 @@ public:
     auto result = UpdateSelfPersistenceAdmission::backpressured;
     if (persistentWriter->admission(1) != ProdigyArtifactIO::Admission::jobCapacity)
     {
-      PersistenceCompletion durableCompletion = {};
-      if (completion)
-      {
-        durableCompletion = [completion](bool durable) {
-          completion(durable ? RuntimePersistenceResult::durable : RuntimePersistenceResult::failed);
-        };
-      }
-      result = submitPersistentBrainSnapshotCandidate(buildPersistentBrainSnapshot(), std::move(durableCompletion));
+      result = submitPersistentBrainSnapshotCandidate(buildPersistentBrainSnapshot(), completion);
     }
     if (result == UpdateSelfPersistenceAdmission::admitted) return;
 
@@ -1558,7 +1569,10 @@ public:
           deferBundleExecPersistence(next, [this, state, finish, next] {
             persistBundleExecRuntimeSnapshot(state, finish, next);
           })) return;
-      state->failure.assign("final runtime snapshot persistence failed"_ctv);
+      if (result == RuntimePersistenceResult::indeterminate)
+        state->failure.assign("final runtime snapshot committed but boot state unconfirmed"_ctv);
+      else
+        state->failure.assign("final runtime snapshot persistence failed"_ctv);
       finish(false, state->failure);
     });
   }
@@ -1959,14 +1973,10 @@ public:
         [this, waiters, lifetime, topology](auto&& result, ProdigyPersistentBrainSnapshot&& written,
                                             ProdigyPersistentBootState&& writtenBootState) mutable {
           if (lifetime.expired()) return;
-          if (result.snapshotDurable)
-          {
-            prodigyReplaceCachedBrainSnapshot(persistedBrainSnapshot, std::move(written));
-            havePersistedBrainSnapshot = true;
-          }
-          if (result.bootStateDurable) persistentBootState = std::move(writtenBootState);
-          const bool durable = result.snapshotDurable && result.bootStateDurable;
-          if (durable && !lifetime.expired() && thisBrain) thisBrain->sendNeuronSwitchboardOverlayRoutes();
+          const auto outcome = applySnapshotReceipt(result, std::move(written), std::move(writtenBootState));
+          if (lifetime.expired()) return;
+          const bool durable = outcome == RuntimePersistenceResult::durable;
+          if (durable && thisBrain) thisBrain->sendNeuronSwitchboardOverlayRoutes();
           // A newer admitted topology can be queued before this Ring receipt.
           // Only the matching receipt may clear its shadow.
           if (haveAdmittedAuthoritativeTopology && topology == admittedAuthoritativeTopology)

@@ -702,6 +702,26 @@ static int runBoundedAuthorityEffects()
   neuron.uuid = 0xB011;
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
+  {
+    EffectProbeBrain brain;
+    using Receipt = EffectProbeBrain::RuntimePersistenceResult;
+    brain.masterAuthorityEpoch = 7;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.fenceUnconfirmedSnapshot();
+    suite.expect(!brain.authorityWriterFenced() && brain.masterAuthorityEpoch == 7,
+                 "legacy_snapshot_confirmation_policy_unchanged");
+    brain.authorityCommitTimeoutMs = 100;
+    brain.masterAuthorityPersistencePending = 1;
+    brain.fenceUnconfirmedSnapshot();
+    unsigned callbacks = 0;
+    brain.settleMasterAuthorityCommit(7, 1, false, Receipt::indeterminate,
+        [&](Receipt result) { if (result == Receipt::indeterminate && brain.authorityWriterFenced()) ++callbacks; });
+    brain.fenceUnconfirmedSnapshot();
+    suite.expect(callbacks == 1 && brain.masterAuthorityEpoch == 8 &&
+                     !brain.masterAuthorityRuntimeStateDurable && !brain.masterAuthorityPersistencePending &&
+                     brain.authorityWriterFenced(),
+                 "unconfirmed_snapshot_stays_fenced_after_drain");
+  }
   for (unsigned voters : {1u, 2u})
   {
     EffectProbeBrain brain;

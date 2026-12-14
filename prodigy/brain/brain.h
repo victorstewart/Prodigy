@@ -10545,7 +10545,7 @@ public:
                             AuthorityCommitCompletion completion, std::function<bool()> evidenceReady = {})
   {
     if (!completion) return;
-    if (!ownsAuthorityReplication() || authorityWriterFenced || epoch != masterAuthorityEpoch || !generation ||
+    if (!ownsAuthorityReplication() || authorityWriterFenced() || epoch != masterAuthorityEpoch || !generation ||
         generation > masterAuthorityRuntimeState.generation || !timeoutMs)
     {
       completion(AuthorityCommitOutcome::indeterminate, "control-plane change not committed: invalid authority wait. The outcome is indeterminate"_ctv);
@@ -10560,7 +10560,8 @@ public:
   void withdrawIndeterminateAuthority(uint64_t epoch)
   {
     if (masterAuthorityEpoch != epoch || !weAreMaster) return;
-    if (masterAuthorityPersistencePending) authorityWriterFenced = true;
+    if (masterAuthorityPersistencePending && !authorityWriterFenced())
+      authorityWriterFence = AuthorityWriterFence::draining;
     forfeitMasterStatus();
   }
 
@@ -10666,11 +10667,30 @@ public:
   // is independent: missing peers are not evidence of a stuck local writer.
   uint32_t authorityWriterStallLimitMs = 0;
   int64_t authorityWriterProgressMs = 0;
-  bool authorityWriterFenced = false;
+  enum class AuthorityWriterFence : uint8_t { clear, draining, unconfirmedSnapshot };
+  AuthorityWriterFence authorityWriterFence = AuthorityWriterFence::clear;
+
+  bool authorityWriterFenced() const { return authorityWriterFence != AuthorityWriterFence::clear; }
+
+  // The snapshot may already have changed the durable authority. The writer
+  // latches this condition, so draining outstanding callbacks cannot repair
+  // the missing boot receipt. Only a fresh, reconciled Brain can take over.
+  void fenceUnconfirmedSnapshot()
+  {
+    if (!authorityCommitTimeoutMs || authorityWriterFence == AuthorityWriterFence::unconfirmedSnapshot) return;
+    authorityWriterFence = AuthorityWriterFence::unconfirmedSnapshot;
+    masterAuthorityRuntimeStateDurable = false;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    if (ownsAuthorityReplication()) forfeitMasterStatus();
+    else advanceMasterAuthorityEpoch();
+    if (lifetime.expired()) return;
+    settleMasterAuthorityGenerationWaiters();
+    if (!lifetime.expired()) expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+  }
 
   bool stepDownForStalledAuthorityWriter(int64_t nowMs)
   {
-    if (!authorityWriterStallLimitMs || !ownsAuthorityReplication() || authorityWriterFenced ||
+    if (!authorityWriterStallLimitMs || !ownsAuthorityReplication() || authorityWriterFenced() ||
         masterAuthorityPersistencePending <= backpressuredMasterAuthorityCommits.size() ||
         nowMs - authorityWriterProgressMs < authorityWriterStallLimitMs) return false;
 #if PRODIGY_DEBUG
@@ -10680,7 +10700,7 @@ public:
                  (long long)(nowMs - authorityWriterProgressMs), (unsigned long long)masterAuthorityRuntimeState.generation);
     // The worker still owns the outstanding writes. Fence their callbacks
     // with the normal epoch change and bar re-election until they drain.
-    authorityWriterFenced = true;
+    authorityWriterFence = AuthorityWriterFence::draining;
     forfeitMasterStatus();
     settleMasterAuthorityGenerationWaiters();
     expireBackpressuredMasterAuthorityCommits(nowMs);
@@ -10723,7 +10743,8 @@ public:
                                    RuntimePersistenceResult result, RuntimePersistenceCompletion completion)
   {
     --masterAuthorityPersistencePending;
-    if (!masterAuthorityPersistencePending) authorityWriterFenced = false;
+    if (!masterAuthorityPersistencePending && authorityWriterFence == AuthorityWriterFence::draining)
+      authorityWriterFence = AuthorityWriterFence::clear;
     const bool currentAuthority = masterAuthorityEpoch == epoch;
     if (result == RuntimePersistenceResult::durable && currentAuthority)
       noteMasterAuthorityGenerationWritten(epoch, generation);
@@ -10752,7 +10773,10 @@ public:
       flushDeferredTlsResumptionPushes();
     }
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
+    // A partial receipt forces an epoch change. It still cannot be reported
+    // as a definite rejection to the caller that owns this write.
+    if (completion) completion(currentAuthority || result == RuntimePersistenceResult::indeterminate
+                                   ? result : RuntimePersistenceResult::failed);
     if (lifetime.expired()) return;
     settleMasterAuthorityGenerationWaiters();
     if (masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
@@ -29798,7 +29822,7 @@ public:
 
   bool localBrainEligibleForMasterElection(void) const
   {
-    if (authorityWriterFenced || !localInternalTransportCredentialCurrent()) return false;
+    if (authorityWriterFenced() || !localInternalTransportCredentialCurrent()) return false;
     for (const auto& operation : masterAuthorityRuntimeState.transportCredentialEnrollmentOperations)
       if (operation.lifecycle() && operation.valid() && operation.predecessor.nodeUUID == selfBrainUUID() &&
           operation.predecessor.role == ProdigyTransportCredentialNodeRole::brain &&
@@ -31425,7 +31449,10 @@ public:
     }
     for (auto& entry : abandoned)
     {
-      if (authorityWriterFenced)
+      if (authorityWriterFence == AuthorityWriterFence::unconfirmedSnapshot)
+        entry.second.completion(AuthorityCommitOutcome::indeterminate,
+            "authority snapshot saved without a confirmed boot record. The outcome is indeterminate"_ctv);
+      else if (authorityWriterFenced())
         entry.second.completion(AuthorityCommitOutcome::indeterminate,
             "control-plane change not committed: local authority writer stalled. The outcome is indeterminate"_ctv);
       else
@@ -31630,7 +31657,8 @@ public:
           {
             std::fprintf(stderr, "ProdigyBrain promotion failed generation=%llu %.*s\n",
                          (unsigned long long)promotion, int(failure.size()), failure.empty() ? "" : reinterpret_cast<const char *>(failure.data()));
-            if (masterAuthorityPersistencePending) authorityWriterFenced = true;
+            if (masterAuthorityPersistencePending && !authorityWriterFenced())
+              authorityWriterFence = AuthorityWriterFence::draining;
             forfeitMasterStatus();
             return;
           }
@@ -34563,7 +34591,7 @@ public:
 
   bool isActiveMaster(void) const
   {
-    return weAreMaster && !authorityWriterFenced && localInternalTransportCredentialCurrent();
+    return weAreMaster && !authorityWriterFenced() && localInternalTransportCredentialCurrent();
   }
 
   bool shouldReconnectNeuronControl(NeuronView *neuron) const
