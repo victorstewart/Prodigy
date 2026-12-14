@@ -66,8 +66,6 @@ ALLOWED = {
     "prodigy/mothership/mothership.nametag.qualification.h": 38,
     "prodigy/neuron.hub.h": 13,
     "prodigy/neuron/neuron.h": 13,
-    "prodigy/sdk/cpp/neuron_hub.h": 2,
-    "prodigy/sdk/rust/neuron_hub.rs": 3,
     "prodigy/types.h": 71,
     "services/prodigy.h": 29,
 }

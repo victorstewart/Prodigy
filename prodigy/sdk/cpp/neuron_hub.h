@@ -413,7 +413,7 @@ enum class ContainerTopic : std::uint16_t {
   statefulStoreSeedAuthority = 23,
   reserved24 = 24,
   reserved25 = 25,
-  nametagSourceBaseline = 26,
+  statefulStoreSourceBaseline = 26,
   statefulStoreSourceCut = 27,
   statefulStoreProofRecovery = 28,
   reserved29 = 29,
@@ -2705,7 +2705,7 @@ public:
       case ContainerTopic::statefulStoreSeedAuthority:
       case ContainerTopic::statefulStoreProofRecovery:
       case ContainerTopic::statefulStoreSourceCut:
-      case ContainerTopic::nametagSourceBaseline:
+      case ContainerTopic::statefulStoreSourceBaseline:
         {
           return Result::ok;
         }
