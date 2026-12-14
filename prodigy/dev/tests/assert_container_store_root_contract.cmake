@@ -122,6 +122,60 @@ foreach(_source IN LISTS _test_sources)
    endforeach()
 endforeach()
 
+# A container keeps /crashreport.txt, /bootstage.txt and /readytrace.log at
+# the root of its own filesystem.  Only code that has proved it is inside its
+# container root writes them by absolute name: the container child after
+# pivot_root, and workloads that pass prodigy/container.root.files.h.  A unit
+# test on the host must not reach the host's real root through them, nor
+# through a listener at /neuron.soc.
+set(_root_file_names "(crashreport\\.txt|bootstage\\.txt|readytrace\\.log|neuron\\.soc)")
+set(_root_file_write "((open|openat|creat|openWriteAtClose|openFileAt|setSocketPath)[ ]*\\([^\"]*|=[ ]*)\"/${_root_file_names}\"")
+set(_root_file_writers
+   "prodigy/neuron/containers.h=insideContainerRoot"
+   "prodigy/neuron.hub.h=prodigyProcessIsInsideItsContainerRoot() == 0"
+   "prodigy/dev/tests/public_tls_probe_container.cpp=prodigyProcessIsInsideItsContainerRoot() == 0")
+file(GLOB_RECURSE _root_file_sources LIST_DIRECTORIES false
+   "${PRODIGY_ROOT}/prodigy/*.h" "${PRODIGY_ROOT}/prodigy/*.hpp" "${PRODIGY_ROOT}/prodigy/*.c"
+   "${PRODIGY_ROOT}/prodigy/*.cc" "${PRODIGY_ROOT}/prodigy/*.cpp")
+foreach(_source IN LISTS _root_file_sources)
+   file(STRINGS "${_source}" _lines REGEX "${_root_file_write}")
+   if(_lines STREQUAL "")
+      continue()
+   endif()
+   file(RELATIVE_PATH _relative "${PRODIGY_ROOT}" "${_source}")
+   set(_guard "")
+   foreach(_writer IN LISTS _root_file_writers)
+      string(REPLACE "=" ";" _pair "${_writer}")
+      list(GET _pair 0 _writer_path)
+      if(_writer_path STREQUAL _relative)
+         string(LENGTH "${_writer_path}=" _prefix)
+         string(SUBSTRING "${_writer}" ${_prefix} -1 _guard)
+      endif()
+   endforeach()
+   if(_guard STREQUAL "")
+      foreach(_line IN LISTS _lines)
+         string(STRIP "${_line}" _line)
+         string(APPEND _failures "\n  ${_source} writes a container root file by absolute name outside a proven container root: ${_line}")
+      endforeach()
+   else()
+      file(READ "${_source}" _text)
+      string(FIND "${_text}" "${_guard}" _position)
+      if(_position EQUAL -1)
+         string(APPEND _failures "\n  ${_source} lost its container root guard: ${_guard}")
+      endif()
+   endif()
+endforeach()
+file(READ "${PRODIGY_ROOT}/prodigy/neuron/containers.h" _containers_text)
+string(FIND "${_containers_text}" "setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT" _position)
+if(_position EQUAL -1)
+   string(APPEND _failures "\n  prodigy/neuron/containers.h no longer records the container root identity")
+endif()
+file(READ "${PRODIGY_ROOT}/prodigy/dev/tests/test_pid_namespace_guard.c" _guard_text)
+string(FIND "${_guard_text}" "setenv(\"BASICS_DISABLE_GUARDIAN_TERMINATE_SIGNALS\"" _position)
+if(_position EQUAL -1)
+   string(APPEND _failures "\n  test_pid_namespace_guard.c no longer keeps Guardian off the host's /crashreport.txt")
+endif()
+
 if(NOT _failures STREQUAL "")
    message(FATAL_ERROR "container store root contract failed:${_failures}")
 endif()

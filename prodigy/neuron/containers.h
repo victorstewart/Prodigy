@@ -52,6 +52,7 @@
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
+#include <prodigy/container.root.files.h>
 #include <prodigy/declared.network.policy.h>
 #include <switchboard/common/public.destination.h>
 #include <prodigy/machine.hardware.h>
@@ -4709,6 +4710,16 @@ private:
         if (failureReport)
         {
           failureReport->assign("launch metadata cannot override PRODIGY_NEURON_LISTENER_FD"_ctv);
+        }
+        return false;
+      }
+
+      if (equalsIndex == strlen(PRODIGY_CONTAINER_ROOT_ENVIRONMENT) &&
+          memcmp(assignment.data(), PRODIGY_CONTAINER_ROOT_ENVIRONMENT, equalsIndex) == 0)
+      {
+        if (failureReport)
+        {
+          failureReport->assign("launch metadata cannot override PRODIGY_CONTAINER_ROOT"_ctv);
         }
         return false;
       }
@@ -15403,6 +15414,16 @@ public:
       {
         const int listenerEnvironmentErrno = errno;
         failStartup(ContainerStartupStep::environment, listenerEnvironmentErrno, "PRODIGY_NEURON_LISTENER_FD");
+      }
+
+      // The workload writes /crashreport.txt and /bootstage.txt only while its
+      // "/" is the root recorded here, after pivot_root.
+      char containerRootIdentity[64];
+      if (prodigyFormatContainerRootIdentity(containerRootIdentity, sizeof(containerRootIdentity)) == 0 ||
+          setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT, containerRootIdentity, 1) != 0)
+      {
+        const int rootEnvironmentErrno = (errno != 0) ? errno : EINVAL;
+        failStartup(ContainerStartupStep::environment, rootEnvironmentErrno, PRODIGY_CONTAINER_ROOT_ENVIRONMENT);
       }
 
       ContainerParameters parameters;

@@ -5,10 +5,15 @@
 // on the machine; inside a private PID namespace the same mistake reaches only
 // the test's own processes. CTest applies the same rule before any test runs
 // (tests/prodigy_test_pid_namespace_check.sh).
+//
+// Also keeps Basics' Guardian from writing /crashreport.txt on the host's root
+// (see prodigy/container.root.files.h).
 #if defined(__linux__)
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "../../container.root.files.h"
 
 __attribute__((constructor)) static void prodigyTestRefuseRootOutsidePidNamespace(void)
 {
@@ -31,5 +36,16 @@ __attribute__((constructor)) static void prodigyTestRefuseRootOutsidePidNamespac
                    "Run: prodigy/dev/tests/prodigy_test_pid_namespace.sh <ctest or test binary>\n",
            length > 0 ? link : "unreadable");
    _exit(2);
+}
+
+// Basics' Guardian creates /crashreport.txt when a Ring boots. A test
+// executable outside a Prodigy container root would create and truncate the
+// host's file, so Guardian's crash handlers stay off there and a fatal signal
+// keeps its default action. (Container workloads do not carry this guard;
+// inside its own container root a process keeps its crash report.)
+__attribute__((constructor)) static void prodigyTestRefuseHostRootCrashReport(void)
+{
+   if (prodigyProcessIsInsideItsContainerRoot()) return;
+   (void)setenv("BASICS_DISABLE_GUARDIAN_TERMINATE_SIGNALS", "1", 1);
 }
 #endif

@@ -7,6 +7,7 @@
 #include <macros/bytes.h>
 #include <prodigy/types.h>
 #include <prodigy/wire.h>
+#include <prodigy/container.root.files.h>
 #include <prodigy/ingress.validation.h>
 #include <prodigy/statistics.h>
 #include <limits>
@@ -184,7 +185,7 @@ private:
   static void writeNeuronStage(const char *stage)
   {
 #if PRODIGY_DEBUG
-    if (stage == nullptr)
+    if (stage == nullptr || prodigyProcessIsInsideItsContainerRoot() == 0)
     {
       return;
     }
