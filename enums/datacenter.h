@@ -116,7 +116,7 @@ enum class MothershipTopic : uint16_t {
   reserved63,
   // Single-site source population. A legacy Brain must reject this framed
   // request.
-  nametagSourceBaseline,
+  statefulStoreSourceBaseline,
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   // 67 carried the retired cross-cluster gateway path fault. The slot stays
@@ -311,7 +311,7 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "applyNametagAllMastersSeedAuthority";
     case MothershipTopic::reserved63:
       return "reserved63";
-    case MothershipTopic::nametagSourceBaseline:
+    case MothershipTopic::statefulStoreSourceBaseline:
       return "nametagSourceBaseline";
     case MothershipTopic::statefulStoreSourceCut:
       return "statefulStoreSourceCut";

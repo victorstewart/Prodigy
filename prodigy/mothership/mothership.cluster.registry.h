@@ -991,8 +991,8 @@ private:
   // "nametag_qualification_executions" belonged to the retired three-site
   // qualification. They are no longer declared, read or written. An existing
   // registry keeps them as inert orphan families.
-  constexpr static auto nametagSourceBaselineRecordsColumnFamily = "nametag_source_baseline_records"_ctv;
-  constexpr static auto nametagSourceBaselineIntentsColumnFamily = "nametag_source_baseline_intents"_ctv;
+  constexpr static auto statefulStoreSourceBaselineRecordsColumnFamily = "nametag_source_baseline_records"_ctv;
+  constexpr static auto statefulStoreSourceBaselineIntentsColumnFamily = "nametag_source_baseline_intents"_ctv;
   constexpr static auto clusterRecordV2Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=2\n\n"_ctv;
   constexpr static auto clusterRecordV3Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=3\n\n"_ctv;
   constexpr static auto clusterRecordV4Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=4\n\n"_ctv;
@@ -1078,7 +1078,7 @@ private:
     return true;
   }
 
-  static bool nametagSourceBaselineKey(uint128_t operationUUID, String& key)
+  static bool statefulStoreSourceBaselineKey(uint128_t operationUUID, String& key)
   { if (operationUUID == 0) return false; key.assignItoh(operationUUID); return true; }
 
   static bool requireRootBootstrapSSHUser(const MothershipProdigyCluster& cluster, String *failure = nullptr)
@@ -3643,8 +3643,8 @@ public:
         localVMFaultsColumnFamily,
         localAuthorityRecoveryCohortsColumnFamily,
         localMembershipCleanupColumnFamily,
-        nametagSourceBaselineRecordsColumnFamily,
-        nametagSourceBaselineIntentsColumnFamily};
+        statefulStoreSourceBaselineRecordsColumnFamily,
+        statefulStoreSourceBaselineIntentsColumnFamily};
     std::vector<std::string> names;
     for (const String& family : families) names.push_back(MothershipInlineTidesDBStore::text(family));
     return names;
@@ -5453,33 +5453,33 @@ public:
     return true;
   }
 
-  bool loadNametagSourceBaseline(uint128_t operationUUID, MothershipNametagSourceBaselineRecord& recorded,
+  bool loadStatefulStoreSourceBaseline(uint128_t operationUUID, MothershipStatefulStoreSourceBaselineRecord& recorded,
                                  bool& found, String *failure = nullptr)
   {
     recorded = {}; found = false; String key = {}, encoded = {}, readFailure = {};
-    if (!nametagSourceBaselineKey(operationUUID, key)) { if (failure) failure->assign("source baseline operation identity is invalid"_ctv); return false; }
-    if (!db.read(nametagSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
+    if (!statefulStoreSourceBaselineKey(operationUUID, key)) { if (failure) failure->assign("source baseline operation identity is invalid"_ctv); return false; }
+    if (!db.read(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
       if (readFailure.equal("record not found"_ctv)) { if (failure) failure->clear(); return true; }
       if (failure) *failure = readFailure; return false;
     }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipNametagSourceBaselineRecordValid(recorded) ||
+    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineRecordValid(recorded) ||
         recorded.command.operationUUID != operationUUID) {
       recorded = {}; if (failure) failure->assign("source baseline record is corrupt or unsupported"_ctv); return false;
     }
     found = true; if (failure) failure->clear(); return true;
   }
 
-  bool persistNametagSourceBaselineIntent(const MothershipNametagSourceBaselineIntent& proposed,
-      MothershipNametagSourceBaselineIntent& recorded,
+  bool persistStatefulStoreSourceBaselineIntent(const MothershipStatefulStoreSourceBaselineIntent& proposed,
+      MothershipStatefulStoreSourceBaselineIntent& recorded,
       bool& resumed, String *failure = nullptr)
   {
     recorded = {}; resumed = false;
-    if (!mothershipNametagSourceBaselineIntentValid(proposed)) { if (failure) failure->assign("source baseline intent is invalid"_ctv); return false; }
+    if (!mothershipStatefulStoreSourceBaselineIntentValid(proposed)) { if (failure) failure->assign("source baseline intent is invalid"_ctv); return false; }
     G6OperationLock lock; if (!lockG6Operations(lock, failure)) return false;
     String key = {}, encoded = {}, readFailure = {};
-    if (!nametagSourceBaselineKey(proposed.command.operationUUID, key)) return false;
-    if (db.read(nametagSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipNametagSourceBaselineIntentValid(recorded)) {
+    if (!statefulStoreSourceBaselineKey(proposed.command.operationUUID, key)) return false;
+    if (db.read(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
+      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineIntentValid(recorded)) {
         recorded = {}; if (failure) failure->assign("source baseline intent is corrupt"_ctv); return false;
       }
       String oldBytes = {}, newBytes = {}; auto oldCopy = recorded; auto newCopy = proposed;
@@ -5493,36 +5493,36 @@ public:
       return false;
     }
     recorded = proposed; auto copy = recorded;
-    return BitseryEngine::serialize(encoded, copy) && db.write(nametagSourceBaselineIntentsColumnFamily, key, encoded, failure);
+    return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, failure);
   }
 
-  bool loadNametagSourceBaselineIntent(uint128_t operationUUID, MothershipNametagSourceBaselineIntent& recorded,
+  bool loadStatefulStoreSourceBaselineIntent(uint128_t operationUUID, MothershipStatefulStoreSourceBaselineIntent& recorded,
       bool& found, String *failure = nullptr)
   {
     recorded = {}; found = false; String key = {}, encoded = {}, readFailure = {};
-    if (!nametagSourceBaselineKey(operationUUID, key)) return false;
-    if (!db.read(nametagSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
+    if (!statefulStoreSourceBaselineKey(operationUUID, key)) return false;
+    if (!db.read(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, &readFailure)) {
       if (readFailure.equal("record not found"_ctv)) { if (failure) failure->clear(); return true; }
       if (failure) *failure = readFailure; return false;
     }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipNametagSourceBaselineIntentValid(recorded) ||
+    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineIntentValid(recorded) ||
         recorded.command.operationUUID != operationUUID) { recorded = {}; if (failure) failure->assign("source baseline intent is corrupt"_ctv); return false; }
     found = true; if (failure) failure->clear(); return true;
   }
 
-  bool recordNametagSourceBaseline(const MothershipNametagSourceBaselineRecord& requested,
-                                   MothershipNametagSourceBaselineRecord& recorded, bool& resumed,
+  bool recordStatefulStoreSourceBaseline(const MothershipStatefulStoreSourceBaselineRecord& requested,
+                                   MothershipStatefulStoreSourceBaselineRecord& recorded, bool& resumed,
                                    String *failure = nullptr)
   {
     recorded = {}; resumed = false;
-    if (!mothershipNametagSourceBaselineRecordValid(requested)) {
+    if (!mothershipStatefulStoreSourceBaselineRecordValid(requested)) {
       if (failure) failure->assign("source baseline record does not bind an exact completed EWR command"_ctv); return false;
     }
     G6OperationLock lock; if (!lockG6Operations(lock, failure)) return false;
     String key = {}, encoded = {}, readFailure = {};
-    if (!nametagSourceBaselineKey(requested.command.operationUUID, key)) return false;
-    if (db.read(nametagSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
-      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipNametagSourceBaselineRecordValid(recorded)) {
+    if (!statefulStoreSourceBaselineKey(requested.command.operationUUID, key)) return false;
+    if (db.read(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, &readFailure)) {
+      if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipStatefulStoreSourceBaselineRecordValid(recorded)) {
         recorded = {}; if (failure) failure->assign("source baseline durable record is corrupt"_ctv); return false;
       }
       String oldBytes = {}, newBytes = {}; auto oldCopy = recorded; auto newCopy = requested;
@@ -5531,14 +5531,14 @@ public:
       return resumed;
     }
     if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    MothershipNametagSourceBaselineIntent intent; bool found = false;
-    if (!loadNametagSourceBaselineIntent(requested.command.operationUUID, intent, found, failure) || !found ||
+    MothershipStatefulStoreSourceBaselineIntent intent; bool found = false;
+    if (!loadStatefulStoreSourceBaselineIntent(requested.command.operationUUID, intent, found, failure) || !found ||
         !prodigyNametagSourceBaselineCommandSameOperation(requested.command, intent.command)) {
       if (failure && failure->empty()) failure->assign("source baseline receipt requires its exact admitted intent"_ctv);
       return false;
     }
     recorded = requested; auto copy = recorded;
-    return BitseryEngine::serialize(encoded, copy) && db.write(nametagSourceBaselineRecordsColumnFamily, key, encoded, failure);
+    return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, failure);
   }
 
   bool admitLocalVMMachineFault(const MothershipLocalVMMachineFaultRequest& requested,

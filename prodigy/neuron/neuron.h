@@ -7497,7 +7497,7 @@ public:
           String encoded = {}; Message::extractToStringView(args, encoded);
           ProdigyNametagSourceBaselineEnvelope envelope = {}; NeuronBrainControlStream *stream = brain;
           if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, envelope) ||
-              !prodigyNametagSourceBaselineEnvelopeValid(envelope) ||
+              !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
               envelope.direction != ProdigyNametagSourceBaselineDirection::receipt ||
               envelope.receipt.localContainerUUID != container->plan.uuid ||
               envelope.receipt.probeDeploymentID != container->plan.config.deploymentID() ||
@@ -9818,7 +9818,7 @@ public:
           ProdigyNametagSourceBaselineEnvelope envelope = {}; auto live = containers.find(containerUUID);
           if (args != terminal || live == containers.end() || live->second == nullptr || live->second->pendingDestroy ||
               !live->second->plan.runtimeReady || !BitseryEngine::deserializeSafe(encoded, envelope) ||
-              !prodigyNametagSourceBaselineEnvelopeValid(envelope) ||
+              !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
               (envelope.direction != ProdigyNametagSourceBaselineDirection::execute && envelope.direction != ProdigyNametagSourceBaselineDirection::query) ||
               envelope.command.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
               envelope.command.probeDeploymentID != live->second->plan.config.deploymentID() ||

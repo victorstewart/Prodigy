@@ -33029,11 +33029,11 @@ public:
 
 private:
 
-  [[noreturn]] void runNametagSourceBaseline(int argc, char *argv[])
+  [[noreturn]] void runStatefulStoreSourceBaseline(int argc, char *argv[])
   {
-    String failure = {}, bytes = {}; ProdigyNametagSourceBaselineCommand command = {};
-    MothershipNametagSourceBaselineIntent baselineIntent = {}, recordedIntent = {};
-    MothershipNametagSourceBaselineRecord completed = {}; bool found = false, resumed = false;
+    String failure = {}, bytes = {}; ProdigyStatefulStoreSourceBaselineCommand command = {};
+    MothershipStatefulStoreSourceBaselineIntent baselineIntent = {}, recordedIntent = {};
+    MothershipStatefulStoreSourceBaselineRecord completed = {}; bool found = false, resumed = false;
     uint32_t deadlineSeconds = 0; String suppliedName = {}; uint128_t suppliedUUID = 0;
     bool valid = argc == 1;
     const int fd = valid ? ::open(argv[0], O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
@@ -33072,7 +33072,7 @@ private:
       if (valid) valid = prodigyComputeSHA256Hex(bytes, command.fixtureManifestSHA256, &failure);
     }
     if (valid) command.ewrClusterUUID = suppliedUUID;
-    const auto sameInput = [](const ProdigyNametagSourceBaselineCommand& left, const ProdigyNametagSourceBaselineCommand& right) {
+    const auto sameInput = [](const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right) {
       return left.protocolVersion == right.protocolVersion &&
           left.operationUUID == right.operationUUID && left.ewrClusterUUID == right.ewrClusterUUID &&
           left.probeDeploymentID == right.probeDeploymentID && left.hotDeploymentID == right.hotDeploymentID &&
@@ -33080,13 +33080,13 @@ private:
           left.pulseDeploymentID == right.pulseDeploymentID && left.truthDeploymentID == right.truthDeploymentID &&
           left.fixtureManifestSHA256 == right.fixtureManifestSHA256;
     };
-    const ProdigyNametagSourceBaselineCommand suppliedCommand = command;
-    if (valid) { auto registry = openClusterRegistry(); valid = registry.loadNametagSourceBaseline(command.operationUUID, completed, found, &failure); }
-    if (valid && found) { bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadNametagSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure) && intentFound && recordedIntent.deadlineSeconds == deadlineSeconds && sameInput(command, completed.command); command = completed.command; resumed = true; if (!valid) failure.assign("source baseline completed receipt conflicts with immutable caller input"_ctv); }
+    const ProdigyStatefulStoreSourceBaselineCommand suppliedCommand = command;
+    if (valid) { auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaseline(command.operationUUID, completed, found, &failure); }
+    if (valid && found) { bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure) && intentFound && recordedIntent.deadlineSeconds == deadlineSeconds && sameInput(command, completed.command); command = completed.command; resumed = true; if (!valid) failure.assign("source baseline completed receipt conflicts with immutable caller input"_ctv); }
     if (valid && !found) {
-      bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadNametagSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure);
+      bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure);
       if (valid && intentFound) { resumed = true; command = recordedIntent.command; valid = recordedIntent.ewrClusterName.equal(suppliedName) && recordedIntent.deadlineSeconds == deadlineSeconds && sameInput(suppliedCommand, command); if (!valid) failure.assign("source baseline retry conflicts with its immutable EWR tuple"_ctv); }
-      if (valid && !intentFound) { command.action = ProdigyNametagSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistNametagSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
+      if (valid && !intentFound) { command.action = ProdigyNametagSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
     }
     MothershipProdigyCluster ewr = {};
     if (valid) {
@@ -33117,7 +33117,7 @@ private:
     if (valid && !found && command.protocolVersion == command.singleShardVersion) {
       MothershipNametagSourceBaselineExchange accepted = {};
       valid = configureControlTarget(ewr.name.c_str(), &failure) &&
-          requestTopicRoundTrip(MothershipTopic::nametagSourceBaseline, request, accepted, failure) &&
+          requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, accepted, failure) &&
           mothershipNametagSourceBaselineExchangeResponseValid(request, accepted);
     }
     // Reissue/query is idempotent: the application cache is keyed by the
@@ -33126,12 +33126,12 @@ private:
     if (valid && !found) {
       request.command.action = ProdigyNametagSourceBaselineAction::query;
       for (;;) { String queryFailure = {}; response = {};
-        if (configureControlTarget(ewr.name.c_str(), &queryFailure) && requestTopicRoundTrip(MothershipTopic::nametagSourceBaseline, request, response, queryFailure) && mothershipNametagSourceBaselineExchangeResponseValid(request, response)) break;
+        if (configureControlTarget(ewr.name.c_str(), &queryFailure) && requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, response, queryFailure) && mothershipNametagSourceBaselineExchangeResponseValid(request, response)) break;
         if (Time::now<TimeResolution::ms>() >= command.deadlineAtMilliseconds) { valid = false; failure.assign("source baseline lacks an exact authenticated App11 readback before deadline"_ctv); break; }
         ::usleep(100000);
       }
     }
-    if (valid && !found) { MothershipNametagSourceBaselineRecord record = {}; record.command = command; record.receipt = response.receipt; auto registry = openClusterRegistry(); valid = registry.recordNametagSourceBaseline(record, completed, resumed, &failure); }
+    if (valid && !found) { MothershipStatefulStoreSourceBaselineRecord record = {}; record.command = command; record.receipt = response.receipt; auto registry = openClusterRegistry(); valid = registry.recordStatefulStoreSourceBaseline(record, completed, resumed, &failure); }
     if (!valid && failure.empty()) failure.assign("source baseline request is invalid or incomplete"_ctv);
     basics_log("{\"success\":%s,\"operation\":\"%s\",\"resumed\":%s,\"failure\":\"%s\"}\n", valid ? "true" : "false", argc ? argv[0] : "", resumed ? "true" : "false", failure.c_str());
     exit(valid ? EXIT_SUCCESS : EXIT_FAILURE);
@@ -33209,7 +33209,7 @@ public:
         {"listMachinePurchases",            &Mothership::runListMachinePurchases           },
         {"migrateTidesDB9To10",             &Mothership::runMigrateTidesDB9To10             },
         {"mintClientTlsIdentity",           &Mothership::runMintClientTlsIdentity          },
-        {"nametagSourceBaseline",            &Mothership::runNametagSourceBaseline            },
+        {"nametagSourceBaseline",            &Mothership::runStatefulStoreSourceBaseline            },
         {"observeStatefulStoreSourceCut",    &Mothership::runObserveStatefulStoreSourceCut   },
         {"offlineDNSCleanupInventory",      &Mothership::runOfflineDNSCleanupInventory     },
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },

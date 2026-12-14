@@ -45,7 +45,7 @@ public:
   virtual void numericSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t pairingToken, uint16_t port, bool activate) {}
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
-  virtual bool nametagSourceBaseline(const ProdigyNametagSourceBaselineEnvelope&) { return false; }
+  virtual bool statefulStoreSourceBaseline(const ProdigyNametagSourceBaselineEnvelope&) { return false; }
   // Another member of this application is permanently retired. Return true
   // once it is durably applied and the hub acknowledges it; otherwise call
   // NeuronHub::acknowledgeStatefulMemberRetirement later.
@@ -718,9 +718,9 @@ public:
     (void)queueStatisticsFrame(metricPairs);
   }
 
-  bool publishNametagSourceBaselineReceipt(const ProdigyNametagSourceBaselineEnvelope& envelope)
+  bool publishStatefulStoreSourceBaselineReceipt(const ProdigyNametagSourceBaselineEnvelope& envelope)
   {
-    if (!prodigyNametagSourceBaselineEnvelopeValid(envelope) ||
+    if (!prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
         envelope.direction != ProdigyNametagSourceBaselineDirection::receipt ||
         envelope.receipt.localContainerUUID != parameters.uuid ||
         envelope.receipt.probeDeploymentID != parameters.deploymentID) return false;
@@ -938,11 +938,11 @@ public:
           String encoded = {}; Message::extractToStringView(args, encoded);
           ProdigyNametagSourceBaselineEnvelope envelope = {};
           if (args == terminal && BitseryEngine::deserializeSafe(encoded, envelope) &&
-              prodigyNametagSourceBaselineEnvelopeValid(envelope) &&
+              prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) &&
               (envelope.direction == ProdigyNametagSourceBaselineDirection::execute ||
                envelope.direction == ProdigyNametagSourceBaselineDirection::query) &&
               envelope.command.probeDeploymentID == parameters.deploymentID)
-            (void)target->nametagSourceBaseline(envelope);
+            (void)target->statefulStoreSourceBaseline(envelope);
           break;
         }
       case ContainerTopic::statefulMemberRetired:

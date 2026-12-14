@@ -1633,14 +1633,14 @@ public:
   };
   Vector<StatefulStoreSeedAuthorityCache> statefulStoreSeedAuthorityCaches = {};
 
-  class NametagSourceBaselineReceiptCache {
+  class StatefulStoreSourceBaselineReceiptCache {
   public:
-    ProdigyNametagSourceBaselineCommand command = {};
-    ProdigyNametagSourceBaselineReceipt receipt = {};
+    ProdigyStatefulStoreSourceBaselineCommand command = {};
+    ProdigyStatefulStoreSourceBaselineReceipt receipt = {};
     uint128_t neuronMachineUUID = 0;
     uint64_t neuronIOGeneration = 0, authorityEpoch = 0;
   };
-  Vector<NametagSourceBaselineReceiptCache> nametagSourceBaselineReceiptCaches = {};
+  Vector<StatefulStoreSourceBaselineReceiptCache> statefulStoreSourceBaselineReceiptCaches = {};
 
   // A provisioned AEGIS node never falls back to TLS or plaintext because its
   // current authority/ledger is unavailable, stale, or has revoked a peer.
@@ -41111,12 +41111,12 @@ public:
     else *found = std::move(next);
   }
 
-  void receiveNametagSourceBaselineReceipt(NeuronView *neuron, const ProdigyNametagSourceBaselineEnvelope& envelope)
+  void receiveStatefulStoreSourceBaselineReceipt(NeuronView *neuron, const ProdigyNametagSourceBaselineEnvelope& envelope)
   {
     const auto& command = envelope.command;
     const auto& receipt = envelope.receipt;
     if (!weAreMaster || masterAuthorityEpoch == 0 || !neuron || !neuron->machine ||
-        !prodigyNametagSourceBaselineEnvelopeValid(envelope) ||
+        !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
         envelope.direction != ProdigyNametagSourceBaselineDirection::receipt ||
         receipt.ewrClusterUUID != brainConfig.clusterUUID) return;
     const auto container = containers.find(receipt.localContainerUUID);
@@ -41125,15 +41125,15 @@ public:
         container->second->machine != neuron->machine || container->second->deploymentID != receipt.probeDeploymentID ||
         container->second->applicationID != 11 || deployment == deployments.end() || !deployment->second ||
         deployment->second->plan.config.applicationID != 11) return;
-    auto found = std::find_if(nametagSourceBaselineReceiptCaches.begin(), nametagSourceBaselineReceiptCaches.end(),
+    auto found = std::find_if(statefulStoreSourceBaselineReceiptCaches.begin(), statefulStoreSourceBaselineReceiptCaches.end(),
         [&](const auto& value) { return value.receipt.operationUUID == receipt.operationUUID; });
-    if (found != nametagSourceBaselineReceiptCaches.end() &&
+    if (found != statefulStoreSourceBaselineReceiptCaches.end() &&
         !prodigyNametagSourceBaselineCommandSameOperation(found->command, command)) return;
-    if (found != nametagSourceBaselineReceiptCaches.end() && receipt.observedAtMilliseconds < found->receipt.observedAtMilliseconds) return;
-    NametagSourceBaselineReceiptCache next = {};
+    if (found != statefulStoreSourceBaselineReceiptCaches.end() && receipt.observedAtMilliseconds < found->receipt.observedAtMilliseconds) return;
+    StatefulStoreSourceBaselineReceiptCache next = {};
     next.command = command; next.receipt = receipt; next.neuronMachineUUID = neuron->machine->uuid;
     next.neuronIOGeneration = neuron->ioGeneration; next.authorityEpoch = masterAuthorityEpoch;
-    if (found == nametagSourceBaselineReceiptCaches.end()) nametagSourceBaselineReceiptCaches.push_back(std::move(next));
+    if (found == statefulStoreSourceBaselineReceiptCaches.end()) statefulStoreSourceBaselineReceiptCaches.push_back(std::move(next));
     else *found = std::move(next);
   }
 
@@ -41141,7 +41141,7 @@ public:
                                                MothershipNametagSourceBaselineExchange& response)
   {
     response = {};
-    if (!weAreMaster || masterAuthorityEpoch == 0 || !mothershipNametagSourceBaselineExchangeRequestValid(request) ||
+    if (!weAreMaster || masterAuthorityEpoch == 0 || !mothershipStatefulStoreSourceBaselineExchangeRequestValid(request) ||
         request.command.ewrClusterUUID != brainConfig.clusterUUID) return false;
     if (request.command.action == ProdigyNametagSourceBaselineAction::execute &&
         request.command.protocolVersion != request.command.singleShardVersion) return false;
@@ -41162,21 +41162,21 @@ public:
       envelope.direction = request.command.action == ProdigyNametagSourceBaselineAction::execute ?
           ProdigyNametagSourceBaselineDirection::execute : ProdigyNametagSourceBaselineDirection::query;
       envelope.command = request.command;
-      String encoded = {}; if (!prodigyNametagSourceBaselineEnvelopeValid(envelope) || !BitseryEngine::serialize(encoded, envelope)) return false;
+      String encoded = {}; if (!prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) || !BitseryEngine::serialize(encoded, envelope)) return false;
       Message::construct(target->machine->neuron.wBuffer, NeuronTopic::nametagSourceBaseline, target->uuid, encoded);
       Ring::queueSend(&target->machine->neuron); response.success = true; return true;
     };
     if (request.command.action == ProdigyNametagSourceBaselineAction::execute) return forward();
-    const auto found = std::find_if(nametagSourceBaselineReceiptCaches.begin(), nametagSourceBaselineReceiptCaches.end(),
+    const auto found = std::find_if(statefulStoreSourceBaselineReceiptCaches.begin(), statefulStoreSourceBaselineReceiptCaches.end(),
         [&](const auto& cached) { const auto& receipt = cached.receipt; return cached.authorityEpoch == masterAuthorityEpoch &&
           cached.neuronMachineUUID == target->machine->uuid && cached.neuronIOGeneration == target->machine->neuron.ioGeneration &&
           receipt.localContainerUUID == target->uuid &&
-          prodigyNametagSourceBaselineReceiptValid(receipt) &&
+          prodigyStatefulStoreSourceBaselineReceiptValid(receipt) &&
           prodigyNametagSourceBaselineCommandSameOperation(cached.command, request.command); });
     // A control reconnect can discard this Brain's ephemeral receipt while the
     // current App11 still retains the immutable result. Ask it for readback;
     // do not re-execute the baseline or report completion until its reply.
-    if (found == nametagSourceBaselineReceiptCaches.end()) return forward();
+    if (found == statefulStoreSourceBaselineReceiptCaches.end()) return forward();
     response.success = response.completed = true; response.receipt = found->receipt; return true;
   }
 
@@ -53604,7 +53604,7 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::pullDeploymentIdentity, serialized);
           break;
         }
-      case MothershipTopic::nametagSourceBaseline:
+      case MothershipTopic::statefulStoreSourceBaseline:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
           MothershipNametagSourceBaselineExchange request = {}, response = {};
@@ -53612,7 +53612,7 @@ public:
               !mothershipNametagSourceBaselineResponse(request, response))
             response.failure.assign("source baseline request has no current authenticated EWR App11 receipt"_ctv);
           String reply = {}; BitseryEngine::serialize(reply, response);
-          Message::construct(mothership->wBuffer, MothershipTopic::nametagSourceBaseline, reply);
+          Message::construct(mothership->wBuffer, MothershipTopic::statefulStoreSourceBaseline, reply);
           break;
         }
       case MothershipTopic::pullTaskReport:
@@ -57470,9 +57470,9 @@ public:
           String encoded = {}; Message::extractToStringView(args, encoded);
           ProdigyNametagSourceBaselineEnvelope envelope = {};
           if (args == message->terminal() && BitseryEngine::deserializeSafe(encoded, envelope) &&
-              prodigyNametagSourceBaselineEnvelopeValid(envelope) &&
+              prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) &&
               envelope.direction == ProdigyNametagSourceBaselineDirection::receipt)
-            receiveNametagSourceBaselineReceipt(neuron, envelope);
+            receiveStatefulStoreSourceBaselineReceipt(neuron, envelope);
           break;
         }
       case NeuronTopic::registration:

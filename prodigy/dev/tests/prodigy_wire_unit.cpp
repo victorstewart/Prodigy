@@ -2715,7 +2715,7 @@ int main(int argc, char **argv)
     // The retired three-site qualification left; its positional Mothership,
     // Neuron and container topics stay reserved and every payload is rejected.
     static_assert(uint16_t(MothershipTopic::reserved63) == 63);
-    static_assert(uint16_t(MothershipTopic::nametagSourceBaseline) == 64);
+    static_assert(uint16_t(MothershipTopic::statefulStoreSourceBaseline) == 64);
     static_assert(uint16_t(NeuronTopic::reserved63) == 63);
     static_assert(uint16_t(NeuronTopic::reserved64) == 64);
     static_assert(uint16_t(NeuronTopic::nametagSourceBaseline) == 66);
