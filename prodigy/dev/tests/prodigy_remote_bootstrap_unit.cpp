@@ -735,6 +735,104 @@ static bool sshdFixtureDiesWithOwner(String& failure)
   return false;
 }
 
+// B2: stopping Prodigy on a machine whose bootstrap failed must not hold the
+// Brain's Ring. The legacy blocking session (kept for callers without a Ring)
+// is measured first; ProdigyRemoteBootstrapStopper then runs the same stop on
+// a Ring whose 5 ms tick stands in for the Brain's other work.
+static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedSSHD& sshd)
+{
+  using Clock = std::chrono::steady_clock;
+  auto msSince = [](Clock::time_point began) -> double {
+    return std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+  };
+
+  {
+    LIBSSH2_SESSION *session = nullptr;
+    int fd = -1;
+    String failure = {};
+    const auto began = Clock::now();
+    const bool ok = prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, "root"_ctv,
+                                                     prodigyTestClientSSHPrivateKeyPath(), session, fd, &failure) &&
+                    prodigyRunBlockingSSHCommand(session, fd, "sleep 1"_ctv, &failure);
+    std::fprintf(stderr, "REMOTE_STOP legacy blocking ok=%d callMs=%.1f (the calling Ring is held for the whole stop)\n", int(ok), msSince(began));
+    if (session) libssh2_session_free(session);
+    if (fd >= 0) ::close(fd);
+  }
+
+  RingDispatcher dispatcher;
+  RingDispatcher::dispatcher = &dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  if (Ring::getRingFD() <= 0) Ring::createRing(128, 128, 8192, 2048, -1, -1, 0);
+
+  ProdigyRemoteBootstrapPlan plan = {};
+  plan.ssh.address.assign("127.0.0.1"_ctv);
+  plan.ssh.port = sshd.port;
+  plan.ssh.user.assign("root"_ctv);
+  plan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+  plan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+  plan.stopCommand.assign("sleep 1"_ctv);
+  plan.connectRetryBudgetMs = 5'000;
+
+  bool settled = false;
+  bool stopped = false;
+  String stopFailure = {};
+  const auto began = Clock::now();
+  ProdigyRemoteBootstrapStopper::start(plan, [&](bool ok, const String& failure) {
+    settled = true;
+    stopped = ok;
+    stopFailure.assign(failure);
+  });
+  const double callMs = msSince(began);
+
+  class Tick final : public TimeoutDispatcher {
+  public:
+    TimeoutPacket packet = {};
+    Clock::time_point began = {};
+    Clock::time_point last = {};
+    double worstGapMs = 0;
+    bool *settled = nullptr;
+    bool guardHit = false;
+    void arm(void)
+    {
+      packet.clear();
+      packet.dispatcher = this;
+      packet.setTimeoutMs(5);
+      Ring::queueTimeout(&packet);
+    }
+    void dispatchTimeout(TimeoutPacket *) override
+    {
+      const auto now = Clock::now();
+      worstGapMs = std::max(worstGapMs, std::chrono::duration<double, std::milli>(now - last).count());
+      last = now;
+      if (*settled && ProdigyRemoteBootstrapStopper::live() == 0) { Ring::exit = true; return; }
+      if (now - began > std::chrono::seconds(30)) { guardHit = true; Ring::exit = true; return; }
+      arm();
+    }
+  } tick;
+  tick.began = began;
+  tick.last = Clock::now();
+  tick.settled = &settled;
+  tick.arm();
+  Ring::start();
+  Ring::exit = false;
+  const double totalMs = msSince(began);
+  std::fprintf(stderr, "REMOTE_STOP ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f failure=%s\n",
+               int(stopped), callMs, tick.worstGapMs, totalMs, stopFailure.c_str());
+  suite.expect(settled && stopped && !tick.guardHit && totalMs >= 900 && ProdigyRemoteBootstrapStopper::live() == 0,
+               "remote_bootstrap_stop_completes_on_the_ring");
+  suite.expect(callMs < 5 && tick.worstGapMs < 50, "remote_bootstrap_stop_keeps_the_ring_serving");
+
+  Ring::shutdownForExec();
+  Ring::interfacer = nullptr;
+  Ring::lifecycler = nullptr;
+  RingDispatcher::dispatcher = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -921,6 +1019,7 @@ int main(void)
 
   ScopedSSHD sshd = {};
   suite.expect(sshd.ready(), "blocking_ssh_fixture_ready");
+  if (sshd.ready()) testRemoteBootstrapStopRunsOnTheRing(suite, sshd);
   if (sshd.ready() == false && sshd.failure.size() > 0)
   {
     basics_log("DETAIL: blocking_ssh_fixture_failure='%s'\n", sshd.failure.c_str());

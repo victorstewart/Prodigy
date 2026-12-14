@@ -8522,6 +8522,21 @@ public:
       return;
     }
 
+    if (canSuspendRemoteBootstrap())
+    {
+      // On a Brain's Ring the connect, authentication and stop run as Ring
+      // events; the blocking session below would hold the Ring for up to
+      // the 10 s setup plus the 120 s command timeout per machine.
+      if (useBootstrapSshKeyPackage)
+      {
+        plan.ssh.privateKeyPath.clear();
+        plan.bootstrapSshKeyPackage = brainConfig.bootstrapSshKeyPackage;
+      }
+      plan.connectRetryBudgetMs = 10'000;
+      ProdigyRemoteBootstrapStopper::start(plan);
+      return;
+    }
+
     LIBSSH2_SESSION *session = nullptr;
     int fd = -1;
     String failure = {};

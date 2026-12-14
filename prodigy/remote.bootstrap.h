@@ -3112,6 +3112,8 @@ public:
     bool success = false;
     bool socketInstalled = false;
     bool closeCounted = false;
+    // Connect, authenticate and run only prepared.plan.stopCommand.
+    bool stopOnly = false;
     String failure = {};
     String activeStep = {};
 
@@ -3316,6 +3318,17 @@ public:
 
       connectAttemptSucceded();
       prodigyLogRemoteBootstrapStep("ok", "connect", prepared.plan, nullptr);
+      if (stopOnly)
+      {
+        phase = Phase::running;
+        suspendIndex = nextSuspendIndex();
+        runCommandStep("stop", prepared.plan.stopCommand);
+        if (suspendIndex < nextSuspendIndex()) co_await suspendAtIndex(suspendIndex);
+        if (done) co_return;
+        complete(true, String(), true);
+        co_return;
+      }
+
       String bundleDetail = {};
       bundleDetail.snprintf<"localBundle={} bytes={itoa} sha256={}"_ctv>(prepared.plan.localBundlePath, prepared.bundleBytes, prepared.bundleSHA256);
       prodigyLogRemoteBootstrapStep("ok", "resolve-bundle", prepared.plan, &bundleDetail);
@@ -3398,11 +3411,12 @@ public:
     awaitCompletion();
   }
 
-  void startPreparedPlan(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan)
+  void startPreparedPlan(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, bool stopOnly = false)
   {
     Task *task = new Task();
     task->coordinator = this;
     task->prepared = preparedPlan;
+    task->stopOnly = stopOnly;
     task->index = uint32_t(tasks.size());
     tasks.push_back(task);
     pendingTasks += 1;
@@ -3604,6 +3618,77 @@ public:
     }
 
     task->complete(false, failure, false);
+  }
+};
+
+// Stops Prodigy on one machine over SSH from the calling thread's Ring
+// without waiting on it: the TCP connect, the SSH handshake and
+// authentication, and the stop command are Ring events, bounded by the
+// plan's connect budget, the 120 s authentication deadline and the 120 s
+// command timeout. The stopper frees itself one Ring timer after its last
+// socket closed, so no Ring handler still runs on its task.
+class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
+  ProdigyRemoteBootstrapCoordinator coordinator = {};
+  TimeoutPacket retire = {};
+  std::function<void(bool, const String&)> done = {};
+  bool ok = false;
+  String failure = {};
+
+  ProdigyRemoteBootstrapStopper()
+  {
+    live() += 1;
+  }
+
+  ~ProdigyRemoteBootstrapStopper()
+  {
+    live() -= 1;
+  }
+
+  void run(const ProdigyPreparedRemoteBootstrapPlan& prepared)
+  {
+    coordinator.startPreparedPlan(prepared, true);
+    while (coordinator.pendingTasks > 0 || coordinator.openSockets > 0)
+    {
+      co_await coordinator.suspend();
+    }
+
+    for (ProdigyRemoteBootstrapCoordinator::Task *task : coordinator.tasks)
+    {
+      if (task == nullptr) continue;
+      ok = task->success;
+      failure.assign(task->failure);
+    }
+
+    retire.dispatcher = this;
+    retire.setTimeoutMs(1);
+    Ring::queueTimeout(&retire);
+  }
+
+  void dispatchTimeout(TimeoutPacket *packet) override
+  {
+    if (packet != &retire) return;
+    std::function<void(bool, const String&)> notify = std::move(done);
+    const bool stopped = ok;
+    String stopFailure = std::move(failure);
+    delete this;
+    if (notify) notify(stopped, stopFailure);
+  }
+
+public:
+
+  static uint32_t& live(void)
+  {
+    static uint32_t count = 0;
+    return count;
+  }
+
+  static void start(const ProdigyRemoteBootstrapPlan& plan, std::function<void(bool, const String&)> done = {})
+  {
+    ProdigyRemoteBootstrapStopper *stopper = new ProdigyRemoteBootstrapStopper();
+    stopper->done = std::move(done);
+    ProdigyPreparedRemoteBootstrapPlan prepared = {};
+    prepared.plan = plan;
+    stopper->run(prepared);
   }
 };
 
