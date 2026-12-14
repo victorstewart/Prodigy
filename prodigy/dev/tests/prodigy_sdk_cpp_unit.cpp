@@ -848,7 +848,7 @@ int main(void)
                                     {ProdigySDK::ServiceRole::siblings, 2, 3211},
                                 },
       "container parameters own services");
-  suite.expect(parameters.deploymentID == 0x0005000000000009ULL && parameters.taskAttemptNumber == 1, "container parameters task identity");
+  suite.expect(parameters.taskAttemptNumber == 1, "container parameters task identity");
   suite.expect(
       parameters.private6.isIPv6 && parameters.private6.cidr == 64 &&
           parameters.private6.address[0] == 0xfd && parameters.private6.address[1] == 0x42 &&

@@ -494,7 +494,7 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     assert(recovered);
   }
 
-  // The declared shapes of the five Nametag database plans.
+  // The declared shapes of five representative database plans.
   DeploymentPlan store = deployment(true);
   store.stateful.neverShard = false; store.stateful.writerMode = StatefulWriterMode::allMasters;
   assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::kv);
