@@ -2306,7 +2306,15 @@ static void testInplacePairingOrder(TestSuite& suite)
   }
 }
 
+static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachines, const ApplicationDeployment& deployment,
+                                       uint32_t shardGroup = 0);
+
 struct ProdigyDeploymentTargetTestAccess {
+  static bool green(const ApplicationDeployment& deployment, const ContainerView *container)
+  {
+    return deployment.statefulWorkerTopologyUpgradeOperationID != 0 &&
+        deployment.containerUsesStatefulWorkerTopologyUpgradeTarget(container);
+  }
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
@@ -3563,8 +3571,9 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   thisBrain = &brain;
   brain.servingRecoveryReady = false;
   brain.servingLaunchAdmission = BrainBase::StatefulServingLaunchAdmission::pending;
-  // Blues on M0..M2, the admitted green on M3, and one free machine for each
-  // missing green: no machine ever holds two members of the group.
+  // Blues on M0..M2, the admitted green on M3, and M4, M5 free for the two
+  // missing greens. With M5 too small, the second green goes beside a single
+  // blue rather than waiting; never two of a colour on a machine.
   Rack racks[6]; Machine machines[6]; ScopedSocketPair sockets[6];
   for (uint32_t i = 0; i < 6; ++i)
   {
@@ -3634,9 +3643,14 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   const auto spareMemory = machines[4].memoryMB_available;
   machines[5].memoryMB_available = operation.targetMemoryMB - 1;
   deployment.startStatefulWorkerTopologyUpgradeTargets();
-  suite.expect(deployment.containers.size() == 4 && deployment.toSchedule.empty() &&
-                   machines[3].memoryMB_available == retainedMemory && machines[4].memoryMB_available == spareMemory &&
-                   deployment.waitingOnContainers.contains(&retained[3]) && !brain.servingLaunchCalls,
+  // Both missing greens are charged together: M4 and beside a blue.
+  uint32_t besideBlue = 0;
+  for (const auto *container : deployment.containers)
+    if (container->machine != &machines[4] && container->machine != &machines[3] &&
+        ProdigyDeploymentTargetTestAccess::green(deployment, container)) ++besideBlue;
+  suite.expect(deployment.containers.size() == 6 && besideBlue == 1 && machines[3].memoryMB_available == retainedMemory &&
+                   machines[4].memoryMB_available < spareMemory && shardGroupColoursSeparated(machines, 6, deployment) &&
+                   deployment.waitingOnContainers.contains(&retained[3]),
                "partial_green_one_of_two_missing_slots_never_charges_a_subset");
   machines[5].memoryMB_available = spareMemory;
   deployment.startStatefulWorkerTopologyUpgradeTargets();
@@ -3648,13 +3662,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
       ++targets;
       unsent += deployment.hasUnsentStatefulServingLaunch(container->uuid, container->machine->uuid);
     }
-  bool separated = true;
-  for (uint32_t i = 0; i < 6; ++i)
-  {
-    uint32_t members = 0;
-    for (const auto *container : deployment.containers) members += container->machine == &machines[i] ? 1 : 0;
-    separated = separated && members == 1;
-  }
+  const bool separated = shardGroupColoursSeparated(machines, 6, deployment);
   suite.expect(targets == 3 && unsent == 2 && deployment.containers.size() == 6 && separated &&
                    retained[3].state == ContainerState::scheduled,
                "partial_green_refills_missing_siblings_while_admitted_target_awaits_health");
@@ -4495,7 +4503,9 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
     racks[i].uuid = 0x1970b000 + i;
     auto& host = hosts[i];
     host.uuid = 0x1970b100 + i;
-    host.rack = &racks[i];
+    // The three blue members share a rack, already past the green rack cap,
+    // so no green member may join any of them.
+    host.rack = &racks[i < 3 ? 0 : i];
     host.state = MachineState::healthy;
     host.lifetime = MachineLifetime::owned;
     host.nLogicalCores_available = i < 3 ? 5 : 8;
@@ -4503,7 +4513,7 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
     host.storageMB_available = 16'384;
     host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
     seedPlacementInventory(host, 4096, 4096);
-    racks[i].machines.insert(&host);
+    host.rack->machines.insert(&host);
     brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
     brain.machines.insert(&host);
   }
@@ -4547,7 +4557,7 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
   const Vector<uint32_t> oneGroup = {0, 0, 0};
   reason.clear();
   suite.expect(deployment.selectTopologyPlacements(target, oneGroup, selected, &reason) == Fit::shortfall &&
-                   text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 3 members; 3 host a live member of the group") &&
+                   text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 3 members; 3 host a live member of the group (0 could take one beside a single blue member)") &&
                    text(reason).ends_with("4 of 4 schedulable machines have room for a member at the target size"),
                "topology_shortfall_names_the_group_and_the_machines_holding_its_members");
 
@@ -4574,6 +4584,132 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
                    brain.progressCount == messagesBefore + 3,
                "topology_arm_decline_age_restarts_after_arming");
   thisBrain = savedBrain;
+}
+
+// Green placement (coordinator ruling, 14 Dec): a green member may share a
+// machine with a blue member of its group only when no free machine is
+// left; never two green or two blue of one group on a machine; the rack cap
+// is unchanged and a co-located green counts toward it.
+static void testGreenBesideBluePlacement(TestSuite& suite)
+{
+  using Fit = ApplicationDeployment::TopologyFit;
+  struct Host { uint32_t rack; uint32_t blues; };
+  auto run = [&](const Vector<Host>& layout, uint32_t greens, Vector<uint32_t>& placedOn, uint32_t& besideBlue, String& reason) -> Fit {
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack racks[6] = {};
+    Machine hosts[6] = {};
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.nLogicalCores = 1;
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.nShardGroups = 1;
+    for (uint32_t i = 0; i < 6; ++i) racks[i].uuid = 0x1975b000 + i;
+    Vector<ContainerView *> blues = {};
+    for (uint32_t i = 0; i < layout.size(); ++i)
+    {
+      auto& host = hosts[i];
+      host.uuid = 0x1975b100 + i;
+      host.rack = &racks[layout[i].rack];
+      host.state = MachineState::healthy;
+      host.lifetime = MachineLifetime::owned;
+      host.nLogicalCores_available = 8; // room for several members
+      host.memoryMB_available = 16'384;
+      host.storageMB_available = 16'384;
+      host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      seedPlacementInventory(host, 4096, 4096);
+      host.rack->machines.insert(&host);
+      brain.racks.insert_or_assign(host.rack->uuid, host.rack);
+      brain.machines.insert(&host);
+      for (uint32_t b = 0; b < layout[i].blues; ++b)
+      {
+        ContainerView *member = new ContainerView();
+        member->uuid = 0x1975b200 + i * 8 + b;
+        member->machine = &host;
+        member->deploymentID = deployment.plan.config.deploymentID();
+        member->applicationID = deployment.plan.config.applicationID;
+        member->isStateful = true;
+        member->shardGroup = 0;
+        member->state = ContainerState::healthy;
+        deployment.containers.insert(member);
+        deployment.containersByShardGroup.insert(0, member);
+        host.upsertContainerIndexEntry(member->deploymentID, member);
+        blues.push_back(member);
+      }
+    }
+    auto target = deployment.plan.config;
+    target.nLogicalCores = 2;
+    Vector<uint32_t> groups = {};
+    for (uint32_t g = 0; g < greens; ++g) groups.push_back(0);
+    Vector<ApplicationDeployment::StatefulPlacement> selected;
+    reason.clear();
+    const Fit fit = deployment.selectTopologyPlacements(target, groups, selected, &reason);
+    placedOn.clear();
+    besideBlue = 0;
+    for (const auto& placement : selected)
+      for (uint32_t i = 0; i < layout.size(); ++i)
+        if (placement.machine == &hosts[i])
+        {
+          placedOn.push_back(i);
+          if (layout[i].blues) ++besideBlue;
+        }
+    for (ContainerView *member : blues)
+    {
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      delete member;
+    }
+    deployment.containers.clear();
+    deployment.containersByShardGroup.clear();
+    thisBrain = savedBrain;
+    return fit;
+  };
+  auto text = [](const String& value) {
+    return std::string_view(reinterpret_cast<const char *>(value.data()), value.size());
+  };
+  Vector<uint32_t> placedOn = {};
+  uint32_t besideBlue = 0;
+  String reason = {};
+
+  // (1) A free machine takes the green member; no blue machine is used.
+  Fit fit = run({{0, 1}, {1, 1}, {2, 1}, {3, 0}}, 1, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::ready && placedOn.size() == 1 && placedOn[0] == 3 && besideBlue == 0,
+               "green_member_goes_to_a_free_machine_before_any_blue_machine");
+
+  // (2) No free machine: each green member goes beside exactly one blue.
+  fit = run({{0, 1}, {1, 1}, {2, 1}}, 3, placedOn, besideBlue, reason);
+  bool distinct = placedOn.size() == 3 && placedOn[0] != placedOn[1] && placedOn[1] != placedOn[2] && placedOn[0] != placedOn[2];
+  suite.expect(fit == Fit::ready && distinct && besideBlue == 3,
+               "green_member_shares_a_machine_with_one_blue_member_when_no_machine_is_free");
+
+  // (3) Never two green or two blue of one group on a machine: a machine
+  // holding two blue members takes no green, and a machine with room for
+  // several greens takes one. The rest waits, and the reason says why.
+  fit = run({{0, 2}, {1, 1}}, 3, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::shortfall && text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 3 members; 2 host a live member of the group (1 could take one beside a single blue member)"),
+               "green_placement_never_doubles_a_group_on_a_machine_and_names_the_shortfall");
+
+  // (4) The rack cap holds in the fallback: two blue members fill their
+  // rack's green-time cap, so neither machine there takes a green; a blue
+  // alone on its rack may.
+  fit = run({{0, 1}, {0, 1}, {1, 1}}, 2, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::shortfall && text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 2 members; 3 host a live member of the group (1 could take one beside a single blue member)"),
+               "green_beside_blue_respects_the_rack_cap");
+  // A staged green counts toward its rack's cap whether it shares a machine
+  // or not: with the free machine's green on rack 1 beside rack 1's blue,
+  // rack 1's blue machine takes no green.
+  fit = run({{0, 1}, {1, 1}, {1, 0}}, 3, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::shortfall && text(reason).starts_with("shortfall: shard group 0 cannot place 1 members within its rack cap"),
+               "a_staged_green_counts_toward_its_racks_cap_in_the_fallback");
+
+  // (5) The fallback is per placement: once a free machine exists, the next
+  // green member uses it.
+  fit = run({{0, 1}, {1, 1}, {2, 1}, {3, 0}}, 2, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::ready && placedOn.size() == 2 && besideBlue == 1 &&
+                   (placedOn[0] == 3 || placedOn[1] == 3),
+               "green_placement_uses_a_free_machine_whenever_one_exists");
 }
 
 static void testContestedTopologyPlacement(TestSuite& suite)
@@ -13354,6 +13490,23 @@ static bool shardGroupMachinesSeparated(const Machine *machines, uint32_t nMachi
   return true;
 }
 
+// The green-beside-blue rule (coordinator ruling, 14 Dec): never two green
+// or two blue members of one group on a machine.
+static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachines, const ApplicationDeployment& deployment,
+                                       uint32_t shardGroup)
+{
+  for (uint32_t index = 0; index < nMachines; ++index)
+  {
+    uint32_t green = 0, blue = 0;
+    for (const ContainerView *container : deployment.containers)
+      if (container && container->machine == &machines[index] && container->shardGroup == shardGroup &&
+          container->state != ContainerState::destroyed)
+        (ProdigyDeploymentTargetTestAccess::green(deployment, container) ? green : blue) += 1;
+    if (green > 1 || blue > 1) return false;
+  }
+  return true;
+}
+
 static void testShardGroupSeparationHelperCountsEveryLiveMember(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -13608,7 +13761,9 @@ static void testShardGroupSeparationLossDuringRollingUpdate(TestSuite& suite)
 }
 
 // Gap 5: worker-topology green bootstrap admits two members per rack. Blues
-// hold M0..M2. A single spare M3 cannot fund the complete green group.
+// hold M0..M2 and a single spare M3 is free. The green group is charged
+// whole or not at all: M3 takes one green and, with no other free machine,
+// the rest go beside single blues; never two of a colour on a machine.
 static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
 {
   {
@@ -13662,8 +13817,16 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
 
     brain.servingRecoveryReady = true;
     deployment.startStatefulWorkerTopologyUpgradeTargets();
-    suite.expect(ready && locked && deployment.containers.size() == 3 && deployment.toSchedule.empty() &&
-                     machines[3].memoryMB_available == 8192 && shardGroupMachinesSeparated(machines, 4, {&deployment}),
+    uint32_t greens = 0, onSpare = 0;
+    for (const ContainerView *container : deployment.containers)
+      if (ProdigyDeploymentTargetTestAccess::green(deployment, container))
+      {
+        ++greens;
+        onSpare += container->machine == &machines[3];
+      }
+    const bool whole = (deployment.containers.size() == 3 && deployment.toSchedule.empty() && machines[3].memoryMB_available == 8192) ||
+        (greens == 3 && onSpare == 1);
+    suite.expect(ready && locked && whole && shardGroupColoursSeparated(machines, 4, deployment),
                  "shard_separation_green_bootstrap_never_charges_an_incomplete_cohort");
     deployment.toSchedule.clear();
     brain.deployments.clear();
@@ -14075,6 +14238,7 @@ int main(void)
     testStatefulVerticalGrowthRule(suite);
     testContestedTopologyPlacement(suite);
     testTopologyArmDeclineReasons(suite);
+    testGreenBesideBluePlacement(suite);
     if (selector != nullptr)
     {
       testPartialGreenRecoveryScheduling(suite);

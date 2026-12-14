@@ -5123,6 +5123,36 @@ public:
     return fit;
   }
 
+  // A green member may share a machine with a blue member of its group only
+  // when the machine holds exactly that one member, and it is blue: never two
+  // green or two blue of one group on a machine.
+  bool machineHoldsExactlyOneBlueOfShardGroup(Machine *machine, uint32_t shardGroup)
+  {
+    if (machine == nullptr) return false;
+    const uint16_t applicationID = plan.config.applicationID;
+    bytell_hash_set<const ContainerView *> members;
+    auto take = [&](const ContainerView *container, bool checkMachine) {
+      if (container != nullptr && container->shardGroup == shardGroup && container->state != ContainerState::destroyed &&
+          (!checkMachine || container->machine == machine)) members.insert(container);
+    };
+    for (const auto& [deploymentID, indexed] : machine->containersByDeploymentID)
+      if (uint16_t(deploymentID >> 48) == applicationID)
+        for (const ContainerView *container : indexed) take(container, false);
+    auto takeVersion = [&](const ApplicationDeployment *version) {
+      if (version == nullptr || version->plan.config.applicationID != applicationID) return;
+      for (const ContainerView *container : version->containers) take(container, true);
+    };
+    for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous) takeVersion(version);
+    for (const ApplicationDeployment *version = next; version != nullptr; version = version->next) takeVersion(version);
+    if (thisBrain != nullptr)
+      for (const auto& [deploymentID, version] : thisBrain->deployments)
+        if (uint16_t(deploymentID >> 48) == applicationID) takeVersion(version);
+    if (members.size() != 1) return false;
+    // Before an upgrade is armed every member is blue.
+    return statefulWorkerTopologyUpgradeOperationID == 0 ||
+        !containerUsesStatefulWorkerTopologyUpgradeTarget(*members.begin());
+  }
+
   ContainerView *memberOnMachineForGroup(Machine *machine, uint32_t group)
   {
     ContainerView *found = nullptr;
@@ -5164,6 +5194,7 @@ public:
     for (auto& need : needs)
     {
       uint32_t hostingLiveMember = 0, atRackCap = 0;
+      Vector<Host *> besideBlue = {};
       for (auto& host : hosts)
       {
         if (!host.retained.empty())
@@ -5175,6 +5206,10 @@ public:
         else if (machineHostsLiveShardGroupMember(host.machine, need.group))
         {
           ++hostingLiveMember;
+          if (greenBootstrap && machineHoldsExactlyOneBlueOfShardGroup(host.machine, need.group) &&
+              replicaCountForShardGroupOnRack(need.group, host.machine->rack) <
+                  maxReplicasPerRackForShardGroup(need.group, greenBootstrap))
+            besideBlue.push_back(&host);
           continue;
         }
         else if (replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
@@ -5186,6 +5221,17 @@ public:
         need.choices.push_back(&host);
         ++host.eligibleGroups;
       }
+      // A green member goes beside a blue one only for the members the free
+      // machines cannot take. Free machines come first in the choice order,
+      // so each placement prefers one; the rack cap still applies below.
+      uint32_t sharing = 0;
+      if (need.choices.size() < need.count)
+        for (Host *host : besideBlue)
+        {
+          need.choices.push_back(host);
+          ++host->eligibleGroups;
+          ++sharing;
+        }
       // In a sizing probe, fresh machines have distinct racks and a
       // common shape. First satisfy every group that cannot fit on them
       // alone. No fresh slot is returned as a physical placement.
@@ -5194,8 +5240,8 @@ public:
       if (need.choices.size() < need.count)
       {
         if (reason)
-          reason->snprintf<"shortfall: shard group {itoa} has {itoa} eligible machines for {itoa} members; {itoa} host a live member of the group and {itoa} are at the group's rack cap"_ctv>(
-              need.group, uint64_t(need.choices.size()), need.count, hostingLiveMember, atRackCap);
+          reason->snprintf<"shortfall: shard group {itoa} has {itoa} eligible machines for {itoa} members; {itoa} host a live member of the group ({itoa} could take one beside a single blue member) and {itoa} are at the group's rack cap"_ctv>(
+              need.group, uint64_t(need.choices.size()), need.count, hostingLiveMember, sharing, atRackCap);
         return TopologyFit::shortfall;
       }
     }
