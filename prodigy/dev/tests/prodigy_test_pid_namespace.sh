@@ -47,12 +47,19 @@ systemd_host()
 if [[ "${EUID}" -eq 0 && "${PRODIGY_TEST_PID_NAMESPACE_STAGE:-}" != scoped ]] && systemd_host && initial_pid_namespace
 then
    # Rerun this script as the only process of a delegated transient scope.
+   # The scope is a new unit beside the caller's, so it gets its own name (a
+   # caller already in a pid-named scope would collide) and, when the runner
+   # sets PRODIGY_TEST_MEMORY_MAX, its own memory cap with no swap.
    export PRODIGY_TEST_PID_NAMESPACE_STAGE=scoped
-   if systemd-run --scope --quiet --collect --expand-environment=no \
-         -p Delegate="cpuset cpu memory pids" -- true 2>/dev/null
+   scope_options=(--scope --quiet --collect --expand-environment=no -p Delegate="cpuset cpu memory pids")
+   if [[ -n "${PRODIGY_TEST_MEMORY_MAX:-}" ]]
    then
-      exec systemd-run --scope --quiet --collect --expand-environment=no \
-         -p Delegate="cpuset cpu memory pids" -- bash "${BASH_SOURCE[0]}" "$@"
+      scope_options+=(-p MemoryMax="${PRODIGY_TEST_MEMORY_MAX}" -p MemorySwapMax=0)
+   fi
+   scope_name="prodigy-test-$$-${RANDOM}${RANDOM}"
+   if systemd-run "${scope_options[@]}" --unit "${scope_name}-probe" -- true 2>/dev/null
+   then
+      exec systemd-run "${scope_options[@]}" --unit "${scope_name}" -- bash "${BASH_SOURCE[0]}" "$@"
    fi
    echo "NOTE: systemd-run cannot create a delegated scope here; harness tests that need one will skip" >&2
    unset PRODIGY_TEST_PID_NAMESPACE_STAGE
