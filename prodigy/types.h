@@ -13497,6 +13497,18 @@ public:
     return true;
   }
 
+  // A stateful deployment's vertical scalers never lower memory or storage:
+  // its store sized itself to them. CPU may go down. A smaller memory or
+  // storage size is a plan update (a relaunch), never an in-place resize.
+  bool statefulVerticalScalersKeepMemoryAndStorage() const
+  {
+    if (!isStateful) return true;
+    for (const auto& scaler : verticalScalers)
+      if (scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu)
+        return false;
+    return true;
+  }
+
   bool isStateful = false; // we can't use unions of objects so this is easiest. and even if we subclassed, we'd still have to check the type then cast.. so this is ths same process and cleaner
   StatefulDeploymentPlan stateful;
   StatelessDeploymentPlan stateless;

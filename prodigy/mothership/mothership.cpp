@@ -25371,17 +25371,13 @@ LOCAL_RUNTIME
       }
     }
 
-    if (plan.isStateful)
+    if (!plan.statefulVerticalScalersKeepMemoryAndStorage())
     {
-      for (const VerticalScaler& scaler : plan.verticalScalers)
-      {
-        if (scaler.direction == Scaler::Direction::downscale)
-        {
-          basics_log("stateful deployments cannot set verticalScalers.direction=downscale\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
+      // CPU may go down in place; a smaller memory or storage size is a plan
+      // update, which relaunches.
+      basics_log("stateful deployments cannot lower memory or storage with verticalScalers.direction=downscale\n");
+      deploymentFailure.assign("deployment request rejected: a stateful vertical scaler cannot lower memory or storage; a smaller size is a plan update"_ctv);
       return false;
-        }
-      }
     }
 
     // Parser validation above is the only plan preparation path.  Artifact
