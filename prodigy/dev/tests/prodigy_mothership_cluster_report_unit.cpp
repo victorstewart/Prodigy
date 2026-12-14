@@ -1415,6 +1415,7 @@ struct DeploymentSelectorServerState {
   bool lookupCreatedIfMissing = false;
   Vector<uint16_t> reportedApplicationIDs;
   Vector<uint64_t> identityDeploymentIDs;
+  Vector<uint64_t> sourceCutDeploymentIDs;
   String failure = {};
 };
 
@@ -1516,6 +1517,27 @@ static bool serveDeploymentSelectorConnection(int clientFD, DeploymentSelectorSe
         Message::construct(response, MothershipTopic::pullDeploymentIdentity, encoded);
         break;
       }
+      case MothershipTopic::statefulStoreSourceCut:
+      {
+        // Records the deployment the command resolved, then refuses, so the
+        // command stops before any cut exists.
+        String serialized = {};
+        Message::extractToStringView(args, serialized);
+        ProdigyStatefulStoreSourceCut request = {};
+        if (BitseryEngine::deserializeSafe(serialized, request) == false)
+        {
+          state.failure.assign("source cut request did not decode"_ctv);
+          return false;
+        }
+        state.sourceCutDeploymentIDs.push_back(request.sourceDeploymentID);
+        ProdigyStatefulStoreSourceCut answer = request;
+        answer.response = true;
+        answer.failure.assign("refused by the selector stand-in"_ctv);
+        String encoded = {};
+        BitseryEngine::serialize(encoded, answer);
+        Message::construct(response, MothershipTopic::statefulStoreSourceCut, encoded);
+        break;
+      }
       default:
       {
         state.failure.snprintf<"unexpected topic {itoa} for a deployment selector"_ctv>(uint32_t(message->topic));
@@ -1596,6 +1618,118 @@ static void testDeploymentSelectorsOverControlSocket(TestSuite& suite, int liste
     writeFailureDetail("detail deployment_selector_version_output:\n", versionOutput);
     writeFailureDetail("detail deployment_selector_unreserved_output:\n", unreservedOutput);
     writeFailureDetail("detail deployment_selector_server_failure:\n", server.failure);
+  }
+}
+
+// Every other command that names a deployment resolves NAME and NAME@VERSION
+// through the same selector over its own control-socket connection, then
+// uses the deployment the master reported. faultTestClusterMemberStorage and
+// faultTestCluster kill need a test-mode cluster, so the record is switched
+// to test mode for them and restored afterwards; a test cluster's control
+// socket path is derived, so it is aliased to the stand-in's listener. Each command stops right
+// after its first use of the resolved deployment: the stand-in refuses the
+// source cut, and its identity is neither stateful nor placed.
+static void testEveryDeploymentSelectorCommandOverControlSocket(TestSuite& suite, int listenerFD, String listenerPath,
+                                                                const MothershipProdigyCluster& storedCluster,
+                                                                const String& binaryPath, const String& dbRoot)
+{
+  DeploymentSelectorServerState server = {};
+  std::thread serverThread([&]() {
+    while (server.stopRequested.load() == false)
+    {
+      struct pollfd pollFD = {};
+      pollFD.fd = listenerFD;
+      pollFD.events = POLLIN;
+      if (::poll(&pollFD, 1, 100) <= 0 || (pollFD.revents & POLLIN) == 0) continue;
+      int clientFD = ::accept(listenerFD, nullptr, nullptr);
+      if (clientFD < 0) continue;
+      server.acceptCount += 1;
+      const bool served = serveDeploymentSelectorConnection(clientFD, server, storedCluster.clusterUUID);
+      (void)::shutdown(clientFD, SHUT_RDWR);
+      ::close(clientFD);
+      if (served == false) return;
+    }
+  });
+  auto run = [&](std::initializer_list<const char *> arguments, String& output) -> int {
+    int exitCode = -1;
+    if (runMothershipCommand(binaryPath, dbRoot, std::vector<std::string>(arguments.begin(), arguments.end()), output,
+                             exitCode) == false) return -1;
+    return exitCode;
+  };
+
+  String cutOutput = {};
+  const int cutExit = run({"observeStatefulStoreSourceCut", "cluster-report-test", "Catalog@5", "0x51", "0x52", "0", "3"},
+                          cutOutput);
+  const uint32_t namesAfterCut = uint32_t(server.lookedUpNames.size());
+
+  MothershipProdigyCluster testMode = storedCluster;
+  testMode.deploymentMode = MothershipClusterDeploymentMode::test;
+  testMode.test.specified = true;
+  testMode.test.machineCount = 1;
+  testMode.test.storageDeviceCount = 0;
+  testMode.test.brainBootstrapFamily = MothershipClusterTestBootstrapFamily::private6;
+  testMode.test.enableFakeIpv4Boundary = false;
+  if (testMode.topology.machines.empty() == false)
+  {
+    testMode.topology.machines[0].rackUUID = 1;
+    testMode.topology.machines[0].uuid = uint128_t(0x5E1EC7);
+  }
+  String switchFailure = {};
+  bool switched = false;
+  {
+    MothershipClusterRegistry registry;
+    switched = registry.upsertCluster(testMode, nullptr, &switchFailure);
+  }
+  String testControlPath = {};
+  mothershipResolveTestClusterControlSocketPath(testMode, testControlPath);
+  std::filesystem::create_directories(std::filesystem::path(testControlPath.c_str()).parent_path());
+  (void)::unlink(testControlPath.c_str());
+  const bool aliased = ::symlink(listenerPath.c_str(), testControlPath.c_str()) == 0;
+  switched = switched && aliased;
+  String storageOutput = {}, killOutput = {};
+  int storageExit = -1, killExit = -1;
+  if (switched)
+  {
+    storageExit = run({"faultTestClusterMemberStorage", "cluster-report-test", "capture", "1", "Catalog", "0x61", "0x62"},
+                      storageOutput);
+    killExit = run({"faultTestCluster", "cluster-report-test", "kill", "1", "Catalog@5/0"}, killOutput);
+  }
+  (void)::unlink(testControlPath.c_str());
+  (void)::rmdir(std::filesystem::path(testControlPath.c_str()).parent_path().c_str());
+  String restoreFailure = {};
+  bool restored = false;
+  {
+    MothershipClusterRegistry registry;
+    restored = registry.upsertCluster(storedCluster, nullptr, &restoreFailure);
+  }
+
+  server.stopRequested.store(true);
+  serverThread.join();
+
+  suite.expect(server.failure.size() == 0, "every_selector_server_no_failure");
+  suite.expect(cutExit == EXIT_FAILURE && namesAfterCut == 1 && server.lookedUpNames[0].equal("Catalog"_ctv) &&
+                   server.sourceCutDeploymentIDs.size() == 1 && server.sourceCutDeploymentIDs[0] == selectorOlderDeploymentID &&
+                   stringContains(cutOutput, "refused by the selector stand-in"),
+               "source_cut_resolves_name_at_version_over_the_socket");
+  suite.expect(switched && restored, "every_selector_switches_the_record_to_test_mode_and_back");
+  suite.expect(storageExit == EXIT_FAILURE && server.lookedUpNames.size() == 3 &&
+                   server.lookedUpNames[1].equal("Catalog"_ctv) && server.identityDeploymentIDs.size() == 2 &&
+                   server.identityDeploymentIDs[0] == selectorCurrentDeploymentID &&
+                   stringContains(storageOutput, "faultTestClusterMemberStorage success=0"),
+               "member_storage_fault_resolves_name_to_the_serving_deployment_over_the_socket");
+  suite.expect(killExit == EXIT_FAILURE && server.lookedUpNames.size() == 3 && server.lookedUpNames[2].equal("Catalog"_ctv) &&
+                   server.identityDeploymentIDs.size() == 2 && server.identityDeploymentIDs[1] == selectorOlderDeploymentID &&
+                   stringContains(killOutput, "faultTestCluster success=0"),
+               "container_kill_fault_resolves_name_at_version_over_the_socket");
+  suite.expect(server.lookupCreatedIfMissing == false, "every_selector_never_reserves_a_name");
+  if (suite.failed != 0)
+  {
+    writeFailureDetail("detail every_selector_cut_output:\n", cutOutput);
+    writeFailureDetail("detail every_selector_storage_output:\n", storageOutput);
+    writeFailureDetail("detail every_selector_kill_output:\n", killOutput);
+    writeFailureDetail("detail every_selector_switch_failure:\n", switchFailure);
+    writeFailureDetail("detail every_selector_restore_failure:\n", restoreFailure);
+    writeFailureDetail("detail every_selector_server_failure:\n", server.failure);
   }
 }
 
@@ -2315,6 +2449,7 @@ static int runClusterReportUnit(const char *created)
   suite.expect(stringContains(legacyConfigureOutput, "operation invalid"), "legacy_configure_reports_invalid_operation");
 
   testDeploymentSelectorsOverControlSocket(suite, listener.fd, storedCluster.clusterUUID, binaryPath, dbRoot);
+  testEveryDeploymentSelectorCommandOverControlSocket(suite, listener.fd, listener.path, storedCluster, binaryPath, dbRoot);
 
   String removedHostKeyFieldRequest = {};
   removedHostKeyFieldRequest.append("{\"name\":\"removed-host-key-field\",\"deploymentMode\":\"test\",\"nBrains\":1,\"bootstrapSshHostKeyPackage\":{},\"machineSchemas\":[{\"schema\":\"test-brain\",\"kind\":\"vm\",\"vmImageURI\":\"test://removed-host-key-field\"}],\"test\":{"_ctv);
