@@ -1453,6 +1453,27 @@ public:
   // Its own heap packet, so no pending receive or other timer can absorb it.
   TimeoutPacket *healthTimer = nullptr;
   bool healthyReportedSinceStart = false;
+  // The started process's latest recovery progress (ContainerTopic::
+  // recoveryProgress) and the time of its last advance. While it advances
+  // the health deadline bounds a lack of progress, not the recovery's total
+  // time (contract-recovery-progress.md section 5).
+  ProdigyRecoveryProgress recoveryProgress;
+  bool recoveryProgressReported = false;
+  int64_t recoveryLastAdvanceMs = 0;
+  // The relay to the Brain is coalesced to one per second per container.
+  int64_t recoveryRelayedAtMs = 0;
+  bool recoveryRelayPending = false;
+  TimeoutPacket *recoveryRelayTimer = nullptr;
+  // One in-place relaunch per stalled recovery. Reset when the container
+  // reports healthy; not persisted, so a Neuron restart permits at most one
+  // more. recoveryStallRelaunchKillPending marks the kill this Neuron sent
+  // for it, whose exit is reported with the stall report and restarted.
+  uint32_t recoveryStallRelaunches = 0;
+  bool recoveryStallRelaunchKillPending = false;
+  String recoveryStallReport;
+  // The relaunch's report, replayed to a new master until healthy.
+  int64_t recoveryStallRelaunchedAtMs = 0;
+  int recoveryStallRelaunchSignal = 0;
   int64_t lastRestartFailureMs = 0;
   uint32_t restartFailureStreak = 0;
   bool waitidPending = false;
@@ -2491,12 +2512,25 @@ public:
   {
     cancelHealthDeadline();
     healthyReportedSinceStart = false;
+    // A new process starts its recovery from nothing. A hold outlives the
+    // process: only a non-held frame or a healthy report clears it.
+    recoveryProgress = {};
+    recoveryProgressReported = false;
+    recoveryLastAdvanceMs = 0;
+    recoveryRelayPending = false;
+    armHealthDeadlineIn(plan.config.msTilHealthy);
+  }
+
+  // Re-arms the running process's deadline without resetting its progress.
+  void armHealthDeadlineIn(int64_t delayMs)
+  {
+    cancelHealthDeadline();
     if (plan.config.msTilHealthy == 0 || plan.config.type == ApplicationType::task)
     {
       return;
     }
     healthTimer = new TimeoutPacket();
-    healthTimer->setTimeoutMs(plan.config.msTilHealthy);
+    healthTimer->setTimeoutMs(uint64_t(std::max<int64_t>(delayMs, 1)));
     healthTimer->identifier = plan.uuid;
     healthTimer->flags = uint64_t(NeuronTimeoutFlags::healthDeadline);
     healthTimer->originator = thisNeuron;
@@ -2517,6 +2551,74 @@ public:
   {
     healthyReportedSinceStart = true;
     cancelHealthDeadline();
+    recoveryStallRelaunches = 0;
+    recoveryStallRelaunchedAtMs = 0;
+    recoveryStallReport.clear();
+    plan.recoveryHeld = false;
+    plan.recoveryHeldReason.clear();
+    plan.recoveryHeldSinceMs = 0;
+  }
+
+  // Accepts one recoveryProgress frame by the contract's rules. Returns
+  // true when it is recorded; *relayNow says the Brain must hear it now (a
+  // held frame or the first frame of a phase).
+  bool acceptRecoveryProgress(const ProdigyRecoveryProgress& frame, int64_t nowMs, bool& relayNow)
+  {
+    relayNow = false;
+    // After healthy only held is accepted.
+    if (healthyReportedSinceStart && !frame.held()) return false;
+    if (frame.held())
+    {
+      const bool transition = !plan.recoveryHeld || plan.recoveryHeldReason != frame.reason;
+      if (!plan.recoveryHeld) plan.recoveryHeldSinceMs = nowMs;
+      plan.recoveryHeld = true;
+      plan.recoveryHeldReason = frame.reason;
+      // A held member is never judged by the deadline.
+      cancelHealthDeadline();
+      relayNow = transition;
+      if (!transition) return false;
+      return true;
+    }
+    const bool wasHeld = plan.recoveryHeld;
+    const bool firstOfPhase = !recoveryProgressReported || frame.phase != recoveryProgress.phase;
+    const bool advanced = !recoveryProgressReported || frame.advancesFrom(recoveryProgress);
+    if (!advanced && !wasHeld) return false; // a heartbeat or a smaller value
+    if (wasHeld)
+    {
+      plan.recoveryHeld = false;
+      plan.recoveryHeldReason.clear();
+      plan.recoveryHeldSinceMs = 0;
+    }
+    if (advanced)
+    {
+      recoveryProgress = frame;
+      recoveryLastAdvanceMs = nowMs;
+    }
+    recoveryProgressReported = true;
+    relayNow = firstOfPhase || wasHeld;
+    // The cleared hold, or the first frame after the deadline was already
+    // spent re-arming, resumes the stall bound from this advance.
+    if (wasHeld && !healthyReportedSinceStart) armHealthDeadlineIn(prodigyRecoveryStallMs(plan.config));
+    return true;
+  }
+
+  // At the health deadline: is the process still within its stall bound?
+  // Returns the remaining time to wait, or 0 when it is due.
+  int64_t recoveryStallRemainingMs(int64_t nowMs) const
+  {
+    if (!recoveryProgressReported) return 0;
+    const int64_t due = recoveryLastAdvanceMs + prodigyRecoveryStallMs(plan.config);
+    return due > nowMs ? due - nowMs : 0;
+  }
+
+  void cancelRecoveryRelay(void)
+  {
+    if (recoveryRelayTimer != nullptr)
+    {
+      Ring::queueCancelTimeout(recoveryRelayTimer);
+      recoveryRelayTimer = nullptr;
+    }
+    recoveryRelayPending = false;
   }
 
   // The process its deadline was armed for still runs and has not reported

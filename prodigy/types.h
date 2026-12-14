@@ -4052,7 +4052,18 @@ public:
   uint32_t minInternetDownloadMbps = 0;
   uint32_t minInternetUploadMbps = 0;
   uint32_t maxInternetLatencyMs = 0;
+  // A recovering container (one that reports recoveryProgress) is failed
+  // only when its progress stops advancing for this long. 0 means
+  // prodigyDefaultRecoveryStallMs.
+  uint32_t msRecoveryStall = 0;
 };
+
+constexpr static uint32_t prodigyDefaultRecoveryStallMs = 120'000;
+
+static inline int64_t prodigyRecoveryStallMs(const ApplicationConfig& config)
+{
+  return config.msRecoveryStall ? int64_t(config.msRecoveryStall) : int64_t(prodigyDefaultRecoveryStallMs);
+}
 
 static inline bool prodigyApplicationIsolatedChildCgroupsValid(const ApplicationConfig& config)
 {
@@ -4173,6 +4184,7 @@ static void serialize(S&& serializer, ApplicationConfig& config)
   serializer.value4b(config.minInternetUploadMbps);
   serializer.value4b(config.maxInternetLatencyMs);
   serializer.value1b(config.taskExecutionPolicy);
+  serializer.value4b(config.msRecoveryStall);
 }
 
 constexpr static int64_t prodigyTaskExecutionRecordRetentionMs = 24LL * 60LL * 60LL * 1000LL;
@@ -11250,6 +11262,77 @@ static inline bool prodigyStatefulMemberRetirementsValid(const Vector<ProdigySta
   return true;
 }
 
+// A container's recovery progress (ContainerTopic::recoveryProgress), and
+// the Neuron's relay of it (NeuronTopic::containerRecoveryProgress). A fixed
+// little-endian layout (ProdigyWire) so every SDK encodes it without a
+// serializer. Nothing in it is store-specific.
+enum class RecoveryPhase : uint8_t {
+  starting = 0,
+  seeding = 1,
+  replaying = 2,
+  growthCopy = 3,
+  // Copy complete, waiting on its sources. A stall here is the sources'.
+  waitingOnSources = 4,
+  // Held, needs an operator. Valid in any container state.
+  held = 200
+};
+
+constexpr static uint8_t prodigyRecoveryProgressVersion = 1;
+constexpr static uint32_t prodigyRecoveryProgressReasonMaxBytes = 128;
+constexpr static int64_t prodigyRecoveryProgressRelayIntervalMs = 1'000;
+
+static inline bool prodigyRecoveryPhaseValid(uint8_t phase)
+{
+  return phase <= uint8_t(RecoveryPhase::waitingOnSources) || phase == uint8_t(RecoveryPhase::held);
+}
+
+static inline const char *prodigyRecoveryPhaseName(RecoveryPhase phase)
+{
+  switch (phase)
+  {
+    case RecoveryPhase::starting: return "starting";
+    case RecoveryPhase::seeding: return "seeding";
+    case RecoveryPhase::replaying: return "replaying";
+    case RecoveryPhase::growthCopy: return "growthCopy";
+    case RecoveryPhase::waitingOnSources: return "waitingOnSources";
+    case RecoveryPhase::held: return "held";
+  }
+  return "unknown";
+}
+
+class ProdigyRecoveryProgress {
+public:
+  uint8_t version = prodigyRecoveryProgressVersion;
+  RecoveryPhase phase = RecoveryPhase::starting;
+  uint64_t value = 0;
+  uint64_t total = 0; // 0 = unknown
+  String reason;      // required for held, empty otherwise
+
+  bool held(void) const
+  {
+    return phase == RecoveryPhase::held;
+  }
+
+  // A higher phase, or the same phase with a strictly larger value.
+  bool advancesFrom(const ProdigyRecoveryProgress& previous) const
+  {
+    return uint8_t(phase) > uint8_t(previous.phase) || (phase == previous.phase && value > previous.value);
+  }
+
+  bool operator==(const ProdigyRecoveryProgress& other) const
+  {
+    return version == other.version && phase == other.phase && value == other.value && total == other.total &&
+        reason.equals(other.reason);
+  }
+};
+
+static inline bool prodigyRecoveryProgressValid(const ProdigyRecoveryProgress& progress)
+{
+  if (progress.version != prodigyRecoveryProgressVersion || !prodigyRecoveryPhaseValid(uint8_t(progress.phase)) ||
+      progress.reason.size() > prodigyRecoveryProgressReasonMaxBytes) return false;
+  return progress.held() ? progress.reason.size() > 0 : progress.reason.size() == 0;
+}
+
 // The notice Neuron forwards to a surviving member, and that member's
 // acknowledgement. Both are fixed little-endian layouts (ProdigyWire) so
 // every SDK decodes them without a serializer.
@@ -12256,6 +12339,13 @@ public:
   // instead of serving an empty store as a writer.
   bool initialEmptyStoreAuthorized = false;
 
+  // The member reported "held, needs an operator" (RecoveryPhase::held).
+  // Set by its Neuron, replicated by the Brain, so a takeover keeps the
+  // member out of decisions before the Neuron replays its frame.
+  bool recoveryHeld = false;
+  String recoveryHeldReason;
+  int64_t recoveryHeldSinceMs = 0;
+
   template <typename T>
   static bool extractFixedArgBounded(uint8_t *& cursor, uint8_t *terminal, T& value)
   {
@@ -12537,6 +12627,9 @@ static void serialize(S&& serializer, ContainerPlan& plan)
   serializer.value1b(plan.hasCredentialBundle);
   serializer.object(plan.credentialBundle);
   serializer.value1b(plan.initialEmptyStoreAuthorized);
+  serializer.value1b(plan.recoveryHeld);
+  serializer.text1b(plan.recoveryHeldReason, prodigyRecoveryProgressReasonMaxBytes);
+  serializer.value8b(plan.recoveryHeldSinceMs);
 }
 
 class NeuronContainerMetricPolicy {

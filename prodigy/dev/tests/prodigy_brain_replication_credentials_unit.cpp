@@ -1417,6 +1417,17 @@ public:
   using DeferredHardwareInventoryResult = Neuron::DeferredHardwareInventoryResult;
   using ContainerMetricSampleState = Neuron::ContainerMetricSampleState;
 
+  // The stall relaunch's kill is never sent from a test: the containers'
+  // pids are fake.
+  using Neuron::judgeRecoveryAtHealthDeadline;
+  using Neuron::replayRecoveryStateToBrain;
+  unsigned stalledRelaunches = 0;
+  void relaunchStalledContainerInPlace(Container *container) override
+  {
+    (void)container;
+    ++stalledRelaunches;
+  }
+
   bool observeRestartDispatch = false;
   unsigned restartDispatches = 0;
   bool resumeFailedContainerRestart(Container *container) override
@@ -30919,6 +30930,239 @@ static void testNeuronHealthDeadlineReportsAMissedStart(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// Recovery progress (contract-recovery-progress.md). The frame and its
+// relay round-trip and reject what the contract rejects. At msTilHealthy a
+// member advancing within msRecoveryStall is not reported; when it stalls
+// the Neuron relaunches it in place once, and a second stall is reported as
+// the health deadline naming the stall. A held member is never relaunched
+// or reported, whatever the clock says. Relays are coalesced to one per
+// second, held and a phase's first frame immediately, and a state upload
+// replays the latest frame and an unhealed relaunch's report.
+static void testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(TestSuite& suite)
+{
+  {
+    ProdigyRecoveryProgress progress = {};
+    progress.phase = RecoveryPhase::seeding;
+    progress.value = 7;
+    progress.total = 999;
+    String payload = {};
+    ProdigyRecoveryProgress decoded = {};
+    const bool roundTrip = ProdigyWire::serializeRecoveryProgressPayload(payload, progress) &&
+        payload.size() == 1 + 1 + 8 + 8 + 2 &&
+        ProdigyWire::deserializeRecoveryProgressPayload(payload.data(), payload.size(), decoded) && decoded == progress;
+    String relay = {};
+    uint128_t uuid = 0;
+    int64_t lastAdvanceMs = 0;
+    const bool relayRoundTrip = ProdigyWire::serializeRecoveryProgressRelayPayload(relay, 0x77, progress, 1234) &&
+        ProdigyWire::deserializeRecoveryProgressRelayPayload(relay.data(), relay.size(), uuid, decoded, lastAdvanceMs) &&
+        uuid == 0x77 && lastAdvanceMs == 1234 && decoded == progress &&
+        ProdigyIngressValidation::validateNeuronPayloadForBrain(uint16_t(NeuronTopic::containerRecoveryProgress),
+                                                                relay.data(), relay.data() + relay.size());
+    String reserved = payload;
+    reserved[1] = 5;
+    String heldWithoutReason = payload;
+    heldWithoutReason[1] = uint8_t(RecoveryPhase::held);
+    ProdigyRecoveryProgress held = {};
+    held.phase = RecoveryPhase::held;
+    held.reason.assign("journal corrupt; operator restore required"_ctv);
+    String heldPayload = {};
+    const bool heldOk = ProdigyWire::serializeRecoveryProgressPayload(heldPayload, held) &&
+        ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::recoveryProgress),
+                                                                    heldPayload.data(), heldPayload.data() + heldPayload.size());
+    suite.expect(roundTrip && relayRoundTrip && heldOk &&
+                     !ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::recoveryProgress),
+                                                                                  reserved.data(), reserved.data() + reserved.size()) &&
+                     !ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::recoveryProgress),
+                                                                                  heldWithoutReason.data(),
+                                                                                  heldWithoutReason.data() + heldWithoutReason.size()),
+                 "recovery_progress_frame_round_trips_and_ingress_rejects_reserved_phases_and_a_held_frame_without_reason");
+  }
+
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  auto makeContainer = [&](uint128_t uuid, uint32_t msTilHealthy, uint32_t msRecoveryStall) -> Container * {
+    Container *container = new Container();
+    container->plan = ContainerPlan{};
+    container->plan.uuid = uuid;
+    container->plan.config.applicationID = 62'015;
+    container->plan.config.versionID = 3;
+    container->plan.config.msTilHealthy = msTilHealthy;
+    container->plan.config.msRecoveryStall = msRecoveryStall;
+    container->plan.restartOnFailure = true;
+    container->plan.lifetime = ApplicationLifetime::base;
+    container->plan.state = ContainerState::scheduled;
+    container->pid = 0x7fffe000 + int(uuid & 0xff);
+    container->waitidPending = true;
+    neuron.containers.insert_or_assign(uuid, container);
+    return container;
+  };
+  struct Failure {
+    uint128_t uuid = 0;
+    int64_t atMs = 0;
+    bool restart = true;
+    String report;
+  };
+  struct Relay {
+    uint128_t uuid = 0;
+    ProdigyRecoveryProgress progress;
+  };
+  auto failures = [&]() {
+    Vector<Failure> found = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::containerFailed) return;
+      Failure failure = {};
+      int signal = 0;
+      uint8_t *args = frame->args;
+      Message::extractArg<ArgumentNature::fixed>(args, failure.uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, failure.atMs);
+      Message::extractArg<ArgumentNature::fixed>(args, signal);
+      String report = {};
+      Message::extractToStringView(args, report);
+      failure.report.assign(report);
+      Message::extractArg<ArgumentNature::fixed>(args, failure.restart);
+      found.push_back(failure);
+    });
+    return found;
+  };
+  auto relays = [&](uint128_t uuid) {
+    Vector<Relay> found = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::containerRecoveryProgress) return;
+      Relay relay = {};
+      int64_t lastAdvanceMs = 0;
+      if (ProdigyWire::deserializeRecoveryProgressRelayPayload(frame->args, uint64_t(frame->terminal() - frame->args),
+                                                              relay.uuid, relay.progress, lastAdvanceMs) &&
+          relay.uuid == uuid)
+        found.push_back(relay);
+    });
+    return found;
+  };
+  auto reportsFor = [&](uint128_t uuid) {
+    uint32_t count = 0;
+    for (const Failure& failure : failures()) count += failure.uuid == uuid;
+    return count;
+  };
+  auto runUntil = [&](int64_t ms) {
+    const int64_t start = Time::now<TimeResolution::ms>();
+    while (Time::now<TimeResolution::ms>() - start < ms) scopedRing.runFor(10);
+  };
+  auto send = [&](Container *container, RecoveryPhase phase, uint64_t value, uint64_t total, const char *reason = nullptr) {
+    ProdigyRecoveryProgress progress = {};
+    progress.phase = phase;
+    progress.value = value;
+    progress.total = total;
+    if (reason) progress.reason.assign(reason);
+    String payload = {};
+    (void)ProdigyWire::serializeRecoveryProgressPayload(payload, progress);
+    String frame = {};
+    const uint32_t headerOffset = Message::appendHeader(frame, ContainerTopic::recoveryProgress);
+    Message::appendAlignedBuffer<Alignment::one>(frame, payload.data(), payload.size());
+    Message::finish(frame, headerOffset);
+    neuron.containerHandler(container, reinterpret_cast<Message *>(frame.data()));
+  };
+
+  Container *advancing = makeContainer(uint128_t(0x5301), 40, 250);
+  Container *held = makeContainer(uint128_t(0x5302), 40, 250);
+  Container *chatty = makeContainer(uint128_t(0x5303), 0, 0);
+  advancing->armHealthDeadline();
+  held->armHealthDeadline();
+  chatty->armHealthDeadline();
+
+  send(advancing, RecoveryPhase::seeding, 1, 10);
+  send(held, RecoveryPhase::starting, 0, 0);
+  send(held, RecoveryPhase::held, 0, 0, "journal corrupt; operator restore required");
+  runUntil(120);
+  send(advancing, RecoveryPhase::seeding, 2, 10);
+  runUntil(120);
+  send(advancing, RecoveryPhase::seeding, 3, 10);
+  runUntil(150);
+  // Past msTilHealthy (40 ms) by far, but advancing within the 250 ms bound.
+  suite.expect(reportsFor(advancing->plan.uuid) == 0 && neuron.stalledRelaunches == 0 && advancing->healthTimer != nullptr,
+               "recovery_progress_advancing_within_the_stall_bound_is_not_reported_at_ms_til_healthy");
+
+  // No advance for the bound: one in-place relaunch, nothing reported yet.
+  runUntil(300);
+  suite.expect(neuron.stalledRelaunches == 1 && advancing->recoveryStallRelaunches == 1 &&
+                   advancing->recoveryStallRelaunchKillPending && reportsFor(advancing->plan.uuid) == 0 &&
+                   std::strstr(advancing->recoveryStallReport.c_str(), "recovery stalled in phase seeding at 3 of 10 for ") != nullptr,
+               "recovery_progress_stall_relaunches_the_member_in_place_once");
+
+  // The relaunched process starts over and stalls again: reported as the
+  // health deadline naming the stall, never relaunched twice.
+  advancing->recoveryStallRelaunchKillPending = false;
+  advancing->armHealthDeadline();
+  send(advancing, RecoveryPhase::seeding, 1, 10);
+  runUntil(450);
+  Failure second = {};
+  for (const Failure& failure : failures())
+    if (failure.uuid == advancing->plan.uuid) second = failure;
+  suite.expect(neuron.stalledRelaunches == 1 && reportsFor(advancing->plan.uuid) == 1 && second.restart == false &&
+                   std::strstr(second.report.c_str(), "recovery stalled in phase seeding at 1 of 10 for ") != nullptr,
+               "recovery_progress_second_stall_is_reported_as_the_health_deadline_naming_the_stall");
+
+  // Held: never relaunched or reported, whatever the clock says.
+  suite.expect(held->plan.recoveryHeld && held->healthTimer == nullptr && reportsFor(held->plan.uuid) == 0 &&
+                   neuron.stalledRelaunches == 1,
+               "recovery_progress_held_member_is_never_relaunched_or_reported_by_any_deadline");
+  // A held member whose bound is long past reaches the deadline path anyway
+  // (a racing timer): still nothing.
+  held->recoveryLastAdvanceMs = 1;
+  suite.expect(neuron.judgeRecoveryAtHealthDeadline(held, Time::now<TimeResolution::ms>()) && neuron.stalledRelaunches == 1,
+               "recovery_progress_held_member_is_never_judged_at_a_late_deadline");
+  Vector<Relay> heldRelays = relays(held->plan.uuid);
+  suite.expect(heldRelays.size() == 2 && heldRelays[1].progress.held() &&
+                   heldRelays[1].progress.reason == "journal corrupt; operator restore required"_ctv,
+               "recovery_progress_held_frame_is_relayed_immediately");
+
+  // Coalescing: a phase's first frame now, later advances at most once a
+  // second and always the latest; a heartbeat is not relayed.
+  send(chatty, RecoveryPhase::replaying, 1, 100);
+  send(chatty, RecoveryPhase::replaying, 2, 100);
+  send(chatty, RecoveryPhase::replaying, 3, 100);
+  const size_t immediate = relays(chatty->plan.uuid).size();
+  runUntil(1'150);
+  send(chatty, RecoveryPhase::replaying, 3, 100);
+  runUntil(100);
+  Vector<Relay> chattyRelays = relays(chatty->plan.uuid);
+  suite.expect(immediate == 1 && chattyRelays.size() == 2 && chattyRelays[1].progress.value == 3,
+               "recovery_progress_relay_is_coalesced_to_the_latest_frame_once_a_second");
+
+  // A state upload replays the latest frames and the unhealed relaunch.
+  advancing->recoveryStallRelaunchedAtMs = 4242;
+  advancing->recoveryStallReport.assign("recovery stalled in phase seeding at 3 of 10 for 260 ms; relaunched in place"_ctv);
+  const size_t relaysBefore = relays(chatty->plan.uuid).size() + relays(held->plan.uuid).size();
+  neuron.replayRecoveryStateToBrain();
+  bool replayedRelaunch = false;
+  for (const Failure& failure : failures())
+    replayedRelaunch = replayedRelaunch || (failure.uuid == advancing->plan.uuid && failure.atMs == 4242 && failure.restart);
+  suite.expect(replayedRelaunch && relays(chatty->plan.uuid).size() + relays(held->plan.uuid).size() == relaysBefore + 2,
+               "recovery_progress_state_upload_replays_the_latest_frame_and_the_relaunch_report");
+
+  // Healthy clears the hold and resets the relaunch budget.
+  String healthyFrame = {};
+  neuron.containerHandler(held, buildReadyMessage(healthyFrame));
+  advancing->noteHealthyReported();
+  suite.expect(!held->plan.recoveryHeld && advancing->recoveryStallRelaunches == 0,
+               "recovery_progress_healthy_clears_the_hold_and_the_relaunch_budget");
+
+  for (Container *container : {advancing, held, chatty})
+  {
+    container->cancelHealthDeadline();
+    container->cancelRecoveryRelay();
+    neuron.containers.erase(container->plan.uuid);
+    container->pid = -1;
+    container->waitidPending = false;
+    delete container;
+  }
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
 // killContainer signals a pid read from cgroup.procs only through a pidfd
 // opened first, and only while cgroup.procs read again after the open still
 // lists it. A listed process that is reaped and whose pid an unrelated host
@@ -52050,6 +52294,7 @@ int main(void)
     testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
     testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
     testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
+    if (std::getenv("PRODIGY_TEST_RECOVERY_PROGRESS")) testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
     dprintf(STDOUT_FILENO, "shard_growth_restore passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
   }
@@ -53509,6 +53754,7 @@ int main(void)
   testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
   testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
   testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
+  testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);

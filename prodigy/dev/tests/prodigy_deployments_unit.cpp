@@ -4712,6 +4712,104 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
                "green_placement_uses_a_free_machine_whenever_one_exists");
 }
 
+// Recovery progress at the Brain (contract-recovery-progress.md). A launch
+// that advances is judged by its stall bound; a held member is never judged,
+// killed or replaced, its hold is replicated, and every operation it blocks
+// waits and names it. A stalled member that is its group's last data holder
+// is held, not replaced. A replayed relaunch report is recorded once.
+static void testRecoveryProgressAtTheBrain(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack racks[3] = {};
+  Machine hosts[3] = {};
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.nLogicalCores = 1;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.nShardGroups = 1;
+  ContainerView members[3] = {};
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    racks[i].uuid = 0x1980b000 + i;
+    hosts[i].uuid = 0x1980b100 + i;
+    hosts[i].rack = &racks[i];
+    hosts[i].state = MachineState::healthy;
+    auto& member = members[i];
+    member.uuid = 0x1980b200 + i;
+    member.machine = &hosts[i];
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.isStateful = true;
+    member.shardGroup = 0;
+    member.state = ContainerState::scheduled;
+    deployment.containers.insert(&member);
+    deployment.containersByShardGroup.insert(0, &member);
+    brain.containers.insert_or_assign(member.uuid, &member);
+  }
+  ContainerView& a = members[0];
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+
+  ProdigyRecoveryProgress frame = {};
+  frame.phase = RecoveryPhase::seeding;
+  frame.value = 1;
+  frame.total = 10;
+  const uint32_t messagesBefore = brain.progressCount;
+  deployment.noteRecoveryProgress(&a, frame, nowMs);
+  suite.expect(a.recoveryProgressReported && deployment.recoveryAdjustedDueMs(a.uuid, nowMs + 10) == nowMs + 120'000 &&
+                   deployment.recoveryAdjustedDueMs(members[1].uuid, nowMs + 10) == nowMs + 10 &&
+                   brain.progressCount == messagesBefore + 1,
+               "brain_recovery_progress_moves_the_launch_deadline_to_the_stall_bound_from_the_last_advance");
+
+  ProdigyRecoveryProgress held = {};
+  held.phase = RecoveryPhase::held;
+  held.reason.assign("journal corrupt; operator restore required"_ctv);
+  deployment.noteRecoveryProgress(&a, held, nowMs);
+  ContainerPlan replicated = a.generatePlan(deployment.plan);
+  String serialized = {};
+  ContainerPlan restored = {};
+  const bool roundTrip = BitseryEngine::serialize(serialized, replicated) && BitseryEngine::deserializeSafe(serialized, restored);
+  suite.expect(a.recoveryHeld && deployment.recoveryAdjustedDueMs(a.uuid, nowMs) == INT64_MAX && roundTrip &&
+                   restored.recoveryHeld && restored.recoveryHeldReason == held.reason && restored.recoveryHeldSinceMs == a.recoveryHeldSinceMs,
+               "brain_held_member_is_never_judged_and_its_hold_is_replicated");
+
+  const uint32_t blocksBefore = brain.progressCount;
+  const bool blocked = deployment.heldMemberBlocks(std::string_view("topology arming")) &&
+      deployment.heldMemberBlocks(std::string_view("topology arming"));
+  auto text = [](const String& value) {
+    return std::string_view(reinterpret_cast<const char *>(value.data()), value.size());
+  };
+  suite.expect(blocked && brain.progressCount == blocksBefore + 1 &&
+                   text(brain.lastProgressMessage).starts_with("topology arming waits: held member ") &&
+                   text(brain.lastProgressMessage).ends_with(": journal corrupt; operator restore required"),
+               "brain_held_member_blocks_an_operation_and_names_itself_once");
+
+  String deadline = {};
+  deadline.assign("container did not report healthy within 30000 ms of starting deployment 1"_ctv);
+  deployment.containerFailed(&a, nowMs, prodigyContainerHealthDeadlineSignal, deadline, false);
+  suite.expect(deployment.containers.contains(&a) && a.state == ContainerState::scheduled && deployment.toSchedule.empty() &&
+                   a.nCrashes == 0,
+               "brain_held_member_is_never_killed_or_replaced_by_a_health_deadline");
+
+  frame.value = 2;
+  deployment.noteRecoveryProgress(&a, frame, nowMs);
+  suite.expect(!a.recoveryHeld && !deployment.heldMemberBlocks(std::string_view("topology arming")),
+               "brain_a_later_progress_frame_clears_the_hold");
+
+  // No healthy sibling: the stalled member may hold its group's only data.
+  String stalled = {};
+  stalled.assign("recovery stalled in phase seeding at 2 of 10 for 120004 ms"_ctv);
+  deployment.containerFailed(&a, nowMs, prodigyContainerHealthDeadlineSignal, stalled, false);
+  suite.expect(a.recoveryHeld && deployment.containers.contains(&a) && deployment.toSchedule.empty() &&
+                   text(a.recoveryHeldReason).starts_with("stalled and is its group's last data holder"),
+               "brain_stalled_last_data_holder_is_held_not_replaced");
+
+  thisBrain = savedBrain;
+}
+
 static void testContestedTopologyPlacement(TestSuite& suite)
 {
   TestBrain brain;
@@ -14239,6 +14337,7 @@ int main(void)
     testContestedTopologyPlacement(suite);
     testTopologyArmDeclineReasons(suite);
     testGreenBesideBluePlacement(suite);
+    testRecoveryProgressAtTheBrain(suite);
     if (selector != nullptr)
     {
       testPartialGreenRecoveryScheduling(suite);

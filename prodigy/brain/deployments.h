@@ -5384,6 +5384,15 @@ public:
     String growth = {};
     if (!statefulShardGroupGrowthReady(&growth)) return pending(std::string_view(reinterpret_cast<const char *>(growth.data()), growth.size()));
     if (!verticalResizeUnobservedMembers.empty()) return pending("a vertical resize is waiting for members to report");
+    if (const ContainerView *held = recoveryHeldMember())
+    {
+      (void)heldMemberBlocks(std::string_view("topology arming"));
+      String uuid = {};
+      uuid.assignItoh(held->uuid);
+      String why = {};
+      why.snprintf<"held member {}: {}"_ctv>(uuid, held->recoveryHeldReason);
+      return pending(std::string_view(reinterpret_cast<const char *>(why.data()), why.size()));
+    }
     Vector<uint32_t> groups;
     for (uint32_t group = 0; group < nShardGroups; ++group)
       for (uint32_t i = 0; i < statefulShardGroupReplicaCount; ++i) groups.push_back(group);
@@ -6942,6 +6951,7 @@ public:
 
   bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
   {
+    if (heldMemberBlocks(std::string_view("shard growth"))) return false;
     ShardPlacements selected = {};
     bool ignored = false;
     if (!selectNextStatefulShardGroup(selected, shortfall ? *shortfall : ignored)) return false;
@@ -7266,6 +7276,8 @@ private:
     {
       return;
     }
+    // Constructive retirement never retires a held member; it waits.
+    if (heldMemberBlocks(std::string_view("constructive retirement"))) return;
 
     // This call may start an asynchronous durable-authority admission.  It
     // deliberately queues no destruction until that owner re-enters here.
@@ -8559,6 +8571,7 @@ private:
   // a larger authorized shape is a request, never a ceiling.
   void growStatefulStore(uint64_t fired, int64_t cpuDiff, int64_t memoryDiff, int64_t storageDiff, int64_t nowMs)
   {
+    if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
       if (ProdigyMetrics::maskHasScalingDimension(fired, resource) && statefulVerticalAtCeiling(resource))
       {
@@ -9214,9 +9227,10 @@ public:
         ContainerView *victim = nullptr;
         for (ContainerView *container : containers)
         {
+          // A held member is never the one a scale-in retires.
           if (container == nullptr || container->lifetime != lifetime || container->machine == nullptr ||
               container->state != ContainerState::healthy || container->plannedWork != nullptr ||
-              recoveredStatelessContainerHostIsLive(container) == false)
+              container->recoveryHeld || recoveredStatelessContainerHostIsLive(container) == false)
           {
             continue;
           }
@@ -13169,6 +13183,14 @@ public:
 
   void containerFailed(ContainerView *container, int64_t approxTimeMs, int signal, const String& report, bool restarted)
   {
+    // A Neuron replays an in-place relaunch's report after every state
+    // upload until the member is healthy; one already recorded is not a new
+    // failure.
+    if (container != nullptr && restarted)
+      for (const FailureReport& recorded : failureReports)
+        if (recorded.containerUUID == container->uuid && recorded.approxTimeMs == approxTimeMs && recorded.restarted &&
+            recorded.signal == signal)
+          return;
     // Brain can still hear a Neuron report for a process whose predecessor
     // plan has already been retired. The app-head fallback must never debit
     // a healthy successor for that unowned process.
@@ -13236,6 +13258,36 @@ public:
     // by name, with its process killed and nothing relaunched.  A canary is
     // judged at the deadline.  Any other member is held out of service, not
     // replaced: a slow restart never becomes a replacement loop.
+    // One operator message per stalled recovery (the relaunch in place and
+    // the stall after it each say so).
+    static constexpr std::string_view stalledPrefix = std::string_view("recovery stalled");
+    if (report.size() >= stalledPrefix.size() && std::memcmp(report.data(), stalledPrefix.data(), stalledPrefix.size()) == 0)
+    {
+      String uuid = {};
+      uuid.assignItoh(container->uuid);
+      String message = {};
+      message.snprintf<"member {}: {}"_ctv>(uuid, report);
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+
+    // A held member is never killed, relaunched or replaced by a deadline
+    // or a stall, and a stalled last data holder of its group is held for an
+    // operator: both stay out of service with their process left running.
+    if (signal == prodigyContainerHealthDeadlineSignal &&
+        (container->recoveryHeld || stalledLastDataHolder(container, report)))
+    {
+      if (!container->recoveryHeld)
+      {
+        String reason = {};
+        reason.snprintf<"stalled and is its group's last data holder; held for an operator: {}"_ctv>(report);
+        if (reason.size() > prodigyRecoveryProgressReasonMaxBytes) reason.resize(prodigyRecoveryProgressReasonMaxBytes);
+        setRecoveryHeld(container, reason, Time::now<TimeResolution::ms>());
+      }
+      if (eraseLateLaunchHealthGrace(container->uuid)) thisBrain->noteLateLaunchHealthGraceChanged();
+      promotionAwaitedLaunches.erase(container->uuid);
+      return;
+    }
+
     if (signal == prodigyContainerHealthDeadlineSignal)
     {
       for (ApplicationDeployment *owner = this; owner != nullptr; owner = owner->next)
@@ -15427,6 +15479,159 @@ public:
     return state == DeploymentState::none || state == DeploymentState::deploying || state == DeploymentState::canaries;
   }
 
+  // Recovery progress and held members (contract-recovery-progress.md).
+  // A launch that reports progress is judged by its stall bound, not by
+  // the total time it takes; a held member is never judged at all.
+  bool deployWaitingOnHeldMember = false;
+  bytell_hash_set<uint128_t> heldMemberBlockReported;
+
+  static ContainerView *firstRecoveryHeldMember(const bytell_hash_set<ContainerView *>& members)
+  {
+    for (ContainerView *member : members)
+      if (member != nullptr && member->recoveryHeld && member->state != ContainerState::destroyed) return member;
+    return nullptr;
+  }
+
+  ContainerView *recoveryHeldMember(void) const
+  {
+    if (ContainerView *held = firstRecoveryHeldMember(containers)) return held;
+    return previous != nullptr ? firstRecoveryHeldMember(previous->containers) : nullptr;
+  }
+
+  // An operation a held member blocks (an in-place update, a constructive
+  // retirement, topology arming, shard growth, a vertical step) waits and
+  // reports "held member <uuid>: <reason>" once per member.
+  bool heldMemberBlocks(std::string_view operation)
+  {
+    ContainerView *held = recoveryHeldMember();
+    if (held == nullptr)
+    {
+      heldMemberBlockReported.clear();
+      return false;
+    }
+    if (!heldMemberBlockReported.contains(held->uuid) && thisBrain != nullptr)
+    {
+      heldMemberBlockReported.insert(held->uuid);
+      String uuid = {};
+      uuid.assignItoh(held->uuid);
+      String what = {};
+      what.assign(operation);
+      String message = {};
+      message.snprintf<"{} waits: held member {}: {}"_ctv>(what, uuid, held->recoveryHeldReason);
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+    return true;
+  }
+
+  // The deadline a launch is judged at: never for a held member; for one
+  // still advancing, the stall bound from its last advance.
+  int64_t recoveryAdjustedDueMs(uint128_t uuid, int64_t dueAtMs) const
+  {
+    if (thisBrain == nullptr) return dueAtMs;
+    auto found = thisBrain->containers.find(uuid);
+    if (found == thisBrain->containers.end() || found->second == nullptr) return dueAtMs;
+    const ContainerView *member = found->second;
+    if (member->recoveryHeld) return INT64_MAX;
+    if (!member->recoveryProgressReported) return dueAtMs;
+    return std::max(dueAtMs, member->recoveryLastAdvanceMs + prodigyRecoveryStallMs(plan.config));
+  }
+
+  void setRecoveryHeld(ContainerView *container, const String& reason, int64_t nowMs)
+  {
+    if (container->recoveryHeld && container->recoveryHeldReason == reason) return;
+    if (!container->recoveryHeld) container->recoveryHeldSinceMs = nowMs;
+    container->recoveryHeld = true;
+    container->recoveryHeldReason = reason;
+    if (thisBrain == nullptr) return;
+    thisBrain->replicateContainerRuntimeStateToFollowers(container);
+    String uuid = {};
+    uuid.assignItoh(container->uuid);
+    String message = {};
+    message.snprintf<"member {} is held: {}; operator action required"_ctv>(uuid, reason);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  void clearRecoveryHeld(ContainerView *container)
+  {
+    if (!container->recoveryHeld) return;
+    container->recoveryHeld = false;
+    container->recoveryHeldReason.clear();
+    container->recoveryHeldSinceMs = 0;
+    heldMemberBlockReported.erase(container->uuid);
+    if (thisBrain == nullptr) return;
+    thisBrain->replicateContainerRuntimeStateToFollowers(container);
+    String uuid = {};
+    uuid.assignItoh(container->uuid);
+    String message = {};
+    message.snprintf<"member {} is no longer held"_ctv>(uuid);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    armLateLaunchHealthDeadline();
+    if (statefulWorkerTopologyUpgradePending) resumeStatefulTopologyRetirement();
+    // A rollout that waited on this member resumes.
+    for (ApplicationDeployment *version = this; version != nullptr; version = version->next)
+    {
+      if (version->deployWaitingOnHeldMember && version->recoveryHeldMember() == nullptr)
+      {
+        version->deployWaitingOnHeldMember = false;
+        version->deploy();
+        break;
+      }
+    }
+  }
+
+  // NeuronTopic::containerRecoveryProgress. Not durable except held; the
+  // Neuron replays its latest frame to a new master.
+  void noteRecoveryProgress(ContainerView *container, const ProdigyRecoveryProgress& frame, int64_t lastAdvanceMs)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    if (frame.held())
+    {
+      setRecoveryHeld(container, frame.reason, nowMs);
+      return;
+    }
+    clearRecoveryHeld(container);
+    const ProdigyRecoveryProgress previousFrame = container->recoveryProgress;
+    const bool hadFrame = container->recoveryProgressReported;
+    container->recoveryProgress = frame;
+    container->recoveryProgressReported = true;
+    container->recoveryLastAdvanceMs = lastAdvanceMs > 0 ? lastAdvanceMs : nowMs;
+    // One message per phase change and per 10% step of a known total.
+    const auto decile = [](const ProdigyRecoveryProgress& progress) -> uint64_t {
+      return progress.total ? std::min<uint64_t>(progress.value, progress.total) * 10 / progress.total : 0;
+    };
+    if (thisBrain != nullptr &&
+        (!hadFrame || previousFrame.phase != frame.phase || (frame.total && decile(frame) != decile(previousFrame))))
+    {
+      String uuid = {};
+      uuid.assignItoh(container->uuid);
+      String message = {};
+      if (frame.total)
+        message.snprintf<"member {} recovering: {} {itoa} of {itoa} ({itoa}%)"_ctv>(
+            uuid, String(prodigyRecoveryPhaseName(frame.phase)), frame.value, frame.total,
+            std::min<uint64_t>(frame.value, frame.total) * 100 / frame.total);
+      else
+        message.snprintf<"member {} recovering: {} {itoa}"_ctv>(uuid, String(prodigyRecoveryPhaseName(frame.phase)), frame.value);
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+    armLateLaunchHealthDeadline();
+  }
+
+  // A stalled stateful member with no healthy sibling in its group may be
+  // the last holder of its group's acknowledged data: an empty replacement
+  // could recover nothing from anyone. It is held for an operator instead.
+  bool stalledLastDataHolder(const ContainerView *container, const String& report)
+  {
+    static constexpr std::string_view stalled = std::string_view("recovery stalled");
+    if (!plan.isStateful || container == nullptr || !container->isStateful || report.size() < stalled.size() ||
+        std::memcmp(report.data(), stalled.data(), stalled.size()) != 0) return false;
+    bool healthySibling = false;
+    containersByShardGroup.forEntries(container->shardGroup, [&](ContainerView *member) {
+      healthySibling = healthySibling || (member != nullptr && member != container && !member->processLost &&
+                                          member->state == ContainerState::healthy);
+    });
+    return !healthySibling;
+  }
+
   // A repeated Neuron report cannot extend an existing grace period.
   bool holdLateAwaitedLaunch(ContainerView *container)
   {
@@ -15473,8 +15678,9 @@ public:
     if (Ring::getRingFD() <= 0 || !thisBrain->canControlNeurons()) return;
     int64_t soonest = INT64_MAX;
     for (const auto& grace : thisBrain->lateLaunchHealthGraces)
-      if (grace.deploymentID == plan.config.deploymentID()) soonest = std::min(soonest, grace.dueAtMs);
-    for (const auto& [uuid, dueAtMs] : promotionAwaitedLaunches) soonest = std::min(soonest, dueAtMs);
+      if (grace.deploymentID == plan.config.deploymentID())
+        soonest = std::min(soonest, recoveryAdjustedDueMs(grace.containerUUID, grace.dueAtMs));
+    for (const auto& [uuid, dueAtMs] : promotionAwaitedLaunches) soonest = std::min(soonest, recoveryAdjustedDueMs(uuid, dueAtMs));
     if (soonest == INT64_MAX)
     {
       cancelLateLaunchHealthDeadline();
@@ -15615,7 +15821,7 @@ public:
         pruned = true;
         continue;
       }
-      if (nowMs >= it->dueAtMs) overdue.push_back(it->containerUUID);
+      if (nowMs >= recoveryAdjustedDueMs(it->containerUUID, it->dueAtMs)) overdue.push_back(it->containerUUID);
       ++it;
     }
     if (pruned) thisBrain->noteLateLaunchHealthGraceChanged();
@@ -15632,7 +15838,7 @@ public:
         it = promotionAwaitedLaunches.erase(it);
         continue;
       }
-      if (nowMs >= it->second) promotionOverdue.push_back(it->first);
+      if (nowMs >= recoveryAdjustedDueMs(it->first, it->second)) promotionOverdue.push_back(it->first);
       ++it;
     }
     for (uint128_t uuid : promotionOverdue)
@@ -17672,6 +17878,14 @@ public:
   void deploy(void)
   {
     if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) co_return;
+    // A version change updates members in place or retires them
+    // constructively; neither touches a held member. The rollout waits and
+    // resumes when the member is no longer held.
+    if (plan.isStateful && previous != nullptr && heldMemberBlocks(std::string_view("the stateful version change")))
+    {
+      deployWaitingOnHeldMember = true;
+      co_return;
+    }
     if (plan.isStateful)
     {
       prodigyLogDeployHeapSnapshot(
@@ -18200,6 +18414,44 @@ public:
     return true;
   }
 
+  // Per recovering member: phase, value of total (with a percent when the
+  // total is known), the time since its last advance and its current
+  // deadline. Per held member: the reason, since when, and that an operator
+  // must act. Carried in the report's hold text, within its 4096 bytes.
+  void reportMemberRecovery(DeploymentStatusReport& report)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    for (const ContainerView *member : containers)
+    {
+      if (member == nullptr) continue;
+      String line = {};
+      String uuid = {};
+      uuid.assignItoh(member->uuid);
+      if (member->recoveryHeld)
+        line.snprintf<"member {} held since {itoa} ms ago: {}; operator action required"_ctv>(
+            uuid, uint64_t(std::max<int64_t>(nowMs - member->recoveryHeldSinceMs, 0)), member->recoveryHeldReason);
+      else if (member->recoveryProgressReported && member->state != ContainerState::healthy)
+      {
+        const ProdigyRecoveryProgress& progress = member->recoveryProgress;
+        const int64_t sinceMs = std::max<int64_t>(nowMs - member->recoveryLastAdvanceMs, 0);
+        const int64_t deadlineMs = member->recoveryLastAdvanceMs + prodigyRecoveryStallMs(plan.config) - nowMs;
+        if (progress.total)
+          line.snprintf<"member {} recovering: {} {itoa} of {itoa} ({itoa}%), last advance {itoa} ms ago, deadline in {itoa} ms"_ctv>(
+              uuid, String(prodigyRecoveryPhaseName(progress.phase)), progress.value, progress.total,
+              std::min<uint64_t>(progress.value, progress.total) * 100 / progress.total, uint64_t(sinceMs),
+              uint64_t(std::max<int64_t>(deadlineMs, 0)));
+        else
+          line.snprintf<"member {} recovering: {} {itoa}, last advance {itoa} ms ago, deadline in {itoa} ms"_ctv>(
+              uuid, String(prodigyRecoveryPhaseName(progress.phase)), progress.value, uint64_t(sinceMs),
+              uint64_t(std::max<int64_t>(deadlineMs, 0)));
+      }
+      else continue;
+      if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(line);
+    }
+  }
+
   DeploymentStatusReport generateReport(void)
   {
     DeploymentStatusReport report {};
@@ -18260,6 +18512,7 @@ public:
       appendDemands(false);
     }
     reportRecoveryPendingInventory(report);
+    reportMemberRecovery(report);
 
     if (failureReports.size() <= maxFailureReports)
     {

@@ -1714,6 +1714,63 @@ static bool deserializeStatefulMemberRetirementNoticePayload(const uint8_t *inpu
          prodigyStatefulMemberRetirementNoticeValid(notice);
 }
 
+// container -> Neuron: version(1) phase(1) value(8) total(8) reasonLength(2) reason
+// Neuron -> Brain:     containerUUID(16) <the container's payload> lastAdvanceMs(8)
+static bool serializeRecoveryProgressPayload(String& output, const ProdigyRecoveryProgress& progress)
+{
+  output.clear();
+  if (!prodigyRecoveryProgressValid(progress)) return false;
+  Writer writer(output);
+  writer.u8(progress.version);
+  writer.u8(uint8_t(progress.phase));
+  writer.u64(progress.value);
+  writer.u64(progress.total);
+  writer.u16(uint16_t(progress.reason.size()));
+  writer.raw(progress.reason.data(), progress.reason.size());
+  return true;
+}
+
+static bool readRecoveryProgress(Reader& reader, ProdigyRecoveryProgress& progress)
+{
+  uint8_t phase = 0;
+  uint16_t reasonLength = 0;
+  const uint8_t *reason = nullptr;
+  if (!reader.u8(progress.version) || !reader.u8(phase) || !reader.u64(progress.value) || !reader.u64(progress.total) ||
+      !reader.u16(reasonLength) || reasonLength > prodigyRecoveryProgressReasonMaxBytes || !reader.raw(reason, reasonLength))
+    return false;
+  progress.phase = RecoveryPhase(phase);
+  progress.reason.clear();
+  if (reasonLength) progress.reason.assign(const_cast<uint8_t *>(reason), reasonLength);
+  return prodigyRecoveryProgressValid(progress);
+}
+
+static bool deserializeRecoveryProgressPayload(const uint8_t *input, uint64_t inputSize, ProdigyRecoveryProgress& progress)
+{
+  Reader reader(input, inputSize);
+  return readRecoveryProgress(reader, progress) && reader.done();
+}
+
+static bool serializeRecoveryProgressRelayPayload(String& output, uint128_t containerUUID,
+                                                  const ProdigyRecoveryProgress& progress, int64_t lastAdvanceMs)
+{
+  String frame = {};
+  if (containerUUID == 0 || !serializeRecoveryProgressPayload(frame, progress)) return false;
+  output.clear();
+  Writer writer(output);
+  writer.u128(containerUUID);
+  writer.raw(frame.data(), frame.size());
+  writer.i64(lastAdvanceMs);
+  return true;
+}
+
+static bool deserializeRecoveryProgressRelayPayload(const uint8_t *input, uint64_t inputSize, uint128_t& containerUUID,
+                                                    ProdigyRecoveryProgress& progress, int64_t& lastAdvanceMs)
+{
+  Reader reader(input, inputSize);
+  return reader.u128(containerUUID) && containerUUID != 0 && readRecoveryProgress(reader, progress) &&
+      reader.i64(lastAdvanceMs) && lastAdvanceMs >= 0 && reader.done();
+}
+
 static bool serializeStatefulMemberRetirementAckPayload(String& output, const ProdigyStatefulMemberRetirementAck& ack)
 {
   output.clear();

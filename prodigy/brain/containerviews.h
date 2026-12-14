@@ -78,6 +78,19 @@ public:
   bool launchConfirmationExpired = false;
   bool suppressStartupPairingNotifications = false;
   bool runtimeReady = false;
+  // The latest recovery progress its Neuron relayed (not durable; the Neuron
+  // replays it to a new master), and the Neuron-observed time of its last
+  // advance. recoveryProgressReported is false until a frame arrives.
+  ProdigyRecoveryProgress recoveryProgress;
+  bool recoveryProgressReported = false;
+  int64_t recoveryLastAdvanceMs = 0;
+  // Held, needs an operator (RecoveryPhase::held). Replicated through the
+  // container runtime plan. A held member counts as healthy for pairings and
+  // as not healthy for updates, retirement, topology arming, shard growth and
+  // vertical steps; no deadline or stall kills, relaunches or replaces it.
+  bool recoveryHeld = false;
+  String recoveryHeldReason;
+  int64_t recoveryHeldSinceMs = 0;
   // A same-container binary update was sent and its Neuron receipt has not
   // arrived.  Health from the old process must not count for the new plan.
   bool inPlaceUpdateReceiptPending = false;
@@ -822,6 +835,9 @@ public:
     plan.advertisements = advertisements;
     plan.requiresDatacenterUniqueTag = dplan.requiresDatacenterUniqueTag;
     plan.runtimeReady = runtimeReady;
+    plan.recoveryHeld = recoveryHeld;
+    plan.recoveryHeldReason = recoveryHeldReason;
+    plan.recoveryHeldSinceMs = recoveryHeldSinceMs;
     populateActivePairings(plan);
 
     if (dplan.config.type == ApplicationType::task || lifetime == ApplicationLifetime::canary)
