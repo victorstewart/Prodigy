@@ -1371,6 +1371,18 @@ public:
 
 };
 
+// A container ready frame: it always carries the resize adoption declaration.
+static Message *buildReadyMessage(String& buffer, bool acknowledgesResize = false)
+{
+  buffer.clear();
+  ProdigyWire::ResizeAdoptionDeclaration declaration = {};
+  declaration.acknowledgesResize = acknowledgesResize;
+  String payload = {};
+  (void)ProdigyWire::serializeResizeAdoptionDeclaration(payload, declaration);
+  (void)ProdigyWire::constructPackedFrame(buffer, ContainerTopic::healthy, payload);
+  return reinterpret_cast<Message *>(buffer.data());
+}
+
 template <typename Handler>
 static void forEachMessageInBuffer(String& buffer, Handler&& handler);
 
@@ -28388,7 +28400,7 @@ static void testNeuronRecvAndSendSocketWrappers(TestSuite& suite)
       fixture.container.plan.state = ContainerState::scheduled;
 
       String inbound = {};
-      buildContainerMessage(inbound, ContainerTopic::healthy);
+      buildReadyMessage(inbound);
       std::memcpy(fixture.container.rBuffer.pTail(), inbound.data(), inbound.size());
       fixture.container.pendingRecv = true;
 
@@ -28686,7 +28698,7 @@ static void testNeuronContainerHandlerForwardsHealthyToBrain(TestSuite& suite)
   container.plan.state = ContainerState::scheduled;
 
   String buffer = {};
-  Message *message = buildContainerMessage(buffer, ContainerTopic::healthy);
+  Message *message = buildReadyMessage(buffer);
   neuron.containerHandler(&container, message);
 
   uint32_t healthyFrames = 0;
@@ -29355,7 +29367,7 @@ static void testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithoutBra
   machine.upsertContainerIndexEntry(view->deploymentID, view);
 
   String buffer = {};
-  Message *message = buildContainerMessage(buffer, ContainerTopic::healthy);
+  Message *message = buildReadyMessage(buffer);
   neuron.containerHandler(&container, message);
 
   suite.expect(container.plan.state == ContainerState::healthy, "neuron_container_healthy_without_brain_stream_marks_runtime_container_healthy");
@@ -29473,7 +29485,7 @@ static void testNeuronContainerHandlerRelaysHealthyToMasterPeerWithoutBrainStrea
   container.plan.state = ContainerState::scheduled;
 
   String buffer = {};
-  Message *message = buildContainerMessage(buffer, ContainerTopic::healthy);
+  Message *message = buildReadyMessage(buffer);
   neuron.containerHandler(&container, message);
 
   uint32_t relayedHealthyFrames = 0;
@@ -29551,7 +29563,7 @@ static void testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithActive
   machine.upsertContainerIndexEntry(view->deploymentID, view);
 
   String buffer = {};
-  Message *message = buildContainerMessage(buffer, ContainerTopic::healthy);
+  Message *message = buildReadyMessage(buffer);
   neuron.containerHandler(&container, message);
 
   uint32_t forwardedHealthyFrames = 0;
@@ -30407,7 +30419,7 @@ static void testContainerHealthyWaitsForTCPListeners(TestSuite& suite)
 
     Container *container = makeListenerContainer(uint128_t(0x5206), serving, servingPidfd, servingPort);
     String buffer = {};
-    neuron.containerHandler(container, buildContainerMessage(buffer, ContainerTopic::healthy));
+    neuron.containerHandler(container, buildReadyMessage(buffer));
     suite.expect(container->plan.state != ContainerState::healthy && healthyFrames(neuron, container->plan.uuid) == 0,
                  "tcp_listener_gate_holds_healthy_while_the_declared_port_refuses");
     suite.expect(container->tcpListenerProbeTimer != nullptr, "tcp_listener_gate_keeps_probing_the_declared_port");
@@ -30419,7 +30431,7 @@ static void testContainerHealthyWaitsForTCPListeners(TestSuite& suite)
                  "tcp_listener_gate_forwards_healthy_once_the_declared_port_accepts");
 
     Container *silent = makeListenerContainer(uint128_t(0x5207), refusing, refusingPidfd, refusingPort);
-    neuron.containerHandler(silent, buildContainerMessage(buffer, ContainerTopic::healthy));
+    neuron.containerHandler(silent, buildReadyMessage(buffer));
     scopedRing.runFor(prodigyContainerTCPListenerProbeIntervalMs * 2);
     suite.expect(silent->plan.state != ContainerState::healthy && silent->tcpListenerFailureReport.size() == 0,
                  "tcp_listener_gate_keeps_a_refusing_container_inside_the_bound");
@@ -30556,7 +30568,7 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
                  "local_ingress_switchboard_consults_the_neuron_verdict");
 
     String buffer = {};
-    neuron.containerHandler(container, buildContainerMessage(buffer, ContainerTopic::healthy));
+    neuron.containerHandler(container, buildReadyMessage(buffer));
     suite.expect(neuron.localIngressAdmissionWithheldForTest(containerID),
                  "local_ingress_no_admission_while_the_declared_port_refuses");
     (void)listen(listener, 4);
@@ -30681,7 +30693,7 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
     stopping->plan.state = ContainerState::scheduled;
     stopping->plan.fragment = 0x22;
     const uint32_t stoppingID = neuron.generateLocalContainerIDForTest(stopping->plan.fragment);
-    neuron.containerHandler(stopping, buildContainerMessage(buffer, ContainerTopic::healthy));
+    neuron.containerHandler(stopping, buildReadyMessage(buffer));
     suite.expect(!neuron.localIngressAdmissionWithheldForTest(stoppingID), "local_ingress_admits_a_healthy_container");
     neuron.neuronHandler(buildNeuronMessage(buffer, NeuronTopic::killContainer, stopping->plan.uuid));
     suite.expect(stopping->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(stoppingID),
@@ -30871,7 +30883,7 @@ static void testNeuronHealthDeadlineReportsAMissedStart(TestSuite& suite)
   runUntil(150);
   // The slow starter reports healthy late, but within its deadline.
   String healthyFrame = {};
-  neuron.containerHandler(slow, buildContainerMessage(healthyFrame, ContainerTopic::healthy));
+  neuron.containerHandler(slow, buildReadyMessage(healthyFrame));
   runUntil(500);
 
   Vector<Failure> reported = failures();

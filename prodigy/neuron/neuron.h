@@ -6853,6 +6853,146 @@ public:
     return false;
   }
 
+  // Resize adoption (prodigy/neuron/resize.adoption.h decides; this
+  // performs). One resize per container at a time; the newest different
+  // request waits behind it, and the same deltaID is the same resize.
+  static ProdigyResizeGrant currentResizeGrant(const Container *container)
+  {
+    return {uint16_t(applicationSharedCPUCoreHint(container->plan.config)),
+            uint32_t(applicationRequestedCPUMillis(container->plan.config)),
+            container->plan.config.memoryMB, container->plan.config.storageMB};
+  }
+
+  void admitContainerResize(Container *container, const ProdigyWire::ResourceDelta& request, uint8_t observationVersion)
+  {
+    switch (container->resize.admit(request, observationVersion))
+    {
+      case ProdigyResizeAdoptionQueue::Admission::start:
+        {
+          performContainerResizeAction(container,
+              container->resize.current.begin(request, currentResizeGrant(container), container->resizeDeclaration));
+          break;
+        }
+      case ProdigyResizeAdoptionQueue::Admission::coalesced:
+        {
+          // A re-send of the resize being asked asks the container again;
+          // the hub repeats its latest answer. Nothing is applied twice.
+          if (container->resize.current.request.deltaID == request.deltaID &&
+              container->resize.current.stage == ProdigyResizeAdoption::Stage::asking)
+            sendContainerResizeRequest(container);
+          break;
+        }
+      case ProdigyResizeAdoptionQueue::Admission::queued:
+        {
+          break;
+        }
+      case ProdigyResizeAdoptionQueue::Admission::finished:
+        {
+          replyContainerResize(container, container->resize.finishedReply, container->resize.finishedDeltaID);
+          break;
+        }
+    }
+  }
+
+  void sendContainerResizeRequest(Container *container)
+  {
+    String payload;
+    if (ProdigyWire::serializeResourceDelta(payload, container->resize.current.request) &&
+        ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::resourceDelta, payload) &&
+        streamIsActive(container))
+    {
+      Ring::queueSend(container);
+    }
+  }
+
+  void armContainerResizeTimer(Container *container, uint16_t seconds)
+  {
+    cancelContainerResizeTimer(container);
+    TimeoutPacket *timer = new TimeoutPacket();
+    timer->identifier = container->plan.uuid;
+    timer->flags = uint64_t(NeuronTimeoutFlags::resizeAdoptionTimeout);
+    timer->originator = this;
+    timer->setTimeoutMs(int64_t(seconds) * 1000);
+    container->resourceDeltaTimer = timer;
+    Ring::queueTimeout(timer);
+  }
+
+  static void cancelContainerResizeTimer(Container *container)
+  {
+    if (container->resourceDeltaTimer)
+    {
+      Ring::queueCancelTimeout(container->resourceDeltaTimer);
+      container->resourceDeltaTimer = nullptr;
+    }
+  }
+
+  void performContainerResizeAction(Container *container, ProdigyResizeAdoption::Action action)
+  {
+    ProdigyResizeAdoption& resize = container->resize.current;
+    if (action.cancelTimer) cancelContainerResizeTimer(container);
+    if (action.revert)
+    {
+      String failure;
+      if (!ContainerManager::revertContainerResizeGrant(container, resize.previous.cores, resize.previous.memoryMB, &failure))
+        basics_log("neuron resize revert failed uuid=%llu deltaID=%llu reason=%s\n",
+                   (unsigned long long)container->plan.uuid, (unsigned long long)resize.request.deltaID, failure.c_str());
+    }
+    if (action.send) sendContainerResizeRequest(container);
+    if (action.armTimer) armContainerResizeTimer(container, resize.timeoutSeconds);
+    if (action.reply) replyContainerResize(container, action, resize.request.deltaID);
+    if (action.apply)
+    {
+      const ProdigyResizeGrant target = resize.target();
+      const uint128_t uuid = container->plan.uuid;
+      const uint64_t deltaID = resize.request.deltaID;
+      ContainerManager::applyContainerResizeGrant(container, target.cores, target.memoryMB, target.storageMB,
+          [this, uuid, deltaID](bool ok, const String& failure) {
+            auto it = containers.find(uuid);
+            if (it == containers.end() || !it->second->resize.active ||
+                it->second->resize.current.request.deltaID != deltaID) return;
+            if (!ok)
+            {
+              String text = failure;
+              basics_log("neuron adjustContainerResources failed uuid=%llu deltaID=%llu reason=%s\n",
+                         (unsigned long long)uuid, (unsigned long long)deltaID,
+                         text.size() ? text.c_str() : "unknown");
+            }
+            performContainerResizeAction(it->second, it->second->resize.current.applied(ok, failure));
+          });
+    }
+    if (action.finished)
+    {
+      ProdigyResizeAdoptionQueue::Queued next = {};
+      if (container->resize.finish(action, next))
+        performContainerResizeAction(container,
+            container->resize.current.begin(next.request, currentResizeGrant(container), container->resizeDeclaration));
+    }
+  }
+
+  // The reply carries what the cgroup and backing hold. Version 1 (an older
+  // Brain) hears only the final result.
+  void replyContainerResize(Container *container, const ProdigyResizeAdoption::Action& action, uint64_t deltaID)
+  {
+    const uint8_t version = container->resize.currentObservationVersion;
+    if (version == 0 || brain == nullptr) return;
+    if (version == 1 && action.outcome == ProdigyResizeOutcome::deferred) return;
+    const ProdigyResizeGrant held = currentResizeGrant(container);
+    if (version == 1)
+      Message::construct(brain->wBuffer, NeuronTopic::adjustContainerResources, uint8_t(1),
+          container->plan.uuid, held.cores, held.memoryMB, held.storageMB, uint8_t(action.granted));
+    else
+    {
+      String reason = {};
+      reason.assign(action.reason.substr(0, std::min<uint64_t>(action.reason.size(),
+          ProdigyIngressValidation::containerResourceObservationReasonMaxBytes), Copy::yes));
+      Message::construct(brain->wBuffer, NeuronTopic::adjustContainerResources,
+          ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion,
+          container->plan.uuid, held.cores, held.memoryMB, held.storageMB, uint8_t(action.granted),
+          deltaID, uint8_t(action.outcome), reason);
+    }
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
   void containerHandler(Container *container, Message *message)
   {
     uint8_t *args = message->args;
@@ -6891,6 +7031,10 @@ public:
         {
           // Validated above: empty, or the resize adoption declaration.
           (void)ProdigyWire::deserializeResizeAdoptionDeclaration(args, uint64_t(terminal - args), container->resizeDeclaration);
+          // A pending resize is asked again, with its deltaID, after the
+          // ready frame of every new container connection.
+          if (container->resize.active)
+            performContainerResizeAction(container, container->resize.current.containerReady(container->resizeDeclaration));
           container->noteHealthyReported();
           if (!containerTCPListenersProven(container)) break;
           acceptContainerHealthy(container);
@@ -7010,10 +7154,8 @@ public:
         {
           // The container's answer; ingress refused a request phase.
           ProdigyWire::ResourceDelta answer = {};
-          if (ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer))
-            PRODIGY_DEBUG_LOG("neuron resourceDelta answer uuid=%llu deltaID=%llu phase=%u\n",
-                              (unsigned long long)container->plan.uuid, (unsigned long long)answer.deltaID,
-                              unsigned(answer.phase));
+          if (ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer) && container->resize.active)
+            performContainerResizeAction(container, container->resize.current.answer(answer));
           break;
         }
       case ContainerTopic::credentialsRefresh:
@@ -10215,52 +10357,30 @@ public:
             Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
           }
           if (args < terminal) Message::extractArg<ArgumentNature::fixed>(args, observationVersion);
-          if (args != terminal || observationVersion > 1) break;
+          uint64_t deltaID = 0;
+          if (observationVersion == ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion && args < terminal)
+            Message::extractArg<ArgumentNature::fixed>(args, deltaID);
+          if (args != terminal || observationVersion > ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion) break;
 
           if (auto it = containers.find(containerUUID); it != containers.end())
           {
             Container *container = it->second;
-            String failureReport;
-            const bool applied = ContainerManager::adjustRunningContainerResources(container, targetCores, targetMemoryMB, targetStorageMB, &failureReport);
-            if (applied)
-            {
-              String payload;
-              ProdigyWire::ResourceDelta request = {};
-              request.deltaID = ++container->resizeLocalDeltaSequence;
-              request.cpuMode = applicationUsesSharedCPUs(container->plan.config) ? ProdigyWire::ResourceDeltaCPUMode::shared
-                                                                                 : ProdigyWire::ResourceDeltaCPUMode::dedicated;
-              request.nLogicalCores = targetCores;
-              request.cpuMillis = uint32_t(applicationRequestedCPUMillis(container->plan.config));
-              request.memoryMB = targetMemoryMB;
-              request.storageMB = targetStorageMB;
-              request.isDownscale = isDownscale;
-              request.graceSeconds = graceSeconds;
-              if (ProdigyWire::serializeResourceDelta(payload, request) &&
-                  ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::resourceDelta, payload) &&
-                  streamIsActive(container))
-              {
-                Ring::queueSend(container);
-              }
-            }
-            else
-            {
-              basics_log("neuron adjustContainerResources failed uuid=%llu targetCores=%u targetMemoryMB=%u targetStorageMB=%u reason=%s\n",
-                         (unsigned long long)containerUUID,
-                         unsigned(targetCores),
-                         unsigned(targetMemoryMB),
-                         unsigned(targetStorageMB),
-                         (failureReport.size() ? failureReport.c_str() : "unknown"));
-            }
-            // Legacy callers never requested a reply. New serving-authority
-            // callers need the applied observation, not an optimistic send
-            // receipt and not a disruptive full stateUpload/routing reset.
-            if (observationVersion == 1 && brain != nullptr && streamIsActive(brain))
-            {
-              Message::construct(brain->wBuffer, NeuronTopic::adjustContainerResources, uint8_t(1),
-                  containerUUID, uint16_t(applicationSharedCPUCoreHint(container->plan.config)),
-                  container->plan.config.memoryMB, container->plan.config.storageMB, uint8_t(applied));
-              Ring::queueSend(brain);
-            }
+            // A Brain that assigns no deltaID gets a Neuron-local one.
+            if (deltaID == 0) deltaID = (uint64_t(1) << 63) | ++container->resizeLocalDeltaSequence;
+            ApplicationConfig target = container->plan.config;
+            applicationApplyCPUCoreTarget(target, targetCores);
+            ProdigyWire::ResourceDelta request = {};
+            request.deltaID = deltaID;
+            request.cpuMode = applicationUsesSharedCPUs(target) ? ProdigyWire::ResourceDeltaCPUMode::shared
+                                                               : ProdigyWire::ResourceDeltaCPUMode::dedicated;
+            request.nLogicalCores = targetCores;
+            request.cpuMillis = uint32_t(applicationRequestedCPUMillis(target));
+            request.memoryMB = targetMemoryMB;
+            // Storage never shrinks in place.
+            request.storageMB = std::max(targetStorageMB, container->plan.config.storageMB);
+            request.isDownscale = isDownscale;
+            request.graceSeconds = graceSeconds;
+            admitContainerResize(container, request, observationVersion);
           }
 
           break;
@@ -11947,6 +12067,13 @@ public:
           it->second->tcpListenerProbeTimer = nullptr;
         }
       }
+      else if (NeuronTimeoutFlags(packet->flags) == NeuronTimeoutFlags::resizeAdoptionTimeout)
+      {
+        if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->resourceDeltaTimer == packet)
+        {
+          it->second->resourceDeltaTimer = nullptr;
+        }
+      }
 
       delete packet;
       return;
@@ -11975,6 +12102,19 @@ public:
 
           delete packet;
 
+          break;
+        }
+      case NeuronTimeoutFlags::resizeAdoptionTimeout:
+        {
+          if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->resourceDeltaTimer == packet)
+          {
+            Container *container = it->second;
+            container->resourceDeltaTimer = nullptr;
+            if (container->resize.active)
+              performContainerResizeAction(container,
+                  container->resize.current.timedOut(ContainerManager::containerMemoryCurrentMB(container)));
+          }
+          delete packet;
           break;
         }
       case NeuronTimeoutFlags::probeContainerTCPListeners:

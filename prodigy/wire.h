@@ -1012,9 +1012,10 @@ static bool deserializeResourceDelta(const uint8_t *input, uint64_t inputSize, R
   return true;
 }
 
-// Optional payload of the container's ready frame (ContainerTopic::healthy).
-// An empty ready frame (an older SDK or a stateless app) declares that the
-// container does not acknowledge resizes.
+// Payload of every container ready frame (ContainerTopic::healthy): whether
+// the container acknowledges resizes and, when it does, its adoption timeout.
+// One format per frame: an empty ready frame is refused. With
+// acknowledgesResize 0 the timeout is ignored and reads as the default.
 struct ResizeAdoptionDeclaration {
   static constexpr uint8_t version = 1;
   static constexpr uint16_t defaultTimeoutSeconds = 30;
@@ -1026,7 +1027,8 @@ struct ResizeAdoptionDeclaration {
 
 static bool serializeResizeAdoptionDeclaration(String& output, const ResizeAdoptionDeclaration& declaration)
 {
-  if (declaration.adoptionTimeoutSeconds == 0 || declaration.adoptionTimeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds)
+  if (declaration.acknowledgesResize &&
+      (declaration.adoptionTimeoutSeconds == 0 || declaration.adoptionTimeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds))
   {
     return false;
   }
@@ -1034,20 +1036,30 @@ static bool serializeResizeAdoptionDeclaration(String& output, const ResizeAdopt
   Writer writer(output);
   writer.u8(ResizeAdoptionDeclaration::version);
   writer.boolean(declaration.acknowledgesResize);
-  writer.u16(declaration.adoptionTimeoutSeconds);
+  writer.u16(declaration.acknowledgesResize ? declaration.adoptionTimeoutSeconds : ResizeAdoptionDeclaration::defaultTimeoutSeconds);
   return true;
 }
 
 static bool deserializeResizeAdoptionDeclaration(const uint8_t *input, uint64_t inputSize, ResizeAdoptionDeclaration& declaration)
 {
   declaration = {};
-  if (inputSize == 0) return true;
   Reader reader(input, inputSize);
   uint8_t version = 0;
-  return reader.u8(version) && version == ResizeAdoptionDeclaration::version &&
-         reader.boolean(declaration.acknowledgesResize) && reader.u16(declaration.adoptionTimeoutSeconds) &&
-         declaration.adoptionTimeoutSeconds > 0 &&
-         declaration.adoptionTimeoutSeconds <= ResizeAdoptionDeclaration::maxTimeoutSeconds && reader.done();
+  uint16_t timeoutSeconds = 0;
+  if (!reader.u8(version) || version != ResizeAdoptionDeclaration::version ||
+      !reader.boolean(declaration.acknowledgesResize) || !reader.u16(timeoutSeconds) || !reader.done())
+  {
+    declaration = {};
+    return false;
+  }
+  if (!declaration.acknowledgesResize) return true;
+  if (timeoutSeconds == 0 || timeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds)
+  {
+    declaration = {};
+    return false;
+  }
+  declaration.adoptionTimeoutSeconds = timeoutSeconds;
+  return true;
 }
 
 static bool serializeAdvertisementPairingPayload(

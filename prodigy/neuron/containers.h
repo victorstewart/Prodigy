@@ -64,6 +64,7 @@
 #include <prodigy/neuron/startup.failure.h>
 #include <prodigy/neuron/container.memory.limit.h>
 #include <prodigy/neuron/container.cpu.quota.h>
+#include <prodigy/neuron/resize.adoption.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.receive.h>
@@ -1478,6 +1479,11 @@ public:
   // Resize adoption, declared in the container's latest ready frame. An
   // empty ready frame declares none.
   ProdigyWire::ResizeAdoptionDeclaration resizeDeclaration = {};
+  // The resize in flight (its adoption timer is resourceDeltaTimer) and the
+  // newest one queued behind it. Not persisted: after a Neuron restart the
+  // Brain sends the pending resize again with the same deltaID.
+  ProdigyResizeAdoptionQueue resize;
+  // deltaIDs for a Brain that sends none (high bit set, never a Brain id).
   uint64_t resizeLocalDeltaSequence = 0;
   String artifactRootPath;
   String rootfsPath;
@@ -14506,9 +14512,82 @@ public:
     return true;
   }
 
-  static bool adjustRunningContainerResources(Container *container, uint16_t targetCores, uint32_t targetMemoryMB, uint32_t targetStorageMB, String *failureReport = nullptr)
+  // A resize's grant: CPU, then storage on the artifact worker under the
+  // container's storage turn, then memory, as applyContainerResourceTargets
+  // orders them; Ring never waits on the storage step. done runs on Ring,
+  // unless the container is destroyed first. A failed step leaves the
+  // previous CPU grant in place.
+  static void applyContainerResizeGrant(Container *container, uint16_t targetCores, uint32_t targetMemoryMB,
+                                        uint32_t targetStorageMB, std::function<void(bool, const String&)> done)
   {
-    return applyContainerResourceTargets(container, targetCores, targetMemoryMB, targetStorageMB, failureReport);
+    String failure;
+    if (container == nullptr) co_return;
+    if (targetStorageMB == 0)
+    {
+      failure.assign("target storage must be positive"_ctv);
+      done(false, failure);
+      co_return;
+    }
+    StorageTurn turn(container);
+    if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    const uint16_t oldCores = uint16_t(container->plan.config.nLogicalCores);
+    if (!applyContainerCPUCoreTarget(container, oldCores, targetCores, &failure))
+    {
+      turn.release();
+      done(false, failure);
+      co_return;
+    }
+    bool ok = true;
+    if (targetStorageMB != container->plan.config.storageMB)
+    {
+      ok = co_await runStorageStepOnWorker(
+          [container, targetStorageMB](String *stepFailure) { return resizeContainerStorage(container, targetStorageMB, stepFailure); },
+          &failure);
+      if (!turn.alive()) co_return;
+    }
+    if (ok) ok = applyContainerMemoryTarget(container, targetMemoryMB, &failure);
+    if (!ok)
+    {
+      String rollbackFailure;
+      (void)applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure);
+      turn.release();
+      done(false, failure);
+      co_return;
+    }
+    applicationApplyCPUCoreTarget(container->plan.config, targetCores);
+    container->plan.config.memoryMB = targetMemoryMB;
+    container->plan.config.storageMB = targetStorageMB;
+    turn.release();
+    done(true, failure);
+  }
+
+  // Puts CPU and memory back to an earlier grant after a refused or unused
+  // upscale. Storage never shrinks. A few cgroup writes, inline on Ring.
+  static bool revertContainerResizeGrant(Container *container, uint16_t cores, uint32_t memoryMB, String *failureReport)
+  {
+    if (container == nullptr) return false;
+    bool ok = applyContainerCPUCoreTarget(container, uint16_t(container->plan.config.nLogicalCores), cores, failureReport);
+    if (ok) applicationApplyCPUCoreTarget(container->plan.config, cores);
+    if (applyContainerMemoryTarget(container, memoryMB, failureReport)) container->plan.config.memoryMB = memoryMB;
+    else ok = false;
+    return ok;
+  }
+
+  // memory.current of the container's slice in MiB; UINT64_MAX when unread,
+  // which never permits a revert.
+  static uint64_t containerMemoryCurrentMB(const Container *container)
+  {
+    int sliceFD = -1;
+    if (container == nullptr || openContainerSliceFD(container, sliceFD) == false) return UINT64_MAX;
+    String text;
+    Filesystem::openReadAtClose(sliceFD, "memory.current"_ctv, text);
+    close(sliceFD);
+    if (text.size() == 0) return UINT64_MAX;
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long bytes = std::strtoull(text.c_str(), &end, 10);
+    if (errno != 0 || end == text.c_str()) return UINT64_MAX;
+    return uint64_t(bytes) / (1024ULL * 1024ULL);
   }
 
   // A state upload recovers the leaf fd of a surviving workload. On its

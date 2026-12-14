@@ -5910,6 +5910,20 @@ static void serialize(S&& serializer, ScalerState& state)
   serializer.value8b(state.queryTimeMs);
 }
 
+// What the container's latest answer, or the Neuron, concluded. Reported to
+// the Brain and kept per member; values 1-3 equal the resourceDelta answer
+// phases (ProdigyWire::ResourceDeltaPhase).
+enum class ProdigyResizeOutcome : uint8_t {
+  notDeclared = 0, // the container does not acknowledge resizes
+  adopted = 1,
+  rejected = 2,
+  deferred = 3,    // interim: the grant is in place, adoption pending
+  timedOut = 4,
+  failed = 5       // the Neuron could not apply the grant
+};
+
+constexpr static uint8_t prodigyResizeOutcomeMax = uint8_t(ProdigyResizeOutcome::failed);
+
 class DeploymentStatusReport {
 public:
 
@@ -5987,6 +6001,99 @@ public:
   }
 
   Vector<ContainerRuntime> containerRuntimes;
+
+  // A member's latest resize adoption answer (prodigy/types.h
+  // ProdigyResizeOutcome), set only from the container's reply. Printed
+  // under its containerRuntime line as storeAdoption=<adopted|deferred|
+  // rejected|timedOut|notDeclared>. A member with no reply yet has none.
+  class StoreAdoption {
+  public:
+
+    uint128_t uuid = 0;
+    uint64_t deltaID = 0;
+    uint8_t outcome = 0;
+    uint8_t failures = 0;
+    uint16_t cores = 0;
+    uint32_t memoryMB = 0;
+    uint32_t storageMB = 0;
+    // deferred: the first deferral of this deltaID (wall-clock UTC ms) and
+    // its age in seconds when the report was made.
+    int64_t deferredSinceMs = 0;
+    int64_t deferredAgeSeconds = 0;
+    String reason;
+
+    static const char *outcomeName(uint8_t value)
+    {
+      switch (ProdigyResizeOutcome(value))
+      {
+        case ProdigyResizeOutcome::notDeclared: return "notDeclared";
+        case ProdigyResizeOutcome::adopted: return "adopted";
+        case ProdigyResizeOutcome::rejected: return "rejected";
+        case ProdigyResizeOutcome::deferred: return "deferred";
+        case ProdigyResizeOutcome::timedOut: return "timedOut";
+        case ProdigyResizeOutcome::failed: return "failed";
+      }
+      return "unknown";
+    }
+
+    void stringify(String& string, uint8_t nTabs) const
+    {
+      string.appendTabs(nTabs);
+      String name = {};
+      name.assign(outcomeName(outcome));
+      switch (ProdigyResizeOutcome(outcome))
+      {
+        case ProdigyResizeOutcome::adopted:
+          {
+            string.snprintf_tab_add<"storeAdoption=adopted cores={itoa} memMB={itoa} storMB={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
+                nTabs, cores, memoryMB, storageMB, deltaID, uuid);
+            break;
+          }
+        case ProdigyResizeOutcome::deferred:
+          {
+            char since[32] = {};
+            const time_t seconds = time_t(deferredSinceMs / 1000);
+            struct tm utc = {};
+            if (gmtime_r(&seconds, &utc) == nullptr || strftime(since, sizeof(since), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0)
+              since[0] = '\0';
+            String sinceText = {};
+            sinceText.assign(since);
+            string.snprintf_tab_add<"storeAdoption=deferred reason=\"{}\" since={} ageSeconds={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
+                nTabs, reason, sinceText, deferredAgeSeconds, deltaID, uuid);
+            break;
+          }
+        case ProdigyResizeOutcome::rejected:
+          {
+            string.snprintf_tab_add<"storeAdoption=rejected reason=\"{}\" failures={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
+                nTabs, reason, failures, deltaID, uuid);
+            break;
+          }
+        default:
+          {
+            string.snprintf_tab_add<"storeAdoption={} failures={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
+                nTabs, name, failures, deltaID, uuid);
+            break;
+          }
+      }
+    }
+  };
+
+  template <typename S>
+  static void serialize(S&& serializer, StoreAdoption& adoption)
+  {
+    serializer.value16b(adoption.uuid);
+    serializer.value8b(adoption.deltaID);
+    serializer.value1b(adoption.outcome);
+    serializer.value1b(adoption.failures);
+    serializer.value2b(adoption.cores);
+    serializer.value4b(adoption.memoryMB);
+    serializer.value4b(adoption.storageMB);
+    serializer.value8b(adoption.deferredSinceMs);
+    serializer.value8b(adoption.deferredAgeSeconds);
+    serializer.text1b(adoption.reason, 256);
+  }
+
+  Vector<StoreAdoption> storeAdoptions;
   // Why a pending rollout is not taking its next step, naming what it waits
   // for; empty when it is not held.
   String rolloutHold;
@@ -6077,6 +6184,8 @@ public:
     for (const ContainerRuntime& runtime : containerRuntimes)
     {
       runtime.stringify(string, nTabs + 1);
+      for (const StoreAdoption& adoption : storeAdoptions)
+        if (adoption.uuid == runtime.uuid) adoption.stringify(string, nTabs + 2);
     }
 
     for (const ScalerState& scalerState : lastScalerStates)
@@ -6168,6 +6277,8 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
   serializer.value4b(report.separationMachinesNeeded);
   serializer.value4b(report.nWormholeRoutesExpected);
   serializer.value4b(report.nWormholeRoutesApplied);
+  serializer.container(report.storeAdoptions, 4096,
+      [](auto& nested, DeploymentStatusReport::StoreAdoption& adoption) { DeploymentStatusReport::serialize(nested, adoption); });
 }
 
 class ApplicationStatusReport {
@@ -10904,6 +11015,92 @@ static inline bool prodigyLocalTopologySiblingReplayMarkersValid(const Vector<Pr
 // replicated before delivery, so a promoted master neither drops nor
 // re-mints it. A member present while the record is outstanding is a
 // recipient; one destroyed before acknowledging stops being one.
+
+// One member's in-place resize, kept in the replicated master authority
+// state (v45 tail) so its deltaID and outcome survive a master takeover.
+// Every send of this target, including re-sends after a reconnect, a Neuron
+// restart or a takeover, carries the same deltaID. A newer target, or a retry
+// after a refusal, gets a new one.
+constexpr static uint32_t prodigyResizeAdoptionMaximumRecords = 4096;
+constexpr static uint32_t prodigyResizeAdoptionReasonMaxBytes = 256;
+
+class ProdigyResizeAdoptionRecord {
+public:
+  uint128_t containerUUID = 0;
+  uint64_t deploymentID = 0;
+  uint64_t deltaID = 0;
+  // The target, in the base units adjustContainerResources carries.
+  uint16_t cores = 0;
+  uint32_t memoryMB = 0;
+  uint32_t storageMB = 0;
+  bool isDownscale = false;
+  // False until the first reply for this deltaID.
+  bool answered = false;
+  uint8_t outcome = uint8_t(ProdigyResizeOutcome::notDeclared);
+  // Refusals (rejected or timed out) of this target; the second marks the
+  // member resizeRefused.
+  uint8_t failures = 0;
+  // What the store reported adopting (adopted only).
+  uint16_t adoptedCores = 0;
+  uint32_t adoptedMemoryMB = 0;
+  uint32_t adoptedStorageMB = 0;
+  // Wall-clock UTC ms of this deltaID's first deferral; 0 if never deferred.
+  int64_t deferredSinceMs = 0;
+  String reason;
+
+  // Sent and not finished: the member is still being resized.
+  bool outstanding(void) const
+  {
+    return !answered || outcome == uint8_t(ProdigyResizeOutcome::deferred);
+  }
+
+  bool operator==(const ProdigyResizeAdoptionRecord& other) const
+  {
+    return containerUUID == other.containerUUID && deploymentID == other.deploymentID && deltaID == other.deltaID &&
+        cores == other.cores && memoryMB == other.memoryMB && storageMB == other.storageMB &&
+        isDownscale == other.isDownscale && answered == other.answered && outcome == other.outcome &&
+        failures == other.failures && adoptedCores == other.adoptedCores && adoptedMemoryMB == other.adoptedMemoryMB &&
+        adoptedStorageMB == other.adoptedStorageMB && deferredSinceMs == other.deferredSinceMs &&
+        reason.equals(other.reason);
+  }
+  bool operator!=(const ProdigyResizeAdoptionRecord& other) const { return !(*this == other); }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyResizeAdoptionRecord& record)
+{
+  serializer.value16b(record.containerUUID);
+  serializer.value8b(record.deploymentID);
+  serializer.value8b(record.deltaID);
+  serializer.value2b(record.cores);
+  serializer.value4b(record.memoryMB);
+  serializer.value4b(record.storageMB);
+  serializer.value1b(record.isDownscale);
+  serializer.value1b(record.answered);
+  serializer.value1b(record.outcome);
+  serializer.value1b(record.failures);
+  serializer.value2b(record.adoptedCores);
+  serializer.value4b(record.adoptedMemoryMB);
+  serializer.value4b(record.adoptedStorageMB);
+  serializer.value8b(record.deferredSinceMs);
+  serializer.text1b(record.reason, prodigyResizeAdoptionReasonMaxBytes);
+}
+
+// Canonical: sorted by container, one record per container, ids below next.
+static bool prodigyResizeAdoptionRecordsValid(const Vector<ProdigyResizeAdoptionRecord>& records, uint64_t nextDeltaID)
+{
+  if (records.size() > prodigyResizeAdoptionMaximumRecords || nextDeltaID == 0) return false;
+  for (size_t index = 0; index < records.size(); ++index)
+  {
+    const auto& record = records[index];
+    if (record.containerUUID == 0 || record.deltaID == 0 || record.deltaID >= nextDeltaID ||
+        record.outcome > prodigyResizeOutcomeMax || record.reason.size() > prodigyResizeAdoptionReasonMaxBytes ||
+        (index > 0 && !(records[index - 1].containerUUID < record.containerUUID)))
+      return false;
+  }
+  return true;
+}
+
 constexpr static uint32_t prodigyStatefulMemberRetirementMaximumRecords = 4096;
 constexpr static uint32_t prodigyStatefulMemberRetirementMaximumAcknowledgements = 4096;
 
@@ -11278,6 +11475,10 @@ public:
   Vector<ProdigyStatefulMemberRetirement> statefulMemberRetirements;
   // Version-34 tail: the serial rollout coordinator record.
   ProdigyUpgradeRolloutCoordinatorRecord upgradeRolloutCoordinator;
+  // Version-45 tail: in-place resize adoption per member and the next
+  // cluster-wide deltaID.
+  uint64_t nextResizeDeltaID = 1;
+  Vector<ProdigyResizeAdoptionRecord> resizeAdoptions;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -11291,6 +11492,7 @@ public:
         nextStatefulMemberRetirementSequence != other.nextStatefulMemberRetirementSequence ||
         statefulMemberRetirements != other.statefulMemberRetirements ||
         upgradeRolloutCoordinator != other.upgradeRolloutCoordinator ||
+        nextResizeDeltaID != other.nextResizeDeltaID || resizeAdoptions != other.resizeAdoptions ||
         deploymentVersionReservations != other.deploymentVersionReservations ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
@@ -12530,7 +12732,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t budgetProvidersVersion = 42;
   constexpr uint64_t purchaseAttemptsVersion = 43;
   constexpr uint64_t confirmedCloudIDsVersion = 44;
-  constexpr uint64_t explicitVersion = confirmedCloudIDsVersion;
+  // Version 45 is cumulative through v44 and appends the resize adoption
+  // tail: the next deltaID and one record per member being or last resized.
+  // A writer emits it only when that tail is not empty, so other records
+  // keep their earlier bytes. A pre-v45 binary fails closed on it.
+  constexpr uint64_t resizeAdoptionVersion = 45;
+  constexpr uint64_t explicitVersion = resizeAdoptionVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -12641,7 +12848,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
-    if (std::any_of(state.pendingAddMachinesProvisioningIntents.begin(),
+    if (!state.resizeAdoptions.empty() || state.nextResizeDeltaID != 1)
+    {
+      version = resizeAdoptionVersion;
+      applyVersionLayout(version);
+    }
+    else if (std::any_of(state.pendingAddMachinesProvisioningIntents.begin(),
                     state.pendingAddMachinesProvisioningIntents.end(),
                     [](const auto& intent) { return !intent.confirmedCloudIDs.empty(); }))
     {
@@ -13228,9 +13440,29 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       intent.confirmedCloudIDs.clear();
   }
+  if (version >= resizeAdoptionVersion)
+  {
+    serializer.value8b(state.nextResizeDeltaID);
+    serializer.container(state.resizeAdoptions, prodigyResizeAdoptionMaximumRecords,
+        [](auto& nested, ProdigyResizeAdoptionRecord& record) { nested.object(record); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v45 record exists only to carry this tail.
+      if ((state.resizeAdoptions.empty() && state.nextResizeDeltaID == 1) ||
+          !prodigyResizeAdoptionRecordsValid(state.resizeAdoptions, state.nextResizeDeltaID))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.nextResizeDeltaID = 1;
+    state.resizeAdoptions.clear();
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    if ((version >= purchaseAttemptsVersion && !hasAttempts) ||
+    // v45 carries purchase attempts and confirmations only when present.
+    if (((version == purchaseAttemptsVersion || version == confirmedCloudIDsVersion) && !hasAttempts) ||
         (version == confirmedCloudIDsVersion && !hasConfirmed) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             state.pendingAddMachinesOperations,

@@ -4,6 +4,7 @@
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/startup.failure.h>
+#include <prodigy/neuron/resize.adoption.h>
 #include <services/debug.h>
 #include <switchboard/common/structs.h>
 
@@ -1773,6 +1774,186 @@ static void testStatefulShardGroupsWire(TestSuite& suite)
                "shard_groups_hub_rejects_a_frame_carrying_a_deployment");
 }
 
+// The Neuron's resize adoption decisions (prodigy/neuron/resize.adoption.h).
+static void testResizeAdoptionDecisions(TestSuite& suite)
+{
+  using Phase = ProdigyWire::ResourceDeltaPhase;
+  using Outcome = ProdigyResizeOutcome;
+  ProdigyWire::ResizeAdoptionDeclaration declared = {};
+  declared.acknowledgesResize = true;
+  declared.adoptionTimeoutSeconds = 7;
+  const ProdigyWire::ResizeAdoptionDeclaration undeclared = {};
+  const ProdigyResizeGrant previous = {2, 2000, 1024, 4096};
+  auto request = [](uint64_t id, uint16_t cores, uint32_t memoryMB, bool down) {
+    ProdigyWire::ResourceDelta delta = {};
+    delta.deltaID = id;
+    delta.nLogicalCores = cores;
+    delta.cpuMillis = uint32_t(cores) * 1000;
+    delta.memoryMB = memoryMB;
+    delta.storageMB = 4096;
+    delta.isDownscale = down;
+    return delta;
+  };
+  auto answer = [](const ProdigyWire::ResourceDelta& target, Phase phase, const char *why = nullptr) {
+    ProdigyWire::ResourceDelta reply = target;
+    reply.phase = phase;
+    if (why) reply.reason.assign(why);
+    return reply;
+  };
+
+  {
+    // Undeclared: apply, then complete on the Neuron's own step.
+    ProdigyResizeAdoption resize;
+    auto action = resize.begin(request(5, 4, 2048, false), previous, undeclared);
+    suite.expect(action.apply && !action.send && !action.armTimer && !action.reply, "resize_undeclared_applies_first");
+    action = resize.applied(true);
+    suite.expect(action.reply && action.finished && action.granted && action.send && !action.armTimer &&
+                     action.outcome == Outcome::notDeclared,
+                 "resize_undeclared_completes_without_handshake");
+  }
+
+  {
+    // Upscale: grow, ask, adopted.
+    ProdigyResizeAdoption resize;
+    const auto target = request(6, 4, 2048, false);
+    auto action = resize.begin(target, previous, declared);
+    suite.expect(action.apply && !action.send && !action.reply, "resize_upscale_grows_before_asking");
+    action = resize.applied(true);
+    suite.expect(action.send && action.armTimer && !action.reply && resize.timeoutSeconds == 7, "resize_upscale_asks_after_growing");
+    action = resize.answer(answer(request(99, 4, 2048, false), Phase::adopted));
+    suite.expect(!action.reply && !action.finished, "resize_answer_for_another_delta_id_is_ignored");
+    action = resize.answer(answer(target, Phase::adopted));
+    suite.expect(action.reply && action.finished && action.granted && action.cancelTimer && !action.revert &&
+                     action.outcome == Outcome::adopted,
+                 "resize_upscale_adopted");
+  }
+
+  {
+    // Upscale rejected: CPU and memory go back.
+    ProdigyResizeAdoption resize;
+    const auto target = request(7, 4, 2048, false);
+    (void)resize.begin(target, previous, declared);
+    (void)resize.applied(true);
+    auto action = resize.answer(answer(target, Phase::rejected, "cannot add workers"));
+    suite.expect(action.revert && action.reply && action.finished && !action.granted && action.outcome == Outcome::rejected &&
+                     action.reason.equals("cannot add workers"_ctv),
+                 "resize_upscale_rejected_reverts");
+  }
+
+  {
+    // Upscale that never answers: revert only below the previous grant.
+    ProdigyResizeAdoption unused;
+    (void)unused.begin(request(8, 4, 2048, false), previous, declared);
+    (void)unused.applied(true);
+    auto action = unused.timedOut(previous.memoryMB - ProdigyResizeAdoption::revertMarginMB(previous.memoryMB));
+    suite.expect(action.revert && action.reply && action.finished && !action.granted && action.outcome == Outcome::timedOut,
+                 "resize_upscale_timeout_reverts_below_previous_grant");
+    ProdigyResizeAdoption used;
+    (void)used.begin(request(9, 4, 2048, false), previous, declared);
+    (void)used.applied(true);
+    action = used.timedOut(previous.memoryMB - 1);
+    suite.expect(!action.revert && action.reply && action.granted && action.outcome == Outcome::timedOut,
+                 "resize_upscale_timeout_keeps_grant_in_use_as_granted_not_adopted");
+    action = used.timedOut(0);
+    suite.expect(!action.reply && !action.revert, "resize_timeout_after_completion_is_ignored");
+  }
+
+  {
+    // Deferred, then a partial adopted, then complete.
+    ProdigyResizeAdoption resize;
+    const auto target = request(10, 6, 4096, false);
+    (void)resize.begin(target, previous, declared);
+    (void)resize.applied(true);
+    auto action = resize.answer(answer(target, Phase::deferred, "not quiescent"));
+    suite.expect(action.cancelTimer && !action.armTimer && action.reply && !action.finished && action.granted &&
+                     action.outcome == Outcome::deferred && !resize.timerRunning,
+                 "resize_deferred_stops_the_timer_and_reports_once");
+    action = resize.answer(answer(target, Phase::deferred, "not quiescent"));
+    suite.expect(!action.reply, "resize_repeated_deferral_reports_nothing_new");
+    action = resize.timedOut(0);
+    suite.expect(!action.reply && !action.revert, "resize_deferred_never_times_out");
+    auto partial = answer(target, Phase::adopted);
+    partial.nLogicalCores = 5;
+    partial.cpuMillis = 5000;
+    action = resize.answer(partial);
+    suite.expect(action.armTimer && !action.reply && resize.timerRunning, "resize_partial_adoption_restarts_the_timer");
+    action = resize.answer(answer(target, Phase::adopted));
+    suite.expect(action.reply && action.finished && action.outcome == Outcome::adopted, "resize_defer_then_adopt_completes");
+  }
+
+  {
+    // Downscale: ask first; the cgroup is lowered only after adopted.
+    ProdigyResizeAdoption resize;
+    const auto target = request(11, 1, 512, true);
+    auto action = resize.begin(target, previous, declared);
+    suite.expect(!action.apply && action.send && action.armTimer, "resize_downscale_asks_before_touching_the_cgroup");
+    action = resize.answer(answer(target, Phase::deferred, "draining"));
+    suite.expect(!action.apply && action.reply && !action.granted, "resize_downscale_deferred_leaves_cgroup");
+    action = resize.answer(answer(target, Phase::adopted));
+    suite.expect(action.apply && !action.reply && !action.finished, "resize_downscale_shrinks_only_after_adopted");
+    action = resize.applied(true);
+    suite.expect(action.reply && action.finished && action.granted && !action.send && action.outcome == Outcome::adopted,
+                 "resize_downscale_completes_after_shrink");
+
+    ProdigyResizeAdoption refused;
+    (void)refused.begin(request(12, 1, 512, true), previous, declared);
+    action = refused.answer(answer(request(12, 1, 512, true), Phase::rejected, "busy"));
+    suite.expect(!action.revert && !action.apply && action.reply && action.outcome == Outcome::rejected,
+                 "resize_downscale_rejected_leaves_cgroup_untouched");
+    ProdigyResizeAdoption silent;
+    (void)silent.begin(request(13, 1, 512, true), previous, declared);
+    action = silent.timedOut(0);
+    suite.expect(!action.revert && !action.apply && action.reply && action.outcome == Outcome::timedOut && !action.granted,
+                 "resize_downscale_timeout_leaves_cgroup_untouched");
+  }
+
+  {
+    // Reconnect: the pending request is asked again with its deltaID.
+    ProdigyResizeAdoption resize;
+    const auto target = request(14, 4, 2048, false);
+    (void)resize.begin(target, previous, declared);
+    (void)resize.applied(true);
+    auto action = resize.containerReady(declared);
+    suite.expect(action.send && !action.apply && !action.reply && resize.request.deltaID == 14,
+                 "resize_reconnect_resends_the_pending_request");
+    action = resize.containerReady(undeclared);
+    suite.expect(action.reply && action.finished && action.outcome == Outcome::notDeclared,
+                 "resize_reconnect_without_declaration_completes_on_neuron_step");
+  }
+
+  {
+    // A failed apply reports failed with nothing granted.
+    ProdigyResizeAdoption resize;
+    (void)resize.begin(request(15, 4, 2048, false), previous, declared);
+    auto action = resize.applied(false, "partition invalid"_ctv);
+    suite.expect(action.reply && action.finished && !action.granted && action.outcome == Outcome::failed,
+                 "resize_failed_apply_reports_failed");
+  }
+
+  {
+    // Queueing: same deltaID coalesces; a different one waits; newest wins.
+    ProdigyResizeAdoptionQueue queue;
+    suite.expect(queue.admit(request(20, 4, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::start &&
+                     queue.admit(request(20, 4, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::coalesced &&
+                     queue.admit(request(21, 5, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::queued &&
+                     queue.admit(request(22, 6, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::queued &&
+                     queue.admit(request(22, 6, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::coalesced,
+                 "resize_queue_coalesces_and_keeps_newest");
+    ProdigyResizeAdoptionQueue::Queued next = {};
+    ProdigyResizeAdoption::Action done = {};
+    done.reply = done.finished = true;
+    done.outcome = ProdigyResizeOutcome::adopted;
+    queue.current.request = request(20, 4, 2048, false);
+    suite.expect(queue.finish(done, next) && next.request.deltaID == 22 && queue.active,
+                 "resize_queue_starts_newest_after_current");
+    queue.current.request = next.request;
+    suite.expect(!queue.finish(done, next) && !queue.active &&
+                     queue.admit(request(22, 6, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::finished &&
+                     queue.finishedReply.outcome == ProdigyResizeOutcome::adopted && !queue.active,
+                 "resize_queue_answers_a_resend_of_a_finished_delta_id_without_reapplying");
+  }
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
@@ -1781,6 +1962,7 @@ int main(int argc, char **argv)
     testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  testResizeAdoptionDecisions(suite);
   suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),
                            "statefulStoreSeedPairingPreflight") == 0,
                "mothership_names_stateful_seed_pairing_preflight");
@@ -2726,11 +2908,31 @@ int main(int argc, char **argv)
                      decoded.acknowledgesResize && decoded.adoptionTimeoutSeconds == 45,
                  "resize_adoption_declaration_roundtrip_wire");
     decoded.acknowledgesResize = true;
-    suite.expect(ProdigyWire::deserializeResizeAdoptionDeclaration(nullptr, 0, decoded) && !decoded.acknowledgesResize &&
-                     decoded.adoptionTimeoutSeconds == ProdigyWire::ResizeAdoptionDeclaration::defaultTimeoutSeconds,
-                 "resize_adoption_empty_ready_frame_does_not_acknowledge");
+    suite.expect(!ProdigyWire::deserializeResizeAdoptionDeclaration(nullptr, 0, decoded) && !decoded.acknowledgesResize,
+                 "resize_adoption_empty_ready_frame_is_refused");
+    uint8_t emptyArgs[1] = {};
+    suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::healthy), emptyArgs, emptyArgs),
+                 "resize_adoption_ingress_refuses_an_empty_ready_frame");
+    ProdigyWire::ResizeAdoptionDeclaration silent = {};
+    silent.adoptionTimeoutSeconds = 0;
+    suite.expect(ProdigyWire::serializeResizeAdoptionDeclaration(encoded, silent) && encoded.size() == 4 &&
+                     ProdigyWire::deserializeResizeAdoptionDeclaration(encoded.data(), encoded.size(), decoded) &&
+                     !decoded.acknowledgesResize &&
+                     decoded.adoptionTimeoutSeconds == ProdigyWire::ResizeAdoptionDeclaration::defaultTimeoutSeconds &&
+                     ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::healthy), encoded.data(),
+                                                                                 encoded.data() + encoded.size()),
+                 "resize_adoption_declaration_without_acknowledgement_ignores_its_timeout");
     declared.adoptionTimeoutSeconds = 601;
     suite.expect(!ProdigyWire::serializeResizeAdoptionDeclaration(encoded, declared), "resize_adoption_timeout_capped_at_600");
+    String overlong = {};
+    {
+      ProdigyWire::Writer writer(overlong);
+      writer.u8(1);
+      writer.boolean(true);
+      writer.u16(601);
+    }
+    suite.expect(!ProdigyWire::deserializeResizeAdoptionDeclaration(overlong.data(), overlong.size(), decoded),
+                 "resize_adoption_declared_timeout_over_600_is_refused");
   }
 
   {
