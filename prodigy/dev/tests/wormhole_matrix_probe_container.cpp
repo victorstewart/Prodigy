@@ -28,6 +28,9 @@
 
 namespace {
 constexpr static const char *kOpenPayload = "wormhole-open";
+// A continuous probe: every datagram starting with this is answered with
+// itself plus this container's UUID, for as long as the container serves.
+constexpr static std::string_view kEchoPrefix = "wormhole-echo:";
 constexpr static int kPollTimeoutMs = 1000;
 
 void appendTrace(const char *stage, const char *detail = nullptr)
@@ -77,6 +80,8 @@ private:
     bool done = false;
     std::string label;
   };
+
+  std::string instanceID;
 
   std::unique_ptr<NeuronHub> neuronHub;
   std::vector<Listener> listeners;
@@ -212,7 +217,17 @@ private:
       return false;
     }
 
-    if (std::string_view(buffer, size_t(received)) != kOpenPayload)
+    const std::string_view payload(buffer, size_t(received));
+    if (payload.starts_with(kEchoPrefix))
+    {
+      std::string echo(payload);
+      echo.push_back(':');
+      echo.append(instanceID);
+      (void)sendto(listener.fd, echo.data(), echo.size(), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr *>(&source), sourceLen);
+      return true;
+    }
+
+    if (payload != kOpenPayload)
     {
       appendTrace("probe.udp.bad_payload", listener.label.c_str());
       return false;
@@ -270,6 +285,7 @@ private:
   void serveProbes(void)
   {
     appendTrace("probe.serve.begin");
+    bool reportedAllOK = false;
 
     while (stopRequested.load(std::memory_order_relaxed) == false)
     {
@@ -277,11 +293,12 @@ private:
       std::vector<pollfd> pollfds;
       pollfds.reserve(listeners.size());
 
+      // UDP listeners keep serving echo probes after their open check.
       for (Listener& listener : listeners)
       {
-        if (listener.done == false)
+        if (listener.done == false || listener.wormhole.layer4 == IPPROTO_UDP)
         {
-          remaining += 1;
+          remaining += listener.done ? 0 : 1;
           pollfd descriptor = {};
           descriptor.fd = listener.fd;
           descriptor.events = POLLIN;
@@ -289,9 +306,13 @@ private:
         }
       }
 
-      if (remaining == 0)
+      if (remaining == 0 && reportedAllOK == false)
       {
         appendTrace("probe.all_ok");
+        reportedAllOK = true;
+      }
+      if (pollfds.empty())
+      {
         return;
       }
 
@@ -310,7 +331,7 @@ private:
       size_t descriptorIndex = 0;
       for (Listener& listener : listeners)
       {
-        if (listener.done)
+        if (listener.done && listener.wormhole.layer4 != IPPROTO_UDP)
         {
           continue;
         }
@@ -374,6 +395,9 @@ public:
       std::fflush(stderr);
       std::exit(EXIT_FAILURE);
     }
+
+    const String uuidHex = String::toHex(neuronHub->parameters.uuid);
+    instanceID.assign(reinterpret_cast<const char *>(uuidHex.data()), uuidHex.size());
 
     neuronHub->signalReady();
     neuronHub->signalRuntimeReady();

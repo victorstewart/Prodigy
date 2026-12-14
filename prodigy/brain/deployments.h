@@ -4265,6 +4265,103 @@ private:
     }
   }
 
+ public:
+
+  // A container is reported healthy before the Brain sends its wormhole
+  // opening, so health alone does not make it reachable from outside. Its
+  // external routes are applied once every target machine's Switchboard has
+  // acknowledged the container's current wormhole revision.
+  bool containerWormholeRoutesApplied(const ContainerView *container) const
+  {
+    if (container == nullptr) return false;
+    if (plan.wormholes.empty() && container->wormholes.empty()) return true;
+    return container->wormholeRuntimeRevision.size() == 64 &&
+        container->wormholeRuntimePendingMachines.empty() &&
+        container->wormholeRuntimeFailedMachines.empty();
+  }
+
+  // Healthy members whose external routes are not yet applied.
+  uint32_t nHealthyAwaitingWormholeRoutes(void) const
+  {
+    uint32_t awaiting = 0;
+    for (ContainerView *container : containers)
+    {
+      if (container != nullptr && container->state == ContainerState::healthy &&
+          containerWormholeRoutesApplied(container) == false) awaiting += 1;
+    }
+    return awaiting;
+  }
+
+  // A healthy member this deployment holds a rollout step or its completion
+  // for until the member's external routes are applied.
+  bool awaitsContainerWormholeRoutes(ContainerView *container) const
+  {
+    if (container == nullptr || container->state != ContainerState::healthy ||
+        containerWormholeRoutesApplied(container)) return false;
+    if (auto it = waitingOnContainers.find(container);
+        it != waitingOnContainers.end() && it->second == ContainerState::healthy) return true;
+    return container->deploymentID == plan.config.deploymentID() &&
+        (state == DeploymentState::deploying || state == DeploymentState::canaries ||
+         (state == DeploymentState::none && restoredRunningAwaitsWormholeRoutes));
+  }
+
+  // Restore running once every healthy member's routes are confirmed.
+  void completeRestoredRunning(void)
+  {
+    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none ||
+        nHealthyAwaitingWormholeRoutes() > 0) return;
+    restoredRunningAwaitsWormholeRoutes = false;
+    setDeploymentRunning();
+    if (isDecommissioning()) rollForward();
+  }
+
+  // A member whose routes never apply is failed while the restore waits on
+  // it. The deployment had served, so it is restored as running first and
+  // the member is then replaced like any running member that cannot return.
+  bool releaseRestoredRunningForMemberFailure(void)
+  {
+    if (!restoredRunningAwaitsWormholeRoutes || state != DeploymentState::none) return false;
+    restoredRunningAwaitsWormholeRoutes = false;
+    setDeploymentRunning();
+    return true;
+  }
+
+  void finishRestoredRunningAfterMemberFailure(void)
+  {
+    if (isDecommissioning()) rollForward();
+  }
+
+  // Status for a deployment held on unapplied routes: the count, and each
+  // member a machine failed with the machine named.
+  void describeHealthyAwaitingWormholeRoutes(String& message) const
+  {
+    message.snprintf<"{itoa} healthy members await their wormhole routes; the deployment is not complete"_ctv>(
+        uint64_t(nHealthyAwaitingWormholeRoutes()));
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->state != ContainerState::healthy ||
+          containerWormholeRoutesApplied(container) || container->wormholeRuntimeFailure.empty()) continue;
+      String member = {};
+      member.snprintf<"; member {}: {}"_ctv>(inPlaceMemberName(container), container->wormholeRuntimeFailure);
+      message.append(member);
+    }
+  }
+
+  // The last wormhole receipt for a healthy container releases whatever was
+  // waiting for it to become reachable: a rollout step that retires its
+  // predecessor, and the deployment's completion.
+  void containerWormholeRoutesSettled(ContainerView *container)
+  {
+    if (container == nullptr || container->state != ContainerState::healthy ||
+        containerWormholeRoutesApplied(container) == false) return;
+    handleContainerWaiters(container);
+    clearEquivalentHealthyWaiters(container);
+    completeDeploymentAwaitingHealth();
+    completeRestoredRunning();
+  }
+
+ private:
+
   void handleContainerWaiters(ContainerView *container)
   {
     if (auto it = waitingOnContainers.find(container); it != waitingOnContainers.end())
@@ -4283,6 +4380,13 @@ private:
       {
         case ContainerState::healthy: // waiting for container to be healthy
           {
+            // A healthy container is not yet serving external clients until
+            // its wormhole routes are applied; a predecessor retired before
+            // then leaves them with no route at all.
+            if (container->state == ContainerState::healthy && containerWormholeRoutesApplied(container) == false)
+            {
+              break;
+            }
             switch (container->state)
             {
               case ContainerState::healthy:
@@ -9919,6 +10023,18 @@ public:
         schedule(nullptr);
         return;
       }
+      // Running means reachable: a promoted master learns that a member's
+      // routes are applied only from their replayed receipts, so it restores
+      // running once those arrive (the ack deadline and bounded retries end
+      // a Neuron that never replays).
+      if (nHealthyAwaitingWormholeRoutes() > 0)
+      {
+        restoredRunningAwaitsWormholeRoutes = true;
+        String message = {};
+        describeHealthyAwaitingWormholeRoutes(message);
+        thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        return;
+      }
       setDeploymentRunning();
       if (isDecommissioning())
       {
@@ -9926,6 +10042,10 @@ public:
       }
     }
   }
+
+  // A recovered deployment whose healthy inventory is complete but whose
+  // members' routes are not yet confirmed by the promoted master.
+  bool restoredRunningAwaitsWormholeRoutes = false;
 
   // Set once recoverAfterReboot has rebuilt the owner counters from the
   // recovered members; see lifecycleAwaitingPromotionResume().
@@ -12505,7 +12625,8 @@ public:
     for (auto it = waitingOnContainers.begin(); it != waitingOnContainers.end();)
     {
       ContainerView *waitingContainer = it->first;
-      if (it->second == ContainerState::healthy && waitingContainer != nullptr && waitingContainer->uuid == container->uuid)
+      if (it->second == ContainerState::healthy && waitingContainer != nullptr && waitingContainer->uuid == container->uuid &&
+          containerWormholeRoutesApplied(container))
       {
         it = waitingOnContainers.erase(it);
         removed = true;
@@ -12677,6 +12798,16 @@ public:
     if (plan.isStateful == false || !plan.wormholes.empty())
     {
       thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
+      // With no target machine to acknowledge, the opening is applied as
+      // sent, and no receipt will release the waiters.
+      containerWormholeRoutesSettled(container);
+      // An opening that could not be built is never sent, so nothing would
+      // ever apply it: fail the member instead of holding for ever.
+      if (container->wormholeRuntimeRevision.size() != 64 && awaitsContainerWormholeRoutes(container))
+      {
+        thisBrain->failMemberWithUnappliedWormholeRoutes(container, "wormhole routes could not be prepared"_ctv);
+        return;
+      }
     }
     if (container->shardGroup == nShardGroups - 1)
     {
@@ -12697,7 +12828,8 @@ public:
   void completeDeploymentAwaitingHealth(void)
   {
     if (!completionAwaitsHealth || state != DeploymentState::deploying || !waitingOnContainers.empty() ||
-        !toSchedule.empty() || schedulingStack.execution != nullptr || nDeployed() < nTarget() || nHealthy() < nTarget()) return;
+        !toSchedule.empty() || schedulingStack.execution != nullptr || nDeployed() < nTarget() || nHealthy() < nTarget() ||
+        nHealthyAwaitingWormholeRoutes() > 0) return;
     completionAwaitsHealth = false;
     thisBrain->pushSpinApplicationProgressToMothership(this, "all containers are deployed and healthy"_ctv);
     if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
@@ -14414,6 +14546,16 @@ public:
         String message = {};
         message.snprintf<"{itoa} of {itoa} members are healthy; the deployment is not complete"_ctv>(
             uint64_t(nHealthy()), uint64_t(nTarget()));
+        thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        completionAwaitsHealth = true;
+        co_return;
+      }
+      // Healthy is not reachable: the deployment is up for external clients
+      // only once every healthy member's wormhole routes are applied.
+      if (plan.config.type != ApplicationType::task && nHealthyAwaitingWormholeRoutes() > 0)
+      {
+        String message = {};
+        describeHealthyAwaitingWormholeRoutes(message);
         thisBrain->pushSpinApplicationProgressToMothership(this, message);
         completionAwaitsHealth = true;
         co_return;

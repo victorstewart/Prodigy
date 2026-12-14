@@ -17677,9 +17677,7 @@ public:
         continue;
       }
       report.nWormholeRoutesExpected += 1;
-      if (container->wormholeRuntimeRevision.size() == 64 &&
-          container->wormholeRuntimePendingMachines.empty() &&
-          container->wormholeRuntimeFailedMachines.empty())
+      if (deployment->containerWormholeRoutesApplied(container))
       {
         report.nWormholeRoutesApplied += 1;
       }
@@ -33769,6 +33767,84 @@ public:
     armWormholeRuntimeAckDeadline(container);
   }
 
+  // A rollout step or deployment completion held on a member's routes must
+  // end. Once a target machine has refused or timed out the current revision
+  // through every bounded retry, the member is failed through the ordinary
+  // member-failure owner with that machine named: its process is killed and
+  // it is judged like a launch that never became healthy (a first rollout
+  // fails by name, an update stops with its predecessor still serving and
+  // still routed, a deployment that has served replaces it). A machine whose
+  // control stream is down is not retried and not failed here: it either
+  // returns and replays the revision, or is retired, which clears it.
+  void failMemberWithExhaustedWormholeRoutes(ContainerView *container)
+  {
+    if (weAreMaster == false || container == nullptr || container->wormholeRuntimeFailedMachines.empty() ||
+        container->wormholeRuntimePendingMachines.empty() == false ||
+        container->wormholeRuntimeRetryRevision.equals(container->wormholeRuntimeRevision) == false)
+    {
+      return;
+    }
+    bool exhausted = false;
+    uint32_t machineFragment = 0;
+    for (uint32_t fragment : container->wormholeRuntimeFailedMachines)
+    {
+      auto attempt = container->wormholeRuntimeRetryAttempts.find(fragment);
+      if (attempt != container->wormholeRuntimeRetryAttempts.end() &&
+          attempt->second >= prodigyWormholeRuntimeMaximumRetryAttempts)
+      {
+        exhausted = true;
+        machineFragment = fragment;
+        break;
+      }
+    }
+    if (exhausted == false)
+    {
+      return;
+    }
+    String report = {};
+    report.snprintf<"wormhole routes not applied on machine fragment {itoa} after {itoa} retries: {}"_ctv>(
+        machineFragment, uint64_t(prodigyWormholeRuntimeMaximumRetryAttempts), container->wormholeRuntimeFailure);
+    failMemberWithUnappliedWormholeRoutes(container, report);
+  }
+
+  void failMemberWithUnappliedWormholeRoutes(ContainerView *container, const String& report) override
+  {
+    if (weAreMaster == false || container == nullptr)
+    {
+      return;
+    }
+    auto owner = deployments.find(container->deploymentID);
+    if (owner == deployments.end() || owner->second == nullptr ||
+        owner->second->awaitsContainerWormholeRoutes(container) == false)
+    {
+      return;
+    }
+    ApplicationDeployment *deployment = owner->second;
+    basics_log("brain member failed on unapplied wormhole routes containerID=%u deploymentID=%llu\n",
+               container->generateContainerID(),
+               (unsigned long long)container->deploymentID);
+    pushSpinApplicationProgressToMothership(deployment, report);
+    Machine *machine = container->machine;
+    if (machine != nullptr)
+    {
+      machine->queueSend(NeuronTopic::killContainer, container->uuid);
+    }
+    const uint64_t deploymentID = container->deploymentID;
+    const bool restored = deployment->releaseRestoredRunningForMemberFailure();
+    deployment->containerFailed(container, Time::now<TimeResolution::ms>(), 0, report, false);
+    if (restored)
+    {
+      if (auto again = deployments.find(deploymentID); again != deployments.end() && again->second == deployment)
+      {
+        deployment->finishRestoredRunningAfterMemberFailure();
+      }
+    }
+    if (machine != nullptr)
+    {
+      isMachineDrained(machine);
+    }
+  }
+
   void retryFailedWormholeRuntimeAcknowledgements(ContainerView *container)
   {
     if (weAreMaster == false || container == nullptr ||
@@ -33845,6 +33921,7 @@ public:
       return;
     }
 
+    Vector<ContainerView *> settledContainers = {};
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
@@ -33860,7 +33937,9 @@ public:
       {
         continue;
       }
-      if (container->wormholeRuntimePendingMachines.empty() && container->wormholeRuntimeFailedMachines.empty())
+      const bool settled = container->wormholeRuntimePendingMachines.empty() &&
+          container->wormholeRuntimeFailedMachines.empty();
+      if (settled)
       {
         container->wormholeRuntimeFailure.clear();
         if (container->wormholeRuntimeFailureSuppressedReady)
@@ -33870,6 +33949,20 @@ public:
       }
       armWormholeRuntimeAckDeadline(container);
       replicateContainerRuntimeStateToFollowers(container);
+      if (settled)
+      {
+        settledContainers.push_back(container);
+      }
+    }
+    // A retired machine no longer has to apply anything: release the rollout
+    // steps and completions that waited only on it, after the sweep.
+    for (ContainerView *container : settledContainers)
+    {
+      if (auto owner = deployments.find(container->deploymentID);
+          owner != deployments.end() && owner->second != nullptr)
+      {
+        owner->second->containerWormholeRoutesSettled(container);
+      }
     }
   }
 
@@ -33974,6 +34067,7 @@ public:
             {
               failWormholeRuntimeAckDeadline(container);
             }
+            failMemberWithExhaustedWormholeRoutes(container);
           }
           RingDispatcher::eraseMultiplexee(packet);
           delete packet;
@@ -55316,7 +55410,7 @@ public:
       {
         if (!member || member->state != ContainerState::healthy || !member->runtimeReady ||
             member->replacementTCPDrain || !neuronControlStreamActive(member->machine) ||
-            !member->wormholeRuntimePendingMachines.empty() || !member->wormholeRuntimeFailedMachines.empty() ||
+            !next->second->containerWormholeRoutesApplied(member) ||
             !member->wormholeRuntimeFailure.empty()) continue;
         covered = std::any_of(member->wormholes.begin(), member->wormholes.end(), [&](const Wormhole& listener) {
           return listener.layer4 == endpoint.layer4 && listener.externalPort == endpoint.externalPort &&
@@ -56815,6 +56909,22 @@ public:
             if (recoveringPersistedNeuronInventory)
             {
               recoverDeploymentsAfterNeuronState();
+            }
+            // Once every target machine applied the routes the container is
+            // reachable from outside: release a rollout step or completion
+            // waiting on that. Last, after the receipt's own bookkeeping.
+            if (container->wormholeRuntimePendingMachines.empty() &&
+                container->wormholeRuntimeFailedMachines.empty())
+            {
+              if (auto owner = deployments.find(container->deploymentID);
+                  owner != deployments.end() && owner->second != nullptr)
+              {
+                owner->second->containerWormholeRoutesSettled(container);
+              }
+            }
+            else
+            {
+              failMemberWithExhaustedWormholeRoutes(container);
             }
             break;
           }

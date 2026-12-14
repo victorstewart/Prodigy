@@ -330,7 +330,10 @@ do
       "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
    then
-      if rg -q '^[[:space:]]*nHealthy:[[:space:]]*2$' "${application_log}"
+      # Health is reported before the wormhole opening is sent; external
+      # clients wait until every Switchboard has applied the routes.
+      if rg -q '^[[:space:]]*nHealthy:[[:space:]]*2$' "${application_log}" &&
+         rg -q '^[[:space:]]*wormholeRoutes expected=2 applied=2$' "${application_log}"
       then
          healthy=1
          break

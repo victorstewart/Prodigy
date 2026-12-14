@@ -906,6 +906,11 @@ public:
   {
     (void)container;
   }
+  virtual void failMemberWithUnappliedWormholeRoutes(ContainerView *container, const String& report)
+  {
+    (void)container;
+    (void)report;
+  }
   virtual void replicateContainerRuntimeStateToFollowers(ContainerView *container)
   {
     (void)container;

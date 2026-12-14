@@ -13772,6 +13772,237 @@ static void testRegisteredRoutablePrefixWormholesRefreshHostedIngressBeforeOpen(
   assertSwitchboardOpenState(remote, false);
 }
 
+// A healthy member is not reachable from outside until every target machine
+// applied its wormhole routes. A rollout step and the deployment's completion
+// wait for that, and the wait ends: the last receipt releases it, and a
+// machine that refuses the routes through every bounded retry fails the
+// member by name through the member-failure owner, never holding for ever.
+static void testWormholeRoutesGateRolloutAndEndBounded(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'077;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5770);
+  machine.fragment = 0x577u;
+  machine.state = MachineState::healthy;
+  machine.rack = &rack;
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 12;
+  machine.neuron.pendingSend = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'077, 1);
+  deployment.plan.canaryCount = 0;
+  deployment.plan.stateless.nBase = 1;
+  deployment.plan.wormholes.emplace_back();
+  deployment.state = DeploymentState::deploying;
+  deployment.nTargetBase = 1;
+  deployment.nDeployedBase = 1;
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  auto member = [&](uint128_t uuid, uint32_t fragment) -> ContainerView * {
+    ContainerView *container = new ContainerView();
+    container->uuid = uuid;
+    container->fragment = fragment;
+    container->deploymentID = deploymentID;
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = &machine;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::healthy;
+    deployment.containers.insert(container);
+    deployment.countPerMachine[&machine] += 1;
+    deployment.countPerRack[&rack] += 1;
+    deployment.waitingOnContainers.insert_or_assign(container, ContainerState::healthy);
+    brain.containers.insert_or_assign(container->uuid, container);
+    machine.upsertContainerIndexEntry(deploymentID, container);
+    return container;
+  };
+  auto stringContains = [](const String& text, const String& needle) {
+    return std::string_view(reinterpret_cast<const char *>(text.data()), text.size())
+               .find(std::string_view(reinterpret_cast<const char *>(needle.data()), needle.size())) != std::string_view::npos;
+  };
+  Vector<Wormhole> empty = {};
+  String inbound = {};
+  auto acknowledge = [&](ContainerView *container, SwitchboardWormholeOperationStatus status) {
+    brain.neuronHandler(&machine.neuron,
+                        buildNeuronSwitchboardWormholeAcknowledgement(inbound,
+                                                                      container->generateContainerID(),
+                                                                      container->wormholeRuntimeRevision,
+                                                                      status,
+                                                                      pendingWormholeRequestGeneration(*container, machine.fragment)));
+  };
+
+  ContainerView *reachable = member(uint128_t(0x5771), 11);
+  brain.sendNeuronOpenSwitchboardWormholes(reachable, empty);
+  deployment.containerWormholeRoutesSettled(reachable);
+  suite.expect(deployment.waitingOnContainers.contains(reachable) && deployment.awaitsContainerWormholeRoutes(reachable) &&
+                   deployment.nHealthyAwaitingWormholeRoutes() == 1,
+               "wormhole_routes_healthy_member_holds_rollout_step_until_applied");
+  acknowledge(reachable, SwitchboardWormholeOperationStatus::applied);
+  suite.expect(deployment.waitingOnContainers.contains(reachable) == false &&
+                   deployment.containerWormholeRoutesApplied(reachable) && deployment.nHealthyAwaitingWormholeRoutes() == 0,
+               "wormhole_routes_last_receipt_releases_rollout_step");
+
+  ContainerView *refused = member(uint128_t(0x5772), 12);
+  const uint128_t refusedUUID = refused->uuid;
+  brain.sendNeuronOpenSwitchboardWormholes(refused, empty);
+  acknowledge(refused, SwitchboardWormholeOperationStatus::rejected);
+  String status = {};
+  deployment.describeHealthyAwaitingWormholeRoutes(status);
+  suite.expect(deployment.waitingOnContainers.contains(refused) && deployment.state == DeploymentState::deploying &&
+                   stringContains(status, "1 healthy members await their wormhole routes"_ctv) &&
+                   stringContains(status, "wormhole routing failed on machine fragment 1399"_ctv),
+               "wormhole_routes_refused_machine_is_named_while_retries_remain");
+  for (uint8_t attempt = 0; attempt < prodigyWormholeRuntimeMaximumRetryAttempts &&
+                            brain.containers.contains(refusedUUID); ++attempt)
+  {
+    brain.retryFailedWormholeRuntimeAcknowledgements(refused);
+    acknowledge(refused, SwitchboardWormholeOperationStatus::rejected);
+  }
+  bool killed = false;
+  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+    if (NeuronTopic(queued->topic) == NeuronTopic::killContainer) killed = true;
+  });
+  auto failedIt = brain.failedDeployments.find(deploymentID);
+  suite.expect(killed && brain.containers.contains(refusedUUID) == false && deployment.state == DeploymentState::failed &&
+                   deployment.waitingOnContainers.empty() && failedIt != brain.failedDeployments.end() &&
+                   failedIt->second.terminalReport.failureReports.size() == 1 &&
+                   stringContains(failedIt->second.terminalReport.failureReports[0].report,
+                                  "wormhole routes not applied on machine fragment 1399 after 3 retries"_ctv),
+               "wormhole_routes_exhausted_retries_fail_member_by_name");
+
+  brain.deployments.erase(deploymentID);
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.containers.clear();
+  deployment.containers.clear();
+  delete reachable;
+  thisBrain = previousBrain;
+}
+
+// A promoted master restores a recovered deployment as running only once the
+// replayed receipts confirm every healthy member's routes; running means
+// reachable. A Neuron that never confirms ends bounded: the member is failed
+// by name and, the deployment having served, replaced while it runs.
+static void testRestoredRunningWaitsForReplayedWormholeRoutes(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'078;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5780);
+  machine.fragment = 0x578u;
+  machine.state = MachineState::healthy;
+  machine.rack = &rack;
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 12;
+  machine.neuron.pendingSend = true;
+  // A live, schedulable host: recovery counts its members as healthy.
+  machine.runtimeReady = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  Vector<Wormhole> empty = {};
+  String inbound = {};
+  auto acknowledge = [&](ContainerView *container, SwitchboardWormholeOperationStatus status) {
+    brain.neuronHandler(&machine.neuron,
+                        buildNeuronSwitchboardWormholeAcknowledgement(inbound,
+                                                                      container->generateContainerID(),
+                                                                      container->wormholeRuntimeRevision,
+                                                                      status,
+                                                                      pendingWormholeRequestGeneration(*container, machine.fragment)));
+  };
+  auto recovered = [&](ApplicationDeployment& deployment, uint16_t applicationID, uint128_t uuid, uint32_t fragment) {
+    deployment.plan = makeDeploymentPlan(applicationID, 1);
+    deployment.plan.canaryCount = 0;
+    deployment.plan.stateless.nBase = 1;
+    deployment.plan.wormholes.emplace_back();
+    deployment.state = DeploymentState::none;
+    deployment.nTargetBase = 1;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+    ContainerView *container = new ContainerView();
+    container->uuid = uuid;
+    container->fragment = fragment;
+    container->deploymentID = deployment.plan.config.deploymentID();
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = &machine;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::healthy;
+    deployment.containers.insert(container);
+    deployment.countPerMachine[&machine] = 1;
+    deployment.countPerRack[&rack] = 1;
+    brain.containers.insert_or_assign(container->uuid, container);
+    machine.upsertContainerIndexEntry(container->deploymentID, container);
+    // The promoted master replays the member's routes; receipts follow.
+    brain.sendNeuronOpenSwitchboardWormholes(container, empty);
+    deployment.recoverAfterReboot();
+    return container;
+  };
+
+  ApplicationDeployment replayed = {};
+  ContainerView *confirmed = recovered(replayed, 62'078, uint128_t(0x5781), 13);
+  suite.expect(replayed.state == DeploymentState::none && replayed.restoredRunningAwaitsWormholeRoutes &&
+                   replayed.nHealthy() == 1,
+               "wormhole_routes_restore_is_not_running_before_replayed_receipts");
+  acknowledge(confirmed, SwitchboardWormholeOperationStatus::applied);
+  suite.expect(replayed.state == DeploymentState::running && replayed.restoredRunningAwaitsWormholeRoutes == false,
+               "wormhole_routes_restore_runs_after_replayed_receipts");
+
+  ApplicationDeployment silent = {};
+  ContainerView *unconfirmed = recovered(silent, 62'079, uint128_t(0x5791), 14);
+  const uint128_t unconfirmedUUID = unconfirmed->uuid;
+  // The Neuron never confirms: the ack deadline fails the machine, the
+  // bounded retries time out the same way.
+  for (uint8_t attempt = 0; attempt <= prodigyWormholeRuntimeMaximumRetryAttempts &&
+                            brain.containers.contains(unconfirmedUUID); ++attempt)
+  {
+    if (attempt > 0) brain.retryFailedWormholeRuntimeAcknowledgements(unconfirmed);
+    brain.failWormholeRuntimeAckDeadline(unconfirmed);
+    brain.failMemberWithExhaustedWormholeRoutes(unconfirmed);
+  }
+  bool killed = false;
+  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+    if (NeuronTopic(queued->topic) == NeuronTopic::killContainer) killed = true;
+  });
+  suite.expect(killed && brain.containers.contains(unconfirmedUUID) == false &&
+                   silent.state == DeploymentState::running && silent.restoredRunningAwaitsWormholeRoutes == false &&
+                   silent.failureReports.size() == 1,
+               "wormhole_routes_restore_never_replayed_fails_member_bounded");
+
+  for (ApplicationDeployment *deployment : {&replayed, &silent})
+  {
+    brain.deployments.erase(deployment->plan.config.deploymentID());
+    brain.deploymentsByApp.erase(deployment->plan.config.applicationID);
+    deployment->containers.clear();
+  }
+  brain.containers.clear();
+  delete confirmed;
+  thisBrain = previousBrain;
+}
+
 static void testSwitchboardWormholeFleetAcknowledgementTransaction(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -20852,6 +21083,33 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
                    unregisterResponse.success == false && hasPrefix(brain.brainConfig, "overlap-newer"_ctv) &&
                    hasPrefix(brain.brainConfig, "overlap-own"_ctv) == false,
                "routable_prefix_overlap_both_failed_unregistration_restores_prefix");
+  mothership.wBuffer.clear();
+
+  // The synchronous commit path (bootstrap and commit-sync) writes the whole
+  // current revision at once, so a durable synchronous write above a
+  // registration's generation also makes that registration durable, and a
+  // failed one does not.
+  String syncDurableBuffer = {};
+  registerPrefix(syncDurableBuffer, "overlap-sync"_ctv, "198.18.0.8");
+  suite.expect(brain.commitMasterAuthorityStateChange(), "routable_prefix_overlap_sync_commit_durable");
+  brain.finishRuntimePersistence(false);
+  replies = registrationReplies();
+  suite.expect(replies.size() == 1 && replies[0].success && hasPrefix(brain.brainConfig, "overlap-sync"_ctv) &&
+                   hasPrefix(brain.lastPersistedBrainConfig, "overlap-sync"_ctv),
+               "routable_prefix_overlap_failed_own_write_durable_in_sync_commit_reports_success");
+  mothership.wBuffer.clear();
+
+  String syncFailedBuffer = {};
+  registerPrefix(syncFailedBuffer, "overlap-sync-lost"_ctv, "198.18.0.9");
+  brain.persistSucceeds = false;
+  suite.expect(brain.commitMasterAuthorityStateChange() == false, "routable_prefix_overlap_sync_commit_fails");
+  brain.persistSucceeds = true;
+  brain.finishRuntimePersistence(false);
+  replies = registrationReplies();
+  suite.expect(replies.size() == 1 && replies[0].success == false &&
+                   hasPrefix(brain.brainConfig, "overlap-sync-lost"_ctv) == false &&
+                   hasPrefix(brain.brainConfig, "overlap-sync"_ctv),
+               "routable_prefix_overlap_failed_own_write_and_sync_commit_rolls_back");
   mothership.wBuffer.clear();
 
   // A registry write whose own receipt fails is still a failure.
@@ -53407,6 +53665,9 @@ int main(void)
       only != nullptr && strcmp(only, "wormhole-runtime-ack-retry") == 0)
   {
     testSwitchboardWormholeFleetAcknowledgementTransaction(suite);
+    testWormholeRoutesGateRolloutAndEndBounded(suite);
+  testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
+    testRestoredRunningWaitsForReplayedWormholeRoutes(suite);
     std::printf("WORMHOLE_RUNTIME_ACK_RETRY_RESULT failed_assertions=%d\n", suite.failed);
     if (createdRing)
     {
@@ -53756,6 +54017,7 @@ int main(void)
   testRegisteredRoutablePrefixRefreshReplaysToNeuronsFollowersAndContainers(suite);
   testRegisteredRoutablePrefixWormholesRefreshHostedIngressBeforeOpen(suite);
   testSwitchboardWormholeFleetAcknowledgementTransaction(suite);
+  testWormholeRoutesGateRolloutAndEndBounded(suite);
   testRecoveredStatelessWormholesReplayAndAwaitAcknowledgement(suite);
   testRetainedStatelessHealthRestoresRunning(suite);
   testRecoveredWormholeFleetReplayWaitsForAssignedIdentity(suite);
