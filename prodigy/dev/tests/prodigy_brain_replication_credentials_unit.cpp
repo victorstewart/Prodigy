@@ -49738,7 +49738,9 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
-static void testDeploymentCommitReceipts(TestSuite& suite, bool taskReplay = false)
+enum class DeploymentCommitCase { admission, taskReplay, placement };
+
+static void testDeploymentCommitReceipts(TestSuite& suite, DeploymentCommitCase scenario)
 {
   ScopedFreshRing ring;
   ScopedSocketPair sockets;
@@ -49782,7 +49784,7 @@ static void testDeploymentCommitReceipts(TestSuite& suite, bool taskReplay = fal
                   "cancellation_commit_transition_digest");
     brain.acknowledgeMasterAuthorityTransition(&peer, ack);
   };
-  if (taskReplay)
+  if (scenario == DeploymentCommitCase::taskReplay)
   {
     using Artifact = Brain::PendingMothershipSpinArtifact;
     auto& task = brain.masterAuthorityRuntimeState.taskExecutions[id];
@@ -49862,6 +49864,72 @@ static void testDeploymentCommitReceipts(TestSuite& suite, bool taskReplay = fal
                      !strcmp(stream.closeReason, "task-attachment-indeterminate") &&
                      brain.authorityCommitWaiters.empty() && !brain.pendingMothershipSpinArtifacts.contains(id),
                  "task_attachment_authority_loss_closes_without_success");
+  }
+  else if (scenario == DeploymentCommitCase::placement)
+  {
+    ApplicationDeployment active = {};
+    active.plan.config.applicationID = app;
+    active.plan.config.versionID = 1;
+    active.plan.isStateful = false;
+    brain.deploymentsByApp.insert_or_assign(app, &active);
+    brain.ignited = true;
+    peer.placementPolicyCapabilityAcknowledged = true;
+    auto policy = placementPolicyForTest(app, 2,
+        "123e4567-e89b-42d3-a456-426614174002", {uint128_t(0x1001)});
+    auto submit = [&] {
+      String payload, frame;
+      BitseryEngine::serialize(payload, policy);
+      brain.mothershipHandler(&stream, buildMothershipMessage(
+          frame, MothershipTopic::commitDeploymentPlacementPolicy, payload));
+    };
+    submit();
+    submit();
+    const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
+    suite.expect(stream.wBuffer.empty() && brain.pendingRuntimePersistence.size() == 1 &&
+                     brain.authorityCommitWaiters.size() == 2,
+                 "placement_retry_shares_pending_write_without_early_success");
+    brain.finishRuntimePersistence(true);
+    suite.expect(stream.wBuffer.empty() && brain.authorityCommitWaiters.size() == 2,
+                 "placement_local_write_cannot_release_either_reply");
+    transition();
+    uint32_t replies = 0;
+    forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+      if (MothershipTopic(message->topic) != MothershipTopic::commitDeploymentPlacementPolicy) return;
+      uint8_t *args = message->args;
+      String payload;
+      Message::extractToStringView(args, payload);
+      CommitDeploymentPlacementPolicyResponse response = {};
+      if (BitseryEngine::deserializeSafe(payload, response) && response.success &&
+          response.durableGeneration == generation && response.policy.operationID.equals(policy.operationID))
+        ++replies;
+    });
+    suite.expect(replies == 2 && brain.authorityCommitWaiters.empty() &&
+                     brain.committedAuthorityGeneration == generation,
+                 "placement_quorum_releases_original_and_retry_once");
+    stream.wBuffer.clear();
+
+    // A retry cannot advertise a newer generation just because the policy
+    // already appears in that unconfirmed revision.
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.finishRuntimePersistence(true);
+    submit();
+    suite.expect(stream.wBuffer.empty() && brain.pendingRuntimePersistence.empty() &&
+                     brain.authorityCommitWaiters.size() == 1,
+                 "placement_replay_waits_for_advertised_generation");
+    brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+    CommitDeploymentPlacementPolicyResponse expired = {};
+    suite.expect(decodePlacementPolicyResponse(stream.wBuffer, expired) && !expired.success &&
+                     expired.durableGeneration == 0 && !expired.failure.empty() &&
+                     brain.masterAuthorityRuntimeState.deploymentPlacementPolicies.size() == 1,
+                 "placement_expiry_preserves_policy_without_claiming_generation");
+    stream.wBuffer.clear();
+    transition();
+    suite.expect(stream.wBuffer.empty() && brain.authorityCommitWaiters.empty(),
+                 "placement_late_receipt_does_not_reply_again");
+    brain.deploymentsByApp.erase(app);
+  }
+  if (scenario != DeploymentCommitCase::admission)
+  {
     brain.activeMotherships.erase(&stream);
     brain.brains.erase(&peer);
     thisNeuron = savedNeuron;
@@ -49949,8 +50017,9 @@ static void testDeploymentCommitReceipts(TestSuite& suite, bool taskReplay = fal
 
 static void testBoundedAuthorityReplies(TestSuite& suite)
 {
-  testDeploymentCommitReceipts(suite);
-  testDeploymentCommitReceipts(suite, true);
+  testDeploymentCommitReceipts(suite, DeploymentCommitCase::admission);
+  testDeploymentCommitReceipts(suite, DeploymentCommitCase::taskReplay);
+  testDeploymentCommitReceipts(suite, DeploymentCommitCase::placement);
   ScopedFreshRing ring;
   StreamingTestBrain brain;
   NoopBrainIaaS iaas;
