@@ -6,7 +6,7 @@ Canonical SDK contract and implementer guide for writing Prodigy runtimes in any
 
 - Document version: `4`
 - Wire series: `WIRE_V1`
-- Protocol version: `3`
+- [Wire protocol version](./versioning.json) (`wireProtocolVersion`)
 
 Latest writer and launcher references:
 

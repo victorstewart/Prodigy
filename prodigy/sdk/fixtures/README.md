@@ -22,7 +22,7 @@ The corpus currently includes:
 
 ## Canonical Values
 
-Every SDK's tests assert these values (wire protocol version `3`, `PRDPAR02`):
+Every SDK checks these values for the wire protocol version in [the fixture manifest](manifest.json).
 
 - pairings (`payload.*_pairing.activate.bin`, `frame.*_pairing.activate.bin`): `version = 1`, `activate = 1`, role `clients` (`1`), `service_shard_group = 2`, port `3210`, `secret` bytes `0x00..0x0f`, `address` bytes `0x20..0x2f`, `pairing_token = 0x0003010000000003`
   - subscription: `peer_shard_group = 2`, peer `"Inventory"` (64-byte payload)
