@@ -5940,6 +5940,11 @@ public:
   uint32_t nTlsIdentityFresh;
   uint32_t nTlsIdentityStale;
   uint32_t nTlsIdentityPending;
+  // Healthy containers with wormholes, and those whose wormhole routes every
+  // target machine's Switchboard has applied. A process can be healthy before
+  // its external routes are programmed; clients wait for applied.
+  uint32_t nWormholeRoutesExpected = 0;
+  uint32_t nWormholeRoutesApplied = 0;
 
   Vector<ScalerState> lastScalerStates;
   Vector<FailureReport> failureReports;
@@ -6090,6 +6095,14 @@ public:
           nTlsIdentityPending);
     }
 
+    if (nWormholeRoutesExpected > 0 || nWormholeRoutesApplied > 0)
+    {
+      string.snprintf_tab_add<"wormholeRoutes expected={itoa} applied={itoa}\n"_ctv>(
+          nTabs,
+          nWormholeRoutesExpected,
+          nWormholeRoutesApplied);
+    }
+
     if (rolloutHold.size() > 0)
     {
       string.snprintf_tab_add<"rolloutHold: {}\n"_ctv>(nTabs, rolloutHold);
@@ -6153,6 +6166,8 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
   serializer.text1b(report.rolloutHold, 4096);
   serializer.value4b(report.separationBlockedShardGroup);
   serializer.value4b(report.separationMachinesNeeded);
+  serializer.value4b(report.nWormholeRoutesExpected);
+  serializer.value4b(report.nWormholeRoutesApplied);
 }
 
 class ApplicationStatusReport {

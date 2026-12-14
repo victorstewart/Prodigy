@@ -119,20 +119,77 @@ inline void Brain::sendRoutableSubnetUnregistrationResponse(const PendingElastic
   }
 }
 
+inline void Brain::undoRoutableSubnetRegistration(const BrainConfig& previousConfig,
+                                                  const DistributableExternalSubnet& registered,
+                                                  bool replaced)
+{
+  for (auto it = brainConfig.distributableExternalSubnets.begin();
+       it != brainConfig.distributableExternalSubnets.end(); ++it)
+  {
+    // A later change to the same name owns that entry now.
+    if (it->name.equals(registered.name) == false || it->uuid != registered.uuid) continue;
+    if (replaced)
+    {
+      for (const DistributableExternalSubnet& previous : previousConfig.distributableExternalSubnets)
+      {
+        if (previous.name.equals(registered.name))
+        {
+          prodigyOwnDistributableExternalSubnet(previous, *it);
+          return;
+        }
+      }
+    }
+    brainConfig.distributableExternalSubnets.erase(it);
+    return;
+  }
+}
+
+inline void Brain::undoRoutableSubnetUnregistration(const BrainConfig& previousConfig, const String& name)
+{
+  for (const DistributableExternalSubnet& existing : brainConfig.distributableExternalSubnets)
+  {
+    // A later registration of the same name owns it now.
+    if (existing.name.equals(name)) return;
+  }
+  for (const DistributableExternalSubnet& previous : previousConfig.distributableExternalSubnets)
+  {
+    if (previous.name.equals(name))
+    {
+      DistributableExternalSubnet restored;
+      prodigyOwnDistributableExternalSubnet(previous, restored);
+      brainConfig.distributableExternalSubnets.push_back(std::move(restored));
+      return;
+    }
+  }
+}
+
 inline void Brain::commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion)
 {
   // The commit owner waits out snapshot writer backpressure itself, so
-  // durable=false here means the write failed, stalled or lost authority.
+  // durable=false from it means this change's own write failed, stalled or
+  // lost authority. A newer revision staged on top of the change still
+  // contains it, so the change is durable exactly when some write at or
+  // above its generation is; wait for those before answering.
+  const uint64_t authorityEpoch = masterAuthorityEpoch;
+  const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
   commitMasterAuthorityStateChangeAsync(
-      [this, completion = std::move(completion)](bool durable) mutable {
+      [this, authorityEpoch, generation, completion = std::move(completion)](bool durable) mutable {
+        auto finish = [this, completion = std::move(completion)](bool durable) mutable {
+          if (durable)
+          {
+            refreshAllDeploymentRegisteredRoutablePrefixWormholes();
+            sendNeuronSwitchboardRoutableSubnets();
+            sendNeuronSwitchboardHostedIngressPrefixes();
+            sendNeuronSwitchboardOverlayRoutes();
+          }
+          if (completion) completion(durable);
+        };
         if (durable)
         {
-          refreshAllDeploymentRegisteredRoutablePrefixWormholes();
-          sendNeuronSwitchboardRoutableSubnets();
-          sendNeuronSwitchboardHostedIngressPrefixes();
-          sendNeuronSwitchboardOverlayRoutes();
+          finish(true);
+          return;
         }
-        if (completion) completion(durable);
+        awaitMasterAuthorityGeneration(authorityEpoch, generation, std::move(finish));
       });
 }
 
@@ -2013,8 +2070,10 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
               PendingElasticAddressControlOperation reply;
               reply.mothership = stream;
               reply.mothershipIncarnation = mothershipIncarnation;
+              // durable means a write at or above this change's generation
+              // reached storage; a newer revision is built on top of it.
               if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                  masterAuthorityRuntimeState.generation == operationGeneration)
+                  masterAuthorityRuntimeState.generation >= operationGeneration)
               {
                 response.success = true;
                 response.created = !replaced;
@@ -2028,6 +2087,13 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
                   masterAuthorityRuntimeState = std::move(previousRuntimeState);
                   masterAuthorityRuntimeStateDurable = previousDurable;
                   durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
+                }
+                else if (masterAuthorityEpoch == authorityEpoch)
+                {
+                  // Newer revisions were staged on top and none of the writes
+                  // containing this change reached storage: undo only this
+                  // change, keeping theirs.
+                  undoRoutableSubnetRegistration(previousConfig, response.subnet, replaced);
                 }
                 response.failure.assign("failed to persist routable prefix registry transition"_ctv);
               }
@@ -2140,8 +2206,10 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
             PendingElasticAddressControlOperation reply;
             reply.mothership = stream;
             reply.mothershipIncarnation = mothershipIncarnation;
+            // durable means a write at or above this change's generation
+            // reached storage; a newer revision is built on top of it.
             if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                masterAuthorityRuntimeState.generation == operationGeneration)
+                masterAuthorityRuntimeState.generation >= operationGeneration)
             {
               response.success = true;
               response.removed = true;
@@ -2155,6 +2223,13 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
                 masterAuthorityRuntimeStateDurable = previousDurable;
                 durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
                 brainConfig = std::move(previousConfig);
+              }
+              else if (masterAuthorityEpoch == authorityEpoch)
+              {
+                // Newer revisions were staged on top and none of the writes
+                // containing this removal reached storage: restore only the
+                // removed prefix, keeping their changes.
+                undoRoutableSubnetUnregistration(previousConfig, response.name);
               }
               response.failure.assign("failed to persist routable prefix registry transition"_ctv);
             }

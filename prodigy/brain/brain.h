@@ -1919,6 +1919,17 @@ public:
   uint64_t durableMasterAuthorityRuntimeStateGeneration = 0;
   bool masterAuthorityRuntimeStateDurable = false;
   uint32_t masterAuthorityPersistencePending = 0;
+  // The newest authority generation a write has reported durable in this
+  // epoch, whether or not a newer revision was staged meanwhile. Every
+  // revision at or below it that this epoch staged is contained in storage.
+  uint64_t highestWrittenMasterAuthorityGeneration = 0;
+  uint64_t highestWrittenMasterAuthorityGenerationEpoch = 0;
+  struct MasterAuthorityGenerationWaiter {
+    uint64_t authorityEpoch = 0;
+    uint64_t generation = 0;
+    PersistenceCompletion completion;
+  };
+  Vector<MasterAuthorityGenerationWaiter> masterAuthorityGenerationWaiters = {};
   bytell_hash_map<uint64_t, uint64_t> durableElasticOperationTransitions;
   bool hasCompletedInitialMasterElection = false;
 
@@ -10043,11 +10054,13 @@ public:
     }
     masterAuthorityRuntimeStateDurable = true;
     durableMasterAuthorityRuntimeStateGeneration = masterAuthorityRuntimeState.generation;
+    noteMasterAuthorityGenerationWritten(masterAuthorityEpoch, masterAuthorityRuntimeState.generation);
     captureDurableElasticAddressOperations();
     finalizePendingMachineFragmentAssignmentPersistence();
     queueMasterAuthorityRuntimeStateReplication(false, false);
     tryReleaseInitialControlPlaneBootstrap();
     flushDeferredTlsResumptionPushes();
+    settleMasterAuthorityGenerationWaiters();
     return true;
   }
 
@@ -10125,6 +10138,8 @@ public:
   {
     --masterAuthorityPersistencePending;
     const bool currentAuthority = masterAuthorityEpoch == epoch;
+    if (result == RuntimePersistenceResult::durable && currentAuthority)
+      noteMasterAuthorityGenerationWritten(epoch, generation);
     if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
     {
       masterAuthorityRuntimeStateDurable = true;
@@ -10140,7 +10155,62 @@ public:
     }
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
-    if (!lifetime.expired() && masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
+    if (lifetime.expired()) return;
+    settleMasterAuthorityGenerationWaiters();
+    if (masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
+  }
+
+  void noteMasterAuthorityGenerationWritten(uint64_t epoch, uint64_t generation)
+  {
+    if (highestWrittenMasterAuthorityGenerationEpoch != epoch ||
+        highestWrittenMasterAuthorityGeneration < generation)
+    {
+      highestWrittenMasterAuthorityGenerationEpoch = epoch;
+      highestWrittenMasterAuthorityGeneration = generation;
+    }
+  }
+
+  // 1 when a write at or above generation reached storage in this epoch, 0
+  // when none did and none is still in flight, -1 while one may still land.
+  int masterAuthorityGenerationOutcome(uint64_t epoch, uint64_t generation) const
+  {
+    if (masterAuthorityEpoch != epoch) return 0;
+    if (highestWrittenMasterAuthorityGenerationEpoch == epoch &&
+        highestWrittenMasterAuthorityGeneration >= generation) return 1;
+    return masterAuthorityPersistencePending == 0 ? 0 : -1;
+  }
+
+  // A change whose own write failed is still durable if a newer revision,
+  // staged on top of it, reaches storage. Completes durable once a write at
+  // or above generation is durable, and not durable once no such write
+  // remains in flight or authority moved on.
+  void awaitMasterAuthorityGeneration(uint64_t epoch, uint64_t generation, PersistenceCompletion completion)
+  {
+    const int outcome = masterAuthorityGenerationOutcome(epoch, generation);
+    if (outcome >= 0)
+    {
+      if (completion) completion(outcome == 1);
+      return;
+    }
+    masterAuthorityGenerationWaiters.push_back(MasterAuthorityGenerationWaiter{epoch, generation, std::move(completion)});
+  }
+
+  void settleMasterAuthorityGenerationWaiters(void)
+  {
+    for (uint32_t index = 0; index < masterAuthorityGenerationWaiters.size();)
+    {
+      const int outcome = masterAuthorityGenerationOutcome(masterAuthorityGenerationWaiters[index].authorityEpoch,
+                                                           masterAuthorityGenerationWaiters[index].generation);
+      if (outcome < 0)
+      {
+        index += 1;
+        continue;
+      }
+      PersistenceCompletion completion = std::move(masterAuthorityGenerationWaiters[index].completion);
+      masterAuthorityGenerationWaiters.erase(masterAuthorityGenerationWaiters.begin() + index);
+      if (completion) completion(outcome == 1);
+      index = 0;
+    }
   }
 
   bool deferBackpressuredMasterAuthorityCommit(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
@@ -17219,6 +17289,32 @@ public:
     return true;
   }
 
+  // A container's external wormhole routes are open only once every target
+  // machine's Neuron has acknowledged applying the current revision to its
+  // Switchboard. Health is reported earlier, before the opening is sent.
+  void summarizeDeploymentWormholeRoutes(const ApplicationDeployment *deployment, DeploymentStatusReport& report)
+  {
+    if (deployment == nullptr)
+    {
+      return;
+    }
+    for (ContainerView *container : deployment->containers)
+    {
+      if (container == nullptr || container->state != ContainerState::healthy ||
+          (deployment->plan.wormholes.empty() && container->wormholes.empty()))
+      {
+        continue;
+      }
+      report.nWormholeRoutesExpected += 1;
+      if (container->wormholeRuntimeRevision.size() == 64 &&
+          container->wormholeRuntimePendingMachines.empty() &&
+          container->wormholeRuntimeFailedMachines.empty())
+      {
+        report.nWormholeRoutesApplied += 1;
+      }
+    }
+  }
+
   void summarizeDeploymentTlsIdentityFreshness(const ApplicationDeployment *deployment, DeploymentStatusReport& report)
   {
     if (deployment == nullptr)
@@ -18098,6 +18194,10 @@ public:
   void sendRoutableSubnetUnregistrationResponse(const PendingElasticAddressControlOperation& operation,
                                                  const RoutableSubnetUnregistration& response);
   void commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion);
+  void undoRoutableSubnetRegistration(const BrainConfig& previousConfig,
+                                      const DistributableExternalSubnet& registered,
+                                      bool replaced);
+  void undoRoutableSubnetUnregistration(const BrainConfig& previousConfig, const String& name);
   bool routableSubnetOperationPending(const String& name, uint128_t uuid = 0) const;
   bool routablePrefixReleasePending(uint128_t uuid) const override;
   bool validatePendingElasticAddressOperations(
@@ -50945,6 +51045,7 @@ public:
             {
               DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
               summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
+              summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
               areport.deploymentReports.push_back(std::move(deploymentReport));
               workingDeployment = workingDeployment->previous;
 
@@ -51063,6 +51164,7 @@ public:
               {
                 DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
                 summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
+                summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
                 report.deploymentReports.push_back(std::move(deploymentReport));
                 workingDeployment = workingDeployment->previous;
 

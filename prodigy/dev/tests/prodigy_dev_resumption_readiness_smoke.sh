@@ -372,7 +372,8 @@ count_unique_trace_containers()
    { rg "${pattern}" "${combined_log}" 2>/dev/null || true; } \
       | awk '{
            for (i = 1; i <= NF; i++) {
-              if ($i ~ /^containerUUID=[0-9]+$/) {
+              # The probe prints the UUID in hex (String::toHex, 0x prefix).
+              if ($i ~ /^containerUUID=(0x)?[0-9a-fA-F]+$/) {
                  sub(/^containerUUID=/, "", $i)
                  seen[$i] = 1
               }
@@ -393,10 +394,16 @@ do
    collect_evidence
    # Count containers, not lines: a debug build logs probe.all_ok twice.
    probe_ok_count="$(awk '/^container=/ { container = $1 } /probe\.all_ok/ { seen[container] = 1 } END { print length(seen) }' "${combined_log}" 2>/dev/null || printf '0\n')"
+   # Each container must hold an applied, issue-ready key for both
+   # wormholes. The promotion push is the usual carrier, but a dropped Neuron
+   # stream or a failed newer write delivers the key through reconcile, so
+   # the reason is recorded and not required.
+   tcp_ready_count="$(count_unique_trace_containers 'probe\.resumption_delta resumption-tcp .*applySuccess=1 issueReady=1')"
+   quic_ready_count="$(count_unique_trace_containers 'probe\.resumption_delta resumption-quic .*applySuccess=1 issueReady=1')"
    tcp_promotion_count="$(count_unique_trace_containers 'probe\.resumption_delta resumption-tcp .*reason=tls-resumption-issue-promotion .*applySuccess=1 issueReady=1')"
    quic_promotion_count="$(count_unique_trace_containers 'probe\.resumption_delta resumption-quic .*reason=tls-resumption-issue-promotion .*applySuccess=1 issueReady=1')"
 
-   if [[ "${probe_ok_count}" -ge 2 && "${tcp_promotion_count}" -ge 2 && "${quic_promotion_count}" -ge 2 ]]
+   if [[ "${probe_ok_count}" -ge 2 && "${tcp_ready_count}" -ge 2 && "${quic_ready_count}" -ge 2 ]]
    then
       evidence_ok=1
       break
@@ -569,4 +576,4 @@ then
    exit 1
 fi
 
-echo "PASS: resumption readiness smoke address=${routable_address} deploymentID=${deployment_id} promotedTcp=${tcp_promotion_count} promotedQuic=${quic_promotion_count} tcpTls=full,resumed picoquic=full,resumed"
+echo "PASS: resumption readiness smoke address=${routable_address} deploymentID=${deployment_id} readyTcp=${tcp_ready_count} readyQuic=${quic_ready_count} promotedTcp=${tcp_promotion_count} promotedQuic=${quic_promotion_count} tcpTls=full,resumed picoquic=full,resumed"
