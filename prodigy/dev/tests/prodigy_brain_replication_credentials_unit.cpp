@@ -49738,7 +49738,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
-static void testCancellationCommitReceipts(TestSuite& suite)
+static void testDeploymentCommitReceipts(TestSuite& suite)
 {
   ScopedFreshRing ring;
   ScopedSocketPair sockets;
@@ -49758,7 +49758,7 @@ static void testCancellationCommitReceipts(TestSuite& suite)
   brain.holdRuntimePersistence = true;
   constexpr uint16_t app = 36'301;
   configureDeploymentVersionBrain(suite, brain, stream, self, 0x3631, app);
-  brain.activeMotherships.erase(&stream);
+  stream.pendingSend = true;
   BrainView peer = {};
   peer.uuid = 0x3632;
   peer.boottimens = 3632;
@@ -49772,6 +49772,49 @@ static void testCancellationCommitReceipts(TestSuite& suite)
   member.isBrain = true;
   brain.authoritativeTopology.machines.push_back(member);
   const uint64_t id = (uint64_t(app) << 48) | 1;
+  auto transition = [&] {
+    ProdigyMasterAuthorityStateTransitionAck ack = {};
+    ack.generation = brain.masterAuthorityRuntimeState.generation;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    String bytes;
+    suite.require(brain.serializeCurrentMasterAuthorityTransition(bytes, ack.transitionDigest),
+                  "cancellation_commit_transition_digest");
+    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+  };
+  {
+    // Exercise admission without starting a container. The queued successor
+    // remains idle when its metadata receipt finally arrives.
+    ApplicationDeployment deployment;
+    deployment.plan.config.applicationID = app;
+    deployment.plan.config.versionID = 1;
+    deployment.state = DeploymentState::waitingToDeploy;
+    brain.deployments.insert_or_assign(id, &deployment);
+    auto pending = std::make_shared<Brain::PendingMothershipSpinArtifact>();
+    pending->stream = &stream;
+    pending->streamIncarnation = stream.connectionIncarnation;
+    pending->authorityEpoch = brain.masterAuthorityEpoch;
+    pending->deploymentID = id;
+    brain.pendingMothershipSpinArtifacts.insert_or_assign(id, pending);
+    brain.awaitDeploymentAdmission(&deployment, pending);
+    brain.finishRuntimePersistence(true);
+    transition();
+    suite.expect(brain.deploymentLaunchFenced(id) && stream.wBuffer.empty() &&
+                     brain.committedAuthorityGeneration == brain.masterAuthorityRuntimeState.generation,
+                 "deployment_authority_receipt_cannot_replace_deployment_echo");
+    String frame;
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateDeployment, uint64_t(id)));
+    size_t accepted = 0;
+    forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+      if (message->topic == uint16_t(MothershipTopic::spinApplication) && message->payloadSize() == 1 &&
+          message->args[0] == uint8_t(SpinApplicationResponseCode::okay)) ++accepted;
+    });
+    suite.expect(accepted == 1 && !brain.deploymentLaunchFenced(id) && brain.authorityCommitWaiters.empty(),
+                 "deployment_echo_releases_initial_okay_once");
+    brain.clearSpinApplicationMothership(&deployment);
+    brain.deployments.erase(id);
+    brain.activeMotherships.erase(&stream);
+  }
   auto& record = brain.failedDeployments[id];
   record.applicationID = app;
   record.deploymentID = id;
@@ -49784,16 +49827,6 @@ static void testCancellationCommitReceipts(TestSuite& suite)
     brain.persistAndReplicateOperatorCancellationAsync(record, [&](bool durable) { if (durable) ++released; },
         [&](const String& failure) { if (!failure.empty()) ++expired; });
     brain.finishRuntimePersistence(true);
-  };
-  auto transition = [&] {
-    ProdigyMasterAuthorityStateTransitionAck ack = {};
-    ack.generation = record.cancellationGeneration;
-    ack.peerUUID = peer.uuid;
-    ack.peerBootNs = peer.boottimens;
-    String bytes;
-    suite.require(brain.serializeCurrentMasterAuthorityTransition(bytes, ack.transitionDigest),
-                  "cancellation_commit_transition_digest");
-    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
   };
   auto phase = [&](const String& operation, uint64_t generation) {
     DeploymentCancellationAcknowledgement ack = {};
@@ -49830,7 +49863,7 @@ static void testCancellationCommitReceipts(TestSuite& suite)
 
 static void testBoundedAuthorityReplies(TestSuite& suite)
 {
-  testCancellationCommitReceipts(suite);
+  testDeploymentCommitReceipts(suite);
   ScopedFreshRing ring;
   StreamingTestBrain brain;
   NoopBrainIaaS iaas;

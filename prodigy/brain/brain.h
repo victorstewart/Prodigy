@@ -2504,7 +2504,8 @@ public:
       preparing,
       prepared,
       publishing,
-      published
+      published,
+      awaitingCommit
     };
 
     Mothership *stream = nullptr;
@@ -10519,6 +10520,13 @@ public:
     observeAuthorityCommits(nowMs);
   }
 
+  void withdrawIndeterminateAuthority(uint64_t epoch)
+  {
+    if (masterAuthorityEpoch != epoch || !weAreMaster) return;
+    if (masterAuthorityPersistencePending) authorityWriterFenced = true;
+    forfeitMasterStatus();
+  }
+
   bool boundedAuthorityEffects() const
   {
     // The first configure establishes the cluster. Subsequent commands can
@@ -13341,10 +13349,19 @@ public:
     return decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ? journal.version : UINT32_MAX;
   }
 
+  bool deploymentAdmissionPending(uint64_t deploymentID) const
+  {
+    if (!authorityCommitTimeoutMs) return false;
+    auto pending = pendingMothershipSpinArtifacts.find(deploymentID);
+    return pending != pendingMothershipSpinArtifacts.end() && pending->second &&
+           pending->second->phase == PendingMothershipSpinArtifact::Phase::awaitingCommit;
+  }
+
   // A retirement journal that cannot be decoded blocks every scheduler,
   // recovery and replication path from launching (fail closed).
-  bool deploymentLaunchFenced(uint64_t) const override
+  bool deploymentLaunchFenced(uint64_t deploymentID) const override
   {
+    if (deploymentAdmissionPending(deploymentID)) return true;
     ProdigyContainerRetirementJournal journal = {};
     return !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal);
   }
@@ -19509,6 +19526,53 @@ public:
       }
     }
     return false;
+  }
+
+  // The authority transition excludes the plan and artifact. Capture the
+  // installed plan in the local snapshot and keep the existing all-peer
+  // artifact proof as a separate prerequisite for both okay and launch.
+  void awaitDeploymentAdmission(ApplicationDeployment *deployment,
+                                const std::shared_ptr<PendingMothershipSpinArtifact>& pending)
+  {
+    const uint64_t id = pending->deploymentID;
+    const uint64_t epoch = pending->authorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
+    pending->phase = PendingMothershipSpinArtifact::Phase::awaitingCommit;
+    // The validated artifact has already been published and queued. No
+    // further continuation can consume the large original request.
+    pending->requestFrame.clear();
+    commitMasterAuthorityStateChangeAsync({});
+    awaitAuthorityEffect(epoch, generation,
+        [this, pending, deployment, epoch, id](AuthorityCommitOutcome result, const String& failure) {
+          auto owner = pendingMothershipSpinArtifacts.find(id);
+          if (owner == pendingMothershipSpinArtifacts.end() || owner->second != pending) return;
+          pendingMothershipSpinArtifacts.erase(owner);
+          const bool current = pendingMothershipSpinArtifactIsCurrent(pending);
+          if (result != AuthorityCommitOutcome::committed)
+          {
+            // The deploy client already treats a missing initial frame as
+            // ambiguous. invalidPlan would incorrectly promise rejection.
+            std::fprintf(stderr, "ProdigyBrain deployment=%llu %.*s\n",
+                         (unsigned long long)id, int(failure.size()), failure.data());
+            if (current) queueCloseIfActive(pending->stream, "deployment-commit-indeterminate");
+            withdrawIndeterminateAuthority(epoch);
+            return;
+          }
+          if (current)
+          {
+            bindSpinApplicationMothership(deployment, pending->stream);
+            Message::construct(pending->stream->wBuffer, MothershipTopic::spinApplication,
+                               uint8_t(SpinApplicationResponseCode::okay));
+            (void)flushActiveMothershipSendBuffer(pending->stream, "deployment-committed");
+          }
+          (void)startDeploymentAfterAuthoritativeReplication(deployment);
+        }, [this, deployment, pending, id] {
+          auto live = deployments.find(id);
+          return live != deployments.end() && live->second == deployment &&
+                 deployment->plan.config.containerBlobBytes == pending->expectedBytes &&
+                 deployment->plan.config.containerBlobSHA256.equals(pending->expectedDigest) &&
+                 deploymentReplicationAcknowledgedByAuthoritativePeers(deployment);
+        });
   }
 
   bool startDeploymentAfterAuthoritativeReplication(ApplicationDeployment *deployment)
@@ -45703,8 +45767,16 @@ public:
                 break;
               }
 
+              const bool admitting = deploymentAdmissionPending(deploymentID);
+              if (admitting && (!peerCanReceiveMasterAuthorityState(bv) || bv->uuid != peerKey ||
+                                bv->existingMasterUUID != selfBrainUUID())) break;
               deployment->brainBlobEchoPeerKeys.insert(peerKey);
               deployment->brainEchos += 1;
+              if (admitting)
+              {
+                observeAuthorityCommits();
+                break;
+              }
               if (startDeploymentAfterAuthoritativeReplication(deployment))
               {
                 deploymentsWaitingForDNS.erase(deployment->plan.config.deploymentID());
@@ -49663,11 +49735,7 @@ public:
           {
             if (indeterminate) indeterminate(failure);
             answerCancellationQueriesAwaitingPersistence(id, &failure);
-            if (masterAuthorityEpoch == epoch && weAreMaster)
-            {
-              if (masterAuthorityPersistencePending) authorityWriterFenced = true;
-              forfeitMasterStatus();
-            }
+            withdrawIndeterminateAuthority(epoch);
             return;
           }
           auto record = failedDeployments.find(id);
@@ -55007,8 +55075,27 @@ public:
           // image, storage ownership, and replication state.  Tasks retain
           // their existing fingerprinted idempotency record; every other
           // collision must be rejected before any admission mutation.
+          if (deploymentAdmissionPending(deployment->plan.config.deploymentID()))
+          {
+            // The CLI interprets the usual duplicate-ID refusal as success
+            // for an exact reservation replay. Admission is still unresolved.
+            delete deployment;
+            queueCloseIfActive(mothership, "deployment-commit-pending");
+            return;
+          }
           if (deploymentIDAdmissionAllowed(deployment->plan) == false)
           {
+            if (boundedAuthorityEffects())
+            {
+              auto admitted = deployments.find(deployment->plan.config.deploymentID());
+              if (admitted == deployments.end() || !admitted->second ||
+                  !deploymentReplicationAcknowledgedByAuthoritativePeers(admitted->second))
+              {
+                delete deployment;
+                queueCloseIfActive(mothership, "deployment-recovery-indeterminate");
+                return;
+              }
+            }
             rejectInvalidPlan(String(prodigyDeploymentIDAlreadyExistsFailure));
             return;
           }
@@ -55586,7 +55673,6 @@ public:
           String trustedSerializedPlan = {};
           BitseryEngine::serialize(trustedSerializedPlan, deployment->plan);
           deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
-          bindSpinApplicationMothership(deployment, mothership);
 
           // Initial deploy replication must carry the validated image with the
           // plan. A metadata-only frame can leave an already-master peer with a
@@ -55596,6 +55682,12 @@ public:
             queueBrainDeploymentReplication(trustedSerializedPlan, containerBlob);
           }
 
+          if (boundedAuthorityEffects())
+          {
+            awaitDeploymentAdmission(deployment, pending);
+            break;
+          }
+          bindSpinApplicationMothership(deployment, mothership);
           Message::construct(mothership->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay));
 
           // The deploy CLI waits for the initial okay/invalidPlan frame before it starts
