@@ -12,8 +12,9 @@
 // A unit test never touches the host's /containers.  Its main() calls
 // ContainerStoreTestRoot::install() before anything reaches the container
 // store: the process-wide containers, app and system roots move to a fresh
-// mkdtemp directory (laid out like /containers), which is removed when the
-// process exits.  A fixture that launches, fails or destroys a container
+// mkdtemp directory (laid out like /containers), and the Neuron's runtime
+// parent (/run in production) moves to a private tmpfs directory on /dev/shm;
+// both are removed when the process exits.  A fixture that launches, fails or destroys a container
 // first calls ContainerStoreTestRoot::requireIsolated(), which refuses to go
 // on while any root still resolves to the host's /containers.
 class ContainerStoreTestRoot {
@@ -43,6 +44,19 @@ public:
     }
     ContainerStoreRoot::set(String(base().c_str()), String((base() + "/store").c_str()),
                             String((base() + "/system-store").c_str()));
+    // The Neuron requires its runtime parent to be a tmpfs (production: /run).
+    // A private directory on /dev/shm stands in, so tests never create
+    // /run/prodigy on the host.
+    std::string runtimePattern = "/dev/shm/prodigy-unit-run-XXXXXX";
+    char *runtimeCreated = ::mkdtemp(runtimePattern.data());
+    if (runtimeCreated == nullptr)
+    {
+      std::fprintf(stderr, "container store test root: mkdtemp of the runtime parent failed\n");
+      remove();
+      return false;
+    }
+    runtime().assign(runtimeCreated);
+    ContainerStoreRoot::setRuntimeParent(String(runtime().c_str()));
     std::atexit(remove);
     return true;
   }
@@ -65,6 +79,11 @@ public:
         return false;
       }
     }
+    if (ContainerStoreRoot::runtimeParent() == String(ContainerStoreRoot::productionRuntimeParent))
+    {
+      std::fprintf(stderr, "%s refused: the Neuron runtime parent is the host's /run\n", fixture);
+      return false;
+    }
     return true;
   }
 
@@ -77,6 +96,12 @@ public:
 private:
 
   static std::string& base(void)
+  {
+    static std::string value = {};
+    return value;
+  }
+
+  static std::string& runtime(void)
   {
     static std::string value = {};
     return value;
@@ -96,6 +121,11 @@ private:
     std::error_code error = {};
     std::filesystem::remove_all(std::filesystem::path(base()), error);
     base().clear();
+    if (runtime().empty() == false)
+    {
+      std::filesystem::remove_all(std::filesystem::path(runtime()), error);
+      runtime().clear();
+    }
   }
 };
 

@@ -122,6 +122,22 @@ foreach(_source IN LISTS _test_sources)
    endforeach()
 endforeach()
 
+# The Neuron's runtime state (each container's runtime directory and the
+# ingress admission records) lives below ContainerStoreRoot's runtime parent,
+# /run in production.  Neither Neuron nor unit sources name those directories
+# literally; unit tests get a private tmpfs parent from ContainerStoreTestRoot.
+string(FIND "${_definition_text}" "productionRuntimeParent = \"/run\"_ctv" _position)
+if(_position EQUAL -1)
+   string(APPEND _failures "\n  ${_definition} lost its production runtime parent")
+endif()
+foreach(_source IN LISTS _neuron_sources _test_sources)
+   file(STRINGS "${_source}" _lines REGEX "\"/run/prodigy/(containers|ingress-admission)|open[ ]*\\(\"/run\"")
+   foreach(_line IN LISTS _lines)
+      string(STRIP "${_line}" _line)
+      string(APPEND _failures "\n  ${_source} names the Neuron runtime root literally; derive it from ContainerStoreRoot: ${_line}")
+   endforeach()
+endforeach()
+
 # A container keeps /crashreport.txt, /bootstage.txt and /readytrace.log at
 # the root of its own filesystem.  Only code that has proved it is inside its
 # container root writes them by absolute name: the container child after

@@ -25855,7 +25855,7 @@ static void testNeuronCloseHandlerPaths(TestSuite& suite)
       suite.expect(container.isPair == false, "neuron_close_handler_container_pair_reconnect_replaces_pair_with_socket_path");
       suite.expect(container.isFixedFile, "neuron_close_handler_container_pair_reconnect_reinstalls_fixed_file");
       suite.expect(container.fslot >= 0, "neuron_close_handler_container_pair_reconnect_assigns_fixed_slot");
-      suite.expect(String(container.daddr<struct sockaddr_un>()->sun_path).equal("/run/prodigy/containers/49250/neuron.soc"_ctv), "neuron_close_handler_container_pair_reconnect_targets_neuron_socket");
+      suite.expect(String(container.daddr<struct sockaddr_un>()->sun_path).equal(ContainerStoreRoot::runtimePath("containers/49250/neuron.soc")), "neuron_close_handler_container_pair_reconnect_targets_neuron_socket");
       suite.expect(TestNeuron::containerStreamIsClosingForTest(&container) == false, "neuron_close_handler_container_pair_reconnect_keeps_socket_open");
 
       neuron.unregisterContainerForTest(container.plan.uuid);
@@ -47404,7 +47404,8 @@ static void testContainerNeuronListenerContract(TestSuite& suite)
   }
 
   Container container;
-  // The listener lives at /run/prodigy/containers/<uuid>/neuron.soc. A fixed
+  // The listener lives at <runtime parent>/prodigy/containers/<uuid>/neuron.soc
+  // (the test's private runtime parent, never the host's /run). A fixed
   // UUID let two concurrent runs replace each other's socket, after which one
   // run's accept never returned. Each run takes its own UUID.
   container.plan.uuid = 0x8000'0000'0000'0000ULL | (uint64_t(uint32_t(::getpid())) << 24) |

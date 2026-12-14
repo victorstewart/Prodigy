@@ -82,7 +82,6 @@
 constexpr static int containerStartupFailureExitCode = 125;
 constexpr static int containerExecInheritedFDMinimum = 64;
 constexpr static auto containerNeuronListenerFDEnvironment = "PRODIGY_NEURON_LISTENER_FD"_ctv;
-constexpr static auto containerRuntimeRootPath = "/run/prodigy/containers"_ctv;
 constexpr static int64_t failedContainerArtifactRetentionMs = 24LL * 60LL * 60LL * 1000LL;
 constexpr static int64_t failedContainerArtifactCleanupIntervalMs = 3LL * 60LL * 60LL * 1000LL;
 
@@ -1527,7 +1526,7 @@ public:
   {
     String runtimeName = {};
     runtimeName.assignItoa(plan.uuid);
-    runtimePath.assign(containerRuntimeRootPath);
+    runtimePath.assign(ContainerStoreRoot::runtimePath("containers"));
     runtimePath.append("/"_ctv);
     runtimePath.append(runtimeName);
     neuronListenerPath.assign(runtimePath);
@@ -7774,7 +7773,9 @@ private:
   static bool openContainerRuntimeRoot(int& runtimeRootFD, String *failureReport = nullptr)
   {
     runtimeRootFD = -1;
-    int runFD = open("/run", O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    String runtimeParent = {};
+    runtimeParent.assign(ContainerStoreRoot::runtimeParent());
+    int runFD = open(runtimeParent.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (runFD < 0)
     {
       if (failureReport)

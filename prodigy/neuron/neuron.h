@@ -223,11 +223,7 @@ protected:
   // They live on /run, outside any container's runtime directory, so a
   // restarted Neuron can re-admit a retained process that already proved
   // itself, while a restarted one waits for its own healthy report.
-  String ingressAdmissionRecordRoot = [] {
-    String root;
-    root.assign("/run/prodigy/ingress-admission"_ctv);
-    return root;
-  }();
+  String ingressAdmissionRecordRoot = ContainerStoreRoot::runtimePath("ingress-admission");
   std::unique_ptr<EthDevice> additionalIngressEth;
   std::unique_ptr<EthDevice> privateOverlayEth;
   bool privateOverlayHostRoutingReady = false;

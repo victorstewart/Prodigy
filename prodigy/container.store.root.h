@@ -8,8 +8,9 @@
 #include <string>
 
 // The one definition of where container state lives on a machine: the
-// containers root (/containers), the app store (/containers/store) and the
-// system store (/containers/system-store).  Every product path the Neuron
+// containers root (/containers), the app store (/containers/store), the
+// system store (/containers/system-store) and the parent of the Neuron's
+// runtime state (/run).  Every product path the Neuron
 // derives below the containers root comes from this class; no other product
 // file names these directories.
 //
@@ -32,6 +33,10 @@ public:
   static constexpr auto productionContainers = "/containers"_ctv;
   static constexpr auto productionApp = "/containers/store"_ctv;
   static constexpr auto productionSystem = "/containers/system-store"_ctv;
+  // The verified tmpfs that holds Neuron-private runtime state: each
+  // container's runtime directory (prodigy/containers/<uuid>, with its
+  // neuron.soc) and the ingress admission records (prodigy/ingress-admission).
+  static constexpr auto productionRuntimeParent = "/run"_ctv;
 
   static const String& containers(void)
   {
@@ -41,6 +46,21 @@ public:
   static const String& app(void)
   {
     return processApp;
+  }
+
+  static const String& runtimeParent(void)
+  {
+    return processRuntimeParent;
+  }
+
+  // "<runtime parent>/prodigy/<relative>".
+  static String runtimePath(const char *relative)
+  {
+    String path = {};
+    path.assign(processRuntimeParent);
+    path.append("/prodigy/"_ctv);
+    path.append(relative, strlen(relative));
+    return path;
   }
 
   static const String& system(void)
@@ -166,9 +186,19 @@ public:
     }
   }
 
+  // Fails closed like set(): the parent must be absolute.
+  static void setRuntimeParent(const String& parent)
+  {
+    String next = {};
+    next.assign(parent);
+    requireAbsolute(next);
+    processRuntimeParent.assign(next);
+  }
+
   static void restoreProduction(void)
   {
     set(String(productionContainers), String(productionApp), String(productionSystem));
+    setRuntimeParent(String(productionRuntimeParent));
   }
 
 private:
@@ -237,4 +267,5 @@ private:
   static inline String processContainers = owned(String(productionContainers));
   static inline String processApp = owned(String(productionApp));
   static inline String processSystem = owned(String(productionSystem));
+  static inline String processRuntimeParent = owned(String(productionRuntimeParent));
 };
