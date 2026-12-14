@@ -12694,6 +12694,14 @@ public:
            statefulServingPeersCapable();
   }
 
+  const char *statefulTopologyRetirementActivationBlocker(void) const override
+  {
+    if (pendingMothershipUpdateArtifact != nullptr) return "a Mothership update artifact is pending";
+    if (updateSelfState != UpdateSelfState::idle) return "a Brain self-update is in progress";
+    if (!statefulServingPeersCapable()) return "a Brain peer has not acknowledged the stateful serving capability";
+    return "";
+  }
+
   bool containerRetirementPeerCapabilityCurrent(BrainView *peer) const
   {
     return peer != nullptr && !peer->quarantined && peer->registrationFresh && peerSocketActive(peer) &&

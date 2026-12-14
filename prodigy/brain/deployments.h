@@ -5032,12 +5032,21 @@ public:
   // Count complete green members, never just the delta from blue. The same
   // machine can serve other groups, but its free slots and pools are shared.
   TopologyFit selectTopologyPlacements(const ApplicationConfig& target, const Vector<uint32_t>& groups,
-                                       Vector<StatefulPlacement>& selected)
+                                       Vector<StatefulPlacement>& selected, String *reason = nullptr)
   {
-    if (!thisBrain || !thisBrain->statefulServingRecoveryReady() ||
-        thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
-        thisBrain->memberRelocation(plan.config.deploymentID()) ||
-        !completePlacementInventory()) return TopologyFit::pending;
+    auto pending = [&](std::string_view why) {
+      if (reason)
+      {
+        String text = {};
+        text.assign(why);
+        reason->snprintf<"pending: {}"_ctv>(text);
+      }
+      return TopologyFit::pending;
+    };
+    if (!thisBrain || !thisBrain->statefulServingRecoveryReady()) return pending("stateful serving recovery is not ready");
+    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return pending("the deployment's launches are fenced");
+    if (thisBrain->memberRelocation(plan.config.deploymentID())) return pending("a member relocation is in flight");
+    if (!completePlacementInventory()) return pending("the machines' placement inventory is incomplete");
 
     Vector<PlacementHost> hosts;
     bytell_hash_set<Machine *> visited;
@@ -5050,14 +5059,22 @@ public:
       available.clearValue();
       if (ticket || !machine || machine->lifetime == MachineLifetime::spot ||
           !thisBrain->machines.contains(machine) || !currentPlacementInventory(machine)) continue;
-      if (!visited.insert(machine).second) return TopologyFit::pending;
+      if (!visited.insert(machine).second) return pending("the machine scan revisited a machine");
       const uint32_t slots = nFitOnMachine(this, machine, nShardGroups, noResourceDelta, &target, false, false);
       if (!slots) continue;
       hosts.push_back({machine, slots, 0});
     }
-    if (available.blocked()) return TopologyFit::pending;
+    if (available.blocked()) return pending("the machine scan is blocked");
 
-    return matchStatefulPlacements(hosts, groups, selected, true);
+    const TopologyFit fit = matchStatefulPlacements(hosts, groups, selected, true, 0, 0, reason);
+    if (fit == TopologyFit::shortfall && reason)
+    {
+      String detail = {};
+      detail.snprintf<"{}; {itoa} of {itoa} schedulable machines have room for a member at the target size"_ctv>(
+          *reason, uint64_t(hosts.size()), uint64_t(visited.size()));
+      reason->assign(detail);
+    }
+    return fit;
   }
 
   ContainerView *memberOnMachineForGroup(Machine *machine, uint32_t group)
@@ -5071,7 +5088,8 @@ public:
 
   TopologyFit matchStatefulPlacements(Vector<PlacementHost>& hosts, const Vector<uint32_t>& groups,
                                        Vector<StatefulPlacement>& result, bool greenBootstrap,
-                                       uint32_t freshMachines = 0, uint32_t membersPerMachine = 0)
+                                       uint32_t freshMachines = 0, uint32_t membersPerMachine = 0,
+                                       String *reason = nullptr)
   {
     using Host = PlacementHost;
     struct Assignment { Host *host; uint32_t group; };
@@ -5099,6 +5117,7 @@ public:
     }
     for (auto& need : needs)
     {
+      uint32_t hostingLiveMember = 0, atRackCap = 0;
       for (auto& host : hosts)
       {
         if (!host.retained.empty())
@@ -5107,9 +5126,17 @@ public:
           if (!freshMachines && std::binary_search(host.retained.begin(), host.retained.end(), need.group))
             --need.count;
         }
-        else if (machineHostsLiveShardGroupMember(host.machine, need.group) ||
-            replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
-                maxReplicasPerRackForShardGroup(need.group, greenBootstrap)) continue;
+        else if (machineHostsLiveShardGroupMember(host.machine, need.group))
+        {
+          ++hostingLiveMember;
+          continue;
+        }
+        else if (replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
+                 maxReplicasPerRackForShardGroup(need.group, greenBootstrap))
+        {
+          ++atRackCap;
+          continue;
+        }
         need.choices.push_back(&host);
         ++host.eligibleGroups;
       }
@@ -5118,11 +5145,23 @@ public:
       // alone. No fresh slot is returned as a physical placement.
       need.residual = std::min(need.count, freshMachines);
       need.count -= need.residual;
-      if (need.choices.size() < need.count) return TopologyFit::shortfall;
+      if (need.choices.size() < need.count)
+      {
+        if (reason)
+          reason->snprintf<"shortfall: shard group {itoa} has {itoa} eligible machines for {itoa} members; {itoa} host a live member of the group and {itoa} are at the group's rack cap"_ctv>(
+              need.group, uint64_t(need.choices.size()), need.count, hostingLiveMember, atRackCap);
+        return TopologyFit::shortfall;
+      }
     }
     uint64_t capacity = selected.size();
     for (auto& host : hosts) capacity += std::min(host.slots, host.eligibleGroups);
-    if (capacity + freshSlots < groups.size()) return TopologyFit::shortfall;
+    if (capacity + freshSlots < groups.size())
+    {
+      if (reason)
+        reason->snprintf<"shortfall: the eligible machines have {itoa} slots for {itoa} members"_ctv>(
+            uint64_t(capacity + freshSlots), uint64_t(groups.size()));
+      return TopologyFit::shortfall;
+    }
 
     // Keep the scheduler's order for groups with equal slack.
     std::stable_sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
@@ -5145,7 +5184,12 @@ public:
         --host->slots;
         if (!--need.count) break;
       }
-      if (need.count && !contested) return TopologyFit::shortfall;
+      if (need.count && !contested)
+      {
+        if (reason)
+          reason->snprintf<"shortfall: shard group {itoa} cannot place {itoa} members within its rack cap"_ctv>(need.group, need.count);
+        return TopologyFit::shortfall;
+      }
     }
     if (selected.size() == groups.size()) return complete();
 
@@ -5208,7 +5252,12 @@ public:
     };
     for (const Need& need : needs)
       for (uint32_t i = 0; i < need.count; ++i)
-        if (!augment(need.group)) return TopologyFit::shortfall;
+        if (!augment(need.group))
+        {
+          if (reason)
+            reason->snprintf<"shortfall: no reassignment frees a slot for shard group {itoa}"_ctv>(need.group);
+          return TopologyFit::shortfall;
+        }
     if (!freshMachines) return complete();
 
     // Reduce the total deficit without decreasing any group's matched
@@ -5223,18 +5272,31 @@ public:
     return selected.size() + freshSlots >= groups.size() ? TopologyFit::ready : TopologyFit::shortfall;
   }
 
-  TopologyFit tryArmStatefulTopology(const ApplicationConfig& target)
+  TopologyFit tryArmStatefulTopology(const ApplicationConfig& target, String *reason = nullptr)
   {
-    if (!thisBrain || !thisBrain->statefulTopologyRetirementActivationEnabled() ||
-        !thisBrain->statefulServingRecoveryReady() || !nShardGroups || nShardGroups > maxStatefulShardGroups ||
-        statefulScaleIntentOwnedBySuccessor() ||
-        !statefulShardGroupGrowthReady() || !verticalResizeUnobservedMembers.empty())
+    auto pending = [&](std::string_view why) {
+      if (reason)
+      {
+        String text = {};
+        text.assign(why);
+        reason->snprintf<"pending: {}"_ctv>(text);
+      }
       return TopologyFit::pending;
+    };
+    if (!thisBrain) return pending("no Brain");
+    if (!thisBrain->statefulTopologyRetirementActivationEnabled())
+      return pending(thisBrain->statefulTopologyRetirementActivationBlocker());
+    if (!thisBrain->statefulServingRecoveryReady()) return pending("stateful serving recovery is not ready");
+    if (!nShardGroups || nShardGroups > maxStatefulShardGroups) return pending("the shard group count is unknown or out of range");
+    if (statefulScaleIntentOwnedBySuccessor()) return pending("a successor deployment owns the scale intent");
+    String growth = {};
+    if (!statefulShardGroupGrowthReady(&growth)) return pending(std::string_view(reinterpret_cast<const char *>(growth.data()), growth.size()));
+    if (!verticalResizeUnobservedMembers.empty()) return pending("a vertical resize is waiting for members to report");
     Vector<uint32_t> groups;
     for (uint32_t group = 0; group < nShardGroups; ++group)
       for (uint32_t i = 0; i < statefulShardGroupReplicaCount; ++i) groups.push_back(group);
     Vector<StatefulPlacement> selected;
-    const auto fit = selectTopologyPlacements(target, groups, selected);
+    const auto fit = selectTopologyPlacements(target, groups, selected, reason);
     if (fit == TopologyFit::ready)
       armStatefulWorkerTopologyUpgrade(prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores),
           prodigyStatefulWorkerCountForLogicalCores(target.nLogicalCores), uint16_t(target.nLogicalCores),
@@ -8406,11 +8468,23 @@ private:
       {
         // The plan forbids changing a running member: a new cohort with the
         // larger grant is built beside the old one.
-        if (!thisBrain->statefulTopologyRetirementActivationEnabled() || tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
+        String reason = {};
+        TopologyFit fit = TopologyFit::pending;
+        const bool enabled = thisBrain->statefulTopologyRetirementActivationEnabled();
+        if (!enabled)
+        {
+          String blocker = {};
+          blocker.assign(std::string_view(thisBrain->statefulTopologyRetirementActivationBlocker()));
+          reason.snprintf<"pending: {}"_ctv>(blocker);
+        }
+        else fit = tryArmStatefulTopology(nextConfig, &reason);
+        if (!enabled || fit == TopologyFit::shortfall)
           requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
-        autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u\n",
+        if (fit == TopologyFit::ready) clearStatefulTopologyArmDeclined();
+        else reportStatefulTopologyArmDeclined(reason, nextCores, nowMs);
+        autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u reason=%s\n",
                        (unsigned long long)live.deploymentID(), unsigned(live.nLogicalCores), unsigned(nextCores),
-                       unsigned(statefulWorkerTopologyUpgradePending));
+                       unsigned(statefulWorkerTopologyUpgradePending), fit == TopologyFit::ready ? "armed" : reason.c_str());
         return;
       }
       // Neither in place nor constructive: the plan leaves no way to give the
@@ -11566,6 +11640,44 @@ public:
       return false;
     }
     return true;
+  }
+
+  // A required worker topology upgrade that is not armed is reported on every
+  // evaluation with its current reason and how long arming has been declined,
+  // so a permanent pending or shortfall shows as a stall with an age. The
+  // operator gets one progress message per distinct reason.
+  String statefulTopologyArmDeclinedReason = {};
+  int64_t statefulTopologyArmDeclinedSinceMs = 0;
+  int64_t statefulTopologyArmDeclinedAtMs = 0;
+  static constexpr int64_t statefulTopologyArmDeclinedRunGapMs = 600'000;
+
+  void reportStatefulTopologyArmDeclined(const String& reason, uint32_t targetCores, int64_t nowMs)
+  {
+    // A decline after a long quiet gap starts a new run: the upgrade was not
+    // required in between.
+    if (statefulTopologyArmDeclinedSinceMs == 0 || nowMs - statefulTopologyArmDeclinedAtMs > statefulTopologyArmDeclinedRunGapMs)
+    {
+      statefulTopologyArmDeclinedSinceMs = nowMs;
+      statefulTopologyArmDeclinedReason.clear();
+    }
+    statefulTopologyArmDeclinedAtMs = nowMs;
+    const int64_t declinedSeconds = (nowMs - statefulTopologyArmDeclinedSinceMs) / 1000;
+    String name;
+    name.snprintf<"stateful.topologyArmDeclined: {}"_ctv>(reason);
+    lastScalerStates.emplace_back(name, double(declinedSeconds), nowMs);
+    if (statefulTopologyArmDeclinedReason == reason) return;
+    statefulTopologyArmDeclinedReason.assign(reason);
+    String message;
+    message.snprintf<"a worker topology upgrade to {itoa} cores is required but not armed ({itoa}s so far): {}"_ctv>(
+        targetCores, uint64_t(declinedSeconds), reason);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  void clearStatefulTopologyArmDeclined(void)
+  {
+    statefulTopologyArmDeclinedReason.clear();
+    statefulTopologyArmDeclinedSinceMs = 0;
+    statefulTopologyArmDeclinedAtMs = 0;
   }
 
   // Report a fired grow step that growth is not ready to admit. Nothing is

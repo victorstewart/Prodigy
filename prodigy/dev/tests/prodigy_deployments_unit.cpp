@@ -2328,6 +2328,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     return deployment.lastScalerStates;
   }
+  static void clearScalerStates(ApplicationDeployment& deployment)
+  {
+    deployment.lastScalerStates.clear();
+  }
   static ContainerView *constructFixed(ApplicationDeployment& deployment, Machine *machine, uint128_t uuid)
   {
     return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
@@ -4476,6 +4480,102 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// Four 8-core machines, one shard group of three 3-core members, a step to
+// 4 cores that needs a new cohort: every declined arming names its reason,
+// and the report keeps the reason with its age.
+static void testTopologyArmDeclineReasons(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack racks[4] = {};
+  Machine hosts[4] = {};
+  for (uint32_t i = 0; i < 4; ++i)
+  {
+    racks[i].uuid = 0x1970b000 + i;
+    auto& host = hosts[i];
+    host.uuid = 0x1970b100 + i;
+    host.rack = &racks[i];
+    host.state = MachineState::healthy;
+    host.lifetime = MachineLifetime::owned;
+    host.nLogicalCores_available = i < 3 ? 5 : 8;
+    host.memoryMB_available = 16'384;
+    host.storageMB_available = 16'384;
+    host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    seedPlacementInventory(host, 4096, 4096);
+    racks[i].machines.insert(&host);
+    brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
+    brain.machines.insert(&host);
+  }
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.nLogicalCores = 3;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.nShardGroups = 1;
+  ContainerView blues[3] = {};
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    auto& member = blues[i];
+    member.uuid = 0x1970b200 + i;
+    member.machine = &hosts[i];
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.isStateful = true;
+    member.shardGroup = 0;
+    member.state = ContainerState::healthy;
+    deployment.containers.insert(&member);
+    deployment.containersByShardGroup.insert(0, &member);
+  }
+  auto target = deployment.plan.config;
+  target.nLogicalCores = 4;
+  using Fit = ApplicationDeployment::TopologyFit;
+  auto text = [](const String& value) {
+    return std::string_view(reinterpret_cast<const char *>(value.data()), value.size());
+  };
+
+  // This Brain cannot activate a topology change: the reason says so.
+  String reason = {};
+  suite.expect(deployment.tryArmStatefulTopology(target, &reason) == Fit::pending &&
+                   reason == "pending: this Brain cannot activate a topology change"_ctv,
+               "topology_arm_declined_names_the_activation_blocker");
+
+  // Placement alone: a machine hosting a live member of the group is not
+  // eligible, so only the fourth machine is, for three members.
+  Vector<ApplicationDeployment::StatefulPlacement> selected;
+  const Vector<uint32_t> oneGroup = {0, 0, 0};
+  reason.clear();
+  suite.expect(deployment.selectTopologyPlacements(target, oneGroup, selected, &reason) == Fit::shortfall &&
+                   text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 3 members; 3 host a live member of the group") &&
+                   text(reason).ends_with("4 of 4 schedulable machines have room for a member at the target size"),
+               "topology_shortfall_names_the_group_and_the_machines_holding_its_members");
+
+  // The report: the current reason with its age on every evaluation, one
+  // operator message per distinct reason.
+  const uint32_t messagesBefore = brain.progressCount;
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  deployment.reportStatefulTopologyArmDeclined(reason, 4, 1'000'000);
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  deployment.reportStatefulTopologyArmDeclined(reason, 4, 1'120'000);
+  const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
+  const bool aged = states.size() == 1 && text(states[0].name).starts_with("stateful.topologyArmDeclined: shortfall: ") &&
+      states[0].value == 120.0;
+  String other = {};
+  other.assign("pending: a vertical resize is waiting for members to report"_ctv);
+  deployment.reportStatefulTopologyArmDeclined(other, 4, 1'240'000);
+  suite.expect(aged && brain.progressCount == messagesBefore + 2 &&
+                   text(brain.lastProgressMessage).starts_with("a worker topology upgrade to 4 cores is required but not armed (240s so far): pending: "),
+               "topology_arm_decline_reports_its_reason_and_age_once_per_reason");
+  deployment.clearStatefulTopologyArmDeclined();
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  deployment.reportStatefulTopologyArmDeclined(other, 4, 2'000'000);
+  suite.expect(ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment).back().value == 0.0 &&
+                   brain.progressCount == messagesBefore + 3,
+               "topology_arm_decline_age_restarts_after_arming");
+  thisBrain = savedBrain;
+}
+
 static void testContestedTopologyPlacement(TestSuite& suite)
 {
   TestBrain brain;
@@ -4548,12 +4648,16 @@ static void testContestedTopologyPlacement(TestSuite& suite)
                "topology_reassigns_shared_host_without_moving_a_live_member");
   selected.clear();
   ordered[6]->hardware.inventoryComplete = false;
-  suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::pending && selected.empty(),
+  String reason = {};
+  suite.expect(deployment.selectTopologyPlacements(target, groups, selected, &reason) == Fit::pending && selected.empty() &&
+                   reason == "pending: the machines' placement inventory is incomplete"_ctv,
                "topology_missing_inventory_cannot_establish_a_shortfall");
   ordered[6]->hardware.inventoryComplete = true;
   ordered[6]->nLogicalCores_available = 1;
-  suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::shortfall &&
-                   deployment.containers.size() == 6 && deployment.toSchedule.empty(),
+  reason.clear();
+  suite.expect(deployment.selectTopologyPlacements(target, groups, selected, &reason) == Fit::shortfall &&
+                   deployment.containers.size() == 6 && deployment.toSchedule.empty() &&
+                   std::string_view(reinterpret_cast<const char *>(reason.data()), reason.size()).starts_with("shortfall: "),
                "topology_no_alternate_assignment_does_not_charge_a_subset");
 
   // Members 1 and 4 are in different groups on separate full hosts.
@@ -13807,6 +13911,7 @@ int main(void)
     testConcurrentStatefulBudgetHolds(suite);
     testStatefulVerticalGrowthRule(suite);
     testContestedTopologyPlacement(suite);
+    testTopologyArmDeclineReasons(suite);
     if (selector != nullptr)
     {
       testPartialGreenRecoveryScheduling(suite);
