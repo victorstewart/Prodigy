@@ -6964,7 +6964,7 @@ static inline bool prodigyStatefulStoreProofRecoveryValid(const ProdigyStatefulS
 // namespace is derived from the operation and immutable manifest digest; the
 // caller never supplies one.
 enum class ProdigyNametagSourceBaselineAction : uint8_t { execute = 1, query = 2 };
-class ProdigyNametagSourceBaselineCommand {
+class ProdigyStatefulStoreSourceBaselineCommand {
 public:
   static constexpr uint32_t version = 1;
   static constexpr uint32_t singleShardVersion = 2;
@@ -6981,15 +6981,15 @@ public:
   int64_t deadlineAtMilliseconds = 0;
 };
 template <typename S>
-static void serialize(S&& serializer, ProdigyNametagSourceBaselineCommand& value)
+static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineCommand& value)
 { serializer.value4b(value.protocolVersion); serializer.value1b(value.action); serializer.value16b(value.operationUUID);
   serializer.value16b(value.ewrClusterUUID); serializer.value8b(value.probeDeploymentID);
   serializer.value8b(value.hotDeploymentID); serializer.value8b(value.coldDeploymentID); serializer.value8b(value.radarDeploymentID);
   serializer.value8b(value.pulseDeploymentID); serializer.value8b(value.truthDeploymentID);
   serializer.text1b(value.fixtureManifestSHA256, 64); serializer.value8b(value.deadlineAtMilliseconds); }
-static inline bool prodigyNametagSourceBaselineCommandValid(const ProdigyNametagSourceBaselineCommand& value)
-{ return (value.protocolVersion == ProdigyNametagSourceBaselineCommand::version ||
-          value.protocolVersion == ProdigyNametagSourceBaselineCommand::singleShardVersion) &&
+static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyStatefulStoreSourceBaselineCommand& value)
+{ return (value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::version ||
+          value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) &&
       (value.action == ProdigyNametagSourceBaselineAction::execute || value.action == ProdigyNametagSourceBaselineAction::query) &&
       value.operationUUID != 0 && value.ewrClusterUUID != 0 && value.probeDeploymentID != 0 &&
       value.hotDeploymentID != 0 && value.coldDeploymentID != 0 && value.radarDeploymentID != 0 &&
@@ -7002,21 +7002,21 @@ static inline bool prodigyNametagSourceBaselineCommandValid(const ProdigyNametag
       ApplicationConfig::extractApplicationID(value.truthDeploymentID) == MeshRegistry::Truth::applicationID &&
       prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && value.deadlineAtMilliseconds > 0; }
 
-class ProdigyNametagSourceBaselineStoreDigest {
+class ProdigyStatefulStoreSourceBaselineStoreDigest {
 public:
   uint16_t applicationID = 0;
   uint32_t shardGroup = UINT32_MAX;
   String digest;
 };
 template <typename S>
-static void serialize(S&& serializer, ProdigyNametagSourceBaselineStoreDigest& value)
+static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineStoreDigest& value)
 { serializer.value2b(value.applicationID); serializer.value4b(value.shardGroup); serializer.text1b(value.digest, 64); }
-static inline bool prodigyNametagSourceBaselineStoreDigestsValid(
-    const Vector<ProdigyNametagSourceBaselineStoreDigest>& values, uint32_t protocolVersion)
+static inline bool prodigyStatefulStoreSourceBaselineStoreDigestsValid(
+    const Vector<ProdigyStatefulStoreSourceBaselineStoreDigest>& values, uint32_t protocolVersion)
 {
-  if (protocolVersion != ProdigyNametagSourceBaselineCommand::version &&
-      protocolVersion != ProdigyNametagSourceBaselineCommand::singleShardVersion) return false;
-  const uint32_t groups = protocolVersion == ProdigyNametagSourceBaselineCommand::singleShardVersion ? 1u : 3u;
+  if (protocolVersion != ProdigyStatefulStoreSourceBaselineCommand::version &&
+      protocolVersion != ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) return false;
+  const uint32_t groups = protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion ? 1u : 3u;
   if (values.size() != 3 + 2 * groups) return false;
   for (const auto& value : values) {
     const bool expected = ((value.applicationID == MeshRegistry::Hot::applicationID ||
@@ -7029,7 +7029,7 @@ static inline bool prodigyNametagSourceBaselineStoreDigestsValid(
   }
   return true;
 }
-class ProdigyNametagSourceBaselineReceipt {
+class ProdigyStatefulStoreSourceBaselineReceipt {
 public:
   static constexpr uint32_t version = 1;
   uint32_t protocolVersion = version;
@@ -7037,35 +7037,35 @@ public:
   uint64_t probeDeploymentID = 0;
   String fixtureManifestSHA256, canonicalReadbackDigest;
   int64_t deadlineAtMilliseconds = 0, observedAtMilliseconds = 0;
-  Vector<ProdigyNametagSourceBaselineStoreDigest> storeDigests;
+  Vector<ProdigyStatefulStoreSourceBaselineStoreDigest> storeDigests;
 };
 template <typename S>
-static void serialize(S&& serializer, ProdigyNametagSourceBaselineReceipt& value)
+static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineReceipt& value)
 { serializer.value4b(value.protocolVersion); serializer.value16b(value.operationUUID); serializer.value16b(value.ewrClusterUUID);
   serializer.value16b(value.localContainerUUID); serializer.value8b(value.probeDeploymentID);
   serializer.text1b(value.fixtureManifestSHA256, 64); serializer.text1b(value.canonicalReadbackDigest, 64);
   serializer.value8b(value.deadlineAtMilliseconds); serializer.value8b(value.observedAtMilliseconds);
   serializer.container(value.storeDigests, 9); }
-static inline bool prodigyNametagSourceBaselineReceiptValid(const ProdigyNametagSourceBaselineReceipt& value)
+static inline bool prodigyStatefulStoreSourceBaselineReceiptValid(const ProdigyStatefulStoreSourceBaselineReceipt& value)
 { return value.operationUUID != 0 &&
       value.ewrClusterUUID != 0 && value.localContainerUUID != 0 && value.probeDeploymentID != 0 &&
       ApplicationConfig::extractApplicationID(value.probeDeploymentID) == 11 &&
       prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && prodigyIsSHA256HexDigest(value.canonicalReadbackDigest) &&
       value.deadlineAtMilliseconds > 0 && value.observedAtMilliseconds > 0 &&
       value.observedAtMilliseconds <= value.deadlineAtMilliseconds &&
-      prodigyNametagSourceBaselineStoreDigestsValid(value.storeDigests, value.protocolVersion); }
+      prodigyStatefulStoreSourceBaselineStoreDigestsValid(value.storeDigests, value.protocolVersion); }
 
-static inline bool prodigyNametagSourceBaselineReceiptMatches(const ProdigyNametagSourceBaselineCommand& command,
-    const ProdigyNametagSourceBaselineReceipt& receipt)
+static inline bool prodigyStatefulStoreSourceBaselineReceiptMatches(const ProdigyStatefulStoreSourceBaselineCommand& command,
+    const ProdigyStatefulStoreSourceBaselineReceipt& receipt)
 {
-  return prodigyNametagSourceBaselineReceiptValid(receipt) && receipt.protocolVersion == command.protocolVersion &&
+  return prodigyStatefulStoreSourceBaselineReceiptValid(receipt) && receipt.protocolVersion == command.protocolVersion &&
       receipt.operationUUID == command.operationUUID && receipt.ewrClusterUUID == command.ewrClusterUUID &&
       receipt.probeDeploymentID == command.probeDeploymentID &&
       receipt.fixtureManifestSHA256 == command.fixtureManifestSHA256 &&
       receipt.deadlineAtMilliseconds == command.deadlineAtMilliseconds;
 }
 
-static inline bool prodigyNametagSourceBaselineReceiptEmpty(const ProdigyNametagSourceBaselineReceipt& value)
+static inline bool prodigyStatefulStoreSourceBaselineReceiptEmpty(const ProdigyStatefulStoreSourceBaselineReceipt& value)
 {
   return value.operationUUID == 0 && value.ewrClusterUUID == 0 && value.localContainerUUID == 0 &&
       value.probeDeploymentID == 0 && value.fixtureManifestSHA256.empty() && value.canonicalReadbackDigest.empty() &&
@@ -7075,7 +7075,7 @@ static inline bool prodigyNametagSourceBaselineReceiptEmpty(const ProdigyNametag
 // Execute and query differ only in the direction they travel.  The operation
 // tuple itself must match exactly at every replay/cache boundary.
 static inline bool prodigyNametagSourceBaselineCommandSameOperation(
-    const ProdigyNametagSourceBaselineCommand& left, const ProdigyNametagSourceBaselineCommand& right)
+    const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right)
 {
   return left.protocolVersion == right.protocolVersion && left.operationUUID == right.operationUUID &&
       left.ewrClusterUUID == right.ewrClusterUUID && left.probeDeploymentID == right.probeDeploymentID &&
@@ -7093,26 +7093,26 @@ public:
   static constexpr uint32_t version = 1;
   uint32_t protocolVersion = version;
   ProdigyNametagSourceBaselineDirection direction = ProdigyNametagSourceBaselineDirection::execute;
-  ProdigyNametagSourceBaselineCommand command;
-  ProdigyNametagSourceBaselineReceipt receipt;
+  ProdigyStatefulStoreSourceBaselineCommand command;
+  ProdigyStatefulStoreSourceBaselineReceipt receipt;
 };
 template <typename S>
 static void serialize(S&& serializer, ProdigyNametagSourceBaselineEnvelope& value)
 { serializer.value4b(value.protocolVersion); serializer.value1b(value.direction); serializer.object(value.command); serializer.object(value.receipt); }
-static inline bool prodigyNametagSourceBaselineEnvelopeValid(const ProdigyNametagSourceBaselineEnvelope& value)
+static inline bool prodigyStatefulStoreSourceBaselineEnvelopeValid(const ProdigyNametagSourceBaselineEnvelope& value)
 {
   if (value.protocolVersion != ProdigyNametagSourceBaselineEnvelope::version) return false;
   if (value.direction == ProdigyNametagSourceBaselineDirection::execute)
-    return prodigyNametagSourceBaselineCommandValid(value.command) &&
+    return prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
         value.command.action == ProdigyNametagSourceBaselineAction::execute &&
-        prodigyNametagSourceBaselineReceiptEmpty(value.receipt);
+        prodigyStatefulStoreSourceBaselineReceiptEmpty(value.receipt);
   if (value.direction == ProdigyNametagSourceBaselineDirection::query)
-    return prodigyNametagSourceBaselineCommandValid(value.command) &&
+    return prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
         value.command.action == ProdigyNametagSourceBaselineAction::query &&
-        prodigyNametagSourceBaselineReceiptEmpty(value.receipt);
+        prodigyStatefulStoreSourceBaselineReceiptEmpty(value.receipt);
   return value.direction == ProdigyNametagSourceBaselineDirection::receipt &&
-      prodigyNametagSourceBaselineCommandValid(value.command) &&
-      prodigyNametagSourceBaselineReceiptMatches(value.command, value.receipt);
+      prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
+      prodigyStatefulStoreSourceBaselineReceiptMatches(value.command, value.receipt);
 }
 
 // A bounded, live projection of one stateful member.  This deliberately

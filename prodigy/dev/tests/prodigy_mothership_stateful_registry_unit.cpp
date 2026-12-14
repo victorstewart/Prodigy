@@ -570,7 +570,7 @@ static void testSourceBaseline()
   auto notReady = emptySource; notReady.statefulRuntimeCohort.pop_back();
   assert(!mothershipNametagAllMastersDeploymentReadyForSeedSelection(notReady, 0x100,
       emptySource.deploymentID, MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv));
-  ProdigyNametagSourceBaselineCommand baseline = {};
+  ProdigyStatefulStoreSourceBaselineCommand baseline = {};
   baseline.operationUUID = 0xba51; baseline.ewrClusterUUID = 0x100;
   baseline.probeDeploymentID = (uint64_t(11) << 48) | 1;
   baseline.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 2;
@@ -580,33 +580,33 @@ static void testSourceBaseline()
   baseline.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 6;
   // Source-baseline fields are SHA-256 hex digests, not arbitrary fixtures.
   baseline.fixtureManifestSHA256 = digest('a'); baseline.deadlineAtMilliseconds = 100;
-  assert(prodigyNametagSourceBaselineCommandValid(baseline));
+  assert(prodigyStatefulStoreSourceBaselineCommandValid(baseline));
   auto wrongAppBaseline = baseline;
   wrongAppBaseline.probeDeploymentID = (uint64_t(MeshRegistry::Nametag::applicationID) << 48) | 1;
-  assert(!prodigyNametagSourceBaselineCommandValid(wrongAppBaseline));
+  assert(!prodigyStatefulStoreSourceBaselineCommandValid(wrongAppBaseline));
   auto malformedBaseline = baseline; malformedBaseline.fixtureManifestSHA256.clear();
-  assert(!prodigyNametagSourceBaselineCommandValid(malformedBaseline));
+  assert(!prodigyStatefulStoreSourceBaselineCommandValid(malformedBaseline));
   MothershipNametagSourceBaselineExchange baselineRequest = {}; baselineRequest.command = baseline;
-  assert(mothershipNametagSourceBaselineExchangeRequestValid(baselineRequest));
+  assert(mothershipStatefulStoreSourceBaselineExchangeRequestValid(baselineRequest));
   // Exercise the same framing and decoding used by the Mothership and Brain.
   String baselineRequestBytes = {};
   assert(BitseryEngine::serialize(baselineRequestBytes, baselineRequest));
   String baselineWire = {};
-  Message::construct(baselineWire, MothershipTopic::nametagSourceBaseline, baselineRequestBytes);
+  Message::construct(baselineWire, MothershipTopic::statefulStoreSourceBaseline, baselineRequestBytes);
   Message *baselineMessage = reinterpret_cast<Message *>(baselineWire.data());
-  assert(baselineMessage->topic == uint16_t(MothershipTopic::nametagSourceBaseline));
+  assert(baselineMessage->topic == uint16_t(MothershipTopic::statefulStoreSourceBaseline));
   uint8_t *baselineArgs = baselineMessage->args;
   String baselinePayload = {};
   Message::extractToStringView(baselineArgs, baselinePayload);
   assert(baselineArgs == baselineMessage->terminal());
   MothershipNametagSourceBaselineExchange decodedBaselineRequest = {};
   assert(BitseryEngine::deserializeSafe(baselinePayload, decodedBaselineRequest));
-  assert(mothershipNametagSourceBaselineExchangeRequestValid(decodedBaselineRequest));
+  assert(mothershipStatefulStoreSourceBaselineExchangeRequestValid(decodedBaselineRequest));
   ProdigyNametagSourceBaselineEnvelope decodedExecute = {};
   decodedExecute.direction = ProdigyNametagSourceBaselineDirection::execute;
   decodedExecute.command = decodedBaselineRequest.command;
-  assert(prodigyNametagSourceBaselineEnvelopeValid(decodedExecute));
-  ProdigyNametagSourceBaselineReceipt baselineReceipt = {};
+  assert(prodigyStatefulStoreSourceBaselineEnvelopeValid(decodedExecute));
+  ProdigyStatefulStoreSourceBaselineReceipt baselineReceipt = {};
   baselineReceipt.operationUUID = baseline.operationUUID; baselineReceipt.ewrClusterUUID = baseline.ewrClusterUUID;
   baselineReceipt.localContainerUUID = 0xc001; baselineReceipt.probeDeploymentID = baseline.probeDeploymentID;
   baselineReceipt.fixtureManifestSHA256 = baseline.fixtureManifestSHA256; baselineReceipt.canonicalReadbackDigest = digest('b');
@@ -615,11 +615,11 @@ static void testSourceBaseline()
     for (uint32_t group = 0; group < 3; ++group) baselineReceipt.storeDigests.push_back({applicationID, group, digest('c')});
   for (uint16_t applicationID : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
     baselineReceipt.storeDigests.push_back({applicationID, 0, digest('c')});
-  assert(prodigyNametagSourceBaselineReceiptValid(baselineReceipt));
+  assert(prodigyStatefulStoreSourceBaselineReceiptValid(baselineReceipt));
   auto duplicateGroup = baselineReceipt; duplicateGroup.storeDigests[1].shardGroup = 0;
-  assert(!prodigyNametagSourceBaselineReceiptValid(duplicateGroup));
+  assert(!prodigyStatefulStoreSourceBaselineReceiptValid(duplicateGroup));
   auto staleReceipt = baselineReceipt; staleReceipt.observedAtMilliseconds = 101;
-  assert(!prodigyNametagSourceBaselineReceiptValid(staleReceipt));
+  assert(!prodigyStatefulStoreSourceBaselineReceiptValid(staleReceipt));
   MothershipNametagSourceBaselineExchange baselineResponse = {};
   baselineRequest.command.action = ProdigyNametagSourceBaselineAction::query;
   baselineResponse.command = baselineRequest.command; baselineResponse.success = baselineResponse.completed = true; baselineResponse.receipt = baselineReceipt;
@@ -632,27 +632,27 @@ static void testSourceBaseline()
   ProdigyNametagSourceBaselineEnvelope baselineEnvelope = {};
   baselineEnvelope.direction = ProdigyNametagSourceBaselineDirection::receipt;
   baselineEnvelope.command = baseline; baselineEnvelope.receipt = baselineReceipt;
-  assert(prodigyNametagSourceBaselineEnvelopeValid(baselineEnvelope));
+  assert(prodigyStatefulStoreSourceBaselineEnvelopeValid(baselineEnvelope));
   auto singleBaseline = baselineEnvelope;
   singleBaseline.command.protocolVersion = baseline.singleShardVersion;
-  assert(!prodigyNametagSourceBaselineEnvelopeValid(singleBaseline));
+  assert(!prodigyStatefulStoreSourceBaselineEnvelopeValid(singleBaseline));
   singleBaseline.receipt.protocolVersion = baseline.singleShardVersion;
-  assert(!prodigyNametagSourceBaselineEnvelopeValid(singleBaseline));
+  assert(!prodigyStatefulStoreSourceBaselineEnvelopeValid(singleBaseline));
   singleBaseline.receipt.storeDigests.clear();
   for (const auto& row : baselineReceipt.storeDigests)
     if (!row.shardGroup) singleBaseline.receipt.storeDigests.push_back(row);
-  assert(singleBaseline.receipt.storeDigests.size() == 5 && prodigyNametagSourceBaselineEnvelopeValid(singleBaseline));
-  MothershipNametagSourceBaselineRecord singleBaselineRecord;
+  assert(singleBaseline.receipt.storeDigests.size() == 5 && prodigyStatefulStoreSourceBaselineEnvelopeValid(singleBaseline));
+  MothershipStatefulStoreSourceBaselineRecord singleBaselineRecord;
   singleBaselineRecord.command = singleBaseline.command;
   singleBaselineRecord.receipt = singleBaseline.receipt;
   String singleBaselineBytes;
-  MothershipNametagSourceBaselineRecord decodedSingleBaseline;
-  assert(mothershipNametagSourceBaselineRecordValid(singleBaselineRecord) &&
+  MothershipStatefulStoreSourceBaselineRecord decodedSingleBaseline;
+  assert(mothershipStatefulStoreSourceBaselineRecordValid(singleBaselineRecord) &&
       BitseryEngine::serialize(singleBaselineBytes, singleBaselineRecord) &&
       BitseryEngine::deserializeSafe(singleBaselineBytes, decodedSingleBaseline) &&
-      mothershipNametagSourceBaselineRecordValid(decodedSingleBaseline));
+      mothershipStatefulStoreSourceBaselineRecordValid(decodedSingleBaseline));
   ++decodedSingleBaseline.receipt.storeDigests.front().shardGroup;
-  assert(!mothershipNametagSourceBaselineRecordValid(decodedSingleBaseline));
+  assert(!mothershipStatefulStoreSourceBaselineRecordValid(decodedSingleBaseline));
   // Query is a direction change, not permission to alter the durable tuple.
   auto baselineQuery = baseline; baselineQuery.action = ProdigyNametagSourceBaselineAction::query;
   assert(prodigyNametagSourceBaselineCommandSameOperation(baseline, baselineQuery));
@@ -661,31 +661,31 @@ static void testSourceBaseline()
   baselineEnvelope.command = baseline;
   baselineEnvelope.direction = ProdigyNametagSourceBaselineDirection::execute;
   baselineEnvelope.receipt = {};
-  assert(prodigyNametagSourceBaselineEnvelopeValid(baselineEnvelope));
+  assert(prodigyStatefulStoreSourceBaselineEnvelopeValid(baselineEnvelope));
   baselineEnvelope.receipt = baselineReceipt;
-  assert(!prodigyNametagSourceBaselineEnvelopeValid(baselineEnvelope));
+  assert(!prodigyStatefulStoreSourceBaselineEnvelopeValid(baselineEnvelope));
   baselineEnvelope.receipt = {};
   baselineEnvelope.command.action = ProdigyNametagSourceBaselineAction::query;
-  assert(!prodigyNametagSourceBaselineEnvelopeValid(baselineEnvelope));
-  MothershipNametagSourceBaselineIntent baselineIntent = {}; baselineIntent.ewrClusterName.assign("task-ewr"_ctv); baselineIntent.deadlineSeconds = 60;
-  baselineIntent.command = baseline; MothershipNametagSourceBaselineIntent recordedBaselineIntent = {};
-  assert(!registry->persistNametagSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure));
+  assert(!prodigyStatefulStoreSourceBaselineEnvelopeValid(baselineEnvelope));
+  MothershipStatefulStoreSourceBaselineIntent baselineIntent = {}; baselineIntent.ewrClusterName.assign("task-ewr"_ctv); baselineIntent.deadlineSeconds = 60;
+  baselineIntent.command = baseline; MothershipStatefulStoreSourceBaselineIntent recordedBaselineIntent = {};
+  assert(!registry->persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure));
   writeHistoricalFixture("nametag_source_baseline_intents"_ctv, String{}, baseline.operationUUID, baselineIntent);
-  assert(registry->persistNametagSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure) && resumed);
+  assert(registry->persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure) && resumed);
   auto replayConflict = baselineIntent; replayConflict.command.deadlineAtMilliseconds++;
-  assert(!registry->persistNametagSourceBaselineIntent(replayConflict, recordedBaselineIntent, resumed, &failure));
-  MothershipNametagSourceBaselineRecord baselineRecord = {};
+  assert(!registry->persistStatefulStoreSourceBaselineIntent(replayConflict, recordedBaselineIntent, resumed, &failure));
+  MothershipStatefulStoreSourceBaselineRecord baselineRecord = {};
   baselineRecord.command = baseline; baselineRecord.receipt = baselineReceipt;
-  MothershipNametagSourceBaselineRecord recordedBaseline = {};
-  assert(registry->recordNametagSourceBaseline(baselineRecord, recordedBaseline, resumed, &failure) && !resumed);
-  assert(registry->recordNametagSourceBaseline(baselineRecord, recordedBaseline, resumed, &failure) && resumed);
+  MothershipStatefulStoreSourceBaselineRecord recordedBaseline = {};
+  assert(registry->recordStatefulStoreSourceBaseline(baselineRecord, recordedBaseline, resumed, &failure) && !resumed);
+  assert(registry->recordStatefulStoreSourceBaseline(baselineRecord, recordedBaseline, resumed, &failure) && resumed);
   baselineRecord.receipt.canonicalReadbackDigest = digest('e');
-  assert(!registry->recordNametagSourceBaseline(baselineRecord, recordedBaseline, resumed, &failure));
+  assert(!registry->recordStatefulStoreSourceBaseline(baselineRecord, recordedBaseline, resumed, &failure));
   registry.reset();
   {
     MothershipClusterRegistry reopened(path);
-    MothershipNametagSourceBaselineRecord reopenedBaseline = {}; bool baselineFound = false;
-    assert(reopened.loadNametagSourceBaseline(baseline.operationUUID, reopenedBaseline, baselineFound, &failure) && baselineFound);
+    MothershipStatefulStoreSourceBaselineRecord reopenedBaseline = {}; bool baselineFound = false;
+    assert(reopened.loadStatefulStoreSourceBaseline(baseline.operationUUID, reopenedBaseline, baselineFound, &failure) && baselineFound);
     assert(reopenedBaseline.receipt.canonicalReadbackDigest == baselineReceipt.canonicalReadbackDigest);
   }
   std::filesystem::remove_all(root);
