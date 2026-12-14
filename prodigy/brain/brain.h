@@ -4451,7 +4451,29 @@ public:
 
   void commitStatefulInPlaceUpdateRuntimeStateAsync(PersistenceCompletion completion) override
   {
-    commitMasterAuthorityStateChangeAsync(std::move(completion));
+    if (!completion || !boundedAuthorityEffects())
+    {
+      commitMasterAuthorityStateChangeAsync(std::move(completion));
+      return;
+    }
+    // queueContainerInPlaceUpdate starts any necessary holder moves before
+    // requesting this write. Preserve that ordering even if one revision
+    // commits both operations or a holder had to be selected again.
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
+    auto holders = singleHolderCommitting;
+    commitMasterAuthorityStateChangeAsync({});
+    awaitAuthorityEffect(epoch, generation,
+        [this, epoch, completion = std::move(completion)](AuthorityCommitOutcome outcome, const String&) mutable {
+          if (outcome == AuthorityCommitOutcome::committed) completion(true);
+          // false means definitive refusal to the deployment owner. Leave an
+          // ambiguous adoption to the existing inventory recovery path.
+          else withdrawIndeterminateAuthority(epoch);
+        }, [this, holders = std::move(holders)] {
+          for (uint64_t service : holders)
+            if (singleHolderUndurable.contains(service)) return false;
+          return true;
+        });
   }
 
   void noteStatelessAutoscaleRuntimeStateChanged(void) override
@@ -4468,7 +4490,20 @@ public:
 
   void commitSingleHolderRuntimeStateAsync(PersistenceCompletion completion) override
   {
-    commitMasterAuthorityStateChangeAsync(std::move(completion));
+    if (!boundedAuthorityEffects())
+    {
+      commitMasterAuthorityStateChangeAsync(std::move(completion));
+      return;
+    }
+    // The service owner has already revoked the old holder. It keeps the
+    // service gated on a negative receipt and checks its generation on make.
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
+    commitMasterAuthorityStateChangeAsync({});
+    awaitAuthorityEffect(epoch, generation,
+        [completion = std::move(completion)](AuthorityCommitOutcome outcome, const String&) mutable {
+          if (completion) completion(outcome == AuthorityCommitOutcome::committed);
+        });
   }
 
   TimeoutPacket singleHolderRecheck;
@@ -12139,6 +12174,8 @@ public:
     uint64_t generation = 0;
     uint64_t epoch = 0;
     uint32_t graceSeconds = 0;
+    bool awaitingAuthority = false;
+    bool replayAdoption = false;
   };
   bytell_hash_map<uint128_t, PendingResizeGrant> pendingResizeGrants;
 
@@ -12197,22 +12234,46 @@ public:
   bool dispatchResizeGrant(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
                            bool isDownscale, uint32_t graceSeconds) override
   {
+    const bool bounded = boundedAuthorityEffects();
+    if (bounded && !isActiveMaster()) return true;
+    const uint64_t epoch = masterAuthorityEpoch;
     bool assigned = false;
     const uint64_t deltaID = resizeDeltaIDFor(container, cores, memoryMB, storageMB, isDownscale, assigned);
-    if (deltaID == 0) return false;
-    auto pending = pendingResizeGrants.find(container->uuid);
-    if (assigned || (pending != pendingResizeGrants.end() && pending->second.deltaID == deltaID &&
-                     pending->second.epoch == masterAuthorityEpoch))
+    // Returning false asks the caller to send an unversioned grant instead.
+    if (deltaID == 0) return bounded;
+    if (bounded && (epoch != masterAuthorityEpoch || !isActiveMaster())) return true;
+    const uint128_t uuid = container->uuid;
+    auto pending = pendingResizeGrants.find(uuid);
+    if (!assigned && pending != pendingResizeGrants.end() && pending->second.deltaID == deltaID &&
+        pending->second.epoch == masterAuthorityEpoch)
     {
-      PendingResizeGrant& wait = pendingResizeGrants[container->uuid];
-      if (assigned)
-      {
-        wait.deltaID = deltaID;
-        wait.generation = masterAuthorityRuntimeState.generation;
-        wait.epoch = masterAuthorityEpoch;
-      }
-      wait.graceSeconds = graceSeconds;
+      pending->second.graceSeconds = graceSeconds;
       flushDurableResizeGrants();
+      return true;
+    }
+    if (assigned || bounded)
+    {
+      const uint64_t generation = masterAuthorityRuntimeState.generation;
+      const auto *record = resizeAdoptionRecord(uuid);
+      const bool replayAdoption = !assigned && record && record->outcome == uint8_t(ProdigyResizeOutcome::adopted);
+      pendingResizeGrants.insert_or_assign(uuid,
+          PendingResizeGrant{deltaID, generation, epoch, graceSeconds, bounded, replayAdoption});
+      if (!bounded)
+      {
+        flushDurableResizeGrants();
+        return true;
+      }
+      // A reconnect may rediscover the same outstanding delta before its
+      // first write commits. Never send that retry from the local receipt.
+      awaitAuthorityEffect(epoch, generation,
+          [this, uuid, deltaID, epoch](AuthorityCommitOutcome outcome, const String&) {
+            auto pending = pendingResizeGrants.find(uuid);
+            if (pending == pendingResizeGrants.end() || pending->second.deltaID != deltaID ||
+                pending->second.epoch != epoch) return;
+            const auto wait = pending->second;
+            pendingResizeGrants.erase(pending);
+            if (outcome == AuthorityCommitOutcome::committed) sendDurableResizeGrant(uuid, wait);
+          });
       return true;
     }
     auto deployment = deployments.find(container->deploymentID);
@@ -12221,7 +12282,22 @@ public:
     return true;
   }
 
-  // Sends every waiting request whose deltaID is now durable.
+  void sendDurableResizeGrant(uint128_t uuid, const PendingResizeGrant& wait)
+  {
+    const ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(uuid);
+    auto live = containers.find(uuid);
+    if (record == nullptr || record->deltaID != wait.deltaID ||
+        (!record->outstanding() && !(wait.replayAdoption && record->outcome == uint8_t(ProdigyResizeOutcome::adopted))) ||
+        live == containers.end() || live->second == nullptr || live->second->machine == nullptr ||
+        (wait.awaitingAuthority && live->second->deploymentID != record->deploymentID) ||
+        !statefulServingResourceObservationSupported(live->second->machine)) return;
+    auto deployment = deployments.find(live->second->deploymentID);
+    if (deployment == deployments.end() || deployment->second == nullptr) return;
+    deployment->second->queueResizeAdoptionRequest(live->second, record->cores, record->memoryMB, record->storageMB,
+        record->isDownscale, wait.graceSeconds, record->deltaID);
+  }
+
+  // Bounded requests are released only by their authority waiter.
   void flushDurableResizeGrants()
   {
     if (pendingResizeGrants.empty()) return;
@@ -12229,7 +12305,8 @@ public:
     for (auto it = pendingResizeGrants.begin(); it != pendingResizeGrants.end();)
     {
       if (!weAreMaster || it->second.epoch != masterAuthorityEpoch) { it = pendingResizeGrants.erase(it); continue; }
-      if (masterAuthorityRuntimeStateDurable && durableMasterAuthorityRuntimeStateGeneration >= it->second.generation)
+      if (!it->second.awaitingAuthority && masterAuthorityRuntimeStateDurable &&
+          durableMasterAuthorityRuntimeStateGeneration >= it->second.generation)
         ready.push_back(it->first);
       ++it;
     }
@@ -12239,15 +12316,7 @@ public:
       if (pending == pendingResizeGrants.end()) continue;
       const PendingResizeGrant wait = pending->second;
       pendingResizeGrants.erase(pending);
-      const ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(uuid);
-      auto live = containers.find(uuid);
-      if (record == nullptr || record->deltaID != wait.deltaID || !record->outstanding() ||
-          live == containers.end() || live->second == nullptr || live->second->machine == nullptr ||
-          !statefulServingResourceObservationSupported(live->second->machine)) continue;
-      auto deployment = deployments.find(live->second->deploymentID);
-      if (deployment == deployments.end() || deployment->second == nullptr) continue;
-      deployment->second->queueResizeAdoptionRequest(live->second, record->cores, record->memoryMB, record->storageMB,
-          record->isDownscale, wait.graceSeconds, record->deltaID);
+      sendDurableResizeGrant(uuid, wait);
     }
   }
 

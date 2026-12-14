@@ -22,6 +22,8 @@ static int peerTestClockGettime(clockid_t clock, struct timespec *value) noexcep
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <thread>
@@ -653,12 +655,166 @@ static int runMasterAuthorityReplicationLoad()
   return suite.failed ? 1 : 0;
 }
 
+// Keep the authority effects fixture independent of Ring, stores, sockets
+// and the process scenarios below. Stop at the final Neuron eligibility check.
+class EffectProbeBrain final : public Brain {
+public:
+  PersistenceCompletion write;
+  uint32_t writes = 0;
+  mutable uint32_t grantChecks = 0;
+  void respinApplication(ApplicationDeployment *) override {}
+  void pushSpinApplicationProgressToMothership(ApplicationDeployment *, const String&) override {}
+  void spinApplicationFailed(ApplicationDeployment *, const String&) override {}
+  void spinApplicationFin(ApplicationDeployment *) override {}
+  bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
+  {
+    topology = {};
+    for (uint32_t i = 0; i < nBrains; ++i)
+    {
+      ClusterMachine member = {};
+      member.uuid = selfBrainUUID() + i;
+      member.isBrain = true;
+      topology.machines.push_back(member);
+    }
+    return true;
+  }
+  void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
+  {
+    ++writes;
+    write = std::move(completion);
+  }
+  void finishWrite()
+  {
+    auto complete = std::move(write);
+    if (complete) complete(true);
+  }
+  bool statefulServingResourceObservationSupported(const Machine *) const override
+  {
+    ++grantChecks;
+    return false;
+  }
+};
+
+static int runBoundedAuthorityEffects()
+{
+  Suite suite;
+  LocalNeuron neuron;
+  neuron.uuid = 0xB011;
+  auto *saved = thisNeuron;
+  thisNeuron = &neuron;
+  for (unsigned voters : {1u, 2u})
+  {
+    EffectProbeBrain brain;
+    brain.masterAuthorityEpoch = 3;
+    brain.nBrains = voters;
+    brain.weAreMaster = brain.hasCompletedInitialMasterElection = brain.ignited = true;
+    brain.noMasterYet = false;
+    brain.brainConfig.clusterUUID = 0xB001;
+    brain.authorityCommitTimeoutMs = 30'000;
+    auto expire = [&] { brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs); };
+    ProdigySingleHolderRecord holder = {};
+    holder.service = MeshServices::constrainPrefixToGroup(
+        MeshServices::generateStatefulService(123, MeshStatefulRole::clients), 0);
+    holder.generation = 1;
+    holder.holderUUID = 0xF001;
+    brain.singleHolderRuntimeState.push_back(holder);
+    unsigned made = 0, held = 0;
+    brain.commitSingleHolderRuntimeStateAsync([&](bool durable) { durable ? ++made : ++held; });
+    suite.expect(!made && !held && brain.authorityCommitWaiters.size() == 1 &&
+                     brain.masterAuthorityRuntimeState.singleHolders == brain.singleHolderRuntimeState,
+                 "holder_waits_for_its_authority_record");
+    brain.finishWrite();
+    suite.expect(made == (voters == 1) && !held, "holder_local_receipt_only_suffices_for_sole_voter");
+    expire();
+    suite.expect(made + held == 1 && held == (voters == 2) && brain.authorityCommitWaiters.empty(),
+                 "holder_missing_peer_keeps_make_closed");
+
+    Machine machine;
+    ContainerView member;
+    member.uuid = holder.holderUUID;
+    member.deploymentID = (uint64_t(123) << 48) | 1;
+    member.machine = &machine;
+    brain.containers.insert_or_assign(member.uuid, &member);
+    auto dispatch = [&] { return brain.dispatchResizeGrant(&member, 2, 256, 512, false, 10); };
+    suite.expect(dispatch() && dispatch() && brain.writes == 2 &&
+                     brain.pendingResizeGrants.size() == 1 && brain.authorityCommitWaiters.size() == 1 &&
+                     !brain.grantChecks, "resize_same_delta_shares_one_write_and_wait");
+    brain.finishWrite();
+    suite.expect(brain.grantChecks == (voters == 1) && brain.pendingResizeGrants.size() == (voters == 2),
+                 "resize_local_receipt_does_not_bypass_quorum");
+    expire();
+    suite.expect(brain.pendingResizeGrants.empty() && brain.authorityCommitWaiters.empty() &&
+                     brain.grantChecks == (voters == 1), "resize_timeout_cannot_grant");
+    if (voters == 2)
+    {
+      suite.expect(dispatch() && brain.writes == 2 && brain.authorityCommitWaiters.size() == 1 &&
+                       !brain.grantChecks, "resize_retry_after_timeout_cannot_bypass_quorum");
+      brain.advanceMasterAuthorityEpoch();
+      suite.expect(brain.pendingResizeGrants.empty() && brain.authorityCommitWaiters.empty() &&
+                       !brain.grantChecks, "resize_epoch_loss_retires_pending_grant");
+    }
+    else
+    {
+      auto *record = brain.resizeAdoptionRecord(member.uuid);
+      if (record)
+      {
+        record->answered = true;
+        record->outcome = uint8_t(ProdigyResizeOutcome::adopted);
+        record->adoptedCores = record->cores;
+        record->adoptedMemoryMB = record->memoryMB;
+        record->adoptedStorageMB = record->storageMB;
+        brain.noteMasterAuthorityRuntimeStateChanged();
+        suite.expect(dispatch() && brain.grantChecks == 1 && brain.authorityCommitWaiters.size() == 1,
+                     "resize_adopted_replay_waits_for_record_revision");
+        brain.finishWrite();
+        suite.expect(brain.grantChecks == 2 && brain.pendingResizeGrants.empty(),
+                     "resize_adopted_replay_reaches_eligibility_after_commit");
+      }
+      else suite.expect(false, "resize_adopted_record_exists");
+    }
+    const uint64_t nextDeltaID = brain.masterAuthorityRuntimeState.nextResizeDeltaID;
+    brain.masterAuthorityRuntimeState.nextResizeDeltaID = UINT64_MAX;
+    suite.expect(brain.dispatchResizeGrant(&member, 3, 256, 512, false, 10) &&
+                     brain.pendingResizeGrants.empty(), "resize_exhaustion_blocks_unversioned_fallback");
+    brain.masterAuthorityRuntimeState.nextResizeDeltaID = nextDeltaID;
+    brain.containers.erase(member.uuid);
+
+    // A local update receipt must not stop the member before a preceding
+    // move has opened the new holder's gate.
+    brain.singleHolderCommitting.insert(holder.service);
+    brain.singleHolderUndurable.insert(holder.service);
+    ProdigyStatefulInPlaceUpdateOperation update = {};
+    update.predecessorDeploymentID = member.deploymentID;
+    update.successorDeploymentID = member.deploymentID + 1;
+    update.containerUUID = member.uuid;
+    update.machineUUID = 0xF002;
+    update.issuedAtMs = 1;
+    brain.statefulInPlaceUpdateRuntimeState.push_back(update);
+    unsigned issued = 0, refused = 0;
+    brain.commitStatefulInPlaceUpdateRuntimeStateAsync([&](bool ok) { ok ? ++issued : ++refused; });
+    brain.finishWrite();
+    suite.expect(!issued && !refused && brain.authorityCommitWaiters.size() == 1,
+                 "in_place_update_waits_for_holder_move");
+    brain.singleHolderCommitting.erase(holder.service);
+    brain.singleHolderUndurable.erase(holder.service);
+    brain.observeAuthorityCommits();
+    suite.expect(issued == (voters == 1) && !refused, "in_place_update_requires_own_quorum");
+    brain.advanceMasterAuthorityEpoch();
+    suite.expect(issued == (voters == 1) && !refused && brain.authorityCommitWaiters.empty(),
+                 "in_place_epoch_loss_is_not_a_definitive_refusal");
+  }
+  thisNeuron = saved;
+  return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 int main()
 {
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "bounded-authority-effects") == 0)
+    return runBoundedAuthorityEffects();
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   // Ring owns process-wide slots. Separate children give every case a fresh
   // Ring, Brain, writer failure latch, and private TidesDB directory.
-  int failed = 0;
+  int failed = runBoundedAuthorityEffects() != EXIT_SUCCESS;
   for (Scenario scenario : {Scenario::success, Scenario::snapshotFailure, Scenario::bootFailure,
                            Scenario::epochChange, Scenario::reusedConnection,
                            Scenario::ownershipFailure, Scenario::ownershipEpochChange})
