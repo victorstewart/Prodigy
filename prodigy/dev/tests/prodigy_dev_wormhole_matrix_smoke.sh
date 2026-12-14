@@ -329,7 +329,10 @@ do
       "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" \
       >"${application_log}" 2>&1
    then
-      if rg -q '^[[:space:]]*nHealthy:[[:space:]]*1$' "${application_log}"
+      # Health is reported before the Brain sends the wormhole opening; the
+      # external routes are open once every Switchboard applied them.
+      if rg -q '^[[:space:]]*nHealthy:[[:space:]]*1$' "${application_log}" &&
+         rg -q '^[[:space:]]*wormholeRoutes expected=1 applied=1$' "${application_log}"
       then
          healthy=1
          break
@@ -346,7 +349,7 @@ done
 if [[ "${healthy}" -ne 1 ]]
 then
    archive_workspace=1
-   echo "FAIL: wormhole matrix deployment never became healthy"
+   echo "FAIL: wormhole matrix deployment never became healthy with applied wormhole routes"
    env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
       "${MOTHERSHIP_BIN}" clusterReport "${cluster_name}" \
       >"${cluster_report_log}" 2>&1 || true

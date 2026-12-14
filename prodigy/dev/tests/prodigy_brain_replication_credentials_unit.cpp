@@ -20639,6 +20639,86 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
   brain.activeMotherships.erase(&mothership);
 }
 
+// A container is reported healthy before the Brain sends its wormhole
+// opening, so health alone does not say the external routes are open. The
+// report counts a healthy container's wormhole routes as applied only once
+// every target machine acknowledged the current revision.
+static void testDeploymentReportCountsAppliedWormholeRoutes(TestSuite& suite)
+{
+  TestBrain brain;
+  DeploymentPlan plan = {};
+  plan.config.applicationID = 0x2207;
+  plan.config.versionID = 1;
+  Wormhole wormhole = {};
+  wormhole.name.assign("matrix"_ctv);
+  wormhole.externalPort = 42401;
+  wormhole.containerPort = 42401;
+  wormhole.layer4 = IPPROTO_UDP;
+  plan.wormholes.push_back(wormhole);
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x7051);
+  machine.fragment = 0x1251;
+
+  ContainerView container = {};
+  container.uuid = uint128_t(0x7052);
+  container.machine = &machine;
+  container.deploymentID = plan.config.deploymentID();
+  container.applicationID = plan.config.applicationID;
+  container.lifetime = ApplicationLifetime::base;
+  container.state = ContainerState::healthy;
+  container.fragment = 3;
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = plan;
+  deployment.containers.insert(&container);
+
+  auto summarize = [&](void) {
+    DeploymentStatusReport report = deployment.generateReport();
+    brain.summarizeDeploymentWormholeRoutes(&deployment, report);
+    return report;
+  };
+
+  DeploymentStatusReport report = summarize();
+  suite.expect(report.nWormholeRoutesExpected == 1 && report.nWormholeRoutesApplied == 0,
+               "wormhole_routes_healthy_container_without_opening_is_not_applied");
+
+  container.wormholeRuntimeRevision.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  container.wormholeRuntimePendingMachines.insert(machine.fragment);
+  report = summarize();
+  suite.expect(report.nWormholeRoutesExpected == 1 && report.nWormholeRoutesApplied == 0,
+               "wormhole_routes_pending_acknowledgement_is_not_applied");
+
+  container.wormholeRuntimePendingMachines.erase(machine.fragment);
+  report = summarize();
+  suite.expect(report.nWormholeRoutesExpected == 1 && report.nWormholeRoutesApplied == 1,
+               "wormhole_routes_acknowledged_revision_is_applied");
+
+  String text = {};
+  report.stringify(text, 0);
+  suite.expect(std::strstr(text.c_str(), "wormholeRoutes expected=1 applied=1") != nullptr,
+               "wormhole_routes_report_prints_applied_count");
+
+  String wire = {};
+  BitseryEngine::serialize(wire, report);
+  DeploymentStatusReport decoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(wire, decoded) &&
+                   decoded.nWormholeRoutesExpected == 1 && decoded.nWormholeRoutesApplied == 1,
+               "wormhole_routes_report_round_trips");
+
+  container.wormholeRuntimeFailedMachines.insert(machine.fragment);
+  report = summarize();
+  suite.expect(report.nWormholeRoutesExpected == 1 && report.nWormholeRoutesApplied == 0,
+               "wormhole_routes_rejected_machine_is_not_applied");
+  container.wormholeRuntimeFailedMachines.clear();
+
+  container.state = ContainerState::scheduled;
+  report = summarize();
+  suite.expect(report.nWormholeRoutesExpected == 0 && report.nWormholeRoutesApplied == 0,
+               "wormhole_routes_unhealthy_container_is_not_counted");
+  deployment.containers.clear();
+}
+
 static void testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -50730,6 +50810,7 @@ int main(void)
     testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
     testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
     testRoutablePrefixRegistryReplyJudgesItsOwnDurability(suite);
+    testDeploymentReportCountsAppliedWormholeRoutes(suite);
     thisNeuron = previousNeuron;
     std::printf("ROUTABLE_PREFIX_REGISTRY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -52045,6 +52126,7 @@ int main(void)
     testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
     testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
     testRoutablePrefixRegistryReplyJudgesItsOwnDurability(suite);
+    testDeploymentReportCountsAppliedWormholeRoutes(suite);
     testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(suite);
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);

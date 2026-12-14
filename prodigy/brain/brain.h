@@ -17216,6 +17216,32 @@ public:
     return true;
   }
 
+  // A container's external wormhole routes are open only once every target
+  // machine's Neuron has acknowledged applying the current revision to its
+  // Switchboard. Health is reported earlier, before the opening is sent.
+  void summarizeDeploymentWormholeRoutes(const ApplicationDeployment *deployment, DeploymentStatusReport& report)
+  {
+    if (deployment == nullptr)
+    {
+      return;
+    }
+    for (ContainerView *container : deployment->containers)
+    {
+      if (container == nullptr || container->state != ContainerState::healthy ||
+          (deployment->plan.wormholes.empty() && container->wormholes.empty()))
+      {
+        continue;
+      }
+      report.nWormholeRoutesExpected += 1;
+      if (container->wormholeRuntimeRevision.size() == 64 &&
+          container->wormholeRuntimePendingMachines.empty() &&
+          container->wormholeRuntimeFailedMachines.empty())
+      {
+        report.nWormholeRoutesApplied += 1;
+      }
+    }
+  }
+
   void summarizeDeploymentTlsIdentityFreshness(const ApplicationDeployment *deployment, DeploymentStatusReport& report)
   {
     if (deployment == nullptr)
@@ -50946,6 +50972,7 @@ public:
             {
               DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
               summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
+              summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
               areport.deploymentReports.push_back(std::move(deploymentReport));
               workingDeployment = workingDeployment->previous;
 
@@ -51064,6 +51091,7 @@ public:
               {
                 DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
                 summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
+                summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
                 report.deploymentReports.push_back(std::move(deploymentReport));
                 workingDeployment = workingDeployment->previous;
 
