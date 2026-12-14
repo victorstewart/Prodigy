@@ -2335,6 +2335,13 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    target_include_directories(prodigy_container_partition_cgroup PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_container_partition_cgroup COMMAND prodigy_container_partition_cgroup)
    set_tests_properties(prodigy_container_partition_cgroup PROPERTIES SKIP_RETURN_CODE 77)
+   # Needs a delegated cgroup scope (or a disposable guest's root with
+   # PRODIGY_DEDICATED_CORE_MOVE_PARTITIONS=1) and
+   # PRODIGY_DEDICATED_CORE_MOVE_CGROUP=1; skips otherwise.
+   add_executable(prodigy_dedicated_core_move_cgroup tests/prodigy_dedicated_core_move_cgroup.cpp)
+   target_include_directories(prodigy_dedicated_core_move_cgroup PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_dedicated_core_move_cgroup COMMAND prodigy_dedicated_core_move_cgroup)
+   set_tests_properties(prodigy_dedicated_core_move_cgroup PROPERTIES SKIP_RETURN_CODE 77)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(

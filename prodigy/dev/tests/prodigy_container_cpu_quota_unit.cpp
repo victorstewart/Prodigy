@@ -117,6 +117,25 @@ int main()
          "a containers.slice that cannot take a root partition fails the arrangement");
   if (containersFD >= 0) close(containersFD);
 
+  // A dedicated partition must hold exactly its requested cores.
+  std::vector<uint16_t> listed;
+  expect(prodigyParseCPUListText("3-4,6", listed) && listed == std::vector<uint16_t>({3, 4, 6}) &&
+             prodigyParseCPUListText("", listed) && listed.empty() && !prodigyParseCPUListText("4-3", listed) &&
+             !prodigyParseCPUListText("2,x", listed) && !prodigyParseCPUListText("1-", listed),
+         "Linux CPU lists parse, and malformed ones are refused");
+  const std::filesystem::path dedicated = root / "dedicated-cores.slice";
+  std::filesystem::create_directories(dedicated);
+  put(dedicated / "cpuset.cpus.partition", "member");
+  const int dedicatedFD = open(dedicated.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  put(dedicated / "cpuset.cpus.exclusive.effective", "3-4");
+  expect(prodigyRequireDedicatedCoresAt(dedicatedFD, 3, 2, observed) == nullptr, "a valid partition holding every requested core passes");
+  put(dedicated / "cpuset.cpus.exclusive.effective", "4");
+  expect(prodigyRequireDedicatedCoresAt(dedicatedFD, 3, 2, observed) != nullptr && observed.find("4") != std::string::npos,
+         "a valid partition that lost a core to a sibling is refused");
+  put(dedicated / "cpuset.cpus.exclusive.effective", "3-5");
+  expect(prodigyRequireDedicatedCoresAt(dedicatedFD, 3, 2, observed) != nullptr, "a partition holding other cores is refused");
+  if (dedicatedFD >= 0) close(dedicatedFD);
+
   if (fd >= 0) close(fd);
   std::filesystem::remove_all(root);
   if (failures == 0) std::puts("PASS: shared CPU ceiling and floor rewrite, readback and refusal");

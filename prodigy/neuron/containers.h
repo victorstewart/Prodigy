@@ -11362,7 +11362,7 @@ public:
       // The kernel accepts the write even when it cannot honour it; only the
       // read-back says whether the cores are really exclusive.
       std::string partition;
-      if (const char *partitionFailure = prodigyRequireRootPartitionAt(middirfd, partition))
+      if (const char *partitionFailure = prodigyRequireDedicatedCoresAt(middirfd, container->lcores[0], uint16_t(container->plan.logicalCores()), partition))
       {
         if (failureReport)
         {
@@ -11593,109 +11593,44 @@ public:
           uint16_t ownerCores = uint16_t(ownerRequestedCores);
           if (index != holeIndex)
           {
-            uint16_t nShift = index - holeIndex;
-            String workingString;
-
-            // update bookkeeping
-            for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
-            {
-              uint16_t oldCore = uint16_t(index + subIndex);
-              if (oldCore < thisNeuron->lcoreCount && oldCore < 256)
-              {
-                thisNeuron->lcores[oldCore] = 0;
-              }
-            }
-
-            for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
-            {
-              uint16_t newCore = uint16_t(holeIndex + subIndex);
-              owner->lcores[subIndex] = newCore;
-              thisNeuron->lcores[newCore] = ownerCores;
-            }
-
+            // Move the owner's cores left into the hole, keeping each of its
+            // pinned threads on the corresponding core. Bookkeeping follows
+            // only a move the kernel accepted.
             String path;
             prodigyContainerCgroupSlicePath(owner->name, path);
-
-            int slicefd = Filesystem::createOpenDirectoryAt(-1, path);
-
-            // change the cores the cgroup owns
-            workingString.snprintf<"{itoa}-{itoa}"_ctv>(owner->lcores[0], owner->lcores[ownerCores - 1]);
-            Filesystem::openWriteAtClose(slicefd, "cpuset.cpus"_ctv, workingString);
-
-            // The kernel accepts a range it cannot honour and reports the
-            // partition invalid instead. Leave the owner where it was, with
-            // its partition revalidated, and stop compacting past it; the
-            // allocation below then fails closed if no span is left.
-            std::string partition;
-            if (prodigyTestClusterOvercommitsCPUs() == false &&
-                prodigyRequireRootPartitionAt(slicefd, partition) != nullptr)
+            const int slicefd = Filesystem::openDirectoryAt(-1, path);
+            std::string failure = "cannot open the container's cgroup";
+            const bool moved = slicefd >= 0 &&
+                prodigyMoveDedicatedCoresAt(slicefd, index, holeIndex, ownerCores, prodigyTestClusterOvercommitsCPUs() == false, failure);
+            if (slicefd >= 0)
             {
-              for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
-              {
-                thisNeuron->lcores[uint16_t(holeIndex + subIndex)] = 0;
-              }
-              for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
-              {
-                owner->lcores[subIndex] = uint16_t(index + subIndex);
-                thisNeuron->lcores[uint16_t(index + subIndex)] = ownerCores;
-              }
-              String previous;
-              previous.snprintf<"{itoa}-{itoa}"_ctv>(index, uint16_t(index + ownerCores - 1));
-              Filesystem::openWriteAtClose(slicefd, "cpuset.cpus"_ctv, previous);
-              std::string restored;
-              const char *restoreFailure = prodigyRequireRootPartitionAt(slicefd, restored);
-              std::fprintf(stderr,
-                           "allocateCores defrag left container %s on %s: partition for %s was %s%s%s\n",
-                           owner->name.c_str(), previous.c_str(), workingString.c_str(), partition.c_str(),
-                           restoreFailure ? "; restored partition is " : "", restoreFailure ? restored.c_str() : "");
+              close(slicefd);
+            }
+            if (moved && failure.empty() == false)
+            {
+              std::fprintf(stderr, "allocateCores defrag moved container %s: %s\n", owner->name.c_str(), failure.c_str());
               std::fflush(stderr);
-              if (slicefd >= 0)
-              {
-                close(slicefd);
-              }
+            }
+            if (moved == false)
+            {
+              // The owner stays where it was; stop compacting past it. The
+              // allocation below then fails closed if no span is left.
+              std::fprintf(stderr, "allocateCores defrag left container %s on cores %u-%u: %s\n",
+                           owner->name.c_str(), unsigned(index), unsigned(index + ownerCores - 1), failure.c_str());
+              std::fflush(stderr);
               holeIndex = uint16_t(index + ownerCores);
               index = uint16_t(index + ownerCores);
               continue;
             }
 
-            // if any pinned threads, shift them by nShift
-            int leaffd = Filesystem::openDirectoryAt(slicefd, "leaf"_ctv);
-            Filesystem::openReadAtClose(leaffd, "cgroup.threads"_ctv, workingString);
-
-            uint64_t head = 0;
-            uint16_t threadIndex = 0;
-
-            // read over by linebreaks, then translate into pid_t numbers
-            for (uint64_t charIndex = 0; charIndex < workingString.size(); charIndex++)
+            for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
             {
-              if (workingString[charIndex] == '\n')
-              {
-                pid_t tid = workingString.toNumber<uint32_t>(head, charIndex - head);
-
-                cpu_set_t currentSet;
-                CPU_ZERO(&currentSet);
-                sched_getaffinity(tid, sizeof(currentSet), &currentSet);
-
-                if (bool isPinned = (CPU_COUNT(&currentSet) == 1); isPinned)
-                {
-                  int currentCore = __builtin_ffsl(*(unsigned long *)(&currentSet)) - 1; // Find first set bit (the pinned core)
-                  int newCore = currentCore - nShift;
-
-                  cpu_set_t set;
-                  CPU_ZERO(&set);
-                  CPU_SET(newCore, &set);
-                  sched_setaffinity(tid, sizeof(set), &set);
-                }
-              }
+              thisNeuron->lcores[uint16_t(index + subIndex)] = 0;
             }
-
-            if (slicefd >= 0)
+            for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
             {
-              close(slicefd);
-            }
-            if (leaffd >= 0)
-            {
-              close(leaffd);
+              owner->lcores[subIndex] = uint16_t(holeIndex + subIndex);
+              thisNeuron->lcores[uint16_t(holeIndex + subIndex)] = ownerCores;
             }
           }
 
@@ -11857,13 +11792,13 @@ public:
     if (prodigyTestClusterOvercommitsCPUs() == false)
     {
       std::string partition;
-      if (prodigyRequireRootPartitionAt(sliceFD, partition) != nullptr)
+      if (prodigyRequireDedicatedCoresAt(sliceFD, lowCore, targetCores, partition) != nullptr)
       {
         String previous;
         previous.snprintf<"{itoa}-{itoa}"_ctv>(lowCore, uint16_t(lowCore + currentCores - 1));
         Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, previous);
         std::string restored;
-        const char *restoreFailure = prodigyRequireRootPartitionAt(sliceFD, restored);
+        const char *restoreFailure = prodigyRequireDedicatedCoresAt(sliceFD, lowCore, currentCores, restored);
         close(sliceFD);
         if (restoreFailure != nullptr)
         {

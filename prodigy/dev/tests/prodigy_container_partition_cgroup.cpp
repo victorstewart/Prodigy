@@ -279,6 +279,12 @@ int main()
   expect(!cEffective.empty() && std::find(cEffective.begin(), cEffective.end(), isolated2[0]) == cEffective.end(),
          "a new shared slice leaves the new isolated core");
 
+  // When the isolated container leaves, its core returns to the shared slices.
+  const bool left = rmdir((base + "/iso2.slice/leaf").c_str()) == 0 && rmdir((base + "/iso2.slice").c_str()) == 0;
+  const std::vector<int> cReturned = parseCPUs(readFile(base + "/C.slice/cpuset.cpus.effective"));
+  expect(left && std::find(cReturned.begin(), cReturned.end(), isolated2[0]) != cReturned.end(),
+         "the core returns to the shared slices when the isolated container leaves");
+
   cleanup();
   expect(access(base.c_str(), F_OK) != 0, "every test cgroup is removed");
   expect(readFile(root + "/cgroup.subtree_control") == controllers, "the root's controllers are restored");
