@@ -88,6 +88,8 @@ static bool neuronHubReplayContainsReadyTopics(const uint8_t *bytes, size_t size
 class TestNeuronControlRuntime final : public Neuron {
 public:
 
+  using Neuron::queueNeuronStateUpload;
+
   uint32_t rawPollCompletions = 0;
   uint32_t closeCompletions = 0;
   uint32_t stopAfterCloseCompletions = 0;
@@ -107,6 +109,13 @@ public:
     Neuron::rawFDPollHandler(owner, generation, ticket, result);
     rawPollCompletions += 1;
     Ring::exit = true;
+  }
+
+  bool inventoryComplete = false;
+
+  bool liveContainerInventoryComplete(String& failure) const override
+  {
+    return inventoryComplete || Neuron::liveContainerInventoryComplete(failure);
   }
 
   void pushContainer(Container *container) override
@@ -1436,6 +1445,7 @@ static void testNeuronFramesPairingsByName(TestSuite& suite)
     runtime.neuronHandler(reinterpret_cast<Message *>(frame.data()));
     return true;
   };
+  uint32_t refusalsSent = 0;
   for (const char *bad : {"", "9lives", "in ventory"})
   {
     ProdigyWire::NeuronPairingControl unnamed = subscription;
@@ -1447,7 +1457,67 @@ static void testNeuronFramesPairingsByName(TestSuite& suite)
                            ContainerPlan::findPairing(member.plan.subscriptionPairings,
                                                       SubscriptionPairing(unnamed.secret, unnamed.address, inventoryClients, 3210)) == nullptr),
                  "neuron_refuses_an_activation_whose_peer_it_cannot_name");
+    uint128_t reportedUUID = 0;
+    uint64_t reportedService = 0;
+    uint8_t reportedAdvertisement = 0xFF;
+    uint32_t reports = 0;
+    for (uint8_t *cursor = brain.wBuffer.data(), *end = cursor + brain.wBuffer.size(); cursor < end;)
+    {
+      Message *message = reinterpret_cast<Message *>(cursor);
+      if (message->size == 0) break;
+      if (NeuronTopic(message->topic) == NeuronTopic::pairingActivationRefused)
+      {
+        // The Brain admits the frame; a Neuron never accepts it inbound.
+        if (!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) ||
+            ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal() - 1) ||
+            ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()))
+        {
+          reports += 100;
+        }
+        uint8_t *args = message->args;
+        Message::extractArg<ArgumentNature::fixed>(args, reportedUUID);
+        Message::extractArg<ArgumentNature::fixed>(args, reportedService);
+        Message::extractArg<ArgumentNature::fixed>(args, reportedAdvertisement);
+        reports += 1;
+      }
+      cursor += message->size;
+    }
+    brain.wBuffer.clear();
+    // A name the Brain-side serializer already refuses never reaches the Neuron.
+    refusalsSent += sent ? 1 : 0;
+    suite.expect(!sent || (reports == 1 && reportedUUID == member.plan.uuid && reportedService == inventoryClients &&
+                           reportedAdvertisement == 0),
+                 "neuron_reports_the_refused_activation_to_the_brain");
   }
+
+  // A new master rebuilds the record: the state upload it requests is
+  // followed by every refusal still held for a present container, once each.
+  runtime.inventoryComplete = true;
+  brain.wBuffer.clear();
+  runtime.queueNeuronStateUpload();
+  uint32_t uploads = 0, resent = 0;
+  bool afterUpload = true;
+  for (uint8_t *cursor = brain.wBuffer.data(), *end = cursor + brain.wBuffer.size(); cursor < end;)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (NeuronTopic(message->topic) == NeuronTopic::stateUpload) uploads += 1;
+    if (NeuronTopic(message->topic) == NeuronTopic::pairingActivationRefused)
+    {
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      uint64_t service = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, service);
+      afterUpload = afterUpload && uploads == 1 && uuid == member.plan.uuid && service == inventoryClients;
+      resent += 1;
+    }
+    cursor += message->size;
+  }
+  brain.wBuffer.clear();
+  runtime.inventoryComplete = false;
+  suite.expect(refusalsSent > 0 && uploads == 1 && resent == 1 && afterUpload,
+               "neuron_resends_held_refusals_after_its_state_upload");
 
   // topologyBridge (slot 6) stays internal: applied to the plan, never told.
   ProdigyWire::NeuronPairingControl bridged = subscription;

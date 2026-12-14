@@ -268,6 +268,13 @@ public:
   // Requests belong to one Brain control generation: a new stream re-asks.
   bytell_hash_set<uint128_t> containerLaunchConfirmationRequests;
 
+  virtual void reportPairingActivationRefused(uint128_t containerUUID, uint64_t service, bool advertisement)
+  {
+    (void)containerUUID;
+    (void)service;
+    (void)advertisement;
+  }
+
   virtual void reportContainerLaunched(uint128_t containerUUID)
   {
     (void)containerUUID;

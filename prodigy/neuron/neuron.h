@@ -3826,7 +3826,11 @@ protected:
         }
 
         const uint16_t advertisedPort = prodigyContainerAdvertisedPort(container->plan, control.service);
-        if (pairingActivationRefused(container, advertisement, control, advertisedPort)) continue;
+        if (pairingActivationRefused(container, advertisement, control, advertisedPort))
+        {
+          reportPairingActivationRefused(container->plan.uuid, control.service, advertisement);
+          continue;
+        }
         const bool changed = applyPairingControlToPlan(container->plan, advertisement, control);
         if ((changed || control.replayRuntime) &&
             container->syncDeclaredNetworkPairingPolicy(control.activate == false, control.address,
@@ -8923,6 +8927,15 @@ protected:
     }
     Message::finish(brain->wBuffer, headerOffset);
     replayRecoveryStateToBrain();
+    // After the inventory, so the master already knows these containers.
+    pruneRefusedPairingActivations();
+    for (const auto& [containerUUID, refused] : refusedPairingActivations)
+    {
+      for (const auto& [service, advertisement] : refused)
+      {
+        Message::construct(brain->wBuffer, NeuronTopic::pairingActivationRefused, containerUUID, service, uint8_t(advertisement));
+      }
+    }
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
@@ -11077,7 +11090,11 @@ public:
                                              control.service);
               pairingIdentityFromPlan(container->plan, advertisement, control);
             }
-            if (pairingActivationRefused(container, advertisement, control, advertisedPort)) break;
+            if (pairingActivationRefused(container, advertisement, control, advertisedPort))
+            {
+              reportPairingActivationRefused(container->plan.uuid, control.service, advertisement);
+              break;
+            }
             bool changed = applyPairingControlToPlan(container->plan, advertisement, control);
             basics_log("neuron %s apply containerUUID=%llu payloadBytes=%u streamActive=%d\n",
                        topicName,
@@ -12410,6 +12427,42 @@ public:
       return;
     }
     Message::construct(brain->wBuffer, NeuronTopic::containerFailed, containerUUID, failureTimeMs, terminalSignal, crashReport, restart);
+    if (streamIsActive(brain))
+    {
+      Ring::queueSend(brain);
+    }
+  }
+
+  // Refused pairing activations by container, resent after each state upload
+  // so a new master rebuilds them without replication. Bounded per container;
+  // entries for containers no longer here are dropped.
+  static constexpr uint32_t maxRefusedPairingActivationsPerContainer = 16;
+  bytell_hash_map<uint128_t, Vector<std::pair<uint64_t, bool>>> refusedPairingActivations;
+
+  void pruneRefusedPairingActivations(void)
+  {
+    for (auto it = refusedPairingActivations.begin(); it != refusedPairingActivations.end();)
+    {
+      if (containers.contains(it->first)) ++it;
+      else it = refusedPairingActivations.erase(it);
+    }
+  }
+
+  void reportPairingActivationRefused(uint128_t containerUUID, uint64_t service, bool advertisement) override
+  {
+    pruneRefusedPairingActivations();
+    auto& refused = refusedPairingActivations[containerUUID];
+    const std::pair<uint64_t, bool> entry(service, advertisement);
+    if (std::find(refused.begin(), refused.end(), entry) == refused.end())
+    {
+      if (refused.size() >= maxRefusedPairingActivationsPerContainer) refused.erase(refused.begin());
+      refused.push_back(entry);
+    }
+    if (brain == nullptr)
+    {
+      return;
+    }
+    Message::construct(brain->wBuffer, NeuronTopic::pairingActivationRefused, containerUUID, service, uint8_t(advertisement));
     if (streamIsActive(brain))
     {
       Ring::queueSend(brain);

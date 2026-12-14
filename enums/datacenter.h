@@ -521,7 +521,12 @@ enum class NeuronTopic : uint16_t {
   // Neuron -> Brain only: containerUUID(16), the container's
   // ContainerTopic::recoveryProgress payload unchanged, then lastAdvanceMs
   // (i64, 0 = none yet). prodigy/wire.h. No reply.
-  containerRecoveryProgress = 89
+  containerRecoveryProgress = 89,
+  // 90 is reserved for lane P-C.
+  // Neuron -> Brain only: containerUUID(16) service(8) advertisement(1). The
+  // Neuron refused this pairing activation because the container cannot be
+  // told the peer (prodigy/sdk/WIRE.md pairing frame). No reply.
+  pairingActivationRefused = 91
 };
 
 enum class ContainerTopic : uint16_t {

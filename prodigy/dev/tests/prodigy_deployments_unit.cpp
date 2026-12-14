@@ -1176,6 +1176,40 @@ static void testUnpairedSubscriptionsReport(TestSuite& suite)
                    listed("unreserved-11268", 1),
                "brain_lists_each_subscription_no_live_deployment_advertises");
 
+  // NeuronTopic::pairingActivationRefused: recorded once per container and
+  // pairing, only from the container's own machine, and reported.
+  Machine machine = {}, stranger = {};
+  machine.uuid = 0x91;
+  machine.neuron.machine = &machine;
+  stranger.uuid = 0x92;
+  stranger.neuron.machine = &stranger;
+  ContainerView first = {}, second = {};
+  first.uuid = 0x9101;
+  second.uuid = 0x9102;
+  first.machine = second.machine = &machine;
+  brain.containers.insert_or_assign(first.uuid, &first);
+  brain.containers.insert_or_assign(second.uuid, &second);
+  gateway.containers.insert(&first);
+  gateway.containers.insert(&second);
+  brain.notePairingActivationRefused(&machine.neuron, first.uuid, storeClients, false);
+  brain.notePairingActivationRefused(&machine.neuron, first.uuid, storeClients, false);
+  brain.notePairingActivationRefused(&machine.neuron, second.uuid, storeClients, false);
+  brain.notePairingActivationRefused(&stranger.neuron, second.uuid, idleClients, false);
+  const Vector<RefusedPairing> refused = brain.refusedPairingsOf(&gateway);
+  suite.expect(refused.size() == 1 && refused[0].applicationName.equals("Store"_ctv) && refused[0].role == 1 &&
+                   refused[0].advertisement == false && refused[0].containers == 2,
+               "brain_reports_a_refused_pairing_once_per_container_from_its_own_machine");
+  DeploymentStatusReport report = {};
+  report.refusedPairings = refused;
+  String text = {};
+  report.stringify(text, 0);
+  suite.expect(std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(
+                   "refusedPairing: subscription Store clients on 2 containers") != std::string_view::npos,
+               "deployment_report_shows_the_refused_pairing");
+  gateway.containers.clear();
+  brain.containers.erase(first.uuid);
+  brain.containers.erase(second.uuid);
+
   brain.deploymentsByApp.erase(storeID);
   brain.deploymentsByApp.erase(gatewayID);
   thisBrain = saved;

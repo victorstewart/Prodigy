@@ -1008,6 +1008,16 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID,
                                                                    progress, lastAdvanceMs);
       }
+    case NeuronTopic::pairingActivationRefused:
+      {
+        // containerUUID(16) service(8) advertisement(1)
+        uint128_t containerUUID = 0;
+        uint64_t service = 0;
+        uint8_t advertisement = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+            extractFixed(cursor, terminal, service) && prodigyPairingServiceRole(service) != 0 &&
+            extractFixed(cursor, terminal, advertisement) && advertisement <= 1 && cursor == terminal;
+      }
     case NeuronTopic::containerLaunched:
       {
         // containerUUID(16): the spun container's process started.

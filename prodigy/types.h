@@ -5983,6 +5983,31 @@ static inline void prodigyStringifyUnpairedSubscriptions(String& string, uint8_t
   }
 }
 
+// A pairing activation a Neuron refused because the container could not be
+// told the peer (NeuronTopic::pairingActivationRefused). The pairing is not
+// in effect for those containers.
+class RefusedPairing {
+public:
+
+  String applicationName; // the application whose role was paired
+  uint8_t role = 0; // ProdigySDK::ServiceRole
+  uint32_t shardGroup = ProdigySDK::NoShardGroup;
+  bool advertisement = false; // the refusing container advertised the role
+  uint32_t containers = 0;
+
+  bool operator==(const RefusedPairing&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, RefusedPairing& refused)
+{
+  serializer.text1b(refused.applicationName, ProdigySDK::MaxApplicationNameBytes);
+  serializer.value1b(refused.role);
+  serializer.value4b(refused.shardGroup);
+  serializer.value1b(refused.advertisement);
+  serializer.value4b(refused.containers);
+}
+
 class DeploymentStatusReport {
 public:
 
@@ -5995,6 +6020,8 @@ public:
   int64_t stateSinceMs;
   // This deployment's subscriptions that nothing advertises (contract 4(b)).
   Vector<UnpairedSubscription> unpairedSubscriptions;
+  // Pairings this deployment's Neurons refused to apply.
+  Vector<RefusedPairing> refusedPairings;
 
   bool isStateful;
   uint32_t nShardGroups;
@@ -6188,6 +6215,23 @@ public:
     string.snprintf_tab_add<"versionID: {itoa}\n"_ctv>(nTabs, versionID);
     string.snprintf_tab_add<"deploymentID: {itoa}\n"_ctv>(nTabs, deploymentID);
     prodigyStringifyUnpairedSubscriptions(string, nTabs, unpairedSubscriptions);
+    for (const RefusedPairing& refused : refusedPairings)
+    {
+      String role = {};
+      role.assign(prodigyServiceRoleName(refused.role));
+      String direction = {};
+      direction.assign(refused.advertisement ? "advertisement" : "subscription");
+      if (refused.shardGroup == ProdigySDK::NoShardGroup)
+      {
+        string.snprintf_tab_add<"refusedPairing: {} {} {} on {itoa} containers (the peer could not be named)\n"_ctv>(
+            nTabs, direction, refused.applicationName, role, refused.containers);
+      }
+      else
+      {
+        string.snprintf_tab_add<"refusedPairing: {} {} {} shardGroup={itoa} on {itoa} containers (the peer could not be named)\n"_ctv>(
+            nTabs, direction, refused.applicationName, role, refused.shardGroup, refused.containers);
+      }
+    }
 
     string.appendTabs(nTabs);
     string.append("state: "_ctv);
@@ -6328,6 +6372,7 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
   serializer.value1b(report.state);
   serializer.value8b(report.stateSinceMs);
   serializer.object(report.unpairedSubscriptions);
+  serializer.object(report.refusedPairings);
 
   serializer.value1b(report.isStateful);
   serializer.value4b(report.nShardGroups);

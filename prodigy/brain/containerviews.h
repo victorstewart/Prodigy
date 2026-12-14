@@ -16,6 +16,9 @@ public:
   Machine *machine = nullptr;
   uint64_t deploymentID = 0;
   int64_t createdAtMs = 0;
+  // Pairing activations this container's Neuron refused, as (service,
+  // advertisement), most recent last and bounded.
+  Vector<std::pair<uint64_t, bool>> refusedPairingActivations;
   uint32_t taskAttemptNumber = 0;
   Vector<IPPrefix> addresses;
   Vector<Wormhole> wormholes;

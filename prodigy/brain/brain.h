@@ -15835,6 +15835,68 @@ public:
     }
   }
 
+  static constexpr uint32_t maxRefusedPairingActivationsPerContainer = 16;
+
+  void notePairingActivationRefused(NeuronView *neuron, uint128_t containerUUID, uint64_t service, bool advertisement)
+  {
+    auto found = containers.find(containerUUID);
+    if (found == containers.end() || found->second == nullptr || neuron == nullptr ||
+        found->second->machine != neuron->machine)
+    {
+      return;
+    }
+    ContainerView *container = found->second;
+    String application = pairingApplicationName(uint16_t(service >> 48));
+    std::fprintf(stderr, "ProdigyBrain: a Neuron refused a pairing activation: container=%llx deployment=%llu %s %s role=%u group=%u (the peer could not be named)\n",
+                 (unsigned long long)container->uuid, (unsigned long long)container->deploymentID,
+                 advertisement ? "advertisement" : "subscription", application.c_str(),
+                 unsigned(prodigyPairingServiceRole(service)), unsigned(prodigyPairingServiceShardGroup(service)));
+    std::fflush(stderr);
+    const std::pair<uint64_t, bool> entry(service, advertisement);
+    auto& refused = container->refusedPairingActivations;
+    if (std::find(refused.begin(), refused.end(), entry) != refused.end()) return;
+    if (refused.size() >= maxRefusedPairingActivationsPerContainer) refused.erase(refused.begin());
+    refused.push_back(entry);
+  }
+
+  Vector<RefusedPairing> refusedPairingsOf(const ApplicationDeployment *deployment) const
+  {
+    Vector<RefusedPairing> refusedPairings = {};
+    for (const ContainerView *container : deployment->containers)
+    {
+      if (container == nullptr) continue;
+      for (const auto& [service, advertisement] : container->refusedPairingActivations)
+      {
+        RefusedPairing refused = {};
+        refused.applicationName = pairingApplicationName(uint16_t(service >> 48));
+        if (refused.applicationName.empty())
+        {
+          refused.applicationName.snprintf<"unreserved-{itoa}"_ctv>(uint64_t(service >> 48));
+        }
+        refused.role = prodigyPairingServiceRole(service);
+        refused.shardGroup = prodigyPairingServiceShardGroup(service);
+        refused.advertisement = advertisement;
+        bool merged = false;
+        for (RefusedPairing& existing : refusedPairings)
+        {
+          if (existing.applicationName.equals(refused.applicationName) && existing.role == refused.role &&
+              existing.shardGroup == refused.shardGroup && existing.advertisement == refused.advertisement)
+          {
+            existing.containers += 1;
+            merged = true;
+            break;
+          }
+        }
+        if (merged == false)
+        {
+          refused.containers = 1;
+          refusedPairings.push_back(std::move(refused));
+        }
+      }
+    }
+    return refusedPairings;
+  }
+
   // Contract 4(b): each subscription of the plan that no live deployment of
   // the subscribed application advertises, named so a typo or a missing role
   // stays visible. An unreserved application is named by its ID.
@@ -51638,6 +51700,7 @@ public:
               {
                 DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
                 deploymentReport.unpairedSubscriptions = unpairedSubscriptionsOf(workingDeployment->plan);
+                deploymentReport.refusedPairings = refusedPairingsOf(workingDeployment);
                 for (const UnpairedSubscription& unpaired : deploymentReport.unpairedSubscriptions)
                 {
                   if (std::find(report.unpairedSubscriptions.begin(), report.unpairedSubscriptions.end(), unpaired) ==
@@ -56547,6 +56610,20 @@ public:
 #endif
           noteLocalContainerHealthy(containerUUID);
 
+          break;
+        }
+      case NeuronTopic::pairingActivationRefused:
+        {
+          // containerUUID(16) service(8) advertisement(1): that Neuron
+          // refused the activation because the container cannot be told the
+          // peer. Logged and shown in the deployment report.
+          uint128_t containerUUID = 0;
+          uint64_t service = 0;
+          uint8_t advertisement = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, service);
+          Message::extractArg<ArgumentNature::fixed>(args, advertisement);
+          notePairingActivationRefused(neuron, containerUUID, service, advertisement != 0);
           break;
         }
       case NeuronTopic::containerLaunched:
