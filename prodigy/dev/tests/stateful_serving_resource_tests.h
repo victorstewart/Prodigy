@@ -1370,11 +1370,31 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
                    machines[0].storageMB_available == storageAfterDesiredReservation,
                "serving_resource_restores_positive_observation_after_zero_storage_failure");
 
-  // A downscale reserves the old observed size through held and failed
-  // persistence. It only releases after a matching successful reply.
+  // Stored data never shrinks in place: a smaller storage target is refused
+  // at admission, with or without a smaller memory target, and nothing is
+  // staged, reserved or sent.
+  ApplicationConfig smallerStorage = desired;
+  smallerStorage.storageMB = base.storageMB;
+  ApplicationConfig smallerBoth = smallerStorage;
+  smallerBoth.memoryMB = base.memoryMB;
+  {
+    const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
+    clearNeuronBuffers();
+    suite.expect(brain.prepareStatefulServingResourceAdjustment(&deployment, smallerStorage) == Admission::rejected &&
+                     brain.prepareStatefulServingResourceAdjustment(&deployment, smallerBoth) == Admission::rejected &&
+                     brain.masterAuthorityRuntimeState.generation == generation &&
+                     brain.pendingRuntimePersistence.empty() &&
+                     brain.masterAuthorityRuntimeState.statefulServingAuthorities[0].targetConfig.storageMB == desired.storageMB &&
+                     machines[0].storageMB_available == storageAfterDesiredReservation &&
+                     countFrames(NeuronTopic::adjustContainerResources) == 0,
+                 "serving_resource_storage_downscale_is_refused_at_admission");
+  }
+
+  // A memory downscale is asked of the store in place. It reserves the old
+  // observed size through held and failed persistence and only releases
+  // after a matching successful reply.
   ApplicationConfig smaller = desired;
   smaller.memoryMB = base.memoryMB;
-  smaller.storageMB = base.storageMB;
   brain.holdRuntimePersistence = true;
   suite.expect(brain.prepareStatefulServingResourceAdjustment(&deployment, smaller) == Admission::pending &&
                    brain.pendingRuntimePersistence.size() == 1 &&
@@ -1430,9 +1450,9 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   for (uint32_t i = 0; i < 3; ++i)
   {
     smallerObserved &= containers[i].runtime_memoryMB == base.totalMemoryMB() &&
-                       containers[i].runtime_storageMB == base.totalStorageMB() &&
+                       containers[i].runtime_storageMB == desiredTotalStorage &&
                        machines[i].memoryMB_available == availableBefore[i] &&
-                       machines[i].storageMB_available == 65'536 - int32_t(base.totalStorageMB());
+                       machines[i].storageMB_available == storageAfterDesiredReservation;
   }
   suite.expect(smallerObserved,
                "serving_resource_successful_smaller_reply_releases_capacity_exactly_once");

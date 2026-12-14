@@ -4034,6 +4034,34 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     brain.deploymentsByApp.erase(uint16_t(62'023));
   }
 
+  // A stateful successor inherits its predecessor's data: a smaller storage
+  // grant than the live deployment holds (here grown by a vertical scaler)
+  // is refused with a reason before admission. The same storage passes this
+  // check and is refused later, here for its omitted credential policy.
+  {
+    ApplicationDeployment live = {};
+    seedStatefulDeployRequestPlan(live.plan, 62'024);
+    live.plan.config.storageMB = 1024;
+    brain.deploymentsByApp.insert_or_assign(uint16_t(62'024), &live);
+    DeploymentPlan smaller = {};
+    seedStatefulDeployRequestPlan(smaller, 62'024);
+    smaller.config.versionID = 2;
+    smaller.config.storageMB = 512;
+    smaller.hasApiCredentialPolicy = false;
+    smaller.apiCredentialPolicy = {};
+    suite.expect(submit(smaller, "StatefulStorageShrink"_ctv) ==
+                     "invalid plan: a stateful successor cannot lower storageMB below its live predecessor's "
+                     "(512 < 1024); stored data never shrinks in place"_ctv,
+                 "spin_application_refuses_a_stateful_successor_with_less_storage");
+    DeploymentPlan same = smaller;
+    same.config.versionID = 3;
+    same.config.storageMB = 1024;
+    suite.expect(submit(same, "StatefulStorageShrink"_ctv) ==
+                     "invalid plan: api credential policy declaration required"_ctv,
+                 "spin_application_admits_a_stateful_successor_keeping_storage_past_the_storage_check");
+    brain.deploymentsByApp.erase(uint16_t(62'024));
+  }
+
   DeploymentPlan unavailable = {};
   seedDeployRequestPlan(unavailable, 62'018);
   unavailable.apiCredentialPolicy.refreshPushEnabled = true;

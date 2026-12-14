@@ -12021,6 +12021,16 @@ public:
         masterAuthorityRuntimeState.statefulServingAuthorities.end(), [=](const auto& value) {
           return value.deploymentID == deploymentID;
         });
+    // A stateful member never gives back storage in place: its store has
+    // already allocated it, and the Neuron never shrinks a partition.
+    const uint32_t liveStorageMB = current == masterAuthorityRuntimeState.statefulServingAuthorities.end()
+        ? deployment->plan.config.storageMB : current->targetConfig.storageMB;
+    if (deployment->plan.isStateful && targetConfig.storageMB < liveStorageMB)
+    {
+      basics_log("brain statefulResourceAdjustmentRefused deploymentID=%llu storageMB=%u->%u reason=stateful storage never shrinks in place\n",
+                 (unsigned long long)deploymentID, unsigned(liveStorageMB), unsigned(targetConfig.storageMB));
+      return StatefulServingResourceAdjustmentAdmission::rejected;
+    }
     // Preserve the established uncovered in-place adjustment path.
     if (current == masterAuthorityRuntimeState.statefulServingAuthorities.end())
       return StatefulServingResourceAdjustmentAdmission::ready;
@@ -15806,6 +15816,25 @@ public:
     {
       if (live->plan.isStateful && !prodigyStatefulServicePrefixesCompatible(live->plan.stateful, plan.stateful))
         return false;
+    }
+    return true;
+  }
+
+  // A stateful successor inherits its predecessor's data, so it can never
+  // be granted less storage than a live predecessor holds (which includes
+  // any storage a vertical scaler added). A smaller size needs a new store.
+  bool statefulSuccessorKeepsStorage(const DeploymentPlan& plan, String& failure) const
+  {
+    failure.clear();
+    if (plan.isStateful == false) return true;
+    auto head = deploymentsByApp.find(plan.config.applicationID);
+    if (head == deploymentsByApp.end()) return true;
+    for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+    {
+      if (!live->plan.isStateful || plan.config.storageMB >= live->plan.config.storageMB) continue;
+      failure.snprintf<"invalid plan: a stateful successor cannot lower storageMB below its live predecessor's ({itoa} < {itoa}); stored data never shrinks in place"_ctv>(
+          uint64_t(plan.config.storageMB), uint64_t(live->plan.config.storageMB));
+      return false;
     }
     return true;
   }
@@ -53811,6 +53840,12 @@ public:
           {
             rejectInvalidPlan("invalid plan: a live deployment of this application names its stateful mesh roles "
                               "with prefixes other than the derived ones; it cannot be succeeded in place"_ctv);
+            return;
+          }
+
+          if (statefulSuccessorKeepsStorage(deployment->plan, planFailure) == false)
+          {
+            rejectInvalidPlan(planFailure);
             return;
           }
 
