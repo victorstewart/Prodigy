@@ -19681,6 +19681,48 @@ public:
         });
   }
 
+  // Policies are immutable per successor. Appending one makes it visible
+  // before its write completes. Keep its revision through reply timeout so
+  // neither an initial spin nor a retry can use it as a committed policy.
+  std::map<std::pair<uint16_t, uint64_t>, uint64_t> pendingPlacementPolicyGenerations;
+
+  static bool samePlacementPolicy(const ProdigyDeploymentPlacementPolicy& policy,
+                                  const ProdigyDeploymentPlacementPolicy& requested)
+  {
+    return policy.operationID.equals(requested.operationID) && policy.applicationID == requested.applicationID &&
+           policy.versionID == requested.versionID && policy.eligibleMachineUUIDs == requested.eligibleMachineUUIDs;
+  }
+
+  bool placementPolicyReadyForAdmission(const ProdigyDeploymentPlacementPolicy& policy)
+  {
+    auto it = pendingPlacementPolicyGenerations.find({policy.applicationID, policy.versionID});
+    if (it == pendingPlacementPolicyGenerations.end()) return true;
+    const uint64_t generation = it->second;
+    if (!isActiveMaster() || committedAuthorityGeneration < generation ||
+        (nBrains > 1 && !authorityElectionRequired() &&
+         !masterAuthorityGenerationAcknowledgedByTopologyPeers(generation, true))) return false;
+    pendingPlacementPolicyGenerations.erase(it);
+    return true;
+  }
+
+  void awaitPlacementPolicyCommit(const ProdigyDeploymentPlacementPolicy& request, bool replay,
+                                  uint64_t generation, AuthorityCommitCompletion completion)
+  {
+    const uint64_t epoch = masterAuthorityEpoch;
+    if (!replay)
+    {
+      pendingPlacementPolicyGenerations[{request.applicationID, request.versionID}] = generation;
+      masterAuthorityRuntimeState.deploymentPlacementPolicies.push_back(request);
+      commitMasterAuthorityStateChangeAsync({});
+    }
+    awaitAuthorityEffect(epoch, generation, std::move(completion), [this, request] {
+      const auto& policies = masterAuthorityRuntimeState.deploymentPlacementPolicies;
+      return std::any_of(policies.begin(), policies.end(), [&](const auto& policy) {
+        return samePlacementPolicy(policy, request) && placementPolicyReadyForAdmission(policy);
+      });
+    });
+  }
+
   // The authority transition excludes the plan and artifact. Capture the
   // installed plan in the local snapshot and keep the existing all-peer
   // artifact proof as a separate prerequisite for both okay and launch.
@@ -55264,6 +55306,11 @@ public:
           }
           if (placementPolicy != nullptr)
           {
+            if (!placementPolicyReadyForAdmission(*placementPolicy))
+            {
+              rejectInvalidPlan("deployment placement policy is pending commit. Retry after confirmation"_ctv);
+              return;
+            }
             if (prodigyDeploymentPlacementPolicyValid(*placementPolicy) == false ||
                 deployment->plan.isStateful || deployment->plan.moveConstructively == false)
             {
@@ -56011,16 +56058,12 @@ public:
           {
             response.failure.assign("deployment placement supports only a newer stateless constructive successor"_ctv); reply(); break;
           }
-          auto matches = [](const auto& policy, const auto& requested) {
-            return policy.operationID.equals(requested.operationID) && policy.applicationID == requested.applicationID &&
-                   policy.versionID == requested.versionID && policy.eligibleMachineUUIDs == requested.eligibleMachineUUIDs;
-          };
           bool replay = false;
           for (const auto& existing : masterAuthorityRuntimeState.deploymentPlacementPolicies)
           {
             if (existing.operationID.equals(request.operationID))
             {
-              replay = matches(existing, request);
+              replay = samePlacementPolicy(existing, request);
               if (!replay) response.failure.assign("deployment placement operationID collision"_ctv);
               break;
             }
@@ -56040,21 +56083,13 @@ public:
             const uint64_t generation = masterAuthorityRuntimeState.generation + (replay ? 0 : 1);
             PendingAuthorityReply<CommitDeploymentPlacementPolicyResponse> pending{
                 mothership, mothership->connectionIncarnation, epoch, generation, std::move(response)};
-            if (!replay)
-            {
-              masterAuthorityRuntimeState.deploymentPlacementPolicies.push_back(request);
-              commitMasterAuthorityStateChangeAsync({});
-            }
-            awaitAuthorityEffect(epoch, generation,
+            awaitPlacementPolicyCommit(request, replay, generation,
                 [this, pending = std::move(pending)](AuthorityCommitOutcome outcome, const String& failure) mutable {
                   auto& result = pending.response;
                   result.success = outcome == AuthorityCommitOutcome::committed;
                   if (result.success) result.durableGeneration = pending.requiredGeneration;
                   else result.failure.assign(failure);
                   sendAuthorityReply(pending, MothershipTopic::commitDeploymentPlacementPolicy, "placement-policy-commit");
-                }, [this, request, matches] {
-                  const auto& policies = masterAuthorityRuntimeState.deploymentPlacementPolicies;
-                  return std::any_of(policies.begin(), policies.end(), [&](const auto& policy) { return matches(policy, request); });
                 });
             break;
           }

@@ -834,6 +834,55 @@ static int runBoundedAuthorityEffects()
       suite.expect(confirmed == 4 && uncertain == 1 && brain.authorityCommitWaiters.empty(),
                    "config_newer_revision_cannot_confirm_replaced_value");
     }
+
+    ProdigyDeploymentPlacementPolicy policy = {};
+    policy.applicationID = 123;
+    policy.versionID = 8;
+    policy.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
+    policy.eligibleMachineUUIDs.push_back(0xA001);
+    auto prior = policy;
+    prior.versionID = 7;
+    prior.operationID.assign("123e4567-e89b-42d3-a456-426614174001"_ctv);
+    brain.masterAuthorityRuntimeState.deploymentPlacementPolicies.push_back(prior);
+    const auto beforePolicy = brain.writes;
+    unsigned accepted = 0, unresolved = 0;
+    auto answer = [&](Brain::AuthorityCommitOutcome outcome, const String&) {
+      outcome == Brain::AuthorityCommitOutcome::committed ? ++accepted : ++unresolved;
+    };
+    const uint64_t revision = brain.masterAuthorityRuntimeState.generation + 1;
+    brain.awaitPlacementPolicyCommit(policy, false, revision, answer);
+    brain.awaitPlacementPolicyCommit(policy, true, revision, answer);
+    suite.expect(!accepted && !unresolved && brain.writes == beforePolicy + 1 &&
+                     !brain.placementPolicyReadyForAdmission(policy) && !brain.placementPolicyReadyForAdmission(policy),
+                 "placement_first_spin_and_retry_blocked_before_write");
+    suite.expect(brain.placementPolicyReadyForAdmission(prior),
+                 "placement_prior_successor_unaffected_by_pending_write");
+    brain.finishWrite();
+    suite.expect(accepted == (voters == 1 ? 2u : 0u) && brain.placementPolicyReadyForAdmission(policy) == (voters == 1),
+                 "placement_admission_and_both_replies_require_quorum");
+    expire();
+    suite.expect(unresolved == (voters == 2 ? 2u : 0u) && brain.placementPolicyReadyForAdmission(policy) == (voters == 1),
+                 "placement_wait_timeout_does_not_release_policy");
+    if (voters == 2)
+    {
+      brain.awaitPlacementPolicyCommit(policy, true, revision, answer);
+      brain.advanceMasterAuthorityEpoch();
+      suite.expect(!accepted && unresolved == 3 && brain.writes == beforePolicy + 1 &&
+                       !brain.placementPolicyReadyForAdmission(policy), "placement_epoch_loss_keeps_pending_policy_closed");
+    }
+    else
+    {
+      auto later = policy;
+      later.versionID = 9;
+      later.operationID.assign("123e4567-e89b-42d3-a456-426614174003"_ctv);
+      brain.awaitPlacementPolicyCommit(later, false, revision + 1, answer);
+      expire();
+      suite.expect(brain.placementPolicyReadyForAdmission(policy) && !brain.placementPolicyReadyForAdmission(later),
+                   "placement_unrelated_write_preserves_committed_policy");
+      brain.finishWrite();
+      suite.expect(brain.placementPolicyReadyForAdmission(later) && accepted == 2 && unresolved == 1 &&
+                       brain.pendingPlacementPolicyGenerations.empty(), "placement_late_commit_allows_retry_without_second_reply");
+    }
   }
   thisNeuron = saved;
   return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
