@@ -45430,6 +45430,187 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
   thisBrain = previousBrain;
 }
 
+// A dead member's replacement may wait on its missing host for that host to
+// return. If the host is retired instead, the replacement must not stay
+// scheduled on a machine that no longer exists.
+static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spareAtRetirement, bool masterChangesWhilePending = false)
+{
+  std::string suffix = spareAtRetirement ? "_with_a_spare" : (masterChangesWhilePending ? "_across_a_master_change" : "_without_a_spare");
+  auto name = [&](const char *base) -> std::string { return std::string(base) + suffix; };
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'095;
+  constexpr uint32_t machineCount = 4; // three members, one spare
+  Rack racks[machineCount] = {};
+  Machine machines[machineCount] = {};
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    racks[index].uuid = uint128_t(0x622b00 + index);
+    machines[index].uuid = uint128_t(0x622b10 + index);
+    machines[index].private4 = 0x0a0002b0 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x14b0 + index;
+    machines[index].rack = &racks[index];
+    machines[index].lifetime = MachineLifetime::reserved;
+    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
+        machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
+    machines[index].memoryMB_available = 8'192;
+    machines[index].storageMB_available = 8'192;
+    seedPlacementInventory(machines[index], 4096, 4096);
+    racks[index].machines.insert(&machines[index]);
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  // Only the lost machine is under Neuron control; the others are synthetic
+  // placement hosts.
+  Machine& lostMachine = machines[0];
+  Machine& spareMachine = machines[3];
+  lostMachine.neuron.machine = &lostMachine;
+  lostMachine.sshRestartAttempts = 2; // its SSH remediation has already failed
+  brain.neurons.insert(&lostMachine.neuron);
+  // The spare cannot take work when the host is lost.
+  spareMachine.state = MachineState::unknown;
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+
+  Vector<ContainerView *> originals = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *member = new ContainerView();
+    originals.push_back(member);
+    member->uuid = uint128_t(0x622b20 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::scheduled;
+    member->isStateful = true;
+    member->shardGroup = 0;
+    member->fragment = 80 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index].fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, 0, deployment.plan.config);
+    member->initialEmptyStoreAuthorized = prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, DataStrategy::seeding);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(0, member);
+    deployment.racksByShardGroup[0].insert(&racks[index]);
+    deployment.countPerMachine[&machines[index]] = 1;
+    deployment.countPerRack[&racks[index]] = 1;
+    deployment.nTargetBase += 1;
+    deployment.nDeployedBase += 1;
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    prodigyDebitMachineScalarResources(&machines[index], deployment.plan.config, 1);
+    deployment.declareContainerServices(member, true, DataStrategy::seeding, true, {});
+    // The member on the lost host has not served yet, so its loss is not
+    // held through the outage: it is replaced.
+    if (index == 0) continue;
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  }
+  const uint128_t lostUUID = originals[0]->uuid;
+  auto findReplacement = [&]() -> ContainerView * {
+    for (ContainerView *candidate : deployment.containers)
+    {
+      if (candidate == nullptr || candidate->uuid == lostUUID) continue;
+      bool original = false;
+      for (ContainerView *member : originals) original = original || candidate == member;
+      if (!original) return candidate;
+    }
+    return nullptr;
+  };
+
+  brain.handleMachineStateChange(&lostMachine, MachineState::missing);
+  if (lostMachine.softWatchdog != nullptr) brain.dispatchTimeout(lostMachine.softWatchdog);
+  ContainerView *waiting = findReplacement();
+  suite.expect(waiting != nullptr && waiting->machine == &lostMachine && waiting->state == ContainerState::scheduled,
+               name("retired_host_replacement_first_waits_on_its_missing_host").c_str());
+
+  if (spareAtRetirement) spareMachine.state = MachineState::healthy;
+  if (lostMachine.hardRebootWatchdog != nullptr) brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
+  for (uint32_t receipts = 0; receipts < 12 && brain.machines.contains(&lostMachine); ++receipts)
+  {
+    if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+    else brain.finishRuntimePersistence(true);
+  }
+  ContainerView *replacement = findReplacement();
+  const bool retired = !brain.machines.contains(&lostMachine);
+  if (spareAtRetirement)
+  {
+    suite.expect(retired && replacement != nullptr && replacement->machine == &spareMachine &&
+                     replacement->state == ContainerState::scheduled,
+                 name("retired_host_replacement_is_rescheduled_onto_the_spare").c_str());
+  }
+  else
+  {
+    const bool pending = replacement == nullptr && deployment.pendingReplacementGroups.size() == 1 &&
+        lostMachine.containersByDeploymentID.size() == 0;
+    suite.expect(retired && pending, name("retired_host_replacement_is_pending_and_not_on_the_retired_host").c_str());
+    if (masterChangesWhilePending)
+    {
+      // The pending slot is Ring-local on the old master. A new master
+      // starts without it and recovers from the plan and the members the
+      // Neurons report.
+      deployment.pendingReplacementGroups.clear();
+      deployment.recoveredCountersRebuilt = false;
+      deployment.recoverAfterReboot();
+      suite.expect(findReplacement() == nullptr && deployment.pendingReplacementGroups.size() == 1,
+                   name("retired_host_replacement_is_pending_again_on_the_new_master").c_str());
+    }
+    // A machine joins.
+    brain.handleMachineStateChange(&spareMachine, MachineState::healthy);
+    replacement = findReplacement();
+    suite.expect(replacement != nullptr && replacement->machine == &spareMachine && replacement->state == ContainerState::scheduled,
+                 name("retired_host_replacement_is_placed_when_a_machine_joins").c_str());
+  }
+
+  brain.cancelMachineSoftWatchdog(&lostMachine);
+  brain.cancelMachineHardRebootWatchdog(&lostMachine);
+  Vector<ContainerView *> remaining = {};
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  for (ContainerView *container : remaining)
+  {
+    if (container == nullptr) continue;
+    mesh.stopAllSubscriptions(container);
+    mesh.stopAllAdvertisments(container);
+    if (container->machine != nullptr) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    delete container;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  brain.neurons.erase(&lostMachine.neuron);
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    brain.machinesByUUID.erase(machines[index].uuid);
+    brain.machines.erase(&machines[index]);
+    brain.racks.erase(racks[index].uuid);
+  }
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
 static ClusterMachine makeCreatedBrainClusterMachineForTest(uint128_t uuid, const String& cloudID, const String& privateAddress, const String& publicAddress)
 {
   ClusterMachine machine = {};
@@ -52295,6 +52476,12 @@ int main(void)
     testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
     testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
     if (std::getenv("PRODIGY_TEST_RECOVERY_PROGRESS")) testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
+    if (std::getenv("PRODIGY_TEST_RETIRED_HOST"))
+    {
+      testRetiredHostReplacementIsRescheduled(suite, true);
+      testRetiredHostReplacementIsRescheduled(suite, false);
+      testRetiredHostReplacementIsRescheduled(suite, false, true);
+    }
     dprintf(STDOUT_FILENO, "shard_growth_restore passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
   }
@@ -53753,6 +53940,9 @@ int main(void)
   testShardGrowthCullIsFinalAcrossTakeover(suite);
   testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
   testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
+  testRetiredHostReplacementIsRescheduled(suite, true);
+  testRetiredHostReplacementIsRescheduled(suite, false);
+  testRetiredHostReplacementIsRescheduled(suite, false, true);
   testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
   testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
