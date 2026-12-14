@@ -46583,7 +46583,8 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
 // A dead member's replacement may wait on its missing host for that host to
 // return. If the host is retired instead, the replacement must not stay
 // scheduled on a machine that no longer exists.
-static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spareAtRetirement, bool masterChangesWhilePending = false)
+static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spareAtRetirement, bool masterChangesWhilePending = false,
+                                                    bool emptyAtTakeover = false)
 {
   std::string suffix = spareAtRetirement ? "_with_a_spare" : (masterChangesWhilePending ? "_across_a_master_change" : "_without_a_spare");
   auto name = [&](const char *base) -> std::string { return std::string(base) + suffix; };
@@ -46641,9 +46642,32 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
   brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
 
+  // A promoted master sees the plan before any of the group's members.
+  // Even with capacity available, only a returning member can seed it.
+  if (emptyAtTakeover)
+  {
+    deployment.state = DeploymentState::none;
+    deployment.nTargetBase = 3;
+    brain.servedDeploymentHistoryKnown = false;
+    for (Machine& machine : machines) machine.state = MachineState::unknown;
+    deployment.recoverAfterReboot();
+    suite.expect(deployment.pendingReplacementGroups.size() == 3 && deployment.containers.empty(),
+                 "empty_group_takeover_preserves_all_slots_before_machine_registration");
+    for (uint32_t index = 0; index < 3; ++index) machines[index].state = MachineState::healthy;
+    brain.handleMachineStateChange(&spareMachine, MachineState::healthy);
+    suite.expect(deployment.pendingReplacementGroups.size() == 3 && deployment.containers.empty(),
+                 "empty_group_machine_arrival_without_a_seed_never_creates_empty_stores");
+    brain.servedDeploymentHistoryKnown = true;
+    brain.servedDeploymentIDs.insert(deployment.plan.config.deploymentID());
+    deployment.recoverAfterReboot();
+    suite.expect(deployment.pendingReplacementGroups.size() == 3 && deployment.containers.empty(),
+                 "empty_group_takeover_with_ready_capacity_holds_instead_of_genesis");
+  }
+
   Vector<ContainerView *> originals = {};
   for (uint32_t index = 0; index < 3; ++index)
   {
+    if (emptyAtTakeover && index != 1) continue;
     ContainerView *member = new ContainerView();
     originals.push_back(member);
     member->uuid = uint128_t(0x622b20 + index);
@@ -46663,7 +46687,7 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
     deployment.racksByShardGroup[0].insert(&racks[index]);
     deployment.countPerMachine[&machines[index]] = 1;
     deployment.countPerRack[&racks[index]] = 1;
-    deployment.nTargetBase += 1;
+    if (!emptyAtTakeover) deployment.nTargetBase += 1;
     deployment.nDeployedBase += 1;
     brain.containers.insert_or_assign(member->uuid, member);
     machines[index].upsertContainerIndexEntry(member->deploymentID, member);
@@ -46673,62 +46697,81 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
     // held through the outage: it is replaced.
     if (index == 0) continue;
     deployment.containerIsHealthy(member);
+    if (emptyAtTakeover)
+      suite.expect(deployment.containers.size() == 1, "empty_group_healthy_source_also_needs_runtime_readiness");
     deployment.containerIsRuntimeReady(member);
   }
-  const uint128_t lostUUID = originals[0]->uuid;
-  auto findReplacement = [&]() -> ContainerView * {
-    for (ContainerView *candidate : deployment.containers)
-    {
-      if (candidate == nullptr || candidate->uuid == lostUUID) continue;
-      bool original = false;
-      for (ContainerView *member : originals) original = original || candidate == member;
-      if (!original) return candidate;
-    }
-    return nullptr;
-  };
-
-  brain.handleMachineStateChange(&lostMachine, MachineState::missing);
-  if (lostMachine.softWatchdog != nullptr) brain.dispatchTimeout(lostMachine.softWatchdog);
-  ContainerView *waiting = findReplacement();
-  suite.expect(waiting != nullptr && waiting->machine == &lostMachine && waiting->state == ContainerState::scheduled,
-               name("retired_host_replacement_first_waits_on_its_missing_host").c_str());
-
-  if (spareAtRetirement) spareMachine.state = MachineState::healthy;
-  if (lostMachine.hardRebootWatchdog != nullptr) brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
-  for (uint32_t receipts = 0; receipts < 12 && brain.machines.contains(&lostMachine); ++receipts)
+  if (emptyAtTakeover)
   {
-    if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
-    else brain.finishRuntimePersistence(true);
-  }
-  ContainerView *replacement = findReplacement();
-  const bool retired = !brain.machines.contains(&lostMachine);
-  if (spareAtRetirement)
-  {
-    suite.expect(retired && replacement != nullptr && replacement->machine == &spareMachine &&
-                     replacement->state == ContainerState::scheduled,
-                 name("retired_host_replacement_is_rescheduled_onto_the_spare").c_str());
+    auto recovered = [&] {
+      if (deployment.state != DeploymentState::deploying || !deployment.pendingReplacementGroups.empty() ||
+          deployment.containers.size() != 3 || !deployment.containers.contains(originals.front())) return false;
+      for (ContainerView *member : deployment.containers)
+        if (member != originals.front() && (member->state != ContainerState::scheduled ||
+            member->initialEmptyStoreAuthorized || member->machine == &machines[1])) return false;
+      return true;
+    };
+    suite.expect(recovered(), "empty_group_returning_source_seeds_exactly_the_two_missing_members");
+    brain.placePendingReplacements();
+    suite.expect(recovered(), "empty_group_repeated_capacity_does_not_duplicate_replacements");
   }
   else
   {
-    const bool pending = replacement == nullptr && deployment.pendingReplacementGroups.size() == 1 &&
-        lostMachine.containersByDeploymentID.size() == 0;
-    suite.expect(retired && pending, name("retired_host_replacement_is_pending_and_not_on_the_retired_host").c_str());
-    if (masterChangesWhilePending)
+    const uint128_t lostUUID = originals[0]->uuid;
+    auto findReplacement = [&]() -> ContainerView * {
+      for (ContainerView *candidate : deployment.containers)
+      {
+        if (candidate == nullptr || candidate->uuid == lostUUID) continue;
+        bool original = false;
+        for (ContainerView *member : originals) original = original || candidate == member;
+        if (!original) return candidate;
+      }
+      return nullptr;
+    };
+
+    brain.handleMachineStateChange(&lostMachine, MachineState::missing);
+    if (lostMachine.softWatchdog != nullptr) brain.dispatchTimeout(lostMachine.softWatchdog);
+    ContainerView *waiting = findReplacement();
+    suite.expect(waiting != nullptr && waiting->machine == &lostMachine && waiting->state == ContainerState::scheduled,
+                 name("retired_host_replacement_first_waits_on_its_missing_host").c_str());
+
+    if (spareAtRetirement) spareMachine.state = MachineState::healthy;
+    if (lostMachine.hardRebootWatchdog != nullptr) brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
+    for (uint32_t receipts = 0; receipts < 12 && brain.machines.contains(&lostMachine); ++receipts)
     {
-      // The pending slot is Ring-local on the old master. A new master
-      // starts without it and recovers from the plan and the members the
-      // Neurons report.
-      deployment.pendingReplacementGroups.clear();
-      deployment.recoveredCountersRebuilt = false;
-      deployment.recoverAfterReboot();
-      suite.expect(findReplacement() == nullptr && deployment.pendingReplacementGroups.size() == 1,
-                   name("retired_host_replacement_is_pending_again_on_the_new_master").c_str());
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
     }
-    // A machine joins.
-    brain.handleMachineStateChange(&spareMachine, MachineState::healthy);
-    replacement = findReplacement();
-    suite.expect(replacement != nullptr && replacement->machine == &spareMachine && replacement->state == ContainerState::scheduled,
-                 name("retired_host_replacement_is_placed_when_a_machine_joins").c_str());
+    ContainerView *replacement = findReplacement();
+    const bool retired = !brain.machines.contains(&lostMachine);
+    if (spareAtRetirement)
+    {
+      suite.expect(retired && replacement != nullptr && replacement->machine == &spareMachine &&
+                       replacement->state == ContainerState::scheduled,
+                   name("retired_host_replacement_is_rescheduled_onto_the_spare").c_str());
+    }
+    else
+    {
+      const bool pending = replacement == nullptr && deployment.pendingReplacementGroups.size() == 1 &&
+          lostMachine.containersByDeploymentID.size() == 0;
+      suite.expect(retired && pending, name("retired_host_replacement_is_pending_and_not_on_the_retired_host").c_str());
+      if (masterChangesWhilePending)
+      {
+        // The pending slot is Ring-local on the old master. A new master
+        // starts without it and recovers from the plan and the members the
+        // Neurons report.
+        deployment.pendingReplacementGroups.clear();
+        deployment.recoveredCountersRebuilt = false;
+        deployment.recoverAfterReboot();
+        suite.expect(findReplacement() == nullptr && deployment.pendingReplacementGroups.size() == 1,
+                     name("retired_host_replacement_is_pending_again_on_the_new_master").c_str());
+      }
+      // A machine joins.
+      brain.handleMachineStateChange(&spareMachine, MachineState::healthy);
+      replacement = findReplacement();
+      suite.expect(replacement != nullptr && replacement->machine == &spareMachine && replacement->state == ContainerState::scheduled,
+                   name("retired_host_replacement_is_placed_when_a_machine_joins").c_str());
+    }
   }
 
   brain.cancelMachineSoftWatchdog(&lostMachine);
@@ -53819,6 +53862,7 @@ int main(void)
       testRetiredHostReplacementIsRescheduled(suite, true);
       testRetiredHostReplacementIsRescheduled(suite, false);
       testRetiredHostReplacementIsRescheduled(suite, false, true);
+      testRetiredHostReplacementIsRescheduled(suite, false, true, true);
     }
     dprintf(STDOUT_FILENO, "shard_growth_restore passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
@@ -55301,6 +55345,7 @@ int main(void)
   testRetiredHostReplacementIsRescheduled(suite, true);
   testRetiredHostReplacementIsRescheduled(suite, false);
   testRetiredHostReplacementIsRescheduled(suite, false, true);
+  testRetiredHostReplacementIsRescheduled(suite, false, true, true);
   testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
   testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);

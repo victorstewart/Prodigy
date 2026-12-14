@@ -4036,36 +4036,66 @@ private:
 
 public:
 
-  // Shard-group slots of dead members that no machine could take. Each is
-  // placed, seeding from its group, when a machine becomes ready.
+  // Missing slots wait for both placement capacity and a seed source.
+  // A never-served first rollout goes back through its ordinary planner.
   Vector<uint32_t> pendingReplacementGroups;
 
   // Set while recovery plans the members a group lacks; see
   // recordUnplacedReplacements.
   bool recordUnplacedReplacementSlots = false;
 
-  // A group short of its replica target that keeps a live member lost that
-  // member's replacement: its unplaced slots wait as pending replacements.
+  // Keep the deficit even when the entire group is missing. A returning
+  // member may be the only safe source for the other slots.
   void recordUnplacedReplacements(const Vector<uint32_t>& unplaced, const Vector<uint32_t>& placedFromClaims)
   {
     Vector<uint32_t> remaining = unplaced;
     for (uint32_t shardGroup : placedFromClaims)
       if (auto it = std::find(remaining.begin(), remaining.end(), shardGroup); it != remaining.end()) remaining.erase(it);
-    pendingReplacementGroups.clear();
-    for (uint32_t shardGroup : remaining)
-      if (containersByShardGroup[shardGroup].size() > 0) pendingReplacementGroups.push_back(shardGroup);
+    pendingReplacementGroups = std::move(remaining);
     if (!pendingReplacementGroups.empty())
-      basics_log("recovered pending replacements deploymentID=%llu slots=%u: no ready machine can take them\n",
+      basics_log("recovered pending replacements deploymentID=%llu slots=%u: waiting for capacity or a seed source\n",
                  (unsigned long long)plan.config.deploymentID(), unsigned(pendingReplacementGroups.size()));
+  }
+
+  bool recoveryNeedsSeed() const
+  {
+    return state == DeploymentState::running || nShardGroups > 1 ||
+        thisBrain->deploymentMayHaveServed(plan.config.deploymentID()) ||
+        thisBrain->statefulServingDecisionExists(plan.config.deploymentID());
   }
 
   void placePendingReplacements(void)
   {
-    if (pendingReplacementGroups.empty() || !plan.isStateful || thisBrain == nullptr ||
+    if (pendingReplacementGroups.empty() || !plan.isStateful || !nShardGroups || thisBrain == nullptr ||
+        state == DeploymentState::failed || state == DeploymentState::decommissioning ||
+        !thisBrain->canControlNeurons() || thisBrain->deploymentLifecycleRecoveryPending() ||
         thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) co_return;
-    Vector<uint32_t> groups = std::move(pendingReplacementGroups);
-    pendingReplacementGroups.clear();
-    basics_log("placePendingReplacements deploymentID=%llu slots=%u: a machine became ready\n",
+    // The recovery planner owns promotion from none to deploying. It also
+    // distinguishes a first rollout from a deployment that may have served.
+    if (!previous && (state == DeploymentState::none || (containers.empty() && !recoveryNeedsSeed())))
+    {
+      recoverAfterReboot();
+      co_return;
+    }
+    // Late inventory can fill some or all pending slots before capacity
+    // arrives. Never recreate a returned member or seed from a different group.
+    Vector<uint32_t> groups;
+    Vector<uint32_t> remaining(nShardGroups, 0);
+    for (uint32_t group = 0; group < nShardGroups; ++group)
+    {
+      const uint32_t desired = desiredReplicaCountForShardGroup(group);
+      const auto present = containersByShardGroup.countEntriesFor(group);
+      if (desired > present) remaining[group] = desired - present;
+    }
+    std::erase_if(pendingReplacementGroups, [&](uint32_t group) {
+      if (group >= nShardGroups || remaining[group] == 0) return true;
+      --remaining[group];
+      if (!statefulSeedSourceAvailable(group) && (!previous || !previous->statefulSeedSourceAvailable(group))) return false;
+      groups.push_back(group);
+      return true;
+    });
+    if (groups.empty()) co_return;
+    basics_log("placePendingReplacements deploymentID=%llu slots=%u: ready to seed\n",
                (unsigned long long)plan.config.deploymentID(), unsigned(groups.size()));
     CoroutineStack *coro = new CoroutineStack();
     Vector<ContainerView *> none = {};
@@ -5173,16 +5203,20 @@ public:
     return statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? DataStrategy::seeding : DataStrategy::sharding;
   }
 
+  bool statefulSeedSourceAvailable(uint32_t shardGroup) const
+  {
+    return std::any_of(containers.begin(), containers.end(), [&](const ContainerView *container) {
+      return container && !container->processLost && !container->recoveryHeld &&
+          container->deploymentID == plan.config.deploymentID() && container->isStateful &&
+          container->shardGroup == shardGroup && container->lifetime == ApplicationLifetime::base &&
+          container->state == ContainerState::healthy && container->runtimeReady;
+    });
+  }
+
   bool canonicalGraphSeedSourceAvailable(uint32_t shardGroup) const
   {
     return plan.stateful.writerMode == StatefulWriterMode::allMasters &&
-        prodigyGraphDeploymentPlanCanonical(plan, false) &&
-        std::any_of(containers.begin(), containers.end(), [&](ContainerView *container) {
-          return container != nullptr && container->deploymentID == plan.config.deploymentID() &&
-              container->isStateful && container->shardGroup == shardGroup &&
-              container->lifetime == ApplicationLifetime::base &&
-              container->state == ContainerState::healthy && container->runtimeReady;
-        });
+        prodigyGraphDeploymentPlanCanonical(plan, false) && statefulSeedSourceAvailable(shardGroup);
   }
 
   DataStrategy architectedStatefulConstructionDataStrategy(uint32_t shardGroup) const
@@ -5197,13 +5231,6 @@ public:
       return DataStrategy::seeding;
     }
 
-    const auto canSeed = [&](ContainerView *container) {
-      return container != nullptr && containers.contains(container) &&
-          container->deploymentID == plan.config.deploymentID() &&
-          container->isStateful && container->shardGroup == shardGroup &&
-          container->lifetime == ApplicationLifetime::base &&
-          container->state == ContainerState::healthy && container->runtimeReady;
-    };
     // All-masters graphs have no single holder. A missing slot in an
     // established graph must subscribe to its surviving same-deployment
     // seeders before receiving the ordinary client role at health.
@@ -5214,12 +5241,9 @@ public:
       return DataStrategy::seeding;
     }
 
-    // A recovered group reconstructs a missing member from a live member of
-    // its own deployment: the durable single holder when there is one,
-    // otherwise any healthy member (every member declares the client role,
-    // and a holder may not be chosen yet while recovery schedules).
-    if (canSeed(singleHolderForShardGroup(shardGroup)) ||
-        std::any_of(containers.begin(), containers.end(), [&](ContainerView *container) { return canSeed(container); }))
+    // Every live base member can seed, even before a durable single
+    // holder is chosen. A stale holder alone cannot authorize a seed.
+    if (statefulSeedSourceAvailable(shardGroup))
     {
       return DataStrategy::seeding;
     }
@@ -10108,6 +10132,9 @@ public:
       }
     }
 
+    // A late inventory can fill the entire deficit before the next placement.
+    if (plan.isStateful && nDeployed() >= nTarget()) pendingReplacementGroups.clear();
+
     // Recover underprovisioned deployments after master takeover when machine
     // registrations arrive after initial evaluateAfterNewMaster() planning.
     if (nDeployed() < nTarget())
@@ -10123,12 +10150,9 @@ public:
                    int(thisBrain->hasHealthyMachines()));
       PRODIGY_DEBUG_FLUSH();
 #endif
-      // On master handoff, followers may still be reconnecting neuron control sockets.
-      // Do not request additional machines until at least one machine is healthy.
-      if (thisBrain->hasHealthyMachines() == false)
-      {
-        return;
-      }
+      // A recovered stateful head must record its deficit before the first
+      // Neuron reconnects. Its architect call below never requests machines.
+      if (!thisBrain->hasHealthyMachines() && (!plan.isStateful || previous)) return;
 
       const bool recoveredPendingStatelessPlan = (state == DeploymentState::none
                                                 && plan.isStateful == false
@@ -12990,7 +13014,18 @@ public:
     {
       recoverAfterReboot();
     }
+    retryReplacementsWithSource(container);
     completeDeploymentAwaitingHealth();
+  }
+
+  // Health and runtime readiness can arrive in either order. A capacity
+  // notification may already have happened while this group was empty.
+  void retryReplacementsWithSource(ContainerView *member)
+  {
+    if (!pendingReplacementGroups.empty() && containers.contains(member) &&
+        member->state == ContainerState::healthy && member->runtimeReady &&
+        std::find(pendingReplacementGroups.begin(), pendingReplacementGroups.end(), member->shardGroup) != pendingReplacementGroups.end())
+      placePendingReplacements();
   }
 
   // A scheduler that finished with a counted member not yet healthy left
@@ -13042,6 +13077,7 @@ public:
     {
       handleContainerWaiters(container);
     }
+    retryReplacementsWithSource(container);
   }
 
   bool hasUnsentStatefulServingLaunch(uint128_t uuid, uint128_t machineUUID) const
@@ -16795,6 +16831,7 @@ public:
     }
 
     Vector<uint32_t> shardsForCreation; // only stateful
+    Vector<uint32_t> awaitingSeed;
 
     bytell_hash_map<Machine *, MachineResourcesDelta> initialMachineResources; // used when measuring to revert
     bytell_hash_map<Machine *, MachineResourcesDelta> deltasByMachine; // we can't add back deletion resources until after the container is destroyed
@@ -16850,7 +16887,12 @@ public:
           uint32_t desired = desiredReplicaCountForShardGroup(n);
           if (existing < desired)
           {
-            shardsForCreation.insert(shardsForCreation.end(), desired - existing, n); // tail will be shard groups 0, so we can harvest from tail
+            // Capacity alone cannot reconstruct data after a takeover. Do
+            // not let a missing serving group fall through to genesis.
+            if (recordUnplacedReplacementSlots && !previous && recoveryNeedsSeed() && !statefulSeedSourceAvailable(n))
+              awaitingSeed.insert(awaitingSeed.end(), desired - existing, n);
+            else
+              shardsForCreation.insert(shardsForCreation.end(), desired - existing, n);
           }
         }
       }
@@ -17161,7 +17203,11 @@ public:
         if (onlyMeasure == false)
         {
           noteShardGroupSeparationHold(shardsForCreation, placedFromClaims, refusedBySeparation);
-          if (recordUnplacedReplacementSlots) recordUnplacedReplacements(shardsForCreation, placedFromClaims);
+          if (recordUnplacedReplacementSlots)
+          {
+            shardsForCreation.insert(shardsForCreation.end(), awaitingSeed.begin(), awaitingSeed.end());
+            recordUnplacedReplacements(shardsForCreation, placedFromClaims);
+          }
         }
       }
       else
