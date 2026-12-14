@@ -58,6 +58,45 @@ class SdkTopicTableContract(unittest.TestCase):
         self.assertGreater(len(self.cpp), 20)
         self.assertGreater(len(self.rust), 15)
 
+    def test_readiness_topics_match_interface_table(self):
+        interfaces = (ROOT / "prodigy/sdk/INTERFACES.md").read_text().splitlines()
+        for value, name in ((6, "healthy"), (14, "runtimeReady")):
+            self.assertEqual(self.cpp[value], name)
+            self.assertTrue(any(line.startswith(f"- `{value}`: `{name}`") for line in interfaces),
+                            f"INTERFACES.md missing topic {value} ({name})")
+
+    def test_readiness_frame_builders(self):
+        # The fixture corpus covers healthy, but has no runtimeReady fixture.
+        # Check the outbound builders, not the inbound no-op branches.
+        builders = {
+            "c/prodigy_neuron_hub.c": (
+                "prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, NULL, 0, frame)",
+                "prodigy_encode_resize_adoption_declaration(declaration, &payload)",
+                "prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_HEALTHY, payload.data, payload.size, frame)"),
+            "cpp/neuron_hub.h": (
+                "buildMessageFrame(output, ContainerTopic::runtimeReady, nullptr, 0)",
+                "buildResizeAdoptionDeclarationPayload(payload, declaration)",
+                "buildMessageFrame(output, ContainerTopic::healthy, payload)"),
+            "rust/neuron_hub.rs": (
+                "build_message_frame(ContainerTopic::RuntimeReady, &[])",
+                "build_message_frame(ContainerTopic::Healthy, &declaration.encode_payload()?)"),
+            "go/neuron_hub.go": (
+                "BuildMessageFrame(ContainerTopicRuntimeReady, nil)",
+                "payload, err := EncodeResizeAdoptionDeclaration(declaration)",
+                "BuildMessageFrame(ContainerTopicHealthy, payload)"),
+            "python/neuron_hub.py": (
+                "build_message_frame(ContainerTopic.RUNTIME_READY)",
+                "build_message_frame(ContainerTopic.HEALTHY, encode_resize_adoption_declaration(declaration))"),
+            "typescript/neuron_hub.ts": (
+                "buildMessageFrame(ContainerTopic.RuntimeReady)",
+                "buildMessageFrame(ContainerTopic.Healthy, encodeResizeAdoptionDeclaration(declaration))"),
+        }
+        for path, calls in builders.items():
+            with self.subTest(path=path):
+                source = "".join((ROOT / "prodigy/sdk" / path).read_text().split())
+                for call in calls:
+                    self.assertTrue("".join(call.split()) in source, f"{path} missing {call}")
+
     def test_stateful_store_wire_slots(self):
         # Cross-language agreement alone would miss a coordinated renumbering.
         self.assertEqual(self.cpp[26], "statefulStoreSourceBaseline")

@@ -420,15 +420,19 @@ Fixtures: `payload.single_holder.holder.bin` and `frame.single_holder.holder.bin
 
 Payload: empty
 
+#### `runtimeReady`
+
+Send topic 14 with an empty payload (0 bytes) when the container can handle live pairings, before waiting for a dependency.
+
 #### `healthy`
 
-Payload: `ResizeAdoptionDeclaration`, never empty:
+Send topic 6 when the application can serve requests. Its four-byte `ResizeAdoptionDeclaration` contains these fields in order.
 
 1. `version: u8` (currently `1`)
 2. `acknowledges_resize: bool`
-3. `adoption_timeout_seconds: u16`: `1` through `600` when `acknowledges_resize` is true (default `30`); written as `30` and ignored otherwise
+3. `adoption_timeout_seconds: u16` (little-endian), 1 through 600 when `acknowledges_resize` is true (default 30). Otherwise the SDK writes 30 and the Neuron ignores it.
 
-Packed payload length: 4 bytes. Every ready frame carries it, on every Neuron connection. Right after the ready frame the SDK re-sends its latest `resourceDelta` answer for the pending `delta_id`, if it has one.
+Every `healthy` frame carries the declaration, including on reconnect. Immediately after `healthy`, the SDK re-sends its latest `resourceDelta` answer for the pending `delta_id`, if it has one.
 
 #### `resourceDelta` (answers)
 
@@ -479,7 +483,8 @@ These checks should be enforced even in high-performance implementations.
   `1`-`5`, and end exactly after `task_attempt_number`
 - `singleHolder` payload length must be exactly 16 bytes, with `version == 2`, a `role` of `1`-`5`, `is_holder` of `0` or `1`, `reserved == 0`, and a nonzero `generation`
 - `resourceDelta` payloads must have `version == 2`, a phase of at most `3`, a non-zero `delta_id`, a `cpu_mode` of `0` or `1`, a `reason_code` of at most `2`, at most 256 reason bytes, no reason code or reason outside rejected and deferred, `low_cpu == high_cpu == 0` when shared and `low_cpu <= high_cpu` when dedicated, and no trailing bytes
-- `healthy` payloads must be exactly 4 bytes with `version == 1`, `acknowledges_resize` of `0` or `1`, and a timeout of `1` through `600` when it is `1`
+- Outbound `runtimeReady` payloads must be empty
+- Outbound `healthy` payloads must be exactly 4 bytes with `version == 1`, `acknowledges_resize` of `0` or `1`, and a timeout of `1` through `600` when it is `1`
 - topic `11` is rejected
 - `statefulMemberRetired` notices must be exactly 77 bytes with `version == 2`, `sequence` neither `0`
   nor `2^64 - 1`, non-zero `container_uuid`, `replacement_container_uuid != container_uuid`, and a zero

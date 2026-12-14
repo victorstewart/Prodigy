@@ -62,6 +62,7 @@ No callback is required for:
 
 - `ping`
 - `pong`
+- `runtimeReady`
 - `healthy`
 - `statistics`
 - `datacenterUniqueTag`
@@ -76,8 +77,8 @@ The shared frame handler should behave like this:
   - return one empty outbound `ping` frame
 - `pong`
   - no-op
-- `healthy`
-  - no-op
+- `runtimeReady` and `healthy`
+  - Neither triggers a callback or reply. The C handler rejects nonempty inbound payloads on either topic with `PRODIGY_RESULT_PROTOCOL`. The other five SDK handlers ignore both topics.
 - `statistics`
   - no-op
 - `resourceDelta`
@@ -112,10 +113,12 @@ Ack behavior is policy-driven:
 
 Every SDK should provide helpers for:
 
+- `signalRuntimeReady`
+  - Send an empty `runtimeReady` frame when the process can handle live pairings. Subscribers must signal before waiting for their first pairing.
 - `declareResizeAdoption(timeoutSeconds)`
-  - registers the resize handler; the ready frame then declares `acknowledgesResize = 1` with that timeout
+  - Register the resize handler before the first `healthy` frame to declare `acknowledgesResize = 1` with that timeout.
 - `signalReady`
-  - sends `healthy` with the resize adoption declaration, then the latest answer to the pending resize
+  - When the application can serve requests, send `healthy` with the four-byte resize adoption declaration. Follow it with the latest answer to the pending resize, if any.
 - `publishStatistic`
   - sends one metric pair inside `statistics`
 - `publishStatistics`

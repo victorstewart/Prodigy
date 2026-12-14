@@ -291,6 +291,7 @@ Topic values:
 - `10`: `statistics`
 - `11`: retired (it carried the old resource delta ack); never reused, and SDK parsing rejects it
 - `12`: `credentialsRefresh`
+- `14`: `runtimeReady`
 - `37`: `statefulMemberRetired` (topics `30` through `36` are Prodigy-internal and SDK parsing rejects them)
 - `38`: `singleHolder` (Neuron -> container only)
 
@@ -320,10 +321,12 @@ Inbound semantics for the shared frame handler:
 - `subscriptionPairing`
   - payload: the packed [pairing body](#pairings); the peer is the advertiser
   - handler behavior: decode strictly and notify the subscription-pairing callback; a malformed body rejects the frame with no callback
+- `runtimeReady`
+  - The container sends an empty payload to the Neuron when it can process live pairings, before waiting for its first dependency.
+  - All six SDK handlers ignore an empty inbound frame without replying.
 - `healthy`
-  - payload: `ResizeAdoptionDeclaration` (never empty)
-  - meaning: outbound from container to neuron; the SDK re-sends its latest answer to the pending resize right after it
-  - handler behavior: no-op if observed on the inbound parser path
+  - The container sends a four-byte `ResizeAdoptionDeclaration` to the Neuron when the application can serve requests. The SDK then re-sends its latest answer to the pending resize, if any.
+  - Both readiness topics are outbound. On inbound dispatch C rejects a nonempty payload on either topic with `PRODIGY_RESULT_PROTOCOL`. C++, Rust, Go, Python and TypeScript ignore both topics.
 - `message`
   - payload: opaque bytes
   - handler behavior: deliver exactly as bytes to the application callback
@@ -421,9 +424,9 @@ Field order:
 2. `acknowledges_resize: bool`
 3. `adoption_timeout_seconds: u16`: `1` through `600` when `acknowledges_resize` is true (default `30`); written as `30` and ignored otherwise
 
-Declaring is how a container registers its resize handler: C `prodigy_neuron_hub_declare_resize_adoption`, C++ `NeuronHub::declareResizeAdoption`, Rust `NeuronHub::declare_resize_adoption`, Go `NeuronHub.DeclareResizeAdoption`, Python `NeuronHub.declare_resize_adoption`, TypeScript `NeuronHub.declareResizeAdoption`. Declare before the first ready frame. Without a declaration the Neuron completes each resize on its own cgroup and storage step. With one, the Neuron waits for the answer: it applies a downscale only after `adopted`, reverts a rejected upscale, and does not time out while the latest answer is `deferred`.
+Declaring is how a container registers its resize handler: C `prodigy_neuron_hub_declare_resize_adoption`, C++ `NeuronHub::declareResizeAdoption`, Rust `NeuronHub::declare_resize_adoption`, Go `NeuronHub.DeclareResizeAdoption`, Python `NeuronHub.declare_resize_adoption`, TypeScript `NeuronHub.declareResizeAdoption`. Declare before the first `healthy` frame. Without a declaration the Neuron completes each resize on its own cgroup and storage step. With one, the Neuron waits for the answer: it applies a downscale only after `adopted`, reverts a rejected upscale, and does not time out while the latest answer is `deferred`.
 
-The answers are `adoptResourceDelta(delta_id, logical_cores, cpu_millis, memory_mb, storage_mb)`, `rejectResourceDelta(delta_id, reason, reason_code)` and `deferResourceDelta(delta_id, reason, reason_code)` (each language's own spelling). They refuse a `delta_id` that is not the pending one. The SDK keeps the latest answer for the pending `delta_id` and re-sends it after every ready frame and whenever the Neuron repeats the request, so answers are idempotent and an adoption finished while disconnected is still heard.
+The answers are `adoptResourceDelta(delta_id, logical_cores, cpu_millis, memory_mb, storage_mb)`, `rejectResourceDelta(delta_id, reason, reason_code)` and `deferResourceDelta(delta_id, reason, reason_code)` (each language's own spelling). They refuse a `delta_id` that is not the pending one. The SDK keeps the latest answer for the pending `delta_id` and re-sends it after every `healthy` frame and whenever the Neuron repeats the request, so answers are idempotent and an adoption finished while disconnected is still heard.
 
 ### Pairings
 
@@ -565,7 +568,8 @@ This is the intended order for a clean-room SDK implementation.
 6. Implement the outer control-frame decoder as an incremental parser over arbitrary byte chunks.
 7. Implement a transport-neutral frame handler with the topic semantics above, keeping single-holder state per `(role, shard_group)`.
 8. Expose outbound helpers for:
-   - `healthy` with the resize adoption declaration, followed by the latest resize answer
+   - `runtimeReady` with an empty payload for pairing readiness
+   - `healthy` with the resize adoption declaration, followed by the latest pending resize answer, if any
    - `statistics`
    - `resourceDelta` answers: adopted, rejected and deferred
    - empty `credentialsRefresh` ack
@@ -580,7 +584,7 @@ This is the intended order for a clean-room SDK implementation.
    - startup-seeded pairings
    - live pairing updates
    - explicit or configured ack behavior, and the undeclared resize path
-   - ready signaling
+   - `runtimeReady` before waiting for a pairing and `healthy` once the application can serve
 12. Only after the control contract is correct should you add the optional Aegis helper layer.
 
 ## Aegis Paired-Service Interface
@@ -668,7 +672,7 @@ Those examples demonstrate the current intended model:
 - startup pairings are seeded into local state before live updates
 - pairings drive IPv6 mesh connect or listen decisions
 - `credentialsRefresh` is explicitly acked; the examples declare no resize adoption, so the Neuron completes each resize itself
-- `healthy` is sent only after the container is ready
+- `healthy` is sent only when the application can serve requests
 
 Legacy compatibility note:
 
@@ -688,7 +692,8 @@ An SDK implementation is conformant when it can:
 - maintain cached `datacenter_unique_tag` state from bootstrap and live updates
 - decode pairing bodies and startup pairing tails strictly into one record with `peer_application_name`, `role` and both shard groups
 - decode `singleHolder` strictly, keep the latest state per `(role, shard_group)`, and expose the event and getter described under Single-Holder Advertisements
-- publish `healthy`, `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, typed `CredentialApplyAck` frames, and legacy typed resumption ACK frames when needed
+- signal pairing readiness with an empty `runtimeReady` frame and serving readiness with a four-byte `healthy` declaration
+- publish `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, typed `CredentialApplyAck` frames, and legacy typed resumption ACK frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly
 - reject removed compatibility payloads in the in-tree contract
 - if it implements Aegis support, match the pairing-hash, TFO, frame, and encrypt/decrypt rules above
