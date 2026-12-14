@@ -778,6 +778,7 @@ protected:
   WormholeFlowGC *wormholeFlowGC = nullptr;
   TimeoutPacket failedContainerArtifactGCTick;
   bool failedContainerArtifactGCTickQueued = false;
+  bool failedContainerArtifactGCInFlight = false;
   MachineHardwareProfile hardwareProfile;
   String serializedHardwareProfile;
   struct DeferredHardwareInventoryWake : public SocketBase {
@@ -2160,10 +2161,41 @@ protected:
     armFailedContainerArtifactGCTick();
   }
 
+  // The walk and removals grow with the retention tree, so they run on the
+  // artifact worker. One pass at a time: a tick that finds one still running
+  // leaves it to finish, and a pass the worker cannot take now is retried on
+  // the next tick. Without a worker the pass runs here, as before.
   void cleanupExpiredFailedContainerArtifacts(void)
   {
+    if (failedContainerArtifactGCInFlight)
+    {
+      return;
+    }
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    if (artifactIO)
+    {
+      auto failure = std::make_shared<String>();
+      auto cleaned = std::make_shared<bool>(true);
+      failedContainerArtifactGCInFlight = artifactIO->submitFinal(
+          0,
+          [nowMs, failure, cleaned] {
+            *cleaned = ContainerManager::cleanupExpiredFailedContainerArtifacts(nowMs, failure.get());
+          },
+          [this, failure, cleaned] {
+            failedContainerArtifactGCInFlight = false;
+            if (*cleaned == false && failure->size() > 0)
+            {
+              basics_log("neuron failed-container artifact gc failed reason=%s\n", failure->c_str());
+            }
+          },
+          [this](std::exception_ptr) {
+            failedContainerArtifactGCInFlight = false;
+            basics_log("neuron failed-container artifact gc failed reason=worker job failed\n");
+          });
+      return;
+    }
     String failure = {};
-    if (ContainerManager::cleanupExpiredFailedContainerArtifacts(Time::now<TimeResolution::ms>(), &failure) == false && failure.size() > 0)
+    if (ContainerManager::cleanupExpiredFailedContainerArtifacts(nowMs, &failure) == false && failure.size() > 0)
     {
       basics_log("neuron failed-container artifact gc failed reason=%s\n", failure.c_str());
     }

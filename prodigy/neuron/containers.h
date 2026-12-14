@@ -17378,8 +17378,10 @@ public:
       {
         if (!retainStaging)
         {
-          String ignored = {};
-          (void)deleteContainerArtifactTree(stagingPath, &ignored);
+          // The staged tree is a full artifact; delete it on the artifact
+          // worker, still before the refusal is reported.
+          (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
+          if (stillServing() == false) co_return;
         }
         container->inPlaceUpdateInProgress = false;
         receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("in-place artifact journal unavailable"_ctv));

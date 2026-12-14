@@ -19,6 +19,7 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -555,6 +556,7 @@ public:
   }
 
   bool artifactFinished(void) const { return artifactFinishes > 0; }
+  void runFailedContainerArtifactGCForTest(void) { cleanupExpiredFailedContainerArtifacts(); }
 
   bool quiesceArtifactIOForTest()
   {
@@ -949,6 +951,59 @@ static void testContainerMaterializationYieldsRingAndFencesRetirement(TestSuite&
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(ring.timedOut == false, "container_materialization_test_quiesces_artifact_worker_before_ring_shutdown");
+  thisNeuron = savedNeuron;
+}
+
+// The 3-hour failed-container GC walks and removes the whole retention tree.
+// It runs as an artifact-worker job, so the Neuron's Ring returns at once
+// even while the worker is busy, and one pass runs at a time.
+static void testFailedContainerArtifactGCRunsOnWorker(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const bool started = store.root.size() != 0 && neuron.startForArtifactTest(store.root);
+  suite.expect(started, "failed_artifact_gc_test_starts_artifact_worker");
+  if (!started)
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+  const std::filesystem::path retention = std::filesystem::absolute(std::filesystem::path(store.root.c_str()) / "failed-containers");
+  const std::filesystem::path expired = retention / "77" / "15947919734958006185" / "1000";
+  std::filesystem::create_directories(expired);
+  std::ofstream(expired / "crashreport.txt") << "crash=segv\n";
+  const struct timespec old[2] = {{.tv_sec = 1'000, .tv_nsec = 0}, {.tv_sec = 1'000, .tv_nsec = 0}};
+  suite.expect(::utimensat(AT_FDCWD, expired.c_str(), old, 0) == 0, "failed_artifact_gc_test_ages_bundle");
+  prodigySetFailedContainerArtifactRootOverride(String(retention.c_str()));
+
+  std::atomic<bool> entered {false};
+  std::atomic<bool> release {false};
+  ProdigyArtifactIO *io = neuron.containerArtifactIO();
+  suite.expect(io != nullptr && io->submit(
+                   0,
+                   [&] {
+                     entered.store(true);
+                     const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                     while (!release.load() && std::chrono::steady_clock::now() < cap) usleep(1'000);
+                   },
+                   [] {},
+                   [](std::exception_ptr) {}) &&
+                   waitForArtifactWorker(entered),
+               "failed_artifact_gc_test_blocks_worker");
+  neuron.runFailedContainerArtifactGCForTest();
+  suite.expect(std::filesystem::exists(expired), "failed_artifact_gc_does_not_walk_the_tree_on_the_ring");
+  neuron.runFailedContainerArtifactGCForTest();
+  release.store(true);
+  runRingUntil(ring, [&] { return !std::filesystem::exists(retention / "77"); });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(retention / "77"), "failed_artifact_gc_removes_expired_bundle_on_worker");
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(ring.timedOut == false, "failed_artifact_gc_test_quiesces_artifact_worker");
+  prodigySetFailedContainerArtifactRootOverride(String());
   thisNeuron = savedNeuron;
 }
 
@@ -2485,6 +2540,7 @@ int main()
     ContainerManager::heldInPlaceRecoveries.clear();
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
+  testFailedContainerArtifactGCRunsOnWorker(suite);
   String fixture = {};
   bool hasArtifactFixture = false;
   ScopedArtifactStore store = {};
