@@ -16,8 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string_view>
-
-extern char **environ;
+#include <unistd.h>
 
 [[nodiscard]] static inline bool prodigyTestSelectorsKnown(const char *valueVariable,
                                                            std::initializer_list<std::string_view> values,
