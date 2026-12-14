@@ -854,8 +854,14 @@ static int runBoundedAuthorityEffects()
     suite.expect(!brain.authorityWriterFenced() && brain.masterAuthorityEpoch == 7,
                  "legacy_snapshot_confirmation_policy_unchanged");
     brain.authorityCommitTimeoutMs = 100;
+    brain.masterAuthorityRuntimeState.generation = 9;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 8;
+    suite.expect(!brain.applicationIDFrontierReady(), "older_durability_does_not_publish_current_cursor");
+    brain.durableMasterAuthorityRuntimeStateGeneration = 9;
+    suite.expect(brain.applicationIDFrontierReady(), "confirmed_cursor_ready_for_reconciliation");
     brain.masterAuthorityPersistencePending = 1;
     brain.fenceUnconfirmedSnapshot();
+    suite.expect(!brain.applicationIDFrontierReady(), "unconfirmed_cursor_cannot_escape_on_reconnect");
     unsigned callbacks = 0;
     brain.settleMasterAuthorityCommit(7, 1, false, Receipt::indeterminate,
         [&](Receipt result) { if (result == Receipt::indeterminate && brain.authorityWriterFenced()) ++callbacks; });

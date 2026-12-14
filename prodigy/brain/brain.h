@@ -2013,6 +2013,8 @@ public:
     int fileSlot = -1;
     uint64_t acknowledgedGeneration = 0;
     String acknowledgedTransitionDigest;
+    // A reconnect must install the application IDs before their services.
+    bool servicesAwaitingApplicationIDs = false;
     String deferredPromotionReconciliation;
     // A cancellation record is a separate payload. Only the exact operation
     // sent on this transport may clear its outstanding generation.
@@ -10548,12 +10550,18 @@ public:
     return prodigyComputeSHA256Hex(serialized, digest);
   }
 
+  bool applicationIDFrontierReady() const
+  {
+    return !authorityCommitTimeoutMs || (!authorityWriterFenced() && masterAuthorityRuntimeStateDurable &&
+        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation);
+  }
+
   void queueMasterAuthorityRuntimeStateReplication(bool onlyUnacknowledged = false,
                                                     bool refreshLiveFields = true)
   {
     if (refreshLiveFields && !onlyUnacknowledged)
       refreshMasterAuthorityRuntimeStateFromLiveFields();
-    if (!ownsAuthorityReplication() || nBrains <= 1)
+    if (!ownsAuthorityReplication() || nBrains <= 1 || !applicationIDFrontierReady())
     {
       return;
     }
@@ -15408,6 +15416,10 @@ public:
           incoming.runtimeState.transportCredentialEnrollmentOperations.end(),
           [](const auto& operation) { return operation.protocolVersion >= 2; }) &&
         !transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) return true;
+    // This entry point also drains queued network transitions. Consuming a
+    // mismatched version without an ACK prevents synchronous fallback. Local
+    // transition builders still project their existing reservation indexes.
+    if ((incoming.version == 12) != (authorityCommitTimeoutMs != 0)) return true;
     if (!usesAsyncMasterAuthorityPersistence()) return false;
     // Serialize conflicting authority snapshots, while the handler continues
     // to accept heartbeats and other independent traffic. Full admission stays
@@ -46093,6 +46105,17 @@ public:
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
   }
 
+  void appendReservedApplicationServices(BrainView *peer) const
+  {
+    for (const auto& [service, identity] : reservedApplicationServicesByID)
+    {
+      (void)service;
+      String serializedIdentity;
+      BitseryEngine::serialize(serializedIdentity, identity);
+      Message::construct(peer->wBuffer, BrainTopic::replicateApplicationServiceReservation, serializedIdentity);
+    }
+  }
+
   void brainHandler(BrainView *bv, Message *message)
   {
     const BrainTopic incomingTopic = BrainTopic(message->topic);
@@ -46696,16 +46719,17 @@ public:
             Message::construct(bv->wBuffer, BrainTopic::cullDeployment, deploymentID);
           }
           refreshMasterAuthorityRuntimeStateFromLiveFields();
-          for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)
+          if (authorityCommitTimeoutMs)
           {
-            Message::construct(bv->wBuffer, BrainTopic::replicateApplicationIDReservation, applicationID, applicationName);
+            // The v12 transition carries both indexes and the cursor. Its
+            // asynchronous install must finish before replaying services.
+            authorityReplicationPeer(bv).servicesAwaitingApplicationIDs = !reservedApplicationServicesByID.empty();
           }
-          for (const auto& [service, identity] : reservedApplicationServicesByID)
+          else
           {
-            (void)service;
-            String serializedIdentity;
-            BitseryEngine::serialize(serializedIdentity, identity);
-            Message::construct(bv->wBuffer, BrainTopic::replicateApplicationServiceReservation, serializedIdentity);
+            for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)
+              Message::construct(bv->wBuffer, BrainTopic::replicateApplicationIDReservation, applicationID, applicationName);
+            appendReservedApplicationServices(bv);
           }
           for (const auto& [applicationID, factory] : tlsVaultFactoriesByApp)
           {
@@ -46721,6 +46745,9 @@ public:
             BitseryEngine::serialize(serializedSet, set);
             Message::construct(bv->wBuffer, BrainTopic::replicateApiCredentialSet, serializedSet);
           }
+          // If the cursor changed while the disk write is pending, the
+          // normal durable callback or heartbeat sends this transition.
+          if (applicationIDFrontierReady())
           {
             String serializedRuntimeState;
             String transitionDigest;
@@ -47400,6 +47427,8 @@ public:
         }
       case BrainTopic::replicateApplicationIDReservation:
         {
+          // A one-way legacy update cannot authorize an opt-in mapping.
+          if (authorityCommitTimeoutMs) break;
           // applicationID(2) applicationName{4}
           uint16_t applicationID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, applicationID);
@@ -54694,6 +54723,10 @@ public:
           else if (isValidReservedApplicationName(request.applicationName) == false)
           {
             response.failure.assign("applicationName invalid"_ctv);
+          }
+          else if (request.createIfMissing && authorityCommitTimeoutMs && !boundedAuthorityEffects())
+          {
+            response.failure.assign("application ID reservation requires an established authority"_ctv);
           }
           else if (request.createIfMissing && boundedAuthorityEffects())
           {
