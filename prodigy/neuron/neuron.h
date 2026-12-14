@@ -6224,6 +6224,7 @@ public:
     RingDispatcher::installMultiplexee(&deferredHardwareInventoryWake, this);
     armDeferredHardwareInventoryWakePoll();
     queueBrainAccept();
+    removeUnownedEmptyContainerCgroups();
     cleanupExpiredFailedContainerArtifacts();
     ensureFailedContainerArtifactGCTickQueued();
     prodigyLoadInternetBenchmarkPolicyFromEnvironment(internetBenchmarkSchedule.policy);
@@ -8786,6 +8787,26 @@ public:
   virtual String containerCgroupInventoryRoot(void) const
   {
     return "/sys/fs/cgroup/containers.slice"_ctv;
+  }
+
+  bool containerCgroupOwned(uint128_t containerUUID) const override
+  {
+    return NeuronBase::containerCgroupOwned(containerUUID) || pendingStateUploadRestores.contains(containerUUID);
+  }
+
+  // Removes unpopulated container cgroups nothing owns: trees whose removal
+  // gave up while the kernel was still finishing their processes, left by an
+  // earlier Neuron. A successor inheriting a worker-exec snapshot adopts its
+  // predecessor's containers and leaves this to their own destroy paths.
+  void removeUnownedEmptyContainerCgroups(void)
+  {
+    // Only the daemon's Neuron owns the machine's containers.slice; a fixture
+    // touches only the private root it supplies.
+    const String root = containerCgroupInventoryRoot();
+    if (inheritedWorkerExecSnapshot || (!ownsMachineRootCgroup() && root == "/sys/fs/cgroup/containers.slice"_ctv)) return;
+    (void)prodigyRemoveUnownedEmptyContainerCgroups(root, [this](uint128_t uuid) {
+      return containerCgroupOwned(uuid);
+    });
   }
 
   bool liveContainerInventoryProcessOwned(const std::string& name, pid_t pid) const

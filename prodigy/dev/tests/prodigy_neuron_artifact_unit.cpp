@@ -1987,6 +1987,61 @@ static void testNetkitUdevWaitRunsOnTheRing(TestSuite& suite)
   suite.expect(callMs < 10 && gapMs < 50, "netkit_udev_wait_keeps_the_ring_serving");
 }
 
+// N11 leak: a killed container's cgroup tree that empties only after the
+// one-second removal window is still removed, by a late retry, unless its
+// UUID is owned again; and the Neuron's start-up sweep removes every
+// unpopulated, unowned container cgroup and nothing else.
+static void testLateCgroupTreeRemovalAndStartupSweep(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  const std::filesystem::path root = std::filesystem::absolute(std::filesystem::path(store.root.c_str()) / "containers.slice");
+  std::filesystem::create_directories(root);
+  String rootText = {};
+  rootText.assign(root.c_str());
+  prodigyContainerCgroupRootOverrideStorage().assign(rootText);
+
+  // reapContainerCgroupTree on a populated tree returns at once (N11).
+  Container dying = {};
+  dying.plan.uuid = uint128_t(31);
+  dying.name.assignItoa(dying.plan.uuid);
+  std::filesystem::create_directories(root / "31.slice" / "leaf");
+  std::ofstream(root / "31.slice" / "leaf" / "still-populated") << "1";
+  auto began = std::chrono::steady_clock::now();
+  const bool removedNow = ContainerManager::reapContainerCgroupTree(&dying);
+  const double reapMs = millisecondsSince(began);
+  std::fprintf(stderr, "CGROUP_TREE reap populated callMs=%.2f\n", reapMs);
+  suite.expect(removedNow == false && reapMs < 5 && ContainerCgroupTreeRemoval::live() == 1,
+               "cgroup_tree_reap_returns_at_once_while_populated");
+  // Still populated through the whole one-second window.
+  runRingUntil(ring, [&] { return false; }, 1300);
+  suite.expect(ContainerCgroupTreeRemoval::live() == 1 && std::filesystem::exists(root / "31.slice"),
+               "cgroup_tree_removal_keeps_retrying_after_the_one_second_window");
+  std::filesystem::remove(root / "31.slice" / "leaf" / "still-populated");
+  std::filesystem::remove(root / "31.slice" / "cgroup.kill");
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return ContainerCgroupTreeRemoval::live() == 0; }, 8000);
+  suite.expect(!ring.timedOut && !std::filesystem::exists(root / "31.slice"),
+               "cgroup_tree_that_empties_late_is_removed_without_a_restart");
+
+  // Start-up sweep: empty unowned removed; populated, owned and foreign kept.
+  std::filesystem::create_directories(root / "41.slice" / "leaf");
+  std::filesystem::create_directories(root / "41.slice" / "isolated.0" / "nested");
+  std::filesystem::create_directories(root / "42.slice" / "leaf");
+  std::ofstream(root / "42.slice" / "leaf" / "still-populated") << "1";
+  std::filesystem::create_directories(root / "43.slice" / "leaf");
+  std::filesystem::create_directories(root / "system.slice");
+  std::filesystem::create_directories(root / "044.slice");
+  const uint32_t removed = prodigyRemoveUnownedEmptyContainerCgroups(rootText, [](uint128_t uuid) { return uuid == uint128_t(43); });
+  suite.expect(removed == 1 && !std::filesystem::exists(root / "41.slice") && std::filesystem::exists(root / "42.slice" / "leaf") &&
+                   std::filesystem::exists(root / "43.slice" / "leaf") && std::filesystem::exists(root / "system.slice") &&
+                   std::filesystem::exists(root / "044.slice"),
+               "startup_cgroup_sweep_removes_only_unpopulated_unowned_container_cgroups");
+
+  prodigyContainerCgroupRootOverrideStorage().clear();
+  std::filesystem::remove_all(root);
+}
+
 class StorageStepTask final {
 public:
   bool completed = false;
@@ -2623,6 +2678,7 @@ int main()
     testStartupHandshakeWaitsOnTheRing(suite);
     testFailedStartChildIsReapedOnTheRing(suite);
     testNetkitUdevWaitRunsOnTheRing(suite);
+    testLateCgroupTreeRemovalAndStartupSweep(suite);
     std::fprintf(stderr, "CONTAINER_START_RING passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -2725,6 +2781,7 @@ int main()
   testStartupHandshakeWaitsOnTheRing(suite);
   testFailedStartChildIsReapedOnTheRing(suite);
   testNetkitUdevWaitRunsOnTheRing(suite);
+  testLateCgroupTreeRemovalAndStartupSweep(suite);
   String fixture = {};
   bool hasArtifactFixture = false;
   ScopedArtifactStore store = {};

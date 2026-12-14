@@ -3885,13 +3885,19 @@ static inline void prodigySetFailedContainerArtifactRootOverride(const String& p
 // Removes a killed container's cgroup tree once the kernel has finished its
 // processes, retrying on a Ring timer instead of waiting on the Ring. Only
 // the tree's own directories are touched: <path>/isolated.N, <path>/leaf and
-// <path>. Gives up after retryLimit attempts with one error line, as the
-// blocking wait it replaces did after one second.
+// <path>. After retryLimit attempts (one second, as the blocking wait it
+// replaces) it logs one error line and keeps retrying every lateRetryMs for
+// up to lateRetryLimit attempts, now removing only an unpopulated tree that no
+// container record, launch, restart or restore owns, so a tree that empties
+// late does not stay until reboot. Whatever outlives that is removed by the
+// next Neuron's start-up sweep (Neuron::removeUnownedEmptyContainerCgroups).
 class ContainerCgroupTreeRemoval final : public TimeoutDispatcher {
 public:
 
   static constexpr uint32_t retryIntervalMs = 10;
   static constexpr uint32_t retryLimit = 100;
+  static constexpr uint32_t lateRetryMs = 5'000;
+  static constexpr uint32_t lateRetryLimit = 720;
 
   static bool removeTree(const String& path, uint32_t isolatedChildren)
   {
@@ -3941,8 +3947,13 @@ private:
   {
     timer.clear();
     timer.dispatcher = this;
-    timer.setTimeoutMs(retryIntervalMs);
+    timer.setTimeoutMs(attempts < retryLimit ? retryIntervalMs : lateRetryMs);
     Ring::queueTimeout(&timer);
+  }
+
+  bool ownedAgain(void) const
+  {
+    return thisNeuron != nullptr && thisNeuron->containerCgroupOwned(uuid);
   }
 
   void finish(void)
@@ -3958,16 +3969,33 @@ private:
       return;
     }
     attempts += 1;
-    if (removeTree(path, isolatedChildren))
+    if (attempts <= retryLimit)
     {
-      std::fprintf(stderr, "neuron container cgroup tree removed uuid=%llu\n", (unsigned long long)uuid);
+      if (removeTree(path, isolatedChildren))
+      {
+        std::fprintf(stderr, "neuron container cgroup tree removed uuid=%llu\n", (unsigned long long)uuid);
+        finish();
+        return;
+      }
+      if (attempts == retryLimit)
+      {
+        std::fprintf(stderr, "neuron container cgroup tree still populated after cgroup.kill uuid=%llu path=%s\n",
+                     (unsigned long long)uuid, path.c_str());
+      }
+      arm();
+      return;
+    }
+    // Late retries remove the tree only while nothing owns its UUID: a record
+    // still finishing its destroy, or a new incarnation with the same UUID,
+    // uses the same path.
+    if (ownedAgain() == false && prodigyRemoveEmptyCgroupTree(path))
+    {
+      std::fprintf(stderr, "neuron container cgroup tree removed late uuid=%llu\n", (unsigned long long)uuid);
       finish();
       return;
     }
-    if (attempts >= retryLimit)
+    if (attempts >= retryLimit + lateRetryLimit)
     {
-      std::fprintf(stderr, "neuron container cgroup tree still populated after cgroup.kill uuid=%llu path=%s\n",
-                   (unsigned long long)uuid, path.c_str());
       finish();
       return;
     }

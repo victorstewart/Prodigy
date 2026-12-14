@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/openat2.h>
@@ -13,6 +15,7 @@
 #include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include <services/filesystem.h>
 
@@ -60,11 +63,109 @@ static inline bool prodigyParseDecimal128(std::string_view text, uint128_t& valu
   return true;
 }
 
+// Unit tests point container cgroup slices below their own private tree so a
+// run never touches the host's cgroup hierarchy. Production never sets it.
+static inline String& prodigyContainerCgroupRootOverrideStorage(void)
+{
+  static String root = {};
+  return root;
+}
+
 static inline void prodigyContainerCgroupSlicePath(const String& containerName, String& path)
 {
-  path.assign("/sys/fs/cgroup/containers.slice/"_ctv);
+  const String& overrideRoot = prodigyContainerCgroupRootOverrideStorage();
+  if (overrideRoot.size() > 0)
+  {
+    path.assign(overrideRoot);
+    path.append("/"_ctv);
+  }
+  else
+  {
+    path.assign("/sys/fs/cgroup/containers.slice/"_ctv);
+  }
   path.append(containerName);
   path.append(".slice"_ctv);
+}
+
+// The container UUID a containers.slice child is named for ("<decimal
+// uuid>.slice"); false for any other name.
+static inline bool prodigyContainerCgroupSliceUUID(std::string_view name, unsigned __int128& uuid)
+{
+  constexpr std::string_view suffix = ".slice";
+  if (!name.ends_with(suffix) || name.size() == suffix.size() || name.size() - suffix.size() > 39) return false;
+  name.remove_suffix(suffix.size());
+  if (name.size() > 1 && name[0] == '0') return false;
+  unsigned __int128 value = 0;
+  for (char digit : name)
+  {
+    if (digit < '0' || digit > '9') return false;
+    const unsigned __int128 next = value * 10 + unsigned(digit - '0');
+    if (next / 10 != value) return false;
+    value = next;
+  }
+  uuid = value;
+  return value != 0;
+}
+
+// Removes a cgroup directory and its descendant cgroups, deepest first, with
+// rmdir only: the kernel refuses (EBUSY) to remove a populated cgroup, so a
+// populated tree stays, and nothing but directories is ever unlinked. Links
+// are never followed. True once the directory is gone.
+static inline bool prodigyRemoveEmptyCgroupTree(String path, uint32_t depth = 0)
+{
+  if (depth > 8) return false;
+  const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (directory < 0) return errno == ENOENT;
+  std::vector<String> children;
+  if (DIR *entries = ::fdopendir(directory))
+  {
+    while (struct dirent *entry = ::readdir(entries))
+    {
+      if (entry->d_type != DT_DIR || std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) continue;
+      String child = {};
+      child.snprintf<"{}/{}"_ctv>(path, String(entry->d_name));
+      children.push_back(std::move(child));
+    }
+    ::closedir(entries);
+  }
+  else
+  {
+    ::close(directory);
+    return false;
+  }
+  for (String& child : children) (void)prodigyRemoveEmptyCgroupTree(child, depth + 1);
+  return ::rmdir(path.c_str()) == 0 || errno == ENOENT;
+}
+
+// Removes every unpopulated containers.slice child named for a container that
+// `owned` says has no live record, launch, restart or restore. A populated
+// child stays (see prodigyRemoveEmptyCgroupTree), and so does any child that
+// is not named "<uuid>.slice". Returns how many were removed.
+template <typename Owned>
+static uint32_t prodigyRemoveUnownedEmptyContainerCgroups(String root, Owned&& owned)
+{
+  uint32_t removed = 0;
+  DIR *entries = ::opendir(root.c_str());
+  if (entries == nullptr) return 0;
+  std::vector<String> candidates;
+  while (struct dirent *entry = ::readdir(entries))
+  {
+    unsigned __int128 uuid = 0;
+    if (entry->d_type != DT_DIR || !prodigyContainerCgroupSliceUUID(entry->d_name, uuid) || owned(uuid)) continue;
+    String child = {};
+    child.snprintf<"{}/{}"_ctv>(root, String(entry->d_name));
+    candidates.push_back(std::move(child));
+  }
+  ::closedir(entries);
+  for (String& candidate : candidates)
+  {
+    if (prodigyRemoveEmptyCgroupTree(candidate))
+    {
+      std::fprintf(stderr, "neuron removed unowned empty container cgroup %s\n", candidate.c_str());
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 static inline void prodigyContainerCgroupProcLeafSuffix(const String& containerName, String& path)
