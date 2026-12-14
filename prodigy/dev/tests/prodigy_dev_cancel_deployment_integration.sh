@@ -132,6 +132,15 @@ cleanup()
       then
          cp -a "${workspace}/cancel-deployment-test/." "${evidence}/guest-control/" 2>/dev/null || true
       fi
+      # The provider's own record of machine exits, faults and restarts, and
+      # the cluster as it stood at failure, read before removal.
+      local provider_log=""
+      for provider_log in machine-exits.log fault-events.log virtual-datacenter.log
+      do
+         [[ -n "${workspace}" && -f "${workspace}/${provider_log}" ]] &&
+            cp -p "${workspace}/${provider_log}" "${evidence}/provider-${provider_log}" 2>/dev/null
+      done
+      cluster_report "${evidence}/failure.cluster.log" >/dev/null 2>&1 || true
       if [[ -n "${workspace}" && -f "${workspace}/test-cluster-manifest.json" ]]
       then
          cp -p "${workspace}/test-cluster-manifest.json" "${evidence}/guest-manifest.json" 2>/dev/null || true
@@ -193,7 +202,8 @@ workspace="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${evidence}/c
    fail "createCluster did not report its Mothership-managed test workspace"
 
 manifest="${workspace}/test-cluster-manifest.json"
-for _ in $(seq 1 600)
+manifest_deadline=$((SECONDS + 60))
+while (( SECONDS < manifest_deadline ))
 do
    [[ -s "${manifest}" ]] && break
    sleep 0.1
@@ -227,7 +237,8 @@ wait_cluster_healthy()
    local healthy=0
    local ready=0
    local master=""
-   for _ in $(seq 1 600)
+   local deadline=$((SECONDS + 180))
+   while (( SECONDS < deadline ))
    do
       if cluster_report "${output}"
       then
@@ -322,7 +333,8 @@ wait_exact_chain()
    local active_version="$2"
    local successor_version="$3"
    local output="$4"
-   for _ in $(seq 1 300)
+   local deadline=$((SECONDS + 60))
+   while (( SECONDS < deadline ))
    do
       if application_report "${application_name}" "${output}" &&
          deployment_field_equals "${output}" "${active_version}" state DeploymentState::deploying &&
@@ -341,7 +353,8 @@ wait_exact_chain()
 wait_marker()
 {
    local marker_path="$1"
-   for _ in $(seq 1 300)
+   local deadline=$((SECONDS + 60))
+   while (( SECONDS < deadline ))
    do
       [[ -s "${marker_path}" ]] && return 0
       sleep 0.1
@@ -363,12 +376,15 @@ crash_current_master()
    cp "${evidence}/cluster-health.log" "${evidence}/${label}.recovered.cluster.log"
 }
 
+# Every wait in this test is a wall-clock hang guard. A poll count stretched
+# with report latency (44 s to 108 s for the same 400 polls).
 wait_successor_complete()
 {
    local application_name="$1"
    local successor_version="$2"
    local output="$3"
-   for _ in $(seq 1 400)
+   local deadline=$((SECONDS + 120))
+   while (( SECONDS < deadline ))
    do
       if application_report "${application_name}" "${output}" &&
          deployment_field_equals "${output}" "${successor_version}" nHealthy 1 &&
@@ -420,7 +436,8 @@ run_scenario()
       >"${scenario_dir}/deploy-active.log" 2>&1 || fail "${phase}: active deployment was rejected"
 
    local active_report="${scenario_dir}/active.report.log"
-   for _ in $(seq 1 300)
+   local deadline=$((SECONDS + 60))
+   while (( SECONDS < deadline ))
    do
       if application_report "${application_name}" "${active_report}" &&
          deployment_field_equals "${active_report}" "${active_version}" state DeploymentState::deploying &&
@@ -519,7 +536,8 @@ run_scenario()
    fi
 
    local final_cancel="${scenario_dir}/cancel-completed-retry.log"
-   for _ in $(seq 1 300)
+   local deadline=$((SECONDS + 120))
+   while (( SECONDS < deadline ))
    do
       if run_mothership_timeout 30s cancelDeployment "${cluster_name}" "${cancel_request}" >"${final_cancel}" 2>&1 &&
          rg -q 'result=completed' "${final_cancel}"

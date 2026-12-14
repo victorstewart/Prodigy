@@ -907,8 +907,11 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
 // reaches its Brain peers asynchronously. Retirement reconciliation needs
 // every peer's receipt for that generation, so the recovery pass that follows
 // the commit stops there. The final receipt must resume it: a quiet recovered
-// fleet sends no later inventory that would.
-static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite)
+// fleet sends no later inventory that would. Under the authenticated frontier
+// election a majority of receipts suffices: a peer that never acknowledges,
+// such as a returning master refusing a divergent revision, cannot hold
+// recovery forever.
+static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite, bool frontierElection = false)
 {
   ScopedFreshRing ring = {};
   StreamingTestBrain brain = {};
@@ -983,6 +986,10 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
     brain.brains.insert(&peer);
   }
   suite.require(fixtureReady, "recovery_retirement_receipt_authenticates_brain_peers");
+  brain.transportCredentialBootstrapRequired = frontierElection;
+  if (frontierElection) brain.hasCompletedInitialMasterElection = true;
+  suite.require(brain.authorityElectionRequired() == frontierElection,
+                "recovery_retirement_receipt_selects_election_mode");
 
   // The recovered head is observable without scheduling: a pass that reaches
   // the deployment loop records its unapplied DNS lease as a DNS wait.
@@ -1023,8 +1030,13 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
     brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
   };
   acknowledge(peers[0]);
-  suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
-               "recovery_stays_held_until_every_peer_receipt");
+  if (frontierElection)
+    suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
+                     brain.deploymentsWaitingForDNS.contains(deploymentID),
+                 "recovery_resumes_on_majority_receipt_under_frontier_election");
+  else
+    suite.expect(!brain.deploymentsWaitingForDNS.contains(deploymentID),
+                 "recovery_stays_held_until_every_peer_receipt");
   acknowledge(peers[1]);
   suite.expect(brain.containerRetirementAuthorityAcknowledged() &&
                    brain.deploymentsWaitingForDNS.contains(deploymentID),

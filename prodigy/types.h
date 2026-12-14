@@ -11193,6 +11193,21 @@ static inline bool prodigyStatefulMemberRetirementValid(const ProdigyStatefulMem
   return true;
 }
 
+// The master authority generation carries the mastership term in its high
+// bits. A self-elected master opens a term above every term it can observe,
+// so each revision of a later term orders after every revision of an earlier
+// one, including revisions that only a crashed master made durable. Ordering
+// by generation is therefore ordering by (term, generation within the term).
+// Records written before terms existed are term zero; no field is added.
+constexpr static uint32_t prodigyMasterAuthorityTermShift = 40;
+// The last term would reach the UINT64_MAX version marker, so it is never opened.
+constexpr static uint64_t prodigyMasterAuthorityTermLimit = (uint64_t(1) << (64 - prodigyMasterAuthorityTermShift)) - 1;
+
+static inline uint64_t prodigyMasterAuthorityTerm(uint64_t generation)
+{
+  return generation >> prodigyMasterAuthorityTermShift;
+}
+
 // One application's deployment version high-water mark. The master hands out
 // every version ID from it: a new release gets one above every version the
 // cluster knows, and the release that holds the mark is recorded so an exact
