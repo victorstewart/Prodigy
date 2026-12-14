@@ -1814,9 +1814,37 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   thisNeuron = previousNeuron;
 }
 
+static void testDeferredResizeObservationIdentity(TestSuite& suite)
+{
+  using Outcome = ProdigyResizeOutcome;
+  Brain::DeferredResizeObservation observation{nullptr, 7, 2, 512, 1024, 0, 11, 42, Outcome::rejected};
+  ProdigyResizeAdoptionRecord record = {};
+  record.deploymentID = 11;
+  record.deltaID = 42;
+  record.answered = true;
+  record.outcome = uint8_t(Outcome::rejected);
+  suite.expect(observation.matches(&record, 7, 11) && !observation.matches(&record, 8, 11) &&
+                   !observation.matches(&record, 7, 12) && !observation.matches(nullptr, 7, 11),
+               "resize_refusal_requires_same_epoch_deployment_and_record");
+  ++record.deltaID;
+  suite.expect(!observation.matches(&record, 7, 11), "resize_new_delta_cannot_release_previous_refusal");
+  --record.deltaID;
+  record.outcome = uint8_t(Outcome::adopted);
+  suite.expect(!observation.matches(&record, 7, 11), "resize_adoption_cannot_release_refusal");
+  observation.outcome = Outcome::adopted;
+  observation.applied = 1;
+  record.adoptedCores = observation.cores;
+  record.adoptedMemoryMB = observation.memoryMB;
+  record.adoptedStorageMB = observation.storageMB;
+  suite.expect(observation.matches(&record, 7, 11), "resize_exact_adoption_replay_matches");
+  ++observation.memoryMB;
+  suite.expect(!observation.matches(&record, 7, 11), "resize_altered_replay_cannot_replace_durable_observation");
+}
+
 static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t applicationID = 0x7a51,
                                                   bool neverShard = false, bool relocate = false)
 {
+  testDeferredResizeObservationIdentity(suite);
   testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, relocate, false);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, true);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, true);
