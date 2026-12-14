@@ -298,7 +298,7 @@ Inbound semantics for the shared frame handler:
   - meaning: begin shutdown; for a stateless container whose TCP wormholes are being withdrawn behind a successor, also the drain signal, sent after every router has stopped admitting new flows
   - handler behavior: mark local shutdown state and notify the `beginShutdown`-style callback
   - bound: a stateless container still running 15 seconds after `stop` (or its shorter `sTilKillable`) is killed with every process in its cgroup, so an application that ignores `stop` or leaves `beginShutdown` at its no-op default only delays its own exit to that bound
-  - topic `36` (a retired App6-only graceful-drain capability and receipt) is reserved and rejected; there is no separate drain topic or opt-in
+  - topic `36` (a retired single-application graceful-drain capability and receipt) is reserved and rejected; there is no separate drain topic or opt-in
 - `advertisementPairing`
   - payload: packed `AdvertisementPairing`
   - handler behavior: decode and notify the advertisement-pairing callback

@@ -342,8 +342,8 @@ enum class ContainerTopic : std::uint16_t {
   runtimeReady = 14,
   taskResult = 15,
   // 16-21 carried retired cross-cluster cousin sessions, cousin carrier
-  // frames, cross-cluster stateful data authority and app6 Truth mesh
-  // receipts; 24, 25 and 29 carried the retired three-site Nametag
+  // frames, cross-cluster stateful data authority and single-writer mesh
+  // receipts; 24, 25 and 29 carried the retired three-site
   // qualification.  The slots stay reserved (never reuse or renumber) and
   // ingress rejects them.
   reserved16 = 16,

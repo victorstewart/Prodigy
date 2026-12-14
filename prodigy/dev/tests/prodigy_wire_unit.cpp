@@ -2078,7 +2078,7 @@ int main(int argc, char **argv)
   }
 
   {
-    // The Hot retained handoff left; its positional Mothership and Neuron
+    // The kv retained handoff left; its positional Mothership and Neuron
     // topics stay reserved and every payload is rejected.
     static_assert(uint16_t(MothershipTopic::reserved54) == 54);
     static_assert(uint16_t(NeuronTopic::reserved80) == 80);
@@ -2606,7 +2606,7 @@ int main(int argc, char **argv)
                      !BitseryEngine::deserializeSafe(liveSystemArtifact, reconcileDecoded),
                  "reconcile_state_request_rejects_retired_system_artifact");
 
-    // Version 8 drops the retired app6 Truth mesh receipt container. Version
+    // Version 8 drops the retired single-writer mesh receipt container. Version
     // 7 still writes it as one zero count byte and rejects a receipt.
     DeploymentIdentityReport identity = {};
     identity.version = ProdigyDeploymentIdentityReportCurrentVersion;
@@ -3454,7 +3454,7 @@ int main(int argc, char **argv)
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
                    "retired_global_single_writer_control_brain_to_neuron_rejected");
-      // Hard cutover: the retired App6-only graceful-drain capability and
+      // Hard cutover: the retired single-application graceful-drain capability and
       // receipts are rejected in both directions with their exact old
       // payloads. The ordinary empty stop is the drain signal for every app.
       for (uint8_t phase : {uint8_t(1), uint8_t(2), uint8_t(3)}) {
@@ -3462,7 +3462,7 @@ int main(int argc, char **argv)
         message = reinterpret_cast<Message *>(frame.data());
         suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
                      !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
-                     "retired_app6_graceful_drain_rejected_in_both_directions");
+                     "retired_graceful_drain_rejected_in_both_directions");
       }
       frame.clear(); Message::construct(frame, ContainerTopic::stop);
       message = reinterpret_cast<Message *>(frame.data());

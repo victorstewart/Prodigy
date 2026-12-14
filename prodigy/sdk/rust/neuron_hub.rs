@@ -1115,8 +1115,8 @@ pub enum ContainerTopic
    RuntimeReady = 14,
    TaskResult = 15,
    // 16-21, 24 and 25 carried retired multi-cluster topics (cousin sessions,
-   // cousin carrier frames, cross-cluster stateful data authority, app6
-   // Truth mesh receipts, three-site Nametag qualification).  They are never
+   // cousin carrier frames, cross-cluster stateful data authority,
+   // single-writer mesh receipts, three-site qualification).  They are never
    // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,

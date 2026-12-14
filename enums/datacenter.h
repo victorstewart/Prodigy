@@ -90,7 +90,7 @@ enum class MothershipTopic : uint16_t {
   requestTransportCredentialLifecycle,
   pullTransportCredentialLifecycle,
   // 52 and 53 carried the retired cross-cluster COUSIN route authority, and
-  // 54 the retired Hot retained handoff (and earlier the cross-cluster data
+  // 54 the retired kv retained handoff (and earlier the cross-cluster data
   // authority). The slots stay reserved (never reuse or renumber); Brain
   // ingress rejects them.
   reserved52,
@@ -108,7 +108,7 @@ enum class MothershipTopic : uint16_t {
   reserved61,
   // Delivers the verified stateful-store seed authority of a local reseed.
   applyNametagAllMastersSeedAuthority,
-  // 63 carried the retired three-site Nametag qualification matrix. The slot
+  // 63 carried the retired three-site qualification matrix. The slot
   // stays reserved (never reuse or renumber); Brain ingress rejects it.
   reserved63,
   // Single-site source population. A legacy Brain must reject this framed
@@ -445,7 +445,7 @@ enum class NeuronTopic : uint16_t {
   reserved54,
   // 55-58 carried the retired cross-cluster MASQUE gateway authority snapshot
   // and private BGP secret delivery, revocation and withdrawal; 59 the
-  // retired app6 cross-cluster Truth mesh receipt. The slots stay reserved
+  // retired cross-cluster single-writer mesh receipt. The slots stay reserved
   // (never reuse or renumber); ingress rejects them.
   reserved55,
   reserved56,
@@ -457,7 +457,7 @@ enum class NeuronTopic : uint16_t {
   statefulStoreSeedAuthority,
   // 62 and 65 carried the retired cross-cluster gateway and private BGP
   // readiness receipts; 63, 64, 69, 70 and 72-75 the retired three-site
-  // Nametag qualification; 71 the retired cross-cluster gateway path fault;
+  // qualification; 71 the retired cross-cluster gateway path fault;
   // 76 the retired global single-writer control. The slots stay reserved
   // (never reuse or renumber); ingress rejects them.
   reserved62,
@@ -480,7 +480,7 @@ enum class NeuronTopic : uint16_t {
   // (never reuse or renumber); ingress rejects it.
   reserved78 = 78,
   stopDrainedReplacement = 79,
-  // 80 carried the retired Hot retained handoff member control. The slot stays
+  // 80 carried the retired kv retained handoff member control. The slot stays
   // reserved (never reuse or renumber); ingress rejects it.
   reserved80 = 80,
   // Brain -> Neuron: replace the binary of an existing stateful member in
@@ -541,7 +541,7 @@ enum class ContainerTopic : uint16_t {
   // 16-18 carried the retired cross-cluster COUSIN session request, command
   // and acknowledgement; 19 the retired cross-cluster stateful data
   // authority; 20 the retired COUSIN reverse-carrier frame; 21 the retired
-  // app6 cross-cluster Truth mesh receipt. The slots stay reserved (never
+  // cross-cluster single-writer mesh receipt. The slots stay reserved (never
   // reuse or renumber); ingress rejects them.
   reserved16,
   reserved17,
@@ -551,7 +551,7 @@ enum class ContainerTopic : uint16_t {
   reserved21,
   statefulStoreReceipt,
   statefulStoreSeedAuthority,
-  // 24, 25 and 29-32 carried the retired three-site Nametag qualification;
+  // 24, 25 and 29-32 carried the retired three-site qualification;
   // 33 the retired global single-writer control. The slots stay reserved
   // (never reuse or renumber); ingress rejects them.
   reserved24,
@@ -566,9 +566,9 @@ enum class ContainerTopic : uint16_t {
   reserved33,
   statefulStoreReseed,
   // 35 carried the retired local topology handoff. Ingress rejects it; the
-  // name stays while Nametag still names it, and the slot is never reused.
+  // name stays while a store still names it, and the slot is never reused.
   statefulLocalTopologyHandoff = 35,
-  // 36 carried the retired App6-only graceful-drain capability and receipt.
+  // 36 carried the retired single-application graceful-drain capability and receipt.
   // Every application now drains on the ordinary stop topic, bounded by
   // prodigyStatelessStopTimeoutSeconds. The slot stays reserved (never reuse
   // or renumber); ingress rejects it.

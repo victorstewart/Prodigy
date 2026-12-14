@@ -976,9 +976,9 @@ private:
   constexpr static auto delegatedPublicIPv6OriginsColumnFamily = "delegated_public_ipv6_origins"_ctv;
   // "production_pairs", "nametag_stateful_preparations",
   // "physical_transit_boundaries" and "physical_network_faults" belonged to the
-  // retired cross-cluster production pair, Nametag stateful pair and its
+  // retired cross-cluster production pair, stateful pair and its
   // cluster-to-cluster network fault, and "hot_retained_preparations" to the
-  // retired Hot retained handoff. They are no longer declared, read or
+  // retired kv retained handoff. They are no longer declared, read or
   // written. An existing registry keeps them as inert orphan families.
   // Holds the same-cluster stateful reseed records. Retired remote reseed
   // stage, initial-seed journal and all-masters keys inside it are inert.
@@ -988,7 +988,7 @@ private:
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
   constexpr static auto localMembershipCleanupColumnFamily = "local_membership_cleanup"_ctv;
   // "nametag_qualification_receipts", "nametag_qualification_intents" and
-  // "nametag_qualification_executions" belonged to the retired three-site Nametag
+  // "nametag_qualification_executions" belonged to the retired three-site
   // qualification. They are no longer declared, read or written. An existing
   // registry keeps them as inert orphan families.
   constexpr static auto nametagSourceBaselineRecordsColumnFamily = "nametag_source_baseline_records"_ctv;

@@ -447,7 +447,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     // Retired materialized stateful recovery and retained stateful re-arm.
     case MothershipTopic::reserved31:
     case MothershipTopic::reserved68:
-    // Retired three-site Nametag qualification matrix.
+    // Retired three-site qualification matrix.
     case MothershipTopic::reserved63:
     // Retired cluster-pair enrollment, revocation and epoch rotation.
     case MothershipTopic::reserved41:
@@ -463,7 +463,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     // Retired COUSIN route authority.
     case MothershipTopic::reserved52:
     case MothershipTopic::reserved53:
-    // Retired Hot retained handoff.
+    // Retired kv retained handoff.
     case MothershipTopic::reserved54:
     // Retired MASQUE gateway authority, private BGP secret and readiness.
     case MothershipTopic::reserved55:
@@ -891,7 +891,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
 
   switch (NeuronTopic(rawTopic))
   {
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
     case NeuronTopic::reserved63:
@@ -922,7 +922,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved56:
     case NeuronTopic::reserved57:
     case NeuronTopic::reserved58:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case NeuronTopic::reserved59:
     // Retired gateway and private BGP readiness receipts.
     case NeuronTopic::reserved62:
@@ -933,7 +933,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved76:
     // Retired local topology handoff.
     case NeuronTopic::reserved78:
-    // Retired Hot retained handoff member control.
+    // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
@@ -1325,7 +1325,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, recipientUUID) && recipientUUID != 0 &&
             consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementNoticeBytes) && cursor == terminal;
       }
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
     case NeuronTopic::reserved63:
@@ -1356,7 +1356,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved56:
     case NeuronTopic::reserved57:
     case NeuronTopic::reserved58:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case NeuronTopic::reserved59:
     // Retired gateway and private BGP readiness receipts.
     case NeuronTopic::reserved62:
@@ -1367,7 +1367,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved76:
     // Retired local topology handoff.
     case NeuronTopic::reserved78:
-    // Retired Hot retained handoff member control.
+    // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
@@ -1744,7 +1744,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         ProdigyStatefulMemberRetirementAck ack = {};
         return ProdigyWire::deserializeStatefulMemberRetirementAckPayload(args, uint64_t(terminal - args), ack);
       }
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
     case ContainerTopic::reserved24:
@@ -1759,13 +1759,13 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved17:
     case ContainerTopic::reserved18:
     case ContainerTopic::reserved20:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case ContainerTopic::reserved21:
     // Retired global single-writer control.
     case ContainerTopic::reserved33:
-    // Retired App6-only graceful-drain capability and receipt.
+    // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
-    // Retired local topology handoff. The name stays until Nametag stops
+    // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
@@ -1840,7 +1840,7 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
 
   switch (ContainerTopic(rawTopic))
   {
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
     case ContainerTopic::reserved24:
@@ -1855,13 +1855,13 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved17:
     case ContainerTopic::reserved18:
     case ContainerTopic::reserved20:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case ContainerTopic::reserved21:
     // Retired global single-writer control.
     case ContainerTopic::reserved33:
-    // Retired App6-only graceful-drain capability and receipt.
+    // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
-    // Retired local topology handoff. The name stays until Nametag stops
+    // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;

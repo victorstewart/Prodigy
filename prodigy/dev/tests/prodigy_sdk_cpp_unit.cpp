@@ -912,7 +912,7 @@ int main(void)
   // The drain signal is the ordinary stop. An application that overrides no
   // callback (the SDK default) handles it safely: the hub records shutdown and
   // answers nothing, and Prodigy kills a process that does not exit within
-  // the 15 s stateless stop bound. The retired App6-only topic 36 is not a
+  // the 15 s stateless stop bound. The retired single-application topic 36 is not a
   // drain signal and fails closed.
   {
     ProdigySDK::Dispatch defaults;
@@ -925,7 +925,7 @@ int main(void)
     ProdigySDK::MessageFrame retiredDrain {ProdigySDK::ContainerTopic(36), ProdigySDK::Bytes {1, 2}};
     suite.expect(
         defaultHub.handleFrame(retiredDrain, defaultResponses) == ProdigySDK::Result::protocol && defaultResponses.empty(),
-        "hub rejects the retired app6 graceful drain topic");
+        "hub rejects the retired graceful drain topic");
   }
 
   ProdigySDK::Bytes noneFrameBytes;

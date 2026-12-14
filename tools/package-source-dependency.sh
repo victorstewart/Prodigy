@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Produce the one source-dependency package consumed by Nametag.  This is a
+# Produce the one source-dependency package consumed by applications built on Prodigy.  This is a
 # local release-candidate producer; publication is deliberately outside it.
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 output_root="${1:-${repo_root}/.run/source-dependency-release}"

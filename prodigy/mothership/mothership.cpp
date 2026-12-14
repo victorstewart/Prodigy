@@ -18545,7 +18545,7 @@ REMOTE_RUNTIME
   }
 
   // Keep source-cut selection and its read-only observation on one owner.
-  static const DeploymentIdentityStatefulMember* nametagSourceCutMember(
+  static const DeploymentIdentityStatefulMember* statefulSourceCutMember(
       const DeploymentIdentityReport& report, uint32_t group)
   {
     const DeploymentIdentityStatefulMember* selected = nullptr;
@@ -28273,11 +28273,11 @@ LOCAL_RUNTIME
               (unsigned long long)(member.containerUUID >> 64), (unsigned long long)member.containerUUID,
               (unsigned long long)(member.machineUUID >> 64), (unsigned long long)member.machineUUID, address);
       }
-      const auto* selected = nametagSourceCutMember(report, member.shardGroup);
+      const auto* selected = statefulSourceCutMember(report, member.shardGroup);
       // A single-writer shard has one deterministic cut source. Every
       // all-masters replica is independently writable and carries its own
       // authenticated native cut receipt, so each is selected evidence even
-      // though migration placement still uses nametagSourceCutMember().
+      // though migration placement still uses statefulSourceCutMember().
       uint32_t sourceCutSlot = UINT32_MAX;
       // An unencodable cardinality owns no slots and leaves sourceCutSlot unset.
       forEachStatefulServiceSlotOwnedByGroup(member.shardGroup, report.nShardGroups,
@@ -28319,7 +28319,7 @@ LOCAL_RUNTIME
           unsigned(report.selectedShardGroup), unsigned(report.nShardGroups), unsigned(report.statefulRuntimeCohort.size()),
           unsigned(report.statefulCohortRuntimeStates.size()), (unsigned long long)runtimeStateBytes, report.statefulCohortFailure.c_str());
       for (const auto& member : report.statefulRuntimeCohort) {
-        const auto* selected = nametagSourceCutMember(report, member.shardGroup);
+        const auto* selected = statefulSourceCutMember(report, member.shardGroup);
         auto receipt = member.nativeSourceCutReceipt;
         basics_log("deploymentIdentitySeedMember shardGroup=%u shardGroups=%u storeKind=%u containerUUID=%016llx%016llx machineUUID=%016llx%016llx seededFromClusterUUID=%016llx%016llx seededFromContainerUUID=%016llx%016llx writable=%u clientServing=%u allMasters=%u sourceCutSelected=%u receiptValid=%u receiptProtocol=%u receiptState=%u receiptSeedGeneration=%llu receiptSiblingHealthy=%u receiptCutMaterialized=%u receiptHeadsDominateCut=%u receiptContentSHA256=%s receiptHeadsSHA256=%s\n",
             unsigned(member.shardGroup), unsigned(report.nShardGroups), unsigned(member.storeKind),
@@ -33493,7 +33493,7 @@ int main(int argc, char *argv[])
     message.append("deploymentIdentity [clusterName|clusterUUID] [deploymentID] [--seed-details]\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
     message.append("\tfetches the state of each deployment of the application\n");
-    message.append("\tex: applicationReport local Radar\n");
+    message.append("\tex: applicationReport local Inventory\n");
     message.append("taskReport [target: local|clusterName|clusterUUID] [application name] [versionID]\n");
     message.append("\tfetches a retained task execution report\n");
     message.append("planUpgrade [target] [approved target bundle] [approved source bundle] [operationID canonical hex] [--query|--accept-active-workload-interruption]\n");

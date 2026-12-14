@@ -1,7 +1,7 @@
 #pragma once
 
 // The plan-only part of Brain's spinApplication admission.  Every
-// application, Nametag's included, takes exactly these generic checks: its
+// application takes exactly these generic checks: its
 // deployment plan is the source of truth for its own shape.  Cluster-state
 // checks (reservation, deployment ID ownership, retained recovery) follow in
 // Brain.
