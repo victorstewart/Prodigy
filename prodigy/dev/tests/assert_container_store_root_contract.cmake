@@ -258,6 +258,17 @@ if(_position EQUAL -1)
    string(APPEND _failures "\n  test_pid_namespace_guard.c no longer keeps Guardian off the host's /crashreport.txt")
 endif()
 
+# A test that builds a Unix socket path at run time checks it against
+# sun_path, so an overlong path fails with its real cause instead of a
+# fallback (tests/test_scratch.h).
+file(GLOB _socket_tests "${PRODIGY_ROOT}/prodigy/dev/tests/*.cpp")
+foreach(_socket_test IN LISTS _socket_tests)
+   file(READ "${_socket_test}" _socket_text)
+   if(_socket_text MATCHES "append\\(\"[^\"]*\\.sock\"" AND NOT _socket_text MATCHES "prodigyTestRequireSocketPathFits")
+      string(APPEND _failures "\n  ${_socket_test} builds a Unix socket path without prodigyTestRequireSocketPathFits")
+   endif()
+endforeach()
+
 if(NOT _failures STREQUAL "")
    message(FATAL_ERROR "container store root contract failed:${_failures}")
 endif()

@@ -3,6 +3,7 @@
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/dev/tests/test_selector.h>
 
 #include <cstdio>
@@ -1624,6 +1625,7 @@ static void runPendingDesignatedMasterRecoveryFixtures(TestSuite& suite)
     String socketPath = {};
     socketPath.assign(socketDirectory);
     socketPath.append("/mothership.sock"_ctv);
+    prodigyTestRequireSocketPathFits(std::string_view(reinterpret_cast<const char *>(socketPath.data()), socketPath.size()));
     ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath.c_str(), 1);
 
     TestBrain brain = {};
@@ -2254,6 +2256,7 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
   String socketPath = {};
   socketPath.assign(socketDirectory);
   socketPath.append("/mothership.sock"_ctv);
+  prodigyTestRequireSocketPathFits(std::string_view(reinterpret_cast<const char *>(socketPath.data()), socketPath.size()));
   const char *previousSocketPath = ::getenv("PRODIGY_MOTHERSHIP_SOCKET");
   String previousSocketPathText = {};
   if (previousSocketPath != nullptr) previousSocketPathText.assign(previousSocketPath);
@@ -3167,6 +3170,7 @@ int main(void)
     String socketPath = {};
     socketPath.assign(socketDirectory);
     socketPath.append("/mothership.sock"_ctv);
+    prodigyTestRequireSocketPathFits(std::string_view(reinterpret_cast<const char *>(socketPath.data()), socketPath.size()));
 
     const char *previousSocketPath = ::getenv("PRODIGY_MOTHERSHIP_SOCKET");
     String previousSocketPathText = {};
@@ -12588,6 +12592,7 @@ int main(void)
     {
       socketPath.assign(socketDirectory);
       socketPath.append("/mothership.sock"_ctv);
+      prodigyTestRequireSocketPathFits(std::string_view(reinterpret_cast<const char *>(socketPath.data()), socketPath.size()));
       suite.expect(createUnixListener(socketPath, listenerFD),
                    "brain_close_handler_mothership_unix_listener_follower_creates_socket_path");
       suite.expect(::access(socketPath.c_str(), F_OK) == 0,
