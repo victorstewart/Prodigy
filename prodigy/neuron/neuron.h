@@ -3721,6 +3721,28 @@ protected:
         advertisement ? ContainerTopic::advertisementPairing : ContainerTopic::subscriptionPairing, packedPayload);
   }
 
+  // An activation on one of the five roles is applied only when the
+  // container can be told it. Otherwise the whole activation is refused: no
+  // plan change and no network policy for a peer the container cannot name.
+  // A slot that is not a role is never told and keeps its policy path.
+  static bool pairingActivationRefused(const Container *container, bool advertisement,
+                                       const ProdigyWire::NeuronPairingControl& control, uint16_t advertisedPort)
+  {
+    if (control.activate == false || prodigyPairingServiceRole(control.service) == 0) return false;
+    ProdigyPairingFrame frame = {};
+    if (ProdigyWire::containerPairingFrameFor(control.service, control.peerShardGroup,
+                                              advertisement ? advertisedPort : control.port, control.secret, control.address,
+                                              control.peerApplicationName, true, frame))
+    {
+      return false;
+    }
+    basics_log("neuron %s refused: the peer cannot be framed containerUUID=%llu service=%llu nameBytes=%llu\n",
+               advertisement ? "advertisementPairing" : "subscriptionPairing",
+               (unsigned long long)container->plan.uuid, (unsigned long long)control.service,
+               (unsigned long long)control.peerApplicationName.size());
+    return true;
+  }
+
   static void cancelPendingPairingActivation(Vector<String>& payloads, bool advertisement,
                                              uint128_t secret, uint128_t address, uint64_t service)
   {
@@ -3804,6 +3826,7 @@ protected:
         }
 
         const uint16_t advertisedPort = prodigyContainerAdvertisedPort(container->plan, control.service);
+        if (pairingActivationRefused(container, advertisement, control, advertisedPort)) continue;
         const bool changed = applyPairingControlToPlan(container->plan, advertisement, control);
         if ((changed || control.replayRuntime) &&
             container->syncDeclaredNetworkPairingPolicy(control.activate == false, control.address,
@@ -11054,6 +11077,7 @@ public:
                                              control.service);
               pairingIdentityFromPlan(container->plan, advertisement, control);
             }
+            if (pairingActivationRefused(container, advertisement, control, advertisedPort)) break;
             bool changed = applyPairingControlToPlan(container->plan, advertisement, control);
             basics_log("neuron %s apply containerUUID=%llu payloadBytes=%u streamActive=%d\n",
                        topicName,

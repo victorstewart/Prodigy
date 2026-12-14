@@ -1423,6 +1423,32 @@ static void testNeuronFramesPairingsByName(TestSuite& suite)
                    frame.role == clients && frame.serviceShardGroup == 2 && frame.peerShardGroup == 2 && frame.port == 3210,
                "neuron_subscriber_is_told_inventory_clients_group_2_of_group_2");
 
+  // An activation the container cannot be told is refused as a whole: no
+  // plan change, no frame. The handler is reached directly, past ingress.
+  auto handled = [&](NeuronTopic topic, const ProdigyWire::NeuronPairingControl& control) {
+    String payload = {};
+    if (ProdigyWire::serializeNeuronPairingControlPayload(payload, control) == false) return false;
+    String frame = {};
+    const uint32_t offset = Message::appendHeader(frame, topic);
+    Message::append(frame, member.plan.uuid);
+    Message::append<Alignment::one>(frame, payload.data(), uint32_t(payload.size()));
+    Message::finish(frame, offset);
+    runtime.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    return true;
+  };
+  for (const char *bad : {"", "9lives", "in ventory"})
+  {
+    ProdigyWire::NeuronPairingControl unnamed = subscription;
+    unnamed.secret = 0x5A;
+    unnamed.address = 0x6A;
+    unnamed.peerApplicationName.assign(bad);
+    const bool sent = handled(NeuronTopic::subscriptionPairing, unnamed);
+    suite.expect(!sent || (countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 0 &&
+                           ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                                      SubscriptionPairing(unnamed.secret, unnamed.address, inventoryClients, 3210)) == nullptr),
+                 "neuron_refuses_an_activation_whose_peer_it_cannot_name");
+  }
+
   // topologyBridge (slot 6) stays internal: applied to the plan, never told.
   ProdigyWire::NeuronPairingControl bridged = subscription;
   bridged.secret = 0x53;
