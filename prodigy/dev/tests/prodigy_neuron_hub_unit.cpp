@@ -318,12 +318,84 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
     Ring::shuttingDown = false;
     Ring::createRing(64, 64, 8, 4, -1, -1, 8);
 
+    struct Adopter final : ResizeAdopter
+    {
+      unsigned calls = 0;
+      uint64_t pending = 0;
+      void resourceDelta(const ProdigyWire::ResourceDelta& request) override
+      {
+        ++calls;
+        pending = request.deltaID;
+      }
+    } adopter;
     TestNeuronHubDispatch dispatch = {};
     NeuronHub hub(&dispatch);
     hub.afterRing();
+    auto frameFor = [](const ProdigyWire::ResourceDelta& delta) {
+      String payload, frame;
+      if (ProdigyWire::serializeResourceDelta(payload, delta))
+        ProdigyWire::constructPackedFrame(frame, ContainerTopic::resourceDelta, payload);
+      return frame;
+    };
+    auto sent = [&](const String& expected) {
+      const bool matches = expected.size() && hub.neuron.wBuffer.size() == expected.size() &&
+          std::memcmp(hub.neuron.wBuffer.data(), expected.data(), expected.size()) == 0;
+      hub.neuron.wBuffer.clear();
+      return matches;
+    };
+
+    // Before an adopter registers, a request changes the grant without a reply.
+    ProdigyWire::ResourceDelta request = {};
+    request.deltaID = 40;
+    request.nLogicalCores = 2;
+    request.cpuMillis = 2000;
+    request.lowCPU = 2;
+    request.highCPU = 3;
+    request.memoryMB = 1024;
+    request.storageMB = 4096;
+    String first = frameFor(request);
+    if (first.size()) hub.neuronHandler(reinterpret_cast<Message *>(first.data()));
+    suite.expect(first.size() && hub.parameters.nLogicalCores == 2 && hub.parameters.memoryMB == 1024 &&
+                     hub.parameters.storageMB == 4096 && hub.neuron.wBuffer.size() == 0,
+                 "neuron_hub_undeclared_resize_applies_without_answer");
+
+    suite.expect(hub.registerResizeAdopter(&adopter, 45), "neuron_hub_registers_resize_adopter");
     hub.signalReady();
     hub.signalRuntimeReady();
     hub.neuron.wBuffer.clear();
+    request.deltaID = 41;
+    request.nLogicalCores = 6;
+    request.cpuMillis = 6000;
+    request.highCPU = 7;
+    request.memoryMB = 2048;
+    request.storageMB = 8192;
+    String frame = frameFor(request);
+    auto deliver = [&] {
+      if (frame.size()) hub.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    };
+    deliver();
+    auto reply = request;
+    reply.phase = ProdigyWire::ResourceDeltaPhase::deferred;
+    reply.reason.assign("workers quiescing"_ctv);
+    const String deferred = frameFor(reply);
+    suite.expect(adopter.calls == 1 && adopter.pending == request.deltaID &&
+                     !hub.adoptResourceDelta(40, 5, 5000, 2048, 8192) &&
+                     hub.deferResourceDelta(adopter.pending, reply.reason) && sent(deferred) &&
+                     hub.parameters.memoryMB == 1024 && hub.parameters.nLogicalCores == 2,
+                 "neuron_hub_deferred_resize_preserves_grant_and_refuses_stale_adoption");
+    deliver();
+    suite.expect(adopter.calls == 1 && sent(deferred), "neuron_hub_duplicate_replays_deferred_without_dispatch");
+    reply.phase = ProdigyWire::ResourceDeltaPhase::adopted;
+    reply.reason.clear();
+    reply.nLogicalCores = 5;
+    reply.cpuMillis = 5000;
+    const String adopted = frameFor(reply);
+    suite.expect(hub.adoptResourceDelta(adopter.pending, 5, 5000, 2048, 8192) && sent(adopted) &&
+                     hub.parameters.nLogicalCores == 5 && hub.parameters.memoryMB == 2048 &&
+                     hub.parameters.storageMB == 8192 && hub.parameters.lowCPU == 2 && hub.parameters.highCPU == 7,
+                 "neuron_hub_late_adoption_installs_reported_grant");
+    deliver();
+    suite.expect(adopter.calls == 1 && sent(adopted), "neuron_hub_duplicate_replays_latest_adoption");
 
     int client = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     const bool connected = client >= 0 &&
@@ -351,6 +423,13 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
       }
       suite.expect(neuronHubReplayContainsReadyTopics(replay, replaySize),
                    "neuron_hub_accepted_reconnect_replays_latched_healthy_and_runtime_ready");
+      String declaration, expected;
+      const bool encoded = ProdigyWire::serializeResizeAdoptionDeclaration(declaration, {true, 45}) &&
+          ProdigyWire::constructPackedFrame(expected, ContainerTopic::healthy, declaration);
+      expected.append(adopted);
+      suite.expect(encoded && ProdigyWire::constructPackedFrame(expected, ContainerTopic::runtimeReady, String{}) &&
+                       replaySize == expected.size() && std::memcmp(replay, expected.data(), replaySize) == 0,
+                   "neuron_hub_reconnect_replays_only_latest_adoption_after_declared_ready");
       ::close(client);
     }
     else if (client >= 0)
