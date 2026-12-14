@@ -134,6 +134,7 @@ public:
   String osID;
   String osVersionID;
   int64_t bootTimeMs = 0;
+  String processInstance = {};
 
   uint8_t datacenterUniqueTag(void)
   {

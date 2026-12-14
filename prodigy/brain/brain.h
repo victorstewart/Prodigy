@@ -8399,21 +8399,51 @@ public:
     return key;
   }
 
-  // The stop for machineKey. When this process bootstrapped the machine, it
-  // stops only the Prodigy that bootstrap started: a later start (another
+  // The stop for machineKey. With a known instance (the one the machine's
+  // Neuron registered with this Brain, else the one a bootstrap from this
+  // process started) it stops only that Prodigy: a later start (another
   // bootstrap, perhaps by a Brain that took over as master) changes the
-  // unit's InvocationID and makes this stop a no-op. Otherwise it stops
+  // unit's InvocationID and makes this stop a no-op. Without one it stops
   // whatever Prodigy runs, so the caller gates it with
   // remoteBootstrapStopStillWanted.
-  static String remoteBootstrapStopCommand(const String& machineKey, bool& instanceKnown)
+  static String remoteBootstrapStopCommand(const String& machineKey, const String& registeredInstance, bool& instanceKnown)
   {
     String stop = "systemctl stop prodigy"_ctv;
     String instance = {};
-    instanceKnown = ProdigyRemoteBootstrapInstances::take(machineKey, instance);
+    const bool recorded = ProdigyRemoteBootstrapInstances::take(machineKey, instance);
+    // What the machine's Neuron last registered with this Brain is newer
+    // than what a bootstrap from this process saw.
+    if (registeredInstance.size() > 0) instance = registeredInstance;
+    instanceKnown = recorded || registeredInstance.size() > 0;
     if (instanceKnown == false) return stop;
+    if (instance.size() >= 4 && memcmp(instance.data(), "pid:", 4) == 0)
+    {
+      // Not a systemd unit, so systemctl cannot stop it.
+      return "echo 'prodigy runs outside systemd; stop skipped'"_ctv;
+    }
     String command = {};
     prodigyBuildInstanceConditionalStopCommand(prodigyRemoteBootstrapInstanceQuery, instance, stop, command);
     return command;
+  }
+
+  // The instance the machine's Neuron registered with this Brain from, if any.
+  String registeredProdigyInstance(const ClusterMachine& clusterMachine) const
+  {
+    const Machine *machine = findMachineForStop(clusterMachine);
+    return machine ? machine->prodigyInstance : String();
+  }
+
+  const Machine *findMachineForStop(const ClusterMachine& clusterMachine) const
+  {
+    uint32_t resolvedPrivate4 = 0;
+    (void)resolveClusterMachinePrivate4(clusterMachine, resolvedPrivate4);
+    IPAddress peerAddress = {};
+    String peerAddressText = {};
+    const bool havePeerAddress = resolveClusterMachinePeerAddress(clusterMachine, peerAddress, peerAddressText);
+    Vector<ClusterMachinePeerAddress> peerAddresses;
+    resolveClusterMachinePeerAddresses(clusterMachine, peerAddresses);
+    return findMachineByIdentity(clusterMachine.uuid, resolvedPrivate4, &peerAddresses,
+        havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr);
   }
 
   // The gate for a stop that cannot name the instance it was decided for,
@@ -8423,15 +8453,7 @@ public:
   bool remoteBootstrapStopStillWanted(const ClusterMachine& clusterMachine, uint64_t epoch) const
   {
     if (weAreMaster == false || masterAuthorityEpoch != epoch) return false;
-    uint32_t resolvedPrivate4 = 0;
-    (void)resolveClusterMachinePrivate4(clusterMachine, resolvedPrivate4);
-    IPAddress peerAddress = {};
-    String peerAddressText = {};
-    const bool havePeerAddress = resolveClusterMachinePeerAddress(clusterMachine, peerAddress, peerAddressText);
-    Vector<ClusterMachinePeerAddress> peerAddresses;
-    resolveClusterMachinePeerAddresses(clusterMachine, peerAddresses);
-    const Machine *machine = findMachineByIdentity(clusterMachine.uuid, resolvedPrivate4, &peerAddresses,
-        havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr);
+    const Machine *machine = findMachineForStop(clusterMachine);
     return machine == nullptr || neuronControlStreamActive(machine) == false;
   }
 
@@ -8648,7 +8670,7 @@ public:
     plan.ssh.hostPublicKeyOpenSSH = clusterMachine.ssh.hostPublicKeyOpenSSH;
     const String machineKey = remoteBootstrapMachineKey(clusterMachine);
     bool instanceKnown = false;
-    plan.stopCommand = remoteBootstrapStopCommand(machineKey, instanceKnown);
+    plan.stopCommand = remoteBootstrapStopCommand(machineKey, registeredProdigyInstance(clusterMachine), instanceKnown);
     std::function<bool()> stillWanted = {};
     if (instanceKnown == false)
     {
@@ -56382,6 +56404,13 @@ public:
           if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, retiredCousinPurposeVersion);
           uint64_t reportedBinaryVersion = 0;
           if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, reportedBinaryVersion);
+          machine->prodigyInstance.clear();
+          if (args < message->terminal())
+          {
+            String processInstance = {};
+            Message::extractToStringView(args, processInstance);
+            if (prodigyProcessInstanceValid(processInstance)) machine->prodigyInstance.assign(processInstance);
+          }
           neuron->reportedBinaryVersion = reportedBinaryVersion;
           neuron->reportedBinaryVersionIOGeneration = neuron->ioGeneration;
           resumeInPlaceRolloutsHeldForNeuronVersions();

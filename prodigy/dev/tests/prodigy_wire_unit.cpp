@@ -1,5 +1,6 @@
 #include <prodigy/ingress.validation.h>
 #include <prodigy/wire.h>
+#include <prodigy/version.h>
 #include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/container.inplace.root.h>
@@ -3316,6 +3317,25 @@ int main(int argc, char **argv)
             "neuron_registration_rejects_unrecognized_extra_tail");
       }
     }
+
+    // binaryVersion is followed by the processInstance the Neuron runs as.
+    frame.clear();
+    Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
+        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0), uint64_t(ProdigyBinaryVersion),
+        "pid:4242:987654"_ctv);
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+        "neuron_registration_accepts_process_instance_after_binary_version");
+    frame.clear();
+    Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
+        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0), uint64_t(ProdigyBinaryVersion));
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+        "neuron_registration_requires_process_instance_after_binary_version");
+    suite.expect(prodigyProcessInstanceValid("4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a"_ctv) && prodigyProcessInstanceValid("pid:1:2"_ctv) &&
+        !prodigyProcessInstanceValid(String()) && !prodigyProcessInstanceValid("a b"_ctv) &&
+        !prodigyProcessInstanceValid("0123456789012345678901234567890123456789012345678901234567890123456789"_ctv),
+        "process_instance_shape");
 
     // Retired cross-cluster topics keep their numbers as reserved slots and
     // every ingress direction rejects them, with or without a payload.

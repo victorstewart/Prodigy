@@ -2697,15 +2697,17 @@ protected:
     // ProdigyBinaryVersion(8). The Brain reads the slots positionally, so the
     // retired bytes stay zero.  Brain holds work that needs every Neuron at its
     // own version (in-place stateful rollouts) on this value.
+    // processInstance follows, so a Brain can limit a stop of this machine
+    // to the Prodigy that registered.
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), reportedDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0),
-                         uint64_t(ProdigyBinaryVersion));
+                         uint64_t(ProdigyBinaryVersion), processInstance);
 
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0),
-                         uint64_t(ProdigyBinaryVersion));
+                         uint64_t(ProdigyBinaryVersion), processInstance);
   }
 
   void queueAttestedInitialBrainControlFrames(NeuronBrainControlStream *stream)
@@ -5885,6 +5887,45 @@ public:
     return Time::now<TimeResolution::ms>();
   }
 
+  // Which Prodigy this is: systemd's INVOCATION_ID for the unit's current
+  // start, or pid:<pid>:<start time in clock ticks> outside systemd.
+  static String currentProcessInstance(void)
+  {
+    String instance = {};
+    if (const char *invocation = std::getenv("INVOCATION_ID"); invocation != nullptr)
+    {
+      instance.assign(invocation);
+      if (prodigyProcessInstanceValid(instance)) return instance;
+    }
+    uint64_t startTime = 0;
+    String stat = {};
+    Filesystem::openReadAtClose(-1, "/proc/self/stat"_ctv, stat);
+    std::string_view view(reinterpret_cast<const char *>(stat.data()), stat.size());
+    // starttime is field 22; fields 3 onward follow the ") " that closes the
+    // command name, so it is the 20th token after it.
+    if (size_t close = view.rfind(')'); close != std::string_view::npos)
+    {
+      view.remove_prefix(close + 1);
+      uint32_t token = 0;
+      size_t at = 0;
+      while (at < view.size())
+      {
+        while (at < view.size() && view[at] == ' ') at += 1;
+        const size_t begin = at;
+        while (at < view.size() && view[at] != ' ' && view[at] != '\n') at += 1;
+        if (at == begin) break;
+        if (++token == 20)
+        {
+          for (size_t index = begin; index < at && view[index] >= '0' && view[index] <= '9'; ++index)
+            startTime = startTime * 10 + uint64_t(view[index] - '0');
+          break;
+        }
+      }
+    }
+    instance.snprintf<"pid:{itoa}:{itoa}"_ctv>(uint64_t(::getpid()), startTime);
+    return instance;
+  }
+
   static void resetSignalForOSUpdateChild(int signal)
   {
     struct sigaction action = {};
@@ -6157,6 +6198,7 @@ public:
     if (!ContainerManager::bootContainerStorage())
       std::fprintf(stderr, "Neuron container admission unavailable: /containers requires Btrfs with simple quotas, set by the installer\n");
     bootTimeMs = registrationBootTimeMs();
+    processInstance = currentProcessInstance();
 
     private4.is6 = false;
 

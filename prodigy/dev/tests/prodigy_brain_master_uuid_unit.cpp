@@ -6462,6 +6462,71 @@ int main(void)
     }
   }
 
+  // A bootstrap stop is limited to the Prodigy the machine's Neuron
+  // registered from; a stop without a known instance is sent only while this
+  // Brain is still master in the deciding epoch and has no live Neuron on it.
+  {
+    ScopedRing scopedRing = {};
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.ignited = true;
+    brain.masterAuthorityEpoch = 7;
+
+    Machine machine = {};
+    machine.uuid = uint128_t(0x902177);
+    machine.private4 = IPAddress("10.128.15.217", false).v4;
+    machine.state = MachineState::deploying;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&machine.neuron);
+    ClusterMachine target = {};
+    target.uuid = machine.uuid;
+
+    int peerFD = -1;
+    if (installNeuronSocket(brain, machine, peerFD))
+    {
+      String buffer = {};
+      Message *message = buildNeuronMessage(buffer, NeuronTopic::registration, int64_t(1'700'000'000'005),
+          "linux-6.10.1"_ctv, "arch"_ctv, "rolling"_ctv, false, "0123456789abcdef"_ctv,
+          uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0), uint64_t(ProdigyBinaryVersion),
+          "4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a"_ctv);
+      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+                   "neuron_registration_with_process_instance_valid_for_brain");
+      brain.testNeuronHandler(&machine.neuron, message);
+      suite.expect(machine.prodigyInstance.equals("4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a"_ctv),
+                   "brain_records_the_registered_prodigy_instance");
+      bool known = false;
+      const String stop = Brain::remoteBootstrapStopCommand("unit:22"_ctv, brain.registeredProdigyInstance(target), known);
+      suite.expect(known && std::strstr(String(stop).c_str(), "'4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a'") != nullptr &&
+                       std::strstr(String(stop).c_str(), "InvocationID") != nullptr,
+                   "bootstrap_stop_is_conditional_on_the_registered_instance");
+      suite.expect(brain.remoteBootstrapStopStillWanted(target, 7) == false,
+                   "bootstrap_stop_gate_says_no_while_the_neuron_stream_is_live");
+      Ring::uninstallFromFixedFileSlot(&machine.neuron);
+      ::close(peerFD);
+      machine.neuron.fd = -1;
+    }
+    else
+    {
+      suite.expect(false, "bootstrap_stop_gate_fixture_installs_neuron_socket");
+    }
+    machine.neuron.connected = false;
+    suite.expect(brain.remoteBootstrapStopStillWanted(target, 7), "bootstrap_stop_gate_says_yes_without_a_live_neuron_in_the_same_epoch");
+    suite.expect(brain.remoteBootstrapStopStillWanted(target, 6) == false, "bootstrap_stop_gate_says_no_after_the_master_epoch_changed");
+    brain.weAreMaster = false;
+    suite.expect(brain.remoteBootstrapStopStillWanted(target, 7) == false, "bootstrap_stop_gate_says_no_once_not_master");
+    bool known = true;
+    const String blind = Brain::remoteBootstrapStopCommand("unit-unknown:22"_ctv, String(), known);
+    suite.expect(known == false && blind.equals("systemctl stop prodigy"_ctv), "bootstrap_stop_without_an_instance_is_left_to_the_gate");
+    brain.neurons.erase(&machine.neuron);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
+
   {
     ScopedRing scopedRing = {};
     TestBrain brain = {};

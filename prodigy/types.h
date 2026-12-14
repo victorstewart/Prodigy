@@ -14418,3 +14418,17 @@ static void serialize(S&& serializer, ContainerParameters& params)
     serializer.object(params.statefulStoreSeedAuthority);
   }
 }
+
+// A Prodigy instance as a Neuron reports it at registration: its systemd
+// unit's InvocationID, or pid:<pid>:<start time>. 1..64 characters of
+// [0-9A-Za-z:-].
+static inline bool prodigyProcessInstanceValid(const String& instance)
+{
+  if (instance.size() == 0 || instance.size() > 64) return false;
+  for (uint64_t index = 0; index < instance.size(); ++index)
+  {
+    const char c = char(instance[index]);
+    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ':' || c == '-')) return false;
+  }
+  return true;
+}
