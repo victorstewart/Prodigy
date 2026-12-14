@@ -2253,6 +2253,110 @@ static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
   havePersistedBrainSnapshot = false;
 }
 
+// B9-B11 measurement: what one persistent snapshot (B9), one admission
+// answer (B10, the same work) and one authority transition digest (B11) cost
+// on the Ring at a given cluster size. It asserts only that the state was
+// captured; the timings are evidence, printed for the report.
+static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentCount, uint32_t machineCount, uint32_t containerCount)
+{
+  PersistenceRing ring;
+  ProdigyHostControlNetwork network;
+  ProdigyBrain brain(network, {});
+  brain.weAreMaster = true;
+  brain.brainConfig.clusterUUID = 0xB9B11;
+  std::vector<std::unique_ptr<Machine>> machines;
+  std::vector<std::unique_ptr<ApplicationDeployment>> deployments;
+  std::vector<std::unique_ptr<ContainerView>> containers;
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    auto machine = std::make_unique<Machine>();
+    machine->uuid = uint128_t(0xB9000000ULL + index);
+    machine->private4 = 0x0A000000u + index;
+    machine->state = MachineState::healthy;
+    machine->runtimeReady = true;
+    brain.machines.insert(machine.get());
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine.get());
+    machines.push_back(std::move(machine));
+  }
+  for (uint32_t index = 0; index < deploymentCount; ++index)
+  {
+    auto deployment = std::make_unique<ApplicationDeployment>();
+    deployment->plan.config.applicationID = uint16_t(0x100 + index);
+    deployment->plan.config.versionID = 0x3003;
+    deployment->plan.config.nLogicalCores = 1;
+    deployment->plan.config.memoryMB = 256;
+    deployment->plan.config.storageMB = 512;
+    brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment.get());
+    deployments.push_back(std::move(deployment));
+  }
+  for (uint32_t index = 0; index < containerCount; ++index)
+  {
+    auto container = std::make_unique<ContainerView>();
+    container->uuid = uint128_t(0xC0000000ULL + index);
+    container->machine = machines[index % machineCount].get();
+    container->deploymentID = deployments[index % deploymentCount]->plan.config.deploymentID();
+    container->state = ContainerState::healthy;
+    container->fragment = 1 + (index % 200);
+    container->machine->upsertContainerIndexEntry(container->deploymentID, container.get());
+    brain.containers.insert_or_assign(container->uuid, container.get());
+    containers.push_back(std::move(container));
+  }
+
+  constexpr uint32_t samples = 30;
+  std::vector<int64_t> snapshotUs, transitionUs;
+  uint64_t retained = 0, capturedContainers = 0, plans = 0, transitionBytes = 0;
+  bool ok = true;
+  for (uint32_t sample = 0; sample < samples; ++sample)
+  {
+    auto began = std::chrono::steady_clock::now();
+    {
+      auto snapshot = brain.buildPersistentBrainSnapshot();
+      prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
+      capturedContainers = snapshot.masterAuthority.containerRuntimeStates.size();
+      plans = snapshot.masterAuthority.deploymentPlans.size();
+      ok = ok && ProdigyPersistentStateWriter::detach(snapshot);
+      retained = ProdigyPersistentStateWriter::retainedBytesFor(snapshot);
+    }
+    snapshotUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    began = std::chrono::steady_clock::now();
+    {
+      String serialized = {}, digest = {};
+      ok = ok && brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+      transitionBytes = serialized.size();
+    }
+    transitionUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+  }
+  auto percentile = [](std::vector<int64_t> values, uint32_t rank) {
+    std::sort(values.begin(), values.end());
+    return values[std::min<size_t>(values.size() - 1, (values.size() * rank + 99) / 100 - 1)];
+  };
+  std::printf("SNAPSHOT_SCALE deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
+              "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
+              deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
+              (unsigned long long)retained, (long long)percentile(snapshotUs, 50), (long long)percentile(snapshotUs, 95),
+              (long long)percentile(snapshotUs, 100), (unsigned long long)transitionBytes, (long long)percentile(transitionUs, 50),
+              (long long)percentile(transitionUs, 95), (long long)percentile(transitionUs, 100));
+  std::fflush(stdout);
+  suite.expect(ok && plans == deploymentCount && capturedContainers == containerCount,
+               "snapshot_scale_captures_every_deployment_and_container");
+  for (auto& container : containers)
+  {
+    container->machine->removeContainerIndexEntry(container->deploymentID, container.get());
+    brain.containers.erase(container->uuid);
+  }
+  brain.deployments.clear();
+  for (auto& machine : machines)
+  {
+    brain.machinesByUUID.erase(machine->uuid);
+    brain.machines.erase(machine.get());
+  }
+  (void)network.shutdown();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
 static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -3811,6 +3915,14 @@ int main(void)
       std::strcmp(only, "machine-fragment-registry") == 0)
   {
     testPersistentMachineFragmentRegistry(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "snapshot-capture-scale") == 0)
+  {
+    measureSnapshotCaptureAtScale(suite, 20, 10, 200);
+    measureSnapshotCaptureAtScale(suite, 200, 100, 2000);
+    measureSnapshotCaptureAtScale(suite, 400, 200, 4000);
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
