@@ -26,6 +26,32 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowMat
          bpf_memcmp(&state->binding, binding, sizeof(*binding)) == 0;
 }
 
+// Public ingress passes the portal slot that selected the new owner; every
+// other claim passes SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT and never replaces an
+// owner.
+#define SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT 0xffffffffU
+
+// A flow's recorded owner is live while it is still a target of the portal
+// slot that carries the flow: the wh_targets row {slot, owner container}
+// that Brain's wormhole opening writes and its closing removes. One hash
+// lookup in the selecting program's own wh_targets, no loop. Once the row
+// is gone the owner is retired and can no longer hold the flow against the
+// slot's live target.
+__attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwnerRetired(__u32 ownerSlot,
+                                                                                           const struct switchboard_wormhole_flow *state)
+{
+  if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT || state == NULL)
+  {
+    return false;
+  }
+  struct switchboard_wormhole_target_key key = {
+      .slot = ownerSlot,
+  };
+  bpf_memcpy(key.container, state->container, sizeof(key.container));
+  __u16 *targetPort = bpf_map_lookup_elem(&wh_targets, &key);
+  return targetPort == NULL || *targetPort == 0;
+}
+
 __attribute__((__always_inline__)) static inline __u64 switchboardWormholeFlowAtomicTransition(const struct switchboard_wormhole_flow *state)
 {
   return __sync_val_compare_and_swap((__u64 *)&state->transition, 0, 0);
@@ -195,7 +221,8 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshEstablish
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardClaimPendingWormholeFlow(const struct flow_key *key,
-                                                                                           const struct switchboard_wormhole_flow *desired)
+                                                                                           const struct switchboard_wormhole_flow *desired,
+                                                                                           __u32 ownerSlot)
 {
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, desired->binding.owner_generation);
   struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
@@ -214,10 +241,27 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPendingWor
   }
 
   __u32 phase = switchboardWormholeFlowTransitionPhase(switchboardWormholeFlowAtomicTransition(state));
-  return switchboardWormholeFlowAtomicExpiry(state) > now &&
-         switchboardWormholeFlowReservedAdmissionClear(state) &&
-         (phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING || phase == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN) &&
-         switchboardWormholeFlowMatches(state, &desired->binding, desired->container, desired->disposition);
+  if (switchboardWormholeFlowAtomicExpiry(state) > now &&
+      switchboardWormholeFlowReservedAdmissionClear(state) &&
+      (phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING || phase == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN) &&
+      switchboardWormholeFlowMatches(state, &desired->binding, desired->container, desired->disposition))
+  {
+    return true;
+  }
+
+  // The recorded owner left the slot's targets: the flow passes to the
+  // target that selection chose now. A late reply from the retired owner no
+  // longer matches and is dropped; it cannot claim, as only ingress claims.
+  // An expired row is never replaced: the expiry collector deletes only rows
+  // it read as expired, so packet paths leave those keys to it.
+  if (switchboardWormholeFlowAtomicExpiry(state) <= now ||
+      switchboardWormholeFlowOwnerRetired(ownerSlot, state) == false ||
+      bpf_map_update_elem(&wh_pending, &ownerKey, desired, BPF_EXIST) != 0)
+  {
+    return false;
+  }
+  state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
+  return state != NULL && switchboardWormholeFlowMatches(state, &desired->binding, desired->container, desired->disposition);
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardCurrentContainerID(__u8 container[5])
@@ -235,11 +279,39 @@ __attribute__((__always_inline__)) static inline bool switchboardCurrentContaine
   return true;
 }
 
+// An established owner that left the slot's targets no longer holds the
+// flow: delete its row so the claim below can pass the flow on. Returns true
+// when the row is gone.
+__attribute__((__always_inline__)) static inline bool switchboardRetireEstablishedWormholeFlowOwner(const struct flow_key *key,
+                                                                                                     const struct switchboard_wormhole_egress_binding *binding,
+                                                                                                     __u32 ownerSlot)
+{
+  if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
+  {
+    return false;
+  }
+  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
+  struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  if (state == NULL)
+  {
+    return true;
+  }
+  // As for pending rows, an expired row stays for the expiry collector: a
+  // fresh owner promoted under the same key must never be the row it deletes.
+  if (switchboardWormholeFlowAtomicExpiry(state) <= bpf_ktime_get_ns() ||
+      switchboardWormholeFlowOwnerRetired(ownerSlot, state) == false)
+  {
+    return false;
+  }
+  return bpf_map_delete_elem(&wh_flows, &ownerKey) == 0 || bpf_map_lookup_elem(&wh_flows, &ownerKey) == NULL;
+}
+
 __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFlow(const struct flow_key *key,
                                                                                    const struct switchboard_wormhole_egress_binding *binding,
                                                                                    const __u8 container[5],
                                                                                    __u8 disposition,
-                                                                                   __u8 proto)
+                                                                                   __u8 proto,
+                                                                                   __u32 ownerSlot)
 {
   if (key == NULL || binding == NULL || container == NULL ||
       (disposition != SWITCHBOARD_WORMHOLE_FLOW_PRIVATE && disposition != SWITCHBOARD_WORMHOLE_FLOW_PUBLIC) ||
@@ -263,11 +335,16 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
   desired->expiresAtNs = now + switchboardWormholeInitialFlowLifetimeNs(proto);
 
   int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, false);
+  if (established == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT &&
+      switchboardRetireEstablishedWormholeFlowOwner(key, binding, ownerSlot))
+  {
+    established = SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
+  }
   if (established != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
   {
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
-  return switchboardClaimPendingWormholeFlow(key, desired);
+  return switchboardClaimPendingWormholeFlow(key, desired, ownerSlot);
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardAuthorizePendingWormholeFlow(const struct flow_key *key,
@@ -485,7 +562,8 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowKey
 __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
-                                                                                             const struct portal_definition *portal)
+                                                                                             const struct portal_definition *portal,
+                                                                                             __u32 ownerSlot)
 {
   if (packet == NULL || portal == NULL ||
       portal->port != packet->flow.port16[1] || portal->proto != packet->flow.proto ||
@@ -515,19 +593,24 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
 
   int established = switchboardRefreshEstablishedWormholeFlow(&reply, binding, containerID->value,
                                                                SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, false);
-  if (established != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
+  if (established == SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
-    return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
+    return true;
+  }
+  if (established == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT && ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
+  {
+    return false;
   }
 
   return switchboardClaimWormholeFlow(&reply, binding, containerID->value,
-                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto);
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, ownerSlot);
 }
 
 __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
-                                                                                             const struct portal_definition *portal)
+                                                                                             const struct portal_definition *portal,
+                                                                                             __u32 ownerSlot)
 {
   if (packet == NULL || containerID == NULL || containerID->hasID == false || portal == NULL || targetPort == 0 ||
       portal->addr4 != packet->flow.dst || portal->port != packet->flow.port16[1] ||
@@ -566,13 +649,17 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
 
   int established = switchboardRefreshEstablishedWormholeFlow(&reply, flowBinding, containerID->value,
                                                                SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, false);
-  if (established != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
+  if (established == SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
-    return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
+    return true;
+  }
+  if (established == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT && ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
+  {
+    return false;
   }
 
   return switchboardClaimWormholeFlow(&reply, flowBinding, containerID->value,
-                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto);
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, ownerSlot);
 }
 
 __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(struct iphdr *iph,
@@ -679,7 +766,8 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
                                       configured,
                                       container,
                                       SWITCHBOARD_WORMHOLE_FLOW_PRIVATE,
-                                      iph->protocol);
+                                      iph->protocol,
+                                      SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT);
 }
 
 __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(struct ipv6hdr *ip6h,
@@ -774,7 +862,8 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
                                       configured,
                                       container,
                                       SWITCHBOARD_WORMHOLE_FLOW_PRIVATE,
-                                      ip6h->nexthdr);
+                                      ip6h->nexthdr,
+                                      SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT);
 }
 
 __attribute__((__always_inline__)) static inline int switchboardResolveWormholeReplyOwnership(struct switchboard_wormhole_flow *established,

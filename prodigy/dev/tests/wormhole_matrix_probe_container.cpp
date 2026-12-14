@@ -83,6 +83,51 @@ private:
 
   std::string instanceID;
 
+  // A TCP connection that opened with an echo line stays open: every
+  // "wormhole-echo:<n>" line is answered with "<line>:<instance>" so a client
+  // can hold a connection across a hand-over and see who answered it.
+  class EchoSession {
+  public:
+
+    int fd = -1;
+    std::string pending;
+  };
+  std::vector<EchoSession> echoSessions;
+
+  bool answerEchoLines(EchoSession& session)
+  {
+    size_t newline = 0;
+    while ((newline = session.pending.find('\n')) != std::string::npos)
+    {
+      std::string reply = session.pending.substr(0, newline);
+      session.pending.erase(0, newline + 1);
+      if (std::string_view(reply).starts_with(kEchoPrefix) == false)
+      {
+        return false;
+      }
+      reply.push_back(':');
+      reply.append(instanceID);
+      reply.push_back('\n');
+      if (send(session.fd, reply.data(), reply.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(reply.size()))
+      {
+        return false;
+      }
+    }
+    return session.pending.size() < 4096;
+  }
+
+  bool readEchoSession(EchoSession& session)
+  {
+    char buffer[2048] = {};
+    ssize_t received = recv(session.fd, buffer, sizeof(buffer), 0);
+    if (received <= 0)
+    {
+      return false;
+    }
+    session.pending.append(buffer, size_t(received));
+    return answerEchoLines(session);
+  }
+
   std::unique_ptr<NeuronHub> neuronHub;
   std::vector<Listener> listeners;
   std::atomic<bool> stopRequested {false};
@@ -260,6 +305,21 @@ private:
 
     char buffer[512] = {};
     ssize_t received = recv(accepted, buffer, sizeof(buffer), 0);
+    if (received > 0 && std::string_view(buffer, size_t(received)).starts_with(kEchoPrefix))
+    {
+      EchoSession session = {};
+      session.fd = accepted;
+      session.pending.assign(buffer, size_t(received));
+      if (answerEchoLines(session))
+      {
+        echoSessions.push_back(std::move(session));
+      }
+      else
+      {
+        close(accepted);
+      }
+      return true;
+    }
     if (received <= 0 || std::string_view(buffer, size_t(received)) != kOpenPayload)
     {
       appendTrace("probe.tcp.bad_payload", listener.label.c_str());
@@ -287,29 +347,37 @@ private:
     appendTrace("probe.serve.begin");
     bool reportedAllOK = false;
 
-    while (stopRequested.load(std::memory_order_relaxed) == false)
+    // A shutdown stops accepting but drains: held echo sessions are served
+    // until their clients close them or the kill deadline ends the process.
+    while (stopRequested.load(std::memory_order_relaxed) == false || echoSessions.empty() == false)
     {
+      const bool accepting = stopRequested.load(std::memory_order_relaxed) == false;
       size_t remaining = 0;
       std::vector<pollfd> pollfds;
       pollfds.reserve(listeners.size());
 
-      // UDP listeners keep serving echo probes after their open check.
+      // Listeners keep serving echo probes after their open check.
       for (Listener& listener : listeners)
       {
-        if (listener.done == false || listener.wormhole.layer4 == IPPROTO_UDP)
-        {
-          remaining += listener.done ? 0 : 1;
-          pollfd descriptor = {};
-          descriptor.fd = listener.fd;
-          descriptor.events = POLLIN;
-          pollfds.push_back(descriptor);
-        }
+        remaining += listener.done ? 0 : 1;
+        pollfd descriptor = {};
+        descriptor.fd = accepting ? listener.fd : -1;
+        descriptor.events = POLLIN;
+        pollfds.push_back(descriptor);
       }
 
       if (remaining == 0 && reportedAllOK == false)
       {
         appendTrace("probe.all_ok");
         reportedAllOK = true;
+      }
+      const size_t polledSessions = echoSessions.size();
+      for (const EchoSession& session : echoSessions)
+      {
+        pollfd descriptor = {};
+        descriptor.fd = session.fd;
+        descriptor.events = POLLIN;
+        pollfds.push_back(descriptor);
       }
       if (pollfds.empty())
       {
@@ -331,11 +399,6 @@ private:
       size_t descriptorIndex = 0;
       for (Listener& listener : listeners)
       {
-        if (listener.done && listener.wormhole.layer4 != IPPROTO_UDP)
-        {
-          continue;
-        }
-
         if (descriptorIndex >= pollfds.size())
         {
           appendTrace("probe.poll_index_failed");
@@ -358,6 +421,22 @@ private:
           (void)handleTCP(listener);
         }
       }
+
+      // Sessions polled this round follow the listeners; a session accepted
+      // above is polled from the next round.
+      for (size_t index = 0; index < polledSessions && descriptorIndex < pollfds.size(); ++index, ++descriptorIndex)
+      {
+        if ((pollfds[descriptorIndex].revents & (POLLIN | POLLERR | POLLHUP)) == 0)
+        {
+          continue;
+        }
+        if (readEchoSession(echoSessions[index]) == false)
+        {
+          close(echoSessions[index].fd);
+          echoSessions[index].fd = -1;
+        }
+      }
+      std::erase_if(echoSessions, [](const EchoSession& session) { return session.fd < 0; });
     }
   }
 
@@ -404,6 +483,15 @@ public:
 
     std::thread([this] {
       serveProbes();
+      // Once a requested stop has drained every held session, the process
+      // leaves on its own, as a draining application does.
+      if (stopRequested.load(std::memory_order_relaxed))
+      {
+        appendTrace("probe.drained_exit");
+        std::fflush(stdout);
+        std::fflush(stderr);
+        _exit(EXIT_SUCCESS);
+      }
     }).detach();
   }
 

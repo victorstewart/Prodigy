@@ -377,7 +377,7 @@ int ct_egress(struct __sk_buff *skb)
         {
           struct portal_definition portal = {};
           if (switchboardPacketPortalDefinition(&pckt, false, &portal) == false ||
-              switchboardLearnPublicWormholeFlowIPv4(&pckt, &containerID, targetPort, &portal) == false ||
+              switchboardLearnPublicWormholeFlowIPv4(&pckt, &containerID, targetPort, &portal, SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT) == false ||
               switchboardRewriteWormholeIPv4TargetSKB(skb, &pckt, targetPort) == false)
           {
             return NETKIT_DROP;
@@ -471,7 +471,7 @@ int ct_egress(struct __sk_buff *skb)
       {
         struct portal_definition portal = {};
         if (switchboardPacketPortalDefinition(&pckt, true, &portal) == false ||
-            switchboardLearnPublicWormholeFlowIPv6(&pckt, &containerID, targetPort, &portal) == false ||
+            switchboardLearnPublicWormholeFlowIPv6(&pckt, &containerID, targetPort, &portal, SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT) == false ||
             switchboardRewriteWormholeIPv6TargetSKB(skb, &pckt, &containerID, targetPort) == false)
         {
           return NETKIT_DROP;

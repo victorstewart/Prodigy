@@ -372,6 +372,16 @@ static bool lookupProgramMapElement(BPFProgram& program, StringType auto&& mapNa
   return found;
 }
 
+template <typename Key>
+static bool deleteProgramMapElement(BPFProgram& program, StringType auto&& mapName, const Key& key)
+{
+  bool deleted = false;
+  program.openMap(mapName, [&](int mapFD) -> void {
+    deleted = mapFD >= 0 && bpf_map_delete_elem(mapFD, &key) == 0;
+  });
+  return deleted;
+}
+
 static bool installOverlayIngressPeerIPv4(BPFProgram& program, __be32 source, __be32 destination)
 {
   switchboard_overlay_ingress_peer4_key key = {
@@ -3896,6 +3906,90 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(runHost(publicOverlay4Replica2, packetOutput) == TC_ACT_SHOT,
               "ipv4_first_replica_owner_rejects_second_replica_alias");
 
+  // A flow's owner holds it only while the owner is still a target of the
+  // portal slot (its wh_targets row). Once Brain's closing removes the row,
+  // public ingress passes the flow to the target selection chose now.
+  {
+    switchboard_wormhole_flow pendingOwner = {};
+    expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, selected, sizeof(selected)) == 0,
+                "ipv4_live_owner_keeps_flow_against_another_target");
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, target4) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, replica2, sizeof(replica2)) == 0,
+                "ipv4_retired_owner_passes_pending_flow_to_live_target");
+    expectNamed(runNetkit(egress, reply4, 0, packetOutput) == NETKIT_DROP &&
+                    runHost(publicOverlay4, packetOutput) == TC_ACT_SHOT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, replica2, sizeof(replica2)) == 0,
+                "ipv4_late_reply_from_retired_owner_is_dropped_and_cannot_reclaim");
+
+    // An established owner that left the targets is retired the same way.
+    clearWormholeFlows();
+    switchboard_wormhole_flow established = public4;
+    established.phase = SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
+    established.expectedAck = 0;
+    established.expiresAtNs = UINT64_MAX;
+    expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, ownerKey4, established) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey4, pendingOwner) == false &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, replica2, sizeof(replica2)) == 0,
+                "ipv4_retired_established_owner_passes_flow_to_live_target");
+
+    // A container that reuses the owner's identity on the same slot is that
+    // slot's target, so it keeps the flow; another portal's owner generation
+    // keys a different row that this flow never touches.
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, target4, htons(8443)),
+                "ipv4_restores_first_replica_target");
+    clearWormholeFlows();
+    switchboard_wormhole_flow reused = public4;
+    reused.expiresAtNs = UINT64_MAX;
+    switchboard_wormhole_flow_key otherPortalKey = switchboardWormholeFlowMapKey(&replyKey4, binding4.owner_generation + 7u);
+    switchboard_wormhole_flow otherPortal = public4;
+    otherPortal.binding.owner_generation = binding4.owner_generation + 7u;
+    otherPortal.expiresAtNs = UINT64_MAX;
+    expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, ownerKey4, reused) &&
+                    updateProgramMapElement(host, "wh_pending"_ctv, otherPortalKey, otherPortal) &&
+                    runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, selected, sizeof(selected)) == 0,
+                "ipv4_identity_reused_on_same_slot_keeps_flow");
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, target4) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, otherPortalKey, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, selected, sizeof(selected)) == 0 &&
+                    pendingOwner.binding.owner_generation == binding4.owner_generation + 7u,
+                "ipv4_other_portal_owner_row_is_never_matched");
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, target4, htons(8443)),
+                "ipv4_restores_first_replica_target_after_portal_check");
+
+    // An expired row is the expiry collector's to delete, even when its owner
+    // is retired: the packet path refuses rather than replace it.
+    clearWormholeFlows();
+    switchboard_wormhole_flow expiredRetired = public4;
+    expiredRetired.expiresAtNs = 1;
+    switchboard_wormhole_flow expiredEstablished = public4;
+    expiredEstablished.phase = SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
+    expiredEstablished.expectedAck = 0;
+    expiredEstablished.expiresAtNs = 1;
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, target4) &&
+                    updateProgramMapElement(host, "wh_pending"_ctv, ownerKey4, expiredRetired) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_SHOT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    pendingOwner.expiresAtNs == 1 && std::memcmp(pendingOwner.container, selected, sizeof(selected)) == 0,
+                "ipv4_expired_pending_row_of_retired_owner_is_left_to_the_collector");
+    clearWormholeFlows();
+    expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, ownerKey4, expiredEstablished) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_SHOT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey4, pendingOwner) && pendingOwner.expiresAtNs == 1,
+                "ipv4_expired_established_row_of_retired_owner_is_left_to_the_collector");
+    clearWormholeFlows();
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, target4, htons(8443)),
+                "ipv4_restores_first_replica_target_after_expiry_check");
+  }
+
   clearWormholeFlows();
   expectNamed(runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
                   runHost(publicOverlay4, packetOutput) == TC_ACT_SHOT,
@@ -4028,6 +4122,93 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey, remaining) == false &&
                   lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey2, remaining),
               "gc_preserves_live_owner");
+
+  // IPv6 forms of the owner cases. Each IPv6 target has its own address, and
+  // the flow key is built from the translated destination, so two targets of
+  // one slot never share a flow row: a successor's flow is its own row and no
+  // owner is ever replaced. The retirement test therefore never runs for
+  // IPv6; these cases pin that down.
+  {
+    uint8_t other6[5] = {selected[0], selected[1], selected[2], selected[3], uint8_t(selected[4] + 3)};
+    uint8_t otherServer6[16] = {};
+    makeContainerIPv6(otherServer6, other6[0], other6[1], other6[2], other6[3], other6[4]);
+    switchboard_wormhole_target_key targetSelected6 = {};
+    targetSelected6.slot = 41;
+    std::memcpy(targetSelected6.container, selected, sizeof(targetSelected6.container));
+    switchboard_wormhole_target_key targetOther6 = targetSelected6;
+    std::memcpy(targetOther6.container, other6, sizeof(targetOther6.container));
+    switchboard_wormhole_egress_key exposureOther6 = {};
+    std::memcpy(exposureOther6.container, other6, sizeof(exposureOther6.container));
+    exposureOther6.port = htons(8443);
+    exposureOther6.proto = IPPROTO_UDP;
+    uint32_t other6Ifindex = containerIfindex + 3;
+    host.setArrayElement("ct_dev_map"_ctv, other6[4], other6Ifindex);
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, targetSelected6, htons(8443)) &&
+                    updateProgramMapElement(host, "wh_targets"_ctv, targetOther6, htons(8443)) &&
+                    updateProgramMapElement(host, "wh_egress"_ctv, exposureOther6, binding),
+                "ipv6_installs_second_target_on_slot");
+    flow_key otherReplyKey6 = replyKey;
+    std::memcpy(otherReplyKey6.srcv6, otherServer6, sizeof(otherReplyKey6.srcv6));
+    switchboard_wormhole_flow_key otherOwnerKey6 = switchboardWormholeFlowMapKey(&otherReplyKey6, binding.owner_generation);
+    std::vector<uint8_t> overlaySelected6 = makeWormholeIPv6OverlayFrame(publicInner, selected);
+    std::vector<uint8_t> overlayOther6 = makeWormholeIPv6OverlayFrame(publicInner, other6);
+    switchboard_wormhole_flow owner6 = {};
+    switchboard_wormhole_flow other6Owner = {};
+    clearWormholeFlows();
+    expectNamed(runHost(overlaySelected6, hostOutput) == TC_ACT_REDIRECT &&
+                    runHost(overlayOther6, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey, owner6) &&
+                    std::memcmp(owner6.container, selected, sizeof(selected)) == 0 &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, otherOwnerKey6, other6Owner) &&
+                    std::memcmp(other6Owner.container, other6, sizeof(other6)) == 0,
+                "ipv6_live_owner_keeps_its_row_while_another_target_has_its_own");
+    switchboard_wormhole_flow claimed6 = owner6;
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, targetSelected6) &&
+                    runHost(overlayOther6, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey, owner6) &&
+                    std::memcmp(owner6.container, selected, sizeof(selected)) == 0 &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, otherOwnerKey6, other6Owner) &&
+                    std::memcmp(other6Owner.container, other6, sizeof(other6)) == 0,
+                "ipv6_retired_owner_row_is_untouched_by_the_successor_flow");
+    clearWormholeFlows();
+    switchboard_wormhole_flow established6 = claimed6;
+    established6.phase = SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
+    established6.expectedAck = 0;
+    established6.expiresAtNs = UINT64_MAX;
+    expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, ownerKey, established6) &&
+                    runHost(overlayOther6, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey, owner6) &&
+                    std::memcmp(owner6.container, selected, sizeof(selected)) == 0,
+                "ipv6_retired_established_owner_row_is_untouched_by_the_successor_flow");
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, targetSelected6, htons(8443)),
+                "ipv6_restores_selected_target");
+    clearWormholeFlows();
+    switchboard_wormhole_flow_key otherPortalKey6 = switchboardWormholeFlowMapKey(&replyKey, binding.owner_generation + 7u);
+    switchboard_wormhole_flow otherPortal6 = claimed6;
+    otherPortal6.binding.owner_generation = binding.owner_generation + 7u;
+    otherPortal6.expiresAtNs = UINT64_MAX;
+    expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, otherPortalKey6, otherPortal6) &&
+                    runHost(overlaySelected6, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey, owner6) &&
+                    std::memcmp(owner6.container, selected, sizeof(selected)) == 0 &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, otherPortalKey6, owner6) &&
+                    owner6.binding.owner_generation == binding.owner_generation + 7u &&
+                    owner6.expiresAtNs == UINT64_MAX,
+                "ipv6_other_portal_owner_row_is_never_matched");
+    clearWormholeFlows();
+    switchboard_wormhole_flow expired6 = claimed6;
+    expired6.expiresAtNs = 1;
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, targetSelected6) &&
+                    updateProgramMapElement(host, "wh_pending"_ctv, ownerKey, expired6) &&
+                    runHost(overlayOther6, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey, owner6) && owner6.expiresAtNs == 1,
+                "ipv6_expired_row_of_retired_owner_is_left_to_the_collector");
+    clearWormholeFlows();
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, targetSelected6, htons(8443)) &&
+                    deleteProgramMapElement(host, "wh_targets"_ctv, targetOther6) &&
+                    deleteProgramMapElement(host, "wh_egress"_ctv, exposureOther6),
+                "ipv6_removes_second_target");
+  }
 
   clearWormholeFlows();
   (void)unlink(establishedPinPath.c_str());

@@ -455,11 +455,12 @@ __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWor
 __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewriteLocalWormholeIPv6(struct __sk_buff *skb,
                                                                                                    struct packet_description *packet,
                                                                                                    const struct container_id *containerID,
-                                                                                                   __be16 targetPort)
+                                                                                                   __be16 targetPort,
+                                                                                                   __u32 slot)
 {
   struct portal_definition portal = {};
   if (switchboardPacketPortalDefinition(packet, true, &portal) == false ||
-      switchboardLearnPublicWormholeFlowIPv6(packet, containerID, targetPort, &portal) == false ||
+      switchboardLearnPublicWormholeFlowIPv6(packet, containerID, targetPort, &portal, slot) == false ||
       switchboardRewriteWormholeIPv6TargetSKB(skb, packet, containerID, targetPort) == false)
   {
     return false;
@@ -471,11 +472,12 @@ __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewrite
 __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewriteLocalWormholeIPv4(struct __sk_buff *skb,
                                                                                                    struct packet_description *packet,
                                                                                                    const struct container_id *containerID,
-                                                                                                   __be16 targetPort)
+                                                                                                   __be16 targetPort,
+                                                                                                   __u32 slot)
 {
   struct portal_definition portal = {};
   if (switchboardPacketPortalDefinition(packet, false, &portal) == false ||
-      switchboardLearnPublicWormholeFlowIPv4(packet, containerID, targetPort, &portal) == false ||
+      switchboardLearnPublicWormholeFlowIPv4(packet, containerID, targetPort, &portal, slot) == false ||
       switchboardRewriteWormholeIPv4TargetSKB(skb, packet, targetPort) == false)
   {
     return false;
@@ -536,7 +538,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
 
   __u16 targetPort = 0;
   if (switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false ||
-      switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort) == false)
+      switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
   {
     return TC_ACT_SHOT;
   }
@@ -609,7 +611,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
 
   __u16 targetPort = 0;
   if (switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false ||
-      switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort) == false)
+      switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
   {
     return TC_ACT_SHOT;
   }
@@ -667,8 +669,8 @@ __attribute__((__always_inline__)) static inline int switchboardRedirectSelected
   }
 
   bool rewritten = isIPv6
-                       ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort)
-                       : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort);
+                       ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort, meta->slot)
+                       : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort, meta->slot);
   if (rewritten == false)
   {
     return TC_ACT_SHOT;
