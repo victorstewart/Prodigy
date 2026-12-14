@@ -10006,14 +10006,30 @@ public:
     }
   }
 
+  // The low 40 bits of the generation count revisions within one term. A
+  // carry would forge the next term, so a master that exhausts its term
+  // refuses the commit and steps down; the next election opens a new term.
+  bool masterAuthorityGenerationExhaustedInTerm()
+  {
+    constexpr uint64_t inTermMask = (uint64_t(1) << prodigyMasterAuthorityTermShift) - 1;
+    if ((masterAuthorityRuntimeState.generation & inTermMask) != inTermMask) return false;
+    basics_log("master authority generation exhausted term=%llu generation=%llu: refusing the commit and stepping down\n",
+               (unsigned long long)prodigyMasterAuthorityTerm(masterAuthorityRuntimeState.generation),
+               (unsigned long long)masterAuthorityRuntimeState.generation);
+    if (weAreMaster) forfeitMasterStatus();
+    return true;
+  }
+
   void noteMasterAuthorityRuntimeStateChanged(bool replicate = true, bool persist = true,
                                               PersistenceCompletion completion = {})
   {
     refreshMasterAuthorityRuntimeStateFromLiveFields();
-    if (masterAuthorityRuntimeState.generation < UINT64_MAX)
+    if (masterAuthorityGenerationExhaustedInTerm())
     {
-      masterAuthorityRuntimeState.generation += 1;
+      if (completion) completion(false);
+      return;
     }
+    masterAuthorityRuntimeState.generation += 1;
 
     if (persist)
     {
@@ -10041,7 +10057,7 @@ public:
     if (advanceGeneration)
     {
       refreshMasterAuthorityRuntimeStateFromLiveFields();
-      if (masterAuthorityRuntimeState.generation == UINT64_MAX)
+      if (masterAuthorityGenerationExhaustedInTerm())
       {
         return false;
       }
@@ -10079,7 +10095,7 @@ public:
     if (advanceGeneration)
     {
       refreshMasterAuthorityRuntimeStateFromLiveFields();
-      if (masterAuthorityRuntimeState.generation == UINT64_MAX)
+      if (masterAuthorityGenerationExhaustedInTerm())
       {
         if (completion) completion(RuntimePersistenceResult::failed);
         return;
@@ -30321,13 +30337,13 @@ public:
     return prodigyMasterAuthorityTerm(observed) + 1;
   }
 
-  // The promotion commit below advances the generation by one, to the first
-  // revision of the opened term. The term becomes durable with that commit;
+  // The promotion commit below advances the generation from the term's base
+  // to its first revision. The term becomes durable with that commit;
   // deployment recovery waits for the durable snapshot before it acts.
   void openMasterAuthorityTerm(uint64_t term)
   {
     if (term == 0) return;
-    masterAuthorityRuntimeState.generation = (term << prodigyMasterAuthorityTermShift) - 1;
+    masterAuthorityRuntimeState.generation = term << prodigyMasterAuthorityTermShift;
   }
 
   bool selfElectAsMaster(const char *reason = "unspecified", bool replaceLiveMothershipListener = false)
