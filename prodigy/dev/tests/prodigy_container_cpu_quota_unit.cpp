@@ -9,6 +9,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <sys/mman.h>
 
 // A shared-CPU container's grant is its slice's cpu.max ceiling over a 100 ms
 // period and its cpu.weight floor, 100 per requested core. Creation, an
@@ -61,8 +62,23 @@ int main()
   expect(prodigyApplySharedCPUQuotaAt(-1, 3'000) != nullptr, "a missing slice is refused");
 
   std::filesystem::remove(root / "cpu.weight");
-  expect(prodigyApplySharedCPUQuotaAt(fd, 3'000) != nullptr && !std::filesystem::exists(root / "cpu.weight"),
-         "a slice without cpu.weight fails closed");
+  expect(prodigyApplySharedCPUQuotaAt(fd, 3'000) != nullptr && !std::filesystem::exists(root / "cpu.weight") &&
+             get("cpu.max") == "350000 100000",
+         "a missing weight leaves the quota unchanged");
+
+  // A readable but immutable weight makes the second write fail after the
+  // ceiling moved. Preserve even a legacy period when restoring the grant.
+  set("cpu.max", "3500000 1000000");
+  const int weight = memfd_create("weight", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  expect(weight >= 0 && write(weight, "350", 3) == 3 &&
+             fcntl(weight, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_WRITE) == 0,
+         "seal the prior weight against writes");
+  std::filesystem::create_symlink("/proc/self/fd/" + std::to_string(weight), root / "cpu.weight");
+  expect(prodigyApplySharedCPUQuotaAt(fd, 4'500) != nullptr && get("cpu.max") == "3500000 1000000" &&
+             get("cpu.weight") == "350",
+         "a rejected weight restores the previous quota and preserves the weight");
+  std::filesystem::remove(root / "cpu.weight");
+  if (weight >= 0) close(weight);
 
   std::filesystem::remove(root / "cpu.max");
   set("cpu.weight", "350");

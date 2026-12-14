@@ -90,25 +90,6 @@ inline const char *prodigyWriteSharedCPUSettingAt(int sliceFD, const char *name,
   return observed == value ? nullptr : mismatch;
 }
 
-// Apply a shared-CPU grant to a slice: its cpu.max ceiling and its cpu.weight
-// floor, each read back. Every path that sets a shared grant (creation, an
-// in-place core step, adoption after a Neuron restart) comes through here.
-// Returns nullptr on success, otherwise why the grant was not applied.
-inline const char *prodigyApplySharedCPUQuotaAt(int sliceFD, uint64_t requestedMillis)
-{
-  if (sliceFD < 0) return "container cgroup slice is unavailable";
-  if (requestedMillis == 0 || requestedMillis > UINT32_MAX) return "shared CPU quota is out of range";
-  if (const char *failure = prodigyWriteSharedCPUSettingAt(
-          sliceFD, "cpu.max", prodigySharedCPUQuotaString(requestedMillis),
-          "failed to open container cpu.max", "failed to write container cpu.max",
-          "failed to read back container cpu.max", "container cpu.max did not take the requested quota"))
-    return failure;
-  return prodigyWriteSharedCPUSettingAt(
-      sliceFD, "cpu.weight", prodigySharedCPUWeightString(requestedMillis),
-      "failed to open container cpu.weight", "failed to write container cpu.weight",
-      "failed to read back container cpu.weight", "container cpu.weight did not take the requested weight");
-}
-
 // Read a cgroup file at a directory, without its trailing newline.
 inline std::string prodigyReadCgroupFileAt(int directoryFD, const char *name)
 {
@@ -129,6 +110,43 @@ inline bool prodigyWriteCgroupFileAt(int directoryFD, const char *name, const st
   const ssize_t written = write(fd, value.data(), value.size());
   close(fd);
   return written == ssize_t(value.size());
+}
+
+// Apply a shared-CPU grant to a slice: its cpu.max ceiling and its cpu.weight
+// floor, each read back. Every path that sets a shared grant (creation, an
+// in-place core step, adoption after a Neuron restart) comes through here.
+// Returns nullptr on success, otherwise why the grant was not applied.
+inline const char *prodigyApplySharedCPUQuotaAt(int sliceFD, uint64_t requestedMillis)
+{
+  if (sliceFD < 0) return "container cgroup slice is unavailable";
+  if (requestedMillis == 0 || requestedMillis > UINT32_MAX) return "shared CPU quota is out of range";
+  // A refused resize must keep the running slice's actual grant, including
+  // a legacy quota period. Read both before changing either.
+  const auto quota = prodigyReadCgroupFileAt(sliceFD, "cpu.max");
+  const auto weight = prodigyReadCgroupFileAt(sliceFD, "cpu.weight");
+  if (quota.empty()) return "failed to read container cpu.max";
+  if (weight.empty()) return "failed to read container cpu.weight";
+
+  const char *failure = prodigyWriteSharedCPUSettingAt(
+      sliceFD, "cpu.max", prodigySharedCPUQuotaString(requestedMillis),
+      "failed to open container cpu.max", "failed to write container cpu.max",
+      "failed to read back container cpu.max", "container cpu.max did not take the requested quota");
+  if (!failure)
+    failure = prodigyWriteSharedCPUSettingAt(
+        sliceFD, "cpu.weight", prodigySharedCPUWeightString(requestedMillis),
+        "failed to open container cpu.weight", "failed to write container cpu.weight",
+        "failed to read back container cpu.weight", "container cpu.weight did not take the requested weight");
+  if (!failure) return nullptr;
+
+  // A write may have succeeded even if its read-back failed. Attempt both
+  // restorations independently and report any grant we cannot verify.
+  auto restore = [sliceFD](const char *name, const std::string& previous) {
+    if (prodigyReadCgroupFileAt(sliceFD, name) == previous) return true;
+    return prodigyWriteCgroupFileAt(sliceFD, name, previous) && prodigyReadCgroupFileAt(sliceFD, name) == previous;
+  };
+  const bool quotaRestored = restore("cpu.max", quota);
+  const bool weightRestored = restore("cpu.weight", weight);
+  return quotaRestored && weightRestored ? failure : "failed to restore previous container CPU grant";
 }
 
 // Make a slice a root partition and confirm the kernel accepted it. A write
