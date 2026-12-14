@@ -14603,6 +14603,7 @@ int main(void)
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
         "bootstrap-seeding-subscription",
         "bounded-failure-report",
+        "destroy-during-restart",
         "drain-machine-index",
         "late-health-promotion",
         "queued-inplace-reservation",
