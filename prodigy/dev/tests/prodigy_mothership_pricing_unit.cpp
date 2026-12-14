@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <networking/includes.h>
 #include <services/debug.h>
 
@@ -1323,7 +1324,7 @@ int main(void)
   }
 
   {
-    char scratch[] = "/tmp/nametag-mothership-pricing-unit-XXXXXX";
+    std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-pricing-unit-XXXXXX"); char *scratch = scratchPath.data();
     char *created = mkdtemp(scratch);
     suite.expect(created != nullptr, "pricing_targets_mkdtemp_created");
     if (created != nullptr)

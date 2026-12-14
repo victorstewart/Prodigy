@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
@@ -168,7 +169,7 @@ static void testPublicIngressReceiptFencesRegistryGap(TestSuite& suite)
 
 static void testBrainCaptureCanonicalPaths(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-capture-paths-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-capture-paths-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "capture_paths_fixture"); return; }
   const std::filesystem::path root(temporary);
   String primary, secrets, failure;
@@ -224,7 +225,7 @@ static bool containsAddress(const Vector<ClusterMachineAddress>& addresses, cons
 
 static void testLegacyRecoveryV6Codec(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-vdc-recovery-v6-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-recovery-v6-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr)
   {
     suite.expect(false, "v6_recovery_fixture");
@@ -409,7 +410,7 @@ static void testLegacyRecoveryV6Codec(TestSuite& suite)
 
 static void testLegacySourceRestoreV1Codec(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-vdc-source-restore-v1-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-restore-v1-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_v1_fixture"); return; }
   const std::filesystem::path root(temporary);
   MothershipVDCLegacyBootstrapSourceRestore restore = {};
@@ -462,7 +463,7 @@ static void testLegacySourceRestoreV1Codec(TestSuite& suite)
 
 static void testLegacySourceRestoreAtomicExchange(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-vdc-source-exchange-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-exchange-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_exchange_fixture"); return; }
   const std::filesystem::path root(temporary), installedParent = root / "machine-root",
       previousParent = root / "recovery", first = installedParent / "installed", second = previousParent / "previous";

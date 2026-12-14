@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <networking/includes.h>
 #include <services/debug.h>
 #include <macros/bytes.h>
@@ -2195,7 +2196,7 @@ static bool processNamesPathUnder(const std::string& root)
 
 int main(void)
 {
-  char scratch[] = "/tmp/nametag-mothership-cluster-report-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-cluster-report-XXXXXX"); char *scratch = scratchPath.data();
   char *created = ::mkdtemp(scratch);
   if (created == nullptr)
   {

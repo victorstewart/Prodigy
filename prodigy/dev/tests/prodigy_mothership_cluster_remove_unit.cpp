@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.cluster.remove.h>
 #include <prodigy/mothership/mothership.additional.ingress.retire.h>
 #include <prodigy/mothership/mothership.machine.resize.h>
@@ -288,7 +289,7 @@ static void replaceAll(std::string& value, const std::string& from, const std::s
 
 static bool runStorageCleanupScript(const String& rendered, const char *scenario, bool expectSuccess, bool expectUnmount, bool expectWipe, bool expectContainerKill = false, bool expectNativeCleanup = false, int expectedUnmountCalls = -1)
 {
-  char templatePath[] = "/tmp/prodigy-remove-unit-XXXXXX";
+  std::string templatePathPath = prodigyTestScratchTemplate("prodigy-remove-unit-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
   if (rootPath == nullptr) return false;
   std::string root(rootPath);
@@ -433,7 +434,7 @@ esac
 
 static bool runMigrationResetCleanupFixture(const char *scenario)
 {
-  char templatePath[] = "/tmp/prodigy-migration-reset-unit-XXXXXX";
+  std::string templatePathPath = prodigyTestScratchTemplate("prodigy-migration-reset-unit-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
   if (rootPath == nullptr) return false;
   std::string root(rootPath);
@@ -507,7 +508,7 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
 
 static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOnly = false, bool partialDropinArchive = false, const char *rejection = "")
 {
-  char templatePath[] = "/tmp/prodigy-runtime-recovery-remove-XXXXXX";
+  std::string templatePathPath = prodigyTestScratchTemplate("prodigy-runtime-recovery-remove-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
   if (rootPath == nullptr) return false;
   std::string root(rootPath), state = root + "/varlib", retained = root + "/retained", dropins = root + "/dropins", fake = root + "/fake";
@@ -588,7 +589,7 @@ int main(void)
   }
 
   {
-    char temporary[] = "/tmp/prodigy-offline-public-recovery-XXXXXX";
+    std::string temporaryPath = prodigyTestScratchTemplate("prodigy-offline-public-recovery-XXXXXX"); char *temporary = temporaryPath.data();
     char *directory = ::mkdtemp(temporary);
     suite.expect(directory != nullptr, "offline_public_recovery_creates_temporary_state");
     if (directory != nullptr)
@@ -879,7 +880,7 @@ int main(void)
     suite.expect(stringContains(command, "mothership-prodigy-removal-postcondition-complete") &&
                  stringContains(command, "LoadState") == false && stringContains(command, "/srv/prodigy/current") == false,
                  "remove_local_postcondition_does_not_claim_remote_unit_or_install_removal");
-    char directory[] = "/tmp/prodigy-empty-install-XXXXXX";
+    std::string directoryPath = prodigyTestScratchTemplate("prodigy-empty-install-XXXXXX"); char *directory = directoryPath.data();
     suite.expect(::mkdtemp(directory) != nullptr, "empty_uninstall_fixture_created");
     const std::filesystem::path fixture(directory);
     const auto containers = fixture / "containers";
@@ -1400,7 +1401,7 @@ int main(void)
     suite.expect(prodigyFleetPrivateOverlayNIC(hardware, selectedLinkLocal) == nullptr,
                  "private_overlay_rejects_ambiguous_private_physical_nics");
 
-    char temporary[] = "/tmp/prodigy-private-overlay-policy-XXXXXX";
+    std::string temporaryPath = prodigyTestScratchTemplate("prodigy-private-overlay-policy-XXXXXX"); char *temporary = temporaryPath.data();
     char *directory = ::mkdtemp(temporary);
     suite.expect(directory != nullptr, "private_overlay_policy_creates_isolated_temporary_directory");
     if (directory != nullptr)
@@ -1419,7 +1420,7 @@ int main(void)
       std::error_code error = {}; std::filesystem::remove_all(directory, error);
     }
 
-    char conflictTemporary[] = "/tmp/prodigy-private-overlay-conflict-XXXXXX";
+    std::string conflictTemporaryPath = prodigyTestScratchTemplate("prodigy-private-overlay-conflict-XXXXXX"); char *conflictTemporary = conflictTemporaryPath.data();
     char *conflictDirectory = ::mkdtemp(conflictTemporary);
     suite.expect(conflictDirectory != nullptr, "private_overlay_policy_creates_explicit_conflict_directory");
     if (conflictDirectory != nullptr)

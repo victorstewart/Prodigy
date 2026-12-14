@@ -4,6 +4,7 @@
 // temporary state and daemon directories, and drives them from separate
 // client processes.  Nothing here needs privileges; the different-uid case
 // runs only as root and otherwise reports a skip.
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.daemon.hooks.h>
 #include <services/debug.h>
 
@@ -798,7 +799,7 @@ int main(int argc, char **argv)
   if (argc == 3 && std::strcmp(argv[1], "client-refresh-race") == 0) return clientRefreshRace(argv[2]);
 
   (void)tidesdb_raise_open_file_limit(16'384);
-  char scratch[] = "/tmp/prodigy-mothership-daemon-unit-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-daemon-unit-XXXXXX"); char *scratch = scratchPath.data();
   if (::mkdtemp(scratch) == nullptr) return EXIT_FAILURE;
   const std::string base = scratch;
   ::chmod(base.c_str(), 0700);

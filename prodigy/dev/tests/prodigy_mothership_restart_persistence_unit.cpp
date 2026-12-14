@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/bundle.artifact.h>
 #include <services/debug.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
@@ -615,7 +616,7 @@ int main(void)
 {
   TestSuite suite = {};
 
-  char scratch[] = "/tmp/nametag-mothership-restart-persistence-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-restart-persistence-XXXXXX"); char *scratch = scratchPath.data();
   char *created = ::mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)

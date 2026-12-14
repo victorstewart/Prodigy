@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -41,7 +42,7 @@ static void activationBindingDigestCoversParentAndChild()
 int main(void)
 {
   activationBindingDigestCoversParentAndChild();
-  char directoryTemplate[] = "/tmp/prodigy-upgrade-admission-registry-XXXXXX";
+  std::string directoryTemplatePath = prodigyTestScratchTemplate("prodigy-upgrade-admission-registry-XXXXXX"); char *directoryTemplate = directoryTemplatePath.data();
   char *directory = ::mkdtemp(directoryTemplate);
   assert(directory != nullptr);
   struct ScopedTestDirectory {

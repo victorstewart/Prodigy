@@ -2,6 +2,7 @@
 // prove the stores no longer gain a value-log segment per open (which locked a
 // production registry out at TidesDB's 4096-segment cap) and that existing
 // separated stores, including one already at the cap, are repaired exactly.
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <prodigy/mothership/mothership.acme.accounts.h>
@@ -891,7 +892,7 @@ int main(int argc, char **argv)
   if (argc == 4 && std::strcmp(argv[1], "hold-registry") == 0) return runHoldCommand(argv[2], argv[3]);
   TestSuite suite;
   (void)tidesdb_raise_open_file_limit(16'384);
-  char scratch[] = "/tmp/prodigy-registry-store-format-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-registry-store-format-XXXXXX"); char *scratch = scratchPath.data();
   if (mkdtemp(scratch) == nullptr) return EXIT_FAILURE;
   const std::string root = scratch;
   uint32_t cycles = 400;

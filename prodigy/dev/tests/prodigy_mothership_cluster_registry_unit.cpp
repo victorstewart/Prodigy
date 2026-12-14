@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.acme.account.rollout.h>
 #include <services/debug.h>
@@ -645,7 +646,7 @@ int main(void)
                  "test_public_ingress_source_rejects_invalid_v9_tail");
   }
 
-  char scratch[] = "/tmp/nametag-mothership-registry-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-registry-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)

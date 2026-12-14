@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <cassert>
 #include <array>
 #include <cstdlib>
@@ -303,7 +304,7 @@ static void assertGraphReplicaSnapshotRecovery()
     }
     String encoded; BitseryEngine::serialize(encoded, prepared); ProdigyPersistentBrainSnapshot readback;
     assert(BitseryEngine::deserializeSafe(encoded, readback));
-    char graphDirectory[] = "/tmp/prodigy-graph-recovery-XXXXXX";
+    std::string graphDirectoryPath = prodigyTestScratchTemplate("prodigy-graph-recovery-XXXXXX"); char *graphDirectory = graphDirectoryPath.data();
     char *graphRoot = ::mkdtemp(graphDirectory); assert(graphRoot);
     const String graphStatePath = MothershipTidesMigration::text(std::string(graphRoot) + "/state");
     { ProdigyPersistentStateStore store(graphStatePath); assert(store.saveBrainSnapshot(prepared, &failure)); }

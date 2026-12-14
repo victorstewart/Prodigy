@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.cluster.create.h>
 #include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
@@ -1047,7 +1048,7 @@ int main(void)
   testNewCloudBrainSchema(suite);
 
   testDeployableMachineSchema(suite);
-  char scratch[] = "/tmp/nametag-mothership-cluster-create-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-cluster-create-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)

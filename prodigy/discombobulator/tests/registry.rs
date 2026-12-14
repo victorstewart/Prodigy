@@ -135,11 +135,29 @@ fn commands_fail_fast_when_not_run_as_root() {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    // Only root can drop to an unprivileged user, so the check runs only as
+    // root. It runs the binary as uid/gid 65534 (nobody; the group is named
+    // nogroup on some distributions, so it is given by number) from a scratch
+    // directory every ancestor of which that user can traverse: a guest's
+    // TMPDIR under /root is not.
     if unsafe { libc_geteuid() } != 0 {
         return;
     }
+    if Command::new("setpriv").arg("--version").output().is_err() {
+        eprintln!("SKIP commands_fail_fast_when_not_run_as_root: setpriv (util-linux) is not installed");
+        return;
+    }
 
-    let temp = tempfile::tempdir().unwrap();
+    let traversable = |dir: &std::path::Path| {
+        dir.ancestors().all(|ancestor| {
+            fs::metadata(ancestor).map(|meta| meta.permissions().mode() & 0o001 != 0).unwrap_or(false)
+        })
+    };
+    let scratch_root = [std::env::temp_dir(), std::path::PathBuf::from("/tmp")]
+        .into_iter()
+        .find(|dir| traversable(dir))
+        .expect("no scratch directory the unprivileged user can traverse (TMPDIR and /tmp)");
+    let temp = tempfile::Builder::new().prefix("discombobulator-root-check-").tempdir_in(&scratch_root).unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777)).unwrap();
     let binary = temp.path().join("discombobulator");
     fs::copy(env!("CARGO_BIN_EXE_discombobulator"), &binary).unwrap();
@@ -149,9 +167,9 @@ fn commands_fail_fast_when_not_run_as_root() {
         .current_dir(temp.path())
         .args([
             "--reuid",
-            "nobody",
+            "65534",
             "--regid",
-            "nobody",
+            "65534",
             "--clear-groups",
             "--",
             binary.to_str().unwrap(),
@@ -176,9 +194,9 @@ fn commands_fail_fast_when_not_run_as_root() {
         .current_dir(temp.path())
         .args([
             "--reuid",
-            "nobody",
+            "65534",
             "--regid",
-            "nobody",
+            "65534",
             "--clear-groups",
             "--",
             binary.to_str().unwrap(),

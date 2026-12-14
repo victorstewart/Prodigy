@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -453,7 +454,7 @@ static void unreadyUpgradeReportRegressions()
 
 int main()
 {
-  char directoryTemplate[] = "/tmp/prodigy-g6-registry-XXXXXX";
+  std::string directoryTemplatePath = prodigyTestScratchTemplate("prodigy-g6-registry-XXXXXX"); char *directoryTemplate = directoryTemplatePath.data();
   char *directory = ::mkdtemp(directoryTemplate);
   assert(directory != nullptr);
   struct ScopedDirectory {

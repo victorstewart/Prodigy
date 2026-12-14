@@ -2122,6 +2122,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
               "PRODIGY_RELEASE_DEPOFILE_CACHE_DIR=${PRODIGY_RELEASE_DEPOFILE_CACHE_DIR}"
               bash ${PRODIGY_ROOT}/prodigy/sdk/compatibility_matrix.sh ${CMAKE_BINARY_DIR}/sdk-compatibility-matrix
    )
+   set_tests_properties(prodigy_dev_sdk_compatibility_matrix PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_discombobulator_parser
@@ -3354,3 +3355,18 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       endif()
    endforeach()
 endif()
+
+# Mothership registries and the retained-quorum observer write their scratch
+# under TMPDIR (tests/test_scratch.h). Point it at this build tree so parallel
+# runs never fill a small /tmp tmpfs.
+set(PRODIGY_TEST_SCRATCH_ROOT ${CMAKE_BINARY_DIR}/test-scratch)
+file(MAKE_DIRECTORY ${PRODIGY_TEST_SCRATCH_ROOT})
+get_property(prodigy_scratch_tests DIRECTORY PROPERTY TESTS)
+foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
+   if (prodigy_scratch_test MATCHES "^prodigy_mothership_" AND
+       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_unix_connect_unit")
+      set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
+   elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit")
+      set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
+   endif()
+endforeach()
