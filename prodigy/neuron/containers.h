@@ -12743,6 +12743,10 @@ public:
   static constexpr int64_t imageReceiveIdleTimeoutMs = 120'000;
   static constexpr int64_t imageReceiveTimeoutMs = 30 * 60'000;
   static constexpr int64_t externalCommandTimeoutMs = 120'000;
+  // How long the Ring waits for a cloned container child's first startup
+  // handshake byte (it is written after a few syscalls, normally in well under
+  // a millisecond).
+  static constexpr int64_t containerStartupHandshakeTimeoutMs = 10'000;
   // Each file a failed container leaves (its logs included) is retained up to
   // its last 4 MiB.
   static constexpr uint64_t failedContainerArtifactMaximumBytes = 4ull * 1024 * 1024;
@@ -15746,7 +15750,18 @@ public:
       step = ContainerStartupStep::identity;
       uint8_t groupsCleared = 0;
       errno = 0;
-      if (read(startupSync[1], &groupsCleared, sizeof(groupsCleared)) != ssize_t(sizeof(groupsCleared)) || groupsCleared != 1)
+      // The cloned child runs between clone and this write in a copy of a
+      // multithreaded process; if it stalls there (a lock another Neuron
+      // thread held at clone time), a plain read would hold this Ring
+      // forever. Wait a bounded time, then take the failure path below,
+      // which reports and kills the child.
+      pollfd groupsReady = {.fd = startupSync[1], .events = POLLIN, .revents = 0};
+      int groupsPolled = 0;
+      do groupsPolled = poll(&groupsReady, 1, int(containerStartupHandshakeTimeoutMs));
+      while (groupsPolled < 0 && errno == EINTR);
+      if (groupsPolled == 0) errno = ETIMEDOUT;
+      if (groupsPolled <= 0 ||
+          read(startupSync[1], &groupsCleared, sizeof(groupsCleared)) != ssize_t(sizeof(groupsCleared)) || groupsCleared != 1)
       {
         const int groupsErrno = (errno != 0) ? errno : EPROTO;
         if (failureReport)
