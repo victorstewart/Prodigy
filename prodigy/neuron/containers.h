@@ -422,6 +422,110 @@ static inline bool prodigyParseFirstCgroupPID(const String& input, pid_t& pid)
   return true;
 }
 
+// A startup pairing whose route is not ready yet waits in the Neuron's queue
+// exactly as a Brain activation would.
+static inline String prodigyStartupPairingControl(uint128_t secret, uint128_t address, uint64_t service, uint16_t port,
+                                                  uint32_t peerShardGroup, const String& peerApplicationName)
+{
+  ProdigyWire::NeuronPairingControl control = {};
+  control.secret = secret;
+  control.address = address;
+  control.service = service;
+  control.port = port;
+  control.peerShardGroup = peerShardGroup;
+  control.peerApplicationName = peerApplicationName;
+  control.activate = true;
+  String payload = {};
+  (void)ProdigyWire::serializeNeuronPairingControlPayload(payload, control);
+  return payload;
+}
+
+static inline uint16_t prodigyContainerAdvertisedPort(const ContainerPlan& plan, uint64_t service)
+{
+  auto it = plan.advertisements.find(service);
+  return it == plan.advertisements.end() ? uint16_t(0) : it->second.port;
+}
+
+// A pairing a container is never told: one on topologyBridge (silently), or
+// one whose peer has no valid name (an error: the Brain always names peers).
+static inline void prodigyLogUndeliveredPairing(const char *where, uint128_t containerUUID, uint64_t service,
+                                                const String& peerApplicationName)
+{
+  if (prodigyPairingServiceRole(service) == 0)
+  {
+    return;
+  }
+  basics_log("%s pairing not delivered: invalid peer application name uuid=%llu nameBytes=%u\n",
+             where, (unsigned long long)containerUUID, unsigned(peerApplicationName.size()));
+}
+
+// What a container learns about itself and its peers at startup.  Fails when
+// the plan carries no valid own application name.
+static inline bool prodigyFillContainerStartupIdentity(const ContainerPlan& plan, bool includePairings,
+                                                       ContainerParameters& parameters)
+{
+  if (ProdigySDK::applicationNameValid(plan.applicationName.data(), plan.applicationName.size()) == false)
+  {
+    return false;
+  }
+  parameters.applicationName = plan.applicationName;
+  parameters.ownRoles = 0;
+  if (plan.isStateful)
+  {
+    const StatefulMeshRoles& roles = plan.statefulMeshRoles;
+    if (roles.client) parameters.ownRoles |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients));
+    if (roles.sibling) parameters.ownRoles |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings));
+    if (roles.cousin) parameters.ownRoles |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::cousins));
+    if (roles.seeding) parameters.ownRoles |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::seeding));
+    if (roles.sharding) parameters.ownRoles |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::sharding));
+    parameters.shardGroup = plan.shardGroup;
+    parameters.shardGroups = plan.nShardGroups;
+  }
+  else
+  {
+    parameters.shardGroup = ProdigySDK::NoShardGroup;
+    parameters.shardGroups = 0;
+  }
+
+  parameters.ownServices.clear();
+  for (const auto& [service, advertisement] : plan.advertisements)
+  {
+    ContainerOwnService own = {};
+    own.role = prodigyPairingServiceRole(service);
+    if (own.role == 0) continue; // topologyBridge is never told
+    own.shardGroup = prodigyPairingServiceShardGroup(service);
+    own.port = advertisement.port;
+    parameters.ownServices.push_back(own);
+  }
+
+  parameters.subscriptionPairings.clear();
+  parameters.advertisementPairings.clear();
+  if (includePairings == false)
+  {
+    return true;
+  }
+  for (const auto& [service, pairings] : plan.subscriptionPairings.map)
+  {
+    for (const SubscriptionPairing& pairing : pairings)
+    {
+      ProdigyPairingFrame frame = {};
+      if (ProdigyWire::containerPairingFrameFor(pairing, true, frame)) parameters.subscriptionPairings.push_back(frame);
+      else prodigyLogUndeliveredPairing("startup subscription", plan.uuid, pairing.service, pairing.peerApplicationName);
+    }
+  }
+  for (const auto& [service, pairings] : plan.advertisementPairings.map)
+  {
+    for (const AdvertisementPairing& pairing : pairings)
+    {
+      ProdigyPairingFrame frame = {};
+      if (ProdigyWire::containerPairingFrameFor(pairing, prodigyContainerAdvertisedPort(plan, pairing.service), true, frame))
+        parameters.advertisementPairings.push_back(frame);
+      else prodigyLogUndeliveredPairing("startup advertisement", plan.uuid, pairing.service, pairing.peerApplicationName);
+    }
+  }
+  return true;
+}
+
 static inline void prodigyBuildContainerStartupFlags(const ContainerPlan& plan, Vector<uint64_t>& flags)
 {
   flags.clear();
@@ -4740,7 +4844,7 @@ private:
       return false;
     }
 
-    MachineCpuArchitecture localArchitecture = nametagCurrentBuildMachineArchitecture();
+    MachineCpuArchitecture localArchitecture = prodigyCurrentBuildMachineArchitecture();
     if (localArchitecture != MachineCpuArchitecture::unknown && localArchitecture != container->executeArchitecture)
     {
       if (failureReport)
@@ -13516,49 +13620,51 @@ public:
     uint32_t advertisementPairingCount = 0;
     uint32_t subscriptionPairingCount = 0;
 
-    for (const auto& [secret, pairings] : container->plan.advertisementPairings)
+    // Each frame names the peer: an advertiser's frame the subscriber's
+    // application, a subscriber's the advertiser's.  A pairing on a slot that
+    // is not one of the five roles is never delivered.
+    for (const auto& [service, pairings] : container->plan.advertisementPairings)
     {
       for (const AdvertisementPairing& pairing : pairings)
       {
-        advertisementPairingCount += 1;
+        ProdigyPairingFrame frame = {};
         String payload;
-        uint16_t applicationID = uint16_t(pairing.service >> 48);
-        if (ProdigyWire::serializeAdvertisementPairingPayload(
-                payload,
-                pairing.secret,
-                pairing.address,
-                pairing.service,
-                applicationID,
-                true))
+        if (ProdigyWire::containerPairingFrameFor(pairing, prodigyContainerAdvertisedPort(container->plan, pairing.service),
+                                                  true, frame) == false ||
+            prodigyEncodePairingFrame(frame, payload) == false)
         {
-          if (container->pairingForwardingReady(pairing.address))
-            ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::advertisementPairing, payload);
-          else thisNeuron->deferStartupPairing(container->plan.uuid, true, payload);
+          prodigyLogUndeliveredPairing("seedDynamicData advertisement", container->plan.uuid, pairing.service,
+                                       pairing.peerApplicationName);
+          continue;
         }
+        advertisementPairingCount += 1;
+        if (container->pairingForwardingReady(pairing.address))
+          ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::advertisementPairing, payload);
+        else thisNeuron->deferStartupPairing(container->plan.uuid, true,
+                 prodigyStartupPairingControl(pairing.secret, pairing.address, pairing.service, frame.port,
+                                              pairing.peerShardGroup, pairing.peerApplicationName));
       }
     }
 
-    for (const auto& [secret, pairings] : container->plan.subscriptionPairings)
+    for (const auto& [service, pairings] : container->plan.subscriptionPairings)
     {
       for (const SubscriptionPairing& pairing : pairings)
       {
-        subscriptionPairingCount += 1;
-        // Service encoding carries application prefix in upper 16 bits.
-        uint16_t applicationID = uint16_t(pairing.service >> 48);
+        ProdigyPairingFrame frame = {};
         String payload;
-        if (ProdigyWire::serializeSubscriptionPairingPayload(
-                payload,
-                pairing.secret,
-                pairing.address,
-                pairing.service,
-                pairing.port,
-                applicationID,
-                true))
+        if (ProdigyWire::containerPairingFrameFor(pairing, true, frame) == false ||
+            prodigyEncodePairingFrame(frame, payload) == false)
         {
-          if (container->pairingForwardingReady(pairing.address))
-            ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::subscriptionPairing, payload);
-          else thisNeuron->deferStartupPairing(container->plan.uuid, false, payload);
+          prodigyLogUndeliveredPairing("seedDynamicData subscription", container->plan.uuid, pairing.service,
+                                       pairing.peerApplicationName);
+          continue;
         }
+        subscriptionPairingCount += 1;
+        if (container->pairingForwardingReady(pairing.address))
+          ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::subscriptionPairing, payload);
+        else thisNeuron->deferStartupPairing(container->plan.uuid, false,
+                 prodigyStartupPairingControl(pairing.secret, pairing.address, pairing.service, pairing.port,
+                                              pairing.peerShardGroup, pairing.peerApplicationName));
       }
     }
 
@@ -15451,19 +15557,12 @@ public:
         parameters.highCPU = -1;
       }
 
-      for (const auto& [service, advertisement] : container->plan.advertisements)
+      if (prodigyFillContainerStartupIdentity(container->plan, startupPayload.initialPairingsReady, parameters) == false)
       {
-        parameters.advertisesOnPorts[service] = advertisement.port;
-      }
-
-      if (startupPayload.initialPairingsReady)
-      {
-        parameters.subscriptionPairings = container->plan.subscriptionPairings;
-        parameters.advertisementPairings = container->plan.advertisementPairings;
+        failStartup(ContainerStartupStep::parameters, EINVAL, "container application name is not reserved or invalid");
       }
       parameters.wormholes = container->plan.wormholes;
       parameters.whiteholes = container->plan.whiteholes;
-      parameters.statefulMeshRoles = container->plan.statefulMeshRoles;
       parameters.statefulTopology = container->plan.statefulTopology;
       for (const IPPrefix& address : container->plan.addresses)
       {
@@ -15500,21 +15599,18 @@ public:
         enableWhiteholeNonlocalBind(container->plan);
       }
 
-      bool needsFullStatefulPayload = (parameters.statefulMeshRoles.client != 0 ||
-                                       parameters.statefulMeshRoles.sibling != 0 ||
-                                       parameters.statefulMeshRoles.cousin != 0 ||
-                                       parameters.statefulMeshRoles.seeding != 0 ||
-                                       parameters.statefulMeshRoles.sharding != 0 ||
-                                       parameters.statefulMeshRoles.topologyBridge != 0 ||
-                                       parameters.statefulTopology.configured());
+      bool needsFullStatefulPayload = (parameters.ownRoles != 0 || parameters.statefulTopology.configured());
 
       // ProdigyWire covers the compact stateless startup path. Wormhole and
-      // whitehole startup data plus stateful mesh and topology metadata use
-      // the full container-parameter serializer.
+      // whitehole startup data plus stateful topology metadata use the full
+      // container-parameter serializer.
       String serializedParameters;
       if (parameters.wormholes.empty() == false || parameters.whiteholes.empty() == false || needsFullStatefulPayload)
       {
-        BitseryEngine::serialize(serializedParameters, parameters);
+        if (ProdigyWire::serializeFullContainerParameters(serializedParameters, parameters) == false)
+        {
+          failStartup(ContainerStartupStep::parameters, EINVAL, "serialize full container params");
+        }
       }
       else if (ProdigyWire::serializeContainerParameters(serializedParameters, parameters) == false)
       {

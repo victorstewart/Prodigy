@@ -293,7 +293,7 @@ and rewrites its installation/configuration without a retained-process adoption
 receipt. None of these paths proves a first hop with continuous controller quorum.
 Production admission must keep that requirement distinct from uninterrupted
 application traffic, and neither property may be inferred from a staged bundle.
-For the Nametag rollout, both are required: continuous controller quorum and
+For a production application rollout, both are required: continuous controller quorum and
 uninterrupted application service.
 
 The bounded retained-follower investigation failed its interruption gate. In the

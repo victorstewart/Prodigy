@@ -40,26 +40,25 @@ function encodeCurrentDemoContainerParameters(): Buffer
       parts.push(bytes)
    }
 
-   parts.push(Buffer.from("PRDPAR01", "ascii"))
+   // A stateless member with no isolated cgroups, services or pairings.
+   parts.push(Buffer.from("PRDPAR02", "ascii"))
    parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => index)))
    pushU32(1024)
    pushU32(2048)
    pushU16(3)
+   pushU8(0)
+   pushI32(-1)
    pushI32(9)
    pushI32(1)
    pushI32(3)
-   pushU32(1)
-   pushU64(0x1122334455667788n)
-   pushU16(19111)
-   pushU32(1)
-   parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => 16 + index)))
-   parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => 32 + index)))
-   pushU64(0x1234000000000001n)
-   pushU16(3210)
-   pushU32(1)
-   parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => 48 + index)))
-   parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => 64 + index)))
-   pushU64(0x5678000000000002n)
+   pushU8(7)
+   parts.push(Buffer.from("Gateway", "ascii"))
+   pushU8(0)
+   pushU32(sdk.NO_SHARD_GROUP)
+   pushU32(0)
+   pushU32(0)
+   pushU32(0)
+   pushU32(0)
    parts.push(Buffer.concat([Buffer.from([0xfd]), Buffer.alloc(15)]))
    pushBool(true)
    pushU8(64)
@@ -69,12 +68,19 @@ function encodeCurrentDemoContainerParameters(): Buffer
    pushU64(44n)
    pushU64(55n)
    pushBool(false)
+   pushU64(0x0007000000000001n)
+   pushU32(2)
    return Buffer.concat(parts)
 }
 
 function demoSubscriptionPairing(): sdk.SubscriptionPairing
 {
    return {
+      activate: true,
+      role: sdk.ServiceRole.Clients,
+      serviceShardGroup: sdk.NO_SHARD_GROUP,
+      peerShardGroup: sdk.NO_SHARD_GROUP,
+      port: 3210,
       secret: new sdk.U128(Uint8Array.from([
          0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
@@ -83,19 +89,18 @@ function demoSubscriptionPairing(): sdk.SubscriptionPairing
          0xfd, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
       ])),
-      service: 0x2233000000001001n,
-      port: 3210,
-      applicationId: 0x2233,
-      activate: true,
+      pairingToken: 0x2233000000001001n,
+      peerApplicationName: "Inventory",
    }
 }
 
 // Each decoded collection with its minimum encoded element size. A minimal
-// element of every collection is that many zero bytes.
+// element of every collection is that many zero bytes, except where
+// minimalElements gives a valid one (a role of 1-5 and a one-byte name).
 const limitParamsCollections: Array<[string, number]> = [
-   ["advertises", 10],
-   ["subscriptionPairings", 42],
-   ["advertisementPairings", 40],
+   ["ownServices", 7],
+   ["subscriptionPairings", 54],
+   ["advertisementPairings", 54],
    ["flags", 8],
    ["tlsIdentities", 52],
    ["dnsSANs", 4],
@@ -122,6 +127,21 @@ function u32Bytes(value: number): Buffer
    return bytes
 }
 
+function minimalPairingTail(): Buffer
+{
+   const tail = Buffer.alloc(54)
+   tail[0] = sdk.ServiceRole.Clients
+   tail[52] = 1
+   tail[53] = 0x41
+   return tail
+}
+
+const minimalElements = new Map<string, Buffer>([
+   ["ownServices", Buffer.from([sdk.ServiceRole.Clients, 0, 0, 0, 0, 0, 0])],
+   ["subscriptionPairings", minimalPairingTail()],
+   ["advertisementPairings", minimalPairingTail()],
+])
+
 function limitCollection(parts: Buffer[], name: string, minBytes: number, target: string, count: number, elements: boolean): void
 {
    if (name !== target)
@@ -132,7 +152,8 @@ function limitCollection(parts: Buffer[], name: string, minBytes: number, target
    parts.push(u32Bytes(count))
    if (elements)
    {
-      parts.push(Buffer.alloc(count * minBytes))
+      const element = minimalElements.get(name)
+      parts.push(element === undefined ? Buffer.alloc(count * minBytes) : Buffer.concat(Array(count).fill(element)))
    }
 }
 
@@ -140,14 +161,17 @@ function encodeLimitContainerParameters(target: string, count: number, elements 
 {
    const minimum = new Map(limitParamsCollections)
    const collection = (name: string): void => limitCollection(parts, name, minimum.get(name)!, target, count, elements)
-   const parts: Buffer[] = [Buffer.from("PRDPAR01", "ascii"), Buffer.alloc(16)]
-   const scalars = Buffer.alloc(22)
+   const parts: Buffer[] = [Buffer.from("PRDPAR02", "ascii"), Buffer.alloc(16)]
+   const scalars = Buffer.alloc(27)
    scalars.writeUInt32LE(1, 0)
    scalars.writeUInt32LE(1, 4)
    scalars.writeUInt16LE(1, 8)
-   scalars.writeInt32LE(3, 10)
+   scalars.writeInt32LE(-1, 11) // no background child, after a zero isolated cgroup count
+   scalars.writeInt32LE(3, 15)
    parts.push(scalars)
-   collection("advertises")
+   parts.push(Buffer.from([1, 0x41, 0])) // application name "A", own roles 0
+   parts.push(u32Bytes(sdk.NO_SHARD_GROUP), u32Bytes(0))
+   collection("ownServices")
    collection("subscriptionPairings")
    collection("advertisementPairings")
    parts.push(Buffer.alloc(18 + 2)) // private6 prefix, justCrashed, datacenter tag
@@ -183,6 +207,7 @@ function encodeLimitContainerParameters(target: string, count: number, elements 
       parts.push(u32Bytes(1), Buffer.alloc(8 + 4))
       collection("keyRing")
    }
+   parts.push(Buffer.alloc(8 + 4)) // deployment ID, task attempt number
    return Buffer.concat(parts)
 }
 
@@ -276,12 +301,120 @@ function testFrameSizeLimit(parameters: sdk.ContainerParameters): void
    assert.deepEqual(frames[0]?.payload, Buffer.from("hello", "ascii"))
 }
 
-function u128LE(value: bigint): Buffer
+function byteRange(first: number): Buffer
 {
-   const bytes = Buffer.alloc(16)
-   bytes.writeBigUInt64LE(value & 0xffffffffffffffffn, 0)
-   bytes.writeBigUInt64LE(value >> 64n, 8)
-   return bytes
+   return Buffer.from(Array.from({ length: 16 }, (_value, index) => first + index))
+}
+
+const PAIRING_TOKEN = 0x0003010000000003n
+
+function assertCanonicalPairing(
+   pairing: sdk.Pairing,
+   peerShardGroup: number,
+   peerApplicationName: string): void
+{
+   assert.equal(pairing.activate, true)
+   assert.equal(pairing.role, sdk.ServiceRole.Clients)
+   assert.equal(pairing.serviceShardGroup, 2)
+   assert.equal(pairing.peerShardGroup, peerShardGroup)
+   assert.equal(pairing.port, 3210)
+   assert.deepEqual(Buffer.from(pairing.secret.bytes), byteRange(0x00))
+   assert.deepEqual(Buffer.from(pairing.address.bytes), byteRange(0x20))
+   assert.equal(pairing.pairingToken, PAIRING_TOKEN)
+   assert.equal(pairing.peerApplicationName, peerApplicationName)
+}
+
+function testPairings(parameters: sdk.ContainerParameters): void
+{
+   assert.deepEqual(sdk.ServiceRole, { Clients: 1, Siblings: 2, Cousins: 3, Seeding: 4, Sharding: 5 })
+   assert.equal(sdk.NO_SHARD_GROUP, 0xffffffff)
+
+   const subscriptionPayload = fixtureBytes("payload.subscription_pairing.activate.bin")
+   const advertisementPayload = fixtureBytes("payload.advertisement_pairing.activate.bin")
+   assert.equal(subscriptionPayload.length, 64)
+   assert.equal(advertisementPayload.length, 62)
+   const subscription = sdk.decodePairingPayload(subscriptionPayload)
+   const advertisement = sdk.decodePairingPayload(advertisementPayload)
+   assertCanonicalPairing(subscription, 2, "Inventory")
+   assertCanonicalPairing(advertisement, sdk.NO_SHARD_GROUP, "Gateway")
+   assert.deepEqual(sdk.encodePairingPayload(subscription), subscriptionPayload)
+   assert.deepEqual(sdk.encodePairingPayload(advertisement), advertisementPayload)
+   assert.deepEqual(sdk.parseMessageFrame(fixtureBytes("frame.subscription_pairing.activate.bin")),
+      { topic: sdk.ContainerTopic.SubscriptionPairing, payload: subscriptionPayload })
+   assert.deepEqual(sdk.parseMessageFrame(fixtureBytes("frame.advertisement_pairing.activate.bin")),
+      { topic: sdk.ContainerTopic.AdvertisementPairing, payload: advertisementPayload })
+
+   // A revoke decodes with activate false.
+   const revoke = Buffer.from(subscriptionPayload)
+   revoke[1] = 0
+   assert.equal(sdk.decodePairingPayload(revoke).activate, false)
+
+   // Name bytes from the whole alphabet, at the 96-byte limit, are accepted.
+   const longName = "Az09_.-".repeat(14).slice(0, 96)
+   assert.equal(sdk.decodePairingPayload(sdk.encodePairingPayload({ ...subscription, peerApplicationName: longName })).peerApplicationName, longName)
+
+   const mutated = (mutate: (bytes: Buffer) => Buffer): Buffer => mutate(Buffer.from(subscriptionPayload))
+   const withName = (name: Buffer): Buffer => Buffer.concat([subscriptionPayload.subarray(0, 54), Buffer.from([name.length]), name])
+   const rejects: Array<[string, Buffer]> = [
+      ["truncated", subscriptionPayload.subarray(0, subscriptionPayload.length - 1)],
+      ["fixed part only", subscriptionPayload.subarray(0, 54)],
+      ["trailing byte", Buffer.concat([subscriptionPayload, Buffer.from([0])])],
+      ["version 0", mutated((bytes) => { bytes[0] = 0; return bytes })],
+      ["version 2", mutated((bytes) => { bytes[0] = 2; return bytes })],
+      ["activate 2", mutated((bytes) => { bytes[1] = 2; return bytes })],
+      ["role 0", mutated((bytes) => { bytes[2] = 0; return bytes })],
+      ["role 6", mutated((bytes) => { bytes[2] = 6; return bytes })],
+      ["reserved", mutated((bytes) => { bytes[3] = 1; return bytes })],
+      ["empty name", withName(Buffer.alloc(0))],
+      ["97-byte name", withName(Buffer.alloc(97, 0x41))],
+      ["space in name", withName(Buffer.from("In ventory", "ascii"))],
+      ["slash in name", withName(Buffer.from("In/ventory", "ascii"))],
+      ["non-ASCII name", withName(Buffer.from([0x49, 0xc3, 0xa9]))],
+   ]
+   for (const [label, bad] of rejects)
+   {
+      assert.throws(() => sdk.decodePairingPayload(bad), sdk.ProtocolError, label)
+   }
+   assert.throws(() => sdk.encodePairingPayload({ ...subscription, peerApplicationName: "" }), RangeError)
+   assert.throws(() => sdk.encodePairingPayload({ ...subscription, role: 6 as sdk.ServiceRole }), RangeError)
+
+   class Dispatch extends sdk.NeuronHubDispatch
+   {
+      advertisements: sdk.AdvertisementPairing[] = []
+      subscriptions: sdk.SubscriptionPairing[] = []
+
+      override advertisementPairing(_hub: sdk.NeuronHub, pairing: sdk.AdvertisementPairing): void
+      {
+         this.advertisements.push(pairing)
+      }
+
+      override subscriptionPairing(_hub: sdk.NeuronHub, pairing: sdk.SubscriptionPairing): void
+      {
+         this.subscriptions.push(pairing)
+      }
+   }
+
+   const dispatch = new Dispatch()
+   const fd = fs.openSync("/dev/null", "r")
+   try
+   {
+      const hub = sdk.NeuronHub.borrowedTransport(dispatch, parameters, fd)
+      assert.deepEqual(hub.handleFrame(sdk.parseMessageFrame(fixtureBytes("frame.subscription_pairing.activate.bin"))), [])
+      assert.deepEqual(hub.handleFrame(sdk.parseMessageFrame(fixtureBytes("frame.advertisement_pairing.activate.bin"))), [])
+      assert.deepEqual(dispatch.subscriptions, [subscription])
+      assert.deepEqual(dispatch.advertisements, [advertisement])
+      for (const [label, bad] of rejects)
+      {
+         assert.throws(() => hub.handleFrame({ topic: sdk.ContainerTopic.SubscriptionPairing, payload: bad }), sdk.ProtocolError, label)
+         assert.throws(() => hub.handleFrame({ topic: sdk.ContainerTopic.AdvertisementPairing, payload: bad }), sdk.ProtocolError, label)
+      }
+      assert.equal(dispatch.subscriptions.length, 1)
+      assert.equal(dispatch.advertisements.length, 1)
+   }
+   finally
+   {
+      fs.closeSync(fd)
+   }
 }
 
 function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
@@ -292,14 +425,14 @@ function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
    const ackFrame = fixtureBytes("frame.stateful_member_retired_ack.notice.bin")
 
    const retirement = sdk.decodeStatefulMemberRetirementPayload(payload)
-   assert.equal(retirement.sequence, 7n)
-   assert.equal(retirement.applicationId, 0x1234)
-   assert.equal(retirement.deploymentId, (0x1234n << 48n) | 9n)
-   assert.deepEqual(Buffer.from(retirement.containerUuid.bytes), u128LE((0xaan << 64n) | 0x11n))
-   assert.deepEqual(Buffer.from(retirement.address.bytes), u128LE((0xfd00n << 112n) | 0x22n))
-   assert.equal(retirement.shardGroup, 3)
-   assert.deepEqual(Buffer.from(retirement.replacementContainerUuid.bytes), u128LE((0xbbn << 64n) | 0x33n))
-   assert.deepEqual(Buffer.from(retirement.replacementAddress.bytes), u128LE((0xfd00n << 112n) | 0x44n))
+   assert.equal(payload.length, 77)
+   assert.equal(ackPayload.length, 25)
+   assert.equal(retirement.sequence, 9n)
+   assert.deepEqual(Buffer.from(retirement.containerUuid.bytes), byteRange(0x40))
+   assert.deepEqual(Buffer.from(retirement.address.bytes), byteRange(0x50))
+   assert.equal(retirement.shardGroup, 2)
+   assert.deepEqual(Buffer.from(retirement.replacementContainerUuid.bytes), byteRange(0x60))
+   assert.deepEqual(Buffer.from(retirement.replacementAddress.bytes), byteRange(0x70))
    assert.deepEqual(sdk.buildStatefulMemberRetiredAckPayload(retirement), ackPayload)
    assert.deepEqual(sdk.buildStatefulMemberRetiredAckFrame(retirement), ackFrame)
 
@@ -314,8 +447,8 @@ function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
    assert.throws(() => sdk.parseMessageFrame(topic30), sdk.ProtocolError)
    assert.throws(() => new sdk.FrameDecoder().feed(topic30), sdk.ProtocolError)
 
-   // Rejections: wrong length, wrong version, deployment application mismatch,
-   // zero sequence, zero container, replacement equal to retired, and a
+   // Rejections: wrong length, version 1 (and any other version), zero or
+   // maximal sequence, zero container, replacement equal to retired, and a
    // replacement address without a replacement container.
    const mutated = (mutate: (bytes: Buffer) => void): Buffer => {
       const bytes = Buffer.from(payload)
@@ -325,20 +458,20 @@ function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
    const rejects: Buffer[] = [
       payload.subarray(0, payload.length - 1),
       Buffer.concat([payload, Buffer.from([0])]),
-      mutated((bytes) => { bytes[0] = 2 }),
-      mutated((bytes) => { bytes.writeUInt16LE(0x1235, 17) }),
+      mutated((bytes) => { bytes[0] = 1 }),
+      mutated((bytes) => { bytes[0] = 3 }),
       mutated((bytes) => { bytes.writeBigUInt64LE(0n, 1) }),
       mutated((bytes) => { bytes.writeBigUInt64LE(0xffffffffffffffffn, 1) }),
-      mutated((bytes) => { bytes.fill(0, 19, 35) }),
-      mutated((bytes) => { bytes.copy(bytes, 55, 19, 35) }),
-      mutated((bytes) => { bytes.fill(0, 55, 71) }),
+      mutated((bytes) => { bytes.fill(0, 9, 25) }),
+      mutated((bytes) => { bytes.copy(bytes, 45, 9, 25) }),
+      mutated((bytes) => { bytes.fill(0, 45, 61) }),
    ]
    for (const bad of rejects)
    {
       assert.throws(() => sdk.decodeStatefulMemberRetirementPayload(bad), sdk.ProtocolError)
    }
    // A retirement without a replacement is valid.
-   const noReplacement = sdk.decodeStatefulMemberRetirementPayload(mutated((bytes) => { bytes.fill(0, 55, 87) }))
+   const noReplacement = sdk.decodeStatefulMemberRetirementPayload(mutated((bytes) => { bytes.fill(0, 45, 77) }))
    assert.equal(noReplacement.replacementContainerUuid.bytes.every((byte) => byte === 0), true)
    assert.throws(() => sdk.buildStatefulMemberRetiredAckPayload({ ...retirement, sequence: 0n }), RangeError)
    assert.throws(() => sdk.buildStatefulMemberRetiredAckPayload({ ...retirement, containerUuid: new sdk.U128(new Uint8Array(16)) }), RangeError)
@@ -408,15 +541,15 @@ function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
    }
 }
 
-const SINGLE_HOLDER_SERVICE = 0x0102010000000001n
-
-function testSingleHolder(startup: sdk.ContainerParameters): void
+function testSingleHolder(parameters: sdk.ContainerParameters): void
 {
    const payload = fixtureBytes("payload.single_holder.holder.bin")
    const frameBytes = fixtureBytes("frame.single_holder.holder.bin")
+   const holder = { role: sdk.ServiceRole.Clients, shardGroup: 2, generation: 7n, isHolder: true }
    assert.equal(payload.length, sdk.SINGLE_HOLDER_NOTICE_BYTES)
-   assert.deepEqual(sdk.decodeSingleHolderNotice(payload), { service: SINGLE_HOLDER_SERVICE, generation: 7n, isHolder: true })
-   assert.deepEqual(sdk.encodeSingleHolderNotice({ service: SINGLE_HOLDER_SERVICE, generation: 7n, isHolder: true }), payload)
+   assert.equal(payload.length, 16)
+   assert.deepEqual(sdk.decodeSingleHolderNotice(payload), holder)
+   assert.deepEqual(sdk.encodeSingleHolderNotice(holder), payload)
    assert.deepEqual(sdk.buildMessageFrame(sdk.ContainerTopic.SingleHolder, payload), frameBytes)
    const frame = sdk.parseMessageFrame(frameBytes)
    assert.equal(frame.topic, sdk.ContainerTopic.SingleHolder)
@@ -425,37 +558,36 @@ function testSingleHolder(startup: sdk.ContainerParameters): void
 
    class Dispatch extends sdk.NeuronHubDispatch
    {
-      events: Array<{ service: bigint, generation: bigint, isHolder: boolean }> = []
+      events: Array<{ role: sdk.ServiceRole, shardGroup: number, generation: bigint, isHolder: boolean }> = []
 
-      override singleHolder(_hub: sdk.NeuronHub, service: bigint, generation: bigint, isHolder: boolean): void
+      override singleHolder(_hub: sdk.NeuronHub, role: sdk.ServiceRole, shardGroup: number, generation: bigint, isHolder: boolean): void
       {
-         this.events.push({ service, generation, isHolder })
+         this.events.push({ role, shardGroup, generation, isHolder })
       }
    }
 
-   const parameters: sdk.ContainerParameters = {
-      ...startup,
-      advertises: [...startup.advertises, { service: SINGLE_HOLDER_SERVICE, port: 24002 }],
-   }
-   const clientsService = startup.advertises[0].service
    const dispatch = new Dispatch()
    const fd = fs.openSync("/dev/null", "r")
    const hub = sdk.NeuronHub.borrowedTransport(dispatch, parameters, fd)
-   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: false, generation: 0n, isHolder: false })
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Clients, 2), { known: false, generation: 0n, isHolder: false })
 
    assert.deepEqual(hub.handleFrame(frame), [])
-   assert.deepEqual(dispatch.events, [{ service: SINGLE_HOLDER_SERVICE, generation: 7n, isHolder: true }])
-   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: true, generation: 7n, isHolder: true })
-   assert.deepEqual(hub.singleHolderState(clientsService), { known: false, generation: 0n, isHolder: false })
+   assert.deepEqual(dispatch.events, [holder])
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Clients, 2), { known: true, generation: 7n, isHolder: true })
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Siblings, 2), { known: false, generation: 0n, isHolder: false })
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Clients, 3), { known: false, generation: 0n, isHolder: false })
 
    const malformed = (mutate: (bytes: Buffer) => Buffer): Buffer => mutate(Buffer.from(payload))
    const rejected = [
-      malformed((bytes) => bytes.subarray(0, 17)),
+      malformed((bytes) => bytes.subarray(0, 15)),
       malformed((bytes) => Buffer.concat([bytes, Buffer.from([0])])),
-      malformed((bytes) => { bytes[0] = 2; return bytes }),
-      malformed((bytes) => { bytes[17] = 2; return bytes }),
-      malformed((bytes) => { bytes.fill(0, 9, 17); return bytes }),
-      malformed((bytes) => { bytes.fill(0, 1, 9); return bytes }),
+      malformed((bytes) => { bytes[0] = 1; return bytes }),
+      malformed((bytes) => { bytes[0] = 3; return bytes }),
+      malformed((bytes) => { bytes[1] = 0; return bytes }),
+      malformed((bytes) => { bytes[1] = 6; return bytes }),
+      malformed((bytes) => { bytes[2] = 2; return bytes }),
+      malformed((bytes) => { bytes[3] = 1; return bytes }),
+      malformed((bytes) => { bytes.fill(0, 8, 16); return bytes }),
    ]
    for (const bad of rejected)
    {
@@ -463,20 +595,21 @@ function testSingleHolder(startup: sdk.ContainerParameters): void
       assert.throws(() => hub.handleFrame({ topic: sdk.ContainerTopic.SingleHolder, payload: bad }), sdk.ProtocolError)
    }
    assert.equal(dispatch.events.length, 1)
-   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: true, generation: 7n, isHolder: true })
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Clients, 2), { known: true, generation: 7n, isHolder: true })
 
    // Latest wins: the ex-holder learns it lost the role.
    const lost = Buffer.from(payload)
-   lost.writeBigUInt64LE(8n, 9)
-   lost[17] = 0
+   lost.writeBigUInt64LE(8n, 8)
+   lost[2] = 0
    hub.handleFrame({ topic: sdk.ContainerTopic.SingleHolder, payload: lost })
-   assert.deepEqual(hub.singleHolderState(SINGLE_HOLDER_SERVICE), { known: true, generation: 8n, isHolder: false })
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Clients, 2), { known: true, generation: 8n, isHolder: false })
 
-   // A service missing from the advertises table still delivers.
+   // A (role, group) missing from ownServices still delivers.
    const unknown = Buffer.from(payload)
-   unknown.writeBigUInt64LE(SINGLE_HOLDER_SERVICE + 1n, 1)
+   unknown.writeUInt32LE(sdk.NO_SHARD_GROUP, 4)
    hub.handleFrame({ topic: sdk.ContainerTopic.SingleHolder, payload: unknown })
-   assert.deepEqual(dispatch.events[2], { service: SINGLE_HOLDER_SERVICE + 1n, generation: 7n, isHolder: true })
+   assert.deepEqual(dispatch.events[2], { ...holder, shardGroup: sdk.NO_SHARD_GROUP })
+   assert.deepEqual(hub.singleHolderState(sdk.ServiceRole.Clients, 2), { known: true, generation: 8n, isHolder: false })
    fs.closeSync(fd)
 }
 
@@ -658,6 +791,63 @@ function testResourceDelta(startup: sdk.ContainerParameters): void
    }
 }
 
+function testContainerParametersRejections(): void
+{
+   const startup = fixtureBytes("startup.container_parameters.full.bin")
+   const legacy = Buffer.from(startup)
+   legacy.write("PRDPAR01", 0, "ascii")
+   assert.throws(() => sdk.decodeContainerParameters(legacy), sdk.ProtocolError, "PRDPAR01")
+   assert.throws(() => sdk.decodeContainerParameters(startup.subarray(0, startup.length - 4)), sdk.ProtocolError, "missing task attempt")
+   assert.throws(() => sdk.decodeContainerParameters(Buffer.concat([startup, Buffer.from([0])])), sdk.ProtocolError, "trailing byte")
+
+   // Offsets in the canonical fixture: cgroup count at 34, its fd at 35, the
+   // background child cgroup at 39, the name length at 55, own roles at 65,
+   // the first own service role at 78.
+   const mutated = (offset: number, value: number): Buffer => {
+      const bytes = Buffer.from(startup)
+      bytes[offset] = value
+      return bytes
+   }
+   assert.equal(startup[34], 1)
+   assert.equal(startup.readInt32LE(35), 7)
+   assert.equal(startup.readInt32LE(39), 8)
+   assert.equal(startup[55], 9)
+   assert.equal(startup[65], 0x16)
+   assert.equal(startup[78], sdk.ServiceRole.Clients)
+   assert.throws(() => sdk.decodeContainerParameters(mutated(34, 65)), sdk.ProtocolError, "65 cgroups")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(35, 2)), sdk.ProtocolError, "cgroup fd 2")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(39, 2)), sdk.ProtocolError, "background fd 2")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(55, 0)), sdk.ProtocolError, "empty name")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(56, 0x20)), sdk.ProtocolError, "name byte")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(65, 0x17)), sdk.ProtocolError, "own roles bit 0")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(65, 0x56)), sdk.ProtocolError, "own roles bit 6")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(78, 0)), sdk.ProtocolError, "own service role 0")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(78, 6)), sdk.ProtocolError, "own service role 6")
+}
+
+// Every shared malformed fixture must be rejected by the decoder it targets.
+function testMalformedFixtures(): void
+{
+   const manifest = JSON.parse(fixtureBytes("manifest.json").toString("utf8")) as {
+      malformed: Array<{ decoder: string, file: string, name: string, size: number }>
+   }
+   const decoders: Record<string, (bytes: Buffer) => unknown> = {
+      pairingPayload: sdk.decodePairingPayload,
+      containerParameters: sdk.decodeContainerParameters,
+      singleHolderNotice: sdk.decodeSingleHolderNotice,
+      statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
+   }
+   assert.ok(manifest.malformed.length > 0)
+   for (const entry of manifest.malformed)
+   {
+      const decode = decoders[entry.decoder]
+      assert.ok(decode, `unknown malformed decoder ${entry.decoder}`)
+      const bytes = fixtureBytes(entry.file)
+      assert.equal(bytes.length, entry.size, entry.name)
+      assert.throws(() => decode(bytes), sdk.ProtocolError, entry.name)
+   }
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -679,17 +869,43 @@ async function main(): Promise<void>
    assert.deepEqual(delta.removedResumptionWormholeNames, ["legacy-public-api-quic"])
 
    const parameters = sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin"))
-   assert.equal(parameters.memoryMB, 1536)
-   assert.equal(parameters.advertises[0]?.port, 24001)
-   assert.equal(parameters.subscriptionPairings[0]?.applicationId, 0x2233)
-   assert.equal(parameters.advertisementPairings[0]?.applicationId, 0x3344)
+   assert.deepEqual(Buffer.from(parameters.uuid.bytes), byteRange(0x80))
+   assert.equal(parameters.memoryMB, 512)
+   assert.equal(parameters.storageMB, 1024)
+   assert.equal(parameters.logicalCores, 2)
+   assert.deepEqual(parameters.isolatedChildCgroups, [7])
+   assert.equal(parameters.backgroundChildCgroup, 8)
+   assert.equal(parameters.neuronFD, 3)
+   assert.equal(parameters.lowCPU, 4)
+   assert.equal(parameters.highCPU, 5)
+   assert.equal(parameters.applicationName, "Inventory")
+   assert.equal(parameters.ownRoles, 0x16)
+   assert.equal(parameters.shardGroup, 2)
+   assert.equal(parameters.shardGroups, 4)
+   assert.deepEqual(parameters.ownServices, [
+      { role: sdk.ServiceRole.Clients, shardGroup: 2, port: 3210 },
+      { role: sdk.ServiceRole.Siblings, shardGroup: 2, port: 3211 },
+   ])
+   assert.equal(parameters.subscriptionPairings.length, 1)
+   assert.equal(parameters.advertisementPairings.length, 1)
+   assertCanonicalPairing(parameters.subscriptionPairings[0]!, 2, "Inventory")
+   assertCanonicalPairing(parameters.advertisementPairings[0]!, sdk.NO_SHARD_GROUP, "Gateway")
+   assert.equal(parameters.justCrashed, false)
+   assert.deepEqual(parameters.flags, [44n, 55n, 66n])
+   assert.equal(parameters.taskAttemptNumber, 1)
    assert.equal(parameters.datacenterUniqueTag, 23)
    assert.equal(parameters.credentialBundle?.bundleGeneration, 101n)
    assert.equal(parameters.credentialBundle?.tlsResumptionSnapshots.length, 1)
 
    const currentParameters = sdk.decodeContainerParameters(encodeCurrentDemoContainerParameters())
    assert.equal(currentParameters.memoryMB, 1024)
+   assert.equal(currentParameters.applicationName, "Gateway")
+   assert.equal(currentParameters.shardGroup, sdk.NO_SHARD_GROUP)
+   assert.deepEqual(currentParameters.ownServices, [])
    assert.equal(currentParameters.justCrashed, false)
+   assert.equal(currentParameters.taskAttemptNumber, 2)
+   testContainerParametersRejections()
+   testMalformedFixtures()
 
    const frame = fixtureBytes("frame.resource_delta.request_dedicated.bin")
    assert.equal(frame.readUInt32LE(0), frame.length)
@@ -723,6 +939,7 @@ async function main(): Promise<void>
    assert.equal(decoded.length, 1)
    testCollectionLimits()
    testFrameSizeLimit(parameters)
+   testPairings(parameters)
    testStatefulMemberRetired(parameters)
    testSingleHolder(parameters)
    testResourceDelta(parameters)
@@ -779,6 +996,9 @@ async function main(): Promise<void>
    reactor.sink().neuron(sdk.NeuronEvent.Shutdown)
    const iterator = reactor[Symbol.asyncIterator]()
    assert.deepEqual((await iterator.next()).value, { neuron: sdk.NeuronEvent.Shutdown })
+
+   assert.ok(sdk.applicationNameValid("Inventory") && sdk.applicationNameValid("a9"))
+   assert.ok(!sdk.applicationNameValid("9lives") && !sdk.applicationNameValid("12345"))
 
    console.log("typescript prodigy-sdk tests passed")
 }

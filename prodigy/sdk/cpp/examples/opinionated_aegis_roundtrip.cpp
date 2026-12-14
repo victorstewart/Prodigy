@@ -49,9 +49,12 @@ ProdigySDK::SubscriptionPairing demoPairing(void)
       0x00,
       0x01,
   };
-  pairing.service = 0x2233000000001001ULL;
+  // The opaque transitional token feeds only the Aegis pairing hash; this
+  // value keeps the published Aegis vectors.
+  pairing.pairingToken = 0x2233000000001001ULL;
+  pairing.role = ProdigySDK::ServiceRole::clients;
   pairing.port = 3210;
-  pairing.applicationID = 0x2233;
+  pairing.peerApplicationName = "Inventory";
   pairing.activate = true;
   return pairing;
 }
@@ -71,8 +74,8 @@ int main(void)
       continue;
     }
 
-    ProdigySDK::Opinionated::AegisStream writer(*action.subscription);
-    ProdigySDK::Opinionated::AegisStream reader(*action.subscription);
+    ProdigySDK::Opinionated::AegisStream writer(*action.subscription, ProdigySDK::PairingSide::subscriber);
+    ProdigySDK::Opinionated::AegisStream reader(*action.subscription, ProdigySDK::PairingSide::subscriber);
 
     const auto tfoData = writer.tfoData(
         std::span<const std::uint8_t>(

@@ -17,7 +17,7 @@ import (
 const (
 	SDKVersion          = "1.0.0"
 	WireSeries          = "WIRE_V1"
-	WireProtocolVersion = uint32(3)
+	WireProtocolVersion = uint32(4)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -41,14 +41,20 @@ const (
 	wireAPICredentialMinBytes         = 48 // 3 strings, u64, 3 i64, map
 	wireTLSResumptionKeyEpochMinBytes = 73 // u64, u8, 16, 32, 2 i64
 	wireTLSResumptionSnapshotMinBytes = 16 // u64, string, array
-	wireAdvertisedPortMinBytes        = 10 // u64, u16
-	wireSubscriptionPairingMinBytes   = 42 // 2 u128, u64, u16
-	wireAdvertisementPairingMinBytes  = 40 // 2 u128, u64
+	wireOwnServiceBytes               = 7  // u8 role, u32, u16
 	wireFlagMinBytes                  = 8  // u64
+	// A pairing tail with a 1-byte peer name.
+	wirePairingTailMinBytes = PairingTailFixedBytes + 1
+)
+
+const (
+	maxIsolatedChildCgroups = 64
+	// Bits 1-5 of OwnRoles; bits 0, 6 and 7 must be zero.
+	ownRolesMask = uint8(0x3E)
 )
 
 var (
-	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '1'}
+	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '2'}
 	credentialBundleMagic    = [8]byte{'P', 'R', 'D', 'B', 'U', 'N', '0', '1'}
 	credentialDeltaMagic     = [8]byte{'P', 'R', 'D', 'D', 'E', 'L', '0', '1'}
 )
@@ -123,27 +129,94 @@ type CredentialDelta struct {
 	Reason                         string
 }
 
-type AdvertisedPort struct {
-	Service uint64
+// ServiceRole is the one role numbering every Prodigy application sees,
+// mirrored from prodigy/sdk/cpp/prodigy_service_role.h. A container learns
+// each peer as (application name, role, shard group) and never as a number.
+type ServiceRole uint8
+
+const (
+	ServiceRoleClients  ServiceRole = 1
+	ServiceRoleSiblings ServiceRole = 2
+	ServiceRoleCousins  ServiceRole = 3
+	ServiceRoleSeeding  ServiceRole = 4
+	ServiceRoleSharding ServiceRole = 5
+)
+
+// NoShardGroup marks a stateless application's service, or a peer that has
+// no shard group.
+const NoShardGroup = uint32(0xFFFFFFFF)
+
+const MaxApplicationNameBytes = 96
+
+// Valid reports whether role is one of the five roles; zero and 6-255 are
+// invalid on the wire.
+func (role ServiceRole) Valid() bool {
+	return role >= ServiceRoleClients && role <= ServiceRoleSharding
+}
+
+// Bit is this role's bit in ContainerParameters.OwnRoles.
+func (role ServiceRole) Bit() uint8 {
+	return 1 << uint8(role)
+}
+
+// ApplicationNameValid reports whether name is 1-96 bytes of [A-Za-z0-9_.-]
+// that do not start with a digit.
+func ApplicationNameValid(name []byte) bool {
+	if len(name) == 0 || len(name) > MaxApplicationNameBytes || (name[0] >= '0' && name[0] <= '9') {
+		return false
+	}
+	for _, c := range name {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// OwnService is one service this member advertises: its role, its shard group
+// (NoShardGroup when stateless) and its port.
+type OwnService struct {
+	Role       ServiceRole
+	ShardGroup uint32
+	Port       uint16
+}
+
+const (
+	PairingFrameVersion    = 1
+	PairingFrameFixedBytes = 55 // the peer name follows
+	PairingTailFixedBytes  = PairingFrameFixedBytes - 2
+)
+
+// Pairing is one pairing, delivered on topic 4 (advertisement) or 5
+// (subscription) and in the startup arrays. In a subscriber's pairing the peer
+// is the advertiser: its application, the role it advertises, and its group.
+// In an advertiser's pairing the peer is the subscriber's application, and
+// Role and ServiceShardGroup say which of this member's own services it is
+// for; PeerShardGroup is the subscriber's own group.
+type Pairing struct {
+	Activate bool
+	Role     ServiceRole
+	// ServiceShardGroup is the paired service's group, or NoShardGroup for a
+	// stateless advertiser.
+	ServiceShardGroup uint32
+	// PeerShardGroup is the peer member's own group, or NoShardGroup if the
+	// peer is stateless.
+	PeerShardGroup uint32
+	// Port is the advertiser's port.
 	Port    uint16
+	Secret  U128
+	Address U128 // the peer container's address
+	// PairingToken is transitional and opaque: Prodigy removes it once no
+	// application reads it. Applications must not read it; only the Aegis
+	// pairing hash uses it.
+	PairingToken        uint64
+	PeerApplicationName string
 }
 
-type AdvertisementPairing struct {
-	Secret        U128
-	Address       U128
-	Service       uint64
-	ApplicationID uint16
-	Activate      bool
-}
-
-type SubscriptionPairing struct {
-	Secret        U128
-	Address       U128
-	Service       uint64
-	Port          uint16
-	ApplicationID uint16
-	Activate      bool
-}
+// AdvertisementPairing and SubscriptionPairing share one record; the topic
+// supplies the meaning.
+type AdvertisementPairing = Pairing
+type SubscriptionPairing = Pairing
 
 // ResourceDeltaPhase orders one resize operation on ContainerTopicResourceDelta,
 // both directions. The Neuron sends a request with the target; the container
@@ -222,8 +295,6 @@ const (
 // pairings were delivered first.
 type StatefulMemberRetirement struct {
 	Sequence                 uint64
-	ApplicationID            uint16
-	DeploymentID             uint64
 	ContainerUUID            U128
 	Address                  U128
 	ShardGroup               uint32
@@ -246,14 +317,31 @@ type FrameDecoder struct {
 }
 
 type ContainerParameters struct {
-	UUID                  U128
-	MemoryMB              uint32
-	StorageMB             uint32
-	LogicalCores          uint16
+	UUID         U128
+	MemoryMB     uint32
+	StorageMB    uint32
+	LogicalCores uint16
+	// IsolatedChildCgroups are inherited cgroup FDs supplied by the runtime
+	// before the neuron FD.
+	IsolatedChildCgroups []int32
+	// BackgroundChildCgroup is the background child's inherited cgroup FD,
+	// or -1 when there is none.
+	BackgroundChildCgroup int32
 	NeuronFD              int32
 	LowCPU                int32
 	HighCPU               int32
-	Advertises            []AdvertisedPort
+	// ApplicationName is this container's own application name.
+	ApplicationName string
+	// OwnRoles has bit r set when this member holds role r (see
+	// ServiceRole.Bit). The sharding bit means the plan is sharded.
+	OwnRoles uint8
+	// ShardGroup is this member's group, or NoShardGroup when stateless.
+	ShardGroup uint32
+	// ShardGroups is the plan's group count, or 0 when stateless.
+	ShardGroups uint32
+	// OwnServices is what this member advertises.
+	OwnServices []OwnService
+	// The startup pairings; Activate is implied true.
 	SubscriptionPairings  []SubscriptionPairing
 	AdvertisementPairings []AdvertisementPairing
 	Private6              IPPrefix
@@ -261,6 +349,12 @@ type ContainerParameters struct {
 	DatacenterUniqueTag   uint8
 	Flags                 []uint64
 	CredentialBundle      *CredentialBundle
+	TaskAttemptNumber     uint32
+}
+
+// HoldsRole reports whether this member holds role.
+func (params ContainerParameters) HoldsRole(role ServiceRole) bool {
+	return params.OwnRoles&role.Bit() != 0
 }
 
 type ContainerTopic uint16
@@ -291,15 +385,17 @@ const ContainerTopicStatefulMemberRetired ContainerTopic = 37
 // for one of its single-holder advertisements.
 const ContainerTopicSingleHolder ContainerTopic = 38
 
-// The single-holder notice body: exactly 18 bytes, little-endian, packed:
-// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
+// The single-holder notice body: exactly 16 bytes, little-endian, packed:
+// version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
+// shard_group u32, generation u64 (never 0).
 const (
-	SingleHolderNoticeVersion = 1
-	SingleHolderNoticeBytes   = 18
+	SingleHolderNoticeVersion = 2
+	SingleHolderNoticeBytes   = 16
 )
 
 type SingleHolderNotice struct {
-	Service    uint64
+	Role       ServiceRole
+	ShardGroup uint32
 	Generation uint64
 	IsHolder   bool
 }
@@ -313,8 +409,8 @@ type SingleHolderState struct {
 	IsHolder   bool
 }
 
-// DecodeSingleHolderNotice is strict: exactly 18 bytes, version 1, a nonzero
-// service and generation, and is_holder 0 or 1.
+// DecodeSingleHolderNotice is strict: exactly 16 bytes, version 2, a role of
+// 1-5, is_holder 0 or 1, reserved 0 and a nonzero generation.
 func DecodeSingleHolderNotice(payload []byte) (SingleHolderNotice, error) {
 	if len(payload) != SingleHolderNoticeBytes {
 		return SingleHolderNotice{}, fmt.Errorf("prodigy: single holder notice length %d", len(payload))
@@ -322,16 +418,24 @@ func DecodeSingleHolderNotice(payload []byte) (SingleHolderNotice, error) {
 	if payload[0] != SingleHolderNoticeVersion {
 		return SingleHolderNotice{}, fmt.Errorf("prodigy: unsupported single holder notice version %d", payload[0])
 	}
-	if payload[17] > 1 {
-		return SingleHolderNotice{}, fmt.Errorf("prodigy: invalid single holder flag %d", payload[17])
+	role := ServiceRole(payload[1])
+	if !role.Valid() {
+		return SingleHolderNotice{}, fmt.Errorf("prodigy: invalid single holder role %d", payload[1])
+	}
+	if payload[2] > 1 {
+		return SingleHolderNotice{}, fmt.Errorf("prodigy: invalid single holder flag %d", payload[2])
+	}
+	if payload[3] != 0 {
+		return SingleHolderNotice{}, errors.New("prodigy: single holder reserved byte must be zero")
 	}
 	notice := SingleHolderNotice{
-		Service:    binary.LittleEndian.Uint64(payload[1:9]),
-		Generation: binary.LittleEndian.Uint64(payload[9:17]),
-		IsHolder:   payload[17] == 1,
+		Role:       role,
+		ShardGroup: binary.LittleEndian.Uint32(payload[4:8]),
+		Generation: binary.LittleEndian.Uint64(payload[8:16]),
+		IsHolder:   payload[2] == 1,
 	}
-	if notice.Service == 0 || notice.Generation == 0 {
-		return SingleHolderNotice{}, errors.New("prodigy: single holder notice needs a nonzero service and generation")
+	if notice.Generation == 0 {
+		return SingleHolderNotice{}, errors.New("prodigy: single holder notice needs a nonzero generation")
 	}
 	return notice, nil
 }
@@ -339,21 +443,22 @@ func DecodeSingleHolderNotice(payload []byte) (SingleHolderNotice, error) {
 func EncodeSingleHolderNotice(notice SingleHolderNotice) []byte {
 	payload := make([]byte, SingleHolderNoticeBytes)
 	payload[0] = SingleHolderNoticeVersion
-	binary.LittleEndian.PutUint64(payload[1:9], notice.Service)
-	binary.LittleEndian.PutUint64(payload[9:17], notice.Generation)
+	payload[1] = byte(notice.Role)
 	if notice.IsHolder {
-		payload[17] = 1
+		payload[2] = 1
 	}
+	binary.LittleEndian.PutUint32(payload[4:8], notice.ShardGroup)
+	binary.LittleEndian.PutUint64(payload[8:16], notice.Generation)
 	return payload
 }
 
 // SingleHolderDispatch is an optional Dispatch extension. When the hub's
 // Dispatch implements it, SingleHolder receives this member's status for its
-// shard group's single-holder `clients` service. Prodigy pairs subscribers of
-// other applications only with the holder; the generation grows on every
-// holder change.
+// single-holder service (role, shardGroup). Prodigy pairs subscribers of other
+// applications only with the holder; the generation grows on every holder
+// change.
 type SingleHolderDispatch interface {
-	SingleHolder(hub *NeuronHub, service uint64, generation uint64, isHolder bool)
+	SingleHolder(hub *NeuronHub, role ServiceRole, shardGroup uint32, generation uint64, isHolder bool)
 }
 
 type Dispatch interface {
@@ -384,15 +489,15 @@ type Dispatch interface {
 
 type DispatchBase struct{}
 
-func (DispatchBase) EndOfDynamicArgs(*NeuronHub)                           {}
-func (DispatchBase) BeginShutdown(*NeuronHub)                              {}
-func (DispatchBase) AdvertisementPairing(*NeuronHub, AdvertisementPairing) {}
-func (DispatchBase) SubscriptionPairing(*NeuronHub, SubscriptionPairing)   {}
-func (DispatchBase) ResourceDelta(*NeuronHub, ResourceDelta)               {}
-func (DispatchBase) CredentialsRefresh(*NeuronHub, CredentialDelta)        {}
-func (DispatchBase) WormholesRefresh(*NeuronHub, []byte)                   {}
-func (DispatchBase) MessageFromProdigy(*NeuronHub, []byte)                 {}
-func (DispatchBase) SingleHolder(*NeuronHub, uint64, uint64, bool)         {}
+func (DispatchBase) EndOfDynamicArgs(*NeuronHub)                                {}
+func (DispatchBase) BeginShutdown(*NeuronHub)                                   {}
+func (DispatchBase) AdvertisementPairing(*NeuronHub, AdvertisementPairing)      {}
+func (DispatchBase) SubscriptionPairing(*NeuronHub, SubscriptionPairing)        {}
+func (DispatchBase) ResourceDelta(*NeuronHub, ResourceDelta)                    {}
+func (DispatchBase) CredentialsRefresh(*NeuronHub, CredentialDelta)             {}
+func (DispatchBase) WormholesRefresh(*NeuronHub, []byte)                        {}
+func (DispatchBase) MessageFromProdigy(*NeuronHub, []byte)                      {}
+func (DispatchBase) SingleHolder(*NeuronHub, ServiceRole, uint32, uint64, bool) {}
 
 // StatefulMemberRetired defaults to not acknowledging the retirement.
 func (DispatchBase) StatefulMemberRetired(*NeuronHub, StatefulMemberRetirement) bool { return false }
@@ -404,7 +509,7 @@ type NeuronHub struct {
 	Parameters                ContainerParameters
 	autoCredentialsRefreshAck bool
 	shutdownRequested         bool
-	singleHolderStates        map[uint64]SingleHolderState
+	singleHolderStates        map[singleHolderKey]SingleHolderState
 	// Set by DeclareResizeAdoption; zero declares that this container does
 	// not answer resizes.
 	resizeAdoptionTimeoutSeconds uint16
@@ -415,10 +520,16 @@ type NeuronHub struct {
 	pendingResourceDeltaReply []byte
 }
 
+type singleHolderKey struct {
+	role       ServiceRole
+	shardGroup uint32
+}
+
 // SingleHolderState returns the status of one of this member's advertised
-// services. Before the first notice it is unknown (and not the holder).
-func (hub *NeuronHub) SingleHolderState(service uint64) SingleHolderState {
-	return hub.singleHolderStates[service]
+// services, by role and shard group. Before the first notice it is unknown
+// (and not the holder).
+func (hub *NeuronHub) SingleHolderState(role ServiceRole, shardGroup uint32) SingleHolderState {
+	return hub.singleHolderStates[singleHolderKey{role: role, shardGroup: shardGroup}]
 }
 
 func NewNeuronHub(dispatch Dispatch, args []string) (*NeuronHub, error) {
@@ -608,14 +719,14 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		hub.Dispatch.BeginShutdown(hub)
 		return outbound, nil
 	case ContainerTopicAdvertisementPairing:
-		pairing, err := decodeAdvertisementPairingPayload(frame.Payload)
+		pairing, err := DecodePairingPayload(frame.Payload)
 		if err != nil {
 			return nil, err
 		}
 		hub.Dispatch.AdvertisementPairing(hub, pairing)
 		return outbound, nil
 	case ContainerTopicSubscriptionPairing:
-		pairing, err := decodeSubscriptionPairingPayload(frame.Payload)
+		pairing, err := DecodePairingPayload(frame.Payload)
 		if err != nil {
 			return nil, err
 		}
@@ -703,11 +814,12 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 			return nil, err
 		}
 		if hub.singleHolderStates == nil {
-			hub.singleHolderStates = make(map[uint64]SingleHolderState)
+			hub.singleHolderStates = make(map[singleHolderKey]SingleHolderState)
 		}
-		hub.singleHolderStates[notice.Service] = SingleHolderState{Known: true, Generation: notice.Generation, IsHolder: notice.IsHolder}
+		key := singleHolderKey{role: notice.Role, shardGroup: notice.ShardGroup}
+		hub.singleHolderStates[key] = SingleHolderState{Known: true, Generation: notice.Generation, IsHolder: notice.IsHolder}
 		if target, ok := hub.Dispatch.(SingleHolderDispatch); ok {
-			target.SingleHolder(hub, notice.Service, notice.Generation, notice.IsHolder)
+			target.SingleHolder(hub, notice.Role, notice.ShardGroup, notice.Generation, notice.IsHolder)
 		}
 		return outbound, nil
 	default:
@@ -944,6 +1056,8 @@ func LoadContainerParametersFromEnvOrArgs(args []string) (ContainerParameters, e
 	return ContainerParameters{}, errors.New("prodigy: missing startup parameters")
 }
 
+// DecodeContainerParameters decodes the compact PRDPAR02 startup parameters.
+// Any other magic, PRDPAR01 included, is rejected.
 func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 	decoder := newDecoder(data)
 	if err := decoder.expectMagic(containerParametersMagic); err != nil {
@@ -964,6 +1078,28 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 	if params.LogicalCores, err = decoder.u16(); err != nil {
 		return ContainerParameters{}, err
 	}
+	cgroupCount, err := decoder.u8()
+	if err != nil {
+		return ContainerParameters{}, err
+	}
+	if cgroupCount > maxIsolatedChildCgroups {
+		return ContainerParameters{}, fmt.Errorf("prodigy: %d isolated child cgroups exceeds limit %d", cgroupCount, maxIsolatedChildCgroups)
+	}
+	params.IsolatedChildCgroups = make([]int32, int(cgroupCount))
+	for index := range params.IsolatedChildCgroups {
+		if params.IsolatedChildCgroups[index], err = decoder.i32(); err != nil {
+			return ContainerParameters{}, err
+		}
+		if params.IsolatedChildCgroups[index] < 3 {
+			return ContainerParameters{}, fmt.Errorf("prodigy: invalid isolated child cgroup fd %d", params.IsolatedChildCgroups[index])
+		}
+	}
+	if params.BackgroundChildCgroup, err = decoder.i32(); err != nil {
+		return ContainerParameters{}, err
+	}
+	if params.BackgroundChildCgroup != -1 && params.BackgroundChildCgroup < 3 {
+		return ContainerParameters{}, fmt.Errorf("prodigy: invalid background child cgroup fd %d", params.BackgroundChildCgroup)
+	}
 	if params.NeuronFD, err = decoder.i32(); err != nil {
 		return ContainerParameters{}, err
 	}
@@ -974,59 +1110,44 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		return ContainerParameters{}, err
 	}
 
-	advertiseCount, err := decoder.collectionCount(wireAdvertisedPortMinBytes)
+	if params.ApplicationName, err = decoder.applicationName(); err != nil {
+		return ContainerParameters{}, err
+	}
+	if params.OwnRoles, err = decoder.u8(); err != nil {
+		return ContainerParameters{}, err
+	}
+	if params.OwnRoles&^ownRolesMask != 0 {
+		return ContainerParameters{}, fmt.Errorf("prodigy: invalid own roles %#x", params.OwnRoles)
+	}
+	if params.ShardGroup, err = decoder.u32(); err != nil {
+		return ContainerParameters{}, err
+	}
+	if params.ShardGroups, err = decoder.u32(); err != nil {
+		return ContainerParameters{}, err
+	}
+
+	ownServiceCount, err := decoder.collectionCount(wireOwnServiceBytes)
 	if err != nil {
 		return ContainerParameters{}, err
 	}
-	params.Advertises = make([]AdvertisedPort, int(advertiseCount))
-	for index := range params.Advertises {
-		if params.Advertises[index].Service, err = decoder.u64(); err != nil {
+	params.OwnServices = make([]OwnService, int(ownServiceCount))
+	for index := range params.OwnServices {
+		if params.OwnServices[index].Role, err = decoder.serviceRole(); err != nil {
 			return ContainerParameters{}, err
 		}
-		if params.Advertises[index].Port, err = decoder.u16(); err != nil {
+		if params.OwnServices[index].ShardGroup, err = decoder.u32(); err != nil {
+			return ContainerParameters{}, err
+		}
+		if params.OwnServices[index].Port, err = decoder.u16(); err != nil {
 			return ContainerParameters{}, err
 		}
 	}
 
-	subscriptionCount, err := decoder.collectionCount(wireSubscriptionPairingMinBytes)
-	if err != nil {
+	if params.SubscriptionPairings, err = decoder.pairingTails(); err != nil {
 		return ContainerParameters{}, err
 	}
-	params.SubscriptionPairings = make([]SubscriptionPairing, int(subscriptionCount))
-	for index := range params.SubscriptionPairings {
-		if params.SubscriptionPairings[index].Secret, err = decoder.u128(); err != nil {
-			return ContainerParameters{}, err
-		}
-		if params.SubscriptionPairings[index].Address, err = decoder.u128(); err != nil {
-			return ContainerParameters{}, err
-		}
-		if params.SubscriptionPairings[index].Service, err = decoder.u64(); err != nil {
-			return ContainerParameters{}, err
-		}
-		if params.SubscriptionPairings[index].Port, err = decoder.u16(); err != nil {
-			return ContainerParameters{}, err
-		}
-		params.SubscriptionPairings[index].ApplicationID = uint16(params.SubscriptionPairings[index].Service >> 48)
-		params.SubscriptionPairings[index].Activate = true
-	}
-
-	advertisementCount, err := decoder.collectionCount(wireAdvertisementPairingMinBytes)
-	if err != nil {
+	if params.AdvertisementPairings, err = decoder.pairingTails(); err != nil {
 		return ContainerParameters{}, err
-	}
-	params.AdvertisementPairings = make([]AdvertisementPairing, int(advertisementCount))
-	for index := range params.AdvertisementPairings {
-		if params.AdvertisementPairings[index].Secret, err = decoder.u128(); err != nil {
-			return ContainerParameters{}, err
-		}
-		if params.AdvertisementPairings[index].Address, err = decoder.u128(); err != nil {
-			return ContainerParameters{}, err
-		}
-		if params.AdvertisementPairings[index].Service, err = decoder.u64(); err != nil {
-			return ContainerParameters{}, err
-		}
-		params.AdvertisementPairings[index].ApplicationID = uint16(params.AdvertisementPairings[index].Service >> 48)
-		params.AdvertisementPairings[index].Activate = true
 	}
 
 	if params.Private6, err = decoder.ipPrefix(); err != nil {
@@ -1060,6 +1181,14 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 			return ContainerParameters{}, err
 		}
 		params.CredentialBundle = &bundle
+	}
+
+	// deployment_id is carried on the wire but not exposed to applications.
+	if _, err = decoder.u64(); err != nil {
+		return ContainerParameters{}, err
+	}
+	if params.TaskAttemptNumber, err = decoder.u32(); err != nil {
+		return ContainerParameters{}, err
 	}
 
 	if !decoder.done() {
@@ -1265,14 +1394,15 @@ func boolByte(value bool) byte {
 }
 
 const (
-	statefulMemberRetirementVersion     = 1
-	statefulMemberRetirementNoticeBytes = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16
+	statefulMemberRetirementVersion     = 2
+	statefulMemberRetirementAckVersion  = 1
+	statefulMemberRetirementNoticeBytes = 1 + 8 + 16 + 16 + 4 + 16 + 16
 	statefulMemberRetirementAckBytes    = 1 + 8 + 16
 )
 
-// DecodeStatefulMemberRetirementPayload decodes version(1) sequence(8)
-// applicationID(2) deploymentID(8) containerUUID(16) address(16)
-// shardGroup(4) replacementContainerUUID(16) replacementAddress(16).
+// DecodeStatefulMemberRetirementPayload decodes exactly 77 bytes: version(1)
+// = 2, sequence(8) containerUUID(16) address(16) shardGroup(4)
+// replacementContainerUUID(16) replacementAddress(16).
 func DecodeStatefulMemberRetirementPayload(payload []byte) (StatefulMemberRetirement, error) {
 	if len(payload) != statefulMemberRetirementNoticeBytes {
 		return StatefulMemberRetirement{}, fmt.Errorf("prodigy: stateful member retirement payload length %d", len(payload))
@@ -1282,21 +1412,17 @@ func DecodeStatefulMemberRetirementPayload(payload []byte) (StatefulMemberRetire
 	}
 
 	retirement := StatefulMemberRetirement{
-		Sequence:      binary.LittleEndian.Uint64(payload[1:9]),
-		ApplicationID: binary.LittleEndian.Uint16(payload[9:11]),
-		DeploymentID:  binary.LittleEndian.Uint64(payload[11:19]),
-		ShardGroup:    binary.LittleEndian.Uint32(payload[51:55]),
+		Sequence:   binary.LittleEndian.Uint64(payload[1:9]),
+		ShardGroup: binary.LittleEndian.Uint32(payload[41:45]),
 	}
-	copy(retirement.ContainerUUID[:], payload[19:35])
-	copy(retirement.Address[:], payload[35:51])
-	copy(retirement.ReplacementContainerUUID[:], payload[55:71])
-	copy(retirement.ReplacementAddress[:], payload[71:87])
+	copy(retirement.ContainerUUID[:], payload[9:25])
+	copy(retirement.Address[:], payload[25:41])
+	copy(retirement.ReplacementContainerUUID[:], payload[45:61])
+	copy(retirement.ReplacementAddress[:], payload[61:77])
 
 	var zero U128
 	if retirement.Sequence == 0 ||
 		retirement.Sequence == ^uint64(0) ||
-		retirement.ApplicationID == 0 ||
-		uint16(retirement.DeploymentID>>48) != retirement.ApplicationID ||
 		retirement.ContainerUUID == zero ||
 		retirement.ReplacementContainerUUID == retirement.ContainerUUID ||
 		(retirement.ReplacementContainerUUID == zero && retirement.ReplacementAddress != zero) {
@@ -1306,7 +1432,7 @@ func DecodeStatefulMemberRetirementPayload(payload []byte) (StatefulMemberRetire
 	return retirement, nil
 }
 
-// BuildStatefulMemberRetiredAckPayload builds version(1) sequence(8)
+// BuildStatefulMemberRetiredAckPayload builds version(1) = 1, sequence(8)
 // retiredContainerUUID(16).
 func BuildStatefulMemberRetiredAckPayload(retirement StatefulMemberRetirement) ([]byte, error) {
 	var zero U128
@@ -1315,7 +1441,7 @@ func BuildStatefulMemberRetiredAckPayload(retirement StatefulMemberRetirement) (
 	}
 
 	payload := make([]byte, statefulMemberRetirementAckBytes)
-	payload[0] = statefulMemberRetirementVersion
+	payload[0] = statefulMemberRetirementAckVersion
 	binary.LittleEndian.PutUint64(payload[1:9], retirement.Sequence)
 	copy(payload[9:], retirement.ContainerUUID[:])
 	return payload, nil
@@ -1329,57 +1455,55 @@ func BuildStatefulMemberRetiredAckFrame(retirement StatefulMemberRetirement) ([]
 	return BuildMessageFrame(ContainerTopicStatefulMemberRetired, payload), nil
 }
 
-func decodeAdvertisementPairingPayload(payload []byte) (AdvertisementPairing, error) {
+// DecodePairingPayload is strict: version 1, activate 0 or 1, a role of 1-5,
+// reserved 0, a valid peer name of 1-96 bytes, and no byte beyond the name.
+func DecodePairingPayload(payload []byte) (Pairing, error) {
 	decoder := newDecoder(payload)
-	var pairing AdvertisementPairing
-	var err error
-	if pairing.Secret, err = decoder.u128(); err != nil {
-		return AdvertisementPairing{}, err
+	version, err := decoder.u8()
+	if err != nil {
+		return Pairing{}, err
 	}
-	if pairing.Address, err = decoder.u128(); err != nil {
-		return AdvertisementPairing{}, err
+	if version != PairingFrameVersion {
+		return Pairing{}, fmt.Errorf("prodigy: unsupported pairing version %d", version)
 	}
-	if pairing.Service, err = decoder.u64(); err != nil {
-		return AdvertisementPairing{}, err
+	activate, err := decoder.boolean()
+	if err != nil {
+		return Pairing{}, err
 	}
-	if pairing.ApplicationID, err = decoder.u16(); err != nil {
-		return AdvertisementPairing{}, err
-	}
-	if pairing.Activate, err = decoder.boolean(); err != nil {
-		return AdvertisementPairing{}, err
+	pairing, err := decoder.pairingTail()
+	if err != nil {
+		return Pairing{}, err
 	}
 	if !decoder.done() {
-		return AdvertisementPairing{}, errors.New("prodigy: trailing bytes in advertisement pairing")
+		return Pairing{}, errors.New("prodigy: trailing bytes in pairing")
 	}
+	pairing.Activate = activate
 	return pairing, nil
 }
 
-func decodeSubscriptionPairingPayload(payload []byte) (SubscriptionPairing, error) {
-	decoder := newDecoder(payload)
-	var pairing SubscriptionPairing
-	var err error
-	if pairing.Secret, err = decoder.u128(); err != nil {
-		return SubscriptionPairing{}, err
+// EncodePairingPayload encodes the pairing frame body (topics 4 and 5).
+func EncodePairingPayload(pairing Pairing) ([]byte, error) {
+	if !pairing.Role.Valid() {
+		return nil, fmt.Errorf("prodigy: invalid service role %d", pairing.Role)
 	}
-	if pairing.Address, err = decoder.u128(); err != nil {
-		return SubscriptionPairing{}, err
+	if !ApplicationNameValid([]byte(pairing.PeerApplicationName)) {
+		return nil, errors.New("prodigy: invalid peer application name")
 	}
-	if pairing.Service, err = decoder.u64(); err != nil {
-		return SubscriptionPairing{}, err
+	payload := make([]byte, PairingFrameFixedBytes+len(pairing.PeerApplicationName))
+	payload[0] = PairingFrameVersion
+	if pairing.Activate {
+		payload[1] = 1
 	}
-	if pairing.Port, err = decoder.u16(); err != nil {
-		return SubscriptionPairing{}, err
-	}
-	if pairing.ApplicationID, err = decoder.u16(); err != nil {
-		return SubscriptionPairing{}, err
-	}
-	if pairing.Activate, err = decoder.boolean(); err != nil {
-		return SubscriptionPairing{}, err
-	}
-	if !decoder.done() {
-		return SubscriptionPairing{}, errors.New("prodigy: trailing bytes in subscription pairing")
-	}
-	return pairing, nil
+	payload[2] = byte(pairing.Role)
+	binary.LittleEndian.PutUint32(payload[4:8], pairing.ServiceShardGroup)
+	binary.LittleEndian.PutUint32(payload[8:12], pairing.PeerShardGroup)
+	binary.LittleEndian.PutUint16(payload[12:14], pairing.Port)
+	copy(payload[14:30], pairing.Secret[:])
+	copy(payload[30:46], pairing.Address[:])
+	binary.LittleEndian.PutUint64(payload[46:54], pairing.PairingToken)
+	payload[54] = byte(len(pairing.PeerApplicationName))
+	copy(payload[55:], pairing.PeerApplicationName)
+	return payload, nil
 }
 
 func decodeCredentialBundleFromDecoder(decoder *byteDecoder) (CredentialBundle, error) {
@@ -1846,6 +1970,86 @@ func (decoder *byteDecoder) stringArray() ([]string, error) {
 		}
 	}
 	return values, nil
+}
+
+func (decoder *byteDecoder) serviceRole() (ServiceRole, error) {
+	value, err := decoder.u8()
+	if err != nil {
+		return 0, err
+	}
+	role := ServiceRole(value)
+	if !role.Valid() {
+		return 0, fmt.Errorf("prodigy: invalid service role %d", value)
+	}
+	return role, nil
+}
+
+func (decoder *byteDecoder) applicationName() (string, error) {
+	length, err := decoder.u8()
+	if err != nil {
+		return "", err
+	}
+	name, err := decoder.bytes(int(length))
+	if err != nil {
+		return "", err
+	}
+	if !ApplicationNameValid(name) {
+		return "", errors.New("prodigy: invalid application name")
+	}
+	return string(name), nil
+}
+
+// pairingTail decodes the pairing body from role onward, as the startup arrays
+// carry it; Activate is implied true.
+func (decoder *byteDecoder) pairingTail() (Pairing, error) {
+	pairing := Pairing{Activate: true}
+	var err error
+	if pairing.Role, err = decoder.serviceRole(); err != nil {
+		return Pairing{}, err
+	}
+	reserved, err := decoder.u8()
+	if err != nil {
+		return Pairing{}, err
+	}
+	if reserved != 0 {
+		return Pairing{}, errors.New("prodigy: pairing reserved byte must be zero")
+	}
+	if pairing.ServiceShardGroup, err = decoder.u32(); err != nil {
+		return Pairing{}, err
+	}
+	if pairing.PeerShardGroup, err = decoder.u32(); err != nil {
+		return Pairing{}, err
+	}
+	if pairing.Port, err = decoder.u16(); err != nil {
+		return Pairing{}, err
+	}
+	if pairing.Secret, err = decoder.u128(); err != nil {
+		return Pairing{}, err
+	}
+	if pairing.Address, err = decoder.u128(); err != nil {
+		return Pairing{}, err
+	}
+	if pairing.PairingToken, err = decoder.u64(); err != nil {
+		return Pairing{}, err
+	}
+	if pairing.PeerApplicationName, err = decoder.applicationName(); err != nil {
+		return Pairing{}, err
+	}
+	return pairing, nil
+}
+
+func (decoder *byteDecoder) pairingTails() ([]Pairing, error) {
+	count, err := decoder.collectionCount(wirePairingTailMinBytes)
+	if err != nil {
+		return nil, err
+	}
+	pairings := make([]Pairing, int(count))
+	for index := range pairings {
+		if pairings[index], err = decoder.pairingTail(); err != nil {
+			return nil, err
+		}
+	}
+	return pairings, nil
 }
 
 func (decoder *byteDecoder) skipStringArray() error {

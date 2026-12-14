@@ -22,8 +22,8 @@
 #include <switchboard/kernel/portal.routing.h>
 #include <switchboard/kernel/whitehole.routing.h>
 
-#ifndef NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
-#define NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE 0
+#ifndef SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#define SWITCHBOARD_DEV_FAKE_IPV4_ROUTE 0
 #endif
 
 __attribute__((__always_inline__)) static inline bool containsContainerNetworkIPv6(const __u32 dstv6[4])
@@ -98,7 +98,7 @@ __attribute__((__always_inline__)) static inline struct switchboard_overlay_mach
   return bpf_map_lookup_elem(&ovl_mach_low8, &key);
 }
 
-#if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
 __attribute__((__always_inline__)) static inline bool set_container_id_from_routable_ipv4(struct container_id *containerID, __be32 dst, const struct local_container_subnet6 *localcontainersubnet6)
 {
   const __u8 *dst_bytes = (const __u8 *)&dst;
@@ -281,7 +281,7 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
     portal_meta = bpf_map_lookup_elem(&ext_portals, &portal); // check if this is an open portal
   }
 
-#if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
   bool destination_is_owned_routable = is_ipv6 ? ownedRoutablePrefixesContainIPv6(pckt.flow.dstv6) : ownedRoutablePrefixesContainIPv4(pckt.flow.dst);
   struct local_container_subnet6 *localcontainersubnet6 = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
   bool direct_fake_delivery = false;
@@ -296,7 +296,7 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
   }
 #endif
 
-#if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
   if (!portal_meta && !direct_fake_delivery && !whitehole_bound)
 #else
   if (!portal_meta && !whitehole_bound)
@@ -313,7 +313,7 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
 
   struct quic_route_result quic_route = {};
 
-#if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
   if (!direct_fake_delivery)
   {
 #endif
@@ -354,11 +354,11 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
         return XDP_DROP;
       }
     }
-#if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
   }
 #endif
 
-#if !NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if !SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
   struct local_container_subnet6 *localcontainersubnet6 = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
 #endif
 

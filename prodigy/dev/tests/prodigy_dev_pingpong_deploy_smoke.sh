@@ -96,7 +96,7 @@ jq -n \
          moveableDuringCompaction:true
       },
       advertisements:[{
-         service:"${service:PingPongSmoke/server}",
+         service:"${service:PingPongSmoke/clients}",
          startAt:"ContainerState::scheduled",
          stopAt:"ContainerState::destroying",
          port:19090

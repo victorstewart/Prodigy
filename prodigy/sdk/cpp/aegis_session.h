@@ -20,7 +20,8 @@
 extern "C" std::uint64_t gxhash64(const void *buf, size_t len, std::int64_t seed);
 
 namespace ProdigySDK {
-enum class ServiceRole : std::uint8_t {
+// Which end of a pairing a session is.
+enum class PairingSide : std::uint8_t {
   none = 0,
   advertiser = 1,
   subscriber = 2,
@@ -44,25 +45,27 @@ public:
   constexpr static std::size_t tagBytes = 16;
 
   U128 secret {};
-  std::uint64_t service = 0;
-  ServiceRole role = ServiceRole::none;
+  // The pairing's transitional token; the hash below still covers it.
+  std::uint64_t pairingToken = 0;
+  PairingSide side = PairingSide::none;
 
-  static AegisSession fromAdvertisement(const AdvertisementPairing& pairing)
+  static AegisSession fromPairing(const Pairing& pairing, PairingSide side)
   {
     AegisSession session;
     session.secret = pairing.secret;
-    session.service = pairing.service;
-    session.role = ServiceRole::advertiser;
+    session.pairingToken = pairing.pairingToken;
+    session.side = side;
     return session;
+  }
+
+  static AegisSession fromAdvertisement(const AdvertisementPairing& pairing)
+  {
+    return fromPairing(pairing, PairingSide::advertiser);
   }
 
   static AegisSession fromSubscription(const SubscriptionPairing& pairing)
   {
-    AegisSession session;
-    session.secret = pairing.secret;
-    session.service = pairing.service;
-    session.role = ServiceRole::subscriber;
-    return session;
+    return fromPairing(pairing, PairingSide::subscriber);
   }
 
   static std::size_t frameBytesForPlaintext(std::size_t plaintextBytes)
@@ -71,11 +74,12 @@ public:
     return roundUpToAlignment(headerBytes + encryptedDataBytes);
   }
 
+  // gxhash64(secret[16] || pairingToken[8], pairingHashSeed).
   std::uint64_t pairingHash(void) const
   {
     std::array<std::uint8_t, 24> input {};
     std::memcpy(input.data(), secret.data(), secret.size());
-    writeU64LE(input.data() + secret.size(), service);
+    writeU64LE(input.data() + secret.size(), pairingToken);
     return gxhash64(input.data(), input.size(), pairingHashSeed);
   }
 

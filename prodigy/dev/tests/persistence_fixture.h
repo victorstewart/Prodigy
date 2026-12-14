@@ -27,7 +27,7 @@ public:
   ScopedPersistentRoot()
   {
     std::filesystem::create_directories(".run");
-    char pattern[] = ".run/nametag-prodigy-async-persistence-XXXXXX";
+    char pattern[] = ".run/prodigy-async-persistence-XXXXXX";
     if (char *created = ::mkdtemp(pattern)) path.assign(created);
   }
 

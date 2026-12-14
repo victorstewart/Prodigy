@@ -1961,7 +1961,7 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
   unit.append("\n"_ctv);
   unit.append("Environment=PRODIGY_HOST_INGRESS_EBPF="_ctv);
   unit.append(installRoot);
-#if NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
+#if PRODIGY_DEV_FAKE_IPV4_ROUTE
   unit.append("/host.ingress.router.dev.ebpf.o\n"_ctv);
 #else
   unit.append("/host.ingress.router.ebpf.o\n"_ctv);

@@ -248,7 +248,7 @@ int main(void)
 
   DistributableExternalSubnet localIngress = {};
   localIngress.uuid = uint128_t(0x9901);
-  localIngress.name.assign("nametag-local"_ctv);
+  localIngress.name.assign("local-ingress"_ctv);
   localIngress.machineUUID = local.uuid;
   localIngress.ingressScope = RoutableIngressScope::singleMachine;
   localIngress.usage = ExternalSubnetUsage::wormholes;
@@ -257,7 +257,7 @@ int main(void)
 
   DistributableExternalSubnet remoteIngress = {};
   remoteIngress.uuid = uint128_t(0x9902);
-  remoteIngress.name.assign("nametag-remote"_ctv);
+  remoteIngress.name.assign("remote-ingress"_ctv);
   remoteIngress.machineUUID = remote.uuid;
   remoteIngress.ingressScope = RoutableIngressScope::singleMachine;
   remoteIngress.usage = ExternalSubnetUsage::wormholes;

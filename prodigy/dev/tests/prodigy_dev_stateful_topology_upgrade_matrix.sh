@@ -81,8 +81,8 @@ trap cleanup EXIT
 
 # The default payload qualifies controller scheduling. Supplying the native
 # Cold binary runs the same load/hold/fault assertions through the HSE path.
-# The default payload is a harness-only application; production MeshRegistry
-# IDs carry their own admission contracts (App6 is Nametag).
+# The default payload is a harness-only application, so it never takes an ID
+# another application already reserved.
 topology_application_id="$(prodigy_dev_harness_application_id)"
 topology_application="$(prodigy_dev_harness_application_name "${topology_application_id}")"
 topology_metric=pingpong.requests

@@ -29,24 +29,16 @@ public:
 
   AegisStream() = default;
 
-  explicit AegisStream(const AdvertisementPairing& pairing)
+  // Advertisement and subscription pairings share one record, so the caller
+  // names the side.
+  AegisStream(const Pairing& pairing, PairingSide side)
   {
-    bind(pairing);
+    bind(pairing, side);
   }
 
-  explicit AegisStream(const SubscriptionPairing& pairing)
+  void bind(const Pairing& pairing, PairingSide side)
   {
-    bind(pairing);
-  }
-
-  void bind(const AdvertisementPairing& pairing)
-  {
-    session = AegisSession::fromAdvertisement(pairing);
-  }
-
-  void bind(const SubscriptionPairing& pairing)
-  {
-    session = AegisSession::fromSubscription(pairing);
+    session = AegisSession::fromPairing(pairing, side);
   }
 
   std::uint64_t pairingHash() const

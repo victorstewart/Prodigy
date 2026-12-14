@@ -11,13 +11,16 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+#include "prodigy_service_role.h"
 
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "1.0.0";
 constexpr inline char WireSeries[] = "WIRE_V1";
-constexpr inline std::uint32_t WireProtocolVersion = 3;
+constexpr inline std::uint32_t WireProtocolVersion = 4;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -193,27 +196,44 @@ static inline void applyCredentialDelta(CredentialBundle& bundle, const Credenti
   bundle.bundleGeneration = delta.bundleGeneration;
 }
 
-struct AdvertisedPort {
-  std::uint64_t service = 0;
+// One of this member's own advertised services.
+struct OwnService {
+  ServiceRole role {};
+  std::uint32_t shardGroup = NoShardGroup;
   std::uint16_t port = 0;
+
+  bool operator==(const OwnService&) const = default;
 };
 
-struct AdvertisementPairing {
+// A pairing as this container sees it. In a subscription pairing the peer is
+// the advertiser: its application, the role it advertises and its group. In
+// an advertisement pairing the peer is the subscriber's application; role and
+// serviceShardGroup say which of this container's own services it is for, and
+// peerShardGroup is the subscriber's own group. Both directions use this one
+// record; startup pairings have activate set.
+struct Pairing {
+  bool activate = false;
+  ServiceRole role {};
+  std::uint32_t serviceShardGroup = NoShardGroup;
+  std::uint32_t peerShardGroup = NoShardGroup;
+  std::uint16_t port = 0;
   U128 secret {};
   U128 address {};
-  std::uint64_t service = 0;
-  std::uint16_t applicationID = 0;
-  bool activate = false;
+  // Transitional and opaque. Only the Aegis pairing hash reads it;
+  // applications must not, and it will be removed.
+  std::uint64_t pairingToken = 0;
+  std::string peerApplicationName;
+
+  bool peerIs(std::string_view name, ServiceRole peerRole) const
+  {
+    return role == peerRole && peerApplicationName == name;
+  }
+
+  bool operator==(const Pairing&) const = default;
 };
 
-struct SubscriptionPairing {
-  U128 secret {};
-  U128 address {};
-  std::uint64_t service = 0;
-  std::uint16_t port = 0;
-  std::uint16_t applicationID = 0;
-  bool activate = false;
-};
+using AdvertisementPairing = Pairing;
+using SubscriptionPairing = Pairing;
 
 // One resize operation on ContainerTopic::resourceDelta, both directions. The
 // Neuron sends phase request with the target; the container answers with the
@@ -290,8 +310,6 @@ struct MetricPair {
 // member that took its place; that member's pairings were delivered first.
 struct StatefulMemberRetirement {
   std::uint64_t sequence = 0;
-  std::uint16_t applicationID = 0;
-  std::uint64_t deploymentID = 0;
   U128 containerUUID {};
   U128 address {};
   std::uint32_t shardGroup = 0;
@@ -303,17 +321,27 @@ struct ControlPolicy {
   bool credentialsRefreshAck = false;
 };
 
+constexpr inline std::size_t MaxIsolatedChildCgroups = 64;
+
 struct ContainerParameters {
   U128 uuid {};
-  std::uint64_t deploymentID = 0;
-  std::uint32_t taskAttemptNumber = 0;
   std::uint32_t memoryMB = 0;
   std::uint32_t storageMB = 0;
   std::uint16_t logicalCores = 0;
+  std::vector<std::int32_t> isolatedChildCgroups;
+  // The background child's inherited cgroup FD, or -1 when there is none.
+  std::int32_t backgroundChildCgroup = -1;
   std::int32_t neuronFD = -1;
   std::int32_t lowCPU = 0;
   std::int32_t highCPU = 0;
-  std::vector<AdvertisedPort> advertises;
+  // This container's own application name.
+  std::string applicationName;
+  // Bit r is set when this member holds role r (1-5); see holdsRole.
+  std::uint8_t ownRoles = 0;
+  // NoShardGroup and 0 when stateless.
+  std::uint32_t shardGroup = NoShardGroup;
+  std::uint32_t shardGroups = 0;
+  std::vector<OwnService> ownServices;
   std::vector<SubscriptionPairing> subscriptionPairings;
   std::vector<AdvertisementPairing> advertisementPairings;
   IPPrefix private6;
@@ -321,6 +349,18 @@ struct ContainerParameters {
   std::uint8_t datacenterUniqueTag = 0;
   std::vector<std::uint64_t> flags;
   std::optional<CredentialBundle> credentialBundle;
+  std::uint32_t taskAttemptNumber = 0;
+
+  bool holdsRole(ServiceRole role) const
+  {
+    return serviceRoleValid(std::uint8_t(role)) && (ownRoles & (1u << std::uint8_t(role))) != 0;
+  }
+
+  // Sharding is held only by members of a sharded plan.
+  bool sharded(void) const
+  {
+    return holdsRole(ServiceRole::sharding);
+  }
 };
 
 enum class ContainerTopic : std::uint16_t {
@@ -342,8 +382,8 @@ enum class ContainerTopic : std::uint16_t {
   runtimeReady = 14,
   taskResult = 15,
   // 16-21 carried retired cross-cluster cousin sessions, cousin carrier
-  // frames, cross-cluster stateful data authority and app6 Truth mesh
-  // receipts; 24, 25 and 29 carried the retired three-site Nametag
+  // frames, cross-cluster stateful data authority and single-writer mesh
+  // receipts; 24, 25 and 29 carried the retired three-site
   // qualification.  The slots stay reserved (never reuse or renumber) and
   // ingress rejects them.
   reserved16 = 16,
@@ -367,13 +407,15 @@ enum class ContainerTopic : std::uint16_t {
   singleHolder = 38,
 };
 
-// The single-holder notice body: exactly 18 bytes, little-endian, packed:
-// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
-constexpr inline std::uint8_t SingleHolderNoticeVersion = 1;
-constexpr inline std::size_t SingleHolderNoticeBytes = 18;
+// The single-holder notice body: exactly 16 bytes, little-endian, packed:
+// version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
+// shard_group u32, generation u64 (never 0).
+constexpr inline std::uint8_t SingleHolderNoticeVersion = 2;
+constexpr inline std::size_t SingleHolderNoticeBytes = 16;
 
 struct SingleHolderNotice {
-  std::uint64_t service = 0;
+  ServiceRole role {};
+  std::uint32_t shardGroup = NoShardGroup;
   std::uint64_t generation = 0;
   bool isHolder = false;
 
@@ -390,28 +432,36 @@ struct SingleHolderState {
   bool operator==(const SingleHolderState&) const = default;
 };
 
-// Strict: exactly 18 bytes, version 1, a nonzero service and generation, and
-// is_holder 0 or 1.
+// Strict: exactly 16 bytes, version 2, a role of 1-5, is_holder 0 or 1,
+// reserved 0 and a nonzero generation.
 inline Result decodeSingleHolderNotice(const std::uint8_t *payload, std::size_t payloadSize, SingleHolderNotice& notice)
 {
   notice = {};
-  if (payload == nullptr || payloadSize != SingleHolderNoticeBytes || payload[0] != SingleHolderNoticeVersion || payload[17] > 1)
+  if (payload == nullptr || payloadSize != SingleHolderNoticeBytes || payload[0] != SingleHolderNoticeVersion ||
+      serviceRoleValid(payload[1]) == false || payload[2] > 1 || payload[3] != 0)
   {
     return Result::protocol;
   }
 
+  std::uint32_t shardGroup = 0;
+  std::uint64_t generation = 0;
+  for (std::size_t index = 0; index < 4; ++index)
+  {
+    shardGroup |= std::uint32_t(payload[4 + index]) << (8 * index);
+  }
   for (std::size_t index = 0; index < 8; ++index)
   {
-    notice.service |= std::uint64_t(payload[1 + index]) << (8 * index);
-    notice.generation |= std::uint64_t(payload[9 + index]) << (8 * index);
+    generation |= std::uint64_t(payload[8 + index]) << (8 * index);
   }
-  notice.isHolder = payload[17] == 1;
-  if (notice.service == 0 || notice.generation == 0)
+  if (generation == 0)
   {
-    notice = {};
     return Result::protocol;
   }
 
+  notice.role = ServiceRole(payload[1]);
+  notice.isHolder = payload[2] == 1;
+  notice.shardGroup = shardGroup;
+  notice.generation = generation;
   return Result::ok;
 }
 
@@ -424,12 +474,16 @@ inline void encodeSingleHolderNotice(const SingleHolderNotice& notice, Bytes& ou
 {
   output.assign(SingleHolderNoticeBytes, 0);
   output[0] = SingleHolderNoticeVersion;
+  output[1] = std::uint8_t(notice.role);
+  output[2] = notice.isHolder ? 1 : 0;
+  for (std::size_t index = 0; index < 4; ++index)
+  {
+    output[4 + index] = std::uint8_t(notice.shardGroup >> (8 * index));
+  }
   for (std::size_t index = 0; index < 8; ++index)
   {
-    output[1 + index] = std::uint8_t(notice.service >> (8 * index));
-    output[9 + index] = std::uint8_t(notice.generation >> (8 * index));
+    output[8 + index] = std::uint8_t(notice.generation >> (8 * index));
   }
-  output[17] = notice.isHolder ? 1 : 0;
 }
 
 struct MessageFrame {
@@ -508,13 +562,14 @@ public:
     return false;
   }
 
-  // This member's status for its shard group's single-holder `clients`
-  // service.  Prodigy pairs subscribers of other applications only with the
-  // holder; the generation grows on every holder change.
-  virtual void singleHolder(NeuronHub& hub, std::uint64_t service, std::uint64_t generation, bool isHolder)
+  // This member's status for its single-holder service (role, shardGroup).
+  // Prodigy pairs subscribers of other applications only with the holder;
+  // the generation grows on every holder change.
+  virtual void singleHolder(NeuronHub& hub, ServiceRole role, std::uint32_t shardGroup, std::uint64_t generation, bool isHolder)
   {
     (void)hub;
-    (void)service;
+    (void)role;
+    (void)shardGroup;
     (void)generation;
     (void)isHolder;
   }
@@ -533,9 +588,8 @@ constexpr static std::size_t wireApiCredentialMinBytes = 48;               // 3 
 constexpr static std::size_t wireTlsResumptionKeyEpochMinBytes = 73;       // u64, u8, 16, 32, 2 i64
 constexpr static std::size_t wireTlsResumptionSnapshotMinBytes = 16;       // u64, string, array
 constexpr static std::size_t wireApplyResultMinBytes = 17;                 // string, u64, bool, string
-constexpr static std::size_t wireAdvertisedPortMinBytes = 10;              // u64, u16
-constexpr static std::size_t wireSubscriptionPairingMinBytes = 42;         // 2 u128, u64, u16
-constexpr static std::size_t wireAdvertisementPairingMinBytes = 40;        // 2 u128, u64
+constexpr static std::size_t wireOwnServiceMinBytes = 7;                   // u8, u32, u16
+constexpr static std::size_t wirePairingTailMinBytes = 54;                 // fixed tail, 1-byte name
 constexpr static std::size_t wireFlagMinBytes = 8;                         // u64
 
 static inline bool validMessageFrameSize(std::uint32_t frameSize)
@@ -544,16 +598,18 @@ static inline bool validMessageFrameSize(std::uint32_t frameSize)
          frameSize <= MaxMessageFrameBytes &&
          (frameSize % frameAlignment) == 0;
 }
-constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '1'};
+constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '2'};
 constexpr static std::array<std::uint8_t, 8> credentialBundleMagic = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialDeltaMagic = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> tlsResumptionApplyAckMagic = {'P', 'R', 'D', 'A', 'C', 'K', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialApplyAckMagic = {'P', 'R', 'D', 'C', 'A', 'C', '0', '1'};
 
-static inline std::uint16_t inferredApplicationID(std::uint64_t service)
-{
-  return static_cast<std::uint16_t>((service >> 48) & 0xffffu);
-}
+// The pairing body (topics 4 and 5): version u8 (1), activate u8 (0/1),
+// role u8 (1-5), reserved u8 (0), serviceShardGroup u32, peerShardGroup u32,
+// port u16, secret u128, address u128, pairingToken u64, nameLength u8
+// (1-96), peerApplicationName.
+constexpr static std::uint8_t pairingFrameVersion = 1;
+constexpr static std::size_t pairingFrameFixedBytes = 55;
 
 static inline std::uint32_t readU32LE(const std::uint8_t *data)
 {
@@ -1202,25 +1258,63 @@ static inline bool decodeCredentialBundleFields(Reader& reader, CredentialBundle
          decodeTlsResumptionSnapshots(reader, bundle.tlsResumptionSnapshots);
 }
 
-static inline bool decodeAdvertisementPairingPayload(Reader& reader, AdvertisementPairing& pairing)
+// `nameLength u8` then 1-96 bytes of [A-Za-z0-9_.-].
+static inline bool decodeApplicationName(Reader& reader, std::string& name)
 {
-  return reader.u128(pairing.secret) &&
+  std::uint8_t length = 0;
+  const std::uint8_t *bytes = nullptr;
+  if (reader.u8(length) == false || reader.raw(length, bytes) == false ||
+      applicationNameValid(bytes, length) == false)
+  {
+    return false;
+  }
+
+  name.assign(reinterpret_cast<const char *>(bytes), length);
+  return true;
+}
+
+// The pairing body from `role` onward, as startup carries it.
+static inline bool decodePairingTail(Reader& reader, Pairing& pairing)
+{
+  std::uint8_t role = 0;
+  std::uint8_t reserved = 0;
+  if (reader.u8(role) == false || reader.u8(reserved) == false ||
+      serviceRoleValid(role) == false || reserved != 0)
+  {
+    return false;
+  }
+
+  pairing.role = ServiceRole(role);
+  return reader.u32(pairing.serviceShardGroup) &&
+         reader.u32(pairing.peerShardGroup) &&
+         reader.u16(pairing.port) &&
+         reader.u128(pairing.secret) &&
          reader.u128(pairing.address) &&
-         reader.u64(pairing.service) &&
-         reader.u16(pairing.applicationID) &&
+         reader.u64(pairing.pairingToken) &&
+         decodeApplicationName(reader, pairing.peerApplicationName);
+}
+
+static inline bool decodePairingPayload(Reader& reader, Pairing& pairing)
+{
+  std::uint8_t version = 0;
+  return reader.u8(version) && version == pairingFrameVersion &&
          reader.boolean(pairing.activate) &&
+         decodePairingTail(reader, pairing) &&
          reader.done();
 }
 
-static inline bool decodeSubscriptionPairingPayload(Reader& reader, SubscriptionPairing& pairing)
+static inline void appendPairingTail(Bytes& output, const Pairing& pairing)
 {
-  return reader.u128(pairing.secret) &&
-         reader.u128(pairing.address) &&
-         reader.u64(pairing.service) &&
-         reader.u16(pairing.port) &&
-         reader.u16(pairing.applicationID) &&
-         reader.boolean(pairing.activate) &&
-         reader.done();
+  appendU8(output, std::uint8_t(pairing.role));
+  appendU8(output, 0);
+  appendU32LE(output, pairing.serviceShardGroup);
+  appendU32LE(output, pairing.peerShardGroup);
+  appendU16LE(output, pairing.port);
+  output.insert(output.end(), pairing.secret.begin(), pairing.secret.end());
+  output.insert(output.end(), pairing.address.begin(), pairing.address.end());
+  appendU64LE(output, pairing.pairingToken);
+  appendU8(output, std::uint8_t(pairing.peerApplicationName.size()));
+  output.insert(output.end(), pairing.peerApplicationName.begin(), pairing.peerApplicationName.end());
 }
 
 static inline bool resourceDeltaReasoned(ResourceDeltaPhase phase)
@@ -1271,8 +1365,9 @@ static inline bool decodeResourceDeltaPayload(Reader& reader, ResourceDelta& del
   return true;
 }
 
-constexpr static std::uint8_t statefulMemberRetirementVersion = 1;
-constexpr static std::size_t statefulMemberRetirementNoticeBytes = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16;
+constexpr static std::uint8_t statefulMemberRetirementVersion = 2;
+constexpr static std::size_t statefulMemberRetirementNoticeBytes = 1 + 8 + 16 + 16 + 4 + 16 + 16;
+constexpr static std::uint8_t statefulMemberRetirementAckVersion = 1;
 constexpr static std::size_t statefulMemberRetirementAckBytes = 1 + 8 + 16;
 
 static inline bool zeroU128(const U128& value)
@@ -1289,8 +1384,6 @@ static inline bool decodeStatefulMemberRetirementPayload(Reader& reader, Statefu
   std::uint8_t version = 0;
   return reader.u8(version) && version == statefulMemberRetirementVersion &&
          reader.u64(retirement.sequence) &&
-         reader.u16(retirement.applicationID) &&
-         reader.u64(retirement.deploymentID) &&
          reader.u128(retirement.containerUUID) &&
          reader.u128(retirement.address) &&
          reader.u32(retirement.shardGroup) &&
@@ -1298,8 +1391,6 @@ static inline bool decodeStatefulMemberRetirementPayload(Reader& reader, Statefu
          reader.u128(retirement.replacementAddress) &&
          reader.done() &&
          retirement.sequence != 0 && retirement.sequence != UINT64_MAX &&
-         retirement.applicationID != 0 &&
-         static_cast<std::uint16_t>(retirement.deploymentID >> 48) == retirement.applicationID &&
          zeroU128(retirement.containerUUID) == false &&
          retirement.replacementContainerUUID != retirement.containerUUID &&
          (zeroU128(retirement.replacementContainerUUID) == false || zeroU128(retirement.replacementAddress));
@@ -1416,9 +1507,8 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
   auto decode = [&]() -> Result {
     Detail::Reader reader(data, size);
     ContainerParameters decoded;
-    std::uint32_t advertiseCount = 0;
-    std::uint32_t subscriptionPairingCount = 0;
-    std::uint32_t advertisementPairingCount = 0;
+    std::uint8_t isolatedChildCgroupCount = 0;
+    std::uint32_t ownServiceCount = 0;
     std::uint32_t flagCount = 0;
     bool hasCredentialBundle = false;
 
@@ -1427,70 +1517,81 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
         reader.u32(decoded.memoryMB) == false ||
         reader.u32(decoded.storageMB) == false ||
         reader.u16(decoded.logicalCores) == false ||
+        reader.u8(isolatedChildCgroupCount) == false ||
+        isolatedChildCgroupCount > MaxIsolatedChildCgroups)
+    {
+      return Result::protocol;
+    }
+
+    decoded.isolatedChildCgroups.reserve(isolatedChildCgroupCount);
+    for (std::uint8_t index = 0; index < isolatedChildCgroupCount; index += 1)
+    {
+      std::int32_t cgroupFD = 0;
+      if (reader.i32(cgroupFD) == false || cgroupFD < 3)
+      {
+        return Result::protocol;
+      }
+
+      decoded.isolatedChildCgroups.push_back(cgroupFD);
+    }
+
+    if (reader.i32(decoded.backgroundChildCgroup) == false ||
+        (decoded.backgroundChildCgroup != -1 && decoded.backgroundChildCgroup < 3) ||
         reader.i32(decoded.neuronFD) == false ||
         reader.i32(decoded.lowCPU) == false ||
         reader.i32(decoded.highCPU) == false ||
-        reader.collectionCount(advertiseCount, Detail::wireAdvertisedPortMinBytes) == false)
+        Detail::decodeApplicationName(reader, decoded.applicationName) == false ||
+        reader.u8(decoded.ownRoles) == false ||
+        (decoded.ownRoles & 0xC1u) != 0 ||
+        reader.u32(decoded.shardGroup) == false ||
+        reader.u32(decoded.shardGroups) == false ||
+        reader.collectionCount(ownServiceCount, Detail::wireOwnServiceMinBytes) == false)
     {
       return Result::protocol;
     }
 
-    decoded.advertises.clear();
-    decoded.advertises.reserve(advertiseCount);
-    for (std::uint32_t index = 0; index < advertiseCount; index += 1)
+    decoded.ownServices.reserve(ownServiceCount);
+    for (std::uint32_t index = 0; index < ownServiceCount; index += 1)
     {
-      AdvertisedPort port;
-      if (reader.u64(port.service) == false || reader.u16(port.port) == false)
+      std::uint8_t role = 0;
+      OwnService service;
+      if (reader.u8(role) == false || serviceRoleValid(role) == false ||
+          reader.u32(service.shardGroup) == false || reader.u16(service.port) == false)
       {
         return Result::protocol;
       }
 
-      decoded.advertises.push_back(port);
+      service.role = ServiceRole(role);
+      decoded.ownServices.push_back(service);
     }
 
-    if (reader.collectionCount(subscriptionPairingCount, Detail::wireSubscriptionPairingMinBytes) == false)
+    auto decodePairings = [&](std::vector<Pairing>& pairings) -> bool {
+      std::uint32_t count = 0;
+      if (reader.collectionCount(count, Detail::wirePairingTailMinBytes) == false)
+      {
+        return false;
+      }
+
+      pairings.reserve(count);
+      for (std::uint32_t index = 0; index < count; index += 1)
+      {
+        Pairing pairing;
+        pairing.activate = true;
+        if (Detail::decodePairingTail(reader, pairing) == false)
+        {
+          return false;
+        }
+
+        pairings.push_back(std::move(pairing));
+      }
+
+      return true;
+    };
+
+    if (decodePairings(decoded.subscriptionPairings) == false ||
+        decodePairings(decoded.advertisementPairings) == false)
     {
       return Result::protocol;
-    }
-
-    decoded.subscriptionPairings.clear();
-    decoded.subscriptionPairings.reserve(subscriptionPairingCount);
-    for (std::uint32_t index = 0; index < subscriptionPairingCount; index += 1)
-    {
-      SubscriptionPairing pairing;
-      if (reader.u128(pairing.secret) == false ||
-          reader.u128(pairing.address) == false ||
-          reader.u64(pairing.service) == false ||
-          reader.u16(pairing.port) == false)
-      {
-        return Result::protocol;
-      }
-
-      pairing.applicationID = Detail::inferredApplicationID(pairing.service);
-      pairing.activate = true;
-      decoded.subscriptionPairings.push_back(pairing);
-    }
-
-    if (reader.collectionCount(advertisementPairingCount, Detail::wireAdvertisementPairingMinBytes) == false)
-    {
-      return Result::protocol;
-    }
-
-    decoded.advertisementPairings.clear();
-    decoded.advertisementPairings.reserve(advertisementPairingCount);
-    for (std::uint32_t index = 0; index < advertisementPairingCount; index += 1)
-    {
-      AdvertisementPairing pairing;
-      if (reader.u128(pairing.secret) == false ||
-          reader.u128(pairing.address) == false ||
-          reader.u64(pairing.service) == false)
-      {
-        return Result::protocol;
-      }
-
-      pairing.applicationID = Detail::inferredApplicationID(pairing.service);
-      pairing.activate = true;
-      decoded.advertisementPairings.push_back(pairing);
     }
 
     if (Detail::decodeIPPrefix(reader, decoded.private6) == false)
@@ -1538,13 +1639,9 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
       decoded.credentialBundle.reset();
     }
 
-    if (reader.done())
-    {
-      parameters = std::move(decoded);
-      return Result::ok;
-    }
-
-    if (reader.u64(decoded.deploymentID) == false ||
+    // deployment_id is carried on the wire but not exposed to applications.
+    std::uint64_t deploymentID = 0;
+    if (reader.u64(deploymentID) == false ||
         reader.u32(decoded.taskAttemptNumber) == false ||
         reader.done() == false)
     {
@@ -1606,7 +1703,9 @@ inline Result loadContainerParametersFromEnvOrArgv(
   return Result::argument;
 }
 
-inline Result decodeAdvertisementPairingPayload(const std::uint8_t *payload, std::size_t payloadSize, AdvertisementPairing& pairing)
+// Strict pairing body decode (topics 4 and 5): version 1, activate 0 or 1,
+// a role of 1-5, reserved 0, a valid peer name and no trailing byte.
+inline Result decodePairingPayload(const std::uint8_t *payload, std::size_t payloadSize, Pairing& pairing)
 {
   if (payload == nullptr && payloadSize > 0)
   {
@@ -1614,30 +1713,63 @@ inline Result decodeAdvertisementPairingPayload(const std::uint8_t *payload, std
   }
 
   Detail::Reader reader(payload, payloadSize);
-  return Detail::decodeAdvertisementPairingPayload(reader, pairing) ? Result::ok : Result::protocol;
+  Pairing decoded;
+  if (payloadSize < Detail::pairingFrameFixedBytes || Detail::decodePairingPayload(reader, decoded) == false)
+  {
+    return Result::protocol;
+  }
+
+  pairing = std::move(decoded);
+  return Result::ok;
+}
+
+inline Result decodePairingPayload(const Bytes& payload, Pairing& pairing)
+{
+  return decodePairingPayload(payload.data(), payload.size(), pairing);
+}
+
+// Encodes the pairing body; the pairing must carry a role of 1-5 and a valid
+// peer name.
+inline Result encodePairingPayload(const Pairing& pairing, Bytes& output)
+{
+  output.clear();
+  const auto *name = reinterpret_cast<const std::uint8_t *>(pairing.peerApplicationName.data());
+  if (serviceRoleValid(std::uint8_t(pairing.role)) == false ||
+      applicationNameValid(name, pairing.peerApplicationName.size()) == false)
+  {
+    return Result::argument;
+  }
+
+  output.reserve(Detail::pairingFrameFixedBytes + pairing.peerApplicationName.size());
+  Detail::appendU8(output, Detail::pairingFrameVersion);
+  Detail::appendBool(output, pairing.activate);
+  Detail::appendPairingTail(output, pairing);
+  return Result::ok;
+}
+
+inline Result decodeAdvertisementPairingPayload(const std::uint8_t *payload, std::size_t payloadSize, AdvertisementPairing& pairing)
+{
+  return decodePairingPayload(payload, payloadSize, pairing);
 }
 
 inline Result decodeAdvertisementPairingPayload(const Bytes& payload, AdvertisementPairing& pairing)
 {
-  return decodeAdvertisementPairingPayload(payload.data(), payload.size(), pairing);
+  return decodePairingPayload(payload, pairing);
 }
 
 inline Result decodeSubscriptionPairingPayload(const std::uint8_t *payload, std::size_t payloadSize, SubscriptionPairing& pairing)
 {
-  if (payload == nullptr && payloadSize > 0)
-  {
-    return Result::argument;
-  }
-
-  Detail::Reader reader(payload, payloadSize);
-  return Detail::decodeSubscriptionPairingPayload(reader, pairing) ? Result::ok : Result::protocol;
+  return decodePairingPayload(payload, payloadSize, pairing);
 }
 
 inline Result decodeSubscriptionPairingPayload(const Bytes& payload, SubscriptionPairing& pairing)
 {
-  return decodeSubscriptionPairingPayload(payload.data(), payload.size(), pairing);
+  return decodePairingPayload(payload, pairing);
 }
 
+// Strict: version 2, sequence u64, containerUUID u128, address u128,
+// shardGroup u32, replacementContainerUUID u128, replacementAddress u128,
+// exactly 77 bytes. Version 1 is rejected. The acknowledgement keeps version 1.
 inline Result decodeStatefulMemberRetirementPayload(const std::uint8_t *payload, std::size_t payloadSize,
                                                     StatefulMemberRetirement& retirement)
 {
@@ -1667,7 +1799,7 @@ inline Result buildStatefulMemberRetiredAckPayload(Bytes& output, const Stateful
   }
 
   output.clear();
-  Detail::appendU8(output, Detail::statefulMemberRetirementVersion);
+  Detail::appendU8(output, Detail::statefulMemberRetirementAckVersion);
   Detail::appendU64LE(output, retirement.sequence);
   output.insert(output.end(), retirement.containerUUID.begin(), retirement.containerUUID.end());
   return Result::ok;
@@ -2110,8 +2242,8 @@ private:
   ControlPolicy controlPolicy;
   bool shutdown = false;
   std::vector<MessageFrame> queuedResponses;
-  // The latest single-holder notice per advertised service number.
-  std::map<std::uint64_t, SingleHolderState> singleHolderStates;
+  // The latest single-holder notice per own service (role, shard group).
+  std::map<std::pair<ServiceRole, std::uint32_t>, SingleHolderState> singleHolderStates;
   ResizeAdoptionDeclaration resizeAdoption;
   // The pending request and this container's latest answer to it. The answer
   // is re-sent after every ready frame and on a repeated request, so an
@@ -2169,11 +2301,11 @@ public:
 
   ContainerParameters parameters;
 
-  // Status of one of this member's advertised services.  Before the first
-  // notice it is unknown (and not the holder).
-  SingleHolderState singleHolderState(std::uint64_t service) const
+  // Status of one of this member's own services.  Before the first notice
+  // it is unknown (and not the holder).
+  SingleHolderState singleHolderState(ServiceRole role, std::uint32_t shardGroup) const
   {
-    if (auto it = singleHolderStates.find(service); it != singleHolderStates.end())
+    if (auto it = singleHolderStates.find({role, shardGroup}); it != singleHolderStates.end())
     {
       return it->second;
     }
@@ -2488,7 +2620,7 @@ public:
       case ContainerTopic::advertisementPairing:
         {
           AdvertisementPairing pairing;
-          Result result = decodeAdvertisementPairingPayload(frame.payload, pairing);
+          Result result = decodePairingPayload(frame.payload, pairing);
           if (result != Result::ok)
           {
             return result;
@@ -2504,7 +2636,7 @@ public:
       case ContainerTopic::subscriptionPairing:
         {
           SubscriptionPairing pairing;
-          Result result = decodeSubscriptionPairingPayload(frame.payload, pairing);
+          Result result = decodePairingPayload(frame.payload, pairing);
           if (result != Result::ok)
           {
             return result;
@@ -2643,10 +2775,10 @@ public:
             return result;
           }
 
-          singleHolderStates[notice.service] = SingleHolderState {true, notice.generation, notice.isHolder};
+          singleHolderStates[{notice.role, notice.shardGroup}] = SingleHolderState {true, notice.generation, notice.isHolder};
           if (dispatch != nullptr)
           {
-            dispatch->singleHolder(*this, notice.service, notice.generation, notice.isHolder);
+            dispatch->singleHolder(*this, notice.role, notice.shardGroup, notice.generation, notice.isHolder);
           }
 
           return Result::ok;

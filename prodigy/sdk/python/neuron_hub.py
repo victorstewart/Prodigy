@@ -19,7 +19,7 @@ from pyaegis import Aegis128L
 
 SDK_VERSION = "1.0.0"
 WIRE_SERIES = "WIRE_V1"
-WIRE_PROTOCOL_VERSION = 3
+WIRE_PROTOCOL_VERSION = 4
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -70,35 +70,81 @@ class IPPrefix:
          raise ValueError("IP prefixes must be 16 bytes")
 
 
+class ServiceRole(IntEnum):
+   """The role of a paired service. The values match Prodigy's
+   prodigy/sdk/cpp/prodigy_service_role.h; 0 and 6-255 are invalid on the wire."""
+
+   CLIENTS = 1
+   SIBLINGS = 2
+   COUSINS = 3
+   SEEDING = 4
+   SHARDING = 5
+
+
+# A stateless application's service, or a peer that has no shard group.
+NO_SHARD_GROUP = 0xFFFFFFFF
+MAX_APPLICATION_NAME_BYTES = 96
+_APPLICATION_NAME_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def service_role_valid(role: int) -> bool:
+   return ServiceRole.CLIENTS <= role <= ServiceRole.SHARDING
+
+
+def application_name_valid(name: str | bytes) -> bool:
+   """Application names are 1-96 bytes of [A-Za-z0-9_.-] that do not start with a digit."""
+   if isinstance(name, str):
+      if not name.isascii():
+         return False
+      name = name.encode("ascii")
+   return 0 < len(name) <= MAX_APPLICATION_NAME_BYTES and not (0x30 <= name[0] <= 0x39) and all(byte in _APPLICATION_NAME_BYTES for byte in name)
+
+
 @dataclass(frozen=True)
-class AdvertisedPort:
-   service: int
+class OwnService:
+   """One service this member advertises."""
+
+   role: ServiceRole
+   shard_group: int
    port: int
 
 
 @dataclass(frozen=True)
-class AdvertisementPairing:
-   secret: U128
-   address: U128
-   service: int
-   application_id: int
+class Pairing:
+   """A pairing as a container sees it: the peer application's name, the role of
+   the paired service and its shard groups, then the address and the rest.
+
+   The subscription (topic 5) and advertisement (topic 4) frames carry this one
+   record; the direction supplies the meaning. In a subscriber's pairing the
+   peer is the advertiser. In an advertiser's pairing the peer is the
+   subscriber, and role/service_shard_group say which of this container's own
+   services it is for.
+
+   pairing_token is transitional and opaque: Prodigy removes it in a later wire
+   version. Applications must not read it; AegisSession uses it for the
+   pairing hash.
+   """
+
    activate: bool
+   role: ServiceRole
+   # The paired service's group, or NO_SHARD_GROUP for a stateless advertiser.
+   service_shard_group: int
+   # The peer member's own group, or NO_SHARD_GROUP if the peer is stateless.
+   peer_shard_group: int
+   # The advertiser's port.
+   port: int
+   secret: U128
+   # The peer container's address.
+   address: U128
+   pairing_token: int
+   peer_application_name: str
 
    def ipv6_addr(self) -> ipaddress.IPv6Address:
       return ipaddress.IPv6Address(self.address.bytes)
 
 
-@dataclass(frozen=True)
-class SubscriptionPairing:
-   secret: U128
-   address: U128
-   service: int
-   port: int
-   application_id: int
-   activate: bool
-
-   def ipv6_addr(self) -> ipaddress.IPv6Address:
-      return ipaddress.IPv6Address(self.address.bytes)
+AdvertisementPairing = Pairing
+SubscriptionPairing = Pairing
 
 
 class ResourceDeltaPhase(IntEnum):
@@ -177,8 +223,6 @@ class StatefulMemberRetirement:
    took its place; that member's pairings were delivered first."""
 
    sequence: int
-   application_id: int
-   deployment_id: int
    container_uuid: U128
    address: U128
    shard_group: int
@@ -192,7 +236,9 @@ class MetricPair:
    value: int
 
 
-class ServiceRole(IntEnum):
+class AegisRole(IntEnum):
+   """Which side of a pairing an Aegis session serves."""
+
    NONE = 0
    ADVERTISER = 1
    SUBSCRIBER = 2
@@ -276,7 +322,20 @@ class ContainerParameters:
    neuron_fd: int
    low_cpu: int
    high_cpu: int
-   advertises: list[AdvertisedPort] = field(default_factory=list)
+   # Inherited cgroup FDs supplied by the runtime before the neuron FD.
+   isolated_child_cgroups: list[int] = field(default_factory=list)
+   # The background child's inherited cgroup FD, or -1 when there is none.
+   background_child_cgroup: int = -1
+   # This container's own application name.
+   application_name: str = ""
+   # Bit r is set when this member holds role r (siblings, cousins, seeding,
+   # sharding). The sharding bit means the plan is sharded.
+   own_roles: int = 0
+   # This member's shard group, or NO_SHARD_GROUP when stateless.
+   shard_group: int = NO_SHARD_GROUP
+   # The plan's shard group count, or 0 when stateless.
+   shard_groups: int = 0
+   own_services: list[OwnService] = field(default_factory=list)
    subscription_pairings: list[SubscriptionPairing] = field(default_factory=list)
    advertisement_pairings: list[AdvertisementPairing] = field(default_factory=list)
    private6: IPPrefix | None = None
@@ -284,6 +343,7 @@ class ContainerParameters:
    datacenter_unique_tag: int = 0
    flags: list[int] = field(default_factory=list)
    credential_bundle: CredentialBundle | None = None
+   task_attempt_number: int = 0
 
 
 @dataclass(frozen=True)
@@ -296,19 +356,20 @@ class AegisFrameHeader:
 @dataclass(frozen=True)
 class AegisSession:
    secret: U128
-   service: int
-   role: ServiceRole = ServiceRole.NONE
+   pairing_token: int
+   role: AegisRole = AegisRole.NONE
 
    @classmethod
    def from_advertisement(cls, pairing: AdvertisementPairing) -> "AegisSession":
-      return cls(secret=pairing.secret, service=pairing.service, role=ServiceRole.ADVERTISER)
+      return cls(secret=pairing.secret, pairing_token=pairing.pairing_token, role=AegisRole.ADVERTISER)
 
    @classmethod
    def from_subscription(cls, pairing: SubscriptionPairing) -> "AegisSession":
-      return cls(secret=pairing.secret, service=pairing.service, role=ServiceRole.SUBSCRIBER)
+      return cls(secret=pairing.secret, pairing_token=pairing.pairing_token, role=AegisRole.SUBSCRIBER)
 
    def pairing_hash(self) -> int:
-      data = self.secret.bytes + struct.pack("<Q", self.service)
+      """gxhash64(secret[16] || pairing_token[8], AEGIS_PAIRING_HASH_SEED)."""
+      data = self.secret.bytes + struct.pack("<Q", self.pairing_token)
       return GxHash64(seed=AEGIS_PAIRING_HASH_SEED).hash(data)
 
    def build_tfo_data(self, aux: bytes = b"") -> bytes:
@@ -392,7 +453,7 @@ class ContainerTopic(IntEnum):
    SINGLE_HOLDER = 38
 
 
-_CONTAINER_PARAMETERS_MAGIC = b"PRDPAR01"
+_CONTAINER_PARAMETERS_MAGIC = b"PRDPAR02"
 _CREDENTIAL_BUNDLE_MAGIC = b"PRDBUN01"
 _CREDENTIAL_DELTA_MAGIC = b"PRDDEL01"
 _FRAME_HEADER = struct.Struct("<I H B B")
@@ -406,9 +467,8 @@ _WIRE_TLS_IDENTITY_MIN_BYTES = 52  # 4 strings, u64, 2 i64, 3 arrays
 _WIRE_API_CREDENTIAL_MIN_BYTES = 48  # 3 strings, u64, 3 i64, map
 _WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES = 73  # u64, u8, 16, 32, 2 i64
 _WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES = 16  # u64, string, array
-_WIRE_ADVERTISED_PORT_MIN_BYTES = 10  # u64, u16
-_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES = 42  # 2 u128, u64, u16
-_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES = 40  # 2 u128, u64
+_WIRE_OWN_SERVICE_MIN_BYTES = 7  # u8, u32, u16
+_WIRE_STARTUP_PAIRING_MIN_BYTES = 54  # pairing tail with a 1-byte name
 _WIRE_FLAG_MIN_BYTES = 8  # u64
 _AEGIS_128L = Aegis128L(AEGIS_TAG_BYTES)
 
@@ -635,44 +695,94 @@ def decode_credential_delta(data: bytes) -> CredentialDelta:
    return delta
 
 
+def _decode_pairing_tail(reader: _Reader, activate: bool) -> Pairing:
+   """Decodes the pairing body from `role` onward, as the startup parameters
+   carry it: role u8, reserved u8 (0), service_shard_group u32,
+   peer_shard_group u32, port u16, secret u128, address u128,
+   pairing_token u64, name_length u8, name."""
+   role = reader.u8()
+   reserved = reader.u8()
+   service_shard_group = reader.u32()
+   peer_shard_group = reader.u32()
+   port = reader.u16()
+   secret = reader.u128()
+   address = reader.u128()
+   pairing_token = reader.u64()
+   name = reader.raw(reader.u8())
+   if reserved != 0:
+      raise ProtocolError("pairing reserved byte is not zero")
+   if not service_role_valid(role):
+      raise ProtocolError(f"invalid pairing role {role}")
+   if not application_name_valid(name):
+      raise ProtocolError("invalid pairing peer application name")
+   return Pairing(
+      activate=activate,
+      role=ServiceRole(role),
+      service_shard_group=service_shard_group,
+      peer_shard_group=peer_shard_group,
+      port=port,
+      secret=secret,
+      address=address,
+      pairing_token=pairing_token,
+      peer_application_name=name.decode("ascii"),
+   )
+
+
+_MAX_ISOLATED_CHILD_CGROUPS = 64
+_OWN_ROLES_VALID_BITS = 0b0011_1110
+
+
 def decode_container_parameters(data: bytes) -> ContainerParameters:
    reader = _Reader(data)
    reader.expect(_CONTAINER_PARAMETERS_MAGIC)
 
+   uuid = reader.u128()
+   memory_mb = reader.u32()
+   storage_mb = reader.u32()
+   logical_cores = reader.u16()
+   cgroup_count = reader.u8()
+   if cgroup_count > _MAX_ISOLATED_CHILD_CGROUPS:
+      raise ProtocolError("too many isolated child cgroups")
+   isolated_child_cgroups = [reader.i32() for _ in range(cgroup_count)]
+   if any(fd < 3 for fd in isolated_child_cgroups):
+      raise ProtocolError("invalid isolated child cgroup fd")
+   background_child_cgroup = reader.i32()
+   if background_child_cgroup != -1 and background_child_cgroup < 3:
+      raise ProtocolError("invalid background child cgroup fd")
+
    params = ContainerParameters(
-      uuid=reader.u128(),
-      memory_mb=reader.u32(),
-      storage_mb=reader.u32(),
-      logical_cores=reader.u16(),
+      uuid=uuid,
+      memory_mb=memory_mb,
+      storage_mb=storage_mb,
+      logical_cores=logical_cores,
       neuron_fd=reader.i32(),
       low_cpu=reader.i32(),
       high_cpu=reader.i32(),
+      isolated_child_cgroups=isolated_child_cgroups,
+      background_child_cgroup=background_child_cgroup,
    )
 
-   params.advertises = [
-      AdvertisedPort(reader.u64(), reader.u16())
-      for _ in range(reader.collection_count(_WIRE_ADVERTISED_PORT_MIN_BYTES))
-   ]
+   application_name = reader.raw(reader.u8())
+   if not application_name_valid(application_name):
+      raise ProtocolError("invalid application name")
+   params.application_name = application_name.decode("ascii")
+   params.own_roles = reader.u8()
+   if params.own_roles & ~_OWN_ROLES_VALID_BITS:
+      raise ProtocolError("invalid own roles")
+   params.shard_group = reader.u32()
+   params.shard_groups = reader.u32()
+   for _ in range(reader.collection_count(_WIRE_OWN_SERVICE_MIN_BYTES)):
+      role = reader.u8()
+      if not service_role_valid(role):
+         raise ProtocolError(f"invalid own service role {role}")
+      params.own_services.append(OwnService(ServiceRole(role), reader.u32(), reader.u16()))
    params.subscription_pairings = [
-      SubscriptionPairing(
-         secret=reader.u128(),
-         address=reader.u128(),
-         service=(service := reader.u64()),
-         port=reader.u16(),
-         application_id=(service >> 48) & 0xFFFF,
-         activate=True,
-      )
-      for _ in range(reader.collection_count(_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES))
+      _decode_pairing_tail(reader, True)
+      for _ in range(reader.collection_count(_WIRE_STARTUP_PAIRING_MIN_BYTES))
    ]
    params.advertisement_pairings = [
-      AdvertisementPairing(
-         secret=reader.u128(),
-         address=reader.u128(),
-         service=(service := reader.u64()),
-         application_id=(service >> 48) & 0xFFFF,
-         activate=True,
-      )
-      for _ in range(reader.collection_count(_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES))
+      _decode_pairing_tail(reader, True)
+      for _ in range(reader.collection_count(_WIRE_STARTUP_PAIRING_MIN_BYTES))
    ]
    params.private6 = _decode_ip_prefix(reader)
    params.just_crashed = reader.boolean()
@@ -680,6 +790,9 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
    params.flags = [reader.u64() for _ in range(reader.collection_count(_WIRE_FLAG_MIN_BYTES))]
    if reader.boolean():
       params.credential_bundle = _decode_credential_bundle_fields(reader)
+   # deployment_id is carried on the wire but not exposed to applications.
+   reader.u64()
+   params.task_attempt_number = reader.u32()
    if not reader.done():
       raise ProtocolError("container parameters have trailing bytes")
    return params
@@ -907,16 +1020,17 @@ def build_credentials_refresh_ack_frame(payload: bytes = b"") -> bytes:
    return build_message_frame(ContainerTopic.CREDENTIALS_REFRESH, payload)
 
 
-_STATEFUL_MEMBER_RETIREMENT_VERSION = 1
-_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16
+_STATEFUL_MEMBER_RETIREMENT_VERSION = 2
+_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES = 1 + 8 + 16 + 16 + 4 + 16 + 16
+_STATEFUL_MEMBER_RETIREMENT_ACK_VERSION = 1
 _U64_MAX = 0xFFFFFFFFFFFFFFFF
 _ZERO_U128 = bytes(16)
 
 
 def decode_stateful_member_retirement_payload(payload: bytes) -> StatefulMemberRetirement:
-   """Decodes version(1) sequence(8) applicationID(2) deploymentID(8)
-   containerUUID(16) address(16) shardGroup(4) replacementContainerUUID(16)
-   replacementAddress(16)."""
+   """Decodes version(1) = 2, sequence(8) containerUUID(16) address(16)
+   shardGroup(4) replacementContainerUUID(16) replacementAddress(16): exactly
+   77 bytes."""
    if len(payload) != _STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES:
       raise ProtocolError("stateful member retirement has invalid length")
    reader = _Reader(payload)
@@ -924,8 +1038,6 @@ def decode_stateful_member_retirement_payload(payload: bytes) -> StatefulMemberR
       raise ProtocolError("unsupported stateful member retirement version")
    retirement = StatefulMemberRetirement(
       sequence=reader.u64(),
-      application_id=reader.u16(),
-      deployment_id=reader.u64(),
       container_uuid=reader.u128(),
       address=reader.u128(),
       shard_group=reader.u32(),
@@ -935,8 +1047,6 @@ def decode_stateful_member_retirement_payload(payload: bytes) -> StatefulMemberR
    if (
       not reader.done()
       or retirement.sequence in (0, _U64_MAX)
-      or retirement.application_id == 0
-      or (retirement.deployment_id >> 48) != retirement.application_id
       or retirement.container_uuid.bytes == _ZERO_U128
       or retirement.replacement_container_uuid == retirement.container_uuid
       or (
@@ -953,7 +1063,7 @@ def build_stateful_member_retired_ack_payload(retirement: StatefulMemberRetireme
    if retirement.sequence in (0, _U64_MAX) or retirement.container_uuid.bytes == _ZERO_U128:
       raise ValueError("invalid stateful member retirement acknowledgement")
    writer = _Writer()
-   writer.u8(_STATEFUL_MEMBER_RETIREMENT_VERSION)
+   writer.u8(_STATEFUL_MEMBER_RETIREMENT_ACK_VERSION)
    writer.u64(retirement.sequence)
    writer.raw(retirement.container_uuid.bytes)
    return writer.finish()
@@ -1090,16 +1200,59 @@ def _decode_metric_pairs(payload: bytes) -> list[MetricPair]:
    ]
 
 
-# The single-holder notice body: exactly 18 bytes, little-endian, packed:
-# version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
-SINGLE_HOLDER_NOTICE_VERSION = 1
-SINGLE_HOLDER_NOTICE_BYTES = 18
-_SINGLE_HOLDER_NOTICE = struct.Struct("<B Q Q B")
+PAIRING_FRAME_VERSION = 1
+PAIRING_FRAME_FIXED_BYTES = 55
+
+
+def decode_pairing_payload(payload: bytes) -> Pairing:
+   """Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid
+   peer name of 1-96 bytes, and no byte beyond the name."""
+   if len(payload) < PAIRING_FRAME_FIXED_BYTES:
+      raise ProtocolError("pairing is truncated")
+   reader = _Reader(payload)
+   if reader.u8() != PAIRING_FRAME_VERSION:
+      raise ProtocolError("unsupported pairing version")
+   activate = reader.u8()
+   if activate > 1:
+      raise ProtocolError("invalid pairing activate flag")
+   pairing = _decode_pairing_tail(reader, activate == 1)
+   if not reader.done():
+      raise ProtocolError("pairing has trailing bytes")
+   return pairing
+
+
+def encode_pairing_payload(pairing: Pairing) -> bytes:
+   if not service_role_valid(pairing.role) or not application_name_valid(pairing.peer_application_name):
+      raise ValueError("pairing needs a role of 1-5 and a valid peer application name")
+   name = pairing.peer_application_name.encode("ascii")
+   writer = _Writer()
+   writer.u8(PAIRING_FRAME_VERSION)
+   writer.boolean(pairing.activate)
+   writer.u8(int(pairing.role))
+   writer.u8(0)
+   writer.u32(pairing.service_shard_group)
+   writer.u32(pairing.peer_shard_group)
+   writer.u16(pairing.port)
+   writer.raw(pairing.secret.bytes)
+   writer.raw(pairing.address.bytes)
+   writer.u64(pairing.pairing_token)
+   writer.u8(len(name))
+   writer.raw(name)
+   return writer.finish()
+
+
+# The single-holder notice body: exactly 16 bytes, little-endian, packed:
+# version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
+# shard_group u32, generation u64 (never 0).
+SINGLE_HOLDER_NOTICE_VERSION = 2
+SINGLE_HOLDER_NOTICE_BYTES = 16
+_SINGLE_HOLDER_NOTICE = struct.Struct("<B B B B I Q")
 
 
 @dataclass(frozen=True)
 class SingleHolderNotice:
-   service: int
+   role: ServiceRole
+   shard_group: int
    generation: int
    is_holder: bool
 
@@ -1117,26 +1270,37 @@ class SingleHolderState:
 
 
 def decode_single_holder_notice(payload: bytes) -> SingleHolderNotice:
-   """Strict: exactly 18 bytes, version 1, a nonzero service and generation,
-   and is_holder 0 or 1."""
+   """Strict: exactly 16 bytes, version 2, a role of 1-5, is_holder 0 or 1,
+   reserved 0 and a nonzero generation."""
    if len(payload) != SINGLE_HOLDER_NOTICE_BYTES:
-      raise ProtocolError("single holder notice must be exactly 18 bytes")
-   version, service, generation, is_holder = _SINGLE_HOLDER_NOTICE.unpack(bytes(payload))
+      raise ProtocolError("single holder notice must be exactly 16 bytes")
+   version, role, is_holder, reserved, shard_group, generation = _SINGLE_HOLDER_NOTICE.unpack(bytes(payload))
    if version != SINGLE_HOLDER_NOTICE_VERSION:
       raise ProtocolError("unsupported single holder notice version")
+   if not service_role_valid(role):
+      raise ProtocolError(f"invalid single holder role {role}")
    if is_holder > 1:
       raise ProtocolError("invalid single holder flag")
-   if service == 0 or generation == 0:
-      raise ProtocolError("single holder notice needs a nonzero service and generation")
-   return SingleHolderNotice(service=service, generation=generation, is_holder=is_holder == 1)
+   if reserved != 0:
+      raise ProtocolError("single holder reserved byte is not zero")
+   if generation == 0:
+      raise ProtocolError("single holder notice needs a nonzero generation")
+   return SingleHolderNotice(
+      role=ServiceRole(role),
+      shard_group=shard_group,
+      generation=generation,
+      is_holder=is_holder == 1,
+   )
 
 
 def encode_single_holder_notice(notice: SingleHolderNotice) -> bytes:
    return _SINGLE_HOLDER_NOTICE.pack(
       SINGLE_HOLDER_NOTICE_VERSION,
-      notice.service,
-      notice.generation,
+      int(notice.role),
       1 if notice.is_holder else 0,
+      0,
+      notice.shard_group,
+      notice.generation,
    )
 
 
@@ -1183,13 +1347,21 @@ class NeuronHubDispatch(abc.ABC):
       del hub, retirement
       return False
 
-   def single_holder(self, hub: "NeuronHub", service: int, generation: int, is_holder: bool) -> None:
-      """This member's status for its shard group's single-holder `clients` service.
+   def single_holder(
+      self,
+      hub: "NeuronHub",
+      role: ServiceRole,
+      shard_group: int,
+      generation: int,
+      is_holder: bool,
+   ) -> None:
+      """This member's status for its shard group's single-holder service,
+      named by role and shard group.
 
       Prodigy pairs subscribers of other applications only with the holder;
       the generation grows on every holder change.
       """
-      del hub, service, generation, is_holder
+      del hub, role, shard_group, generation, is_holder
 
 
 class DefaultDispatch(NeuronHubDispatch):
@@ -1209,8 +1381,8 @@ class NeuronHub:
       self.parameters = parameters
       self.fd = parameters.neuron_fd if fd is None else fd
       self._owns_transport = owns_transport
-      # The latest single-holder notice per advertised service number.
-      self._single_holder_states: dict[int, SingleHolderState] = {}
+      # The latest single-holder notice per (role, shard group).
+      self._single_holder_states: dict[tuple[int, int], SingleHolderState] = {}
       # Set by declare_resize_adoption; None declares that this container does
       # not answer resizes.
       self._resize_adoption_timeout_seconds: int | None = None
@@ -1399,12 +1571,13 @@ class NeuronHub:
          build_stateful_member_retired_ack_payload(retirement),
       )
 
-   def single_holder_state(self, service: int) -> SingleHolderState:
-      """Status of one of this member's advertised services.
+   def single_holder_state(self, role: ServiceRole, shard_group: int) -> SingleHolderState:
+      """Status of one of this member's advertised services, by role and shard
+      group.
 
       Before the first notice it is unknown (and not the holder).
       """
-      return self._single_holder_states.get(service, SingleHolderState())
+      return self._single_holder_states.get((int(role), shard_group), SingleHolderState())
 
    def handle_frame(self, frame: MessageFrame) -> list[MessageFrame]:
       topic = frame.topic
@@ -1417,30 +1590,9 @@ class NeuronHub:
       elif topic == ContainerTopic.STOP:
          self.dispatch.begin_shutdown(self)
       elif topic == ContainerTopic.ADVERTISEMENT_PAIRING:
-         reader = _Reader(payload)
-         pairing = AdvertisementPairing(
-            secret=reader.u128(),
-            address=reader.u128(),
-            service=reader.u64(),
-            application_id=reader.u16(),
-            activate=reader.boolean(),
-         )
-         if not reader.done():
-            raise ProtocolError("advertisement pairing has trailing bytes")
-         self.dispatch.advertisement_pairing(self, pairing)
+         self.dispatch.advertisement_pairing(self, decode_pairing_payload(payload))
       elif topic == ContainerTopic.SUBSCRIPTION_PAIRING:
-         reader = _Reader(payload)
-         pairing = SubscriptionPairing(
-            secret=reader.u128(),
-            address=reader.u128(),
-            service=reader.u64(),
-            port=reader.u16(),
-            application_id=reader.u16(),
-            activate=reader.boolean(),
-         )
-         if not reader.done():
-            raise ProtocolError("subscription pairing has trailing bytes")
-         self.dispatch.subscription_pairing(self, pairing)
+         self.dispatch.subscription_pairing(self, decode_pairing_payload(payload))
       elif topic == ContainerTopic.RESOURCE_DELTA:
          request = decode_resource_delta_payload(payload)
          if request.phase != ResourceDeltaPhase.REQUEST:
@@ -1480,12 +1632,18 @@ class NeuronHub:
             )
       elif topic == ContainerTopic.SINGLE_HOLDER:
          notice = decode_single_holder_notice(payload)
-         self._single_holder_states[notice.service] = SingleHolderState(
+         self._single_holder_states[(int(notice.role), notice.shard_group)] = SingleHolderState(
             known=True,
             generation=notice.generation,
             is_holder=notice.is_holder,
          )
-         self.dispatch.single_holder(self, notice.service, notice.generation, notice.is_holder)
+         self.dispatch.single_holder(
+            self,
+            notice.role,
+            notice.shard_group,
+            notice.generation,
+            notice.is_holder,
+         )
       elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS):
          pass
       else:
@@ -1598,8 +1756,15 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
    def stateful_member_retired(self, hub: NeuronHub, retirement: StatefulMemberRetirement) -> bool:
       return self._inner.stateful_member_retired(hub, retirement)
 
-   def single_holder(self, hub: NeuronHub, service: int, generation: int, is_holder: bool) -> None:
-      self._inner.single_holder(hub, service, generation, is_holder)
+   def single_holder(
+      self,
+      hub: NeuronHub,
+      role: ServiceRole,
+      shard_group: int,
+      generation: int,
+      is_holder: bool,
+   ) -> None:
+      self._inner.single_holder(hub, role, shard_group, generation, is_holder)
 
 
 class AsyncioNeuron:

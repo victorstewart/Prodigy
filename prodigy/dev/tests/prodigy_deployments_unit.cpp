@@ -1134,6 +1134,87 @@ public:
   bool statefulServingRecoveryReady() const override { return false; }
 };
 
+// Contract 4(b): the Brain lists each subscription that no live deployment of
+// the subscribed application advertises: an application with no deployment, a
+// role its deployments do not advertise, an unreserved application by ID. One
+// a predecessor still advertises is paired, not listed.
+static void testUnpairedSubscriptionsReport(TestSuite& suite)
+{
+  BrainBase *saved = thisBrain;
+  AuthorityBrain brain;
+  thisBrain = &brain;
+  constexpr uint16_t gatewayID = 0x2C01, storeID = 0x2C02, idleID = 0x2C03, unknownID = 0x2C04;
+  brain.reservedApplicationNamesByID.insert_or_assign(gatewayID, "Gateway"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(storeID, "Store"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(idleID, "Idle"_ctv);
+  const uint64_t storeClients = MeshServices::generateStatefulService(storeID, 1);
+  const uint64_t storeSiblings = MeshServices::generateStatefulService(storeID, 2);
+  const uint64_t idleClients = MeshServices::generateStatefulService(idleID, 1);
+  const uint64_t unknownClients = MeshServices::generateStatefulService(unknownID, 1);
+
+  ApplicationDeployment store = {}, storePrevious = {}, gateway = {};
+  seedCommonPlan(store, false);
+  store.plan.config.applicationID = storeID;
+  seedCommonPlan(storePrevious, false);
+  storePrevious.plan.config.applicationID = storeID;
+  storePrevious.plan.advertisements.emplace_back(storeClients, ContainerState::scheduled, ContainerState::destroying, 4000);
+  store.previous = &storePrevious;
+  seedCommonPlan(gateway, false);
+  gateway.plan.config.applicationID = gatewayID;
+  for (uint64_t service : {storeClients, storeSiblings, idleClients, unknownClients})
+    gateway.plan.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  brain.deploymentsByApp.insert_or_assign(storeID, &store);
+  brain.deploymentsByApp.insert_or_assign(gatewayID, &gateway);
+
+  const Vector<UnpairedSubscription> unpaired = brain.unpairedSubscriptionsOf(gateway.plan);
+  auto listed = [&](const char *name, uint8_t role) {
+    for (const UnpairedSubscription& entry : unpaired)
+      if (entry.applicationName.equals(String(name)) && entry.role == role) return true;
+    return false;
+  };
+  suite.expect(unpaired.size() == 3 && !listed("Store", 1) && listed("Store", 2) && listed("Idle", 1) &&
+                   listed("unreserved-11268", 1),
+               "brain_lists_each_subscription_no_live_deployment_advertises");
+
+  // NeuronTopic::pairingActivationRefused: recorded once per container and
+  // pairing, only from the container's own machine, and reported.
+  Machine machine = {}, stranger = {};
+  machine.uuid = 0x91;
+  machine.neuron.machine = &machine;
+  stranger.uuid = 0x92;
+  stranger.neuron.machine = &stranger;
+  ContainerView first = {}, second = {};
+  first.uuid = 0x9101;
+  second.uuid = 0x9102;
+  first.machine = second.machine = &machine;
+  brain.containers.insert_or_assign(first.uuid, &first);
+  brain.containers.insert_or_assign(second.uuid, &second);
+  gateway.containers.insert(&first);
+  gateway.containers.insert(&second);
+  brain.notePairingActivationRefused(&machine.neuron, first.uuid, storeClients, false);
+  brain.notePairingActivationRefused(&machine.neuron, first.uuid, storeClients, false);
+  brain.notePairingActivationRefused(&machine.neuron, second.uuid, storeClients, false);
+  brain.notePairingActivationRefused(&stranger.neuron, second.uuid, idleClients, false);
+  const Vector<RefusedPairing> refused = brain.refusedPairingsOf(&gateway);
+  suite.expect(refused.size() == 1 && refused[0].applicationName.equals("Store"_ctv) && refused[0].role == 1 &&
+                   refused[0].advertisement == false && refused[0].containers == 2,
+               "brain_reports_a_refused_pairing_once_per_container_from_its_own_machine");
+  DeploymentStatusReport report = {};
+  report.refusedPairings = refused;
+  String text = {};
+  report.stringify(text, 0);
+  suite.expect(std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(
+                   "refusedPairing: subscription Store clients on 2 containers") != std::string_view::npos,
+               "deployment_report_shows_the_refused_pairing");
+  gateway.containers.clear();
+  brain.containers.erase(first.uuid);
+  brain.containers.erase(second.uuid);
+
+  brain.deploymentsByApp.erase(storeID);
+  brain.deploymentsByApp.erase(gatewayID);
+  thisBrain = saved;
+}
+
 // A profile refresh may run while another sibling is being updated. The
 // indexed predecessor and its queued successor still own distinct debits.
 static void testQueuedInPlaceReservation(TestSuite& suite)
@@ -1650,7 +1731,7 @@ static bool seedSchedulableMachine(TestBrain& brain, Rack& rack, Machine& machin
   machine.lifetime = MachineLifetime::owned;
   machine.isBrain = true;
   machine.hardware.inventoryComplete = true;
-  machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
   machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 8;
   machine.hardware.memory.totalMB = machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
   machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 4096;
@@ -2053,7 +2134,7 @@ static void testInplacePairingOrder(TestSuite& suite)
   previous.plan.config.applicationID = 19'208;
   previous.plan.config.versionID = 1;
   previous.plan.config.type = ApplicationType::stateful;
-  previous.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  previous.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   previous.plan.stateful.siblingPrefix = (uint64_t(19'208) << 48) | (uint64_t(2) << 40);
   previous.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   previous.plan.stateful.neverShard = false;
@@ -2403,7 +2484,7 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   BrainBase *savedBrain = thisBrain;
   thisBrain = brain;
   brain->brainConfig.runtimeEnvironment.test.enabled = true;
-  brain->brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain->brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
   brain->brainConfig.datacenterFragment = 1;
 
   Rack racks[3] = {};
@@ -2436,7 +2517,7 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
   predecessor->plan.config.applicationID = allMasters ? 5 : 19'209;
   predecessor->plan.config.versionID = 1;
   predecessor->plan.config.type = ApplicationType::stateful;
-  predecessor->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  predecessor->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   const uint16_t applicationID = predecessor->plan.config.applicationID;
   predecessor->plan.stateful.neverShard = allMasters;
   prodigyDeriveStatefulServicePrefixes(predecessor->plan.stateful, applicationID);
@@ -2785,7 +2866,7 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
   predecessor.plan.config.applicationID = 3;
   predecessor.plan.config.versionID = 221649402827666;
   predecessor.plan.config.type = ApplicationType::stateful;
-  predecessor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  predecessor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   predecessor.plan.config.storageMB = 512;
   predecessor.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   predecessor.plan.stateful.allowUpdateInPlace = true;
@@ -2801,7 +2882,7 @@ static void testRecoveredPlannedStatefulIntermediateTarget(TestSuite& suite)
   queued.state = DeploymentState::waitingToDeploy;
 
   brain.brainConfig.runtimeEnvironment.test.enabled = true;
-  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
   Rack racks[3] = {};
   Machine machines[3] = {};
   ScopedSocketPair sockets[3] = {};
@@ -3589,7 +3670,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   ApplicationDeployment deployment = {};
   seedCommonPlan(deployment, true);
   deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
   deployment.nShardGroups = 1;
   deployment.nTargetBase = 3;
@@ -3719,7 +3800,7 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     ApplicationDeployment deployment = {};
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 999);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.state = DeploymentState::running;
@@ -3862,7 +3943,7 @@ static void testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(TestSuite& suit
     ApplicationDeployment deployment = {};
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.applicationID = 997;
     prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 997);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
@@ -4015,7 +4096,7 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
   ApplicationDeployment deployment = {};
   seedCommonPlan(deployment, true);
   deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.config.applicationID = 997;
   deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(997, 1);
   deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(997, 2);
@@ -4271,7 +4352,7 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     ApplicationDeployment deployment = {};
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.applicationID = 996;
     prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 996);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
@@ -4513,7 +4594,7 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
     host.nLogicalCores_available = i < 3 ? 5 : 8;
     host.memoryMB_available = 16'384;
     host.storageMB_available = 16'384;
-    host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    host.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     seedPlacementInventory(host, 4096, 4096);
     host.rack->machines.insert(&host);
     brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
@@ -4522,7 +4603,7 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
   ApplicationDeployment deployment = {};
   seedCommonPlan(deployment, true);
   deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.config.nLogicalCores = 3;
   deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   deployment.nShardGroups = 1;
@@ -4605,7 +4686,7 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
     ApplicationDeployment deployment = {};
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.nShardGroups = 1;
@@ -4621,7 +4702,7 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
       host.nLogicalCores_available = 8; // room for several members
       host.memoryMB_available = 16'384;
       host.storageMB_available = 16'384;
-      host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      host.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
       seedPlacementInventory(host, 4096, 4096);
       host.rack->machines.insert(&host);
       brain.racks.insert_or_assign(host.rack->uuid, host.rack);
@@ -4729,7 +4810,7 @@ static void testRecoveryProgressAtTheBrain(TestSuite& suite)
   ApplicationDeployment deployment = {};
   seedCommonPlan(deployment, true);
   deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.config.nLogicalCores = 1;
   deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   deployment.nShardGroups = 1;
@@ -4830,7 +4911,7 @@ static void testContestedTopologyPlacement(TestSuite& suite)
     host.nLogicalCores_available = 2;
     host.memoryMB_available = 8192;
     host.storageMB_available = 4096;
-    host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    host.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     seedPlacementInventory(host, 2048, 2048);
     racks[i].machines.insert(&host);
     brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
@@ -4843,7 +4924,7 @@ static void testContestedTopologyPlacement(TestSuite& suite)
   ApplicationDeployment deployment = {};
   seedCommonPlan(deployment, true);
   deployment.plan.config.type = ApplicationType::stateful;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.config.nLogicalCores = 1;
   deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   deployment.nShardGroups = 2;
@@ -5202,7 +5283,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
       }
       seedCommonPlan(deployment, true);
       deployment.plan.config.type = ApplicationType::stateful;
-      deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+      deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
       deployment.plan.config.applicationID = 995;
       prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 995);
       deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
@@ -6347,7 +6428,7 @@ static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
     ApplicationDeployment deployment = {};
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.applicationID = 997;
     prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 997);
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
@@ -7807,7 +7888,7 @@ struct RoutineStatefulVersionFixture {
   {
     savedBrain = thisBrain;
     thisBrain = &brain;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     brain.brainConfig.datacenterFragment = 1;
     ready = true;
     nMachines = 3 + std::min<uint32_t>(spareMachines, 3);
@@ -7832,7 +7913,7 @@ struct RoutineStatefulVersionFixture {
     source->plan.config.applicationID = app;
     source->plan.config.versionID = 1;
     source->plan.config.type = ApplicationType::stateful;
-    source->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    source->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     source->plan.config.msTilHealthy = 10'000;
     source->plan.config.sTilHealthcheck = 15;
     source->plan.config.sTilKillable = 30;
@@ -8569,12 +8650,11 @@ struct RoutineStatefulHeldSubscriptions {
         {
           Message::extractArg<ArgumentNature::fixed>(args, uuid);
           SubscriptionPairing pairing = {};
-          uint16_t applicationID = 0;
-          bool activate = false;
-          bool replay = false;
-          if (member.view != nullptr && uuid == member.view->uuid &&
-              ProdigyWire::deserializeSubscriptionPairingControlPayload(args, uint64_t(end - args), pairing.secret, pairing.address,
-                                                                        pairing.service, pairing.port, applicationID, activate, replay))
+          ProdigyWire::NeuronPairingControl control = {};
+          const bool decoded = ProdigyWire::deserializeNeuronPairingControlPayload(args, uint64_t(end - args), control);
+          pairing.secret = control.secret; pairing.address = control.address; pairing.service = control.service; pairing.port = control.port;
+          const bool activate = control.activate;
+          if (member.view != nullptr && uuid == member.view->uuid && decoded)
           {
             String line = {};
             line.snprintf<"m{itoa} activate={itoa} secretLo={itoa} port={itoa}\n"_ctv>(uint64_t(index), uint64_t(activate),
@@ -9177,7 +9257,7 @@ static void testInPlaceRecoveryHoldKeepsMember(TestSuite& suite)
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
   brain.brainConfig.runtimeEnvironment.test.enabled = true;
-  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
   Rack rack {};
   rack.uuid = 19'604'071;
   brain.racks.insert_or_assign(rack.uuid, &rack);
@@ -9192,7 +9272,7 @@ static void testInPlaceRecoveryHoldKeepsMember(TestSuite& suite)
   seedCommonPlan(deployment, false);
   deployment.plan.config.applicationID = 19'672;
   deployment.plan.config.versionID = 1;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.config.nLogicalCores = 1;
   deployment.plan.stateless.nBase = 3;
   deployment.plan.stateless.maxPerRackRatio = 1.0f;
@@ -9275,7 +9355,7 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     Rack rack {};
     rack.uuid = 19'603'071;
     brain.racks.insert_or_assign(rack.uuid, &rack);
@@ -9290,7 +9370,7 @@ static void testContainerHealthDeadlineFailureByKind(TestSuite& suite)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'671;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.config.msTilHealthy = 2000;
     deployment.plan.stateless.nBase = 3;
@@ -9465,7 +9545,7 @@ struct LateHealthHarness
     savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     rack.uuid = seed;
     brain.racks.insert_or_assign(rack.uuid, &rack);
     machineReady = socket.create(suite, "late_health_socket") &&
@@ -9475,7 +9555,7 @@ struct LateHealthHarness
     seedCommonPlan(deployment, stateful);
     deployment.plan.config.applicationID = uint16_t(seed % 60'000);
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.config.msTilHealthy = 2000;
     deployment.plan.stateless.nBase = members;
@@ -11257,6 +11337,12 @@ static uint32_t singleHolderAdvertisers(TestBrain& brain, uint64_t service)
 
 // Across every machine's queued notices: a member's generations never go
 // back, and no generation names two holders.
+// A single-holder notice names the role and shard group of one service.
+static bool singleHolderNoticeNames(const ProdigySingleHolderNotice& notice, uint64_t service)
+{
+  return notice.role == prodigyPairingServiceRole(service) && notice.shardGroup == prodigyPairingServiceShardGroup(service);
+}
+
 static bool singleHolderNoticesConsistent(Machine *machines, uint32_t nMachines, uint64_t service)
 {
   std::map<uint128_t, uint64_t> lastGeneration;
@@ -11266,7 +11352,7 @@ static bool singleHolderNoticesConsistent(Machine *machines, uint32_t nMachines,
     bool framesValid = true;
     for (const SingleHolderMachineEvent& event : singleHolderMachineEvents(machines[index], &framesValid))
     {
-      if (event.update || event.notice.service != service) continue;
+      if (event.update || !singleHolderNoticeNames(event.notice, service)) continue;
       auto [last, inserted] = lastGeneration.try_emplace(event.uuid, event.notice.generation);
       if (!inserted)
       {
@@ -11398,7 +11484,7 @@ static void testSingleHolderChoosesAtRandomAmongHealthyMembers(TestSuite& suite)
   {
     ProdigySingleHolderNotice notice = {};
     toldEveryMember = toldEveryMember && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
-        notice.service == fx.client && notice.generation == 1 && notice.isHolder == (member == holder);
+        singleHolderNoticeNames(notice, fx.client) && notice.generation == 1 && notice.isHolder == (member == holder);
   }
   suite.expect(toldEveryMember, "single_holder_first_assignment_tells_every_member_its_status_and_generation");
 
@@ -11920,24 +12006,14 @@ static std::vector<SingleHolderWireEvent> singleHolderWireEvents(Machine& machin
     else if (topic == NeuronTopic::advertisementPairing || topic == NeuronTopic::subscriptionPairing)
     {
       Message::extractArg<ArgumentNature::fixed>(args, event.uuid);
-      bool replayRuntime = false;
-      bool decoded = false;
-      if (topic == NeuronTopic::advertisementPairing)
+      ProdigyWire::NeuronPairingControl control = {};
+      if (ProdigyWire::deserializeNeuronPairingControlPayload(args, uint64_t(end - args), control))
       {
-        uint128_t secret = 0;
-        uint16_t applicationID = 0;
-        decoded = ProdigyWire::deserializeAdvertisementPairingControlPayload(args, uint64_t(end - args), secret, event.address,
-                                                                            event.service, applicationID, event.activate, replayRuntime);
+        event.address = control.address;
+        event.service = control.service;
+        event.activate = control.activate;
+        events.push_back(event);
       }
-      else
-      {
-        uint128_t secret = 0;
-        uint16_t port = 0;
-        uint16_t applicationID = 0;
-        decoded = ProdigyWire::deserializeSubscriptionPairingControlPayload(args, uint64_t(end - args), secret, event.address,
-                                                                           event.service, port, applicationID, event.activate, replayRuntime);
-      }
-      if (decoded) events.push_back(event);
     }
     cursor += message->size;
   }
@@ -11997,7 +12073,7 @@ static SingleHolderPromotionOrder singleHolderPromotionOrder(SingleHolderFixture
     {
       if (event.topic == NeuronTopic::singleHolder)
       {
-        if (event.notice.service != fx.client || event.notice.generation < generation) continue;
+        if (!singleHolderNoticeNames(event.notice, fx.client) || event.notice.generation < generation) continue;
         if (!subscriberHalf || (advertiserHalf && !advertiserHalfRevoked)) order.revokedFirst = false;
         if (event.uuid == survivor->uuid && event.notice.generation == generation)
         {
@@ -12243,7 +12319,7 @@ static void testSingleHolderStreamLossDemotionRevokesSiblingPairings(TestSuite& 
     if (event.uuid != holder->uuid) continue;
     if (event.topic == NeuronTopic::singleHolder)
     {
-      if (event.notice.service != fx.client) continue;
+      if (!singleHolderNoticeNames(event.notice, fx.client)) continue;
       if (noticed || event.notice.generation != generation + 1 || event.notice.isHolder) ordered = false;
       if (subscriberHalves || advertiserHalves || staleRevoked != 2 * survivors.size()) ordered = false;
       noticed = true;
@@ -12918,7 +12994,7 @@ static void testRoutedRegisteredWormholePlacement(TestSuite& suite)
   thisBrain = &brain;
   brain.brainConfig.datacenterFragment = 1;
   brain.brainConfig.runtimeEnvironment.test.enabled = true;
-  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
   Rack ownerRack = {}, backendRack = {};
   ownerRack.uuid = 0x6011;
   backendRack.uuid = 0x6012;
@@ -12939,7 +13015,7 @@ static void testRoutedRegisteredWormholePlacement(TestSuite& suite)
   seedCommonPlan(deployment, false);
   deployment.plan.config.applicationID = 6;
   deployment.plan.config.type = ApplicationType::stateless;
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.config.msTilHealthy = 10'000;
   deployment.plan.stateless.nBase = 2;
   deployment.plan.stateless.maxPerMachineRatio = 0.5f;
@@ -13068,7 +13144,7 @@ public:
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::stateless;
     deployment.plan.config.applicationID = applicationID;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     Advertisement advertisement = {};
     advertisement.service = advertisedService;
@@ -13992,7 +14068,7 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     Rack racks[4] = {};
     Machine machines[4] = {};
     ScopedSocketPair sockets[4] = {};
@@ -14007,7 +14083,7 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
     }
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.state = DeploymentState::running;
     deployment.nShardGroups = 1;
     brain.servingRecoveryReady = false;
@@ -14394,7 +14470,15 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
   deployment.containerIsRuntimeReady(&subscriber);
 
   String payload, expected;
-  ProdigyWire::serializeAdvertisementPairingPayload(payload, missedSecret, address, missedService, subscriber.applicationID, true);
+  ProdigyWire::NeuronPairingControl missedControl = {};
+  missedControl.secret = missedSecret;
+  missedControl.address = address;
+  missedControl.service = missedService;
+  missedControl.port = 9288;
+  missedControl.peerShardGroup = subscriber.pairingShardGroup();
+  missedControl.peerApplicationName = brain.pairingApplicationName(subscriber.applicationID);
+  missedControl.activate = true;
+  ProdigyWire::serializeNeuronPairingControlPayload(payload, missedControl);
   const uint32_t offset = Message::appendHeader(expected, NeuronTopic::advertisementPairing);
   Message::append(expected, donor.uuid);
   Message::append<Alignment::one>(expected, payload.data(), uint32_t(payload.size()));
@@ -14485,7 +14569,8 @@ int main(void)
   }
   if (selector != nullptr && std::strcmp(selector, "queued-inplace-reservation") == 0)
   {
-    testQueuedInPlaceReservation(suite);
+    testUnpairedSubscriptionsReport(suite);
+  testQueuedInPlaceReservation(suite);
     dprintf(STDOUT_FILENO, "queued_inplace_reservation passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -16589,7 +16674,7 @@ int main(void)
     machine.ownedStorageMB = 258'048;
 
     ApplicationConfig config = {};
-    config.architecture = nametagCurrentBuildMachineArchitecture();
+    config.architecture = prodigyCurrentBuildMachineArchitecture();
 
     suite.expect(prodigyMachineMeetsApplicationResourceCriteria(&machine, config) == false, "resource_criteria_rejects_unknown_architecture_in_production");
 
@@ -16657,7 +16742,7 @@ int main(void)
 
     if (artifactRoot.path.size() > 0)
     {
-      MachineCpuArchitecture currentArchitecture = nametagCurrentBuildMachineArchitecture();
+      MachineCpuArchitecture currentArchitecture = prodigyCurrentBuildMachineArchitecture();
       String currentArchitectureText = {};
       currentArchitectureText.assign(machineCpuArchitectureName(currentArchitecture));
       String metadataJSON = {};
@@ -16734,7 +16819,7 @@ int main(void)
   }
 
   {
-    MachineCpuArchitecture localArchitecture = nametagCurrentBuildMachineArchitecture();
+    MachineCpuArchitecture localArchitecture = prodigyCurrentBuildMachineArchitecture();
     MachineCpuArchitecture wrongArchitecture = alternateSupportedArchitecture(localArchitecture);
     suite.expect(
         wrongArchitecture != MachineCpuArchitecture::unknown,
@@ -18492,8 +18577,8 @@ int main(void)
     plan.tlsIssuancePolicy.enablePerContainerLeafs = true;
     plan.tlsIssuancePolicy.leafValidityDays = 15;
     plan.tlsIssuancePolicy.identityNames.push_back("inbound_server_tls"_ctv);
-    plan.tlsIssuancePolicy.dnsSans.push_back("nametag.social"_ctv);
-    plan.tlsIssuancePolicy.dnsSans.push_back("dev.nametag.social"_ctv);
+    plan.tlsIssuancePolicy.dnsSans.push_back("example.com"_ctv);
+    plan.tlsIssuancePolicy.dnsSans.push_back("dev.example.com"_ctv);
     plan.tlsIssuancePolicy.ipSans.push_back(IPAddress("10.0.0.18", false));
     plan.tlsIssuancePolicy.ipSans.push_back(IPAddress("fd7a:115c:a1e0::18", true));
     Whitehole whitehole = {};
@@ -18533,7 +18618,7 @@ int main(void)
     suite.expect(roundtrip.hasTlsIssuancePolicy, "deployment_plan_roundtrip_preserves_tls_policy_flag");
     suite.expect(roundtrip.tlsIssuancePolicy.identityNames.size() == 1, "deployment_plan_roundtrip_preserves_tls_identity_count");
     suite.expect(roundtrip.tlsIssuancePolicy.dnsSans.size() == 2, "deployment_plan_roundtrip_preserves_tls_dns_san_count");
-    suite.expect(roundtrip.tlsIssuancePolicy.dnsSans[0].equal("nametag.social"_ctv), "deployment_plan_roundtrip_preserves_tls_dns_san");
+    suite.expect(roundtrip.tlsIssuancePolicy.dnsSans[0].equal("example.com"_ctv), "deployment_plan_roundtrip_preserves_tls_dns_san");
     suite.expect(roundtrip.tlsIssuancePolicy.ipSans.size() == 2, "deployment_plan_roundtrip_preserves_tls_ip_san_count");
     suite.expect(roundtrip.tlsIssuancePolicy.ipSans[0].equals(IPAddress("10.0.0.18", false)), "deployment_plan_roundtrip_preserves_tls_ipv4_san");
     suite.expect(roundtrip.tlsIssuancePolicy.ipSans[1].equals(IPAddress("fd7a:115c:a1e0::18", true)), "deployment_plan_roundtrip_preserves_tls_ipv6_san");
@@ -19150,8 +19235,18 @@ int main(void)
     parameters.nLogicalCores = 6;
     parameters.lowCPU = 2;
     parameters.highCPU = 7;
-    parameters.statefulMeshRoles.sibling = 0x0100000000000101ULL;
-    parameters.statefulMeshRoles.topologyBridge = 0x0100000000000102ULL;
+    // The container is told its own roles and the peer of each pairing by
+    // name and role; the internal sibling service is only the pairing token.
+    constexpr uint64_t sibling = (uint64_t(0x0100) << 48) | (uint64_t(2) << 40) | 6;
+    parameters.applicationName.assign("Inventory"_ctv);
+    parameters.ownRoles = prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings));
+    parameters.shardGroup = 5;
+    parameters.shardGroups = 6;
+    ContainerOwnService own = {};
+    own.role = uint8_t(ProdigySDK::ServiceRole::siblings);
+    own.shardGroup = 5;
+    own.port = 8443;
+    parameters.ownServices.push_back(own);
     parameters.statefulTopology.operationID = 88;
     parameters.statefulTopology.shardGroup = 5;
     parameters.statefulTopology.topologyEpoch = 400;
@@ -19160,12 +19255,17 @@ int main(void)
     parameters.statefulTopology.sourceEpoch = 200;
     parameters.statefulTopology.targetEpoch = 400;
     parameters.statefulTopology.bridgeMode = StatefulTopologyBridgeMode::targetToSource;
-    parameters.subscriptionPairings.insert(
-        0x0100000000000101ULL,
-        SubscriptionPairing(uint128_t(0x1111222233334444ULL), uint128_t(0x5555666677778888ULL), 0x0100000000000101ULL, 8443));
-    parameters.advertisementPairings.insert(
-        0x0100000000000102ULL,
-        AdvertisementPairing(uint128_t(0x9999aaaabbbbccccULL), uint128_t(0xddddeeeeffff0001ULL), 0x0100000000000102ULL));
+    ProdigyPairingFrame subscription = {};
+    ProdigyPairingFrame advertisement = {};
+    suite.expect(ProdigyWire::containerPairingFrameFor(
+                     SubscriptionPairing(uint128_t(0x1111222233334444ULL), uint128_t(0x5555666677778888ULL), sibling, 8443, 5, "Inventory"_ctv),
+                     true, subscription) &&
+                     ProdigyWire::containerPairingFrameFor(
+                         AdvertisementPairing(uint128_t(0x9999aaaabbbbccccULL), uint128_t(0xddddeeeeffff0001ULL), sibling, 5, "Inventory"_ctv),
+                         8443, true, advertisement),
+                 "container_parameters_roundtrip_pairing_frames");
+    parameters.subscriptionPairings.push_back(subscription);
+    parameters.advertisementPairings.push_back(advertisement);
 
     String serialized;
     BitseryEngine::serialize(serialized, parameters);
@@ -19174,8 +19274,11 @@ int main(void)
     bool decoded = BitseryEngine::deserializeSafe(serialized, roundtrip);
 
     suite.expect(decoded, "container_parameters_roundtrip_deserializes");
-    suite.expect(roundtrip.statefulMeshRoles.sibling == parameters.statefulMeshRoles.sibling, "container_parameters_roundtrip_preserves_stateful_sibling_role");
-    suite.expect(roundtrip.statefulMeshRoles.topologyBridge == parameters.statefulMeshRoles.topologyBridge, "container_parameters_roundtrip_preserves_topology_bridge_role");
+    suite.expect(roundtrip.applicationName.equals("Inventory"_ctv) && roundtrip.ownRoles == parameters.ownRoles &&
+                     roundtrip.shardGroup == 5 && roundtrip.shardGroups == 6 && roundtrip.ownServices.size() == 1 &&
+                     roundtrip.ownServices[0].role == own.role && roundtrip.ownServices[0].shardGroup == 5 &&
+                     roundtrip.ownServices[0].port == 8443,
+                 "container_parameters_roundtrip_preserves_stateful_sibling_role");
     suite.expect(roundtrip.statefulTopology.operationID == 88, "container_parameters_roundtrip_preserves_topology_operation_id");
     suite.expect(roundtrip.statefulTopology.shardGroup == 5, "container_parameters_roundtrip_preserves_topology_shard_group");
     suite.expect(roundtrip.statefulTopology.topologyEpoch == 400, "container_parameters_roundtrip_preserves_topology_epoch");
@@ -19184,22 +19287,17 @@ int main(void)
     suite.expect(roundtrip.statefulTopology.sourceEpoch == 200, "container_parameters_roundtrip_preserves_topology_source_epoch");
     suite.expect(roundtrip.statefulTopology.targetEpoch == 400, "container_parameters_roundtrip_preserves_topology_target_epoch");
     suite.expect(roundtrip.statefulTopology.bridgeMode == StatefulTopologyBridgeMode::targetToSource, "container_parameters_roundtrip_preserves_topology_bridge_mode");
-    auto subscriptionIt = roundtrip.subscriptionPairings.find(0x0100000000000101ULL);
-    bool subscriptionPreserved =
-        subscriptionIt != roundtrip.subscriptionPairings.end() &&
-        subscriptionIt->second.size() == 1 &&
-        subscriptionIt->second[0] == SubscriptionPairing(uint128_t(0x1111222233334444ULL), uint128_t(0x5555666677778888ULL), 0x0100000000000101ULL, 8443);
+    // The Bitsery form does not carry activate; every startup pairing is live.
+    subscription.activate = false;
+    advertisement.activate = false;
+    bool subscriptionPreserved = roundtrip.subscriptionPairings.size() == 1 && roundtrip.subscriptionPairings[0] == subscription;
     suite.expect(subscriptionPreserved, "container_parameters_roundtrip_preserves_subscription_pairings");
     if (subscriptionPreserved)
     {
-      uint64_t hash = AegisStream::generateSecretServiceHash(subscriptionIt->second[0].secret, subscriptionIt->second[0].service);
+      uint64_t hash = AegisStream::generateSecretServiceHash(roundtrip.subscriptionPairings[0].secret, roundtrip.subscriptionPairings[0].pairingToken);
       suite.expect(hash != 0, "container_parameters_roundtrip_subscription_pairing_hashes");
     }
-    auto advertisementIt = roundtrip.advertisementPairings.find(0x0100000000000102ULL);
-    suite.expect(
-        advertisementIt != roundtrip.advertisementPairings.end() &&
-        advertisementIt->second.size() == 1 &&
-        advertisementIt->second[0] == AdvertisementPairing(uint128_t(0x9999aaaabbbbccccULL), uint128_t(0xddddeeeeffff0001ULL), 0x0100000000000102ULL),
+    suite.expect(roundtrip.advertisementPairings.size() == 1 && roundtrip.advertisementPairings[0] == advertisement,
         "container_parameters_roundtrip_preserves_advertisement_pairings");
   }
 
@@ -19900,7 +19998,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack {};
     rack.uuid = 19'603'101;
@@ -19913,7 +20011,7 @@ int main(void)
     pinned.state = MachineState::neuronRebooting;
     pinned.lifetime = MachineLifetime::owned;
     pinned.hardware.inventoryComplete = true;
-    pinned.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    pinned.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     pinned.hardware.cpu.logicalCores = pinned.ownedLogicalCores = pinned.totalLogicalCores = pinned.nLogicalCores_available = 8;
     pinned.hardware.memory.totalMB = pinned.ownedMemoryMB = pinned.totalMemoryMB = pinned.memoryMB_available = 8192;
     pinned.ownedStorageMB = pinned.totalStorageMB = pinned.storageMB_available = 4096;
@@ -19933,7 +20031,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'631;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.stateless.nBase = 1;
 
@@ -19969,7 +20067,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack = {};
     rack.uuid = 0x19602041;
@@ -19984,7 +20082,7 @@ int main(void)
     machine.rack = &rack;
     machine.state = MachineState::healthy;
     machine.lifetime = MachineLifetime::owned;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     bool machineReady = socketReady && armNeuronControlStream(machine, socket);
     rack.machines.insert(&machine);
     brain.machines.insert(&machine);
@@ -19994,7 +20092,7 @@ int main(void)
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::stateless;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     deployment.state = DeploymentState::none;
     deployment.nTargetBase = 1;
@@ -20024,7 +20122,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack = {};
     rack.uuid = 0x19602031;
@@ -20039,7 +20137,7 @@ int main(void)
     machine.rack = &rack;
     machine.state = MachineState::healthy;
     machine.lifetime = MachineLifetime::owned;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
@@ -20053,7 +20151,7 @@ int main(void)
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::stateless;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     deployment.plan.canaryCount = 0;
     deployment.plan.canariesMustLiveForMinutes = 0;
@@ -20110,7 +20208,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     ApplicationDeployment deployment {};
     seedCommonPlan(deployment, true);
@@ -20344,7 +20442,7 @@ int main(void)
     Machine hosts[6] = {};
     ContainerView blues[3] = {};
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.state = DeploymentState::running;
     for (uint32_t i = 0; i < 6; ++i)
@@ -20358,7 +20456,7 @@ int main(void)
       host.nLogicalCores_available = 8;
       host.memoryMB_available = 8192;
       host.storageMB_available = 4096;
-      host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      host.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
       seedPlacementInventory(host, 2048, 2048);
       racks[i].machines.insert(&host);
       brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
@@ -20656,7 +20754,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::task;
     deployment.plan.config.taskExecutionPolicy = TaskExecutionPolicy::untilSucceeded;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
 
@@ -22082,7 +22180,7 @@ int main(void)
   {
     DeploymentPlan plan {};
     String json = {};
-    json.assign("{\"tls\":{\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"nametag.social\",\"dev.nametag.social\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
+    json.assign("{\"tls\":{\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"example.com\",\"dev.example.com\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
@@ -23664,7 +23762,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack hostRack {};
     hostRack.uuid = 19'603'001;
@@ -23702,7 +23800,7 @@ int main(void)
     seedCommonPlan(donor, false);
     donor.plan.config.applicationID = 19'604;
     donor.plan.config.versionID = 1;
-    donor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    donor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     donor.plan.config.nLogicalCores = 1;
     donor.plan.stateless.nBase = 1;
     donor.plan.stateless.moveableDuringCompaction = true;
@@ -23730,7 +23828,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'603;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.stateless.nBase = 1;
     deployment.plan.moveConstructively = true;
@@ -23882,7 +23980,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack hostRack {};
     hostRack.uuid = 19'603'051;
@@ -23933,7 +24031,7 @@ int main(void)
     seedCommonPlan(donor, false);
     donor.plan.config.applicationID = 19'654;
     donor.plan.config.versionID = 1;
-    donor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    donor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     donor.plan.config.nLogicalCores = 4;
     donor.plan.stateless.nBase = 2;
     donor.plan.stateless.maxPerRackRatio = 1.0f;
@@ -23967,7 +24065,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'653;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 8;
     deployment.plan.stateless.nBase = 1;
     deployment.plan.moveConstructively = true;
@@ -24060,7 +24158,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack {};
     rack.uuid = 19'603'061;
@@ -24079,7 +24177,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'661;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.stateless.nBase = 3;
     deployment.plan.stateless.maxPerRackRatio = 1.0f;
@@ -24151,7 +24249,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack {};
     rack.uuid = 19'603'021;
@@ -24168,7 +24266,7 @@ int main(void)
     seedCommonPlan(orchestrator, false);
     orchestrator.plan.config.applicationID = 19'621;
     orchestrator.plan.config.versionID = 1;
-    orchestrator.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    orchestrator.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     orchestrator.plan.config.nLogicalCores = 1;
     orchestrator.plan.stateless.nBase = 1;
     orchestrator.nTargetBase = 1;
@@ -24179,7 +24277,7 @@ int main(void)
     seedCommonPlan(donor, false);
     donor.plan.config.applicationID = 19'622;
     donor.plan.config.versionID = 1;
-    donor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    donor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
 
     CompactionTicket *ticket = new CompactionTicket();
     ticket->orchestrator = &orchestrator;
@@ -24239,7 +24337,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack hostRack {};
     hostRack.uuid = 19'603'011;
@@ -24274,7 +24372,7 @@ int main(void)
     seedCommonPlan(donor, false);
     donor.plan.config.applicationID = 19'614;
     donor.plan.config.versionID = 1;
-    donor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    donor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     donor.plan.config.nLogicalCores = 1;
     donor.plan.stateless.nBase = 1;
     donor.plan.stateless.moveableDuringCompaction = true;
@@ -24302,7 +24400,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'613;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.stateless.nBase = 1;
     deployment.plan.moveConstructively = true;
@@ -24350,7 +24448,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack hostRack {};
     hostRack.uuid = 19'603'041;
@@ -24385,7 +24483,7 @@ int main(void)
     seedCommonPlan(donor, false);
     donor.plan.config.applicationID = 19'634;
     donor.plan.config.versionID = 1;
-    donor.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    donor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     donor.plan.config.nLogicalCores = 1;
     donor.plan.stateless.nBase = 1;
     donor.plan.stateless.moveableDuringCompaction = true;
@@ -24413,7 +24511,7 @@ int main(void)
     seedCommonPlan(deployment, false);
     deployment.plan.config.applicationID = 19'633;
     deployment.plan.config.versionID = 1;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.config.nLogicalCores = 1;
     deployment.plan.config.minInternetDownloadMbps = 1;
     deployment.plan.stateless.nBase = 1;
@@ -25054,7 +25152,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack = {};
     rack.uuid = 0x19602020;
@@ -25067,7 +25165,7 @@ int main(void)
     staleMachine.rack = &rack;
     staleMachine.state = MachineState::healthy;
     staleMachine.lifetime = MachineLifetime::owned;
-    staleMachine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    staleMachine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     staleMachine.nLogicalCores_available = 8;
     staleMachine.memoryMB_available = 8192;
     staleMachine.storageMB_available = 4096;
@@ -25081,7 +25179,7 @@ int main(void)
     readyMachine.rack = &rack;
     readyMachine.state = MachineState::healthy;
     readyMachine.lifetime = MachineLifetime::owned;
-    readyMachine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    readyMachine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     readyMachine.nLogicalCores_available = 8;
     readyMachine.memoryMB_available = 8192;
     readyMachine.storageMB_available = 4096;
@@ -25100,7 +25198,7 @@ int main(void)
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::stateless;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     deployment.plan.canaryCount = 0;
     deployment.plan.canariesMustLiveForMinutes = 0;
@@ -25263,7 +25361,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack = {};
     rack.uuid = 0x19602001;
@@ -25279,7 +25377,7 @@ int main(void)
     machine.rack = &rack;
     machine.state = MachineState::healthy;
     machine.lifetime = MachineLifetime::owned;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
@@ -25293,7 +25391,7 @@ int main(void)
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::stateless;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     deployment.plan.canaryCount = 0;
     deployment.plan.canariesMustLiveForMinutes = 0;
@@ -26657,7 +26755,7 @@ int main(void)
     deployment.plan.config.applicationID = 19'209;
     deployment.plan.config.versionID = 1;
     deployment.plan.config.type = ApplicationType::stateful;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateful.allowUpdateInPlace = true;
     deployment.state = DeploymentState::deploying;
     deployment.nDeployedBase = 2;
@@ -26811,7 +26909,7 @@ int main(void)
       machine.lifetime = MachineLifetime::owned;
       machine.isBrain = true;
       machine.hardware.inventoryComplete = true;
-      machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
       machine.hardware.cpu.logicalCores = 8;
       machine.hardware.memory.totalMB = 8192;
       machine.ownedLogicalCores = 8;
@@ -26846,7 +26944,7 @@ int main(void)
     ApplicationDeployment deployment;
     seedCommonPlan(deployment, false);
     deployment.plan.config.type = ApplicationType::stateless;
-    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
     deployment.plan.stateless.nBase = 1;
     deployment.plan.stateless.maxPerRackRatio = 1.0f;
     deployment.plan.stateless.maxPerMachineRatio = 1.0f;
@@ -26921,7 +27019,7 @@ int main(void)
     machine.state = MachineState::healthy;
     machine.lifetime = MachineLifetime::owned;
     machine.hardware.inventoryComplete = true;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
@@ -27022,7 +27120,7 @@ int main(void)
     machine.state = MachineState::healthy;
     machine.lifetime = MachineLifetime::owned;
     machine.hardware.inventoryComplete = true;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.nLogicalCores_available = 8;
     machine.memoryMB_available = 8192;
     machine.storageMB_available = 4096;
@@ -27130,7 +27228,7 @@ int main(void)
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
     brain.brainConfig.runtimeEnvironment.test.enabled = true;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
 
     Rack rack {};
     rack.uuid = 19'610'161;
@@ -27151,7 +27249,7 @@ int main(void)
     {
       seedCommonPlan(*deployment, false);
       deployment->plan.config.applicationID = 19'662;
-      deployment->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+      deployment->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
       deployment->plan.config.nLogicalCores = 1;
       deployment->plan.stateless.nBase = 2;
       deployment->plan.stateless.maxPerRackRatio = 1.0f;
@@ -27285,7 +27383,7 @@ int main(void)
       machine.isBrain = isBrain;
       machine.isThisMachine = isBrain;
       machine.hardware.inventoryComplete = true;
-      machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
       machine.nLogicalCores_available = 16;
       machine.memoryMB_available = 16'384;
       machine.storageMB_available = 4'096;
@@ -27341,7 +27439,7 @@ int main(void)
       successor->plan.canaryCount = 2;
       successor->plan.canariesMustLiveForMinutes = 1;
       successor->plan.moveConstructively = true;
-      successor->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+      successor->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
       successor->previous = previous;
       previous->next = successor;
       brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);

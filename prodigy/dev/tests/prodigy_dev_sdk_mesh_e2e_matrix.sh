@@ -663,59 +663,6 @@ print(name)
 PY
 }
 
-extract_service_kind_for_plan_json()
-{
-   local plan_json="$1"
-   local stateful_line=""
-   local stateful_value=""
-   local config_type_line=""
-   local config_type_value=""
-
-   if [[ ! -f "${plan_json}" ]]
-   then
-      return 1
-   fi
-
-   stateful_line="$(rg -m 1 -o '"isStateful"[[:space:]]*:[[:space:]]*(true|false)' "${plan_json}" 2>/dev/null || true)"
-   if [[ -n "${stateful_line}" ]]
-   then
-      stateful_value="$(echo "${stateful_line}" | sed -E 's/.*:[[:space:]]*(true|false).*/\1/' || true)"
-      if [[ "${stateful_value}" == "true" ]]
-      then
-         echo "stateful"
-         return 0
-      fi
-   fi
-
-   config_type_line="$(rg -m 1 -o '"type"[[:space:]]*:[[:space:]]*"ApplicationType::[^"]+"' "${plan_json}" 2>/dev/null || true)"
-   if [[ -n "${config_type_line}" ]]
-   then
-      config_type_value="$(echo "${config_type_line}" | sed -E 's/.*"type"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
-      if [[ "${config_type_value}" == "ApplicationType::stateful" ]]
-      then
-         echo "stateful"
-         return 0
-      fi
-   fi
-
-   echo "stateless"
-   return 0
-}
-
-extract_symbolic_service_refs_from_plan_json()
-{
-   local plan_json="$1"
-
-   if [[ ! -f "${plan_json}" ]]
-   then
-      return 1
-   fi
-
-   rg -o '"service"[[:space:]]*:[[:space:]]*"\$\{(service|svc):[^"]+\}"' "${plan_json}" 2>/dev/null \
-      | sed -E 's/.*"\$\{(service|svc):([^}]+)\}".*/\2/' \
-      | sort -u
-}
-
 materialize_plan_for_target_arch()
 {
    local plan_json="$1"
@@ -767,42 +714,6 @@ reserve_application_id()
    fi
 }
 
-reserve_service_id()
-{
-   local cluster_name="$1"
-   local mothership_db_path="$2"
-   local application_name="$3"
-   local service_name="$4"
-   local service_kind="$5"
-   local reserve_log="$6"
-   local reserve_success=0
-   local reserve_json=""
-
-   reserve_json="$(printf '{"applicationName":"%s","serviceName":"%s","kind":"%s"}' "${application_name}" "${service_name}" "${service_kind}")"
-   for _ in $(seq 1 40)
-   do
-      if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-         timeout "${mothership_cli_timeout}" "${MOTHERSHIP_BIN}" reserveServiceID "${cluster_name}" "${reserve_json}" \
-         >"${reserve_log}" 2>&1
-      then
-         if grep -q "reserveServiceID success=1" "${reserve_log}"
-         then
-            reserve_success=1
-            break
-         fi
-      fi
-
-      sleep 0.25
-   done
-
-   if [[ "${reserve_success}" -ne 1 ]]
-   then
-      echo "FAIL: reserveServiceID failed for cluster=${cluster_name} service=${application_name}/${service_name}"
-      sed -n '1,200p' "${reserve_log}" || true
-      return 1
-   fi
-}
-
 reserve_plan_resources()
 {
    local cluster_name="$1"
@@ -812,14 +723,8 @@ reserve_plan_resources()
    local language="$5"
    local plan_json=""
    local app_name=""
-   local service_kind=""
-   local ref_body=""
-   local ref_application_name=""
-   local service_spec=""
-   local service_name=""
    local reserve_log=""
    declare -A reserved_apps=()
-   declare -A reserved_services=()
 
    for plan_json in "${advertiser_plan}" "${subscriber_plan}"
    do
@@ -832,40 +737,7 @@ reserve_plan_resources()
       fi
    done
 
-   for plan_json in "${advertiser_plan}" "${subscriber_plan}"
-   do
-      service_kind="$(extract_service_kind_for_plan_json "${plan_json}" || true)"
-      if [[ "${service_kind}" != "stateful" ]]
-      then
-         service_kind="stateless"
-      fi
-
-      while IFS= read -r ref_body
-      do
-         if [[ -z "${ref_body}" || -n "${reserved_services[${ref_body}]:-}" ]]
-         then
-            continue
-         fi
-
-         if [[ "${ref_body}" != */* ]]
-         then
-            echo "FAIL: invalid symbolic service reference in ${plan_json}: ${ref_body}"
-            return 1
-         fi
-
-         ref_application_name="${ref_body%%/*}"
-         service_spec="${ref_body#*/}"
-         service_name="${service_spec}"
-         if [[ "${service_spec}" =~ ^(.+)\.group[0-9]+$ ]]
-         then
-            service_name="${BASH_REMATCH[1]}"
-         fi
-
-         reserve_log="${tmpdir}/${language}.$(echo "${ref_application_name}.${service_name}" | tr -c 'A-Za-z0-9._-' '_').reserve_service.log"
-         reserve_service_id "${cluster_name}" "${mothership_db_path}" "${ref_application_name}" "${service_name}" "${service_kind}" "${reserve_log}"
-         reserved_services["${ref_body}"]=1
-      done < <(extract_symbolic_service_refs_from_plan_json "${plan_json}" || true)
-   done
+   # Mothership resolves each ${service:App/<role>} reference itself.
 }
 
 deploy_plan_to_cluster()

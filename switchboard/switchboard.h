@@ -53,8 +53,8 @@
 #include <switchboard/owned.routable.prefix.h>
 #include <switchboard/whitehole.route.h>
 
-#ifndef NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
-#define NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE 0
+#ifndef PRODIGY_DEV_FAKE_IPV4_ROUTE
+#define PRODIGY_DEV_FAKE_IPV4_ROUTE 0
 #endif
 
 struct quic_cid_aes_decrypt_state {

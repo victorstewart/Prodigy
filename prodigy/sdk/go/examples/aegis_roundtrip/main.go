@@ -12,6 +12,11 @@ import (
 
 func main() {
 	subscription := neuronhub.SubscriptionPairing{
+		Activate:          true,
+		Role:              neuronhub.ServiceRoleClients,
+		ServiceShardGroup: neuronhub.NoShardGroup,
+		PeerShardGroup:    neuronhub.NoShardGroup,
+		Port:              3210,
 		Secret: neuronhub.U128{
 			0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
 			0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
@@ -20,18 +25,13 @@ func main() {
 			0xfd, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 		},
-		Service:       0x2233000000001001,
-		Port:          3210,
-		ApplicationID: 0x2233,
-		Activate:      true,
+		PairingToken:        0x2233000000001001,
+		PeerApplicationName: "Inventory",
 	}
-	advertisement := neuronhub.AdvertisementPairing{
-		Secret:        subscription.Secret,
-		Address:       subscription.Address,
-		Service:       subscription.Service,
-		ApplicationID: subscription.ApplicationID,
-		Activate:      true,
-	}
+	// The advertiser's half of the same pairing names the subscriber's
+	// application as its peer.
+	advertisement := subscription
+	advertisement.PeerApplicationName = "Gateway"
 
 	parameters := neuronhub.ContainerParameters{
 		SubscriptionPairings:  []neuronhub.SubscriptionPairing{subscription},

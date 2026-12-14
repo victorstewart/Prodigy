@@ -1048,7 +1048,7 @@ int main(void)
   testNewCloudBrainSchema(suite);
 
   testDeployableMachineSchema(suite);
-  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-cluster-create-XXXXXX"); char *scratch = scratchPath.data();
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-cluster-create-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)

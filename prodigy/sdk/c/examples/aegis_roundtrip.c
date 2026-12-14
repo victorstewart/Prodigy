@@ -80,10 +80,16 @@ int main(void)
 
   memcpy(pairing.secret.bytes, secret, sizeof(secret));
   memcpy(pairing.address.bytes, address, sizeof(address));
-  pairing.service = 0x2233000000001001ULL;
-  pairing.port = 3210u;
-  pairing.application_id = 0x2233u;
   pairing.activate = 1u;
+  pairing.role = PRODIGY_SERVICE_ROLE_CLIENTS;
+  pairing.service_shard_group = PRODIGY_NO_SHARD_GROUP;
+  pairing.peer_shard_group = PRODIGY_NO_SHARD_GROUP;
+  pairing.port = 3210u;
+  /* Transitional and opaque: Prodigy supplies it and the Aegis hash reads it.
+   * This value reproduces the published AEGIS.md vectors. */
+  pairing.pairing_token = 0x2233000000001001ULL;
+  memcpy(pairing.peer_application_name, "Inventory", sizeof("Inventory"));
+  pairing.peer_application_name_length = (uint8_t)(sizeof("Inventory") - 1u);
 
   session = prodigy_aegis_session_from_subscription(&pairing);
   if (prodigy_aegis_build_tfo_data(&session, aux, sizeof(aux), &tfo_data) != PRODIGY_RESULT_OK)

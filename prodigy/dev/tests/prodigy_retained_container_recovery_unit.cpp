@@ -97,15 +97,42 @@ static DeploymentPlan deployment(bool stateful)
   plan.isStateful = stateful;
   if (stateful)
   {
-    plan.stateful.clientPrefix = 0x1100000000000000ULL;
-    plan.stateful.siblingPrefix = 0x1200000000000000ULL;
-    plan.stateful.cousinPrefix = 0x1300000000000000ULL;
-    plan.stateful.seedingPrefix = 0x1400000000000000ULL;
-    plan.stateful.shardingPrefix = 0x1500000000000000ULL;
+    // Role prefixes on their real slots: a container is told each own
+    // service by role, which a slot outside 1-5 does not have.
+    prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
     plan.stateful.neverShard = true;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
   }
   return plan;
+}
+
+// What the container was told about one of its own services.
+static void addOwnService(ContainerParameters& parameters, uint64_t service, uint16_t port)
+{
+  if (prodigyPairingServiceRole(service) == 0) return;
+  ContainerOwnService own = {};
+  own.role = prodigyPairingServiceRole(service);
+  own.shardGroup = prodigyPairingServiceShardGroup(service);
+  own.port = port;
+  parameters.ownServices.push_back(own);
+}
+
+static void removeOwnService(ContainerParameters& parameters, uint64_t service)
+{
+  for (uint32_t index = 0; index < parameters.ownServices.size(); index += 1)
+  {
+    if (parameters.ownServices[index].role == prodigyPairingServiceRole(service) &&
+        parameters.ownServices[index].shardGroup == prodigyPairingServiceShardGroup(service))
+    {
+      parameters.ownServices.erase(parameters.ownServices.begin() + index);
+      return;
+    }
+  }
+}
+
+static uint8_t roleBit(ProdigySDK::ServiceRole role)
+{
+  return prodigyOwnRoleBit(uint8_t(role));
 }
 
 static ContainerParameters parametersFor(const DeploymentPlan& deployment)
@@ -126,21 +153,24 @@ static ContainerParameters parametersFor(const DeploymentPlan& deployment)
   parameters.private6.network.v6[13] = 0x02;
   parameters.private6.network.v6[14] = 0x03;
   parameters.private6.network.v6[15] = 4;
+  parameters.applicationName.assign("Inventory"_ctv);
   if (deployment.isStateful)
   {
-    parameters.statefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.stateful, deployment.config.applicationID, 0);
-    parameters.statefulMeshRoles.cousin = 0;
-    parameters.statefulMeshRoles.sharding = 0;
-    parameters.statefulMeshRoles.topologyBridge = 0;
+    const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.stateful, deployment.config.applicationID, 0);
+    if (roles.client) parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::clients);
+    if (roles.sibling) parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::siblings);
+    if (roles.seeding) parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::seeding);
+    parameters.shardGroup = 0;
+    parameters.shardGroups = 1;
     parameters.statefulTopology.shardGroup = 0;
     parameters.statefulTopology.workerCount = prodigyStatefulWorkerCountForLogicalCores(deployment.config.nLogicalCores);
     parameters.statefulTopology.topologyEpoch = parameters.statefulTopology.workerCount;
     parameters.statefulTopology.sourceEpoch = parameters.statefulTopology.workerCount;
     parameters.statefulTopology.targetEpoch = parameters.statefulTopology.workerCount;
     parameters.statefulTopology.servingMode = StatefulTopologyServingMode::serve;
-    parameters.advertisesOnPorts[parameters.statefulMeshRoles.sibling] = 12001;
-    parameters.advertisesOnPorts[parameters.statefulMeshRoles.seeding] = 12002;
-    parameters.advertisesOnPorts[parameters.statefulMeshRoles.client] = 12003;
+    addOwnService(parameters, roles.sibling, 12001);
+    addOwnService(parameters, roles.seeding, 12002);
+    addOwnService(parameters, roles.client, 12003);
   }
   return parameters;
 }
@@ -183,13 +213,14 @@ static void expectValidStateful(void)
   assert(prodigyStatefulInitialStoreDispositionFromStartupFlags(flags) == StatefulInitialStoreDisposition::mustRecover);
 }
 
+// topologyBridge is never told to a container: recovery takes the generated
+// roles, and a told pairing whose role differs from its token is refused.
 static void expectDormantBridgeRecovery()
 {
   const DeploymentPlan plan = deployment(true);
   auto parameters = parametersFor(plan);
   const auto bridge = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).topologyBridge;
   assert(bridge);
-  parameters.statefulMeshRoles.topologyBridge = bridge;
   NeuronContainerBootstrap bootstrap;
   String failure;
   const auto recover = [&] {
@@ -197,15 +228,24 @@ static void expectDormantBridgeRecovery()
         observedCreatedAtMs, bootstrap, &failure);
   };
   assert(recover());
-  assert(parameters.statefulMeshRoles.topologyBridge == bridge);
-  assert(bootstrap.plan.statefulMeshRoles.topologyBridge == bridge);
+  assert(bootstrap.plan.statefulMeshRoles.topologyBridge == 0);
+  assert(bootstrap.plan.applicationName.equals("Inventory"_ctv));
 
-  parameters.advertisementPairings.emplace(bridge, uint128_t(1), uint128_t(2), bridge);
+  ProdigyPairingFrame disguised = {};
+  disguised.role = uint8_t(ProdigySDK::ServiceRole::clients);
+  disguised.serviceShardGroup = 0;
+  disguised.peerShardGroup = ProdigySDK::NoShardGroup;
+  disguised.secret = 1;
+  disguised.address = 2;
+  disguised.pairingToken = bridge;
+  (void)disguised.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Gateway"), 7);
+  parameters.advertisementPairings.push_back(disguised);
   assert(!recover());
-  parameters.advertisementPairings.map.clear();
-  parameters.subscriptionPairings.emplace(bridge, uint128_t(1), uint128_t(2), bridge, uint16_t(1234));
+  parameters.advertisementPairings.clear();
+  disguised.port = 1234;
+  parameters.subscriptionPairings.push_back(disguised);
   assert(!recover());
-  parameters.subscriptionPairings.map.clear();
+  parameters.subscriptionPairings.clear();
   parameters.statefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
   assert(!recover());
 }
@@ -244,8 +284,8 @@ static void expectReplicaAndShardableRecovery()
   DeploymentPlan plan=deployment(true);plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;plan.stateful.neverShard=false;
   auto parameters=parametersFor(plan);
   const auto roles=StatefulMeshRoles::forShardGroup(plan.stateful,plan.config.applicationID,0);
-  parameters.statefulMeshRoles=roles;parameters.statefulMeshRoles.topologyBridge=0;
-  parameters.advertisesOnPorts[roles.cousin]=12004;parameters.advertisesOnPorts[roles.sharding]=12005;
+  parameters.ownRoles|=roleBit(ProdigySDK::ServiceRole::cousins)|roleBit(ProdigySDK::ServiceRole::sharding);
+  addOwnService(parameters,roles.cousin,12004);addOwnService(parameters,roles.sharding,12005);
   NeuronContainerBootstrap bootstrap;String failure;
   // Under a single holder every member still declares the clients service.
   const bool okay=prodigyBuildRetainedContainerBootstrap(plan,parameters,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure);
@@ -253,7 +293,7 @@ static void expectReplicaAndShardableRecovery()
   assert(okay);
   assert(bootstrap.plan.statefulMeshRoles.client==roles.client && bootstrap.plan.advertisements.contains(roles.client) &&
       bootstrap.plan.advertisements.size()==5);
-  auto clientless=parameters;clientless.statefulMeshRoles.client=0;clientless.advertisesOnPorts.erase(roles.client);
+  auto clientless=parameters;clientless.ownRoles&=uint8_t(~roleBit(ProdigySDK::ServiceRole::clients));removeOwnService(clientless,roles.client);
   assert(!prodigyBuildRetainedContainerBootstrap(plan,clientless,machineFragment,datacenterFragment,observedCreatedAtMs,bootstrap,&failure));
   assert(failure=="retained stateful member is missing its client service"_ctv);
   parameters.statefulTopology.operationID=99;
@@ -280,7 +320,6 @@ static void expectGraphReplicaRecovery()
     plan.whiteholes.emplace_back();
     assert(prodigyGraphDeploymentPlanCanonical(plan, true));
     auto parameters = parametersFor(plan);
-    parameters.advertisesOnPorts.erase(0);
     parameters.statefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
     Whitehole egress = plan.whiteholes[0]; egress.hasAddress = true;
     egress.address = IPAddress("2001:db8::7", true); egress.sourcePort = 12009; egress.bindingNonce = 91;
@@ -300,8 +339,8 @@ static void expectGraphReplicaRecovery()
     auto bad = parameters; bad.statefulTopology.shardGroup = 1; assert(!recover(bad));
     bad = parameters; bad.statefulTopology.servingMode = StatefulTopologyServingMode::serve; assert(!recover(bad));
     bad = parameters; ++bad.statefulTopology.topologyEpoch; assert(!recover(bad));
-    bad = parameters; bad.statefulMeshRoles.client = prodigyRuntimeStatefulServicePrefix(app, 1); assert(!recover(bad));
-    bad = parameters; bad.advertisesOnPorts[prodigyRuntimeStatefulServicePrefix(app, 1)] = 12003; assert(!recover(bad));
+    bad = parameters; bad.ownRoles |= roleBit(ProdigySDK::ServiceRole::clients); assert(!recover(bad));
+    bad = parameters; addOwnService(bad, prodigyRuntimeStatefulServicePrefix(app, 1), 12003); assert(!recover(bad));
     bad = parameters; bad.whiteholes[0].bindingNonce = 0; assert(!recover(bad));
     assert(!prodigyGraphTopologyCanonical(plan, parameters.statefulTopology, 2));
     plan.config.applicationID = 10;
@@ -411,8 +450,8 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     replica.whiteholes.emplace_back();
     assert(prodigyDeploymentStoreKind(replica) == DeploymentIdentityStoreKind::graph);
     assert(prodigyGraphDeploymentPlanCanonical(replica, true) && prodigyGraphDeploymentPlan(replica));
+    // Without a client prefix the replica was told no clients service.
     auto parameters = parametersFor(replica);
-    parameters.advertisesOnPorts.erase(0);
     parameters.statefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
     Whitehole egress = replica.whiteholes[0]; egress.hasAddress = true;
     egress.address = IPAddress("2001:db8::9", true); egress.sourcePort = 12011; egress.bindingNonce = 93;
@@ -446,8 +485,8 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     assert(prodigyDeploymentStoreKind(plan) == DeploymentIdentityStoreKind::kv && !prodigyGraphDeploymentPlan(plan));
     auto parameters = parametersFor(plan);
     const auto roles = StatefulMeshRoles::forShardGroup(plan.stateful, app, 0);
-    parameters.statefulMeshRoles = roles; parameters.statefulMeshRoles.topologyBridge = 0;
-    parameters.advertisesOnPorts[roles.cousin] = 12004; parameters.advertisesOnPorts[roles.sharding] = 12005;
+    parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::cousins) | roleBit(ProdigySDK::ServiceRole::sharding);
+    addOwnService(parameters, roles.cousin, 12004); addOwnService(parameters, roles.sharding, 12005);
     NeuronContainerBootstrap bootstrap; String failure;
     const bool recovered = prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
         observedCreatedAtMs, bootstrap, &failure);
@@ -455,7 +494,7 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     assert(recovered);
   }
 
-  // The declared shapes of the five Nametag database plans.
+  // The declared shapes of five representative database plans.
   DeploymentPlan store = deployment(true);
   store.stateful.neverShard = false; store.stateful.writerMode = StatefulWriterMode::allMasters;
   assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::kv);
@@ -570,9 +609,9 @@ int main()
 
   DeploymentPlan stateful = deployment(true);
   parameters = parametersFor(stateful);
-  parameters.statefulMeshRoles.cousin = StatefulMeshRoles::forShardGroup(stateful.stateful, stateful.config.applicationID, 0).cousin;
+  parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::cousins);
   assert(prodigyBuildRetainedContainerBootstrap(stateful, parameters, machineFragment, datacenterFragment, observedCreatedAtMs, bootstrap, &failure) == false);
   parameters = parametersFor(stateful);
-  parameters.advertisesOnPorts[0xbeef] = 12345;
+  addOwnService(parameters, (uint64_t(stateful.config.applicationID) << 48) | (uint64_t(4) << 40) | 9, 12345);
   assert(prodigyBuildRetainedContainerBootstrap(stateful, parameters, machineFragment, datacenterFragment, observedCreatedAtMs, bootstrap, &failure) == false);
 }

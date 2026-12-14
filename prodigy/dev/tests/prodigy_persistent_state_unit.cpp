@@ -2627,7 +2627,7 @@ static void testPersistentStateCrashDurability(TestSuite& suite,
                                                const ProdigyPersistentBrainSnapshot& snapshot)
 {
   std::filesystem::create_directories(".run");
-  char scratch[] = ".run/nametag-prodigy-persistent-state-durability-XXXXXX";
+  char scratch[] = ".run/prodigy-persistent-state-durability-XXXXXX";
   char *created = ::mkdtemp(scratch);
   suite.expect(created != nullptr, "persistent_state_durability_mkdtemp_created");
   if (created == nullptr)
@@ -2808,7 +2808,7 @@ static void testWorkerBundleTransitionPersistentBinding(TestSuite& suite)
                    decoded.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty(),
                "worker_transition_older_codec_has_no_checkpoint_or_retirement_authority");
 
-  char scratch[] = "/tmp/nametag-worker-bundle-transition-XXXXXX";
+  char scratch[] = "/tmp/prodigy-worker-bundle-transition-XXXXXX";
   char *temp = mkdtemp(scratch);
   suite.expect(temp != nullptr, "worker_transition_persistent_binding_private_store");
   if (temp != nullptr)
@@ -3497,7 +3497,7 @@ int main(void)
   testPersistentStateKeepsValuesInline(suite);
   testPersistentStateConvertsSeparatingStore(suite);
 
-  char scratch[] = "/tmp/nametag-prodigy-persistent-state-XXXXXX";
+  char scratch[] = "/tmp/prodigy-prodigy-persistent-state-XXXXXX";
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)
@@ -3681,47 +3681,6 @@ int main(void)
   suite.expect(backfilledBrainConfig.bootstrapSshKeyPackage == parsedBootState.bootstrapSshKeyPackage, "boot_state_backfills_brain_config_ssh_key_package");
   suite.expect(backfilledBrainConfig.bootstrapSshHostKeyPackage == parsedBootState.bootstrapSshHostKeyPackage, "boot_state_backfills_brain_config_ssh_host_key_package");
   suite.expect(backfilledBrainConfig.bootstrapSshPrivateKeyPath.equals(parsedBootState.bootstrapSshPrivateKeyPath), "boot_state_backfills_brain_config_ssh_private_key_path");
-
-  {
-    PersistentStateTestBrain masterBrain = {};
-    masterBrain.weAreMaster = true;
-
-    String reserveFailure = {};
-    suite.expect(masterBrain.reserveApplicationIDMapping("TopicServiceApp"_ctv, 52'000, &reserveFailure), "persistent_master_service_topic_seed_application");
-
-    Mothership mothership = {};
-    mothership.isFixedFile = true;
-    mothership.fslot = 1;
-    suite.expect(masterBrain.activateMothershipConnection(&mothership),
-                 "persistent_master_service_topic_activates_mothership");
-    String requestBuffer = {};
-    ApplicationServiceReserveRequest request = {};
-    request.applicationID = 52'000;
-    request.applicationName.assign("TopicServiceApp"_ctv);
-    request.serviceName.assign("clients"_ctv);
-    request.kind = ApplicationServiceIdentity::Kind::stateless;
-
-    String serializedRequest = {};
-    BitseryEngine::serialize(serializedRequest, request);
-    Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::reserveServiceID, serializedRequest);
-    masterBrain.mothershipHandler(&mothership, message);
-
-    ApplicationServiceReserveResponse response = {};
-    response.success = false;
-    suite.expect(mothership.wBuffer.size() >= sizeof(Message), "persistent_master_service_topic_emits_response");
-    if (mothership.wBuffer.size() >= sizeof(Message))
-    {
-      Message *responseMessage = reinterpret_cast<Message *>(mothership.wBuffer.data());
-      String serializedResponse = {};
-      uint8_t *args = responseMessage->args;
-      Message::extractToStringView(args, serializedResponse);
-      suite.expect(BitseryEngine::deserializeSafe(serializedResponse, response), "persistent_master_service_topic_deserializes_response");
-    }
-
-    suite.expect(response.success, "persistent_master_service_topic_creates_service");
-    suite.expect(masterBrain.persistCalls == 1, "persistent_master_service_topic_persists_created_service");
-    masterBrain.activeMotherships.erase(&mothership);
-  }
 
   {
     PersistentStateTestBrain followerBrain = {};
@@ -3911,7 +3870,7 @@ int main(void)
   storedPlan.tlsIssuancePolicy.applicationID = applicationID;
   storedPlan.tlsIssuancePolicy.enablePerContainerLeafs = true;
   storedPlan.tlsIssuancePolicy.identityNames.push_back("ingress"_ctv);
-  storedPlan.tlsIssuancePolicy.dnsSans.push_back("nametag.social"_ctv);
+  storedPlan.tlsIssuancePolicy.dnsSans.push_back("example.com"_ctv);
   storedPlan.tlsIssuancePolicy.ipSans.push_back(IPAddress("10.0.0.18", false));
   storedPlan.hasApiCredentialPolicy = true;
   storedPlan.apiCredentialPolicy.applicationID = applicationID;
@@ -5280,7 +5239,7 @@ int main(void)
                      legacyAuthorityV3.sourceAuthorityRecordsSHA256,
                  "legacy_bootstrap_authority_digest_selects_snapshot_for_v1_v2_and_raw_records_for_v3");
 
-    char authorityScratch[] = "/tmp/nametag-prodigy-persistent-authority-records-XXXXXX";
+    char authorityScratch[] = "/tmp/prodigy-prodigy-persistent-authority-records-XXXXXX";
     char *authorityDirectory = mkdtemp(authorityScratch);
     suite.expect(authorityDirectory != nullptr, "create_authority_records_digest_fixture");
     if (authorityDirectory != nullptr)
@@ -5727,7 +5686,7 @@ int main(void)
             bool expectedLoad,
             const String& expectedFailure,
             const char *name) {
-          char scratch[] = "/tmp/nametag-prodigy-persistent-retirement-zero-sidecar-XXXXXX";
+          char scratch[] = "/tmp/prodigy-prodigy-persistent-retirement-zero-sidecar-XXXXXX";
           char *created = mkdtemp(scratch);
           suite.expect(created != nullptr, name);
           if (created == nullptr)
@@ -5925,7 +5884,7 @@ int main(void)
   }
 
   {
-    char freshScratch[] = "/tmp/nametag-prodigy-persistent-state-fresh-XXXXXX";
+    char freshScratch[] = "/tmp/prodigy-prodigy-persistent-state-fresh-XXXXXX";
     char *freshCreated = mkdtemp(freshScratch);
     suite.expect(freshCreated != nullptr, "fresh_mkdtemp_created");
     if (freshCreated != nullptr)
@@ -7062,7 +7021,7 @@ int main(void)
             !prodigyApplyPersistentLocalBrainStateSecrets(publicBrainState, swappedRootSecrets),
         "local_transport_credentials_reject_identity_cluster_and_root_sidecar_mismatch");
 
-    char credentialScratch[] = "/tmp/nametag-prodigy-persistent-transport-credentials-XXXXXX";
+    char credentialScratch[] = "/tmp/prodigy-prodigy-persistent-transport-credentials-XXXXXX";
     char *credentialCreated = mkdtemp(credentialScratch);
     suite.expect(credentialCreated != nullptr, "local_transport_credentials_mkdtemp_created");
     if (credentialCreated != nullptr)
@@ -7153,7 +7112,7 @@ int main(void)
       suite.expect(cleanupPersistentStateRoots(credentialPath), "local_transport_credentials_cleanup_state_directory");
     }
 
-    char missingScratch[] = "/tmp/nametag-prodigy-persistent-transport-missing-sidecar-XXXXXX";
+    char missingScratch[] = "/tmp/prodigy-prodigy-persistent-transport-missing-sidecar-XXXXXX";
     char *missingCreated = mkdtemp(missingScratch);
     suite.expect(missingCreated != nullptr, "local_transport_credentials_missing_sidecar_mkdtemp_created");
     if (missingCreated != nullptr)

@@ -105,7 +105,7 @@ static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
     command.assign("tar --zstd -cf "_ctv);
     prodigyAppendShellSingleQuoted(command, path);
     command.append(" -C "_ctv);
-    command.append(directory); // mkdtemp generated this path from the fixed template above.
+    prodigyAppendShellSingleQuoted(command, String(directory)); // TMPDIR may hold any byte.
     command.append(' ');
     command.append(members);
     bundle.retainedSnapshotPath.assign(path);

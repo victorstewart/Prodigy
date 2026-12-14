@@ -89,7 +89,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
             pinned = ["--qemu", "qemu-system-x86_64", "--qemu-img", "qemu-img", "--ssh", "ssh"]
             operation, _, _, remainder = boundary.lifecycle_arguments([
                 "launch", "--state", str(Path(temporary) / "boundary.json"),
-                "--task-id", "nametag-unit", "--", *caller, *pinned])
+                "--task-id", "prodigy-unit", "--", *caller, *pinned])
             self.assertEqual(operation, "launch")
             self.assertEqual(remainder[0], "--")
             parsed = boundary.parse_args(remainder[1:] + ["--", "true"])
@@ -119,8 +119,8 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             operation, _, task_id, remainder = boundary.lifecycle_arguments([
                 "remove", "--state", str(Path(temporary) / "boundary.json"),
-                "--task-id", "nametag-unit"])
-        self.assertEqual((operation, task_id, remainder), ("remove", "nametag-unit", []))
+                "--task-id", "prodigy-unit"])
+        self.assertEqual((operation, task_id, remainder), ("remove", "prodigy-unit", []))
 
     def test_hash_and_execution_share_one_opened_remote_descriptor(self):
         begin = MOTHERSHIP.index("bool runCurrentLocalVMBoundarySealedLauncher")

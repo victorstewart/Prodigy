@@ -18761,6 +18761,7 @@ public:
     DeploymentStatusReport report {};
 
     report.versionID = plan.config.versionID;
+    report.deploymentID = plan.config.deploymentID();
 
     report.state = state;
     report.stateSinceMs = stateChangedAtMs;
@@ -18998,10 +18999,8 @@ inline void BrainBase::rebindMissingScheduledContainerMeshIdentitiesForReplay(
           {
             continue;
           }
-          advertiser->advertisementPairing(secret, previousPairingAddress, service,
-                                           container->applicationID, false);
-          advertiser->advertisementPairing(secret, container->pairingAddress(), service,
-                                           container->applicationID, true);
+          advertiser->advertisementPairingFor(container, secret, previousPairingAddress, service, false);
+          advertiser->advertisementPairingFor(container, secret, container->pairingAddress(), service, true);
         }
       }
 

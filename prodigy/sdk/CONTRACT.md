@@ -24,8 +24,8 @@ Bootstrap loading precedence:
 
 Startup payload type:
 
-- packed `PRDPAR01` `ContainerParameters`
-- current runtimes should reject older bootstrap encodings instead of silently falling back
+- packed `PRDPAR02` `ContainerParameters`, which names the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`
+- current runtimes should reject older bootstrap encodings, including `PRDPAR01`, instead of silently falling back
 
 Before processing live control frames, runtimes should seed local state from startup pairings and initial parameters.
 
@@ -43,6 +43,7 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
   - callback: `advertisementPairing`
 - `subscriptionPairing`
   - callback: `subscriptionPairing`
+  - note: both callbacks carry one pairing record: `activate`, `role`, `serviceShardGroup`, `peerShardGroup`, `port`, `secret`, `address`, `pairingToken` (transitional and opaque; applications must not read it) and `peerApplicationName`; a malformed body is rejected with no callback
 - `resourceDelta`
   - callback: `resourceDelta`
   - note: only for a request with a new `delta_id`; a repeated request re-sends the latest answer instead, and an answer-phase frame is ignored
@@ -54,8 +55,8 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
   - callback: `messageFromProdigy`
   - note: payload stays opaque bytes
 - `singleHolder` (topic 38, Neuron -> container only)
-  - callback: `singleHolder(service, generation, isHolder)`, no-op by default
-  - note: store the latest state per service before the callback and expose it through a `singleHolderState(service)` getter; reject a malformed 18-byte body with no callback and no state change
+  - callback: `singleHolder(role, shardGroup, generation, isHolder)`, no-op by default
+  - note: store the latest state per `(role, shardGroup)` before the callback and expose it through a `singleHolderState(role, shardGroup)` getter; reject a malformed 16-byte body with no callback and no state change
 
 No callback is required for:
 
@@ -88,7 +89,7 @@ The shared frame handler should behave like this:
 - `datacenterUniqueTag`
   - update cached `parameters.datacenter_unique_tag`
 - `singleHolder`
-  - decode strictly, record `{ known: true, generation, isHolder }` for the service (latest wins), then notify the callback
+  - decode strictly, record `{ known: true, generation, isHolder }` for the `(role, shardGroup)` (latest wins), then notify the callback
 - empty inbound `credentialsRefresh`
   - treat as ack or no-op, not as a callback
 - typed inbound `credentialsRefresh`

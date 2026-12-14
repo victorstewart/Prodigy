@@ -34,12 +34,14 @@ var (
 	gxhashRoundKey2           = gxhashKeyBlock(8)
 )
 
-type ServiceRole uint8
+// AegisRole is which side of a pairing a session is. Distinct from
+// ServiceRole (clients, siblings, ...), which names the paired service.
+type AegisRole uint8
 
 const (
-	ServiceRoleNone ServiceRole = iota
-	ServiceRoleAdvertiser
-	ServiceRoleSubscriber
+	AegisRoleNone AegisRole = iota
+	AegisRoleAdvertiser
+	AegisRoleSubscriber
 )
 
 type AegisFrameHeader struct {
@@ -49,29 +51,32 @@ type AegisFrameHeader struct {
 }
 
 type AegisSession struct {
-	Secret  U128
-	Service uint64
-	Role    ServiceRole
+	Secret U128
+	// PairingToken is the pairing's transitional opaque token, hashed with
+	// the secret.
+	PairingToken uint64
+	Role         AegisRole
 }
 
 func AegisSessionFromAdvertisement(pairing AdvertisementPairing) AegisSession {
 	return AegisSession{
-		Secret:  pairing.Secret,
-		Service: pairing.Service,
-		Role:    ServiceRoleAdvertiser,
+		Secret:       pairing.Secret,
+		PairingToken: pairing.PairingToken,
+		Role:         AegisRoleAdvertiser,
 	}
 }
 
 func AegisSessionFromSubscription(pairing SubscriptionPairing) AegisSession {
 	return AegisSession{
-		Secret:  pairing.Secret,
-		Service: pairing.Service,
-		Role:    ServiceRoleSubscriber,
+		Secret:       pairing.Secret,
+		PairingToken: pairing.PairingToken,
+		Role:         AegisRoleSubscriber,
 	}
 }
 
+// PairingHash is gxhash64(secret[16] || pairing_token[8], AegisPairingHashSeed).
 func (session AegisSession) PairingHash() uint64 {
-	return pairingHash24(session.Secret, session.Service)
+	return pairingHash24(session.Secret, session.PairingToken)
 }
 
 func (session AegisSession) BuildTFOData(aux []byte) []byte {
@@ -197,10 +202,10 @@ func validateAegisFrameBytes(frameBytes int) error {
 	return nil
 }
 
-func pairingHash24(secret U128, service uint64) uint64 {
+func pairingHash24(secret U128, pairingToken uint64) uint64 {
 	var input [24]byte
 	copy(input[:16], secret[:])
-	binary.LittleEndian.PutUint64(input[16:], service)
+	binary.LittleEndian.PutUint64(input[16:], pairingToken)
 
 	hashVector := gxhashPartialVector(input[:8], 8)
 	var block [16]byte

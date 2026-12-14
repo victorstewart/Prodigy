@@ -34,6 +34,8 @@ using ProdigySDK::IOUring::ReactorEvent;
 
 constexpr unsigned requiredRounds = 3;
 constexpr std::uint64_t statPairingActivity = 1;
+// The subscriber dials the advertiser application's `clients` service.
+constexpr char meshAdvertiserName[] = "CppMeshPingPongAdvertiser";
 constexpr std::uint64_t statResourceActivity = 2;
 constexpr std::uint64_t statCredentialActivity = 3;
 
@@ -164,7 +166,7 @@ struct State {
   std::uint64_t credentialRefreshEvents = 0;
 
   explicit State(const ContainerParameters& parameters)
-      : advertiser(parameters.advertises.empty() == false),
+      : advertiser(parameters.ownServices.empty() == false),
         credentials(parameters.credentialBundle.value_or(CredentialBundle {}))
   {
   }
@@ -187,8 +189,15 @@ struct State {
     queueStats(hub, {activityMetric(slot, hub.parameters, counter)});
   }
 
-  void apply(const SubscriptionPairing& pairing)
+  // Advertisement and subscription pairings share one record type, so each
+  // direction has its own name.
+  void applySubscription(const SubscriptionPairing& pairing)
   {
+    if (pairing.peerIs(meshAdvertiserName, ProdigySDK::ServiceRole::clients) == false)
+    {
+      return;
+    }
+
     if (pairing.activate)
     {
       subscription = pairing;
@@ -199,7 +208,7 @@ struct State {
     }
   }
 
-  void apply(const AdvertisementPairing& pairing)
+  void applyAdvertisement(const AdvertisementPairing& pairing)
   {
     if (pairing.activate)
     {
@@ -226,15 +235,15 @@ struct State {
     }
   }
 
-  void apply(NeuronHub& hub, const SubscriptionPairing& pairing)
+  void applySubscription(NeuronHub& hub, const SubscriptionPairing& pairing)
   {
-    apply(pairing);
+    applySubscription(pairing);
     note(hub, pairingEvents, statPairingActivity);
   }
 
-  void apply(NeuronHub& hub, const AdvertisementPairing& pairing)
+  void applyAdvertisement(NeuronHub& hub, const AdvertisementPairing& pairing)
   {
-    apply(pairing);
+    applyAdvertisement(pairing);
     note(hub, pairingEvents, statPairingActivity);
   }
 
@@ -254,12 +263,12 @@ struct State {
   {
     for (const SubscriptionPairing& pairing : parameters.subscriptionPairings)
     {
-      apply(hub, pairing);
+      applySubscription(hub, pairing);
     }
 
     for (const AdvertisementPairing& pairing : parameters.advertisementPairings)
     {
-      apply(hub, pairing);
+      applyAdvertisement(hub, pairing);
     }
   }
 
@@ -296,12 +305,12 @@ public:
 
   void subscriptionPairing(NeuronHub& hub, const SubscriptionPairing& pairing) override
   {
-    state.apply(hub, pairing);
+    state.applySubscription(hub, pairing);
   }
 
   void advertisementPairing(NeuronHub& hub, const AdvertisementPairing& pairing) override
   {
-    state.apply(hub, pairing);
+    state.applyAdvertisement(hub, pairing);
   }
 
   void resourceDelta(NeuronHub& hub, const ResourceDelta& delta) override
@@ -319,7 +328,7 @@ public:
 Result openAdvertiserListener(const ContainerParameters& parameters, int& fd)
 {
   fd = -1;
-  if (parameters.advertises.empty())
+  if (parameters.ownServices.empty())
   {
     return Result::argument;
   }
@@ -332,7 +341,7 @@ Result openAdvertiserListener(const ContainerParameters& parameters, int& fd)
   }
 
   sockaddr_in6 local {};
-  result = makeIPv6Address(address.address, parameters.advertises.front().port, local);
+  result = makeIPv6Address(address.address, parameters.ownServices.front().port, local);
   if (result != Result::ok)
   {
     return result;

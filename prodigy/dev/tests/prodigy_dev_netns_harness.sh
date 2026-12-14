@@ -1041,7 +1041,6 @@ application_name_for_plan()
    echo "${value}"
 }
 
-declare -A prepared_application_kinds=()
 resolved_plan=
 resolved_application=
 resolved_application_id=
@@ -1088,58 +1087,8 @@ prepare_plan()
    resolved_plan="${tmpdir}/plan-${label}.json"
    cp "${plan}" "${resolved_plan}"
 
-   local kind=stateless
-   if [[ "$(jq -r '.isStateful // false' "${plan}")" == true || "$(jq -r '.config.type // ""' "${plan}")" == ApplicationType::stateful ]]
-   then
-      kind=stateful
-   fi
-   prepared_application_kinds["${resolved_application}"]="${kind}"
-   local ref
-   while IFS= read -r ref
-   do
-      [[ -n "${ref}" ]] || continue
-      local body="${ref#*:}"
-      body="${body%\}}"
-      [[ "${body}" == */* ]] || fail "invalid symbolic service reference: ${ref}"
-      local app="${body%%/*}"
-      local service="${body#*/}"
-      service="${service%.group[0-9]*}"
-      local service_request
-      # A reference to another application's service takes that
-      # application's kind; a stateful role name takes its canonical slot
-      # (MeshStatefulRole), the prefix Prodigy derives for that role.
-      local service_kind="${prepared_application_kinds[${app}]:-${kind}}"
-      local role_slot=0
-      if [[ "${service_kind}" == stateful ]]
-      then
-         case "${service}" in
-            clients) role_slot=1 ;;
-            siblings) role_slot=2 ;;
-            cousins) role_slot=3 ;;
-            seeding) role_slot=4 ;;
-            sharding) role_slot=5 ;;
-         esac
-      fi
-      if [[ "${app}" == "${resolved_application}" ]]
-      then
-         service_request="$(jq -nc --arg app "${app}" --arg service "${service}" --arg kind "${service_kind}" --argjson appID "${reserved}" \
-            '{applicationName:$app,applicationID:$appID,serviceName:$service,kind:$kind}')"
-      else
-         service_request="$(jq -nc --arg app "${app}" --arg service "${service}" --arg kind "${service_kind}" \
-            '{applicationName:$app,serviceName:$service,kind:$kind}')"
-      fi
-      if [[ "${role_slot}" != 0 ]]
-      then
-         service_request="$(jq -c --argjson slot "${role_slot}" '. + {requestedServiceSlot:$slot}' <<< "${service_request}")"
-      fi
-      local service_log="${tmpdir}/reserve-service-${label}-$(tr '/ ' '__' <<< "${body}").log"
-      if ! "${mothership_bin}" reserveServiceID "${cluster_name}" "${service_request}" >"${service_log}" 2>&1 ||
-         ! rg -q 'reserveServiceID success=1' "${service_log}"
-      then
-         sed -n '1,180p' "${service_log}" >&2
-         fail "service ID reservation failed for ${body}"
-      fi
-   done < <(jq -r '.. | objects | .service? // empty | select(type == "string") | select(test("^\\$\\{(service|svc):[^}]+\\}$"))' "${plan}")
+   # ${service:App/<role>[.groupN]} references are resolved by Mothership,
+   # which reserves a referenced application that is not reserved yet.
 }
 
 deploy_one()

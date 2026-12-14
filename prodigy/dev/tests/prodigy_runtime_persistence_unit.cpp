@@ -20,7 +20,7 @@ struct RuntimePersistenceUnitGlobalStateRoot {
   {
     std::error_code error;
     std::filesystem::create_directories(".run", error);
-    char pattern[] = ".run/nametag-prodigy-global-state-XXXXXX";
+    char pattern[] = ".run/prodigy-global-state-XXXXXX";
     if (::mkdtemp(pattern) == nullptr)
     {
       std::perror("runtime persistence unit global state root");
@@ -2955,7 +2955,9 @@ static void testSnapshotReservationProfileNormalizesTopologyCapacity(TestSuite& 
     if (candidate.topology.machines.size() == 1)
     {
       const ClusterMachine& normalized = candidate.topology.machines[0];
-      suite.expect(normalized.ownedLogicalCores == 4,
+      // The smoke profile still leaves the Neuron its reserved cores
+      // (prodigyNeuronReservedLogicalCoreCount: 2 of 4).
+      suite.expect(normalized.ownedLogicalCores == 4 - prodigyNeuronReservedLogicalCoreCount(4),
                    "reservation_profile_snapshot_normalizes_owned_cores");
       suite.expect(normalized.ownedMemoryMB == 8192,
                    "reservation_profile_snapshot_normalizes_owned_memory");

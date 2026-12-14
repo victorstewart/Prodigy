@@ -2,7 +2,7 @@ Logging conventions for containers
 
 Directory layout
 
-- Base: `/var/log/nametag/containers/<app-id>/<container-uuid>/`
+- Base: `/var/log/prodigy/containers/<app-id>/<container-uuid>/`
 - Files:
   - `stdout.log`: redirected stdout of the container
   - `stderr.log`: redirected stderr of the container
@@ -35,7 +35,7 @@ Crash handling
 
 - When the container exits abnormally (non‑zero or signal), the neuron must:
   - Stop scheduling new work for it immediately.
-  - Create a crash bundle directory: `/var/log/nametag/containers/<app-id>/<uuid>/crashes/<timestamp>/`.
+  - Create a crash bundle directory: `/var/log/prodigy/containers/<app-id>/<uuid>/crashes/<timestamp>/`.
   - Compress `stdout.log` and `stderr.log` to `stdout.log.gz`, `stderr.log.gz` under the crash dir.
   - Optionally include recent perf traces from `perf/`.
   - Upload the bundle to the master (HTTP/2 PUT or mesh message) and include a reference on the ApplicationDeployment object.

@@ -50,7 +50,7 @@ cluster_name="placement-runtime-${$}-${RANDOM}"
 workspace=
 provider_manifest=
 application_name="PlacementRuntime.${$}.${RANDOM}"
-service_name="server"
+service_name="clients"
 application_id=
 cluster_attempted=0
 mkdir -p "${receipts_dir}"
@@ -173,11 +173,6 @@ mship reserve-application 20 "${run_root}/reserve-application.log" reserveApplic
 require_success "${run_root}/reserve-application.log" reserveApplicationID || { echo "FAIL: application reservation failed" >&2; exit 1; }
 application_id="$(rg -m1 -o 'appID=[0-9]+' "${run_root}/reserve-application.log" | sed 's/appID=//')"
 [[ "${application_id}" =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: reservation omitted application ID" >&2; exit 1; }
-service_request="$(jq -nc --arg app "${application_name}" --arg service "${service_name}" --argjson appID "${application_id}" \
-   '{applicationName:$app,applicationID:$appID,serviceName:$service,kind:"stateless",createIfMissing:true}')"
-mship reserve-service 20 "${run_root}/reserve-service.log" reserveServiceID "${cluster_name}" "${service_request}" || exit 1
-require_success "${run_root}/reserve-service.log" reserveServiceID || { echo "FAIL: service reservation failed" >&2; exit 1; }
-
 service_reference="\${service:${application_name}/${service_name}}"
 base_plan="${run_root}/version-1.plan.json"
 successor_plan="${run_root}/version-2.plan.json"
