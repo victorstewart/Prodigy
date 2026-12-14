@@ -5930,6 +5930,169 @@ static bool statefulGrowthInvariantHolds(const TestBrain& brain, const Applicati
 // one that is still above grows exactly one group. nTargetBase follows
 // nShardGroups on every path: repeated held fires, a stateful surge scaler, a
 // direction flip while held, the last member turning healthy and the handoff.
+// Victor's rule (14 Dec): a stateful store's cores may go down, only in place
+// and never below the plan's submitted request; its memory and storage never
+// go down. The floor is durable on the plan, so a promoted master, which
+// first sees the store already grown, scales down to the same place. The
+// stateless path uses the same floor.
+static void testCPUDecreaseStopsAtTheDurableFloor(TestSuite& suite)
+{
+  {
+    DeploymentPlan plan = {};
+    plan.config.nLogicalCores = 4;
+    plan.config.memoryMB = 512;
+    plan.config.storageMB = 256;
+    plan.verticalFloor.record(plan.config);
+    plan.config.nLogicalCores = 6;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, plan);
+    DeploymentPlan replicated = {};
+    const bool decoded = BitseryEngine::deserializeSafe(serialized, replicated);
+    suite.expect(decoded && replicated.verticalFloor.nLogicalCores == 4 && replicated.verticalFloor.memoryMB == 512 &&
+                     replicated.verticalFloor.storageMB == 256 && replicated.config.nLogicalCores == 6,
+                 "deployment_plan_carries_its_vertical_floor_through_replication");
+  }
+
+  enum class Kind : uint32_t { statefulInPlace, statefulConstructiveOnly, stateless };
+  for (const Kind kind : {Kind::statefulInPlace, Kind::statefulConstructiveOnly, Kind::stateless})
+  {
+    const bool stateful = kind != Kind::stateless;
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack rack;
+    rack.uuid = 0x19740000 + uint32_t(kind) * 0x1000;
+    Machine machine;
+    ScopedSocketPair sockets;
+    const bool ready = sockets.create(suite, "cpu_decrease_floor_socket") &&
+        seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000b01, "cpu-decrease-floor"_ctv, sockets);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+
+    // Submitted at four shared cores; an earlier master grew it to six.
+    // This master is promoted and starts from the replicated plan.
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, stateful);
+    deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
+    deployment.plan.config.sharedCPUMillis = 1'500;
+    applicationApplyCPUCoreTarget(deployment.plan.config, 4);
+    deployment.plan.verticalFloor.record(deployment.plan.config);
+    applicationApplyCPUCoreTarget(deployment.plan.config, 6);
+    deployment.plan.moveConstructively = kind == Kind::statefulConstructiveOnly;
+    deployment.plan.stateful.allowUpdateInPlace = kind == Kind::statefulInPlace;
+    deployment.state = DeploymentState::running;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    const uint32_t memoryBefore = deployment.plan.config.memoryMB;
+    const uint32_t storageBefore = deployment.plan.config.storageMB;
+
+    ContainerView *members[2] = {};
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *member = new ContainerView();
+      member->uuid = rack.uuid + 0x200 + index;
+      member->isStateful = stateful;
+      member->deploymentID = deployment.plan.config.deploymentID();
+      member->applicationID = deployment.plan.config.applicationID;
+      member->machine = &machine;
+      member->lifetime = ApplicationLifetime::base;
+      member->state = ContainerState::healthy;
+      member->runtime_nLogicalCores = 6;
+      member->runtime_memoryMB = deployment.plan.config.totalMemoryMB();
+      member->runtime_storageMB = deployment.plan.config.totalStorageMB();
+      deployment.containers.insert(member);
+      brain.containers.insert_or_assign(member->uuid, member);
+      machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
+      members[index] = member;
+    }
+    machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
+    machine.isolatedLogicalCoresCommitted = 0;
+    machine.sharedCPUMillisCommitted = 0;
+    prodigyAdjustMachineCPUCommitment(&machine, deployment.plan.config, 2);
+
+    const VerticalScaler cpuDown = sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1);
+    deployment.plan.verticalScalers.push_back(cpuDown);
+    if (stateful)
+    {
+      // Admission refuses this rule; one carried by an older plan never acts.
+      VerticalScaler memoryDown = sharedCPUScaler(Scaler::Direction::downscale, 1.0, 64);
+      memoryDown.resource = ScalingDimension::memory;
+      deployment.plan.verticalScalers.push_back(memoryDown);
+    }
+    const int64_t intervalMs = int64_t(cpuDown.minEvaluationIntervalSeconds) * 1000;
+    int64_t at = Time::now<TimeResolution::ms>() + intervalMs + 1;
+    Vector<uint32_t> cores = {};
+    bool everyStepInPlaceDown = true;
+    uint32_t commandsSent = 0;
+    for (uint32_t round = 0; round < 4; ++round)
+    {
+      brain.metrics.record(deployment.plan.config.deploymentID(), members[0]->uuid,
+                           ProdigyMetrics::runtimeContainerCpuUtilPctKey(), at - 1, .25);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, at);
+      for (const SharedCPUResourceCommand& command : sharedCPUResourceCommands(machine))
+      {
+        ++commandsSent;
+        everyStepInPlaceDown &= command.isDownscale && command.cores == deployment.plan.config.nLogicalCores;
+      }
+      machine.neuron.wBuffer.clear();
+      cores.push_back(deployment.plan.config.nLogicalCores);
+      for (ContainerView *member : members)
+        deployment.observeVerticalResize(member, applicationSharedCPUCoreHint(deployment.plan.config),
+                                         deployment.plan.config.totalMemoryMB(), deployment.plan.config.totalStorageMB(), at);
+      at += intervalMs + 1;
+    }
+    const bool reachedFloor = cores.size() == 4 && cores[0] == 5 && cores[1] == 4 && cores[2] == 4 && cores[3] == 4;
+    if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+      dprintf(STDERR_FILENO, "cpu_decrease_floor kind=%u cores=%u,%u,%u,%u commands=%u\n", uint32_t(kind),
+              cores.size() > 0 ? cores[0] : 0, cores.size() > 1 ? cores[1] : 0, cores.size() > 2 ? cores[2] : 0,
+              cores.size() > 3 ? cores[3] : 0, commandsSent);
+    bool reported = false;
+    for (const ScalerState& state : ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment))
+      reported = reported || stringContains(state.name, "stateful.cpuDecreaseRefused");
+
+    switch (kind)
+    {
+      case Kind::statefulInPlace:
+        {
+          suite.expect(ready && reachedFloor && commandsSent == 4 && everyStepInPlaceDown &&
+                           deployment.plan.config.memoryMB == memoryBefore && deployment.plan.config.storageMB == storageBefore,
+                       "stateful_cpu_goes_down_in_place_to_the_durable_floor_and_not_below_after_a_takeover");
+          suite.expect(!deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending() &&
+                           deployment.containers.size() == 2,
+                       "stateful_cpu_decrease_in_place_builds_no_cohort");
+          break;
+        }
+      case Kind::statefulConstructiveOnly:
+        {
+          suite.expect(ready && cores.size() == 4 && cores[3] == 6 && commandsSent == 0 && reported &&
+                           !deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending() &&
+                           brain.memberRelocation(deployment.plan.config.deploymentID()) == nullptr &&
+                           deployment.toSchedule.empty() && deployment.containers.size() == 2 &&
+                           deployment.plan.config.memoryMB == memoryBefore,
+                       "stateful_cpu_decrease_never_schedules_a_constructive_move");
+          break;
+        }
+      case Kind::stateless:
+        {
+          suite.expect(ready && reachedFloor && commandsSent == 4 && everyStepInPlaceDown,
+                       "stateless_cpu_goes_down_to_the_durable_floor_after_a_takeover");
+          break;
+        }
+    }
+
+    for (ContainerView *member : members)
+    {
+      deployment.containers.erase(member);
+      machine.removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.machines.erase(&machine);
+    brain.racks.erase(rack.uuid);
+    thisBrain = savedBrain;
+  }
+}
+
 static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
 {
     ScopedFreshRing ring;
@@ -14173,6 +14336,7 @@ int main(void)
     testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
     testMixedCPUModesStepOnOneMachine(suite);
     testDedicatedPlacementNeverOvercommitsSharedPool(suite);
+    testCPUDecreaseStopsAtTheDurableFloor(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
@@ -19496,6 +19660,7 @@ int main(void)
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
   testDedicatedPlacementNeverOvercommitsSharedPool(suite);
   testMixedCPUModesStepOnOneMachine(suite);
+  testCPUDecreaseStopsAtTheDurableFloor(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {
     ScopedFreshRing ring;

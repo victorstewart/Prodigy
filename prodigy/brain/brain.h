@@ -53810,6 +53810,9 @@ public:
             rejectInvalidPlan(planFailure);
             return;
           }
+          // The submitted request is the floor vertical scaling never goes
+          // below. It is replicated with the plan, so every master uses it.
+          deployment->plan.verticalFloor.record(deployment->plan.config);
 
           // A deployment ID is the durable identity of its plan, container
           // image, storage ownership, and replication state.  Tasks retain

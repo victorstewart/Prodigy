@@ -13494,6 +13494,39 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
 }
 
+// The resources a plan was submitted with: the floor vertical scaling never
+// goes below, on any master. The Brain records it when it admits the plan;
+// an in-place resize changes plan.config, never this. Zero means not
+// recorded (a plan built in process, never admitted), and the live config
+// serves as the floor.
+class VerticalScalingFloor {
+public:
+
+  uint32_t nLogicalCores = 0;
+  uint32_t memoryMB = 0;
+  uint32_t storageMB = 0;
+
+  bool recorded(void) const
+  {
+    return nLogicalCores != 0 || memoryMB != 0 || storageMB != 0;
+  }
+
+  void record(const ApplicationConfig& config)
+  {
+    nLogicalCores = config.nLogicalCores;
+    memoryMB = config.memoryMB;
+    storageMB = config.storageMB;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, VerticalScalingFloor& floor)
+{
+  serializer.value4b(floor.nLogicalCores);
+  serializer.value4b(floor.memoryMB);
+  serializer.value4b(floor.storageMB);
+}
+
 class DeploymentPlan {
 public:
 
@@ -13559,6 +13592,8 @@ public:
   DeploymentTlsIssuancePolicy tlsIssuancePolicy;
   bool hasApiCredentialPolicy = false;
   DeploymentApiCredentialPolicy apiCredentialPolicy;
+
+  VerticalScalingFloor verticalFloor;
 };
 
 // The store protocol a stateful deployment speaks follows from what its plan
@@ -13611,6 +13646,7 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.tlsIssuancePolicy);
   serializer.value1b(plan.hasApiCredentialPolicy);
   serializer.object(plan.apiCredentialPolicy);
+  serializer.object(plan.verticalFloor);
 }
 
 // stateful.writerMode is the single-holder signal.  Under allMasters every

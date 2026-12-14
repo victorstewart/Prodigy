@@ -6643,9 +6643,35 @@ public:
     }
   }
 
-  uint32_t statefulVerticalTarget(ScalingDimension resource, uint32_t current,
-                                  uint32_t growth, uint32_t deferred) const
+  // The base is the plan's recorded floor, never the config a master first
+  // happened to see: after a takeover the store may have grown, and the
+  // adjustment then starts from what it holds.
+  void initializeVerticalResourceBase(void)
   {
+    if (verticalResourceBaseInitialized) return;
+    const VerticalScalingFloor& floor = plan.verticalFloor;
+    const bool recorded = floor.recorded();
+    verticalResourceBase_nLogicalCores = recorded ? std::min(floor.nLogicalCores, plan.config.nLogicalCores) : plan.config.nLogicalCores;
+    verticalResourceBase_memoryMB = recorded ? std::min(floor.memoryMB, plan.config.memoryMB) : plan.config.memoryMB;
+    verticalResourceBase_storageMB = recorded ? std::min(floor.storageMB, plan.config.storageMB) : plan.config.storageMB;
+    verticalAdjustment_nLogicalCores = int32_t(int64_t(plan.config.nLogicalCores) - verticalResourceBase_nLogicalCores);
+    verticalAdjustment_memoryMB = int32_t(int64_t(plan.config.memoryMB) - verticalResourceBase_memoryMB);
+    verticalAdjustment_storageMB = int32_t(int64_t(plan.config.storageMB) - verticalResourceBase_storageMB);
+    verticalResourceBaseInitialized = true;
+  }
+
+  // A stateful store never gives back memory or storage (Victor, 14 Dec);
+  // its cores may go down, to the plan's floor and never below it.
+  uint32_t statefulVerticalTarget(ScalingDimension resource, uint32_t current,
+                                  int64_t delta, uint32_t deferred) const
+  {
+    if (delta < 0)
+    {
+      if (resource != ScalingDimension::cpu) return current;
+      const uint32_t floor = std::min(current, std::max<uint32_t>(1, verticalResourceBase_nLogicalCores));
+      return uint32_t(std::max<int64_t>(int64_t(current) + delta, floor));
+    }
+    const uint64_t growth = uint64_t(delta);
     if (!growth && deferred <= current) return current;
     const uint32_t maximum = statefulVerticalCeiling(resource);
     const uint32_t ceiling = maximum ? maximum : UINT32_MAX;
@@ -8252,12 +8278,7 @@ private:
         }
         else if (scaler.direction == Scaler::Direction::downscale && value <= scaler.threshold)
         {
-          // Safety invariant: stateful deployments are never allowed to autoscale down.
-          if (plan.isStateful)
-          {
-            continue;
-          }
-
+          // scalerActs admits a stateful downscale rule only for CPU.
           consumer(scaler, false);
         }
       }
@@ -8333,20 +8354,23 @@ private:
         case ScalingDimension::runtimeIngressQueueWaitComposite:
         case ScalingDimension::runtimeIngressHandlerComposite: return;
       }
-      fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
-      // Stateful rules only grow. Keep a full unsigned request until the
-      // ceiling is applied, even if several metrics fire together.
-      if (plan.isStateful) *delta = std::min<int64_t>(UINT32_MAX, *delta + scaler.increment);
-      else *delta = int32_t(scaleUp ? *delta + scaler.increment : *delta - scaler.increment);
+      // A stateful upscale keeps a full unsigned request until the ceiling
+      // is applied, even if several metrics fire together. Only an upscale
+      // presses on the ceiling.
+      if (plan.isStateful)
+      {
+        if (scaleUp) fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
+        *delta = std::clamp<int64_t>(*delta + (scaleUp ? int64_t(scaler.increment) : -int64_t(scaler.increment)),
+                                     -int64_t(UINT32_MAX), UINT32_MAX);
+      }
+      else
+      {
+        fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
+        *delta = int32_t(scaleUp ? *delta + scaler.increment : *delta - scaler.increment);
+      }
     });
 
-    if (verticalResourceBaseInitialized == false)
-    {
-      verticalResourceBase_nLogicalCores = plan.config.nLogicalCores;
-      verticalResourceBase_memoryMB = plan.config.memoryMB;
-      verticalResourceBase_storageMB = plan.config.storageMB;
-      verticalResourceBaseInitialized = true;
-    }
+    initializeVerticalResourceBase();
 
     if (plan.isStateful)
     {
@@ -8355,7 +8379,7 @@ private:
         statefulShardGrowthHeldSinceMs = 0;
         withdrawLowDemand(MachineCapacityDemand::Purpose::resize);
         withdrawLowDemand(MachineCapacityDemand::Purpose::shard);
-        co_return;
+        if (cpuDiff >= 0) co_return;
       }
       growStatefulStore(fired, cpuDiff, memoryDiff, storageDiff, queryTimeMs);
       co_return;
@@ -8405,7 +8429,14 @@ private:
   {
     if (scaler.minEvaluationIntervalSeconds == 0) return false;
     if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
-    else return true;
+    else return !statefulRuleWouldLowerMemoryOrStorage(scaler);
+  }
+
+  // Plan admission refuses such a rule; one carried by an older replicated
+  // plan never acts.
+  bool statefulRuleWouldLowerMemoryOrStorage(const VerticalScaler& scaler) const
+  {
+    return plan.isStateful && scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu;
   }
 
   bool inertScalersReported = false;
@@ -8418,7 +8449,9 @@ private:
     auto report = [&](const auto& scaler, const char *kind) {
       if (scalerActs(scaler)) return;
       const char *reason = scaler.minEvaluationIntervalSeconds == 0 ? "it has no minEvaluationIntervalSeconds"
-          : "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape";
+          : !plan.isStateful || std::is_same_v<std::decay_t<decltype(scaler)>, HorizontalScaler>
+          ? "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape"
+          : "a stateful deployment never lowers memory or storage";
       basics_log("autoscale rule disabled deploymentID=%llu %sScalers name=%.*s: %s\n",
                  (unsigned long long)plan.config.deploymentID(), kind, int(scaler.name.size()),
                  reinterpret_cast<const char *>(scaler.name.data()), reason);
@@ -8444,12 +8477,12 @@ private:
 
     const auto& live = plan.config;
     const bool retry = cpuDiff > 0 && statefulDeferredScaleIntentPending();
-    const uint32_t nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, uint32_t(cpuDiff),
+    const uint32_t nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, cpuDiff,
                                                       retry ? deferredStatefulTargetLogicalCores : 0);
     const bool retain = retry && nextCores > live.nLogicalCores;
-    const uint32_t nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, uint32_t(memoryDiff),
+    const uint32_t nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, memoryDiff,
                                                          retain ? deferredStatefulTargetMemoryMB : 0);
-    const uint32_t nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, uint32_t(storageDiff),
+    const uint32_t nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, storageDiff,
                                                           retain ? deferredStatefulTargetStorageMB : 0);
     if (nextCores == live.nLogicalCores && nextMemoryMB == live.memoryMB && nextStorageMB == live.storageMB) return;
     if (!statefulVerticalTargetFitsCounters(nextCores, nextMemoryMB, nextStorageMB)) return;
@@ -8459,7 +8492,15 @@ private:
     nextConfig.memoryMB = nextMemoryMB;
     nextConfig.storageMB = nextStorageMB;
 
-    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores, plan.stateful.allowUpdateInPlace))
+    if (nextCores < live.nLogicalCores && !plan.stateful.allowUpdateInPlace)
+    {
+      // Cores go down only in place. No cohort is built and no member is
+      // relaunched merely to give cores back; memory and storage still step.
+      reportStatefulCPUDecreaseRefused(nowMs);
+      applicationApplyCPUCoreTarget(nextConfig, live.nLogicalCores);
+      if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
+    }
+    else if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores, plan.stateful.allowUpdateInPlace))
     {
       if (plan.moveConstructively)
       {
@@ -8523,6 +8564,18 @@ private:
   }
 
   bool statefulCPUStepRefusalReported = false;
+  bool statefulCPUDecreaseRefusalReported = false;
+
+  void reportStatefulCPUDecreaseRefused(int64_t nowMs)
+  {
+    String name;
+    name.assign("stateful.cpuDecreaseRefused"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (statefulCPUDecreaseRefusalReported) return;
+    statefulCPUDecreaseRefusalReported = true;
+    thisBrain->pushSpinApplicationProgressToMothership(this,
+        "a CPU rule asked for fewer cores, but the plan does not allow in-place updates; a stateful store gives cores back only in place, so cores stay as they are"_ctv);
+  }
 
   void reportStatefulCPUStepRefused(int64_t nowMs)
   {
@@ -11449,7 +11502,8 @@ public:
   DeploymentPlan plan;
 
   // Vertical autoscale is an in-place resource modifier over a stable deployment identity.
-  // Keep signed deltas relative to the initial requested floor so we can scale back down safely.
+  // Keep signed deltas relative to the plan's durable floor (its submitted
+  // request) so every master scales back down to the same place.
   bool verticalResourceBaseInitialized = false;
   uint32_t verticalResourceBase_nLogicalCores = 0;
   uint32_t verticalResourceBase_memoryMB = 0;
