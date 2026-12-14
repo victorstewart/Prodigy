@@ -1686,6 +1686,119 @@ static void seedImageContainer(Container& container, uint128_t uuid, const char 
   container.userID = 4242;
 }
 
+// Measures how long each Ring-side storage step blocks its calling thread on
+// a real loop-mounted grant while a member writes continuously into it. Opt-in
+// (PRODIGY_TEST_STORAGE_STALL_MB=1024,8192 and PRODIGY_TEST_STORAGE_STALL_MOUNT,
+// a non-CoW directory off /containers): it allocates whole grants.
+static void measureStorageRingStalls(TestSuite& suite)
+{
+  const char *sizes = std::getenv("PRODIGY_TEST_STORAGE_STALL_MB");
+  const char *mount = std::getenv("PRODIGY_TEST_STORAGE_STALL_MOUNT");
+  if (!sizes || !mount || !sizes[0] || !mount[0]) return;
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mount, 1);
+  auto elapsedMs = [](auto started) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  };
+  uint128_t uuid = 0x5d5701;
+  for (const char *cursor = sizes; *cursor;)
+  {
+    const uint32_t sizeMB = uint32_t(std::strtoul(cursor, const_cast<char **>(&cursor), 10));
+    if (*cursor == ',') ++cursor;
+    if (!sizeMB) break;
+    Container live = {};
+    live.plan.uuid = uuid++;
+    live.plan.config.applicationID = 62'991;
+    live.plan.config.versionID = 1;
+    live.plan.config.storageMB = sizeMB;
+    live.name.assignItoa(live.plan.uuid);
+    String failure;
+    auto started = std::chrono::steady_clock::now();
+    const bool prepared = ContainerManager::prepareGrantedContainerStorage(&live, &failure);
+    std::fprintf(stderr, "STORAGE_STALL sizeMB=%u step=launch-prepare ms=%.1f ok=%d failure=%s\n", sizeMB, elapsedMs(started), prepared,
+                 failure.c_str());
+    suite.expect(prepared, "storage_stall_grant_prepared");
+    if (!prepared) continue;
+
+    // A member writing as fast as it can, without fsync: one stream rewrites
+    // a large file, one scatters small writes over another.
+    std::atomic<bool> stop = false;
+    std::atomic<uint64_t> written = 0;
+    const uint64_t streamBytes = std::min<uint64_t>(uint64_t(sizeMB) << 18, 2ull << 30);
+    const uint64_t scatterBytes = uint64_t(sizeMB) << 17;
+    auto writer = [&](const char *leaf, uint64_t bytes, size_t chunk, bool scatter) {
+      String path;
+      path.snprintf<"{}/{}"_ctv>(live.storagePayloadPath, String(leaf));
+      const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      std::vector<char> block(chunk, 'w');
+      uint64_t state = 0x9e3779b97f4a7c15ull, offset = 0;
+      while (fd >= 0 && !stop.load(std::memory_order_relaxed))
+      {
+        if (scatter)
+        {
+          state ^= state << 13;
+          state ^= state >> 7;
+          state ^= state << 17;
+          offset = (state % (bytes / chunk)) * chunk;
+        }
+        if (::pwrite(fd, block.data(), chunk, off_t(offset)) != ssize_t(chunk)) break;
+        written.fetch_add(chunk, std::memory_order_relaxed);
+        if (!scatter) offset = (offset + chunk) % bytes;
+      }
+      if (fd >= 0) ::close(fd);
+    };
+    std::thread stream(writer, "stream", streamBytes, size_t(1) << 20, false);
+    std::thread scatter(writer, "scatter", scatterBytes, size_t(4096), true);
+    struct timespec warm = {3, 0};
+    (void)::nanosleep(&warm, nullptr);
+
+    auto step = [&](const char *name, int repeats, const std::function<bool(String&)>& run) {
+      double worst = 0;
+      bool allOK = true;
+      String lastFailure;
+      for (int repeat = 0; repeat < repeats; ++repeat)
+      {
+        String stepFailure;
+        const auto began = std::chrono::steady_clock::now();
+        const bool ok = run(stepFailure);
+        worst = std::max(worst, elapsedMs(began));
+        allOK &= ok;
+        if (!ok) lastFailure = stepFailure;
+        struct timespec gap = {0, 500'000'000};
+        (void)::nanosleep(&gap, nullptr);
+      }
+      std::fprintf(stderr, "STORAGE_STALL sizeMB=%u step=%s repeats=%d worstMs=%.1f ok=%d writtenMB=%llu failure=%s\n", sizeMB, name,
+                   repeats, worst, allOK, (unsigned long long)(written.load() >> 20), lastFailure.c_str());
+      // A healthy grant under a busy member is accepted by every step.
+      suite.expect(allOK, "storage_stall_busy_grant_accepted_by_every_step");
+    };
+    step("adoption-hydrate", 5, [&](String& stepFailure) {
+      Container observed = {};
+      observed.plan = live.plan;
+      observed.name = live.name;
+      return ContainerManager::hydrateObservedContainerStorageBackend(&observed, &stepFailure);
+    });
+    step("warm-restart-verify", 5, [&](String& stepFailure) { return ContainerManager::verifyWarmRestartStorage(&live, &stepFailure); });
+    // spinContainer's replacement reserve blocks in this verification, and
+    // in a resize when the successor grows.
+    step("spin-replacement-verify", 5, [&](String& stepFailure) {
+      return ContainerManager::verifyMountedStorage(live.storageRootPath, live.storageLoopDevices, &stepFailure);
+    });
+    step("resize-grow", 2, [&](String& stepFailure) {
+      const uint32_t target = live.plan.config.storageMB + 1024;
+      const bool grown = ContainerManager::resizeContainerStorage(&live, target, &stepFailure);
+      if (grown) live.plan.config.storageMB = target;
+      return grown;
+    });
+    stop = true;
+    stream.join();
+    scatter.join();
+    ContainerManager::teardownContainerStorage(&live);
+  }
+  ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+  ::unsetenv("PRODIGY_DEV_MODE");
+}
+
 static void testBtrfsImageInstall(TestSuite& suite)
 {
   struct statfs fs = {};
@@ -2057,6 +2170,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
     suite.expect(prepared && accepted == busyRounds, "btrfs_storage_fiemap_accepts_a_busy_backing");
     suite.expect(prepared && worstMs < boundMs, "btrfs_storage_fiemap_measures_a_busy_backing_in_bounded_time");
   }
+
+  measureStorageRingStalls(suite);
 
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });

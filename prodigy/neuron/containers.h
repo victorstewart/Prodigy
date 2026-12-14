@@ -7163,6 +7163,8 @@ public:
       if (ioctl(fd, FS_IOC_FIEMAP, map) != 0 || map->fm_mapped_extents > batch)
         return fail("storage backing has an unavailable extent map");
       if (!map->fm_mapped_extents) break;
+      const uint64_t mappedFrom = covered;
+      bool remap = false;
       for (uint32_t index = 0; index < map->fm_mapped_extents && covered < targetBytes; ++index)
       {
         const auto& extent = map->fm_extents[index];
@@ -7171,11 +7173,13 @@ public:
         const uint32_t flags = extent.fe_flags & ~reserved;
         // FIEMAP returns the extent overlapping fm_start, so a map read from
         // inside the file can begin earlier: Btrfs merges a written-back range
-        // into the extent before it. Only that first extent may start before
-        // covered, and only its part from covered counts.
+        // into the extent before it, or reports the extent ending exactly at
+        // fm_start. Only that first extent may start before covered; only its
+        // part from covered counts, and one ending by covered counts nothing.
         if (!extent.fe_length || extent.fe_length > UINT64_MAX - extent.fe_logical ||
-            (extent.fe_logical < covered && (index || extent.fe_logical + extent.fe_length <= covered)))
+            (extent.fe_logical < covered && index))
           return refuse("range", "storage backing has ambiguous or non-exclusive physical extents");
+        if (extent.fe_logical + extent.fe_length <= covered) continue;
         const uint64_t from = std::max(covered, uint64_t(extent.fe_logical));
         if (from >= targetBytes) return true;
         const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
@@ -7202,6 +7206,7 @@ public:
                               SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER))
             return fail("storage backing could not write back a delayed range");
           covered = from;
+          remap = true;
           break;
         }
         if ((flags && flags != pending) || !extent.fe_physical)
@@ -7210,6 +7215,8 @@ public:
         covered = end;
         backed += covered - from;
       }
+      // Nothing past covered was mapped: the rest of the prefix is a hole.
+      if (!remap && covered == mappedFrom) break;
     }
     return true;
   }
