@@ -1582,20 +1582,20 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
                "serving_resource_reports_each_refused_grant_once");
 
   // The container hub installs the delivered core count on an accepted
-  // delta. An isolated grant extends its range contiguously from the
-  // unchanged low CPU, as the Neuron extended the cpuset; a shared grant has
-  // no range. No worker count crosses the frame.
+  // delta. It does not compute a CPU range from the count: the cpuset can be
+  // compacted later without telling the container, so the range is read
+  // from the kernel. No worker count crosses the frame.
   bool isolatedAck = false, sharedAck = false;
   uint32_t ignoredMemoryMB = 0;
   int isolatedHighCPU = 0, sharedHighCPU = 0;
   uint16_t isolatedCores = 0, sharedCores = 0;
   suite.expect(deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, isolatedAck, ignoredMemoryMB, 8,
                                                   &isolatedHighCPU, &isolatedCores) &&
-                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 12 &&
+                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 8 &&
                    deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, sharedAck, ignoredMemoryMB, -1,
                                                       &sharedHighCPU, &sharedCores) &&
                    sharedAck && sharedCores == 5 && sharedHighCPU == -1,
-               "resource_delta_hub_installs_the_cores_and_extends_an_isolated_range_from_its_low_cpu");
+               "resource_delta_hub_installs_the_cores_and_leaves_the_cpu_range_to_the_kernel");
 
   for (uint32_t i = 0; i < 3; ++i)
   {
