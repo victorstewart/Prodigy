@@ -4880,10 +4880,25 @@ static void testRecoveryProgressAtTheBrain(TestSuite& suite)
                    a.nCrashes == 0,
                "brain_held_member_is_never_killed_or_replaced_by_a_health_deadline");
 
+  // Capacity arrived while the group was empty. By the time the only
+  // healthy source clears its hold, inventory accounts for all three slots.
+  deployment.state = DeploymentState::running;
+  deployment.pendingReplacementGroups = {0, 0, 0};
+  a.state = ContainerState::healthy;
+  a.runtimeReady = true;
+  a.lifetime = ApplicationLifetime::base;
+  suite.expect(!deployment.statefulSeedSourceAvailable(0),
+               "brain_held_ready_member_cannot_seed_replacements");
   frame.value = 2;
   deployment.noteRecoveryProgress(&a, frame, nowMs);
   suite.expect(!a.recoveryHeld && !deployment.heldMemberBlocks(std::string_view("topology arming")),
                "brain_a_later_progress_frame_clears_the_hold");
+  suite.expect(deployment.statefulSeedSourceAvailable(0) && deployment.pendingReplacementGroups.empty() &&
+                   deployment.toSchedule.empty(),
+               "brain_hold_release_reconciles_late_inventory_without_another_machine_event");
+  a.state = ContainerState::scheduled;
+  a.runtimeReady = false;
+  deployment.state = DeploymentState::none;
 
   // No healthy sibling: the stalled member may hold its group's only data.
   String stalled = {};

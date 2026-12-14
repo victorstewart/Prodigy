@@ -15906,6 +15906,9 @@ public:
     message.snprintf<"member {} is no longer held"_ctv>(uuid);
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
     armLateLaunchHealthDeadline();
+    // Restored health and readiness can both precede the hold release.
+    // Neither report needs to repeat when the seed becomes usable.
+    retryReplacementsWithSource(container);
     if (statefulWorkerTopologyUpgradePending) resumeStatefulTopologyRetirement();
     // A rollout that waited on this member resumes.
     for (ApplicationDeployment *version = this; version != nullptr; version = version->next)
