@@ -1092,78 +1092,6 @@ static inline bool prodigyParseRemoteMachineResources(const String& output, Prod
   return true;
 }
 
-static inline bool prodigyProbeRemoteMachineResources(const ClusterMachine& clusterMachine, ProdigyRemoteMachineResources& resources, String *failure = nullptr)
-{
-  if (failure)
-  {
-    failure->clear();
-  }
-  resources = {};
-
-  String label = {};
-  clusterMachine.renderIdentityLabel(label);
-
-  String sshAddress;
-  if (prodigyResolveClusterMachineSSHAddress(clusterMachine, sshAddress) == false)
-  {
-    if (failure)
-    {
-      failure->snprintf<"machine '{}' has no ssh address"_ctv>(label);
-    }
-    return false;
-  }
-
-  if (clusterMachine.ssh.user.size() == 0)
-  {
-    if (failure)
-    {
-      failure->snprintf<"machine '{}' has no ssh user"_ctv>(label);
-    }
-    return false;
-  }
-
-  if (clusterMachine.ssh.hostPublicKeyOpenSSH.size() == 0)
-  {
-    if (failure)
-    {
-      failure->snprintf<"machine '{}' has no ssh.hostPublicKeyOpenSSH"_ctv>(label);
-    }
-    return false;
-  }
-
-  if (clusterMachine.ssh.privateKeyPath.size() == 0)
-  {
-    if (failure)
-    {
-      failure->snprintf<"machine '{}' has no sshPrivateKeyPath"_ctv>(label);
-    }
-    return false;
-  }
-
-  LIBSSH2_SESSION *session = nullptr;
-  int fd = -1;
-  if (prodigyConnectBlockingSSHSession(
-          sshAddress,
-          clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22,
-          clusterMachine.ssh.hostPublicKeyOpenSSH,
-          clusterMachine.ssh.user,
-          clusterMachine.ssh.privateKeyPath,
-          session,
-          fd,
-          failure) == false)
-  {
-    return false;
-  }
-
-  String command;
-  prodigyRenderRemoteMachineResourceProbeCommand(command);
-
-  String output;
-  bool success = prodigyRunBlockingSSHCommand(session, fd, command, &output, failure) && prodigyParseRemoteMachineResources(output, resources, failure);
-  prodigyCloseBlockingSSHSession(session, fd);
-  return success;
-}
-
 static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, int fd, const String& localPath, const String& remotePath, long permissions, String *failure = nullptr, int timeoutMs = 120'000)
 {
   String localPathText = {};
@@ -1585,6 +1513,100 @@ public:
   String transportTLSJSON;
   uint64_t connectRetryBudgetMs = 0;
 };
+
+// The SSH settings a resource probe of clusterMachine uses; false (with the
+// reason) when the machine lacks one.
+static inline bool prodigyRemoteMachineResourceProbePlan(const ClusterMachine& clusterMachine, ProdigyRemoteBootstrapPlan& plan, String *failure = nullptr)
+{
+  if (failure)
+  {
+    failure->clear();
+  }
+  plan = {};
+
+  String label = {};
+  clusterMachine.renderIdentityLabel(label);
+
+  String sshAddress;
+  if (prodigyResolveClusterMachineSSHAddress(clusterMachine, sshAddress) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"machine '{}' has no ssh address"_ctv>(label);
+    }
+    return false;
+  }
+
+  if (clusterMachine.ssh.user.size() == 0)
+  {
+    if (failure)
+    {
+      failure->snprintf<"machine '{}' has no ssh user"_ctv>(label);
+    }
+    return false;
+  }
+
+  if (clusterMachine.ssh.hostPublicKeyOpenSSH.size() == 0)
+  {
+    if (failure)
+    {
+      failure->snprintf<"machine '{}' has no ssh.hostPublicKeyOpenSSH"_ctv>(label);
+    }
+    return false;
+  }
+
+  if (clusterMachine.ssh.privateKeyPath.size() == 0)
+  {
+    if (failure)
+    {
+      failure->snprintf<"machine '{}' has no sshPrivateKeyPath"_ctv>(label);
+    }
+    return false;
+  }
+
+  plan.ssh.address = sshAddress;
+  plan.ssh.port = clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22;
+  plan.ssh.user = clusterMachine.ssh.user;
+  plan.ssh.privateKeyPath = clusterMachine.ssh.privateKeyPath;
+  plan.ssh.hostPublicKeyOpenSSH = clusterMachine.ssh.hostPublicKeyOpenSSH;
+  return true;
+}
+
+// Blocks the calling thread for up to the 10 s SSH setup plus the 120 s
+// command timeout. A Brain's Ring uses ProdigyRemoteSSHCommand instead.
+static inline bool prodigyProbeRemoteMachineResources(const ClusterMachine& clusterMachine, ProdigyRemoteMachineResources& resources, String *failure = nullptr)
+{
+  resources = {};
+  ProdigyRemoteBootstrapPlan plan = {};
+  if (prodigyRemoteMachineResourceProbePlan(clusterMachine, plan, failure) == false)
+  {
+    return false;
+  }
+
+  LIBSSH2_SESSION *session = nullptr;
+  int fd = -1;
+  if (prodigyConnectBlockingSSHSession(
+          plan.ssh.address,
+          plan.ssh.port,
+          plan.ssh.hostPublicKeyOpenSSH,
+          plan.ssh.user,
+          plan.ssh.privateKeyPath,
+          session,
+          fd,
+          failure) == false)
+  {
+    return false;
+  }
+
+  String command;
+  prodigyRenderRemoteMachineResourceProbeCommand(command);
+
+  String output;
+  bool success = prodigyRunBlockingSSHCommand(session, fd, command, &output, failure) && prodigyParseRemoteMachineResources(output, resources, failure);
+  prodigyCloseBlockingSSHSession(session, fd);
+  return success;
+}
+
 
 class ProdigyRemoteBootstrapClusterTransportTLSState {
 public:
@@ -3194,10 +3216,13 @@ public:
     bool success = false;
     bool socketInstalled = false;
     bool closeCounted = false;
-    // Connect, authenticate and run only prepared.plan.stopCommand, unless
-    // stopCancelled is set by then.
-    bool stopOnly = false;
-    std::shared_ptr<bool> stopCancelled = {};
+    // Connect, authenticate and run only onlyCommand, unless
+    // commandCancelled is set by then; its stdout lands in commandOutput.
+    bool commandOnly = false;
+    String onlyCommand = {};
+    std::shared_ptr<bool> commandCancelled = {};
+    int commandTimeoutMs = 120'000;
+    String commandOutput = {};
     String failure = {};
     String activeStep = {};
 
@@ -3403,16 +3428,16 @@ public:
 
       connectAttemptSucceded();
       prodigyLogRemoteBootstrapStep("ok", "connect", prepared.plan, nullptr);
-      if (stopOnly)
+      if (commandOnly)
       {
-        if (stopCancelled && *stopCancelled)
+        if (commandCancelled && *commandCancelled)
         {
-          complete(false, "stop cancelled: the machine is being bootstrapped again"_ctv, true);
+          complete(false, "command cancelled before it was sent"_ctv, true);
           co_return;
         }
         phase = Phase::running;
         suspendIndex = nextSuspendIndex();
-        runCommandStep("stop", prepared.plan.stopCommand);
+        runCommandStep("command", onlyCommand, commandTimeoutMs, &commandOutput);
         if (suspendIndex < nextSuspendIndex()) co_await suspendAtIndex(suspendIndex);
         if (done) co_return;
         complete(true, String(), true);
@@ -3469,6 +3494,38 @@ public:
   uint32_t pendingTasks = 0;
   uint32_t openSockets = 0;
   bool stopRingLoopOnCompletion = false;
+  // Expires with the coordinator, for callbacks that outlive a step of it.
+  std::shared_ptr<uint8_t> lifetime = std::make_shared<uint8_t>(0);
+
+  // Keeps the coordinator's waiters waiting for work that is not a Task yet
+  // (a bootstrap still being prepared, or waiting for a stop to settle).
+  void holdPending(void)
+  {
+    pendingTasks += 1;
+  }
+
+  // Ends a hold. Start any Task the held work became first, so the waiters
+  // never see the coordinator idle in between.
+  void releasePending(void)
+  {
+    pendingTasks = (pendingTasks > 0 ? pendingTasks - 1 : 0);
+    maybeStopRingLoop();
+    resumeCoordinatorOnce(this);
+  }
+
+  // Held work that failed before it became a Task: finalize() reports it
+  // like a failed Task.
+  void recordFailedBeforeStart(const ClusterMachine& clusterMachine, const String& failure)
+  {
+    Task *task = new Task();
+    task->coordinator = this;
+    task->prepared.clusterMachine = clusterMachine;
+    task->done = true;
+    task->success = false;
+    task->failure = failure;
+    task->index = uint32_t(tasks.size());
+    tasks.push_back(task);
+  }
 
   ~ProdigyRemoteBootstrapCoordinator()
   {
@@ -3508,14 +3565,28 @@ public:
     awaitCompletion();
   }
 
-  void startPreparedPlan(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, bool stopOnly = false,
-                         std::shared_ptr<bool> stopCancelled = {})
+  void startPreparedPlan(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan)
+  {
+    startTask(preparedPlan, false, String(), {}, 0);
+  }
+
+  // Connects with preparedPlan's SSH settings and runs only command.
+  void startCommandOnly(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, const String& command,
+                        std::shared_ptr<bool> cancelled = {}, int commandTimeoutMs = 120'000)
+  {
+    startTask(preparedPlan, true, command, std::move(cancelled), commandTimeoutMs);
+  }
+
+  void startTask(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, bool commandOnly, const String& command,
+                 std::shared_ptr<bool> cancelled, int commandTimeoutMs)
   {
     Task *task = new Task();
     task->coordinator = this;
     task->prepared = preparedPlan;
-    task->stopOnly = stopOnly;
-    task->stopCancelled = std::move(stopCancelled);
+    task->commandOnly = commandOnly;
+    task->onlyCommand = command;
+    task->commandCancelled = std::move(cancelled);
+    if (commandTimeoutMs > 0) task->commandTimeoutMs = commandTimeoutMs;
     task->index = uint32_t(tasks.size());
     tasks.push_back(task);
     pendingTasks += 1;
@@ -3720,55 +3791,47 @@ public:
   }
 };
 
-// Stops Prodigy on one machine over SSH from the calling thread's Ring
+// A command's result, for co_await ProdigyHostCompletion<...>.
+struct ProdigyCommandOutcome {
+  bool ok = false;
+  String output = {};
+  String failure = {};
+};
+
+// Runs one command on a machine over SSH from the calling thread's Ring
 // without waiting on it: the TCP connect, the SSH handshake and
-// authentication, and the stop command are Ring events, bounded by the
-// plan's connect budget, the 120 s authentication deadline and the 120 s
-// command timeout. The stopper frees itself one Ring timer after its last
-// socket closed, so no Ring handler still runs on its task.
-//
-// A stop is issued for one bootstrap attempt and identifies it by the
-// machine (machineKey) alone, so it must never reach a Prodigy that a later
-// bootstrap of the same machine started. Any bootstrap of a machine first
-// calls beforeBootstrap: a stop that has not yet sent its command is
-// cancelled, and the bootstrap starts only after the stop settled, so a stop
-// command already sent finishes before the new install runs. At most one
-// stop per machine is in flight.
-class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
+// authentication, and the command are Ring events, bounded by the plan's
+// connect budget, the 120 s authentication deadline and the 120 s command
+// timeout. The runner frees itself one Ring timer after its last socket
+// closed, so no Ring handler still runs on its task, and then reports.
+class ProdigyRemoteSSHCommand final : public TimeoutDispatcher {
+public:
+
+  using Completion = std::function<void(bool ok, const String& output, const String& failure)>;
+
+private:
+
   ProdigyRemoteBootstrapCoordinator coordinator = {};
   TimeoutPacket retire = {};
-  String machineKey = {};
-  std::shared_ptr<bool> cancelled = std::make_shared<bool>(false);
-  std::function<void(bool, const String&)> done = {};
-  std::vector<std::function<void()>> settledWaiters = {};
+  Completion done = {};
   bool ok = false;
+  String output = {};
   String failure = {};
 
-  ProdigyRemoteBootstrapStopper()
+  ProdigyRemoteSSHCommand()
   {
     live() += 1;
   }
 
-  ~ProdigyRemoteBootstrapStopper()
+  ~ProdigyRemoteSSHCommand()
   {
     live() -= 1;
   }
 
-  static bytell_hash_map<String, ProdigyRemoteBootstrapStopper *>& inFlight(void)
+  void run(const ProdigyPreparedRemoteBootstrapPlan& prepared, const String& command, std::shared_ptr<bool> cancelled,
+           int commandTimeoutMs)
   {
-    static bytell_hash_map<String, ProdigyRemoteBootstrapStopper *> stoppers;
-    return stoppers;
-  }
-
-  static ProdigyRemoteBootstrapStopper *find(const String& machineKey)
-  {
-    auto it = inFlight().find(machineKey);
-    return it == inFlight().end() ? nullptr : it->second;
-  }
-
-  void run(const ProdigyPreparedRemoteBootstrapPlan& prepared)
-  {
-    coordinator.startPreparedPlan(prepared, true, cancelled);
+    coordinator.startCommandOnly(prepared, command, std::move(cancelled), commandTimeoutMs);
     while (coordinator.pendingTasks > 0 || coordinator.openSockets > 0)
     {
       co_await coordinator.suspend();
@@ -3778,6 +3841,7 @@ class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
     {
       if (task == nullptr) continue;
       ok = task->success;
+      output.assign(task->commandOutput);
       failure.assign(task->failure);
     }
 
@@ -3789,14 +3853,12 @@ class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
   void dispatchTimeout(TimeoutPacket *packet) override
   {
     if (packet != &retire) return;
-    if (find(machineKey) == this) inFlight().erase(machineKey);
-    std::function<void(bool, const String&)> notify = std::move(done);
-    std::vector<std::function<void()>> waiters = std::move(settledWaiters);
-    const bool stopped = ok;
-    String stopFailure = std::move(failure);
+    Completion notify = std::move(done);
+    const bool succeeded = ok;
+    String commandOutput = std::move(output);
+    String commandFailure = std::move(failure);
     delete this;
-    if (notify) notify(stopped, stopFailure);
-    for (auto& ready : waiters) ready();
+    if (notify) notify(succeeded, commandOutput, commandFailure);
   }
 
 public:
@@ -3807,18 +3869,67 @@ public:
     return count;
   }
 
+  // cancelled, when set before the command is sent, makes it a failure
+  // that never reaches the machine.
+  static void start(const ProdigyRemoteBootstrapPlan& plan, const String& command, Completion done,
+                    std::shared_ptr<bool> cancelled = {}, int commandTimeoutMs = 120'000)
+  {
+    ProdigyRemoteSSHCommand *runner = new ProdigyRemoteSSHCommand();
+    runner->done = std::move(done);
+    ProdigyPreparedRemoteBootstrapPlan prepared = {};
+    prepared.plan = plan;
+    runner->run(prepared, command, std::move(cancelled), commandTimeoutMs);
+  }
+};
+
+// Stops Prodigy on one machine with ProdigyRemoteSSHCommand.
+//
+// A stop is issued for one bootstrap attempt. Its command should be limited
+// to the Prodigy instance it was decided for (see
+// prodigyBuildInstanceConditionalStopCommand). This process also keeps its
+// own later bootstrap of the machine (by machine key) from racing it. Any
+// bootstrap of a machine first calls beforeBootstrap: a stop that has not
+// yet sent its command is cancelled, and the bootstrap starts only after
+// the stop settled, so a stop command already sent finishes before the new
+// install runs. At most one stop per machine is in flight.
+class ProdigyRemoteBootstrapStopper {
+  struct InFlight {
+    std::shared_ptr<bool> cancelled = std::make_shared<bool>(false);
+    std::vector<std::function<void()>> settledWaiters = {};
+  };
+
+  static bytell_hash_map<String, InFlight>& inFlight(void)
+  {
+    static bytell_hash_map<String, InFlight> stoppers;
+    return stoppers;
+  }
+
+public:
+
+  // Stops in flight.
+  static uint32_t live(void)
+  {
+    return uint32_t(inFlight().size());
+  }
+
   // False if a stop of this machine is already in flight (it is not repeated).
   static bool start(const String& machineKey, const ProdigyRemoteBootstrapPlan& plan,
                     std::function<void(bool, const String&)> done = {})
   {
-    if (find(machineKey) != nullptr) return false;
-    ProdigyRemoteBootstrapStopper *stopper = new ProdigyRemoteBootstrapStopper();
-    stopper->machineKey = machineKey;
-    stopper->done = std::move(done);
-    inFlight().insert_or_assign(machineKey, stopper);
-    ProdigyPreparedRemoteBootstrapPlan prepared = {};
-    prepared.plan = plan;
-    stopper->run(prepared);
+    if (inFlight().contains(machineKey)) return false;
+    std::shared_ptr<bool> cancelled = inFlight()[machineKey].cancelled;
+    ProdigyRemoteSSHCommand::start(plan, plan.stopCommand,
+        [machineKey, done = std::move(done)](bool ok, const String&, const String& failure) {
+          std::vector<std::function<void()>> waiters = {};
+          if (auto it = inFlight().find(machineKey); it != inFlight().end())
+          {
+            waiters = std::move(it->second.settledWaiters);
+            inFlight().erase(it);
+          }
+          if (done) done(ok, failure);
+          for (auto& ready : waiters) ready();
+        },
+        cancelled);
     return true;
   }
 
@@ -3826,23 +3937,23 @@ public:
   // ready once no stop of the machine is in flight (inline if none is).
   static void beforeBootstrap(const String& machineKey, std::function<void()> ready)
   {
-    ProdigyRemoteBootstrapStopper *stopper = find(machineKey);
-    if (stopper == nullptr)
+    auto it = inFlight().find(machineKey);
+    if (it == inFlight().end())
     {
       ready();
       return;
     }
-    *stopper->cancelled = true;
-    stopper->settledWaiters.push_back(std::move(ready));
+    *it->second.cancelled = true;
+    it->second.settledWaiters.push_back(std::move(ready));
   }
 
   // For a bootstrap that cannot wait: cancels a stop not yet sent and says
   // whether one is still in flight.
   static bool cancelBeforeBlockingBootstrap(const String& machineKey)
   {
-    ProdigyRemoteBootstrapStopper *stopper = find(machineKey);
-    if (stopper == nullptr) return false;
-    *stopper->cancelled = true;
+    auto it = inFlight().find(machineKey);
+    if (it == inFlight().end()) return false;
+    *it->second.cancelled = true;
     return true;
   }
 };

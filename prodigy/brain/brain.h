@@ -8449,30 +8449,96 @@ public:
       plan.ssh.address = internalSSHAddress;
     }
 
-    ProdigyPreparedRemoteBootstrapPlan prepared = {};
-    if (prodigyPrepareRemoteBootstrapPlan(clusterMachine, plan, prepared, &bundleApprovalCache, &failure) == false)
+    // Preparing the payload copies the bundle with tar and hashes it (B5,
+    // B6); that runs on the artifact worker, not on this Ring. Its result,
+    // the authority check and the start come back here. The coordinator's
+    // waiters are held until the bootstrap becomes a Task or fails as one.
+    struct Preparation {
+      ClusterMachine clusterMachine;
+      ProdigyRemoteBootstrapPlan plan;
+      ProdigyPreparedRemoteBootstrapPlan prepared = {};
+      String failure = {};
+      bool ready = false;
+    };
+    auto preparation = std::make_shared<Preparation>(Preparation {clusterMachine, std::move(plan)});
+    ProdigyRemoteBootstrapCoordinator *owner = &coordinator;
+    const std::weak_ptr<uint8_t> coordinatorLifetime = coordinator.lifetime;
+    const std::weak_ptr<uint8_t> brainLifetime = persistenceLifetime;
+    ProdigyRemoteBootstrapBundleApprovalCache *cache = &bundleApprovalCache;
+    const bool hasProjection = projectionPtr != nullptr;
+    const uint64_t projectedGeneration = projection.committedAuthorityGeneration;
+
+    auto finish = [this, preparation, owner, coordinatorLifetime, brainLifetime, epoch, operationID, hasProjection, projectedGeneration]() {
+      if (brainLifetime.expired() || coordinatorLifetime.expired())
+      {
+        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+        return;
+      }
+      String label = {};
+      preparation->clusterMachine.renderIdentityLabel(label);
+      auto fail = [&](const String& reason) {
+        String failure = {};
+        failure.snprintf<"failed to bootstrap machine '{}': {}"_ctv>(label, reason);
+        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+        owner->recordFailedBeforeStart(preparation->clusterMachine, failure);
+        owner->releasePending();
+      };
+      if (preparation->ready == false)
+      {
+        fail(preparation->failure.size() > 0 ? preparation->failure : "bootstrap preparation failed"_ctv);
+        return;
+      }
+      if (hasProjection)
+      {
+        ProdigyInitialTransportCredentialProjection current = {};
+        if (masterAuthorityEpoch != epoch || !buildAddMachinesTransportProjection(operationID, preparation->clusterMachine, current) ||
+            current.committedAuthorityGeneration != projectedGeneration)
+        {
+          fail("addMachines transport authority changed during bootstrap preparation"_ctv);
+          return;
+        }
+      }
+      ProdigyPreparedRemoteBootstrapPlan prepared = std::move(preparation->prepared);
+      prepared.instanceKey = remoteBootstrapMachineKey(preparation->clusterMachine);
+      // A stop of an earlier attempt on this machine must not reach the
+      // Prodigy this bootstrap starts: cancel it if unsent, and start only
+      // once it settled.
+      ProdigyRemoteBootstrapStopper::beforeBootstrap(prepared.instanceKey, [owner, coordinatorLifetime, prepared]() mutable {
+        if (coordinatorLifetime.expired())
+        {
+          prodigyCleanupPreparedRemoteBootstrapPayload(prepared);
+          return;
+        }
+        owner->startPreparedPlan(prepared);
+        owner->releasePending();
+      });
+    };
+
+    coordinator.holdPending();
+    if (artifactIO == nullptr)
     {
+      // No worker (unit fixtures): prepare here.
+      preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
+          preparation->prepared, cache, &preparation->failure);
+      finish();
+      return true;
+    }
+    if (artifactIO->submitFinal(0,
+            [preparation, cache] {
+              preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
+                  preparation->prepared, cache, &preparation->failure);
+            },
+            finish,
+            [preparation, finish](std::exception_ptr) {
+              preparation->ready = false;
+              preparation->failure.assign("bootstrap preparation threw"_ctv);
+              finish();
+            }) == false)
+    {
+      coordinator.releasePending();
+      failure.assign("could not queue bootstrap preparation on the artifact worker"_ctv);
       return false;
     }
-    prepared.instanceKey = remoteBootstrapMachineKey(clusterMachine);
-
-    if (projectionPtr != nullptr)
-    {
-      ProdigyInitialTransportCredentialProjection current = {};
-      if (masterAuthorityEpoch != epoch || !buildAddMachinesTransportProjection(operationID, clusterMachine, current) ||
-          current.committedAuthorityGeneration != projection.committedAuthorityGeneration)
-      { failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv); return false; }
-    }
-
-    // A stop of an earlier attempt on this machine must not reach the
-    // Prodigy this bootstrap starts: cancel it if unsent, and start only
-    // once it settled. The held count keeps the coordinator's waiters waiting.
-    coordinator.pendingTasks += 1;
-    ProdigyRemoteBootstrapCoordinator *owner = &coordinator;
-    ProdigyRemoteBootstrapStopper::beforeBootstrap(remoteBootstrapMachineKey(clusterMachine), [owner, prepared]() {
-      owner->pendingTasks -= 1;
-      owner->startPreparedPlan(prepared);
-    });
     return true;
   }
 
@@ -28587,6 +28653,29 @@ public:
 
   virtual bool normalizeAdoptedClusterMachine(const ClusterMachine& requested, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, ClusterMachine& normalized, String& failure) const
   {
+    if (prepareAdoptedClusterMachine(requested, defaultSSHUser, defaultSSHPrivateKeyPath, normalized, failure) == false)
+    {
+      return false;
+    }
+
+    ProdigyRemoteMachineResources probedResources = {};
+    String probeFailure;
+    if (prodigyProbeRemoteMachineResources(normalized, probedResources, &probeFailure) == false)
+    {
+      String label = {};
+      normalized.renderIdentityLabel(label);
+      failure.snprintf<"failed to probe adopted machine '{}': {}"_ctv>(label, probeFailure);
+      return false;
+    }
+    return finishAdoptedClusterMachine(normalized, probedResources, failure);
+  }
+
+  // An adopted machine's resources come from an SSH probe of the machine.
+  // On a Brain's Ring that probe runs as Ring events (B3); elsewhere
+  // normalizeAdoptedClusterMachine runs it blocking. These two halves are
+  // shared by both: normalization up to the probe, and after it.
+  bool prepareAdoptedClusterMachine(const ClusterMachine& requested, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, ClusterMachine& normalized, String& failure) const
+  {
     normalized = requested;
     normalized.source = ClusterMachineSource::adopted;
     if (normalized.backing == ClusterMachineBacking::cloud)
@@ -28690,13 +28779,13 @@ public:
                  normalized.ssh.user.c_str());
     PRODIGY_DEBUG_FLUSH();
 
-    ProdigyRemoteMachineResources probedResources = {};
-    String probeFailure;
-    if (prodigyProbeRemoteMachineResources(normalized, probedResources, &probeFailure) == false)
-    {
-      failure.snprintf<"failed to probe adopted machine '{}': {}"_ctv>(label, probeFailure);
-      return false;
-    }
+    return true;
+  }
+
+  bool finishAdoptedClusterMachine(ClusterMachine& normalized, const ProdigyRemoteMachineResources& probedResources, String& failure) const
+  {
+    String label = {};
+    normalized.renderIdentityLabel(label);
     PRODIGY_DEBUG_LOG( "prodigy mothership adopted-probe-ok machine=%.*s logicalCores=%u memoryMB=%u storageMB=%u peerAddresses=%u\n",
                  int(label.size()),
                  label.c_str(),
@@ -28960,10 +29049,13 @@ public:
     return true;
   }
 
-  bool probeCandidateBrainReachability(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response) const
+  // The existing brains a candidate brain's address must be reachable from;
+  // false (with response.failure) when the candidate has no probe address.
+  bool candidateBrainReachabilitySources(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response, Vector<ClusterMachine>& sourceBrains) const
   {
     response.reachabilityProbeAddress.clear();
     response.reachabilityResults.clear();
+    sourceBrains.clear();
 
     if (candidate.isBrain == false)
     {
@@ -28977,13 +29069,24 @@ public:
       return false;
     }
 
-    Vector<ClusterMachine> sourceBrains;
     for (const ClusterMachine& machine : currentTopology.machines)
     {
       if (machine.isBrain)
       {
         sourceBrains.push_back(machine);
       }
+    }
+    return true;
+  }
+
+  // Blocks the calling thread on each ping and SSH session; a Brain's Ring
+  // uses probeCandidateBrainReachabilityOnRing.
+  bool probeCandidateBrainReachability(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response) const
+  {
+    Vector<ClusterMachine> sourceBrains;
+    if (candidateBrainReachabilitySources(currentTopology, candidate, response, sourceBrains) == false)
+    {
+      return false;
     }
 
     if (sourceBrains.empty())
@@ -29004,6 +29107,81 @@ public:
         },
         response.reachabilityResults,
         response.failure);
+  }
+
+  // The same probes as Ring events: the local ping through
+  // ProdigyCommandCapture, each other brain's ping through
+  // ProdigyRemoteSSHCommand, one brain after another as before.
+  ProdigyHostTask<bool> probeCandidateBrainReachabilityOnRing(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response) const
+  {
+    Vector<ClusterMachine> sourceBrains;
+    if (candidateBrainReachabilitySources(currentTopology, candidate, response, sourceBrains) == false)
+    {
+      co_return false;
+    }
+
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    const String targetAddress = response.reachabilityProbeAddress;
+    bool allReachable = true;
+    for (const ClusterMachine& sourceBrain : sourceBrains)
+    {
+      BrainReachabilityProbeResult result = {};
+      prodigyRenderBrainReachabilityLabel(sourceBrain, result.brainLabel);
+      String probeFailure = {};
+      IPAddress resolvedAddress = {};
+      bool probed = ClusterMachine::parseIPAddressLiteral(targetAddress, resolvedAddress);
+      if (probed == false)
+      {
+        probeFailure.assign("target address must be a literal ipv4 or ipv6 address"_ctv);
+      }
+      else
+      {
+        String command = {};
+        prodigyBuildReachabilityProbeCommand(targetAddress, resolvedAddress.is6, command);
+        ProdigyCommandOutcome outcome = {};
+        if (clusterMachineMatchesThisBrain(sourceBrain))
+        {
+          outcome = co_await ProdigyHostCompletion<ProdigyCommandOutcome>([command](auto done) {
+            ProdigyCommandCapture::start(command, ProdigyCommandCapture::Clock::now() + std::chrono::seconds(10),
+                [done](bool ok, const String& output, const String& failure) { done(ProdigyCommandOutcome {ok, output, failure}); });
+          });
+        }
+        else
+        {
+          ProdigyRemoteBootstrapPlan plan = {};
+          if (prodigyResolveClusterMachineSSHAddress(sourceBrain, plan.ssh.address) == false)
+          {
+            outcome.failure.assign("source brain has no ssh address"_ctv);
+          }
+          else if (sourceBrain.ssh.hostPublicKeyOpenSSH.size() == 0)
+          {
+            outcome.failure.assign("source brain has no ssh.hostPublicKeyOpenSSH"_ctv);
+          }
+          else
+          {
+            plan.ssh.port = sourceBrain.ssh.port > 0 ? sourceBrain.ssh.port : 22;
+            plan.ssh.user = sourceBrain.ssh.user;
+            plan.ssh.privateKeyPath = sourceBrain.ssh.privateKeyPath;
+            plan.ssh.hostPublicKeyOpenSSH = sourceBrain.ssh.hostPublicKeyOpenSSH;
+            plan.connectRetryBudgetMs = 10'000;
+            outcome = co_await ProdigyHostCompletion<ProdigyCommandOutcome>([plan, command](auto done) {
+              ProdigyRemoteSSHCommand::start(plan, command,
+                  [done](bool ok, const String& output, const String& failure) { done(ProdigyCommandOutcome {ok, output, failure}); },
+                  {}, 8000);
+            });
+          }
+        }
+        if (lifetime.expired()) co_return false;
+        probeFailure = outcome.failure;
+        probed = outcome.ok && prodigyReachabilityProbeResultFromOutput(outcome.output, result, &probeFailure);
+      }
+      if (prodigyRecordReachabilityProbe(std::move(result), probed, probeFailure, response.reachabilityResults) == false)
+      {
+        allReachable = false;
+      }
+    }
+
+    co_return sourceBrains.empty() || prodigyFinishReachabilityProbes(allReachable, response.failure);
   }
 
   bool restoreMachinesFromClusterTopology(const ClusterTopology& topology)
@@ -47780,9 +47958,49 @@ public:
         PRODIGY_DEBUG_FLUSH();
 
         ClusterMachine normalizedMachine = {};
-        if (normalizeAdoptedClusterMachine(requestedMachine, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, normalizedMachine, response.failure) == false)
+        if (bootstrapCanSuspend == false)
         {
-          break;
+          if (normalizeAdoptedClusterMachine(requestedMachine, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, normalizedMachine, response.failure) == false)
+          {
+            break;
+          }
+        }
+        else
+        {
+          // The probe's connect, authentication and command run as Ring
+          // events instead of holding this Ring for up to 130 s per machine.
+          if (prepareAdoptedClusterMachine(requestedMachine, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, normalizedMachine, response.failure) == false)
+          {
+            break;
+          }
+          ProdigyRemoteMachineResources probedResources = {};
+          String probeFailure = {};
+          ProdigyRemoteBootstrapPlan probePlan = {};
+          bool probed = prodigyRemoteMachineResourceProbePlan(normalizedMachine, probePlan, &probeFailure);
+          if (probed)
+          {
+            ProdigyCommandOutcome outcome = co_await ProdigyHostCompletion<ProdigyCommandOutcome>([probePlan](auto done) {
+              String command = {};
+              prodigyRenderRemoteMachineResourceProbeCommand(command);
+              ProdigyRemoteSSHCommand::start(probePlan, command, [done](bool ok, const String& output, const String& failure) {
+                done(ProdigyCommandOutcome {ok, output, failure});
+              });
+            });
+            if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
+            probeFailure = outcome.failure;
+            probed = outcome.ok && prodigyParseRemoteMachineResources(outcome.output, probedResources, &probeFailure);
+          }
+          if (probed == false)
+          {
+            String label = {};
+            normalizedMachine.renderIdentityLabel(label);
+            response.failure.snprintf<"failed to probe adopted machine '{}': {}"_ctv>(label, probeFailure);
+            break;
+          }
+          if (finishAdoptedClusterMachine(normalizedMachine, probedResources, response.failure) == false)
+          {
+            break;
+          }
         }
         String normalizedLabel = {};
         normalizedMachine.renderIdentityLabel(normalizedLabel);
@@ -47804,7 +48022,11 @@ public:
           break;
         }
 
-        if (probeCandidateBrainReachability(currentTopology, normalizedMachine, response) == false)
+        const bool reachable = bootstrapCanSuspend
+            ? co_await probeCandidateBrainReachabilityOnRing(currentTopology, normalizedMachine, response)
+            : probeCandidateBrainReachability(currentTopology, normalizedMachine, response);
+        if (bootstrapCanSuspend && (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch)) co_return;
+        if (reachable == false)
         {
           break;
         }

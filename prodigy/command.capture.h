@@ -541,6 +541,50 @@ public:
       }
       co_return operation.take(output, failure);
    }
+
+   using Completion = std::function<void(bool ok, const String& output, const String& failure)>;
+
+   // For a caller without a CoroutineStack of its own: runs command as run()
+   // does, on a stack that retires itself once its last consumer returned,
+   // and hands the result to done on the Ring.
+   static void start(String command, Clock::time_point deadline, Completion done)
+   {
+      RetiringStack *stack = new RetiringStack();
+      struct Retire {
+         RetiringStack *stack;
+         ~Retire() { stack->finish(); }
+      } retire {stack};
+      String output = {};
+      String failure = {};
+      const bool ok = co_await run(stack, command, output, deadline, &failure);
+      done(ok, output, failure);
+   }
+
+private:
+
+   // The awaiting coroutine finishes while co_consume is still inspecting
+   // this stack; it is deleted after the outermost consumer returns.
+   class RetiringStack final : public CoroutineStack
+   {
+      uint32_t consumers = 0;
+      bool finished = false;
+
+   public:
+
+      void co_consume(void) override
+      {
+         ++consumers;
+         CoroutineStack::co_consume();
+         --consumers;
+         if (finished && consumers == 0) delete this;
+      }
+
+      void finish(void)
+      {
+         finished = true;
+         if (consumers == 0) delete this;
+      }
+   };
 };
 
 inline void ProdigyCommandCapture::State::ownerCompleted(void)

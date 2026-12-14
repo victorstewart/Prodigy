@@ -1,6 +1,8 @@
 #include <string_view>
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/remote.bootstrap.h>
+#include <prodigy/brain.reachability.h>
+#include <prodigy/command.capture.h>
 #include <prodigy/mothership/mothership.ssh.h>
 #include <services/debug.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
@@ -945,6 +947,120 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     suite.expect(!guardHit && settled && stopped && exists(stopRan), "remote_bootstrap_stop_stops_the_instance_it_was_decided_for");
   }
 
+  // B3: an adopted machine's resource probe. The blocking probe holds the
+  // calling thread for the SSH setup and command; the Ring probe does not.
+  {
+    ClusterMachine adopted = {};
+    adopted.ssh.address.assign("127.0.0.1"_ctv);
+    adopted.ssh.port = sshd.port;
+    adopted.ssh.user.assign("root"_ctv);
+    adopted.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+    adopted.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+
+    ProdigyRemoteMachineResources blockingResources = {};
+    String blockingFailure = {};
+    auto blockingBegan = Clock::now();
+    const bool blockingOk = prodigyProbeRemoteMachineResources(adopted, blockingResources, &blockingFailure);
+    const double blockingMs = msSince(blockingBegan);
+
+    ProdigyRemoteBootstrapPlan probePlan = {};
+    String probeFailure = {};
+    const bool planned = prodigyRemoteMachineResourceProbePlan(adopted, probePlan, &probeFailure);
+    probePlan.connectRetryBudgetMs = 5'000;
+    bool probeSettled = false;
+    bool probeOk = false;
+    String probeOutput = {};
+    String probeCommand = {};
+    prodigyRenderRemoteMachineResourceProbeCommand(probeCommand);
+    auto probeBegan = Clock::now();
+    ProdigyRemoteSSHCommand::start(probePlan, probeCommand, [&](bool ok, const String& output, const String& failure) {
+      probeSettled = true;
+      probeOk = ok;
+      probeOutput.assign(output);
+      probeFailure.assign(failure);
+    });
+    const double probeCallMs = msSince(probeBegan);
+    const double probeGapMs = runRing([&] { return probeSettled && ProdigyRemoteSSHCommand::live() == 0; }, &guardHit);
+    const double probeTotalMs = msSince(probeBegan);
+    ProdigyRemoteMachineResources ringResources = {};
+    const bool parsed = probeOk && prodigyParseRemoteMachineResources(probeOutput, ringResources, &probeFailure);
+    std::fprintf(stderr, "REMOTE_PROBE blocking ok=%d callMs=%.1f (the calling Ring is held throughout) | ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f cores=%u memoryMB=%u failure=%s %s\n",
+                 int(blockingOk), blockingMs, int(parsed), probeCallMs, probeGapMs, probeTotalMs,
+                 unsigned(ringResources.totalLogicalCores), unsigned(ringResources.totalMemoryMB),
+                 blockingFailure.c_str(), probeFailure.c_str());
+    suite.expect(planned && !guardHit && parsed && ringResources.totalLogicalCores == blockingResources.totalLogicalCores &&
+                     ringResources.totalMemoryMB == blockingResources.totalMemoryMB,
+                 "adopted_machine_probe_completes_on_the_ring");
+    suite.expect(probeCallMs < 5 && probeGapMs < 50, "adopted_machine_probe_keeps_the_ring_serving");
+  }
+
+  // B4: a candidate brain's reachability probes. The blocking probes hold
+  // the calling thread on popen(ping) and on each SSH session; the Ring
+  // probes run the same command through ProdigyCommandCapture and
+  // ProdigyRemoteSSHCommand.
+  {
+    String pingCommand = {};
+    prodigyBuildReachabilityProbeCommand("127.0.0.1"_ctv, false, pingCommand);
+    ClusterMachine sourceBrain = {};
+    sourceBrain.ssh.address.assign("127.0.0.1"_ctv);
+    sourceBrain.ssh.port = sshd.port;
+    sourceBrain.ssh.user.assign("root"_ctv);
+    sourceBrain.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+    sourceBrain.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+
+    BrainReachabilityProbeResult blockingLocal = {};
+    String blockingFailure = {};
+    auto began = Clock::now();
+    const bool blockingLocalOk = prodigyProbeReachabilityLocally("127.0.0.1"_ctv, blockingLocal, &blockingFailure);
+    const double blockingLocalMs = msSince(began);
+    BrainReachabilityProbeResult blockingRemote = {};
+    began = Clock::now();
+    const bool blockingRemoteOk = prodigyProbeReachabilityOverSSH(sourceBrain, "127.0.0.1"_ctv, blockingRemote, &blockingFailure);
+    const double blockingRemoteMs = msSince(began);
+
+    bool localSettled = false;
+    ProdigyCommandOutcome local = {};
+    began = Clock::now();
+    ProdigyCommandCapture::start(pingCommand, ProdigyCommandCapture::Clock::now() + std::chrono::seconds(10),
+        [&](bool ok, const String& output, const String& failure) {
+          localSettled = true;
+          local = ProdigyCommandOutcome {ok, output, failure};
+        });
+    const double localCallMs = msSince(began);
+    const double localGapMs = runRing([&] { return localSettled; }, &guardHit);
+    BrainReachabilityProbeResult localResult = {};
+    const bool localOk = !guardHit && local.ok && prodigyReachabilityProbeResultFromOutput(local.output, localResult) && localResult.reachable;
+
+    ProdigyRemoteBootstrapPlan pingPlan = {};
+    pingPlan.ssh.address.assign("127.0.0.1"_ctv);
+    pingPlan.ssh.port = sshd.port;
+    pingPlan.ssh.user.assign("root"_ctv);
+    pingPlan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+    pingPlan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+    pingPlan.connectRetryBudgetMs = 5'000;
+    bool remoteSettled = false;
+    ProdigyCommandOutcome remote = {};
+    began = Clock::now();
+    ProdigyRemoteSSHCommand::start(pingPlan, pingCommand,
+        [&](bool ok, const String& output, const String& failure) {
+          remoteSettled = true;
+          remote = ProdigyCommandOutcome {ok, output, failure};
+        },
+        {}, 8000);
+    const double remoteCallMs = msSince(began);
+    const double remoteGapMs = runRing([&] { return remoteSettled && ProdigyRemoteSSHCommand::live() == 0; }, &guardHit);
+    BrainReachabilityProbeResult remoteResult = {};
+    const bool remoteOk = !guardHit && remote.ok && prodigyReachabilityProbeResultFromOutput(remote.output, remoteResult) && remoteResult.reachable;
+
+    std::fprintf(stderr, "REACHABILITY blocking local ok=%d callMs=%.1f remote ok=%d callMs=%.1f (the calling Ring is held throughout) | ring local ok=%d callMs=%.2f worstRingGapMs=%.1f remote ok=%d callMs=%.2f worstRingGapMs=%.1f failure=%s %s %s\n",
+                 int(blockingLocalOk && blockingLocal.reachable), blockingLocalMs, int(blockingRemoteOk && blockingRemote.reachable), blockingRemoteMs,
+                 int(localOk), localCallMs, localGapMs, int(remoteOk), remoteCallMs, remoteGapMs,
+                 blockingFailure.c_str(), local.failure.c_str(), remote.failure.c_str());
+    suite.expect(localOk && remoteOk, "candidate_brain_reachability_probes_complete_on_the_ring");
+    suite.expect(localCallMs < 5 && remoteCallMs < 5 && localGapMs < 50 && remoteGapMs < 50,
+                 "candidate_brain_reachability_probes_keep_the_ring_serving");
+  }
+
   // No stop in flight: the bootstrap proceeds at once.
   {
     bool ready = false;
@@ -1556,7 +1672,13 @@ int main(void)
   suite.expect(plan.connectRetryBudgetMs == uint64_t(Time::minsToMs(10)), "plan_created_machine_retry_budget");
 
   ProdigyPreparedRemoteBootstrapPlan prepared = {};
+  const auto prepareBegan = std::chrono::steady_clock::now();
   suite.expect(prodigyPrepareRemoteBootstrapPlan(target, plan, prepared, &failure), "prepare_remote_bootstrap_payload");
+  // B5/B6: this is the time a Brain's Ring spent per machine before the
+  // preparation moved to the artifact worker.
+  std::fprintf(stderr, "REMOTE_PREPARE bundleBytes=%llu payloadBytes=%llu callMs=%.1f\n",
+               (unsigned long long)prepared.bundleBytes, (unsigned long long)prepared.stagePayloadBytes,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepareBegan).count());
   suite.expect(failure.size() == 0, "prepare_remote_bootstrap_payload_clears_failure");
   suite.expect(prodigyFileReadable(prepared.localStagePayloadPath), "prepared_stage_payload_exists");
   suite.expect(prepared.stagePayloadBytes > prepared.bundleBytes, "prepared_stage_payload_has_wrapper_bytes");

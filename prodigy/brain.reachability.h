@@ -306,6 +306,26 @@ static inline bool prodigyRunBlockingLocalCommandCaptureStdout(const String& com
   return false;
 }
 
+// Turns ping probe output into result; shared by the blocking probes below
+// and a Brain's Ring probes.
+static inline bool prodigyReachabilityProbeResultFromOutput(const String& output, BrainReachabilityProbeResult& result, String *failure = nullptr)
+{
+  if (prodigyParseReachabilityProbeOutput(output, result.reachable, result.latencyMs, &result.failure) == false)
+  {
+    if (failure)
+    {
+      *failure = result.failure;
+    }
+    return false;
+  }
+
+  if (failure)
+  {
+    failure->clear();
+  }
+  return true;
+}
+
 static inline bool prodigyProbeReachabilityLocally(const String& targetAddress, BrainReachabilityProbeResult& result, String *failure = nullptr)
 {
   result.reachable = false;
@@ -331,20 +351,7 @@ static inline bool prodigyProbeReachabilityLocally(const String& targetAddress, 
     return false;
   }
 
-  if (prodigyParseReachabilityProbeOutput(output, result.reachable, result.latencyMs, &result.failure) == false)
-  {
-    if (failure)
-    {
-      *failure = result.failure;
-    }
-    return false;
-  }
-
-  if (failure)
-  {
-    failure->clear();
-  }
-  return true;
+  return prodigyReachabilityProbeResultFromOutput(output, result, failure);
 }
 
 static inline bool prodigyProbeReachabilityOverSSH(const ClusterMachine& sourceMachine, const String& targetAddress, BrainReachabilityProbeResult& result, String *failure = nullptr)
@@ -409,20 +416,30 @@ static inline bool prodigyProbeReachabilityOverSSH(const ClusterMachine& sourceM
     return false;
   }
 
-  if (prodigyParseReachabilityProbeOutput(output, result.reachable, result.latencyMs, &result.failure) == false)
-  {
-    if (failure)
-    {
-      *failure = result.failure;
-    }
-    return false;
-  }
+  return prodigyReachabilityProbeResultFromOutput(output, result, failure);
+}
 
-  if (failure)
+// Records one source brain's probe in results; false once it is unreachable.
+static inline bool prodigyRecordReachabilityProbe(BrainReachabilityProbeResult&& result, bool probed, const String& probeFailure, Vector<BrainReachabilityProbeResult>& results)
+{
+  if (probed == false)
   {
-    failure->clear();
+    result.reachable = false;
+    result.latencyMs = 0;
+    result.failure = probeFailure.size() > 0 ? probeFailure : "reachability probe failed"_ctv;
   }
-  return true;
+  const bool reachable = result.reachable;
+  results.push_back(std::move(result));
+  return reachable;
+}
+
+static inline bool prodigyFinishReachabilityProbes(bool allReachable, String& failure)
+{
+  if (allReachable == false)
+  {
+    failure.assign("candidate brain address is not reachable from all existing brains"_ctv);
+  }
+  return allReachable;
 }
 
 template <typename ProbeFn>
@@ -439,25 +456,12 @@ static inline bool prodigyProbeAddressFromClusterBrains(const Vector<ClusterMach
     prodigyRenderBrainReachabilityLabel(sourceBrain, result.brainLabel);
 
     String probeFailure = {};
-    if (probeFn(sourceBrain, targetAddress, result, probeFailure) == false)
-    {
-      result.reachable = false;
-      result.latencyMs = 0;
-      result.failure = probeFailure.size() > 0 ? probeFailure : "reachability probe failed"_ctv;
-    }
-
-    if (result.reachable == false)
+    const bool probed = probeFn(sourceBrain, targetAddress, result, probeFailure);
+    if (prodigyRecordReachabilityProbe(std::move(result), probed, probeFailure, results) == false)
     {
       allReachable = false;
     }
-
-    results.push_back(std::move(result));
   }
 
-  if (allReachable == false)
-  {
-    failure.assign("candidate brain address is not reachable from all existing brains"_ctv);
-  }
-
-  return allReachable;
+  return prodigyFinishReachabilityProbes(allReachable, failure);
 }
