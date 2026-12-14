@@ -6889,6 +6889,8 @@ public:
         }
       case ContainerTopic::healthy:
         {
+          // Validated above: empty, or the resize adoption declaration.
+          (void)ProdigyWire::deserializeResizeAdoptionDeclaration(args, uint64_t(terminal - args), container->resizeDeclaration);
           container->noteHealthyReported();
           if (!containerTCPListenersProven(container)) break;
           acceptContainerHealthy(container);
@@ -7004,13 +7006,14 @@ public:
           Ring::queueSend(stream);
           break;
         }
-      case ContainerTopic::resourceDeltaAck:
+      case ContainerTopic::resourceDelta:
         {
-          bool accepted = false;
-          Message::extractArg<ArgumentNature::fixed>(args, accepted);
-          basics_log("neuron resourceDeltaAck uuid=%llu accepted=%d\n",
-                     (unsigned long long)container->plan.uuid,
-                     int(accepted));
+          // The container's answer; ingress refused a request phase.
+          ProdigyWire::ResourceDelta answer = {};
+          if (ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer))
+            PRODIGY_DEBUG_LOG("neuron resourceDelta answer uuid=%llu deltaID=%llu phase=%u\n",
+                              (unsigned long long)container->plan.uuid, (unsigned long long)answer.deltaID,
+                              unsigned(answer.phase));
           break;
         }
       case ContainerTopic::credentialsRefresh:
@@ -10222,7 +10225,17 @@ public:
             if (applied)
             {
               String payload;
-              if (ProdigyWire::serializeResourceDeltaPayload(payload, targetCores, targetMemoryMB, targetStorageMB, isDownscale, graceSeconds) &&
+              ProdigyWire::ResourceDelta request = {};
+              request.deltaID = ++container->resizeLocalDeltaSequence;
+              request.cpuMode = applicationUsesSharedCPUs(container->plan.config) ? ProdigyWire::ResourceDeltaCPUMode::shared
+                                                                                 : ProdigyWire::ResourceDeltaCPUMode::dedicated;
+              request.nLogicalCores = targetCores;
+              request.cpuMillis = uint32_t(applicationRequestedCPUMillis(container->plan.config));
+              request.memoryMB = targetMemoryMB;
+              request.storageMB = targetStorageMB;
+              request.isDownscale = isDownscale;
+              request.graceSeconds = graceSeconds;
+              if (ProdigyWire::serializeResourceDelta(payload, request) &&
                   ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::resourceDelta, payload) &&
                   streamIsActive(container))
               {

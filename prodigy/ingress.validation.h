@@ -1736,10 +1736,15 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::ping:
     case ContainerTopic::pong:
-    case ContainerTopic::healthy:
     case ContainerTopic::runtimeReady:
       {
         return (cursor == terminal);
+      }
+    case ContainerTopic::healthy:
+      {
+        // Empty (no resize adoption) or the resize adoption declaration.
+        ProdigyWire::ResizeAdoptionDeclaration declaration = {};
+        return ProdigyWire::deserializeResizeAdoptionDeclaration(args, uint64_t(terminal - args), declaration);
       }
     case ContainerTopic::statistics:
       {
@@ -1749,14 +1754,17 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       {
         return uint64_t(terminal - cursor) <= prodigyTaskResultMaxBytes;
       }
+    case ContainerTopic::resourceDelta:
+      {
+        // The container's answer: adopted, rejected or deferred.
+        ProdigyWire::ResourceDelta answer = {};
+        return ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer) &&
+               answer.phase != ProdigyWire::ResourceDeltaPhase::request;
+      }
     case ContainerTopic::resourceDeltaAck:
       {
-        bool accepted = false;
-        if (extractFixed(cursor, terminal, accepted) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        // Retired: resize answers travel on resourceDelta.
+        return false;
       }
     case ContainerTopic::credentialsRefresh:
       {
@@ -1843,19 +1851,9 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::resourceDelta:
       {
-        uint16_t nLogicalCores = 0;
-        uint32_t memoryMB = 0;
-        uint32_t storageMB = 0;
-        bool isDownscale = false;
-        uint32_t graceSeconds = 0;
-        return ProdigyWire::deserializeResourceDeltaPayload(
-            args,
-            uint64_t(terminal - args),
-            nLogicalCores,
-            memoryMB,
-            storageMB,
-            isDownscale,
-            graceSeconds);
+        ProdigyWire::ResourceDelta request = {};
+        return ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), request) &&
+               request.phase == ProdigyWire::ResourceDeltaPhase::request;
       }
     case ContainerTopic::advertisementPairing:
       {
@@ -1910,12 +1908,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::resourceDeltaAck:
       {
-        bool accepted = false;
-        if (extractFixed(cursor, terminal, accepted) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        // Retired: resize answers travel on resourceDelta.
+        return false;
       }
     case ContainerTopic::credentialsRefresh:
       {

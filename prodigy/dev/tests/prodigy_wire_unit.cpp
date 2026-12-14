@@ -2664,22 +2664,73 @@ int main(int argc, char **argv)
   }
 
   {
+    ProdigyWire::ResourceDelta request = {};
+    request.deltaID = 0x1122334455667788ULL;
+    request.cpuMode = ProdigyWire::ResourceDeltaCPUMode::shared;
+    request.nLogicalCores = 2;
+    request.cpuMillis = 1500;
+    request.memoryMB = 4096;
+    request.storageMB = 8192;
+    request.graceSeconds = 30;
     String encoded;
-    suite.expect(
-        ProdigyWire::serializeResourceDeltaPayload(encoded, uint16_t(4), uint32_t(1024), uint32_t(2048), true, uint32_t(30)),
-        "resource_delta_encode_wire");
+    ProdigyWire::ResourceDelta decoded = {};
+    suite.expect(ProdigyWire::serializeResourceDelta(encoded, request) && encoded.size() == 32 &&
+                     ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded) && decoded == request,
+                 "resource_delta_v2_request_roundtrip_wire");
 
-    uint16_t logicalCores = 0;
-    uint32_t memoryMB = 0;
-    uint32_t storageMB = 0;
-    bool isDownscale = false;
-    uint32_t graceSeconds = 0;
-    suite.expect(
-        ProdigyWire::deserializeResourceDeltaPayload(encoded.data(), encoded.size(), logicalCores, memoryMB, storageMB, isDownscale, graceSeconds),
-        "resource_delta_decode_wire");
-    suite.expect(
-        logicalCores == 4 && memoryMB == 1024 && storageMB == 2048 && isDownscale && graceSeconds == 30,
-        "resource_delta_roundtrip_wire");
+    ProdigyWire::ResourceDelta deferred = request;
+    deferred.phase = ProdigyWire::ResourceDeltaPhase::deferred;
+    deferred.reason.assign("member not quiescent"_ctv);
+    suite.expect(ProdigyWire::serializeResourceDelta(encoded, deferred) &&
+                     ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded) && decoded == deferred,
+                 "resource_delta_v2_deferred_reason_roundtrip_wire");
+
+    ProdigyWire::ResourceDelta invalid = request;
+    invalid.reason.assign("x"_ctv);
+    suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_reason_only_on_rejected_or_deferred");
+    invalid = deferred;
+    invalid.reason.clear();
+    for (uint32_t index = 0; index <= ProdigyWire::ResourceDelta::maxReasonBytes; ++index) invalid.reason.append("r"_ctv);
+    suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_reason_bounded");
+    invalid = request;
+    invalid.deltaID = 0;
+    suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_requires_delta_id");
+
+    // The retired v1 payload and a truncated or padded v2 payload are refused.
+    // v1 was cores(u16) memoryMB(u32) storageMB(u32) isDownscale(u8) graceSeconds(u32).
+    String legacy;
+    {
+      ProdigyWire::Writer writer(legacy);
+      writer.u16(4);
+      writer.u32(1024);
+      writer.u32(2048);
+      writer.boolean(false);
+      writer.u32(30);
+    }
+    suite.expect(!ProdigyWire::deserializeResourceDelta(legacy.data(), legacy.size(), decoded),
+                 "resource_delta_v2_refuses_v1_payload");
+    (void)ProdigyWire::serializeResourceDelta(encoded, request);
+    suite.expect(!ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size() - 1, decoded), "resource_delta_v2_refuses_truncated");
+    encoded.append("\0"_ctv);
+    suite.expect(!ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded), "resource_delta_v2_refuses_trailing");
+  }
+
+  {
+    ProdigyWire::ResizeAdoptionDeclaration declared = {};
+    declared.acknowledgesResize = true;
+    declared.adoptionTimeoutSeconds = 45;
+    String encoded;
+    ProdigyWire::ResizeAdoptionDeclaration decoded = {};
+    suite.expect(ProdigyWire::serializeResizeAdoptionDeclaration(encoded, declared) && encoded.size() == 4 &&
+                     ProdigyWire::deserializeResizeAdoptionDeclaration(encoded.data(), encoded.size(), decoded) &&
+                     decoded.acknowledgesResize && decoded.adoptionTimeoutSeconds == 45,
+                 "resize_adoption_declaration_roundtrip_wire");
+    decoded.acknowledgesResize = true;
+    suite.expect(ProdigyWire::deserializeResizeAdoptionDeclaration(nullptr, 0, decoded) && !decoded.acknowledgesResize &&
+                     decoded.adoptionTimeoutSeconds == ProdigyWire::ResizeAdoptionDeclaration::defaultTimeoutSeconds,
+                 "resize_adoption_empty_ready_frame_does_not_acknowledge");
+    declared.adoptionTimeoutSeconds = 601;
+    suite.expect(!ProdigyWire::serializeResizeAdoptionDeclaration(encoded, declared), "resize_adoption_timeout_capped_at_600");
   }
 
   {

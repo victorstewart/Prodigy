@@ -929,40 +929,125 @@ static bool constructPackedFrame(StringDescendent auto& output, TopicType topic,
   return true;
 }
 
-static bool serializeResourceDeltaPayload(
-    String& output,
-    uint16_t logicalCores,
-    uint32_t memoryMB,
-    uint32_t storageMB,
-    bool isDownscale,
-    uint32_t graceSeconds)
+// One resize operation on ContainerTopic::resourceDelta, both directions.
+// The Neuron sends phase request with the target; the container answers with
+// the same deltaID and adopted (what it now uses; it may answer more than
+// once as adoption progresses), rejected, or deferred (grant fine, adoption
+// pending). The Brain assigns deltaID with the resize, so it survives Neuron
+// restarts and master takeover.
+enum class ResourceDeltaPhase : uint8_t { request = 0, adopted = 1, rejected = 2, deferred = 3 };
+enum class ResourceDeltaCPUMode : uint8_t { dedicated = 0, shared = 1 };
+
+struct ResourceDelta {
+  static constexpr uint8_t version = 2;
+  static constexpr uint16_t maxReasonBytes = 256;
+
+  ResourceDeltaPhase phase = ResourceDeltaPhase::request;
+  uint64_t deltaID = 0;
+  ResourceDeltaCPUMode cpuMode = ResourceDeltaCPUMode::dedicated;
+  // Dedicated: whole cores. Shared: the core hint only; cpuMillis is the grant.
+  uint16_t nLogicalCores = 0;
+  uint32_t cpuMillis = 0;
+  uint32_t memoryMB = 0;
+  uint32_t storageMB = 0;
+  bool isDownscale = false;
+  uint32_t graceSeconds = 0;
+  // Rejected and deferred only.
+  String reason = {};
+
+  bool operator==(const ResourceDelta& other) const
+  {
+    return phase == other.phase && deltaID == other.deltaID && cpuMode == other.cpuMode &&
+           nLogicalCores == other.nLogicalCores && cpuMillis == other.cpuMillis && memoryMB == other.memoryMB &&
+           storageMB == other.storageMB && isDownscale == other.isDownscale && graceSeconds == other.graceSeconds &&
+           reason.equals(other.reason);
+  }
+};
+
+static bool serializeResourceDelta(String& output, const ResourceDelta& delta)
 {
+  const bool reasoned = delta.phase == ResourceDeltaPhase::rejected || delta.phase == ResourceDeltaPhase::deferred;
+  if (uint8_t(delta.phase) > uint8_t(ResourceDeltaPhase::deferred) || uint8_t(delta.cpuMode) > uint8_t(ResourceDeltaCPUMode::shared) ||
+      delta.deltaID == 0 || delta.reason.size() > ResourceDelta::maxReasonBytes || (!reasoned && delta.reason.size()))
+  {
+    return false;
+  }
   output.clear();
   Writer writer(output);
-  writer.u16(logicalCores);
-  writer.u32(memoryMB);
-  writer.u32(storageMB);
-  writer.boolean(isDownscale);
-  writer.u32(graceSeconds);
+  writer.u8(ResourceDelta::version);
+  writer.u8(uint8_t(delta.phase));
+  writer.u64(delta.deltaID);
+  writer.u8(uint8_t(delta.cpuMode));
+  writer.u16(delta.nLogicalCores);
+  writer.u32(delta.cpuMillis);
+  writer.u32(delta.memoryMB);
+  writer.u32(delta.storageMB);
+  writer.boolean(delta.isDownscale);
+  writer.u32(delta.graceSeconds);
+  writer.u16(uint16_t(delta.reason.size()));
+  writer.raw(delta.reason.data(), delta.reason.size());
   return true;
 }
 
-static bool deserializeResourceDeltaPayload(
-    const uint8_t *input,
-    uint64_t inputSize,
-    uint16_t& logicalCores,
-    uint32_t& memoryMB,
-    uint32_t& storageMB,
-    bool& isDownscale,
-    uint32_t& graceSeconds)
+static bool deserializeResourceDelta(const uint8_t *input, uint64_t inputSize, ResourceDelta& delta)
 {
   Reader reader(input, inputSize);
-  return reader.u16(logicalCores) &&
-         reader.u32(memoryMB) &&
-         reader.u32(storageMB) &&
-         reader.boolean(isDownscale) &&
-         reader.u32(graceSeconds) &&
-         reader.done();
+  uint8_t version = 0, phase = 0, cpuMode = 0;
+  uint16_t reasonBytes = 0;
+  const uint8_t *reason = nullptr;
+  if (!reader.u8(version) || version != ResourceDelta::version || !reader.u8(phase) ||
+      phase > uint8_t(ResourceDeltaPhase::deferred) || !reader.u64(delta.deltaID) || delta.deltaID == 0 ||
+      !reader.u8(cpuMode) || cpuMode > uint8_t(ResourceDeltaCPUMode::shared) || !reader.u16(delta.nLogicalCores) ||
+      !reader.u32(delta.cpuMillis) || !reader.u32(delta.memoryMB) || !reader.u32(delta.storageMB) ||
+      !reader.boolean(delta.isDownscale) || !reader.u32(delta.graceSeconds) || !reader.u16(reasonBytes) ||
+      reasonBytes > ResourceDelta::maxReasonBytes || !reader.raw(reason, reasonBytes) || !reader.done())
+  {
+    return false;
+  }
+  delta.phase = ResourceDeltaPhase(phase);
+  delta.cpuMode = ResourceDeltaCPUMode(cpuMode);
+  const bool reasoned = delta.phase == ResourceDeltaPhase::rejected || delta.phase == ResourceDeltaPhase::deferred;
+  if (!reasoned && reasonBytes) return false;
+  delta.reason.assign(const_cast<uint8_t *>(reason), reasonBytes);
+  return true;
+}
+
+// Optional payload of the container's ready frame (ContainerTopic::healthy).
+// An empty ready frame (an older SDK or a stateless app) declares that the
+// container does not acknowledge resizes.
+struct ResizeAdoptionDeclaration {
+  static constexpr uint8_t version = 1;
+  static constexpr uint16_t defaultTimeoutSeconds = 30;
+  static constexpr uint16_t maxTimeoutSeconds = 600;
+
+  bool acknowledgesResize = false;
+  uint16_t adoptionTimeoutSeconds = defaultTimeoutSeconds;
+};
+
+static bool serializeResizeAdoptionDeclaration(String& output, const ResizeAdoptionDeclaration& declaration)
+{
+  if (declaration.adoptionTimeoutSeconds == 0 || declaration.adoptionTimeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds)
+  {
+    return false;
+  }
+  output.clear();
+  Writer writer(output);
+  writer.u8(ResizeAdoptionDeclaration::version);
+  writer.boolean(declaration.acknowledgesResize);
+  writer.u16(declaration.adoptionTimeoutSeconds);
+  return true;
+}
+
+static bool deserializeResizeAdoptionDeclaration(const uint8_t *input, uint64_t inputSize, ResizeAdoptionDeclaration& declaration)
+{
+  declaration = {};
+  if (inputSize == 0) return true;
+  Reader reader(input, inputSize);
+  uint8_t version = 0;
+  return reader.u8(version) && version == ResizeAdoptionDeclaration::version &&
+         reader.boolean(declaration.acknowledgesResize) && reader.u16(declaration.adoptionTimeoutSeconds) &&
+         declaration.adoptionTimeoutSeconds > 0 &&
+         declaration.adoptionTimeoutSeconds <= ResizeAdoptionDeclaration::maxTimeoutSeconds && reader.done();
 }
 
 static bool serializeAdvertisementPairingPayload(

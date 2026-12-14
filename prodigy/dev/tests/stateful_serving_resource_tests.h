@@ -4,10 +4,10 @@
 #include <prodigy/dev/tests/management_endpoint_fixture.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 
-// Container half of the in-place vertical round trip: the resourceDelta frame
-// Neuron forwards after it resizes the container, and the container's
-// resourceDeltaAck back to Neuron.
-class ResourceDeltaRoundTripDispatch final : public NeuronHubDispatch {
+// Container half of the in-place vertical round trip: the resourceDelta
+// request Neuron forwards after it resizes the container, and the container's
+// adopted answer back to Neuron on the same topic.
+class ResourceDeltaRoundTripDispatch final : public NeuronHubDispatch, public ResizeAdopter {
 public:
   NeuronHub *hub = nullptr;
   uint32_t deltas = 0;
@@ -15,10 +15,10 @@ public:
   uint32_t memoryMB = 0;
   uint32_t storageMB = 0;
   void beginShutdown(void) override {}
-  void resourceDelta(uint16_t nLogicalCores, uint32_t memory, uint32_t storage, bool, uint32_t) override
+  void resourceDelta(const ProdigyWire::ResourceDelta& request) override
   {
-    ++deltas; cores = nLogicalCores; memoryMB = memory; storageMB = storage;
-    hub->acknowledgeResourceDelta(true);
+    ++deltas; cores = request.nLogicalCores; memoryMB = request.memoryMB; storageMB = request.storageMB;
+    (void)hub->adoptResourceDelta(request.deltaID, request.nLogicalCores, request.cpuMillis, request.memoryMB, request.storageMB);
   }
 };
 
@@ -54,6 +54,7 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       ResourceDeltaRoundTripDispatch dispatch = {};
       NeuronHub container(&dispatch);
       dispatch.hub = &container;
+      (void)container.registerResizeAdopter(&dispatch);
       container.parameters.nLogicalCores = 1;
       container.parameters.lowCPU = lowCPU;
       container.parameters.highCPU = lowCPU;
@@ -61,7 +62,15 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       container.parameters.storageMB = storageMB;
       // Exactly the frame Neuron forwards after its in-place resize.
       String payload = {}, frame = {};
-      delivered = ProdigyWire::serializeResourceDeltaPayload(payload, cores, memoryMB, storageMB, isDownscale, graceSeconds) &&
+      ProdigyWire::ResourceDelta request = {};
+      request.deltaID = 1;
+      request.nLogicalCores = cores;
+      request.cpuMillis = uint32_t(cores) * 1000;
+      request.memoryMB = memoryMB;
+      request.storageMB = storageMB;
+      request.isDownscale = isDownscale;
+      request.graceSeconds = graceSeconds;
+      delivered = ProdigyWire::serializeResourceDelta(payload, request) &&
           ProdigyWire::constructPackedFrame(frame, ContainerTopic::resourceDelta, payload);
       if (delivered) container.neuronHandler(reinterpret_cast<Message *>(frame.data()));
       delivered &= dispatch.deltas == 1 && dispatch.memoryMB == memoryMB && dispatch.cores == cores &&
@@ -69,8 +78,11 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       if (delivered)
       {
         Message *ack = reinterpret_cast<Message *>(container.neuron.wBuffer.data());
-        acknowledged = ContainerTopic(ack->topic) == ContainerTopic::resourceDeltaAck &&
-            ack->size == container.neuron.wBuffer.size() && ack->args < ack->terminal() && ack->args[0] == 1;
+        ProdigyWire::ResourceDelta answer = {};
+        acknowledged = ContainerTopic(ack->topic) == ContainerTopic::resourceDelta &&
+            ack->size == container.neuron.wBuffer.size() &&
+            ProdigyWire::deserializeResourceDelta(ack->args, uint64_t(ack->terminal() - ack->args), answer) &&
+            answer.phase == ProdigyWire::ResourceDeltaPhase::adopted && answer.deltaID == 1;
         appliedMemoryMB = container.parameters.memoryMB;
         if (appliedHighCPU) *appliedHighCPU = container.parameters.highCPU;
         if (appliedCores) *appliedCores = container.parameters.nLogicalCores;

@@ -13,6 +13,19 @@
 
 #pragma once
 
+// A container that adopts resizes registers one of these with
+// NeuronHub::registerResizeAdopter before signalReady. Registration is the
+// declaration the ready frame carries: without it the Neuron completes a
+// resize on its own cgroup and storage step. Answer each request, now or
+// later, with adoptResourceDelta, rejectResourceDelta or deferResourceDelta
+// and the request's deltaID.
+class ResizeAdopter {
+public:
+
+  virtual ~ResizeAdopter() = default;
+  virtual void resourceDelta(const ProdigyWire::ResourceDelta& request) = 0;
+};
+
 class NeuronHubDispatch {
 public:
 
@@ -20,7 +33,6 @@ public:
   virtual void beginShutdown(void) = 0;
   virtual void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) {} // sent to advertiser
   virtual void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) {} // sent to subscriber
-  virtual void resourceDelta(uint16_t nLogicalCores, uint32_t memoryMB, uint32_t storageMB, bool isDownscale, uint32_t graceSeconds) {}
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
   virtual bool nametagSourceBaseline(const ProdigyNametagSourceBaselineEnvelope&) { return false; }
@@ -123,10 +135,14 @@ private:
   bool readySentOnCurrentNeuron = false;
   bool runtimeReadyLatched = false;
   bool runtimeReadySentOnCurrentNeuron = false;
+  ResizeAdopter *resizeAdopter = nullptr;
+  uint16_t resizeAdoptionTimeoutSeconds = ProdigyWire::ResizeAdoptionDeclaration::defaultTimeoutSeconds;
+  // The pending request and this container's latest answer to it. The answer
+  // is re-sent after the ready frame on every new Neuron connection, so an
+  // adoption finished while disconnected is still heard.
   bool pendingResourceDeltaValid = false;
-  uint16_t pendingResourceDeltaCores = 0;
-  uint32_t pendingResourceDeltaMemoryMB = 0;
-  uint32_t pendingResourceDeltaStorageMB = 0;
+  ProdigyWire::ResourceDelta pendingResourceDelta = {};
+  String pendingResourceDeltaReply = {};
   bool pendingInitialCredentialApplyAck = false;
   TlsResumptionApplyAck pendingInitialTlsResumptionApplyAck;
 
@@ -285,9 +301,10 @@ private:
     if (readyLatched && readySentOnCurrentNeuron == false &&
         prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot))
     {
-      if (queueEmptyFrame(ContainerTopic::healthy))
+      if (queueReadyFrame())
       {
         readySentOnCurrentNeuron = true;
+        resendResourceDeltaReply();
       }
     }
 
@@ -547,13 +564,46 @@ public:
     writeNeuronStage("worker:neuron:afterRing-done");
   }
 
+  bool queueReadyFrame(void)
+  {
+    ProdigyWire::ResizeAdoptionDeclaration declaration = {};
+    declaration.acknowledgesResize = resizeAdopter != nullptr;
+    declaration.adoptionTimeoutSeconds = resizeAdoptionTimeoutSeconds;
+    String payload;
+    return ProdigyWire::serializeResizeAdoptionDeclaration(payload, declaration) &&
+           queuePackedFrame(ContainerTopic::healthy, payload);
+  }
+
+  void resendResourceDeltaReply(void)
+  {
+    if (pendingResourceDeltaValid && pendingResourceDeltaReply.size())
+    {
+      (void)queuePackedFrame(ContainerTopic::resourceDelta, pendingResourceDeltaReply);
+    }
+  }
+
   void signalReady(void)
   {
     readyLatched = true;
-    if (queueEmptyFrame(ContainerTopic::healthy))
+    if (queueReadyFrame())
     {
       readySentOnCurrentNeuron = true;
+      resendResourceDeltaReply();
     }
+  }
+
+  // Declare resize adoption. Call before signalReady; the timeout (1..600 s)
+  // bounds how long the Neuron waits for an answer that is not deferred.
+  bool registerResizeAdopter(ResizeAdopter *adopter,
+                             uint16_t timeoutSeconds = ProdigyWire::ResizeAdoptionDeclaration::defaultTimeoutSeconds)
+  {
+    if (adopter == nullptr || timeoutSeconds == 0 || timeoutSeconds > ProdigyWire::ResizeAdoptionDeclaration::maxTimeoutSeconds)
+    {
+      return false;
+    }
+    resizeAdopter = adopter;
+    resizeAdoptionTimeoutSeconds = timeoutSeconds;
+    return true;
   }
 
   void signalReadyToNeuron(void)
@@ -627,20 +677,58 @@ public:
     (void)queuePackedFrame(ContainerTopic::statistics, payload);
   }
 
-  void acknowledgeResourceDelta(bool accepted)
+  // Answer the pending request. adopted carries what the container now uses
+  // and may be sent more than once as adoption progresses; the latest wins.
+  bool answerResourceDelta(ProdigyWire::ResourceDelta answer)
   {
-    if (accepted && pendingResourceDeltaValid)
+    if (!pendingResourceDeltaValid || answer.deltaID != pendingResourceDelta.deltaID ||
+        answer.phase == ProdigyWire::ResourceDeltaPhase::request)
     {
-      parameters.nLogicalCores = pendingResourceDeltaCores;
-      parameters.memoryMB = pendingResourceDeltaMemoryMB;
-      parameters.storageMB = pendingResourceDeltaStorageMB;
+      return false;
     }
-
-    pendingResourceDeltaValid = false;
+    answer.isDownscale = pendingResourceDelta.isDownscale;
+    answer.graceSeconds = pendingResourceDelta.graceSeconds;
     String payload;
-    ProdigyWire::Writer writer(payload);
-    writer.u8(accepted ? uint8_t(1) : uint8_t(0));
-    (void)queuePackedFrame(ContainerTopic::resourceDeltaAck, payload);
+    if (!ProdigyWire::serializeResourceDelta(payload, answer)) return false;
+    if (answer.phase == ProdigyWire::ResourceDeltaPhase::adopted)
+    {
+      parameters.nLogicalCores = answer.nLogicalCores;
+      parameters.memoryMB = answer.memoryMB;
+      parameters.storageMB = answer.storageMB;
+    }
+    pendingResourceDeltaReply = payload;
+    return queuePackedFrame(ContainerTopic::resourceDelta, payload);
+  }
+
+  bool adoptResourceDelta(uint64_t deltaID, uint16_t nLogicalCores, uint32_t cpuMillis, uint32_t memoryMB, uint32_t storageMB)
+  {
+    ProdigyWire::ResourceDelta answer = pendingResourceDelta;
+    answer.phase = ProdigyWire::ResourceDeltaPhase::adopted;
+    answer.deltaID = deltaID;
+    answer.nLogicalCores = nLogicalCores;
+    answer.cpuMillis = cpuMillis;
+    answer.memoryMB = memoryMB;
+    answer.storageMB = storageMB;
+    answer.reason.clear();
+    return answerResourceDelta(std::move(answer));
+  }
+
+  bool rejectResourceDelta(uint64_t deltaID, const String& reason)
+  {
+    ProdigyWire::ResourceDelta answer = pendingResourceDelta;
+    answer.phase = ProdigyWire::ResourceDeltaPhase::rejected;
+    answer.deltaID = deltaID;
+    answer.reason.assign(reason);
+    return answerResourceDelta(std::move(answer));
+  }
+
+  bool deferResourceDelta(uint64_t deltaID, const String& reason)
+  {
+    ProdigyWire::ResourceDelta answer = pendingResourceDelta;
+    answer.phase = ProdigyWire::ResourceDeltaPhase::deferred;
+    answer.deltaID = deltaID;
+    answer.reason.assign(reason);
+    return answerResourceDelta(std::move(answer));
   }
 
   void acknowledgeCredentialsRefresh(void)
@@ -759,31 +847,30 @@ public:
         }
       case ContainerTopic::resourceDelta:
         {
-          uint16_t nLogicalCores = parameters.nLogicalCores;
-          uint32_t memoryMB = parameters.memoryMB;
-          uint32_t storageMB = parameters.storageMB;
-          bool isDownscale = false;
-          uint32_t graceSeconds = 0;
-          pendingResourceDeltaValid = false;
-
-          if (ProdigyWire::deserializeResourceDeltaPayload(
-                  args,
-                  uint64_t(terminal - args),
-                  nLogicalCores,
-                  memoryMB,
-                  storageMB,
-                  isDownscale,
-                  graceSeconds) == false)
+          ProdigyWire::ResourceDelta request = {};
+          if (!ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), request) ||
+              request.phase != ProdigyWire::ResourceDeltaPhase::request)
           {
             break;
           }
-
-          pendingResourceDeltaCores = nLogicalCores;
-          pendingResourceDeltaMemoryMB = memoryMB;
-          pendingResourceDeltaStorageMB = storageMB;
+          // The Neuron re-sends a pending request on every connection. The
+          // same deltaID is the same resize: repeat the latest answer.
+          if (pendingResourceDeltaValid && request.deltaID == pendingResourceDelta.deltaID)
+          {
+            resendResourceDeltaReply();
+            break;
+          }
+          pendingResourceDelta = request;
+          pendingResourceDeltaReply.clear();
           pendingResourceDeltaValid = true;
-
-          target->resourceDelta(nLogicalCores, memoryMB, storageMB, isDownscale, graceSeconds);
+          if (resizeAdopter) resizeAdopter->resourceDelta(pendingResourceDelta);
+          else
+          {
+            // Undeclared: the Neuron's own step completed the resize.
+            parameters.nLogicalCores = request.nLogicalCores;
+            parameters.memoryMB = request.memoryMB;
+            parameters.storageMB = request.storageMB;
+          }
           break;
         }
       case ContainerTopic::advertisementPairing:
@@ -890,7 +977,7 @@ public:
         }
       case ContainerTopic::resourceDeltaAck:
         {
-          // resourceDeltaAck is a container->neuron path and should not arrive from neuron.
+          // Retired; never reused.
           break;
         }
       case ContainerTopic::credentialsRefresh:

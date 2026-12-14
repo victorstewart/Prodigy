@@ -89,18 +89,6 @@ public:
       service->pairing(secret, advertisedService, activate);
    }
 
-   void resourceDelta(uint16_t nLogicalCores,
-                      uint32_t memoryMB,
-                      uint32_t storageMB,
-                      bool isDownscale,
-                      uint32_t graceSeconds) override
-   {
-      (void)isDownscale;
-      (void)graceSeconds;
-      neuron->acknowledgeResourceDelta(nLogicalCores > 0 && memoryMB > 0 &&
-                                       storageMB > 0);
-   }
-
    void credentialsRefresh(const CredentialDelta&) override
    {
       if (service)

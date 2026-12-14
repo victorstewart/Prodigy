@@ -1475,9 +1475,10 @@ public:
   bool artifactQuotaVerified = false;
   bool storageUsesLoopFilesystem = false;
   ResourceDeltaMode resourceDeltaMode = ResourceDeltaMode::none;
-  uint16_t pendingDeltaLogicalCores = 0;
-  uint32_t pendingDeltaMemoryMB = 0;
-  uint32_t pendingDeltaStorageMB = 0;
+  // Resize adoption, declared in the container's latest ready frame. An
+  // empty ready frame declares none.
+  ProdigyWire::ResizeAdoptionDeclaration resizeDeclaration = {};
+  uint64_t resizeLocalDeltaSequence = 0;
   String artifactRootPath;
   String rootfsPath;
   String executePath;
