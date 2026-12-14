@@ -3054,6 +3054,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
+      NAME prodigy_tidesdb_inline_owner_contract
+      COMMAND ${CMAKE_COMMAND} -DPRODIGY_ROOT=${PRODIGY_ROOT} -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/assert_tidesdb_inline_owner_contract.cmake
+   )
+
+   add_test(
       NAME prodigy_mothership_file_limits_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_file_limits_unit
    )
