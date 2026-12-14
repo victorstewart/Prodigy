@@ -52860,7 +52860,7 @@ int main(void)
         "managed-machine-demand",
         "master-machine-loss",
         "missing-owner-inventory-observation",
-        "nametag-source-baseline-relay",
+        "source-baseline-relay",
         "neuron-accept-control",
         "neuron-internet-benchmark",
         "neuron-kill-pending-restart",
@@ -54121,7 +54121,7 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "nametag-source-baseline-relay") == 0)
+      only != nullptr && strcmp(only, "source-baseline-relay") == 0)
   {
     testNeuronSourceBaselineRelayRequiresApp11(suite);
     testBrainSourceBaselineQueryRecoversReceipt(suite);
