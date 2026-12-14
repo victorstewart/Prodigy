@@ -2248,7 +2248,10 @@ static void testBtrfsImageInstall(TestSuite& suite)
     constexpr uint64_t size = 128ull << 20;
     constexpr int busyRounds = 32;
     constexpr int64_t boundMs = 3'000;
-    const char *busyPath = "/containers/fiemap-busy";
+    // Under the fixture's private Btrfs mount, like the hole fixtures above;
+    // never the machine's /containers.
+    const std::string busyFile = btrfsPath("fiemap-busy");
+    const char *busyPath = busyFile.c_str();
     const int writer = ::open(busyPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     int flags = 0;
     const bool prepared = writer >= 0 && !::ioctl(writer, FS_IOC_GETFLAGS, &flags) &&

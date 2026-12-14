@@ -258,6 +258,18 @@ if(_position EQUAL -1)
    string(APPEND _failures "\n  test_pid_namespace_guard.c no longer keeps Guardian off the host's /crashreport.txt")
 endif()
 
+# A test names a file under the machine's /containers or /run/prodigy only
+# through ContainerStoreRoot or its fixture's root, never as a literal it then
+# opens, creates or unlinks.
+file(GLOB _literal_tests "${PRODIGY_ROOT}/prodigy/dev/tests/*.cpp")
+foreach(_literal_test IN LISTS _literal_tests)
+   file(READ "${_literal_test}" _literal_text)
+   if(_literal_text MATCHES "const char \\*[A-Za-z_]+ = \"/(containers|run/prodigy)/" OR
+      _literal_text MATCHES "(open|creat|unlink|rename|truncate|fopen)\\(\"/(containers|run/prodigy)/")
+      string(APPEND _failures "\n  ${_literal_test} opens or names a file under the machine's /containers or /run/prodigy")
+   endif()
+endforeach()
+
 # A test that builds a Unix socket path at run time checks it against
 # sun_path, so an overlong path fails with its real cause instead of a
 # fallback (tests/test_scratch.h).
