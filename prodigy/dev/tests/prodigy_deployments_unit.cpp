@@ -7349,7 +7349,7 @@ static void testReplacementWaitLifetime(TestSuite& suite)
 // pairing per shard group: the lowest secret in a group survives, duplicate,
 // conflicting and orphaned halves are withdrawn before the keeper replays,
 // and a group's live replacement withdraws first and leaves other groups.
-static void testCurrentApp6PairingRecovery(TestSuite& suite)
+static void testShardedClientPairingRecovery(TestSuite& suite)
 {
   struct Event {
     uint128_t secret;
@@ -7370,13 +7370,17 @@ static void testCurrentApp6PairingRecovery(TestSuite& suite)
     { events->push_back({secret, true, true}); }
   };
 
-  for (uint64_t prefix : nametagDatabaseClientPrefixes) {
+  // Exercise client prefixes across both bytes of the publishing application ID.
+  constexpr uint16_t subscriberID = 4'001;
+  constexpr uint16_t publishers[] = {255, 256, 1'025, 32'768, 49'153};
+  for (uint16_t publisherID : publishers) {
+    const uint64_t prefix = MeshServices::generateStatefulService(publisherID, MeshStatefulRole::clients);
     Vector<Event> events;
     Mesh mesh;
     Node subscriber, keeper, spare, otherKeeper, otherSpare;
     subscriber.events = keeper.events = spare.events = otherKeeper.events = otherSpare.events = &events;
     subscriber.meshAddress = 0x10;
-    subscriber.applicationID = MeshRegistry::Nametag::applicationID;
+    subscriber.applicationID = subscriberID;
     const auto service = MeshServices::constrainPrefixToGroup(prefix, 0);
     const auto otherGroup = MeshServices::constrainPrefixToGroup(prefix, 1);
     subscriber.subscriptions.emplace(prefix, Subscription(prefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
@@ -7384,7 +7388,7 @@ static void testCurrentApp6PairingRecovery(TestSuite& suite)
     uint128_t address = 0x20;
     for (auto *node : {&keeper, &spare, &otherKeeper, &otherSpare}) {
       const auto advertised = node == &otherKeeper || node == &otherSpare ? otherGroup : service;
-      node->applicationID = ApplicationConfig::extractApplicationID(prefix);
+      node->applicationID = publisherID;
       node->meshAddress = address++; node->remainingSubscriberCapacity = 10;
       node->advertisements.emplace(advertised, Advertisement(advertised, ContainerState::healthy, ContainerState::destroying, 200));
       mesh.logAdvertisement(node, advertised, true);
@@ -7405,43 +7409,42 @@ static void testCurrentApp6PairingRecovery(TestSuite& suite)
         subscriber.subscribedTo.countEntriesFor(service) == 1 && subscriber.subscribedTo.countEntriesFor(otherGroup) == 1 &&
         keeper.remainingSubscriberCapacity == 9 && otherKeeper.remainingSubscriberCapacity == 9 &&
         spare.remainingSubscriberCapacity == 10 && otherSpare.remainingSubscriberCapacity == 10,
-        "app6_recovery_keeps_one_lowest_secret_in_every_shard_group_and_refunds_duplicates");
+        "sharded_subscription_recovery_keeps_one_lowest_secret_in_every_shard_group_and_refunds_duplicates");
     const auto firstActivation = std::find_if(events.begin(), events.end(), [](const auto& event) { return event.active; });
-    const auto peerApplicationID = ApplicationConfig::extractApplicationID(prefix);
     suite.expect(firstActivation != events.end() && std::distance(events.begin(), firstActivation) == 4 &&
         std::all_of(events.begin(), firstActivation, [&](const auto& event) {
-          return (event.secret == 2 || event.secret == 6) && (!event.subscriberSide || event.peerApplicationID == peerApplicationID);
+          return (event.secret == 2 || event.secret == 6) && (!event.subscriberSide || event.peerApplicationID == publisherID);
         }) &&
         std::all_of(firstActivation, events.end(), [](const auto& event) {
           return event.active && event.replay && (event.secret == 1 || event.secret == 5);
         }) &&
         std::distance(firstActivation, events.end()) == 4,
-        "app6_recovery_withdraws_each_group_duplicate_before_replaying_its_keeper");
+        "sharded_subscription_recovery_withdraws_each_group_duplicate_before_replaying_its_keeper");
     events.clear();
     mesh.unifyPairingHalves();
     suite.expect(events.empty() && mesh.pairingSecretFor(&keeper, &subscriber, service) == 1 &&
         mesh.pairingSecretFor(&otherKeeper, &subscriber, otherGroup) == 5,
-        "app6_pairing_reconciliation_is_idempotent");
+        "sharded_subscription_pairing_reconciliation_is_idempotent");
     keeper.advertisements.erase(service);
     mesh.stopAdvertisement(service, &keeper, true);
     suite.expect(mesh.pairingSecretFor(&spare, &subscriber, service) != 0 &&
         subscriber.subscribedTo.countEntriesFor(service) == 1 && !events.empty() && !events.front().active &&
         mesh.pairingSecretFor(&otherKeeper, &subscriber, otherGroup) == 5 &&
         subscriber.subscribedTo.countEntriesFor(otherGroup) == 1,
-        "app6_live_replacement_withdraws_old_secret_then_repairs_only_that_group");
+        "sharded_subscription_live_replacement_withdraws_old_secret_then_repairs_only_that_group");
   }
   Vector<Event> events;
-  Mesh truthWithoutAdvertiser;
-  Node app6;
-  app6.applicationID = MeshRegistry::Nametag::applicationID;
-  app6.events = &events;
-  const uint64_t truthClients = MeshRegistry::Truth::clients;
-  app6.subscriptions.emplace(truthClients, Subscription(truthClients, ContainerState::scheduled,
+  Mesh withoutAdvertiser;
+  Node subscriber;
+  subscriber.applicationID = subscriberID;
+  subscriber.events = &events;
+  const uint64_t clients = MeshServices::generateStatefulService(publishers[0], MeshStatefulRole::clients);
+  subscriber.subscriptions.emplace(clients, Subscription(clients, ContainerState::scheduled,
       ContainerState::destroying, SubscriptionNature::any));
-  truthWithoutAdvertiser.logSubscription(&app6, truthClients, SubscriptionNature::any, true);
-  truthWithoutAdvertiser.unifyPairingHalves();
-  suite.expect(events.empty() && app6.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(truthClients, 0)) == 0,
-      "truth_subscription_without_a_local_advertiser_manufactures_no_mesh_pairing");
+  withoutAdvertiser.logSubscription(&subscriber, clients, SubscriptionNature::any, true);
+  withoutAdvertiser.unifyPairingHalves();
+  suite.expect(events.empty() && subscriber.subscribedTo.countEntriesFor(MeshServices::constrainPrefixToGroup(clients, 0)) == 0,
+      "client_subscription_without_a_local_advertiser_manufactures_no_mesh_pairing");
 }
 
 static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
@@ -14888,7 +14891,7 @@ int main(void)
     testAllMastersBootstrapSeedingSubscription(suite);
     testBridgeGreenSeedSubscription(suite);
     testCousinAuthorizationIndependentOfShardGrowth(suite);
-    testCurrentApp6PairingRecovery(suite);
+    testShardedClientPairingRecovery(suite);
     if (selector != nullptr) {
       dprintf(STDOUT_FILENO, "bootstrap_seeding_subscription passed=%d failed=%d\n", suite.passed, suite.failed);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
