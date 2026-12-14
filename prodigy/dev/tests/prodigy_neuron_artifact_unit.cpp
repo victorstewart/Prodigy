@@ -788,6 +788,11 @@ static bool loadFixture(String& blob)
   return blob.size() > headerText.size() && prodigyValidateDiscombobulatorBlobHeaderText(header, &failure);
 }
 
+// The deadline is a hang guard, not a latency budget: each caller asserts its
+// property once done() holds. On a loaded shared host one hashed, synced and
+// published artifact can take seconds.
+static constexpr uint64_t artifactRingHangGuardMs = 60'000;
+
 static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
 {
   Ring::exit = false;
@@ -809,7 +814,7 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
   tickDispatcher.done = done;
   tick.setTimeoutMs(5);
   Ring::queueTimeout(&tick);
-  ring.arm(1500);
+  ring.arm(artifactRingHangGuardMs);
   Ring::start();
   Ring::exit = false;
 }
