@@ -12546,6 +12546,20 @@ public:
     uint32_t memoryMB = 0;
     uint32_t storageMB = 0;
     uint8_t applied = 0;
+    uint64_t deploymentID = 0;
+    uint64_t deltaID = 0;
+    ProdigyResizeOutcome outcome = ProdigyResizeOutcome::notDeclared;
+
+    bool matches(const ProdigyResizeAdoptionRecord *record, uint64_t currentEpoch, uint64_t liveDeploymentID) const
+    {
+      if (epoch != currentEpoch || deploymentID != liveDeploymentID || !record || record->outstanding() ||
+          record->deploymentID != deploymentID || record->deltaID != deltaID ||
+          record->outcome != uint8_t(outcome)) return false;
+      // A repeated adoption cannot substitute new values for the recorded receipt.
+      return outcome != ProdigyResizeOutcome::adopted ||
+          (record->adoptedCores == cores && record->adoptedMemoryMB == memoryMB &&
+           record->adoptedStorageMB == storageMB);
+    }
   };
   bytell_hash_map<uint128_t, DeferredResizeObservation> deferredResizeObservations;
 
@@ -12558,14 +12572,26 @@ public:
       return;
     }
     if (!masterAuthorityRuntimeStateDurable || !containerRetirementAuthorityAcknowledged()) return;
-    auto ready = std::move(deferredResizeObservations);
-    deferredResizeObservations.clear();
-    for (const auto& [uuid, observation] : ready)
+    const bool bounded = boundedAuthorityEffects();
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    // Observing one member can advance authority or re-enter this drain.
+    // Only the revision whose exact transition digest was acknowledged is ready.
+    const auto generation = masterAuthorityRuntimeState.generation;
+    const auto epoch = masterAuthorityEpoch;
+    Vector<uint128_t> ready;
+    for (const auto& entry : deferredResizeObservations) ready.push_back(entry.first);
+    for (const auto uuid : ready)
     {
+      if (lifetime.expired() || epoch != masterAuthorityEpoch || generation != masterAuthorityRuntimeState.generation ||
+          (bounded && (!isActiveMaster() || !recoveryAuthoritySnapshotDurable()))) return;
+      auto it = deferredResizeObservations.find(uuid);
+      if (it == deferredResizeObservations.end()) continue;
+      const auto observation = it->second;
+      deferredResizeObservations.erase(it);
       auto live = containers.find(uuid);
-      if (observation.epoch != masterAuthorityEpoch || observation.machine == nullptr ||
-          !machines.contains(observation.machine) || live == containers.end() || live->second == nullptr ||
-          live->second->machine != observation.machine ||
+      if (observation.machine == nullptr || !machines.contains(observation.machine) ||
+          live == containers.end() || live->second == nullptr || live->second->machine != observation.machine ||
+          !observation.matches(resizeAdoptionRecord(uuid), masterAuthorityEpoch, live->second->deploymentID) ||
           !statefulServingResourceObservationSupported(observation.machine)) continue;
       applyContainerResourceObservation(observation.machine, live->second, uuid, observation.cores,
                                         observation.memoryMB, observation.storageMB, observation.applied);
@@ -12602,10 +12628,10 @@ public:
   {
     refused = retry = false;
     ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(container->uuid);
-    if (record == nullptr || record->deltaID != deltaID) return false;
+    if (!record || record->deltaID != deltaID || record->deploymentID != container->deploymentID) return false;
     if (outcome == ProdigyResizeOutcome::deferred)
     {
-      if (record->answered && record->outcome == uint8_t(ProdigyResizeOutcome::deferred)) return true;
+      if (record->answered) return record->outcome == uint8_t(ProdigyResizeOutcome::deferred);
       if (record->deferredSinceMs == 0) record->deferredSinceMs = Time::now<TimeResolution::ms>();
     }
     else if (record->answered && record->outcome != uint8_t(ProdigyResizeOutcome::deferred))
@@ -58924,23 +58950,32 @@ public:
             // deployment horizontally.
             bool refused = false, retry = false;
             const ProdigyResizeOutcome result = ProdigyResizeOutcome(outcome);
+            if (boundedAuthorityEffects() && !isActiveMaster()) break;
+            if ((result == ProdigyResizeOutcome::adopted && !applied) ||
+                (result == ProdigyResizeOutcome::failed && applied)) break;
+            // Persistence may complete inline and replace the member or the delta.
+            DeferredResizeObservation observation{neuron->machine, masterAuthorityEpoch, cores, memoryMB, storageMB,
+                                                  applied, container->deploymentID, deltaID, result};
+            const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
             if (!recordResizeAdoptionReply(container, deltaID, result, cores, memoryMB, storageMB, reasonCode, reason, refused, retry) ||
-                result == ProdigyResizeOutcome::deferred) break;
+                result == ProdigyResizeOutcome::deferred || lifetime.expired()) break;
+            const auto current = containers.find(uuid);
+            const auto *record = resizeAdoptionRecord(uuid);
+            if (!weAreMaster || !machines.contains(observation.machine) ||
+                current == containers.end() || current->second != container || container->machine != observation.machine ||
+                !observation.matches(record, masterAuthorityEpoch, container->deploymentID)) break;
             if (retry)
             {
               auto deployment = deployments.find(container->deploymentID);
-              const ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(uuid);
-              if (record != nullptr && deployment != deployments.end() && deployment->second != nullptr)
+              if (deployment != deployments.end() && deployment->second != nullptr)
                 deployment->second->sendResizeGrant(container, record->cores, record->memoryMB, record->storageMB,
                     record->isDownscale, deployment->second->plan.config.sTilKillable, true);
               break;
             }
             // A refused grant that the cgroup still holds (a timed-out
             // upscale in use) is reported as refused like any other.
-            if (refused) applied = 0;
-            // The recorded answer is durable and acknowledged before its
-            // observation applies.
-            deferredResizeObservations[uuid] = {neuron->machine, masterAuthorityEpoch, cores, memoryMB, storageMB, applied};
+            if (refused) observation.applied = 0;
+            deferredResizeObservations[uuid] = observation;
             applyDeferredResizeObservations();
             break;
           }
