@@ -1900,7 +1900,7 @@ int main(void)
   suite.expect(stringContains(multiBrainPlan.installCommand, "systemctl restart prodigy && rm -rf"), "plan_install_command_multi_brain_restarts_without_socket_wait");
 
   suite.expect(stringContains(plan.systemdUnit, "Environment=LD_LIBRARY_PATH=/opt/prodigy-root/lib"), "plan_systemd_ld_library_path");
-#if NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
+#if PRODIGY_DEV_FAKE_IPV4_ROUTE
   suite.expect(stringContains(plan.systemdUnit, "Environment=PRODIGY_HOST_INGRESS_EBPF=/opt/prodigy-root/host.ingress.router.dev.ebpf.o"), "plan_systemd_host_ingress_ebpf");
 #else
   suite.expect(stringContains(plan.systemdUnit, "Environment=PRODIGY_HOST_INGRESS_EBPF=/opt/prodigy-root/host.ingress.router.ebpf.o"), "plan_systemd_host_ingress_ebpf");

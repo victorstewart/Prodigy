@@ -1066,7 +1066,7 @@ foreach(prodigy_target IN LISTS PRODIGY_PTHREAD_TARGETS)
 endforeach()
 
 target_compile_definitions(prodigy PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
-target_compile_definitions(prodigy PUBLIC NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE=1)
+target_compile_definitions(prodigy PUBLIC PRODIGY_DEV_FAKE_IPV4_ROUTE=1)
 target_compile_definitions(mothership PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 target_compile_definitions(prodigy_ready_container PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_bundle_artifact_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
@@ -1296,7 +1296,7 @@ add_custom_command(OUTPUT test-fixtures/overlay_relay_reencap_fixture.ebpf.o
 add_custom_target(overlay_relay_reencap_fixture DEPENDS test-fixtures/overlay_relay_reencap_fixture.ebpf.o)
 
 add_custom_command(OUTPUT host.ingress.router.dev.ebpf.o
-                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DNAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE=1 -MMD -MF host.ingress.router.dev.ebpf.o.d -c ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c -o host.ingress.router.dev.ebpf.o
+                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DSWITCHBOARD_DEV_FAKE_IPV4_ROUTE=1 -MMD -MF host.ingress.router.dev.ebpf.o.d -c ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c -o host.ingress.router.dev.ebpf.o
                    DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c
                    DEPFILE host.ingress.router.dev.ebpf.o.d)
 

@@ -89,8 +89,8 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #pragma once
 #include <charconv>
 
-#ifndef NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
-#define NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE 0
+#ifndef PRODIGY_DEV_FAKE_IPV4_ROUTE
+#define PRODIGY_DEV_FAKE_IPV4_ROUTE 0
 #endif
 
 enum class BrainTimeoutFlags : uint64_t {
@@ -24964,7 +24964,7 @@ public:
     }
 
     bool fakeIPv4Mode = false;
-#if NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
+#if PRODIGY_DEV_FAKE_IPV4_ROUTE
     if (const char *mode = getenv("PRODIGY_DEV_FAKE_IPV4_MODE"); mode && mode[0] == '1' && mode[1] == '\0')
     {
       fakeIPv4Mode = true;
