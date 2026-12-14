@@ -2447,6 +2447,7 @@ public:
   bytell_hash_set<Mothership *> activeMotherships;
   bytell_hash_set<String> pendingReservedApplicationNames;
   bytell_hash_set<uint16_t> pendingReservedApplicationIDs;
+  bool applicationIDWritePending = false;
   bytell_hash_set<uint16_t> pendingApiCredentialApplications;
   struct PendingConfigureOwnershipReceipt
   {
@@ -2718,6 +2719,7 @@ public:
   {
     if (auto byName = reservedApplicationIDsByName.find(applicationName); byName != reservedApplicationIDsByName.end())
     {
+      if (boundedAuthorityEffects() && pendingReservedApplicationIDs.contains(byName->second)) return false;
       applicationID = byName->second;
       return true;
     }
@@ -3025,6 +3027,81 @@ public:
     }
 
     return 0;
+  }
+
+  // The authority transition omits both reservation maps and the cursor.
+  // Only the local full snapshot can prove these fields with today's wire.
+  bool soleApplicationIDAuthority() const
+  {
+    return isActiveMaster() && nBrains == 1 && authorityCommitVotes().size() == 1;
+  }
+
+  void reserveBoundedApplicationID(const ApplicationIDReserveRequest& request,
+                                   std::function<void(ApplicationIDReserveResponse)> complete)
+  {
+    ApplicationIDReserveResponse response = {};
+    response.applicationName.assign(request.applicationName.data(), request.applicationName.size());
+    auto reject = [&](const String& reason) {
+      response.failure.assign(reason);
+      complete(std::move(response));
+    };
+    if (!soleApplicationIDAuthority())
+      return reject("application ID allocation requires a verified sole voter until peers confirm the mapping and cursor"_ctv);
+    // Serialize changes to the shared cursor. An indeterminate write leaves
+    // its ID unavailable for use, but an exact retry can obtain a new proof.
+    if (applicationIDWritePending)
+      return reject("application reservation durability pending. Retry after confirmation"_ctv);
+    const auto byName = reservedApplicationIDsByName.find(request.applicationName);
+    const bool created = byName == reservedApplicationIDsByName.end();
+    uint16_t id = request.requestedApplicationID;
+    if (!created)
+    {
+      if (id && id != byName->second) return reject("applicationName already reserved with different applicationID"_ctv);
+      id = byName->second;
+      auto reverse = reservedApplicationNamesByID.find(id);
+      if (!id || reverse == reservedApplicationNamesByID.end() || !reverse->second.equals(request.applicationName) ||
+          !nextReservableApplicationID || (id < UINT16_MAX && nextReservableApplicationID <= id))
+        return reject("inconsistent application reservation mapping or cursor"_ctv);
+    }
+    if (masterAuthorityGenerationExhaustedInTerm()) return reject("master authority generation is exhausted"_ctv);
+    if (created)
+    {
+      if (!id) id = takeNextReservableApplicationID();
+      if (!id) return reject("applicationID allocation exhausted"_ctv);
+      String failure;
+      if (!reserveApplicationIDMapping(request.applicationName, id, &failure)) return reject(failure);
+      pendingReservedApplicationNames.insert(response.applicationName);
+      pendingReservedApplicationIDs.insert(id);
+    }
+    applicationIDWritePending = true;
+    const uint16_t cursor = nextReservableApplicationID;
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
+    auto written = std::make_shared<bool>(false);
+    auto matches = [this, name = response.applicationName, id, cursor] {
+      const auto forward = reservedApplicationIDsByName.find(name);
+      const auto reverse = reservedApplicationNamesByID.find(id);
+      return nextReservableApplicationID == cursor && forward != reservedApplicationIDsByName.end() &&
+             forward->second == id && reverse != reservedApplicationNamesByID.end() && reverse->second.equals(name);
+    };
+    // A newer generation may advance the frontier without confirming this
+    // write. Check the specific receipt and recheck its contents at release.
+    commitMasterAuthorityStateChangeAsync([written, matches](bool durable) { *written = durable && matches(); });
+    awaitAuthorityEffect(epoch, generation,
+        [this, response = std::move(response), id, created, complete = std::move(complete)]
+        (AuthorityCommitOutcome outcome, const String& failure) mutable {
+          applicationIDWritePending = false;
+          if (outcome == AuthorityCommitOutcome::committed)
+          {
+            pendingReservedApplicationNames.erase(response.applicationName);
+            pendingReservedApplicationIDs.erase(id);
+            response.applicationID = id;
+            response.created = created;
+            response.success = true;
+          }
+          else response.failure.assign(failure);
+          complete(std::move(response));
+        }, [this, written, matches] { return *written && soleApplicationIDAuthority() && matches(); });
   }
 
   uint8_t takeNextReservableServiceSlot(uint16_t applicationID)
@@ -16533,7 +16610,8 @@ public:
 
   bool isApplicationIDReserved(uint16_t applicationID) const
   {
-    return reservedApplicationNamesByID.find(applicationID) != reservedApplicationNamesByID.end();
+    return reservedApplicationNamesByID.find(applicationID) != reservedApplicationNamesByID.end() &&
+           (!boundedAuthorityEffects() || !pendingReservedApplicationIDs.contains(applicationID));
   }
 
   // Every application, Nametag's included, takes the same generic admission:
@@ -54375,6 +54453,17 @@ public:
           else if (isValidReservedApplicationName(request.applicationName) == false)
           {
             response.failure.assign("applicationName invalid"_ctv);
+          }
+          else if (request.createIfMissing && boundedAuthorityEffects())
+          {
+            PendingAuthorityReply<ApplicationIDReserveResponse> pending{
+                mothership, mothership->connectionIncarnation, masterAuthorityEpoch, 0, {}};
+            reserveBoundedApplicationID(request,
+                [this, pending = std::move(pending)](ApplicationIDReserveResponse result) mutable {
+                  pending.response = std::move(result);
+                  sendAuthorityReply(pending, MothershipTopic::reserveApplicationID, "application-id-confirmed");
+                });
+            break;
           }
           else
           {

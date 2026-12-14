@@ -695,6 +695,110 @@ public:
   }
 };
 
+static void testBoundedApplicationID(Suite& suite)
+{
+  EffectProbeBrain brain;
+  brain.masterAuthorityEpoch = 3;
+  brain.weAreMaster = brain.hasCompletedInitialMasterElection = brain.ignited = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.clusterUUID = 0xB001;
+  brain.authorityCommitTimeoutMs = 30'000;
+  brain.nextReservableApplicationID = 41000;
+  ApplicationIDReserveRequest request = {};
+  request.applicationName.assign("stagingApp"_ctv);
+  ApplicationIDReserveResponse reply = {};
+  unsigned replies = 0;
+  auto submit = [&] {
+    brain.reserveBoundedApplicationID(request, [&](ApplicationIDReserveResponse result) {
+      reply = std::move(result);
+      ++replies;
+    });
+  };
+  auto expire = [&] { brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs); };
+
+  brain.nBrains = 2;
+  submit();
+  suite.expect(replies == 1 && !reply.success && !reply.applicationID && !brain.writes &&
+                   brain.nextReservableApplicationID == 41000 && !brain.reservedApplicationIDsByName.contains(request.applicationName),
+               "application_id_unsupported_topology_cannot_mutate");
+  brain.nBrains = 1;
+  submit();
+  uint16_t resolved = 0;
+  suite.expect(replies == 1 && brain.writes == 1 && brain.nextReservableApplicationID == 41001 &&
+                   !brain.isApplicationIDReserved(41000) && !brain.resolveReservedApplicationID(request.applicationName, resolved),
+               "application_id_unconfirmed_mapping_cannot_authorize_dependents");
+  submit();
+  suite.expect(replies == 2 && !reply.success && !reply.applicationID && brain.writes == 1,
+               "application_id_pending_retry_never_confirms");
+  brain.finishWrite();
+  suite.expect(replies == 3 && reply.success && reply.created && reply.applicationID == 41000 &&
+                   brain.isApplicationIDReserved(41000) && brain.resolveReservedApplicationID(request.applicationName, resolved) &&
+                   resolved == 41000, "application_id_confirmed_snapshot_releases_mapping");
+
+  request.requestedApplicationID = 41000;
+  brain.nBrains = 2;
+  submit();
+  suite.expect(replies == 4 && !reply.success && !reply.applicationID && brain.writes == 1,
+               "application_id_multi_voter_retry_never_echoes_unproved_id");
+  brain.nBrains = 1;
+  submit();
+  suite.expect(replies == 4 && brain.writes == 2 && brain.nextReservableApplicationID == 41001,
+               "application_id_exact_retry_requires_own_receipt");
+  brain.finishWrite();
+  suite.expect(replies == 5 && reply.success && !reply.created && reply.applicationID == 41000,
+               "application_id_exact_retry_confirms_original");
+  submit();
+  ++brain.nextReservableApplicationID;
+  brain.finishWrite();
+  expire();
+  suite.expect(replies == 6 && !reply.success && !reply.applicationID, "application_id_changed_cursor_blocks_success");
+  submit();
+  brain.reservedApplicationNamesByID.insert_or_assign(41000, String("different"_ctv));
+  brain.finishWrite();
+  expire();
+  suite.expect(replies == 7 && !reply.success && !reply.applicationID, "application_id_changed_reverse_blocks_success");
+  brain.reservedApplicationNamesByID.insert_or_assign(41000, request.applicationName);
+  submit();
+  brain.reservedApplicationIDsByName.insert_or_assign(request.applicationName, uint16_t(41001));
+  brain.finishWrite();
+  expire();
+  suite.expect(replies == 8 && !reply.success && !reply.applicationID, "application_id_changed_forward_blocks_success");
+  brain.reservedApplicationIDsByName.insert_or_assign(request.applicationName, uint16_t(41000));
+
+  request.applicationName.assign("laterApp"_ctv);
+  request.requestedApplicationID = 41010;
+  submit();
+  auto delayed = std::move(brain.write);
+  brain.commitMasterAuthorityStateChangeAsync({});
+  brain.finishWrite();
+  suite.expect(replies == 8 && !brain.isApplicationIDReserved(41010), "application_id_generation_alone_is_insufficient");
+  expire();
+  if (delayed) delayed(true);
+  suite.expect(replies == 9 && !reply.success && !reply.applicationID && !brain.isApplicationIDReserved(41010),
+               "application_id_late_receipt_cannot_settle_expired_reply");
+  submit();
+  brain.finishWrite();
+  suite.expect(replies == 10 && reply.success && !reply.created && reply.applicationID == 41010 &&
+                   brain.nextReservableApplicationID == 41011 && brain.isApplicationIDReserved(41010),
+               "application_id_reproof_after_timeout_preserves_cursor");
+  submit();
+  brain.advanceMasterAuthorityEpoch();
+  brain.finishWrite();
+  suite.expect(replies == 11 && !reply.success && !reply.applicationID && !brain.applicationIDWritePending,
+               "application_id_epoch_loss_invalidates_late_proof");
+  const auto writes = brain.writes;
+  request.requestedApplicationID = 41012;
+  submit();
+  suite.expect(replies == 12 && !reply.success && !reply.applicationID && brain.writes == writes &&
+                   brain.nextReservableApplicationID == 41011, "application_id_conflicting_retry_cannot_move_cursor");
+  request.requestedApplicationID = 41010;
+  submit();
+  brain.nBrains = 2;
+  brain.finishWrite();
+  expire();
+  suite.expect(replies == 13 && !reply.success && !reply.applicationID, "application_id_topology_change_blocks_release");
+}
+
 static int runBoundedAuthorityEffects()
 {
   Suite suite;
@@ -702,6 +806,7 @@ static int runBoundedAuthorityEffects()
   neuron.uuid = 0xB011;
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
+  testBoundedApplicationID(suite);
   {
     EffectProbeBrain brain;
     using Receipt = EffectProbeBrain::RuntimePersistenceResult;
