@@ -1012,6 +1012,33 @@ static void testFailedContainerArtifactGCRunsOnWorker(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+// Destroying a container whose killed processes have not all exited yet
+// must not hold the Neuron's Ring: the cgroup tree is removed by a Ring timer
+// once it empties.
+static void testCgroupTreeRemovalRetriesOnTheRing(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  const std::filesystem::path slice = std::filesystem::absolute(std::filesystem::path(store.root.c_str()) / "fake.slice");
+  std::filesystem::create_directories(slice / "leaf");
+  std::filesystem::create_directories(slice / "isolated.0");
+  std::ofstream(slice / "leaf" / "still-populated") << "1";
+  String path = {};
+  path.assign(slice.c_str());
+
+  const auto started = std::chrono::steady_clock::now();
+  ContainerCgroupTreeRemoval::start(path, 1, uint128_t(0xc6));
+  const auto tookUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+  suite.expect(tookUs < 5'000 && ContainerCgroupTreeRemoval::live() == 1 && std::filesystem::exists(slice / "leaf"),
+               "cgroup_tree_removal_returns_at_once_while_the_tree_is_populated");
+  std::filesystem::remove(slice / "leaf" / "still-populated");
+  runRingUntil(ring, [&] { return ContainerCgroupTreeRemoval::live() == 0; });
+  suite.expect(ring.timedOut == false && std::filesystem::exists(slice) == false,
+               "cgroup_tree_removal_removes_the_tree_once_it_empties");
+
+  std::filesystem::remove_all(slice);
+}
+
 static void testContainerArtifactVerificationYieldsAndFencesLaunch(TestSuite& suite)
 {
   ScopedArtifactStore store = {};
@@ -2546,6 +2573,7 @@ int main()
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);
+  testCgroupTreeRemovalRetriesOnTheRing(suite);
   String fixture = {};
   bool hasArtifactFixture = false;
   ScopedArtifactStore store = {};

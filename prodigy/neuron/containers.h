@@ -3866,6 +3866,99 @@ static inline void prodigySetFailedContainerArtifactRootOverride(const String& p
   prodigyFailedContainerArtifactRootOverrideStorage().assign(path);
 }
 
+// Removes a killed container's cgroup tree once the kernel has finished its
+// processes, retrying on a Ring timer instead of waiting on the Ring. Only
+// the tree's own directories are touched: <path>/isolated.N, <path>/leaf and
+// <path>. Gives up after retryLimit attempts with one error line, as the
+// blocking wait it replaces did after one second.
+class ContainerCgroupTreeRemoval final : public TimeoutDispatcher {
+public:
+
+  static constexpr uint32_t retryIntervalMs = 10;
+  static constexpr uint32_t retryLimit = 100;
+
+  static bool removeTree(const String& path, uint32_t isolatedChildren)
+  {
+    for (uint32_t index = 0; index < isolatedChildren; index += 1)
+    {
+      String child;
+      child.snprintf<"{}/isolated.{itoa}"_ctv>(path, index);
+      if (rmdir(child.c_str()) != 0 && errno != ENOENT)
+      {
+        return false;
+      }
+    }
+    String leaf;
+    leaf.snprintf<"{}/leaf"_ctv>(path);
+    String slice;
+    slice.assign(path);
+    return (rmdir(leaf.c_str()) == 0 || errno == ENOENT) &&
+           (rmdir(slice.c_str()) == 0 || errno == ENOENT);
+  }
+
+  static void start(const String& path, uint32_t isolatedChildren, uint128_t uuid)
+  {
+    auto *removal = new ContainerCgroupTreeRemoval();
+    removal->path.assign(path);
+    removal->isolatedChildren = isolatedChildren;
+    removal->uuid = uuid;
+    live() += 1;
+    removal->arm();
+  }
+
+  // Removals still waiting, for tests and shutdown diagnostics.
+  static uint32_t& live(void)
+  {
+    static uint32_t count = 0;
+    return count;
+  }
+
+private:
+
+  String path;
+  uint32_t isolatedChildren = 0;
+  uint128_t uuid = 0;
+  uint32_t attempts = 0;
+  TimeoutPacket timer = {};
+
+  void arm(void)
+  {
+    timer.clear();
+    timer.dispatcher = this;
+    timer.setTimeoutMs(retryIntervalMs);
+    Ring::queueTimeout(&timer);
+  }
+
+  void finish(void)
+  {
+    live() -= 1;
+    delete this;
+  }
+
+  void dispatchTimeout(TimeoutPacket *packet) override
+  {
+    if (packet != &timer)
+    {
+      return;
+    }
+    attempts += 1;
+    if (removeTree(path, isolatedChildren))
+    {
+      std::fprintf(stderr, "neuron container cgroup tree removed uuid=%llu\n", (unsigned long long)uuid);
+      finish();
+      return;
+    }
+    if (attempts >= retryLimit)
+    {
+      std::fprintf(stderr, "neuron container cgroup tree still populated after cgroup.kill uuid=%llu path=%s\n",
+                   (unsigned long long)uuid, path.c_str());
+      finish();
+      return;
+    }
+    arm();
+  }
+};
+
 class ContainerManager {
 private:
 
@@ -11165,19 +11258,7 @@ public:
     prodigyContainerCgroupSlicePath(container->name, path);
     const uint32_t isolatedChildren = std::min(container->plan.config.isolatedChildCgroups,
                                                prodigyContainerRuntimeLimits.maxIsolatedChildCgroups);
-    for (uint32_t index = 0; index < isolatedChildren; index += 1)
-    {
-      String child;
-      child.snprintf<"{}/isolated.{itoa}"_ctv>(path, index);
-      if (rmdir(child.c_str()) != 0 && errno != ENOENT)
-      {
-        return false;
-      }
-    }
-    String leaf;
-    leaf.snprintf<"{}/leaf"_ctv>(path);
-    return (rmdir(leaf.c_str()) == 0 || errno == ENOENT) &&
-           (rmdir(path.c_str()) == 0 || errno == ENOENT);
+    return ContainerCgroupTreeRemoval::removeTree(path, isolatedChildren);
   }
 
   // A process can outlive the container's main process in its cgroup tree.
@@ -11305,17 +11386,14 @@ public:
     const int slice = Filesystem::openDirectoryAt(-1, path);
     if (slice < 0) return errno == ENOENT;
     (void)Filesystem::openWriteAtClose(slice, "cgroup.kill"_ctv, "1"_ctv);
-    for (uint32_t attempt = 0; attempt < 1'000; attempt += 1)
-    {
-      String events = {};
-      Filesystem::openReadAtClose(slice, "cgroup.events"_ctv, events);
-      if (std::string_view(events.c_str(), events.size()).find("populated 0\n") != std::string_view::npos) break;
-      usleep(1'000);
-    }
     Filesystem::close(slice);
     if (removeContainerCgroupTree(container)) return removed();
-    std::fprintf(stderr, "neuron container cgroup tree still populated after cgroup.kill uuid=%llu path=%s\n",
-                 (unsigned long long)container->plan.uuid, path.c_str());
+    // The killed processes leave the tree as the kernel finishes them. The
+    // Ring does not wait for that: a timer retries the removal (the tree's
+    // directories only, so it needs nothing from the container record).
+    const uint32_t isolatedChildren = std::min(container->plan.config.isolatedChildCgroups,
+                                               prodigyContainerRuntimeLimits.maxIsolatedChildCgroups);
+    ContainerCgroupTreeRemoval::start(path, isolatedChildren, container->plan.uuid);
     return false;
   }
 
@@ -17728,12 +17806,13 @@ public:
       tree = container->cgroup;
     }
     if (tree < 0) return;
-    // A killed process leaves cgroup.procs as it exits; a pass that finds
-    // none ends the kill. A process forked during one pass dies in the next.
-    for (uint32_t attempt = 0; attempt < 1'000; attempt += 1)
+    // cgroup.kill kills every process in the tree, including any forked
+    // while it runs, without this thread waiting for them to exit. Destroy
+    // then removes the emptied tree. Where cgroup.kill is unavailable, one
+    // signal pass is sent; destroy's reap kills whatever remains.
+    if (prodigyCgroupWriteComplete(Filesystem::openWriteAtClose(tree, "cgroup.kill"_ctv, "1"_ctv), 1) == false)
     {
-      if (signalContainerCgroupTreeProcesses(tree, SIGKILL) == 0) break;
-      usleep(1'000);
+      (void)signalContainerCgroupTreeProcesses(tree, SIGKILL);
     }
     if (ownsTree) Filesystem::close(tree);
   }
