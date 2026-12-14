@@ -37,6 +37,12 @@ constexpr static const char *kResponse = "HTTP/1.1 200 OK\r\nContent-Length: 15\
 
 void appendEvidence(const char *stage, const char *detail = nullptr)
 {
+  // The evidence file belongs to the container's own root, never the host's.
+  if (prodigyProcessIsInsideItsContainerRoot() == 0)
+  {
+    return;
+  }
+
   int fd = open(kEvidencePath, O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
   if (fd < 0)
   {
@@ -379,7 +385,7 @@ public:
   void prepare(int argc, char *argv[])
   {
     (void)std::signal(SIGPIPE, SIG_IGN);
-    int evidenceFD = open(kEvidencePath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    int evidenceFD = prodigyProcessIsInsideItsContainerRoot() ? open(kEvidencePath, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR) : -1;
     if (evidenceFD >= 0)
     {
       close(evidenceFD);

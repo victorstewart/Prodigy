@@ -608,12 +608,15 @@ static inline bool mothershipBuildProdigyStateWipeCommand(const String& stateDBP
 static inline void mothershipAppendEmptyRemoteRuntimeDirectoryCleanupCommand(String& command)
 {
   // After detaching Prodigy's loop volume the backing filesystem can expose
-  // empty directories from earlier installs. Keep external mounts and data.
+  // the empty storage and app-store directories Prodigy created below
+  // /containers. Keep external mounts and data, and never remove /containers
+  // itself: the host may own it (tmpfiles, an operator, part of /), and
+  // nothing records that an install created it.
   command.append(R"SH(
 if test -d /containers && test ! -L /containers && ! mountpoint -q /containers; then
   rmdir /containers/storage )SH"_ctv);
   command.append(ContainerStoreRoot::productionApp);
-  command.append(R"SH( /containers 2>/dev/null || :;
+  command.append(R"SH( 2>/dev/null || :;
 fi;
 rmdir /etc/systemd/system/prodigy.service.d 2>/dev/null || :;
 )SH"_ctv);

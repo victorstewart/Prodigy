@@ -1,4 +1,5 @@
 #include <prodigy/neuron/container.cpu.quota.h>
+#include <prodigy/dev/tests/test_signal.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -131,8 +132,9 @@ static bool addedCpuset = false;
 
 static void cleanup()
 {
-  for (pid_t pid : pids) kill(pid, SIGKILL);
-  for (pid_t pid : pids) waitpid(pid, nullptr, 0);
+  // A failed fork() leaves -1 here; prodigyTestKill refuses pids at or below 1.
+  for (pid_t pid : pids) (void)prodigyTestKill(pid, SIGKILL);
+  for (pid_t pid : pids) if (pid > 0) waitpid(pid, nullptr, 0);
   pids.clear();
   for (const char *child : {"/A.slice/leaf", "/A.slice", "/B.slice/leaf", "/B.slice", "/C.slice/leaf", "/C.slice",
                             "/iso.slice/leaf", "/iso.slice", "/iso2.slice/leaf", "/iso2.slice", ""})

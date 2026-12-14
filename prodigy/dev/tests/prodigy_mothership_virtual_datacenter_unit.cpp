@@ -1,9 +1,12 @@
+#include <prodigy/dev/tests/test_scratch.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
 #include <sys/wait.h>
 #include <initializer_list>
 #include <tuple>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <services/debug.h>
 
@@ -168,7 +171,7 @@ static void testPublicIngressReceiptFencesRegistryGap(TestSuite& suite)
 
 static void testBrainCaptureCanonicalPaths(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-capture-paths-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-capture-paths-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "capture_paths_fixture"); return; }
   const std::filesystem::path root(temporary);
   String primary, secrets, failure;
@@ -224,7 +227,7 @@ static bool containsAddress(const Vector<ClusterMachineAddress>& addresses, cons
 
 static void testLegacyRecoveryV6Codec(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-vdc-recovery-v6-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-recovery-v6-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr)
   {
     suite.expect(false, "v6_recovery_fixture");
@@ -409,7 +412,7 @@ static void testLegacyRecoveryV6Codec(TestSuite& suite)
 
 static void testLegacySourceRestoreV1Codec(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-vdc-source-restore-v1-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-restore-v1-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_v1_fixture"); return; }
   const std::filesystem::path root(temporary);
   MothershipVDCLegacyBootstrapSourceRestore restore = {};
@@ -462,7 +465,7 @@ static void testLegacySourceRestoreV1Codec(TestSuite& suite)
 
 static void testLegacySourceRestoreAtomicExchange(TestSuite& suite)
 {
-  char temporary[] = "/tmp/prodigy-vdc-source-exchange-XXXXXX";
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-exchange-XXXXXX"); char *temporary = temporaryPath.data();
   if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_exchange_fixture"); return; }
   const std::filesystem::path root(temporary), installedParent = root / "machine-root",
       previousParent = root / "recovery", first = installedParent / "installed", second = previousParent / "previous";
@@ -1782,6 +1785,7 @@ done
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"legacy-recovery-v6-codec"}) == false) return 2;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && std::strcmp(only, "legacy-recovery-v6-codec") == 0)
   {
@@ -2379,7 +2383,7 @@ int main(void)
     suite.expect(observed, "recovery_reads_owned_process_identity");
     MothershipVDCProcessIdentity stale = identity;
     ++stale.startTime;
-    suite.expect(mothershipVDCSignal(stale, SIGKILL) == false && ::kill(child, 0) == 0, "recovery_rejects_stale_identity_without_signaling");
+    suite.expect(mothershipVDCSignal(stale, SIGKILL) == false && prodigyTestKill(child, 0) == 0, "recovery_rejects_stale_identity_without_signaling");
     bool stopped = observed && mothershipVDCSignal(identity, SIGSTOP);
     suite.expect(stopped, "recovery_stops_only_verified_process");
     int status = 0;
@@ -2390,7 +2394,7 @@ int main(void)
     }
     suite.expect(frozen, "recovery_observes_frozen_identity");
     suite.expect(mothershipVDCSignal(identity, SIGCONT), "recovery_resumes_verified_process");
-    (void)::kill(child, SIGKILL);
+    (void)prodigyTestKill(child, SIGKILL);
     (void)::waitpid(child, &status, 0);
   }
 
@@ -2536,7 +2540,7 @@ int main(void)
       ::close(ready[0]);
       ::close(ready[1]);
     }
-    (void)::kill(guarded, SIGKILL);
+    (void)prodigyTestKill(guarded, SIGKILL);
     int guardedStatus = 0;
     (void)::waitpid(guarded, &guardedStatus, 0);
   }

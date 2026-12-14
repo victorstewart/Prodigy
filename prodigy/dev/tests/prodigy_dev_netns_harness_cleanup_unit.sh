@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 source_harness="${1:-}"
 [[ -r "${source_harness}" ]] || {
@@ -154,7 +155,7 @@ case "${operation}" in
             # signalled; it never reports a result.
             mkdir -p "${MOCK_WORKSPACE}"
             echo interrupted-create >> "${MOCK_EVENTS}"
-            kill -TERM "${PPID}"
+            (( PPID > 1 )) && kill -TERM "${PPID}"
             exit 143
             ;;
          hung-create)
@@ -193,6 +194,7 @@ MANIFEST
          echo second-cluster-report >> "${MOCK_EVENTS}"
          harness_pid="$(ps -o ppid= -p "${PPID}" | tr -d ' ')"
          [[ "${harness_pid}" =~ ^[0-9]+$ ]] || exit 65
+         (( harness_pid > 1 )) || exit 65
          kill -TERM "${harness_pid}"
       fi
       for index in 1 2 3
@@ -428,10 +430,10 @@ hung_elapsed=$((SECONDS - hung_started))
 hung_provider_pid="$(cat "${hung_provider_pid_file}" 2>/dev/null || true)"
 hung_create_pid="$(cat "${hung_create_pid_file}" 2>/dev/null || true)"
 provider_survived=0
-if [[ "${hung_provider_pid}" =~ ^[0-9]+$ ]] && kill -0 "${hung_provider_pid}" 2>/dev/null
+if [[ "${hung_provider_pid}" =~ ^[0-9]+$ ]] && prodigy_test_signal 0 "${hung_provider_pid}" 2>/dev/null
 then
    provider_survived=1
-   kill "${hung_provider_pid}" 2>/dev/null || true
+   prodigy_test_signal TERM "${hung_provider_pid}" 2>/dev/null || true
 fi
 [[ "${hung_status}" == 124 ]] || {
    cat "${hung_output}" >&2
@@ -446,7 +448,7 @@ grep -Fq 'internal deadline of 3s expired' "${hung_output}" || {
    cat "${hung_events}" >&2
    fail "hung_create: the harness traps did not follow the blocked createCluster with removeCluster"
 }
-[[ "${hung_create_pid}" =~ ^[0-9]+$ ]] && ! kill -0 "${hung_create_pid}" 2>/dev/null ||
+[[ "${hung_create_pid}" =~ ^[0-9]+$ ]] && ! prodigy_test_signal 0 "${hung_create_pid}" 2>/dev/null ||
    fail "hung_create: the blocked createCluster outlived the deadline"
 [[ "${provider_survived}" == 1 ]] || fail "hung_create: the runner signalled the provider Mothership owns"
 ! grep -q '^matrix continued' "${hung_output}" || fail "hung_create: the matrix kept running past the deadline"
@@ -476,7 +478,7 @@ env "MOCK_EVENTS=${slow_events}" \
 slow_status="$?"
 set -e
 slow_provider_pid="$(cat "${work_root}/slow_remove.provider.pid" 2>/dev/null || true)"
-[[ ! "${slow_provider_pid}" =~ ^[0-9]+$ ]] || kill "${slow_provider_pid}" 2>/dev/null || true
+[[ ! "${slow_provider_pid}" =~ ^[0-9]+$ ]] || prodigy_test_signal TERM "${slow_provider_pid}" 2>/dev/null || true
 [[ "$(tr '\n' ' ' < "${slow_events}")" == "createCluster hung-create removeCluster removeCluster-done stop " ]] || {
    cat "${slow_events}" "${slow_output}" >&2
    fail "slow_remove: a timed-out harness did not finish its removal and stop its daemon (status ${slow_status})"

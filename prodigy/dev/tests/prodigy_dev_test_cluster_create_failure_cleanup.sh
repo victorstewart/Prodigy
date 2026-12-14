@@ -3,9 +3,12 @@
 # ready must remove everything it created under /var/lib/prodigy-test-clusters
 # and return the provider's evidence to its caller, which keeps it under .run/.
 #
-# The failure is real and deterministic: Mothership runs in a transient scope
-# that delegates cpu, memory and pids but not cpuset, so the provider rejects
-# the scope before it creates links, mounts or machines.
+# The failure is real and deterministic: Mothership runs in a cgroup that
+# offers cpu, memory and pids but not cpuset, so the provider rejects it
+# before it creates links, mounts or machines. That cgroup sits below the
+# delegated cgroup the PID-namespace wrapper (prodigy_test_pid_namespace.sh)
+# provides in PRODIGY_TEST_DELEGATED_CGROUP; systemd cannot create a scope for
+# a caller inside the test's PID namespace.
 set -Eeuo pipefail
 
 prodigy_bin="${1:-}"
@@ -42,11 +45,14 @@ fi
 marker_mode="$(stat -c %a "${marker}")"
 (( (8#${marker_mode} & 022) == 0 )) || fail "disposable marker is writable by group/other"
 
-if [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null || ! command -v systemctl >/dev/null
+delegated="${PRODIGY_TEST_DELEGATED_CGROUP:-}"
+if [[ -z "${delegated}" ]]
 then
-   echo "SKIP: a transient systemd scope is required to withhold cpuset from Mothership" >&2
+   echo "SKIP: no delegated cgroup to withhold cpuset from Mothership in: PRODIGY_TEST_DELEGATED_CGROUP is unset; run through prodigy/dev/tests/prodigy_test_pid_namespace.sh" >&2
    exit 77
 fi
+[[ "${delegated}" == /sys/fs/cgroup/* && -f "${delegated}/cgroup.subtree_control" ]] ||
+   fail "PRODIGY_TEST_DELEGATED_CGROUP=${delegated} is not a cgroup v2 directory"
 for command in jq mktemp timeout
 do
    command -v "${command}" >/dev/null || { echo "SKIP: missing required command: ${command}" >&2; exit 77; }
@@ -68,15 +74,26 @@ bundle="$(dirname "${prodigy_bin}")/prodigy.${architecture}.bundle.tar.zst"
 mkdir -p "${repo_root}/.run"
 task_root="$(mktemp -d "${repo_root}/.run/test-cluster-create-failure.XXXXXX")"
 evidence="${task_root}/evidence"
-# A dash in a slice name nests it under parent slices; keep this one flat.
-slice="pdcreatefail${$}x${RANDOM}.slice"
+# Mothership runs in ${withheld}/mothership, whose parent passes on every
+# delegated controller except cpuset.
+withheld="${delegated}/create-failure-$$-${RANDOM}"
 
 cleanup()
 {
    local status="$?"
    trap - EXIT HUP INT TERM
    set +e
-   systemctl stop "${slice}" >/dev/null 2>&1
+   if [[ -d "${withheld}" ]]
+   then
+      # Only processes this test placed there; cgroup.kill ends the subtree.
+      echo 1 > "${withheld}/cgroup.kill" 2>/dev/null
+      for _ in $(seq 50)
+      do
+         find "${withheld}" -depth -type d -exec rmdir {} + 2>/dev/null
+         [[ -d "${withheld}" ]] || break
+         sleep 0.1
+      done
+   fi
    if [[ "${status}" -ne 0 ]]
    then
       echo "EVIDENCE: ${task_root}" >&2
@@ -117,34 +134,36 @@ create_request="$(jq -nc --arg name "create-failure-$$-${RANDOM}" '{
    }
 }')"
 
-# systemd-run expands $VARIABLES in its command line, so the scope guard lives
-# in a file. It records the scope and refuses to run Mothership if cpuset is
-# available, because then the create could succeed and leave a live cluster.
+# The scope guard records the cgroup Mothership runs in and refuses to run it
+# if cpuset is available, because then the create could succeed and leave a
+# live cluster.
 scope_guard="${task_root}/scope-guard.sh"
 cat > "${scope_guard}" <<'GUARD'
 set -euo pipefail
 scope="$(cut -d: -f3 /proc/self/cgroup)"
 controllers=" $(<"/sys/fs/cgroup${scope}/cgroup.controllers") "
 printf '%s\n%s\n' "${scope}" "${controllers}" > "$1"
-[[ "${scope}" == /*.slice/*.scope && "${controllers}" != *" cpuset "* ]] || exit 90
+[[ "${scope}" == */create-failure-*/mothership && "${controllers}" != *" cpuset "* ]] || exit 90
 shift
 exec "$@"
 GUARD
 
+mkdir "${withheld}" "${withheld}/mothership"
+echo "+cpu +memory +pids" > "${withheld}/cgroup.subtree_control"
 started_at="$(date +%s)"
 set +e
-systemd-run --scope --quiet --collect --slice="${slice}" -p Delegate="cpu memory pids" -- \
-   bash "${scope_guard}" "${evidence}/scope.txt" \
+# The subshell moves itself (writing 0 names the writer) before it execs.
+( echo 0 > "${withheld}/mothership/cgroup.procs" && exec bash "${scope_guard}" "${evidence}/scope.txt" \
    env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${task_root}/mothership.tidesdb" XDG_DATA_HOME="${task_root}/share" \
-   timeout 600 "${mothership_bin}" createCluster "${create_request}" > "${evidence}/create-cluster.log" 2>&1
+   timeout 600 "${mothership_bin}" createCluster "${create_request}" > "${evidence}/create-cluster.log" 2>&1 )
 status=$?
 set -e
 elapsed=$(( $(date +%s) - started_at ))
 list_workspace_base > "${evidence}/workspace-base.after"
 
-[[ "${status}" -ne 90 ]] || fail "the transient scope unexpectedly offers cpuset; the failure cannot be forced"
-grep -q "/${slice}/" "${evidence}/scope.txt" || fail "Mothership did not run inside the transient scope"
-[[ "${status}" -ne 0 ]] || fail "createCluster succeeded in a scope without cpuset"
+[[ "${status}" -ne 90 ]] || fail "the cgroup unexpectedly offers cpuset; the failure cannot be forced"
+grep -qx "${withheld#/sys/fs/cgroup}/mothership" "${evidence}/scope.txt" || fail "Mothership did not run inside the cgroup without cpuset"
+[[ "${status}" -ne 0 ]] || fail "createCluster succeeded in a cgroup without cpuset"
 # Other sessions may run their own test clusters on this host, so judge only
 # the workspace this createCluster reported and anything derived from it.
 workspace="$(grep -o "workspaceRoot=${workspace_base}/prodigy-vdc-0x[0-9a-fA-F]*" "${evidence}/create-cluster.log" | head -n 1)"

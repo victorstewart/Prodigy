@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <prodigy/container.store.root.h>
 #include <prodigy/machine.hardware.types.h>
 
 // Every image grant stays physically backed. Capacity covers all grants, and
@@ -33,9 +34,9 @@ static inline bool prodigyContainerStorageMountPathIsReserved(const String& moun
     return true;
   }
 
-  constexpr static char containersPrefix[] = "/containers";
-  size_t prefixLength = sizeof(containersPrefix) - 1;
-  if (mountPath.size() >= prefixLength && memcmp(mountPath.data(), containersPrefix, prefixLength) == 0)
+  const String containersPrefix = String(ContainerStoreRoot::productionContainers);
+  size_t prefixLength = containersPrefix.size();
+  if (mountPath.size() >= prefixLength && memcmp(mountPath.data(), containersPrefix.data(), prefixLength) == 0)
   {
     if (mountPath.size() == prefixLength || mountPath[prefixLength] == '/')
     {
@@ -135,12 +136,12 @@ static inline bool prodigySplitContainerStorageBacking(uint32_t targetStorageMB,
 
 static inline void prodigyContainerStorageRootPathForName(const String& containerName, String& path)
 {
-  path.snprintf<"/containers/storage/{}"_ctv>(containerName);
+  (void)ContainerStoreRoot::storageEntry(containerName, path, "storage root");
 }
 
 static inline void prodigyContainerStoragePayloadPathForName(const String& containerName, String& path)
 {
-  path.snprintf<"/containers/storage/{}/data"_ctv>(containerName);
+  (void)ContainerStoreRoot::storageEntry(containerName, path, "storage payload", "/data");
 }
 
 static inline void prodigyContainerStorageBackingFilePathForMount(const String& mountPath, const String& containerName, String& path)

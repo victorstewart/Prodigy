@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -85,13 +86,13 @@ cleanup()
 
    if [[ -n "${responder_pid}" ]]
    then
-      kill "${responder_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${responder_pid}" >/dev/null 2>&1 || true
       wait "${responder_pid}" 2>/dev/null || true
    fi
 
    if [[ "${archive_workspace}" -eq 1 && -d "${workspace_root}" ]]
    then
-      rm -rf "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
+      rm -rf "${tmpdir:?}/workspace-archive" >/dev/null 2>&1 || true
       cp -a "${workspace_root}" "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
    fi
 

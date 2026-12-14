@@ -647,6 +647,17 @@ set(
    prodigy_g6_physical_probe_container
    prodigy_g6_byo_probe_container
 )
+# Every executable Prodigy runs as a container's application. Prodigy may run
+# it as root and as pid 1 of the container's PID namespace, which the test PID
+# namespace guard refuses, so these never carry the guard. A test that packages
+# a new workload adds it here; prodigy_container_workload_guard_contract.py
+# fails the configure otherwise.
+set(
+   PRODIGY_CONTAINER_WORKLOAD_TARGETS
+   prodigy_ready_container
+   ${PRODIGY_RUNTIME_CONTAINER_PROBE_TARGETS}
+)
+set_target_properties(${PRODIGY_CONTAINER_WORKLOAD_TARGETS} PROPERTIES PRODIGY_CONTAINER_WORKLOAD TRUE)
 add_executable(prodigy_gpu_device_mount_smoke ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_gpu_device_mount_smoke.cpp)
 add_executable(prodigy_shared_cpu_affinity_seccomp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_shared_cpu_affinity_seccomp_unit.cpp)
 add_executable(prodigy_metrics_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_metrics_unit.cpp)
@@ -1711,9 +1722,10 @@ endif()
 
 if (PROJECT_ENABLE_TESTS)
    # Runtime harness tests (the _prodigy_runtime_harness_test_candidates list
-   # below) run through this launcher: on a systemd host it gives each one a
-   # transient scope of its own with cpuset delegated, which the
-   # virtual-datacenter provider needs. See prodigy_dev_delegated_scope.sh.
+   # below) run through this launcher: it gives each one a cgroup of its own,
+   # below the delegated cgroup the PID-namespace wrapper provides, with the
+   # cpuset controller the virtual-datacenter provider needs. See
+   # prodigy_dev_delegated_scope.sh.
    # Inside that scope, prodigy_dev_test_deadline.sh holds the test to an
    # internal deadline below its CTest TIMEOUT, so its traps can still ask
    # Mothership to remove its cluster (see _prodigy_privileged_harness_tests).
@@ -2158,6 +2170,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
               "PRODIGY_RELEASE_DEPOFILE_CACHE_DIR=${PRODIGY_RELEASE_DEPOFILE_CACHE_DIR}"
               bash ${PRODIGY_ROOT}/prodigy/sdk/compatibility_matrix.sh ${CMAKE_BINARY_DIR}/sdk-compatibility-matrix
    )
+   set_tests_properties(prodigy_dev_sdk_compatibility_matrix PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
       NAME prodigy_discombobulator_parser
@@ -2289,8 +2302,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    # These tests create test clusters or attach BPF programs. The
    # virtual-datacenter provider needs cpuset in the cgroup Mothership starts
    # in, and takes that whole cgroup. _prodigy_harness_launcher gives each
-   # test a transient systemd scope of its own with cpuset delegated. A guest
-   # without systemd is its own boundary, so these still run alone there.
+   # test a fresh child of the delegated cgroup that the PID-namespace wrapper
+   # (tests/prodigy_test_pid_namespace.sh) creates outside the namespace.
    if (_prodigy_runtime_harness_tests)
       set_tests_properties(
          ${_prodigy_runtime_harness_tests}
@@ -3352,6 +3365,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       set(_prodigy_harness_default_timeout 1500)
    endif()
    foreach(_prodigy_test_name IN LISTS _prodigy_privileged_harness_tests)
+      # A harness test skips (77) and says why when the PID-namespace wrapper
+      # provided no delegated cgroup (prodigy_dev_delegated_scope.sh).
+      set_tests_properties(${_prodigy_test_name} PROPERTIES SKIP_RETURN_CODE 77)
       get_test_property(${_prodigy_test_name} TIMEOUT _prodigy_test_timeout)
       if (NOT _prodigy_test_timeout)
          set(_prodigy_test_timeout ${_prodigy_harness_default_timeout})
@@ -3400,5 +3416,127 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       if (NOT prodigy_guarded_test MATCHES "^prodigy_host_write_guard_(snapshot|verify)$")
          set_property(TEST ${prodigy_guarded_test} APPEND PROPERTY FIXTURES_REQUIRED prodigy_host_write_guard)
       endif()
+   endforeach()
+endif()
+
+# Mothership registries and the retained-quorum observer write their scratch
+# under TMPDIR (tests/test_scratch.h). Point it at this build tree so parallel
+# runs never fill a small /tmp tmpfs. The unix-connect and daemon units bind
+# Unix sockets under their scratch and keep a short fixed /tmp root so each
+# socket path fits sockaddr_un::sun_path.
+set(PRODIGY_TEST_SCRATCH_ROOT ${CMAKE_BINARY_DIR}/test-scratch)
+file(MAKE_DIRECTORY ${PRODIGY_TEST_SCRATCH_ROOT})
+get_property(prodigy_scratch_tests DIRECTORY PROPERTY TESTS)
+foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
+   if (prodigy_scratch_test MATCHES "^prodigy_mothership_" AND
+       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_unix_connect_unit" AND
+       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_daemon_unit")
+      set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
+   elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit")
+      set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
+   endif()
+endforeach()
+
+# A Prodigy test that signals a computed pid of -1 as root kills every process
+# on the machine. Tests therefore run as root only inside a private PID
+# namespace whose init reaps orphans (tests/prodigy_test_pid_namespace.sh).
+# CTest checks that before it starts any test, and every test executable checks
+# it again when run directly.
+if (PROJECT_ENABLE_TESTS)
+   add_test(
+      NAME prodigy_test_signal_contract
+      COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_signal_contract.py ${PRODIGY_ROOT}
+   )
+   set_tests_properties(prodigy_test_signal_contract PROPERTIES TIMEOUT 60)
+   file(WRITE ${CMAKE_BINARY_DIR}/CTestCustom.cmake
+        "set(CTEST_CUSTOM_PRE_TEST \"bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_pid_namespace_check.sh\")\n")
+   function(prodigy_collect_test_executables directory out)
+      set(found)
+      get_property(targets DIRECTORY ${directory} PROPERTY BUILDSYSTEM_TARGETS)
+      get_property(tests DIRECTORY ${directory} PROPERTY TESTS)
+      foreach(target IN LISTS targets)
+         get_target_property(type ${target} TYPE)
+         if (NOT type STREQUAL "EXECUTABLE")
+            continue()
+         endif()
+         get_target_property(container_workload ${target} PRODIGY_CONTAINER_WORKLOAD)
+         if (container_workload)
+            continue()
+         endif()
+         get_target_property(sources ${target} SOURCES)
+         if (target IN_LIST tests OR sources MATCHES "/prodigy/dev/tests/")
+            list(APPEND found ${target})
+         endif()
+      endforeach()
+      get_property(children DIRECTORY ${directory} PROPERTY SUBDIRECTORIES)
+      foreach(child IN LISTS children)
+         prodigy_collect_test_executables(${child} child_found)
+         list(APPEND found ${child_found})
+      endforeach()
+      set(${out} ${found} PARENT_SCOPE)
+   endfunction()
+   prodigy_collect_test_executables(${CMAKE_CURRENT_SOURCE_DIR} prodigy_test_executables)
+   # Product binaries run as root in the host namespace by design.
+   foreach(prodigy_product_executable IN ITEMS prodigy mothership prodigy_dns_resolver)
+      if (prodigy_product_executable IN_LIST prodigy_test_executables)
+         message(FATAL_ERROR "the test PID namespace guard must not be linked into ${prodigy_product_executable}")
+      endif()
+   endforeach()
+   foreach(prodigy_test_executable IN LISTS prodigy_test_executables)
+      target_sources(${prodigy_test_executable} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pid_namespace_guard.c)
+   endforeach()
+   execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_workload_guard_contract.py"
+              "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests" ${prodigy_test_executables}
+      RESULT_VARIABLE prodigy_container_workload_guard_result
+      OUTPUT_VARIABLE prodigy_container_workload_guard_output
+      ERROR_VARIABLE prodigy_container_workload_guard_output
+   )
+   if (NOT prodigy_container_workload_guard_result EQUAL 0)
+      message(FATAL_ERROR "${prodigy_container_workload_guard_output}")
+   endif()
+   list(LENGTH prodigy_test_executables prodigy_test_executable_count)
+   message(STATUS "PID namespace guard linked into ${prodigy_test_executable_count} test executables")
+endif()
+
+# A unit given a test selector it does not know refuses to run instead of
+# falling through to its full suite (tests/test_selector.h). The contract keeps
+# every unit's list equal to the selectors its source compares against, and
+# each unit with selectors proves the refusal: exit non-zero, no test run.
+if (PROJECT_ENABLE_TESTS)
+   add_test(
+      NAME prodigy_test_selector_contract
+      COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_selector_contract.py ${PRODIGY_ROOT}
+   )
+   set_tests_properties(prodigy_test_selector_contract PROPERTIES TIMEOUT 60)
+   foreach(prodigy_selector_unit IN ITEMS
+         prodigy_brain_master_uuid_unit
+         prodigy_brain_replication_credentials_unit
+         prodigy_container_overlay_sync_unit
+         prodigy_deployments_unit
+         prodigy_mothership_daemon_unit
+         prodigy_mothership_pricing_unit
+         prodigy_mothership_retained_recovery_unit
+         prodigy_mothership_unix_connect_unit
+         prodigy_mothership_virtual_datacenter_unit
+         prodigy_neuron_artifact_unit
+         prodigy_persistent_state_unit
+         prodigy_provider_elastic_address_unit
+         prodigy_provider_rack_unit
+         prodigy_runtime_persistence_unit
+         prodigy_switchboard_ring_publication_unit)
+      if (NOT TARGET ${prodigy_selector_unit})
+         continue()
+      endif()
+      set(prodigy_selector_variable PRODIGY_TEST_ONLY)
+      if (prodigy_selector_unit STREQUAL "prodigy_mothership_daemon_unit")
+         set(prodigy_selector_variable PRODIGY_MOTHERSHIP_DAEMON_UNIT_ONLY)
+      endif()
+      add_test(
+         NAME ${prodigy_selector_unit}_unknown_selector
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_selector_refusal.sh
+                 $<TARGET_FILE:${prodigy_selector_unit}> ${prodigy_selector_variable}
+      )
+      set_tests_properties(${prodigy_selector_unit}_unknown_selector PROPERTIES TIMEOUT 60)
    endforeach()
 endif()

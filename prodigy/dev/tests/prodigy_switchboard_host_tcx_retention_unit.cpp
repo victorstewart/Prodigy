@@ -4,6 +4,7 @@
 // This executable is intentionally privileged. Its wrapper supplies an empty
 // private bpffs mounted at /sys/fs/bpf and a private network namespace.
 #include <net/if.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <arpa/inet.h>
 #include <networking/includes.h>
 #include <services/debug.h>
@@ -364,7 +365,7 @@ static bool testDurablePrimaryBalancerHandoff(TestSuite& suite, const char *sour
     }
     // A process death after readback and before persisting the new phase
     // leaves the prepared journal and the live successor to reconcile.
-    ::kill(::getpid(), SIGKILL);
+    ::raise(SIGKILL);
     _exit(4);
   }
 
@@ -687,10 +688,10 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
                "host_tcx_retention_crash_child_retains_exact_pair_before_kill");
   if (!received || !receipt.retained || receipt.ifindex == 0)
   {
-    if (child > 0) { (void)::kill(child, SIGKILL); int status = 0; (void)waitForCrashRetentionChild(child, status); }
+    if (child > 0) { (void)prodigyTestKill(child, SIGKILL); int status = 0; (void)waitForCrashRetentionChild(child, status); }
     return false;
   }
-  suite.expect(::kill(child, SIGKILL) == 0, "host_tcx_retention_crash_kills_retaining_process");
+  suite.expect(prodigyTestKill(child, SIGKILL) == 0, "host_tcx_retention_crash_kills_retaining_process");
   int status = 0;
   const bool reaped = waitForCrashRetentionChild(child, status);
   suite.expect(reaped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,

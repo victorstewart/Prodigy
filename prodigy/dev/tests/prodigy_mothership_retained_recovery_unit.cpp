@@ -1,8 +1,10 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <cassert>
 #include <array>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <prodigy/mothership/mothership.retained.recovery.h>
 #include <prodigy/mothership/mothership.retained.recovery.command.h>
@@ -303,7 +305,7 @@ static void assertGraphReplicaSnapshotRecovery()
     }
     String encoded; BitseryEngine::serialize(encoded, prepared); ProdigyPersistentBrainSnapshot readback;
     assert(BitseryEngine::deserializeSafe(encoded, readback));
-    char graphDirectory[] = "/tmp/prodigy-graph-recovery-XXXXXX";
+    std::string graphDirectoryPath = prodigyTestScratchTemplate("prodigy-graph-recovery-XXXXXX"); char *graphDirectory = graphDirectoryPath.data();
     char *graphRoot = ::mkdtemp(graphDirectory); assert(graphRoot);
     const String graphStatePath = MothershipTidesMigration::text(std::string(graphRoot) + "/state");
     { ProdigyPersistentStateStore store(graphStatePath); assert(store.saveBrainSnapshot(prepared, &failure)); }
@@ -923,6 +925,7 @@ static void assertRuntimeRecoveryStartupAuthorityPreparation()
 
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"retained-cid", "retained-graph"}) == false) return 2;
   assertRuntimeStartupCapturedSourceCodec();
   assertRuntimeRecoveryStartupAuthorityPreparation();
   // Generic runtime recovery may inspect only decoded private copies.  Its

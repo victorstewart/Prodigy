@@ -11,8 +11,12 @@
 
 // A unit test never touches the host's /containers.  Its main() calls
 // ContainerStoreTestRoot::install() before anything reaches the container
-// store: the process-wide app and system roots move to a fresh mkdtemp
-// directory, which is removed when the process exits.
+// store: the process-wide containers, app and system roots move to a fresh
+// mkdtemp directory (laid out like /containers), and the Neuron's runtime
+// parent (/run in production) moves to a private tmpfs directory on /dev/shm;
+// both are removed when the process exits.  A fixture that launches, fails or destroys a container
+// first calls ContainerStoreTestRoot::requireIsolated(), which refuses to go
+// on while any root still resolves to the host's /containers.
 class ContainerStoreTestRoot {
 public:
 
@@ -38,8 +42,48 @@ public:
       remove();
       return false;
     }
-    ContainerStoreRoot::set(String((base() + "/store").c_str()), String((base() + "/system-store").c_str()));
+    ContainerStoreRoot::set(String(base().c_str()), String((base() + "/store").c_str()),
+                            String((base() + "/system-store").c_str()));
+    // The Neuron requires its runtime parent to be a tmpfs (production: /run).
+    // A private directory on /dev/shm stands in, so tests never create
+    // /run/prodigy on the host.
+    std::string runtimePattern = "/dev/shm/prodigy-unit-run-XXXXXX";
+    char *runtimeCreated = ::mkdtemp(runtimePattern.data());
+    if (runtimeCreated == nullptr)
+    {
+      std::fprintf(stderr, "container store test root: mkdtemp of the runtime parent failed\n");
+      remove();
+      return false;
+    }
+    runtime().assign(runtimeCreated);
+    ContainerStoreRoot::setRuntimeParent(String(runtime().c_str()));
     std::atexit(remove);
+    return true;
+  }
+
+  // Fails closed: true only while no process-wide root is, or lies below,
+  // the host's /containers.  Prints why it refused.
+  static bool requireIsolated(const char *fixture)
+  {
+    const String productionRoot = String(ContainerStoreRoot::productionContainers);
+    const std::string production(reinterpret_cast<const char *>(productionRoot.data()), productionRoot.size());
+    for (const String *root : {&ContainerStoreRoot::containers(), &ContainerStoreRoot::app(), &ContainerStoreRoot::system()})
+    {
+      std::error_code error = {};
+      const std::string text(reinterpret_cast<const char *>(root->data()), root->size());
+      const std::string resolved = std::filesystem::weakly_canonical(std::filesystem::path(text), error).lexically_normal().string();
+      const std::string checked = error ? std::filesystem::path(text).lexically_normal().string() : resolved;
+      if (checked == production || checked == production + "/" || checked.rfind(production + "/", 0) == 0)
+      {
+        std::fprintf(stderr, "%s refused: container root %s resolves to the host's %s\n", fixture, text.c_str(), production.c_str());
+        return false;
+      }
+    }
+    if (ContainerStoreRoot::runtimeParent() == String(ContainerStoreRoot::productionRuntimeParent))
+    {
+      std::fprintf(stderr, "%s refused: the Neuron runtime parent is the host's /run\n", fixture);
+      return false;
+    }
     return true;
   }
 
@@ -57,6 +101,12 @@ private:
     return value;
   }
 
+  static std::string& runtime(void)
+  {
+    static std::string value = {};
+    return value;
+  }
+
   static pid_t& owner(void)
   {
     static pid_t value = 0;
@@ -67,10 +117,17 @@ private:
   static void remove(void)
   {
     if (base().empty() || owner() != ::getpid()) return;
-    ContainerStoreRoot::restoreProduction();
+    // The roots keep naming the removed private directories: a late worker
+    // or static destructor then fails on a missing path instead of reaching
+    // the host's /containers or /run.
     std::error_code error = {};
     std::filesystem::remove_all(std::filesystem::path(base()), error);
     base().clear();
+    if (runtime().empty() == false)
+    {
+      std::filesystem::remove_all(std::filesystem::path(runtime()), error);
+      runtime().clear();
+    }
   }
 };
 
@@ -117,4 +174,28 @@ private:
 
   String previousApp = {};
   String previousSystem = {};
+};
+
+// Points only the containers root at a fixture directory for one scope, for
+// fixtures that lay out their own /containers tree, then restores it.
+class ScopedContainersRoot {
+public:
+
+  explicit ScopedContainersRoot(const String& root)
+  {
+    previous.assign(ContainerStoreRoot::containers());
+    ContainerStoreRoot::set(root, ContainerStoreRoot::app(), ContainerStoreRoot::system());
+  }
+
+  ~ScopedContainersRoot()
+  {
+    ContainerStoreRoot::set(previous, ContainerStoreRoot::app(), ContainerStoreRoot::system());
+  }
+
+  ScopedContainersRoot(const ScopedContainersRoot&) = delete;
+  ScopedContainersRoot& operator=(const ScopedContainersRoot&) = delete;
+
+private:
+
+  String previous = {};
 };

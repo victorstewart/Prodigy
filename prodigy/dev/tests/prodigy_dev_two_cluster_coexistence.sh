@@ -2,6 +2,7 @@
 # Deterministic Mothership-client lifecycle qualification only.  It does not
 # deploy an application and therefore does not qualify migration.
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 if [[ "${1:-}" == "--validate-only" && "$#" -eq 1 ]]
 then
@@ -127,7 +128,7 @@ cleanup()
    set +e
    if [[ -n "${bootstrap_observer_pid}" ]]
    then
-      kill "${bootstrap_observer_pid}" 2>/dev/null || true
+      prodigy_test_signal TERM "${bootstrap_observer_pid}" 2>/dev/null || true
       wait "${bootstrap_observer_pid}" 2>/dev/null || true
    fi
    if [[ "${first_attempted}" == 1 ]]
@@ -211,7 +212,7 @@ create_cluster()
    bootstrap_observer_pid="$!"
    local create_status=0
    mship "create-${name}" 180 "${log_path}" createCluster "${request}" || create_status="$?"
-   kill "${bootstrap_observer_pid}" 2>/dev/null || true
+   prodigy_test_signal TERM "${bootstrap_observer_pid}" 2>/dev/null || true
    wait "${bootstrap_observer_pid}" 2>/dev/null || true
    bootstrap_observer_pid=
    if [[ "${create_status}" != 0 ]]
@@ -330,7 +331,7 @@ fault_attempts=0
 fault_unhealthy_samples=0
 fault_failed_reports=0
 fault_deadline_ms=$(( $(date +%s%3N) + 30000 ))
-while kill -0 "${fault_pid}" >/dev/null 2>&1 && [[ "$(date +%s%3N)" -lt "${fault_deadline_ms}" ]]
+while prodigy_test_signal 0 "${fault_pid}" >/dev/null 2>&1 && [[ "$(date +%s%3N)" -lt "${fault_deadline_ms}" ]]
 do
    sample_log="${run_root}/second-during-first-fault-${fault_attempts}.log"
    sample_label="second-during-first-fault-${fault_attempts}"

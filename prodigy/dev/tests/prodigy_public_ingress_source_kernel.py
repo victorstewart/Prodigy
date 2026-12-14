@@ -50,8 +50,8 @@ fixture_provider_pid=""
 mkdir -p "${workspace}" "${bin}" "${bpffs}"
 
 cleanup() {
-  [[ -z "${fixture_provider_pid}" ]] || { kill "${fixture_provider_pid}" 2>/dev/null || true; wait "${fixture_provider_pid}" 2>/dev/null || true; }
-  [[ -z "${server_pid}" ]] || { kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true; }
+  [[ ! "${fixture_provider_pid}" =~ ^[0-9]+$ ]] || (( fixture_provider_pid <= 1 )) || { kill "${fixture_provider_pid}" 2>/dev/null || true; wait "${fixture_provider_pid}" 2>/dev/null || true; }
+  [[ ! "${server_pid}" =~ ^[0-9]+$ ]] || (( server_pid <= 1 )) || { kill "${server_pid}" 2>/dev/null || true; wait "${server_pid}" 2>/dev/null || true; }
   ip netns del "${parent}" 2>/dev/null || true
   ip netns del "${worker}" 2>/dev/null || true
   ip link del "${edge}" 2>/dev/null || true

@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 if [[ "$(id -u)" != 0 ]]
 then
    echo "SKIP: requires root for isolated fake-machine SSH bootstrap smoke"
    exit 0
+fi
+
+# The fake target shares this machine's filesystem: the real install command
+# creates /containers, /run/prodigy and /usr/lib/prodigy and may install
+# packages. Run it only inside a disposable Linux boundary.
+marker="${PRODIGY_DEV_DISPOSABLE_LINUX_MARKER:-/run/prodigy-disposable-linux}"
+if [[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" != apple-container && "$(cat "${marker}" 2>/dev/null)" != prodigy-disposable-linux-v1 ]]
+then
+   echo "SKIP: the SSH bootstrap smoke installs onto this machine's filesystem; run it inside a disposable Linux boundary"
+   exit 77
 fi
 
 for cmd in ip sshd timeout unshare mount mktemp stat bash df getconf sed tr cut cp chmod cat
@@ -60,9 +71,9 @@ cleanup()
 
    if [[ -n "${sshd_pid}" ]]
    then
-      kill "${sshd_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${sshd_pid}" >/dev/null 2>&1 || true
       sleep 0.2
-      kill -9 "${sshd_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal KILL "${sshd_pid}" >/dev/null 2>&1 || true
       wait "${sshd_pid}" >/dev/null 2>&1 || true
    fi
 
@@ -75,7 +86,7 @@ cleanup()
          then
             for pid in ${pids}
             do
-               kill -9 "${pid}" >/dev/null 2>&1 || true
+               prodigy_test_signal KILL "${pid}" >/dev/null 2>&1 || true
             done
          fi
       fi

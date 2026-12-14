@@ -54,8 +54,10 @@ require_tool()
 
    if ! command -v "${tool_name}" >/dev/null 2>&1
    then
-      printf 'FAIL: required tool not found: %s\n' "${tool_name}" >&2
-      exit 1
+      # The matrix needs every SDK language's toolchain. A host without one
+      # cannot run it at all, which is a skip (77), not a failure.
+      printf 'SKIP: required tool not found: %s\n' "${tool_name}" >&2
+      exit 77
    fi
 }
 
@@ -94,8 +96,8 @@ require_tool rustc
 GO_BIN="$(find_go || true)"
 if [[ -z "${GO_BIN}" ]]
 then
-   printf 'FAIL: required tool not found: go\n' >&2
-   exit 1
+   printf 'SKIP: required tool not found: go\n' >&2
+   exit 77
 fi
 
 mkdir -p "$(dirname "${BUILD_DIR}")"

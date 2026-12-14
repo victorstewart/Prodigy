@@ -1,4 +1,5 @@
 #include <atomic>
+#include <prodigy/dev/tests/test_signal.h>
 #include <cerrno>
 #include <csignal>
 #include <poll.h>
@@ -113,7 +114,7 @@ static bool waitForChild(pid_t child)
   int pidfd = int(syscall(SYS_pidfd_open, child, 0));
   if (pidfd < 0)
   {
-    kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     (void)waitpid(child, nullptr, 0);
     return false;
   }
@@ -127,7 +128,7 @@ static bool waitForChild(pid_t child)
   close(pidfd);
   if (ready <= 0)
   {
-    kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
   }
   int status = 0;
   (void)waitpid(child, &status, 0);

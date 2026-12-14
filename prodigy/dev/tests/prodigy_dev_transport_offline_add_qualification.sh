@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Real offline Brain-owned enrollment with leader recovery through the Mothership test provider.
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 if [[ ${1:-} == --validate-only && $# == 1 ]]; then bash -n "$0"; exit 0; fi
 [[ $# == 3 && -x $1 && -x $2 && -x $3 && $EUID == 0 ]] || exit 2
 PRODIGY_BIN=$(readlink -f "$1")
@@ -64,7 +65,7 @@ cleanup() {
   OFFLINE=0
   trap - EXIT HUP INT TERM
   set +e
-  if (( CAPTURE_PID )); then kill "$CAPTURE_PID"; wait "$CAPTURE_PID"; fi
+  if (( CAPTURE_PID )); then prodigy_test_signal TERM "$CAPTURE_PID"; wait "$CAPTURE_PID"; fi
   if (( FAULT_PID )); then wait "$FAULT_PID" || status=1; fi
   capture_native
   if (( CREATED )); then
@@ -118,7 +119,7 @@ CREATED=1
 (trap - EXIT HUP INT TERM; while :; do [[ -n $WORKSPACE ]] || discover_new_workspace; capture_native; sleep .1; done) &
 CAPTURE_PID=$!
 m create 240 createCluster "$REQUEST"
-kill "$CAPTURE_PID"
+prodigy_test_signal TERM "$CAPTURE_PID"
 wait "$CAPTURE_PID" || true
 CAPTURE_PID=0
 rg -q 'createCluster success=1' "$ROOT/create.log"

@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 
 #include <array>
@@ -226,7 +227,7 @@ int main(int argc, char *argv[])
               "actionable limit diagnostic");
     });
 
-    char descriptorFixture[] = "/tmp/prodigy-mothership-file-limits-vlog-XXXXXX";
+    std::string descriptorFixturePath = prodigyTestScratchTemplate("prodigy-mothership-file-limits-vlog-XXXXXX"); char *descriptorFixture = descriptorFixturePath.data();
     require(mkdtemp(descriptorFixture) != nullptr, "create descriptor fixture directory");
     try
     {
@@ -244,7 +245,7 @@ int main(int argc, char *argv[])
 
     if (policyOnly == false)
     {
-      char registryRoot[] = "/tmp/prodigy-mothership-file-limits-registry-XXXXXX";
+      std::string registryRootPath = prodigyTestScratchTemplate("prodigy-mothership-file-limits-registry-XXXXXX"); char *registryRoot = registryRootPath.data();
       require(mkdtemp(registryRoot) != nullptr, "create isolated mothership registry root");
       try
       {

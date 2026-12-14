@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <prodigy/mothership/mothership.acme.accounts.h>
 #include <services/debug.h>
@@ -108,7 +109,7 @@ int main(void)
 {
   TestSuite suite;
 
-  char scratch[] = "/tmp/nametag-mothership-provider-creds-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-provider-creds-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)

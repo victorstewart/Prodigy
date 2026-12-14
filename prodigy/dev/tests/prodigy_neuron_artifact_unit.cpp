@@ -1,4 +1,5 @@
 #include <includes.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <networking/socket.h>
 #include <networking/stream.h>
 #include <networking/message.h>
@@ -6,6 +7,7 @@
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <atomic>
 #include <chrono>
@@ -1600,10 +1602,27 @@ static void testPostExecDigestFault(TestSuite& suite)
                "post_exec_digest_fault_cleared_descriptor_is_inactive");
 }
 
-// Runs only under prodigy_container_storage_btrfs_fixture.sh --containers:
-// /containers is then a private-namespace mount of a disposable Btrfs image,
-// either its top level (a native Btrfs root) or a child subvolume bound there
-// (the test-cluster layout). Every step drives the Neuron's own owners.
+// Runs only under prodigy_container_storage_btrfs_fixture.sh --containers,
+// which mounts a disposable Btrfs image in a private mount namespace and
+// names it in PRODIGY_TEST_BTRFS_CONTAINERS_ROOT: either the image's top
+// level (a native Btrfs root) or a child subvolume (the test-cluster layout).
+// main() points the process's containers and store roots there, so the test
+// never names the host's /containers. Every step drives the Neuron's own
+// owners.
+static std::string btrfsContainersRoot = {};
+
+static std::string btrfsPath(const char *relative)
+{
+  return relative[0] ? btrfsContainersRoot + "/" + relative : btrfsContainersRoot;
+}
+
+static String btrfsString(const char *relative)
+{
+  String path = {};
+  path.assign(btrfsPath(relative).c_str());
+  return path;
+}
+
 struct BtrfsImage {
   uint64_t id = 0, parent = 0, limit = 0, used = 0;
   bool writable = false;
@@ -1614,7 +1633,7 @@ static bool readBtrfsImage(const char *path, BtrfsImage& image)
   image = {};
   ProdigyBundleArtifactFD root, pool;
   root = ::open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  pool = ::open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  pool = ::open(btrfsPath("").c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct btrfs_ioctl_get_subvol_info_args volume = {};
   struct btrfs_qgroup_limit_item limit = {};
   struct btrfs_qgroup_info_item info = {};
@@ -1641,11 +1660,11 @@ static bool pathAbsent(const char *path)
 static bool receiveStoreClean(void)
 {
   ProdigyBundleArtifactFD store;
-  store = ::open("/containers/store", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  store = ::open(btrfsPath("store").c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   char intent[64];
   if (store < 0 || ::fgetxattr(store, ProdigyReceive::attribute, intent, sizeof(intent)) >= 0 || errno != ENODATA)
     return false;
-  for (const auto& entry : std::filesystem::directory_iterator("/containers/store"))
+  for (const auto& entry : std::filesystem::directory_iterator(btrfsPath("store").c_str()))
     if (entry.path().filename().string().starts_with(ProdigyReceive::prefix)) return false;
   return true;
 }
@@ -1663,7 +1682,7 @@ static bool destroySubvolume(String path)
 static bool quotaControl(uint64_t command)
 {
   ProdigyBundleArtifactFD root;
-  root = ::open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  root = ::open(btrfsPath("").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   struct btrfs_ioctl_quota_ctl_args control = {};
   control.cmd = command;
   return root >= 0 && ::ioctl(root, BTRFS_IOC_QUOTA_CTL, &control) == 0;
@@ -1672,7 +1691,7 @@ static bool quotaControl(uint64_t command)
 static ProdigyBtrfs::QuotaMode containerQuotaMode(void)
 {
   ProdigyBundleArtifactFD root;
-  root = ::open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  root = ::open(btrfsPath("").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   return root < 0 ? ProdigyBtrfs::QuotaMode::unknown : ProdigyBtrfs::readQuotaMode(root);
 }
 
@@ -1907,7 +1926,7 @@ static void testBtrfsImageInstall(TestSuite& suite)
 {
   struct statfs fs = {};
   String blob;
-  if (!suite.require(::statfs("/containers", &fs) == 0 && fs.f_type == BTRFS_SUPER_MAGIC && loadFixture(blob),
+  if (!suite.require(::statfs(btrfsPath("").c_str(), &fs) == 0 && fs.f_type == BTRFS_SUPER_MAGIC && loadFixture(blob),
                      "btrfs_install_fixture_mounted_and_artifact_loaded")) return;
 
   String failure;
@@ -1932,8 +1951,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
   struct stat containers = {};
   suite.expect(ContainerManager::prepareContainerStorageRoot(failure) &&
                    containerQuotaMode() == ProdigyBtrfs::QuotaMode::simple &&
-                   std::filesystem::is_directory("/containers/store") && ContainerManager::bootContainerStorage() &&
-                   ::stat("/containers", &containers) == 0 &&
+                   std::filesystem::is_directory(btrfsPath("store").c_str()) && ContainerManager::bootContainerStorage() &&
+                   ::stat(btrfsPath("").c_str(), &containers) == 0 &&
                    ContainerManager::containerQuotaRootSample(uint64_t(fs.f_blocks) * fs.f_bsize >> 20, containers.st_dev) &&
                    !ContainerManager::containerQuotaRootSample(uint64_t(fs.f_blocks) * fs.f_bsize >> 20, containers.st_dev + 1),
                "btrfs_install_installer_sets_simple_quotas_and_neuron_reports_them");
@@ -1942,12 +1961,12 @@ static void testBtrfsImageInstall(TestSuite& suite)
   TestNeuron neuron = {};
   NeuronBase *savedNeuron = thisNeuron;
   thisNeuron = &neuron;
-  if (!suite.require(neuron.startForArtifactTest("/containers/store"_ctv), "btrfs_install_worker_started"))
+  if (!suite.require(neuron.startForArtifactTest(btrfsString("store")), "btrfs_install_worker_started"))
   {
     thisNeuron = savedNeuron;
     return;
   }
-  const String imagePath = "/containers/store/btrfs-install-fixture.zst"_ctv;
+  const String imagePath = btrfsString("store/btrfs-install-fixture.zst");
   suite.expect(Filesystem::openWriteAtClose(-1, imagePath, blob) >= 0, "btrfs_install_artifact_staged");
 
   constexpr uint128_t member = 0x5d0001;
@@ -1961,7 +1980,7 @@ static void testBtrfsImageInstall(TestSuite& suite)
     failure.clear();
     suite.expect(!ContainerManager::materializeContainerArtifact(&small, imagePath, &failure) &&
                      std::string_view(failure.c_str()).find("exceeds its filesystemMB grant") != std::string_view::npos &&
-                     pathAbsent("/containers/5d00ff") && receiveStoreClean(),
+                     pathAbsent(btrfsPath("5d00ff").c_str()) && receiveStoreClean(),
                  "btrfs_install_byte_cap_stops_oversized_stream");
   }
 
@@ -1972,10 +1991,10 @@ static void testBtrfsImageInstall(TestSuite& suite)
   const bool installed = ContainerManager::materializeContainerArtifact(&live, imagePath, &failure);
   BtrfsImage liveImage;
   ProdigyBundleArtifactFD pool;
-  pool = ::open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  pool = ::open(btrfsPath("").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (!installed) std::fprintf(stderr, "btrfs install failure: %s\n", failure.c_str());
-  suite.expect(installed && live.artifactRootPath.equal("/containers/6094849"_ctv) &&
-                   readBtrfsImage("/containers/6094849", liveImage) && liveImage.writable &&
+  suite.expect(installed && live.artifactRootPath.equal(btrfsString("6094849")) &&
+                   readBtrfsImage(btrfsPath("6094849").c_str(), liveImage) && liveImage.writable &&
                    liveImage.limit == grant && liveImage.used > 0 && liveImage.used <= grant &&
                    liveImage.parent == ProdigyStorageOwnership::subvolumeID(pool) &&
                    ContainerManager::enforceArtifactQuota(live.artifactRootPath, grantMB, false, nullptr) &&
@@ -1986,7 +2005,7 @@ static void testBtrfsImageInstall(TestSuite& suite)
   // The quota is enforced: the image cannot write past its grant.
   {
     String fill;
-    fill.assign("/containers/6094849/rootfs/fill"_ctv);
+    fill.assign(btrfsString("6094849/rootfs/fill"));
     const int fd = ::open(fill.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     std::vector<char> chunk(1 << 20, 'x');
     int error = 0;
@@ -2010,12 +2029,12 @@ static void testBtrfsImageInstall(TestSuite& suite)
   // A failed finish() is retired by this same process without a restart.
   {
     ProdigyBundleArtifactFD store;
-    store = ::open("/containers/store", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    store = ::open(btrfsPath("store").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     ProdigyReceive::Intent intent;
     failure.clear();
     bool begun = store >= 0 && !::flock(store, LOCK_EX | LOCK_NB) && ProdigyReceive::begin(store, intent, &failure);
     String workspace;
-    workspace.assign("/containers/store/"_ctv);
+    workspace.assign(btrfsString("store/"));
     workspace.append(String(intent.name().c_str()));
     workspace.append("/workspace"_ctv);
     ProdigyBundleArtifactFD work;
@@ -2033,7 +2052,7 @@ static void testBtrfsImageInstall(TestSuite& suite)
     if (child == 0)
     {
       ProdigyBundleArtifactFD store;
-      store = ::open("/containers/store", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      store = ::open(btrfsPath("store").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
       ProdigyReceive::Intent intent;
       if (store < 0) _exit(2);
       if (::flock(store, LOCK_EX | LOCK_NB)) _exit(3);
@@ -2044,7 +2063,7 @@ static void testBtrfsImageInstall(TestSuite& suite)
         _exit(4);
       }
       String workspace;
-      workspace.assign("/containers/store/"_ctv);
+      workspace.assign(btrfsString("store/"));
       workspace.append(String(intent.name().c_str()));
       workspace.append("/workspace"_ctv);
       const int work = ::open(workspace.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -2065,9 +2084,9 @@ static void testBtrfsImageInstall(TestSuite& suite)
     std::fprintf(stderr, "btrfs-install dead-creator died=%d status=%d leftover=%d reinstalled=%d failure=%s\n",
                  died, status, leftover, reinstalled, failure.c_str());
     suite.expect(died && leftover && reinstalled &&
-                     receiveStoreClean() && !pathAbsent("/containers/6094850"),
+                     receiveStoreClean() && !pathAbsent(btrfsPath("6094850").c_str()),
                  "btrfs_install_retires_dead_creators_receive");
-    (void)destroySubvolume("/containers/6094850"_ctv);
+    (void)destroySubvolume(btrfsString("6094850"));
   }
 
   // Stage the next version beside the live root, as an in-place update does.
@@ -2187,8 +2206,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
     };
     constexpr uint64_t size = 8 << 20, prefix = 4 << 20, beyond = 6 << 20;
     std::vector<char> page(1 << 20, 'd');
-    const int hole = nocow("/containers/fiemap-hole");
-    const int reserved = nocow("/containers/fiemap-reserved");
+    const int hole = nocow(btrfsPath("fiemap-hole").c_str());
+    const int reserved = nocow(btrfsPath("fiemap-reserved").c_str());
     uint64_t holeBacked = 0, reservedBacked = 0;
     String holeFailure, reservedFailure;
     const bool prepared = hole >= 0 && reserved >= 0 && !::ftruncate(hole, size) && !::fallocate(reserved, 0, 0, size) &&
@@ -2211,8 +2230,8 @@ static void testBtrfsImageInstall(TestSuite& suite)
     fiemapHole += holed;
     if (hole >= 0) ::close(hole);
     if (reserved >= 0) ::close(reserved);
-    ::unlink("/containers/fiemap-hole");
-    ::unlink("/containers/fiemap-reserved");
+    ::unlink(btrfsPath("fiemap-hole").c_str());
+    ::unlink(btrfsPath("fiemap-reserved").c_str());
   }
   std::fprintf(stderr, "btrfs-install fiemap rounds=%d counted=%d beyond=%d hole=%d\n", fiemapRounds, fiemapCounted,
                fiemapBeyond, fiemapHole);
@@ -2229,7 +2248,10 @@ static void testBtrfsImageInstall(TestSuite& suite)
     constexpr uint64_t size = 128ull << 20;
     constexpr int busyRounds = 32;
     constexpr int64_t boundMs = 3'000;
-    const char *busyPath = "/containers/fiemap-busy";
+    // Under the fixture's private Btrfs mount, like the hole fixtures above;
+    // never the machine's /containers.
+    const std::string busyFile = btrfsPath("fiemap-busy");
+    const char *busyPath = busyFile.c_str();
     const int writer = ::open(busyPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     int flags = 0;
     const bool prepared = writer >= 0 && !::ioctl(writer, FS_IOC_GETFLAGS, &flags) &&
@@ -2360,6 +2382,14 @@ static void testBoundedStorageCommands(TestSuite& suite)
 
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "btrfs-image-install",
+        "container-artifact-verification-async",
+        "container-materialization-async",
+        "hardware-inventory-retry",
+        "post-exec-digest-fault",
+        "storage-telemetry",
+        "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if (const char *mode = std::getenv(workerExecFixtureMode)) return verifyWorkerExecSuccessor(mode);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-exec-carrier") == 0)
@@ -2371,6 +2401,16 @@ int main()
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "btrfs-image-install") == 0)
   {
+    const char *root = std::getenv("PRODIGY_TEST_BTRFS_CONTAINERS_ROOT");
+    if (root == nullptr || root[0] != '/' || std::strcmp(root, "/containers") == 0)
+    {
+      std::fprintf(stderr, "BTRFS_IMAGE_INSTALL needs PRODIGY_TEST_BTRFS_CONTAINERS_ROOT naming the fixture's private mount\n");
+      return EXIT_FAILURE;
+    }
+    btrfsContainersRoot = root;
+    ScopedContainersRoot containersRoot(btrfsString(""));
+    ScopedContainerStoreRoot storeRoots(btrfsString("store"), btrfsString("system-store"));
+    if (ContainerStoreTestRoot::requireIsolated("btrfs image install") == false) return EXIT_FAILURE;
     TestSuite suite = {};
     testBtrfsImageInstall(suite);
     std::fprintf(stderr, "BTRFS_IMAGE_INSTALL passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -2705,7 +2745,7 @@ int main()
     runRingUntil(restoreKillRing, [&] { return restoreKillNeuron.killAcknowledgements == 1; });
 
     errno = 0;
-    const bool childGone = child > 0 && kill(child, 0) != 0 && errno == ESRCH;
+    const bool childGone = child > 0 && prodigyTestKill(child, 0) != 0 && errno == ESRCH;
     suite.expect(restoreKillRing.timedOut == false && childGone &&
                      restoreKillNeuron.killAcknowledgements == 1 &&
                      restoreKillNeuron.lastKillAcknowledgement == containerUUID,
@@ -2722,7 +2762,7 @@ int main()
                  "neuron_state_upload_restore_kill_cannot_reappear_after_control_replacement");
     if (!childGone && child > 0)
     {
-      kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       (void)waitpid(child, nullptr, 0);
     }
     thisNeuron = previousNeuron;
@@ -2760,7 +2800,7 @@ int main()
     noPidfdRestoreKillNeuron.neuronHandler(reinterpret_cast<Message *>(killFrame.data()));
     if (obsoleteCompletion) obsoleteCompletion(true);
 
-    const bool childStillAlive = child > 0 && kill(child, 0) == 0;
+    const bool childStillAlive = child > 0 && prodigyTestKill(child, 0) == 0;
     suite.expect(childStillAlive && noPidfdRestoreKillNeuron.killAcknowledgements == 0 &&
                      noPidfdRestoreKillNeuron.stateUploadRestoreOperationExistsForTest(containerUUID) &&
                      noPidfdRestoreKillNeuron.isContainerLaunchRetired(containerUUID) &&
@@ -2775,7 +2815,7 @@ int main()
     // terminal fence keeps the UUID from ever launching again.
     const auto reboundGeneration =
         noPidfdRestoreKillNeuron.pendingContainerLaunchGenerations.find(containerUUID);
-    suite.expect(child > 0 && kill(child, 0) == 0 &&
+    suite.expect(child > 0 && prodigyTestKill(child, 0) == 0 &&
                      noPidfdRestoreKillNeuron.killAcknowledgements == 0 &&
                      noPidfdRestoreKillNeuron.stateUploadRestoreOperationExistsForTest(containerUUID) &&
                      noPidfdRestoreKillNeuron.isContainerLaunchRetired(containerUUID) &&
@@ -2789,7 +2829,7 @@ int main()
 
     if (child > 0)
     {
-      kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       (void)waitpid(child, nullptr, 0);
     }
   }

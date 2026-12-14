@@ -1,4 +1,5 @@
 #include <string_view>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
@@ -6,6 +7,7 @@
 #include <prodigy/dev/tests/management_endpoint_fixture.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -2693,7 +2695,7 @@ static void testPersistentStateCrashDurability(TestSuite& suite,
   suite.expect(saved && persistentStateChildHasODSYNCWAL(child, secretsPath),
                "persistent_state_durability_secrets_wal_uses_odsync");
 
-  const bool killed = ::kill(child, SIGKILL) == 0;
+  const bool killed = prodigyTestKill(child, SIGKILL) == 0;
   suite.expect(killed, "persistent_state_durability_child_killed_without_close");
   int status = 0;
   const bool reaped = ::waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
@@ -3414,6 +3416,14 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "deployment-version",
+        "durability",
+        "inline-values",
+        "management-endpoint",
+        "purchase-attempts",
+        "stateless-autoscale",
+        "worker-transition-binding"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "purchase-attempts") == 0)

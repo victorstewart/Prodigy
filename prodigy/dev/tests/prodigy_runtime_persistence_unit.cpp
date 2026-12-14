@@ -6,6 +6,7 @@
 #include <string>
 #include <system_error>
 #include <unistd.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 // prodigy.cpp's global state store resolves PRODIGY_STATE_DB during static
 // initialization, and a production ProdigyBrain persists through it.  Point it
@@ -3756,6 +3757,23 @@ static void testPromotedMasterRebindsInheritedWorkerCarrier(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "acme-lineage-byte-backpressure",
+        "authority-commit-backpressure",
+        "brain-machine-exec-carrier",
+        "bundle-exec-runtime-snapshot",
+        "local-recovery-artifact-lease",
+        "local-recovery-backpressure",
+        "machine-fragment-registry",
+        "management-endpoint",
+        "metric-checkpoint",
+        "ordinary-snapshot-backpressure",
+        "reentrant-update-persistence",
+        "reservation-profile-snapshot",
+        "stateupload-inventory-diagnostics",
+        "topology-snapshot-overlap",
+        "worker-carrier-rebind",
+        "writer-schema-detachment"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   suite.expect(std::string(reinterpret_cast<const char *>(persistentStateStore.path().data()), persistentStateStore.path().size()) ==

@@ -1,4 +1,5 @@
 #include <networking/includes.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <networking/multiplexer.h>
 #include <networking/stream.h>
 #include <networking/ring.h>
@@ -139,7 +140,7 @@ static bool processGoneOrZombie(pid_t pid)
    {
       return false;
    }
-   if (::kill(pid, 0) < 0 && errno == ESRCH)
+   if (prodigyTestKill(pid, 0) < 0 && errno == ESRCH)
    {
       return true;
    }

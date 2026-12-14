@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <networking/includes.h>
 #include <cstdio>
 #include <filesystem>
@@ -89,7 +90,7 @@ static MothershipUpgradePlannerInput validInput(void)
 
 static void testRetainedRuntimeBPF(UpgradeContractSuite& suite)
 {
-  char directory[] = "/tmp/prodigy-upgrade-bpf-unit-XXXXXX";
+  std::string directoryPath = prodigyTestScratchTemplate("prodigy-upgrade-bpf-unit-XXXXXX"); char *directory = directoryPath.data();
   if (!::mkdtemp(directory)) { suite.expect(false, "runtime_bpf_fixture_directory"); return; }
   const std::filesystem::path root(directory);
   const char *object = "container.egress.router.ebpf.o";
@@ -232,7 +233,7 @@ int main(void)
   UpgradeContractSuite suite;
   testPrimaryRuntimeBPFOperationBindingCoversIdentity(suite);
   testRetainedRuntimeBPF(suite);
-  char capacityDirectory[] = "/tmp/prodigy-upgrade-capacity-XXXXXX";
+  std::string capacityDirectoryPath = prodigyTestScratchTemplate("prodigy-upgrade-capacity-XXXXXX"); char *capacityDirectory = capacityDirectoryPath.data();
   char *capacityRoot = ::mkdtemp(capacityDirectory);
   suite.expect(capacityRoot != nullptr, "capacity_probe_fixture_directory");
   if (capacityRoot != nullptr)

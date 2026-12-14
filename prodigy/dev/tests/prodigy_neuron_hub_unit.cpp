@@ -199,6 +199,38 @@ public:
   }
 };
 
+// A process writes the container root files only while "/" is the root the
+// container child recorded after pivot_root. This unit runs on the host, so
+// the shared test guard has also kept Guardian off the host's /crashreport.txt.
+static void testContainerRootFilesNeedTheRecordedRoot(TestSuite& suite)
+{
+  const char *guardian = getenv("BASICS_DISABLE_GUARDIAN_TERMINATE_SIGNALS");
+  suite.expect(guardian != nullptr && strcmp(guardian, "1") == 0, "container_root_files_test_guard_keeps_guardian_off_host_root");
+
+  const char *inherited = getenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT);
+  std::string saved = inherited ? inherited : "";
+  const bool hadInherited = inherited != nullptr;
+
+  unsetenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT);
+  suite.expect(prodigyProcessIsInsideItsContainerRoot() == 0, "container_root_files_refused_without_record");
+
+  setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT, "", 1);
+  suite.expect(prodigyProcessIsInsideItsContainerRoot() == 0, "container_root_files_refused_with_empty_record");
+
+  char identity[64] = {};
+  suite.expect(prodigyFormatContainerRootIdentity(identity, sizeof(identity)) != 0, "container_root_files_identity_formats");
+
+  std::string other = std::string(identity) + "0";
+  setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT, other.c_str(), 1);
+  suite.expect(prodigyProcessIsInsideItsContainerRoot() == 0, "container_root_files_refused_for_another_root");
+
+  setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT, identity, 1);
+  suite.expect(prodigyProcessIsInsideItsContainerRoot() != 0, "container_root_files_allowed_for_recorded_root");
+
+  if (hadInherited) setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT, saved.c_str(), 1);
+  else unsetenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT);
+}
+
 static void testNeuronHubCanQueueToNeuron(TestSuite& suite)
 {
   suite.expect(prodigyNeuronHubCanQueueToNeuron(false, true, 7), "neuron_hub_can_queue_when_fixed_file_is_live");
@@ -1363,6 +1395,7 @@ int main(void)
   testReleaseUnpublishedContainerSocketClosesDescriptor(suite);
   testRetainedNonChildPidfdLiveness(suite);
   testNeuronManagementEndpointLoopbackRemovalIsChecked(suite);
+  testContainerRootFilesNeedTheRecordedRoot(suite);
 
   {
     ScopedRing ring = {};

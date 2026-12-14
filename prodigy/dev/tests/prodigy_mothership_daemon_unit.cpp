@@ -4,8 +4,10 @@
 // temporary state and daemon directories, and drives them from separate
 // client processes.  Nothing here needs privileges; the different-uid case
 // runs only as root and otherwise reports a skip.
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.daemon.hooks.h>
 #include <services/debug.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <chrono>
 #include <cstdio>
@@ -60,6 +62,14 @@ size_t occurrences(const std::string& text, const std::string& needle)
   size_t count = 0;
   for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size())) ++count;
   return count;
+}
+
+// Signals one known child or daemon. A PID read from a missing pid file or a
+// failed spawn is -1, so every signal goes through prodigyTestKill, which
+// refuses PIDs at or below 1.
+bool signalProcess(pid_t pid, int signal)
+{
+  return prodigyTestKill(pid, signal) == 0;
 }
 
 bool alive(pid_t pid)
@@ -159,7 +169,7 @@ int waitStatusFor(pid_t child, int64_t timeoutMs)
     if (done < 0 && errno != EINTR) return -1;
     if (nowMs() >= deadline)
     {
-      ::kill(child, SIGKILL);
+      (void)signalProcess(child, SIGKILL);
       (void)::waitpid(child, &status, 0);
       return -1;
     }
@@ -212,7 +222,7 @@ struct Case {
       ::_exit(MothershipDaemon::stopCommand());
     }
     (void)waitStatusFor(stopper, 15'000);
-    if (alive(pid)) ::kill(pid, SIGKILL);
+    if (alive(pid)) (void)signalProcess(pid, SIGKILL);
     (void)waitFor(5'000, [&] { return !alive(pid); });
   }
 };
@@ -453,7 +463,7 @@ void testManyConnectionThreads(TestSuite& suite, const std::string& base)
   suite.expect(exitedZero(waitStatusFor(spawn({"client-read", c.state}), 10'000)), "the daemon still serves afterwards");
   const pid_t daemon = c.daemonPid();
   c.stop();
-  if (alive(daemon)) ::kill(daemon, SIGKILL);
+  if (alive(daemon)) (void)signalProcess(daemon, SIGKILL);
 }
 
 void testCrashRecovery(TestSuite& suite, const std::string& base)
@@ -461,7 +471,7 @@ void testCrashRecovery(TestSuite& suite, const std::string& base)
   Case c(base, "crash-recovery");
   suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the daemon");
   const pid_t first = c.daemonPid();
-  ::kill(first, SIGKILL);
+  (void)signalProcess(first, SIGKILL);
   (void)waitFor(5'000, [&] { return !alive(first); });
   suite.expect(std::filesystem::exists(c.daemon + "/sock"), "a killed daemon leaves its socket behind");
   suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "the next command recovers past the stale socket");
@@ -491,7 +501,7 @@ void testDisconnectReleasesSection(TestSuite& suite, const std::string& base)
   const std::string ready = c.root + "/section.ready";
   const pid_t hung = spawn({"client-section-hang", c.state, ready});
   const bool holding = waitFor(10'000, [&] { return std::filesystem::exists(ready); });
-  ::kill(hung, SIGKILL);
+  (void)signalProcess(hung, SIGKILL);
   (void)waitStatus(hung);
   const int64_t started = nowMs();
   const bool read = exitedZero(waitStatus(spawn({"client-read", c.state})));
@@ -554,7 +564,7 @@ void testIdleExit(TestSuite& suite, const std::string& base)
   const pid_t fifth = c.daemonPid();
   ::usleep(3'500'000);
   suite.expect(alive(fifth), "the restarted daemon again outlives the running provider");
-  ::kill(provider, SIGKILL);
+  (void)signalProcess(provider, SIGKILL);
   (void)waitStatus(provider);
   suite.expect(waitFor(12'000, [&] { return !alive(fifth); }),
                "the daemon idles out once the provider has exited, though its record remains");
@@ -581,7 +591,7 @@ void testStateDirectoryRemoved(TestSuite& suite, const std::string& base)
   suite.expect(waitFor(3'000, [&] { return !alive(daemon); }) &&
                    c.log().find("reason=state directory removed") != std::string::npos,
                "the daemon exits once its state directory is deleted");
-  ::kill(provider, SIGKILL);
+  (void)signalProcess(provider, SIGKILL);
   (void)waitStatus(provider);
   c.stop();
   ::unsetenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_WORKSPACES");
@@ -612,7 +622,7 @@ void testTerminateCancelsCommands(TestSuite& suite, const std::string& base)
   (void)waitFor(10'000, [&] { return std::filesystem::exists(ready); });
   const pid_t daemon = c.daemonPid();
   const int64_t started = nowMs();
-  ::kill(daemon, SIGTERM);
+  (void)signalProcess(daemon, SIGTERM);
   const int status = waitStatus(holder);
   const bool exited = waitFor(12'000, [&] { return !alive(daemon); });
   std::printf("INFO: SIGTERM ended the daemon in %lld ms\n", (long long)(nowMs() - started));
@@ -773,6 +783,21 @@ void testFreshStoreDirectory(TestSuite& suite, const std::string& base)
 
 int main(int argc, char **argv)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_MOTHERSHIP_DAEMON_UNIT_ONLY", {
+        "cloexec",
+        "concurrent",
+        "crash-recovery",
+        "disconnect",
+        "fresh-store",
+        "idle",
+        "many-threads",
+        "permissions",
+        "refresh-race",
+        "shutdown-race",
+        "single-instance",
+        "state-removed",
+        "terminate",
+        "version"}) == false) return 2;
   if (argc >= 2 && std::strcmp(argv[1], MothershipDaemon::daemonFlag) == 0)
   {
     // The production hooks, except that a case may place its test clusters'
@@ -798,12 +823,17 @@ int main(int argc, char **argv)
   if (argc == 3 && std::strcmp(argv[1], "client-refresh-race") == 0) return clientRefreshRace(argv[2]);
 
   (void)tidesdb_raise_open_file_limit(16'384);
+  // Fixed short root, not TMPDIR: each case's daemon socket lives at
+  // <base>/<case>/daemon/sock and must fit sockaddr_un::sun_path.
   char scratch[] = "/tmp/prodigy-mothership-daemon-unit-XXXXXX";
   if (::mkdtemp(scratch) == nullptr) return EXIT_FAILURE;
   const std::string base = scratch;
   ::chmod(base.c_str(), 0700);
 
   TestSuite suite;
+  // Signal 0 only probes, so this check is harmless even if the guard is gone.
+  suite.expect(!signalProcess(-1, 0) && !signalProcess(0, 0) && !signalProcess(1, 0),
+               "the test never signals PID -1, 0 or 1, whatever a missing pid file yields");
   const char *only = std::getenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_ONLY");
   auto run = [&](const char *name, void (*test)(TestSuite&, const std::string&)) {
     if (only && only[0] != '\0' && std::strcmp(only, name) != 0) return;

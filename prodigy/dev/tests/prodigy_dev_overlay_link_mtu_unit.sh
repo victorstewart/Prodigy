@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 PRODIGY_BIN="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,11 +47,11 @@ cleanup()
 {
    set +e
 
-   if [[ -n "${harness_pid}" ]] && kill -0 "${harness_pid}" >/dev/null 2>&1
+   if [[ -n "${harness_pid}" ]] && prodigy_test_signal 0 "${harness_pid}" >/dev/null 2>&1
    then
-      kill -TERM "${harness_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${harness_pid}" >/dev/null 2>&1 || true
       timeout 10s bash -lc "while kill -0 ${harness_pid} >/dev/null 2>&1; do sleep 0.1; done" >/dev/null 2>&1 || true
-      kill -KILL "${harness_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal KILL "${harness_pid}" >/dev/null 2>&1 || true
    fi
 
    if [[ "${keep_tmpdir}" -eq 0 ]]

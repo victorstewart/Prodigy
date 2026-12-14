@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <limits.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
@@ -10,6 +11,7 @@
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/neuron/containers.h>
 #include <prodigy/persistent.state.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <chrono>
 #include <optional>
@@ -1991,7 +1993,7 @@ static void testRawClonedChildCredentialTransition(TestSuite& suite)
     const bool released = mapped && write(sync[1], &start, sizeof(start)) == ssize_t(sizeof(start));
     suite.expect(released, "raw_cloned_child_credentials_child_released_after_mapping");
     close(sync[1]);
-    if (!released) kill(child, SIGKILL);
+    if (!released) prodigyTestKill(child, SIGKILL);
     int status = 0;
     pid_t completed = 0;
     for (unsigned attempt = 0; released && attempt < 50 && completed == 0; ++attempt)
@@ -2001,7 +2003,7 @@ static void testRawClonedChildCredentialTransition(TestSuite& suite)
     }
     if (completed == 0)
     {
-      kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       completed = waitpid(child, &status, 0);
     }
     suite.expect(completed == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
@@ -6700,6 +6702,8 @@ static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
   suite.expect(failure.size() == 0,
                "rejected_artifact_janitor_recycled_pid_inspection_clears_failure");
 
+  // Removal is allowed only below the process's containers root.
+  ScopedContainersRoot fixtureRoot(containersRoot.path);
   bool cleaned =
       ContainerManager::debugCleanupRejectedOrphanedContainerArtifacts(containersRoot.path, &failure);
   std::error_code liveExistsError;
@@ -12422,18 +12426,32 @@ static void testSingleHolderSuite(TestSuite& suite)
   testSingleHolderStreamLossDemotionRevokesSiblingPairings(suite);
 }
 
-// Enters a private mount namespace whose /containers is a fresh tmpfs, so the
-// storage preparation owner can run without touching the machine's real
-// /containers tree. tmpfs is also not Btrfs, so no qgroup can be applied.
+// Enters a private mount namespace, mounts a fresh tmpfs on a directory in
+// this process's private container store and makes it the containers root,
+// so the storage preparation owner runs without touching the machine's
+// /containers. tmpfs is also not Btrfs, so no qgroup can be applied.
+static std::string privateContainersStorageSandbox = {};
+
 static bool enterPrivateContainersStorageSandbox()
 {
   if (geteuid() != 0 || unshare(CLONE_NEWNS) != 0) return false;
   if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) return false;
-  struct stat existing = {};
-  if (lstat("/containers", &existing) != 0 || S_ISDIR(existing.st_mode) == false) return false;
-  if (mount("tmpfs", "/containers", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
+  const std::string root = ContainerStoreTestRoot::path() + "/quota-containers";
+  if (mkdir(root.c_str(), 0755) != 0) return false;
+  privateContainersStorageSandbox = root;
+  if (mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=16m") != 0) return false;
   struct statfs filesystem = {};
-  return statfs("/containers", &filesystem) == 0 && filesystem.f_type == TMPFS_MAGIC;
+  if (statfs(root.c_str(), &filesystem) != 0 || filesystem.f_type != TMPFS_MAGIC) return false;
+  ContainerStoreRoot::set(String(root.c_str()), ContainerStoreRoot::app(), ContainerStoreRoot::system());
+  return ContainerStoreTestRoot::requireIsolated("storage quota sandbox");
+}
+
+static void leavePrivateContainersStorageSandbox()
+{
+  if (privateContainersStorageSandbox.empty()) return;
+  ContainerStoreRoot::set(String(ContainerStoreTestRoot::path().c_str()), ContainerStoreRoot::app(), ContainerStoreRoot::system());
+  (void)umount2(privateContainersStorageSandbox.c_str(), MNT_DETACH);
+  privateContainersStorageSandbox.clear();
 }
 
 template <class Manager>
@@ -12822,14 +12840,14 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite, bool admissio
   // Warm restart re-verifies the quota on the mounted backend.
   {
     Container direct = storageContainer(uint128_t(0xA104), 64);
-    direct.storageRootPath.assign("/containers/storage/a104"_ctv);
+    direct.storageRootPath.assign(ContainerStoreRoot::containersPath("storage/a104"));
     direct.storagePayloadPath.assign(direct.storageRootPath);
     direct.storageUsesLoopFilesystem = false;
     String failure = {};
     suite.expect(!ContainerManagerStorageTestAccess::verifyWarmRestart(&direct, &failure) && failure.equals(refusal),
                  "storage_quota_warm_restart_without_quota_backend_refused");
 
-    const auto loopRoot = std::filesystem::path("/containers/quota-fixture/warm");
+    const auto loopRoot = filesystemPathFromString(ContainerStoreRoot::containersPath("quota-fixture/warm"));
     std::filesystem::create_directories(loopRoot / "data");
     Container loop = storageContainer(uint128_t(0xA105), 64);
     loop.plan.isStateful = false;
@@ -12848,7 +12866,7 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite, bool admissio
 
   // Loop backend: a quota that cannot be applied refuses the launch.
   {
-    const auto loopRoot = std::filesystem::path("/containers/quota-fixture/loop");
+    const auto loopRoot = filesystemPathFromString(ContainerStoreRoot::containersPath("quota-fixture/loop"));
     std::filesystem::create_directories(loopRoot / "data");
     Container loop = storageContainer(uint128_t(0xA106), 64);
     loop.plan.isStateful = false;
@@ -12864,7 +12882,7 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite, bool admissio
 
   // Loop backend: an ownership failure refuses the launch before any quota.
   {
-    const auto loopRoot = std::filesystem::path("/containers/quota-fixture/chown");
+    const auto loopRoot = filesystemPathFromString(ContainerStoreRoot::containersPath("quota-fixture/chown"));
     std::filesystem::create_directories(loopRoot);
     Container loop = storageContainer(uint128_t(0xA107), 64);
     loop.plan.isStateful = false;
@@ -14396,6 +14414,50 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "bootstrap-seeding-subscription",
+        "bounded-failure-report",
+        "drain-machine-index",
+        "late-health-promotion",
+        "queued-inplace-reservation",
+        "raw-cloned-child-credentials",
+        "replacement-wait-lifetime",
+        "retained-hot-chain",
+        "retained-store-failure",
+        "routed-registered-wormhole-placement",
+        "routine-stateful-rollout",
+        "runtime-ready-advertisement",
+        "shard-group-machine-separation",
+        "single-holder",
+        "stateful-combined-scalers",
+        "stateful-inplace-capacity",
+        "stateful-previous-retirement",
+        "stateless-autoscale",
+        "storage-backing",
+        "storage-parent-traversal",
+        "storage-pool-placement"},
+      {
+        "PRODIGY_TEST_API_CREDENTIAL_PARSER_ONLY",
+        "PRODIGY_TEST_CGROUP_DRAIN_ONLY",
+        "PRODIGY_TEST_COLD_RESTART_STORAGE_ONLY",
+        "PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY",
+        "PRODIGY_TEST_FRESH_STATEFUL_FLOOR_ONLY",
+        "PRODIGY_TEST_HOST_PUBLIC_WHITEHOLE_LEASE_ONLY",
+        "PRODIGY_TEST_INPLACE_PAIRING_ONLY",
+        "PRODIGY_TEST_PENDING_CREATE_MARKER_ONLY",
+        "PRODIGY_TEST_PROTECTED_COUSIN_SERVICE_DEFINITIONS_ONLY",
+        "PRODIGY_TEST_RECOVERED_STATEFUL_MASTER_ADVERTISEMENT_ONLY",
+        "PRODIGY_TEST_RECOVERED_STATEFUL_TARGET_ONLY",
+        "PRODIGY_TEST_RESIDUAL_NETKIT_CLASSIFIER_ONLY",
+        "PRODIGY_TEST_RESIDUAL_NETKIT_LIVE_ONLY",
+        "PRODIGY_TEST_ROOTFS_MOUNT_TARGET_ONLY",
+        "PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY",
+        "PRODIGY_TEST_STATEFUL_HORIZONTAL_DISPATCH_ONLY",
+        "PRODIGY_TEST_STORAGE_HANDOFF_ONLY",
+        "PRODIGY_TEST_STORAGE_PARENT_ONLY",
+        "PRODIGY_TEST_STORAGE_QUOTA_ONLY",
+        "PRODIGY_TEST_STORAGE_REFLINK_ONLY",
+        "PRODIGY_TEST_STORAGE_REPLACEMENT_ONLY"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");
@@ -14403,10 +14465,12 @@ int main(void)
   {
     if (enterPrivateContainersStorageSandbox() == false)
     {
-      dprintf(STDOUT_FILENO, "SKIP: storage quota test requires root and a private tmpfs /containers sandbox\n");
+      leavePrivateContainersStorageSandbox();
+      dprintf(STDOUT_FILENO, "SKIP: storage quota test requires root and a private tmpfs containers sandbox\n");
       return 77;
     }
     testContainerStorageQuotaFailsClosed(suite);
+    leavePrivateContainersStorageSandbox();
     dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -14960,7 +15024,7 @@ int main(void)
     const auto processRoot = root / "legacy-live-process";
     const auto processPayload = processRoot / "storage";
     ContainerManagerStorageTestAccess::removeDirectProvenance(&legacyLiveDirect);
-    const auto legacyProvenance = std::filesystem::path("/containers/.storage-provenance") /
+    const auto legacyProvenance = filesystemPathFromString(ContainerStoreRoot::containersPath(".storage-provenance")) /
         legacyLiveDirect.name.c_str();
     const std::string legacyPayload = "v1 " + std::to_string(uint64_t(legacyLiveDirect.plan.uuid)) + " " +
         std::to_string(legacyLiveDirect.plan.config.deploymentID()) + " " +
@@ -15428,6 +15492,9 @@ int main(void)
     TemporaryDirectory fixture;
     suite.expect(fixture.create(), "handoff_fixture_created");
     if (fixture.path.size() == 0) return EXIT_FAILURE;
+    // The fixture is this test's containers root: removal is allowed only
+    // below the process's containers root.
+    ScopedContainersRoot fixtureRoot(fixture.path);
     auto artifact = filesystemPathFromString(fixture.path) / "predecessor";
     auto database = artifact / "rootfs/storage/kvdb/data";
     suite.expect(writeFileFixture(database, "durable-predecessor-value"), "handoff_legacy_data_created");
@@ -17667,6 +17734,8 @@ int main(void)
 
     if (containersRoot.path.size() > 0)
     {
+      // Cleanup removes only trees below the containers root.
+      ScopedContainersRoot fixtureRoot(containersRoot.path);
       std::filesystem::path artifactRootPath = filesystemPathFromString(containersRoot.path) / "1234";
       suite.expect(createDirectoryFixture(artifactRootPath / "rootfs"), "failed_create_artifact_cleanup_fixture_rootfs_created");
       suite.expect(createDirectoryFixture(artifactRootPath / ".prodigy-private"), "failed_create_artifact_cleanup_fixture_private_dir_created");
@@ -17714,6 +17783,8 @@ int main(void)
           ContainerManager::debugIsAbandonedContainerCreateArtifact(artifactRoot, &failure),
           "rejected_artifact_janitor_recognizes_orphaned_pending_artifact");
       suite.expect(failure.size() == 0, "rejected_artifact_janitor_orphan_inspection_clears_failure");
+      // Removal is allowed only below the process's containers root.
+      ScopedContainersRoot fixtureRoot(containersRoot.path);
       bool cleaned = ContainerManager::debugCleanupRejectedOrphanedContainerArtifacts(containersRoot.path, &failure);
 
       std::error_code existsError;
@@ -17741,6 +17812,8 @@ int main(void)
           "rejected_artifact_janitor_unmarked_fixture_metadata_written");
 
       String failure = {};
+      // Removal is allowed only below the process's containers root.
+      ScopedContainersRoot fixtureRoot(containersRoot.path);
       bool cleaned = ContainerManager::debugCleanupRejectedOrphanedContainerArtifacts(containersRoot.path, &failure);
 
       std::error_code existsError;

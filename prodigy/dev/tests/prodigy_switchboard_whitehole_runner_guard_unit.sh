@@ -28,10 +28,14 @@ fi
 
 if [[ "${PRODIGY_WHITEHOLE_GUARD_PROBE:-0}" != 1 ]]
 then
-   exec env PRODIGY_WHITEHOLE_GUARD_PROBE=1 unshare --mount --net --propagation private -- bash "$0" "${unit}"
+   exec env PRODIGY_WHITEHOLE_GUARD_PROBE=1 PRODIGY_WHITEHOLE_GUARD_PARENT_MNTNS="$(readlink /proc/self/ns/mnt)" \
+      unshare --mount --net --propagation private -- bash "$0" "${unit}"
 fi
 
 [[ "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ]]
+# The bpffs mount and its unmount must stay in a private mount namespace.
+[[ -n "${PRODIGY_WHITEHOLE_GUARD_PARENT_MNTNS:-}" &&
+   "$(readlink /proc/self/ns/mnt)" != "${PRODIGY_WHITEHOLE_GUARD_PARENT_MNTNS}" ]]
 mount -t bpf bpf /sys/fs/bpf
 trap 'umount /sys/fs/bpf >/dev/null 2>&1 || true' EXIT
 ip link set lo up

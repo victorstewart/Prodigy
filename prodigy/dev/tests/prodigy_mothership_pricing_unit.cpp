@@ -1,5 +1,7 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <networking/includes.h>
 #include <services/debug.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
 #define main nametag_mothership_main_disabled
@@ -591,6 +593,7 @@ static void testMachinePurchaseResolutionCli(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"list-machine-purchases"}) == false) return 2;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "list-machine-purchases") == 0)
   {
     TestSuite suite = {};
@@ -1323,7 +1326,7 @@ int main(void)
   }
 
   {
-    char scratch[] = "/tmp/nametag-mothership-pricing-unit-XXXXXX";
+    std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-pricing-unit-XXXXXX"); char *scratch = scratchPath.data();
     char *created = mkdtemp(scratch);
     suite.expect(created != nullptr, "pricing_targets_mkdtemp_created");
     if (created != nullptr)

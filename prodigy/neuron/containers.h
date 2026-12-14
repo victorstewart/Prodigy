@@ -52,6 +52,7 @@
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
+#include <prodigy/container.root.files.h>
 #include <prodigy/declared.network.policy.h>
 #include <switchboard/common/public.destination.h>
 #include <prodigy/machine.hardware.h>
@@ -81,7 +82,6 @@
 constexpr static int containerStartupFailureExitCode = 125;
 constexpr static int containerExecInheritedFDMinimum = 64;
 constexpr static auto containerNeuronListenerFDEnvironment = "PRODIGY_NEURON_LISTENER_FD"_ctv;
-constexpr static auto containerRuntimeRootPath = "/run/prodigy/containers"_ctv;
 constexpr static int64_t failedContainerArtifactRetentionMs = 24LL * 60LL * 60LL * 1000LL;
 constexpr static int64_t failedContainerArtifactCleanupIntervalMs = 3LL * 60LL * 60LL * 1000LL;
 
@@ -1526,7 +1526,7 @@ public:
   {
     String runtimeName = {};
     runtimeName.assignItoa(plan.uuid);
-    runtimePath.assign(containerRuntimeRootPath);
+    runtimePath.assign(ContainerStoreRoot::runtimePath("containers"));
     runtimePath.append("/"_ctv);
     runtimePath.append(runtimeName);
     neuronListenerPath.assign(runtimePath);
@@ -4712,6 +4712,16 @@ private:
         }
         return false;
       }
+
+      if (equalsIndex == strlen(PRODIGY_CONTAINER_ROOT_ENVIRONMENT) &&
+          memcmp(assignment.data(), PRODIGY_CONTAINER_ROOT_ENVIRONMENT, equalsIndex) == 0)
+      {
+        if (failureReport)
+        {
+          failureReport->assign("launch metadata cannot override PRODIGY_INTERNAL_CONTAINER_ROOT_ID"_ctv);
+        }
+        return false;
+      }
     }
 
     if (container->plan.config.architecture != MachineCpuArchitecture::unknown && container->plan.config.architecture != container->executeArchitecture)
@@ -5324,6 +5334,7 @@ private:
 
   static bool eraseDirectoryTree(const String& path)
   {
+    if (ContainerStoreRoot::removable(path, "directory tree removal") == false) return false;
     std::error_code error;
     std::filesystem::remove_all(std::string(reinterpret_cast<const char *>(path.data()), path.size()), error);
     return (error.value() == 0);
@@ -5799,7 +5810,16 @@ private:
 
   static bool deleteContainerArtifactTree(const String& path, String *failureReport = nullptr)
   {
-    if (path.size() == 0 || pathExists(path) == false)
+    if (path.size() == 0)
+    {
+      return true;
+    }
+    if (ContainerStoreRoot::removable(path, "artifact tree removal") == false)
+    {
+      if (failureReport) failureReport->snprintf<"refused to delete {}: not an artifact tree below the container roots"_ctv>(path);
+      return false;
+    }
+    if (pathExists(path) == false)
     {
       return true;
     }
@@ -7753,7 +7773,9 @@ private:
   static bool openContainerRuntimeRoot(int& runtimeRootFD, String *failureReport = nullptr)
   {
     runtimeRootFD = -1;
-    int runFD = open("/run", O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    String runtimeParent = {};
+    runtimeParent.assign(ContainerStoreRoot::runtimeParent());
+    int runFD = open(runtimeParent.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (runFD < 0)
     {
       if (failureReport)
@@ -8246,7 +8268,7 @@ public:
     }
     else if (container->name.size() > 0)
     {
-      tracePath.snprintf<"/containers/{}/rootfs"_ctv>(container->name);
+      if (ContainerStoreRoot::containersEntry(container->name, tracePath, "startup trace", "/rootfs") == false) return;
     }
     else
     {
@@ -9149,7 +9171,7 @@ public:
     }
 
     dev_t containersDevice = 0;
-    bool haveContainersDevice = statDeviceID("/containers"_ctv, containersDevice);
+    bool haveContainersDevice = statDeviceID(ContainerStoreRoot::containers(), containersDevice);
 
     Vector<String> eligiblePaths;
     eligiblePaths.reserve(configuredMountPaths.size());
@@ -9254,8 +9276,7 @@ public:
     String name = {};
     name.assignItoa(plan.uuid);
     String artifactRoot = {};
-    artifactRoot.assign("/containers/"_ctv);
-    artifactRoot.append(name);
+    (void)ContainerStoreRoot::containersEntry(name, artifactRoot, "state upload owner proof");
     struct stat identity = {};
     proof.artifactMissing = lstat(artifactRoot.c_str(), &identity) != 0 && errno == ENOENT;
     if (proof.artifactMissing == false && S_ISDIR(identity.st_mode))
@@ -9466,7 +9487,7 @@ public:
 
   static bool openContainerQuotaRoot(ProdigyBundleArtifactFD& root, uint128_t& filesystem)
   {
-    root = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    root = open(ContainerStoreRoot::containersPath().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat owner = {};
     struct statfs fs = {};
     filesystem = 0;
@@ -9491,7 +9512,7 @@ public:
   {
     auto fail = [&](const char *reason) { failure.assign(reason); return false; };
     ProdigyBundleArtifactFD root;
-    root = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    root = open(ContainerStoreRoot::containersPath().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat owner = {};
     struct statfs fs = {};
     if (geteuid() || root < 0 || fstat(root, &owner) || owner.st_uid || (owner.st_mode & (S_IWGRP | S_IWOTH)))
@@ -9595,7 +9616,7 @@ public:
       }
       return false;
     }
-    int containersFD = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int containersFD = open(ContainerStoreRoot::containersPath().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (containersFD < 0)
     {
       if (failureReport)
@@ -9653,7 +9674,7 @@ public:
 
   static void directStorageProvenancePath(const Container *container, String& path)
   {
-    path.snprintf<"/containers/.storage-provenance/{itoa}"_ctv>(container->plan.uuid);
+    path.snprintf<"{}/{itoa}"_ctv>(ContainerStoreRoot::containersPath(".storage-provenance"), container->plan.uuid);
   }
 
   static bool directStorageProvenancePayload(const Container *container, String& payload, bool legacy = false)
@@ -9723,9 +9744,10 @@ public:
     if (container->name != expectedName) return false;
     prodigyContainerStorageRootPathForName(expectedName, expectedRoot);
     struct stat rootMetadata = {}, containersMetadata = {}, parentMetadata = {};
-    const char *parent = "/containers/.storage-provenance";
+    String parentPath = ContainerStoreRoot::containersPath(".storage-provenance");
+    const char *parent = parentPath.c_str();
     directStorageProvenancePath(container, path);
-    if (lstat("/containers", &containersMetadata) != 0 || !S_ISDIR(containersMetadata.st_mode) ||
+    if (lstat(ContainerStoreRoot::containersPath().c_str(), &containersMetadata) != 0 || !S_ISDIR(containersMetadata.st_mode) ||
         lstat(expectedRoot.c_str(), &rootMetadata) != 0 || !S_ISDIR(rootMetadata.st_mode) ||
         lstat(parent, &parentMetadata) != 0 || !S_ISDIR(parentMetadata.st_mode) ||
         parentMetadata.st_uid != containersMetadata.st_uid || (parentMetadata.st_mode & 077) != 0) return false;
@@ -9750,7 +9772,7 @@ public:
           String(stage), uint64_t(error), String(strerror(error)));
       return false;
     };
-    int containersFD = open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int containersFD = open(ContainerStoreRoot::containersPath().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (containersFD < 0) return failErrno("open container root failed", errno);
     struct stat containersMetadata = {};
     if (fstat(containersFD, &containersMetadata) != 0 || !S_ISDIR(containersMetadata.st_mode))
@@ -9848,7 +9870,7 @@ public:
   {
     if (container.pid <= 0) return false;
     struct stat parent = {}, livePayload = {};
-    if (stat("/containers/storage", &parent) != 0 || parent.st_dev != rootIdentity.st_dev) return false;
+    if (stat(ContainerStoreRoot::containersPath("storage").c_str(), &parent) != 0 || parent.st_dev != rootIdentity.st_dev) return false;
     String livePath;
     livePath.snprintf<"/proc/{itoa}/root/storage"_ctv>(uint64_t(container.pid));
     return stat(livePath.c_str(), &livePayload) == 0 && S_ISDIR(livePayload.st_mode) &&
@@ -10214,7 +10236,7 @@ public:
     container->storageUsesLoopFilesystem = false;
     container->storageLoopDevices.clear();
 
-    int containersFD = open("/containers", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int containersFD = open(ContainerStoreRoot::containersPath().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (containersFD < 0)
     {
       if (failureReport)
@@ -10401,7 +10423,11 @@ public:
   static bool reserveReplacementStorage(Container *owner, const ContainerPlan& successor, String *failureReport)
   {
     String artifact;
-    artifact.snprintf<"/containers/{}"_ctv>(owner->name);
+    if (ContainerStoreRoot::containersEntry(owner->name, artifact, "replacement storage reservation") == false)
+    {
+      if (failureReport) failureReport->assign("container name is not a valid store entry"_ctv);
+      return false;
+    }
     if (!enforceArtifactQuota(artifact, owner->plan.filesystemMB(), false, failureReport)) return false;
     const uint32_t target = successor.config.storageMB;
     if (!target && !owner->plan.config.storageMB) return true;
@@ -10651,7 +10677,8 @@ public:
                    (unsigned long long)container->plan.uuid, failure.c_str());
         return;
       }
-      if (container->storageRootPath.size() > 0)
+      if (container->storageRootPath.size() > 0 &&
+          ContainerStoreRoot::removable(container->storageRootPath, "storage unmount"))
       {
         (void)umount2(container->storageRootPath.c_str(), MNT_DETACH);
       }
@@ -10675,7 +10702,8 @@ public:
       return;
     }
 
-    if (container->deleteStorageOnCleanUp && container->storageRootPath.size() > 0)
+    if (container->deleteStorageOnCleanUp && container->storageRootPath.size() > 0 &&
+        ContainerStoreRoot::removable(container->storageRootPath, "storage subvolume removal"))
     {
       std::vector<char *> argv;
       argv.push_back((char *)"btrfs");
@@ -11967,9 +11995,10 @@ public:
     return true;
   }
 
-  static bool retainsRootfsLocalStorageForHandoff(const Container *container, const String& containersRoot = "/containers"_ctv)
+  static bool retainsRootfsLocalStorageForHandoff(const Container *container, const String& containersRoot = ContainerStoreRoot::containers())
   {
-    if (container == nullptr || container->plan.config.storageMB == 0 || container->deleteStorageOnCleanUp)
+    if (container == nullptr || container->plan.config.storageMB == 0 || container->deleteStorageOnCleanUp ||
+        (container->artifactRootPath.size() == 0 && ContainerStoreRoot::validEntryName(container->name) == false))
     {
       return false;
     }
@@ -12259,7 +12288,7 @@ public:
       const struct stat& sourceIdentity,
       String& stagedPayload,
       String *failureReport = nullptr,
-      const String& handoffRoot = "/containers/.storage-handoffs"_ctv)
+      const String& handoffRoot = ContainerStoreRoot::containersPath(".storage-handoffs"))
   {
     auto fail = [&](const char *message) {
       if (failureReport) failureReport->assign(message);
@@ -12333,7 +12362,7 @@ public:
       const ContainerPlan& successor, const String& sourcePath,
       const struct stat& sourceIdentity, String& stagedPayload,
       String *failureReport = nullptr,
-      const String& handoffRoot = "/containers/.storage-handoffs"_ctv)
+      const String& handoffRoot = ContainerStoreRoot::containersPath(".storage-handoffs"))
   {
     auto fail = [&](const char *message) {
       if (failureReport) failureReport->assign(message);
@@ -12819,10 +12848,9 @@ public:
     if (!artifactReceiveCapacity(pool, storageBytesForMB(container->plan.filesystemMB()), failure)) return false;
     ProdigyReceive::Intent intent;
     if (!ProdigyReceive::begin(store, intent, failure)) return false;
-    // The same directory the store descriptor names, the quota root's store,
-    // never a process root a unit test may have redirected.
-    String workspace;
-    workspace.assign(ContainerStoreRoot::productionApp);
+    // The same directory the store descriptor names: the quota root's store
+    // below the containers root, not the app store root.
+    String workspace = ContainerStoreRoot::containersPath("store");
     workspace.append('/');
     workspace.append(String(intent.name().c_str()));
     workspace.append("/workspace"_ctv);
@@ -13051,8 +13079,11 @@ public:
     close(rootfd);
 
     String finalArtifactRootPath = {};
-    finalArtifactRootPath.assign("/containers/"_ctv);
-    finalArtifactRootPath.append(container->name);
+    if (ContainerStoreRoot::containersEntry(container->name, finalArtifactRootPath, "artifact install") == false)
+    {
+      if (failure) failure->assign("container name is not a valid store entry"_ctv);
+      return false;
+    }
     bool artifactMoveUsedSnapshotFallback = false;
     String artifactMoveFailure = {};
     if (syncfs(image) || !artifactReceiveCapacity(pool, grant, failure, imageID)) return false;
@@ -13409,7 +13440,7 @@ public:
     String rejectedArtifactJanitorFailure = {};
     if (co_await runStorageStepOnWorker(
             [keep = retainedContainerArtifactNames()](String *janitorFailure) {
-              return cleanupRejectedOrphanedContainerArtifactsAtPath("/containers"_ctv, keep, janitorFailure);
+              return cleanupRejectedOrphanedContainerArtifactsAtPath(ContainerStoreRoot::containers(), keep, janitorFailure);
             },
             &rejectedArtifactJanitorFailure) == false && rejectedArtifactJanitorFailure.size() > 0)
     {
@@ -13830,7 +13861,7 @@ public:
     String containerRoot;
     containerRoot.assign(container->rootfsPath);
 
-    int containersAccess = access("/containers", F_OK);
+    int containersAccess = access(ContainerStoreRoot::containersPath().c_str(), F_OK);
     int containersAccessErrno = errno;
     // The detail leads and the root path trails: a bounded reason keeps the
     // cause, and the step and errno travel separately.
@@ -13957,8 +13988,7 @@ public:
       }
       else
       {
-        path.assign("/containers/storage/"_ctv);
-        path.append(container->name);
+        prodigyContainerStorageRootPathForName(container->name, path);
       }
       path2.assign(containerRoot);
       path2.append("/storage"_ctv);
@@ -14900,8 +14930,11 @@ public:
 
     if (container->artifactRootPath.size() == 0)
     {
-      container->artifactRootPath.assign("/containers/"_ctv);
-      container->artifactRootPath.append(container->name);
+      if (ContainerStoreRoot::containersEntry(container->name, container->artifactRootPath, "container start") == false)
+      {
+        if (failureReport) failureReport->assign("container name is not a valid store entry"_ctv);
+        return false;
+      }
     }
 
     if (container->rootfsPath.size() == 0)
@@ -15382,6 +15415,16 @@ public:
       {
         const int listenerEnvironmentErrno = errno;
         failStartup(ContainerStartupStep::environment, listenerEnvironmentErrno, "PRODIGY_NEURON_LISTENER_FD");
+      }
+
+      // The workload writes /crashreport.txt and /bootstage.txt only while its
+      // "/" is the root recorded here, after pivot_root.
+      char containerRootIdentity[64];
+      if (prodigyFormatContainerRootIdentity(containerRootIdentity, sizeof(containerRootIdentity)) == 0 ||
+          setenv(PRODIGY_CONTAINER_ROOT_ENVIRONMENT, containerRootIdentity, 1) != 0)
+      {
+        const int rootEnvironmentErrno = (errno != 0) ? errno : EINVAL;
+        failStartup(ContainerStartupStep::environment, rootEnvironmentErrno, PRODIGY_CONTAINER_ROOT_ENVIRONMENT);
       }
 
       ContainerParameters parameters;
@@ -16113,7 +16156,7 @@ public:
         if (hasStorage && livePredecessor)
         {
           String originalRoot;
-          originalRoot.snprintf<"/containers/{}/rootfs/storage"_ctv>(old->name);
+          (void)ContainerStoreRoot::containersEntry(old->name, originalRoot, "legacy storage comparison", "/rootfs/storage");
           String liveRoot;
           liveRoot.snprintf<"/proc/{itoa}/root/storage"_ctv>(uint64_t(old->pid));
           struct stat live = {}, original = {};
@@ -16419,12 +16462,10 @@ public:
   {
     stagingName.assignItoa(uuid);
     stagingName.append(".inplace"_ctv);
-    livePath.assign("/containers/"_ctv);
     String name = {};
     name.assignItoa(uuid);
-    livePath.append(name);
-    stagingPath.assign("/containers/"_ctv);
-    stagingPath.append(stagingName);
+    (void)ContainerStoreRoot::containersEntry(name, livePath, "in-place live artifact");
+    (void)ContainerStoreRoot::containersEntry(stagingName, stagingPath, "in-place staging artifact");
   }
 
   static bool containerInPlaceUpdateRunningMember(const Container *container, String *refusal)
@@ -16473,7 +16514,7 @@ public:
       return false;
     }
     ProdigyBundleArtifactFD parent;
-    parent = open("/containers", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    parent = open(ContainerStoreRoot::containersPath().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (parent >= 0 && fsync(parent) == 0) return true;
     const int syncErrno = parent < 0 ? errno : errno;
     if (::syscall(SYS_renameat2, AT_FDCWD, staging.c_str(), AT_FDCWD, live.c_str(), RENAME_EXCHANGE) != 0)
@@ -16496,8 +16537,7 @@ public:
   static String containerInPlaceJournalPath(uint128_t uuid)
   {
     String path = {};
-    path.assign("/containers/"_ctv);
-    path.append(prodigyContainerInPlaceJournalName(uuid));
+    (void)ContainerStoreRoot::containersEntry(prodigyContainerInPlaceJournalName(uuid), path, "in-place journal");
     return path;
   }
 
@@ -16708,7 +16748,7 @@ public:
   static void sampleOrphanContainerInPlaceStaging(const bytell_hash_set<uint128_t>& owned,
                                                   Vector<InPlaceOrphanSample>& samples)
   {
-    DIR *directory = opendir("/containers");
+    DIR *directory = opendir(ContainerStoreRoot::containersPath().c_str());
     if (directory == nullptr) return;
     Vector<uint128_t> orphans = {};
     while (struct dirent *entry = readdir(directory))
@@ -17694,7 +17734,7 @@ public:
     }
 
     String artifactRootPath = {};
-    artifactRootPath.snprintf<"/containers/{itoa}"_ctv>(container->plan.uuid);
+    artifactRootPath.snprintf<"{}/{itoa}"_ctv>(ContainerStoreRoot::containers(), container->plan.uuid);
     struct stat artifactMetadata = {};
     if (lstat(artifactRootPath.c_str(), &artifactMetadata) == 0)
     {
@@ -17981,7 +18021,7 @@ public:
   }
 
   static void releaseContainerFiles(Container *container, DestroyCause cause,
-                                    const String& containersRoot = "/containers"_ctv)
+                                    const String& containersRoot = ContainerStoreRoot::containers())
   {
     // A failed process releases its runtime resources. The retained artifact
     // identifies its storage during the next inventory, including rootfs-local
@@ -17990,6 +18030,16 @@ public:
         container->plan.config.storageMB > 0)
     {
       container->deleteStorageOnCleanUp = false;
+      teardownContainerStorage(container);
+      return;
+    }
+
+    // A nameless or malformed name would resolve to the containers root
+    // itself; never derive a removal path from one.
+    if (ContainerStoreRoot::validEntryName(container->name) == false)
+    {
+      std::fprintf(stderr, "destroyContainer refused artifact removal for invalid container name uuid=%llu\n",
+                   (unsigned long long)container->plan.uuid);
       teardownContainerStorage(container);
       return;
     }

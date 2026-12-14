@@ -1,4 +1,5 @@
 #include <atomic>
+#include <prodigy/dev/tests/test_signal.h>
 #include <services/debug.h>
 #include <chrono>
 #include <cstdio>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -239,7 +241,7 @@ public:
   {
     if (pid > 0)
     {
-      (void)::kill(pid, SIGTERM);
+      (void)prodigyTestKill(pid, SIGTERM);
       (void)::waitpid(pid, nullptr, 0);
     }
     if (root.size() > 0)
@@ -912,6 +914,10 @@ static void testPerClusterBootstrapSSHKey(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "deploy-wait",
+        "empty-local-upgrade",
+        "lan-receipt-validation"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   testPerClusterBootstrapSSHKey(suite);

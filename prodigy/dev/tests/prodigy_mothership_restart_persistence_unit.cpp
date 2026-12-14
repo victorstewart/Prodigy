@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/bundle.artifact.h>
 #include <services/debug.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
@@ -615,7 +616,7 @@ int main(void)
 {
   TestSuite suite = {};
 
-  char scratch[] = "/tmp/nametag-mothership-restart-persistence-XXXXXX";
+  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-restart-persistence-XXXXXX"); char *scratch = scratchPath.data();
   char *created = ::mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)
@@ -631,9 +632,20 @@ int main(void)
   MothershipDaemon::installClient(PRODIGY_TEST_BINARY_DIR "/mothership");
 
 
+  // The socket gets its own short private directory: under a deep build tree
+  // the scratch path would not fit sun_path, and the cluster report would
+  // fail its local connect and fall back to ssh.
+  char socketDirectory[] = "/tmp/prodigy-rp-XXXXXX";
+  if (::mkdtemp(socketDirectory) == nullptr)
+  {
+    std::fprintf(stderr, "FAIL: mkdtemp(/tmp/prodigy-rp-XXXXXX): %s\n", std::strerror(errno));
+    cleanupPersistentStateRoots(dbRoot);
+    return EXIT_FAILURE;
+  }
   String localControlSocketPath = {};
-  localControlSocketPath.assign(dbRoot);
+  localControlSocketPath.assign(socketDirectory);
   localControlSocketPath.append("/restart-local.sock"_ctv);
+  prodigyTestRequireSocketPathFits(std::string_view(reinterpret_cast<const char *>(localControlSocketPath.data()), localControlSocketPath.size()));
 
   MothershipProdigyCluster localCluster = {};
   localCluster.name = "restart-local"_ctv;
@@ -764,6 +776,7 @@ int main(void)
   if (firstRan == false || secondRan == false)
   {
     cleanupPersistentStateRoots(dbRoot);
+    std::filesystem::remove_all(socketDirectory);
     return EXIT_FAILURE;
   }
 
@@ -1092,6 +1105,7 @@ int main(void)
   suite.expect(refreshedLocalAfterFailure.lastRefreshFailure.size() > 0, "cluster_report_failure_persists_last_refresh_failure");
 
   cleanupPersistentStateRoots(dbRoot);
+  std::filesystem::remove_all(socketDirectory);
 
   if (suite.failed != 0)
   {
