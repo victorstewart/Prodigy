@@ -316,27 +316,6 @@ static inline bool prodigyCgroupWriteComplete(int written, uint64_t expected)
   return written >= 0 && uint64_t(written) == expected;
 }
 
-static inline bool prodigyCgroupEventsFrozen(const String& events)
-{
-  constexpr char frozen[] = "frozen 1";
-  constexpr uint64_t frozenSize = sizeof(frozen) - 1;
-  uint64_t lineStart = 0;
-  for (uint64_t cursor = 0; cursor <= events.size(); ++cursor)
-  {
-    if (cursor < events.size() && events[cursor] != '\n')
-    {
-      continue;
-    }
-    if (cursor - lineStart == frozenSize &&
-        memcmp(events.data() + lineStart, frozen, frozenSize) == 0)
-    {
-      return true;
-    }
-    lineStart = cursor + 1;
-  }
-  return false;
-}
-
 static inline bool prodigyTestClusterOvercommitsCPUs()
 {
   const char *devMode = getenv("PRODIGY_DEV_MODE");
@@ -11647,40 +11626,6 @@ public:
     Filesystem::close(middirfd);
 
     return leafdirfd;
-  }
-
-  static bool freezeRunningContainer(int fd)
-  {
-    if (fd < 0 ||
-        prodigyCgroupWriteComplete(
-            Filesystem::openWriteAtClose(fd, "cgroup.freeze"_ctv, "1"_ctv),
-            1) == false)
-    {
-      return false;
-    }
-
-    // Wait for the kernel's cgroup.events completion signal, but never let a
-    // wedged cgroup stall the Neuron event loop forever.
-    for (uint32_t attempt = 0; attempt < 1'000; attempt += 1)
-    {
-      String events = {};
-      Filesystem::openReadAtClose(fd, "cgroup.events"_ctv, events);
-      if (prodigyCgroupEventsFrozen(events))
-      {
-        return true;
-      }
-      usleep(1'000);
-    }
-    (void)Filesystem::openWriteAtClose(fd, "cgroup.freeze"_ctv, "0"_ctv);
-    return false;
-  }
-
-  static bool unfreezeRunningContainer(int fd)
-  {
-    return fd >= 0 &&
-           prodigyCgroupWriteComplete(
-               Filesystem::openWriteAtClose(fd, "cgroup.freeze"_ctv, "0"_ctv),
-               1);
   }
 
   static bool findAvailableCoreSpan(Container *container)

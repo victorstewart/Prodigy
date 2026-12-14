@@ -724,15 +724,6 @@ int main(int argc, char **argv)
           prodigyCgroupWriteComplete(3, 4) == false &&
           prodigyCgroupWriteComplete(-1, 4) == false,
       "cgroup_setting_requires_complete_successful_write");
-  suite.expect(
-      prodigyCgroupEventsFrozen(String("populated 1\nfrozen 1\n"_ctv)) &&
-          prodigyCgroupEventsFrozen(String("populated 1\nfrozen 0\n"_ctv)) == false &&
-          prodigyCgroupEventsFrozen(String("notfrozen 1\n"_ctv)) == false,
-      "cgroup_freeze_completion_requires_exact_kernel_event");
-  suite.expect(
-      ContainerManager::freezeRunningContainer(-1) == false &&
-          ContainerManager::unfreezeRunningContainer(-1) == false,
-      "cgroup_freeze_operations_reject_invalid_descriptor");
 
   ContainerPlan missingRootPlan = {};
   Container *missingRootContainer = nullptr;
