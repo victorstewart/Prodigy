@@ -43,7 +43,7 @@ macro(_check_drain_region _file _begin _end)
    endif()
 endmacro()
 
-_check_drain_region("prodigy/brain/deployments.h" "static bool statelessReplacementDrains(" "private:")
+_check_drain_region("prodigy/brain/deployments.h" "static bool statelessPlannedStopDrains(" "private:")
 _check_drain_region("prodigy/brain/deployments.h" "        case LifecycleOp::destruct:\n          {\n            // we get 1 container to destroy" "        case LifecycleOp::none:")
 _check_drain_region("prodigy/brain/brain.h" "  bool replacementTCPHasSuccessor(ContainerView *source)" "  ContainerView *findContainerForDestructionReceipt(")
 _check_drain_region("prodigy/brain/brain.h" "      if (replicatedDesired.retiring())" "      if (!prodigyEncodeWormholeDesiredState(protectedDesired")

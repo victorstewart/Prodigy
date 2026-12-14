@@ -1647,15 +1647,59 @@ public:
   // depends only on the container's shape, never on which application it is:
   // a stateless container with a TCP wormhole that a successor deployment is
   // replacing.
-  // Every planned replacement of a stateless member with wormholes drains,
-  // whatever their transport: TCP connections finish on the source, and UDP
-  // flows pass to the successor without losing a datagram.
-  static bool statelessReplacementDrains(const ApplicationDeployment& owner, const ContainerView& container)
+  // Every planned stop of a stateless member with wormholes drains, whatever
+  // their transport and whatever planned it: a rolling update, autoscale
+  // scale-in, compaction relocation, a planned machine drain or a canary
+  // rollback. TCP connections finish on the source, and UDP flows pass to
+  // the successor without losing a datagram. Loss- and failure-driven kills
+  // never reach this path and stay immediate.
+  static bool statelessPlannedStopDrains(const ApplicationDeployment& owner, const ContainerView& container)
   {
-    return owner.plan.config.type == ApplicationType::stateless && owner.next != nullptr &&
-           owner.state == DeploymentState::decommissioning &&
+    // Removing the whole deployment leaves no member to drain behind.
+    if (owner.state == DeploymentState::decommissioning && owner.next == nullptr) return false;
+    return owner.plan.config.type == ApplicationType::stateless &&
            std::any_of(container.wormholes.begin(), container.wormholes.end(),
                [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP || w.layer4 == IPPROTO_UDP; });
+  }
+
+  // The deployment whose members succeed a stopped member: the next version
+  // during a rolling update, otherwise the member's own deployment.
+  static uint64_t plannedStopSuccessorDeploymentID(const ApplicationDeployment& owner)
+  {
+    if (owner.next != nullptr && owner.state == DeploymentState::decommissioning)
+      return owner.next->plan.config.deploymentID();
+    return owner.plan.config.deploymentID();
+  }
+
+  // Chooses how a planned stop of container ends, logs the choice and counts
+  // it. Drain only behind a successor that already serves every endpoint: a
+  // healthy, routes-applied, non-draining member of the same endpoints. A
+  // planned stop never drains the last such member. Without one (an
+  // application may never report runtime readiness, or a new version may
+  // drop a port) waiting could hold the operation indefinitely, so it is
+  // stopped at once and the reason is reported to Mothership.
+  static bool choosePlannedStopDrain(ApplicationDeployment *owner, ContainerView *container)
+  {
+    if (!statelessPlannedStopDrains(*owner, *container)) return false;
+    container->replacementTCPDrain = plannedStopSuccessorDeploymentID(*owner);
+    if (thisBrain->replacementTCPHasSuccessor(container))
+    {
+      thisBrain->plannedStopDrains += 1;
+      std::fprintf(stderr, "brain planned stop drains deploymentID=%llu containerUUID=%llu successorDeploymentID=%llu\n",
+                   (unsigned long long)owner->plan.config.deploymentID(), (unsigned long long)container->uuid,
+                   (unsigned long long)container->replacementTCPDrain);
+      return true;
+    }
+    container->replacementTCPDrain = 0;
+    thisBrain->plannedStopsWithoutDrain += 1;
+    String message = {};
+    message.snprintf<"planned stop of container {itoa} without a drain: no healthy member serves every one of its endpoints"_ctv>(
+        uint64_t(container->generateContainerID()));
+    std::fprintf(stderr, "brain planned stop without drain deploymentID=%llu containerUUID=%llu: %.*s\n",
+                 (unsigned long long)owner->plan.config.deploymentID(), (unsigned long long)container->uuid,
+                 int(message.size()), reinterpret_cast<const char *>(message.data()));
+    thisBrain->pushSpinApplicationProgressToMothership(owner, message);
+    return false;
   }
 
 private:
@@ -14282,17 +14326,7 @@ public:
             }
 
             container->destructionWaiterDeploymentID = plan.config.deploymentID();
-            bool drainTCP = false;
-            if (statelessReplacementDrains(*destructionOwner, *container))
-            {
-              // Drain only behind a successor that already serves every
-              // endpoint (an application may never report runtime readiness,
-              // or a new version may drop a port); otherwise waiting for one
-              // could hold the rollout indefinitely, so stop it as usual.
-              container->replacementTCPDrain = destructionOwner->next->plan.config.deploymentID();
-              drainTCP = thisBrain->replacementTCPHasSuccessor(container);
-              if (drainTCP == false) container->replacementTCPDrain = 0;
-            }
+            const bool drainTCP = choosePlannedStopDrain(destructionOwner, container);
             if (drainTCP)
             {
               // Every application drains the same way. Keep placement,

@@ -31,6 +31,9 @@ constexpr static const char *kOpenPayload = "wormhole-open";
 // A continuous probe: every datagram starting with this is answered with
 // itself plus this container's UUID, for as long as the container serves.
 constexpr static std::string_view kEchoPrefix = "wormhole-echo:";
+// Answered the same way but never counted in the request rate, so a client
+// can keep a flow busy without moving the plan's horizontal scalers.
+constexpr static std::string_view kPingPrefix = "wormhole-ping:";
 constexpr static int kPollTimeoutMs = 1000;
 // Every second the probe publishes how many echo requests it answered in
 // that second, so a plan's horizontal scalers can act on the request rate a
@@ -290,12 +293,13 @@ private:
     }
 
     const std::string_view payload(buffer, size_t(received));
-    if (payload.starts_with(kEchoPrefix))
+    const bool ping = payload.starts_with(kPingPrefix);
+    if (ping || payload.starts_with(kEchoPrefix))
     {
       std::string echo(payload);
       echo.push_back(':');
       echo.append(instanceID);
-      answeredRequests.fetch_add(1, std::memory_order_relaxed);
+      if (!ping) answeredRequests.fetch_add(1, std::memory_order_relaxed);
       (void)sendto(listener.fd, echo.data(), echo.size(), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr *>(&source), sourceLen);
       return true;
     }

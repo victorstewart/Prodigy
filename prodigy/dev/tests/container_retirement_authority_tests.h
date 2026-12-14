@@ -569,32 +569,37 @@ static void testReplacementTCPDrainAppliesToEveryApplication(TestSuite& suite)
   ContainerView source = {};
   source.applicationID = replacementTCPDrainApplicationID;
   source.wormholes = owner.plan.wormholes;
-  suite.expect(ApplicationDeployment::statelessReplacementDrains(owner, source),
+  suite.expect(ApplicationDeployment::statelessPlannedStopDrains(owner, source),
                "tcp_drain_applies_to_a_non_nametag_stateless_replacement");
   for (uint16_t applicationID : {uint16_t(6), uint16_t(7), uint16_t(41'001)})
   {
     source.applicationID = applicationID;
     owner.plan.config.applicationID = applicationID;
-    suite.expect(ApplicationDeployment::statelessReplacementDrains(owner, source),
+    suite.expect(ApplicationDeployment::statelessPlannedStopDrains(owner, source),
                  "tcp_drain_decision_is_independent_of_application_id");
   }
   // One retirement marker for every protocol: a UDP-only source drains too.
   source.wormholes[0].layer4 = IPPROTO_UDP;
-  suite.expect(ApplicationDeployment::statelessReplacementDrains(owner, source),
+  suite.expect(ApplicationDeployment::statelessPlannedStopDrains(owner, source),
                "drain_applies_to_a_udp_only_stateless_replacement");
   source.wormholes[0].layer4 = IPPROTO_ICMPV6;
-  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
+  suite.expect(!ApplicationDeployment::statelessPlannedStopDrains(owner, source),
                "drain_skips_a_container_without_a_tcp_or_udp_wormhole");
   source.wormholes.clear();
-  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
+  suite.expect(!ApplicationDeployment::statelessPlannedStopDrains(owner, source),
                "tcp_drain_skips_a_container_without_wormholes");
   source.wormholes = owner.plan.wormholes;
+  suite.expect(ApplicationDeployment::plannedStopSuccessorDeploymentID(owner) == successor.plan.config.deploymentID(),
+               "rolling_update_drains_behind_the_next_version");
   owner.next = nullptr;
-  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
-               "tcp_drain_requires_a_successor_deployment");
+  owner.state = DeploymentState::running;
+  suite.expect(ApplicationDeployment::statelessPlannedStopDrains(owner, source) &&
+                   ApplicationDeployment::plannedStopSuccessorDeploymentID(owner) == owner.plan.config.deploymentID(),
+               "planned_stop_without_a_new_version_drains_behind_its_own_deployment");
+  owner.state = DeploymentState::decommissioning;
   owner.next = &successor;
   owner.plan.config.type = ApplicationType::stateful;
-  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
+  suite.expect(!ApplicationDeployment::statelessPlannedStopDrains(owner, source),
                "tcp_drain_never_applies_to_stateful_members");
   owner.next = successor.previous = nullptr;
 }
@@ -1023,6 +1028,76 @@ static void testReplacementDrainSurvivesTakeover(TestSuite& suite)
                    "takeover_mid_drain_completes_the_stop_and_leaves_no_drain_set");
     }
   }
+}
+
+// (d) Every planned stop drains behind a member of the same endpoints: for
+// scale-in, compaction relocation, a planned machine drain or a canary
+// rollback that member belongs to the source's own deployment. A planned
+// stop never drains the last such member.
+static void testPlannedStopDrainsBehindOwnDeployment(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.retiring.next = nullptr;
+  fixture.successor.previous = nullptr;
+  fixture.retiring.state = DeploymentState::running;
+  fixture.successor.containers.erase(&fixture.member);
+  fixture.member.deploymentID = fixture.source.deploymentID;
+  fixture.retiring.containers.insert(&fixture.member);
+  fixture.source.destructionWaiterDeploymentID = fixture.source.deploymentID;
+  fixture.source.replacementTCPDrain = 0;
+  suite.expect(ApplicationDeployment::choosePlannedStopDrain(&fixture.retiring, &fixture.source) &&
+                   fixture.source.replacementTCPDrain == fixture.source.deploymentID &&
+                   fixture.brain.plannedStopDrains == 1 && fixture.brain.plannedStopsWithoutDrain == 0,
+               "scale_in_drains_behind_a_healthy_member_of_its_own_deployment");
+  fixture.member.state = ContainerState::aboutToDestroy;
+  suite.expect(!ApplicationDeployment::choosePlannedStopDrain(&fixture.retiring, &fixture.source) &&
+                   fixture.source.replacementTCPDrain == 0 &&
+                   fixture.brain.plannedStopDrains == 1 && fixture.brain.plannedStopsWithoutDrain == 1,
+               "planned_stop_never_drains_the_last_member_of_its_endpoints_and_counts_the_immediate_stop");
+  fixture.member.state = ContainerState::healthy;
+  fixture.source.replacementTCPDrain = fixture.source.deploymentID;
+  fixture.member.replacementTCPDrain = fixture.source.deploymentID;
+  suite.expect(!fixture.brain.replacementTCPHasSuccessor(&fixture.source),
+               "a_draining_member_is_never_a_successor");
+  fixture.member.replacementTCPDrain = 0;
+  fixture.retiring.containers.erase(&fixture.member);
+  suite.expect(!fixture.brain.replacementTCPHasSuccessor(&fixture.source),
+               "a_source_never_succeeds_itself");
+  fixture.retiring.containers.insert(&fixture.member);
+  fixture.retiring.state = DeploymentState::decommissioning;
+  suite.expect(!ApplicationDeployment::statelessPlannedStopDrains(fixture.retiring, fixture.source),
+               "removing_the_whole_deployment_never_drains");
+  fixture.retiring.state = DeploymentState::running;
+  fixture.drainConfirmed();
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "scale_in_stops_the_source_through_the_drain");
+  fixture.retiring.containers.erase(&fixture.member);
+  fixture.successor.containers.insert(&fixture.member);
+}
+
+// A scale-in drain whose deployment is then removed stops the source at
+// once instead of restoring it: nothing will succeed it.
+static void testPlannedStopDrainEndsWhenDeploymentIsRemoved(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.retiring.next = nullptr;
+  fixture.successor.previous = nullptr;
+  fixture.retiring.state = DeploymentState::running;
+  fixture.successor.containers.erase(&fixture.member);
+  fixture.member.deploymentID = fixture.source.deploymentID;
+  fixture.retiring.containers.insert(&fixture.member);
+  fixture.source.replacementTCPDrain = fixture.source.destructionWaiterDeploymentID = fixture.source.deploymentID;
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&fixture.source, fixture.source.wormholes);
+  fixture.clearQueues();
+  fixture.retiring.state = DeploymentState::decommissioning;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+  suite.expect(fixture.queued(NeuronTopic::killContainer) && !fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                   !(fixture.lastPublication(fixture.owner, action) && action == SwitchboardWormholeRetirement::restore),
+               "deployment_removed_mid_drain_stops_the_source_without_a_restore");
+  fixture.retiring.containers.erase(&fixture.member);
+  fixture.successor.containers.insert(&fixture.member);
 }
 
 static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)

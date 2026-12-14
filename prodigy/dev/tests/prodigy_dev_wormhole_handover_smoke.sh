@@ -32,9 +32,14 @@ set -euo pipefail
 #          deployment's own horizontal scalers on the probe's request rate
 #          (wormhole-probe.requests, answered requests per second). 64 UDP
 #          flows at 40/s scale the deployment out to a surge member; at 4/s
-#          the surge member is removed again (2 to 1). No flow may lose a
-#          datagram. Surge scalers are used because a base member is demoted
-#          only after the promotion window (24 h by default).
+#          the surge member is removed again (2 to 1). At scale-out every
+#          flow continues from a new source port, so about half are placed
+#          on the surge member and the scale-in stops a member that owns
+#          live flows. From then on every flow also sends an uncounted ping
+#          every 50 ms, so the stop of the surge member is crossed by
+#          traffic without moving the scalers. No datagram may be lost.
+#          Surge scalers are used because a base member is demoted only
+#          after the promotion window (24 h by default).
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -518,6 +523,13 @@ def parse(line):
     return None, None
 
 
+def parse_ping(line):
+    parts = line.split(":")
+    if len(parts) >= 3 and parts[0] == "wormhole-ping":
+        return int(parts[1]), parts[2]
+    return None, None
+
+
 def udp_client():
     # One socket per flow, so every flow has its own source port. Flows send
     # in turn; a reply later than 2 s counts as lost.
@@ -526,6 +538,21 @@ def udp_client():
     # The scale mode lowers the rate by writing a new interval here.
     rate_file = os.environ.get("RATE_FILE", "")
     rate_checked = 0.0
+    # Once this file exists, every flow continues from a new source port, so
+    # about half of them are placed on a member that joined. The old sockets
+    # stay open for replies already in flight.
+    rotate_file = os.environ.get("ROTATE_FILE", "")
+    rotated = False
+    retired_socks = []
+    # After rotation each flow also sends an uncounted ping every
+    # PING_INTERVAL seconds (0 disables).
+    ping_interval = float(os.environ.get("PING_INTERVAL", "0"))
+    ping_slot = 0.0
+    next_ping = 0.0
+    ping_seq = 0
+    ping_sent = {}
+    ping_answered = {}
+    ping_instances = {}
     socks = []
     for _ in range(flows):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -557,6 +584,18 @@ def udp_client():
                 pass
         if stopping_at is not None and now - stopping_at > 2.0:
             break
+        if rotate_file and not rotated and os.path.exists(rotate_file):
+            rotated = True
+            retired_socks.extend(socks)
+            socks = []
+            for _ in range(flows):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setblocking(False)
+                socks.append(sock)
+            log("rotated source ports")
+            if ping_interval > 0:
+                ping_slot = ping_interval / flows
+                next_ping = time.time()
         if stopping_at is None and now >= next_send:
             flow = seq % flows
             try:
@@ -566,14 +605,31 @@ def udp_client():
             sent[seq] = (flow, now)
             seq += 1
             next_send += slot
-        ready, _, _ = select.select(socks, [], [], max(0.0, min(0.005, next_send - time.time())))
+        while ping_slot > 0 and stopping_at is None and time.time() >= next_ping:
+            flow = ping_seq % flows
+            try:
+                socks[flow].sendto(b"wormhole-ping:%d" % ping_seq, address)
+            except OSError as error:
+                log(f"ping_send_error seq={ping_seq} {error}")
+            ping_sent[ping_seq] = (flow, time.time())
+            ping_seq += 1
+            next_ping += ping_slot
+        wake = min(next_send, next_ping) if ping_slot > 0 else next_send
+        ready, _, _ = select.select(socks + retired_socks, [], [], max(0.0, min(0.005, wake - time.time())))
         for sock in ready:
             while True:
                 try:
                     data = sock.recv(512)
                 except BlockingIOError:
                     break
-                number, instance = parse(data.decode("ascii", "replace"))
+                text = data.decode("ascii", "replace")
+                number, instance = parse_ping(text)
+                if number is not None:
+                    if number in ping_sent and number not in ping_answered:
+                        ping_answered[number] = time.time()
+                        ping_instances[instance] = ping_instances.get(instance, 0) + 1
+                    continue
+                number, instance = parse(text)
                 if number is None or number not in sent or number in answered:
                     continue
                 answered[number] = time.time()
@@ -583,6 +639,15 @@ def udp_client():
                 flow = sent[number][0]
                 flow_instances[flow][instance] = flow_instances[flow].get(instance, 0) + 1
     lost = sorted(number for number, (_, at) in sent.items() if number not in answered or answered[number] - at > 2.0)
+    ping_lost = sorted(number for number, (_, at) in ping_sent.items()
+                       if number not in ping_answered or ping_answered[number] - at > 2.0)
+    ping_spans = []
+    for number in ping_lost:
+        if ping_spans and ping_spans[-1][1] == number - 1:
+            ping_spans[-1][1] = number
+        else:
+            ping_spans.append([number, number])
+    ping_spans = [[a, b, round(ping_sent[a][1], 6), round(ping_sent[b][1], 6)] for a, b in ping_spans]
     spans = []
     for number in lost:
         if spans and spans[-1][1] == number - 1:
@@ -607,6 +672,11 @@ def udp_client():
         "flowsWithLoss": len(per_flow),
         "perFlowLoss": [[flow, count, round(first, 6), round(last, 6)] for flow, (count, first, last) in sorted(per_flow.items())],
         "flowsAnsweredByMoreThanOne": sum(1 for counts in flow_instances if len(counts) > 1),
+        "rotated": rotated,
+        "pingSent": len(ping_sent),
+        "pingLost": len(ping_lost),
+        "pingInstances": ping_instances,
+        "pingLostSpans": ping_spans[:20],
     }
     return summary
 
@@ -834,6 +904,8 @@ CLIENT_PY
 client_flows=1
 client_interval=0.02
 rate_file="${tmpdir}/client-rate"
+rotate_file="${tmpdir}/client-rotate"
+client_ping_interval=0
 if [[ "${HANDOVER_MODE}" == "widereplace" ]]
 then
    client_flows=64
@@ -845,11 +917,13 @@ then
    # and every 16 s (written to the rate file once scaled out) is 4/s.
    client_flows=64
    client_interval=1.6
+   client_ping_interval=0.05
 fi
 
 "${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
    env MODE="${HANDOVER_MODE}" WORMHOLE_V4="${routable4_address}" STOP_FILE="${stop_file}" SUMMARY="${summary_json}" \
-      FLOWS="${client_flows}" INTERVAL="${client_interval}" RATE_FILE="${rate_file}" HELD=4 \
+      FLOWS="${client_flows}" INTERVAL="${client_interval}" RATE_FILE="${rate_file}" ROTATE_FILE="${rotate_file}" \
+      PING_INTERVAL="${client_ping_interval}" HELD=4 \
       READY_FILE="${ready_file}" COMPLETE_FILE="${complete_file}" \
    python3 "${client_py}" >"${sender_log}" 2>&1 &
 sender_pid=$!
@@ -1011,6 +1085,9 @@ do
                   scaled_out=1
                   scaled_out_at="$(date +%s)"
                   echo "HANDOVER scaled_out=$(date +%s.%N) uuids=$(printf '%s\n' "${uuids}" | tr '\n' ',')"
+                  # Place about half the flows on the surge member, so the
+                  # scale-in stops a member that owns live flows.
+                  touch "${rotate_file}"
                   echo 16 > "${rate_file}"
                fi
             elif [[ "${versions}" == "${first_version}" && "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 1 ]] &&
@@ -1145,6 +1222,11 @@ elif mode == "tcp":
 else:
     if mode == "udp" and len(summary["instances"]) < 2:
         problems.append(f"only {len(summary['instances'])} container answered the continuing flow")
+    if summary.get("pingLost"):
+        problems.append(f"lost {summary['pingLost']} of {summary['pingSent']} pings, spans {summary['pingLostSpans']}")
+    if mode == "scale" and (not summary.get("rotated") or len(summary["instances"]) < 2):
+        problems.append(f"the scale-in stopped no member that owned flows (rotated={summary.get('rotated')}, "
+                        f"instances={len(summary['instances'])})")
     if mode == "kill":
         # An unplanned kill loses what is sent while no live container owns
         # the flow; the bound is the settling of the replacement (healthy with
@@ -1156,6 +1238,8 @@ else:
         problems.append(f"lost {summary['lost']} of {summary['sent']} datagrams across {summary['flowsWithLoss']} of {summary['flows']} flows")
     shape = (f"sent={summary['sent']} answered={summary['answered']} lost={summary['lost']} flowsWithLoss={summary['flowsWithLoss']}/{summary['flows']} "
              f"flowsMoved={summary['flowsAnsweredByMoreThanOne']} instances={len(summary['instances'])}")
+    if summary.get("pingSent"):
+        shape += f" pingSent={summary['pingSent']} pingLost={summary['pingLost']} pingInstances={len(summary['pingInstances'])}"
 print(("FAIL " + "; ".join(problems) + " | " + shape) if problems else ("PASS " + shape))
 PY
 )"

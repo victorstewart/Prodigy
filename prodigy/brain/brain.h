@@ -15029,8 +15029,7 @@ public:
                                                        expectedRevision) &&
            expectedRevision.equals(state.wormholeRuntimeRevision) &&
            prodigyDecodeWormholeDesiredState(state.wormholeRuntimeDesired, desired) &&
-           (!desired.retiring() || (!state.plan.isStateful && desired.replacementSourceUUID == state.plan.uuid &&
-            desired.replacementSuccessorDeploymentID != state.plan.config.deploymentID()));
+           (!desired.retiring() || (!state.plan.isStateful && desired.replacementSourceUUID == state.plan.uuid));
   }
 
   enum class ReplicatedContainerRuntimeStateApplyResult : uint8_t {
@@ -55412,6 +55411,14 @@ public:
   // successor that never accepts is never healthy, so the source is never
   // withdrawn or stopped behind it and keeps serving while that deployment
   // fails. The source remains an addressable target until its process exits.
+  // A successor deployment is the next version of a rolling update, or the
+  // source's own deployment for every other planned stop.
+  static bool replacementSuccessorDeploymentLive(const ApplicationDeployment *owner, const ApplicationDeployment *next)
+  {
+    if (owner == next) return owner->state != DeploymentState::decommissioning;
+    return owner->next == next && next->previous == owner && owner->state == DeploymentState::decommissioning;
+  }
+
   bool replacementTCPHasSuccessor(ContainerView *source) override
   {
     if (!source || !source->machine || !source->replacementTCPDrain || source->isStateful) return false;
@@ -55420,9 +55427,8 @@ public:
     auto waiter = deployments.find(source->destructionWaiterDeploymentID);
     if (owner == deployments.end() || !owner->second || next == deployments.end() || !next->second ||
         waiter == deployments.end() || !waiter->second || !owner->second->containers.contains(source) ||
-        owner->second->next != next->second || next->second->previous != owner->second ||
         next->second->plan.config.applicationID != source->applicationID ||
-        owner->second->state != DeploymentState::decommissioning) return false;
+        !replacementSuccessorDeploymentLive(owner->second, next->second)) return false;
     bool sawEndpoint = false;
     for (const Wormhole& endpoint : source->wormholes)
     {
@@ -55432,7 +55438,7 @@ public:
       bool covered = false;
       for (ContainerView *member : next->second->containers)
       {
-        if (!member || member->state != ContainerState::healthy || !member->runtimeReady ||
+        if (!member || member == source || member->state != ContainerState::healthy || !member->runtimeReady ||
             member->replacementTCPDrain || !neuronControlStreamActive(member->machine) ||
             !next->second->containerWormholeRoutesApplied(member) ||
             !member->wormholeRuntimeFailure.empty()) continue;
@@ -55554,9 +55560,9 @@ public:
     auto owner = deployments.find(source->deploymentID);
     auto next = deployments.find(source->replacementAwaitingSuccessor);
     if (owner == deployments.end() || !owner->second || next == deployments.end() || !next->second ||
-        owner->second->next != next->second || owner->second->state != DeploymentState::decommissioning)
+        !replacementSuccessorDeploymentLive(owner->second, next->second))
     {
-      // The rollout this source was retiring for no longer exists.
+      // The operation this source was retiring for no longer exists.
       replacementSuccessorWaits.erase(source->uuid);
       source->replacementAwaitingSuccessor = 0;
       return;
@@ -55583,6 +55589,13 @@ public:
     {
       auto owner = deployments.find(source->deploymentID);
       if (owner == deployments.end() || !owner->second || !owner->second->containers.contains(source)) return;
+      // The whole deployment is being removed: nothing will succeed the
+      // source and nothing should keep it serving.
+      if (owner->second->state == DeploymentState::decommissioning && owner->second->next == nullptr)
+      {
+        stopReplacementSourceImmediately(source);
+        return;
+      }
       beginReplacementRestore(source);
       return;
     }

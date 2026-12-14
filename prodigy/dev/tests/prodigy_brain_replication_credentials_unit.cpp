@@ -53547,6 +53547,8 @@ int main(void)
     testReplacementDrainRestoreRacingStop(suite);
     testReplacementDrainUnconfirmedRestoreEndsAtBound(suite);
     testReplacementDrainSurvivesTakeover(suite);
+    testPlannedStopDrainsBehindOwnDeployment(suite);
+    testPlannedStopDrainEndsWhenDeploymentIsRemoved(suite);
     testContainerHealthyWaitsForTCPListeners(suite);
     testLocalIngressAdmissionFollowsHealth(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));
