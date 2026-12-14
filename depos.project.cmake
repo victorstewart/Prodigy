@@ -1,12 +1,213 @@
 # Copyright 2026 Victor Stewart
 # SPDX-License-Identifier: Apache-2.0
 
-# Depos 0.5.8 supplies the SOURCE_VARIANT parser required by the pinned Rust
-# toolchain DepoFile, partitions bootstrap runtimes by host OS/architecture,
-# propagates imported object artifacts through dependency interfaces, locks
-# shared depos roots per package, and identifies the materialization engine by
-# its bytes so identical bootstraps in different build trees share one store.
-set(DEPOS_BOOTSTRAP_VERSION "0.5.8" CACHE STRING "Pinned depos version used by prodigy" FORCE)
+# Depos is first-party, so Prodigy builds it from its default branch rather
+# than installing a crates.io release. When .depos.cmake includes this file
+# during a configure, Prodigy fetches the branch, resolves it to one commit,
+# builds that commit's clean tree with its own Cargo.lock and installs it where
+# the helper looks for its project-local runtime. The .depos.cmake checked in
+# here must be byte-identical to that commit's, or configure stops. The minimum
+# version is a floor (0.5.8 brought the SOURCE_VARIANT parser the Rust toolchain
+# DepoFile needs and host-partitioned bootstrap runtimes), not a pin.
+#
+# There is no offline fallback to an older checkout: when the fetch fails,
+# configure stops and names the URL. An offline or air-gapped build points
+# PRODIGY_DEPOS_GIT_URL at a mirror, local clone or git bundle carrying
+# PRODIGY_DEPOS_GIT_BRANCH, which is checked the same way.
+set(PRODIGY_DEPOS_GIT_URL "https://github.com/victorstewart/depos.git"
+  CACHE STRING "Depos repository Prodigy builds its bootstrap executable from")
+set(PRODIGY_DEPOS_GIT_BRANCH "main"
+  CACHE STRING "Depos branch Prodigy tracks")
+set(PRODIGY_DEPOS_MINIMUM_VERSION "0.5.8")
+# The project-local runtime is always the branch build; never fall back to a
+# crates.io release.
+set(DEPOS_ALLOW_CARGO_BOOTSTRAP OFF CACHE BOOL "Prodigy builds Depos from its default branch" FORCE)
+
+function(_prodigy_depos_git)
+  execute_process(
+    COMMAND git ${ARGN}
+    RESULT_VARIABLE _prodigy_git_result
+    OUTPUT_VARIABLE _prodigy_git_stdout
+    ERROR_VARIABLE _prodigy_git_stderr
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+  )
+  if (NOT _prodigy_git_result EQUAL 0)
+    message(FATAL_ERROR "git ${ARGN} failed (${_prodigy_git_result}):\n${_prodigy_git_stderr}")
+  endif()
+  set(PRODIGY_DEPOS_GIT_STDOUT "${_prodigy_git_stdout}" PARENT_SCOPE)
+endfunction()
+
+function(_prodigy_require_depos_version executable version)
+  execute_process(
+    COMMAND "${executable}" --version
+    RESULT_VARIABLE _prodigy_depos_version_result
+    OUTPUT_VARIABLE _prodigy_depos_version_stdout
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if (NOT _prodigy_depos_version_result EQUAL 0 OR NOT _prodigy_depos_version_stdout STREQUAL "depos ${version}")
+    message(FATAL_ERROR
+      "Prodigy requires Depos ${version} from ${PRODIGY_DEPOS_GIT_BRANCH}, but ${executable} reported "
+      "'${_prodigy_depos_version_stdout}' (result ${_prodigy_depos_version_result}).")
+  endif()
+endfunction()
+
+# Fetch PRODIGY_DEPOS_GIT_BRANCH under bootstrap_dir, check out the commit it
+# names, and return the source root, commit and Cargo version.
+function(_prodigy_fetch_depos_branch bootstrap_dir out_source out_commit out_version)
+  set(_prodigy_depos_source "${bootstrap_dir}/source")
+  if (EXISTS "${_prodigy_depos_source}/.git")
+    execute_process(
+      COMMAND git -C "${_prodigy_depos_source}" remote get-url origin
+      OUTPUT_VARIABLE _prodigy_depos_origin
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET
+    )
+    if (NOT _prodigy_depos_origin STREQUAL PRODIGY_DEPOS_GIT_URL)
+      file(REMOVE_RECURSE "${_prodigy_depos_source}")
+    endif()
+  endif()
+  if (NOT EXISTS "${_prodigy_depos_source}/.git")
+    file(REMOVE_RECURSE "${_prodigy_depos_source}")
+    set(_prodigy_depos_fetch clone --quiet --no-tags --single-branch --branch "${PRODIGY_DEPOS_GIT_BRANCH}"
+      "${PRODIGY_DEPOS_GIT_URL}" "${_prodigy_depos_source}")
+  else()
+    set(_prodigy_depos_fetch -C "${_prodigy_depos_source}" fetch --quiet --no-tags --prune origin
+      "+refs/heads/${PRODIGY_DEPOS_GIT_BRANCH}:refs/remotes/origin/${PRODIGY_DEPOS_GIT_BRANCH}")
+  endif()
+  execute_process(
+    COMMAND git ${_prodigy_depos_fetch}
+    RESULT_VARIABLE _prodigy_depos_fetch_result
+    ERROR_VARIABLE _prodigy_depos_fetch_stderr
+  )
+  if (NOT _prodigy_depos_fetch_result EQUAL 0)
+    message(FATAL_ERROR
+      "Could not fetch Depos ${PRODIGY_DEPOS_GIT_BRANCH} from ${PRODIGY_DEPOS_GIT_URL}:\n"
+      "${_prodigy_depos_fetch_stderr}"
+      "Prodigy builds Depos from that branch on every configure and does not reuse an older "
+      "checkout. Offline or air-gapped, pass -DPRODIGY_DEPOS_GIT_URL=<mirror, local clone or git "
+      "bundle> carrying ${PRODIGY_DEPOS_GIT_BRANCH}.")
+  endif()
+
+  # Resolve the branch once; everything below is keyed to this commit, not the
+  # branch name.
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" rev-parse --verify
+    "refs/remotes/origin/${PRODIGY_DEPOS_GIT_BRANCH}^{commit}")
+  set(_prodigy_depos_commit "${PRODIGY_DEPOS_GIT_STDOUT}")
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" checkout --quiet --force --detach "${_prodigy_depos_commit}")
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" clean -ffdxq)
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" rev-parse HEAD)
+  set(_prodigy_depos_head "${PRODIGY_DEPOS_GIT_STDOUT}")
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" status --porcelain --untracked-files=all --ignored)
+  if (NOT _prodigy_depos_head STREQUAL _prodigy_depos_commit OR NOT "${PRODIGY_DEPOS_GIT_STDOUT}" STREQUAL "")
+    message(FATAL_ERROR
+      "Depos checkout ${_prodigy_depos_source} is not a clean tree at ${_prodigy_depos_commit} "
+      "(HEAD ${_prodigy_depos_head}):\n${PRODIGY_DEPOS_GIT_STDOUT}")
+  endif()
+
+  # .depos.cmake is the entry point CMake is already loading, so it cannot be
+  # swapped here. Compare its bytes with the commit's blob and fail closed.
+  set(_prodigy_checked_in_interface "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.depos.cmake")
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" rev-parse --verify "${_prodigy_depos_commit}:.depos.cmake")
+  set(_prodigy_branch_interface_blob "${PRODIGY_DEPOS_GIT_STDOUT}")
+  _prodigy_depos_git(-C "${_prodigy_depos_source}" hash-object --no-filters "${_prodigy_checked_in_interface}")
+  if (NOT PRODIGY_DEPOS_GIT_STDOUT STREQUAL _prodigy_branch_interface_blob)
+    message(FATAL_ERROR
+      "Depos ${PRODIGY_DEPOS_GIT_BRANCH} (${_prodigy_depos_commit}) changed .depos.cmake. Copy "
+      "${_prodigy_depos_source}/.depos.cmake over ${_prodigy_checked_in_interface} and reconfigure.")
+  endif()
+
+  file(STRINGS "${_prodigy_depos_source}/cli/Cargo.toml" _prodigy_depos_version_line
+    REGEX "^version = \"[^\"]+\"$" LIMIT_COUNT 1)
+  string(REGEX REPLACE "^version = \"([^\"]+)\"$" "\\1" _prodigy_depos_version "${_prodigy_depos_version_line}")
+  if (NOT _prodigy_depos_version MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+" OR
+      _prodigy_depos_version VERSION_LESS PRODIGY_DEPOS_MINIMUM_VERSION)
+    message(FATAL_ERROR
+      "Depos ${PRODIGY_DEPOS_GIT_BRANCH} (${_prodigy_depos_commit}) is version '${_prodigy_depos_version}'; "
+      "Prodigy needs at least ${PRODIGY_DEPOS_MINIMUM_VERSION}.")
+  endif()
+  set(${out_source} "${_prodigy_depos_source}" PARENT_SCOPE)
+  set(${out_commit} "${_prodigy_depos_commit}" PARENT_SCOPE)
+  set(${out_version} "${_prodigy_depos_version}" PARENT_SCOPE)
+endfunction()
+
+# Build the checked-out commit with its Cargo.lock and install it at the
+# helper's project-local runtime path. Cargo rebuilds only when the branch
+# moved.
+function(_prodigy_build_depos_branch bootstrap_dir source_dir version)
+  if (DEFINED DEPOS_CARGO_EXECUTABLE AND NOT "${DEPOS_CARGO_EXECUTABLE}" STREQUAL "")
+    set(_prodigy_cargo "${DEPOS_CARGO_EXECUTABLE}")
+  else()
+    find_program(_prodigy_cargo cargo)
+  endif()
+  if (NOT _prodigy_cargo)
+    message(FATAL_ERROR "cargo was not found; cannot build Depos from ${PRODIGY_DEPOS_GIT_BRANCH}.")
+  endif()
+  set(_prodigy_depos_target "${bootstrap_dir}/target")
+  execute_process(
+    COMMAND "${_prodigy_cargo}" build --locked --release --quiet -p depos
+      --manifest-path "${source_dir}/Cargo.toml" --target-dir "${_prodigy_depos_target}"
+    RESULT_VARIABLE _prodigy_cargo_result
+    ERROR_VARIABLE _prodigy_cargo_stderr
+  )
+  if (NOT _prodigy_cargo_result EQUAL 0)
+    message(FATAL_ERROR "Failed to build Depos ${PRODIGY_DEPOS_GIT_BRANCH}:\n${_prodigy_cargo_stderr}")
+  endif()
+  # The helper's bootstrap path functions are defined after it includes this
+  # file; it resolves <bootstrap>/.tool/<host runtime>/bin/depos. With cargo
+  # bootstrap off, a layout change there fails closed in the helper.
+  _depos_host_runtime(_prodigy_host_runtime)
+  set(_prodigy_depos_suffix "")
+  if (_prodigy_host_runtime MATCHES "^windows-")
+    set(_prodigy_depos_suffix ".exe")
+  endif()
+  set(_prodigy_built_depos "${_prodigy_depos_target}/release/depos${_prodigy_depos_suffix}")
+  _prodigy_require_depos_version("${_prodigy_built_depos}" "${version}")
+  set(_prodigy_installed_depos "${bootstrap_dir}/.tool/${_prodigy_host_runtime}/bin/depos${_prodigy_depos_suffix}")
+  set(_prodigy_built_hash "")
+  set(_prodigy_installed_hash "")
+  file(SHA256 "${_prodigy_built_depos}" _prodigy_built_hash)
+  if (EXISTS "${_prodigy_installed_depos}")
+    file(SHA256 "${_prodigy_installed_depos}" _prodigy_installed_hash)
+  endif()
+  if (NOT _prodigy_built_hash STREQUAL _prodigy_installed_hash)
+    # Replace by rename so a running or code-signed executable is never
+    # rewritten in place.
+    get_filename_component(_prodigy_installed_dir "${_prodigy_installed_depos}" DIRECTORY)
+    file(MAKE_DIRECTORY "${_prodigy_installed_dir}")
+    file(COPY_FILE "${_prodigy_built_depos}" "${_prodigy_installed_depos}.tmp")
+    file(RENAME "${_prodigy_installed_depos}.tmp" "${_prodigy_installed_depos}")
+  endif()
+endfunction()
+
+function(_prodigy_require_depos_branch)
+  if (DEFINED DEPOS_BOOTSTRAP_DIR AND NOT "${DEPOS_BOOTSTRAP_DIR}" STREQUAL "")
+    set(_prodigy_bootstrap_dir "${DEPOS_BOOTSTRAP_DIR}")
+  else()
+    _depos_default_bootstrap_dir(_prodigy_bootstrap_dir)
+  endif()
+  file(MAKE_DIRECTORY "${_prodigy_bootstrap_dir}")
+  file(LOCK "${_prodigy_bootstrap_dir}/.prodigy-depos-branch.lock" GUARD FUNCTION TIMEOUT 1800)
+  _prodigy_fetch_depos_branch("${_prodigy_bootstrap_dir}"
+    _prodigy_depos_source _prodigy_depos_commit _prodigy_depos_version)
+  set(DEPOS_BOOTSTRAP_VERSION "${_prodigy_depos_version}" CACHE STRING
+    "Depos version on the tracked branch" FORCE)
+  # An explicit DEPOS_EXECUTABLE must still be the tracked branch's version.
+  if (DEFINED DEPOS_EXECUTABLE AND NOT "${DEPOS_EXECUTABLE}" STREQUAL "")
+    _prodigy_require_depos_version("${DEPOS_EXECUTABLE}" "${_prodigy_depos_version}")
+  else()
+    _prodigy_build_depos_branch("${_prodigy_bootstrap_dir}" "${_prodigy_depos_source}" "${_prodigy_depos_version}")
+  endif()
+  message(STATUS
+    "Prodigy Depos: ${PRODIGY_DEPOS_GIT_BRANCH} ${_prodigy_depos_commit} (version ${_prodigy_depos_version}) from ${PRODIGY_DEPOS_GIT_URL}")
+endfunction()
+
+# Only a configure that loads .depos.cmake needs the runtime. Scripts that read
+# this file for its settings, and the state-path probe, which stops right after
+# the include, skip the fetch and build.
+if (NOT CMAKE_SCRIPT_MODE_FILE AND COMMAND _depos_host_runtime AND NOT PRODIGY_VALIDATE_DEPOS_STATE_PATHS_ONLY)
+  _prodigy_require_depos_branch()
+endif()
 
 # Basics pins its own copies of these network/crypto packages. Prodigy's
 # DepoFiles are the single source of truth for their versions, so security
@@ -554,6 +755,8 @@ function(prodigy_resolve_basics_local_depofile out_var)
     "-DBASICS_ENABLE_TIDESDB=${_prodigy_local_basics_tidesdb_enabled}"
     "-DDEPOS_ROOT=${_prodigy_local_basics_build_root}/depos-root"
     "-DDEPOS_BOOTSTRAP_DIR=${_prodigy_local_basics_build_root}/depos-bootstrap"
+    "-DBASICS_DEPOS_GIT_URL=${PRODIGY_DEPOS_GIT_URL}"
+    "-DBASICS_DEPOS_GIT_BRANCH=${PRODIGY_DEPOS_GIT_BRANCH}"
   )
 
   execute_process(
