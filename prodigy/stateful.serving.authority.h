@@ -104,7 +104,9 @@ static inline bool prodigyValidateStatefulServingAuthority(
     topology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     topology.shardGroup = binding.shardGroup;
     topology.allMastersSeedBootstrap = binding;
-    if (!authority.allMasters || (authority.applicationID != 3 && authority.applicationID != 4) ||
+    // The Brain creates a member repair only for a kv-store plan
+    // (stageStatefulReseedMember); the authority carries no plan to re-check.
+    if (!authority.allMasters ||
         !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(topology) || binding.targetDeploymentID != authority.deploymentID ||
         !authority.replacementContainerUUID || authority.replacementContainerUUID == binding.qualificationRunUUID ||
         authority.members.size() > 1 || (!authority.members.empty() && authority.members.front().containerUUID != authority.replacementContainerUUID))

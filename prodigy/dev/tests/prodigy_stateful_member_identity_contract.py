@@ -29,11 +29,36 @@ GUARDED = (
     ("prodigy/brain/containerviews.h", "bool statefulRetirementApplies("),
 )
 
+# Store-kind rules: graph recovery, kv reseed and source cuts, store receipts and
+# cohort observation follow the plan's declared shape (neverShard, writerMode,
+# whiteholes), never an application ID. They may derive service prefixes from
+# the runtime application ID, so only compiled IDs are forbidden here.
+STORE_KIND_GUARDED = (
+    ("prodigy/types.h", "static inline DeploymentIdentityStoreKind prodigyDeploymentStoreKind("),
+    ("prodigy/types.h", "static inline bool prodigyStatefulStoreReseedValid("),
+    ("prodigy/types.h", "static inline bool prodigyStatefulStoreSourceCutValid("),
+    ("prodigy/retained.container.recovery.h", "static inline bool prodigyGraphDeploymentPlanCanonical("),
+    ("prodigy/retained.container.recovery.h", "static inline bool prodigyBuildRetainedContainerBootstrap("),
+    ("prodigy/mothership/mothership.retained.recovery.h", "static inline bool mothershipPrepareRetainedRecoverySnapshot("),
+    ("prodigy/stateful.serving.authority.h", "static inline bool prodigyValidateStatefulServingAuthority("),
+    ("prodigy/brain/brain.h", "bool observeStatefulPreparationCohort("),
+    ("prodigy/brain/brain.h", "ContainerView *statefulReseedTarget("),
+    ("prodigy/brain/brain.h", "void stageStatefulReseedMember("),
+    ("prodigy/brain/brain.h", "bool statefulSourceCutIncarnation("),
+    ("prodigy/brain/brain.h", "void receiveStatefulStoreReceipt("),
+    ("prodigy/brain/brain.h", "bool collectPrivateRetainedUpgradeWorkloads("),
+    ("prodigy/mothership/mothership.cpp", "void runObserveStatefulStoreSourceCut("),
+)
+
 FORBIDDEN = (
     # applicationID == 3, plan.config.applicationID != 4, ... (zero is the
     # "unassigned" sentinel and stays allowed)
     re.compile(r"[Aa]pplicationID\s*[!=]=\s*(?:uint16_t\()?\s*(?!0\b)\d"),
     re.compile(r"(?<![\w.])(?!0\b)\d+\s*[!=]=\s*[\w.>\-]*[Aa]pplicationID"),
+    # cut.applicationID < 2, applicationID >= 6, ...
+    re.compile(r"[Aa]pplicationID\s*[<>]=?\s*(?!0\b)\d"),
+    # const auto app = plan.config.applicationID; app == 2
+    re.compile(r"\bapp\s*[!=]=\s*(?!0\b)\d"),
     re.compile(r"MeshRegistry::"),
     re.compile(r"generateStatefulService\("),
     re.compile(r"\bservice\s*[!=]=\s*(?!0\b)\d"),
@@ -62,8 +87,11 @@ def body(text, signature):
     raise AssertionError(f"unterminated guarded function: {signature}")
 
 
-def compiled_identities(source):
-    return [match.group(0) for pattern in FORBIDDEN for match in pattern.finditer(source)]
+def compiled_identities(source, patterns=FORBIDDEN):
+    return [match.group(0) for pattern in patterns for match in pattern.finditer(source)]
+
+
+STORE_KIND_FORBIDDEN = tuple(pattern for pattern in FORBIDDEN if pattern.pattern != r"generateStatefulService\(")
 
 
 class StatefulMemberIdentityContract(unittest.TestCase):
@@ -74,6 +102,9 @@ class StatefulMemberIdentityContract(unittest.TestCase):
             "return 2 == v.applicationID;",
             "id == MeshRegistry::Hot::applicationID",
             "service == 7",
+            "cut.applicationID < 2 || cut.applicationID > 5",
+            "if (app != 2 && app != 5) continue;",
+            "(app == 2 || app == 5) && plan.isStateful",
         ):
             self.assertTrue(compiled_identities(sample), sample)
 
@@ -91,6 +122,12 @@ class StatefulMemberIdentityContract(unittest.TestCase):
             text = (ROOT / relative).read_text()
             with self.subTest(function=signature):
                 self.assertEqual(compiled_identities(body(text, signature)), [])
+
+    def test_store_kind_rules_name_no_application(self):
+        for relative, signature in STORE_KIND_GUARDED:
+            text = (ROOT / relative).read_text()
+            with self.subTest(function=signature):
+                self.assertEqual(compiled_identities(body(text, signature), STORE_KIND_FORBIDDEN), [])
 
 if __name__ == "__main__":
     unittest.main()

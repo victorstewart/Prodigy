@@ -367,6 +367,79 @@ static void expectLegacyGraphWriterEgressRecovery()
   }
 }
 
+// Mothership assigns application IDs, so the graph recovery rules must follow
+// the plan's declared shape (neverShard, writerMode, the egress whitehole),
+// never the IDs one cluster happened to give Radar and Pulse.
+static void expectGraphRulesFollowThePlanNotTheApplicationID()
+{
+  for (uint16_t app : {uint16_t(41), uint16_t(900)}) {
+    // A retained-source replica: one writer, one egress, no client prefix.
+    DeploymentPlan replica = deployment(true);
+    replica.config.applicationID = app; replica.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    prodigyDeriveStatefulServicePrefixes(replica.stateful, app);
+    replica.stateful.clientPrefix = 0;
+    replica.whiteholes.emplace_back();
+    assert(prodigyDeploymentStoreKind(replica) == DeploymentIdentityStoreKind::graph);
+    assert(prodigyGraphDeploymentPlanCanonical(replica, true) && prodigyGraphDeploymentPlan(replica));
+    auto parameters = parametersFor(replica);
+    parameters.advertisesOnPorts.erase(0);
+    parameters.statefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+    Whitehole egress = replica.whiteholes[0]; egress.hasAddress = true;
+    egress.address = IPAddress("2001:db8::9", true); egress.sourcePort = 12011; egress.bindingNonce = 93;
+    parameters.whiteholes.push_back(egress);
+    NeuronContainerBootstrap bootstrap; String failure;
+    const bool replicaRecovered = prodigyBuildRetainedContainerBootstrap(replica, parameters, machineFragment,
+        datacenterFragment, observedCreatedAtMs, bootstrap, &failure);
+    if (!replicaRecovered) std::fprintf(stderr, "graph replica app=%u: %s\n", unsigned(app), failure.c_str());
+    assert(replicaRecovered && bootstrap.plan.statefulTopology.servingMode == StatefulTopologyServingMode::catchupOnly);
+
+    // A retained-source writer keeps its exact resolved egress binding.
+    DeploymentPlan writer = replica;
+    prodigyDeriveStatefulServicePrefixes(writer.stateful, app);
+    assert(prodigyGraphDeploymentPlanCanonical(writer, false));
+    parameters = parametersFor(writer);
+    parameters.whiteholes.push_back(egress);
+    assert(prodigyBuildRetainedContainerBootstrap(writer, parameters, machineFragment, datacenterFragment,
+        observedCreatedAtMs, bootstrap, &failure));
+    auto unbound = parameters; unbound.whiteholes.clear();
+    assert(!prodigyBuildRetainedContainerBootstrap(writer, unbound, machineFragment, datacenterFragment,
+        observedCreatedAtMs, bootstrap, &failure));
+    assert(failure == "graph recovery requires its exact resolved IPv6 egress binding"_ctv);
+  }
+
+  // A shardable kv store that happens to hold Pulse's or Radar's ID is not a
+  // graph and recovers through the ordinary stateful rules.
+  for (uint16_t app : {uint16_t(2), uint16_t(5)}) {
+    DeploymentPlan plan = deployment(true);
+    plan.config.applicationID = app;
+    plan.stateful.writerMode = StatefulWriterMode::localSingleWriter; plan.stateful.neverShard = false;
+    assert(prodigyDeploymentStoreKind(plan) == DeploymentIdentityStoreKind::kv && !prodigyGraphDeploymentPlan(plan));
+    auto parameters = parametersFor(plan);
+    const auto roles = StatefulMeshRoles::forShardGroup(plan.stateful, app, 0);
+    parameters.statefulMeshRoles = roles; parameters.statefulMeshRoles.topologyBridge = 0;
+    parameters.advertisesOnPorts[roles.cousin] = 12004; parameters.advertisesOnPorts[roles.sharding] = 12005;
+    NeuronContainerBootstrap bootstrap; String failure;
+    const bool recovered = prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
+        observedCreatedAtMs, bootstrap, &failure);
+    if (!recovered) std::fprintf(stderr, "kv store app=%u: %s\n", unsigned(app), failure.c_str());
+    assert(recovered);
+  }
+
+  // The declared shapes of the five Nametag database plans.
+  DeploymentPlan store = deployment(true);
+  store.stateful.neverShard = false; store.stateful.writerMode = StatefulWriterMode::allMasters;
+  assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::kv);
+  store.stateful.neverShard = true;
+  assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::graph);
+  store.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::truth);
+  store.whiteholes.emplace_back();
+  assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::graph);
+  store.whiteholes.emplace_back();
+  assert(prodigyDeploymentStoreKind(store) == DeploymentIdentityStoreKind::unknown);
+  assert(prodigyDeploymentStoreKind(deployment(false)) == DeploymentIdentityStoreKind::unknown);
+}
+
 static void expectColdInventoryRejectsRetainedUnownedProcesses()
 {
   const auto scratch = std::filesystem::current_path() / ".run";
@@ -441,6 +514,7 @@ int main()
   expectGraphReplicaRecovery();
   expectGraphAllMastersRecovery();
   expectLegacyGraphWriterEgressRecovery();
+  expectGraphRulesFollowThePlanNotTheApplicationID();
   expectColdInventoryRejectsRetainedUnownedProcesses();
   expectRetainedContainerRemainsInventoryOwnedAcrossControlReplacement();
   expectCompactStartupCPURecovery();

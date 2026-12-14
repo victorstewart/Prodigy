@@ -11,11 +11,13 @@
 
 #include <prodigy/container.services.h>
 
-// Radar/Pulse have one logical graph.  The current all-master graph profile
-// serves locally at every site; the older retained-source profile remains
-// readable for recovery, where a second cluster has a non-client copy.  Keep
-// both shapes here so an absent client prefix cannot turn an arbitrary
-// stateful application into a replica. Scalers are the plan's own: a graph
+// A graph store (prodigyDeploymentStoreKind) has one logical graph.  The
+// current all-master graph profile serves locally at every site; the older
+// retained-source profile remains readable for recovery, where a second
+// cluster has a non-client copy.  Keep both shapes here so an absent client
+// prefix cannot turn an arbitrary stateful application into a replica.  The
+// shape is what the plan declares; Mothership assigns application IDs, so no
+// ID identifies a graph. Scalers are the plan's own: a graph
 // grows vertically in place, and neverShard already refuses another group.  Its
 // role prefixes are the canonical derivation (neverShard leaves sharding
 // unset); a non-client replica differs only by its absent client prefix.
@@ -29,8 +31,8 @@ static inline bool prodigyGraphRolePrefixesDerived(const StatefulDeploymentPlan&
 static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& plan, bool replica)
 {
   const uint16_t app = plan.config.applicationID;
-  const bool common = (app == 2 || app == 5) && plan.isStateful && plan.config.type == ApplicationType::stateful &&
-      plan.stateful.neverShard &&
+  const bool common = prodigyDeploymentStoreKind(plan) == DeploymentIdentityStoreKind::graph &&
+      plan.config.type == ApplicationType::stateful &&
       prodigyGraphRolePrefixesDerived(plan.stateful, app) &&
       plan.canaryCount == 0 &&
       plan.canariesMustLiveForMinutes == 0 && !plan.useHostNetworkNamespace &&
@@ -47,6 +49,13 @@ static inline bool prodigyGraphDeploymentPlanCanonical(const DeploymentPlan& pla
       (egress.source == ExternalAddressSource::registeredRoutablePrefix || egress.source == ExternalAddressSource::hostPublicAddress) &&
       !egress.hasAddress && egress.address.isNull() &&
       egress.sourcePort == 0 && egress.bindingNonce == 0;
+}
+
+// The graph recovery rules apply to every plan of either canonical graph
+// shape, whatever application ID it holds, and to no other plan.
+static inline bool prodigyGraphDeploymentPlan(const DeploymentPlan& plan)
+{
+  return prodigyGraphDeploymentPlanCanonical(plan, true) || prodigyGraphDeploymentPlanCanonical(plan, false);
 }
 
 static inline bool prodigyGraphTopologyCanonical(const DeploymentPlan& plan, const StatefulTopology& topology,
@@ -215,8 +224,8 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   const StatefulMeshRoles expectedRoles = deployment.isStateful
       ? StatefulMeshRoles::forShardGroup(deployment.stateful, deployment.config.applicationID, parameters.statefulTopology.shardGroup)
       : StatefulMeshRoles{};
-  const bool graph = deployment.config.applicationID == 2 || deployment.config.applicationID == 5;
   const bool graphReplica = prodigyGraphDeploymentPlanCanonical(deployment, true);
+  const bool graph = prodigyGraphDeploymentPlan(deployment);
   if (graph && !prodigyGraphTopologyCanonical(deployment, parameters.statefulTopology, 1))
     return prodigyRetainedRecoveryFail(failure, "graph recovery requires canonical group-zero owner or non-client replica");
   if (graph && deployment.stateful.writerMode != StatefulWriterMode::allMasters &&
