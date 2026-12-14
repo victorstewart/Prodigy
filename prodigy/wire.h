@@ -1357,6 +1357,7 @@ static bool serializeContainerParameters(String& output, const ContainerParamete
       parameters.advertisementPairings.size() > maxWireCollectionElements ||
       parameters.flags.size() > std::numeric_limits<uint32_t>::max() ||
       parameters.isolatedChildCgroups.size() > 64 ||
+      prodigyBackgroundChildCgroupValid(parameters.backgroundChildCgroup) == false ||
       prodigyContainerParametersIdentityValid(parameters) == false)
   {
     return false;
@@ -1373,6 +1374,7 @@ static bool serializeContainerParameters(String& output, const ContainerParamete
   {
     writer.i32(fd);
   }
+  writer.i32(parameters.backgroundChildCgroup);
   writer.i32(parameters.neuronFD);
   writer.i32(parameters.lowCPU);
   writer.i32(parameters.highCPU);
@@ -1456,6 +1458,8 @@ static bool deserializeContainerParameters(const String& input, ContainerParamet
         }
         return true;
       }() == false ||
+      reader.i32(decoded.backgroundChildCgroup) == false ||
+      prodigyBackgroundChildCgroupValid(decoded.backgroundChildCgroup) == false ||
       reader.i32(decoded.neuronFD) == false ||
       reader.i32(decoded.lowCPU) == false ||
       reader.i32(decoded.highCPU) == false)
@@ -1567,6 +1571,7 @@ static bool serializeFullContainerParameters(String& output, const ContainerPara
   if (parameters.ownServices.size() > prodigyContainerPairingsMax ||
       parameters.subscriptionPairings.size() > prodigyContainerPairingsMax ||
       parameters.advertisementPairings.size() > prodigyContainerPairingsMax ||
+      prodigyBackgroundChildCgroupValid(parameters.backgroundChildCgroup) == false ||
       prodigyContainerParametersIdentityValid(parameters) == false)
   {
     return false;

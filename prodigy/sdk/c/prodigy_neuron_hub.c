@@ -1583,6 +1583,16 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
       goto fail;
     }
   }
+  result = prodigy_read_i32(&reader, &parameters->background_child_cgroup);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
+  }
+  if (parameters->background_child_cgroup != -1 && parameters->background_child_cgroup < 3)
+  {
+    result = PRODIGY_RESULT_PROTOCOL;
+    goto fail;
+  }
   result = prodigy_read_i32(&reader, &parameters->neuron_fd);
   if (result != PRODIGY_RESULT_OK)
   {

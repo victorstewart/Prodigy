@@ -328,6 +328,7 @@ static bool equalContainerParameters(const ContainerParameters& lhs, const Conta
       lhs.storageMB != rhs.storageMB ||
       lhs.nLogicalCores != rhs.nLogicalCores ||
       lhs.isolatedChildCgroups.size() != rhs.isolatedChildCgroups.size() ||
+      lhs.backgroundChildCgroup != rhs.backgroundChildCgroup ||
       lhs.neuronFD != rhs.neuronFD ||
       lhs.lowCPU != rhs.lowCPU ||
       lhs.highCPU != rhs.highCPU ||
@@ -570,6 +571,7 @@ static ContainerParameters makeContainerParameters(void)
   parameters.nLogicalCores = 3;
   parameters.isolatedChildCgroups.push_back(120);
   parameters.isolatedChildCgroups.push_back(121);
+  parameters.backgroundChildCgroup = 122;
   parameters.neuronFD = 5;
   parameters.lowCPU = 7;
   parameters.highCPU = 9;
@@ -2250,8 +2252,61 @@ static void testStartupParametersV2(TestSuite& suite)
                    decoded.subscriptionPairings[0].activate && decoded.subscriptionPairings[0].peerShardGroup == 2 &&
                    decoded.advertisementPairings[0].peerShardGroup == ProdigySDK::NoShardGroup &&
                    decoded.advertisementPairings[0].nameLength == 7 &&
-                   decoded.deploymentID == 0x0005000000000009ULL && decoded.taskAttemptNumber == 1,
+                   decoded.deploymentID == 0x0005000000000009ULL && decoded.taskAttemptNumber == 1 &&
+                   decoded.isolatedChildCgroups.size() == 1 && decoded.isolatedChildCgroups[0] == 7 &&
+                   decoded.backgroundChildCgroup == 8,
                "startup_v2_fixture_fields");
+  // backgroundChildCgroup is -1 or an FD of at least 3 in both startup
+  // forms: each writer refuses, and each reader rejects, anything else.
+  {
+    bool compactRefuses = true, fullRefuses = true, compactRejects = true, fullRejects = true, absentRoundTrips = false;
+    for (int32_t invalid : {-2, 0, 1, 2})
+    {
+      ContainerParameters bad = decoded;
+      bad.backgroundChildCgroup = invalid;
+      String compact = {}, full = {};
+      compactRefuses = compactRefuses && !ProdigyWire::serializeContainerParameters(compact, bad);
+      fullRefuses = fullRefuses && !ProdigyWire::serializeFullContainerParameters(full, bad);
+      ContainerParameters valid = decoded;
+      valid.backgroundChildCgroup = 3;
+      if (ProdigyWire::serializeContainerParameters(compact, valid) && ProdigyWire::serializeFullContainerParameters(full, valid))
+      {
+        // The compact field sits at a fixed offset; the full form's is found
+        // by its unique value.
+        const uint64_t offset = 8 + 16 + 4 + 4 + 2 + 1 + 4 * valid.isolatedChildCgroups.size();
+        std::memcpy(reinterpret_cast<uint8_t *>(compact.data()) + offset, &invalid, sizeof(invalid));
+        ContainerParameters ignored = {};
+        compactRejects = compactRejects && !ProdigyWire::deserializeContainerParameters(compact, ignored);
+        valid.backgroundChildCgroup = 0x5A5A5A5A;
+        String marked = {};
+        const int32_t marker = 0x5A5A5A5A;
+        if (ProdigyWire::serializeFullContainerParameters(marked, valid))
+        {
+          uint8_t *base = reinterpret_cast<uint8_t *>(marked.data());
+          uint8_t *at = static_cast<uint8_t *>(memmem(base, marked.size(), &marker, sizeof(marker)));
+          if (at != nullptr)
+          {
+            std::memcpy(at, &invalid, sizeof(invalid));
+            fullRejects = fullRejects && !ProdigyWire::deserializeFullContainerParameters(marked, ignored);
+          }
+          else fullRejects = false;
+        }
+        else fullRejects = false;
+      }
+      else compactRejects = fullRejects = false;
+    }
+    ContainerParameters absent = decoded, absentBack = {}, absentFullBack = {};
+    absent.backgroundChildCgroup = -1;
+    String absentCompact = {}, absentFull = {};
+    absentRoundTrips = ProdigyWire::serializeContainerParameters(absentCompact, absent) &&
+        ProdigyWire::deserializeContainerParameters(absentCompact, absentBack) && absentBack.backgroundChildCgroup == -1 &&
+        ProdigyWire::serializeFullContainerParameters(absentFull, absent) &&
+        ProdigyWire::deserializeFullContainerParameters(absentFull, absentFullBack) && absentFullBack.backgroundChildCgroup == -1;
+    suite.expect(compactRefuses && fullRefuses, "startup_writers_refuse_a_background_child_cgroup_below_3_other_than_minus_1");
+    suite.expect(compactRejects && fullRejects, "startup_readers_reject_a_background_child_cgroup_below_3_other_than_minus_1");
+    suite.expect(absentRoundTrips && ContainerParameters {}.backgroundChildCgroup == -1,
+                 "startup_forms_carry_an_absent_background_child_as_minus_1");
+  }
   // Every byte this layout owns re-encodes exactly.  The embedded credential
   // bundle writes its metadata map in hash order, so only its decoded value
   // is compared.
@@ -2282,8 +2337,9 @@ static void testStartupParametersV2(TestSuite& suite)
                    !ProdigyWire::deserializeStartupContainerParameters(version1, ignored),
                "startup_rejects_prdpar01");
 
-  // The application name sits after the isolated cgroups and three fds.
-  const uint64_t nameOffset = 8 + 16 + 4 + 4 + 2 + 1 + 4 + 4 + 4 + 4;
+  // The application name sits after the isolated cgroups, the background
+  // child cgroup and three fds.
+  const uint64_t nameOffset = 8 + 16 + 4 + 4 + 2 + 1 + 4 + 4 + 4 + 4 + 4;
   suite.expect(uint8_t(fixture[nameOffset]) == 9 && fixture[nameOffset + 1] == 'I', "startup_v2_name_offset");
   auto mutated = [&](uint64_t offset, uint8_t value) {
     String bytes = fixture;

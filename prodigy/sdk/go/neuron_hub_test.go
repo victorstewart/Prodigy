@@ -166,6 +166,7 @@ func specContainerParameters(t *testing.T) []byte {
 	out = appendU16(out, 2)
 	out = append(out, 1)
 	out = appendU32(out, 7)
+	out = appendU32(out, 8)
 	out = appendU32(out, 3)
 	out = appendU32(out, 4)
 	out = appendU32(out, 5)
@@ -427,7 +428,7 @@ func TestFixtureContainerParametersDecode(t *testing.T) {
 	if params.UUID != ascending(0x80) || params.MemoryMB != 512 || params.StorageMB != 1024 || params.LogicalCores != 2 {
 		t.Fatalf("unexpected resources: %#v", params)
 	}
-	if !reflect.DeepEqual(params.IsolatedChildCgroups, []int32{7}) || params.NeuronFD != 3 || params.LowCPU != 4 || params.HighCPU != 5 {
+	if !reflect.DeepEqual(params.IsolatedChildCgroups, []int32{7}) || params.BackgroundChildCgroup != 8 || params.NeuronFD != 3 || params.LowCPU != 4 || params.HighCPU != 5 {
 		t.Fatalf("unexpected fds and cpus: %#v", params)
 	}
 	if params.ApplicationName != "Inventory" || params.OwnRoles != 0x16 || params.ShardGroup != 2 || params.ShardGroups != 4 {
@@ -463,9 +464,10 @@ func TestFixtureContainerParametersDecode(t *testing.T) {
 		t.Fatalf("attempt = %d", params.TaskAttemptNumber)
 	}
 
-	// Offsets into the canonical bytes: the name length, own_roles and the
-	// first own service's role.
-	const nameLength = 8 + 16 + 4 + 4 + 2 + 1 + 4 + 12
+	// Offsets into the canonical bytes: the background child cgroup, the name
+	// length, own_roles and the first own service's role.
+	const backgroundChild = 8 + 16 + 4 + 4 + 2 + 1 + 4
+	const nameLength = backgroundChild + 4 + 12
 	const ownRoles = nameLength + 1 + 9
 	const firstOwnServiceRole = ownRoles + 1 + 4 + 4 + 4
 	mutated := func(offset int, value byte) []byte {
@@ -483,6 +485,7 @@ func TestFixtureContainerParametersDecode(t *testing.T) {
 		"trailing":          append(append([]byte(nil), spec...), 0),
 		"short":             spec[:len(spec)-1],
 		"no tail":           spec[:len(spec)-12],
+		"background fd 2":   mutated(backgroundChild, 2),
 		"empty name":        mutated(nameLength, 0),
 		"name byte":         mutated(nameLength+1, ' '),
 		"own roles bit 0":   mutated(ownRoles, 0x16|0x01),

@@ -324,9 +324,12 @@ type ContainerParameters struct {
 	// IsolatedChildCgroups are inherited cgroup FDs supplied by the runtime
 	// before the neuron FD.
 	IsolatedChildCgroups []int32
-	NeuronFD             int32
-	LowCPU               int32
-	HighCPU              int32
+	// BackgroundChildCgroup is the background child's inherited cgroup FD,
+	// or -1 when there is none.
+	BackgroundChildCgroup int32
+	NeuronFD              int32
+	LowCPU                int32
+	HighCPU               int32
 	// ApplicationName is this container's own application name.
 	ApplicationName string
 	// OwnRoles has bit r set when this member holds role r (see
@@ -1090,6 +1093,12 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		if params.IsolatedChildCgroups[index] < 3 {
 			return ContainerParameters{}, fmt.Errorf("prodigy: invalid isolated child cgroup fd %d", params.IsolatedChildCgroups[index])
 		}
+	}
+	if params.BackgroundChildCgroup, err = decoder.i32(); err != nil {
+		return ContainerParameters{}, err
+	}
+	if params.BackgroundChildCgroup != -1 && params.BackgroundChildCgroup < 3 {
+		return ContainerParameters{}, fmt.Errorf("prodigy: invalid background child cgroup fd %d", params.BackgroundChildCgroup)
 	}
 	if params.NeuronFD, err = decoder.i32(); err != nil {
 		return ContainerParameters{}, err

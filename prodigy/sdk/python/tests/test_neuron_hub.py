@@ -27,6 +27,7 @@ def encode_demo_current_container_parameters() -> bytes:
    writer.u32(2048)
    writer.u16(3)
    writer.u8(0)
+   writer.raw(struct.pack("<i", -1))
    writer.raw(struct.pack("<i", 9))
    writer.raw(struct.pack("<i", 1))
    writer.raw(struct.pack("<i", 3))
@@ -118,6 +119,7 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
    assert params.storage_mb == 1024
    assert params.logical_cores == 2
    assert params.isolated_child_cgroups == [7]
+   assert params.background_child_cgroup == 8
    assert params.neuron_fd == 3
    assert params.low_cpu == 4
    assert params.high_cpu == 5
@@ -161,13 +163,15 @@ def test_container_parameters_rejections() -> None:
    _expect_protocol_error(decode, startup[:-4], "missing task attempt")
    _expect_protocol_error(decode, startup + b"\x00", "trailing byte")
 
-   # Offsets in the canonical fixture: cgroup count at 34, its fd at 35,
-   # the name length at 51, own roles at 61, the first own service role at 74.
+   # Offsets in the canonical fixture: cgroup count at 34, its fd at 35, the
+   # background child cgroup at 39, the name length at 55, own roles at 65,
+   # the first own service role at 78.
    assert startup[34] == 1
    assert struct.unpack_from("<i", startup, 35)[0] == 7
-   assert startup[51] == 9
-   assert startup[61] == 0x16
-   assert startup[74] == int(prodigy.ServiceRole.CLIENTS)
+   assert struct.unpack_from("<i", startup, 39)[0] == 8
+   assert startup[55] == 9
+   assert startup[65] == 0x16
+   assert startup[78] == int(prodigy.ServiceRole.CLIENTS)
 
    def mutated(offset: int, value: int) -> bytes:
       out = bytearray(startup)
@@ -177,12 +181,13 @@ def test_container_parameters_rejections() -> None:
    for label, offset, value in (
       ("65 cgroups", 34, 65),
       ("cgroup fd 2", 35, 2),
-      ("empty name", 51, 0),
-      ("name byte", 52, 0x20),
-      ("own roles bit 0", 61, 0x17),
-      ("own roles bit 6", 61, 0x56),
-      ("own service role 0", 74, 0),
-      ("own service role 6", 74, 6),
+      ("background fd 2", 39, 2),
+      ("empty name", 55, 0),
+      ("name byte", 56, 0x20),
+      ("own roles bit 0", 65, 0x17),
+      ("own roles bit 6", 65, 0x56),
+      ("own service role 0", 78, 0),
+      ("own service role 6", 78, 6),
    ):
       _expect_protocol_error(decode, mutated(offset, value), label)
 
@@ -406,8 +411,9 @@ def _limit_collection(out: bytearray, name: str, min_bytes: int, target: str, co
 
 def encode_limit_container_parameters(target: str, count: int, elements: bool = True) -> bytes:
    minimum = dict(LIMIT_PARAMS_COLLECTIONS)
-   # A zero isolated cgroup count, application name "A", own roles 0.
-   out = bytearray(b"PRDPAR02" + bytes(16) + struct.pack("<IIHBiii", 1, 1, 1, 0, 3, 0, 0))
+   # A zero isolated cgroup count, no background child, application name "A",
+   # own roles 0.
+   out = bytearray(b"PRDPAR02" + bytes(16) + struct.pack("<IIHBiiii", 1, 1, 1, 0, -1, 3, 0, 0))
    out += b"\x01A\x00" + struct.pack("<II", prodigy.NO_SHARD_GROUP, 0)
    for name in ("own_services", "subscription_pairings", "advertisement_pairings"):
       _limit_collection(out, name, minimum[name], target, count, elements)

@@ -357,6 +357,7 @@ static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std:
   e.out.push_back(1);
   e.out.push_back(0);
   e.out.push_back(0); // no isolated child cgroups
+  e.u32(UINT32_MAX); // backgroundChildCgroup -1
   e.u32(3);        // neuronFD
   e.zeros(8);      // lowCPU, highCPU
   e.out.push_back(1);
@@ -831,6 +832,16 @@ int main(void)
   suite.expect(parameters.storageMB == 1024, "container parameters storage");
   suite.expect(parameters.logicalCores == 2, "container parameters logical cores");
   suite.expect(parameters.isolatedChildCgroups == std::vector<std::int32_t> {7}, "container parameters isolated child cgroups");
+  suite.expect(parameters.backgroundChildCgroup == 8, "container parameters background child cgroup");
+  {
+    // magic(8) uuid(16) memory(4) storage(4) cores(2) count(1) fd 7(4)
+    ProdigySDK::Bytes bad = readFixture("startup.container_parameters.full.bin");
+    const std::int32_t two = 2;
+    std::memcpy(bad.data() + 39, &two, sizeof(two));
+    ProdigySDK::ContainerParameters ignored;
+    suite.expect(ProdigySDK::decodeContainerParameters(bad, ignored) == ProdigySDK::Result::protocol,
+                 "container parameters reject background child cgroup 2");
+  }
   suite.expect(parameters.neuronFD == 3 && parameters.lowCPU == 4 && parameters.highCPU == 5, "container parameters fd and cpus");
   suite.expect(parameters.applicationName == "Inventory", "container parameters application name");
   suite.expect(

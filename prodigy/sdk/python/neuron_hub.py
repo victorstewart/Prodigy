@@ -324,6 +324,8 @@ class ContainerParameters:
    high_cpu: int
    # Inherited cgroup FDs supplied by the runtime before the neuron FD.
    isolated_child_cgroups: list[int] = field(default_factory=list)
+   # The background child's inherited cgroup FD, or -1 when there is none.
+   background_child_cgroup: int = -1
    # This container's own application name.
    application_name: str = ""
    # Bit r is set when this member holds role r (siblings, cousins, seeding,
@@ -744,6 +746,9 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
    isolated_child_cgroups = [reader.i32() for _ in range(cgroup_count)]
    if any(fd < 3 for fd in isolated_child_cgroups):
       raise ProtocolError("invalid isolated child cgroup fd")
+   background_child_cgroup = reader.i32()
+   if background_child_cgroup != -1 and background_child_cgroup < 3:
+      raise ProtocolError("invalid background child cgroup fd")
 
    params = ContainerParameters(
       uuid=uuid,
@@ -754,6 +759,7 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
       low_cpu=reader.i32(),
       high_cpu=reader.i32(),
       isolated_child_cgroups=isolated_child_cgroups,
+      background_child_cgroup=background_child_cgroup,
    )
 
    application_name = reader.raw(reader.u8())

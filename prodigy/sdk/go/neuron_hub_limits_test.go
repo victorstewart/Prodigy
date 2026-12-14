@@ -96,6 +96,7 @@ func encodeLimitContainerParameters(target string, count uint32, elements bool) 
 	encoder.u32(1)
 	_ = binary.Write(&encoder.out, binary.LittleEndian, uint16(1))
 	encoder.out.WriteByte(0) // no isolated child cgroups
+	encoder.u32(0xFFFFFFFF)  // no background child (-1)
 	encoder.u32(3)
 	encoder.zeros(8)
 	encoder.out.Write([]byte{1, 'A', 0}) // name "A", no own roles

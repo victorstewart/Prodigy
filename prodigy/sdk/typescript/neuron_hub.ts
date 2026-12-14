@@ -352,6 +352,8 @@ export interface ContainerParameters
    logicalCores: number
    // Inherited cgroup FDs supplied by the runtime before the neuron FD.
    isolatedChildCgroups: number[]
+   // The background child's inherited cgroup FD, or -1 when there is none.
+   backgroundChildCgroup: number
    neuronFD: number
    lowCPU: number
    highCPU: number
@@ -1000,6 +1002,11 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       isolatedChildCgroups.push(fd)
    }
 
+   const backgroundChildCgroup = reader.i32()
+   if (backgroundChildCgroup !== -1 && backgroundChildCgroup < 3)
+   {
+      throw new ProtocolError("invalid background child cgroup fd")
+   }
    const neuronFD = reader.i32()
    const lowCPU = reader.i32()
    const highCPU = reader.i32()
@@ -1035,6 +1042,7 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       storageMB,
       logicalCores,
       isolatedChildCgroups,
+      backgroundChildCgroup,
       neuronFD,
       lowCPU,
       highCPU,

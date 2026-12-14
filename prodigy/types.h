@@ -14453,6 +14453,11 @@ constexpr static uint8_t prodigyOwnRoleBit(uint8_t role)
   return uint8_t(1u << role);
 }
 
+static inline bool prodigyBackgroundChildCgroupValid(int32_t fd)
+{
+  return fd == -1 || fd >= 3;
+}
+
 class ContainerParameters { // startup payload for container launch; stateful topology metadata uses the full serializer path
 public:
 
@@ -14464,6 +14469,9 @@ public:
   uint32_t storageMB;
   uint16_t nLogicalCores;
   Vector<int32_t> isolatedChildCgroups;
+  // The inherited cgroup FD for the container's background child, or -1 when
+  // it has none. Every startup form refuses any other value below 3.
+  int32_t backgroundChildCgroup = -1;
   ApplicationCPUMode cpuMode = ApplicationCPUMode::isolated;
   uint32_t requestedCPUMillis = 0;
 
@@ -14620,6 +14628,19 @@ static void prodigySerializeContainerParameterFields(S&& serializer, ContainerPa
   serializer.container(params.isolatedChildCgroups, 64, [](S& s, int32_t& fd) {
     s.value4b(fd);
   });
+  serializer.value4b(params.backgroundChildCgroup);
+  {
+    using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value &&
+                  requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
+    {
+      if (prodigyBackgroundChildCgroupValid(params.backgroundChildCgroup) == false)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    }
+  }
   serializer.value1b(params.cpuMode);
   serializer.value4b(params.requestedCPUMillis);
 

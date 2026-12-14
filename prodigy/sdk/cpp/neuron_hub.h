@@ -329,6 +329,8 @@ struct ContainerParameters {
   std::uint32_t storageMB = 0;
   std::uint16_t logicalCores = 0;
   std::vector<std::int32_t> isolatedChildCgroups;
+  // The background child's inherited cgroup FD, or -1 when there is none.
+  std::int32_t backgroundChildCgroup = -1;
   std::int32_t neuronFD = -1;
   std::int32_t lowCPU = 0;
   std::int32_t highCPU = 0;
@@ -1533,7 +1535,9 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
       decoded.isolatedChildCgroups.push_back(cgroupFD);
     }
 
-    if (reader.i32(decoded.neuronFD) == false ||
+    if (reader.i32(decoded.backgroundChildCgroup) == false ||
+        (decoded.backgroundChildCgroup != -1 && decoded.backgroundChildCgroup < 3) ||
+        reader.i32(decoded.neuronFD) == false ||
         reader.i32(decoded.lowCPU) == false ||
         reader.i32(decoded.highCPU) == false ||
         Detail::decodeApplicationName(reader, decoded.applicationName) == false ||

@@ -180,26 +180,27 @@ Latest startup field order:
 3. `storage_mb: u32`
 4. `logical_cores: u16`
 5. `isolated_child_cgroups: u8 count` (at most 64), then `count × i32` (each at least 3)
-6. `neuron_fd: i32`
-7. `low_cpu: i32`
-8. `high_cpu: i32`
-9. `application_name: name`, this container's own application
-10. `own_roles: u8`, bit `r` set when this member holds role `r`; bits 0, 6 and 7 must be 0
-11. `shard_group: u32`, `NoShardGroup` (`0xFFFFFFFF`) when stateless
-12. `shard_groups: u32`, `0` when stateless
-13. `own_services: array<{ role: u8, shard_group: u32, port: u16 }>`
-14. `subscription_pairings: array<pairing tail>`
-15. `advertisement_pairings: array<pairing tail>`
-16. `private6: IPPrefix`
-17. `just_crashed: bool`
-18. `datacenter_unique_tag: u8`
-19. `flags: array<u64>`
-20. `has_credential_bundle: bool`
-21. `credential_bundle` if present
-22. `deployment_id: u64`
-23. `task_attempt_number: u32`
+6. `background_child_cgroup: i32`, the background child's cgroup FD, `-1` when there is none, otherwise at least 3
+7. `neuron_fd: i32`
+8. `low_cpu: i32`
+9. `high_cpu: i32`
+10. `application_name: name`, this container's own application
+11. `own_roles: u8`, bit `r` set when this member holds role `r`; bits 0, 6 and 7 must be 0
+12. `shard_group: u32`, `NoShardGroup` (`0xFFFFFFFF`) when stateless
+13. `shard_groups: u32`, `0` when stateless
+14. `own_services: array<{ role: u8, shard_group: u32, port: u16 }>`
+15. `subscription_pairings: array<pairing tail>`
+16. `advertisement_pairings: array<pairing tail>`
+17. `private6: IPPrefix`
+18. `just_crashed: bool`
+19. `datacenter_unique_tag: u8`
+20. `flags: array<u64>`
+21. `has_credential_bundle: bool`
+22. `credential_bundle` if present
+23. `deployment_id: u64`
+24. `task_attempt_number: u32`
 
-The SDK record exposes `application_name`, `own_roles`, `shard_group`, `shard_groups`, `own_services` (`{ role, shard_group, port }`), the two pairing arrays, `isolated_child_cgroups` and `task_attempt_number`, plus the unchanged fields. It has no `advertises` table: what the member advertises is `own_services`, keyed by role and shard group.
+The SDK record exposes `application_name`, `own_roles`, `shard_group`, `shard_groups`, `own_services` (`{ role, shard_group, port }`), the two pairing arrays, `isolated_child_cgroups`, `background_child_cgroup` and `task_attempt_number`, plus the unchanged fields. It has no `advertises` table: what the member advertises is `own_services`, keyed by role and shard group.
 
 Startup pairing rules:
 

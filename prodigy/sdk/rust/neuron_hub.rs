@@ -967,7 +967,7 @@ pub struct MetricPair
    pub value: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerParameters
 {
    pub uuid: U128,
@@ -977,6 +977,8 @@ pub struct ContainerParameters
    /// Inherited cgroup FDs supplied by the runtime before the neuron FD.
    /// Keep this in the compact startup projection's wire order.
    pub isolated_child_cgroups: Vec<i32>,
+   /// The background child's inherited cgroup FD, or -1 when there is none.
+   pub background_child_cgroup: i32,
    pub neuron_fd: i32,
    pub low_cpu: i32,
    pub high_cpu: i32,
@@ -1004,6 +1006,39 @@ pub struct ContainerParameters
    pub task_attempt_number: u32,
 }
 
+// Absent background child is -1, not 0: a zero FD would be refused.
+impl Default for ContainerParameters
+{
+   fn default() -> Self
+   {
+      Self {
+         uuid: Default::default(),
+         memory_mb: Default::default(),
+         storage_mb: Default::default(),
+         logical_cores: Default::default(),
+         isolated_child_cgroups: Default::default(),
+         background_child_cgroup: -1,
+         neuron_fd: Default::default(),
+         low_cpu: Default::default(),
+         high_cpu: Default::default(),
+         application_name: Default::default(),
+         own_roles: Default::default(),
+         shard_group: Default::default(),
+         shard_groups: Default::default(),
+         own_services: Default::default(),
+         subscription_pairings: Default::default(),
+         advertisement_pairings: Default::default(),
+         private6: Default::default(),
+         just_crashed: Default::default(),
+         datacenter_unique_tag: Default::default(),
+         flags: Default::default(),
+         credential_bundle: Default::default(),
+         deployment_id: Default::default(),
+         task_attempt_number: Default::default(),
+      }
+   }
+}
+
 impl ContainerParameters
 {
    /// Decodes the compact `PRDPAR02` startup parameters. Any other magic,
@@ -1025,6 +1060,8 @@ impl ContainerParameters
          if fd < 3 { return Err(invalid_data("invalid isolated child cgroup fd")); }
          isolated_child_cgroups.push(fd);
       }
+      let background_child_cgroup = reader.i32()?;
+      if background_child_cgroup != -1 && background_child_cgroup < 3 { return Err(invalid_data("invalid background child cgroup fd")); }
       let neuron_fd = reader.i32()?;
       let low_cpu = reader.i32()?;
       let high_cpu = reader.i32()?;
@@ -1081,6 +1118,7 @@ impl ContainerParameters
          storage_mb,
          logical_cores,
          isolated_child_cgroups,
+         background_child_cgroup,
          neuron_fd,
          low_cpu,
          high_cpu,
@@ -1115,6 +1153,8 @@ impl ContainerParameters
          if *fd < 3 { return Err(invalid_data("invalid isolated child cgroup fd")); }
          writer.i32(*fd);
       }
+      if self.background_child_cgroup != -1 && self.background_child_cgroup < 3 { return Err(invalid_data("invalid background child cgroup fd")); }
+      writer.i32(self.background_child_cgroup);
       writer.i32(self.neuron_fd);
       writer.i32(self.low_cpu);
       writer.i32(self.high_cpu);
@@ -3227,6 +3267,7 @@ mod tests {
          storage_mb: 1024,
          logical_cores: 2,
          isolated_child_cgroups: vec![7],
+         background_child_cgroup: 8,
          neuron_fd: 3,
          low_cpu: 4,
          high_cpu: 5,
@@ -3275,7 +3316,7 @@ mod tests {
       bytes.extend_from_slice(&2u16.to_le_bytes());
       bytes.push(1);
       bytes.extend_from_slice(&7i32.to_le_bytes());
-      for value in [3i32, 4, 5]
+      for value in [8i32, 3, 4, 5]
       {
          bytes.extend_from_slice(&value.to_le_bytes());
       }
@@ -3346,6 +3387,7 @@ mod tests {
       assert_eq!(decoded.advertisement_pairings[0].peer_application_name, "Gateway");
       assert_eq!(decoded.advertisement_pairings[0].peer_shard_group, NO_SHARD_GROUP);
       assert_eq!(decoded.isolated_child_cgroups, vec![7]);
+      assert_eq!(decoded.background_child_cgroup, 8);
       assert_eq!(decoded.deployment_id, CANONICAL_DEPLOYMENT_ID);
       assert_eq!(decoded.task_attempt_number, 1);
       let bundle = decoded.credential_bundle.unwrap();
@@ -3373,9 +3415,11 @@ mod tests {
    fn container_parameters_reject_malformed_startup()
    {
       let spec = spec_container_parameters();
-      // Offsets into the canonical bytes: the name length, the first name
-      // byte, own_roles and the first own service's role.
-      const NAME_LENGTH: usize = 8 + 16 + 4 + 4 + 2 + 1 + 4 + 12;
+      // Offsets into the canonical bytes: the background child cgroup, the
+      // name length, the first name byte, own_roles and the first own
+      // service's role.
+      const BACKGROUND_CHILD: usize = 8 + 16 + 4 + 4 + 2 + 1 + 4;
+      const NAME_LENGTH: usize = BACKGROUND_CHILD + 4 + 12;
       const OWN_ROLES: usize = NAME_LENGTH + 1 + 9;
       const FIRST_OWN_SERVICE_ROLE: usize = OWN_ROLES + 1 + 4 + 4 + 4;
       assert_eq!(&spec[NAME_LENGTH + 1..OWN_ROLES], b"Inventory");
@@ -3398,6 +3442,7 @@ mod tests {
          spec[..spec.len() - 1].to_vec(),
          // The tail (deployment, attempt) is required.
          spec[..spec.len() - 12].to_vec(),
+         mutated(BACKGROUND_CHILD, 2),
          mutated(NAME_LENGTH, 0),
          mutated(NAME_LENGTH + 1, b' '),
          mutated(OWN_ROLES, 0x16 | 0x01),
@@ -4000,6 +4045,7 @@ mod tests {
       e.u32(1);
       e.out.extend_from_slice(&1u16.to_le_bytes());
       e.out.push(0); // no isolated child cgroups
+      e.u32(u32::MAX); // no background child (-1)
       e.u32(3);
       e.zeros(8);
       e.out.extend_from_slice(&[1, b'A', 0]); // name "A", no own roles

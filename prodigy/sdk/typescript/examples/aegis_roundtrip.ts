@@ -28,6 +28,7 @@ const parameters: ContainerParameters = {
    storageMB: 0,
    logicalCores: 0,
    isolatedChildCgroups: [],
+   backgroundChildCgroup: -1,
    neuronFD: -1,
    lowCPU: 0,
    highCPU: 0,

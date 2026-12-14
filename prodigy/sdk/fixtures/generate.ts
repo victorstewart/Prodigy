@@ -423,6 +423,8 @@ function encodeContainerParameters(bundle: BundleFixture): Buffer
    // isolated_child_cgroups: u8 count, then i32 fds
    writer.u8(1)
    writer.i32(7)
+   // background_child_cgroup: i32, -1 when absent
+   writer.i32(8)
    writer.i32(3)
    writer.i32(4)
    writer.i32(5)
@@ -672,6 +674,9 @@ function writeMalformedFixtures(
 {
    const startupTailOffset = containerParametersBytes.indexOf(encodePairingTail(SUBSCRIPTION_PAIRING_FIXTURE))
    assert.ok(startupTailOffset > 0)
+   // magic(8) uuid(16) memory_mb(4) storage_mb(4) logical_cores(2) count(1) fd 7(4)
+   const backgroundChildOffset = 39
+   assert.equal(containerParametersBytes.readInt32LE(backgroundChildOffset), 8)
    const renamed = (peerApplicationName: string): Buffer =>
       encodePairingPayload({ ...SUBSCRIPTION_PAIRING_FIXTURE, peerApplicationName })
    const defects: Array<[string, MalformedDecoder, string, Buffer]> = [
@@ -687,6 +692,7 @@ function writeMalformedFixtures(
       ["pairing.truncated", "pairingPayload", "one byte short of 55 + n", subscriptionPairingPayload.subarray(0, subscriptionPairingPayload.length - 1)],
       ["pairing.trailing_byte", "pairingPayload", "one byte follows the name", Buffer.concat([subscriptionPairingPayload, Buffer.from([0])])],
       ["startup.magic_prdpar01", "containerParameters", "retired PRDPAR01 magic", Buffer.concat([Buffer.from("PRDPAR01", "ascii"), containerParametersBytes.subarray(8)])],
+      ["startup.background_child_cgroup_2", "containerParameters", "background_child_cgroup is 2, neither -1 nor at least 3", withByte(containerParametersBytes, backgroundChildOffset, 2)],
       ["startup.pairing_role_6", "containerParameters", "subscription pairing tail role is 6", withByte(containerParametersBytes, startupTailOffset, 6)],
       ["startup.truncated", "containerParameters", "one byte short of task_attempt_number", containerParametersBytes.subarray(0, containerParametersBytes.length - 1)],
       ["startup.trailing_byte", "containerParameters", "one byte follows task_attempt_number", Buffer.concat([containerParametersBytes, Buffer.from([0])])],
@@ -911,6 +917,7 @@ function main(): void
 
    const decodedParameters = decodeContainerParameters(containerParametersBytes)
    assert.deepEqual(decodedParameters.isolatedChildCgroups, [7])
+   assert.equal(decodedParameters.backgroundChildCgroup, 8)
    assert.equal(decodedParameters.neuronFD, 3)
    assert.equal(decodedParameters.applicationName, "Inventory")
    assert.equal(decodedParameters.ownRoles, 0x16)

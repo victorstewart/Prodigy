@@ -47,6 +47,7 @@ function encodeCurrentDemoContainerParameters(): Buffer
    pushU32(2048)
    pushU16(3)
    pushU8(0)
+   pushI32(-1)
    pushI32(9)
    pushI32(1)
    pushI32(3)
@@ -161,11 +162,12 @@ function encodeLimitContainerParameters(target: string, count: number, elements 
    const minimum = new Map(limitParamsCollections)
    const collection = (name: string): void => limitCollection(parts, name, minimum.get(name)!, target, count, elements)
    const parts: Buffer[] = [Buffer.from("PRDPAR02", "ascii"), Buffer.alloc(16)]
-   const scalars = Buffer.alloc(23)
+   const scalars = Buffer.alloc(27)
    scalars.writeUInt32LE(1, 0)
    scalars.writeUInt32LE(1, 4)
    scalars.writeUInt16LE(1, 8)
-   scalars.writeInt32LE(3, 11) // after a zero isolated cgroup count
+   scalars.writeInt32LE(-1, 11) // no background child, after a zero isolated cgroup count
+   scalars.writeInt32LE(3, 15)
    parts.push(scalars)
    parts.push(Buffer.from([1, 0x41, 0])) // application name "A", own roles 0
    parts.push(u32Bytes(sdk.NO_SHARD_GROUP), u32Bytes(0))
@@ -798,8 +800,9 @@ function testContainerParametersRejections(): void
    assert.throws(() => sdk.decodeContainerParameters(startup.subarray(0, startup.length - 4)), sdk.ProtocolError, "missing task attempt")
    assert.throws(() => sdk.decodeContainerParameters(Buffer.concat([startup, Buffer.from([0])])), sdk.ProtocolError, "trailing byte")
 
-   // Offsets in the canonical fixture: cgroup count at 34, its fd at 35,
-   // the name length at 51, own roles at 61, the first own service role at 74.
+   // Offsets in the canonical fixture: cgroup count at 34, its fd at 35, the
+   // background child cgroup at 39, the name length at 55, own roles at 65,
+   // the first own service role at 78.
    const mutated = (offset: number, value: number): Buffer => {
       const bytes = Buffer.from(startup)
       bytes[offset] = value
@@ -807,17 +810,19 @@ function testContainerParametersRejections(): void
    }
    assert.equal(startup[34], 1)
    assert.equal(startup.readInt32LE(35), 7)
-   assert.equal(startup[51], 9)
-   assert.equal(startup[61], 0x16)
-   assert.equal(startup[74], sdk.ServiceRole.Clients)
+   assert.equal(startup.readInt32LE(39), 8)
+   assert.equal(startup[55], 9)
+   assert.equal(startup[65], 0x16)
+   assert.equal(startup[78], sdk.ServiceRole.Clients)
    assert.throws(() => sdk.decodeContainerParameters(mutated(34, 65)), sdk.ProtocolError, "65 cgroups")
    assert.throws(() => sdk.decodeContainerParameters(mutated(35, 2)), sdk.ProtocolError, "cgroup fd 2")
-   assert.throws(() => sdk.decodeContainerParameters(mutated(51, 0)), sdk.ProtocolError, "empty name")
-   assert.throws(() => sdk.decodeContainerParameters(mutated(52, 0x20)), sdk.ProtocolError, "name byte")
-   assert.throws(() => sdk.decodeContainerParameters(mutated(61, 0x17)), sdk.ProtocolError, "own roles bit 0")
-   assert.throws(() => sdk.decodeContainerParameters(mutated(61, 0x56)), sdk.ProtocolError, "own roles bit 6")
-   assert.throws(() => sdk.decodeContainerParameters(mutated(74, 0)), sdk.ProtocolError, "own service role 0")
-   assert.throws(() => sdk.decodeContainerParameters(mutated(74, 6)), sdk.ProtocolError, "own service role 6")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(39, 2)), sdk.ProtocolError, "background fd 2")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(55, 0)), sdk.ProtocolError, "empty name")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(56, 0x20)), sdk.ProtocolError, "name byte")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(65, 0x17)), sdk.ProtocolError, "own roles bit 0")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(65, 0x56)), sdk.ProtocolError, "own roles bit 6")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(78, 0)), sdk.ProtocolError, "own service role 0")
+   assert.throws(() => sdk.decodeContainerParameters(mutated(78, 6)), sdk.ProtocolError, "own service role 6")
 }
 
 // Every shared malformed fixture must be rejected by the decoder it targets.
@@ -869,6 +874,7 @@ async function main(): Promise<void>
    assert.equal(parameters.storageMB, 1024)
    assert.equal(parameters.logicalCores, 2)
    assert.deepEqual(parameters.isolatedChildCgroups, [7])
+   assert.equal(parameters.backgroundChildCgroup, 8)
    assert.equal(parameters.neuronFD, 3)
    assert.equal(parameters.lowCPU, 4)
    assert.equal(parameters.highCPU, 5)

@@ -63,25 +63,26 @@ Field order:
 3. `storage_mb: u32`
 4. `logical_cores: u16`
 5. `isolated_child_cgroups: u8 count` (at most 64), then `count × i32` (each at least 3)
-6. `neuron_fd: i32`
-7. `low_cpu: i32`
-8. `high_cpu: i32`
-9. `application_name: name`, this container's own application
-10. `own_roles: u8`, bit `r` set when this member holds role `r` (1-5); bits 0, 6 and 7 must be 0.
+6. `background_child_cgroup: i32`, the background child's cgroup FD, `-1` when there is none, otherwise at least 3
+7. `neuron_fd: i32`
+8. `low_cpu: i32`
+9. `high_cpu: i32`
+10. `application_name: name`, this container's own application
+11. `own_roles: u8`, bit `r` set when this member holds role `r` (1-5); bits 0, 6 and 7 must be 0.
     The sharding bit (5) means the plan is sharded.
-11. `shard_group: u32`, this member's group, `0xFFFFFFFF` (`NoShardGroup`) when stateless
-12. `shard_groups: u32`, the plan's group count, `0` when stateless
-13. `own_services: array<{ role: u8 (1-5), shard_group: u32, port: u16 }>`, what this member advertises
-14. `subscription_pairings: array<pairing tail>`
-15. `advertisement_pairings: array<pairing tail>`
-16. `private6: { address: u128, is_ipv6: bool, cidr: u8 }`
-17. `just_crashed: bool`
-18. `datacenter_unique_tag: u8`
-19. `flags: array<u64>` (index 2 is the initial-store disposition)
-20. `has_credential_bundle: bool`
-21. `credential_bundle` if present
-22. `deployment_id: u64`, the container's own deployment, an opaque identity; the SDKs read and discard it and do not expose it to applications (Rust still exposes it pending a decision)
-23. `task_attempt_number: u32`
+12. `shard_group: u32`, this member's group, `0xFFFFFFFF` (`NoShardGroup`) when stateless
+13. `shard_groups: u32`, the plan's group count, `0` when stateless
+14. `own_services: array<{ role: u8 (1-5), shard_group: u32, port: u16 }>`, what this member advertises
+15. `subscription_pairings: array<pairing tail>`
+16. `advertisement_pairings: array<pairing tail>`
+17. `private6: { address: u128, is_ipv6: bool, cidr: u8 }`
+18. `just_crashed: bool`
+19. `datacenter_unique_tag: u8`
+20. `flags: array<u64>` (index 2 is the initial-store disposition)
+21. `has_credential_bundle: bool`
+22. `credential_bundle` if present
+23. `deployment_id: u64`, the container's own deployment, an opaque identity; the SDKs read and discard it and do not expose it to applications (Rust still exposes it pending a decision)
+24. `task_attempt_number: u32`
 
 No byte may follow `task_attempt_number`.
 
@@ -472,7 +473,7 @@ These checks should be enforced even in high-performance implementations.
   `version == 1`, `activate` of `0` or `1`, a `role` of `1`-`5`, `reserved == 0`, and a name of
   1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit; startup pairing tails follow the same rules
 - `ContainerParameters` must start with `PRDPAR02`, carry at most 64 isolated child cgroup FDs of at
-  least 3, a valid `application_name`, `own_roles` with bits 0, 6 and 7 clear, own service roles of
+  least 3, a `background_child_cgroup` of `-1` or at least 3, a valid `application_name`, `own_roles` with bits 0, 6 and 7 clear, own service roles of
   `1`-`5`, and end exactly after `task_attempt_number`
 - `singleHolder` payload length must be exactly 16 bytes, with `version == 2`, a `role` of `1`-`5`, `is_holder` of `0` or `1`, `reserved == 0`, and a nonzero `generation`
 - `resourceDelta` payloads must have `version == 2`, a phase of at most `3`, a non-zero `delta_id`, a `cpu_mode` of `0` or `1`, a `reason_code` of at most `2`, at most 256 reason bytes, no reason code or reason outside rejected and deferred, `low_cpu == high_cpu == 0` when shared and `low_cpu <= high_cpu` when dedicated, and no trailing bytes

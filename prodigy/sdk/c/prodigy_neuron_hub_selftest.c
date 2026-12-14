@@ -780,8 +780,9 @@ static void limit_collection_field(
 
 static limit_buffer encode_limit_container_parameters(const char *target, uint32_t count, int elements)
 {
-  /* memory, storage, cores, no isolated cgroups, neuron fd 3, cpus */
-  static const uint8_t scalars[23] = {1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 3u};
+  /* memory, storage, cores, no isolated cgroups, no background child (-1),
+   * neuron fd 3, cpus */
+  static const uint8_t scalars[27] = {1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 0xffu, 0xffu, 0xffu, 0xffu, 3u};
   /* name "A", own_roles 0, stateless shard group, 0 shard groups */
   static const uint8_t identity[11] = {1u, 'A', 0u, 0xffu, 0xffu, 0xffu, 0xffu};
   static const uint8_t bundle_present = 1u;
@@ -1559,6 +1560,7 @@ static void test_single_holder(void)
   append_u32(&parameters, 2048);
   append_u16(&parameters, 3);
   append_u8(&parameters, 0); /* isolated child cgroups */
+  append_i32(&parameters, -1); /* no background child */
   append_i32(&parameters, 9);
   append_i32(&parameters, 1);
   append_i32(&parameters, 3);
@@ -2029,6 +2031,7 @@ int main(void)
   append_u8(&bootstrap, 2); /* isolated child cgroups */
   append_i32(&bootstrap, 10);
   append_i32(&bootstrap, 11);
+  append_i32(&bootstrap, 12); /* background child cgroup */
   append_i32(&bootstrap, 9);
   append_i32(&bootstrap, 1);
   append_i32(&bootstrap, 3);
@@ -2065,6 +2068,7 @@ int main(void)
   expect_true(
       decoded.isolated_child_cgroup_count == 2u && decoded.isolated_child_cgroups[0] == 10 && decoded.isolated_child_cgroups[1] == 11,
       "unexpected isolated child cgroups");
+  expect_true(decoded.background_child_cgroup == 12, "unexpected background child cgroup");
   expect_true(decoded.neuron_fd == 9 && decoded.low_cpu == 1 && decoded.high_cpu == 3, "unexpected cpus after cgroups");
   expect_name(decoded.application_name, decoded.application_name_length, "Gateway", "unexpected application name");
   expect_true(
@@ -2124,6 +2128,7 @@ int main(void)
   expect_true(
       decoded.isolated_child_cgroup_count == 1u && decoded.isolated_child_cgroups[0] == 7,
       "unexpected fixture isolated child cgroups");
+  expect_true(decoded.background_child_cgroup == 8, "unexpected fixture background child cgroup");
   expect_true(
       decoded.neuron_fd == 3 && decoded.low_cpu == 4 && decoded.high_cpu == 5,
       "unexpected fixture neuron fd and cpus");

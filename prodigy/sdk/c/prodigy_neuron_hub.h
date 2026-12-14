@@ -329,6 +329,8 @@ typedef struct prodigy_container_parameters {
   uint16_t logical_cores;
   int32_t isolated_child_cgroups[PRODIGY_MAX_ISOLATED_CHILD_CGROUPS];
   size_t isolated_child_cgroup_count;
+  /* The background child's inherited cgroup FD, or -1 when there is none. */
+  int32_t background_child_cgroup;
   int32_t neuron_fd;
   int32_t low_cpu;
   int32_t high_cpu;
