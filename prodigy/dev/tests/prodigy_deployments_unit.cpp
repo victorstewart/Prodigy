@@ -2306,6 +2306,7 @@ static void testInplacePairingOrder(TestSuite& suite)
 struct ProdigyDeploymentTargetTestAccess {
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
+  static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
   static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
@@ -5351,13 +5352,26 @@ static void downscaleAfterCPUResize(TestSuite& suite, TestBrain& brain, Applicat
 // store steps its shared grant in place while its worker count holds; a step
 // that changes the worker count builds a new cohort instead, and that cohort
 // carries the larger millicore grant.
+static bool sameStatefulTopology(const StatefulTopology& a, const StatefulTopology& b)
+{
+  return a.operationID == b.operationID && a.shardGroup == b.shardGroup && a.topologyEpoch == b.topologyEpoch &&
+      a.sourceEpoch == b.sourceEpoch && a.targetEpoch == b.targetEpoch &&
+      a.servingMode == b.servingMode && a.bridgeMode == b.bridgeMode;
+}
+
 static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
 {
-  for (const int variant : {0, 1, 2, 3})
+  // Variants 3 to 5 have Hot's shape, four shared cores; the plan decides
+  // how a core step lands: 3 moves constructively with in-place updates
+  // forbidden, 4 allows in-place updates, 5 allows neither.
+  for (const int variant : {0, 1, 2, 3, 4, 5})
   {
     const bool exhausted = (variant == 1);
     const bool stateful = (variant >= 2);
-    const bool workersChange = (variant == 3);
+    const bool hotShape = (variant >= 3);
+    const bool greenCohort = (variant == 3);
+    const bool liveInPlace = (variant == 4);
+    const bool refused = (variant == 5);
     ScopedFreshRing ring;
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;
@@ -5374,8 +5388,9 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     seedCommonPlan(deployment, stateful);
     deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
     deployment.plan.config.sharedCPUMillis = 1'500;
-    // Three cores run one worker, four run two.
-    if (workersChange) applicationApplyCPUCoreTarget(deployment.plan.config, 3);
+    if (hotShape) applicationApplyCPUCoreTarget(deployment.plan.config, 4);
+    deployment.plan.moveConstructively = greenCohort;
+    deployment.plan.stateful.allowUpdateInPlace = (variant == 2 || liveInPlace);
     deployment.state = DeploymentState::running;
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
 
@@ -5384,6 +5399,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     {
       ContainerView *member = new ContainerView();
       member->uuid = rack.uuid + 0x200 + index;
+      member->isStateful = stateful;
       member->deploymentID = deployment.plan.config.deploymentID();
       member->applicationID = deployment.plan.config.applicationID;
       member->machine = &machine;
@@ -5394,6 +5410,10 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
       members[index] = member;
     }
+    // Two Hot-shaped members and two steps of one core each need a larger
+    // machine than the eight-core default.
+    if (hotShape)
+      machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
     machine.isolatedLogicalCoresCommitted = 0;
     machine.sharedCPUMillisCommitted = 0;
     prodigyAdjustMachineCPUCommitment(&machine, deployment.plan.config, 2);
@@ -5414,18 +5434,132 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     deployment.dispatchTimeout(&autoscalePacket);
     Vector<SharedCPUResourceCommand> commands = sharedCPUResourceCommands(machine);
 
-    if (workersChange)
+    if (liveInPlace)
     {
-      // The step is a new cohort, never an in-place step: the live plan and
-      // the members do not move.
-      suite.expect(ready && deployment.plan.config.nLogicalCores == 3 && deployment.plan.config.sharedCPUMillis == 2'500 &&
-                       commands.empty() && members[0]->runtime_nLogicalCores == 0,
-                   "shared_cpu_stateful_worker_change_is_not_stepped_in_place");
-      deployment.statefulWorkerTopologyUpgradeTargetLogicalCores = 4;
+      // Each step raises every member's grant in place and delivers the new
+      // core count; the store adds its workers live. Prodigy asserts nothing
+      // about workers: the members keep the topology they launched with.
+      const StatefulTopology launched = members[0]->explicitStatefulTopology;
+      bool stepped = true;
+      for (const uint16_t step : {uint16_t(5), uint16_t(6)})
+      {
+        if (step == 6)
+        {
+          for (ContainerView *member : members)
+            deployment.observeVerticalResize(member, step - 1, deployment.plan.config.totalMemoryMB(),
+                                             deployment.plan.config.totalStorageMB(), Time::now<TimeResolution::ms>());
+          machine.neuron.wBuffer.clear();
+          // Past the rule's evaluation interval, with a sample newer than
+          // the observed step.
+          const int64_t laterMs = Time::now<TimeResolution::ms>() + 3'600'000;
+          brain.metrics.record(deployment.plan.config.deploymentID(), members[0]->uuid,
+                               ProdigyMetrics::runtimeContainerCpuUtilPctKey(), laterMs - 1'000, 0.99);
+          ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, laterMs);
+          commands = sharedCPUResourceCommands(machine);
+        }
+        bool carried = commands.size() == 2;
+        for (const SharedCPUResourceCommand& command : commands) carried &= command.cores == step && !command.isDownscale;
+        stepped &= carried && deployment.plan.config.nLogicalCores == step &&
+            deployment.plan.config.sharedCPUMillis == 3'500u + 1'000u * (step - 4u) &&
+            members[0]->runtime_nLogicalCores == step && members[1]->runtime_nLogicalCores == step &&
+            !deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending();
+      }
+      stepped &= launched.configured() && sameStatefulTopology(members[0]->explicitStatefulTopology, launched) &&
+          sameStatefulTopology(members[1]->explicitStatefulTopology, launched);
+      suite.expect(ready && stepped && deployment.containers.size() == 2,
+                   "shared_cpu_stateful_hot_shape_steps_four_to_five_to_six_cores_in_place");
+
+      // A replacement launches with the grown grant and joins the cohort's
+      // epoch; its worker count is its own.
+      auto replacementLaunch = [&](ApplicationDeployment& owner, ContainerView *&created) -> ContainerPlan {
+        created = nullptr;
+        if (DeploymentWork *work = owner.planStatefulConstruction(&machine, 0u, DataStrategy::seeding))
+          owner.toSchedule.push_back(work);
+        for (ContainerView *container : owner.containers)
+          if (container != members[0] && container != members[1] && !container->explicitStatefulTopology.configured())
+            created = container;
+        if (created == nullptr) return {};
+        const ApplicationConfig config = owner.resourceConfigForContainer(created);
+        owner.pinStatefulLaunchTopology(created, config);
+        return created->generatePlan(owner.plan, 1, &config);
+      };
+      ContainerView *replacement = nullptr;
+      const ContainerPlan replacementPlan = replacementLaunch(deployment, replacement);
+      suite.expect(replacement != nullptr && applicationSharedCPUCoreHint(replacementPlan.config) == 6 &&
+                       replacementPlan.statefulTopology.topologyEpoch == launched.topologyEpoch &&
+                       replacementPlan.statefulTopology.sourceEpoch == launched.topologyEpoch &&
+                       replacementPlan.statefulTopology.targetEpoch == launched.topologyEpoch,
+                   "shared_cpu_stateful_replacement_after_in_place_steps_launches_with_the_grown_grant_in_the_cohort_epoch");
+      deployment.toSchedule.clear();
+
+      // A promoted master restores a member from its replicated plan (the
+      // Brain's applyContainerRuntimePlanToView takes the plan's topology as
+      // the member's) and launches a replacement the same way.
+      ContainerPlan replicated = members[1]->generatePlan(deployment.plan, 1);
+      ApplicationDeployment promoted {};
+      promoted.plan = deployment.plan;
+      promoted.state = DeploymentState::running;
+      ContainerView *restored = new ContainerView();
+      restored->uuid = replicated.uuid;
+      restored->deploymentID = replicated.config.deploymentID();
+      restored->applicationID = replicated.config.applicationID;
+      restored->machine = &machine;
+      restored->isStateful = replicated.isStateful;
+      restored->shardGroup = replicated.shardGroup;
+      restored->lifetime = ApplicationLifetime::base;
+      restored->state = ContainerState::healthy;
+      restored->explicitStatefulTopology = replicated.statefulTopology;
+      promoted.containers.insert(restored);
+      ContainerView *promotedReplacement = nullptr;
+      const ContainerPlan promotedPlan = replacementLaunch(promoted, promotedReplacement);
+      suite.expect(applicationSharedCPUCoreHint(replicated.config) == 6 &&
+                       sameStatefulTopology(restored->explicitStatefulTopology, launched) &&
+                       promotedReplacement != nullptr && applicationSharedCPUCoreHint(promotedPlan.config) == 6 &&
+                       promotedPlan.statefulTopology.topologyEpoch == launched.topologyEpoch,
+                   "shared_cpu_stateful_promoted_master_launches_with_the_grown_grant_in_the_cohort_epoch");
+      promoted.toSchedule.clear();
+      Vector<ContainerView *> promotedViews;
+      for (ContainerView *container : promoted.containers) promotedViews.push_back(container);
+      for (ContainerView *container : promotedViews)
+      {
+        promoted.containers.erase(container);
+        while (promoted.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
+        machine.removeContainerIndexEntry(container->deploymentID, container);
+        brain.containers.erase(container->uuid);
+        delete container;
+      }
+      if (replacement != nullptr)
+      {
+        deployment.containers.erase(replacement);
+        while (deployment.containersByShardGroup.eraseEntry(replacement->shardGroup, replacement)) {}
+        machine.removeContainerIndexEntry(replacement->deploymentID, replacement);
+        brain.containers.erase(replacement->uuid);
+        delete replacement;
+      }
+    }
+    else if (refused)
+    {
+      // Neither strategy is allowed: no step, reported once.
+      const bool reported = ProdigyDeploymentTargetTestAccess::cpuStepRefusalReported(deployment);
+      deployment.dispatchTimeout(&autoscalePacket);
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 4 && commands.empty() && reported &&
+                       !deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending() &&
+                       sharedCPUResourceCommands(machine).empty(),
+                   "shared_cpu_stateful_step_is_refused_once_when_the_plan_allows_no_strategy");
+    }
+    else if (greenCohort)
+    {
+      // A plan that forbids in-place updates and moves constructively takes
+      // the step as a new cohort: the live plan and the members do not move.
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 4 && deployment.plan.config.sharedCPUMillis == 3'500 &&
+                       commands.empty() && members[0]->runtime_nLogicalCores == 0 &&
+                       (deployment.statefulWorkerTopologyUpgradePending || deployment.statefulDeferredScaleIntentPending()),
+                   "shared_cpu_stateful_step_is_a_new_cohort_when_in_place_is_forbidden");
+      deployment.statefulWorkerTopologyUpgradeTargetLogicalCores = 5;
       deployment.statefulWorkerTopologyUpgradeTargetMemoryMB = deployment.plan.config.memoryMB;
       deployment.statefulWorkerTopologyUpgradeTargetStorageMB = deployment.plan.config.storageMB;
       const ApplicationConfig green = deployment.statefulWorkerTopologyUpgradeTargetConfig();
-      suite.expect(green.nLogicalCores == 4 && green.sharedCPUMillis == 3'500,
+      suite.expect(green.nLogicalCores == 5 && green.sharedCPUMillis == 4'500,
                    "shared_cpu_stateful_new_cohort_carries_the_larger_millicore_grant");
       deployment.statefulWorkerTopologyUpgradeTargetLogicalCores = 0;
     }
@@ -18245,10 +18379,13 @@ int main(void)
   }
 
   {
-    suite.expect(prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, 1, 2), "stateful_core_change_upgrade_required_for_one_to_two");
-    suite.expect(prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, 3, 2), "stateful_core_change_upgrade_required_for_three_to_two");
-    suite.expect(prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, 4, 4) == false, "stateful_core_change_upgrade_not_required_without_core_change");
-    suite.expect(prodigyStatefulCoreChangeRequiresTopologyUpgrade(false, 4, 6) == false, "stateful_core_change_upgrade_not_required_for_stateless");
+    ApplicationConfig live = {};
+    live.nLogicalCores = 4;
+    suite.expect(!prodigyStatefulCPUStepRequiresTopologyUpgrade(live, 5, true) &&
+                     !prodigyStatefulCPUStepRequiresTopologyUpgrade(live, 6, true),
+                 "stateful_core_change_in_place_when_the_plan_allows_it");
+    suite.expect(prodigyStatefulCPUStepRequiresTopologyUpgrade(live, 5, false), "stateful_core_change_needs_a_cohort_when_in_place_is_forbidden");
+    suite.expect(!prodigyStatefulCPUStepRequiresTopologyUpgrade(live, 4, false), "stateful_core_change_upgrade_not_required_without_core_change");
   }
 
   {

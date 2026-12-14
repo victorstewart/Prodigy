@@ -235,13 +235,13 @@ static inline bool prodigyValidateStatefulServingAuthority(
     if (topology.shardGroup != member->shardGroup) return false;
     if (relocating)
     {
-      // Placement changes, but neither worker count nor the application's
-      // serving epoch changes. The distinct target epoch fences retirement.
+      // Placement changes, but the application's serving epoch does not. The
+      // distinct target epoch fences retirement. The worker count is the
+      // database's own: each member takes it from its grant.
       if (topology.operationID || topology.topologyEpoch != authority.sourceEpoch ||
           topology.sourceEpoch != authority.sourceEpoch || topology.targetEpoch != authority.sourceEpoch ||
           topology.servingMode != StatefulTopologyServingMode::serve ||
-          topology.bridgeMode != StatefulTopologyBridgeMode::none ||
-          topology.workerCount != prodigyStatefulWorkerCountForLogicalCores(authority.targetConfig.nLogicalCores))
+          topology.bridgeMode != StatefulTopologyBridgeMode::none)
         return false;
       if (member->isSource)
       {

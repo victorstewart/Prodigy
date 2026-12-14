@@ -4130,22 +4130,15 @@ static inline uint32_t prodigyStatefulWorkerCountForLogicalCores(uint32_t nLogic
   return (nLogicalCores - 2);
 }
 
-static inline bool prodigyStatefulCoreChangeRequiresTopologyUpgrade(bool isStateful,
-                                                                    uint32_t currentLogicalCores,
-                                                                    uint32_t targetLogicalCores)
+// A stateful member adopts a larger core grant live: Hot and Cold add a
+// worker in the running process, Pulse and Radar widen their GraphBLAS pool.
+// Prodigy delivers cores; the database owns its worker count. So a plan that
+// allows in-place updates steps every core change in place, dedicated or
+// shared. Only a plan that forbids it needs a new cohort.
+static inline bool prodigyStatefulCPUStepRequiresTopologyUpgrade(const ApplicationConfig& live, uint32_t targetLogicalCores,
+                                                                 bool allowUpdateInPlace)
 {
-  return (isStateful && currentLogicalCores != targetLogicalCores);
-}
-
-// A dedicated stateful core is pinned, so every dedicated core change is a
-// worker topology upgrade. A shared grant is its slice's cpu.max quota: it
-// steps in place while the worker count it implies holds.
-static inline bool prodigyStatefulCPUStepRequiresTopologyUpgrade(const ApplicationConfig& live, uint32_t targetLogicalCores)
-{
-  if (!applicationUsesSharedCPUs(live))
-    return prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, live.nLogicalCores, targetLogicalCores);
-  return prodigyStatefulWorkerCountForLogicalCores(live.nLogicalCores) !=
-         prodigyStatefulWorkerCountForLogicalCores(targetLogicalCores);
+  return live.nLogicalCores != targetLogicalCores && !allowUpdateInPlace;
 }
 
 template <typename S>

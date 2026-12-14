@@ -634,6 +634,10 @@ public:
       parameters.nLogicalCores = pendingResourceDeltaCores;
       parameters.memoryMB = pendingResourceDeltaMemoryMB;
       parameters.storageMB = pendingResourceDeltaStorageMB;
+      // An isolated grant grows contiguously from its unchanged low CPU, as
+      // the Neuron extended the cpuset; a shared grant has no CPU range.
+      if (parameters.lowCPU >= 0 && pendingResourceDeltaCores > 0)
+        parameters.highCPU = parameters.lowCPU + int(pendingResourceDeltaCores) - 1;
     }
 
     pendingResourceDeltaValid = false;
