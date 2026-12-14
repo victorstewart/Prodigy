@@ -297,6 +297,8 @@ elif mutation == "vertical-max":
    plan["verticalScalers"][0]["maxValue"] = 4
 elif mutation == "stateful-vertical-max":
    plan["verticalScalers"][0].update(direction="upscale", maxValue=4)
+elif mutation == "stateful-horizontal-upscale":
+   plan["horizontalScalers"][0]["direction"] = "upscale"
 elif mutation == "stateful-seeding-always":
    plan["stateful"]["seedingAlways"] = False
 else:
@@ -419,7 +421,7 @@ run_case "reject_legacy_threshold" "${plan_reject_legacy_threshold}" "is not sup
 
 plan_stateful_h_down="${tmpdir}/plan.stateful_h_down.json"
 write_stateful_horizontal_downscale_plan "${plan_stateful_h_down}"
-run_case "reject_stateful_horizontal_downscale" "${plan_stateful_h_down}" "stateful deployments cannot set horizontalScalers.direction=downscale"
+run_case "reject_stateful_horizontal_downscale" "${plan_stateful_h_down}" "stateful deployments scale only through verticalScalers"
 
 plan_stateful_v_down="${tmpdir}/plan.stateful_v_down.json"
 write_stateful_vertical_downscale_plan "${plan_stateful_v_down}"
@@ -443,15 +445,19 @@ run_case "reject_horizontal_max_value" "${plan_reject_horizontal_max}" "horizont
 
 plan_reject_vertical_min="${tmpdir}/plan.reject_vertical_min.json"
 mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_min}" "vertical-min"
-run_case "reject_vertical_min_value" "${plan_reject_vertical_min}" "verticalScalers.minValue is removed"
+run_case "reject_vertical_min_value" "${plan_reject_vertical_min}" "verticalScalers.minValue is removed: scalers have no plan bounds"
 
-plan_accept_vertical_max="${tmpdir}/plan.accept_vertical_max.json"
-mutate_plan "${plan_stateful_v_down}" "${plan_accept_vertical_max}" "stateful-vertical-max"
-run_case "accept_stateful_vertical_max_value" "${plan_accept_vertical_max}" "no file exists at containerPath provided"
+plan_reject_stateful_vertical_max="${tmpdir}/plan.reject_stateful_vertical_max.json"
+mutate_plan "${plan_stateful_v_down}" "${plan_reject_stateful_vertical_max}" "stateful-vertical-max"
+run_case "reject_stateful_vertical_max_value" "${plan_reject_stateful_vertical_max}" "verticalScalers.maxValue is removed: scalers have no plan bounds"
 
 plan_reject_vertical_max="${tmpdir}/plan.reject_vertical_max.json"
 mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_max}" "vertical-max"
-run_case "reject_vertical_max_value" "${plan_reject_vertical_max}" "verticalScalers.maxValue requires a stateful upscale with matching limits at or above the base. Stateful CPU increment and maximum cannot exceed 65535"
+run_case "reject_vertical_max_value" "${plan_reject_vertical_max}" "verticalScalers.maxValue is removed: scalers have no plan bounds"
+
+plan_reject_stateful_horizontal="${tmpdir}/plan.reject_stateful_horizontal.json"
+mutate_plan "${plan_stateful_h_down}" "${plan_reject_stateful_horizontal}" "stateful-horizontal-upscale"
+run_case "reject_stateful_horizontal_upscale" "${plan_reject_stateful_horizontal}" "stateful deployments scale only through verticalScalers"
 
 plan_reject_seeding_always="${tmpdir}/plan.reject_seeding_always.json"
 mutate_plan "${plan_stateful_h_down}" "${plan_reject_seeding_always}" "stateful-seeding-always"

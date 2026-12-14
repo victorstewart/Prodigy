@@ -510,7 +510,10 @@ enum class NeuronTopic : uint16_t {
   // management endpoint address on lo and admit sibling-encapsulated TCP to
   // it; an empty payload removes both. Appended; an older Neuron rejects it.
   configureManagementEndpointDelivery = 86,
-  statefulShardHandoff = 87
+  // Brain -> Neuron only: containerUUID(16) then the encoded
+  // StatefulShardGroups (prodigy/stateful.shard.groups.h), relayed unchanged
+  // to that container. No reply.
+  statefulShardGroups = 87
   // 88 carried the retired qualification final-log stop. Never reuse it.
 };
 
@@ -574,7 +577,9 @@ enum class ContainerTopic : uint16_t {
   // single-holder advertisements, { version=1 u8, service u64,
   // generation u64, is_holder u8 } (18 bytes).  prodigy/single.holder.wire.h
   singleHolder = 38,
-  statefulShardHandoff = 39
+  // Neuron -> Container only: the encoded StatefulShardGroups, the current
+  // shard-group count of the member's deployment. No reply.
+  statefulShardGroups = 39
 };
 
 enum class PulseTopic : uint16_t {

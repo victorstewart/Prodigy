@@ -1177,6 +1177,126 @@ static void testProductionOrdinarySnapshotBackpressureCoalesces(TestSuite& suite
   havePersistedBrainSnapshot = false;
 }
 
+// The snapshot writer refuses admission while earlier writes hold all its job
+// slots, as it does under load. Nothing reaches storage, so an authority
+// commit must wait for capacity and then persist, not report durable=false.
+// A writer that never frees capacity must still surface as a failed commit.
+static void testAuthorityCommitWaitsOutWriterBackpressure(TestSuite& suite)
+{
+  for (const bool stall : {false, true})
+  {
+    PersistenceRing ring;
+    ScopedPersistentRoot root;
+    ProdigyPersistentStateStore store(root.path);
+    auto io = ProdigyArtifactIO::startOwned();
+    suite.expect(io != nullptr, "runtime_authority_commit_backpressure_worker_starts");
+    if (!io) return;
+
+    std::atomic<bool> releaseFillers = false;
+    std::atomic<uint32_t> snapshotWrites = 0;
+    auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
+        [&](auto& backing, auto& request) {
+          if (!request.writeSnapshot) return;
+          ++snapshotWrites;
+          request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+          request.result.durable = request.result.snapshotDurable;
+          if (request.result.snapshotDurable)
+            request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+        });
+    persistentLocalBrainState = {};
+    persistentBootState = {};
+    persistedBrainSnapshot = {};
+    havePersistedBrainSnapshot = false;
+    ProdigyHostControlNetwork network;
+    uint32_t fillersCompleted = 0;
+    uint32_t receipts = 0;
+    bool durable = false;
+    {
+      ProdigyBrain brain(network, writer);
+      brain.brainConfig.clusterUUID = 0xA5530001ULL;
+      brain.weAreMaster = true;
+      brain.masterAuthorityRuntimeStateDurable = true;
+      brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+      for (uint32_t index = 0; index < ProdigyArtifactIO::maximumJobs; ++index)
+      {
+        const bool admitted = io->submit(1,
+            [&] { while (!releaseFillers.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); },
+            [&] { ++fillersCompleted; },
+            [&](std::exception_ptr) { Ring::exit = true; });
+        suite.expect(admitted, "runtime_authority_commit_backpressure_fills_artifact_slots");
+      }
+
+      brain.brainConfig.bootstrapSshUser.assign("backpressured-authority-commit"_ctv);
+      brain.commitMasterAuthorityStateChangeAsync([&](bool result) {
+        ++receipts;
+        durable = result;
+      });
+      const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
+      suite.expect(receipts == 0 && snapshotWrites == 0 && brain.masterAuthorityPersistencePending == 1 &&
+                       brain.backpressuredMasterAuthorityCommits.size() == 1 && !brain.masterAuthorityRuntimeStateDurable,
+                   stall ? "runtime_authority_commit_stall_waits_before_its_bound"
+                         : "runtime_authority_commit_backpressure_waits_instead_of_failing");
+
+      if (stall)
+      {
+        // The writer frees nothing. Age the wait past its bound; the heartbeat
+        // owner must then report the commit failed.
+        for (auto& [ticket, waiting] : brain.backpressuredMasterAuthorityCommits)
+        {
+          (void)ticket;
+          waiting.firstRefusalMs -= Brain::masterAuthorityCommitBackpressureLimitMs;
+        }
+        brain.expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+        suite.expect(receipts == 1 && !durable && snapshotWrites == 0 &&
+                         brain.masterAuthorityPersistencePending == 0 &&
+                         brain.backpressuredMasterAuthorityCommits.empty() &&
+                         !brain.masterAuthorityRuntimeStateDurable,
+                     "runtime_authority_commit_stalled_writer_reports_failure_at_its_bound");
+      }
+      releaseFillers = true;
+      ring.tickAction = [&] {
+        if (fillersCompleted == ProdigyArtifactIO::maximumJobs && (stall || receipts == 1))
+        {
+          Ring::exit = true;
+          return;
+        }
+        ring.armTick(1);
+      };
+      ring.armTick(1);
+      ring.armDeadline(3000);
+      Ring::start();
+
+      if (stall)
+      {
+        suite.expect(!ring.timedOut && receipts == 1 && !durable && snapshotWrites == 0,
+                     "runtime_authority_commit_late_capacity_edge_does_not_revive_a_failed_commit");
+      }
+      else
+      {
+        suite.expect(!ring.timedOut && receipts == 1 && durable && snapshotWrites == 1 &&
+                         havePersistedBrainSnapshot &&
+                         persistedBrainSnapshot.brainConfig.bootstrapSshUser.equals("backpressured-authority-commit"_ctv) &&
+                         brain.masterAuthorityPersistencePending == 0 &&
+                         brain.backpressuredMasterAuthorityCommits.empty() &&
+                         brain.masterAuthorityRuntimeStateDurable &&
+                         brain.durableMasterAuthorityRuntimeStateGeneration == generation &&
+                         brain.masterAuthorityRuntimeState.generation == generation,
+                     "runtime_authority_commit_backpressure_persists_the_same_generation_when_capacity_returns");
+      }
+    }
+    writer.reset();
+    io->stop();
+    ring.drainStoppedIO();
+    io.reset();
+    (void)network.shutdown();
+    store.close();
+    persistentLocalBrainState = {};
+    persistentBootState = {};
+    persistedBrainSnapshot = {};
+    havePersistedBrainSnapshot = false;
+  }
+}
+
 static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -1231,7 +1351,10 @@ static void testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(TestSuite&
       completionCalled = true;
       recoveryDurable = durable;
     });
-    suite.expect(!completionCalled && brain.updateSelfMachineRecoveryWitnesses.empty() &&
+    // The authority commit owner holds the staged checkpoint until capacity
+    // returns, exactly as it would an admitted write still in flight.
+    suite.expect(!completionCalled && brain.masterAuthorityPersistencePending == 1 &&
+                     brain.backpressuredMasterAuthorityCommits.size() == 1 &&
                      brain.updateSelfWorkerFailure.empty(),
                  "runtime_local_recovery_backpressure_defers_without_terminal_failure");
     releaseFillers = true;
@@ -3696,6 +3819,13 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "authority-commit-backpressure") == 0)
+  {
+    testAuthorityCommitWaitsOutWriterBackpressure(suite);
+    std::printf("AUTHORITY_COMMIT_BACKPRESSURE_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "local-recovery-backpressure") == 0)
   {
     testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
@@ -3743,6 +3873,7 @@ int main(void)
   testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
+  testAuthorityCommitWaitsOutWriterBackpressure(suite);
   testAuthenticatedStateUploadInventoryDiagnostics(suite);
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);

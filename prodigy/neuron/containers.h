@@ -1407,26 +1407,6 @@ public:
     uint64_t streamGeneration = 0;
     bool acknowledged = false;
   };
-  // An opt-in and a pending command belong to this control stream only.
-  uint64_t shardHandoffIOGeneration = 0;
-  pid_t shardHandoffPid = -1;
-  uint64_t shardHandoffVersion = 0;
-  struct ShardCommand {
-    uint64_t brainGeneration = 0;
-    StatefulShardHandoffFrame frame;
-  };
-  Vector<ShardCommand> shardCommands;
-  bool shardHandoffOptedIn() const
-  {
-    return pid > 0 && pid == shardHandoffPid && ioGeneration == shardHandoffIOGeneration;
-  }
-  void recordShardHandoffSupport(uint64_t version)
-  {
-    if (!shardHandoffOptedIn() || version != shardHandoffVersion) shardCommands.clear();
-    shardHandoffVersion = version;
-    shardHandoffPid = version == 1 || version == prodigyStatefulShardHandoffVersion ? pid : -1;
-    shardHandoffIOGeneration = ioGeneration;
-  }
   pid_t statefulRetirementIncarnationPid = -1;
   bytell_hash_map<uint64_t, StatefulRetirementNotice> statefulRetirementNotices;
   bool pendingDestroy = false;
@@ -11087,10 +11067,19 @@ public:
 
     if (container->plan.usesSharedCPUs())
     {
+      // The ceiling (cpu.max) and the floor (cpu.weight) come from the one
+      // owner in container.cpu.quota.h, written and read back together.
       String cpuMax;
-      if (prodigySharedCPUQuotaText(container->plan.config, cpuMax) == false ||
-          requireCgroupSetting("cpu.max"_ctv, cpuMax) == false)
+      const char *grantFailure = prodigySharedCPUQuotaText(container->plan.config, cpuMax)
+          ? prodigyApplySharedCPUQuotaAt(middirfd, applicationRequestedCPUMillis(container->plan.config))
+          : "shared CPU request is empty";
+      if (grantFailure != nullptr)
       {
+        if (failureReport)
+        {
+          failureReport->snprintf<"required container cgroup setting cpu.max={} failed: {}"_ctv>(
+              cpuMax, String(grantFailure));
+        }
         Filesystem::close(middirfd);
         return -1;
       }

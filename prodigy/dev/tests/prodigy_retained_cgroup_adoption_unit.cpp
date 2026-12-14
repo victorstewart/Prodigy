@@ -203,6 +203,38 @@ static void testRejectsUnprovenCgroupVariants()
   std::filesystem::remove_all(fragmentRoot.c_str());
 }
 
+// A shared-CPU container created by an older Neuron carries a one-second
+// quota period and no cpu.weight. Adoption after a Neuron restart reapplies
+// its grant: the 100 ms ceiling and the proportional floor.
+static void testAdoptionReappliesSharedCPUGrant()
+{
+  const pid_t self = getpid();
+  String root = makeRoot("shared");
+  ContainerPlan plan = retainedPlan(0x771301, 5);
+  plan.config.cpuMode = ApplicationCPUMode::shared;
+  plan.config.nLogicalCores = 2;
+  plan.config.sharedCPUMillis = 1'250;
+  writeRetainedCgroup(std::filesystem::path(root.c_str()), plan.uuid, self);
+  const auto slice = std::filesystem::path(root.c_str()) / (std::to_string(uint64_t(plan.uuid)) + ".slice");
+  std::ofstream(slice / "cpu.max") << "1250000 1000000\n";
+  std::ofstream(slice / "cpu.weight") << "100\n";
+  auto read = [&](const char *name) {
+    std::ifstream file(slice / name);
+    std::string value;
+    std::getline(file, value);
+    return value;
+  };
+
+  RetainedCgroupNeuron neuron = {};
+  neuron.seed(root, 1, 0x140001);
+  neuron.restoreSucceeds = true;
+  neuron.receiveBootstrap(plan);
+  assert(neuron.publishedExact(plan.uuid, self));
+  assert(read("cpu.max") == "125000 100000");
+  assert(read("cpu.weight") == "125");
+  std::filesystem::remove_all(root.c_str());
+}
+
 static void testRetainedIsolatedChildDescriptors()
 {
   String root = makeRoot("children");
@@ -267,5 +299,6 @@ int main()
   testRetainedIsolatedChildDescriptors();
   testThreeNeuronAuthenticatedPendingOwners();
   testRejectsUnprovenCgroupVariants();
+  testAdoptionReappliesSharedCPUGrant();
   return 0;
 }

@@ -461,8 +461,8 @@ public:
 
   bool advertisementGated(uint64_t service) const override
   {
-    return singleHolderStreamDemoted ||
-           (isStateful && thisBrain && thisBrain->shardSuccessorHeld(this, service));
+    (void)service;
+    return singleHolderStreamDemoted;
   }
 
   bool advertisementGatedTo(const MeshNode *subscriber) const override

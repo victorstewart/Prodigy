@@ -6424,7 +6424,6 @@ public:
     const bool currentAuthority = epoch == masterAuthorityEpoch;
     PublicTlsCertificateState *current = findPublicTlsCertificateStateByRuntimeKey(key);
     const bool stillCurrent = current && current->generation == generation && !current->releasePending;
-    if (result == RuntimePersistenceResult::backpressured && currentAuthority && stillCurrent) return;
 
     PendingAcmeLineageImport import = std::move(pending->second);
     pendingAcmeLineageImports.erase(pending);
@@ -7889,17 +7888,8 @@ public:
 
   void erasePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion)
   {
-    erasePendingAddMachinesOperationWithResultAsync(
-        operationID, [completion = std::move(completion)](RuntimePersistenceResult result) {
-          if (completion) completion(result == RuntimePersistenceResult::durable);
-        });
-  }
-
-  void erasePendingAddMachinesOperationWithResultAsync(uint64_t operationID,
-                                                       RuntimePersistenceCompletion completion)
-  {
     auto *operation = findPendingAddMachinesOperation(operationID);
-    if (!operation) { if (completion) completion(RuntimePersistenceResult::durable); return; }
+    if (!operation) { if (completion) completion(true); return; }
     auto previous = *operation;
     Vector<ProdigyPendingAddMachinesProvisioningIntent> previousProvisioningIntents = {};
     uint32_t provisioningIntentIndex = 0;
@@ -7914,12 +7904,12 @@ public:
     const uint64_t epoch = masterAuthorityEpoch;
     erasePendingAddMachinesOperation(operationID, false, false);
     const uint64_t generation = masterAuthorityRuntimeState.generation;
-    commitMasterAuthorityStateChangeWithResultAsync(
+    commitMasterAuthorityStateChangeAsync(
         [this, epoch, generation, previous = std::move(previous),
          previousProvisioningIntents = std::move(previousProvisioningIntents),
          provisioningIntentIndex,
-         completion = std::move(completion)](RuntimePersistenceResult result) mutable {
-          if (result != RuntimePersistenceResult::durable && masterAuthorityEpoch == epoch &&
+         completion = std::move(completion)](bool durable) mutable {
+          if (!durable && masterAuthorityEpoch == epoch &&
               masterAuthorityRuntimeState.generation == generation &&
               !findPendingAddMachinesOperation(previous.operationID))
           {
@@ -7933,51 +7923,19 @@ public:
                   std::make_move_iterator(previousProvisioningIntents.end()));
             }
           }
-          if (completion) completion(result);
+          if (completion) completion(durable);
         }, false);
   }
 
-  static constexpr uint32_t maximumPendingAddMachinesSettlementBackpressureDeferrals = 64;
-
   // Settlement erases an addMachines journal whose topology is already
   // durable, so it is the operation's last receipt and cannot roll back.
-  // Writer backpressure refuses admission synchronously: nothing reached
-  // storage and the erasure restored the journal, so retrying the erasure is
-  // idempotent. Wait for writer capacity rather than reporting a committed
-  // topology as failed. An admitted write that fails latches the writer and
-  // stays terminal, as does authority loss.
-  void settlePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion,
-                                              uint32_t deferrals = 0)
+  // The commit owner waits out writer backpressure, so a committed topology is
+  // reported failed only when the erasure's write fails or stalls, or
+  // authority is lost. The erasure is then not durable and recovery resumes
+  // the journal.
+  void settlePendingAddMachinesOperationAsync(uint64_t operationID, PersistenceCompletion completion)
   {
-    const uint64_t epoch = masterAuthorityEpoch;
-    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    erasePendingAddMachinesOperationWithResultAsync(operationID,
-        [this, lifetime, epoch, operationID, deferrals,
-         completion = std::move(completion)](RuntimePersistenceResult result) mutable {
-          if (lifetime.expired()) return;
-          if (result == RuntimePersistenceResult::backpressured && masterAuthorityEpoch == epoch &&
-              deferrals < maximumPendingAddMachinesSettlementBackpressureDeferrals &&
-              findPendingAddMachinesOperation(operationID) != nullptr)
-          {
-            auto owner = std::make_shared<PersistenceCompletion>(std::move(completion));
-            auto retry = [this, lifetime, epoch, operationID, deferrals, owner] {
-              if (lifetime.expired() || !*owner) return;
-              PersistenceCompletion resume = std::move(*owner);
-              *owner = {};
-              if (masterAuthorityEpoch != epoch) { resume(false); return; }
-              settlePendingAddMachinesOperationAsync(operationID, std::move(resume), deferrals + 1);
-            };
-            // Prefer the writer's capacity edge; the heartbeat retry owns
-            // hosts whose writer cannot report one.
-            if (deferUpdateSelfPersistenceBackpressureContinuation([retry](bool) { retry(); }) ||
-                deferPersistenceBackpressureContinuation(retry))
-            {
-              return;
-            }
-            completion = std::move(*owner);
-          }
-          if (completion) completion(result == RuntimePersistenceResult::durable);
-        });
+    erasePendingAddMachinesOperationAsync(operationID, std::move(completion));
   }
 
   void updatePendingAddMachinesOperationFailure(uint64_t operationID, const String& failure, bool replicate = true, bool persist = true)
@@ -10049,31 +10007,14 @@ public:
     if (persist)
     {
       masterAuthorityRuntimeStateDurable = false;
-      const uint64_t epoch = masterAuthorityEpoch;
       const uint64_t generation = masterAuthorityRuntimeState.generation;
-      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
       ++masterAuthorityPersistencePending;
-      persistLocalRuntimeStateAsync([this, lifetime, epoch, generation, replicate,
-                                    completion = std::move(completion)](bool durable) mutable {
-        if (lifetime.expired()) return;
-        --masterAuthorityPersistencePending;
-        const bool current = durable && masterAuthorityEpoch == epoch &&
-            masterAuthorityRuntimeState.generation == generation;
-        if (current)
-        {
-          masterAuthorityRuntimeStateDurable = true;
-          durableMasterAuthorityRuntimeStateGeneration = generation;
-          captureDurableElasticAddressOperations();
-          finalizePendingMachineFragmentAssignmentPersistence();
-          if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
-          // Registrations can complete while this authority revision is still
-          // in flight. Its durable receipt is the last proof needed to start
-          // the current-generation bootstrap release.
-          tryReleaseInitialControlPlaneBootstrap();
-        }
-        if (completion) completion(current);
-        if (!lifetime.expired() && masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
-      });
+      persistMasterAuthorityRevisionAsync(masterAuthorityEpoch, replicate, 0,
+          [this, generation, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+            if (completion)
+              completion(result == RuntimePersistenceResult::durable &&
+                         masterAuthorityRuntimeState.generation == generation);
+          });
       return;
     }
 
@@ -10106,6 +10047,7 @@ public:
     finalizePendingMachineFragmentAssignmentPersistence();
     queueMasterAuthorityRuntimeStateReplication(false, false);
     tryReleaseInitialControlPlaneBootstrap();
+    flushDeferredTlsResumptionPushes();
     return true;
   }
 
@@ -10132,27 +10074,156 @@ public:
       ++masterAuthorityRuntimeState.generation;
     }
     masterAuthorityRuntimeStateDurable = false;
-    const uint64_t epoch = masterAuthorityEpoch;
+    ++masterAuthorityPersistencePending;
+    persistMasterAuthorityRevisionAsync(masterAuthorityEpoch, true, 0, std::move(completion));
+  }
+
+  // A backpressured authority write is waiting, not failed: the snapshot
+  // writer refused admission synchronously while earlier writes held its
+  // capacity, so nothing reached storage. The commit owner keeps it pending
+  // and persists the current revision again on each writer capacity edge (the
+  // heartbeat retry stands in where the writer cannot report one). The wait is
+  // bounded in time, not in attempts: a writer that frees no capacity for
+  // masterAuthorityCommitBackpressureLimitMs is stalled, and the commit then
+  // completes failed with its own error log. Callers never see backpressured.
+  struct BackpressuredMasterAuthorityCommit {
+    uint64_t authorityEpoch = 0;
+    bool replicate = true;
+    int64_t firstRefusalMs = 0;
+    uint64_t generation = 0;
+    RuntimePersistenceCompletion completion;
+  };
+
+  static constexpr int64_t masterAuthorityCommitBackpressureLimitMs = 30'000;
+  bytell_hash_map<uint64_t, BackpressuredMasterAuthorityCommit> backpressuredMasterAuthorityCommits;
+  uint64_t nextBackpressuredMasterAuthorityCommitTicket = 0;
+
+  // The caller has already counted this write in masterAuthorityPersistencePending;
+  // it stays counted while the write waits for capacity.
+  void persistMasterAuthorityRevisionAsync(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
+                                           RuntimePersistenceCompletion completion)
+  {
     const uint64_t generation = masterAuthorityRuntimeState.generation;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    ++masterAuthorityPersistencePending;
-    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation,
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch, generation, replicate, firstRefusalMs,
                                             completion = std::move(completion)](RuntimePersistenceResult result) mutable {
       if (lifetime.expired()) return;
-      --masterAuthorityPersistencePending;
       const bool currentAuthority = masterAuthorityEpoch == epoch;
-      if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
+      if (result == RuntimePersistenceResult::backpressured && currentAuthority)
       {
-        masterAuthorityRuntimeStateDurable = true;
-        durableMasterAuthorityRuntimeStateGeneration = generation;
-        captureDurableElasticAddressOperations();
-        finalizePendingMachineFragmentAssignmentPersistence();
-        queueMasterAuthorityRuntimeStateReplication(false, false);
-        tryReleaseInitialControlPlaneBootstrap();
+        const int64_t nowMs = Time::msSinceBoot();
+        if (deferBackpressuredMasterAuthorityCommit(epoch, replicate, firstRefusalMs ? firstRefusalMs : nowMs,
+                                                   generation, nowMs, completion)) return;
+        result = RuntimePersistenceResult::failed;
       }
-      if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
-      if (!lifetime.expired() && currentAuthority) flushProvisioningAcknowledgements();
+      settleMasterAuthorityCommit(epoch, generation, replicate, result, std::move(completion));
     });
+  }
+
+  void settleMasterAuthorityCommit(uint64_t epoch, uint64_t generation, bool replicate,
+                                   RuntimePersistenceResult result, RuntimePersistenceCompletion completion)
+  {
+    --masterAuthorityPersistencePending;
+    const bool currentAuthority = masterAuthorityEpoch == epoch;
+    if (result == RuntimePersistenceResult::durable && currentAuthority && masterAuthorityRuntimeState.generation == generation)
+    {
+      masterAuthorityRuntimeStateDurable = true;
+      durableMasterAuthorityRuntimeStateGeneration = generation;
+      captureDurableElasticAddressOperations();
+      finalizePendingMachineFragmentAssignmentPersistence();
+      if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
+      // Registrations can complete while this authority revision is still
+      // in flight. Its durable receipt is the last proof needed to start
+      // the current-generation bootstrap release.
+      tryReleaseInitialControlPlaneBootstrap();
+      flushDeferredTlsResumptionPushes();
+    }
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    if (completion) completion(currentAuthority ? result : RuntimePersistenceResult::failed);
+    if (!lifetime.expired() && masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
+  }
+
+  bool deferBackpressuredMasterAuthorityCommit(uint64_t epoch, bool replicate, int64_t firstRefusalMs,
+                                               uint64_t generation, int64_t nowMs,
+                                               RuntimePersistenceCompletion& completion)
+  {
+    if (nowMs - firstRefusalMs >= masterAuthorityCommitBackpressureLimitMs)
+    {
+      reportStalledMasterAuthorityCommit(generation, nowMs - firstRefusalMs);
+      return false;
+    }
+    const uint64_t ticket = ++nextBackpressuredMasterAuthorityCommitTicket;
+    backpressuredMasterAuthorityCommits.insert_or_assign(ticket,
+        BackpressuredMasterAuthorityCommit{epoch, replicate, firstRefusalMs, generation, std::move(completion)});
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    auto resume = [this, lifetime, ticket] {
+      if (!lifetime.expired()) resumeBackpressuredMasterAuthorityCommit(ticket);
+    };
+    if (deferUpdateSelfPersistenceBackpressureContinuation([resume](bool) { resume(); }) ||
+        deferPersistenceBackpressureContinuation(resume))
+    {
+      return true;
+    }
+    auto entry = backpressuredMasterAuthorityCommits.find(ticket);
+    completion = std::move(entry->second.completion);
+    backpressuredMasterAuthorityCommits.erase(entry);
+    return false;
+  }
+
+  void resumeBackpressuredMasterAuthorityCommit(uint64_t ticket)
+  {
+    auto entry = backpressuredMasterAuthorityCommits.find(ticket);
+    if (entry == backpressuredMasterAuthorityCommits.end()) return;
+    BackpressuredMasterAuthorityCommit waiting = std::move(entry->second);
+    backpressuredMasterAuthorityCommits.erase(entry);
+    if (masterAuthorityEpoch != waiting.authorityEpoch)
+    {
+      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
+                                  RuntimePersistenceResult::failed, std::move(waiting.completion));
+      return;
+    }
+    // A newer revision of this authority already reached storage, and it
+    // contains this one.
+    if (masterAuthorityRuntimeStateDurable &&
+        durableMasterAuthorityRuntimeStateGeneration >= waiting.generation)
+    {
+      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
+                                  RuntimePersistenceResult::durable, std::move(waiting.completion));
+      return;
+    }
+    persistMasterAuthorityRevisionAsync(waiting.authorityEpoch, waiting.replicate, waiting.firstRefusalMs,
+                                        std::move(waiting.completion));
+  }
+
+  void reportStalledMasterAuthorityCommit(uint64_t generation, int64_t waitedMs)
+  {
+    std::fprintf(stderr, "ProdigyBrain authority commit stalled: generation=%llu waited %lld ms for snapshot writer capacity; reporting it not durable\n",
+                 static_cast<unsigned long long>(generation), static_cast<long long>(waitedMs));
+    std::fflush(stderr);
+  }
+
+  // Heartbeat owner: a writer whose admitted writes never complete reports no
+  // capacity edge, so a waiting commit would otherwise never settle.
+  void expireBackpressuredMasterAuthorityCommits(int64_t nowMs)
+  {
+    Vector<uint64_t> expired = {};
+    for (const auto& [ticket, waiting] : backpressuredMasterAuthorityCommits)
+    {
+      if (waiting.authorityEpoch != masterAuthorityEpoch ||
+          nowMs - waiting.firstRefusalMs >= masterAuthorityCommitBackpressureLimitMs)
+        expired.push_back(ticket);
+    }
+    for (uint64_t ticket : expired)
+    {
+      auto entry = backpressuredMasterAuthorityCommits.find(ticket);
+      if (entry == backpressuredMasterAuthorityCommits.end()) continue;
+      BackpressuredMasterAuthorityCommit waiting = std::move(entry->second);
+      backpressuredMasterAuthorityCommits.erase(entry);
+      if (waiting.authorityEpoch == masterAuthorityEpoch)
+        reportStalledMasterAuthorityCommit(waiting.generation, nowMs - waiting.firstRefusalMs);
+      settleMasterAuthorityCommit(waiting.authorityEpoch, waiting.generation, waiting.replicate,
+                                  RuntimePersistenceResult::failed, std::move(waiting.completion));
+    }
   }
 
   void retryMasterAuthorityRuntimeStatePersistence(void)
@@ -10622,8 +10693,6 @@ public:
   uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const override
   {
     uint32_t observed = 0;
-    if (const auto *h = shardHandoff(deploymentID); h && !h->members.empty())
-      observed = h->groups;
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities) {
       if (authority.deploymentID != deploymentID) continue;
       for (const auto& member : authority.members) {
@@ -11037,8 +11106,6 @@ public:
   bool statefulReseedPredecessorExcluded(const ContainerView *container) const override
   {
     if (!container) return false;
-    if (const auto *h = shardHandoff(container->deploymentID);
-        h && h->replacing() && h->successor.previousMember == container->uuid) return true;
     if (const auto *move = memberRelocation(container->deploymentID);
         move && move->phase == StatefulWorkerTopologyUpgradePhase::retiringMember &&
         move->relocationSourceUUID == container->uuid &&
@@ -11109,9 +11176,7 @@ public:
           binding.successorOperationUUID != report.bootstrapOperationUUID ||
           binding.expectedSeedGeneration != report.bootstrapSeedGeneration ||
           binding.shardGroup != report.shardGroup || binding.targetDeploymentID != report.targetDeploymentID ||
-          containers.contains(binding.qualificationRunUUID) ||
-          owner->second->containers.size() != (owner->second->requiresShardHandoff()
-              ? owner->second->nShardGroups * statefulShardGroupReplicaCount : statefulShardGroupReplicaCount) ||
+          containers.contains(binding.qualificationRunUUID) || owner->second->containers.size() != statefulShardGroupReplicaCount ||
           !owner->second->waitingOnContainers.empty() ||
           !statefulReseedReplacementVerified(replacement->second, receipt->receipt, false)) return false;
       return true;
@@ -11124,48 +11189,7 @@ public:
     return false; // Neuron's kill acknowledgement is still pending.
   }
 
-  // The normal reseed owner authenticates the seed and the Neuron's
-  // terminal receipt. Only the exact resulting retirement can advance a
-  // committed shard handoff, while its registered clients are still drained.
-  bool replaceCommittedShardTarget(ProdigyShardHandoff& h, const ProdigyStatefulServingAuthority& repair,
-                                   ContainerView *target, const StatefulStoreReceiptCache& cache)
-  {
-    auto& state = masterAuthorityRuntimeState;
-    const auto& binding = repair.allMastersSeedBootstrap;
-    const auto& receipt = cache.receipt;
-    if (!target || !target->machine || !repair.allMasters || h.replacing() ||
-        h.step() != ProdigyShardHandoff::Step::activateMembers ||
-        !prodigyStatefulServingMemberReseedRetirementMatches(repair, h.deploymentID, h.groups - 1,
-            binding.qualificationRunUUID, target->uuid) ||
-        containers.contains(binding.qualificationRunUUID) || cache.authorityEpoch != masterAuthorityEpoch ||
-        cache.neuronMachineUUID != target->machine->uuid || cache.neuronIOGeneration != target->machine->neuron.ioGeneration ||
-        repair.members.front().machineUUID != target->machine->uuid || target->deploymentID != h.deploymentID ||
-        target->shardGroup != h.groups - 1 || receipt.nShardGroups != h.groups || receipt.shardGroup != target->shardGroup ||
-        receipt.protocolVersion != ProdigyStatefulStoreReceipt::localSourceCutVersion ||
-        receipt.storeKind != DeploymentIdentityStoreKind::kv || receipt.localClusterUUID != brainConfig.clusterUUID ||
-        receipt.deploymentID != h.deploymentID || receipt.sourceDeploymentID != h.deploymentID ||
-        receipt.operationUUID != binding.successorOperationUUID || receipt.seedGeneration != binding.expectedSeedGeneration ||
-        !statefulReseedReplacementVerified(target, receipt)) return false;
-
-    const auto predecessor = std::find_if(h.members.end() - h.replicas, h.members.end(),
-        [&](const auto& m) { return m.uuid == binding.qualificationRunUUID; });
-    if (predecessor == h.members.end() || predecessor->machine != target->machine->uuid) return false;
-    for (const auto& notice : state.statefulMemberRetirements)
-    {
-      if (notice.deploymentID != h.deploymentID || notice.shardGroup != target->shardGroup ||
-          notice.containerUUID != predecessor->uuid || notice.address != predecessor->address ||
-          notice.replacementContainerUUID != target->uuid || notice.replacementAddress != target->pairingAddress()) continue;
-      ProdigyShardSuccessor witness{h.generation, notice.sequence, notice.recordedGeneration, predecessor->uuid,
-          {target->uuid, target->machine->uuid, target->pairingAddress()}, receipt.seededFromContainerUUID,
-          receipt.operationUUID, receipt.cutUUID, receipt.seedGeneration};
-      if (!h.supersede(witness, state.generation + 1)) return false;
-      std::erase_if(shardSends, [&](const auto& entry) { return entry.second.frame.deploymentID == h.deploymentID; });
-      return true;
-    }
-    return false;
-  }
-
-  void completeStatefulReseedPredecessorRetirement(uint128_t staleContainerUUID, bool confirmedExit = false)
+  void completeStatefulReseedPredecessorRetirement(uint128_t staleContainerUUID)
   {
     auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
     auto repair = std::find_if(authorities.begin(), authorities.end(), [&](const auto& authority) {
@@ -11178,15 +11202,8 @@ public:
     auto replacement = containers.find(replacementUUID);
     auto receipt = std::find_if(statefulStoreReceiptCaches.begin(), statefulStoreReceiptCaches.end(),
         [&](const auto& cached) { return cached.receipt.localContainerUUID == replacementUUID; });
-    if (replacement == containers.end() || !replacement->second || receipt == statefulStoreReceiptCaches.end()) return;
-    if (shardHandoffPending(deploymentID))
-    {
-      auto& handoffs = masterAuthorityRuntimeState.shardHandoffs;
-      auto h = std::find_if(handoffs.begin(), handoffs.end(), [=](const auto& h) { return h.deploymentID == deploymentID; });
-      if (!confirmedExit || h == handoffs.end() ||
-          !replaceCommittedShardTarget(*h, *repair, replacement->second, *receipt)) return;
-    }
-    else if (!statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
+    if (replacement == containers.end() || !replacement->second || receipt == statefulStoreReceiptCaches.end() ||
+        !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
     authorities.erase(repair);
     std::erase_if(statefulServingRuntimeStates, [&](const auto& state) {
       return state.plan.config.deploymentID() == deploymentID && state.plan.uuid == replacementUUID;
@@ -11247,13 +11264,6 @@ public:
     auto deployed = deployments.find(request.targetDeploymentID);
     if (deployed == deployments.end() || !deployed->second) return;
     auto *owner = deployed->second;
-    if (const auto *h = shardHandoff(request.targetDeploymentID); h && h->step() != ProdigyShardHandoff::Step::complete)
-    {
-      if (h->replacing() || h->step() != ProdigyShardHandoff::Step::activateMembers ||
-          request.shardGroup != h->groups - 1 || !shardHandoffReady(h->revision, true) ||
-          !stale || !stale->machine || std::find(h->members.end() - h->replicas, h->members.end(),
-              ProdigyShardParticipant{stale->uuid, stale->machine->uuid, stale->pairingAddress()}) == h->members.end()) return;
-    }
     if (!owner->plan.isStateful || owner->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         owner->plan.useHostNetworkNamespace || owner->nShardGroups != request.nShardGroups || owner->next || owner->previous) return;
     ProdigyAllMastersSeedBootstrap binding;
@@ -11442,106 +11452,6 @@ public:
         prodigyIsSHA256HexDigest(peer.verifiedInstalledBundleSHA256);
   }
 
-  using ShardStep = ProdigyShardHandoff::Step;
-
-  const ProdigyShardHandoff *shardHandoff(uint64_t id) const
-  {
-    for (const auto& h : masterAuthorityRuntimeState.shardHandoffs)
-      if (h.deploymentID == id) return &h;
-    return nullptr;
-  }
-
-  bool shardHandoffPending(uint64_t id) const override
-  {
-    const auto *h = shardHandoff(id);
-    return h && h->step() != ShardStep::complete;
-  }
-
-  bool shardSuccessorHeld(const ContainerView *member, uint64_t service = 0) const override
-  {
-    const auto *h = shardHandoff(member->deploymentID);
-    if (!h || member->shardGroup != h->groups - 1) return false;
-    if (h->replacing() && h->successor.previousMember == member->uuid) return true;
-    if (h->replacing())
-    {
-      if (h->successor.replacement.uuid != member->uuid) return false;
-      const auto step = h->step();
-      if (step > ShardStep::activateClients ||
-          (step == ShardStep::activateClients &&
-           (std::any_of(h->clientReceipts.begin(), h->clientReceipts.end(), [](auto r) { return r != 0; }) ||
-            shardHandoffReady(h->revision, true)))) return false;
-    }
-    else if (h->step() != ShardStep::activateMembers ||
-             std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
-                 masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& a) {
-                   return a.deploymentID == h->deploymentID && a.allMasters &&
-                          a.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
-                          a.replacementContainerUUID == member->uuid;
-                 })) return false;
-    if (!service) return true;
-    const auto owner = deployments.find(member->deploymentID);
-    return owner == deployments.end() || !owner->second ||
-           service == member->effectiveStatefulMeshRoles(owner->second->plan).client;
-  }
-
-  bool shardHandoffReady(uint64_t revision, bool successor = false) const
-  {
-    if (!isActiveMaster() || !statefulServingRecoveryReady() || !statefulTopologyRetirementActivationEnabled() ||
-        !masterAuthorityGenerationAcknowledgedByTopologyPeers(revision)) return false;
-    ClusterTopology topology;
-    if (!loadAuthoritativeClusterTopology(topology)) return false;
-    for (const auto& member : topology.machines)
-    {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      const auto *peer = brainPeerForTopologyMember(member);
-      if (!peer || !peer->shardHandoffCapabilityAcknowledged ||
-          (successor && !peer->shardSuccessorCapabilityAcknowledged)) return false;
-    }
-    return true;
-  }
-
-  static auto shardHandoffPosition(auto& records, uint64_t deploymentID)
-  {
-    return std::lower_bound(records.begin(), records.end(), deploymentID,
-        [](const auto& item, uint64_t id) { return item.deploymentID < id; });
-  }
-
-  // Authority can be unavailable even when the next group fits. Check it
-  // without allocating a transition or reserving a generation.
-  bool canBeginShardHandoff(ApplicationDeployment *deployment) const override
-  {
-    const auto& state = masterAuthorityRuntimeState;
-    if (!deployment || !deployment->requiresShardHandoff() || !deployment->nShardGroups ||
-        deployment->nShardGroups >= maxStatefulShardGroups || deployment->statefulScaleIntentOwnedBySuccessor() ||
-        state.generation == UINT64_MAX || !state.generation || !shardHandoffReady(state.generation)) return false;
-    const auto id = deployment->plan.config.deploymentID();
-    const auto& records = state.shardHandoffs;
-    const auto found = shardHandoffPosition(records, id);
-    if (found != records.end() && found->deploymentID == id)
-      return found->step() == ShardStep::complete && found->groups == deployment->nShardGroups;
-    return records.size() < 4096;
-  }
-
-  bool beginShardHandoff(ApplicationDeployment *deployment) override
-  {
-    if (!canBeginShardHandoff(deployment)) return false;
-    auto& state = masterAuthorityRuntimeState;
-    ProdigyShardHandoff h;
-    h.deploymentID = deployment->plan.config.deploymentID();
-    h.transition = Random::generateNumberWithNBits<128, uint128_t>();
-    h.generation = h.revision = state.generation + 1;
-    h.groups = deployment->nShardGroups + 1;
-    if (!h.valid(h.generation)) return false;
-    auto& records = state.shardHandoffs;
-    auto found = shardHandoffPosition(records, h.deploymentID);
-    if (found != records.end() && found->deploymentID == h.deploymentID)
-      *found = h;
-    else
-      records.insert(found, h);
-    commitMasterAuthorityStateChangeAsync({});
-    return true;
-  }
-
   bool shardParticipantAvailable(ContainerView *member, bool scheduled = false) const
   {
     if (!member || !member->machine || !member->runtimeReady || !member->canProxySendToNeuron() ||
@@ -11551,242 +11461,6 @@ public:
       return false;
     const auto live = containers.find(member->uuid);
     return live != containers.end() && live->second == member;
-  }
-
-  // Freeze identities from live, reciprocal Mesh pairings. The recipient
-  // starts receiving its base before becoming eligible for client traffic.
-  bool observeShardHandoff(ApplicationDeployment *d, uint32_t groups, bool paired,
-                           Vector<ProdigyShardParticipant>& members, Vector<ProdigyShardParticipant>& clients) const
-  {
-    if (!mesh || d->nShardGroups != groups) return false;
-    const auto& plan = d->plan.stateful;
-    constexpr auto replicas = ProdigyShardHandoff::replicas;
-    auto identity = [](ContainerView *member) {
-      return ProdigyShardParticipant{member->uuid, member->machine->uuid, member->pairingAddress()};
-    };
-    auto ordered = [](const auto& a, const auto& b) { return a.uuid < b.uuid; };
-    auto connected = [&](ContainerView *source, ContainerView *recipient, uint64_t service) {
-      return source->advertisingTo.hasEntryFor(service, recipient) &&
-             recipient->subscribedTo.hasEntryFor(service, source) && mesh->pairingSecretFor(source, recipient, service);
-    };
-    for (uint32_t group = 0; group < groups; ++group)
-    {
-      const auto& cohort = d->containersByShardGroup[group];
-      if (cohort.size() != replicas) return false;
-      for (auto *member : cohort)
-      {
-        if (!shardParticipantAvailable(member, !paired && group + 1 == groups) ||
-            member->deploymentID != d->plan.config.deploymentID() || member->shardGroup != group) return false;
-        members.push_back(identity(member));
-      }
-      std::sort(members.end() - replicas, members.end(), ordered);
-    }
-    for (uint32_t group = 0; group + 1 < groups; ++group)
-    {
-      auto service = MeshServices::constrainPrefixToGroup(plan.shardingPrefix, group);
-      for (auto *source : d->containersByShardGroup[group])
-        for (auto *recipient : d->containersByShardGroup[groups - 1])
-          if (!connected(source, recipient, service)) return false;
-    }
-    std::set<MeshNode *> registered;
-    if (!mesh->registeredShardClients(plan.clientPrefix, registered) ||
-        registered.size() > ProdigyShardHandoff::maxClients) return false;
-    for (const auto& [uuid, subscriber] : containers)
-    {
-      if (!subscriber || !registered.erase(subscriber)) continue;
-      const auto sub = subscriber->subscriptions.find(plan.clientPrefix);
-      if (!shardParticipantAvailable(subscriber) || sub == subscriber->subscriptions.end() ||
-          sub->second.nature != SubscriptionNature::any) return false;
-      for (uint32_t group = 0; group < (paired ? groups : groups - 1); ++group)
-      {
-        auto service = MeshServices::constrainPrefixToGroup(plan.clientPrefix, group);
-        if (subscriber->subscribedTo.countEntriesFor(service) != 1 ||
-            std::none_of(d->containersByShardGroup[group].begin(), d->containersByShardGroup[group].end(),
-              [&](auto *member) { return connected(member, subscriber, service); })) return false;
-      }
-      clients.push_back(identity(subscriber));
-    }
-    std::sort(clients.begin(), clients.end(), ordered);
-    return registered.empty();
-  }
-
-  bool shardRosterCurrent(ApplicationDeployment *d, const ProdigyShardHandoff& h, bool paired) const
-  {
-    Vector<ProdigyShardParticipant> members, clients;
-    return observeShardHandoff(d, h.groups, paired, members, clients) &&
-           h.matchesRoster(std::move(members)) && clients == h.clients;
-  }
-
-  bool shardHandoffCommitted(ApplicationDeployment *d) const override
-  {
-    const auto *h = shardHandoff(d->plan.config.deploymentID());
-    return h && h->step() == ShardStep::complete && shardHandoffReady(h->revision, h->replacing()) &&
-           !d->statefulScaleIntentOwnedBySuccessor() && shardRosterCurrent(d, *h, true);
-  }
-
-  struct ShardSend {
-    StatefulShardHandoffFrame frame;
-    uint64_t epoch = 0, ioGeneration = 0;
-    uint32_t crashes = 0;
-    int64_t sentAtMs = 0;
-
-    bool current(uint64_t authorityEpoch, ContainerView *participant) const
-    {
-      return epoch == authorityEpoch && ioGeneration == participant->machine->neuron.ioGeneration &&
-             crashes == participant->nCrashes;
-    }
-  };
-  using ShardSendKey = std::tuple<uint64_t, uint128_t, uint128_t, uint128_t>;
-  std::map<ShardSendKey, ShardSend> shardSends;
-  static ShardSendKey shardSendKey(const StatefulShardHandoffFrame& f)
-  {
-    return {f.deploymentID, f.participant, f.sourceMember, f.recipientMember};
-  }
-
-  // An abort restores the old routes independently of the new group's
-  // availability. It still belongs to the original processes and addresses.
-  bool shardParticipantMatches(const ProdigyShardHandoff& h, ContainerView *participant,
-                               const StatefulShardHandoffFrame& f) const
-  {
-    const auto& roster = f.sourceMember ? h.members : h.clients;
-    if (f.sourceMember && (participant->deploymentID != h.deploymentID ||
-        participant->shardGroup != (f.sourceMember == f.participant ? f.sourceGroup : f.recipientGroup))) return false;
-    const ProdigyShardParticipant identity{f.participant, participant->machine->uuid, participant->pairingAddress()};
-    if (h.replacing() && f.participant == h.successor.previousMember) return false;
-    if (h.replacing() && f.participant == h.successor.replacement.uuid)
-      return f.sourceMember && identity == h.successor.replacement;
-    return std::find(roster.begin(), roster.end(), identity) != roster.end();
-  }
-
-  void sendShardCommand(const ProdigyShardHandoff& h, StatefulShardHandoffFrame f, int64_t now)
-  {
-    auto live = containers.find(f.participant);
-    if (live == containers.end() || !shardParticipantAvailable(live->second, true) ||
-        !shardParticipantMatches(h, live->second, f)) return;
-    auto *member = live->second;
-    auto *neuron = &member->machine->neuron;
-    auto& send = shardSends[shardSendKey(f)];
-    f.challenge = send.frame.challenge;
-    if (send.current(masterAuthorityEpoch, member) && send.frame == f)
-    {
-      if (now - send.sentAtMs < statefulMemberRetirementResendMs) return;
-    }
-    else
-    {
-      f.challenge = Random::generateNumberWithNBits<128, uint128_t>();
-      if (!f.challenge) return;
-    }
-    send = {f, masterAuthorityEpoch, neuron->ioGeneration, member->nCrashes, now};
-    String encoded;
-    BitseryEngine::serialize(encoded, f);
-    Message::construct(neuron->wBuffer, NeuronTopic::statefulShardHandoff, f.participant, encoded);
-    Ring::queueSend(neuron);
-  }
-
-  void acknowledgeShardHandoff(Machine *machine, const StatefulShardHandoffFrame& reply)
-  {
-    auto& state = masterAuthorityRuntimeState;
-    auto pending = shardSends.find(shardSendKey(reply));
-    auto live = containers.find(reply.participant);
-    auto owner = deployments.find(reply.deploymentID);
-    if (!statefulServingRecoveryReady() || state.generation == UINT64_MAX || live == containers.end() ||
-        !shardParticipantAvailable(live->second, true) || live->second->machine != machine ||
-        owner == deployments.end() || !owner->second || owner->second->statefulScaleIntentOwnedBySuccessor() ||
-        pending == shardSends.end() || !pending->second.current(masterAuthorityEpoch, live->second)) return;
-    for (auto& h : state.shardHandoffs)
-    {
-      if (h.deploymentID != reply.deploymentID) continue;
-      if (!shardParticipantMatches(h, live->second, reply) ||
-          (!h.aborting && !shardRosterCurrent(owner->second, h, h.step() != ShardStep::copy))) return;
-      if (!h.acknowledge(pending->second.frame, reply, state.generation + 1)) return;
-      shardSends.erase(pending);
-      commitMasterAuthorityStateChangeAsync({});
-      return;
-    }
-  }
-
-  // Only the pre-activation drain is bounded. The former grace period
-  // cannot transfer slots or delete data. On a stalled fence it can only
-  // propose a higher-generation abort through replicated authority.
-  struct ShardFence {
-    uint64_t epoch = 0, revision = 0;
-    int64_t sinceMs = 0;
-  };
-  std::map<uint64_t, ShardFence> shardFences;
-
-  void driveShardHandoffs() override
-  {
-    auto& state = masterAuthorityRuntimeState;
-    if (state.shardHandoffs.empty() || !statefulServingRecoveryReady() || state.generation == UINT64_MAX) return;
-    for (auto& h : state.shardHandoffs)
-    {
-      auto owner = deployments.find(h.deploymentID);
-      if (owner == deployments.end() || !owner->second || !owner->second->requiresShardHandoff() ||
-          owner->second->statefulScaleIntentOwnedBySuccessor()) continue;
-      auto *d = owner->second;
-      auto current = h.step();
-      if (current == ShardStep::complete)
-      {
-        if (shardHandoffCommitted(d)) d->cullShardingServices();
-        continue;
-      }
-      d->deployingNewShardGroup = true;
-      if (!shardHandoffReady(h.revision, h.replacing())) continue;
-      if (current == ShardStep::preparing && d->nShardGroups + 1 == h.groups)
-      {
-        // A declined spin left the authority unchanged. Other groups
-        // can still progress, but a successful schedule ends this turn.
-        if (d->spinNextStatefulShardGroup()) return;
-        continue;
-      }
-      if (current == ShardStep::preparing || current == ShardStep::aborted)
-      {
-        ProdigyShardHandoff next;
-        next.groups = h.groups;
-        next.deploymentID = h.deploymentID;
-        next.transition = h.aborting ? Random::generateNumberWithNBits<128, uint128_t>() : h.transition;
-        next.generation = h.aborting ? state.generation + 1 : h.generation;
-        next.revision = state.generation + 1;
-        if (!observeShardHandoff(d, next.groups, false, next.members, next.clients)) continue;
-        next.transfers.resize((next.groups - 1) * next.replicas * next.replicas);
-        next.clientReceipts.resize(next.clients.size());
-        if (!next.valid(next.revision)) continue;
-        h = std::move(next);
-        commitMasterAuthorityStateChangeAsync({});
-        return;
-      }
-
-      if (h.replacing() && current == ShardStep::activateClients && mesh)
-      {
-        auto it = containers.find(h.successor.replacement.uuid);
-        if (it != containers.end() && shardParticipantAvailable(it->second) &&
-            it->second->machine->uuid == h.successor.replacement.machine &&
-            it->second->pairingAddress() == h.successor.replacement.address)
-          it->second->reconcileMeshAgainstState(true);
-      }
-      const auto now = Time::msSinceBoot();
-      const bool paired = current != ShardStep::copy;
-      const bool available = h.aborting || shardRosterCurrent(d, h, paired);
-      if (!h.replacing() && current >= ShardStep::drainClients && current < ShardStep::activateMembers)
-      {
-        auto& fence = shardFences[h.deploymentID];
-        if (fence.epoch != masterAuthorityEpoch || fence.revision != h.revision)
-          fence = {masterAuthorityEpoch, h.revision, now};
-        if (now - fence.sinceMs >= 15'000 && h.abortBeforeActivation(state.generation + 1))
-        {
-          std::erase_if(shardSends, [&](const auto& entry) { return entry.second.frame.deploymentID == h.deploymentID; });
-          shardFences.erase(h.deploymentID);
-          commitMasterAuthorityStateChangeAsync({});
-          return;
-        }
-      }
-      else shardFences.erase(h.deploymentID);
-      if (!available) continue;
-      h.outstanding([&](const auto& f, auto&, auto, ProdigyShardTransfer *) {
-        sendShardCommand(h, f, now);
-        return false;
-      });
-    }
   }
 
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
@@ -11836,7 +11510,7 @@ public:
     auto owner = deployments.find(config.deploymentID());
     if (owner == deployments.end() || owner->second != deployment ||
         deployment->containers.size() != 3u * deployment->nShardGroups ||
-        prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, config.nLogicalCores, target.nLogicalCores))
+        prodigyStatefulCPUStepRequiresTopologyUpgrade(config, target.nLogicalCores))
       return false;
     for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (previous.deploymentID == config.deploymentID() &&
@@ -11975,8 +11649,7 @@ public:
     permitted.memoryMB = targetConfig.memoryMB;
     permitted.storageMB = targetConfig.storageMB;
     if (!prodigyStatefulServingApplicationConfigEqual(permitted, targetConfig) ||
-        prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, current->targetConfig.nLogicalCores,
-                                                       targetConfig.nLogicalCores))
+        prodigyStatefulCPUStepRequiresTopologyUpgrade(current->targetConfig, targetConfig.nLogicalCores))
       return StatefulServingResourceAdjustmentAdmission::rejected;
     // This also closes admission while any previously submitted authority
     // revision is awaiting persistence, replication, peer ACK, or recovery.
@@ -12094,45 +11767,6 @@ public:
     return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
-#ifdef PRODIGY_TEST_RELOCATION_CAPACITY
-  // Private qualification only. A staged revision is not a durable receipt.
-  // Read the live allocation, never reconstruct free space from plan totals.
-  inline static std::FILE *relocationCapacityOutput = stderr;
-  void observeRelocationCapacity(const char *event, const ProdigyStatefulServingAuthority& move,
-                                 const Machine& machine, const ProdigyStatefulServingAuthority& decision) const
-  {
-    const auto replacement = containers.find(move.replacementContainerUUID);
-    const bool indexed = replacement != containers.end() && replacement->second && replacement->second->machine == &machine;
-    const auto& target = decision.targetConfig;
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    std::fprintf(relocationCapacityOutput,
-        "RELOCATION_CAPACITY event=%s us=%lld epoch=%llu generation=%llu durableGeneration=%llu generationDurable=%u "
-        "deployment=%llu operation=%llu revision=%llu phase=%u cluster=%016llx%016llx machine=%016llx%016llx "
-        "source=%016llx%016llx destination=%016llx%016llx replacement=%016llx%016llx indexed=%u "
-        "ioGeneration=%llu hardwareGeneration=%llu collectedAtMs=%lld current=%u "
-        "targetMemoryMB=%u targetRootMB=%u targetDataMB=%u freeCores=%d freeSharedMillis=%d "
-        "freeMemoryMB=%d freeStorageMB=%d freeRootMB=%lld freeDataMB=%lld mountsFit=%u freshStorageFit=%u\n",
-        event, (long long)us, (unsigned long long)masterAuthorityEpoch, (unsigned long long)masterAuthorityRuntimeState.generation,
-        (unsigned long long)durableMasterAuthorityRuntimeStateGeneration, unsigned(masterAuthorityRuntimeStateDurable),
-        (unsigned long long)move.deploymentID, (unsigned long long)move.operationID,
-        (unsigned long long)decision.revision, unsigned(decision.phase),
-        (unsigned long long)(brainConfig.clusterUUID >> 64), (unsigned long long)brainConfig.clusterUUID,
-        (unsigned long long)(machine.uuid >> 64), (unsigned long long)machine.uuid,
-        (unsigned long long)(move.relocationSourceUUID >> 64), (unsigned long long)move.relocationSourceUUID,
-        (unsigned long long)(move.relocationMachineUUID >> 64), (unsigned long long)move.relocationMachineUUID,
-        (unsigned long long)(move.replacementContainerUUID >> 64), (unsigned long long)move.replacementContainerUUID,
-        unsigned(indexed), (unsigned long long)machine.neuron.ioGeneration,
-        (unsigned long long)machine.neuron.bootstrapHardwareGeneration, (long long)machine.hardware.collectedAtMs,
-        unsigned(machine.hasCurrentStorageInventory()), unsigned(target.totalMemoryMB()), unsigned(target.filesystemMB),
-        unsigned(target.storageMB), machine.nLogicalCores_available, machine.sharedCPUMillis_available,
-        machine.memoryMB_available, machine.storageMB_available,
-        (long long)(machine.storageCapacity.artifactMB - machine.storageReserved.artifactMB),
-        (long long)(machine.storageCapacity.dataMB - machine.storageReserved.dataMB),
-        unsigned(machine.storageReserved.mountsFit()), unsigned(machine.storagePoolFit(target, 1, {})));
-  }
-#endif
-
   bool commitStatefulServingDecision(ProdigyStatefulServingAuthority authority,
                                      Vector<BrainReplicatedContainerRuntimeState> states)
   {
@@ -12151,14 +11785,6 @@ public:
     }
     auto existing = std::find_if(authorities.begin(), authorities.end(),
         [&](const auto& value) { return prodigyStatefulServingAuthoritySameScope(value, authority); });
-#ifdef PRODIGY_TEST_RELOCATION_CAPACITY
-    // The terminal revision clears the move identifiers. Bind it to its predecessor.
-    const auto *move = prodigyMemberRelocationPhase(authority.phase) ? &authority :
-        existing != authorities.end() && prodigyMemberRelocationPhase(existing->phase) ? &*existing : nullptr;
-    if (move)
-      for (const Machine *machine : machines)
-        if (machine) observeRelocationCapacity("stage", *move, *machine, authority);
-#endif
     if (existing == authorities.end()) authorities.push_back(std::move(authority));
     else *existing = std::move(authority);
     std::sort(authorities.begin(), authorities.end(), [](const auto& lhs, const auto& rhs) {
@@ -12393,8 +12019,63 @@ public:
     return true;
   }
 
+  // A move that can no longer finish before its cutover: the destination left
+  // the fleet, or the admitted replacement is gone. Commit the original
+  // members at the source epoch and the deployment's current config, so the
+  // destination's debit and every survivor's grant are released durably. The
+  // rule fires again on fresh samples and picks a new route.
+  bool memberRelocationLost(const ProdigyStatefulServingAuthority& move, bool admitted) const
+  {
+    if (move.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember || recoveringPersistedNeuronInventory)
+      return false;
+    if (Machine *destination = findMachineByUUID(move.relocationMachineUUID);
+        !destination || !machines.contains(destination) || destination->state == MachineState::decommissioning)
+      return true;
+    if (!admitted) return false;
+    auto replacement = containers.find(move.replacementContainerUUID);
+    return replacement == containers.end() || replacement->second == nullptr ||
+           replacement->second->state == ContainerState::destroyed;
+  }
+
+  bool abortMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
+  {
+    auto next = move;
+    next.revision = masterAuthorityRuntimeState.generation + 1;
+    next.phase = StatefulWorkerTopologyUpgradePhase::none;
+    next.targetEpoch = move.sourceEpoch;
+    next.targetConfig = deployment->plan.config;
+    next.replacementContainerUUID = next.relocationSourceUUID = next.relocationMachineUUID = 0;
+    next.pendingRelocations.clear();
+    std::erase_if(next.members, [&](const auto& member) { return member.containerUUID == move.replacementContainerUUID; });
+    Vector<BrainReplicatedContainerRuntimeState> states;
+    for (auto& member : next.members)
+    {
+      auto live = containers.find(member.containerUUID);
+      BrainReplicatedContainerRuntimeState state;
+      if (live == containers.end() || !captureReplicatedContainerRuntimeState(live->second, state)) return false;
+      member.isSource = false;
+      member.advertiseClient = true;
+      auto listener = state.plan.advertisements.find(state.plan.statefulMeshRoles.client);
+      if (listener == state.plan.advertisements.end()) return false;
+      listener->second.startAt = ContainerState::healthy;
+      state.plan.config = next.targetConfig;
+      if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
+      states.push_back(std::move(state));
+    }
+    basics_log("stateful member relocation aborted deploymentID=%llu operationID=%llu\n",
+               (unsigned long long)move.deploymentID, (unsigned long long)move.operationID);
+    sortServingMembers(next);
+    return commitStatefulServingDecision(std::move(next), std::move(states));
+  }
+
   bool resumeMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
   {
+    const bool admittedReplacement = std::any_of(move.members.begin(), move.members.end(), [&](const auto& member) {
+      return member.containerUUID == move.replacementContainerUUID;
+    });
+    if (weAreMaster && statefulServingRecoveryReady() && masterAuthorityRuntimeState.generation < UINT64_MAX - 1 &&
+        memberRelocationLost(move, admittedReplacement))
+      return abortMemberRelocation(deployment, move);
     if (!weAreMaster || !statefulServingRecoveryReady() ||
         !statefulServingPeersCapable(false, true, !move.pendingRelocations.empty()) ||
         deployment->statefulWorkerTopologyUpgradePending ||
@@ -13487,13 +13168,6 @@ public:
       const BrainConfig *validationConfig = nullptr)
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
-    for (const auto& previous : masterAuthorityRuntimeState.shardHandoffs)
-    {
-      const auto& records = incoming.shardHandoffs;
-      const auto next = std::lower_bound(records.begin(), records.end(), previous.deploymentID,
-          [](const auto& item, uint64_t id) { return item.deploymentID < id; });
-      if (next == records.end() || !next->succeeds(previous)) return false;
-    }
     if (!prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
@@ -14031,6 +13705,11 @@ public:
                      member.shardGroup == retained.shardGroup;
             })) return false;
         }
+        else if (prodigyMemberRelocationAbort(previous, *next))
+        {
+          // An abort before cutover keeps every original member and retires
+          // nothing, so it carries no retirement witness.
+        }
         else
         {
           // A follower can skip revisions, but never the predecessor's
@@ -14430,11 +14109,6 @@ public:
   {
     return weAreMaster && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
-           (masterAuthorityRuntimeState.shardHandoffs.empty() ||
-            (containerRetirementPeerCapabilityCurrent(peer) && peer->shardHandoffCapabilityAcknowledged &&
-             (peer->shardSuccessorCapabilityAcknowledged ||
-              std::none_of(masterAuthorityRuntimeState.shardHandoffs.begin(), masterAuthorityRuntimeState.shardHandoffs.end(),
-                           [](const auto& h) { return h.replacing(); })))) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
            ((masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() && masterAuthorityRuntimeState.mothershipManagementEndpoint.empty() &&
@@ -16798,12 +16472,99 @@ public:
     return eligibleContainers;
   }
 
+  // A resumption push whose key ring is staged in a revision that is not yet
+  // durable. One record per wormhole; a later push for it replaces the record.
+  struct DeferredTlsResumptionPush {
+    uint64_t authorityEpoch = 0;
+    DeploymentPlan plan;
+    String wormholeName;
+    bool removal = false;
+    uint64_t generation = 0;
+    String reason;
+  };
+  Vector<DeferredTlsResumptionPush> deferredTlsResumptionPushes;
+
+  static const String *tlsResumptionPushWormholeName(const TlsResumptionSnapshot *snapshot,
+                                                     const String *removedWormholeName)
+  {
+    const String *name = snapshot != nullptr ? &snapshot->wormholeName : removedWormholeName;
+    return name != nullptr && name->size() > 0 ? name : nullptr;
+  }
+
+  DeferredTlsResumptionPush *findDeferredTlsResumptionPush(uint64_t deploymentID, const String& wormholeName)
+  {
+    for (DeferredTlsResumptionPush& existing : deferredTlsResumptionPushes)
+    {
+      if (existing.plan.config.deploymentID() == deploymentID && existing.wormholeName.equals(wormholeName))
+        return &existing;
+    }
+    return nullptr;
+  }
+
+  void deferTlsResumptionPush(const DeploymentPlan& deploymentPlan, const TlsResumptionSnapshot *snapshot,
+                              const String *removedWormholeName, uint64_t generation, const String& reason)
+  {
+    const String *name = tlsResumptionPushWormholeName(snapshot, removedWormholeName);
+    if (!weAreMaster || name == nullptr) return;
+    DeferredTlsResumptionPush *record = findDeferredTlsResumptionPush(deploymentPlan.config.deploymentID(), *name);
+    if (record == nullptr) record = &deferredTlsResumptionPushes.emplace_back();
+    record->authorityEpoch = masterAuthorityEpoch;
+    record->plan = deploymentPlan;
+    record->wormholeName = String(name->data(), name->size(), Copy::yes, name->size());
+    record->removal = snapshot == nullptr;
+    record->generation = snapshot != nullptr ? snapshot->generation : generation;
+    record->reason = String(reason.data(), reason.size(), Copy::yes, reason.size());
+  }
+
+  void retireDeferredTlsResumptionPush(uint64_t deploymentID, const String *wormholeName)
+  {
+    if (wormholeName == nullptr || deferredTlsResumptionPushes.empty()) return;
+    if (DeferredTlsResumptionPush *record = findDeferredTlsResumptionPush(deploymentID, *wormholeName))
+      deferredTlsResumptionPushes.erase(deferredTlsResumptionPushes.begin() + (record - deferredTlsResumptionPushes.data()));
+  }
+
+  // Runs once the current authority revision is durable, so everything a
+  // deferred push would send has reached storage. A record whose wormhole
+  // moved to a newer snapshot, or was recreated after removal, is dropped: the
+  // newer change carries its own push.
+  void flushDeferredTlsResumptionPushes(void)
+  {
+    if (deferredTlsResumptionPushes.empty()) return;
+    if (!masterAuthorityRuntimeStateDurable ||
+        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation) return;
+    Vector<DeferredTlsResumptionPush> pushes = std::move(deferredTlsResumptionPushes);
+    deferredTlsResumptionPushes.clear();
+    for (DeferredTlsResumptionPush& push : pushes)
+    {
+      if (!weAreMaster || push.authorityEpoch != masterAuthorityEpoch) continue;
+      const TlsResumptionSnapshot *current =
+          tlsResumptionSnapshotForWormhole(push.plan.config.deploymentID(), push.wormholeName);
+      if (push.removal)
+      {
+        if (current == nullptr)
+          pushTlsResumptionUpdateToLiveContainers(push.plan, nullptr, &push.wormholeName, push.generation, push.reason);
+      }
+      else if (current != nullptr && current->generation == push.generation)
+      {
+        pushTlsResumptionUpdateToLiveContainers(push.plan, current, nullptr, current->generation, push.reason);
+      }
+    }
+  }
+
   uint32_t pushTlsResumptionUpdateToLiveContainers(const DeploymentPlan& deploymentPlan, const TlsResumptionSnapshot *snapshot, const String *removedWormholeName, uint64_t generation, const String& reason)
   {
     // A retry can observe the staged key ring while its write is outstanding.
     // It must obey the same durable-generation gate as the initial publication.
+    // While a newer revision is in flight, remember the push and send it once
+    // that revision is durable.
     if (!masterAuthorityRuntimeStateDurable ||
-        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation) return 0;
+        durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation)
+    {
+      deferTlsResumptionPush(deploymentPlan, snapshot, removedWormholeName, generation, reason);
+      return 0;
+    }
+    retireDeferredTlsResumptionPush(deploymentPlan.config.deploymentID(),
+                                    tlsResumptionPushWormholeName(snapshot, removedWormholeName));
     CredentialDelta delta = {};
     delta.bundleGeneration = generation;
     if (snapshot != nullptr)
@@ -22777,13 +22538,13 @@ public:
     // Retirement notices resend on this clock whether or not peer
     // heartbeats are configured.
     driveStatefulMemberRetirements();
-    driveShardHandoffs();
     flushCommittedAuthorityReplies();
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
     pruneOrphanLateLaunchHealthGraces();
     refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
+    expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
@@ -25437,10 +25198,6 @@ public:
     }
     prodigyRecomputeMachineCPUAvailability(machine, prodigySharedCPUOvercommitPermille(brainConfig.sharedCPUOvercommitPermille));
 
-#ifdef PRODIGY_TEST_RELOCATION_CAPACITY
-    for (const auto& move : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (prodigyMemberRelocationPhase(move.phase)) observeRelocationCapacity("balance", move, *machine, move);
-#endif
     return beforeTotalLogicalCores != machine->totalLogicalCores || beforeTotalMemoryMB != machine->totalMemoryMB || beforeTotalStorageMB != machine->totalStorageMB || beforeOwnedLogicalCores != machine->ownedLogicalCores || beforeOwnedMemoryMB != machine->ownedMemoryMB || beforeOwnedStorageMB != machine->ownedStorageMB || beforeAvailableLogicalCores != machine->nLogicalCores_available || beforeAvailableSharedCPUMillis != machine->sharedCPUMillis_available || beforeAvailableMemoryMB != machine->memoryMB_available || beforeAvailableStorageMB != machine->storageMB_available;
   }
 
@@ -36197,7 +35954,9 @@ public:
                                 bool skipLiveMove = false;
                                 if (plan.isStateful)
                                 {
-                                  skipLiveMove = (container->state != ContainerState::healthy);
+                                  // A reserved donor keeps serving while healthy until its
+                                  // retirement can execute; it already has its planned work.
+                                  skipLiveMove = (container->state != ContainerState::healthy) || container->plannedWork != nullptr;
                                 }
                                 else
                                 {
@@ -38783,7 +38542,6 @@ public:
   }
 
   static constexpr uint32_t maximumUpdateSelfPersistenceBackpressureDeferrals = 20;
-  uint32_t bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
   bool updateSelfPersistenceBackpressureWakeQueued = false;
   uint64_t updateSelfPersistenceBackpressureWakeTicket = 0;
   size_t updateSelfPersistencePending = 0;
@@ -42824,9 +42582,6 @@ public:
     updateSelfWorkerFreshInventoryAuthorityEpoch = 0;
     const Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> previousWitnesses =
         updateSelfMachineRecoveryWitnesses;
-    const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
-    const bool previousRuntimeStateDurable = masterAuthorityRuntimeStateDurable;
-    const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     const uint128_t previousLocalMachineUUID = updateSelfLocalMachineUUID;
     const uint32_t previousLocalMachineFragment = updateSelfLocalMachineFragment;
     const bool previousLocalBundleRegistered = updateSelfLocalBundleRegistered;
@@ -42842,12 +42597,11 @@ public:
     updateSelfWorkerFailure.clear();
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
-    commitMasterAuthorityStateChangeWithResultAsync([this, epoch, generation, previousWitnesses, previousRuntimeState,
-        previousRuntimeStateDurable, previousDurableGeneration,
+    commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousWitnesses,
         previousLocalMachineUUID, previousLocalMachineFragment, previousLocalBundleRegistered,
-        previousLocalBootstraps, completion = std::move(completion)](RuntimePersistenceResult result) mutable {
+        previousLocalBootstraps, completion = std::move(completion)](bool durable) mutable {
       if (masterAuthorityEpoch != epoch) { completion(false); return; }
-      if (result != RuntimePersistenceResult::durable)
+      if (!durable)
       {
         if (masterAuthorityRuntimeState.generation == generation)
         {
@@ -42856,43 +42610,18 @@ public:
           updateSelfLocalMachineFragment = previousLocalMachineFragment;
           updateSelfLocalBundleRegistered = previousLocalBundleRegistered;
           updateSelfLocalContainerBootstraps = previousLocalBootstraps;
-          if (result == RuntimePersistenceResult::backpressured)
-          {
-            // The writer refused admission synchronously, so nothing of this
-            // revision reached storage. Restore the exact prior authority
-            // revision and boundedly retry the same checkpoint once capacity
-            // returns; an admitted write that fails remains terminal.
-            masterAuthorityRuntimeState = previousRuntimeState;
-            masterAuthorityRuntimeStateDurable = previousRuntimeStateDurable;
-            durableMasterAuthorityRuntimeStateGeneration = previousDurableGeneration;
-            if (++bundleExecRecoveryPersistenceBackpressureDeferrals <=
-                    maximumUpdateSelfPersistenceBackpressureDeferrals)
-            {
-              PersistenceCompletion retryCompletion = completion;
-              if (deferPersistenceBackpressureContinuation(
-                    [this, epoch, completion = std::move(retryCompletion)]() mutable {
-                      if (masterAuthorityEpoch != epoch) { completion(false); return; }
-                      prepareLocalBundleExecRecoveryAsync(std::move(completion));
-                    }))
-              {
-                return;
-              }
-            }
-          }
-          bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
           updateSelfWorkerFailure.assign("bundle-exec recovery state could not be persisted"_ctv);
         }
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
-      bundleExecRecoveryPersistenceBackpressureDeferrals = 0;
       recoveringPersistedNeuronInventory = true;
       persistedMachineInventoryUploaded.clear();
       persistedMachineStateUploadPlansByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
       completion(true);
-    }, true);
+    });
   }
 
   // Synchronous fixture adapter. Live callers use the completion above.
@@ -44014,8 +43743,7 @@ public:
   {
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
-        ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability |
-        ProdigyShardHandoffCapability | ProdigyShardSuccessorCapability | ProdigyLateLaunchHealthGraceCapability;
+        ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
@@ -44683,8 +44411,6 @@ public:
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
-          bv->shardHandoffCapabilityAcknowledged = false;
-          bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityUUID = 0;
@@ -45426,8 +45152,6 @@ public:
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
-          bv->shardHandoffCapabilityAcknowledged = false;
-          bv->shardSuccessorCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
@@ -45440,10 +45164,6 @@ public:
             bv->statefulServingAuthorityCapabilityAcknowledged = (capabilities & uint64_t(4)) != 0;
             bv->dormantBridgeSlotNormalizationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyDormantBridgeSlotNormalizationCapability) != 0;
-            bv->shardHandoffCapabilityAcknowledged =
-                bv->transportAEGISEnabled() && (capabilities & ProdigyShardHandoffCapability) != 0;
-            bv->shardSuccessorCapabilityAcknowledged =
-                bv->transportAEGISEnabled() && (capabilities & ProdigyShardSuccessorCapability) != 0;
             bv->memberRelocationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
             bv->sequentialRelocationCapabilityAcknowledged =
@@ -55218,7 +54938,7 @@ public:
     return nullptr;
   }
 
-  void completeContainerDestructionAcknowledgement(uint128_t containerUUID, NeuronView *sender = nullptr)
+  void completeContainerDestructionAcknowledgement(uint128_t containerUUID)
   {
     ContainerView *container = findContainerForDestructionReceipt(containerUUID);
     if (container != nullptr)
@@ -55244,14 +54964,6 @@ public:
       }
 
       ApplicationDeployment *deployment = deploymentIt->second;
-      const bool successor = container->statefulRetirementReplacementUUID && shardHandoffPending(container->deploymentID);
-      if (successor)
-      {
-        const auto waiting = deployment->waitingOnContainers.find(container);
-        if (!machine || sender != &machine->neuron || !containerRetirementNeuronAuthorized(sender, machine->uuid) ||
-            !statefulReseedPredecessorExcluded(container) || container->state != ContainerState::destroying ||
-            waiting == deployment->waitingOnContainers.end() || waiting->second != ContainerState::destroyed) return;
-      }
       container->destructionWaiterDeploymentID = 0;
       PRODIGY_DEBUG_LOG( "brain killContainerAck destroy-call uuid=%llu deploymentID=%llu waitingBefore=%llu containersBefore=%llu\n",
                    (unsigned long long)containerUUID,
@@ -55262,7 +54974,7 @@ public:
       uint64_t destroyedDeploymentID = container->deploymentID;
       uint64_t destructionOwnerDeploymentID = deployment->plan.config.deploymentID();
       deployment->containerDestroyed(container);
-      completeStatefulReseedPredecessorRetirement(containerUUID, successor);
+      completeStatefulReseedPredecessorRetirement(containerUUID);
       uint64_t waitingAfter = 0;
       uint64_t containersAfter = 0;
       bool destructionOwnerPresent = false;
@@ -56619,9 +56331,12 @@ public:
           {
             if (applied && deployment != deployments.end() && deployment->second != nullptr)
             {
+              // Runtime storage is the filesystem plus the grant's backing,
+              // as totalStorageMB() and every state upload report it.
               const uint32_t filesystemMB = deployment->second->plan.config.filesystemMB;
-              if (storageMB <= UINT32_MAX - filesystemMB)
-                deployment->second->observeVerticalResize(container, cores, memoryMB, storageMB + filesystemMB,
+              const uint32_t backingMB = prodigyContainerStorageBackingMB(storageMB);
+              if (backingMB <= UINT32_MAX - filesystemMB)
+                deployment->second->observeVerticalResize(container, cores, memoryMB, backingMB + filesystemMB,
                                                           Time::now<TimeResolution::ms>());
             }
             break;
@@ -56633,7 +56348,7 @@ public:
                 const bool eligible = preparing ? uuid != authority->relocationSourceUUID &&
                     uuid != authority->replacementContainerUUID : !member.isSource;
                 return eligible && member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
-              }) || storageMB > UINT32_MAX - authority->targetConfig.filesystemMB) break;
+              }) || prodigyContainerStorageBackingMB(storageMB) > UINT32_MAX - authority->targetConfig.filesystemMB) break;
           // An old successful reply cannot complete a newer desired revision.
           const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
               memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
@@ -56642,7 +56357,7 @@ public:
           if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) break;
           container->runtime_nLogicalCores = cores;
           container->runtime_memoryMB = memoryMB;
-          container->runtime_storageMB = storageMB + authority->targetConfig.filesystemMB;
+          container->runtime_storageMB = prodigyContainerStorageBackingMB(storageMB) + authority->targetConfig.filesystemMB;
           if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
             deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
                                                       Time::now<TimeResolution::ms>());
@@ -56892,7 +56607,7 @@ public:
             (void)noteContainerRetirementTerminal(containerUUID, neuron);
             break;
           }
-          completeContainerDestructionAcknowledgement(containerUUID, neuron);
+          completeContainerDestructionAcknowledgement(containerUUID);
           break;
         }
       case NeuronTopic::taskAttemptTerminal:
@@ -56984,18 +56699,6 @@ public:
                 (unsigned long long)neuron->ioGeneration, (unsigned long long)masterAuthorityEpoch, unsigned(target->nCrashes));
             std::fflush(stderr);
           }
-          break;
-        }
-      case NeuronTopic::statefulShardHandoff:
-        {
-          uint128_t uuid = 0;
-          String encoded;
-          Message::extractArg<ArgumentNature::fixed>(args, uuid);
-          Message::extractToStringView(args, encoded);
-          StatefulShardHandoffFrame reply;
-          if (args == terminal && neuron && neuron->machine && &neuron->machine->neuron == neuron &&
-              BitseryEngine::deserializeSafe(encoded, reply) && reply.participant == uuid)
-            acknowledgeShardHandoff(neuron->machine, reply);
           break;
         }
       case NeuronTopic::statefulMemberRetired:

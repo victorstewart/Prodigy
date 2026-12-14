@@ -2318,6 +2318,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_executable(prodigy_container_cpu_quota_unit tests/prodigy_container_cpu_quota_unit.cpp)
    target_include_directories(prodigy_container_cpu_quota_unit PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_container_cpu_quota_unit COMMAND prodigy_container_cpu_quota_unit)
+   # Needs a delegated cgroup scope and PRODIGY_SHARED_CPU_FLOOR_CGROUP=1; skips otherwise.
+   add_executable(prodigy_shared_cpu_floor_cgroup tests/prodigy_shared_cpu_floor_cgroup.cpp)
+   target_include_directories(prodigy_shared_cpu_floor_cgroup PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_shared_cpu_floor_cgroup COMMAND prodigy_shared_cpu_floor_cgroup)
+   set_tests_properties(prodigy_shared_cpu_floor_cgroup PROPERTIES SKIP_RETURN_CODE 77)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(
@@ -2559,6 +2564,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_runtime_persistence_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
    add_test(NAME prodigy_runtime_reservation_profile_snapshot
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=reservation-profile-snapshot ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
+   # An authority commit refused by a full snapshot writer waits for capacity;
+   # only a writer stalled past the bound reports it failed.
+   add_test(NAME prodigy_runtime_authority_commit_backpressure
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=authority-commit-backpressure ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
+   set_tests_properties(prodigy_runtime_authority_commit_backpressure PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_async_persistence_callers
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_async_recovery_unit
@@ -2599,6 +2609,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=host-path-isolation ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_replication_unit_host_path_isolation PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_brain_routable_prefix_registry
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-prefix-registry ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_brain_routable_prefix_registry PROPERTIES TIMEOUT 60)
    # The Neuron wormhole checks attach XDP to their boundary netdev: they run
    # only in the runner's private netns against a dummy it creates, and the
    # guard probe proves they refuse anywhere else.

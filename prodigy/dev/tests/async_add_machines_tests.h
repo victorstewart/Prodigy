@@ -154,7 +154,8 @@ static void testAsyncAddMachinesFinalJournalDurability(TestSuite& suite)
 // The createCluster report: the topology commit succeeded, but the journal
 // erasure that settles it met a full persistence writer and was reported as a
 // failed addMachines with a live, half-settled cluster. Backpressure refuses
-// admission synchronously, so only the settlement write sees it here.
+// admission synchronously, so only the settlement write sees it here; the
+// authority commit owner must wait it out with the erasure staged.
 class AsyncSettlementBackpressureBrain final : public ResumableAddMachinesBrain {
 public:
   uint32_t settlementBackpressureResponses = 0;
@@ -209,13 +210,14 @@ static void testAsyncAddMachinesSettlementRetriesWriterBackpressure(TestSuite& s
     brain.finishRuntimePersistence(true);
     suite.expect(brain.settlementBackpressureObserved == 1 && !completed &&
                      brain.authoritativeTopology.machines.size() == 2 &&
-                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() &&
+                     brain.masterAuthorityPersistencePending == 1 && !brain.masterAuthorityRuntimeStateDurable &&
                      brain.pendingRuntimePersistence.empty(),
-                 "async_addmachines_settlement_backpressure_after_topology_commit_waits_with_journal_retained");
+                 "async_addmachines_settlement_backpressure_after_topology_commit_waits_with_erasure_staged");
 
     brain.retryDeferredPersistenceBackpressureContinuations();
     suite.expect(brain.settlementBackpressureObserved == 2 && !completed &&
-                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+                     brain.masterAuthorityPersistencePending == 1,
                  "async_addmachines_settlement_repeated_backpressure_keeps_waiting");
 
     brain.retryDeferredPersistenceBackpressureContinuations();
@@ -254,8 +256,9 @@ static void testAsyncAddMachinesSettlementRetriesWriterBackpressure(TestSuite& s
   }
 
   {
-    // Authority loss while waiting for writer capacity abandons the reply:
-    // the new authority resumes the retained journal.
+    // Authority loss while waiting for writer capacity abandons the reply.
+    // The staged erasure never reaches storage, so the durable journal
+    // survives for the new authority to resume.
     NoopBrainIaaS iaas = {};
     AsyncSettlementBackpressureBrain brain = {};
     configureAsyncAddMachinesBrain(brain, iaas, 0xaadd09, 0xaadd91);
@@ -267,10 +270,13 @@ static void testAsyncAddMachinesSettlementRetriesWriterBackpressure(TestSuite& s
         {}, nullptr, [&](AddMachines) { completed = true; });
     brain.settlementBackpressureResponses = 1;
     brain.finishRuntimePersistence(true);
+    const uint32_t persistCallsBeforeLoss = brain.persistCalls;
+    const bool journalDurable = brain.lastPersistedMasterAuthorityState.pendingAddMachinesOperations.size() == 1;
     ++brain.masterAuthorityEpoch;
     brain.retryDeferredPersistenceBackpressureContinuations();
-    suite.expect(!completed && brain.pendingRuntimePersistence.empty() &&
-                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+    suite.expect(!completed && journalDurable && brain.pendingRuntimePersistence.empty() &&
+                     brain.persistCalls == persistCallsBeforeLoss && brain.masterAuthorityPersistencePending == 0 &&
+                     brain.lastPersistedMasterAuthorityState.pendingAddMachinesOperations.size() == 1,
                  "async_addmachines_settlement_backpressure_after_authority_loss_never_replies_or_erases");
   }
 }

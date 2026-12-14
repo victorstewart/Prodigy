@@ -121,6 +121,8 @@ inline void Brain::sendRoutableSubnetUnregistrationResponse(const PendingElastic
 
 inline void Brain::commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion)
 {
+  // The commit owner waits out snapshot writer backpressure itself, so
+  // durable=false here means the write failed, stalled or lost authority.
   commitMasterAuthorityStateChangeAsync(
       [this, completion = std::move(completion)](bool durable) mutable {
         if (durable)

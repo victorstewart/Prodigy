@@ -1,4 +1,3 @@
-#define PRODIGY_TEST_RELOCATION_CAPACITY 1
 #include <prodigy/prodigy.h>
 #include <prodigy/neuron.hub.h>
 #include <prodigy/persistent.writer.h>
@@ -20454,6 +20453,95 @@ static void testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(TestSuite& 
   suite.expect(response.success == false, "mothership_register_routable_prefix_rejects_ambiguous_single_machine_owner");
 }
 
+static bool extractRoutableSubnetRegistrationResponse(String& buffer,
+                                                       RoutableSubnetRegistration& response);
+
+// The Brain's snapshot writer refuses a snapshot synchronously while an
+// earlier write holds its capacity, as it does right after a test cluster
+// boots. Nothing reached storage, so a routable prefix registration must wait
+// for capacity and persist the same generation, not report the registry
+// transition as failed.
+static void testRoutablePrefixRegistryRetriesWriterBackpressure(TestSuite& suite)
+{
+  class BackpressuredRegistryBrain final : public TestBrain {
+  public:
+    uint32_t backpressureResponses = 0;
+
+    void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
+    {
+      if (backpressureResponses > 0)
+      {
+        --backpressureResponses;
+        if (completion) completion(RuntimePersistenceResult::backpressured);
+        return;
+      }
+      TestBrain::persistLocalRuntimeStateWithResultAsync(std::move(completion));
+    }
+  };
+
+  ScopedFreshRing scopedRing = {};
+  ScopedSocketPair mothershipSockets = {};
+  BackpressuredRegistryBrain brain;
+  Mothership mothership;
+  NoopBrainIaaS iaas;
+  if (suite.require(mothershipSockets.create(suite, "routable_prefix_backpressure_creates_socket"),
+                    "routable_prefix_backpressure_requires_socket") == false)
+  {
+    return;
+  }
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  mothership.isFixedFile = true;
+  mothership.fslot = mothershipSockets.adoptLeftIntoFixedFileSlot();
+  if (suite.require(mothership.fslot >= 0, "routable_prefix_backpressure_adopts_socket") == false ||
+      suite.require(brain.activateMothershipConnection(&mothership), "routable_prefix_backpressure_activates_mothership") == false)
+  {
+    return;
+  }
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x3357);
+  machine.slug.assign("prefix-backpressure-host"_ctv);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  RoutableSubnetRegistration request = {};
+  request.subnet.name.assign("backpressured-prefix"_ctv);
+  request.subnet.subnet = IPPrefix("198.18.0.1", false, 32);
+  request.subnet.usage = ExternalSubnetUsage::wormholes;
+  request.subnet.ingressScope = RoutableIngressScope::singleMachine;
+  String serializedRequest = {};
+  BitseryEngine::serialize(serializedRequest, request);
+  String messageBuffer = {};
+  Message *message = buildMothershipMessage(messageBuffer, MothershipTopic::registerRoutableSubnet, serializedRequest);
+
+  const uint64_t generationBefore = brain.masterAuthorityRuntimeState.generation;
+  const uint32_t persistCallsBefore = brain.persistCalls;
+  brain.backpressureResponses = 2;
+  brain.mothershipHandler(&mothership, message);
+  suite.expect(mothership.wBuffer.empty() && brain.persistCalls == persistCallsBefore,
+               "routable_prefix_backpressure_defers_reply_until_writer_capacity");
+  suite.expect(brain.brainConfig.distributableExternalSubnets.size() == 1 &&
+                   brain.masterAuthorityRuntimeState.generation == generationBefore + 1,
+               "routable_prefix_backpressure_keeps_staged_registry_generation");
+
+  brain.retryDeferredPersistenceBackpressureContinuations();
+  suite.expect(mothership.wBuffer.empty() && brain.persistCalls == persistCallsBefore,
+               "routable_prefix_backpressure_waits_again_while_writer_is_full");
+
+  brain.retryDeferredPersistenceBackpressureContinuations();
+  RoutableSubnetRegistration response = {};
+  suite.expect(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) && response.success &&
+                   response.created && response.failure.empty(),
+               "routable_prefix_backpressure_reports_success_once_durable");
+  suite.expect(brain.persistCalls == persistCallsBefore + 1 &&
+                   brain.masterAuthorityRuntimeState.generation == generationBefore + 1 &&
+                   brain.lastPersistedBrainConfig.distributableExternalSubnets.size() == 1,
+               "routable_prefix_backpressure_persists_the_same_generation_once");
+  brain.activeMotherships.erase(&mothership);
+}
+
 static void testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -35538,6 +35626,94 @@ static int machineHealthyRebalanceMovesPlannedMember(bool liveMemberOnTarget)
 // Gap 4: a reserved or owned machine turning healthy draws stateful members
 // off on-demand donors. It must never take a member onto a machine that holds
 // a live member of the same shard group, whichever version owns that member.
+// A healthy stateful member reserved for a constructive retirement keeps
+// serving with plannedWork set. A machine turning healthy must not plan a
+// second destruct/construct pair for it and overwrite that reservation.
+static void testMachineHealthySkipsReservedStatefulDonor(TestSuite& suite)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'112;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  auto seedMachine = [&](Machine& machine, uint128_t uuid, const char *address, MachineState state, MachineLifetime lifetime) -> void {
+    machine.uuid = uuid;
+    machine.private4 = IPAddress(address, false).v4;
+    machine.state = state;
+    machine.lifetime = lifetime;
+    machine.runtimeReady = true;
+    machine.rack = &rack;
+    machine.rackUUID = rack.uuid;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
+    seedPlacementInventory(machine, 16'384, 16'384);
+    rack.machines.insert(&machine);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  };
+  Machine target = {};
+  Machine donor = {};
+  seedMachine(target, uint128_t(0x62112001), "10.0.0.121", MachineState::deploying, MachineLifetime::owned);
+  seedMachine(donor, uint128_t(0x62112002), "10.0.0.122", MachineState::healthy, MachineLifetime::ondemand);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 62'112);
+  deployment.plan.config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  ContainerView member = {};
+  member.uuid = uint128_t(0x62112010);
+  member.deploymentID = deployment.plan.config.deploymentID();
+  member.applicationID = deployment.plan.config.applicationID;
+  member.isStateful = true;
+  member.shardGroup = 0;
+  member.lifetime = ApplicationLifetime::base;
+  member.state = ContainerState::healthy;
+  member.runtimeReady = true;
+  member.machine = &donor;
+  deployment.containers.insert(&member);
+  deployment.containersByShardGroup.insert(0, &member);
+  deployment.countPerMachine[&donor] += 1;
+  deployment.countPerRack[&rack] += 1;
+  donor.upsertContainerIndexEntry(member.deploymentID, &member);
+  brain.containers.insert_or_assign(member.uuid, &member);
+
+  DeploymentWork *reserved = deployment.planStatefulDestruction(&member, true);
+  const size_t scheduled = deployment.toSchedule.size();
+  const bool fits = reserved != nullptr && member.state == ContainerState::healthy &&
+                    ApplicationDeployment::nFitOnMachine(&deployment, &target, 1) == 1;
+  brain.handleMachineStateChange(&target, MachineState::healthy);
+  suite.expect(fits && member.plannedWork == reserved && member.state == ContainerState::healthy &&
+                   member.machine == &donor && deployment.toSchedule.size() == scheduled &&
+                   !target.containersByDeploymentID.contains(deployment.plan.config.deploymentID()),
+               "machine_healthy_rebalance_skips_a_reserved_stateful_donor");
+
+  member.plannedWork = nullptr;
+  deployment.toSchedule.clear();
+  deployment.containers.clear();
+  brain.deployments.clear();
+  brain.containers.clear();
+  target.containersByDeploymentID.clear();
+  donor.containersByDeploymentID.clear();
+  for (Machine *machine : {&target, &donor})
+  {
+    rack.machines.erase(machine);
+    brain.machines.erase(machine);
+    brain.machinesByUUID.erase(machine->uuid);
+  }
+  brain.racks.erase(rack.uuid);
+  thisBrain = previousBrain;
+}
+
 static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& suite)
 {
   suite.expect(machineHealthyRebalanceMovesPlannedMember(true) == 0,
@@ -35546,6 +35722,7 @@ static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& su
   // happens, so the refusal above is the separation rule and not a misfit.
   suite.expect(machineHealthyRebalanceMovesPlannedMember(false) == 1,
                "machine_healthy_rebalance_moves_a_member_onto_a_machine_free_of_its_group");
+  testMachineHealthySkipsReservedStatefulDonor(suite);
 }
 
 // A stateful ticket asks for at least one machine per member of its
@@ -36076,11 +36253,14 @@ static uint32_t deliverNeuronContainerStatisticsToBrain(TestNeuron& neuron, Test
 // One stateful member observed end to end: the Neuron samples the member's
 // real cgroup layout under the metric policy the Brain derives from the
 // deployment plan, and the Brain ingests the frames the Neuron queued.
-class StatefulAutoscaleMetricsFixture final {
+// A promoted-master scenario supplies a Brain that loads an authoritative
+// topology; every other scenario uses the plain test Brain.
+template <typename FixtureBrain>
+class StatefulAutoscaleMetricsFixtureOf final {
 public:
 
   ScopedFreshRing ring = {};
-  TestBrain brain = {};
+  FixtureBrain brain = {};
   NoopBrainIaaS iaas = {};
   BrainBase *previousBrain = nullptr;
   Rack racks[3] = {};
@@ -36090,7 +36270,7 @@ public:
   TestNeuron neuron = {};
   Container sampled = {};
 
-  StatefulAutoscaleMetricsFixture(uint16_t applicationID, bool neverShard)
+  StatefulAutoscaleMetricsFixtureOf(uint16_t applicationID, bool neverShard)
   {
     previousBrain = thisBrain;
     thisBrain = &brain;
@@ -36184,7 +36364,7 @@ public:
     deployment.dispatchTimeout(&autoscale);
   }
 
-  ~StatefulAutoscaleMetricsFixture()
+  ~StatefulAutoscaleMetricsFixtureOf()
   {
     sampled.cgroup = -1;
     neuron.unregisterContainerForTest(sampled.plan.uuid);
@@ -36228,16 +36408,20 @@ public:
   }
 };
 
-static HorizontalScaler statefulCpuGrowthScaler(void)
+using StatefulAutoscaleMetricsFixture = StatefulAutoscaleMetricsFixtureOf<TestBrain>;
+
+static VerticalScaler statefulCpuGrowthScaler(void)
 {
-  // Hot's and Cold's checked-in shard-group growth scaler.
-  HorizontalScaler grow = {};
+  // A sharded store on shared CPUs grows memory under CPU pressure; once
+  // memory fills the largest machine, the same rule adds a shard group.
+  VerticalScaler grow = {};
   grow.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
   grow.percentile = 95.0;
   grow.lookbackSeconds = 60;
   grow.threshold = 80.0;
   grow.direction = Scaler::Direction::upscale;
-  grow.lifetime = ApplicationLifetime::base;
+  grow.resource = ScalingDimension::memory;
+  grow.increment = 256;
   return grow;
 }
 
@@ -36334,13 +36518,215 @@ static void testStatefulVerticalMemoryScalerResizesFromNeuronSamples(TestSuite& 
                "stateful_vertical_memory_resize_grows_every_member_in_place");
 }
 
-// Hot's shape: a sharded store with a CPU horizontal scaler. Sampled CPU load
-// must add a whole shard group. The member runs its work in an isolated child,
-// which only the slice accounts for.
-static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(TestSuite& suite)
+struct ProdigyDeploymentTargetTestAccess {
+  static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
+  static size_t unobservedResizeMembers(const ApplicationDeployment& deployment)
+  {
+    return deployment.verticalResizeUnobservedMembers.size();
+  }
+};
+
+// An uncovered stateful resize sends every member its grant in the same
+// tick as the plan's fire-and-forget replication. Either can be lost when
+// the master fails. The promoted master starts from the replicated plan and
+// the grants its Neurons report, and must finish the resize forward: adopt
+// it, send it once to each member that lacks it, and stop blocking growth
+// once those members confirm it.
+static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
+{
+  for (const bool planReplicated : {false, true})
+  {
+    const char *label = planReplicated ? "plan_replicated_sends_lost" : "plan_lost_one_send_lost";
+    String replicatedPlan = {};
+    uint32_t targetMemoryMB = 0;
+    {
+      // The old master resizes from real Neuron samples.
+      StatefulAutoscaleMetricsFixture old(62'104, true);
+      old.deployment.plan.verticalScalers.push_back(statefulMemoryResizeScaler());
+      ContainerSliceCgroupForTest cgroup;
+      if (!cgroup.valid()) { suite.expect(false, "promoted_resize_creates_slice_layout"); return; }
+      old.adoptSampledMember(cgroup.leafFD);
+      if (!planReplicated) BitseryEngine::serialize(replicatedPlan, old.deployment.plan);
+      (void)old.sampleTwoTicks(cgroup, 0, 0, 90ULL * 1024 * 1024);
+      old.dispatchAutoscale();
+      targetMemoryMB = old.deployment.plan.config.memoryMB;
+      if (planReplicated) BitseryEngine::serialize(replicatedPlan, old.deployment.plan);
+      suite.expect(targetMemoryMB == 100 + statefulMemoryResizeScaler().increment,
+                   "promoted_resize_old_master_commits_the_uncovered_resize");
+    }
+
+    StatefulAutoscaleMetricsFixtureOf<StreamingTestBrain> promoted(62'104, true);
+    DeploymentPlan plan = {};
+    suite.expect(BitseryEngine::deserializeSafe(replicatedPlan, plan), "promoted_resize_decodes_the_replicated_plan");
+    promoted.deployment.plan = plan;
+    // A promoted master recovering persisted inventory: durable authority,
+    // enumerated inventory and the recovered mesh, as election leaves them.
+    promoted.brain.masterAuthorityEpoch = 5;
+    promoted.brain.ignited = true;
+    promoted.brain.masterAuthorityRuntimeStateDurable = true;
+    promoted.brain.durableMasterAuthorityRuntimeStateGeneration = promoted.brain.masterAuthorityRuntimeState.generation;
+    promoted.brain.persistedMachineInventoryEnumerated = true;
+    Mesh mesh = {};
+    promoted.brain.mesh = &mesh;
+    ScopedSoleBrainTopology soleBrain(promoted.brain, uint128_t(0xA604));
+    // What each Neuron's state upload reports: the grant its container holds.
+    // With the plan lost, members 0 and 1 got the resize and member 2's send
+    // was lost; with the plan replicated, every send was lost.
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Machine& machine = promoted.machines[index];
+      machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 63 + int(index);
+      machine.neuron.connected = true;
+      machine.neuron.ioGeneration = 7;
+      machine.neuron.artifactChunksEnabled = true;
+      machine.neuron.verifiedInstalledBundleSHA256.assign("00000000000000000000000000000000"
+                                                       "00000000000000000000000000000000"_ctv);
+      machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
+      machine.neuron.verifiedInstalledBundleAuthorityEpoch = promoted.brain.masterAuthorityEpoch;
+      machine.runtimeReady = true;
+      ContainerView& member = promoted.members[index];
+      member.runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(plan.config));
+      member.runtime_memoryMB = (!planReplicated && index < 2) ? targetMemoryMB : 100;
+      member.runtime_storageMB = plan.config.totalStorageMB();
+      promoted.brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+    }
+    const uint32_t lagging = planReplicated ? 3 : 1;
+    const int32_t availableBefore = promoted.machines[0].memoryMB_available;
+
+    promoted.brain.recoveringPersistedNeuronInventory = true;
+    String blocker = {};
+    const bool finalized = promoted.brain.finalizePersistedNeuronInventoryRecovery(&blocker);
+    if (!finalized) std::fprintf(stderr, "%s: recovery blocked: %s\n", label, blocker.c_str());
+    suite.expect(finalized, "promoted_resize_recovery_finalizes");
+
+    // Each lagging member, and only it, is sent the grant once, asking for
+    // the applied observation.
+    uint32_t sends = 0, wrongSends = 0;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      forEachMessageInBuffer(promoted.machines[index].neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+        uint8_t *args = message->args;
+        uint128_t uuid = 0;
+        uint16_t cores = 0;
+        uint32_t memoryMB = 0, storageMB = 0, graceSeconds = 0;
+        bool downscale = true;
+        uint8_t observationVersion = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractArg<ArgumentNature::fixed>(args, cores);
+        Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+        Message::extractArg<ArgumentNature::fixed>(args, storageMB);
+        Message::extractArg<ArgumentNature::fixed>(args, downscale);
+        Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
+        if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, observationVersion);
+        const bool expected = uuid == promoted.members[index].uuid && memoryMB == targetMemoryMB && !downscale &&
+            (planReplicated || index == 2) && observationVersion == 1;
+        if (expected) ++sends; else ++wrongSends;
+      });
+    }
+    suite.expect(promoted.deployment.plan.config.memoryMB == targetMemoryMB,
+                 "promoted_resize_adopts_the_newest_grant");
+    suite.expect(sends == lagging && wrongSends == 0, "promoted_resize_sends_only_the_lagging_members_once");
+    suite.expect(promoted.machines[0].memoryMB_available ==
+                     availableBefore - (planReplicated ? 0 : int32_t(targetMemoryMB - 100)),
+                 "promoted_resize_charges_the_adopted_grant_once");
+    suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == lagging,
+                 "promoted_resize_waits_for_the_lagging_members");
+
+    // Each lagging Neuron reports the applied grant; growth is unblocked.
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      if (!planReplicated && index < 2) continue;
+      String frame = {};
+      Message *reply = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources, uint8_t(1),
+          promoted.members[index].uuid, uint16_t(applicationSharedCPUCoreHint(plan.config)), targetMemoryMB,
+          plan.config.storageMB, uint8_t(1));
+      promoted.brain.neuronHandler(&promoted.machines[index].neuron, reply);
+    }
+    suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == 0,
+                 "promoted_resize_observations_unblock_growth");
+    promoted.brain.mesh = nullptr;
+  }
+}
+
+// Hot's shape: a sharded store on a quarter of a shared core with a CPU
+// rule. Sampled CPU load raises every member's shared grant in place by one
+// core's worth of millicores, charged to each machine's shared pool. Once the
+// grant fills the largest machine's cores, the same rule adds a shard group.
+static void testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(TestSuite& suite)
+{
+  for (const bool atCeiling : {false, true})
+  {
+    StatefulAutoscaleMetricsFixture fixture(atCeiling ? 62'106 : 62'105, false);
+    ApplicationConfig& config = fixture.deployment.plan.config;
+    config.cpuMode = ApplicationCPUMode::shared;
+    config.sharedCPUMillis = 250;
+    config.nLogicalCores = 1;
+    config.storageMB = prodigyContainerStorageLoopMinimumDeviceMB;
+    VerticalScaler cores = statefulMemoryResizeScaler();
+    cores.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    cores.resource = ScalingDimension::cpu;
+    cores.increment = 1;
+    fixture.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Machine& machine = fixture.machines[index];
+      machine.lifetime = MachineLifetime::owned;
+      machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 66 + int(index);
+      machine.neuron.connected = true;
+      machine.runtimeReady = true;
+      machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      seedPlacementInventory(machine, 2048, 2048);
+      // At the ceiling every machine offers one core: the grant already fills it.
+      machine.ownedLogicalCores = machine.totalLogicalCores = atCeiling ? 1 : 8;
+      machine.isolatedLogicalCoresCommitted = 0;
+      machine.sharedCPUMillisCommitted = 0;
+      prodigyAdjustMachineCPUCommitment(&machine, config, 1);
+      prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+    }
+    const int32_t sharedAvailableBefore = fixture.machines[0].sharedCPUMillis_available;
+
+    ContainerSliceCgroupForTest cgroup;
+    suite.expect(cgroup.valid(), "stateful_shared_cpu_growth_creates_slice_layout");
+    if (cgroup.valid() == false) return;
+    fixture.adoptSampledMember(cgroup.leafFD);
+    (void)fixture.sampleTwoTicks(cgroup, 4'500'000, 4'500'000, 40ULL * 1024 * 1024);
+    fixture.dispatchAutoscale();
+
+    if (atCeiling)
+    {
+      suite.expect(config.nLogicalCores == 1 && config.sharedCPUMillis == 250 && fixture.deployment.nShardGroups == 2 &&
+                       fixture.deployment.deployingNewShardGroup,
+                   "stateful_shared_cpu_growth_at_the_machine_cores_adds_a_shard_group");
+      continue;
+    }
+    uint32_t steps = 0;
+    for (Machine& machine : fixture.machines)
+      forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+        uint8_t *args = message->args;
+        uint128_t uuid = 0;
+        uint16_t stepped = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractArg<ArgumentNature::fixed>(args, stepped);
+        if (stepped == 2) ++steps;
+      });
+    suite.expect(config.nLogicalCores == 2 && config.sharedCPUMillis == 1'250 && steps == 3 &&
+                     fixture.deployment.nShardGroups == 1 && !fixture.deployment.statefulWorkerTopologyUpgradePending &&
+                     fixture.machines[0].sharedCPUMillis_available == sharedAvailableBefore - 1'000,
+                 "stateful_shared_cpu_growth_raises_every_members_grant_in_place");
+  }
+}
+
+// A sharded store whose CPU-driven memory rule has reached the largest
+// machine. Sampled CPU load must add a whole shard group. The member runs its
+// work in an isolated child, which only the slice accounts for.
+static void testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(TestSuite& suite)
 {
   StatefulAutoscaleMetricsFixture fixture(62'103, false);
-  fixture.deployment.plan.horizontalScalers.push_back(statefulCpuGrowthScaler());
+  fixture.deployment.plan.verticalScalers.push_back(statefulCpuGrowthScaler());
   fixture.deployment.plan.config.isolatedChildMemoryMB = 32;
   fixture.deployment.plan.config.isolatedChildCgroups = 1;
 
@@ -36356,21 +36742,23 @@ static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(Test
     machine.runtimeReady = true;
     machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
     seedPlacementInventory(machine, 2048, 2048);
+    machine.ownedMemoryMB = fixture.deployment.plan.config.totalMemoryMB();
   }
 
   ContainerSliceCgroupForTest cgroup(1);
-  suite.expect(cgroup.valid(), "stateful_horizontal_cpu_growth_creates_slice_layout");
+  suite.expect(cgroup.valid(), "stateful_cpu_growth_at_ceiling_creates_slice_layout");
   if (cgroup.valid() == false) return;
   fixture.adoptSampledMember(cgroup.leafFD);
 
   // The isolated child burns 4.5 s of the 5 s cadence; the leaf's own process idles.
   const uint32_t delivered = fixture.sampleTwoTicks(cgroup, 4'500'000, 0, 40ULL * 1024 * 1024, 4ULL * 1024 * 1024);
-  suite.expect(delivered == 1, "stateful_horizontal_cpu_growth_neuron_sends_cpu_sample");
+  // The memory rule also samples memory, so the priming tick sends a frame.
+  suite.expect(delivered == 2, "stateful_cpu_growth_at_ceiling_neuron_sends_a_frame_per_tick");
   fixture.dispatchAutoscale();
 
   suite.expect(fixture.deployment.nShardGroups == 2 && fixture.deployment.nTargetBase == 6 &&
                    fixture.deployment.deployingNewShardGroup,
-               "stateful_horizontal_cpu_growth_adds_a_shard_group");
+               "stateful_cpu_growth_at_ceiling_adds_a_shard_group");
 }
 
 static uint32_t countQueuedNeuronFrames(NeuronView& neuron, NeuronTopic topic)
@@ -36382,9 +36770,6 @@ static uint32_t countQueuedNeuronFrames(NeuronView& neuron, NeuronTopic topic)
   return count;
 }
 
-struct ProdigyDeploymentTargetTestAccess {
-  static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
-};
 
 // Item I: the ingress queue-wait composite drives a stateless deployment end
 // to end through the Brain. Neuron containerStatistics frames feed the
@@ -50238,6 +50623,19 @@ int main(void)
     std::printf("MACHINE_LOSS_REMEDIATION_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "routable-prefix-registry") == 0)
+  {
+    TestSuite suite = {};
+    TestNeuron registryTestSelf;
+    registryTestSelf.uuid = uint128_t(0x3360);
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &registryTestSelf;
+    testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
+    testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
+    thisNeuron = previousNeuron;
+    std::printf("ROUTABLE_PREFIX_REGISTRY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "host-path-isolation") == 0)
   {
     TestSuite suite = {};
@@ -50321,7 +50719,9 @@ int main(void)
     testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
-    testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
+    testPromotedMasterFinishesUncoveredStatefulResize(suite);
+    testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
+    testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
     testStatelessAutoscaleProviderFailureResumesTicket(suite);
     std::printf("NEURON_RUNTIME_METRICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -50395,14 +50795,6 @@ int main(void)
     testNametagPlansTakeGenericAdmissionAndPairing(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "confirmed-shard-controller") == 0)
-  {
-    TestSuite suite;
-    testConfirmedShardController(suite);
-    testConfirmedShardController(suite, true);
-    std::fprintf(stderr, "confirmed_shard_controller passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (getenv("PRODIGY_TEST_STATEFUL_SERVING_AUTHORITY_ONLY") != nullptr)
   {
     TestSuite suite;
@@ -50413,8 +50805,6 @@ int main(void)
     testRestoredRuntimeRequiresFreshInventory(suite);
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
-    testConfirmedShardController(suite);
-    testConfirmedShardController(suite, true);
     testStatefulServingResourceAdjustment(suite);
     // Nametag's stores take the same generic vertical path as any other.
     testStatefulServingResourceAdjustment(suite, MeshRegistry::Radar::applicationID, true);
@@ -50693,6 +51083,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-tls") == 0)
   {
     testAsyncTlsLifecyclePersistenceGate(suite);
+    testTlsResumptionPromotionPushSurvivesBackToBackCommits(suite);
     testACMELineageImportValidatesAndDistributesPublicTls(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -50746,6 +51137,7 @@ int main(void)
     testAsyncFailedDeploymentCleanupPersistence(suite);
     runAsyncTaskTests(suite);
     testAsyncTlsLifecyclePersistenceGate(suite);
+    testTlsResumptionPromotionPushSurvivesBackToBackCommits(suite);
     testACMELineageImportValidatesAndDistributesPublicTls(suite);
     runAsyncBundleTests(suite);
     testAsyncTopologyCallers(suite);
@@ -51553,6 +51945,7 @@ int main(void)
     NeuronBase *previousNeuron = thisNeuron;
     thisNeuron = &elasticTestSelf;
     testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
+    testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
     testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(suite);
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
@@ -51696,7 +52089,9 @@ int main(void)
   testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAuthority(suite);
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
-  testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
+  testPromotedMasterFinishesUncoveredStatefulResize(suite);
+  testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
+  testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
   testStatelessAutoscaleProviderFailureResumesTicket(suite);
   testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(suite);

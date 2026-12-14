@@ -205,14 +205,14 @@ for name, value in [('integer-version', 2), ('next-version', '+1'), ('string-ver
     candidate['config']['versionID'] = value
     cases.append((name, candidate,
                   'config.versionID is assigned by Mothership and must not appear in a deployment plan'))
-# Stateless scalers reject both bounds.
+# Scalers reject both bounds.
 horizontal_scaler = {'name': 'pingpong.requests', 'percentile': 90, 'lookbackSeconds': 15,
                      'minEvaluationIntervalSeconds': 120, 'threshold': 0.5, 'direction': 'upscale',
                      'lifetime': 'ApplicationLifetime::base'}
 vertical_scaler = {'name': 'pingpong.requests', 'resource': 'ScalingDimension::cpu', 'increment': 1,
                    'percentile': 90, 'lookbackSeconds': 15, 'minEvaluationIntervalSeconds': 120,
                    'threshold': 0.5, 'direction': 'upscale'}
-invalid_limit = 'verticalScalers.maxValue requires a stateful upscale with matching limits at or above the base. Stateful CPU increment and maximum cannot exceed 65535'
+invalid_limit = 'verticalScalers stateful cpu increment cannot exceed 65535'
 for array, scaler in [('horizontalScalers', horizontal_scaler), ('verticalScalers', vertical_scaler)]:
     unbounded = copy.deepcopy(plan)
     unbounded[array] = [copy.deepcopy(scaler)]
@@ -232,8 +232,7 @@ for array, scaler in [('horizontalScalers', horizontal_scaler), ('verticalScaler
     for key, value in [('minValue', 1), ('maxValue', 4)]:
         candidate = copy.deepcopy(unbounded)
         candidate[array][0][key] = value
-        expected = (array + '.' + key + ' is removed: scalers have no plan bounds' if array == 'horizontalScalers'
-                    else invalid_limit if key == 'maxValue' else 'verticalScalers.minValue is removed')
+        expected = array + '.' + key + ' is removed: scalers have no plan bounds'
         cases.append((array + '-' + key, candidate, expected))
 credential_application = copy.deepcopy(plan)
 credential_application['apiCredentials']['applicationID'] = 42
@@ -267,22 +266,17 @@ def vertical_case(label, rules, expected='no file exists at containerPath provid
     candidate = {'verticalScalers': rules, **copy.deepcopy(stateful_plan)}
     cases.append(('vertical-' + label, candidate, expected))
 
-for resource, base, high in [('cpu', 1, 65535), ('memory', 64, 4294967295), ('storage', 64, 4294967295)]:
+for resource, high in [('cpu', 65535), ('memory', 4294967295), ('storage', 4294967295)]:
     rule = dict(vertical_scaler, resource='ScalingDimension::' + resource)
-    capped = dict(rule, maxValue=base)
-    vertical_case(resource + '-base', [rule, capped, capped])
-    vertical_case(resource + '-largest', [dict(rule, increment=high, maxValue=high)])
-    vertical_case(resource + '-conflict', [capped, dict(rule, maxValue=base+1)], invalid_limit)
-    if base > 1:
-        vertical_case(resource + '-below-base', [dict(rule, maxValue=base-1)], invalid_limit)
-    vertical_case(resource + '-down', [dict(capped, direction='downscale')], invalid_limit)
-vertical_case('cpu-too-large', [dict(vertical_scaler, maxValue=65536)], invalid_limit)
+    vertical_case(resource + '-base', [rule, rule])
+    vertical_case(resource + '-largest', [dict(rule, increment=high)])
+    vertical_case(resource + '-down', [dict(rule, direction='downscale')],
+                  'stateful deployments cannot set verticalScalers.direction=downscale')
+    vertical_case(resource + '-maximum', [dict(rule, maxValue=high)],
+                  'verticalScalers.maxValue is removed: scalers have no plan bounds')
 vertical_case('cpu-step-too-large', [dict(vertical_scaler, increment=65536)], invalid_limit)
 vertical_case('overflow-step', [dict(vertical_scaler, increment=4294967297)],
               'verticalScalers.increment must be a positive uint32 integer')
-for index, value in enumerate([0, -1, False, True, 1.5, 1.0, '4', None, 4294967296]):
-    vertical_case('bad-maximum-' + str(index), [dict(vertical_scaler, maxValue=value)],
-                  'verticalScalers.maxValue requires one positive uint32 integer')
 # Every stateful application is durable; the memory-only seeding flag is gone
 # whatever its value.
 for value in (True, False):

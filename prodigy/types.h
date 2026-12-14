@@ -12,7 +12,6 @@
 #include <networking/ip.h>
 #include <networking/private4.h>
 #include <services/prodigy.h>
-#include <prodigy/brain/shard.handoff.h>
 #include <services/vault.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/persistent.codec.h>
@@ -4126,6 +4125,17 @@ static inline bool prodigyStatefulCoreChangeRequiresTopologyUpgrade(bool isState
   return (isStateful && currentLogicalCores != targetLogicalCores);
 }
 
+// A dedicated stateful core is pinned, so every dedicated core change is a
+// worker topology upgrade. A shared grant is its slice's cpu.max quota: it
+// steps in place while the worker count it implies holds.
+static inline bool prodigyStatefulCPUStepRequiresTopologyUpgrade(const ApplicationConfig& live, uint32_t targetLogicalCores)
+{
+  if (!applicationUsesSharedCPUs(live))
+    return prodigyStatefulCoreChangeRequiresTopologyUpgrade(true, live.nLogicalCores, targetLogicalCores);
+  return prodigyStatefulWorkerCountForLogicalCores(live.nLogicalCores) !=
+         prodigyStatefulWorkerCountForLogicalCores(targetLogicalCores);
+}
+
 template <typename S>
 static void serialize(S&& serializer, ApplicationConfig& config)
 {
@@ -5280,6 +5290,31 @@ public:
   }
   bool operator!=(const ProdigyStatefulServingAuthority& other) const { return !(*this == other); }
 };
+
+// An abort before cutover: the same operation returns to the source epoch
+// with every original member, including the source, and without the
+// replacement. Nothing retires, so it needs no retirement witness.
+static inline bool prodigyMemberRelocationAbort(const ProdigyStatefulServingAuthority& previous,
+                                                const ProdigyStatefulServingAuthority& next)
+{
+  if (previous.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember ||
+      next.phase != StatefulWorkerTopologyUpgradePhase::none || next.operationID != previous.operationID ||
+      next.targetEpoch != previous.sourceEpoch || !next.pendingRelocations.empty()) return false;
+  uint32_t retained = 0;
+  for (const auto& member : previous.members)
+  {
+    const bool kept = std::any_of(next.members.begin(), next.members.end(), [&](const auto& candidate) {
+      return candidate.containerUUID == member.containerUUID && candidate.machineUUID == member.machineUUID &&
+             candidate.shardGroup == member.shardGroup;
+    });
+    if (member.containerUUID == previous.replacementContainerUUID ? kept : !kept) return false;
+    retained += kept;
+  }
+  return retained == next.members.size() &&
+         std::any_of(next.members.begin(), next.members.end(), [&](const auto& member) {
+           return member.containerUUID == previous.relocationSourceUUID;
+         });
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority)
@@ -11193,8 +11228,6 @@ public:
   // that cannot decode v38 kept from replicating) it is only a lower bound.
   Vector<uint64_t> servedDeployments;
   bool servedDeploymentHistoryKnown = false;
-  // Version 39: canonical growth and ownership receipts by deployment.
-  Vector<ProdigyShardHandoff> shardHandoffs;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -11240,7 +11273,6 @@ public:
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
         servedDeploymentHistoryKnown != other.servedDeploymentHistoryKnown ||
-        shardHandoffs != other.shardHandoffs ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -11501,6 +11533,9 @@ public:
   uint32_t minEvaluationIntervalSeconds = defaultMinEvaluationIntervalSeconds;
   double threshold;
   Direction direction = Direction::upscale; // some applications (like databases) might not downscale ever
+  // A scaler has no bounds: it grows while its metric says so until the
+  // cluster runs out of resources.  Floors are the plan's own stateless.nBase
+  // and config resources, and a stateful application's current shard groups.
 };
 
 class ProdigyMetrics {
@@ -11675,7 +11710,7 @@ public:
 };
 
 template <typename S>
-static void serializeScalerFields(S&& serializer, Scaler& scaler, uint32_t *verticalMaximum)
+static void serialize(S&& serializer, Scaler& scaler)
 {
   serializer.text1b(scaler.name, UINT32_MAX);
   serializer.value8b(scaler.percentile);
@@ -11684,7 +11719,6 @@ static void serializeScalerFields(S&& serializer, Scaler& scaler, uint32_t *vert
   // Only 0 and 1 were valid directions. Old controllers abstain from an
   // explicitly tagged rule; old minValue/maxValue bytes never opt in.
   constexpr uint8_t hasEvaluationInterval = 0x80;
-  constexpr uint8_t hasVerticalMaximum = 0x40;
   uint8_t direction = uint8_t(scaler.direction);
   uint32_t interval = 0;
   uint32_t reserved = 0;
@@ -11696,11 +11730,6 @@ static void serializeScalerFields(S&& serializer, Scaler& scaler, uint32_t *vert
       direction |= hasEvaluationInterval;
       interval = scaler.minEvaluationIntervalSeconds;
     }
-    if (verticalMaximum && *verticalMaximum)
-    {
-      direction |= hasVerticalMaximum;
-      reserved = *verticalMaximum;
-    }
   }
   serializer.value1b(direction);
   serializer.value4b(interval);
@@ -11708,28 +11737,18 @@ static void serializeScalerFields(S&& serializer, Scaler& scaler, uint32_t *vert
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     const bool tagged = (direction & hasEvaluationInterval) != 0;
-    const bool bounded = (direction & hasVerticalMaximum) != 0;
-    direction &= ~(hasEvaluationInterval | hasVerticalMaximum);
-    if (direction > uint8_t(Scaler::Direction::downscale) ||
-        (bounded && (!verticalMaximum || direction != uint8_t(Scaler::Direction::upscale) ||
-                     reserved == 0 || tagged != (interval != 0))) ||
-        (!bounded && tagged && reserved != 0))
+    direction &= ~hasEvaluationInterval;
+    if (direction > uint8_t(Scaler::Direction::downscale) || (tagged && reserved != 0))
     {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
     }
-    if (verticalMaximum) *verticalMaximum = bounded ? reserved : 0;
     scaler.direction = Scaler::Direction(direction);
     // A retired-word writer can preserve the tag while discarding the wait.
-    // Keep that rule disabled until an authority supplies its interval again.
+    // Keep that rule disabled until an authority supplies its interval
+    // again; the autoscaler reports every such disabled rule.
     scaler.minEvaluationIntervalSeconds = tagged ? interval : Scaler::defaultMinEvaluationIntervalSeconds;
   }
-}
-
-template <typename S>
-static void serialize(S&& serializer, Scaler& scaler)
-{
-  serializeScalerFields(serializer, scaler, nullptr);
 }
 
 class HorizontalScaler : public Scaler {
@@ -11751,27 +11770,15 @@ public:
 
   ScalingDimension resource;
   uint32_t increment = 0;
-  uint32_t maxValue = 0; // absent unless explicitly tagged on a stateful upscale
-
-  bool validMaximum() const
-  {
-    return !maxValue || (direction == Direction::upscale && increment > 0 &&
-        ((resource == ScalingDimension::cpu && maxValue <= UINT16_MAX && increment <= UINT16_MAX) ||
-         resource == ScalingDimension::memory || resource == ScalingDimension::storage));
-  }
 };
 
 template <typename S>
 static void serialize(S&& serializer, VerticalScaler& scaler)
 {
-  serializeScalerFields(serializer, scaler, &scaler.maxValue);
+  serialize(serializer, static_cast<Scaler&>(scaler));
+
   serializer.value1b(scaler.resource);
   serializer.value4b(scaler.increment);
-  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-  {
-    if (!scaler.validMaximum())
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
 }
 
 class SubscriptionPairing {
@@ -12484,8 +12491,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t singleHolderVersion = 35;
   constexpr uint64_t deploymentVersionReservationVersion = 36;
   constexpr uint64_t endpointAndGraceVersion = 38;
-  constexpr uint64_t shardHandoffVersion = 39;
-  constexpr uint64_t shardSuccessorVersion = 40;
+  // 39 and 40 carried the retired Brain-driven shard handoff records. They
+  // were never written by a released Brain and are rejected on read.
+  constexpr uint64_t retiredShardHandoffVersion = 39;
+  constexpr uint64_t retiredShardSuccessorVersion = 40;
   constexpr uint64_t budgetNotificationsVersion = 41;
   constexpr uint64_t budgetProvidersVersion = 42;
   constexpr uint64_t purchaseAttemptsVersion = 43;
@@ -12620,12 +12629,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       version = legacyWriteVersion;
       applyVersionLayout(version);
     }
-    else if (!state.shardHandoffs.empty())
-    {
-      version = std::any_of(state.shardHandoffs.begin(), state.shardHandoffs.end(),
-          [](const auto& h) { return h.replacing(); }) ? shardSuccessorVersion : shardHandoffVersion;
-      applyVersionLayout(version);
-    }
     else if (!state.mothershipManagementEndpoint.empty() || !state.lateLaunchHealthGraces.empty() ||
              !state.servedDeployments.empty() || state.servedDeploymentHistoryKnown)
     {
@@ -12707,6 +12710,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       if ((version < 1 || version > explicitVersion) ||
           (version == 5 && containerRuntimeStates == nullptr) ||
           state.generation == versionMarker)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+      if (version == retiredShardHandoffVersion || version == retiredShardSuccessorVersion)
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
@@ -13129,41 +13137,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.servedDeployments.clear();
     state.servedDeploymentHistoryKnown = false;
   }
-  if (version >= shardHandoffVersion)
+  if (version >= budgetNotificationsVersion)
   {
-    serializer.container(state.shardHandoffs, 4096, [version](auto& s, auto& h) {
-      s.object(h);
-      if (version >= shardSuccessorVersion)
-      {
-        s.object(h.successor); s.value8b(h.tail);
-        for (auto& byte : h.tailSHA256) s.value1b(byte);
-      }
-      else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      {
-        h.successor = {}; h.tail = 0; h.tailSHA256 = {};
-      }
-    });
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-    {
-      uint64_t previous = 0;
-      if ((version <= shardSuccessorVersion && state.shardHandoffs.empty()) ||
-          (version == shardSuccessorVersion &&
-          std::none_of(state.shardHandoffs.begin(), state.shardHandoffs.end(),
-                       [](const auto& h) { return h.replacing(); })))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-      for (const auto& h : state.shardHandoffs)
-      {
-        if (h.deploymentID <= previous || !h.valid(state.generation))
-        {
-          serializer.adapter().error(bitsery::ReaderError::InvalidData);
-          return;
-        }
-        previous = h.deploymentID;
-      }
-    }
+    // Versions 41 and later keep the retired shard handoff slot as an
+    // always-empty container so their byte layout is unchanged.
+    Vector<uint8_t> retiredShardHandoffs;
+    serializer.container1b(retiredShardHandoffs, 0);
   }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-    state.shardHandoffs.clear();
   // v41 and v42 carried the parked operator notification directories. Their
   // slots stay in every later frame and must be empty: nothing in this build
   // can interpret a destination, provider or provider binding.
@@ -13242,23 +13222,14 @@ public:
   Vector<HorizontalScaler> horizontalScalers;
   Vector<VerticalScaler> verticalScalers;
 
-  // Resolve the plan context only after all fields have been read, in any JSON order.
-  bool validVerticalScalerLimits(bool declaredBase = true) const
+  // Resolve the plan context only after all fields have been read, in any
+  // JSON order. Worker topology counts stateful cores in 16 bits.
+  bool validVerticalScalerIncrements() const
   {
-    uint32_t maxima[3] = {};
     for (const auto& scaler : verticalScalers)
     {
-      if (declaredBase && isStateful && scaler.resource == ScalingDimension::cpu && scaler.increment > UINT16_MAX)
+      if (isStateful && scaler.resource == ScalingDimension::cpu && scaler.increment > UINT16_MAX)
         return false;
-      if (!scaler.maxValue) continue;
-      if (!isStateful || config.type != ApplicationType::stateful || !scaler.validMaximum())
-        return false;
-      const uint32_t base = scaler.resource == ScalingDimension::cpu ? config.nLogicalCores :
-                            scaler.resource == ScalingDimension::memory ? config.memoryMB : config.storageMB;
-      auto& maximum = maxima[uint8_t(scaler.resource)];
-      if ((declaredBase && scaler.maxValue < base) || (maximum && maximum != scaler.maxValue))
-        return false;
-      maximum = scaler.maxValue;
     }
     return true;
   }
@@ -13303,16 +13274,6 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.verticalScalers);
 
   serializer.value1b(plan.isStateful);
-  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-  {
-    // A recovered plan may carry a live grant above a revised ceiling.
-    // Mothership and spinApplication validate the declared base at admission.
-    if (!plan.validVerticalScalerLimits(false))
-    {
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
-      return;
-    }
-  }
   serializer.object(plan.stateful);
   serializer.object(plan.stateless);
 
