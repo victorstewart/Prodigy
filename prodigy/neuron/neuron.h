@@ -10612,11 +10612,21 @@ public:
             break;
           }
 
-          // Every router has withdrawn new admissions. Stop it: the stop is
-          // the drain signal and its kill switch bounds the drain at
-          // prodigyStatelessStopTimeoutSeconds. A duplicate keeps the
-          // original deadline.
-          container->stopDrainedReplacement();
+          // Every router has withdrawn new admissions. First retire the
+          // source's UDP targets here, where its flow rows live, so the next
+          // datagram of each UDP flow passes to the successor; the source
+          // still answers what it already received (reply rule iv). Then
+          // stop it: the stop is the drain signal and its kill switch bounds
+          // the drain at prodigyStatelessStopTimeoutSeconds. A duplicate
+          // keeps the original deadline.
+          ensureSwitchboard()->retireDrainedUDPTargets(containerID, [this, containerUUID](bool retired) {
+            auto live = containers.find(containerUUID);
+            if (live == containers.end() || !live->second || live->second->pendingDestroy) return;
+            if (!retired)
+              basics_log("neuron drained replacement UDP target retirement failed containerUUID=%llu: stopping anyway\n",
+                         (unsigned long long)containerUUID);
+            live->second->stopDrainedReplacement();
+          });
           break;
         }
       case NeuronTopic::singleHolder:
@@ -10872,13 +10882,13 @@ public:
           if (valid)
           {
             Container *container = findTrackedContainerByLocalID(operation.containerID);
-            if (desired.protocolVersion == 2 && !container &&
+            if (desired.retiring() && !container &&
                 generateLocalContainerID(uint8_t(operation.containerID >> 24)) == operation.containerID)
               valid = false;
             if (container != nullptr)
             {
               valid = prodigyWormholeDesiredStateValid(desired);
-              const bool retiring = desired.protocolVersion == 2;
+              const bool retiring = desired.retiring();
               valid = valid && (!retiring ||
                   (container->plan.uuid == desired.replacementSourceUUID &&
                    container->plan.config.type == ApplicationType::stateless));
@@ -10894,20 +10904,20 @@ public:
           else
           {
             ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
-            // A v2 operation is a retirement marker over the already-applied
-            // endpoint set.  Reopening it could rebind targets or erase TCP
-            // affinity on a non-owner router.
-            operation.status = desired.protocolVersion == 2
+            // A retirement marker (drain or restore) is a transition of the
+            // already-applied endpoint set.  Reopening it could rebind targets
+            // or erase TCP affinity on a non-owner router.
+            operation.status = desired.retiring()
                 ? SwitchboardWormholeOperationStatus::applied
                 : openWorkerWormholes(*ensureSwitchboard(), operation.containerID, desired,
                     findTrackedContainerByLocalID(operation.containerID));
-            if (desired.protocolVersion != 2)
+            if (!desired.retiring())
               syncSwitchboardBalancerOverlayRoutingProgram();
 
             // The open topic must converge the live local peer runtime immediately
             // for the owning container, otherwise first in-cluster packets can race
             // ahead of the peer-program map update and miss the wormhole binding.
-            if (desired.protocolVersion != 2)
+            if (!desired.retiring())
             {
               if (Container *container = findTrackedContainerByLocalID(operation.containerID))
                 syncContainerSwitchboardRuntime(container);
@@ -10919,15 +10929,35 @@ public:
           }
           const uint32_t requestContainerID = operation.containerID;
           const bool admitted = valid && operation.status == SwitchboardWormholeOperationStatus::applied;
-          const bool retiring = admitted && desired.protocolVersion == 2;
+          const bool retiring = admitted && desired.retirement == SwitchboardWormholeRetirement::drain;
+          const bool restoring = admitted && desired.retirement == SwitchboardWormholeRetirement::restore;
           const uint128_t retiringUUID = desired.replacementSourceUUID;
-          const uint64_t successorID = desired.replacementTCPDrain;
+          const uint64_t successorID = desired.replacementSuccessorDeploymentID;
           const uint64_t waiterID = desired.replacementWaiterDeploymentID;
           auto respond = wormholeOperationReply(std::move(operation));
-          if (retiring)
+          if (restoring)
+          {
+            // The successor was lost before the stop: the source serves
+            // again, and an unmarked refresh may follow.
+            const bool localOwner = generateLocalContainerID(uint8_t(requestContainerID >> 24)) == requestContainerID;
+            if (localOwner)
+            {
+              Container *current = findTrackedContainerByLocalID(requestContainerID);
+              if (!current || current->plan.uuid != retiringUUID || current->replacementTCPStopIssued)
+              {
+                respond(false);
+                break;
+              }
+              current->replacementTCPDrainPublished = false;
+              current->replacementTCPSuccessorDeploymentID = 0;
+              current->replacementTCPWaiterDeploymentID = 0;
+            }
+            ensureSwitchboard()->restoreRetiringWormholes(requestContainerID, desired, std::move(respond));
+          }
+          else if (retiring)
           {
             const bool localOwner = generateLocalContainerID(uint8_t(requestContainerID >> 24)) == requestContainerID;
-            ensureSwitchboard()->drainTCPWormholes(requestContainerID, desired,
+            ensureSwitchboard()->drainRetiringWormholes(requestContainerID, desired,
                   [this, localOwner, requestContainerID, retiringUUID, successorID, waiterID, respond = std::move(respond)](bool ready) mutable {
                     if (ready && localOwner)
                     {

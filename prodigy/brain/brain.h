@@ -762,12 +762,16 @@ static inline bool prodigyPrepareContainerWormholeOperation(const BrainBase& bra
   // Without that admission layer they would expose the store; fail closed.
   if (container->isStateful && !wormholes.empty()) return false;
   if (!prodigyPrepareSwitchboardWormholeOperation(container->generateContainerID(), wormholes, operation)) return false;
-  if (container->replacementTCPDrain == 0) return true;
+  if (container->replacementTCPDrain == 0 && container->replacementAwaitingSuccessor == 0) return true;
   SwitchboardWormholeDesiredState desired = {};
   if (container->isStateful || !prodigyDecodeWormholeDesiredState(operation.desired, desired)) return false;
-  desired.protocolVersion = 2;
+  // A restored source keeps the restore marker while it waits for a
+  // successor, so a promoted master learns that it still waits.
+  const bool restore = container->replacementRestoring || container->replacementTCPDrain == 0;
+  desired.retirement = restore ? SwitchboardWormholeRetirement::restore : SwitchboardWormholeRetirement::drain;
   desired.replacementSourceUUID = container->uuid;
-  desired.replacementTCPDrain = container->replacementTCPDrain;
+  desired.replacementSuccessorDeploymentID =
+      container->replacementTCPDrain ? container->replacementTCPDrain : container->replacementAwaitingSuccessor;
   desired.replacementWaiterDeploymentID = container->destructionWaiterDeploymentID;
   return prodigyEncodeWormholeDesiredState(desired, operation.desired) &&
          prodigyComputeWormholeDesiredStateRevision(operation.containerID, operation.desired, operation.revision);
@@ -15035,8 +15039,7 @@ public:
                                                        expectedRevision) &&
            expectedRevision.equals(state.wormholeRuntimeRevision) &&
            prodigyDecodeWormholeDesiredState(state.wormholeRuntimeDesired, desired) &&
-           (!desired.replacementTCPDrain || (!state.plan.isStateful && desired.replacementSourceUUID == state.plan.uuid &&
-            desired.replacementTCPDrain != state.plan.config.deploymentID()));
+           (!desired.retiring() || (!state.plan.isStateful && desired.replacementSourceUUID == state.plan.uuid));
   }
 
   enum class ReplicatedContainerRuntimeStateApplyResult : uint8_t {
@@ -15160,16 +15163,16 @@ public:
         return ReplicatedContainerRuntimeStateApplyResult::rejected;
       }
       protectedDesired.wormholes = replicatedDesired.wormholes;
-      if (replicatedDesired.replacementTCPDrain)
+      if (replicatedDesired.retiring())
       {
         if (plan.isStateful || replicatedDesired.replacementSourceUUID != plan.uuid)
         {
           if (created) delete container;
           return ReplicatedContainerRuntimeStateApplyResult::rejected;
         }
-        protectedDesired.protocolVersion = replicatedDesired.protocolVersion;
+        protectedDesired.retirement = replicatedDesired.retirement;
         protectedDesired.replacementSourceUUID = replicatedDesired.replacementSourceUUID;
-        protectedDesired.replacementTCPDrain = replicatedDesired.replacementTCPDrain;
+        protectedDesired.replacementSuccessorDeploymentID = replicatedDesired.replacementSuccessorDeploymentID;
         protectedDesired.replacementWaiterDeploymentID = replicatedDesired.replacementWaiterDeploymentID;
       }
       if (!prodigyEncodeWormholeDesiredState(protectedDesired, protectedDesiredBytes))
@@ -15216,12 +15219,15 @@ public:
     container->runtime_nLogicalCores = state.runtimeLogicalCores;
     container->runtime_memoryMB = state.runtimeMemoryMB;
     container->runtime_storageMB = state.runtimeStorageMB;
-    container->replacementTCPDrain = replicatedDesired.replacementTCPDrain;
+    // A promoted master finishes or restores a replicated drain itself, from
+    // a fresh bound: the marker's action says which one was in flight.
+    container->replacementTCPDrain = replicatedDesired.replacementSuccessorDeploymentID;
+    container->replacementRestoring = replicatedDesired.retirement == SwitchboardWormholeRetirement::restore;
     container->replacementTCPRouterAcks.clear();
     container->replacementTCPRouterRenewals.clear();
     container->replacementTCPDrainStartedAtMs = 0;
     container->replacementTCPStopSent = false;
-    if (replicatedDesired.replacementTCPDrain)
+    if (replicatedDesired.retiring())
     {
       container->destructionWaiterDeploymentID = replicatedDesired.replacementWaiterDeploymentID;
       pendingReplacementTCPRetirements.insert(container->uuid);
@@ -17687,9 +17693,7 @@ public:
         continue;
       }
       report.nWormholeRoutesExpected += 1;
-      if (container->wormholeRuntimeRevision.size() == 64 &&
-          container->wormholeRuntimePendingMachines.empty() &&
-          container->wormholeRuntimeFailedMachines.empty())
+      if (deployment->containerWormholeRoutesApplied(container))
       {
         report.nWormholeRoutesApplied += 1;
       }
@@ -23058,6 +23062,18 @@ public:
       ++it;
       driveReplacementTCPRetirement(live->second);
     }
+    for (auto it = replacementSuccessorWaits.begin(); it != replacementSuccessorWaits.end();)
+    {
+      const auto live = containers.find(*it);
+      if (live == containers.end() || !live->second || !live->second->replacementAwaitingSuccessor)
+      {
+        it = replacementSuccessorWaits.erase(it);
+        continue;
+      }
+      ++it;
+      driveRestoredReplacement(live->second);
+    }
+    expireRestoredRunningRouteWaits(Time::msSinceBoot());
     retryDeferredMachineFragmentAssignments();
     retryDeferredRecoveryPersistence();
     retryDeferredPersistenceBackpressureContinuations();
@@ -33812,6 +33828,88 @@ public:
     armWormholeRuntimeAckDeadline(container);
   }
 
+  // A rollout step or deployment completion held on a member's routes must
+  // end. Once a target machine has refused or timed out the current revision
+  // through every bounded retry, the member is failed through the ordinary
+  // member-failure owner with that machine named: its process is killed and
+  // it is judged like a launch that never became healthy (a first rollout
+  // fails by name, an update stops with its predecessor still serving and
+  // still routed, a deployment that has served replaces it). A machine whose
+  // control stream is down is not retried and not failed here: it either
+  // returns and replays the revision, or is retired, which clears it.
+  void failMemberWithExhaustedWormholeRoutes(ContainerView *container)
+  {
+    if (weAreMaster == false || container == nullptr || container->wormholeRuntimeFailedMachines.empty() ||
+        container->wormholeRuntimePendingMachines.empty() == false ||
+        container->wormholeRuntimeRetryRevision.equals(container->wormholeRuntimeRevision) == false)
+    {
+      return;
+    }
+    bool exhausted = false;
+    uint32_t machineFragment = 0;
+    for (uint32_t fragment : container->wormholeRuntimeFailedMachines)
+    {
+      auto attempt = container->wormholeRuntimeRetryAttempts.find(fragment);
+      if (attempt != container->wormholeRuntimeRetryAttempts.end() &&
+          attempt->second >= prodigyWormholeRuntimeMaximumRetryAttempts)
+      {
+        exhausted = true;
+        machineFragment = fragment;
+        break;
+      }
+    }
+    if (exhausted == false)
+    {
+      return;
+    }
+    String report = {};
+    report.snprintf<"wormhole routes not applied on machine fragment {itoa} after {itoa} retries: {}"_ctv>(
+        machineFragment, uint64_t(prodigyWormholeRuntimeMaximumRetryAttempts), container->wormholeRuntimeFailure);
+    failMemberWithUnappliedWormholeRoutes(container, report);
+  }
+
+  void failMemberWithUnappliedWormholeRoutes(ContainerView *container, const String& report) override
+  {
+    if (weAreMaster == false || container == nullptr)
+    {
+      return;
+    }
+    auto owner = deployments.find(container->deploymentID);
+    if (owner == deployments.end() || owner->second == nullptr ||
+        owner->second->awaitsContainerWormholeRoutes(container) == false)
+    {
+      return;
+    }
+    ApplicationDeployment *deployment = owner->second;
+    // Always compiled: a member held out of service by routes that never
+    // applied is an operator-visible failure, not a diagnostic.
+    std::fprintf(stderr, "brain member failed on unapplied wormhole routes containerUUID=%llu containerID=%u deploymentID=%llu: %.*s\n",
+                 (unsigned long long)container->uuid,
+                 container->generateContainerID(),
+                 (unsigned long long)container->deploymentID,
+                 int(report.size()), reinterpret_cast<const char *>(report.data()));
+    pushSpinApplicationProgressToMothership(deployment, report);
+    Machine *machine = container->machine;
+    if (machine != nullptr)
+    {
+      machine->queueSend(NeuronTopic::killContainer, container->uuid);
+    }
+    const uint64_t deploymentID = container->deploymentID;
+    const bool restored = deployment->releaseRestoredRunningForMemberFailure();
+    deployment->containerFailed(container, Time::now<TimeResolution::ms>(), 0, report, false);
+    if (restored)
+    {
+      if (auto again = deployments.find(deploymentID); again != deployments.end() && again->second == deployment)
+      {
+        deployment->finishRestoredRunningAfterMemberFailure();
+      }
+    }
+    if (machine != nullptr)
+    {
+      isMachineDrained(machine);
+    }
+  }
+
   void retryFailedWormholeRuntimeAcknowledgements(ContainerView *container)
   {
     if (weAreMaster == false || container == nullptr ||
@@ -33888,6 +33986,7 @@ public:
       return;
     }
 
+    Vector<ContainerView *> settledContainers = {};
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
@@ -33903,7 +34002,9 @@ public:
       {
         continue;
       }
-      if (container->wormholeRuntimePendingMachines.empty() && container->wormholeRuntimeFailedMachines.empty())
+      const bool settled = container->wormholeRuntimePendingMachines.empty() &&
+          container->wormholeRuntimeFailedMachines.empty();
+      if (settled)
       {
         container->wormholeRuntimeFailure.clear();
         if (container->wormholeRuntimeFailureSuppressedReady)
@@ -33913,6 +34014,20 @@ public:
       }
       armWormholeRuntimeAckDeadline(container);
       replicateContainerRuntimeStateToFollowers(container);
+      if (settled)
+      {
+        settledContainers.push_back(container);
+      }
+    }
+    // A retired machine no longer has to apply anything: release the rollout
+    // steps and completions that waited only on it, after the sweep.
+    for (ContainerView *container : settledContainers)
+    {
+      if (auto owner = deployments.find(container->deploymentID);
+          owner != deployments.end() && owner->second != nullptr)
+      {
+        owner->second->containerWormholeRoutesSettled(container);
+      }
     }
   }
 
@@ -34017,6 +34132,7 @@ public:
             {
               failWormholeRuntimeAckDeadline(container);
             }
+            failMemberWithExhaustedWormholeRoutes(container);
           }
           RingDispatcher::eraseMultiplexee(packet);
           delete packet;
@@ -55331,12 +55447,21 @@ public:
         });
   }
 
-  // Each TCP portal must already have a healthy successor with applied routing.
+  // Each TCP and UDP portal must already have a healthy successor with
+  // applied routing.
   // Healthy includes Neuron's proof that the successor accepts TCP on each
   // declared container port (prodigyContainerTCPListenerProofTimeoutMs): a
   // successor that never accepts is never healthy, so the source is never
   // withdrawn or stopped behind it and keeps serving while that deployment
   // fails. The source remains an addressable target until its process exits.
+  // A successor deployment is the next version of a rolling update, or the
+  // source's own deployment for every other planned stop.
+  static bool replacementSuccessorDeploymentLive(const ApplicationDeployment *owner, const ApplicationDeployment *next)
+  {
+    if (owner == next) return owner->state != DeploymentState::decommissioning;
+    return owner->next == next && next->previous == owner && owner->state == DeploymentState::decommissioning;
+  }
+
   bool replacementTCPHasSuccessor(ContainerView *source) override
   {
     if (!source || !source->machine || !source->replacementTCPDrain || source->isStateful) return false;
@@ -55345,21 +55470,20 @@ public:
     auto waiter = deployments.find(source->destructionWaiterDeploymentID);
     if (owner == deployments.end() || !owner->second || next == deployments.end() || !next->second ||
         waiter == deployments.end() || !waiter->second || !owner->second->containers.contains(source) ||
-        owner->second->next != next->second || next->second->previous != owner->second ||
         next->second->plan.config.applicationID != source->applicationID ||
-        owner->second->state != DeploymentState::decommissioning) return false;
-    bool sawTCP = false;
+        !replacementSuccessorDeploymentLive(owner->second, next->second)) return false;
+    bool sawEndpoint = false;
     for (const Wormhole& endpoint : source->wormholes)
     {
-      if (endpoint.layer4 != IPPROTO_TCP) continue;
+      if (endpoint.layer4 != IPPROTO_TCP && endpoint.layer4 != IPPROTO_UDP) continue;
       if (endpoint.externalAddress.isNull()) return false;
-      sawTCP = true;
+      sawEndpoint = true;
       bool covered = false;
       for (ContainerView *member : next->second->containers)
       {
-        if (!member || member->state != ContainerState::healthy || !member->runtimeReady ||
+        if (!member || member == source || member->state != ContainerState::healthy || !member->runtimeReady ||
             member->replacementTCPDrain || !neuronControlStreamActive(member->machine) ||
-            !member->wormholeRuntimePendingMachines.empty() || !member->wormholeRuntimeFailedMachines.empty() ||
+            !next->second->containerWormholeRoutesApplied(member) ||
             !member->wormholeRuntimeFailure.empty()) continue;
         covered = std::any_of(member->wormholes.begin(), member->wormholes.end(), [&](const Wormhole& listener) {
           return listener.layer4 == endpoint.layer4 && listener.externalPort == endpoint.externalPort &&
@@ -55369,7 +55493,25 @@ public:
       }
       if (!covered) return false;
     }
-    return sawTCP;
+    return sawEndpoint;
+  }
+
+  // A restored deployment waits for its members' replayed route receipts at
+  // most as long as a router that answers can take to be failed: the ack
+  // deadline plus every bounded retry.
+  constexpr static int64_t restoredRunningRouteWaitLimitMs =
+      int64_t(prodigyWormholeRuntimeMaximumRetryAttempts + 1) * int64_t(wormholeRuntimeAckTimeoutMs);
+
+  void expireRestoredRunningRouteWaits(int64_t nowMs)
+  {
+    if (!isActiveMaster()) return;
+    // Ending one wait can roll a deployment forward; look each up again.
+    Vector<uint64_t> held = {};
+    for (const auto& [deploymentID, deployment] : deployments)
+      if (deployment != nullptr && deployment->restoredRunningAwaitsWormholeRoutes) held.push_back(deploymentID);
+    for (uint64_t deploymentID : held)
+      if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second != nullptr)
+        (void)it->second->expireRestoredRunningRouteWait(nowMs, restoredRunningRouteWaitLimitMs);
   }
 
   // Close a router's control stream so its Neuron reconnects on a fresh one.
@@ -55378,14 +55520,132 @@ public:
     if (machine) queueCloseIfActive(&machine->neuron);
   }
 
+  // The hard end of one drain or restore. A router that never confirms
+  // cannot hold a rollout past it.
+  constexpr static int64_t replacementDrainHardEndMs = 2 * replacementTCPRouterWithdrawalTimeoutMs;
+
+  // Always compiled: an operator-visible end of a drain, naming the routers
+  // that never confirmed and the reason.
+  void reportReplacementDrainEnd(ContainerView *source, const char *reason, const Vector<uint32_t>& routers)
+  {
+    String message = {};
+    message.snprintf<"replacement drain of container {itoa} ended: "_ctv>(uint64_t(source->generateContainerID()));
+    message.append(reinterpret_cast<const uint8_t *>(reason), std::strlen(reason));
+    if (!routers.empty())
+    {
+      message.append("; unconfirmed routers (machine fragments)"_ctv);
+      for (uint32_t fragment : routers)
+      {
+        String one = {};
+        one.snprintf<" {itoa}"_ctv>(uint64_t(fragment));
+        message.append(one);
+      }
+    }
+    std::fprintf(stderr, "brain replacement drain ended containerUUID=%llu deploymentID=%llu: %.*s\n",
+                 (unsigned long long)source->uuid, (unsigned long long)source->deploymentID,
+                 int(message.size()), reinterpret_cast<const char *>(message.data()));
+    auto owner = deployments.find(source->deploymentID);
+    // Through BrainBase, as deployments report progress.
+    if (owner != deployments.end() && owner->second)
+      static_cast<BrainBase *>(this)->pushSpinApplicationProgressToMothership(owner->second, std::as_const(message));
+  }
+
+  // Stop a source without a drain, as a destruction without a successor
+  // does. Nothing is left draining or restoring.
+  void stopReplacementSourceImmediately(ContainerView *source)
+  {
+    pendingReplacementTCPRetirements.erase(source->uuid);
+    replacementSuccessorWaits.erase(source->uuid);
+    source->replacementTCPDrain = 0;
+    source->replacementAwaitingSuccessor = 0;
+    source->replacementRestoring = false;
+    source->replacementTCPRouterAcks.clear();
+    source->replacementTCPRouterRenewals.clear();
+    source->replacementTCPDrainStartedAtMs = 0;
+    source->replacementTCPStopSent = false;
+    auto owner = deployments.find(source->deploymentID);
+    if (owner == deployments.end() || !owner->second || !source->machine) return;
+    owner->second->destructContainer(source, false);
+    source->machine->queueSend(NeuronTopic::killContainer, source->uuid);
+  }
+
+  // The successor was lost before the stop: put the source back in every
+  // router's rings with the restore marker.
+  void beginReplacementRestore(ContainerView *source)
+  {
+    std::fprintf(stderr, "brain replacement drain restoring containerUUID=%llu deploymentID=%llu successorDeploymentID=%llu: "
+                 "successor lost before the stop\n",
+                 (unsigned long long)source->uuid, (unsigned long long)source->deploymentID,
+                 (unsigned long long)source->replacementTCPDrain);
+    source->replacementRestoring = true;
+    sendNeuronOpenSwitchboardWormholes(source, source->wormholes);
+  }
+
+  // Every router routes the source again. It serves until a successor covers
+  // every endpoint, then drains again.
+  void completeReplacementRestore(ContainerView *source)
+  {
+    source->replacementAwaitingSuccessor = source->replacementTCPDrain;
+    source->replacementTCPDrain = 0;
+    source->replacementRestoring = false;
+    source->replacementTCPRouterAcks.clear();
+    source->replacementTCPRouterRenewals.clear();
+    source->replacementTCPDrainStartedAtMs = 0;
+    source->replacementTCPStopSent = false;
+    pendingReplacementTCPRetirements.erase(source->uuid);
+    replacementSuccessorWaits.insert(source->uuid);
+  }
+
+  void driveRestoredReplacement(ContainerView *source)
+  {
+    if (!isActiveMaster() || recoveringPersistedNeuronInventory || !containerRetirementAuthorityAcknowledged() ||
+        !source || !source->replacementAwaitingSuccessor || source->replacementTCPDrain) return;
+    auto owner = deployments.find(source->deploymentID);
+    auto next = deployments.find(source->replacementAwaitingSuccessor);
+    if (owner == deployments.end() || !owner->second || next == deployments.end() || !next->second ||
+        !replacementSuccessorDeploymentLive(owner->second, next->second))
+    {
+      // The operation this source was retiring for no longer exists.
+      replacementSuccessorWaits.erase(source->uuid);
+      source->replacementAwaitingSuccessor = 0;
+      return;
+    }
+    source->replacementTCPDrain = source->replacementAwaitingSuccessor;
+    if (!replacementTCPHasSuccessor(source))
+    {
+      source->replacementTCPDrain = 0;
+      return;
+    }
+    source->replacementAwaitingSuccessor = 0;
+    replacementSuccessorWaits.erase(source->uuid);
+    sendNeuronOpenSwitchboardWormholes(source, source->wormholes);
+  }
+
   void driveReplacementTCPRetirement(ContainerView *source)
   {
     if (!isActiveMaster() || recoveringPersistedNeuronInventory ||
-        !containerRetirementAuthorityAcknowledged() || !replacementTCPHasSuccessor(source) ||
-        !neuronControlStreamActive(source->machine)) return;
+        !containerRetirementAuthorityAcknowledged() || !source || !source->replacementTCPDrain) return;
+    // Once the stop was sent the process is leaving: the receipt completes
+    // it whether or not the successor survives. Before that, a lost
+    // successor restores the source.
+    if (!source->replacementRestoring && !source->replacementTCPStopSent && !replacementTCPHasSuccessor(source))
+    {
+      auto owner = deployments.find(source->deploymentID);
+      if (owner == deployments.end() || !owner->second || !owner->second->containers.contains(source)) return;
+      // The whole deployment is being removed: nothing will succeed the
+      // source and nothing should keep it serving.
+      if (owner->second->state == DeploymentState::decommissioning && owner->second->next == nullptr)
+      {
+        stopReplacementSourceImmediately(source);
+        return;
+      }
+      beginReplacementRestore(source);
+      return;
+    }
     const int64_t now = Time::msSinceBoot();
     if (source->replacementTCPDrainStartedAtMs == 0) source->replacementTCPDrainStartedAtMs = now;
     bool sawOwner = false, waiting = false, republish = false;
+    Vector<uint32_t> unconfirmed = {};
     for (Machine *machine : machines)
     {
       ReplacementTCPRouterObservation router = {};
@@ -55417,12 +55677,15 @@ public:
         case ReplacementTCPRouterStep::awaitEviction:
         case ReplacementTCPRouterStep::awaitReceipt:
           waiting = true;
+          unconfirmed.push_back(machine->fragment);
           break;
         case ReplacementTCPRouterStep::republish:
           waiting = republish = true;
+          unconfirmed.push_back(machine->fragment);
           break;
         case ReplacementTCPRouterStep::renewStream:
           waiting = true;
+          unconfirmed.push_back(machine->fragment);
           source->replacementTCPRouterRenewals.insert_or_assign(machine->fragment,
               ContainerView::ReplacementTCPRouterRenewal{generation, now});
           std::fprintf(stderr, "brain replacement TCP drain router withdrawal timed out containerUUID=%llu deploymentID=%llu "
@@ -55433,6 +55696,28 @@ public:
           break;
       }
     }
+    const bool hardEnd = now - source->replacementTCPDrainStartedAtMs >= replacementDrainHardEndMs;
+    if ((waiting || !sawOwner) && hardEnd)
+    {
+      if (source->replacementRestoring)
+      {
+        // The source cannot be shown routed again everywhere: stop it rather
+        // than leave it half admitted.
+        reportReplacementDrainEnd(source, "restore unconfirmed at the bound; stopped immediately", unconfirmed);
+        stopReplacementSourceImmediately(source);
+        return;
+      }
+      if (!sawOwner || !neuronControlStreamActive(source->machine))
+      {
+        reportReplacementDrainEnd(source, "owner never confirmed its withdrawal at the bound; stopped immediately", unconfirmed);
+        stopReplacementSourceImmediately(source);
+        return;
+      }
+      if (!source->replacementTCPStopSent)
+        reportReplacementDrainEnd(source, "routers never confirmed their withdrawal at the bound; stopping anyway", unconfirmed);
+      waiting = false;
+      republish = false;
+    }
     if (republish && source->wormholeRuntimePendingMachines.empty() && source->wormholeRuntimeFailedMachines.empty())
     {
       // New router, control-stream reconnect, or promoted Brain. Reuse the
@@ -55441,7 +55726,12 @@ public:
       sendNeuronOpenSwitchboardWormholes(source, source->wormholes);
       return;
     }
-    if (waiting || !sawOwner) return;
+    if (waiting || !sawOwner || !neuronControlStreamActive(source->machine)) return;
+    if (source->replacementRestoring)
+    {
+      completeReplacementRestore(source);
+      return;
+    }
     const uint64_t generation = source->machine->neuron.ioGeneration;
     if (source->replacementTCPStopSent && source->replacementTCPStopGeneration == generation &&
         now - source->replacementTCPStopSentAtMs < 5000) return;
@@ -56782,9 +57072,10 @@ public:
               // this drain also withdraws: that stream began with a reset
               // that closed the source's routes, and the rejected replay
               // rolled back to that closed state.
+              // A restore counts only where the source is routed again.
               const auto renewal = container->replacementTCPRouterRenewals.find(machineFragment);
               if (operation.status == SwitchboardWormholeOperationStatus::applied ||
-                  (operation.status == SwitchboardWormholeOperationStatus::rejected &&
+                  (operation.status == SwitchboardWormholeOperationStatus::rejected && !container->replacementRestoring &&
                    renewal != container->replacementTCPRouterRenewals.end() &&
                    renewal->second.generation != neuron->ioGeneration))
                 container->replacementTCPRouterAcks.insert_or_assign(machineFragment, neuron->ioGeneration);
@@ -56858,6 +57149,22 @@ public:
             if (recoveringPersistedNeuronInventory)
             {
               recoverDeploymentsAfterNeuronState();
+            }
+            // Once every target machine applied the routes the container is
+            // reachable from outside: release a rollout step or completion
+            // waiting on that. Last, after the receipt's own bookkeeping.
+            if (container->wormholeRuntimePendingMachines.empty() &&
+                container->wormholeRuntimeFailedMachines.empty())
+            {
+              if (auto owner = deployments.find(container->deploymentID);
+                  owner != deployments.end() && owner->second != nullptr)
+              {
+                owner->second->containerWormholeRoutesSettled(container);
+              }
+            }
+            else
+            {
+              failMemberWithExhaustedWormholeRoutes(container);
             }
             break;
           }
@@ -57085,8 +57392,11 @@ public:
           if (!source->machine || &source->machine->neuron != neuron || !source->replacementTCPStopSent ||
               source->replacementTCPStopGeneration != neuron->ioGeneration || source->replacementTCPDrain != successorID ||
               source->deploymentID != deploymentID || source->generateContainerID() != containerID ||
-              !replacementTCPHasSuccessor(source) || !containerRetirementAuthorityAcknowledged()) break;
+              !containerRetirementAuthorityAcknowledged()) break;
+          // The receipt proves the process exited after its stop, so it
+          // completes even if the successor was lost after the stop was sent.
           auto owner = deployments.find(deploymentID);
+          if (owner == deployments.end() || !owner->second) break;
           owner->second->destructContainer(source, false, true);
           pendingReplacementTCPRetirements.erase(uuid);
           source->replacementTCPDrain = 0;

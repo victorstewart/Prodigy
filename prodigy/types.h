@@ -8515,24 +8515,41 @@ static inline bool wormholeTargetBindingsUnique(const Vector<Wormhole>& wormhole
 }
 
 // The revisioned runtime desired state wraps the embedded, unversioned
-// deployment/application Wormhole wire layout. Version 1 always travels as
-// that legacy vector; only version 2 uses the envelope.
+// deployment/application Wormhole wire layout. An ordinary publication always
+// travels as that legacy vector; only a retirement marker uses the envelope.
+//
+// A retirement marker is one format with an explicit action:
+// - drain: a stateless member with a live successor leaves every new-flow
+//   ring for its endpoints (TCP and UDP); its targets stay until its stop.
+// - restore: the successor was lost before the stop; the member returns to
+//   the rings and serves again.
+// Envelope body: action(1) wormholes retiredPairAdmissionPortCount(1, zero)
+// sourceUUID(16) successorDeploymentID(8) waiterDeploymentID(8).
+enum class SwitchboardWormholeRetirement : uint8_t
+{
+  none = 0,
+  drain = 1,
+  restore = 2,
+};
+
 struct SwitchboardWormholeDesiredState {
-  static constexpr uint32_t version = 1;
   static constexpr uint32_t maximumWormholes = 1024;
-  uint32_t protocolVersion = version;
+  SwitchboardWormholeRetirement retirement = SwitchboardWormholeRetirement::none;
   Vector<Wormhole> wormholes = {};
-  // Only a stateless predecessor being replaced uses the v2 envelope. Keep
-  // the operation bound to the launch UUID even if its fragment is reused.
+  // Keep a marker bound to the launch UUID even if its fragment is reused.
   uint128_t replacementSourceUUID = 0;
-  uint64_t replacementTCPDrain = 0; // successor deployment ID
+  uint64_t replacementSuccessorDeploymentID = 0;
   uint64_t replacementWaiterDeploymentID = 0;
+
+  bool retiring(void) const { return retirement != SwitchboardWormholeRetirement::none; }
 };
 
 template <typename S>
 static void serialize(S&& serializer, SwitchboardWormholeDesiredState& state)
 {
-  serializer.value4b(state.protocolVersion);
+  uint8_t action = uint8_t(state.retirement);
+  serializer.value1b(action);
+  state.retirement = SwitchboardWormholeRetirement(action);
   serializer.container(state.wormholes, SwitchboardWormholeDesiredState::maximumWormholes,
       [](auto& nested, Wormhole& wormhole) { nested.object(wormhole); });
   // Retired cross-cluster COUSIN pair-admission TCP ports. Writers emit the
@@ -8545,24 +8562,21 @@ static void serialize(S&& serializer, SwitchboardWormholeDesiredState& state)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
     }
-  if (state.protocolVersion == 2)
-  {
-    serializer.value16b(state.replacementSourceUUID);
-    serializer.value8b(state.replacementTCPDrain);
-    serializer.value8b(state.replacementWaiterDeploymentID);
-  }
+  serializer.value16b(state.replacementSourceUUID);
+  serializer.value8b(state.replacementSuccessorDeploymentID);
+  serializer.value8b(state.replacementWaiterDeploymentID);
 }
 
 static inline bool prodigyWormholeDesiredStateValid(const SwitchboardWormholeDesiredState& state)
 {
-  const bool retiring = state.protocolVersion == 2;
-  if ((retiring && (state.replacementSourceUUID == 0 || state.replacementTCPDrain == 0 ||
-                    state.replacementWaiterDeploymentID == 0 || state.wormholes.empty() ||
-                    std::none_of(state.wormholes.begin(), state.wormholes.end(),
-                       [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP; }))) ||
-      (!retiring && (state.protocolVersion != SwitchboardWormholeDesiredState::version ||
-                     state.replacementSourceUUID || state.replacementTCPDrain || state.replacementWaiterDeploymentID)) ||
-      (retiring && state.wormholes.size() > SwitchboardWormholeDesiredState::maximumWormholes) ||
+  const bool retiring = state.retiring();
+  if (retiring && state.retirement != SwitchboardWormholeRetirement::drain &&
+      state.retirement != SwitchboardWormholeRetirement::restore) return false;
+  if ((retiring && (state.replacementSourceUUID == 0 || state.replacementSuccessorDeploymentID == 0 ||
+                    state.replacementWaiterDeploymentID == 0 || state.wormholes.empty())) ||
+      (!retiring && (state.replacementSourceUUID || state.replacementSuccessorDeploymentID ||
+                     state.replacementWaiterDeploymentID)) ||
+      state.wormholes.size() > SwitchboardWormholeDesiredState::maximumWormholes ||
       !wormholeTargetBindingsUnique(state.wormholes)) return false;
   return true;
 }
@@ -8578,7 +8592,7 @@ static inline bool prodigyEncodeWormholeDesiredState(const SwitchboardWormholeDe
   if (!prodigyWormholeDesiredStateValid(state)) return false;
   auto copy = state;
   String body = {};
-  const bool legacy = state.protocolVersion == 1;
+  const bool legacy = !state.retiring();
   if (legacy)
   {
     if (!BitseryEngine::serialize(body, copy.wormholes)) return false;
@@ -8609,9 +8623,8 @@ static inline bool prodigyDecodeWormholeDesiredState(const String& encoded, Swit
     const uint64_t bytes = encoded.size() - sizeof(prodigyWormholeDesiredMagic);
     if (!body.reserve(bytes)) return false;
     body.append(encoded.data() + sizeof(prodigyWormholeDesiredMagic), bytes);
-    // Version 1 inside the envelope only ever carried the retired COUSIN
-    // pair-admission ports, so the envelope is valid only for version 2.
-    if (!BitseryEngine::deserializeSafe(body, decoded) || decoded.protocolVersion != 2) return false;
+    // The envelope carries only a retirement marker.
+    if (!BitseryEngine::deserializeSafe(body, decoded) || !decoded.retiring()) return false;
   }
   else if (!BitseryEngine::deserializeSafe(encoded, decoded.wormholes)) return false;
   if (!prodigyWormholeDesiredStateValid(decoded)) return false;

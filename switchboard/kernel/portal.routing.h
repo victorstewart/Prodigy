@@ -142,8 +142,9 @@ __attribute__((__always_inline__)) static inline bool switchboardLookupWormholeT
   };
   bpf_memcpy(key.container, containerID->value, sizeof(key.container));
 
+  // A retired target has no row. Switchboard never publishes a zero port.
   __u16 *value = bpf_map_lookup_elem(&wh_targets, &key);
-  if (value == NULL || *value == 0)
+  if (value == NULL)
   {
     return false;
   }

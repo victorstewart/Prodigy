@@ -28,7 +28,18 @@
 
 namespace {
 constexpr static const char *kOpenPayload = "wormhole-open";
+// A continuous probe: every datagram starting with this is answered with
+// itself plus this container's UUID, for as long as the container serves.
+constexpr static std::string_view kEchoPrefix = "wormhole-echo:";
+// Answered the same way but never counted in the request rate, so a client
+// can keep a flow busy without moving the plan's horizontal scalers.
+constexpr static std::string_view kPingPrefix = "wormhole-ping:";
 constexpr static int kPollTimeoutMs = 1000;
+// Every second the probe publishes how many echo requests it answered in
+// that second, so a plan's horizontal scalers can act on the request rate a
+// client drives. PROBE_METRIC_NAME renames the metric.
+constexpr static uint32_t kRequestRateIntervalMs = 1000;
+constexpr static const char *kRequestRateMetricName = "wormhole-probe.requests";
 
 void appendTrace(const char *stage, const char *detail = nullptr)
 {
@@ -66,7 +77,7 @@ std::string wormholeLabel(const Wormhole& wormhole)
 }
 } // namespace
 
-class WormholeMatrixProbeContainer final : public NeuronHubDispatch {
+class WormholeMatrixProbeContainer final : public NeuronHubDispatch, public TimeoutDispatcher {
 private:
 
   class Listener {
@@ -77,6 +88,75 @@ private:
     bool done = false;
     std::string label;
   };
+
+  std::string instanceID;
+
+  // Counted on the serving thread, published from the ring thread: the hub's
+  // stream belongs to the ring.
+  std::atomic<uint64_t> answeredRequests {0};
+  uint64_t requestRateMetricKey = 0;
+  TimeoutPacket requestRateTick = {};
+
+  void armRequestRateTick(void)
+  {
+    requestRateTick.clear();
+    requestRateTick.dispatcher = this;
+    requestRateTick.setTimeoutMs(kRequestRateIntervalMs);
+    Ring::queueTimeout(&requestRateTick);
+  }
+
+  void dispatchTimeout(TimeoutPacket *packet) override
+  {
+    if (packet != &requestRateTick) return;
+    neuronHub->publishStatistic(requestRateMetricKey, answeredRequests.exchange(0, std::memory_order_relaxed));
+    armRequestRateTick();
+  }
+
+  // A TCP connection that opened with an echo line stays open: every
+  // "wormhole-echo:<n>" line is answered with "<line>:<instance>" so a client
+  // can hold a connection across a hand-over and see who answered it.
+  class EchoSession {
+  public:
+
+    int fd = -1;
+    std::string pending;
+  };
+  std::vector<EchoSession> echoSessions;
+
+  bool answerEchoLines(EchoSession& session)
+  {
+    size_t newline = 0;
+    while ((newline = session.pending.find('\n')) != std::string::npos)
+    {
+      std::string reply = session.pending.substr(0, newline);
+      session.pending.erase(0, newline + 1);
+      if (std::string_view(reply).starts_with(kEchoPrefix) == false)
+      {
+        return false;
+      }
+      reply.push_back(':');
+      reply.append(instanceID);
+      reply.push_back('\n');
+      answeredRequests.fetch_add(1, std::memory_order_relaxed);
+      if (send(session.fd, reply.data(), reply.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(reply.size()))
+      {
+        return false;
+      }
+    }
+    return session.pending.size() < 4096;
+  }
+
+  bool readEchoSession(EchoSession& session)
+  {
+    char buffer[2048] = {};
+    ssize_t received = recv(session.fd, buffer, sizeof(buffer), 0);
+    if (received <= 0)
+    {
+      return false;
+    }
+    session.pending.append(buffer, size_t(received));
+    return answerEchoLines(session);
+  }
 
   std::unique_ptr<NeuronHub> neuronHub;
   std::vector<Listener> listeners;
@@ -212,7 +292,19 @@ private:
       return false;
     }
 
-    if (std::string_view(buffer, size_t(received)) != kOpenPayload)
+    const std::string_view payload(buffer, size_t(received));
+    const bool ping = payload.starts_with(kPingPrefix);
+    if (ping || payload.starts_with(kEchoPrefix))
+    {
+      std::string echo(payload);
+      echo.push_back(':');
+      echo.append(instanceID);
+      if (!ping) answeredRequests.fetch_add(1, std::memory_order_relaxed);
+      (void)sendto(listener.fd, echo.data(), echo.size(), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr *>(&source), sourceLen);
+      return true;
+    }
+
+    if (payload != kOpenPayload)
     {
       appendTrace("probe.udp.bad_payload", listener.label.c_str());
       return false;
@@ -245,6 +337,21 @@ private:
 
     char buffer[512] = {};
     ssize_t received = recv(accepted, buffer, sizeof(buffer), 0);
+    if (received > 0 && std::string_view(buffer, size_t(received)).starts_with(kEchoPrefix))
+    {
+      EchoSession session = {};
+      session.fd = accepted;
+      session.pending.assign(buffer, size_t(received));
+      if (answerEchoLines(session))
+      {
+        echoSessions.push_back(std::move(session));
+      }
+      else
+      {
+        close(accepted);
+      }
+      return true;
+    }
     if (received <= 0 || std::string_view(buffer, size_t(received)) != kOpenPayload)
     {
       appendTrace("probe.tcp.bad_payload", listener.label.c_str());
@@ -270,28 +377,42 @@ private:
   void serveProbes(void)
   {
     appendTrace("probe.serve.begin");
+    bool reportedAllOK = false;
 
-    while (stopRequested.load(std::memory_order_relaxed) == false)
+    // A shutdown stops accepting but drains: held echo sessions are served
+    // until their clients close them or the kill deadline ends the process.
+    while (stopRequested.load(std::memory_order_relaxed) == false || echoSessions.empty() == false)
     {
+      const bool accepting = stopRequested.load(std::memory_order_relaxed) == false;
       size_t remaining = 0;
       std::vector<pollfd> pollfds;
       pollfds.reserve(listeners.size());
 
+      // Listeners keep serving echo probes after their open check.
       for (Listener& listener : listeners)
       {
-        if (listener.done == false)
-        {
-          remaining += 1;
-          pollfd descriptor = {};
-          descriptor.fd = listener.fd;
-          descriptor.events = POLLIN;
-          pollfds.push_back(descriptor);
-        }
+        remaining += listener.done ? 0 : 1;
+        pollfd descriptor = {};
+        descriptor.fd = accepting ? listener.fd : -1;
+        descriptor.events = POLLIN;
+        pollfds.push_back(descriptor);
       }
 
-      if (remaining == 0)
+      if (remaining == 0 && reportedAllOK == false)
       {
         appendTrace("probe.all_ok");
+        reportedAllOK = true;
+      }
+      const size_t polledSessions = echoSessions.size();
+      for (const EchoSession& session : echoSessions)
+      {
+        pollfd descriptor = {};
+        descriptor.fd = session.fd;
+        descriptor.events = POLLIN;
+        pollfds.push_back(descriptor);
+      }
+      if (pollfds.empty())
+      {
         return;
       }
 
@@ -310,11 +431,6 @@ private:
       size_t descriptorIndex = 0;
       for (Listener& listener : listeners)
       {
-        if (listener.done)
-        {
-          continue;
-        }
-
         if (descriptorIndex >= pollfds.size())
         {
           appendTrace("probe.poll_index_failed");
@@ -337,6 +453,22 @@ private:
           (void)handleTCP(listener);
         }
       }
+
+      // Sessions polled this round follow the listeners; a session accepted
+      // above is polled from the next round.
+      for (size_t index = 0; index < polledSessions && descriptorIndex < pollfds.size(); ++index, ++descriptorIndex)
+      {
+        if ((pollfds[descriptorIndex].revents & (POLLIN | POLLERR | POLLHUP)) == 0)
+        {
+          continue;
+        }
+        if (readEchoSession(echoSessions[index]) == false)
+        {
+          close(echoSessions[index].fd);
+          echoSessions[index].fd = -1;
+        }
+      }
+      std::erase_if(echoSessions, [](const EchoSession& session) { return session.fd < 0; });
     }
   }
 
@@ -375,11 +507,32 @@ public:
       std::exit(EXIT_FAILURE);
     }
 
+    const String uuidHex = String::toHex(neuronHub->parameters.uuid);
+    instanceID.assign(reinterpret_cast<const char *>(uuidHex.data()), uuidHex.size());
+
+    {
+      String metricName = {};
+      metricName.assign(kRequestRateMetricName);
+      if (const char *configured = getenv("PROBE_METRIC_NAME"); configured && configured[0] != '\0')
+        metricName.assign(configured);
+      requestRateMetricKey = ProdigyMetrics::metricKeyForName(metricName);
+    }
+
     neuronHub->signalReady();
     neuronHub->signalRuntimeReady();
+    armRequestRateTick();
 
     std::thread([this] {
       serveProbes();
+      // Once a requested stop has drained every held session, the process
+      // leaves on its own, as a draining application does.
+      if (stopRequested.load(std::memory_order_relaxed))
+      {
+        appendTrace("probe.drained_exit");
+        std::fflush(stdout);
+        std::fflush(stderr);
+        _exit(EXIT_SUCCESS);
+      }
     }).detach();
   }
 

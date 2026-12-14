@@ -2276,20 +2276,21 @@ int main(int argc, char **argv)
     suite.expect(prodigyEncodeWormholeDesiredState(ordinary, encoded) && encoded == legacy,
                  "wormhole_desired_ordinary_encoding_preserves_legacy_bytes");
     SwitchboardWormholeDesiredState decoded = {};
-    suite.expect(prodigyDecodeWormholeDesiredState(legacy, decoded) && decoded.protocolVersion == 1 &&
+    suite.expect(prodigyDecodeWormholeDesiredState(legacy, decoded) && !decoded.retiring() &&
                      decoded.wormholes.size() == 1 && equalWormhole(decoded.wormholes.front(), wormhole),
                  "wormhole_desired_accepts_legacy_ordinary_vector");
 
-    // Version 2 is the stateless replacement drain envelope.
+    // The envelope is the one retirement marker, with an explicit action.
     SwitchboardWormholeDesiredState replacement = ordinary;
-    replacement.protocolVersion = 2;
+    replacement.retirement = SwitchboardWormholeRetirement::drain;
     replacement.replacementSourceUUID = 0x51;
-    replacement.replacementTCPDrain = (uint64_t(17) << 48) | 2;
+    replacement.replacementSuccessorDeploymentID = (uint64_t(17) << 48) | 2;
     replacement.replacementWaiterDeploymentID = (uint64_t(17) << 48) | 1;
     suite.expect(prodigyEncodeWormholeDesiredState(replacement, encoded) && encoded != legacy &&
-                     prodigyDecodeWormholeDesiredState(encoded, decoded) && decoded.protocolVersion == 2 &&
+                     prodigyDecodeWormholeDesiredState(encoded, decoded) &&
+                     decoded.retirement == SwitchboardWormholeRetirement::drain &&
                      decoded.replacementSourceUUID == replacement.replacementSourceUUID &&
-                     decoded.replacementTCPDrain == replacement.replacementTCPDrain &&
+                     decoded.replacementSuccessorDeploymentID == replacement.replacementSuccessorDeploymentID &&
                      decoded.replacementWaiterDeploymentID == replacement.replacementWaiterDeploymentID,
                  "wormhole_desired_replacement_envelope_roundtrip");
     Vector<Wormhole> legacyDecoded = {};
@@ -2308,14 +2309,29 @@ int main(int argc, char **argv)
     corrupted.resize(corrupted.size() - 1);
     suite.expect(!prodigyDecodeWormholeDesiredState(corrupted, decoded),
                  "wormhole_desired_truncated_envelope_rejected");
+    auto restore = replacement;
+    restore.retirement = SwitchboardWormholeRetirement::restore;
+    String restoreEncoded = {}, restoreRevision = {};
+    suite.expect(prodigyEncodeWormholeDesiredState(restore, restoreEncoded) &&
+                     prodigyDecodeWormholeDesiredState(restoreEncoded, decoded) &&
+                     decoded.retirement == SwitchboardWormholeRetirement::restore &&
+                     decoded.replacementSuccessorDeploymentID == restore.replacementSuccessorDeploymentID &&
+                     prodigyComputeWormholeDesiredStateRevision(1, restoreEncoded, restoreRevision) &&
+                     restoreRevision != replacementRevision && restoreRevision != ordinaryRevision,
+                 "wormhole_desired_restore_marker_roundtrip_has_its_own_revision");
+    // The action is the first body byte, right after the magic.
+    String unknownAction = encoded;
+    unknownAction[sizeof(prodigyWormholeDesiredMagic)] = 3;
+    suite.expect(!prodigyDecodeWormholeDesiredState(unknownAction, decoded),
+                 "wormhole_desired_unknown_action_rejected");
     auto invalid = replacement;
-    invalid.protocolVersion = 3;
+    invalid.retirement = SwitchboardWormholeRetirement(3);
     suite.expect(!prodigyEncodeWormholeDesiredState(invalid, corrupted),
-                 "wormhole_desired_unknown_version_rejected");
+                 "wormhole_desired_unknown_action_not_encoded");
 
-    // The enveloped version 1 only ever carried the retired COUSIN
-    // pair-admission ports, and the v2 body keeps their count as a retired
-    // positional byte. Neither may decode.
+    // An envelope without a retirement action (the retired COUSIN
+    // pair-admission form) and a nonzero retired pair-admission count may
+    // never decode.
     auto envelope = [&](const SwitchboardWormholeDesiredState& state, String& out, int64_t retiredCountOffset) {
       auto copy = state;
       String body = {};
@@ -2338,7 +2354,7 @@ int main(int argc, char **argv)
                      !prodigyDecodeWormholeDesiredState(corrupted, decoded),
                  "wormhole_desired_nonempty_retired_pair_admission_ports_rejected");
     invalid = replacement;
-    invalid.replacementTCPDrain = 0;
+    invalid.replacementSuccessorDeploymentID = 0;
     suite.expect(!prodigyWormholeDesiredStateValid(invalid), "wormhole_desired_replacement_requires_drain_binding");
     invalid = ordinary;
     invalid.replacementSourceUUID = 1;

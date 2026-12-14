@@ -512,8 +512,11 @@ public:
   ::Wormhole definition = {};
   SwitchboardPortal *portal;
   // Kept after `portal`: endpoint hashing remains stable for established
-  // flows while the balancer ring omits this backend for new TCP SYNs.
+  // flows while the balancer ring omits this backend for new flows.
   bool draining = false;
+  // A drained UDP endpoint whose source is being stopped: its target row is
+  // deleted while its egress binding stays. Only a draining endpoint retires.
+  bool retired = false;
 
   // Maglev ring identity. Every machine must build the same ring for the same
   // backends, across restarts, so this hashes only the fields that identify
@@ -592,7 +595,7 @@ public:
     Vector<uint32_t> quicDecryptMapIDs;
   };
 
-  enum class RingConsumer : uint32_t { brainReceipt, containerRefresh, workerReset };
+  enum class RingConsumer : uint32_t { brainReceipt, containerRefresh, workerReset, retirement };
   // The receipt is serialized by Neuron in its fsync'd runtime journal.  bpffs
   // holds only the predecessor/successor program pins named by operationID.
   using PrimaryBalancerHandoffReceipt = ProdigyPrimaryBalancerHandoffReceipt;
@@ -1599,9 +1602,10 @@ private:
       (void)containerID;
       for (const auto *wormhole : wormholes)
       {
-        if (!wormhole || !wormhole->portal) continue;
+        if (!wormhole || !wormhole->portal || wormhole->retired) continue;
         switchboard_wormhole_target_key key = {};
-        if (!buildWormholeTargetKey(wormhole->portal, wormhole->containerID, key))
+        // A target row always names a real port; retirement deletes the row.
+        if (wormhole->port == 0 || !buildWormholeTargetKey(wormhole->portal, wormhole->containerID, key))
         { runtimeRoutingFailed = true; return; }
         const __u16 port = htons(wormhole->port);
         desired[size_t(RuntimeMap::targets)].insert_or_assign(routingBytes(key), routingBytes(port));
@@ -3314,33 +3318,35 @@ public:
     return true;
   }
 
-  // Retain target and egress ownership for established TCP flows. This changes
-  // only Maglev eligibility, and the completion is the routing publication ACK.
-  void drainTCPWormholes(uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
-                         std::function<void(bool)> completion)
+  // The retirement marker's transitions apply only to an already-applied
+  // endpoint revision. An absent or reused fragment never succeeds.
+  bool retirementMatchesAppliedRevision(uint32_t containerID, const SwitchboardWormholeDesiredState& desired)
   {
-    // The drain is a transition of an already-applied listener revision.
-    // An absent or reused fragment must never produce a successful ACK.
     SwitchboardWormholeDesiredState prior = {};
     prior.wormholes = desired.wormholes;
     String bytes = {}, revision = {};
     auto applied = wormholeRevisionByContainer.find(containerID);
+    return applied != wormholeRevisionByContainer.end() && wormholesByContainer.find(containerID) != wormholesByContainer.end() &&
+           prodigyEncodeWormholeDesiredState(prior, bytes) &&
+           prodigyComputeWormholeDesiredStateRevision(containerID, bytes, revision) &&
+           applied->second.equals(revision);
+  }
+
+  // Drain: remove a retiring source's TCP and UDP endpoints from new-flow
+  // rings. Target and egress ownership stay for its established flows; the
+  // completion is the routing publication ACK.
+  void drainRetiringWormholes(uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
+                              std::function<void(bool)> completion)
+  {
+    if (!retirementMatchesAppliedRevision(containerID, desired)) { completion(false); return; }
     auto existing = wormholesByContainer.find(containerID);
-    if (applied == wormholeRevisionByContainer.end() || existing == wormholesByContainer.end() ||
-        !prodigyEncodeWormholeDesiredState(prior, bytes) ||
-        !prodigyComputeWormholeDesiredStateRevision(containerID, bytes, revision) ||
-        !applied->second.equals(revision))
-    {
-      completion(false);
-      return;
-    }
     Vector<SwitchboardPortal *> affected = {};
     for (auto *endpoint : existing->second)
     {
-      if (!endpoint || endpoint->proto != IPPROTO_TCP) continue;
+      if (!endpoint || (endpoint->proto != IPPROTO_TCP && endpoint->proto != IPPROTO_UDP)) continue;
       auto *portal = endpoint->portal;
       if (!portal || std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
-          return candidate && candidate->containerID != containerID && candidate->proto == IPPROTO_TCP &&
+          return candidate && candidate->containerID != containerID && candidate->proto == endpoint->proto &&
               wormholeAdmitsNewFlows(candidate);
         }))
       {
@@ -3351,12 +3357,61 @@ public:
     }
     if (affected.empty()) { completion(false); return; }
     for (auto *endpoint : existing->second)
-      if (endpoint && endpoint->proto == IPPROTO_TCP) endpoint->draining = true;
+      if (endpoint && (endpoint->proto == IPPROTO_TCP || endpoint->proto == IPPROTO_UDP)) endpoint->draining = true;
     // A duplicate can arrive while preparation or publication is pending.
     // Reuse the same generation and wait for the same kernel convergence.
     for (auto *portal : affected)
       if (!generateRingForPortal(portal)) { completion(false); return; }
     whenRingsReady(containerID, std::move(completion));
+  }
+
+  // Restore: the successor was lost before the stop, so the source returns
+  // to every new-flow ring. A retired target is never re-added: retirement
+  // happens only at the stop, which a restore cannot follow.
+  void restoreRetiringWormholes(uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
+                                std::function<void(bool)> completion)
+  {
+    if (!retirementMatchesAppliedRevision(containerID, desired)) { completion(false); return; }
+    auto existing = wormholesByContainer.find(containerID);
+    Vector<SwitchboardPortal *> affected = {};
+    for (auto *endpoint : existing->second)
+    {
+      if (!endpoint || !endpoint->portal) continue;
+      if (endpoint->retired) { completion(false); return; }
+      endpoint->draining = false;
+      if (std::find(affected.begin(), affected.end(), endpoint->portal) == affected.end()) affected.push_back(endpoint->portal);
+    }
+    for (auto *portal : affected)
+      if (!generateRingForPortal(portal)) { completion(false); return; }
+    whenRingsReady(containerID, std::move(completion));
+  }
+
+  // Phase 2, on the drained source's own machine, where its UDP flow rows
+  // live: delete its plain UDP targets so the next datagram of each flow is
+  // claimed by the successor. Deleting the row is the one representation of
+  // a retired target. Egress bindings stay so the source can still answer
+  // what it already received.
+  void retireDrainedUDPTargets(uint32_t containerID, std::function<void(bool)> completion)
+  {
+    // A source with no endpoints here has nothing to retire.
+    auto existing = wormholesByContainer.find(containerID);
+    if (existing == wormholesByContainer.end()) { completion(true); return; }
+    bool changed = false;
+    for (auto *endpoint : existing->second)
+    {
+      // QUIC connections keep their connection-ID route to the source until
+      // it stops, as TCP connections do; only plain UDP flows pass on.
+      if (!endpoint || endpoint->proto != IPPROTO_UDP || !endpoint->portal || endpoint->portal->isQuic) continue;
+      if (!endpoint->draining) { completion(false); return; }
+      changed = changed || !endpoint->retired;
+      endpoint->retired = true;
+    }
+    if (!changed)
+    {
+      completion(true);
+      return;
+    }
+    whenRingsReady(containerID, std::move(completion), RingConsumer::retirement);
   }
 
   void whenRingsReady(uint32_t containerID, std::function<void(bool)> completion,
@@ -4258,7 +4313,7 @@ public:
                                   const String& revision, const Vector<RetainedWormholeEndpoint>& rows) const
   {
     if (!thisNeuron || rows.empty() || rows.size() != desired.wormholes.size() ||
-        desired.protocolVersion != 1) return false;
+        desired.retiring()) return false;
     const uint128_t ownerUUID = rows.front().containerUUID;
     Container *container = nullptr;
     if (ownerUUID)
@@ -4466,7 +4521,7 @@ public:
   void closeWormholesToContainer(uint32_t containerID)
   {
     noteRuntimeContainerAccounted(containerID);
-    for (RingConsumer consumer : {RingConsumer::brainReceipt, RingConsumer::containerRefresh})
+    for (RingConsumer consumer : {RingConsumer::brainReceipt, RingConsumer::containerRefresh, RingConsumer::retirement})
     {
       const uint64_t key = uint64_t(containerID) | (uint64_t(consumer) << 32);
       if (auto waiting = ringWaiters.find(key); waiting != ringWaiters.end())
