@@ -4034,6 +4034,34 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     brain.deploymentsByApp.erase(uint16_t(62'023));
   }
 
+  // A stateful successor inherits its predecessor's data: a smaller storage
+  // grant than the live deployment holds (here grown by a vertical scaler)
+  // is refused with a reason before admission. The same storage passes this
+  // check and is refused later, here for its omitted credential policy.
+  {
+    ApplicationDeployment live = {};
+    seedStatefulDeployRequestPlan(live.plan, 62'024);
+    live.plan.config.storageMB = 1024;
+    brain.deploymentsByApp.insert_or_assign(uint16_t(62'024), &live);
+    DeploymentPlan smaller = {};
+    seedStatefulDeployRequestPlan(smaller, 62'024);
+    smaller.config.versionID = 2;
+    smaller.config.storageMB = 512;
+    smaller.hasApiCredentialPolicy = false;
+    smaller.apiCredentialPolicy = {};
+    suite.expect(submit(smaller, "StatefulStorageShrink"_ctv) ==
+                     "invalid plan: a stateful successor cannot lower storageMB below its live predecessor's "
+                     "(512 < 1024); stored data never shrinks in place"_ctv,
+                 "spin_application_refuses_a_stateful_successor_with_less_storage");
+    DeploymentPlan same = smaller;
+    same.config.versionID = 3;
+    same.config.storageMB = 1024;
+    suite.expect(submit(same, "StatefulStorageShrink"_ctv) ==
+                     "invalid plan: api credential policy declaration required"_ctv,
+                 "spin_application_admits_a_stateful_successor_keeping_storage_past_the_storage_check");
+    brain.deploymentsByApp.erase(uint16_t(62'024));
+  }
+
   DeploymentPlan unavailable = {};
   seedDeployRequestPlan(unavailable, 62'018);
   unavailable.apiCredentialPolicy.refreshPushEnabled = true;
@@ -37003,9 +37031,16 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
     if (!finalized) std::fprintf(stderr, "%s: recovery blocked: %s\n", label, blocker.c_str());
     suite.expect(finalized, "promoted_resize_recovery_finalizes");
 
-    // Each lagging member, and only it, is sent the grant once, asking for
-    // the applied observation.
+    // A request leaves the master only once its deltaID is durable.
+    auto settle = [&] {
+      while (!promoted.brain.pendingRuntimePersistence.empty()) promoted.brain.finishRuntimePersistence(true);
+    };
+    settle();
+
+    // Each lagging member, and only it, is sent the grant once, as a resize
+    // adoption request under its own deltaID.
     uint32_t sends = 0, wrongSends = 0;
+    uint64_t deltaIDs[3] = {};
     for (uint32_t index = 0; index < 3; ++index)
     {
       forEachMessageInBuffer(promoted.machines[index].neuron.wBuffer, [&](Message *message) {
@@ -37016,6 +37051,7 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
         uint32_t memoryMB = 0, storageMB = 0, graceSeconds = 0;
         bool downscale = true;
         uint8_t observationVersion = 0;
+        uint64_t deltaID = 0;
         Message::extractArg<ArgumentNature::fixed>(args, uuid);
         Message::extractArg<ArgumentNature::fixed>(args, cores);
         Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
@@ -37023,9 +37059,12 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
         Message::extractArg<ArgumentNature::fixed>(args, downscale);
         Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
         if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, observationVersion);
+        if (observationVersion == ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion &&
+            args < message->terminal())
+          Message::extractArg<ArgumentNature::fixed>(args, deltaID);
         const bool expected = uuid == promoted.members[index].uuid && memoryMB == targetMemoryMB && !downscale &&
-            (planReplicated || index == 2) && observationVersion == 1;
-        if (expected) ++sends; else ++wrongSends;
+            (planReplicated || index == 2) && deltaID != 0 && deltaIDs[index] == 0 && args == message->terminal();
+        if (expected) { ++sends; deltaIDs[index] = deltaID; } else ++wrongSends;
       });
     }
     suite.expect(promoted.deployment.plan.config.memoryMB == targetMemoryMB,
@@ -37037,20 +37076,212 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
     suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == lagging,
                  "promoted_resize_waits_for_the_lagging_members");
 
-    // Each lagging Neuron reports the applied grant; growth is unblocked.
+    // Each lagging member's store adopts the grant under its deltaID; once
+    // the recorded answers are durable, growth is unblocked.
     for (uint32_t index = 0; index < 3; ++index)
     {
       if (!planReplicated && index < 2) continue;
       String frame = {};
-      Message *reply = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources, uint8_t(1),
+      Message *reply = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources,
+          uint8_t(ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion),
           promoted.members[index].uuid, uint16_t(applicationSharedCPUCoreHint(plan.config)), targetMemoryMB,
-          plan.config.storageMB, uint8_t(1));
+          plan.config.storageMB, uint8_t(1), deltaIDs[index], uint8_t(ProdigyResizeOutcome::adopted), uint8_t(0),
+          String());
       promoted.brain.neuronHandler(&promoted.machines[index].neuron, reply);
     }
+    settle();
     suite.expect(ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == 0,
                  "promoted_resize_observations_unblock_growth");
     promoted.brain.mesh = nullptr;
   }
+}
+
+// Resize adoption records across a master takeover and a Neuron reconnect.
+// The old master's records are in the replicated authority state:
+// - member 0: a request whose deltaID was durable but never sent;
+// - member 1: an adopted answer recorded but whose observation the old
+//   master never applied (it was not yet durable and acknowledged);
+// - member 2: a resize finished before the takeover.
+// The promoted master sends member 0's request once, under its deltaID; it
+// accepts member 1's grant without asking again and applies member 1's
+// replayed answer at most once; it answers no deltaID twice, across a
+// duplicate reply, a stale reply and a reconnect of every Neuron.
+static void testPromotedMasterHonoursResizeAdoptionRecords(TestSuite& suite)
+{
+  StatefulAutoscaleMetricsFixtureOf<StreamingTestBrain> promoted(62'106, true);
+  promoted.deployment.plan.verticalScalers.push_back(statefulMemoryResizeScaler());
+  const uint32_t targetMemoryMB = 100 + statefulMemoryResizeScaler().increment;
+  promoted.deployment.plan.config.memoryMB = targetMemoryMB;
+  const ApplicationConfig& config = promoted.deployment.plan.config;
+  const uint16_t cores = uint16_t(applicationSharedCPUCoreHint(config));
+  StreamingTestBrain& brain = promoted.brain;
+  brain.masterAuthorityEpoch = 5;
+  brain.ignited = true;
+  brain.persistedMachineInventoryEnumerated = true;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0xA606));
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    Machine& machine = promoted.machines[index];
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 70 + int(index);
+    machine.neuron.connected = true;
+    machine.neuron.ioGeneration = 7;
+    machine.neuron.artifactChunksEnabled = true;
+    machine.neuron.verifiedInstalledBundleSHA256.assign("00000000000000000000000000000000"
+                                                     "00000000000000000000000000000000"_ctv);
+    machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
+    machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+    machine.runtimeReady = true;
+    ContainerView& member = promoted.members[index];
+    member.runtime_nLogicalCores = cores;
+    member.runtime_memoryMB = index == 0 ? 100 : config.totalMemoryMB();
+    member.runtime_storageMB = config.totalStorageMB();
+    brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+  }
+  auto record = [&](uint32_t index, uint64_t deltaID, bool adopted) {
+    ProdigyResizeAdoptionRecord value = {};
+    value.containerUUID = promoted.members[index].uuid;
+    value.deploymentID = config.deploymentID();
+    value.deltaID = deltaID;
+    value.cores = cores;
+    value.memoryMB = targetMemoryMB;
+    value.storageMB = config.storageMB;
+    if (adopted)
+    {
+      value.answered = true;
+      value.outcome = uint8_t(ProdigyResizeOutcome::adopted);
+      value.adoptedCores = cores;
+      value.adoptedMemoryMB = targetMemoryMB;
+      value.adoptedStorageMB = config.storageMB;
+    }
+    return value;
+  };
+  // Sorted by container, as the master keeps them.
+  brain.masterAuthorityRuntimeState.resizeAdoptions.clear();
+  brain.masterAuthorityRuntimeState.resizeAdoptions.push_back(record(0, 7, false));
+  brain.masterAuthorityRuntimeState.resizeAdoptions.push_back(record(1, 8, true));
+  brain.masterAuthorityRuntimeState.resizeAdoptions.push_back(record(2, 9, true));
+  brain.masterAuthorityRuntimeState.nextResizeDeltaID = 10;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+
+  // Every adjustContainerResources frame queued to a machine: its deltaID,
+  // or 0 for an unversioned frame.
+  auto requests = [&](uint32_t index) -> Vector<uint64_t> {
+    Vector<uint64_t> ids = {};
+    forEachMessageInBuffer(promoted.machines[index].neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      uint16_t frameCores = 0;
+      uint32_t memoryMB = 0, storageMB = 0, graceSeconds = 0;
+      bool downscale = false;
+      uint8_t version = 0;
+      uint64_t deltaID = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, frameCores);
+      Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+      Message::extractArg<ArgumentNature::fixed>(args, storageMB);
+      Message::extractArg<ArgumentNature::fixed>(args, downscale);
+      Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
+      if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, version);
+      if (version == ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion && args < message->terminal())
+        Message::extractArg<ArgumentNature::fixed>(args, deltaID);
+      if (uuid == promoted.members[index].uuid && memoryMB == targetMemoryMB) ids.push_back(deltaID);
+      else ids.push_back(UINT64_MAX);
+    });
+    return ids;
+  };
+  auto clearRequests = [&] {
+    for (Machine& machine : promoted.machines) machine.neuron.wBuffer.clear();
+  };
+  auto settle = [&] {
+    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  };
+  auto reply = [&](uint32_t index, uint64_t deltaID) {
+    String frame = {};
+    Message *message = buildNeuronMessage(frame, NeuronTopic::adjustContainerResources,
+        uint8_t(ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion),
+        promoted.members[index].uuid, cores, targetMemoryMB, config.storageMB, uint8_t(1), deltaID,
+        uint8_t(ProdigyResizeOutcome::adopted), uint8_t(0), String());
+    brain.neuronHandler(&promoted.machines[index].neuron, message);
+    settle();
+  };
+  const int32_t availableBefore[3] = {promoted.machines[0].memoryMB_available,
+                                      promoted.machines[1].memoryMB_available,
+                                      promoted.machines[2].memoryMB_available};
+
+  // Takeover: inventory recovery, then each Neuron's state upload (the
+  // reconnect that a new master always sees).
+  brain.recoveringPersistedNeuronInventory = true;
+  String blocker = {};
+  const bool finalized = brain.finalizePersistedNeuronInventoryRecovery(&blocker);
+  if (!finalized) std::fprintf(stderr, "adoption takeover: recovery blocked: %s\n", blocker.c_str());
+  settle();
+  const Vector<uint64_t> sent0 = requests(0), sent1 = requests(1), sent2 = requests(2);
+  // Each Neuron's reconnect re-sends the outstanding request once more,
+  // under the same deltaID; the Neuron coalesces it with the one it holds.
+  clearRequests();
+  for (Machine& machine : promoted.machines) brain.resendOutstandingResizes(&machine);
+  settle();
+  const Vector<uint64_t> resent0 = requests(0), resent1 = requests(1), resent2 = requests(2);
+  if (sent0.size() != 1 || resent0.size() != 1)
+    std::fprintf(stderr, "adoption takeover: member0 frames at recovery=%u (first id %llu) at reconnect=%u (first id %llu)\n",
+                 unsigned(sent0.size()), (unsigned long long)(sent0.empty() ? 0 : sent0[0]),
+                 unsigned(resent0.size()), (unsigned long long)(resent0.empty() ? 0 : resent0[0]));
+  suite.expect(finalized && sent0.size() == 1 && sent0[0] == 7 && sent1.empty() && sent2.empty(),
+               "resize_takeover_sends_the_durable_unsent_request_once_under_its_delta_id");
+  suite.expect(resent0.size() == 1 && resent0[0] == 7 && resent1.empty() && resent2.empty(),
+               "resize_takeover_reconnect_resends_only_the_outstanding_request_under_the_same_delta_id");
+  const ProdigyResizeAdoptionRecord *pending = brain.resizeAdoptionRecordView(promoted.members[0].uuid);
+  suite.expect(pending != nullptr && pending->deltaID == 7 && pending->outstanding() &&
+                   brain.masterAuthorityRuntimeState.nextResizeDeltaID == 10 &&
+                   ProdigyDeploymentTargetTestAccess::awaitsResize(promoted.deployment, promoted.members[0].uuid) &&
+                   !ProdigyDeploymentTargetTestAccess::awaitsResize(promoted.deployment, promoted.members[1].uuid) &&
+                   !ProdigyDeploymentTargetTestAccess::awaitsResize(promoted.deployment, promoted.members[2].uuid),
+               "resize_takeover_keeps_the_delta_id_and_waits_only_for_the_unanswered_member");
+
+  // Member 1's store replays its adopted answer after the reconnect: the
+  // master that lacked its observation applies it once; a second replay
+  // changes nothing.
+  const int32_t available1 = promoted.machines[1].memoryMB_available;
+  reply(1, 8);
+  const bool firstReplay = promoted.machines[1].memoryMB_available == available1 &&
+      !ProdigyDeploymentTargetTestAccess::awaitsResize(promoted.deployment, promoted.members[1].uuid);
+  reply(1, 8);
+  const ProdigyResizeAdoptionRecord *adopted1 = brain.resizeAdoptionRecordView(promoted.members[1].uuid);
+  suite.expect(firstReplay && promoted.machines[1].memoryMB_available == available1 && adopted1 != nullptr &&
+                   adopted1->deltaID == 8 && !adopted1->outstanding() &&
+                   adopted1->outcome == uint8_t(ProdigyResizeOutcome::adopted) && requests(1).empty(),
+               "resize_takeover_applies_a_recorded_answer_once");
+
+  // Member 0's store answers the re-sent request. A stale id is ignored, the
+  // pending one completes the resize, and its duplicate changes nothing.
+  reply(0, 3);
+  const bool staleIgnored = ProdigyDeploymentTargetTestAccess::awaitsResize(promoted.deployment, promoted.members[0].uuid);
+  reply(0, 7);
+  const int32_t available0 = promoted.machines[0].memoryMB_available;
+  const bool completed = !ProdigyDeploymentTargetTestAccess::awaitsResize(promoted.deployment, promoted.members[0].uuid) &&
+      ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(promoted.deployment) == 0;
+  reply(0, 7);
+  const ProdigyResizeAdoptionRecord *adopted0 = brain.resizeAdoptionRecordView(promoted.members[0].uuid);
+  suite.expect(staleIgnored && completed && adopted0 != nullptr && adopted0->deltaID == 7 && !adopted0->outstanding() &&
+                   promoted.machines[0].memoryMB_available == available0 &&
+                   promoted.members[0].runtime_memoryMB == config.totalMemoryMB(),
+               "resize_takeover_completes_the_pending_delta_once_and_ignores_stale_and_duplicate_answers");
+
+  // Another reconnect of every Neuron asks nothing again.
+  clearRequests();
+  for (Machine& machine : promoted.machines) brain.resendOutstandingResizes(&machine);
+  settle();
+  bool unchanged = requests(0).empty() && requests(1).empty() && requests(2).empty() &&
+      brain.masterAuthorityRuntimeState.nextResizeDeltaID == 10;
+  for (uint32_t index = 0; index < 3; ++index)
+    unchanged = unchanged && promoted.machines[index].memoryMB_available <= availableBefore[index];
+  suite.expect(unchanged, "resize_takeover_reconnect_after_completion_asks_no_delta_again");
+  brain.mesh = nullptr;
 }
 
 // A sharded store on a quarter of a shared core with a CPU
@@ -51505,6 +51736,7 @@ int main(void)
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testPromotedMasterFinishesUncoveredStatefulResize(suite);
+    testPromotedMasterHonoursResizeAdoptionRecords(suite);
     testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
     testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
@@ -52877,6 +53109,7 @@ int main(void)
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
   testPromotedMasterFinishesUncoveredStatefulResize(suite);
+  testPromotedMasterHonoursResizeAdoptionRecords(suite);
   testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
   testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);

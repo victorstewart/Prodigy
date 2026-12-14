@@ -6,8 +6,14 @@
 #define PRODIGY_STORAGE_OWNERSHIP_TESTING 1
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.receive.h>
+#include <prodigy/storage.usage.h>
+#include <atomic>
+#include <chrono>
 #include <fstream>
+#include <thread>
+#include <linux/capability.h>
 #include <linux/loop.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 
 #include <cstdio>
@@ -320,6 +326,119 @@ static void receiveCapacityTests(TestSuite& suite)
                "receive refuses empty, overwritten, inconsistent or short accounting");
 }
 
+// The storage usage walk races the store. A file or directory removed between
+// being listed and being inspected counts as zero and the walk stays complete,
+// so a store under write load always gets a sample. An entry that cannot be
+// read (EACCES) still makes a complete walk fail, and only that.
+static void storageUsageWalkTests(TestSuite& suite)
+{
+  const char *tmp = std::getenv("TMPDIR");
+  std::string pattern = std::string(tmp && tmp[0] ? tmp : "/tmp") + "/prodigy-storage-walk-XXXXXX";
+  if (::mkdtemp(pattern.data()) == nullptr)
+  {
+    suite.expect(false, "storage_usage_walk_creates_fixture");
+    return;
+  }
+  const std::filesystem::path root = pattern;
+  // A file that stays: every walk must count at least its blocks.
+  // Incompressible content, synced, so its allocation is real and stable.
+  uint64_t steadyBytes = 0;
+  {
+    std::string content(65536, '\0');
+    uint32_t seed = 0x9e3779b9u;
+    for (char& byte : content)
+    {
+      seed = seed * 1664525u + 1013904223u;
+      byte = char(seed >> 24);
+    }
+    const int fd = ::open((root / "steady").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    struct stat steady = {};
+    if (fd >= 0 && ::write(fd, content.data(), content.size()) == ssize_t(content.size()) && ::fsync(fd) == 0 &&
+        ::fstat(fd, &steady) == 0)
+      steadyBytes = uint64_t(steady.st_blocks) * 512;
+    if (fd >= 0) ::close(fd);
+  }
+  suite.expect(steadyBytes > 0, "storage_usage_walk_fixture_has_allocated_blocks");
+
+  std::atomic<bool> stop {false};
+  std::atomic<uint64_t> churned {0};
+  std::thread churn([&] {
+    const std::string block(4096, 'y');
+    for (uint64_t round = 0; !stop.load(std::memory_order_relaxed); ++round)
+    {
+      const std::filesystem::path directory = root / ("d" + std::to_string(round % 8));
+      const std::filesystem::path nested = directory / "nested";
+      std::error_code ignored;
+      std::filesystem::create_directories(nested, ignored);
+      for (int index = 0; index < 4; ++index)
+      {
+        std::ofstream(directory / ("f" + std::to_string(index))) << block;
+        std::ofstream(nested / ("g" + std::to_string(index))) << block;
+        std::ofstream(root / ("r" + std::to_string(index))) << block;
+      }
+      for (int index = 0; index < 4; ++index)
+      {
+        ::unlink((directory / ("f" + std::to_string(index))).c_str());
+        ::unlink((nested / ("g" + std::to_string(index))).c_str());
+        ::unlink((root / ("r" + std::to_string(index))).c_str());
+      }
+      ::rmdir(nested.c_str());
+      ::rmdir(directory.c_str());
+      churned.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  // A telemetry walk (the Neuron's storage metric) must not stop early
+  // either: a truncated walk under-reports what the store holds.
+  uint32_t walks = 0, incomplete = 0, truncated = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    uint64_t bytes = 0;
+    if (!prodigyApproximateAllocatedStorageBytes(root, bytes, nullptr, true) || bytes < steadyBytes) ++incomplete;
+    bytes = 0;
+    if (!prodigyApproximateAllocatedStorageBytes(root, bytes) || bytes < steadyBytes) ++truncated;
+    ++walks;
+  }
+  stop.store(true);
+  churn.join();
+  std::fprintf(stderr, "storage-usage-walk walks=%u incomplete=%u truncated=%u churnRounds=%llu\n", walks, incomplete,
+               truncated, (unsigned long long)churned.load());
+  suite.expect(walks > 100 && churned.load() > 100 && incomplete == 0,
+               "storage_usage_walk_under_concurrent_create_and_unlink_is_always_complete");
+  suite.expect(walks > 100 && truncated == 0, "storage_usage_telemetry_walk_under_concurrent_unlink_never_stops_early");
+
+  // An unreadable directory. Root reads anything through CAP_DAC_OVERRIDE and
+  // CAP_DAC_READ_SEARCH, so the child walks without them.
+  const std::filesystem::path locked = root / "locked";
+  std::filesystem::create_directory(locked);
+  std::ofstream(locked / "secret") << std::string(4096, 'z');
+  ::chmod(locked.c_str(), 0);
+  const pid_t child = ::fork();
+  if (child == 0)
+  {
+    if (::geteuid() == 0)
+    {
+      __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+      __user_cap_data_struct data[2] = {};
+      if (::syscall(SYS_capget, &header, data) != 0) ::_exit(10);
+      data[0].effective &= ~((1u << CAP_DAC_OVERRIDE) | (1u << CAP_DAC_READ_SEARCH));
+      if (::syscall(SYS_capset, &header, data) != 0) ::_exit(11);
+    }
+    uint64_t strict = 42, telemetry = 0;
+    const bool strictRefused = !prodigyApproximateAllocatedStorageBytes(root, strict, nullptr, true) && strict == 42;
+    const bool telemetryCounted = prodigyApproximateAllocatedStorageBytes(root, telemetry) && telemetry >= steadyBytes;
+    ::_exit((strictRefused ? 0 : 1) | (telemetryCounted ? 0 : 2));
+  }
+  int status = -1;
+  const bool waited = child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status);
+  suite.expect(waited && WEXITSTATUS(status) == 0,
+               "storage_usage_walk_unreadable_directory_fails_a_complete_walk_and_is_skipped_otherwise");
+  if (waited && WEXITSTATUS(status) != 0) std::fprintf(stderr, "storage-usage-walk permission child status=%d\n", WEXITSTATUS(status));
+  ::chmod(locked.c_str(), 0700);
+  std::error_code ignored;
+  std::filesystem::remove_all(root, ignored);
+}
+
 int main(int argc, char **argv)
 {
   if (argc < 1 || argc > 3 || (argc > 1 && (!argv[1][0] || argv[1][0] == '-'))) return EXIT_FAILURE;
@@ -337,6 +456,7 @@ int main(int argc, char **argv)
   }
   receiveCapacityTests(suite);
   storageOwnershipUnitTests(suite);
+  storageUsageWalkTests(suite);
   if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1], StorageFixture::combined);
 
   {

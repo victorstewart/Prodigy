@@ -10334,6 +10334,111 @@ static void testRoutineStatefulUnsafeReplacementsRefused(TestSuite& suite)
   }
 }
 
+// An operator's plan update whose only change is a smaller memoryMB. The
+// Brain never shrinks a stateful member in place through the resize frame
+// for this: the update relaunches each member at the new size by the plan's
+// own flags, one member at a time, the next only after the previous is
+// healthy and runtime-ready. In place keeps the member's container (UUID,
+// fragment, machine, storage) when it fits; otherwise moveConstructively
+// replaces it; with neither flag the update is refused.
+static void testRoutineStatefulMemoryOnlyDownsizeRelaunchesByPlanFlags(TestSuite& suite)
+{
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "memory_downsize_inplace_fixture_ready");
+    if (fixture.ready)
+    {
+      ApplicationDeployment *successor = fixture.successor;
+      const uint32_t smallerMB = fixture.source->plan.config.memoryMB / 2;
+      successor->plan.config.memoryMB = smallerMB;
+      const uint64_t successorID = successor->plan.config.deploymentID();
+      const size_t viewsBefore = fixture.brain.containers.size();
+      RoutineStatefulMemberIdentity identities[3] = {};
+      for (uint32_t index = 0; index < 3; ++index)
+      {
+        ContainerView *member = fixture.members[index];
+        identities[index] = {member, member->uuid, member->fragment, member->meshAddress, member->machine, member->shardGroup};
+      }
+      successor->deploy();
+      ContainerView *current = routineStatefulPendingInPlaceMember(successor);
+      bool oneAtATime = current != nullptr && successor->containers.size() == 1 && fixture.livePredecessors() == 2;
+      bool smallerGrant = true;
+      bytell_hash_set<ContainerView *> updated;
+      for (uint32_t round = 0; round < 3 && current != nullptr; ++round)
+      {
+        const Vector<NeuronContainerBootstrap> sent = routineStatefulInPlaceBootstraps(*current->machine, current);
+        smallerGrant = smallerGrant && sent.size() == 1 && sent[0].plan.uuid == current->uuid &&
+            sent[0].plan.config.memoryMB == smallerMB &&
+            sent[0].plan.config.storageMB == fixture.source->plan.config.storageMB;
+        updated.insert(current);
+        successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::stopping, String());
+        successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::applied, String());
+        successor->containerIsHealthy(current);
+        // Healthy alone never releases the next member.
+        oneAtATime = oneAtATime && routineStatefulPendingInPlaceMember(successor) == nullptr &&
+            successor->containers.size() == round + 1;
+        successor->containerIsRuntimeReady(current);
+        ContainerView *next = routineStatefulPendingInPlaceMember(successor);
+        if (round < 2) oneAtATime = oneAtATime && next != nullptr && !updated.contains(next);
+        current = next;
+      }
+      bool keptIdentity = updated.size() == 3 && fixture.brain.containers.size() == viewsBefore;
+      for (uint32_t index = 0; index < 3; ++index)
+        keptIdentity = keptIdentity && routineStatefulMemberKeptIdentity(identities[index], fixture.brain) &&
+            identities[index].view->deploymentID == successorID;
+      suite.expect(smallerGrant, "memory_downsize_inplace_relaunches_each_member_with_the_smaller_grant");
+      suite.expect(oneAtATime, "memory_downsize_inplace_takes_one_member_at_a_time_after_health_and_readiness");
+      suite.expect(keptIdentity && successor->state == DeploymentState::running && fixture.brain.failureCount == 0,
+                   "memory_downsize_inplace_keeps_each_member_uuid_and_storage");
+      fixture.source = nullptr;
+    }
+  }
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 3);
+    suite.expect(fixture.ready, "memory_downsize_constructive_fixture_ready");
+    if (fixture.ready)
+    {
+      ApplicationDeployment *successor = fixture.successor;
+      successor->plan.config.memoryMB = fixture.source->plan.config.memoryMB / 2;
+      successor->deploy();
+      bool constructive = successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
+          successor->containers.size() == 3;
+      for (DeploymentWork *meta : successor->toSchedule)
+        if (StatefulWork *work = std::get_if<StatefulWork>(meta); work && work->lifecycle == LifecycleOp::updateInPlace)
+          constructive = false;
+      suite.expect(constructive, "memory_downsize_constructive_plans_a_seeded_successor_per_member");
+      ContainerView *first = fixture.launchedSuccessor();
+      ContainerView *held = fixture.heldRetirement();
+      bool serial = first != nullptr && held != nullptr && fixture.livePredecessors() == 3 &&
+          fixture.launchedSuccessor(first) == nullptr;
+      if (first != nullptr)
+      {
+        successor->containerIsHealthy(first);
+        serial = serial && fixture.livePredecessors() == 3;
+        successor->containerIsRuntimeReady(first);
+      }
+      serial = serial && held != nullptr && held->state == ContainerState::destroying && fixture.livePredecessors() == 2;
+      suite.expect(serial, "memory_downsize_constructive_retires_one_member_only_after_its_successor_is_ready");
+    }
+  }
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, false);
+    suite.expect(fixture.ready, "memory_downsize_neither_fixture_ready");
+    if (fixture.ready)
+    {
+      fixture.successor->plan.config.memoryMB = fixture.source->plan.config.memoryMB / 2;
+      fixture.successor->deploy();
+      suite.expect(fixture.successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       std::strstr(fixture.brain.lastFailureMessage.c_str(), "allows neither update in place nor constructive") != nullptr &&
+                       fixture.allPredecessorsHealthy() && fixture.successor->containers.empty(),
+                   "memory_downsize_refused_when_the_plan_allows_neither_flag");
+    }
+  }
+}
+
 static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -13896,6 +14001,7 @@ int main(void)
     testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
     testRoutineStatefulUnsafeReplacementsRefused(suite);
+    testRoutineStatefulMemoryOnlyDownsizeRelaunchesByPlanFlags(suite);
     testAllSubscriberFollowsInPlaceUpdate(suite);
     testInplacePairingOrder(suite);
     dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -25906,6 +26012,7 @@ int main(void)
   testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
   testRoutineStatefulUnsafeReplacementsRefused(suite);
+  testRoutineStatefulMemoryOnlyDownsizeRelaunchesByPlanFlags(suite);
   testAllSubscriberFollowsInPlaceUpdate(suite);
 
   testPartialGreenRecoveryScheduling(suite);
