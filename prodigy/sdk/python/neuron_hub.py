@@ -341,8 +341,6 @@ class ContainerParameters:
    datacenter_unique_tag: int = 0
    flags: list[int] = field(default_factory=list)
    credential_bundle: CredentialBundle | None = None
-   # The container's own deployment, an opaque identity.
-   deployment_id: int = 0
    task_attempt_number: int = 0
 
 
@@ -786,7 +784,8 @@ def decode_container_parameters(data: bytes) -> ContainerParameters:
    params.flags = [reader.u64() for _ in range(reader.collection_count(_WIRE_FLAG_MIN_BYTES))]
    if reader.boolean():
       params.credential_bundle = _decode_credential_bundle_fields(reader)
-   params.deployment_id = reader.u64()
+   # deployment_id is carried on the wire but not exposed to applications.
+   reader.u64()
    params.task_attempt_number = reader.u32()
    if not reader.done():
       raise ProtocolError("container parameters have trailing bytes")

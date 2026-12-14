@@ -43,7 +43,6 @@ const parameters: ContainerParameters = {
    datacenterUniqueTag: 0,
    flags: [],
    credentialBundle: null,
-   deploymentID: 0n,
    taskAttemptNumber: 0,
 }
 

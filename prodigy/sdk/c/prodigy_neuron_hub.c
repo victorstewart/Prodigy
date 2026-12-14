@@ -1523,6 +1523,7 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
   uint32_t count = 0;
   uint8_t cgroup_count = 0;
   size_t index = 0;
+  uint64_t deployment_id = 0;
   prodigy_result result = PRODIGY_RESULT_OK;
 
   if (data == NULL || parameters == NULL)
@@ -1733,7 +1734,8 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     }
   }
 
-  result = prodigy_read_u64(&reader, &parameters->deployment_id);
+  /* deployment_id is carried on the wire but not exposed to applications. */
+  result = prodigy_read_u64(&reader, &deployment_id);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;

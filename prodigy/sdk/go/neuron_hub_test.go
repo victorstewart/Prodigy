@@ -416,8 +416,8 @@ func TestFixtureContainerParametersDecode(t *testing.T) {
 	if len(params.CredentialBundle.TLSResumptionSnapshots) != 1 {
 		t.Fatalf("unexpected embedded tls resumption snapshots: %#v", params.CredentialBundle.TLSResumptionSnapshots)
 	}
-	if params.DeploymentID != canonicalDeploymentID || params.TaskAttemptNumber != 1 {
-		t.Fatalf("deployment = %#x attempt = %d", params.DeploymentID, params.TaskAttemptNumber)
+	if params.TaskAttemptNumber != 1 {
+		t.Fatalf("attempt = %d", params.TaskAttemptNumber)
 	}
 
 	// Offsets into the canonical bytes: the name length, own_roles and the

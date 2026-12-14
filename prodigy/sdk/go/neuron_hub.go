@@ -346,9 +346,7 @@ type ContainerParameters struct {
 	DatacenterUniqueTag   uint8
 	Flags                 []uint64
 	CredentialBundle      *CredentialBundle
-	// DeploymentID is this container's own deployment, an opaque identity.
-	DeploymentID      uint64
-	TaskAttemptNumber uint32
+	TaskAttemptNumber     uint32
 }
 
 // HoldsRole reports whether this member holds role.
@@ -1176,7 +1174,8 @@ func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 		params.CredentialBundle = &bundle
 	}
 
-	if params.DeploymentID, err = decoder.u64(); err != nil {
+	// deployment_id is carried on the wire but not exposed to applications.
+	if _, err = decoder.u64(); err != nil {
 		return ContainerParameters{}, err
 	}
 	if params.TaskAttemptNumber, err = decoder.u32(); err != nil {

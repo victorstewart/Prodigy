@@ -347,8 +347,6 @@ struct ContainerParameters {
   std::uint8_t datacenterUniqueTag = 0;
   std::vector<std::uint64_t> flags;
   std::optional<CredentialBundle> credentialBundle;
-  // This container's own deployment: an opaque identity.
-  std::uint64_t deploymentID = 0;
   std::uint32_t taskAttemptNumber = 0;
 
   bool holdsRole(ServiceRole role) const
@@ -1637,7 +1635,9 @@ inline Result decodeContainerParameters(const std::uint8_t *data, std::size_t si
       decoded.credentialBundle.reset();
     }
 
-    if (reader.u64(decoded.deploymentID) == false ||
+    // deployment_id is carried on the wire but not exposed to applications.
+    std::uint64_t deploymentID = 0;
+    if (reader.u64(deploymentID) == false ||
         reader.u32(decoded.taskAttemptNumber) == false ||
         reader.done() == false)
     {

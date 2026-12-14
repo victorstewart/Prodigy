@@ -132,7 +132,6 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
    assert params.advertisement_pairings == [canonical_pairing(prodigy.NO_SHARD_GROUP, "Gateway")]
    assert params.just_crashed is False
    assert params.flags == [44, 55, 66]
-   assert params.deployment_id == 0x0005000000000009
    assert params.task_attempt_number == 1
    assert params.datacenter_unique_tag == 23
    assert params.credential_bundle is not None
@@ -145,7 +144,6 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
    assert current_params.shard_group == prodigy.NO_SHARD_GROUP
    assert current_params.own_services == []
    assert current_params.just_crashed is False
-   assert current_params.deployment_id == 0x0007000000000001
    assert current_params.task_attempt_number == 2
    return params
 

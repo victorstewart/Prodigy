@@ -2013,7 +2013,7 @@ int main(void)
       decoded.advertisement_pairings[0].peer_application_name_length,
       "Edge-1.a_b",
       "unexpected advertisement peer");
-  expect_true(decoded.deployment_id == 0x0007000000000003ULL && decoded.task_attempt_number == 2u, "unexpected task identity");
+  expect_true(decoded.task_attempt_number == 2u, "unexpected task identity");
   prodigy_container_parameters_free(&decoded);
 
   /* A trailing byte and the retired PRDPAR01 magic are rejected. */
@@ -2071,7 +2071,7 @@ int main(void)
       decoded.flag_count == 3u && decoded.flags[0] == 44u && decoded.flags[1] == 55u && decoded.flags[2] == 66u,
       "unexpected fixture flags");
   expect_true(
-      decoded.deployment_id == UINT64_C(0x0005000000000009) && decoded.task_attempt_number == 1u,
+      decoded.task_attempt_number == 1u,
       "unexpected fixture task identity");
   expect_true(decoded.has_credential_bundle == 1u, "missing fixture credential bundle");
   expect_true(decoded.credential_bundle.bundle_generation == 101u, "unexpected embedded fixture bundle generation");

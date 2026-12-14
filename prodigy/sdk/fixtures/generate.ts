@@ -842,7 +842,6 @@ function main(): void
    ])
    assert.equal(decodedParameters.subscriptionPairings[0]?.peerApplicationName, "Inventory")
    assert.equal(decodedParameters.advertisementPairings[0]?.peerShardGroup, NO_SHARD_GROUP)
-   assert.equal(decodedParameters.deploymentID, 0x0005000000000009n)
    assert.equal(decodedParameters.taskAttemptNumber, 1)
    assert.equal(decodedParameters.datacenterUniqueTag, 23)
    assert.equal(decodedParameters.flags.length, 3)

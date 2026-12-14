@@ -199,7 +199,7 @@ Latest startup field order:
 22. `deployment_id: u64`
 23. `task_attempt_number: u32`
 
-The SDK record exposes `application_name`, `own_roles`, `shard_group`, `shard_groups`, `own_services` (`{ role, shard_group, port }`), the two pairing arrays, `isolated_child_cgroups`, `deployment_id` and `task_attempt_number`, plus the unchanged fields. It has no `advertises` table: what the member advertises is `own_services`, keyed by role and shard group.
+The SDK record exposes `application_name`, `own_roles`, `shard_group`, `shard_groups`, `own_services` (`{ role, shard_group, port }`), the two pairing arrays, `isolated_child_cgroups` and `task_attempt_number`, plus the unchanged fields. It has no `advertises` table: what the member advertises is `own_services`, keyed by role and shard group.
 
 Startup pairing rules:
 
@@ -211,7 +211,7 @@ Startup state rules:
 
 - seed your local pairing state from the startup pairing arrays before processing live control frames
 - `application_name` and `own_roles` identify this container; `own_roles` bit 5 (`sharding`) means the plan is sharded
-- `deployment_id` is the container's own deployment, an opaque identity; do not decode it
+- `deployment_id` is carried on the wire but read and discarded by the SDKs; it is not exposed to applications (Rust still exposes it pending a decision)
 - `private6` is the container's private IPv6 prefix for mesh traffic and local binding decisions
 - `datacenter_unique_tag` is mutable state and may later be updated by a control frame
 
@@ -386,7 +386,7 @@ Each SDK exposes the notice as a no-op-by-default event plus a getter keyed by `
 
 Each SDK also exports a strict decoder for the 16-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
 
-The C SDK's callback table, pairing record, resource delta record and ready-frame helpers changed, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `9`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
+The C SDK's callback table, pairing record, container parameters (`deployment_id` was removed), resource delta record and ready-frame helpers changed, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `10`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 

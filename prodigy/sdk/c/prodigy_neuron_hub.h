@@ -17,7 +17,7 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "1.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V1"
 #define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 4u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 9u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 10u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -354,8 +354,6 @@ typedef struct prodigy_container_parameters {
   size_t flag_count;
   uint8_t has_credential_bundle;
   prodigy_credential_bundle credential_bundle;
-  /* This container's own deployment: an opaque identity. */
-  uint64_t deployment_id;
   uint32_t task_attempt_number;
 } prodigy_container_parameters;
 

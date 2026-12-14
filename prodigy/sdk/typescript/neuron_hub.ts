@@ -372,8 +372,6 @@ export interface ContainerParameters
    datacenterUniqueTag: number
    flags: bigint[]
    credentialBundle: CredentialBundle | null
-   // The container's own deployment, an opaque identity.
-   deploymentID: bigint
    taskAttemptNumber: number
 }
 
@@ -1052,7 +1050,6 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       datacenterUniqueTag: reader.u8(),
       flags: [],
       credentialBundle: null,
-      deploymentID: 0n,
       taskAttemptNumber: 0
    }
 
@@ -1067,7 +1064,8 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
       parameters.credentialBundle = decodeCredentialBundleFields(reader)
    }
 
-   parameters.deploymentID = reader.u64()
+   // deployment_id is carried on the wire but not exposed to applications.
+   reader.u64()
    parameters.taskAttemptNumber = reader.u32()
 
    if (!reader.done())

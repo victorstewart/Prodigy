@@ -80,7 +80,7 @@ Field order:
 19. `flags: array<u64>` (index 2 is the initial-store disposition)
 20. `has_credential_bundle: bool`
 21. `credential_bundle` if present
-22. `deployment_id: u64`, the container's own deployment, an opaque identity
+22. `deployment_id: u64`, the container's own deployment, an opaque identity; the SDKs read and discard it and do not expose it to applications (Rust still exposes it pending a decision)
 23. `task_attempt_number: u32`
 
 No byte may follow `task_attempt_number`.

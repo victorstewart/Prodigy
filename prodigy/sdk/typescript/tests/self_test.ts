@@ -863,7 +863,6 @@ async function main(): Promise<void>
    assertCanonicalPairing(parameters.advertisementPairings[0]!, sdk.NO_SHARD_GROUP, "Gateway")
    assert.equal(parameters.justCrashed, false)
    assert.deepEqual(parameters.flags, [44n, 55n, 66n])
-   assert.equal(parameters.deploymentID, 0x0005000000000009n)
    assert.equal(parameters.taskAttemptNumber, 1)
    assert.equal(parameters.datacenterUniqueTag, 23)
    assert.equal(parameters.credentialBundle?.bundleGeneration, 101n)
@@ -875,7 +874,6 @@ async function main(): Promise<void>
    assert.equal(currentParameters.shardGroup, sdk.NO_SHARD_GROUP)
    assert.deepEqual(currentParameters.ownServices, [])
    assert.equal(currentParameters.justCrashed, false)
-   assert.equal(currentParameters.deploymentID, 0x0007000000000001n)
    assert.equal(currentParameters.taskAttemptNumber, 2)
    testContainerParametersRejections()
 
