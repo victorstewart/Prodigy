@@ -92,6 +92,16 @@ case "${scenario}" in
    *) fail "unknown cancellation integration scenario: ${scenario}" ;;
 esac
 
+# Guest boot time is monotonic and available without spawning a process.
+# Keep timings in the test output even when a successful run removes its files.
+mark_phase()
+{
+   local uptime
+   read -r uptime _ < /proc/uptime
+   printf 'prodigy.cancel.timing scenario=%s stage=%s uptimeSeconds=%s\n' "${scenario}" "$1" "${uptime}" >&2
+}
+
+mark_phase start
 mkdir -p "${repo_root}/.run"
 task_root="$(mktemp -d "${repo_root}/.run/cancel-deployment-integration.XXXXXX")"
 # Mothership derives and owns the workspace; read it back from its create report.
@@ -198,6 +208,7 @@ run_mothership createCluster "${create_request}" >"${evidence}/create-cluster.lo
    fail "Mothership could not create the test cluster"
 }
 cluster_created=1
+mark_phase created
 workspace="$(sed -n 's/^    test workspaceRoot=\([^ ]*\) .*/\1/p' "${evidence}/create-cluster.log" | tail -n 1)"
 [[ "${workspace}" =~ ^/var/lib/prodigy-test-clusters/prodigy-vdc-0x[0-9a-fA-F]{1,32}$ ]] ||
    fail "createCluster did not report its Mothership-managed test workspace"
@@ -237,7 +248,7 @@ wait_cluster_healthy()
    local output="${evidence}/cluster-health.log"
    local healthy=0
    local ready=0
-   local master=""
+   local master="" first_master=""
    local deadline=$((SECONDS + 180))
    while (( SECONDS < deadline ))
    do
@@ -246,6 +257,11 @@ wait_cluster_healthy()
          healthy="$(rg -c '^[[:space:]]*Machine: state=healthy ' "${output}" 2>/dev/null || true)"
          ready="$(rg -c '^[[:space:]]*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "${output}" 2>/dev/null || true)"
          master="$(master_index_from_report "${output}")"
+         if [[ -n "${master}" && "${master}" != "${first_master}" ]]
+         then
+            mark_phase "reported-master-${master}"
+            first_master="${master}"
+         fi
          if [[ "${healthy:-0}" -ge 4 && "${ready:-0}" -ge 4 && -n "${master}" ]]
          then
             return 0
@@ -257,6 +273,7 @@ wait_cluster_healthy()
 }
 
 wait_cluster_healthy || fail "test cluster did not become healthy"
+mark_phase cluster-ready
 cp "${evidence}/cluster-health.log" "${evidence}/cluster-initial.log"
 
 reserve_application()
@@ -371,9 +388,12 @@ crash_current_master()
    local master
    master="$(master_index_from_report "${report}")"
    [[ "${master}" =~ ^[1-4]$ ]] || fail "could not identify current master before ${label}"
+   mark_phase crash
    run_mothership faultTestCluster "${cluster_name}" crash "${master}" 3000 0 0 0 \
       >"${evidence}/${label}.fault.log" 2>&1 || fail "Mothership fault failed at ${label}"
+   mark_phase fault-returned
    wait_cluster_healthy || fail "cluster did not recover after ${label}"
+   mark_phase cluster-recovered
    cp "${evidence}/cluster-health.log" "${evidence}/${label}.recovered.cluster.log"
 }
 
@@ -408,6 +428,7 @@ run_mothership deploy "${cluster_name}" "$(jq -c . "${healthy_plan}")" "${contai
    >"${evidence}/deploy-healthy.log" 2>&1 || fail "unrelated healthy application failed to deploy"
 wait_successor_complete "${healthy_name}" 1 "${evidence}/healthy.initial.report.log" ||
    fail "unrelated application did not become healthy"
+mark_phase control-ready
 
 run_scenario()
 {
@@ -451,11 +472,13 @@ run_scenario()
    done
    deployment_field_equals "${active_report}" "${active_version}" state DeploymentState::deploying ||
       fail "${phase}: active deployment never entered the cancellable transition"
+   mark_phase active-ready
 
    run_mothership deploy "${cluster_name}" "$(jq -c . "${successor_plan}")" "${container_artifact}" \
       >"${scenario_dir}/deploy-successor.log" 2>&1 || fail "${phase}: successor deployment was rejected"
    wait_exact_chain "${application_name}" "${active_version}" "${successor_version}" \
       "${scenario_dir}/chain.report.log" || fail "${phase}: exact active/successor chain was not observed"
+   mark_phase chain-ready
 
    local control_root="${workspace}/cancel-deployment-test"
    local phase_token="${phase}"
@@ -491,9 +514,11 @@ run_scenario()
          reason:"verified-guest cancellation recovery integration"
       }')"
 
+   mark_phase cancel
    local first_status=0
    run_mothership_timeout 15s cancelDeployment "${cluster_name}" "${cancel_request}" \
       >"${scenario_dir}/cancel-first.log" 2>&1 || first_status=$?
+   mark_phase cancel-first-returned
    if [[ "${phase}" == accepted ]]
    then
       [[ "${first_status}" -ne 0 ]] || fail "accepted: first deliberately dropped response unexpectedly arrived"
@@ -509,6 +534,7 @@ run_scenario()
    then
       local paused_marker="${control_root}/${operation_id}.paused.${phase_token}"
       wait_marker "${paused_marker}" || fail "${phase}: durable phase was not held at its crash barrier"
+      mark_phase paused
       if [[ "${phase}" == completed ]]
       then
          wait_marker "${control_root}/${operation_id}.reached.inject-replication-reorder" ||
@@ -540,6 +566,7 @@ run_scenario()
    local deadline=$((SECONDS + 120))
    while (( SECONDS < deadline ))
    do
+      mark_phase completion-query
       if run_mothership_timeout 30s cancelDeployment "${cluster_name}" "${cancel_request}" >"${final_cancel}" 2>&1 &&
          rg -q 'result=completed' "${final_cancel}"
       then
@@ -548,9 +575,11 @@ run_scenario()
       sleep 0.1
    done
    rg -q 'result=completed' "${final_cancel}" || fail "${phase}: durable completed tombstone was not recovered"
+   mark_phase completed
 
    wait_successor_complete "${application_name}" "${successor_version}" \
       "${scenario_dir}/successor.report.log" || fail "${phase}: successor did not become healthy"
+   mark_phase successor-ready
    deployment_field_equals "${scenario_dir}/successor.report.log" "${successor_version}" state DeploymentState::running ||
       fail "${phase}: successor did not reach its stable running state"
    if rg -q "versionID:[[:space:]]*${active_version}([^0-9]|\$)" "${scenario_dir}/successor.report.log"
@@ -578,9 +607,11 @@ application_report "${healthy_name}" "${evidence}/healthy-final.report.log" ||
 deployment_field_equals "${evidence}/healthy-final.report.log" 1 nHealthy 1 ||
    fail "unrelated healthy application did not survive all recovery scenarios"
 
+mark_phase remove
 run_mothership removeCluster "${cluster_name}" >"${evidence}/remove-cluster.log" 2>&1 ||
    fail "Mothership failed to remove its test cluster"
 cluster_created=0
 [[ ! -e "${workspace}" ]] || fail "Mothership left the test-cluster workspace behind"
+mark_phase removed
 
 echo "PASS: cancelDeployment ${scenario} recovery integration"
