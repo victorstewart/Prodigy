@@ -8456,7 +8456,7 @@ public:
   // remoteBootstrapStopStillWanted.
   static String remoteBootstrapStopCommand(const String& machineKey, const String& registeredInstance, bool& instanceKnown)
   {
-    String stop = "systemctl stop prodigy"_ctv;
+    const String stop = "systemctl stop prodigy"_ctv;
     String instance = {};
     const bool recorded = ProdigyRemoteBootstrapInstances::take(machineKey, instance);
     // What the machine's Neuron last registered with this Brain is newer
