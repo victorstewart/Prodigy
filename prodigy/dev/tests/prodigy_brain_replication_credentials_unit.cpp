@@ -6452,7 +6452,7 @@ static void testScaleOutRequiresWholeMembers(TestSuite& suite)
 }
 
 enum class ManagedReceiptCut {
-  immediate, backpressure, failed, superseded, lostAuthority, replacedDelegate,
+  immediate, backpressure, backpressureDeposed, failed, superseded, lostAuthority, replacedDelegate,
   attemptAck, attemptFailed, staleEpoch, canceled, changedDemand, explicitFailure
 };
 
@@ -6627,6 +6627,69 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     suite.expect(!provider.spinCalls && brain.deferred &&
                      brain.pendingProvisioningAcknowledgements.contains(originalID),
                  "managed_demand_no_provider_before_local_receipt");
+    if (cut == ManagedReceiptCut::backpressure || cut == ManagedReceiptCut::backpressureDeposed)
+    {
+      // Backpressure is not a failed save. The writer refused the write
+      // because earlier writes held its capacity, so nothing reached storage;
+      // the authority commit owner keeps the receipt pending until capacity
+      // returns, and no retry may wake the reservation before then.
+      auto complete = std::move(brain.deferred);
+      if (complete) complete(Result::backpressured);
+      brain.retryMasterAuthorityRuntimeStatePersistence();
+      brain.flushProvisioningAcknowledgements();
+      suite.expect(!provider.spinCalls && brain.masterAuthorityPersistencePending == 1 &&
+                       !brain.masterAuthorityRuntimeStateDurable &&
+                       brain.findPendingAddMachinesProvisioningIntent(originalID) &&
+                       brain.pendingProvisioningAcknowledgements.contains(originalID),
+                   "managed_demand_backpressured_save_stays_pending_without_spending");
+
+      // A restart while the save waits recovers only what was durable, which
+      // never held this reservation: nothing is bought for it.
+      ResumableAddMachinesBrain restarted;
+      restarted.masterAuthorityRuntimeState = brain.lastPersistedMasterAuthorityState;
+      thisBrain = &restarted;
+      restarted.iaas = &provider;
+      restarted.providerConfiguredForElection = true;
+      restarted.weAreMaster = true;
+      restarted.noMasterYet = false;
+      restarted.nBrains = 1;
+      restarted.brainConfig = brain.brainConfig;
+      restarted.authoritativeTopology = brain.authoritativeTopology;
+      restarted.masterAuthorityRuntimeStateDurable = true;
+      restarted.durableMasterAuthorityRuntimeStateGeneration = restarted.masterAuthorityRuntimeState.generation;
+      restarted.resumePendingAddMachinesOperations();
+      restarted.flushProvisioningAcknowledgements();
+      suite.expect(!provider.spinCalls && !provider.purchasePermits &&
+                       !restarted.findPendingAddMachinesProvisioningIntent(originalID) &&
+                       restarted.activeAddMachinesOperations.empty(),
+                   "managed_demand_restart_while_save_pending_buys_nothing");
+      thisBrain = &brain;
+      delete restarted.mesh;
+      restarted.mesh = nullptr;
+
+      if (cut == ManagedReceiptCut::backpressureDeposed)
+      {
+        // Deposed while the save waits: when capacity returns the write
+        // belongs to an old authority and completes failed, so this master
+        // never spends the reservation.
+        brain.advanceMasterAuthorityEpoch();
+        brain.weAreMaster = false;
+        brain.retryDeferredPersistenceBackpressureContinuations();
+        brain.flushProvisioningAcknowledgements();
+        suite.expect(!provider.spinCalls && !provider.purchasePermits &&
+                         brain.masterAuthorityPersistencePending == 0 &&
+                         brain.findPendingAddMachinesProvisioningIntent(originalID),
+                     "managed_demand_deposed_while_save_pending_spends_nothing");
+        cleanup();
+        return;
+      }
+
+      // Capacity returns: the same write lands and wakes the same reservation.
+      brain.retryDeferredPersistenceBackpressureContinuations();
+      suite.expect(brain.masterAuthorityPersistencePending == 0 && brain.masterAuthorityRuntimeStateDurable &&
+                       brain.durableMasterAuthorityRuntimeStateGeneration == state.generation,
+                   "managed_demand_backpressured_save_lands_when_capacity_returns");
+    }
     if (cut == ManagedReceiptCut::lostAuthority)
     {
       brain.advanceMasterAuthorityEpoch();
@@ -6639,8 +6702,8 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     }
     if (cut == ManagedReceiptCut::replacedDelegate) ++provider.inventoryBinding.generation;
     auto complete = std::move(brain.deferred);
-    if (complete) complete(cut == ManagedReceiptCut::backpressure ? Result::backpressured : Result::failed);
-    if (cut != ManagedReceiptCut::superseded)
+    if (complete) complete(Result::failed);
+    if (cut != ManagedReceiptCut::superseded && cut != ManagedReceiptCut::backpressure)
     {
       suite.expect(!provider.spinCalls && brain.findPendingAddMachinesProvisioningIntent(originalID),
                    "managed_demand_failed_save_keeps_original_reservation");
@@ -6766,7 +6829,8 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
 
 static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
 {
-  for (auto cut : {ManagedReceiptCut::immediate, ManagedReceiptCut::backpressure, ManagedReceiptCut::failed,
+  for (auto cut : {ManagedReceiptCut::immediate, ManagedReceiptCut::backpressure, ManagedReceiptCut::backpressureDeposed,
+                   ManagedReceiptCut::failed,
                    ManagedReceiptCut::superseded, ManagedReceiptCut::lostAuthority, ManagedReceiptCut::replacedDelegate,
                    ManagedReceiptCut::attemptAck, ManagedReceiptCut::attemptFailed, ManagedReceiptCut::staleEpoch,
                    ManagedReceiptCut::canceled, ManagedReceiptCut::changedDemand, ManagedReceiptCut::explicitFailure})
