@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The Rust SDK's container topic table must match the C++ SDK's, value by value.
+"""The Rust SDK's container topic table must match the C++ SDK's, value by value,
+and every SDK's service-role enum must carry the same five wire values.
 
 Both hubs decode the same wire numbers. A Rust variant that names a different
 topic than the C++ enum at the same number (27 once decoded as a
@@ -75,6 +76,40 @@ class SdkTopicTableContract(unittest.TestCase):
 
     def test_rust_decoder_matches_its_enum(self):
         self.assertEqual(self.decoded, self.rust)
+
+
+ROLE_VALUES = {"clients": 1, "siblings": 2, "cousins": 3, "seeding": 4, "sharding": 5}
+ROLE_ENTRY = re.compile(r'^\s*(?:PRODIGY_SERVICE_ROLE_|ServiceRole)?([A-Za-z]+)\s*(?:ServiceRole\s*)?[=:]\s*(\d+)\s*,?\s*$')
+
+
+def role_table(path, opening, closing):
+    text = (ROOT / path).read_text()
+    start = text.index(opening)
+    body = text[start:text.index(closing, start + len(opening))]
+    table = {}
+    for line in body.splitlines():
+        match = ROLE_ENTRY.match(line)
+        if match:
+            table[match.group(1).lower()] = int(match.group(2))
+    return table
+
+
+class SdkServiceRoleContract(unittest.TestCase):
+    """Every SDK names the five roles with the same wire values."""
+
+    SOURCES = {
+        "c": ("prodigy/sdk/c/prodigy_neuron_hub.h", "PRODIGY_SERVICE_ROLE_CLIENTS", "}"),
+        "cpp": ("prodigy/sdk/cpp/prodigy_service_role.h", "enum class ServiceRole", "}"),
+        "rust": ("prodigy/sdk/rust/neuron_hub.rs", "pub enum ServiceRole", "}"),
+        "go": ("prodigy/sdk/go/neuron_hub.go", "ServiceRoleClients", ")"),
+        "python": ("prodigy/sdk/python/neuron_hub.py", "class ServiceRole(IntEnum)", "\n\n\n"),
+        "typescript": ("prodigy/sdk/typescript/neuron_hub.ts", "export const ServiceRole", "}"),
+    }
+
+    def test_every_sdk_has_the_same_five_roles(self):
+        for language, (path, opening, closing) in self.SOURCES.items():
+            with self.subTest(language=language):
+                self.assertEqual(role_table(path, opening, closing), ROLE_VALUES)
 
 
 if __name__ == "__main__":
