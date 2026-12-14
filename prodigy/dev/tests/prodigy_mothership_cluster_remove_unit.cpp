@@ -898,8 +898,19 @@ int main(void)
                  !std::filesystem::exists(dropins) && std::filesystem::exists(containers / "store" / "keep"),
                  "uninstall_preserves_nonempty_container_storage");
     std::filesystem::remove(containers / "store" / "keep");
-    suite.expect(run() && !std::filesystem::exists(containers) && run(),
+    suite.expect(run() && !std::filesystem::exists(containers / "storage") && !std::filesystem::exists(containers / "store") &&
+                     std::filesystem::is_directory(containers) && run() && std::filesystem::is_directory(containers),
                  "uninstall_clears_empty_storage_directories_idempotently");
+    // /containers belongs to the host (tmpfiles, an operator, or /); removal
+    // clears only the directories below it. Outside the three guards that
+    // inspect it, every path the command names lies below /containers.
+    std::string unsubstituted(cleanup.c_str());
+    for (const char *guard : {"test -d /containers ", "test ! -L /containers ", "mountpoint -q /containers;"})
+      replaceAll(unsubstituted, guard, "@GUARD@");
+    bool onlyChildren = true;
+    for (size_t at = unsubstituted.find("/containers"); at != std::string::npos; at = unsubstituted.find("/containers", at + 1))
+      onlyChildren = onlyChildren && at + 11 < unsubstituted.size() && unsubstituted[at + 11] == '/';
+    suite.expect(onlyChildren, "uninstall_never_removes_the_containers_root");
     std::filesystem::remove_all(fixture);
   }
 
