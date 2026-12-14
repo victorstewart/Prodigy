@@ -1711,9 +1711,10 @@ endif()
 
 if (PROJECT_ENABLE_TESTS)
    # Runtime harness tests (the _prodigy_runtime_harness_test_candidates list
-   # below) run through this launcher: on a systemd host it gives each one a
-   # transient scope of its own with cpuset delegated, which the
-   # virtual-datacenter provider needs. See prodigy_dev_delegated_scope.sh.
+   # below) run through this launcher: it gives each one a cgroup of its own,
+   # below the delegated cgroup the PID-namespace wrapper provides, with the
+   # cpuset controller the virtual-datacenter provider needs. See
+   # prodigy_dev_delegated_scope.sh.
    # Inside that scope, prodigy_dev_test_deadline.sh holds the test to an
    # internal deadline below its CTest TIMEOUT, so its traps can still ask
    # Mothership to remove its cluster (see _prodigy_privileged_harness_tests).
@@ -2242,8 +2243,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    # These tests create test clusters or attach BPF programs. The
    # virtual-datacenter provider needs cpuset in the cgroup Mothership starts
    # in, and takes that whole cgroup. _prodigy_harness_launcher gives each
-   # test a transient systemd scope of its own with cpuset delegated. A guest
-   # without systemd is its own boundary, so these still run alone there.
+   # test a fresh child of the delegated cgroup that the PID-namespace wrapper
+   # (tests/prodigy_test_pid_namespace.sh) creates outside the namespace.
    if (_prodigy_runtime_harness_tests)
       set_tests_properties(
          ${_prodigy_runtime_harness_tests}
@@ -3305,6 +3306,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       set(_prodigy_harness_default_timeout 1500)
    endif()
    foreach(_prodigy_test_name IN LISTS _prodigy_privileged_harness_tests)
+      # A harness test skips (77) and says why when the PID-namespace wrapper
+      # provided no delegated cgroup (prodigy_dev_delegated_scope.sh).
+      set_tests_properties(${_prodigy_test_name} PROPERTIES SKIP_RETURN_CODE 77)
       get_test_property(${_prodigy_test_name} TIMEOUT _prodigy_test_timeout)
       if (NOT _prodigy_test_timeout)
          set(_prodigy_test_timeout ${_prodigy_harness_default_timeout})
@@ -3376,9 +3380,9 @@ endforeach()
 
 # A Prodigy test that signals a computed pid of -1 as root kills every process
 # on the machine. Tests therefore run as root only inside a private PID
-# namespace (unshare --pid --fork --kill-child --mount-proc). CTest checks that
-# before it starts any test, and every test executable checks it again when run
-# directly.
+# namespace whose init reaps orphans (tests/prodigy_test_pid_namespace.sh).
+# CTest checks that before it starts any test, and every test executable checks
+# it again when run directly.
 if (PROJECT_ENABLE_TESTS)
    add_test(
       NAME prodigy_test_signal_contract

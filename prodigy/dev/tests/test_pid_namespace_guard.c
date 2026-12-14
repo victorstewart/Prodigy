@@ -17,10 +17,18 @@ __attribute__((constructor)) static void prodigyTestRefuseRootOutsidePidNamespac
    // The kernel's initial PID namespace always has inode 0xEFFFFFFC.
    char link[64] = {0};
    const ssize_t length = readlink("/proc/self/ns/pid", link, sizeof(link) - 1);
-   if (length > 0 && strcmp(link, "pid:[4026531836]") != 0) return;
+   if (length > 0 && strcmp(link, "pid:[4026531836]") != 0)
+   {
+      // As the namespace's pid 1 the test would never reap orphans, and a
+      // daemon it stopped would stay a zombie that still looks alive.
+      if (getpid() != 1) return;
+      fprintf(stderr, "REFUSED: a Prodigy test must not be pid 1 of its PID namespace; that init does not reap orphans.\n"
+                      "Run: prodigy/dev/tests/prodigy_test_pid_namespace.sh <ctest or test binary>\n");
+      _exit(2);
+   }
 
    fprintf(stderr, "REFUSED: Prodigy tests run as root only inside a private PID namespace (pid namespace '%s').\n"
-                   "Run: unshare --pid --fork --kill-child --mount-proc -- <ctest or test binary>\n",
+                   "Run: prodigy/dev/tests/prodigy_test_pid_namespace.sh <ctest or test binary>\n",
            length > 0 ? link : "unreadable");
    _exit(2);
 }
