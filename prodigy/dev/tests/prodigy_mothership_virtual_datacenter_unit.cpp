@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <initializer_list>
 #include <tuple>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <services/debug.h>
 
@@ -1784,6 +1785,7 @@ done
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"legacy-recovery-v6-codec"}) == false) return 2;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && std::strcmp(only, "legacy-recovery-v6-codec") == 0)
   {

@@ -7,6 +7,7 @@
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.daemon.hooks.h>
 #include <services/debug.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <chrono>
 #include <cstdio>
@@ -782,6 +783,21 @@ void testFreshStoreDirectory(TestSuite& suite, const std::string& base)
 
 int main(int argc, char **argv)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_MOTHERSHIP_DAEMON_UNIT_ONLY", {
+        "cloexec",
+        "concurrent",
+        "crash-recovery",
+        "disconnect",
+        "fresh-store",
+        "idle",
+        "many-threads",
+        "permissions",
+        "refresh-race",
+        "shutdown-race",
+        "single-instance",
+        "state-removed",
+        "terminate",
+        "version"}) == false) return 2;
   if (argc >= 2 && std::strcmp(argv[1], MothershipDaemon::daemonFlag) == 0)
   {
     // The production hooks, except that a case may place its test clusters'

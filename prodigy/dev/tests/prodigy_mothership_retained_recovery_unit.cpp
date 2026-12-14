@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <prodigy/mothership/mothership.retained.recovery.h>
 #include <prodigy/mothership/mothership.retained.recovery.command.h>
@@ -924,6 +925,7 @@ static void assertRuntimeRecoveryStartupAuthorityPreparation()
 
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"retained-cid", "retained-graph"}) == false) return 2;
   assertRuntimeStartupCapturedSourceCodec();
   assertRuntimeRecoveryStartupAuthorityPreparation();
   // Generic runtime recovery may inspect only decoded private copies.  Its

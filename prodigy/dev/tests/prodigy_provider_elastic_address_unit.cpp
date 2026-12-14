@@ -3,6 +3,7 @@
 #include <prodigy/iaas/aws/aws.h>
 #include <prodigy/iaas/gcp/gcp.h>
 #include <prodigy/iaas/azure/azure.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -887,6 +888,7 @@ static void testAwsInventoryCompleteness(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"aws-failed-purchase"}) == false) return 2;
   TestSuite suite = {};
 
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "aws-failed-purchase") == 0)

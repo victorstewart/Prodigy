@@ -6,6 +6,7 @@
 #include <prodigy/iaas/gcp/gcp.h>
 #include <prodigy/iaas/azure/azure.h>
 #include <prodigy/iaas/vultr/vultr.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -421,6 +422,7 @@ static void testVultrBoundPurchase(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"vultr-failed-purchase"}) == false) return 2;
   TestSuite suite = {};
 
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-failed-purchase") == 0)

@@ -4,6 +4,7 @@
 #include <networking/message.h>
 #include <networking/multiplexer.h>
 #include <networking/ring.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <prodigy/artifact.io.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
@@ -3021,6 +3022,7 @@ static void runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(TestSuite& suite)
 
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"tcp-inventory-replay-owner"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "tcp-inventory-replay-owner") == 0)

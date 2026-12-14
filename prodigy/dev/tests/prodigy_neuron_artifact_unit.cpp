@@ -7,6 +7,7 @@
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <atomic>
 #include <chrono>
@@ -2378,6 +2379,14 @@ static void testBoundedStorageCommands(TestSuite& suite)
 
 int main()
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "btrfs-image-install",
+        "container-artifact-verification-async",
+        "container-materialization-async",
+        "hardware-inventory-retry",
+        "post-exec-digest-fault",
+        "storage-telemetry",
+        "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if (const char *mode = std::getenv(workerExecFixtureMode)) return verifyWorkerExecSuccessor(mode);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-exec-carrier") == 0)

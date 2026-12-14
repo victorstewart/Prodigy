@@ -3,6 +3,7 @@
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <cstdio>
 #include <cstring>
@@ -3121,6 +3122,29 @@ static void runMachineClaimResumeMutationFixture(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "adopted-rack-topology-rebind",
+        "collapsed-unstarted-successor",
+        "direct-master-claim-reconciliation",
+        "follower-bootstrap-heartbeat-ticker",
+        "forced-non-connector-fallback",
+        "fragmented-artifact-heartbeat-ring",
+        "ghost-master-registration",
+        "initial-connect-failure-retry",
+        "machine-claim-resume-mutation",
+        "machine-decommission-evacuation-receipt",
+        "machine-decommission-suspended-drain",
+        "management-endpoint",
+        "neuron-reconnect-inventory",
+        "pending-designated-master-recovery",
+        "promoted-canonical-connector-recovery",
+        "recovered-inventory-whiteholes",
+        "recovered-queued-intermediates",
+        "restored-deployment-chain",
+        "restored-inventory-replay-progress",
+        "should-we-connect-family-fallback",
+        "stranded-follower-reconnect",
+        "tls-fragmented-artifact-heartbeat-ring"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 

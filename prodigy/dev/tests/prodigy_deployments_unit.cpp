@@ -11,6 +11,7 @@
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/neuron/containers.h>
 #include <prodigy/persistent.state.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <chrono>
 #include <optional>
@@ -14413,6 +14414,50 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
 
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "bootstrap-seeding-subscription",
+        "bounded-failure-report",
+        "drain-machine-index",
+        "late-health-promotion",
+        "queued-inplace-reservation",
+        "raw-cloned-child-credentials",
+        "replacement-wait-lifetime",
+        "retained-hot-chain",
+        "retained-store-failure",
+        "routed-registered-wormhole-placement",
+        "routine-stateful-rollout",
+        "runtime-ready-advertisement",
+        "shard-group-machine-separation",
+        "single-holder",
+        "stateful-combined-scalers",
+        "stateful-inplace-capacity",
+        "stateful-previous-retirement",
+        "stateless-autoscale",
+        "storage-backing",
+        "storage-parent-traversal",
+        "storage-pool-placement"},
+      {
+        "PRODIGY_TEST_API_CREDENTIAL_PARSER_ONLY",
+        "PRODIGY_TEST_CGROUP_DRAIN_ONLY",
+        "PRODIGY_TEST_COLD_RESTART_STORAGE_ONLY",
+        "PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY",
+        "PRODIGY_TEST_FRESH_STATEFUL_FLOOR_ONLY",
+        "PRODIGY_TEST_HOST_PUBLIC_WHITEHOLE_LEASE_ONLY",
+        "PRODIGY_TEST_INPLACE_PAIRING_ONLY",
+        "PRODIGY_TEST_PENDING_CREATE_MARKER_ONLY",
+        "PRODIGY_TEST_PROTECTED_COUSIN_SERVICE_DEFINITIONS_ONLY",
+        "PRODIGY_TEST_RECOVERED_STATEFUL_MASTER_ADVERTISEMENT_ONLY",
+        "PRODIGY_TEST_RECOVERED_STATEFUL_TARGET_ONLY",
+        "PRODIGY_TEST_RESIDUAL_NETKIT_CLASSIFIER_ONLY",
+        "PRODIGY_TEST_RESIDUAL_NETKIT_LIVE_ONLY",
+        "PRODIGY_TEST_ROOTFS_MOUNT_TARGET_ONLY",
+        "PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY",
+        "PRODIGY_TEST_STATEFUL_HORIZONTAL_DISPATCH_ONLY",
+        "PRODIGY_TEST_STORAGE_HANDOFF_ONLY",
+        "PRODIGY_TEST_STORAGE_PARENT_ONLY",
+        "PRODIGY_TEST_STORAGE_QUOTA_ONLY",
+        "PRODIGY_TEST_STORAGE_REFLINK_ONLY",
+        "PRODIGY_TEST_STORAGE_REPLACEMENT_ONLY"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   const char *selector = std::getenv("PRODIGY_TEST_ONLY");

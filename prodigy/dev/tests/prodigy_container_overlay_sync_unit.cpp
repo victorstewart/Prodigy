@@ -1,6 +1,7 @@
 #include <limits.h>
 #include <networking/includes.h>
 #include <services/debug.h>
+#include <prodigy/dev/tests/test_selector.h>
 
 #include <bpf/libbpf.h>
 #include <ebpf/common/structs.h>
@@ -3106,6 +3107,13 @@ static int runOverlaySyncUnit(void)
 // process log; a test must never create or grow a file at the host root.
 int main(void)
 {
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "adopted-host-ingress-overlay",
+        "container-peer-runtime-sync",
+        "container-router-bpf-path",
+        "declared-network-shared-pairing-plan",
+        "pairing-forwarding-tables",
+        "private-session-flow"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   constexpr const char *hostRootAttachLog = "/switchboard.attach.log";
   struct stat before = {};

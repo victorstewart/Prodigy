@@ -3450,3 +3450,45 @@ if (PROJECT_ENABLE_TESTS)
    list(LENGTH prodigy_test_executables prodigy_test_executable_count)
    message(STATUS "PID namespace guard linked into ${prodigy_test_executable_count} test executables")
 endif()
+
+# A unit given a test selector it does not know refuses to run instead of
+# falling through to its full suite (tests/test_selector.h). The contract keeps
+# every unit's list equal to the selectors its source compares against, and
+# each unit with selectors proves the refusal: exit non-zero, no test run.
+if (PROJECT_ENABLE_TESTS)
+   add_test(
+      NAME prodigy_test_selector_contract
+      COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_selector_contract.py ${PRODIGY_ROOT}
+   )
+   set_tests_properties(prodigy_test_selector_contract PROPERTIES TIMEOUT 60)
+   foreach(prodigy_selector_unit IN ITEMS
+         prodigy_brain_master_uuid_unit
+         prodigy_brain_replication_credentials_unit
+         prodigy_container_overlay_sync_unit
+         prodigy_deployments_unit
+         prodigy_mothership_daemon_unit
+         prodigy_mothership_pricing_unit
+         prodigy_mothership_retained_recovery_unit
+         prodigy_mothership_unix_connect_unit
+         prodigy_mothership_virtual_datacenter_unit
+         prodigy_neuron_artifact_unit
+         prodigy_persistent_state_unit
+         prodigy_provider_elastic_address_unit
+         prodigy_provider_rack_unit
+         prodigy_runtime_persistence_unit
+         prodigy_switchboard_ring_publication_unit)
+      if (NOT TARGET ${prodigy_selector_unit})
+         continue()
+      endif()
+      set(prodigy_selector_variable PRODIGY_TEST_ONLY)
+      if (prodigy_selector_unit STREQUAL "prodigy_mothership_daemon_unit")
+         set(prodigy_selector_variable PRODIGY_MOTHERSHIP_DAEMON_UNIT_ONLY)
+      endif()
+      add_test(
+         NAME ${prodigy_selector_unit}_unknown_selector
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_selector_refusal.sh
+                 $<TARGET_FILE:${prodigy_selector_unit}> ${prodigy_selector_variable}
+      )
+      set_tests_properties(${prodigy_selector_unit}_unknown_selector PROPERTIES TIMEOUT 60)
+   endforeach()
+endif()
