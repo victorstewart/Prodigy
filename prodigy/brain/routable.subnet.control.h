@@ -568,6 +568,9 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   {
     return;
   }
+#if PRODIGY_DEBUG
+  traceAuthorityCommit("peer-ack", acknowledgement.generation, peer->uuid);
+#endif
   if (acknowledgement.generation >= tracking.acknowledgedGeneration)
   {
     tracking.acknowledgedGeneration = acknowledgement.generation;
