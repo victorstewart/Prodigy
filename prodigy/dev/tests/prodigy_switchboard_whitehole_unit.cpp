@@ -3988,6 +3988,60 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
     clearWormholeFlows();
     expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, target4, htons(8443)),
                 "ipv4_restores_first_replica_target_after_expiry_check");
+
+    // An in-place restart keeps the container's identity and target row but
+    // publishes its exposure under a new owner generation, while the portal
+    // keeps its own. A row recorded by the dead incarnation (A) therefore
+    // carries a binding the live incarnation (B) never installs: the next
+    // datagram passes the flow to B instead of being refused until expiry.
+    switchboard_wormhole_flow incarnationA = public4;
+    incarnationA.binding.flow4.endpoint_generation = public4.binding.flow4.endpoint_generation ^ 0x5a5a5a5aULL;
+    incarnationA.expiresAtNs = UINT64_MAX;
+    switchboard_wormhole_flow incarnationAEstablished = incarnationA;
+    incarnationAEstablished.phase = SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
+    incarnationAEstablished.expectedAck = 0;
+    clearWormholeFlows();
+    expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, ownerKey4, incarnationA) &&
+                    runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, selected, sizeof(selected)) == 0 &&
+                    std::memcmp(&pendingOwner.binding, &public4.binding, sizeof(public4.binding)) == 0,
+                "ipv4_restarted_incarnation_takes_pending_flow_of_its_earlier_incarnation");
+    clearWormholeFlows();
+    expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, ownerKey4, incarnationAEstablished) &&
+                    runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey4, pendingOwner) == false &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
+                    std::memcmp(pendingOwner.container, selected, sizeof(selected)) == 0 &&
+                    std::memcmp(&pendingOwner.binding, &public4.binding, sizeof(public4.binding)) == 0,
+                "ipv4_restarted_incarnation_takes_established_flow_of_its_earlier_incarnation");
+
+    // The rule names only the selected container: a live target's row whose
+    // binding differs is never taken by another container, and another
+    // portal's row is never touched.
+    clearWormholeFlows();
+    switchboard_wormhole_flow observed = {};
+    expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, ownerKey4, incarnationA) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_SHOT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, observed) &&
+                    std::memcmp(&observed, &incarnationA, sizeof(observed)) == 0,
+                "ipv4_live_target_row_of_another_incarnation_is_never_taken_by_another_container");
+    clearWormholeFlows();
+    expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, ownerKey4, incarnationAEstablished) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_SHOT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey4, observed) &&
+                    std::memcmp(observed.container, selected, sizeof(selected)) == 0 &&
+                    std::memcmp(&observed.binding, &incarnationA.binding, sizeof(observed.binding)) == 0,
+                "ipv4_live_target_established_row_of_another_incarnation_is_never_taken_by_another_container");
+    clearWormholeFlows();
+    switchboard_wormhole_flow otherPortalIncarnation = incarnationA;
+    otherPortalIncarnation.binding.owner_generation = binding4.owner_generation + 7u;
+    expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, otherPortalKey, otherPortalIncarnation) &&
+                    runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, otherPortalKey, observed) &&
+                    std::memcmp(&observed, &otherPortalIncarnation, sizeof(observed)) == 0,
+                "ipv4_other_portal_row_of_another_incarnation_is_never_touched");
+    clearWormholeFlows();
   }
 
   clearWormholeFlows();
@@ -4182,6 +4236,32 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
                 "ipv6_retired_established_owner_row_is_untouched_by_the_successor_flow");
     expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, targetSelected6, htons(8443)),
                 "ipv6_restores_selected_target");
+
+    // An in-place restart publishes the container's exposure under a new
+    // owner generation. IPv6 rows are keyed by that generation, so the
+    // restarted incarnation's flow is a new row; the dead incarnation's row
+    // is never consulted and is left to the expiry collector.
+    {
+      clearWormholeFlows();
+      switchboard_wormhole_flow incarnationA6 = claimed6;
+      incarnationA6.expiresAtNs = UINT64_MAX;
+      switchboard_wormhole_egress_binding restarted6 = binding;
+      restarted6.owner_generation = binding.owner_generation + 11u;
+      switchboard_wormhole_flow_key restartedKey6 = switchboardWormholeFlowMapKey(&replyKey, restarted6.owner_generation);
+      switchboard_wormhole_flow observed6 = {};
+      expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, ownerKey, incarnationA6) &&
+                      updateProgramMapElement(host, "wh_egress"_ctv, exposure, restarted6) &&
+                      runHost(overlaySelected6, hostOutput) == TC_ACT_REDIRECT &&
+                      lookupProgramMapElement(host, "wh_pending"_ctv, restartedKey6, observed6) &&
+                      std::memcmp(observed6.container, selected, sizeof(selected)) == 0 &&
+                      std::memcmp(&observed6.binding, &restarted6, sizeof(restarted6)) == 0 &&
+                      lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey, observed6) &&
+                      std::memcmp(&observed6, &incarnationA6, sizeof(observed6)) == 0,
+                  "ipv6_restarted_incarnation_flow_is_its_own_row");
+      expectNamed(updateProgramMapElement(host, "wh_egress"_ctv, exposure, binding),
+                  "ipv6_restores_selected_incarnation");
+      clearWormholeFlows();
+    }
     clearWormholeFlows();
     switchboard_wormhole_flow_key otherPortalKey6 = switchboardWormholeFlowMapKey(&replyKey, binding.owner_generation + 7u);
     switchboard_wormhole_flow otherPortal6 = claimed6;

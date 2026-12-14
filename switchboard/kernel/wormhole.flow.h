@@ -52,6 +52,31 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwn
   return targetPort == NULL || *targetPort == 0;
 }
 
+// A row no longer belongs to a live owner when that owner left the slot's
+// targets, or when it names the very container selection chose now but not
+// the binding that container installs now. The second case is an earlier
+// incarnation of the same container: an in-place restart publishes the
+// container's exposure under a new owner generation while the portal keeps
+// its own, so the new incarnation's flow binding differs from the one the
+// dead process recorded. A row of another container is still that
+// container's while it remains a target.
+__attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwnerSuperseded(
+    __u32 ownerSlot,
+    const struct switchboard_wormhole_flow *state,
+    const struct switchboard_wormhole_egress_binding *binding,
+    const __u8 container[5])
+{
+  if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT || state == NULL || binding == NULL || container == NULL)
+  {
+    return false;
+  }
+  if (bpf_memcmp(state->container, container, sizeof(state->container)) == 0)
+  {
+    return bpf_memcmp(&state->binding, binding, sizeof(*binding)) != 0;
+  }
+  return switchboardWormholeFlowOwnerRetired(ownerSlot, state);
+}
+
 __attribute__((__always_inline__)) static inline __u64 switchboardWormholeFlowAtomicTransition(const struct switchboard_wormhole_flow *state)
 {
   return __sync_val_compare_and_swap((__u64 *)&state->transition, 0, 0);
@@ -249,13 +274,14 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPendingWor
     return true;
   }
 
-  // The recorded owner left the slot's targets: the flow passes to the
-  // target that selection chose now. A late reply from the retired owner no
-  // longer matches and is dropped; it cannot claim, as only ingress claims.
-  // An expired row is never replaced: the expiry collector deletes only rows
-  // it read as expired, so packet paths leave those keys to it.
+  // The recorded owner left the slot's targets, or is an earlier incarnation
+  // of the selected container: the flow passes to the target that selection
+  // chose now. A late reply from the superseded owner no longer matches and
+  // is dropped; it cannot claim, as only ingress claims. An expired row is
+  // never replaced: the expiry collector deletes only rows it read as
+  // expired, so packet paths leave those keys to it.
   if (switchboardWormholeFlowAtomicExpiry(state) <= now ||
-      switchboardWormholeFlowOwnerRetired(ownerSlot, state) == false ||
+      switchboardWormholeFlowOwnerSuperseded(ownerSlot, state, &desired->binding, desired->container) == false ||
       bpf_map_update_elem(&wh_pending, &ownerKey, desired, BPF_EXIST) != 0)
   {
     return false;
@@ -279,11 +305,13 @@ __attribute__((__always_inline__)) static inline bool switchboardCurrentContaine
   return true;
 }
 
-// An established owner that left the slot's targets no longer holds the
-// flow: delete its row so the claim below can pass the flow on. Returns true
-// when the row is gone.
+// An established owner that left the slot's targets, or an earlier
+// incarnation of the selected container, no longer holds the flow: delete
+// its row so the claim below can pass the flow on. Returns true when the row
+// is gone.
 __attribute__((__always_inline__)) static inline bool switchboardRetireEstablishedWormholeFlowOwner(const struct flow_key *key,
                                                                                                      const struct switchboard_wormhole_egress_binding *binding,
+                                                                                                     const __u8 container[5],
                                                                                                      __u32 ownerSlot)
 {
   if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
@@ -299,7 +327,7 @@ __attribute__((__always_inline__)) static inline bool switchboardRetireEstablish
   // As for pending rows, an expired row stays for the expiry collector: a
   // fresh owner promoted under the same key must never be the row it deletes.
   if (switchboardWormholeFlowAtomicExpiry(state) <= bpf_ktime_get_ns() ||
-      switchboardWormholeFlowOwnerRetired(ownerSlot, state) == false)
+      switchboardWormholeFlowOwnerSuperseded(ownerSlot, state, binding, container) == false)
   {
     return false;
   }
@@ -336,7 +364,7 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
 
   int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, false);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT &&
-      switchboardRetireEstablishedWormholeFlowOwner(key, binding, ownerSlot))
+      switchboardRetireEstablishedWormholeFlowOwner(key, binding, container, ownerSlot))
   {
     established = SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
   }
