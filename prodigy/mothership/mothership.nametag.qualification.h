@@ -1,15 +1,15 @@
 #pragma once
 
-// Mothership's single-site Nametag source baseline: the authenticated request,
-// response and durable records for one source-population operation.
+// Mothership's single-site source baseline. Existing records must remain
+// readable even when their protocol no longer admits new operations.
 
 #include <cstdint>
 
 #include <networking/includes.h>
 #include <prodigy/types.h>
 
-// A source baseline is the single-site Nametag source-population exchange
-// between Mothership and the cluster's Brain. It contains no fault authority.
+// Mothership and the Brain share one authenticated request and response
+// envelope. It contains no fault authority.
 class MothershipNametagSourceBaselineExchange {
 public:
   static constexpr uint32_t version = 1;
@@ -70,3 +70,23 @@ static inline bool mothershipStatefulStoreSourceBaselineRecordValid(const Mother
       prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
       value.command.action == ProdigyNametagSourceBaselineAction::execute &&
       prodigyStatefulStoreSourceBaselineReceiptMatches(value.command, value.receipt); }
+
+// The registry validates the records above before checking these first-write
+// rules. Exact replays use stored bytes, including legacy multi-shard intents.
+static inline bool mothershipStatefulStoreSourceBaselineCanStart(
+    const MothershipStatefulStoreSourceBaselineIntent& proposed, String *failure)
+{
+  if (proposed.command.protocolVersion == proposed.command.singleShardVersion) return true;
+  if (failure) failure->assign("new Nametag source baseline requires the single-shard protocol"_ctv);
+  return false;
+}
+
+static inline bool mothershipStatefulStoreSourceBaselineCanComplete(
+    const MothershipStatefulStoreSourceBaselineRecord& requested,
+    const MothershipStatefulStoreSourceBaselineIntent *admitted, String *failure)
+{
+  // The receipt alone does not carry the deployment IDs of all five stores.
+  if (admitted && prodigyNametagSourceBaselineCommandSameOperation(requested.command, admitted->command)) return true;
+  if (failure && failure->empty()) failure->assign("source baseline receipt requires its exact admitted intent"_ctv);
+  return false;
+}

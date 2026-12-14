@@ -5488,10 +5488,7 @@ public:
       return resumed;
     }
     if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
-    if (proposed.command.protocolVersion != proposed.command.singleShardVersion) {
-      if (failure) failure->assign("new Nametag source baseline requires the single-shard protocol"_ctv);
-      return false;
-    }
+    if (!mothershipStatefulStoreSourceBaselineCanStart(proposed, failure)) return false;
     recorded = proposed; auto copy = recorded;
     return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineIntentsColumnFamily, key, encoded, failure);
   }
@@ -5532,11 +5529,9 @@ public:
     }
     if (!readFailure.equal("record not found"_ctv)) { if (failure) *failure = readFailure; return false; }
     MothershipStatefulStoreSourceBaselineIntent intent; bool found = false;
-    if (!loadStatefulStoreSourceBaselineIntent(requested.command.operationUUID, intent, found, failure) || !found ||
-        !prodigyNametagSourceBaselineCommandSameOperation(requested.command, intent.command)) {
-      if (failure && failure->empty()) failure->assign("source baseline receipt requires its exact admitted intent"_ctv);
+    const bool loaded = loadStatefulStoreSourceBaselineIntent(requested.command.operationUUID, intent, found, failure);
+    if (!mothershipStatefulStoreSourceBaselineCanComplete(requested, loaded && found ? &intent : nullptr, failure))
       return false;
-    }
     recorded = requested; auto copy = recorded;
     return BitseryEngine::serialize(encoded, copy) && db.write(statefulStoreSourceBaselineRecordsColumnFamily, key, encoded, failure);
   }
