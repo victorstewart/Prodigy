@@ -10373,6 +10373,7 @@ public:
     int64_t startedMs;
     uint32_t timeoutMs;
     AuthorityCommitCompletion completion;
+    std::function<bool()> evidenceReady;
   };
   uint64_t committedAuthorityGeneration = 0;
   std::multimap<uint64_t, AuthorityCommitWaiter> authorityCommitWaiters;
@@ -10381,7 +10382,7 @@ public:
   // Opt in after choosing a deadline from the measured commit distribution.
   // The candidate can replicate its promotion, but weAreMaster stays false
   // until the listener, provider and Neuron owners may actually run.
-  uint32_t promotionCommitTimeoutMs = 0;
+  uint32_t authorityCommitTimeoutMs = 0;
   bool promotionPending = false;
   bool ownsAuthorityReplication() const { return weAreMaster || promotionPending; }
 
@@ -10464,14 +10465,17 @@ public:
       const uint64_t generation = it->first;
       const auto& waiter = it->second;
       const bool expired = nowMs - waiter.startedMs >= waiter.timeoutMs;
-      if (!expired && generation > committedAuthorityGeneration) { ++it; continue; }
+      if (!expired && (generation > committedAuthorityGeneration ||
+                       (waiter.evidenceReady && !waiter.evidenceReady()))) { ++it; continue; }
       String failure;
       if (expired)
       {
 #if PRODIGY_DEBUG
         traceAuthorityCommit("wait-expired", generation);
 #endif
-        if (votes.empty())
+        if (generation <= committedAuthorityGeneration && waiter.evidenceReady)
+          failure.assign("control-plane change requires additional durable receipts. The outcome is indeterminate"_ctv);
+        else if (votes.empty())
           failure.assign("control-plane change not committed: authoritative topology unavailable. The outcome is indeterminate"_ctv);
         else
         {
@@ -10492,7 +10496,7 @@ public:
   }
 
   void awaitAuthorityCommit(uint64_t epoch, uint64_t generation, uint32_t timeoutMs,
-                            AuthorityCommitCompletion completion)
+                            AuthorityCommitCompletion completion, std::function<bool()> evidenceReady = {})
   {
     if (!completion) return;
     if (!ownsAuthorityReplication() || authorityWriterFenced || epoch != masterAuthorityEpoch || !generation ||
@@ -10503,8 +10507,26 @@ public:
     }
     const int64_t nowMs = Time::msSinceBoot();
     observingAuthorityCommits = true;
-    authorityCommitWaiters.emplace(generation, AuthorityCommitWaiter{nowMs, timeoutMs, std::move(completion)});
+    authorityCommitWaiters.emplace(generation, AuthorityCommitWaiter{nowMs, timeoutMs, std::move(completion), std::move(evidenceReady)});
     observeAuthorityCommits(nowMs);
+  }
+
+  bool boundedAuthorityEffects() const
+  {
+    // The first configure establishes the cluster. Subsequent commands can
+    // require topology evidence, including all peers under legacy elections.
+    return authorityCommitTimeoutMs && hasCompletedInitialMasterElection && brainConfig.clusterUUID;
+  }
+
+  void awaitAuthorityEffect(uint64_t epoch, uint64_t generation, AuthorityCommitCompletion completion,
+                            std::function<bool()> evidenceReady = {}, bool requireAll = false)
+  {
+    const bool allPeers = requireAll || (nBrains > 1 && !authorityElectionRequired());
+    awaitAuthorityCommit(epoch, generation, authorityCommitTimeoutMs, std::move(completion),
+        [this, generation, allPeers, proof = std::move(evidenceReady)] {
+          return isActiveMaster() && (!allPeers || masterAuthorityGenerationAcknowledgedByTopologyPeers(generation, true)) &&
+                 (!proof || proof());
+        });
   }
 
   bool commitMasterAuthorityStateChange(bool advanceGeneration = true)
@@ -16649,6 +16671,43 @@ public:
   }
 
   template <typename Response>
+  void sendAuthorityReply(PendingAuthorityReply<Response>& pending, MothershipTopic topic, const char *reason)
+  {
+    auto *stream = pending.stream;
+    if (!activeMotherships.contains(stream) || stream->connectionIncarnation != pending.streamIncarnation ||
+        !streamIsActive(stream) || Ring::socketIsClosing(stream)) return;
+    String bytes;
+    BitseryEngine::serialize(bytes, pending.response);
+    Message::construct(stream->wBuffer, topic, bytes);
+    (void)flushActiveMothershipSendBuffer(stream, reason);
+  }
+
+  template <typename Response>
+  void awaitAllAuthorityReplies(PendingAuthorityReply<Response> pending, MothershipTopic topic, const char *reason,
+                                std::function<void()> resume = {})
+  {
+    const uint64_t epoch = pending.authorityEpoch;
+    const uint64_t generation = pending.requiredGeneration;
+    awaitAuthorityEffect(epoch, generation,
+        [this, pending = std::move(pending), topic, reason, resume = std::move(resume)]
+        (AuthorityCommitOutcome outcome, const String& failure) mutable {
+          if (outcome == AuthorityCommitOutcome::indeterminate)
+          {
+            pending.response.success = false;
+            pending.response.failure.assign(failure);
+            if constexpr (std::is_same_v<Response, DeploymentVersionReserveResponse>)
+            {
+              pending.response.versionID = 0;
+              pending.response.created = false;
+            }
+          }
+          sendAuthorityReply(pending, topic, reason);
+          if (resume && outcome == AuthorityCommitOutcome::committed &&
+              pending.authorityEpoch == masterAuthorityEpoch && isActiveMaster()) resume();
+        }, {}, true);
+  }
+
+  template <typename Response>
   void flushAuthorityReplies(Vector<PendingAuthorityReply<Response>>& pendingReplies,
                              MothershipTopic topic, const char *reason, bool requireCurrentBrainSet = false)
   {
@@ -16669,10 +16728,7 @@ public:
           ++index;
           continue;
         }
-        String bytes = {};
-        BitseryEngine::serialize(bytes, pending.response);
-        Message::construct(stream->wBuffer, topic, bytes);
-        (void)flushActiveMothershipSendBuffer(stream, reason);
+        sendAuthorityReply(pending, topic, reason);
       }
       pendingReplies.erase(pendingReplies.begin() + index);
     }
@@ -31259,7 +31315,7 @@ public:
 #endif
     // Bootstrap needs the listener to establish topology. Legacy multi-Brain
     // elections have no authenticated frontier and cannot use a majority.
-    if (promotionCommitTimeoutMs && openedTerm && hasCompletedInitialMasterElection &&
+    if (authorityCommitTimeoutMs && openedTerm && hasCompletedInitialMasterElection &&
         brainConfig.clusterUUID && (nBrains == 1 || authorityElectionRequired()))
     {
       beginAuthorityPromotion(openedTerm, replaceLiveMothershipListener);
@@ -31278,7 +31334,7 @@ public:
     openMasterAuthorityTerm(openedTerm);
     noteMasterAuthorityRuntimeStateChanged();
     const uint64_t promotion = masterAuthorityRuntimeState.generation;
-    awaitAuthorityCommit(epoch, promotion, promotionCommitTimeoutMs,
+    awaitAuthorityCommit(epoch, promotion, authorityCommitTimeoutMs,
         [this, epoch, promotion, source, designated, replaceLiveMothershipListener]
         (AuthorityCommitOutcome outcome, const String& failure) {
           if (epoch != masterAuthorityEpoch || !promotionPending) return;
@@ -51615,6 +51671,7 @@ public:
             break;
           }
 
+          const bool requireCommit = boundedAuthorityEffects();
           pendingConfigure->configurationPersistencePending = true;
 
           BrainConfig previousConfig;
@@ -51755,13 +51812,13 @@ public:
           const uint64_t configureEpoch = masterAuthorityEpoch;
           const uint64_t streamIncarnation = mothership->connectionIncarnation;
           const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-          commitMasterAuthorityStateChangeAsync(
+          auto finishConfigure =
               [this, lifetime, pendingConfigure, mothership, streamIncarnation, configureEpoch,
                candidateConfig = std::move(serializedBrainConfig), previousConfig = std::move(previousConfig),
                previousMasterAuthorityState = std::move(previousMasterAuthorityState),
                previousMasterAuthorityDurable, previousDurableMasterAuthorityGeneration,
                machineReservedResourcesChanged,
-               previousSharedCPUOvercommitPermille](bool durable) mutable {
+               previousSharedCPUOvercommitPermille](bool durable, const String *indeterminate) mutable {
                 if (lifetime.expired()) return;
                 pendingConfigure->configurationPersistencePending = false;
                 if (masterAuthorityEpoch != configureEpoch)
@@ -51778,6 +51835,17 @@ public:
                     pendingConfigureOwnershipReceipt.reset();
                   if (activeMotherships.contains(mothership) && mothership->connectionIncarnation == streamIncarnation)
                     queueCloseIfActive(mothership, "configure-state-changed-before-receipt");
+                  return;
+                }
+                if (indeterminate)
+                {
+                  // configure only has a BrainConfig success frame. Never
+                  // send one or undo a write that could still commit.
+                  if (pendingConfigureOwnershipReceipt == pendingConfigure)
+                    pendingConfigureOwnershipReceipt.reset();
+                  std::fprintf(stderr, "ProdigyBrain configure: %.*s\n", int(indeterminate->size()), indeterminate->data());
+                  if (activeMotherships.contains(mothership) && mothership->connectionIncarnation == streamIncarnation)
+                    queueCloseIfActive(mothership, "configure-commit-indeterminate");
                   return;
                 }
                 if (durable == false)
@@ -51803,7 +51871,21 @@ public:
                            unsigned(brainConfig.sharedCPUOvercommitPermille), unsigned(previousSharedCPUOvercommitPermille));
                 Message::construct(mothership->wBuffer, MothershipTopic::configure, candidateConfig);
                 (void)flushActiveMothershipSendBuffer(mothership, "configure-durable");
-              });
+              };
+          if (requireCommit)
+          {
+            const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
+            commitMasterAuthorityStateChangeAsync({});
+            awaitAuthorityEffect(configureEpoch, generation,
+                [finish = std::move(finishConfigure)](AuthorityCommitOutcome outcome, const String& failure) mutable {
+                  finish(outcome == AuthorityCommitOutcome::committed,
+                         outcome == AuthorityCommitOutcome::indeterminate ? &failure : nullptr);
+                });
+          }
+          else
+            commitMasterAuthorityStateChangeAsync([finish = std::move(finishConfigure)](bool durable) mutable {
+              finish(durable, nullptr);
+            });
 
           break;
         }
@@ -53830,6 +53912,13 @@ public:
             // the one this commit creates, or the current one for an exact
             // resubmission, which already holds it.
             pending.requiredGeneration = masterAuthorityRuntimeState.generation + (created ? 1 : 0);
+            if (boundedAuthorityEffects())
+            {
+              if (created) commitMasterAuthorityStateChangeAsync({});
+              awaitAllAuthorityReplies(std::move(pending), MothershipTopic::reserveDeploymentVersionID,
+                                       "deployment-version-reserved");
+              break;
+            }
             pendingDeploymentVersionReservationReplies.push_back(std::move(pending));
             if (created)
             {
@@ -53889,6 +53978,15 @@ public:
           }
           response.success = true;
           pending.requiredGeneration = masterAuthorityRuntimeState.generation + 1;
+          if (boundedAuthorityEffects())
+          {
+            commitMasterAuthorityStateChangeAsync({});
+            awaitAllAuthorityReplies(std::move(pending), MothershipTopic::resolveMachinePurchase,
+                                     "machine-purchase-resolved", [this, resume, operationID] {
+              if (resume) resumePendingAddMachinesOperationAsync(operationID);
+            });
+            break;
+          }
           pendingMachinePurchaseResolutionReplies.push_back(std::move(pending));
           const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
           const uint64_t epoch = masterAuthorityEpoch;

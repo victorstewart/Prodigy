@@ -21984,7 +21984,7 @@ static void testAuthorityPromotion(TestSuite& suite, uint8_t voters)
   brain.masterAuthorityRuntimeState.generation = brain.durableMasterAuthorityRuntimeStateGeneration = 15;
   brain.masterAuthorityRuntimeStateDurable = true;
   brain.holdRuntimePersistence = true;
-  brain.promotionCommitTimeoutMs = 30'000;
+  brain.authorityCommitTimeoutMs = 30'000;
   for (uint8_t index = 0; index < voters; ++index)
   {
     ClusterMachine member = {};
@@ -22041,7 +22041,7 @@ static void testAuthorityPromotion(TestSuite& suite, uint8_t voters)
     BitseryEngine::serialize(serialized, ack);
     if (voters == 2)
     {
-      brain.observeAuthorityCommits(Time::msSinceBoot() + brain.promotionCommitTimeoutMs);
+      brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
       suite.expect(fenced() && !brain.promotionPending && brain.noMasterYet &&
                        brain.masterAuthorityEpoch != epoch && brain.authorityCommitWaiters.empty(),
                    "promotion_two_timeout_withdraws_candidate");
@@ -49738,6 +49738,78 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
+static void testBoundedAuthorityReplies(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  StreamingTestBrain brain;
+  NoopBrainIaaS iaas;
+  TestNeuron self;
+  Mothership stream;
+  auto *savedBrain = thisBrain;
+  auto *savedNeuron = thisNeuron;
+  thisNeuron = &self;
+  thisBrain = &brain;
+  brain.iaas = &iaas;
+  brain.nBrains = 1;
+  brain.hasCompletedInitialMasterElection = true;
+  brain.authorityCommitTimeoutMs = 30'000;
+  brain.holdRuntimePersistence = true;
+  constexpr uint16_t app = 36'301;
+  configureDeploymentVersionBrain(suite, brain, stream, self, 0x3631, app);
+  stream.pendingSend = true;
+  auto reserve = [&] { sendDeploymentVersionReservation(brain, stream, app, 'a', 'b'); };
+  reserve();
+  reserve();
+  suite.expect(brain.authorityCommitWaiters.size() == 2 && brain.pendingRuntimePersistence.size() == 1 &&
+                   stream.wBuffer.empty(), "authority_reservation_same_release_shares_write");
+  brain.finishRuntimePersistence(true);
+  auto replies = takeDeploymentVersionReplies(stream);
+  suite.expect(replies.size() == 2 && replies[0].success && replies[0].created &&
+                   replies[1].success && !replies[1].created && replies[0].versionID == replies[1].versionID,
+               "authority_reservation_commit_returns_same_id");
+  ClusterMachine peer = {};
+  peer.uuid = 0x3632;
+  peer.isBrain = true;
+  brain.authoritativeTopology.machines.push_back(peer);
+  brain.nBrains = 2;
+  auto expire = [&] { brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs); };
+  sendDeploymentVersionReservation(brain, stream, app, 'c', 'd');
+  brain.finishRuntimePersistence(true);
+  suite.expect(stream.wBuffer.empty() && brain.authorityCommitWaiters.size() == 1,
+               "authority_reservation_local_write_is_insufficient");
+  expire();
+  replies = takeDeploymentVersionReplies(stream);
+  suite.expect(replies.size() == 1 && !replies[0].success && !replies[0].versionID && !replies[0].created &&
+                   replies[0].failure.size() && brain.authorityCommitWaiters.empty(),
+               "authority_reservation_two_voters_indeterminate_without_peer");
+  const auto generation = brain.masterAuthorityRuntimeState.generation;
+  sendDeploymentVersionReservation(brain, stream, app, 'c', 'd');
+  suite.expect(brain.masterAuthorityRuntimeState.generation == generation && brain.pendingRuntimePersistence.empty() &&
+                   brain.deploymentVersionReservation(app) && brain.deploymentVersionReservation(app)->highWaterVersionID == 2 && stream.wBuffer.empty(),
+               "authority_reservation_timeout_retry_keeps_identity_and_waits_again");
+  ++stream.connectionIncarnation;
+  expire();
+  suite.expect(stream.wBuffer.empty(), "authority_reply_does_not_cross_stream_incarnations");
+
+  BrainConfig config = {};
+  config.clusterUUID = brain.brainConfig.clusterUUID;
+  config.autoscaleIntervalSeconds = 137;
+  String serialized, frame;
+  BitseryEngine::serialize(serialized, config);
+  brain.mothershipHandler(&stream, buildMothershipMessage(frame, MothershipTopic::configure, serialized));
+  brain.finishRuntimePersistence(true);
+  suite.expect(stream.wBuffer.empty() && brain.pendingConfigureOwnershipReceipt && brain.authorityCommitWaiters.size() == 1,
+               "authority_configure_does_not_echo_after_local_receipt");
+  expire();
+  suite.expect(stream.wBuffer.empty() && !brain.pendingConfigureOwnershipReceipt &&
+                   brain.brainConfig.autoscaleIntervalSeconds == 137 && stream.closeReason &&
+                   std::strcmp(stream.closeReason, "configure-commit-indeterminate") == 0,
+               "authority_configure_timeout_does_not_rollback_or_echo");
+  brain.activeMotherships.erase(&stream);
+  thisNeuron = savedNeuron;
+  thisBrain = savedBrain;
+}
+
 static void testMachinePurchaseStatus(TestSuite& suite)
 {
   using Report = ListMachinePurchases;
@@ -54604,6 +54676,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-majority") == 0)
   {
     testAuthorityMajorityCommit(suite);
+    testBoundedAuthorityReplies(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
@@ -55470,6 +55543,7 @@ int main(void)
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testAuthorityMajorityCommit(suite);
+    testBoundedAuthorityReplies(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
     testOrdinaryUpgradeAuthorityAdmission(suite);
     testDurableAuthorityReplayAcknowledgesReconnectedMasterPeer(suite);
