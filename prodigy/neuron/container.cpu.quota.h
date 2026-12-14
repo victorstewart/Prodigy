@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <string>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -347,50 +348,105 @@ inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThre
   return true;
 }
 
-// Keep only the pinned threads still listed in leafFD's cgroup.threads, so a
-// thread that exited (and whose ID the kernel may have reused outside the
-// container) is never re-pinned.
-inline bool prodigyKeepThreadsStillInCgroupAt(int leafFD, std::vector<ProdigyPinnedThread>& pinned, std::string& failure)
-{
-  std::vector<pid_t> tids;
-  if (prodigyReadCgroupThreadIDsAt(leafFD, tids, failure) == false) return false;
-  std::vector<ProdigyPinnedThread> kept;
-  for (const ProdigyPinnedThread& thread : pinned)
-  {
-    for (pid_t tid : tids)
-    {
-      if (tid == thread.tid)
-      {
-        kept.push_back(thread);
-        break;
-      }
-    }
-  }
-  pinned.swap(kept);
-  return true;
-}
-
 inline std::string prodigyCPURangeText(uint16_t first, uint16_t count)
 {
   return std::to_string(first) + "-" + std::to_string(unsigned(first) + count - 1);
 }
 
-// Pin each thread to its core moved by (to - from). A thread that has exited
-// is skipped.
-inline bool prodigyRepinThreads(const std::vector<ProdigyPinnedThread>& threads, uint16_t from, uint16_t to, std::string& failure)
+#ifndef PIDFD_THREAD
+#define PIDFD_THREAD O_EXCL // linux/pidfd.h, kernel 6.9
+#endif
+
+// Whether the thread a PIDFD_THREAD pidfd names is still alive.
+inline bool prodigyPidfdThreadAlive(int pidfd)
 {
+  return syscall(SYS_pidfd_send_signal, pidfd, 0, nullptr, 0) == 0;
+}
+
+// Pin one thread to core. tid names the thread, and pidfd (PIDFD_THREAD) is
+// the thread that held tid when its membership was confirmed. A thread ID is
+// never reused while its thread lives, so a live pidfd after the call proves
+// the pin reached that thread. If the thread died, tid may already name
+// another thread, outside the container: that thread's affinity, read just
+// before the call, is put back. pinned says whether the thread was pinned; a
+// thread that is gone is not a failure.
+inline bool prodigyPinThreadCheckedAt(pid_t tid, int pidfd, int core, bool& pinned, std::string& failure)
+{
+  pinned = false;
+  cpu_set_t previous;
+  CPU_ZERO(&previous);
+  if (sched_getaffinity(tid, sizeof(previous), &previous) != 0)
+  {
+    if (errno == ESRCH) return true;
+    failure = "cannot read affinity of thread " + std::to_string(tid) + ": " + std::strerror(errno);
+    return false;
+  }
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(core, &set);
+  if (sched_setaffinity(tid, sizeof(set), &set) != 0)
+  {
+    const int error = errno;
+    // ESRCH, or EINVAL from a thread outside the container: ours is gone and
+    // nothing changed.
+    if (error == ESRCH || (error == EINVAL && prodigyPidfdThreadAlive(pidfd) == false)) return true;
+    failure = "cannot pin thread " + std::to_string(tid) + " to core " + std::to_string(core) + ": " + std::strerror(error);
+    return false;
+  }
+  if (prodigyPidfdThreadAlive(pidfd))
+  {
+    pinned = true;
+    return true;
+  }
+  (void)sched_setaffinity(tid, sizeof(previous), &previous);
+  return true;
+}
+
+// Pin each thread to its core moved by (to - from). Each thread is first held
+// by a PIDFD_THREAD pidfd, then its ID must still be listed in leafFD's
+// cgroup.threads, so a thread that exited is not re-pinned and a thread ID
+// the kernel reused outside the container is never touched.
+inline bool prodigyRepinThreadsAt(int leafFD, const std::vector<ProdigyPinnedThread>& threads, uint16_t from, uint16_t to, std::string& failure)
+{
+  struct Held {
+    pid_t tid;
+    int core;
+    int pidfd;
+  };
+  std::vector<Held> held;
+  auto release = [&] {
+    for (const Held& thread : held) close(thread.pidfd);
+  };
   for (const ProdigyPinnedThread& thread : threads)
   {
-    const int core = int(thread.core) - int(from) + int(to);
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(core, &set);
-    if (sched_setaffinity(thread.tid, sizeof(set), &set) != 0 && errno != ESRCH)
+    const int pidfd = int(syscall(SYS_pidfd_open, thread.tid, PIDFD_THREAD));
+    if (pidfd < 0)
     {
-      failure = "cannot pin thread " + std::to_string(thread.tid) + " to core " + std::to_string(core) + ": " + std::strerror(errno);
+      if (errno == ESRCH) continue;
+      failure = "cannot open a pidfd for thread " + std::to_string(thread.tid) + ": " + std::strerror(errno);
+      release();
+      return false;
+    }
+    held.push_back({thread.tid, int(thread.core) - int(from) + int(to), pidfd});
+  }
+  std::vector<pid_t> members;
+  if (prodigyReadCgroupThreadIDsAt(leafFD, members, failure) == false)
+  {
+    release();
+    return false;
+  }
+  for (const Held& thread : held)
+  {
+    bool member = false;
+    for (pid_t tid : members) member = member || tid == thread.tid;
+    bool pinned = false;
+    if (member && prodigyPinThreadCheckedAt(thread.tid, thread.pidfd, thread.core, pinned, failure) == false)
+    {
+      release();
       return false;
     }
   }
+  release();
   return true;
 }
 
@@ -499,12 +555,11 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
   {
     failure = "partition for " + prodigyCPURangeText(to, count) + " is " + partition;
   }
-  else if (prodigyKeepThreadsStillInCgroupAt(leafFD, pinned, failure) && prodigyRepinThreads(pinned, from, to, failure))
+  else if (prodigyRepinThreadsAt(leafFD, pinned, from, to, failure))
   {
     close(leafFD);
     return true;
   }
-  close(leafFD);
 
   // Put the container back where it was.
   std::string restoreFailure;
@@ -516,10 +571,11 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
   {
     restoreFailure = "; restored partition is " + partition;
   }
-  else if (prodigyRepinThreads(pinned, from, from, restoreFailure) == false)
+  else if (prodigyRepinThreadsAt(leafFD, pinned, from, from, restoreFailure) == false)
   {
     restoreFailure = "; " + restoreFailure;
   }
+  close(leafFD);
   failure += restoreFailure;
   return false;
 }

@@ -1,11 +1,13 @@
 #include <prodigy/neuron/container.cpu.quota.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 
 // A shared-CPU container's grant is its slice's cpu.max ceiling over a 100 ms
 // period and its cpu.weight floor, 100 per requested core. Creation, an
@@ -151,13 +153,82 @@ int main()
   {
     expect(!threadIDs(malformed, tids), "a cgroup.threads list with tid 0, 1, a sign, junk, no newline or an overflow is refused");
   }
-  const int threadsFD = open(dedicated.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  std::vector<ProdigyPinnedThread> stillPinned = {{40, 3}, {41, 4}, {43, 3}};
-  std::ofstream(dedicated / "cgroup.threads", std::ios::trunc) << "43\n40\n";
-  expect(prodigyKeepThreadsStillInCgroupAt(threadsFD, stillPinned, failure) && stillPinned.size() == 2 && stillPinned[0].tid == 40 &&
-             stillPinned[1].tid == 43,
-         "a pinned thread no longer in the cgroup is not re-pinned");
-  if (threadsFD >= 0) close(threadsFD);
+  // Re-pinning on real threads of this process, with cgroup.threads as a
+  // fixture: a listed thread moves to its new core, an unlisted one is never
+  // touched, and a thread ID whose thread died (here: still held by another,
+  // live thread, as after reuse) gets its affinity back.
+  {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    std::vector<int> cpus;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
+      for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < 2; ++cpu)
+        if (CPU_ISSET(cpu, &allowed)) cpus.push_back(cpu);
+    if (cpus.size() < 2)
+    {
+      std::puts("SKIP: re-pin checks need two allowed CPUs");
+    }
+    else
+    {
+      struct Worker {
+        std::atomic<pid_t> tid {0};
+        std::atomic<bool> stop {false};
+        std::thread thread;
+      };
+      auto start = [&](Worker& worker) {
+        worker.thread = std::thread([&worker, cpu = cpus[0]] {
+          cpu_set_t set;
+          CPU_ZERO(&set);
+          CPU_SET(cpu, &set);
+          (void)sched_setaffinity(0, sizeof(set), &set);
+          worker.tid = pid_t(syscall(SYS_gettid));
+          while (worker.stop.load() == false) usleep(1'000);
+        });
+        while (worker.tid.load() == 0) usleep(100);
+      };
+      auto on = [](pid_t tid) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (sched_getaffinity(tid, sizeof(set), &set) != 0 || CPU_COUNT(&set) != 1) return -1;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+          if (CPU_ISSET(cpu, &set)) return cpu;
+        return -1;
+      };
+      Worker listed, unlisted, survivor, dead;
+      start(listed);
+      start(unlisted);
+      start(survivor);
+      start(dead);
+      std::ofstream(dedicated / "cgroup.threads", std::ios::trunc) << listed.tid.load() << "\n";
+      const int threadsFD = open(dedicated.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      const uint16_t from = uint16_t(cpus[0]), to = uint16_t(cpus[1]);
+      expect(prodigyRepinThreadsAt(threadsFD, {{listed.tid.load(), from}, {unlisted.tid.load(), from}}, from, to, failure) &&
+                 on(listed.tid) == cpus[1] && on(unlisted.tid) == cpus[0],
+             "a listed thread moves to its new core and a thread not in the cgroup is never touched");
+      if (threadsFD >= 0) close(threadsFD);
+
+      const int deadFD = int(syscall(SYS_pidfd_open, dead.tid.load(), PIDFD_THREAD));
+      dead.stop = true;
+      dead.thread.join();
+      // join returns at the thread's exit; its ID is released a moment later.
+      for (int attempt = 0; attempt < 10'000 && deadFD >= 0 && prodigyPidfdThreadAlive(deadFD); ++attempt) usleep(100);
+      bool pinned = true;
+      expect(deadFD >= 0 && prodigyPinThreadCheckedAt(survivor.tid, deadFD, cpus[1], pinned, failure) && pinned == false &&
+                 on(survivor.tid) == cpus[0],
+             "a thread ID whose thread died is put back as it was");
+      if (deadFD >= 0) close(deadFD);
+      const int survivorFD = int(syscall(SYS_pidfd_open, survivor.tid.load(), PIDFD_THREAD));
+      expect(survivorFD >= 0 && prodigyPinThreadCheckedAt(survivor.tid, survivorFD, cpus[1], pinned, failure) && pinned &&
+                 on(survivor.tid) == cpus[1],
+             "a live thread named by its own pidfd is pinned");
+      if (survivorFD >= 0) close(survivorFD);
+      for (Worker *worker : {&listed, &unlisted, &survivor})
+      {
+        worker->stop = true;
+        worker->thread.join();
+      }
+    }
+  }
 
   // A container left frozen by an interrupted move is thawed.
   bool thawed = false;
