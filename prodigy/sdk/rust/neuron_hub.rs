@@ -1120,9 +1120,10 @@ pub enum ContainerTopic
    // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,
-   NametagSourceBaselineReceipt = 26,
-   NametagSourceBaselineCommand = 27,
-   // 28-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
+   NametagSourceBaseline = 26,
+   StatefulStoreSourceCut = 27,
+   StatefulStoreProofRecovery = 28,
+   // 29-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
    // them as unknown.
    StatefulMemberRetired = 37,
    // Neuron -> container only: this member's status for one of its
@@ -1153,8 +1154,9 @@ impl ContainerTopic
          15 => Ok(Self::TaskResult),
          22 => Ok(Self::StatefulStoreReceipt),
          23 => Ok(Self::StatefulStoreSeedAuthority),
-         26 => Ok(Self::NametagSourceBaselineReceipt),
-         27 => Ok(Self::NametagSourceBaselineCommand),
+         26 => Ok(Self::NametagSourceBaseline),
+         27 => Ok(Self::StatefulStoreSourceCut),
+         28 => Ok(Self::StatefulStoreProofRecovery),
          37 => Ok(Self::StatefulMemberRetired),
          38 => Ok(Self::SingleHolder),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
@@ -1747,8 +1749,9 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::TaskResult => {}
          ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
-         | ContainerTopic::NametagSourceBaselineReceipt
-         | ContainerTopic::NametagSourceBaselineCommand => {}
+         | ContainerTopic::NametagSourceBaseline
+         | ContainerTopic::StatefulStoreSourceCut
+         | ContainerTopic::StatefulStoreProofRecovery => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));

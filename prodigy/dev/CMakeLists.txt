@@ -1814,6 +1814,12 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_source_regression_contract PROPERTIES TIMEOUT 60)
 
    add_test(
+      NAME prodigy_sdk_topic_table_contract
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_sdk_topic_table_contract.py
+   )
+   set_tests_properties(prodigy_sdk_topic_table_contract PROPERTIES TIMEOUT 30)
+
+   add_test(
       NAME prodigy_stateful_member_identity_contract
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_member_identity_contract.py
    )

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""The Rust SDK's container topic table must match the C++ SDK's, value by value.
+
+Both hubs decode the same wire numbers. A Rust variant that names a different
+topic than the C++ enum at the same number (27 once decoded as a
+source-baseline command while Prodigy sends `statefulStoreSourceCut` on it)
+silently routes a frame to the wrong handler. Every number Rust decodes must
+carry the C++ name, and every non-reserved C++ topic must be decodable in Rust.
+"""
+
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CPP_HUB = ROOT / "prodigy/sdk/cpp/neuron_hub.h"
+RUST_HUB = ROOT / "prodigy/sdk/rust/neuron_hub.rs"
+ENTRY = re.compile(r'^\s*([A-Za-z][A-Za-z0-9]*)\s*=\s*(\d+)\s*,')
+ARM = re.compile(r'^\s*(\d+)\s*=>\s*Ok\(Self::([A-Za-z0-9]+)\)')
+
+
+def enum_body(text, opening):
+    start = text.index(opening)
+    end = text.index("}", text.index("{", start))
+    return text[start:end].splitlines()
+
+
+def entries(lines):
+    table = {}
+    for line in lines:
+        match = ENTRY.match(line)
+        if match:
+            table[int(match.group(2))] = match.group(1)
+    return table
+
+
+def normalized(name):
+    return name.lower()
+
+
+class SdkTopicTableContract(unittest.TestCase):
+
+    def setUp(self):
+        self.cpp = entries(enum_body(CPP_HUB.read_text(), "enum class ContainerTopic"))
+        rust_text = RUST_HUB.read_text()
+        self.rust = entries(enum_body(rust_text, "pub enum ContainerTopic"))
+        decoder = rust_text[rust_text.index("fn from_u16"):]
+        decoder = decoder[:decoder.index("_ => Err")]
+        self.decoded = {}
+        for line in decoder.splitlines():
+            match = ARM.match(line)
+            if match:
+                self.decoded[int(match.group(1))] = match.group(2)
+
+    def test_tables_parsed(self):
+        self.assertGreater(len(self.cpp), 20)
+        self.assertGreater(len(self.rust), 15)
+
+    def test_every_rust_topic_names_the_cpp_topic(self):
+        mismatches = [f"{value}: rust {name} cpp {self.cpp.get(value)}"
+                      for value, name in sorted(self.rust.items())
+                      if normalized(name) != normalized(self.cpp.get(value, ""))]
+        self.assertEqual(mismatches, [])
+
+    def test_every_live_cpp_topic_is_decodable_in_rust(self):
+        missing = [f"{value}: {name}" for value, name in sorted(self.cpp.items())
+                   if not name.startswith("reserved") and value not in self.rust]
+        self.assertEqual(missing, [])
+
+    def test_reserved_cpp_slots_stay_undecodable_in_rust(self):
+        decoded = [f"{value}: {self.decoded[value]}" for value, name in sorted(self.cpp.items())
+                   if name.startswith("reserved") and value in self.decoded]
+        self.assertEqual(decoded, [])
+
+    def test_rust_decoder_matches_its_enum(self):
+        self.assertEqual(self.decoded, self.rust)
+
+
+if __name__ == "__main__":
+    unittest.main()
