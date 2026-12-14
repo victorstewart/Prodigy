@@ -234,7 +234,17 @@ public:
       }
       ::usleep(50 * 1000);
     }
-    failure.assign("sshd fixture did not become ready"_ctv);
+    // Say why: whether sshd exited, and what it logged.
+    int status = 0;
+    const pid_t reaped = ::waitpid(pid, &status, WNOHANG);
+    if (reaped == pid)
+    {
+      pid = -1;
+    }
+    String log = {};
+    Filesystem::openReadAtClose(-1, logPath, log);
+    failure.snprintf<"sshd fixture did not become ready on 127.0.0.1:{itoa} exited={itoa} status={itoa} log={}"_ctv>(
+        uint64_t(port), uint64_t(reaped > 0), uint64_t(status), log);
   }
 
   ~ScopedControlSSHD()
@@ -829,6 +839,7 @@ static void testPerClusterBootstrapSSHKey(TestSuite& suite)
   // the first-contact key for each adopted machine.
   ScopedControlSSHD sshd = {};
   suite.expect(sshd.ready(), "bootstrap_key_sshd_fixture_ready");
+  if (sshd.ready() == false) basics_log("sshd fixture failure: %s\n", sshd.failure.c_str());
   if (sshd.ready() == false) return;
   String authorizedKeysPath = {};
   authorizedKeysPath.snprintf<"{}/authorized_keys"_ctv>(sshd.root);
@@ -1728,6 +1739,7 @@ int main(void)
   {
     ScopedControlSSHD sshd = {};
     suite.expect(sshd.ready(), "remote_ssh_unix_streamlocal_fixture_ready");
+    if (sshd.ready() == false) basics_log("sshd fixture failure: %s\n", sshd.failure.c_str());
     ScopedUnixListener remoteListener = {};
     String remoteListenerFailure = {};
     bool remoteReady = createUnixListener(remoteListener, remoteListenerFailure);
