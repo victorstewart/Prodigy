@@ -2991,7 +2991,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_CGROUP_DRAIN_ONLY=1
               $<TARGET_FILE:prodigy_deployments_unit>
    )
-   set_tests_properties(prodigy_predecessor_cgroup_drain_unit PROPERTIES TIMEOUT 10)
+   # A hang guard, not a deadline: the focused run's drain waits take
+   # milliseconds, but rewriting, truncating and unlinking its fixture files
+   # and fsyncing a sparse one each took 1-4 s under another workload's
+   # filesystem load (strace), so it needs well over 10 s there.
+   set_tests_properties(prodigy_predecessor_cgroup_drain_unit PROPERTIES TIMEOUT 300)
    add_test(
       NAME prodigy_container_storage_quota_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_STORAGE_QUOTA_ONLY=1

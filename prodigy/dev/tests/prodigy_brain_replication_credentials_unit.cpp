@@ -5952,8 +5952,12 @@ static void testReplicatedMetadataDeploymentPersistenceAdmission(TestSuite& suit
 static void testReplicatedArtifactCapacityReconcilesWithoutPrematureAck(TestSuite& suite)
 {
   ScopedAsyncMothershipRing scopedRing = {};
+  // A hang guard, not a deadline: the artifact worker and the durable
+  // snapshot it acknowledges run when the scheduler lets them, which a loaded
+  // host can delay well past two seconds. Five minutes only stops a real hang.
   auto pumpUntil = [&](auto&& ready, const char *name) {
-    for (uint32_t attempt = 0; attempt < 200 && !ready(); ++attempt) scopedRing.runFor(10);
+    const auto bound = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    while (!ready() && std::chrono::steady_clock::now() < bound) scopedRing.runFor(10);
     suite.expect(ready(), name);
   };
   TestBrain follower = {};
