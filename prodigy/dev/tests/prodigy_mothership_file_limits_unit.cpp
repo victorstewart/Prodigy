@@ -128,6 +128,14 @@ static tidesdb_t *openDescriptorFixture(const char *path)
   return db;
 }
 
+// TidesDB opens every value-log segment with the block manager's default 64 MiB preallocation
+// chunk and has no setting for it; only closing a segment trims the file back to its data. Each
+// fixture value fills its own segment, so writing all of them in one session would hold over
+// 1024 preallocated extents (about 66 GiB) at once. Reopening the database every few values
+// closes, and so trims, the sealed segments, bounding the peak to one batch of extents.
+static constexpr uint32_t descriptorFixtureValues = 1061;
+static constexpr uint32_t descriptorFixtureValuesPerSession = 16;
+
 static void createNonemptySegmentFixture(const char *path)
 {
   tidesdb_t *db = openDescriptorFixture(path);
@@ -139,8 +147,18 @@ static void createNonemptySegmentFixture(const char *path)
 
   std::array<uint8_t, 8192> value = {};
   value.fill('v');
-  for (uint32_t index = 0; index < 1061; ++index)
+  for (uint32_t index = 0; index < descriptorFixtureValues; ++index)
   {
+    if (index > 0 && index % descriptorFixtureValuesPerSession == 0)
+    {
+      // Flush before closing: a session closed with its writes still in the memtable can come back
+      // without them, which would leave fewer segments than the recovery check needs.
+      require(tidesdb_flush_memtable(db) == TDB_SUCCESS, "flush descriptor fixture session");
+      require(tidesdb_close(db) == TDB_SUCCESS, "close descriptor fixture session");
+      db = openDescriptorFixture(path);
+      columnFamily = tidesdb_get_column_family(db, "clusters");
+      require(columnFamily != nullptr, "reopen descriptor fixture column family");
+    }
     char key[32] = {};
     const int keySize = std::snprintf(key, sizeof(key), "cluster-%04u", index);
     require(keySize > 0 && size_t(keySize) < sizeof(key), "render descriptor fixture key");
