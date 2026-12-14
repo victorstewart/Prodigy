@@ -68,22 +68,19 @@ static DeploymentIdentityReport planReport(const DeploymentPlan& plan, uint32_t 
   return report;
 }
 
-// Every Nametag deployment plan is its own source of truth.  Mothership only
-// authenticates that a reported plan is that deployment's plan; shapes the
-// removed Nametag gates refused (horizontal scalers on any store, partial
-// group bounds, vertical scalers, sharded graphs, single-writer Hot, App6
-// with `all` client subscriptions) all pass, while forged bytes do not.
+// Admission checks the plan identity and digest independently of its scaler,
+// shard and subscription choices.
 static void plansTakeGenericAdmission()
 {
-  for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID,
-                       MeshRegistry::Radar::applicationID, MeshRegistry::Pulse::applicationID,
-                       MeshRegistry::Truth::applicationID}) {
+  constexpr uint16_t subscriberID = 4'001;
+  constexpr uint16_t stores[] = {255, 256, 1'025, 32'768, 49'153};
+  for (uint16_t app : stores) {
     DeploymentPlan plan = {};
     plan.isStateful = true;
     plan.config.type = ApplicationType::stateful;
     plan.config.versionID = 1;
     plan.config.applicationID = app;
-    plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
+    plan.stateful.neverShard = app != stores[0] && app != stores[1];
     setStatefulRoles(plan);
     plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
     HorizontalScaler grow = {};
@@ -103,22 +100,24 @@ static void plansTakeGenericAdmission()
       DeploymentIdentityReport forged = report;
       forged.canonicalPlanSHA256 = digest('0');
       assert(!mothershipDeploymentPlanReportAuthentic(forged));
-      forged = report; forged.applicationID = MeshRegistry::Nametag::applicationID;
+      forged = report; forged.applicationID = subscriberID;
       assert(!mothershipDeploymentPlanReportAuthentic(forged));
       forged = report; forged.nShardGroups = 0;
       assert(!mothershipDeploymentPlanReportAuthentic(forged));
     }
   }
 
-  DeploymentPlan app6 = {};
-  app6.config.applicationID = MeshRegistry::Nametag::applicationID;
-  app6.config.type = ApplicationType::stateless;
-  app6.config.versionID = 1;
-  app6.subscriptions.emplace_back(MeshRegistry::Hot::clients, ContainerState::healthy, ContainerState::destroying,
+  const auto firstClients = MeshServices::generateStatefulService(stores[0], MeshStatefulRole::clients);
+  const auto secondClients = MeshServices::generateStatefulService(stores[1], MeshStatefulRole::clients);
+  DeploymentPlan subscriber = {};
+  subscriber.config.applicationID = subscriberID;
+  subscriber.config.type = ApplicationType::stateless;
+  subscriber.config.versionID = 1;
+  subscriber.subscriptions.emplace_back(firstClients, ContainerState::healthy, ContainerState::destroying,
       SubscriptionNature::all);
-  app6.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(MeshRegistry::Cold::clients, 0),
+  subscriber.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(secondClients, 0),
       ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
-  assert(mothershipDeploymentPlanReportAuthentic(planReport(app6, 1)));
+  assert(mothershipDeploymentPlanReportAuthentic(planReport(subscriber, 1)));
 
   // A source baseline accepts whatever plans the stores were deployed from.
   MothershipNametagAllMastersSite site = {};
