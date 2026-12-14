@@ -44604,6 +44604,205 @@ static void testNewShardGroupMemberSubscribesToFeedersFromHealth(TestSuite& suit
   thisBrain = previousBrain;
 }
 
+// The cull at the end of shard growth is the prior groups' signal that the
+// copy is over. It must be final: no relaunch, restore or takeover may pair a
+// member that has served with a prior group's sharding or cousin role again,
+// and a takeover between the last healthy report and the cull must still cull.
+static void testShardGrowthCullIsFinalAcrossTakeover(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'093;
+  constexpr uint32_t memberCount = 4;
+  Rack rack = {};
+  rack.uuid = 0x621a00;
+  Machine machines[memberCount] = {};
+  for (uint32_t index = 0; index < memberCount; ++index)
+  {
+    machines[index].uuid = uint128_t(0x621a10 + index);
+    machines[index].private4 = 0x0a0001a0 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x13a0 + index;
+    machines[index].rack = &rack;
+    machines[index].neuron.machine = &machines[index];
+    rack.machines.insert(&machines[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 2;
+  deployment.deployingNewShardGroup = true;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const StatefulMeshRoles prior = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+
+  ContainerView *members[memberCount] = {};
+  auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
+    ContainerView *member = new ContainerView();
+    members[index] = member;
+    member->uuid = uint128_t(0x621a20 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::scheduled;
+    member->isStateful = true;
+    member->shardGroup = group;
+    member->fragment = 60 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index].fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, group, deployment.plan.config);
+    member->initialEmptyStoreAuthorized = prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, data);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(group, member);
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    deployment.declareContainerServices(member, true, data, true, {});
+    return member;
+  };
+  auto priorPairings = [&](ContainerView *member) -> uint32_t {
+    return member->subscribedTo.countEntriesFor(prior.sharding) + member->subscribedTo.countEntriesFor(prior.cousin);
+  };
+  auto holdsPrior = [&](const bytell_hash_map<uint64_t, Subscription>& subscriptions) -> bool {
+    return subscriptions.contains(prior.sharding) || subscriptions.contains(prior.cousin);
+  };
+  auto serve = [&](ContainerView *member) -> void {
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  };
+
+  ContainerView *source = construct(0, 0, DataStrategy::seeding);
+  serve(source);
+  ContainerView *recipients[3] = {construct(1, 1, DataStrategy::sharding), construct(2, 1, DataStrategy::sharding),
+                                  construct(3, 1, DataStrategy::sharding)};
+  for (ContainerView *recipient : recipients) serve(recipient);
+  bool pairedBeforeCull = true;
+  for (ContainerView *recipient : recipients) pairedBeforeCull = pairedBeforeCull && priorPairings(recipient) > 0;
+  suite.expect(pairedBeforeCull && holdsPrior(recipients[0]->subscriptions),
+               "shard_growth_recipients_pair_with_the_prior_group_before_the_cull");
+
+  // The plan a follower holds if the master dies between the last healthy
+  // report and the cull.
+  BrainReplicatedContainerRuntimeState beforeCull = {};
+  suite.require(brain.captureReplicatedContainerRuntimeState(recipients[0], beforeCull), "shard_growth_state_captured_before_cull");
+
+  // A new master restored from that plan has no growth flag; the restored
+  // newest-group member holding a prior group's subscription resumes it, and
+  // its cull reaches the prior group.
+  deployment.deployingNewShardGroup = false;
+  {
+    ContainerView restored = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, beforeCull.plan);
+    brain.mesh = &mesh;
+  }
+  const bool resumed = deployment.deployingNewShardGroup;
+  deployment.cullShardingServices();
+  bool culled = !deployment.deployingNewShardGroup;
+  for (ContainerView *recipient : recipients)
+    culled = culled && priorPairings(recipient) == 0 && !holdsPrior(recipient->subscriptions);
+  suite.expect(resumed && culled, "shard_growth_takeover_between_health_and_cull_still_culls");
+
+  // A relaunch after the cull does not subscribe again.
+  recipients[0]->state = ContainerState::crashedRestarting;
+  recipients[0]->runtimeReady = false;
+  deployment.handleContainerStateChange(recipients[0], false);
+  serve(recipients[0]);
+  suite.expect(priorPairings(recipients[0]) == 0, "shard_growth_relaunch_after_cull_does_not_pair_with_the_prior_group");
+
+  // Either restore path with the pre-cull plan: a member that has served
+  // never enters the mesh for a prior group's role; one that has not served
+  // still does.
+  {
+    auto subscription = [&](uint64_t service) -> const Subscription& { return beforeCull.plan.subscriptions.find(service)->second; };
+    ContainerView restored = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, beforeCull.plan);
+    brain.mesh = &mesh;
+    const bool servedHealthy = !deployment.restoredSubscriptionEntersMesh(&restored, subscription(prior.sharding), ContainerState::healthy, true) &&
+        !deployment.restoredSubscriptionEntersMesh(&restored, subscription(prior.cousin), ContainerState::healthy, true);
+    const bool servedRelaunching = !deployment.restoredSubscriptionEntersMesh(&restored, subscription(prior.sharding), ContainerState::scheduled, false);
+
+    ContainerPlan unservedPlan = beforeCull.plan;
+    unservedPlan.state = ContainerState::scheduled;
+    unservedPlan.runtimeReady = false;
+    unservedPlan.subscriptions.find(StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1).seeding)->second.startAt = ContainerState::healthy;
+    ContainerView unserved = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&unserved, &machines[1], &deployment, unservedPlan);
+    brain.mesh = &mesh;
+    const bool unservedEnters = deployment.restoredSubscriptionEntersMesh(&unserved, subscription(prior.sharding), ContainerState::scheduled, false);
+    suite.expect(servedHealthy && servedRelaunching && unservedEnters,
+                 "shard_growth_restored_served_member_never_subscribes_to_the_prior_group");
+  }
+  deployment.deployingNewShardGroup = false;
+
+  // Follower restore of the live plan: subscriptions only as active at the
+  // recorded state; a recipient restored before its first health report has
+  // no seeding pairing.
+  {
+    Mesh restoreMesh = {};
+    ContainerPlan early = beforeCull.plan;
+    early.state = ContainerState::scheduled;
+    early.runtimeReady = false;
+    const uint64_t seeding = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1).seeding;
+    early.subscriptions.find(seeding)->second.startAt = ContainerState::healthy;
+    early.subscriptionPairings.clear();
+    early.advertisementPairings.clear();
+    ContainerView restored = {};
+    brain.mesh = &restoreMesh;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, early);
+    ContainerView feeder = {};
+    feeder.uuid = uint128_t(0x621a40);
+    feeder.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[2].fragment, 90);
+    restoreMesh.advertise(seeding, &feeder, 7000, false);
+    const uint32_t earlyFeeders = restored.subscribedTo.countEntriesFor(seeding);
+    restoreMesh.stopAllAdvertisments(&feeder);
+    restoreMesh.stopAllSubscriptions(&restored);
+    brain.mesh = &mesh;
+    suite.expect(earlyFeeders == 0, "follower_restore_before_health_has_no_seeding_pairing");
+  }
+
+  for (ContainerView *member : members)
+  {
+    if (member == nullptr) continue;
+    mesh.stopAllSubscriptions(member);
+    mesh.stopAllAdvertisments(member);
+    member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    delete member;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  for (Machine& machine : machines)
+  {
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
+  brain.racks.erase(rack.uuid);
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
 static ClusterMachine makeCreatedBrainClusterMachineForTest(uint128_t uuid, const String& cloudID, const String& privateAddress, const String& publicAddress)
 {
   ClusterMachine machine = {};
@@ -52913,6 +53112,7 @@ int main(void)
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
   testNewShardGroupMemberSubscribesToFeedersFromHealth(suite);
+  testShardGrowthCullIsFinalAcrossTakeover(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);

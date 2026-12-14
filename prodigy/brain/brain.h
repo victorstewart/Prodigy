@@ -14904,10 +14904,18 @@ public:
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
     container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
 
+    deployment->noteRestoredShardGrowth(container);
+
     if (mesh != nullptr)
     {
+      // As on the Neuron upload path: only subscriptions active at the
+      // recorded state, none for an excluded reseed predecessor, and never a
+      // prior group's sharding or cousin role for a member that has served.
+      const bool reseedPredecessor = container->isStateful && statefulReseedPredecessorExcluded(container);
       for (const auto& [service, subscription] : container->subscriptions)
       {
+        if (reseedPredecessor ||
+            !deployment->restoredSubscriptionEntersMesh(container, subscription, plan.state, plan.runtimeReady)) continue;
         mesh->logSubscription(container,
                               subscription.service,
                               subscription.nature,
@@ -56195,9 +56203,10 @@ public:
             }
             else if (!reseedPredecessor)
             {
+              deployment->noteRestoredShardGrowth(container);
               for (const auto& [service, subscription] : container->subscriptions)
               {
-                if (serviceBlueprintActiveAtContainerState(subscription, uploadedState))
+                if (deployment->restoredSubscriptionEntersMesh(container, subscription, uploadedState, container->runtimeReady))
                 {
                   mesh->logSubscription(container,
                                         subscription.service,

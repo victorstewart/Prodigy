@@ -528,6 +528,19 @@ public:
     return false;
   }
 
+  // The one owner of a subscription's start state after it is declared. A
+  // start that the member's current state already reaches subscribes now;
+  // reconcileMeshAgainstState acts only on the transition into startAt.
+  void setSubscriptionStart(uint64_t service, ContainerState start)
+  {
+    auto it = subscriptions.find(service);
+    if (it == subscriptions.end() || it->second.startAt == start) return;
+    const bool wasActive = serviceBlueprintActiveAtContainerState(it->second, state);
+    it->second.startAt = start;
+    if (!wasActive && serviceBlueprintActiveAtContainerState(it->second, state))
+      thisBrain->mesh->subscribe(service, this, it->second.nature, false);
+  }
+
   void reconcileMeshAgainstState(bool notifySelf) // called during ContainerState changes
   {
     for (const auto& [service, subscription] : subscriptions)

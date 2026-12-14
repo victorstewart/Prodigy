@@ -7304,13 +7304,10 @@ private:
         it = container->subscriptions.emplace(service, Subscription(service, startAt, stopAt, nature)).first;
       }
 
-      if (startAt == ContainerState::scheduled)
-      {
-        if (container->state == ContainerState::scheduled || container->state == ContainerState::healthy)
-        {
-          if (publish) thisBrain->mesh->subscribe(service, container, it->second.nature, false);
-        }
-      }
+      // An added or re-declared subscription active at the member's state
+      // subscribes now; equality with a later state change would miss it.
+      if (publish && serviceBlueprintActiveAtContainerState(it->second, container->state))
+        thisBrain->mesh->subscribe(service, container, it->second.nature, false);
     };
 
     auto eraseSubscription = [&](uint64_t service) -> void {
@@ -11563,6 +11560,72 @@ public:
   // 3) on containers to be created or destroyed in order to continue making scheduling progress
   // 4) on other deployments to complete compactions for us
 
+  void armShardGroupReadyWhenNewestHealthy(void)
+  {
+    if (!plan.isStateful || !deployingNewShardGroup || !nShardGroups || !newestShardGroupIsHealthy()) return;
+    // Removing these subscriptions authorizes data deletion. Give clients
+    // a full grace period after the new group's last healthy transition.
+    // Ring supersedes the old ticket if a recovering target restarts it.
+    shardTimer.setTimeoutSeconds(15);
+    shardTimer.dispatcher = this;
+    shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    Ring::queueTimeout(&shardTimer);
+  }
+
+  // A member of group N subscribes to the sharding and cousin roles of every
+  // prior group until the cull.
+  bool statefulPriorGroupService(const ContainerView *container, uint64_t service) const
+  {
+    if (container == nullptr || !container->isStateful || service == 0) return false;
+    for (uint32_t group = 0; group < container->shardGroup; ++group)
+    {
+      const StatefulMeshRoles roles = statefulMeshRolesForShardGroup(group);
+      if (service == roles.sharding || service == roles.cousin) return true;
+    }
+    return false;
+  }
+
+  // A member has served once it reported healthy. A growth recipient reports
+  // healthy only when its copy is complete, and from that report on its own
+  // seeding subscription starts at scheduled, in the Brain's plan and in the
+  // Neuron's. A member launched by older code without that subscription has
+  // served if it is restored healthy or ready.
+  bool statefulMemberServed(const ContainerView *container, ContainerState restoredState, bool restoredReady) const
+  {
+    const uint64_t seeding = container->effectiveStatefulMeshRoles(plan).seeding;
+    if (auto it = container->subscriptions.find(seeding); seeding != 0 && it != container->subscriptions.end())
+      return it->second.startAt == ContainerState::scheduled;
+    return restoredState == ContainerState::healthy || restoredReady;
+  }
+
+  // What a restored subscription may put in the mesh. A served member never
+  // subscribes to a prior group's sharding or cousin role again: its copy is
+  // complete, and a new pairing would undo the cull that told the prior
+  // groups the copy is over. Pairings it still holds are restored, so a cull
+  // the previous master never ran still reaches the prior groups.
+  bool restoredSubscriptionEntersMesh(const ContainerView *container, const Subscription& subscription,
+                                      ContainerState restoredState, bool restoredReady) const
+  {
+    if (!serviceBlueprintActiveAtContainerState(subscription, restoredState)) return false;
+    return !(statefulPriorGroupService(container, subscription.service) &&
+             statefulMemberServed(container, restoredState, restoredReady));
+  }
+
+  // A restored member of the newest group that still holds a prior group's
+  // subscription means that group's growth was never culled: resume it.
+  void noteRestoredShardGrowth(const ContainerView *container)
+  {
+    if (!plan.isStateful || nShardGroups < 2 || container == nullptr || container->shardGroup != nShardGroups - 1) return;
+    for (const auto& [service, subscription] : container->subscriptions)
+    {
+      (void)subscription;
+      if (!statefulPriorGroupService(container, service)) continue;
+      deployingNewShardGroup = true;
+      armShardGroupReadyWhenNewestHealthy();
+      return;
+    }
+  }
+
   void cullShardingServices(void)
   {
     // The authority may report completion repeatedly. Only the transition
@@ -11580,7 +11643,11 @@ public:
         // cull sharding service pairings (this is the signal to delete the sharded data!!!!!!)
         thisBrain->mesh->stopSubscription(roles.sharding, container, SubscriptionNature::all, true);
         thisBrain->mesh->stopSubscription(roles.cousin, container, SubscriptionNature::all, true);
+        // The withdrawal is final: no relaunch or restore may subscribe again.
+        container->subscriptions.erase(roles.sharding);
+        container->subscriptions.erase(roles.cousin);
       }
+      thisBrain->replicateContainerRuntimeStateToFollowers(container);
     }
 
     dispatchDeferredStatefulScaleIntent();
@@ -12376,7 +12443,12 @@ public:
     // scheduled, so every relaunch keeps its feeders, as every other
     // member's does.
     if (container->isStateful)
-      prodigyStatefulSeedingSubscribesFromScheduled(container->subscriptions, container->effectiveStatefulMeshRoles(plan).seeding);
+    {
+      const uint64_t seeding = container->effectiveStatefulMeshRoles(plan).seeding;
+      if (auto it = container->subscriptions.find(seeding); seeding != 0 && it != container->subscriptions.end() &&
+          it->second.startAt == ContainerState::healthy)
+        container->setSubscriptionStart(seeding, ContainerState::scheduled);
+    }
     clearEquivalentHealthyWaiters(container);
     container->replayActivePairingsToSelf();
     container->replayActivePairingsToPeers();
@@ -12428,17 +12500,7 @@ public:
     {
       thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
     }
-    if (plan.isStateful && deployingNewShardGroup && nShardGroups &&
-        container->shardGroup == nShardGroups - 1 && newestShardGroupIsHealthy())
-    {
-      // Removing these subscriptions authorizes data deletion. Give clients
-      // a full grace period after the new group's last healthy transition.
-      // Ring supersedes the old ticket if a recovering target restarts it.
-      shardTimer.setTimeoutSeconds(15);
-      shardTimer.dispatcher = this;
-      shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
-      Ring::queueTimeout(&shardTimer);
-    }
+    if (container->shardGroup == nShardGroups - 1) armShardGroupReadyWhenNewestHealthy();
     if ((resolvedGrace || resolvedPromotionWait) && state == DeploymentState::none &&
         !thisBrain->deploymentLifecycleRecoveryPending())
     {
