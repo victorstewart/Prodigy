@@ -669,6 +669,23 @@ static void testSourceBaseline()
   assert(!prodigyStatefulStoreSourceBaselineEnvelopeValid(baselineEnvelope));
   MothershipStatefulStoreSourceBaselineIntent baselineIntent = {}; baselineIntent.ewrClusterName.assign("task-ewr"_ctv); baselineIntent.deadlineSeconds = 60;
   baselineIntent.command = baseline; MothershipStatefulStoreSourceBaselineIntent recordedBaselineIntent = {};
+  // A well-formed receipt cannot authorize itself or switch one of the
+  // admitted deployments, even if its operation and readback IDs match.
+  auto fresh = baselineIntent;
+  fresh.command = singleBaselineRecord.command;
+  ++fresh.command.operationUUID;
+  auto completion = singleBaselineRecord;
+  completion.receipt.operationUUID = completion.command.operationUUID = fresh.command.operationUUID;
+  MothershipStatefulStoreSourceBaselineRecord saved;
+  assert(!registry->recordStatefulStoreSourceBaseline(completion, saved, resumed, &failure));
+  assert(registry->persistStatefulStoreSourceBaselineIntent(fresh, recordedBaselineIntent, resumed, &failure) && !resumed);
+  auto differentStore = completion;
+  ++differentStore.command.hotDeploymentID;
+  assert(mothershipStatefulStoreSourceBaselineRecordValid(differentStore));
+  assert(!registry->recordStatefulStoreSourceBaseline(differentStore, saved, resumed, &failure));
+  assert(registry->recordStatefulStoreSourceBaseline(completion, saved, resumed, &failure) && !resumed);
+  assert(registry->recordStatefulStoreSourceBaseline(completion, saved, resumed, &failure) && resumed);
+
   assert(!registry->persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure));
   writeHistoricalFixture("nametag_source_baseline_intents"_ctv, String{}, baseline.operationUUID, baselineIntent);
   assert(registry->persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedBaselineIntent, resumed, &failure) && resumed);

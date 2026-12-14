@@ -59,7 +59,7 @@ ALLOWED = {
     "prodigy/dev/tests/prodigy_wire_unit.cpp": 2,
     "prodigy/dev/tests/stateful_serving_resource_tests.h": 6,
     "prodigy/ingress.validation.h": 4,
-    "prodigy/mothership/mothership.cluster.registry.h": 11,
+    "prodigy/mothership/mothership.cluster.registry.h": 9,
     "prodigy/mothership/mothership.cpp": 20,
     "prodigy/mothership/mothership.machine.resize.h": 1,
     "prodigy/mothership/mothership.nametag.all.masters.h": 25,
