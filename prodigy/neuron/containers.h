@@ -4718,7 +4718,7 @@ private:
       {
         if (failureReport)
         {
-          failureReport->assign("launch metadata cannot override PRODIGY_CONTAINER_ROOT"_ctv);
+          failureReport->assign("launch metadata cannot override PRODIGY_INTERNAL_CONTAINER_ROOT_ID"_ctv);
         }
         return false;
       }
