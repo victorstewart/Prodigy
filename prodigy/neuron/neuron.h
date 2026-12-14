@@ -3401,20 +3401,10 @@ protected:
 
   static bool containerStoragePayloadPath(const Container *container, String& storagePath)
   {
-    if (container == nullptr || container->plan.config.storageMB == 0)
-    {
-      return false;
-    }
-
-    if (container->storagePayloadPath.size() > 0)
-    {
-      storagePath.assign(container->storagePayloadPath);
-    }
-    else
-    {
-      storagePath.snprintf<"{}/{itoa}"_ctv>(ContainerStoreRoot::containersPath("storage"), container->plan.uuid);
-    }
-
+    // Adoption leaves the backend empty until it proves the mounted
+    // payload. Its parent is not a substitute, even on a failed adoption.
+    if (!container || !container->plan.config.storageMB || !prodigyStoragePayloadPublished(*container)) return false;
+    storagePath.assign(container->storagePayloadPath);
     return true;
   }
 
@@ -3442,6 +3432,8 @@ protected:
   }
 
   struct StorageMetricScan final {
+    std::weak_ptr<uint8_t> owner;
+    uint64_t storageTurnGeneration = 0;
     String path = {};
     uint64_t usageBytes = 0;
     bool collected = false;
@@ -3469,6 +3461,8 @@ protected:
         brain != requestStream || requestStream == nullptr || requestStream->ioGeneration != streamGeneration ||
         !streamIsActive(requestStream) || (activeMetricsMask(found->second) &
         ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 || !scan->collected ||
+        scan->owner.lock() != found->second->storageLifetime ||
+        scan->storageTurnGeneration != found->second->storageTurnGeneration ||
         found->second->plan.config.deploymentID() != deploymentID || storageLimitBytes == 0 ||
         containerStoragePayloadPath(found->second, currentStoragePath) == false || currentStoragePath != scan->path ||
         uint64_t(found->second->plan.config.storageMB) * 1024ULL * 1024ULL != storageLimitBytes ||
@@ -3506,7 +3500,7 @@ protected:
     auto eligible = [this, sampleTimeNs](uint128_t uuid, Container *container) {
       if (container == nullptr || (activeMetricsMask(container) &
           ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 ||
-          container->plan.config.storageMB == 0) return false;
+          container->plan.config.storageMB == 0 || !prodigyStoragePayloadPublished(*container)) return false;
       ContainerMetricSampleState& state = metricSampleStateByContainer[uuid];
       const uint64_t cadenceNs = uint64_t(normalizedMetricsCadenceMs(container)) * 1'000'000ULL;
       return state.storageRequestGeneration == 0 ||
@@ -3545,6 +3539,8 @@ protected:
     NeuronBrainControlStream *requestStream = brain;
     const uint64_t streamGeneration = requestStream->ioGeneration;
     auto scan = std::make_shared<StorageMetricScan>();
+    scan->owner = selected->storageLifetime;
+    scan->storageTurnGeneration = selected->storageTurnGeneration;
     scan->path = std::move(storagePath);
     if (!storageTelemetryIO->submit(0,
           [scan, stop = &stopStorageTelemetry] { scan->collected = approximateDirectoryUsageBytes(scan->path, scan->usageBytes, stop); },

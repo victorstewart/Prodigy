@@ -1414,6 +1414,8 @@ public:
   // container is destroyed never touches it, and every queued step wakes.
   std::shared_ptr<uint8_t> storageLifetime = std::make_shared<uint8_t>(0);
   bool storageTurnHeld = false;
+  // Ring-only. A restart can republish the same payload path and grant.
+  uint64_t storageTurnGeneration = 0;
   // Destroyed while a storage step held the turn: deleted when it is idle.
   bool deleteWhenStorageIdle = false;
   std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> storageTurnWaiters;
@@ -13431,6 +13433,9 @@ public:
   static bool tryAcquireStorageTurn(StorageTurn& turn)
   {
     if (turn.lifetime.expired() || turn.container->storageTurnHeld) return false;
+    // Direct handoffs keep the turn held, so no telemetry scan can start
+    // until the whole sequence has finished.
+    ++turn.container->storageTurnGeneration;
     turn.container->storageTurnHeld = true;
     turn.held = true;
     return true;

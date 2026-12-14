@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <linux/capability.h>
 #include <prodigy/dev/tests/test_btrfs_fixture.h>
@@ -313,6 +315,31 @@ static void receiveCapacityTests(TestSuite& suite)
                !prodigyArtifactReceiveFits(raw, unused - 1, committed, unused, grant),
                "receive refuses empty, overwritten, inconsistent or short accounting");
 }
+
+// Adoption, teardown and restart all change eligibility independently of
+// whether a directory still happens to exist at the old path.
+static_assert([] {
+  struct Payload {
+    bool storageTurnHeld = false, pendingDestroy = false, storageUsesLoopFilesystem = false;
+    std::string_view storageRootPath, storagePayloadPath;
+    std::span<const int> storageLoopDevices;
+  } owner = {};
+  if (prodigyStoragePayloadPublished(owner)) return false;
+  owner.storageRootPath = owner.storagePayloadPath = "/legacy";
+  if (!prodigyStoragePayloadPublished(owner)) return false;
+  owner.storageUsesLoopFilesystem = true;
+  owner.storageRootPath = "/volume";
+  owner.storagePayloadPath = "/volume/data";
+  if (prodigyStoragePayloadPublished(owner)) return false;
+  const int member[] = {1};
+  owner.storageLoopDevices = member;
+  if (!prodigyStoragePayloadPublished(owner)) return false;
+  owner.storageTurnHeld = true;
+  if (prodigyStoragePayloadPublished(owner)) return false;
+  owner.storageTurnHeld = false;
+  owner.pendingDestroy = true;
+  return !prodigyStoragePayloadPublished(owner);
+}(), "storage telemetry requires a published payload outside a storage turn");
 
 // The storage usage walk races the store. A file or directory removed between
 // being listed and being inspected counts as zero and the walk stays complete,

@@ -12,6 +12,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// Only a published payload is eligible. Check the Ring-owned turn before
+// touching backend fields that cold preparation can modify on its worker.
+// A legacy direct payload has no loop members.
+inline constexpr bool prodigyStoragePayloadPublished(const auto& owner)
+{
+  return !owner.storageTurnHeld && !owner.pendingDestroy && !owner.storagePayloadPath.empty() &&
+         (!owner.storageUsesLoopFilesystem || (!owner.storageRootPath.empty() && !owner.storageLoopDevices.empty()));
+}
+
 // Estimate the allocated bytes of regular files, excluding holes. Shared or
 // hard-linked extents may count more than once. A live tree walk races the
 // store: a file or directory removed between being listed and being inspected
