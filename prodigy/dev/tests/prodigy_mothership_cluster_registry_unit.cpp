@@ -646,7 +646,7 @@ int main(void)
                  "test_public_ingress_source_rejects_invalid_v9_tail");
   }
 
-  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-registry-XXXXXX"); char *scratch = scratchPath.data();
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-registry-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)
@@ -675,7 +675,7 @@ int main(void)
   local.lastRefreshFailure = "connection refused"_ctv;
 
   MothershipProdigyCluster storedLocal = local;
-  storedLocal.architecture = nametagCurrentBuildMachineArchitecture();
+  storedLocal.architecture = prodigyCurrentBuildMachineArchitecture();
 
   MothershipProdigyCluster localAdopted = {};
   localAdopted.name = "local-homelab"_ctv;
@@ -751,7 +751,7 @@ int main(void)
   assignFixtureBootstrapSSHKeyPackage(localAdopted);
 
   MothershipProdigyCluster storedLocalAdopted = localAdopted;
-  storedLocalAdopted.architecture = nametagCurrentBuildMachineArchitecture();
+  storedLocalAdopted.architecture = prodigyCurrentBuildMachineArchitecture();
   storedLocalAdopted.bootstrapSshUser = defaultMothershipClusterSSHUser();
   storedLocalAdopted.remoteProdigyPath = defaultMothershipRemoteProdigyPath();
   storedLocalAdopted.machines[0].ssh.port = 22;
@@ -1050,7 +1050,7 @@ int main(void)
   testLocal.desiredEnvironment = ProdigyEnvironmentKind::dev;
 
   MothershipProdigyCluster storedTestLocal = testLocal;
-  storedTestLocal.architecture = nametagCurrentBuildMachineArchitecture();
+  storedTestLocal.architecture = prodigyCurrentBuildMachineArchitecture();
   storedTestLocal.includeLocalMachine = false;
   mothershipResolveTestClusterControlRecord(storedTestLocal.controls, storedTestLocal);
 
@@ -1530,7 +1530,7 @@ int main(void)
                  "create_test_nested_workspace_rejected");
     suite.expect(failure.equals(ownedWorkspaceReason), "create_test_nested_workspace_reason");
 
-    for (const char *hostile : {"/var/lib/x", "/", "/tmp/nametag-test-local", "/root", "/home/alice",
+    for (const char *hostile : {"/var/lib/x", "/", "/tmp/prodigy-test-local", "/root", "/home/alice",
                                 "/var/lib/prodigy-test-clusters", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1/../../x",
                                 "relative/workspace", "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1234"})
     {

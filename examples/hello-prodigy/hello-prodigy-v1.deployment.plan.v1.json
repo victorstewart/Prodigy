@@ -34,7 +34,7 @@
   "subscriptions": [],
   "advertisements": [
     {
-      "service": "${service:HelloProdigy/http}",
+      "service": "${service:HelloProdigy/clients}",
       "startAt": "ContainerState::scheduled",
       "stopAt": "ContainerState::destroying",
       "port": 8080

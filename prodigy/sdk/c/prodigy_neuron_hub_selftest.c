@@ -42,9 +42,14 @@ typedef struct callback_state {
   uint8_t stateful_member_retired_acknowledge;
   prodigy_stateful_member_retirement last_stateful_member_retirement;
   int single_holder_count;
-  uint64_t last_single_holder_service;
+  prodigy_service_role last_single_holder_role;
+  uint32_t last_single_holder_shard_group;
   uint64_t last_single_holder_generation;
   uint8_t last_single_holder_is_holder;
+  int advertisement_pairing_count;
+  int subscription_pairing_count;
+  prodigy_pairing last_advertisement_pairing;
+  prodigy_pairing last_subscription_pairing;
 } callback_state;
 
 static void fail_message(const char *message)
@@ -317,16 +322,40 @@ static uint8_t stateful_member_retired(
 static void single_holder(
     void *context,
     prodigy_neuron_hub *hub,
-    uint64_t service,
+    prodigy_service_role role,
+    uint32_t shard_group,
     uint64_t generation,
     uint8_t is_holder)
 {
   callback_state *state = (callback_state *)context;
   (void)hub;
   state->single_holder_count += 1;
-  state->last_single_holder_service = service;
+  state->last_single_holder_role = role;
+  state->last_single_holder_shard_group = shard_group;
   state->last_single_holder_generation = generation;
   state->last_single_holder_is_holder = is_holder;
+}
+
+static void advertisement_pairing(
+    void *context,
+    prodigy_neuron_hub *hub,
+    const prodigy_advertisement_pairing *pairing)
+{
+  callback_state *state = (callback_state *)context;
+  (void)hub;
+  state->advertisement_pairing_count += 1;
+  state->last_advertisement_pairing = *pairing;
+}
+
+static void subscription_pairing(
+    void *context,
+    prodigy_neuron_hub *hub,
+    const prodigy_subscription_pairing *pairing)
+{
+  callback_state *state = (callback_state *)context;
+  (void)hub;
+  state->subscription_pairing_count += 1;
+  state->last_subscription_pairing = *pairing;
 }
 
 static void write_all(int fd, const uint8_t *bytes, size_t size)
@@ -387,14 +416,61 @@ static void read_and_expect_topic(int fd, uint16_t expected_topic, uint8_t expec
   }
 }
 
-static void expect_u128_le(const prodigy_u128 *value, uint64_t high, uint64_t low, const char *message)
+/* The canonical fixtures fill each 16-byte value with start, start+1, ... */
+static void expect_u128_sequence(const prodigy_u128 *value, uint8_t start, const char *message)
 {
   size_t index = 0;
-  for (index = 0; index < 8u; ++index)
+  for (index = 0; index < sizeof(value->bytes); ++index)
   {
-    expect_true(value->bytes[index] == (uint8_t)(low >> (8u * index)), message);
-    expect_true(value->bytes[8u + index] == (uint8_t)(high >> (8u * index)), message);
+    expect_true(value->bytes[index] == (uint8_t)(start + index), message);
   }
+}
+
+static void expect_name(const char *name, uint8_t length, const char *expected, const char *message)
+{
+  expect_true(length == strlen(expected) && memcmp(name, expected, length) == 0 && name[length] == '\0', message);
+}
+
+/* A pairing tail (the body from `role` onward) as startup carries it. */
+static void append_pairing_tail(
+    test_buffer *buffer,
+    uint8_t role,
+    uint32_t service_shard_group,
+    uint32_t peer_shard_group,
+    uint16_t port,
+    uint8_t secret_start,
+    uint8_t address_start,
+    uint64_t pairing_token,
+    const char *name)
+{
+  append_u8(buffer, role);
+  append_u8(buffer, 0);
+  append_u32(buffer, service_shard_group);
+  append_u32(buffer, peer_shard_group);
+  append_u16(buffer, port);
+  append_sequence(buffer, secret_start);
+  append_sequence(buffer, address_start);
+  append_u64(buffer, pairing_token);
+  append_u8(buffer, (uint8_t)strlen(name));
+  append_bytes(buffer, (const uint8_t *)name, strlen(name));
+}
+
+/* The canonical pairing every fixture shares, apart from the peer. */
+static void expect_canonical_pairing(
+    const prodigy_pairing *pairing,
+    uint32_t peer_shard_group,
+    const char *peer,
+    const char *message)
+{
+  expect_true(pairing->activate == 1u, message);
+  expect_true(pairing->role == PRODIGY_SERVICE_ROLE_CLIENTS, message);
+  expect_true(pairing->service_shard_group == 2u, message);
+  expect_true(pairing->peer_shard_group == peer_shard_group, message);
+  expect_true(pairing->port == 3210u, message);
+  expect_u128_sequence(&pairing->secret, 0x00u, message);
+  expect_u128_sequence(&pairing->address, 0x20u, message);
+  expect_true(pairing->pairing_token == UINT64_C(0x0003010000000003), message);
+  expect_name(pairing->peer_application_name, pairing->peer_application_name_length, peer, message);
 }
 
 static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state *state, int peer_fd)
@@ -425,21 +501,19 @@ static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state
   memset(&automatic_response, 0, sizeof(automatic_response));
   memset(&decoded, 0, sizeof(decoded));
   memset(&built, 0, sizeof(built));
-  expect_true(payload_size == 87u, "unexpected retirement notice fixture size");
+  expect_true(payload_size == 77u, "unexpected retirement notice fixture size");
   expect_true(ack_payload_size == 25u, "unexpected retirement ack fixture size");
   expect_true(ack_frame_size <= sizeof(received), "retirement ack fixture too large");
 
   expect_true(
       prodigy_decode_stateful_member_retirement_payload(payload, payload_size, &retirement) == PRODIGY_RESULT_OK,
       "decode retirement notice fixture failed");
-  expect_true(retirement.sequence == 7u, "unexpected retirement sequence");
-  expect_true(retirement.application_id == 0x1234u, "unexpected retirement application");
-  expect_true(retirement.deployment_id == ((UINT64_C(0x1234) << 48) | 9u), "unexpected retirement deployment");
-  expect_u128_le(&retirement.container_uuid, 0xAAu, 0x11u, "unexpected retired container");
-  expect_u128_le(&retirement.address, UINT64_C(0xFD00) << 48, 0x22u, "unexpected retired address");
-  expect_true(retirement.shard_group == 3u, "unexpected retirement shard group");
-  expect_u128_le(&retirement.replacement_container_uuid, 0xBBu, 0x33u, "unexpected replacement container");
-  expect_u128_le(&retirement.replacement_address, UINT64_C(0xFD00) << 48, 0x44u, "unexpected replacement address");
+  expect_true(retirement.sequence == 9u, "unexpected retirement sequence");
+  expect_u128_sequence(&retirement.container_uuid, 0x40u, "unexpected retired container");
+  expect_u128_sequence(&retirement.address, 0x50u, "unexpected retired address");
+  expect_true(retirement.shard_group == 2u, "unexpected retirement shard group");
+  expect_u128_sequence(&retirement.replacement_container_uuid, 0x60u, "unexpected replacement container");
+  expect_u128_sequence(&retirement.replacement_address, 0x70u, "unexpected replacement address");
 
   expect_true(
       prodigy_build_stateful_member_retired_ack_payload(&retirement, &built) == PRODIGY_RESULT_OK,
@@ -484,9 +558,9 @@ static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state
       "decoder accepted topic 30");
   prodigy_frame_decoder_free(&decoder);
 
-  /* Malformed notices: wrong length, wrong version, deployment application
-   * mismatch, zero or maximal sequence, zero container, replacement equal to
-   * the retired member, and a replacement address without a container. */
+  /* Malformed notices: wrong length, version 1 or 3, zero or maximal
+   * sequence, zero container, replacement equal to the retired member, and a
+   * replacement address without a container. */
   expect_true(
       prodigy_decode_stateful_member_retirement_payload(payload, payload_size - 1u, &invalid) == PRODIGY_RESULT_PROTOCOL,
       "short retirement notice accepted");
@@ -501,10 +575,10 @@ static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state
     switch (index)
     {
       case 0:
-        mutated[0] = 2u;
+        mutated[0] = 1u;
         break;
       case 1:
-        mutated[17] = 0x35u;
+        mutated[0] = 3u;
         break;
       case 2:
         memset(mutated + 1, 0, 8u);
@@ -513,13 +587,13 @@ static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state
         memset(mutated + 1, 0xff, 8u);
         break;
       case 4:
-        memset(mutated + 19, 0, 16u);
+        memset(mutated + 9, 0, 16u);
         break;
       case 5:
-        memcpy(mutated + 55, payload + 19, 16u);
+        memcpy(mutated + 45, payload + 9, 16u);
         break;
       default:
-        memset(mutated + 55, 0, 16u);
+        memset(mutated + 45, 0, 16u);
         break;
     }
     expect_true(
@@ -527,7 +601,7 @@ static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state
         "invalid retirement notice accepted");
   }
   memcpy(mutated, payload, payload_size);
-  memset(mutated + 55, 0, 32u);
+  memset(mutated + 45, 0, 32u);
   expect_true(
       prodigy_decode_stateful_member_retirement_payload(mutated, payload_size, &invalid) == PRODIGY_RESULT_OK,
       "retirement without replacement rejected");
@@ -559,13 +633,13 @@ static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state
   expect_true(state->stateful_member_retired_count == 2, "run_once retirement callback missing");
 
   memcpy(mutated, payload, payload_size);
-  mutated[0] = 2u;
+  mutated[0] = 1u;
   mutated_frame.topic = PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED;
   mutated_frame.payload.data = mutated;
   mutated_frame.payload.size = payload_size;
   expect_true(
       prodigy_neuron_hub_handle_message_frame(hub, &mutated_frame, &automatic_response) == PRODIGY_RESULT_PROTOCOL,
-      "hub accepted wrong-version retirement notice");
+      "hub accepted version 1 retirement notice");
   expect_true(automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE, "malformed retirement produced a response");
   expect_true(state->stateful_member_retired_count == 2, "malformed retirement reached the callback");
 
@@ -607,23 +681,29 @@ typedef struct limit_buffer {
 typedef struct limit_collection {
   const char *name;
   size_t min_bytes;
+  /* The minimal valid element, or NULL when it is min_bytes zero bytes. */
+  const uint8_t *element;
 } limit_collection;
 
-/* Every decoded collection with its minimum encoded element size. A minimal
- * element of every collection is that many zero bytes. */
+/* role clients, shard group 0, port 0. */
+static const uint8_t limit_own_service[7] = {1u};
+/* role clients, zero groups, port, secret, address and token, name "A". */
+static const uint8_t limit_pairing_tail[54] = {1u, [52] = 1u, [53] = 'A'};
+
+/* Every decoded collection with its minimum encoded element size. */
 static const limit_collection limit_collections[] = {
-    {"advertises", 10u},
-    {"subscription_pairings", 42u},
-    {"advertisement_pairings", 40u},
-    {"flags", 8u},
-    {"tls_identities", 52u},
-    {"dns_sans", 4u},
-    {"ip_sans", 17u},
-    {"tags", 4u},
-    {"api_credentials", 48u},
-    {"metadata", 8u},
-    {"tls_resumption_snapshots", 16u},
-    {"key_ring", 73u},
+    {"own_services", 7u, limit_own_service},
+    {"subscription_pairings", 54u, limit_pairing_tail},
+    {"advertisement_pairings", 54u, limit_pairing_tail},
+    {"flags", 8u, NULL},
+    {"tls_identities", 52u, NULL},
+    {"dns_sans", 4u, NULL},
+    {"ip_sans", 17u, NULL},
+    {"tags", 4u, NULL},
+    {"api_credentials", 48u, NULL},
+    {"metadata", 8u, NULL},
+    {"tls_resumption_snapshots", 16u, NULL},
+    {"key_ring", 73u, NULL},
 };
 
 static void limit_append(limit_buffer *buffer, const void *bytes, size_t size)
@@ -687,21 +767,37 @@ static void limit_collection_field(
   {
     if (strcmp(limit_collections[index].name, name) == 0)
     {
-      limit_zeros(buffer, (size_t)count * limit_collections[index].min_bytes);
+      if (limit_collections[index].element == NULL)
+      {
+        limit_zeros(buffer, (size_t)count * limit_collections[index].min_bytes);
+      }
+      else
+      {
+        uint32_t element = 0;
+        for (element = 0; element < count; element += 1)
+        {
+          limit_append(buffer, limit_collections[index].element, limit_collections[index].min_bytes);
+        }
+      }
     }
   }
 }
 
 static limit_buffer encode_limit_container_parameters(const char *target, uint32_t count, int elements)
 {
-  static const uint8_t scalars[22] = {1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 3u};
+  /* memory, storage, cores, no isolated cgroups, no background child (-1),
+   * neuron fd 3, cpus */
+  static const uint8_t scalars[27] = {1u, 0u, 0u, 0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 0xffu, 0xffu, 0xffu, 0xffu, 3u};
+  /* name "A", own_roles 0, stateless shard group, 0 shard groups */
+  static const uint8_t identity[11] = {1u, 'A', 0u, 0xffu, 0xffu, 0xffu, 0xffu};
   static const uint8_t bundle_present = 1u;
   limit_buffer buffer = {NULL, 0u, 0u};
 
-  limit_append(&buffer, "PRDPAR01", 8u);
+  limit_append(&buffer, "PRDPAR02", 8u);
   limit_zeros(&buffer, 16u);
   limit_append(&buffer, scalars, sizeof(scalars));
-  limit_collection_field(&buffer, "advertises", target, count, elements);
+  limit_append(&buffer, identity, sizeof(identity));
+  limit_collection_field(&buffer, "own_services", target, count, elements);
   limit_collection_field(&buffer, "subscription_pairings", target, count, elements);
   limit_collection_field(&buffer, "advertisement_pairings", target, count, elements);
   limit_zeros(&buffer, 18u + 2u); /* private6 prefix, just_crashed, datacenter tag */
@@ -740,6 +836,7 @@ static limit_buffer encode_limit_container_parameters(const char *target, uint32
     limit_zeros(&buffer, 8u + 4u);
     limit_collection_field(&buffer, "key_ring", target, count, elements);
   }
+  limit_zeros(&buffer, 8u + 4u); /* deployment id, task attempt number */
   return buffer;
 }
 
@@ -804,6 +901,96 @@ static void oversized_frame_header(uint8_t header[8])
   header[3] = (uint8_t)(size >> 24);
   header[4] = (uint8_t)PRODIGY_CONTAINER_TOPIC_MESSAGE;
   header[7] = 8u;
+}
+
+static void test_application_name_rule(void)
+{
+  expect_true(prodigy_application_name_valid((const uint8_t *)"Inventory", 9u) != 0, "letter-first name rejected");
+  expect_true(prodigy_application_name_valid((const uint8_t *)"9lives", 6u) == 0, "digit-first name accepted");
+  expect_true(prodigy_application_name_valid((const uint8_t *)"12345", 5u) == 0, "numeric name accepted");
+}
+
+/* Every shared malformed fixture must be rejected by the decoder it targets. */
+static void test_malformed_fixtures(void)
+{
+  static const char decoder_key[] = "\"decoder\": \"";
+  static const char file_key[] = "\"file\": \"";
+  size_t manifest_size = 0;
+  uint8_t *manifest_bytes = read_fixture_named("manifest.json", &manifest_size);
+  char *manifest = (char *)realloc(manifest_bytes, manifest_size + 1u);
+  const char *cursor = NULL;
+  int count = 0;
+
+  expect_true(manifest != NULL, "failed to allocate manifest buffer");
+  manifest[manifest_size] = '\0';
+  cursor = strstr(manifest, "\"malformed\"");
+  expect_true(cursor != NULL, "fixture manifest has no malformed list");
+  while ((cursor = strstr(cursor, decoder_key)) != NULL)
+  {
+    char decoder[64];
+    char file[256];
+    const char *decoder_start = cursor + sizeof(decoder_key) - 1u;
+    const char *decoder_end = strchr(decoder_start, '"');
+    const char *file_start = NULL;
+    const char *file_end = NULL;
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    prodigy_result result = PRODIGY_RESULT_OK;
+
+    expect_true(decoder_end != NULL && (size_t)(decoder_end - decoder_start) < sizeof(decoder), "malformed fixture decoder unreadable");
+    memcpy(decoder, decoder_start, (size_t)(decoder_end - decoder_start));
+    decoder[decoder_end - decoder_start] = '\0';
+    file_start = strstr(decoder_end, file_key);
+    expect_true(file_start != NULL, "malformed fixture has no file");
+    file_start += sizeof(file_key) - 1u;
+    file_end = strchr(file_start, '"');
+    expect_true(file_end != NULL && (size_t)(file_end - file_start) < sizeof(file), "malformed fixture file unreadable");
+    memcpy(file, file_start, (size_t)(file_end - file_start));
+    file[file_end - file_start] = '\0';
+
+    bytes = read_fixture_named(file, &size);
+    if (strcmp(decoder, "pairingPayload") == 0)
+    {
+      prodigy_pairing pairing;
+      result = prodigy_decode_pairing_payload(bytes, size, &pairing);
+    }
+    else if (strcmp(decoder, "containerParameters") == 0)
+    {
+      prodigy_container_parameters parameters;
+      memset(&parameters, 0, sizeof(parameters));
+      result = prodigy_decode_container_parameters(bytes, size, &parameters);
+      if (result == PRODIGY_RESULT_OK)
+      {
+        prodigy_container_parameters_free(&parameters);
+      }
+    }
+    else if (strcmp(decoder, "singleHolderNotice") == 0)
+    {
+      prodigy_single_holder_notice notice;
+      result = prodigy_decode_single_holder_notice(bytes, size, &notice);
+    }
+    else if (strcmp(decoder, "statefulMemberRetiredNotice") == 0)
+    {
+      prodigy_stateful_member_retirement retirement;
+      result = prodigy_decode_stateful_member_retirement_payload(bytes, size, &retirement);
+    }
+    else
+    {
+      fail_message("unknown malformed fixture decoder");
+    }
+
+    if (result == PRODIGY_RESULT_OK)
+    {
+      fprintf(stderr, "%s: ", file);
+      fail_message("malformed fixture accepted");
+    }
+    free(bytes);
+    cursor = file_end;
+    count += 1;
+  }
+
+  expect_true(count > 0, "fixture manifest lists no malformed fixtures");
+  free(manifest);
 }
 
 static void test_frame_size_limit(void)
@@ -936,15 +1123,22 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   char fd_text[32];
   char *argv[] = {(char *)"prodigy_neuron_hub_selftest", NULL};
 
-  append_magic(&parameters, "PRDPAR01");
+  append_magic(&parameters, "PRDPAR02");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
   append_u16(&parameters, 3);
+  append_u8(&parameters, 0); /* isolated child cgroups */
+  append_i32(&parameters, -1); /* no background child */
   append_i32(&parameters, 9);
   append_i32(&parameters, 1);
   append_i32(&parameters, 3);
-  append_u32(&parameters, 0); /* advertises */
+  append_u8(&parameters, 7);
+  append_bytes(&parameters, (const uint8_t *)"Resizer", 7);
+  append_u8(&parameters, 0); /* no own roles */
+  append_u32(&parameters, 2); /* shard group */
+  append_u32(&parameters, 4); /* shard groups */
+  append_u32(&parameters, 0); /* own services */
   append_u32(&parameters, 0); /* subscription pairings */
   append_u32(&parameters, 0); /* advertisement pairings */
   append_ip_prefix(&parameters, private6, 64);
@@ -952,6 +1146,8 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   append_u8(&parameters, 17);
   append_u32(&parameters, 0); /* flags */
   append_u8(&parameters, 0);  /* no credential bundle */
+  append_u64(&parameters, 0); /* deployment id */
+  append_u32(&parameters, 0); /* task attempt number */
   expect_true(pipe(bootstrap_pipe) == 0, "resize pipe failed");
   write_all(bootstrap_pipe[1], parameters.bytes, parameters.size);
   expect_true(close(bootstrap_pipe[1]) == 0, "close resize bootstrap pipe failed");
@@ -1291,13 +1487,14 @@ static void test_resource_delta(void)
 
 static void expect_single_holder_state(
     const prodigy_neuron_hub *hub,
-    uint64_t service,
+    prodigy_service_role role,
+    uint32_t shard_group,
     uint8_t known,
     uint64_t generation,
     uint8_t is_holder,
     const char *message)
 {
-  prodigy_single_holder_state state = prodigy_neuron_hub_single_holder_state(hub, service);
+  prodigy_single_holder_state state = prodigy_neuron_hub_single_holder_state(hub, role, shard_group);
   expect_true(state.known == known && state.generation == generation && state.is_holder == is_holder, message);
 }
 
@@ -1322,8 +1519,8 @@ static void handle_single_holder_payload(
  * change. */
 static void test_single_holder(void)
 {
-  static const uint64_t store_service = 0x0102010000000001ULL;
-  static const uint64_t clients_service = 0x1122334455667788ULL;
+  static const prodigy_service_role clients = PRODIGY_SERVICE_ROLE_CLIENTS;
+  static const prodigy_service_role siblings = PRODIGY_SERVICE_ROLE_SIBLINGS;
   static const uint8_t private6[16] = {0xfdu};
   size_t fixture_payload_size = 0;
   size_t fixture_frame_size = 0;
@@ -1349,7 +1546,7 @@ static void test_single_holder(void)
       prodigy_decode_single_holder_notice(fixture_payload, fixture_payload_size, &notice) == PRODIGY_RESULT_OK,
       "single holder payload fixture rejected");
   expect_true(
-      notice.service == store_service && notice.generation == 7u && notice.is_holder == 1u,
+      notice.role == clients && notice.shard_group == 2u && notice.generation == 7u && notice.is_holder == 1u,
       "unexpected single holder fixture notice");
   expect_true(
       prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER, fixture_payload, fixture_payload_size, &built) ==
@@ -1369,19 +1566,29 @@ static void test_single_holder(void)
       fixture_payload_size,
       "single holder frame payload mismatch");
 
-  /* PRDPAR01 startup parameters advertising `clients` and `store`. */
-  append_magic(&parameters, "PRDPAR01");
+  /* PRDPAR02 startup parameters advertising group 2's `clients` and
+   * `siblings`. */
+  append_magic(&parameters, "PRDPAR02");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
   append_u16(&parameters, 3);
+  append_u8(&parameters, 0); /* isolated child cgroups */
+  append_i32(&parameters, -1); /* no background child */
   append_i32(&parameters, 9);
   append_i32(&parameters, 1);
   append_i32(&parameters, 3);
-  append_u32(&parameters, 2); /* advertises */
-  append_u64(&parameters, clients_service);
+  append_u8(&parameters, 9);
+  append_bytes(&parameters, (const uint8_t *)"Inventory", 9);
+  append_u8(&parameters, 0x06u); /* clients, siblings */
+  append_u32(&parameters, 2); /* shard group */
+  append_u32(&parameters, 4); /* shard groups */
+  append_u32(&parameters, 2); /* own services */
+  append_u8(&parameters, (uint8_t)clients);
+  append_u32(&parameters, 2);
   append_u16(&parameters, 19111);
-  append_u64(&parameters, store_service);
+  append_u8(&parameters, (uint8_t)siblings);
+  append_u32(&parameters, 2);
   append_u16(&parameters, 19112);
   append_u32(&parameters, 0); /* subscription pairings */
   append_u32(&parameters, 0); /* advertisement pairings */
@@ -1390,6 +1597,8 @@ static void test_single_holder(void)
   append_u8(&parameters, 17);
   append_u32(&parameters, 0); /* flags */
   append_u8(&parameters, 0); /* no credential bundle */
+  append_u64(&parameters, 0); /* deployment id */
+  append_u32(&parameters, 0); /* task attempt number */
   expect_true(pipe(bootstrap_pipe) == 0, "single holder pipe failed");
   write_all(bootstrap_pipe[1], parameters.bytes, parameters.size);
   expect_true(close(bootstrap_pipe[1]) == 0, "close single holder bootstrap pipe failed");
@@ -1411,23 +1620,25 @@ static void test_single_holder(void)
   expect_true(hub != NULL, "single holder hub creation failed");
   expect_true(unsetenv("PRODIGY_PARAMS_FD") == 0, "single holder unsetenv failed");
 
-  expect_single_holder_state(hub, store_service, 0u, 0u, 0u, "single holder state known before any notice");
+  expect_single_holder_state(hub, clients, 2u, 0u, 0u, 0u, "single holder state known before any notice");
   expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == PRODIGY_RESULT_OK, "single holder frame rejected");
   expect_true(state.single_holder_count == 1, "single holder callback missing");
-  expect_true(state.last_single_holder_service == store_service, "unexpected single holder service");
+  expect_true(state.last_single_holder_role == clients, "unexpected single holder role");
+  expect_true(state.last_single_holder_shard_group == 2u, "unexpected single holder shard group");
   expect_true(state.last_single_holder_generation == 7u, "unexpected single holder generation");
   expect_true(state.last_single_holder_is_holder == 1u, "single holder should hold");
-  expect_single_holder_state(hub, store_service, 1u, 7u, 1u, "unexpected single holder state");
-  expect_single_holder_state(hub, clients_service, 0u, 0u, 0u, "clients should have no single holder state");
+  expect_single_holder_state(hub, clients, 2u, 1u, 7u, 1u, "unexpected single holder state");
+  expect_single_holder_state(hub, siblings, 2u, 0u, 0u, 0u, "siblings should have no single holder state");
 
-  /* Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0. */
-  for (index = 0; index < 6u; index += 1)
+  /* Wrong size (15, 17), version 1 or 3, role 0 or 6, is_holder 2,
+   * reserved 1, generation 0. */
+  for (index = 0; index < 9u; index += 1)
   {
     bad.size = 0;
     append_bytes(&bad, fixture_payload, fixture_payload_size);
     if (index == 0u)
     {
-      bad.size = 17u;
+      bad.size = 15u;
     }
     else if (index == 1u)
     {
@@ -1435,19 +1646,31 @@ static void test_single_holder(void)
     }
     else if (index == 2u)
     {
-      bad.bytes[0] = 2u;
+      bad.bytes[0] = 1u;
     }
     else if (index == 3u)
     {
-      bad.bytes[17] = 2u;
+      bad.bytes[0] = 3u;
     }
     else if (index == 4u)
     {
-      memset(bad.bytes + 9u, 0, 8u);
+      bad.bytes[1] = 0u;
+    }
+    else if (index == 5u)
+    {
+      bad.bytes[1] = 6u;
+    }
+    else if (index == 6u)
+    {
+      bad.bytes[2] = 2u;
+    }
+    else if (index == 7u)
+    {
+      bad.bytes[3] = 1u;
     }
     else
     {
-      memset(bad.bytes + 1u, 0, 8u);
+      memset(bad.bytes + 8u, 0, 8u);
     }
     expect_true(
         prodigy_decode_single_holder_notice(bad.bytes, bad.size, &notice) == PRODIGY_RESULT_PROTOCOL,
@@ -1455,22 +1678,24 @@ static void test_single_holder(void)
     handle_single_holder_payload(hub, bad.bytes, bad.size, PRODIGY_RESULT_PROTOCOL, "malformed single holder frame accepted");
   }
   expect_true(state.single_holder_count == 1, "malformed single holder notice dispatched");
-  expect_single_holder_state(hub, store_service, 1u, 7u, 1u, "malformed single holder notice changed state");
+  expect_single_holder_state(hub, clients, 2u, 1u, 7u, 1u, "malformed single holder notice changed state");
 
   /* Latest wins: the ex-holder learns it lost the role. */
   bad.size = 0;
   append_bytes(&bad, fixture_payload, fixture_payload_size);
-  bad.bytes[9] = 8u;
-  bad.bytes[17] = 0u;
+  bad.bytes[8] = 8u;
+  bad.bytes[2] = 0u;
   handle_single_holder_payload(hub, bad.bytes, bad.size, PRODIGY_RESULT_OK, "lost single holder notice rejected");
-  expect_single_holder_state(hub, store_service, 1u, 8u, 0u, "latest single holder notice should win");
+  expect_single_holder_state(hub, clients, 2u, 1u, 8u, 0u, "latest single holder notice should win");
 
-  /* A service missing from the advertises table still delivers. */
-  bad.bytes[1] = 2u;
+  /* A service missing from own_services still delivers. */
+  bad.bytes[4] = 3u;
   handle_single_holder_payload(hub, bad.bytes, bad.size, PRODIGY_RESULT_OK, "unlisted single holder notice rejected");
   expect_true(state.single_holder_count == 3, "unlisted single holder notice not dispatched");
-  expect_true(state.last_single_holder_service == store_service + 1u, "unexpected unlisted single holder service");
-  expect_single_holder_state(hub, store_service, 1u, 8u, 0u, "unlisted notice changed the store state");
+  expect_true(
+      state.last_single_holder_role == clients && state.last_single_holder_shard_group == 3u,
+      "unexpected unlisted single holder service");
+  expect_single_holder_state(hub, clients, 2u, 1u, 8u, 0u, "unlisted notice changed the listed state");
 
   prodigy_neuron_hub_destroy(hub);
   expect_true(close(neuron_fd) == 0, "close single holder neuron fd failed");
@@ -1510,6 +1735,161 @@ static void *cpu_range_checks(void *unused)
   return NULL;
 }
 #endif
+
+static void expect_pairing_rejected(prodigy_neuron_hub *hub, const uint8_t *payload, size_t payload_size, const char *message)
+{
+  prodigy_pairing pairing;
+  prodigy_message_frame frame;
+
+  expect_true(prodigy_decode_pairing_payload(payload, payload_size, &pairing) == PRODIGY_RESULT_PROTOCOL, message);
+  memset(&frame, 0, sizeof(frame));
+  frame.payload.data = (uint8_t *)payload;
+  frame.payload.size = payload_size;
+  frame.topic = PRODIGY_CONTAINER_TOPIC_SUBSCRIPTION_PAIRING;
+  expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == PRODIGY_RESULT_PROTOCOL, message);
+  frame.topic = PRODIGY_CONTAINER_TOPIC_ADVERTISEMENT_PAIRING;
+  expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == PRODIGY_RESULT_PROTOCOL, message);
+}
+
+/* Pairings (topics 4 and 5): the canonical fixtures decode and dispatch to
+ * the matching callback, and every malformed body is rejected before any
+ * callback. */
+static void test_pairings(prodigy_neuron_hub *hub, callback_state *state)
+{
+  size_t subscription_size = 0;
+  size_t advertisement_size = 0;
+  size_t subscription_frame_size = 0;
+  size_t advertisement_frame_size = 0;
+  uint8_t *subscription = read_fixture_named("payload.subscription_pairing.activate.bin", &subscription_size);
+  uint8_t *advertisement = read_fixture_named("payload.advertisement_pairing.activate.bin", &advertisement_size);
+  uint8_t *subscription_frame = read_fixture_named("frame.subscription_pairing.activate.bin", &subscription_frame_size);
+  uint8_t *advertisement_frame = read_fixture_named("frame.advertisement_pairing.activate.bin", &advertisement_frame_size);
+  test_buffer bad = {{0}, 0};
+  prodigy_pairing pairing;
+  prodigy_message_frame frame;
+  size_t index = 0;
+
+  expect_true(subscription_size == PRODIGY_PAIRING_FRAME_FIXED_BYTES + 9u, "unexpected subscription pairing fixture size");
+  expect_true(advertisement_size == PRODIGY_PAIRING_FRAME_FIXED_BYTES + 7u, "unexpected advertisement pairing fixture size");
+  expect_true(
+      prodigy_decode_pairing_payload(subscription, subscription_size, &pairing) == PRODIGY_RESULT_OK,
+      "subscription pairing fixture rejected");
+  expect_canonical_pairing(&pairing, 2u, "Inventory", "unexpected subscription pairing fixture");
+  expect_true(prodigy_pairing_peer_is(&pairing, "Inventory", PRODIGY_SERVICE_ROLE_CLIENTS), "subscription peer mismatch");
+  expect_true(!prodigy_pairing_peer_is(&pairing, "Inventor", PRODIGY_SERVICE_ROLE_CLIENTS), "subscription peer prefix matched");
+  expect_true(!prodigy_pairing_peer_is(&pairing, "Inventory", PRODIGY_SERVICE_ROLE_SIBLINGS), "subscription peer role ignored");
+  expect_true(
+      prodigy_decode_pairing_payload(advertisement, advertisement_size, &pairing) == PRODIGY_RESULT_OK,
+      "advertisement pairing fixture rejected");
+  expect_canonical_pairing(&pairing, PRODIGY_NO_SHARD_GROUP, "Gateway", "unexpected advertisement pairing fixture");
+
+  state->subscription_pairing_count = 0;
+  state->advertisement_pairing_count = 0;
+  memset(&frame, 0, sizeof(frame));
+  expect_true(
+      prodigy_parse_message_frame(subscription_frame, subscription_frame_size, &frame) == PRODIGY_RESULT_OK &&
+          frame.topic == PRODIGY_CONTAINER_TOPIC_SUBSCRIPTION_PAIRING,
+      "subscription pairing frame fixture rejected");
+  expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == PRODIGY_RESULT_OK, "hub rejected subscription pairing");
+  prodigy_message_frame_free(&frame);
+  expect_true(state->subscription_pairing_count == 1 && state->advertisement_pairing_count == 0, "subscription pairing not dispatched");
+  expect_canonical_pairing(&state->last_subscription_pairing, 2u, "Inventory", "unexpected dispatched subscription pairing");
+  expect_true(
+      prodigy_parse_message_frame(advertisement_frame, advertisement_frame_size, &frame) == PRODIGY_RESULT_OK &&
+          frame.topic == PRODIGY_CONTAINER_TOPIC_ADVERTISEMENT_PAIRING,
+      "advertisement pairing frame fixture rejected");
+  expect_true(prodigy_neuron_hub_handle_message_frame(hub, &frame, NULL) == PRODIGY_RESULT_OK, "hub rejected advertisement pairing");
+  prodigy_message_frame_free(&frame);
+  expect_true(state->subscription_pairing_count == 1 && state->advertisement_pairing_count == 1, "advertisement pairing not dispatched");
+  expect_canonical_pairing(
+      &state->last_advertisement_pairing,
+      PRODIGY_NO_SHARD_GROUP,
+      "Gateway",
+      "unexpected dispatched advertisement pairing");
+
+  /* A revoke (activate 0) is valid. */
+  memcpy(bad.bytes, subscription, subscription_size);
+  bad.bytes[1] = 0u;
+  expect_true(
+      prodigy_decode_pairing_payload(bad.bytes, subscription_size, &pairing) == PRODIGY_RESULT_OK && pairing.activate == 0u,
+      "revoking pairing rejected");
+
+  /* Every truncation, a trailing byte, version 0 or 2, activate 2, reserved
+   * 1, role 0, 6 or 255, name length 0, 97 or past the end, and a name byte
+   * outside the alphabet. */
+  for (index = 0; index < subscription_size; index += 1)
+  {
+    expect_pairing_rejected(hub, subscription, index, "truncated pairing accepted");
+  }
+  for (index = 0; index < 13u; index += 1)
+  {
+    size_t size = subscription_size;
+    memcpy(bad.bytes, subscription, subscription_size);
+    switch (index)
+    {
+      case 0:
+        bad.bytes[size] = 0u;
+        size += 1u;
+        break;
+      case 1:
+        bad.bytes[0] = 0u;
+        break;
+      case 2:
+        bad.bytes[0] = 2u;
+        break;
+      case 3:
+        bad.bytes[1] = 2u;
+        break;
+      case 4:
+        bad.bytes[3] = 1u;
+        break;
+      case 5:
+        bad.bytes[2] = 0u;
+        break;
+      case 6:
+        bad.bytes[2] = 6u;
+        break;
+      case 7:
+        bad.bytes[2] = 255u;
+        break;
+      case 8:
+        bad.bytes[54] = 0u;
+        size = 55u;
+        break;
+      case 9:
+        bad.bytes[54] = 97u;
+        memset(bad.bytes + 55, 'a', 97u);
+        size = 55u + 97u;
+        break;
+      case 10:
+        bad.bytes[54] = 10u;
+        break;
+      case 11:
+        bad.bytes[55] = ' ';
+        break;
+      default:
+        bad.bytes[63] = '/';
+        break;
+    }
+    expect_pairing_rejected(hub, bad.bytes, size, "malformed pairing accepted");
+  }
+  /* The longest name, 96 bytes, decodes. */
+  memcpy(bad.bytes, subscription, 54u);
+  bad.bytes[54] = 96u;
+  memset(bad.bytes + 55, 'z', 96u);
+  expect_true(
+      prodigy_decode_pairing_payload(bad.bytes, 55u + 96u, &pairing) == PRODIGY_RESULT_OK &&
+          pairing.peer_application_name_length == 96u && pairing.peer_application_name[96] == '\0',
+      "96-byte peer name rejected");
+  expect_true(
+      state->subscription_pairing_count == 1 && state->advertisement_pairing_count == 1,
+      "malformed pairing reached a callback");
+
+  free(subscription);
+  free(advertisement);
+  free(subscription_frame);
+  free(advertisement_frame);
+}
 
 int main(void)
 {
@@ -1688,26 +2068,32 @@ int main(void)
   append_u32(&credential_delta, 0);
   append_u32(&credential_delta, 0);
 
-  append_magic(&bootstrap, "PRDPAR01");
+  /* A stateless member with one service and one pairing each way. */
+  append_magic(&bootstrap, "PRDPAR02");
   append_sequence(&bootstrap, 0);
   append_u32(&bootstrap, 1024);
   append_u32(&bootstrap, 2048);
   append_u16(&bootstrap, 3);
+  append_u8(&bootstrap, 2); /* isolated child cgroups */
+  append_i32(&bootstrap, 10);
+  append_i32(&bootstrap, 11);
+  append_i32(&bootstrap, 12); /* background child cgroup */
   append_i32(&bootstrap, 9);
   append_i32(&bootstrap, 1);
   append_i32(&bootstrap, 3);
-  append_u32(&bootstrap, 1);
-  append_u64(&bootstrap, 0x1122334455667788ULL);
+  append_u8(&bootstrap, 7);
+  append_bytes(&bootstrap, (const uint8_t *)"Gateway", 7);
+  append_u8(&bootstrap, 0x02u); /* clients */
+  append_u32(&bootstrap, PRODIGY_NO_SHARD_GROUP);
+  append_u32(&bootstrap, 0);
+  append_u32(&bootstrap, 1); /* own services */
+  append_u8(&bootstrap, (uint8_t)PRODIGY_SERVICE_ROLE_CLIENTS);
+  append_u32(&bootstrap, PRODIGY_NO_SHARD_GROUP);
   append_u16(&bootstrap, 19111);
   append_u32(&bootstrap, 1);
-  append_sequence(&bootstrap, 16);
-  append_sequence(&bootstrap, 32);
-  append_u64(&bootstrap, 0x1234000000000001ULL);
-  append_u16(&bootstrap, 3210);
+  append_pairing_tail(&bootstrap, PRODIGY_SERVICE_ROLE_SHARDING, 1u, 1u, 3210u, 16u, 32u, 0x1234000000000001ULL, "Inventory");
   append_u32(&bootstrap, 1);
-  append_sequence(&bootstrap, 48);
-  append_sequence(&bootstrap, 64);
-  append_u64(&bootstrap, 0x5678000000000002ULL);
+  append_pairing_tail(&bootstrap, PRODIGY_SERVICE_ROLE_CLIENTS, PRODIGY_NO_SHARD_GROUP, PRODIGY_NO_SHARD_GROUP, 19111u, 48u, 64u, 0x5678000000000002ULL, "Edge-1.a_b");
   append_ip_prefix(&bootstrap, private6, 64);
   append_u8(&bootstrap, 0);
   append_u8(&bootstrap, 17);
@@ -1715,6 +2101,8 @@ int main(void)
   append_u64(&bootstrap, 44);
   append_u64(&bootstrap, 55);
   append_u8(&bootstrap, 0);
+  append_u64(&bootstrap, 0x0007000000000003ULL);
+  append_u32(&bootstrap, 2);
 
   expect_true(
       prodigy_decode_container_parameters(
@@ -1723,9 +2111,55 @@ int main(void)
           &decoded) == PRODIGY_RESULT_OK,
       "container parameters decode failed");
   expect_true(decoded.memory_mb == 1024, "unexpected memory");
-  expect_true(decoded.subscription_pairings[0].application_id == 0x1234u, "unexpected subscription application id");
-  expect_true(decoded.advertisement_pairings[0].application_id == 0x5678u, "unexpected advertisement application id");
+  expect_true(
+      decoded.isolated_child_cgroup_count == 2u && decoded.isolated_child_cgroups[0] == 10 && decoded.isolated_child_cgroups[1] == 11,
+      "unexpected isolated child cgroups");
+  expect_true(decoded.background_child_cgroup == 12, "unexpected background child cgroup");
+  expect_true(decoded.neuron_fd == 9 && decoded.low_cpu == 1 && decoded.high_cpu == 3, "unexpected cpus after cgroups");
+  expect_name(decoded.application_name, decoded.application_name_length, "Gateway", "unexpected application name");
+  expect_true(
+      prodigy_container_parameters_holds_role(&decoded, PRODIGY_SERVICE_ROLE_CLIENTS) &&
+          !prodigy_container_parameters_holds_role(&decoded, PRODIGY_SERVICE_ROLE_SIBLINGS),
+      "unexpected own roles");
+  expect_true(decoded.shard_group == PRODIGY_NO_SHARD_GROUP && decoded.shard_groups == 0u, "unexpected stateless groups");
+  expect_true(
+      decoded.own_service_count == 1u && decoded.own_services[0].role == PRODIGY_SERVICE_ROLE_CLIENTS &&
+          decoded.own_services[0].shard_group == PRODIGY_NO_SHARD_GROUP && decoded.own_services[0].port == 19111u,
+      "unexpected own service");
+  expect_true(
+      decoded.subscription_pairing_count == 1u && decoded.subscription_pairings[0].activate == 1u &&
+          decoded.subscription_pairings[0].role == PRODIGY_SERVICE_ROLE_SHARDING &&
+          decoded.subscription_pairings[0].service_shard_group == 1u &&
+          decoded.subscription_pairings[0].port == 3210u,
+      "unexpected subscription pairing");
+  expect_name(
+      decoded.subscription_pairings[0].peer_application_name,
+      decoded.subscription_pairings[0].peer_application_name_length,
+      "Inventory",
+      "unexpected subscription peer");
+  expect_true(
+      decoded.advertisement_pairing_count == 1u && decoded.advertisement_pairings[0].activate == 1u &&
+          decoded.advertisement_pairings[0].peer_shard_group == PRODIGY_NO_SHARD_GROUP,
+      "unexpected advertisement pairing");
+  expect_name(
+      decoded.advertisement_pairings[0].peer_application_name,
+      decoded.advertisement_pairings[0].peer_application_name_length,
+      "Edge-1.a_b",
+      "unexpected advertisement peer");
+  expect_true(decoded.task_attempt_number == 2u, "unexpected task identity");
   prodigy_container_parameters_free(&decoded);
+
+  /* A trailing byte and the retired PRDPAR01 magic are rejected. */
+  append_u8(&bootstrap, 0);
+  expect_true(
+      prodigy_decode_container_parameters(bootstrap.bytes, bootstrap.size, &decoded) == PRODIGY_RESULT_PROTOCOL,
+      "container parameters with a trailing byte accepted");
+  bootstrap.size -= 1u;
+  bootstrap.bytes[7] = '1';
+  expect_true(
+      prodigy_decode_container_parameters(bootstrap.bytes, bootstrap.size, &decoded) == PRODIGY_RESULT_PROTOCOL,
+      "PRDPAR01 container parameters accepted");
+  bootstrap.bytes[7] = '2';
 
   expect_true(
       prodigy_decode_container_parameters(
@@ -1733,10 +2167,46 @@ int main(void)
           fixture_parameters_size,
           &decoded) == PRODIGY_RESULT_OK,
       "container parameters fixture decode failed");
-  expect_true(decoded.memory_mb == 1536u, "unexpected fixture memory");
-  expect_true(decoded.subscription_pairings[0].application_id == 0x2233u, "unexpected fixture subscription application id");
-  expect_true(decoded.advertisement_pairings[0].application_id == 0x3344u, "unexpected fixture advertisement application id");
+  expect_u128_sequence(&decoded.uuid, 0x80u, "unexpected fixture uuid");
+  expect_true(decoded.memory_mb == 512u, "unexpected fixture memory");
+  expect_true(decoded.storage_mb == 1024u, "unexpected fixture storage");
+  expect_true(decoded.logical_cores == 2u, "unexpected fixture logical cores");
+  expect_true(
+      decoded.isolated_child_cgroup_count == 1u && decoded.isolated_child_cgroups[0] == 7,
+      "unexpected fixture isolated child cgroups");
+  expect_true(decoded.background_child_cgroup == 8, "unexpected fixture background child cgroup");
+  expect_true(
+      decoded.neuron_fd == 3 && decoded.low_cpu == 4 && decoded.high_cpu == 5,
+      "unexpected fixture neuron fd and cpus");
+  expect_name(decoded.application_name, decoded.application_name_length, "Inventory", "unexpected fixture application name");
+  expect_true(decoded.own_roles == 0x16u, "unexpected fixture own roles");
+  expect_true(decoded.shard_group == 2u && decoded.shard_groups == 4u, "unexpected fixture shard groups");
+  expect_true(
+      decoded.own_service_count == 2u &&
+          decoded.own_services[0].role == PRODIGY_SERVICE_ROLE_CLIENTS &&
+          decoded.own_services[0].shard_group == 2u &&
+          decoded.own_services[0].port == 3210u &&
+          decoded.own_services[1].role == PRODIGY_SERVICE_ROLE_SIBLINGS &&
+          decoded.own_services[1].shard_group == 2u &&
+          decoded.own_services[1].port == 3211u,
+      "unexpected fixture own services");
+  expect_true(decoded.subscription_pairing_count == 1u, "unexpected fixture subscription pairing count");
+  expect_canonical_pairing(&decoded.subscription_pairings[0], 2u, "Inventory", "unexpected fixture subscription pairing");
+  expect_true(decoded.advertisement_pairing_count == 1u, "unexpected fixture advertisement pairing count");
+  expect_canonical_pairing(
+      &decoded.advertisement_pairings[0],
+      PRODIGY_NO_SHARD_GROUP,
+      "Gateway",
+      "unexpected fixture advertisement pairing");
+  expect_true(decoded.private6.cidr == 64u && decoded.private6.address.is_ipv6 == 1u, "unexpected fixture private6");
+  expect_true(decoded.just_crashed == 0u, "unexpected fixture just crashed");
   expect_true(decoded.datacenter_unique_tag == 23u, "unexpected fixture datacenter tag");
+  expect_true(
+      decoded.flag_count == 3u && decoded.flags[0] == 44u && decoded.flags[1] == 55u && decoded.flags[2] == 66u,
+      "unexpected fixture flags");
+  expect_true(
+      decoded.task_attempt_number == 1u,
+      "unexpected fixture task identity");
   expect_true(decoded.has_credential_bundle == 1u, "missing fixture credential bundle");
   expect_true(decoded.credential_bundle.bundle_generation == 101u, "unexpected embedded fixture bundle generation");
   expect_true(
@@ -1774,9 +2244,13 @@ int main(void)
 
   memcpy(aegis_pairing.secret.bytes, aegis_secret, sizeof(aegis_secret));
   memcpy(aegis_pairing.address.bytes, aegis_address, sizeof(aegis_address));
-  aegis_pairing.service = 0x2233000000001001ULL;
+  /* The Aegis vectors predate names: the hash covers the secret and the
+   * transitional pairing token, which keeps the demo's value. */
+  aegis_pairing.pairing_token = 0x2233000000001001ULL;
   aegis_pairing.port = 3210u;
-  aegis_pairing.application_id = 0x2233u;
+  aegis_pairing.role = PRODIGY_SERVICE_ROLE_CLIENTS;
+  aegis_pairing.service_shard_group = PRODIGY_NO_SHARD_GROUP;
+  aegis_pairing.peer_shard_group = PRODIGY_NO_SHARD_GROUP;
   aegis_pairing.activate = 1u;
   aegis_session = prodigy_aegis_session_from_subscription(&aegis_pairing);
 
@@ -1838,6 +2312,8 @@ int main(void)
   prodigy_bytes_free(&decrypted_plaintext);
 
   test_collection_limits();
+  test_application_name_rule();
+  test_malformed_fixtures();
   test_frame_size_limit();
   test_single_holder();
 
@@ -1857,6 +2333,8 @@ int main(void)
   callbacks.message_from_prodigy = message_from_prodigy;
   callbacks.wormholes_refresh = wormholes_refresh;
   callbacks.stateful_member_retired = stateful_member_retired;
+  callbacks.advertisement_pairing = advertisement_pairing;
+  callbacks.subscription_pairing = subscription_pairing;
 
   options.abi_version = PRODIGY_NEURON_HUB_ABI_VERSION;
   options.argc = 1;
@@ -1867,6 +2345,8 @@ int main(void)
   hub = prodigy_neuron_hub_create(&callbacks, &state, &options);
   expect_true(hub != NULL, "hub creation failed");
   expect_true(unsetenv("PRODIGY_PARAMS_FD") == 0, "unsetenv failed");
+
+  test_pairings(hub, &state);
 
   expect_true(
       prodigy_build_message_frame(

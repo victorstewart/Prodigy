@@ -1,6 +1,6 @@
 #pragma once
 
-// Prodigy no longer runs the local topology handoff. Nametag still names
+// Prodigy no longer runs the local topology handoff. A dependent store still names
 // these definitions; they leave with the shared types.
 #include <algorithm>
 #include <prodigy/types.h>

@@ -31,18 +31,18 @@ struct Suite {
 struct FakeTransport {
   Vector<String> frames;
   Dns::Client *client = nullptr;
-  std::uint64_t service = 0;
+  Dns::Client::PairingSecret secret {};
   AsyncDnsResolver::TimePoint deadline = AsyncDnsResolver::TimePoint::max();
   bool accept = true;
   bool expireDuringSend = false;
 
   static bool send(void *context,
-                   std::uint64_t service,
+                   const Dns::Client::PairingSecret& secret,
                    const std::uint8_t *data,
                    std::size_t size)
   {
     FakeTransport& transport = *static_cast<FakeTransport *>(context);
-    transport.service = service;
+    transport.secret = secret;
     if (!transport.accept)
     {
       return false;
@@ -79,37 +79,53 @@ struct Completion {
   }
 };
 
+// The resolver's own session numbers: opaque to the client, which echoes them.
+constexpr std::uint64_t resolverSessionService = 0x1100000000000001ULL;
+constexpr std::uint16_t resolverSessionApplicationID = 17;
+
+Dns::Client::PairingSecret pairingSecret(std::uint8_t first)
+{
+  Dns::Client::PairingSecret secret {};
+  for (std::size_t index = 0; index < secret.size(); index += 1)
+  {
+    secret[index] = std::uint8_t(first + index);
+  }
+  return secret;
+}
+
 Dns::Session authenticate(Dns::Client& client,
                           FakeTransport& transport,
                           Suite& suite,
-                          std::uint64_t service,
-                          std::uint16_t applicationID,
-                          std::uint64_t transportGeneration)
+                          const Dns::Client::PairingSecret& resolver,
+                          std::uint64_t transportGeneration,
+                          std::uint64_t sessionService = resolverSessionService)
 {
   Dns::Session challenge;
   challenge.phase = Dns::SessionPhase::serviceChallenge;
-  challenge.applicationID = applicationID;
-  challenge.service = service;
+  challenge.applicationID = resolverSessionApplicationID;
+  challenge.service = sessionService;
   challenge.nonce = 0x1122334455667788ULL;
   challenge.generation = 0x8877665544332211ULL;
   String frame;
   transport.frames.clear();
   suite.expect(Dns::encodeSession(challenge, frame), "encode session challenge");
   suite.expect(client.handleFrame(
-                   service, transportGeneration, frame.data(), frame.size()),
+                   resolver, transportGeneration, frame.data(), frame.size()),
                "accept session challenge");
   suite.expect(transport.frames.size() == 1, "emit exactly one session echo");
   Dns::Session echo;
   suite.expect(Dns::parseSession(transport.frames[0].data(), transport.frames[0].size(), echo),
                "parse session echo");
   suite.expect(echo.phase == Dns::SessionPhase::applicationEcho &&
+                   echo.applicationID == challenge.applicationID && echo.service == challenge.service &&
                    echo.nonce == challenge.nonce && echo.generation == challenge.generation,
                "echo exact challenge");
+  suite.expect(transport.secret == resolver, "echo sent on the resolver pairing");
 
   transport.frames.clear();
   challenge.phase = Dns::SessionPhase::serviceAck;
   suite.expect(Dns::encodeSession(challenge, frame), "encode session ack");
-  suite.expect(client.handleFrame(service,
+  suite.expect(client.handleFrame(resolver,
                                   transportGeneration,
                                   frame.data(),
                                   frame.size()),
@@ -257,13 +273,18 @@ void testWire(Suite& suite)
 void testClient(Suite& suite)
 {
   static_assert(Dns::Client::maximumPendingRequests == 64);
-  constexpr std::uint64_t service = 0x1100000000000001ULL;
-  constexpr std::uint16_t applicationID = 17;
+  const Dns::Client::PairingSecret resolver = pairingSecret(0x10);
   constexpr std::uint64_t firstTransportGeneration = 1;
   FakeTransport transport;
   Dns::Client client({&transport, FakeTransport::send, FakeTransport::deadlineChanged});
   transport.client = &client;
-  suite.expect(client.selectService(service, applicationID), "select resolver service");
+  suite.expect(!client.ready(), "client without a resolver is not ready");
+  suite.expect(!client.selectResolver("DNS", 3, ProdigySDK::ServiceRole::siblings, resolver) &&
+                   !client.selectResolver("DNSX", 4, ProdigySDK::ServiceRole::clients, resolver) &&
+                   !client.selectResolver("Inventory", 9, ProdigySDK::ServiceRole::clients, resolver) &&
+                   !client.ready(),
+               "only (\"DNS\", clients) selects the resolver");
+  suite.expect(client.selectResolver("DNS", 3, ProdigySDK::ServiceRole::clients, resolver), "select resolver pairing");
   suite.expect(client.ready() && !client.sessionReady(),
                "configured client accepts work before authentication");
 
@@ -277,11 +298,13 @@ void testClient(Suite& suite)
   suite.expect(bool(queuedTicket) && queued.calls == 0 && client.pendingCount() == 1 &&
                    transport.frames.empty(),
                "disconnected named lookup remains pending without transport output");
-  suite.expect(!client.transportConnected(service, 0),
+  suite.expect(!client.transportConnected(resolver, 0),
                "zero transport generation rejected");
-  suite.expect(client.transportConnected(service, firstTransportGeneration),
+  suite.expect(!client.transportConnected(pairingSecret(0x20), firstTransportGeneration),
+               "another pairing's transport rejected");
+  suite.expect(client.transportConnected(resolver, firstTransportGeneration),
                "connect resolver transport");
-  authenticate(client, transport, suite, service, applicationID, firstTransportGeneration);
+  authenticate(client, transport, suite, resolver, firstTransportGeneration);
   suite.expect(transport.frames.size() == 1, "authentication replays queued lookup once");
   Dns::Resolve queuedRequest;
   suite.expect(Dns::parseResolveRequest(
@@ -304,7 +327,7 @@ void testClient(Suite& suite)
   queuedResponse.addresses.push_back(queuedAddress);
   String frame;
   suite.expect(Dns::encodeResolveResult(queuedResponse, frame) &&
-                   client.handleFrame(service,
+                   client.handleFrame(resolver,
                                       firstTransportGeneration,
                                       frame.data(),
                                       frame.size()) &&
@@ -356,13 +379,13 @@ void testClient(Suite& suite)
   response.generation += 1;
   suite.expect(Dns::encodeResolveResult(response, frame), "encode stale generation");
   suite.expect(client.handleFrame(
-                   service, firstTransportGeneration, frame.data(), frame.size()) &&
+                   resolver, firstTransportGeneration, frame.data(), frame.size()) &&
                    named.calls == 0 && client.pendingCount() == 1,
                "stale generation cannot complete request");
   response.generation -= 1;
   suite.expect(Dns::encodeResolveResult(response, frame), "encode service result");
   suite.expect(client.handleFrame(
-                   service, firstTransportGeneration, frame.data(), frame.size()),
+                   resolver, firstTransportGeneration, frame.data(), frame.size()),
                "handle service result");
   suite.expect(named.calls == 1 && named.result.succeeded() &&
                    named.result.addresses.size() == 1,
@@ -491,9 +514,9 @@ void testClient(Suite& suite)
                "parse request before transport replacement");
   const std::size_t framesBeforeReconnect = transport.frames.size();
   constexpr std::uint64_t secondTransportGeneration = 2;
-  suite.expect(client.transportConnected(service, secondTransportGeneration),
+  suite.expect(client.transportConnected(resolver, secondTransportGeneration),
                "replace connected transport");
-  suite.expect(!client.transportConnected(service, firstTransportGeneration),
+  suite.expect(!client.transportConnected(resolver, firstTransportGeneration),
                "stale transport connection cannot replace current transport");
   suite.expect(reconnect.calls == 0 && client.pendingCount() == 1 && client.ready() &&
                    !client.sessionReady(),
@@ -503,19 +526,19 @@ void testClient(Suite& suite)
   transport.frames.clear();
   Dns::Session staleChallenge;
   staleChallenge.phase = Dns::SessionPhase::serviceChallenge;
-  staleChallenge.applicationID = applicationID;
-  staleChallenge.service = service;
+  staleChallenge.applicationID = resolverSessionApplicationID;
+  staleChallenge.service = resolverSessionService;
   staleChallenge.nonce = 0xaaaabbbbccccddddULL;
   staleChallenge.generation = 0x1111222233334444ULL;
   suite.expect(Dns::encodeSession(staleChallenge, frame), "encode stale challenge");
   suite.expect(!client.handleFrame(
-                   service, firstTransportGeneration, frame.data(), frame.size()) &&
+                   resolver, firstTransportGeneration, frame.data(), frame.size()) &&
                    !client.sessionReady() && transport.frames.empty(),
                "stale transport challenge cannot authenticate replacement");
-  suite.expect(!client.serviceLost(service, firstTransportGeneration) &&
+  suite.expect(!client.serviceLost(resolver, firstTransportGeneration) &&
                    !client.sessionReady(),
                "stale transport loss cannot retire replacement");
-  authenticate(client, transport, suite, service, applicationID, secondTransportGeneration);
+  authenticate(client, transport, suite, resolver, secondTransportGeneration);
   suite.expect(transport.frames.size() == 1, "new authenticated transport replays once");
   Dns::Resolve replacementRequest;
   suite.expect(Dns::parseResolveRequest(transport.frames[0].data(),
@@ -535,17 +558,17 @@ void testClient(Suite& suite)
   staleResult.status = Dns::ResolveStatus::notFound;
   suite.expect(Dns::encodeResolveResult(staleResult, frame), "encode stale transport result");
   suite.expect(!client.handleFrame(
-                   service, firstTransportGeneration, frame.data(), frame.size()) &&
+                   resolver, firstTransportGeneration, frame.data(), frame.size()) &&
                    reconnect.calls == 0 && client.pendingCount() == 1 &&
                    client.sessionReady(),
                "stale transport result cannot complete replacement request");
   suite.expect(client.handleFrame(
-                   service, secondTransportGeneration, frame.data(), frame.size()) &&
+                   resolver, secondTransportGeneration, frame.data(), frame.size()) &&
                    reconnect.calls == 1 &&
                    reconnect.result.status == AsyncDnsResolver::Status::notFound,
                "current transport result completes replacement request");
   suite.expect(client.handleFrame(
-                   service, secondTransportGeneration, frame.data(), frame.size()) &&
+                   resolver, secondTransportGeneration, frame.data(), frame.size()) &&
                    reconnect.calls == 1,
                "duplicate current-generation result cannot complete twice");
 
@@ -557,7 +580,7 @@ void testClient(Suite& suite)
       AsyncDnsResolver::Family::any,
       {&lost, Completion::receive},
       AsyncDnsResolver::Clock::now() + std::chrono::seconds(5));
-  suite.expect(client.serviceLost(service, secondTransportGeneration),
+  suite.expect(client.serviceLost(resolver, secondTransportGeneration),
                "service loss accepted");
   suite.expect(lost.calls == 0 && client.pendingCount() == 1 && client.ready() &&
                    !client.sessionReady(),
@@ -600,39 +623,40 @@ void testClient(Suite& suite)
       AsyncDnsResolver::Family::any,
       {&reselection, Completion::receive},
       AsyncDnsResolver::Clock::now() + std::chrono::seconds(5));
-  constexpr std::uint64_t replacementService = service + 1;
-  constexpr std::uint16_t replacementApplicationID = applicationID + 1;
-  suite.expect(client.selectService(replacementService, replacementApplicationID) &&
+  const Dns::Client::PairingSecret replacementResolver = pairingSecret(0x30);
+  suite.expect(client.selectResolver("DNS", 3, ProdigySDK::ServiceRole::clients, replacementResolver) &&
                    reselection.calls == 0 && client.pendingCount() == 1,
-               "service reselection retains pending request");
+               "resolver reselection retains pending request");
   constexpr std::uint64_t thirdTransportGeneration = 3;
-  suite.expect(client.transportConnected(replacementService, thirdTransportGeneration),
-               "connect replacement service");
+  suite.expect(!client.transportConnected(resolver, thirdTransportGeneration),
+               "replaced resolver pairing cannot connect");
+  suite.expect(client.transportConnected(replacementResolver, thirdTransportGeneration),
+               "connect replacement resolver");
   authenticate(client,
                transport,
                suite,
-               replacementService,
-               replacementApplicationID,
-               thirdTransportGeneration);
+               replacementResolver,
+               thirdTransportGeneration,
+               resolverSessionService + 1);
   Dns::Resolve reselectionRequest;
   suite.expect(transport.frames.size() == 1 &&
                    Dns::parseResolveRequest(transport.frames[0].data(),
                                             transport.frames[0].size(),
                                             reselectionRequest) &&
                    reselectionRequest.requestID == reselectionTicket.identifier,
-               "replacement service replays retained request once");
+               "replacement resolver replays retained request once");
   Dns::Resolve reselectionResult;
   reselectionResult.requestID = reselectionTicket.identifier;
   reselectionResult.generation = reselectionTicket.generation;
   reselectionResult.status = Dns::ResolveStatus::noData;
   suite.expect(Dns::encodeResolveResult(reselectionResult, frame) &&
-                   client.handleFrame(replacementService,
+                   client.handleFrame(replacementResolver,
                                       thirdTransportGeneration,
                                       frame.data(),
                                       frame.size()) &&
                    reselection.calls == 1 &&
                    reselection.result.status == AsyncDnsResolver::Status::noData,
-               "replacement service completes retained request");
+               "replacement resolver completes retained request");
 
   transport.frames.clear();
   transport.accept = false;
@@ -648,14 +672,14 @@ void testClient(Suite& suite)
                    client.pendingCount() == 1 && !client.sessionReady(),
                "failed transport send detaches request without completion");
   constexpr std::uint64_t fourthTransportGeneration = 4;
-  suite.expect(client.transportConnected(replacementService, fourthTransportGeneration),
+  suite.expect(client.transportConnected(replacementResolver, fourthTransportGeneration),
                "replace transport after send failure");
   authenticate(client,
                transport,
                suite,
-               replacementService,
-               replacementApplicationID,
-               fourthTransportGeneration);
+               replacementResolver,
+               fourthTransportGeneration,
+               resolverSessionService + 1);
   suite.expect(transport.frames.size() == 1, "send failure request replayed once");
   Dns::Resolve sendFailureRequest;
   suite.expect(Dns::parseResolveRequest(transport.frames[0].data(),
@@ -667,14 +691,14 @@ void testClient(Suite& suite)
   sendFailureResult.generation = sendFailureTicket.generation;
   sendFailureResult.status = Dns::ResolveStatus::notFound;
   suite.expect(Dns::encodeResolveResult(sendFailureResult, frame) &&
-                   client.handleFrame(replacementService,
+                   client.handleFrame(replacementResolver,
                                       fourthTransportGeneration,
                                       frame.data(),
                                       frame.size()) &&
                    sendFailure.calls == 1,
                "send failure replay completes exactly once");
 
-  suite.expect(client.serviceLost(replacementService, fourthTransportGeneration),
+  suite.expect(client.serviceLost(replacementResolver, fourthTransportGeneration),
                "disconnect before bounded overflow test");
   Completion bounded[Dns::Client::maximumPendingRequests];
   for (std::size_t index = 0; index < Dns::Client::maximumPendingRequests; index += 1)

@@ -1,7 +1,7 @@
 #pragma once
 
 // The plan-only part of Brain's spinApplication admission.  Every
-// application, Nametag's included, takes exactly these generic checks: its
+// application takes exactly these generic checks: its
 // deployment plan is the source of truth for its own shape.  Cluster-state
 // checks (reservation, deployment ID ownership, retained recovery) follow in
 // Brain.
@@ -62,6 +62,23 @@ static inline bool prodigyValidateApplicationContainerPrivileges(const Deploymen
   return false;
 }
 
+// A plan advertises only its own application's roles. A subscriber of
+// another application's role would otherwise be paired with this plan's
+// containers, so Mothership and Brain both refuse such a plan.
+static inline bool prodigyValidatePlanAdvertisesOwnApplication(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  for (const Advertisement& advertisement : plan.advertisements)
+  {
+    if (uint16_t(advertisement.service >> 48) != plan.config.applicationID)
+    {
+      failure.assign("invalid plan: an advertisement must name a role of the plan's own application"_ctv);
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
@@ -73,6 +90,26 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
   {
     failure.assign("invalid plan: stateful mesh role prefixes must be derived from config.applicationID"_ctv);
     return false;
+  }
+  // A container is told every pairing as (application, role, group), so a
+  // declared service must sit on one of the five roles.  topologyBridge is
+  // never declared: the runtime derives it.
+  for (const Advertisement& advertisement : plan.advertisements)
+  {
+    if (prodigyPairingServiceRole(advertisement.service) == 0)
+    {
+      failure.assign("invalid plan: every advertisement must name a role: clients, siblings, cousins, seeding or sharding"_ctv);
+      return false;
+    }
+  }
+  if (prodigyValidatePlanAdvertisesOwnApplication(plan, failure) == false) return false;
+  for (const Subscription& subscription : plan.subscriptions)
+  {
+    if (prodigyPairingServiceRole(subscription.service) == 0)
+    {
+      failure.assign("invalid plan: every subscription must name a role: clients, siblings, cousins, seeding or sharding"_ctv);
+      return false;
+    }
   }
   if (plan.isStateful && !StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices())
   {

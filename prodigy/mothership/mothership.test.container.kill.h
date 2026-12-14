@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include <prodigy/types.h>
+#include <prodigy/mothership/mothership.deployment.selector.h>
 
 // Typed request for `faultTestCluster <cluster> kill <machine> <target> [signal]`.
 // It names one container on one admitted test-cluster machine and one signal.
@@ -18,8 +19,11 @@ enum class MothershipTestContainerKillSignal : uint8_t
 struct MothershipTestContainerKillRequest {
   uint32_t machineIndex = 0;
   // Exactly one target form is set: an exact container UUID, or a stateful
-  // member selector `deploymentID/shardGroup` resolved against the machine.
+  // member selector `<NAME[@VERSION]|deploymentID>/shardGroup` resolved
+  // against the machine. A named deployment leaves deploymentID 0 until
+  // Mothership resolves it on the cluster.
   uint128_t containerUUID = 0;
+  MothershipDeploymentSelector deployment;
   uint64_t deploymentID = 0;
   uint32_t shardGroup = 0;
   bool bySelector = false;
@@ -92,22 +96,24 @@ static inline bool mothershipParseTestContainerKillRequest(std::string_view mach
 
   if (const size_t slash = targetText.find('/'); slash != std::string_view::npos)
   {
-    uint64_t deploymentID = 0, shardGroup = 0;
-    if (!mothershipParseTestContainerKillDecimal(targetText.substr(0, slash), UINT64_MAX, deploymentID) ||
-        deploymentID == 0 || (deploymentID >> 48) == 0 ||
+    uint64_t shardGroup = 0;
+    String selectorFailure = {};
+    if (!mothershipParseDeploymentSelector(targetText.substr(0, slash), request.deployment, selectorFailure) ||
+        (request.deployment.deploymentID != 0 && (request.deployment.deploymentID >> 48) == 0) ||
         !mothershipParseTestContainerKillDecimal(targetText.substr(slash + 1), UINT32_MAX - 1, shardGroup))
     {
-      failure.assign("kill selector must be deploymentID/shardGroup"_ctv);
+      request.deployment = {};
+      failure.assign("kill selector must be NAME/shardGroup, NAME@VERSION/shardGroup or deploymentID/shardGroup"_ctv);
       return false;
     }
     request.bySelector = true;
-    request.deploymentID = deploymentID;
+    request.deploymentID = request.deployment.deploymentID;
     request.shardGroup = uint32_t(shardGroup);
     return true;
   }
   if (!mothershipParseTestContainerKillUUID(targetText, request.containerUUID))
   {
-    failure.assign("kill target must be a 0x container UUID or deploymentID/shardGroup"_ctv);
+    failure.assign("kill target must be a 0x container UUID or <NAME[@VERSION]|deploymentID>/shardGroup"_ctv);
     return false;
   }
   return true;

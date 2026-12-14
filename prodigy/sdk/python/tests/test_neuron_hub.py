@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import os
 from pathlib import Path
 import socket
@@ -20,27 +21,26 @@ def fixture_bytes(name: str) -> bytes:
 
 
 def encode_demo_current_container_parameters() -> bytes:
+   """A stateless member with no isolated cgroups, services or pairings."""
    writer = prodigy._Writer()
-   writer.raw(b"PRDPAR01")
+   writer.raw(b"PRDPAR02")
    writer.raw(bytes(range(16)))
    writer.u32(1024)
    writer.u32(2048)
    writer.u16(3)
+   writer.u8(0)
+   writer.raw(struct.pack("<i", -1))
    writer.raw(struct.pack("<i", 9))
    writer.raw(struct.pack("<i", 1))
    writer.raw(struct.pack("<i", 3))
-   writer.u32(1)
-   writer.u64(0x1122334455667788)
-   writer.u16(19111)
-   writer.u32(1)
-   writer.raw(bytes(range(16, 32)))
-   writer.raw(bytes(range(32, 48)))
-   writer.u64(0x1234000000000001)
-   writer.u16(3210)
-   writer.u32(1)
-   writer.raw(bytes(range(48, 64)))
-   writer.raw(bytes(range(64, 80)))
-   writer.u64(0x5678000000000002)
+   writer.u8(7)
+   writer.raw(b"Gateway")
+   writer.u8(0)
+   writer.u32(prodigy.NO_SHARD_GROUP)
+   writer.u32(0)
+   writer.u32(0)
+   writer.u32(0)
+   writer.u32(0)
    writer.raw(bytes([0xFD]) + (b"\0" * 15))
    writer.boolean(True)
    writer.u8(64)
@@ -50,11 +50,18 @@ def encode_demo_current_container_parameters() -> bytes:
    writer.u64(44)
    writer.u64(55)
    writer.boolean(False)
+   writer.u64(0x0007000000000001)
+   writer.u32(2)
    return writer.finish()
 
 
 def demo_subscription_pairing() -> prodigy.SubscriptionPairing:
    return prodigy.SubscriptionPairing(
+      activate=True,
+      role=prodigy.ServiceRole.CLIENTS,
+      service_shard_group=prodigy.NO_SHARD_GROUP,
+      peer_shard_group=prodigy.NO_SHARD_GROUP,
+      port=3210,
       secret=prodigy.U128(
          bytes=bytes([
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
@@ -67,10 +74,25 @@ def demo_subscription_pairing() -> prodigy.SubscriptionPairing:
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
          ])
       ),
-      service=0x2233000000001001,
-      port=3210,
-      application_id=0x2233,
+      pairing_token=0x2233000000001001,
+      peer_application_name="Inventory",
+   )
+
+
+PAIRING_TOKEN = 0x0003010000000003
+
+
+def canonical_pairing(peer_shard_group: int, peer_application_name: str) -> prodigy.Pairing:
+   return prodigy.Pairing(
       activate=True,
+      role=prodigy.ServiceRole.CLIENTS,
+      service_shard_group=2,
+      peer_shard_group=peer_shard_group,
+      port=3210,
+      secret=prodigy.U128(bytes(range(0x00, 0x10))),
+      address=prodigy.U128(bytes(range(0x20, 0x30))),
+      pairing_token=PAIRING_TOKEN,
+      peer_application_name=peer_application_name,
    )
 
 
@@ -94,10 +116,28 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
    assert delta.removed_resumption_wormhole_names == ["legacy-public-api-quic"]
 
    params = prodigy.decode_container_parameters(fixture_bytes("startup.container_parameters.full.bin"))
-   assert params.memory_mb == 1536
-   assert params.advertises[0].port == 24001
-   assert params.subscription_pairings[0].application_id == 0x2233
-   assert params.advertisement_pairings[0].application_id == 0x3344
+   assert params.uuid.bytes == bytes(range(0x80, 0x90))
+   assert params.memory_mb == 512
+   assert params.storage_mb == 1024
+   assert params.logical_cores == 2
+   assert params.isolated_child_cgroups == [7]
+   assert params.background_child_cgroup == 8
+   assert params.neuron_fd == 3
+   assert params.low_cpu == 4
+   assert params.high_cpu == 5
+   assert params.application_name == "Inventory"
+   assert params.own_roles == 0x16
+   assert params.shard_group == 2
+   assert params.shard_groups == 4
+   assert params.own_services == [
+      prodigy.OwnService(prodigy.ServiceRole.CLIENTS, 2, 3210),
+      prodigy.OwnService(prodigy.ServiceRole.SIBLINGS, 2, 3211),
+   ]
+   assert params.subscription_pairings == [canonical_pairing(2, "Inventory")]
+   assert params.advertisement_pairings == [canonical_pairing(prodigy.NO_SHARD_GROUP, "Gateway")]
+   assert params.just_crashed is False
+   assert params.flags == [44, 55, 66]
+   assert params.task_attempt_number == 1
    assert params.datacenter_unique_tag == 23
    assert params.credential_bundle is not None
    assert params.credential_bundle.bundle_generation == 101
@@ -105,8 +145,173 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
 
    current_params = prodigy.decode_container_parameters(encode_demo_current_container_parameters())
    assert current_params.memory_mb == 1024
+   assert current_params.application_name == "Gateway"
+   assert current_params.shard_group == prodigy.NO_SHARD_GROUP
+   assert current_params.own_services == []
    assert current_params.just_crashed is False
+   assert current_params.task_attempt_number == 2
    return params
+
+
+def test_application_name_rule() -> None:
+   assert prodigy.application_name_valid("Inventory") and prodigy.application_name_valid("a9")
+   assert not prodigy.application_name_valid("9lives") and not prodigy.application_name_valid(b"12345")
+
+
+def test_container_parameters_rejections() -> None:
+   startup = fixture_bytes("startup.container_parameters.full.bin")
+   decode = prodigy.decode_container_parameters
+   _expect_protocol_error(decode, b"PRDPAR01" + startup[8:], "PRDPAR01")
+   _expect_protocol_error(decode, startup[:-4], "missing task attempt")
+   _expect_protocol_error(decode, startup + b"\x00", "trailing byte")
+
+   # Offsets in the canonical fixture: cgroup count at 34, its fd at 35, the
+   # background child cgroup at 39, the name length at 55, own roles at 65,
+   # the first own service role at 78.
+   assert startup[34] == 1
+   assert struct.unpack_from("<i", startup, 35)[0] == 7
+   assert struct.unpack_from("<i", startup, 39)[0] == 8
+   assert startup[55] == 9
+   assert startup[65] == 0x16
+   assert startup[78] == int(prodigy.ServiceRole.CLIENTS)
+
+   def mutated(offset: int, value: int) -> bytes:
+      out = bytearray(startup)
+      out[offset] = value
+      return bytes(out)
+
+   for label, offset, value in (
+      ("65 cgroups", 34, 65),
+      ("cgroup fd 2", 35, 2),
+      ("background fd 2", 39, 2),
+      ("empty name", 55, 0),
+      ("name byte", 56, 0x20),
+      ("own roles bit 0", 65, 0x17),
+      ("own roles bit 6", 65, 0x56),
+      ("own service role 0", 78, 0),
+      ("own service role 6", 78, 6),
+   ):
+      _expect_protocol_error(decode, mutated(offset, value), label)
+
+
+# Every shared malformed fixture must be rejected by the decoder it targets.
+def test_malformed_fixtures() -> None:
+   decoders = {
+      "pairingPayload": prodigy.decode_pairing_payload,
+      "containerParameters": prodigy.decode_container_parameters,
+      "singleHolderNotice": prodigy.decode_single_holder_notice,
+      "statefulMemberRetiredNotice": prodigy.decode_stateful_member_retirement_payload,
+   }
+   malformed = json.loads(fixture_bytes("manifest.json"))["malformed"]
+   assert malformed
+   for entry in malformed:
+      data = fixture_bytes(entry["file"])
+      assert len(data) == entry["size"], entry["name"]
+      _expect_protocol_error(decoders[entry["decoder"]], data, entry["name"])
+
+
+def test_pairings(params: prodigy.ContainerParameters) -> None:
+   assert {role.name: int(role) for role in prodigy.ServiceRole} == {
+      "CLIENTS": 1,
+      "SIBLINGS": 2,
+      "COUSINS": 3,
+      "SEEDING": 4,
+      "SHARDING": 5,
+   }
+   assert prodigy.NO_SHARD_GROUP == 0xFFFFFFFF
+
+   subscription_payload = fixture_bytes("payload.subscription_pairing.activate.bin")
+   advertisement_payload = fixture_bytes("payload.advertisement_pairing.activate.bin")
+   assert len(subscription_payload) == 64
+   assert len(advertisement_payload) == 62
+   subscription = prodigy.decode_pairing_payload(subscription_payload)
+   advertisement = prodigy.decode_pairing_payload(advertisement_payload)
+   assert subscription == canonical_pairing(2, "Inventory")
+   assert advertisement == canonical_pairing(prodigy.NO_SHARD_GROUP, "Gateway")
+   assert prodigy.encode_pairing_payload(subscription) == subscription_payload
+   assert prodigy.encode_pairing_payload(advertisement) == advertisement_payload
+   assert prodigy.parse_message_frame(fixture_bytes("frame.subscription_pairing.activate.bin")) == prodigy.MessageFrame(
+      prodigy.ContainerTopic.SUBSCRIPTION_PAIRING, subscription_payload
+   )
+   assert prodigy.parse_message_frame(fixture_bytes("frame.advertisement_pairing.activate.bin")) == prodigy.MessageFrame(
+      prodigy.ContainerTopic.ADVERTISEMENT_PAIRING, advertisement_payload
+   )
+
+   # A revoke decodes with activate false.
+   revoke = bytearray(subscription_payload)
+   revoke[1] = 0
+   assert prodigy.decode_pairing_payload(bytes(revoke)).activate is False
+
+   # Name bytes from the whole alphabet, at the 96-byte limit, are accepted.
+   long_name = ("Az09_.-" * 14)[:96]
+   long_pairing = dataclasses.replace(subscription, peer_application_name=long_name)
+   assert prodigy.decode_pairing_payload(prodigy.encode_pairing_payload(long_pairing)) == long_pairing
+
+   def mutated(offset: int, value: int) -> bytes:
+      out = bytearray(subscription_payload)
+      out[offset] = value
+      return bytes(out)
+
+   def with_name(name: bytes) -> bytes:
+      return subscription_payload[:54] + bytes([len(name)]) + name
+
+   rejects = {
+      "truncated": subscription_payload[:-1],
+      "fixed part only": subscription_payload[:54],
+      "trailing byte": subscription_payload + b"\x00",
+      "version 0": mutated(0, 0),
+      "version 2": mutated(0, 2),
+      "activate 2": mutated(1, 2),
+      "role 0": mutated(2, 0),
+      "role 6": mutated(2, 6),
+      "reserved": mutated(3, 1),
+      "empty name": with_name(b""),
+      "97-byte name": with_name(b"A" * 97),
+      "space in name": with_name(b"In ventory"),
+      "slash in name": with_name(b"In/ventory"),
+      "non-ASCII name": with_name(bytes([0x49, 0xC3, 0xA9])),
+   }
+   for label, bad in rejects.items():
+      _expect_protocol_error(prodigy.decode_pairing_payload, bad, label)
+   for invalid in (
+      dataclasses.replace(subscription, peer_application_name=""),
+      dataclasses.replace(subscription, role=6),
+   ):
+      try:
+         prodigy.encode_pairing_payload(invalid)
+      except ValueError:
+         pass
+      else:
+         raise AssertionError("encode_pairing_payload accepted an invalid pairing")
+
+   class Dispatch(prodigy.DefaultDispatch):
+      def __init__(self) -> None:
+         self.advertisements: list[prodigy.Pairing] = []
+         self.subscriptions: list[prodigy.Pairing] = []
+
+      def advertisement_pairing(self, hub: prodigy.NeuronHub, pairing: prodigy.AdvertisementPairing) -> None:
+         del hub
+         self.advertisements.append(pairing)
+
+      def subscription_pairing(self, hub: prodigy.NeuronHub, pairing: prodigy.SubscriptionPairing) -> None:
+         del hub
+         self.subscriptions.append(pairing)
+
+   dispatch = Dispatch()
+   hub = prodigy.NeuronHub.borrowed_transport(dispatch, params, fd=0)
+   assert hub.handle_frame(prodigy.parse_message_frame(fixture_bytes("frame.subscription_pairing.activate.bin"))) == []
+   assert hub.handle_frame(prodigy.parse_message_frame(fixture_bytes("frame.advertisement_pairing.activate.bin"))) == []
+   assert dispatch.subscriptions == [subscription]
+   assert dispatch.advertisements == [advertisement]
+   for label, bad in rejects.items():
+      for topic in (prodigy.ContainerTopic.SUBSCRIPTION_PAIRING, prodigy.ContainerTopic.ADVERTISEMENT_PAIRING):
+         _expect_protocol_error(
+            lambda data: hub.handle_frame(prodigy.MessageFrame(topic, data)),
+            bad,
+            f"hub {label}",
+         )
+   assert len(dispatch.subscriptions) == 1
+   assert len(dispatch.advertisements) == 1
 
 
 def test_frame_helpers(params: prodigy.ContainerParameters) -> None:
@@ -163,11 +368,12 @@ def test_frame_helpers(params: prodigy.ContainerParameters) -> None:
 
 
 # Each decoded collection: (name, minimum encoded element size). A minimal
-# element of every collection is that many zero bytes.
+# element of every collection is that many zero bytes, except where
+# MINIMAL_ELEMENTS gives a valid one (a role of 1-5 and a one-byte name).
 LIMIT_PARAMS_COLLECTIONS = [
-   ("advertises", 10),
-   ("subscription_pairings", 42),
-   ("advertisement_pairings", 40),
+   ("own_services", 7),
+   ("subscription_pairings", 54),
+   ("advertisement_pairings", 54),
    ("flags", 8),
    ("tls_identities", 52),
    ("dns_sans", 4),
@@ -188,19 +394,30 @@ LIMIT_DELTA_COLLECTIONS = [
 ]
 
 
+_MINIMAL_PAIRING_TAIL = bytes([int(prodigy.ServiceRole.CLIENTS)]) + bytes(51) + b"\x01A"
+MINIMAL_ELEMENTS = {
+   "own_services": bytes([int(prodigy.ServiceRole.CLIENTS)]) + bytes(6),
+   "subscription_pairings": _MINIMAL_PAIRING_TAIL,
+   "advertisement_pairings": _MINIMAL_PAIRING_TAIL,
+}
+
+
 def _limit_collection(out: bytearray, name: str, min_bytes: int, target: str, count: int, elements: bool) -> None:
    if name != target:
       out += struct.pack("<I", 0)
       return
    out += struct.pack("<I", count)
    if elements:
-      out += bytes(count * min_bytes)
+      out += MINIMAL_ELEMENTS.get(name, bytes(min_bytes)) * count
 
 
 def encode_limit_container_parameters(target: str, count: int, elements: bool = True) -> bytes:
    minimum = dict(LIMIT_PARAMS_COLLECTIONS)
-   out = bytearray(b"PRDPAR01" + bytes(16) + struct.pack("<IIHiii", 1, 1, 1, 3, 0, 0))
-   for name in ("advertises", "subscription_pairings", "advertisement_pairings"):
+   # A zero isolated cgroup count, no background child, application name "A",
+   # own roles 0.
+   out = bytearray(b"PRDPAR02" + bytes(16) + struct.pack("<IIHBiiii", 1, 1, 1, 0, -1, 3, 0, 0))
+   out += b"\x01A\x00" + struct.pack("<II", prodigy.NO_SHARD_GROUP, 0)
+   for name in ("own_services", "subscription_pairings", "advertisement_pairings"):
       _limit_collection(out, name, minimum[name], target, count, elements)
    out += bytes(18 + 2)  # private6 prefix, just_crashed, datacenter tag
    _limit_collection(out, "flags", 8, target, count, elements)
@@ -222,6 +439,7 @@ def encode_limit_container_parameters(target: str, count: int, elements: bool = 
    else:
       out += struct.pack("<I", 1) + bytes(8 + 4)
       _limit_collection(out, "key_ring", 73, target, count, elements)
+   out += bytes(8 + 4)  # deployment ID, task attempt number
    return bytes(out)
 
 
@@ -244,24 +462,29 @@ def _expect_protocol_error(decode, data: bytes, label: str) -> None:
    raise AssertionError(f"{label}: expected ProtocolError")
 
 
-SINGLE_HOLDER_SERVICE = 0x0102010000000001
-
-
 class _SingleHolderDispatch(prodigy.DefaultDispatch):
    def __init__(self) -> None:
-      self.events: list[tuple[int, int, bool]] = []
+      self.events: list[tuple[prodigy.ServiceRole, int, int, bool]] = []
 
-   def single_holder(self, hub: prodigy.NeuronHub, service: int, generation: int, is_holder: bool) -> None:
+   def single_holder(
+      self,
+      hub: prodigy.NeuronHub,
+      role: prodigy.ServiceRole,
+      shard_group: int,
+      generation: int,
+      is_holder: bool,
+   ) -> None:
       del hub
-      self.events.append((service, generation, is_holder))
+      self.events.append((role, shard_group, generation, is_holder))
 
 
 def test_single_holder(params: prodigy.ContainerParameters) -> None:
+   clients = prodigy.ServiceRole.CLIENTS
    payload = fixture_bytes("payload.single_holder.holder.bin")
    frame_bytes = fixture_bytes("frame.single_holder.holder.bin")
-   assert len(payload) == prodigy.SINGLE_HOLDER_NOTICE_BYTES
+   assert len(payload) == prodigy.SINGLE_HOLDER_NOTICE_BYTES == 16
    notice = prodigy.decode_single_holder_notice(payload)
-   assert notice == prodigy.SingleHolderNotice(service=SINGLE_HOLDER_SERVICE, generation=7, is_holder=True)
+   assert notice == prodigy.SingleHolderNotice(role=clients, shard_group=2, generation=7, is_holder=True)
    assert prodigy.encode_single_holder_notice(notice) == payload
    assert prodigy.build_message_frame(prodigy.ContainerTopic.SINGLE_HOLDER, payload) == frame_bytes
    frame = prodigy.parse_message_frame(frame_bytes)
@@ -269,31 +492,34 @@ def test_single_holder(params: prodigy.ContainerParameters) -> None:
    assert int(frame.topic) == 38
    assert bytes(frame.payload) == payload
 
-   clients_service = params.advertises[0].service
-   parameters = dataclasses.replace(params, advertises=[*params.advertises, prodigy.AdvertisedPort(SINGLE_HOLDER_SERVICE, 24002)])
    dispatch = _SingleHolderDispatch()
-   hub = prodigy.NeuronHub.borrowed_transport(dispatch, parameters, fd=0)
-   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == prodigy.SingleHolderState(known=False, generation=0, is_holder=False)
+   hub = prodigy.NeuronHub.borrowed_transport(dispatch, params, fd=0)
+   assert hub.single_holder_state(clients, 2) == prodigy.SingleHolderState(known=False, generation=0, is_holder=False)
 
    assert hub.handle_frame(frame) == []
-   assert dispatch.events == [(SINGLE_HOLDER_SERVICE, 7, True)]
+   assert dispatch.events == [(clients, 2, 7, True)]
    held = prodigy.SingleHolderState(known=True, generation=7, is_holder=True)
-   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == held
-   assert hub.single_holder_state(clients_service) == prodigy.SingleHolderState()
+   assert hub.single_holder_state(clients, 2) == held
+   assert hub.single_holder_state(prodigy.ServiceRole.SIBLINGS, 2) == prodigy.SingleHolderState()
+   assert hub.single_holder_state(clients, 3) == prodigy.SingleHolderState()
 
-   # Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0.
+   # Wrong size (15, 17), version 1 and 3, role 0 and 6, is_holder 2,
+   # reserved 1, generation 0.
    def mutated(index: int, value: bytes) -> bytes:
       bad = bytearray(payload)
       bad[index : index + len(value)] = value
       return bytes(bad)
 
    rejected = [
-      payload[:17],
+      payload[:15],
       payload + b"\x00",
-      mutated(0, b"\x02"),
-      mutated(17, b"\x02"),
-      mutated(9, bytes(8)),
-      mutated(1, bytes(8)),
+      mutated(0, b"\x01"),
+      mutated(0, b"\x03"),
+      mutated(1, b"\x00"),
+      mutated(1, b"\x06"),
+      mutated(2, b"\x02"),
+      mutated(3, b"\x01"),
+      mutated(8, bytes(8)),
    ]
    for index, bad in enumerate(rejected):
       _expect_protocol_error(prodigy.decode_single_holder_notice, bad, f"single holder notice {index}")
@@ -303,21 +529,21 @@ def test_single_holder(params: prodigy.ContainerParameters) -> None:
          f"single holder frame {index}",
       )
    assert len(dispatch.events) == 1
-   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == held
+   assert hub.single_holder_state(clients, 2) == held
 
    # Latest wins: the ex-holder learns it lost the role.
    lost = bytearray(payload)
-   lost[9] = 8
-   lost[17] = 0
+   lost[8] = 8
+   lost[2] = 0
    hub.handle_frame(prodigy.MessageFrame(prodigy.ContainerTopic.SINGLE_HOLDER, bytes(lost)))
    lost_state = prodigy.SingleHolderState(known=True, generation=8, is_holder=False)
-   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == lost_state
+   assert hub.single_holder_state(clients, 2) == lost_state
 
-   # A service missing from the advertises table still delivers.
-   lost[1] = 2
+   # A (role, group) missing from own_services still delivers.
+   lost[4:8] = struct.pack("<I", prodigy.NO_SHARD_GROUP)
    hub.handle_frame(prodigy.MessageFrame(prodigy.ContainerTopic.SINGLE_HOLDER, bytes(lost)))
-   assert dispatch.events[2] == (SINGLE_HOLDER_SERVICE + 1, 8, False)
-   assert hub.single_holder_state(SINGLE_HOLDER_SERVICE) == lost_state
+   assert dispatch.events[2] == (clients, prodigy.NO_SHARD_GROUP, 8, False)
+   assert hub.single_holder_state(clients, 2) == lost_state
 
 
 def test_collection_limits() -> None:
@@ -389,26 +615,22 @@ def test_frame_size_limit() -> None:
       writer.close()
 
 
-def _u128_le(value: int) -> bytes:
-   return value.to_bytes(16, "little")
-
-
 def test_stateful_member_retired(params: prodigy.ContainerParameters) -> None:
    payload = fixture_bytes("payload.stateful_member_retired.notice.bin")
    notice_frame = fixture_bytes("frame.stateful_member_retired.notice.bin")
    ack_payload = fixture_bytes("payload.stateful_member_retired_ack.notice.bin")
    ack_frame = fixture_bytes("frame.stateful_member_retired_ack.notice.bin")
 
+   assert len(payload) == 77
+   assert len(ack_payload) == 25
    retirement = prodigy.decode_stateful_member_retirement_payload(payload)
    assert retirement == prodigy.StatefulMemberRetirement(
-      sequence=7,
-      application_id=0x1234,
-      deployment_id=(0x1234 << 48) | 9,
-      container_uuid=prodigy.U128(_u128_le((0xAA << 64) | 0x11)),
-      address=prodigy.U128(_u128_le((0xFD00 << 112) | 0x22)),
-      shard_group=3,
-      replacement_container_uuid=prodigy.U128(_u128_le((0xBB << 64) | 0x33)),
-      replacement_address=prodigy.U128(_u128_le((0xFD00 << 112) | 0x44)),
+      sequence=9,
+      container_uuid=prodigy.U128(bytes(range(0x40, 0x50))),
+      address=prodigy.U128(bytes(range(0x50, 0x60))),
+      shard_group=2,
+      replacement_container_uuid=prodigy.U128(bytes(range(0x60, 0x70))),
+      replacement_address=prodigy.U128(bytes(range(0x70, 0x80))),
    )
    assert prodigy.build_stateful_member_retired_ack_payload(retirement) == ack_payload
    assert prodigy.build_stateful_member_retired_ack_frame(retirement) == ack_frame
@@ -428,21 +650,21 @@ def test_stateful_member_retired(params: prodigy.ContainerParameters) -> None:
       out[offset : offset + len(value)] = value
       return bytes(out)
 
-   wrong_version = mutated(0, b"\x02")
+   wrong_version = mutated(0, b"\x01")
    rejects = {
       "short": payload[:-1],
       "long": payload + b"\x00",
-      "version": wrong_version,
-      "deployment application": mutated(17, (0x1235).to_bytes(2, "little")),
+      "version 1": wrong_version,
+      "version 3": mutated(0, b"\x03"),
       "zero sequence": mutated(1, bytes(8)),
       "max sequence": mutated(1, b"\xff" * 8),
-      "zero container": mutated(19, bytes(16)),
-      "replacement equals retired": mutated(55, payload[19:35]),
-      "address without replacement": mutated(55, bytes(16)),
+      "zero container": mutated(9, bytes(16)),
+      "replacement equals retired": mutated(45, payload[9:25]),
+      "address without replacement": mutated(45, bytes(16)),
    }
    for label, bad in rejects.items():
       _expect_protocol_error(prodigy.decode_stateful_member_retirement_payload, bad, label)
-   no_replacement = prodigy.decode_stateful_member_retirement_payload(mutated(55, bytes(32)))
+   no_replacement = prodigy.decode_stateful_member_retirement_payload(mutated(45, bytes(32)))
    assert no_replacement.replacement_container_uuid.bytes == bytes(16)
    for invalid in (
       dataclasses.replace(retirement, sequence=0),
@@ -822,6 +1044,10 @@ def test_container_cpu_range() -> None:
 
 def main() -> None:
    params = test_fixture_decoders()
+   test_application_name_rule()
+   test_container_parameters_rejections()
+   test_malformed_fixtures()
+   test_pairings(params)
    test_frame_helpers(params)
    test_single_holder(params)
    test_collection_limits()

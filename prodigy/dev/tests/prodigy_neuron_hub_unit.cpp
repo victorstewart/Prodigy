@@ -88,6 +88,8 @@ static bool neuronHubReplayContainsReadyTopics(const uint8_t *bytes, size_t size
 class TestNeuronControlRuntime final : public Neuron {
 public:
 
+  using Neuron::queueNeuronStateUpload;
+
   uint32_t rawPollCompletions = 0;
   uint32_t closeCompletions = 0;
   uint32_t stopAfterCloseCompletions = 0;
@@ -107,6 +109,13 @@ public:
     Neuron::rawFDPollHandler(owner, generation, ticket, result);
     rawPollCompletions += 1;
     Ring::exit = true;
+  }
+
+  bool inventoryComplete = false;
+
+  bool liveContainerInventoryComplete(String& failure) const override
+  {
+    return inventoryComplete || Neuron::liveContainerInventoryComplete(failure);
   }
 
   void pushContainer(Container *container) override
@@ -1117,8 +1126,6 @@ static void testNeuronHubStatefulMemberRetired(TestSuite& suite)
 
   ProdigyStatefulMemberRetirementNotice notice = {};
   notice.sequence = 7;
-  notice.applicationID = 0x2BCD;
-  notice.deploymentID = (uint64_t(0x2BCD) << 48) | 3;
   notice.containerUUID = uint128_t(0x9801);
   notice.address = (uint128_t(0xFD00) << 112) | 1;
   notice.shardGroup = 2;
@@ -1170,8 +1177,8 @@ static void testNeuronHubStatefulMemberRetired(TestSuite& suite)
   if (invalid.size() == 0)
   {
     invalid.assign(payload);
-    // Replacement UUID (offset 55) names the retired member itself.
-    memcpy(reinterpret_cast<uint8_t *>(invalid.data()) + 55, reinterpret_cast<const uint8_t *>(payload.data()) + 19, 16);
+    // Replacement UUID (offset 45) names the retired member itself.
+    memcpy(reinterpret_cast<uint8_t *>(invalid.data()) + 45, reinterpret_cast<const uint8_t *>(payload.data()) + 9, 16);
   }
   deliver(invalid);
   suite.expect(dispatch.notices.size() == 2 && sent().size() == 0, "neuron_hub_retired_never_delivers_a_malformed_notice");
@@ -1179,6 +1186,415 @@ static void testNeuronHubStatefulMemberRetired(TestSuite& suite)
   ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
   ::unlink(path);
   ::close(listener);
+}
+
+// The in-tree hub hands a pairing to the application by peer name, role and
+// shard groups, then (transitionally) by its numeric token; single-holder
+// status is kept per (role, shard group).
+class PairingHubDispatch final : public NeuronHubDispatch {
+public:
+
+  Vector<ProdigyPairingFrame> advertisements;
+  Vector<ProdigyPairingFrame> subscriptions;
+  Vector<uint64_t> numericAdvertisementTokens;
+  Vector<uint64_t> numericSubscriptionTokens;
+  uint32_t singleHolderCalls = 0;
+  uint8_t lastRole = 0;
+  uint32_t lastShardGroup = 0;
+  uint64_t lastGeneration = 0;
+  bool lastHolder = false;
+
+  void beginShutdown(void) override
+  {}
+
+  void advertisementPairing(const ProdigyPairingFrame& pairing) override
+  {
+    advertisements.push_back(pairing);
+  }
+
+  void subscriptionPairing(const ProdigyPairingFrame& pairing) override
+  {
+    subscriptions.push_back(pairing);
+  }
+
+  void numericAdvertisementPairing(uint128_t, uint128_t, uint64_t pairingToken, bool) override
+  {
+    numericAdvertisementTokens.push_back(pairingToken);
+  }
+
+  void numericSubscriptionPairing(uint128_t, uint128_t, uint64_t pairingToken, uint16_t, bool) override
+  {
+    numericSubscriptionTokens.push_back(pairingToken);
+  }
+
+  void singleHolder(uint8_t role, uint32_t shardGroup, uint64_t generation, bool isHolder) override
+  {
+    singleHolderCalls += 1;
+    lastRole = role;
+    lastShardGroup = shardGroup;
+    lastGeneration = generation;
+    lastHolder = isHolder;
+  }
+};
+
+static void testNeuronHubDispatchesPairingsByNameAndRole(TestSuite& suite)
+{
+  int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  char path[] = "/tmp/prodigy-neuron-hub-pairing-XXXXXX";
+  int pathFD = ::mkstemp(path);
+  if (pathFD >= 0)
+  {
+    ::close(pathFD);
+    ::unlink(path);
+  }
+  strncpy(address.sun_path, path, sizeof(address.sun_path) - 1);
+  const bool listenerReady = listener >= 0 &&
+      ::bind(listener, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) == 0 &&
+      ::listen(listener, 4) == 0;
+  suite.expect(listenerReady, "neuron_hub_pairing_creates_listener");
+  if (!listenerReady)
+  {
+    if (listener >= 0) ::close(listener);
+    ::unlink(path);
+    return;
+  }
+  String listenerText = {};
+  listenerText.assignItoa(listener);
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", listenerText.c_str(), 1);
+
+  PairingHubDispatch dispatch = {};
+  NeuronHub hub(&dispatch);
+  auto deliver = [&](ContainerTopic topic, const String& body) {
+    String frame = {};
+    ProdigyWire::constructPackedFrame(frame, topic, body);
+    hub.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  };
+
+  // A stateless subscriber paired with group 2 of Inventory's clients.
+  const uint64_t inventoryClients = (uint64_t(0x2BCD) << 48) | (uint64_t(1) << 40) | 3;
+  ProdigyPairingFrame frame = {};
+  String payload = {};
+  suite.expect(ProdigyWire::containerPairingFrameFor(SubscriptionPairing(7, 8, inventoryClients, 3210, 2, "Inventory"_ctv), true, frame) &&
+                   prodigyEncodePairingFrame(frame, payload),
+               "neuron_hub_pairing_subscription_fixture");
+  deliver(ContainerTopic::subscriptionPairing, payload);
+  suite.expect(dispatch.subscriptions.size() == 1 && dispatch.subscriptions[0] == frame &&
+                   dispatch.subscriptions[0].role == uint8_t(ProdigySDK::ServiceRole::clients) &&
+                   dispatch.subscriptions[0].serviceShardGroup == 2 && dispatch.subscriptions[0].peerShardGroup == 2 &&
+                   dispatch.subscriptions[0].nameLength == 9 &&
+                   memcmp(dispatch.subscriptions[0].peerApplicationName.data(), "Inventory", 9) == 0,
+               "neuron_hub_subscription_dispatches_by_name_role_and_group");
+  suite.expect(dispatch.numericSubscriptionTokens.size() == 1 && dispatch.numericSubscriptionTokens[0] == inventoryClients,
+               "neuron_hub_subscription_transitional_bridge_carries_the_token");
+
+  suite.expect(ProdigyWire::containerPairingFrameFor(AdvertisementPairing(7, 9, inventoryClients, ProdigySDK::NoShardGroup, "Gateway"_ctv),
+                                                     3210, false, frame) &&
+                   prodigyEncodePairingFrame(frame, payload),
+               "neuron_hub_pairing_advertisement_fixture");
+  deliver(ContainerTopic::advertisementPairing, payload);
+  suite.expect(dispatch.advertisements.size() == 1 && dispatch.advertisements[0] == frame &&
+                   dispatch.advertisements[0].activate == false &&
+                   dispatch.advertisements[0].peerShardGroup == ProdigySDK::NoShardGroup &&
+                   memcmp(dispatch.advertisements[0].peerApplicationName.data(), "Gateway", 7) == 0 &&
+                   dispatch.numericAdvertisementTokens.size() == 1,
+               "neuron_hub_advertisement_dispatches_the_subscribers_name");
+
+  String malformed = payload;
+  malformed[2] = char(6);
+  deliver(ContainerTopic::advertisementPairing, malformed);
+  suite.expect(dispatch.advertisements.size() == 1 && dispatch.numericAdvertisementTokens.size() == 1,
+               "neuron_hub_never_dispatches_a_slot_6_pairing");
+
+  ProdigySingleHolderNotice notice = {};
+  notice.role = uint8_t(ProdigySDK::ServiceRole::clients);
+  notice.shardGroup = 2;
+  notice.generation = 5;
+  notice.isHolder = true;
+  String noticePayload = {};
+  prodigyEncodeSingleHolderNotice(notice, noticePayload);
+  deliver(ContainerTopic::singleHolder, noticePayload);
+  const NeuronHubSingleHolderState state = hub.singleHolderState(notice.role, 2);
+  suite.expect(dispatch.singleHolderCalls == 1 && dispatch.lastRole == notice.role && dispatch.lastShardGroup == 2 &&
+                   dispatch.lastGeneration == 5 && dispatch.lastHolder &&
+                   state.known && state.isHolder && state.generation == 5 &&
+                   hub.singleHolderState(notice.role, 3).known == false,
+               "neuron_hub_single_holder_is_keyed_by_role_and_group");
+
+  ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+  ::unlink(path);
+  ::close(listener);
+}
+
+// The Neuron frames each pairing for its container by peer name, role and
+// shard groups: the advertiser hears its subscriber's application, a
+// withdrawal repeats the held peer, and a slot-6 pairing is never framed.
+static void testNeuronFramesPairingsByName(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  auto ownedBrain = std::make_unique<NeuronBrainControlStream>();
+  NeuronBrainControlStream& brain = *ownedBrain;
+  brain.isFixedFile = false;
+  brain.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  brain.connected = true;
+  brain.pendingSend = true;
+  runtime.brain = &brain;
+
+  constexpr uint16_t inventoryID = 0x2BC1;
+  constexpr uint64_t inventoryClients = (uint64_t(inventoryID) << 48) | (uint64_t(1) << 40) | 3; // group 2
+  constexpr uint64_t bridge = (uint64_t(inventoryID) << 48) | (uint64_t(6) << 40) | 3;
+  constexpr uint8_t clients = uint8_t(ProdigySDK::ServiceRole::clients);
+
+  auto ownedMember = std::make_unique<Container>();
+  Container& member = *ownedMember;
+  member.isFixedFile = false;
+  member.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  member.pendingSend = true;
+  member.pid = 4311;
+  member.plan.uuid = uint128_t(0x9711);
+  member.plan.config.applicationID = inventoryID;
+  member.plan.config.versionID = 1;
+  member.plan.applicationName.assign("Inventory"_ctv);
+  member.plan.isStateful = true;
+  member.plan.shardGroup = 2;
+  member.plan.nShardGroups = 3;
+  member.plan.runtimeReady = true;
+  member.plan.advertisements.emplace(inventoryClients,
+      Advertisement(inventoryClients, ContainerState::scheduled, ContainerState::destroying, 3210));
+  member.plan.advertisements.emplace(bridge, Advertisement(bridge, ContainerState::scheduled, ContainerState::destroying, 3299));
+  runtime.containers.insert_or_assign(member.plan.uuid, &member);
+
+  auto fromBrain = [&](NeuronTopic topic, const ProdigyWire::NeuronPairingControl& control) {
+    String payload = {};
+    if (ProdigyWire::serializeNeuronPairingControlPayload(payload, control) == false) return false;
+    String frame = {};
+    const uint32_t offset = Message::appendHeader(frame, topic);
+    Message::append(frame, member.plan.uuid);
+    Message::append<Alignment::one>(frame, payload.data(), uint32_t(payload.size()));
+    Message::finish(frame, offset);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    if (ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) == false)
+      return false;
+    runtime.neuronHandler(message);
+    return true;
+  };
+  auto told = [&](ContainerTopic topic, ProdigyPairingFrame& frame) {
+    String payload = {};
+    const uint32_t frames = countFrames(member.wBuffer, uint16_t(topic), &payload);
+    return frames == 1 && prodigyDecodePairingFrame(reinterpret_cast<const uint8_t *>(payload.data()), payload.size(), frame);
+  };
+  auto named = [](const ProdigyPairingFrame& frame, const char *peer) {
+    return frame.nameLength == std::strlen(peer) && std::memcmp(frame.peerApplicationName.data(), peer, frame.nameLength) == 0;
+  };
+
+  // A stateless Gateway subscriber was paired with this group-2 member.
+  ProdigyWire::NeuronPairingControl advertisement = {};
+  advertisement.secret = 0x51;
+  advertisement.address = 0x61;
+  advertisement.service = inventoryClients;
+  advertisement.port = 3210;
+  advertisement.peerShardGroup = ProdigySDK::NoShardGroup;
+  advertisement.peerApplicationName.assign("Gateway"_ctv);
+  advertisement.activate = true;
+  ProdigyPairingFrame frame = {};
+  suite.expect(fromBrain(NeuronTopic::advertisementPairing, advertisement) &&
+                   told(ContainerTopic::advertisementPairing, frame) && frame.activate && named(frame, "Gateway") &&
+                   frame.role == clients && frame.serviceShardGroup == 2 && frame.peerShardGroup == ProdigySDK::NoShardGroup &&
+                   frame.port == 3210 && frame.pairingToken == inventoryClients,
+               "neuron_advertiser_is_told_the_subscribers_application");
+
+  // The same pairing at a reseed names the subscriber too, never the member.
+  ContainerParameters parameters = {};
+  suite.expect(prodigyFillContainerStartupIdentity(member.plan, true, parameters) &&
+                   parameters.advertisementPairings.size() == 1 && named(parameters.advertisementPairings[0], "Gateway"),
+               "neuron_startup_advertiser_frame_names_the_subscriber");
+
+  // The Brain's unnamed withdrawal repeats the held peer.
+  ProdigyWire::NeuronPairingControl withdrawal = advertisement;
+  withdrawal.activate = false;
+  withdrawal.peerApplicationName.clear();
+  withdrawal.peerShardGroup = ProdigySDK::NoShardGroup;
+  suite.expect(fromBrain(NeuronTopic::advertisementPairing, withdrawal) &&
+                   told(ContainerTopic::advertisementPairing, frame) && frame.activate == false && named(frame, "Gateway") &&
+                   ContainerPlan::findPairing(member.plan.advertisementPairings,
+                                              AdvertisementPairing(advertisement.secret, advertisement.address, inventoryClients)) == nullptr,
+               "neuron_withdrawal_repeats_the_held_peer_name");
+
+  // A subscriber half: ("Inventory", clients, 2, 2).
+  ProdigyWire::NeuronPairingControl subscription = advertisement;
+  subscription.secret = 0x52;
+  subscription.address = 0x62;
+  subscription.peerShardGroup = 2;
+  subscription.peerApplicationName.assign("Inventory"_ctv);
+  suite.expect(fromBrain(NeuronTopic::subscriptionPairing, subscription) &&
+                   told(ContainerTopic::subscriptionPairing, frame) && named(frame, "Inventory") &&
+                   frame.role == clients && frame.serviceShardGroup == 2 && frame.peerShardGroup == 2 && frame.port == 3210,
+               "neuron_subscriber_is_told_inventory_clients_group_2_of_group_2");
+
+  // An activation the container cannot be told is refused as a whole: no
+  // plan change, no frame. The handler is reached directly, past ingress.
+  auto handled = [&](NeuronTopic topic, const ProdigyWire::NeuronPairingControl& control) {
+    String payload = {};
+    if (ProdigyWire::serializeNeuronPairingControlPayload(payload, control) == false) return false;
+    String frame = {};
+    const uint32_t offset = Message::appendHeader(frame, topic);
+    Message::append(frame, member.plan.uuid);
+    Message::append<Alignment::one>(frame, payload.data(), uint32_t(payload.size()));
+    Message::finish(frame, offset);
+    runtime.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    return true;
+  };
+  uint32_t refusalsSent = 0;
+  for (const char *bad : {"", "9lives", "in ventory"})
+  {
+    ProdigyWire::NeuronPairingControl unnamed = subscription;
+    unnamed.secret = 0x5A;
+    unnamed.address = 0x6A;
+    unnamed.peerApplicationName.assign(bad);
+    const bool sent = handled(NeuronTopic::subscriptionPairing, unnamed);
+    suite.expect(!sent || (countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 0 &&
+                           ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                                      SubscriptionPairing(unnamed.secret, unnamed.address, inventoryClients, 3210)) == nullptr),
+                 "neuron_refuses_an_activation_whose_peer_it_cannot_name");
+    uint128_t reportedUUID = 0;
+    uint64_t reportedService = 0;
+    uint8_t reportedAdvertisement = 0xFF;
+    uint32_t reports = 0;
+    for (uint8_t *cursor = brain.wBuffer.data(), *end = cursor + brain.wBuffer.size(); cursor < end;)
+    {
+      Message *message = reinterpret_cast<Message *>(cursor);
+      if (message->size == 0) break;
+      if (NeuronTopic(message->topic) == NeuronTopic::pairingActivationRefused)
+      {
+        // The Brain admits the frame; a Neuron never accepts it inbound.
+        if (!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) ||
+            ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal() - 1) ||
+            ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()))
+        {
+          reports += 100;
+        }
+        uint8_t *args = message->args;
+        Message::extractArg<ArgumentNature::fixed>(args, reportedUUID);
+        Message::extractArg<ArgumentNature::fixed>(args, reportedService);
+        Message::extractArg<ArgumentNature::fixed>(args, reportedAdvertisement);
+        reports += 1;
+      }
+      cursor += message->size;
+    }
+    brain.wBuffer.clear();
+    // A name the Brain-side serializer already refuses never reaches the Neuron.
+    refusalsSent += sent ? 1 : 0;
+    suite.expect(!sent || (reports == 1 && reportedUUID == member.plan.uuid && reportedService == inventoryClients &&
+                           reportedAdvertisement == 0),
+                 "neuron_reports_the_refused_activation_to_the_brain");
+  }
+
+  // A new master rebuilds the record: the state upload it requests is
+  // followed by every refusal still held for a present container, once each.
+  runtime.inventoryComplete = true;
+  brain.wBuffer.clear();
+  runtime.queueNeuronStateUpload();
+  uint32_t uploads = 0, resent = 0;
+  bool afterUpload = true;
+  for (uint8_t *cursor = brain.wBuffer.data(), *end = cursor + brain.wBuffer.size(); cursor < end;)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (NeuronTopic(message->topic) == NeuronTopic::stateUpload) uploads += 1;
+    if (NeuronTopic(message->topic) == NeuronTopic::pairingActivationRefused)
+    {
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      uint64_t service = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, service);
+      afterUpload = afterUpload && uploads == 1 && uuid == member.plan.uuid && service == inventoryClients;
+      resent += 1;
+    }
+    cursor += message->size;
+  }
+  brain.wBuffer.clear();
+  runtime.inventoryComplete = false;
+  suite.expect(refusalsSent > 0 && uploads == 1 && resent == 1 && afterUpload,
+               "neuron_resends_held_refusals_after_its_state_upload");
+
+  // A container holds at most prodigyContainerPairingsMax pairings in each
+  // direction, the most its startup parameters carry. At the limit a new
+  // activation is refused as a whole and reported; a held endpoint whose
+  // secret rotates is still the same pairing and is applied.
+  {
+    member.wBuffer.clear();
+    brain.wBuffer.clear();
+    uint32_t alreadyHeld = 0;
+    for (const auto& [service, entries] : member.plan.subscriptionPairings.map) alreadyHeld += uint32_t(entries.size());
+    String fillerName = {};
+    fillerName.assign("Inventory"_ctv);
+    for (uint32_t index = alreadyHeld; index < prodigyContainerPairingsMax; ++index)
+    {
+      SubscriptionPairing filler(uint128_t(0xF000000) + index, uint128_t(0xE000000) + index, inventoryClients, 3210,
+                                 2, fillerName);
+      member.plan.subscriptionPairings.insert(inventoryClients, filler);
+    }
+    ContainerParameters atLimit = {};
+    String compactAtLimit = {}, fullAtLimit = {};
+    suite.expect(prodigyFillContainerStartupIdentity(member.plan, true, atLimit) &&
+                     atLimit.subscriptionPairings.size() == prodigyContainerPairingsMax &&
+                     ProdigyWire::serializeContainerParameters(compactAtLimit, atLimit) &&
+                     ProdigyWire::serializeFullContainerParameters(fullAtLimit, atLimit),
+                 "neuron_container_at_the_pairing_limit_still_starts");
+
+    ProdigyWire::NeuronPairingControl beyond = subscription;
+    beyond.secret = 0x5B;
+    beyond.address = 0x6B;
+    handled(NeuronTopic::subscriptionPairing, beyond);
+    uint32_t reports = 0;
+    for (uint8_t *cursor = brain.wBuffer.data(), *end = cursor + brain.wBuffer.size(); cursor < end;)
+    {
+      Message *message = reinterpret_cast<Message *>(cursor);
+      if (message->size == 0) break;
+      if (NeuronTopic(message->topic) == NeuronTopic::pairingActivationRefused) reports += 1;
+      cursor += message->size;
+    }
+    suite.expect(reports == 1 && countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 0 &&
+                     ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                                SubscriptionPairing(beyond.secret, beyond.address, inventoryClients, 3210)) == nullptr,
+                 "neuron_refuses_a_pairing_past_the_container_limit");
+
+    ProdigyWire::NeuronPairingControl rotated = subscription;
+    rotated.secret = 0x5C;
+    rotated.address = uint128_t(0xE000000) + 7;
+    brain.wBuffer.clear();
+    handled(NeuronTopic::subscriptionPairing, rotated);
+    suite.expect(countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 1 &&
+                     ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                                SubscriptionPairing(rotated.secret, rotated.address, inventoryClients, 3210)) != nullptr,
+                 "neuron_applies_a_rotated_secret_for_a_held_pairing_at_the_limit");
+    member.plan.subscriptionPairings.map.erase(inventoryClients);
+    member.wBuffer.clear();
+    brain.wBuffer.clear();
+  }
+
+  // topologyBridge (slot 6) stays internal: applied to the plan, never told.
+  ProdigyWire::NeuronPairingControl bridged = subscription;
+  bridged.secret = 0x53;
+  bridged.service = bridge;
+  bridged.port = 3299;
+  suite.expect(fromBrain(NeuronTopic::subscriptionPairing, bridged) &&
+                   countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 0 &&
+                   ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                              SubscriptionPairing(bridged.secret, bridged.address, bridge, 3299)) != nullptr,
+               "neuron_never_frames_a_slot_6_pairing");
+  bridged.service = (uint64_t(inventoryID) << 48) | (uint64_t(6) << 40) | 4;
+  bridged.secret = 0x54;
+  fromBrain(NeuronTopic::advertisementPairing, bridged);
+  suite.expect(countFrames(member.wBuffer, uint16_t(ContainerTopic::advertisementPairing)) == 0,
+               "neuron_never_frames_a_slot_6_advertisement");
+
+  runtime.containers.erase(member.plan.uuid);
+  runtime.brain = nullptr;
+  ::close(member.fd); member.fd = -1;
+  ::close(brain.fd); brain.fd = -1;
 }
 
 // Neuron delivers a retirement notice to a local member once per process
@@ -1214,12 +1630,16 @@ static void testNeuronStatefulMemberRetirementRelay(TestSuite& suite)
 
   ProdigyStatefulMemberRetirementNotice notice = {};
   notice.sequence = 11;
-  notice.applicationID = 0x2BCD;
-  notice.deploymentID = (uint64_t(0x2BCD) << 48) | 1;
   notice.containerUUID = uint128_t(0x9702);
   notice.address = uint128_t(0xFD00) << 112;
+  // The Brain names the application and deployment ahead of the notice; the
+  // member receives the 77-byte notice alone.
+  ProdigyStatefulMemberRetirementControl control = {};
+  control.applicationID = 0x2BCD;
+  control.deploymentID = (uint64_t(0x2BCD) << 48) | 1;
+  control.notice = notice;
   String payload = {};
-  suite.expect(ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice), "neuron_retirement_fixture");
+  suite.expect(ProdigyWire::serializeStatefulMemberRetirementControlPayload(payload, control), "neuron_retirement_fixture");
   auto fromBrain = [&](uint128_t recipient) {
     String frame = {};
     Message::construct(frame, NeuronTopic::statefulMemberRetired, recipient, payload);
@@ -1253,7 +1673,7 @@ static void testNeuronStatefulMemberRetirementRelay(TestSuite& suite)
   suite.expect(countFrames(member.wBuffer, containerTopic, &delivered) == 1 &&
                    ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
                        reinterpret_cast<const uint8_t *>(delivered.data()), delivered.size(), decoded) &&
-                   decoded == notice,
+                   delivered.size() == prodigyStatefulMemberRetirementNoticeBytes && decoded == notice,
                "neuron_retirement_delivers_the_notice_to_the_member");
   fromBrain(member.plan.uuid);
   suite.expect(countFrames(member.wBuffer, containerTopic) == 0 && countFrames(brain.wBuffer, brainTopic) == 0,
@@ -1410,6 +1830,8 @@ int main(void)
     testContainerRestartWaitsForControlRetirement(suite);
     testNeuronStatefulMemberRetirementRelay(suite);
     testNeuronHubStatefulMemberRetired(suite);
+    testNeuronHubDispatchesPairingsByNameAndRole(suite);
+    testNeuronFramesPairingsByName(suite);
   }
   testNeuronHubAcceptedReconnectReplaysLatchedReadiness(suite);
 

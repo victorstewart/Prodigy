@@ -56,15 +56,6 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
     BitseryEngine::serialize(serialized, request);
     brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::reserveApplicationID, serialized));
   };
-  auto reserveService = [](TestBrain& brain, Mothership& mothership, uint16_t appID, const String& name) {
-    ApplicationServiceReserveRequest request = {};
-    request.applicationID = appID;
-    request.serviceName.assign(name);
-    request.kind = ApplicationServiceIdentity::Kind::stateless;
-    String serialized, frame;
-    BitseryEngine::serialize(serialized, request);
-    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::reserveServiceID, serialized));
-  };
   auto upsertCredential = [](TestBrain& brain, Mothership& mothership, uint16_t appID, const String& material) {
     ApiCredentialSetUpsertRequest request = {};
     request.applicationID = appID;
@@ -209,9 +200,9 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
                    "deploy_reserve_if_missing_keeps_mesh_registry_application_ids");
     }
 
-    // A harness-style reservation with a requested ID (Nametag's battery
-    // reserves Hot 3 ... renderer 17 this way) resolves to that ID and is not
-    // reserved again.
+    // A harness-style reservation with a requested ID (an application's
+    // deploy tooling may reserve its fixed IDs this way) resolves to that ID
+    // and is not reserved again.
     reserveApplication(brain, mothership, "DeployPreReservedRenderer"_ctv, 54'017);
     brain.finishRuntimePersistence(true);
     ApplicationIDReserveResponse preReserved = {};
@@ -219,49 +210,6 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
                      !preReserved.created && preReserved.applicationID == 54'017 &&
                      brain.pendingRuntimePersistence.empty(),
                  "deploy_reserve_if_missing_resolves_a_pre_reserved_name_to_its_requested_id");
-  }
-
-  {
-    TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
-    brain.reserveApplicationIDMapping("AsyncServiceApp"_ctv, 54'010);
-    reserveService(brain, mothership, 54'010, "success"_ctv);
-    suite.expect(mothership.wBuffer.empty() && brain.pendingRuntimePersistence.size() == 1,
-                 "async_service_holds_success_until_durable_receipt");
-    reserveService(brain, mothership, 54'010, "duplicate"_ctv);
-    ApplicationServiceReserveResponse pendingResponse = {};
-    suite.expect(extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::reserveServiceID, pendingResponse) &&
-                     !pendingResponse.success && pendingResponse.failure.equal("service reservation durability pending; retry"_ctv) &&
-                     brain.pendingRuntimePersistence.size() == 1,
-                 "async_service_duplicate_rejects_undurable_candidate");
-    mothership.wBuffer.clear();
-    brain.finishRuntimePersistence(true);
-    ApplicationServiceReserveResponse response = {};
-    suite.expect(extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::reserveServiceID, response) && response.success && response.created,
-                 "async_service_replies_success_after_durable_receipt");
-  }
-  {
-    TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
-    brain.reserveApplicationIDMapping("AsyncServiceApp"_ctv, 54'011);
-    reserveService(brain, mothership, 54'011, "failure"_ctv); brain.finishRuntimePersistence(false);
-    ApplicationServiceIdentity identity = {};
-    suite.expect(!brain.resolveReservedApplicationService(54'011, "failure"_ctv, identity),
-                 "async_service_write_failure_restores_candidate");
-  }
-  {
-    TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
-    brain.reserveApplicationIDMapping("AsyncServiceApp"_ctv, 54'012);
-    reserveService(brain, mothership, 54'012, "disconnect"_ctv); brain.activeMotherships.erase(&mothership); brain.finishRuntimePersistence(true);
-    ApplicationServiceIdentity identity = {};
-    suite.expect(mothership.wBuffer.empty() && brain.resolveReservedApplicationService(54'012, "disconnect"_ctv, identity),
-                 "async_service_disconnect_suppresses_reply_after_durability");
-  }
-  {
-    TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
-    brain.reserveApplicationIDMapping("AsyncServiceApp"_ctv, 54'013);
-    reserveService(brain, mothership, 54'013, "authority"_ctv); ++brain.masterAuthorityEpoch; brain.finishRuntimePersistence(false);
-    ApplicationServiceIdentity identity = {};
-    suite.expect(mothership.wBuffer.empty() && brain.resolveReservedApplicationService(54'013, "authority"_ctv, identity),
-                 "async_service_authority_change_does_not_stale_rollback");
   }
 
   {

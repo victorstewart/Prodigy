@@ -18,6 +18,7 @@ import {
    type ResourceDelta,
    type ReactorSink,
    sameIPv6Address,
+   ServiceRole,
    type SubscriptionPairing,
    type TlsIdentity,
 } from "../neuron_hub.ts"
@@ -30,6 +31,8 @@ const STAT_ACTIVE_PAIRINGS = 2n
 const STAT_RESOURCE_DELTAS = 3n
 const STAT_CREDENTIAL_REFRESHES = 4n
 const STAT_DATACENTER_TAG = 5n
+// The subscriber dials the advertiser application's `clients` service.
+const ADVERTISER_APPLICATION = "TypeScriptMeshPingPongAdvertiser"
 
 const Event = {
    PairingsChanged: "pairings-changed",
@@ -172,7 +175,7 @@ class MeshPingPong
       this.sink = sink
       this.localPrivate6Address = localPrivate6Address
       this.role = inferRole(parameters)
-      this.listenPort = parameters.advertises[0]?.port ?? 0
+      this.listenPort = parameters.ownServices[0]?.port ?? 0
    }
 
    async start(): Promise<void>
@@ -236,7 +239,8 @@ class MeshPingPong
          return
       }
 
-      const pairing = this.dispatch.subscriptionPairings[0]
+      const pairing = this.dispatch.subscriptionPairings.find((value) =>
+         value.peerApplicationName === ADVERTISER_APPLICATION && value.role === ServiceRole.Clients)
       if (pairing === undefined)
       {
          return
@@ -395,7 +399,7 @@ async function main(): Promise<void>
 
 function inferRole(parameters: ContainerParameters): Role
 {
-   return parameters.advertises.length > 0 ? "advertiser" : "subscriber"
+   return parameters.ownServices.length > 0 ? "advertiser" : "subscriber"
 }
 
 function upsertAdvertisementPairing(pairings: AdvertisementPairing[], next: AdvertisementPairing): void
@@ -444,14 +448,15 @@ function removeSubscriptionPairing(pairings: SubscriptionPairing[], target: Subs
    }
 }
 
+// The secret is unique to one pairing, so it keys the pairing tables.
 function advertisementPairingKey(pairing: AdvertisementPairing): string
 {
-   return `${pairing.service}:${pairing.applicationId}:${formatIPv6Address(pairing.address.bytes)}`
+   return Buffer.from(pairing.secret.bytes).toString("hex")
 }
 
 function subscriptionPairingKey(pairing: SubscriptionPairing): string
 {
-   return `${pairing.service}:${pairing.port}:${pairing.applicationId}:${formatIPv6Address(pairing.address.bytes)}`
+   return Buffer.from(pairing.secret.bytes).toString("hex")
 }
 
 async function connectMeshPeer(

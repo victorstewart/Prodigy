@@ -60,7 +60,7 @@ inline bool configure(const ContainerParameters& parameters,
    };
 
    config = {};
-   if (parameters.advertisesOnPorts.size() != 1)
+   if (parameters.ownServices.size() != 1)
    {
       return fail("DNS resolver requires exactly one advertisement"_ctv);
    }
@@ -82,13 +82,16 @@ inline bool configure(const ContainerParameters& parameters,
       return fail("DNS resolver requires a private IPv6 address"_ctv);
    }
 
-   const auto advertisement = parameters.advertisesOnPorts.begin();
-   config.service = advertisement->first;
-   config.applicationID = uint16_t(config.service >> 48);
-   config.listenPort = advertisement->second;
+   // The resolver is ("DNS", clients): its one advertisement is that role,
+   // without a shard group.  The service number is Prodigy's own constant.
+   const ContainerOwnService& advertisement = parameters.ownServices[0];
+   config.service = MeshRegistry::DNS::resolver;
+   config.applicationID = MeshRegistry::DNS::applicationID;
+   config.listenPort = advertisement.port;
    config.listenAddress = parameters.private6.network;
-   if (config.service != MeshRegistry::DNS::resolver ||
-       config.applicationID != MeshRegistry::DNS::applicationID ||
+   if (parameters.applicationName.equals("DNS"_ctv) == false ||
+       advertisement.role != prodigyPairingServiceRole(config.service) ||
+       advertisement.shardGroup != prodigyPairingServiceShardGroup(config.service) ||
        config.listenPort == 0)
    {
       return fail("DNS resolver advertisement is invalid"_ctv);

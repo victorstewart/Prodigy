@@ -43,7 +43,7 @@ then
    CLUSTER_NAME="test-membership-3brains-${timestamp}"
 fi
 
-mothership_db_path="$(mktemp -u /tmp/nametag-mothership-test-membership-XXXXXX.db)"
+mothership_db_path="$(mktemp -u /tmp/prodigy-mothership-test-membership-XXXXXX.db)"
 manifest_path=""
 cluster_removed=0
 

@@ -296,7 +296,7 @@ struct ScopedDirectPurchase {
     provider.inventoryBinding = {1, true};
     brain.providerConfiguredForElection = true;
     brain.brainConfig.requiredBrainCount = work.requiredBrainCount = 1;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
     brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
     auto& schema = brain.masterAuthorityRuntimeState.machineSchemas.emplace_back();

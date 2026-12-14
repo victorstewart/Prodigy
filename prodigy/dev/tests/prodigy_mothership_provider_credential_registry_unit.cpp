@@ -109,7 +109,7 @@ int main(void)
 {
   TestSuite suite;
 
-  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-provider-creds-XXXXXX"); char *scratch = scratchPath.data();
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-provider-creds-XXXXXX"); char *scratch = scratchPath.data();
   char *created = mkdtemp(scratch);
   suite.expect(created != nullptr, "mkdtemp_created");
   if (created == nullptr)

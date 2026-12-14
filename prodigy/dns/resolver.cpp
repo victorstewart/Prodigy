@@ -14,23 +14,24 @@ private:
    std::unique_ptr<NeuronHub> neuron;
    std::unique_ptr<Service> service;
 
+   // Each subscriber is told to the resolver as a pairing of its own
+   // ("DNS", clients) service; the token is the Aegis service binding.
+   static bool resolverPairing(const ProdigyPairingFrame& pairing, uint64_t service)
+   {
+      return pairing.secret != 0 && pairing.address != 0 && pairing.pairingToken == service &&
+             pairing.role == prodigyPairingServiceRole(service) &&
+             pairing.serviceShardGroup == prodigyPairingServiceShardGroup(service);
+   }
+
    bool loadInitialPairings(void)
    {
-      for (const auto& [serviceKey, pairings] : neuron->parameters.advertisementPairings)
+      for (const ProdigyPairingFrame& pairing : neuron->parameters.advertisementPairings)
       {
-         if (serviceKey != MeshRegistry::DNS::resolver)
+         if (resolverPairing(pairing, MeshRegistry::DNS::resolver) == false)
          {
             return false;
          }
-         for (const AdvertisementPairing& pairing : pairings)
-         {
-            if (pairing.secret == 0 || pairing.address == 0 ||
-                pairing.service != MeshRegistry::DNS::resolver)
-            {
-               return false;
-            }
-            service->pairing(pairing.secret, pairing.service, true);
-         }
+         service->pairing(pairing.secret, pairing.pairingToken, true);
       }
       return true;
    }
@@ -75,18 +76,13 @@ public:
       }
    }
 
-   void advertisementPairing(uint128_t secret,
-                             uint128_t address,
-                             uint64_t advertisedService,
-                             uint16_t applicationID,
-                             bool activate) override
+   void advertisementPairing(const ProdigyPairingFrame& pairing) override
    {
-      (void)applicationID;
-      if (service == nullptr || address == 0)
+      if (service == nullptr || pairing.address == 0 || resolverPairing(pairing, MeshRegistry::DNS::resolver) == false)
       {
          return;
       }
-      service->pairing(secret, advertisedService, activate);
+      service->pairing(pairing.secret, pairing.pairingToken, pairing.activate);
    }
 
    void credentialsRefresh(const CredentialDelta&) override

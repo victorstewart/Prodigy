@@ -10,9 +10,9 @@ use std::os::unix::ffi::OsStrExt;
 
 pub const SDK_VERSION: &str = "1.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V1";
-pub const WIRE_PROTOCOL_VERSION: u32 = 3;
+pub const WIRE_PROTOCOL_VERSION: u32 = 4;
 
-const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR01";
+const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR02";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
 const CREDENTIAL_DELTA_MAGIC: &[u8; 8] = b"PRDDEL01";
 const FRAME_HEADER_SIZE: usize = 8;
@@ -33,11 +33,12 @@ const WIRE_TLS_IDENTITY_MIN_BYTES: usize = 52; // 4 strings, u64, 2 i64, 3 array
 const WIRE_API_CREDENTIAL_MIN_BYTES: usize = 48; // 3 strings, u64, 3 i64, map
 const WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES: usize = 73; // u64, u8, 16, 32, 2 i64
 const WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES: usize = 16; // u64, string, array
-const WIRE_ADVERTISED_PORT_MIN_BYTES: usize = 10; // u64, u16
-const WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES: usize = 42; // 2 u128, u64, u16
-const WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES: usize = 40; // 2 u128, u64
+const WIRE_OWN_SERVICE_BYTES: usize = 7; // u8 role, u32, u16
+const WIRE_PAIRING_TAIL_MIN_BYTES: usize = PAIRING_TAIL_FIXED_BYTES + 1; // a 1-byte peer name
 const WIRE_FLAG_MIN_BYTES: usize = 8; // u64
 const FRAME_ALIGNMENT: usize = 16;
+// Bits 1-5 of `own_roles`; bits 0, 6 and 7 must be zero.
+const OWN_ROLES_MASK: u8 = 0b0011_1110;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct U128
@@ -421,68 +422,193 @@ impl TlsResumptionSnapshot
    }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AdvertisedPort
+/// The one role numbering every Prodigy application sees, mirrored from
+/// `prodigy/sdk/cpp/prodigy_service_role.h`. A container learns each peer as
+/// (application name, role, shard group) and never as a number.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ServiceRole
 {
-   pub service: u64,
-   pub port: u16,
+   #[default]
+   Clients = 1,
+   Siblings = 2,
+   Cousins = 3,
+   Seeding = 4,
+   Sharding = 5,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AdvertisementPairing
+impl ServiceRole
 {
-   pub secret: U128,
-   pub address: U128,
-   pub service: u64,
-   pub application_id: u16,
-   pub activate: bool,
-}
-
-impl AdvertisementPairing
-{
-   fn decode_payload(bytes: &[u8]) -> io::Result<Self>
+   /// The role for a wire value; zero and 6-255 are invalid.
+   pub fn from_u8(value: u8) -> Option<Self>
    {
-      let mut reader = Reader::new(bytes);
-      let pairing = Self {
-         secret: U128::decode(&mut reader)?,
-         address: U128::decode(&mut reader)?,
-         service: reader.u64()?,
-         application_id: reader.u16()?,
-         activate: reader.boolean()?,
-      };
+      match value
+      {
+         1 => Some(Self::Clients),
+         2 => Some(Self::Siblings),
+         3 => Some(Self::Cousins),
+         4 => Some(Self::Seeding),
+         5 => Some(Self::Sharding),
+         _ => None,
+      }
+   }
 
-      reader.finish()?;
-      Ok(pairing)
+   /// This role's bit in `ContainerParameters::own_roles`.
+   pub fn bit(self) -> u8
+   {
+      1u8 << (self as u8)
+   }
+
+   fn decode(reader: &mut Reader<'_>) -> io::Result<Self>
+   {
+      Self::from_u8(reader.u8()?).ok_or_else(|| invalid_data("invalid service role"))
    }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct SubscriptionPairing
+/// A stateless application's service, or a peer that has no shard group.
+pub const NO_SHARD_GROUP: u32 = 0xFFFF_FFFF;
+pub const MAX_APPLICATION_NAME_BYTES: usize = 96;
+
+/// Application names are 1-96 bytes of `[A-Za-z0-9_.-]` that do not start
+/// with a digit.
+pub fn application_name_valid(name: &[u8]) -> bool
 {
-   pub secret: U128,
-   pub address: U128,
-   pub service: u64,
-   pub port: u16,
-   pub application_id: u16,
-   pub activate: bool,
+   !name.is_empty()
+      && name.len() <= MAX_APPLICATION_NAME_BYTES
+      && !name[0].is_ascii_digit()
+      && name
+         .iter()
+         .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-' || *byte == b'.')
 }
 
-impl SubscriptionPairing
+fn decode_application_name(reader: &mut Reader<'_>) -> io::Result<String>
 {
-   fn decode_payload(bytes: &[u8]) -> io::Result<Self>
+   let length = reader.u8()? as usize;
+   let name = reader.raw(length)?;
+   if !application_name_valid(name)
+   {
+      return Err(invalid_data("invalid application name"));
+   }
+   Ok(String::from_utf8(name.to_vec()).expect("application names are ASCII"))
+}
+
+fn encode_application_name(writer: &mut Writer, name: &str) -> io::Result<()>
+{
+   if !application_name_valid(name.as_bytes())
+   {
+      return Err(invalid_data("invalid application name"));
+   }
+   writer.u8(name.len() as u8);
+   writer.raw(name.as_bytes());
+   Ok(())
+}
+
+/// One service this member advertises: its role, its shard group
+/// (`NO_SHARD_GROUP` when stateless) and its port.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OwnService
+{
+   pub role: ServiceRole,
+   pub shard_group: u32,
+   pub port: u16,
+}
+
+pub const PAIRING_FRAME_VERSION: u8 = 1;
+/// Fixed bytes of a pairing frame body; the peer name follows.
+pub const PAIRING_FRAME_FIXED_BYTES: usize = 55;
+/// Fixed bytes of a startup pairing (the body from `role` onward).
+pub const PAIRING_TAIL_FIXED_BYTES: usize = PAIRING_FRAME_FIXED_BYTES - 2;
+
+/// One pairing, delivered on topic 4 (advertisement) or 5 (subscription) and
+/// in the startup arrays. In a subscriber's pairing the peer is the
+/// advertiser: its application, the role it advertises, and its group. In an
+/// advertiser's pairing the peer is the subscriber's application, and `role`
+/// and `service_shard_group` say which of this member's own services it is
+/// for; `peer_shard_group` is the subscriber's own group.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Pairing
+{
+   pub activate: bool,
+   pub role: ServiceRole,
+   /// The paired service's group, or `NO_SHARD_GROUP` for a stateless advertiser.
+   pub service_shard_group: u32,
+   /// The peer member's own group, or `NO_SHARD_GROUP` if the peer is stateless.
+   pub peer_shard_group: u32,
+   /// The advertiser's port.
+   pub port: u16,
+   pub secret: U128,
+   /// The peer container's address.
+   pub address: U128,
+   /// Transitional and opaque: Prodigy removes it once no application reads
+   /// it. Applications must not read it; only the Aegis pairing hash uses it.
+   pub pairing_token: u64,
+   pub peer_application_name: String,
+}
+
+/// Both directions share one record; the topic supplies the meaning.
+pub type AdvertisementPairing = Pairing;
+pub type SubscriptionPairing = Pairing;
+
+impl Pairing
+{
+   /// Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid
+   /// peer name of 1-96 bytes, and no byte beyond the name.
+   pub fn decode_payload(bytes: &[u8]) -> io::Result<Self>
    {
       let mut reader = Reader::new(bytes);
-      let pairing = Self {
-         secret: U128::decode(&mut reader)?,
-         address: U128::decode(&mut reader)?,
-         service: reader.u64()?,
-         port: reader.u16()?,
-         application_id: reader.u16()?,
-         activate: reader.boolean()?,
-      };
-
+      if reader.u8()? != PAIRING_FRAME_VERSION
+      {
+         return Err(invalid_data("unsupported pairing version"));
+      }
+      let activate = reader.boolean()?;
+      let mut pairing = Self::decode_tail(&mut reader)?;
+      pairing.activate = activate;
       reader.finish()?;
       Ok(pairing)
+   }
+
+   pub fn encode_payload(&self) -> io::Result<Vec<u8>>
+   {
+      let mut writer = Writer::new();
+      writer.u8(PAIRING_FRAME_VERSION);
+      writer.boolean(self.activate);
+      self.encode_tail(&mut writer)?;
+      Ok(writer.finish())
+   }
+
+   /// Decodes the body from `role` onward, as the startup arrays carry it;
+   /// `activate` is implied true.
+   fn decode_tail(reader: &mut Reader<'_>) -> io::Result<Self>
+   {
+      let role = ServiceRole::decode(reader)?;
+      if reader.u8()? != 0
+      {
+         return Err(invalid_data("pairing reserved byte must be zero"));
+      }
+      Ok(Self {
+         activate: true,
+         role,
+         service_shard_group: reader.u32()?,
+         peer_shard_group: reader.u32()?,
+         port: reader.u16()?,
+         secret: U128::decode(reader)?,
+         address: U128::decode(reader)?,
+         pairing_token: reader.u64()?,
+         peer_application_name: decode_application_name(reader)?,
+      })
+   }
+
+   fn encode_tail(&self, writer: &mut Writer) -> io::Result<()>
+   {
+      writer.u8(self.role as u8);
+      writer.u8(0);
+      writer.u32(self.service_shard_group);
+      writer.u32(self.peer_shard_group);
+      writer.u16(self.port);
+      self.secret.encode(writer);
+      self.address.encode(writer);
+      writer.u64(self.pairing_token);
+      encode_application_name(writer, &self.peer_application_name)
    }
 }
 
@@ -750,8 +876,6 @@ impl ResizeAdoptionDeclaration
 pub struct StatefulMemberRetirement
 {
    pub sequence: u64,
-   pub application_id: u16,
-   pub deployment_id: u64,
    pub container_uuid: U128,
    pub address: U128,
    pub shard_group: u32,
@@ -759,13 +883,14 @@ pub struct StatefulMemberRetirement
    pub replacement_address: U128,
 }
 
-const STATEFUL_MEMBER_RETIREMENT_VERSION: u8 = 1;
-const STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES: usize = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16;
+const STATEFUL_MEMBER_RETIREMENT_VERSION: u8 = 2;
+const STATEFUL_MEMBER_RETIREMENT_ACK_VERSION: u8 = 1;
+const STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES: usize = 1 + 8 + 16 + 16 + 4 + 16 + 16;
 const STATEFUL_MEMBER_RETIREMENT_ACK_BYTES: usize = 1 + 8 + 16;
 
-/// Decodes a stateful member retirement notice: version(1) sequence(8)
-/// applicationID(2) deploymentID(8) containerUUID(16) address(16)
-/// shardGroup(4) replacementContainerUUID(16) replacementAddress(16).
+/// Decodes a stateful member retirement notice, exactly 77 bytes: version(1)
+/// = 2, sequence(8) containerUUID(16) address(16) shardGroup(4)
+/// replacementContainerUUID(16) replacementAddress(16).
 pub fn decode_stateful_member_retirement_payload(bytes: &[u8]) -> io::Result<StatefulMemberRetirement>
 {
    if bytes.len() != STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES
@@ -781,8 +906,6 @@ pub fn decode_stateful_member_retirement_payload(bytes: &[u8]) -> io::Result<Sta
 
    let retirement = StatefulMemberRetirement {
       sequence: reader.u64()?,
-      application_id: reader.u16()?,
-      deployment_id: reader.u64()?,
       container_uuid: U128::decode(&mut reader)?,
       address: U128::decode(&mut reader)?,
       shard_group: reader.u32()?,
@@ -794,8 +917,6 @@ pub fn decode_stateful_member_retirement_payload(bytes: &[u8]) -> io::Result<Sta
    let zero = U128::default();
    if retirement.sequence == 0
       || retirement.sequence == u64::MAX
-      || retirement.application_id == 0
-      || (retirement.deployment_id >> 48) as u16 != retirement.application_id
       || retirement.container_uuid == zero
       || retirement.replacement_container_uuid == retirement.container_uuid
       || (retirement.replacement_container_uuid == zero && retirement.replacement_address != zero)
@@ -806,7 +927,7 @@ pub fn decode_stateful_member_retirement_payload(bytes: &[u8]) -> io::Result<Sta
    Ok(retirement)
 }
 
-/// Builds the acknowledgement payload: version(1) sequence(8)
+/// Builds the acknowledgement payload: version(1) = 1, sequence(8)
 /// retiredContainerUUID(16).
 pub fn build_stateful_member_retired_ack_payload(
    retirement: &StatefulMemberRetirement,
@@ -823,7 +944,7 @@ pub fn build_stateful_member_retired_ack_payload(
    }
 
    let mut payload = Vec::with_capacity(STATEFUL_MEMBER_RETIREMENT_ACK_BYTES);
-   payload.push(STATEFUL_MEMBER_RETIREMENT_VERSION);
+   payload.push(STATEFUL_MEMBER_RETIREMENT_ACK_VERSION);
    payload.extend_from_slice(&retirement.sequence.to_le_bytes());
    payload.extend_from_slice(&retirement.container_uuid.bytes);
    Ok(payload)
@@ -846,7 +967,7 @@ pub struct MetricPair
    pub value: u64,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerParameters
 {
    pub uuid: U128,
@@ -856,10 +977,23 @@ pub struct ContainerParameters
    /// Inherited cgroup FDs supplied by the runtime before the neuron FD.
    /// Keep this in the compact startup projection's wire order.
    pub isolated_child_cgroups: Vec<i32>,
+   /// The background child's inherited cgroup FD, or -1 when there is none.
+   pub background_child_cgroup: i32,
    pub neuron_fd: i32,
    pub low_cpu: i32,
    pub high_cpu: i32,
-   pub advertises: Vec<AdvertisedPort>,
+   /// This container's own application name.
+   pub application_name: String,
+   /// Bit r is set when this member holds role r (see `ServiceRole::bit`).
+   /// The sharding bit means the plan is sharded.
+   pub own_roles: u8,
+   /// This member's shard group, or `NO_SHARD_GROUP` when stateless.
+   pub shard_group: u32,
+   /// The plan's shard group count, or 0 when stateless.
+   pub shard_groups: u32,
+   /// What this member advertises.
+   pub own_services: Vec<OwnService>,
+   /// Startup pairings; `activate` is implied true.
    pub subscription_pairings: Vec<SubscriptionPairing>,
    pub advertisement_pairings: Vec<AdvertisementPairing>,
    pub private6: IpPrefix,
@@ -867,23 +1001,49 @@ pub struct ContainerParameters
    pub datacenter_unique_tag: u8,
    pub flags: Vec<u64>,
    pub credential_bundle: Option<CredentialBundle>,
+   /// This container's own deployment, an opaque identity.
    pub deployment_id: u64,
    pub task_attempt_number: u32,
 }
 
+// Absent background child is -1, not 0: a zero FD would be refused.
+impl Default for ContainerParameters
+{
+   fn default() -> Self
+   {
+      Self {
+         uuid: Default::default(),
+         memory_mb: Default::default(),
+         storage_mb: Default::default(),
+         logical_cores: Default::default(),
+         isolated_child_cgroups: Default::default(),
+         background_child_cgroup: -1,
+         neuron_fd: Default::default(),
+         low_cpu: Default::default(),
+         high_cpu: Default::default(),
+         application_name: Default::default(),
+         own_roles: Default::default(),
+         shard_group: Default::default(),
+         shard_groups: Default::default(),
+         own_services: Default::default(),
+         subscription_pairings: Default::default(),
+         advertisement_pairings: Default::default(),
+         private6: Default::default(),
+         just_crashed: Default::default(),
+         datacenter_unique_tag: Default::default(),
+         flags: Default::default(),
+         credential_bundle: Default::default(),
+         deployment_id: Default::default(),
+         task_attempt_number: Default::default(),
+      }
+   }
+}
+
 impl ContainerParameters
 {
+   /// Decodes the compact `PRDPAR02` startup parameters. Any other magic,
+   /// `PRDPAR01` included, is rejected.
    pub fn decode(bytes: &[u8]) -> io::Result<Self>
-   {
-      // `PRDPAR01` historically had no version discriminator. Try the current
-      // compact projection first, then its documented pre-cgroup/tail shape so
-      // archived fixtures and retained legacy launches remain readable.
-      Self::decode_projection(bytes, true).or_else(|current_error| {
-         Self::decode_projection(bytes, false).map_err(|_| current_error)
-      })
-   }
-
-   fn decode_projection(bytes: &[u8], has_isolated_child_cgroups: bool) -> io::Result<Self>
    {
       let mut reader = Reader::new(bytes);
       reader.header(CONTAINER_PARAMETERS_MAGIC)?;
@@ -892,48 +1052,38 @@ impl ContainerParameters
       let memory_mb = reader.u32()?;
       let storage_mb = reader.u32()?;
       let logical_cores = reader.u16()?;
-      let isolated_child_cgroups = if has_isolated_child_cgroups {
-         let count = reader.u8()? as usize;
-         if count > 64 { return Err(invalid_data("too many isolated child cgroups")); }
-         let mut fds = Vec::with_capacity(count);
-         for _ in 0..count {
-            let fd = reader.i32()?;
-            if fd < 3 { return Err(invalid_data("invalid isolated child cgroup fd")); }
-            fds.push(fd);
-         }
-         fds
-      } else { Vec::new() };
+      let count = reader.u8()? as usize;
+      if count > 64 { return Err(invalid_data("too many isolated child cgroups")); }
+      let mut isolated_child_cgroups = Vec::with_capacity(count);
+      for _ in 0..count {
+         let fd = reader.i32()?;
+         if fd < 3 { return Err(invalid_data("invalid isolated child cgroup fd")); }
+         isolated_child_cgroups.push(fd);
+      }
+      let background_child_cgroup = reader.i32()?;
+      if background_child_cgroup != -1 && background_child_cgroup < 3 { return Err(invalid_data("invalid background child cgroup fd")); }
       let neuron_fd = reader.i32()?;
       let low_cpu = reader.i32()?;
       let high_cpu = reader.i32()?;
 
-      let advertises = decode_vec(&mut reader, WIRE_ADVERTISED_PORT_MIN_BYTES, |inner| {
-         Ok(AdvertisedPort {
-            service: inner.u64()?,
+      let application_name = decode_application_name(&mut reader)?;
+      let own_roles = reader.u8()?;
+      if own_roles & !OWN_ROLES_MASK != 0
+      {
+         return Err(invalid_data("invalid own roles"));
+      }
+      let shard_group = reader.u32()?;
+      let shard_groups = reader.u32()?;
+
+      let own_services = decode_vec(&mut reader, WIRE_OWN_SERVICE_BYTES, |inner| {
+         Ok(OwnService {
+            role: ServiceRole::decode(inner)?,
+            shard_group: inner.u32()?,
             port: inner.u16()?,
          })
       })?;
-
-      let subscription_pairings = decode_vec(&mut reader, WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES, |inner| {
-         Ok(SubscriptionPairing {
-            secret: U128::decode(inner)?,
-            address: U128::decode(inner)?,
-            service: inner.u64()?,
-            port: inner.u16()?,
-            application_id: 0,
-            activate: true,
-         })
-      })?;
-
-      let advertisement_pairings = decode_vec(&mut reader, WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES, |inner| {
-         Ok(AdvertisementPairing {
-            secret: U128::decode(inner)?,
-            address: U128::decode(inner)?,
-            service: inner.u64()?,
-            application_id: 0,
-            activate: true,
-         })
-      })?;
+      let subscription_pairings = decode_vec(&mut reader, WIRE_PAIRING_TAIL_MIN_BYTES, Pairing::decode_tail)?;
+      let advertisement_pairings = decode_vec(&mut reader, WIRE_PAIRING_TAIL_MIN_BYTES, Pairing::decode_tail)?;
 
       let private6 = IpPrefix::decode(&mut reader)?;
       let just_crashed = reader.boolean()?;
@@ -958,11 +1108,8 @@ impl ContainerParameters
          None
       };
 
-      let (deployment_id, task_attempt_number) = if reader.remaining() == 0 {
-         (0, 0)
-      } else {
-         (reader.u64()?, reader.u32()?)
-      };
+      let deployment_id = reader.u64()?;
+      let task_attempt_number = reader.u32()?;
 
       reader.finish()?;
       Ok(Self {
@@ -971,24 +1118,17 @@ impl ContainerParameters
          storage_mb,
          logical_cores,
          isolated_child_cgroups,
+         background_child_cgroup,
          neuron_fd,
          low_cpu,
          high_cpu,
-         advertises,
-         subscription_pairings: subscription_pairings
-            .into_iter()
-            .map(|mut pairing| {
-               pairing.application_id = u16::try_from(pairing.service >> 48).unwrap_or(0);
-               pairing
-            })
-            .collect(),
-         advertisement_pairings: advertisement_pairings
-            .into_iter()
-            .map(|mut pairing| {
-               pairing.application_id = u16::try_from(pairing.service >> 48).unwrap_or(0);
-               pairing
-            })
-            .collect(),
+         application_name,
+         own_roles,
+         shard_group,
+         shard_groups,
+         own_services,
+         subscription_pairings,
+         advertisement_pairings,
          private6,
          just_crashed,
          datacenter_unique_tag,
@@ -1013,30 +1153,29 @@ impl ContainerParameters
          if *fd < 3 { return Err(invalid_data("invalid isolated child cgroup fd")); }
          writer.i32(*fd);
       }
+      if self.background_child_cgroup != -1 && self.background_child_cgroup < 3 { return Err(invalid_data("invalid background child cgroup fd")); }
+      writer.i32(self.background_child_cgroup);
       writer.i32(self.neuron_fd);
       writer.i32(self.low_cpu);
       writer.i32(self.high_cpu);
 
-      encode_vec(&mut writer, &self.advertises, |item, inner| {
-         inner.u64(item.service);
+      encode_application_name(&mut writer, &self.application_name)?;
+      if self.own_roles & !OWN_ROLES_MASK != 0
+      {
+         return Err(invalid_data("invalid own roles"));
+      }
+      writer.u8(self.own_roles);
+      writer.u32(self.shard_group);
+      writer.u32(self.shard_groups);
+
+      encode_vec(&mut writer, &self.own_services, |item, inner| {
+         inner.u8(item.role as u8);
+         inner.u32(item.shard_group);
          inner.u16(item.port);
          Ok(())
       })?;
-
-      encode_vec(&mut writer, &self.subscription_pairings, |item, inner| {
-         item.secret.encode(inner);
-         item.address.encode(inner);
-         inner.u64(item.service);
-         inner.u16(item.port);
-         Ok(())
-      })?;
-
-      encode_vec(&mut writer, &self.advertisement_pairings, |item, inner| {
-         item.secret.encode(inner);
-         item.address.encode(inner);
-         inner.u64(item.service);
-         Ok(())
-      })?;
+      encode_vec(&mut writer, &self.subscription_pairings, Pairing::encode_tail)?;
+      encode_vec(&mut writer, &self.advertisement_pairings, Pairing::encode_tail)?;
 
       self.private6.encode(&mut writer);
       writer.boolean(self.just_crashed);
@@ -1071,6 +1210,12 @@ impl ContainerParameters
       writer.u32(self.task_attempt_number);
 
       Ok(writer.finish())
+   }
+
+   /// True when this member holds `role`.
+   pub fn holds_role(&self, role: ServiceRole) -> bool
+   {
+      self.own_roles & role.bit() != 0
    }
 
    pub fn from_process() -> io::Result<Self>
@@ -1115,14 +1260,15 @@ pub enum ContainerTopic
    RuntimeReady = 14,
    TaskResult = 15,
    // 16-21, 24 and 25 carried retired multi-cluster topics (cousin sessions,
-   // cousin carrier frames, cross-cluster stateful data authority, app6
-   // Truth mesh receipts, three-site Nametag qualification).  They are never
+   // cousin carrier frames, cross-cluster stateful data authority,
+   // single-writer mesh receipts, three-site qualification).  They are never
    // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,
-   NametagSourceBaselineReceipt = 26,
-   NametagSourceBaselineCommand = 27,
-   // 28-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
+   NametagSourceBaseline = 26,
+   StatefulStoreSourceCut = 27,
+   StatefulStoreProofRecovery = 28,
+   // 29-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
    // them as unknown.
    StatefulMemberRetired = 37,
    // Neuron -> container only: this member's status for one of its
@@ -1153,8 +1299,9 @@ impl ContainerTopic
          15 => Ok(Self::TaskResult),
          22 => Ok(Self::StatefulStoreReceipt),
          23 => Ok(Self::StatefulStoreSeedAuthority),
-         26 => Ok(Self::NametagSourceBaselineReceipt),
-         27 => Ok(Self::NametagSourceBaselineCommand),
+         26 => Ok(Self::NametagSourceBaseline),
+         27 => Ok(Self::StatefulStoreSourceCut),
+         28 => Ok(Self::StatefulStoreProofRecovery),
          37 => Ok(Self::StatefulMemberRetired),
          38 => Ok(Self::SingleHolder),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
@@ -1162,47 +1309,55 @@ impl ContainerTopic
    }
 }
 
-/// The single-holder notice body: exactly 18 bytes, little-endian, packed:
-/// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1).
-pub const SINGLE_HOLDER_NOTICE_VERSION: u8 = 1;
-pub const SINGLE_HOLDER_NOTICE_BYTES: usize = 18;
+/// The single-holder notice body: exactly 16 bytes, little-endian, packed:
+/// version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
+/// shard_group u32, generation u64 (never 0).
+pub const SINGLE_HOLDER_NOTICE_VERSION: u8 = 2;
+pub const SINGLE_HOLDER_NOTICE_BYTES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SingleHolderNotice
 {
-   pub service: u64,
+   pub role: ServiceRole,
+   pub shard_group: u32,
    pub generation: u64,
    pub is_holder: bool,
 }
 
 impl SingleHolderNotice
 {
-   /// Strict: exactly 18 bytes, version 1, a nonzero service and generation,
-   /// and is_holder 0 or 1.
+   /// Strict: exactly 16 bytes, version 2, a role of 1-5, is_holder 0 or 1,
+   /// reserved 0 and a nonzero generation.
    pub fn decode_payload(payload: &[u8]) -> io::Result<Self>
    {
       if payload.len() != SINGLE_HOLDER_NOTICE_BYTES
       {
-         return Err(invalid_data("single holder notice must be exactly 18 bytes"));
+         return Err(invalid_data("single holder notice must be exactly 16 bytes"));
       }
       if payload[0] != SINGLE_HOLDER_NOTICE_VERSION
       {
          return Err(invalid_data("unsupported single holder notice version"));
       }
-      if payload[17] > 1
+      let role = ServiceRole::from_u8(payload[1]).ok_or_else(|| invalid_data("invalid single holder role"))?;
+      if payload[2] > 1
       {
          return Err(invalid_data("invalid single holder flag"));
       }
-      let service = u64::from_le_bytes(payload[1..9].try_into().expect("8 bytes"));
-      let generation = u64::from_le_bytes(payload[9..17].try_into().expect("8 bytes"));
-      if service == 0 || generation == 0
+      if payload[3] != 0
       {
-         return Err(invalid_data("single holder notice needs a nonzero service and generation"));
+         return Err(invalid_data("single holder reserved byte must be zero"));
+      }
+      let shard_group = u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes"));
+      let generation = u64::from_le_bytes(payload[8..16].try_into().expect("8 bytes"));
+      if generation == 0
+      {
+         return Err(invalid_data("single holder notice needs a nonzero generation"));
       }
       Ok(Self {
-         service,
+         role,
+         shard_group,
          generation,
-         is_holder: payload[17] == 1,
+         is_holder: payload[2] == 1,
       })
    }
 
@@ -1210,9 +1365,10 @@ impl SingleHolderNotice
    {
       let mut payload = [0u8; SINGLE_HOLDER_NOTICE_BYTES];
       payload[0] = SINGLE_HOLDER_NOTICE_VERSION;
-      payload[1..9].copy_from_slice(&self.service.to_le_bytes());
-      payload[9..17].copy_from_slice(&self.generation.to_le_bytes());
-      payload[17] = u8::from(self.is_holder);
+      payload[1] = self.role as u8;
+      payload[2] = u8::from(self.is_holder);
+      payload[4..8].copy_from_slice(&self.shard_group.to_le_bytes());
+      payload[8..16].copy_from_slice(&self.generation.to_le_bytes());
       payload
    }
 }
@@ -1296,13 +1452,14 @@ pub trait Dispatch: Sized
       false
    }
 
-   /// This member's status for its shard group's single-holder `clients`
-   /// service.  Prodigy pairs subscribers of other applications only with the
-   /// holder; the generation grows on every holder change.
+   /// This member's status for its single-holder service `(role,
+   /// shard_group)`.  Prodigy pairs subscribers of other applications only
+   /// with the holder; the generation grows on every holder change.
    fn single_holder(
       &mut self,
       _hub: &mut NeuronHub<Self>,
-      _service: u64,
+      _role: ServiceRole,
+      _shard_group: u32,
       _generation: u64,
       _is_holder: bool,
    )
@@ -1322,8 +1479,8 @@ pub struct NeuronHub<D: Dispatch>
    control_policy: ControlPolicy,
    queued_outbound: Vec<MessageFrame>,
    shutdown_requested: bool,
-   // The latest single-holder notice per advertised service number.
-   single_holder_states: BTreeMap<u64, SingleHolderState>,
+   // The latest single-holder notice per advertised (role, shard group).
+   single_holder_states: BTreeMap<(ServiceRole, u32), SingleHolderState>,
    // Set by declare_resize_adoption; None declares that this container does
    // not answer resizes.
    resize_adoption_timeout_seconds: Option<u16>,
@@ -1713,11 +1870,11 @@ impl<D: Dispatch> NeuronHub<D> {
       self.queued_outbound.push(frame);
    }
 
-   /// Status of one of this member's advertised services.  Before the first
-   /// notice it is unknown (and not the holder).
-   pub fn single_holder_state(&self, service: u64) -> SingleHolderState
+   /// Status of one of this member's advertised services, by role and shard
+   /// group.  Before the first notice it is unknown (and not the holder).
+   pub fn single_holder_state(&self, role: ServiceRole, shard_group: u32) -> SingleHolderState
    {
-      self.single_holder_states.get(&service).copied().unwrap_or_default()
+      self.single_holder_states.get(&(role, shard_group)).copied().unwrap_or_default()
    }
 
    pub fn drain_outbound(&mut self) -> Vec<MessageFrame>
@@ -1747,18 +1904,19 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::TaskResult => {}
          ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
-         | ContainerTopic::NametagSourceBaselineReceipt
-         | ContainerTopic::NametagSourceBaselineCommand => {}
+         | ContainerTopic::NametagSourceBaseline
+         | ContainerTopic::StatefulStoreSourceCut
+         | ContainerTopic::StatefulStoreProofRecovery => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));
          }
          ContainerTopic::AdvertisementPairing => {
-            let pairing = AdvertisementPairing::decode_payload(&frame.payload)?;
+            let pairing = Pairing::decode_payload(&frame.payload)?;
             self.with_dispatch(|dispatch, hub| dispatch.advertisement_pairing(hub, pairing));
          }
          ContainerTopic::SubscriptionPairing => {
-            let pairing = SubscriptionPairing::decode_payload(&frame.payload)?;
+            let pairing = Pairing::decode_payload(&frame.payload)?;
             self.with_dispatch(|dispatch, hub| dispatch.subscription_pairing(hub, pairing));
          }
          ContainerTopic::Message => {
@@ -1825,7 +1983,7 @@ impl<D: Dispatch> NeuronHub<D> {
          ContainerTopic::SingleHolder => {
             let notice = SingleHolderNotice::decode_payload(&frame.payload)?;
             self.single_holder_states.insert(
-               notice.service,
+               (notice.role, notice.shard_group),
                SingleHolderState {
                   known: true,
                   generation: notice.generation,
@@ -1835,7 +1993,8 @@ impl<D: Dispatch> NeuronHub<D> {
             self.with_dispatch(|dispatch, hub| {
                dispatch.single_holder(
                   hub,
-                  notice.service,
+                  notice.role,
+                  notice.shard_group,
                   notice.generation,
                   notice.is_holder,
                )
@@ -2152,9 +2311,8 @@ fn decode_vec<T>(
 ) -> io::Result<Vec<T>>
 {
    let count = reader.collection_count(min_element_bytes)?;
-   // Startup bytes may be a pre-cgroup legacy projection. The current-wire
-   // probe must never turn a misaligned u32 into an attacker-controlled
-   // allocation before an item has actually decoded.
+   // Grow only as items decode: a hostile count must never become an
+   // allocation before its bytes are proven present.
    let mut items = Vec::new();
    for _ in 0..count
    {
@@ -2548,12 +2706,287 @@ mod tests {
       include_bytes!("../fixtures/payload.single_holder.holder.bin");
    const FIXTURE_SINGLE_HOLDER_FRAME: &[u8] =
       include_bytes!("../fixtures/frame.single_holder.holder.bin");
-   const SINGLE_HOLDER_SERVICE: u64 = 0x0102_0100_0000_0001;
+   const FIXTURE_SUBSCRIPTION_PAIRING_PAYLOAD: &[u8] =
+      include_bytes!("../fixtures/payload.subscription_pairing.activate.bin");
+   const FIXTURE_SUBSCRIPTION_PAIRING_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.subscription_pairing.activate.bin");
+   const FIXTURE_ADVERTISEMENT_PAIRING_PAYLOAD: &[u8] =
+      include_bytes!("../fixtures/payload.advertisement_pairing.activate.bin");
+   const FIXTURE_ADVERTISEMENT_PAIRING_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.advertisement_pairing.activate.bin");
+
+   // The canonical fixture values every SDK asserts.
+   const CANONICAL_PAIRING_TOKEN: u64 = 0x0003_0100_0000_0003;
+   const CANONICAL_DEPLOYMENT_ID: u64 = 0x0005_0000_0000_0009;
+
+   fn ascending(first: u8) -> [u8; 16]
+   {
+      std::array::from_fn(|index| first + index as u8)
+   }
+
+   fn canonical_subscription() -> SubscriptionPairing
+   {
+      SubscriptionPairing {
+         activate: true,
+         role: ServiceRole::Clients,
+         service_shard_group: 2,
+         peer_shard_group: 2,
+         port: 3210,
+         secret: U128 { bytes: ascending(0x00) },
+         address: U128 { bytes: ascending(0x20) },
+         pairing_token: CANONICAL_PAIRING_TOKEN,
+         peer_application_name: "Inventory".into(),
+      }
+   }
+
+   fn canonical_advertisement() -> AdvertisementPairing
+   {
+      AdvertisementPairing {
+         activate: true,
+         role: ServiceRole::Clients,
+         service_shard_group: 2,
+         peer_shard_group: NO_SHARD_GROUP,
+         port: 3210,
+         secret: U128 { bytes: ascending(0x00) },
+         address: U128 { bytes: ascending(0x20) },
+         pairing_token: CANONICAL_PAIRING_TOKEN,
+         peer_application_name: "Gateway".into(),
+      }
+   }
+
+   // The pairing body written out field by field from the spec (2.3), apart
+   // from the encoder under test.
+   fn spec_pairing_payload(activate: u8, service_shard_group: u32, peer_shard_group: u32, name: &[u8]) -> Vec<u8>
+   {
+      let mut bytes = vec![1, activate, 1, 0];
+      bytes.extend_from_slice(&service_shard_group.to_le_bytes());
+      bytes.extend_from_slice(&peer_shard_group.to_le_bytes());
+      bytes.extend_from_slice(&3210u16.to_le_bytes());
+      bytes.extend_from_slice(&ascending(0x00));
+      bytes.extend_from_slice(&ascending(0x20));
+      bytes.extend_from_slice(&CANONICAL_PAIRING_TOKEN.to_le_bytes());
+      bytes.push(name.len() as u8);
+      bytes.extend_from_slice(name);
+      bytes
+   }
+
+   #[derive(Clone, Default)]
+   struct PairingDispatch
+   {
+      advertisements: Rc<RefCell<Vec<AdvertisementPairing>>>,
+      subscriptions: Rc<RefCell<Vec<SubscriptionPairing>>>,
+   }
+
+   impl Dispatch for PairingDispatch
+   {
+      fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+      fn advertisement_pairing(&mut self, _hub: &mut NeuronHub<Self>, pairing: AdvertisementPairing)
+      {
+         self.advertisements.borrow_mut().push(pairing);
+      }
+
+      fn subscription_pairing(&mut self, _hub: &mut NeuronHub<Self>, pairing: SubscriptionPairing)
+      {
+         self.subscriptions.borrow_mut().push(pairing);
+      }
+   }
+
+   #[test]
+   fn service_role_values_match_the_cpp_enum()
+   {
+      let roles = [
+         (ServiceRole::Clients, 1u8),
+         (ServiceRole::Siblings, 2),
+         (ServiceRole::Cousins, 3),
+         (ServiceRole::Seeding, 4),
+         (ServiceRole::Sharding, 5),
+      ];
+      for (role, value) in roles
+      {
+         assert_eq!(role as u8, value);
+         assert_eq!(ServiceRole::from_u8(value), Some(role));
+         assert_eq!(role.bit(), 1 << value);
+      }
+      for invalid in [0u8, 6, 255]
+      {
+         assert_eq!(ServiceRole::from_u8(invalid), None);
+      }
+      assert_eq!(NO_SHARD_GROUP, 0xFFFF_FFFF);
+      assert_eq!(MAX_APPLICATION_NAME_BYTES, 96);
+      assert_eq!(WIRE_PROTOCOL_VERSION, 4);
+      assert!(application_name_valid(b"Inventory"));
+      assert!(application_name_valid(b"a.b-c_9"));
+      assert!(application_name_valid(&[b'x'; 96]));
+      assert!(!application_name_valid(b""));
+      assert!(!application_name_valid(&[b'x'; 97]));
+      assert!(!application_name_valid(b"in ventory"));
+      assert!(!application_name_valid(b"in/ventory"));
+      assert!(!application_name_valid(b"9lives"));
+      assert!(!application_name_valid(b"12345"));
+      assert!(!application_name_valid(&[b'a', 0x80]));
+   }
+
+   #[test]
+   fn pairing_frames_match_the_spec_and_fixtures()
+   {
+      let subscription = canonical_subscription();
+      let advertisement = canonical_advertisement();
+      let subscription_bytes = spec_pairing_payload(1, 2, 2, b"Inventory");
+      let advertisement_bytes = spec_pairing_payload(1, 2, NO_SHARD_GROUP, b"Gateway");
+      assert_eq!(subscription_bytes.len(), PAIRING_FRAME_FIXED_BYTES + 9);
+      assert_eq!(advertisement_bytes.len(), PAIRING_FRAME_FIXED_BYTES + 7);
+
+      assert_eq!(subscription.encode_payload().unwrap(), subscription_bytes);
+      assert_eq!(advertisement.encode_payload().unwrap(), advertisement_bytes);
+      assert_eq!(Pairing::decode_payload(&subscription_bytes).unwrap(), subscription);
+      assert_eq!(Pairing::decode_payload(&advertisement_bytes).unwrap(), advertisement);
+
+      // The shared fixture corpus carries the same bytes.
+      assert_eq!(FIXTURE_SUBSCRIPTION_PAIRING_PAYLOAD, subscription_bytes.as_slice());
+      assert_eq!(FIXTURE_ADVERTISEMENT_PAIRING_PAYLOAD, advertisement_bytes.as_slice());
+      assert_eq!(
+         build_message_frame(ContainerTopic::SubscriptionPairing, &subscription_bytes).unwrap(),
+         FIXTURE_SUBSCRIPTION_PAIRING_FRAME
+      );
+      assert_eq!(
+         build_message_frame(ContainerTopic::AdvertisementPairing, &advertisement_bytes).unwrap(),
+         FIXTURE_ADVERTISEMENT_PAIRING_FRAME
+      );
+
+      // A revocation decodes with activate false.
+      let revoked = Pairing::decode_payload(&spec_pairing_payload(0, 2, 2, b"Inventory")).unwrap();
+      assert!(!revoked.activate);
+      assert_eq!(revoked.secret, subscription.secret);
+
+      // The hub hands each topic's record to its callback.
+      let dispatch = PairingDispatch::default();
+      let advertisements = dispatch.advertisements.clone();
+      let subscriptions = dispatch.subscriptions.clone();
+      let mut hub = NeuronHub::new_borrowed_transport(ContainerParameters::default(), dispatch).unwrap();
+      let frames = [
+         parse_message_frame(&build_message_frame(ContainerTopic::SubscriptionPairing, &subscription_bytes).unwrap())
+            .unwrap(),
+         parse_message_frame(&build_message_frame(ContainerTopic::AdvertisementPairing, &advertisement_bytes).unwrap())
+            .unwrap(),
+      ];
+      for frame in &frames
+      {
+         assert!(hub.handle_message_frame(frame).unwrap().is_empty());
+      }
+      assert_eq!(*subscriptions.borrow(), vec![subscription]);
+      assert_eq!(*advertisements.borrow(), vec![advertisement]);
+   }
+
+   // The string values of `key` in manifest.json's "malformed" list, in order.
+   fn malformed_manifest_values(manifest: &str, key: &str) -> Vec<String>
+   {
+      let start = manifest.find("\"malformed\"").expect("manifest has no malformed list");
+      let pattern = format!("\"{key}\": \"");
+      manifest[start..]
+         .match_indices(&pattern)
+         .map(|(index, _)| {
+            let value = &manifest[start + index + pattern.len()..];
+            value[..value.find('"').unwrap()].to_string()
+         })
+         .collect()
+   }
+
+   // Every shared malformed fixture must be rejected by the decoder it targets.
+   #[test]
+   fn malformed_fixtures_are_rejected()
+   {
+      let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+      let manifest = std::fs::read_to_string(directory.join("manifest.json")).unwrap();
+      let decoders = malformed_manifest_values(&manifest, "decoder");
+      let files = malformed_manifest_values(&manifest, "file");
+      assert!(!files.is_empty());
+      assert_eq!(decoders.len(), files.len());
+      for (decoder, file) in decoders.iter().zip(&files)
+      {
+         let bytes = std::fs::read(directory.join(file)).unwrap();
+         let rejected = match decoder.as_str()
+         {
+            "pairingPayload" => Pairing::decode_payload(&bytes).is_err(),
+            "containerParameters" => ContainerParameters::decode(&bytes).is_err(),
+            "singleHolderNotice" => SingleHolderNotice::decode_payload(&bytes).is_err(),
+            "statefulMemberRetiredNotice" => decode_stateful_member_retirement_payload(&bytes).is_err(),
+            other => panic!("unknown malformed decoder {other}"),
+         };
+         assert!(rejected, "{file} was accepted");
+      }
+   }
+
+   #[test]
+   fn pairing_frames_reject_malformed_bodies()
+   {
+      let valid = spec_pairing_payload(1, 2, 2, b"Inventory");
+      let mutated = |offset: usize, value: u8| -> Vec<u8> {
+         let mut bytes = valid.clone();
+         bytes[offset] = value;
+         bytes
+      };
+
+      let mut rejects: Vec<Vec<u8>> = Vec::new();
+      // Every truncation, and a trailing byte.
+      for length in 0..valid.len()
+      {
+         rejects.push(valid[..length].to_vec());
+      }
+      let mut long = valid.clone();
+      long.push(b'x');
+      rejects.push(long);
+      // version 0 and 2, activate 2, role 0/6/255, reserved 1.
+      rejects.extend([mutated(0, 0), mutated(0, 2), mutated(1, 2)]);
+      rejects.extend([mutated(2, 0), mutated(2, 6), mutated(2, 255), mutated(3, 1)]);
+      // Name length 0, a name byte outside the alphabet, and a name length
+      // that disagrees with the bytes present.
+      rejects.push(spec_pairing_payload(1, 2, 2, b""));
+      rejects.push(spec_pairing_payload(1, 2, 2, b"Inven tory"));
+      rejects.push(spec_pairing_payload(1, 2, 2, b"Inven/tory"));
+      rejects.push(spec_pairing_payload(1, 2, 2, &[b'I', 0xC3, 0xA9]));
+      rejects.push(mutated(54, 10));
+      rejects.push(mutated(54, 8));
+      // Name length 97, even with all 97 bytes present.
+      rejects.push(spec_pairing_payload(1, 2, 2, &[b'x'; 97]));
+      assert!(Pairing::decode_payload(&spec_pairing_payload(1, 2, 2, &[b'x'; 96])).is_ok());
+
+      let dispatch = PairingDispatch::default();
+      let advertisements = dispatch.advertisements.clone();
+      let subscriptions = dispatch.subscriptions.clone();
+      let mut hub = NeuronHub::new_borrowed_transport(ContainerParameters::default(), dispatch).unwrap();
+      for bad in rejects
+      {
+         let error = Pairing::decode_payload(&bad).unwrap_err();
+         assert!(
+            matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof),
+            "{bad:?}: {error}"
+         );
+         for topic in [ContainerTopic::SubscriptionPairing, ContainerTopic::AdvertisementPairing]
+         {
+            let frame = MessageFrame {
+               topic,
+               payload: bad.clone(),
+            };
+            assert!(hub.handle_message_frame(&frame).is_err());
+         }
+      }
+      assert!(subscriptions.borrow().is_empty());
+      assert!(advertisements.borrow().is_empty());
+
+      // The encoder refuses what the decoder rejects.
+      let mut unnamed = canonical_subscription();
+      unnamed.peer_application_name.clear();
+      assert!(unnamed.encode_payload().is_err());
+      unnamed.peer_application_name = "a b".into();
+      assert!(unnamed.encode_payload().is_err());
+   }
 
    #[derive(Clone, Debug, Eq, PartialEq)]
    struct SingleHolderEvent
    {
-      service: u64,
+      role: ServiceRole,
+      shard_group: u32,
       generation: u64,
       is_holder: bool,
    }
@@ -2571,13 +3004,15 @@ mod tests {
       fn single_holder(
          &mut self,
          _hub: &mut NeuronHub<Self>,
-         service: u64,
+         role: ServiceRole,
+         shard_group: u32,
          generation: u64,
          is_holder: bool,
       )
       {
          self.events.borrow_mut().push(SingleHolderEvent {
-            service,
+            role,
+            shard_group,
             generation,
             is_holder,
          });
@@ -2616,41 +3051,40 @@ mod tests {
    #[test]
    fn fixture_single_holder_notice()
    {
-      let notice = SingleHolderNotice::decode_payload(FIXTURE_SINGLE_HOLDER_PAYLOAD).unwrap();
+      // version 2, role clients, holder, reserved, shard group 2, generation 7.
+      let spec = [2u8, 1, 1, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
+      assert_eq!(FIXTURE_SINGLE_HOLDER_PAYLOAD, spec.as_slice());
+      let notice = SingleHolderNotice::decode_payload(&spec).unwrap();
       assert_eq!(
          notice,
          SingleHolderNotice {
-            service: SINGLE_HOLDER_SERVICE,
+            role: ServiceRole::Clients,
+            shard_group: 2,
             generation: 7,
             is_holder: true,
          }
       );
-      assert_eq!(notice.encode_payload().as_slice(), FIXTURE_SINGLE_HOLDER_PAYLOAD);
+      assert_eq!(notice.encode_payload(), spec);
       assert_eq!(
-         build_message_frame(ContainerTopic::SingleHolder, FIXTURE_SINGLE_HOLDER_PAYLOAD).unwrap(),
+         build_message_frame(ContainerTopic::SingleHolder, &spec).unwrap(),
          FIXTURE_SINGLE_HOLDER_FRAME
       );
       let frame = parse_message_frame(FIXTURE_SINGLE_HOLDER_FRAME).unwrap();
       assert_eq!(frame.topic, ContainerTopic::SingleHolder);
       assert_eq!(frame.topic as u16, 38);
-      assert_eq!(frame.payload, FIXTURE_SINGLE_HOLDER_PAYLOAD);
+      assert_eq!(frame.payload, spec);
 
-      let mut parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
-      parameters.advertises.push(AdvertisedPort {
-         service: SINGLE_HOLDER_SERVICE,
-         port: 24002,
-      });
-      let clients = parameters.advertises[0].service;
       let dispatch = SingleHolderDispatch::default();
       let events = dispatch.events.clone();
-      let mut hub = NeuronHub::new_borrowed_transport(parameters, dispatch).unwrap();
-      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), SingleHolderState::default());
+      let mut hub = NeuronHub::new_borrowed_transport(ContainerParameters::default(), dispatch).unwrap();
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 2), SingleHolderState::default());
 
       assert!(hub.handle_message_frame(&frame).unwrap().is_empty());
       assert_eq!(
          *events.borrow(),
          vec![SingleHolderEvent {
-            service: SINGLE_HOLDER_SERVICE,
+            role: ServiceRole::Clients,
+            shard_group: 2,
             generation: 7,
             is_holder: true,
          }]
@@ -2660,27 +3094,31 @@ mod tests {
          generation: 7,
          is_holder: true,
       };
-      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), held);
-      assert_eq!(hub.single_holder_state(clients), SingleHolderState::default());
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 2), held);
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 3), SingleHolderState::default());
+      assert_eq!(hub.single_holder_state(ServiceRole::Siblings, 2), SingleHolderState::default());
 
-      // Wrong size (17, 19), version 2, is_holder 2, generation 0, service 0.
+      // Wrong size (15, 17, the 18-byte v1 shape), version 1 and 3, role
+      // 0/6, is_holder 2, reserved 1, generation 0.
       let mut rejected: Vec<Vec<u8>> = Vec::new();
-      rejected.push(FIXTURE_SINGLE_HOLDER_PAYLOAD[..17].to_vec());
-      let mut long = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
+      rejected.push(spec[..15].to_vec());
+      let mut long = spec.to_vec();
       long.push(0);
       rejected.push(long);
-      for (index, value) in [(0usize, 2u8), (17, 2)]
+      let mut version1 = vec![1u8];
+      version1.extend_from_slice(&((0x0102u64 << 48) | (1 << 40) | 1).to_le_bytes());
+      version1.extend_from_slice(&7u64.to_le_bytes());
+      version1.push(1);
+      rejected.push(version1);
+      for (index, value) in [(0usize, 1u8), (0, 3), (1, 0), (1, 6), (2, 2), (3, 1)]
       {
-         let mut bad = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
+         let mut bad = spec.to_vec();
          bad[index] = value;
          rejected.push(bad);
       }
-      for range in [9usize..17, 1..9]
-      {
-         let mut bad = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
-         bad[range].fill(0);
-         rejected.push(bad);
-      }
+      let mut zero_generation = spec.to_vec();
+      zero_generation[8..16].fill(0);
+      rejected.push(zero_generation);
       for bad in rejected
       {
          assert!(SingleHolderNotice::decode_payload(&bad).is_err());
@@ -2691,12 +3129,12 @@ mod tests {
          assert!(hub.handle_message_frame(&bad_frame).is_err());
       }
       assert_eq!(events.borrow().len(), 1);
-      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), held);
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 2), held);
 
       // Latest wins: the ex-holder learns it lost the role.
-      let mut lost = FIXTURE_SINGLE_HOLDER_PAYLOAD.to_vec();
-      lost[9] = 8;
-      lost[17] = 0;
+      let mut lost = spec.to_vec();
+      lost[8] = 8;
+      lost[2] = 0;
       let mut lost_frame = MessageFrame {
          topic: ContainerTopic::SingleHolder,
          payload: lost,
@@ -2707,20 +3145,22 @@ mod tests {
          generation: 8,
          is_holder: false,
       };
-      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), lost_state);
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 2), lost_state);
 
-      // A service missing from the advertises table still delivers.
-      lost_frame.payload[1] = 2;
+      // Another shard group is tracked on its own.
+      lost_frame.payload[4] = 3;
       hub.handle_message_frame(&lost_frame).unwrap();
       assert_eq!(
          events.borrow()[2],
          SingleHolderEvent {
-            service: SINGLE_HOLDER_SERVICE + 1,
+            role: ServiceRole::Clients,
+            shard_group: 3,
             generation: 8,
             is_holder: false,
          }
       );
-      assert_eq!(hub.single_holder_state(SINGLE_HOLDER_SERVICE), lost_state);
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 3), lost_state);
+      assert_eq!(hub.single_holder_state(ServiceRole::Clients, 2), lost_state);
    }
 
    struct NoopDispatch;
@@ -2779,35 +3219,38 @@ mod tests {
       }
    }
 
-   fn u128_le(value: u128) -> U128
-   {
-      U128 {
-         bytes: value.to_le_bytes(),
-      }
-   }
-
    #[test]
    fn stateful_member_retired_fixture_decodes_and_acks()
    {
-      let retirement =
-         decode_stateful_member_retirement_payload(FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD).unwrap();
+      // version 2, sequence 9, container, address, shard group 2,
+      // replacement container, replacement address.
+      let mut spec = vec![2u8];
+      spec.extend_from_slice(&9u64.to_le_bytes());
+      spec.extend_from_slice(&ascending(0x40));
+      spec.extend_from_slice(&ascending(0x50));
+      spec.extend_from_slice(&2u32.to_le_bytes());
+      spec.extend_from_slice(&ascending(0x60));
+      spec.extend_from_slice(&ascending(0x70));
+      assert_eq!(spec.len(), 77);
+      assert_eq!(FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD, spec.as_slice());
+      let mut spec_ack = vec![1u8];
+      spec_ack.extend_from_slice(&9u64.to_le_bytes());
+      spec_ack.extend_from_slice(&ascending(0x40));
+      assert_eq!(FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_PAYLOAD, spec_ack.as_slice());
+
+      let retirement = decode_stateful_member_retirement_payload(&spec).unwrap();
       assert_eq!(
          retirement,
          StatefulMemberRetirement {
-            sequence: 7,
-            application_id: 0x1234,
-            deployment_id: (0x1234u64 << 48) | 9,
-            container_uuid: u128_le((0xAAu128 << 64) | 0x11),
-            address: u128_le((0xFD00u128 << 112) | 0x22),
-            shard_group: 3,
-            replacement_container_uuid: u128_le((0xBBu128 << 64) | 0x33),
-            replacement_address: u128_le((0xFD00u128 << 112) | 0x44),
+            sequence: 9,
+            container_uuid: U128 { bytes: ascending(0x40) },
+            address: U128 { bytes: ascending(0x50) },
+            shard_group: 2,
+            replacement_container_uuid: U128 { bytes: ascending(0x60) },
+            replacement_address: U128 { bytes: ascending(0x70) },
          }
       );
-      assert_eq!(
-         build_stateful_member_retired_ack_payload(&retirement).unwrap(),
-         FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_PAYLOAD
-      );
+      assert_eq!(build_stateful_member_retired_ack_payload(&retirement).unwrap(), spec_ack);
       assert_eq!(
          build_stateful_member_retired_ack_frame(&retirement).unwrap(),
          FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_FRAME
@@ -2816,7 +3259,7 @@ mod tests {
       let notice = parse_message_frame(FIXTURE_STATEFUL_MEMBER_RETIRED_FRAME).unwrap();
       assert_eq!(notice.topic, ContainerTopic::StatefulMemberRetired);
       assert_eq!(ContainerTopic::StatefulMemberRetired as u16, 37);
-      assert_eq!(notice.payload, FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD);
+      assert_eq!(notice.payload, spec);
 
       // Topic 30 is Prodigy-internal and stays rejected; 37 parses.
       let mut topic30 = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
@@ -2825,28 +3268,36 @@ mod tests {
       assert!(FrameDecoder::default().feed(&topic30).is_err());
 
       let mutated = |offset: usize, value: &[u8]| -> Vec<u8> {
-         let mut bytes = FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD.to_vec();
+         let mut bytes = spec.clone();
          bytes[offset..offset + value.len()].copy_from_slice(value);
          bytes
       };
-      let mut long = FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD.to_vec();
+      let mut long = spec.clone();
       long.push(0);
+      // The 87-byte version 1 shape: sequence, application, deployment, then
+      // the rest of the notice.
+      let mut version1 = vec![1u8];
+      version1.extend_from_slice(&9u64.to_le_bytes());
+      version1.extend_from_slice(&0x1234u16.to_le_bytes());
+      version1.extend_from_slice(&((0x1234u64 << 48) | 9).to_le_bytes());
+      version1.extend_from_slice(&spec[9..]);
       let rejects = [
-         FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD[..86].to_vec(),
+         spec[..76].to_vec(),
          long,
-         mutated(0, &[2]),
-         mutated(17, &0x1235u16.to_le_bytes()),
+         mutated(0, &[1]),
+         mutated(0, &[3]),
+         version1,
          mutated(1, &[0; 8]),
          mutated(1, &[0xff; 8]),
-         mutated(19, &[0; 16]),
-         mutated(55, &FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD[19..35]),
-         mutated(55, &[0; 16]),
+         mutated(9, &[0; 16]),
+         mutated(45, &spec[9..25]),
+         mutated(45, &[0; 16]),
       ];
       for bad in &rejects
       {
          assert!(decode_stateful_member_retirement_payload(bad).is_err());
       }
-      let no_replacement = decode_stateful_member_retirement_payload(&mutated(55, &[0; 32])).unwrap();
+      let no_replacement = decode_stateful_member_retirement_payload(&mutated(45, &[0; 32])).unwrap();
       assert_eq!(no_replacement.replacement_container_uuid, U128::default());
 
       let mut invalid = retirement;
@@ -2861,7 +3312,7 @@ mod tests {
 
       // Returning true auto-emits the acknowledgement.
       let applied = Rc::new(RefCell::new(Vec::new()));
-      let parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
+      let parameters = ContainerParameters::default();
       let mut hub = NeuronHub::new_borrowed_transport(
          parameters.clone(),
          RetirementDispatch {
@@ -2949,181 +3400,39 @@ mod tests {
       assert_eq!(decoded, delta);
    }
 
-   #[test]
-   fn container_parameters_roundtrip()
+   fn canonical_container_parameters() -> ContainerParameters
    {
-      let parameters = ContainerParameters {
-         uuid: U128 { bytes: [0x11; 16] },
-         memory_mb: 1024,
-         storage_mb: 2048,
-         logical_cores: 3,
-         isolated_child_cgroups: vec![17, 18],
-         neuron_fd: 9,
-         low_cpu: 1,
-         high_cpu: 3,
-         advertises: vec![AdvertisedPort {
-            service: 0xABCD_0000_0000_0001,
-            port: 19111,
-         }],
-         subscription_pairings: vec![SubscriptionPairing {
-            secret: U128 { bytes: [0x21; 16] },
-            address: U128 { bytes: [0x22; 16] },
-            service: 0x1234_0000_0000_0102,
-            port: 3210,
-            application_id: 0x1234,
-            activate: true,
-         }],
-         advertisement_pairings: vec![AdvertisementPairing {
-            secret: U128 { bytes: [0x31; 16] },
-            address: U128 { bytes: [0x32; 16] },
-            service: 0x5678_0000_0000_0103,
-            application_id: 0x5678,
-            activate: true,
-         }],
-         private6: IpPrefix {
-            address: IpAddress {
-               bytes: [0x41; 16],
-               is_ipv6: true,
-            },
-            cidr: 64,
-         },
-         just_crashed: true,
-         datacenter_unique_tag: 17,
-         flags: vec![44, 55],
-         credential_bundle: Some(CredentialBundle {
-            tls_identities: Vec::new(),
-            api_credentials: Vec::new(),
-            tls_resumption_snapshots: Vec::new(),
-            bundle_generation: 123,
-         }),
-         deployment_id: 0xAABB_CCDD_EEFF_0001,
-         task_attempt_number: 7,
-      };
-
-      let encoded = parameters.encode().unwrap();
-      let decoded = ContainerParameters::decode(&encoded).unwrap();
-      assert_eq!(decoded, parameters);
-   }
-
-   fn encode_current_container_parameters(parameters: &ContainerParameters) -> Vec<u8>
-   {
-      let mut writer = Writer::new();
-      writer.header(CONTAINER_PARAMETERS_MAGIC);
-      parameters.uuid.encode(&mut writer);
-      writer.u32(parameters.memory_mb);
-      writer.u32(parameters.storage_mb);
-      writer.u16(parameters.logical_cores);
-      writer.u8(parameters.isolated_child_cgroups.len() as u8);
-      for fd in &parameters.isolated_child_cgroups { writer.i32(*fd); }
-      writer.i32(parameters.neuron_fd);
-      writer.i32(parameters.low_cpu);
-      writer.i32(parameters.high_cpu);
-
-      encode_vec(&mut writer, &parameters.advertises, |item, inner| {
-         inner.u64(item.service);
-         inner.u16(item.port);
-         Ok(())
-      })
-      .unwrap();
-
-      encode_vec(
-         &mut writer,
-         &parameters.subscription_pairings,
-         |item, inner| {
-            item.secret.encode(inner);
-            item.address.encode(inner);
-            inner.u64(item.service);
-            inner.u16(item.port);
-            Ok(())
-         },
-      )
-      .unwrap();
-
-      encode_vec(
-         &mut writer,
-         &parameters.advertisement_pairings,
-         |item, inner| {
-            item.secret.encode(inner);
-            item.address.encode(inner);
-            inner.u64(item.service);
-            Ok(())
-         },
-      )
-      .unwrap();
-
-      parameters.private6.encode(&mut writer);
-      writer.boolean(parameters.just_crashed);
-      writer.u8(parameters.datacenter_unique_tag);
-      encode_vec(&mut writer, &parameters.flags, |item, inner| {
-         inner.u64(*item);
-         Ok(())
-      })
-      .unwrap();
-
-      writer.boolean(parameters.credential_bundle.is_some());
-      if let Some(bundle) = &parameters.credential_bundle
-      {
-         encode_vec(
-            &mut writer,
-            &bundle.tls_identities,
-            TlsIdentity::encode_fields,
-         )
-         .unwrap();
-         encode_vec(
-            &mut writer,
-            &bundle.api_credentials,
-            ApiCredential::encode_fields,
-         )
-         .unwrap();
-         writer.u64(bundle.bundle_generation);
-         encode_vec(
-            &mut writer,
-            &bundle.tls_resumption_snapshots,
-            TlsResumptionSnapshot::encode_fields,
-         )
-         .unwrap();
-      }
-
-      writer.u64(parameters.deployment_id);
-      writer.u32(parameters.task_attempt_number);
-
-      writer.finish()
-   }
-
-   #[test]
-   fn container_parameters_current_wire_decode()
-   {
-      let parameters = ContainerParameters {
-         uuid: U128 { bytes: [0x61; 16] },
-         memory_mb: 3072,
-         storage_mb: 4096,
-         logical_cores: 4,
-         isolated_child_cgroups: vec![27],
-         neuron_fd: 7,
-         low_cpu: 2,
+      ContainerParameters {
+         uuid: U128 { bytes: ascending(0x80) },
+         memory_mb: 512,
+         storage_mb: 1024,
+         logical_cores: 2,
+         isolated_child_cgroups: vec![7],
+         background_child_cgroup: 8,
+         neuron_fd: 3,
+         low_cpu: 4,
          high_cpu: 5,
-         advertises: vec![AdvertisedPort {
-            service: 0xABCD_0000_0000_0011,
-            port: 19121,
-         }],
-         subscription_pairings: vec![SubscriptionPairing {
-            secret: U128 { bytes: [0x71; 16] },
-            address: U128 { bytes: [0x72; 16] },
-            service: 0x2233_0000_0000_0102,
-            port: 3201,
-            application_id: 0x2233,
-            activate: true,
-         }],
-         advertisement_pairings: vec![AdvertisementPairing {
-            secret: U128 { bytes: [0x81; 16] },
-            address: U128 { bytes: [0x82; 16] },
-            service: 0x3344_0000_0000_0103,
-            application_id: 0x3344,
-            activate: true,
-         }],
+         application_name: "Inventory".into(),
+         own_roles: 0x16,
+         shard_group: 2,
+         shard_groups: 4,
+         own_services: vec![
+            OwnService {
+               role: ServiceRole::Clients,
+               shard_group: 2,
+               port: 3210,
+            },
+            OwnService {
+               role: ServiceRole::Siblings,
+               shard_group: 2,
+               port: 3211,
+            },
+         ],
+         subscription_pairings: vec![canonical_subscription()],
+         advertisement_pairings: vec![canonical_advertisement()],
          private6: IpPrefix {
             address: IpAddress {
-               bytes: [0x91; 16],
+               bytes: [0xfd, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                is_ipv6: true,
             },
             cidr: 64,
@@ -3131,23 +3440,169 @@ mod tests {
          just_crashed: false,
          datacenter_unique_tag: 23,
          flags: vec![44, 55, 66],
-         credential_bundle: Some(CredentialBundle {
-            tls_identities: Vec::new(),
-            api_credentials: Vec::new(),
-            tls_resumption_snapshots: Vec::new(),
-            bundle_generation: 101,
-         }),
-         deployment_id: 0x1122_3344_5566_7788,
-         task_attempt_number: 9,
+         credential_bundle: Some(CredentialBundle::decode(FIXTURE_CREDENTIAL_BUNDLE).unwrap()),
+         deployment_id: CANONICAL_DEPLOYMENT_ID,
+         task_attempt_number: 1,
+      }
+   }
+
+   // `PRDPAR02` written out field by field from the spec (9.2), apart from
+   // the encoder under test, with the fixture's credential bundle or none.
+   fn spec_container_parameters_with(bundle: bool) -> Vec<u8>
+   {
+      let mut bytes = b"PRDPAR02".to_vec();
+      bytes.extend_from_slice(&ascending(0x80));
+      bytes.extend_from_slice(&512u32.to_le_bytes());
+      bytes.extend_from_slice(&1024u32.to_le_bytes());
+      bytes.extend_from_slice(&2u16.to_le_bytes());
+      bytes.push(1);
+      bytes.extend_from_slice(&7i32.to_le_bytes());
+      for value in [8i32, 3, 4, 5]
+      {
+         bytes.extend_from_slice(&value.to_le_bytes());
+      }
+      bytes.push(9);
+      bytes.extend_from_slice(b"Inventory");
+      bytes.push(0x16);
+      bytes.extend_from_slice(&2u32.to_le_bytes());
+      bytes.extend_from_slice(&4u32.to_le_bytes());
+      bytes.extend_from_slice(&2u32.to_le_bytes());
+      for (role, port) in [(1u8, 3210u16), (2, 3211)]
+      {
+         bytes.push(role);
+         bytes.extend_from_slice(&2u32.to_le_bytes());
+         bytes.extend_from_slice(&port.to_le_bytes());
+      }
+      bytes.extend_from_slice(&1u32.to_le_bytes());
+      bytes.extend_from_slice(&spec_pairing_payload(1, 2, 2, b"Inventory")[2..]);
+      bytes.extend_from_slice(&1u32.to_le_bytes());
+      bytes.extend_from_slice(&spec_pairing_payload(1, 2, NO_SHARD_GROUP, b"Gateway")[2..]);
+      bytes.extend_from_slice(&[0xfd, 0x42]);
+      bytes.extend_from_slice(&[0; 14]);
+      bytes.extend_from_slice(&[1, 64, 0, 23]);
+      bytes.extend_from_slice(&3u32.to_le_bytes());
+      for flag in [44u64, 55, 66]
+      {
+         bytes.extend_from_slice(&flag.to_le_bytes());
+      }
+      bytes.push(u8::from(bundle));
+      if bundle
+      {
+         bytes.extend_from_slice(&FIXTURE_CREDENTIAL_BUNDLE[8..]);
+      }
+      bytes.extend_from_slice(&CANONICAL_DEPLOYMENT_ID.to_le_bytes());
+      bytes.extend_from_slice(&1u32.to_le_bytes());
+      bytes
+   }
+
+   fn spec_container_parameters() -> Vec<u8>
+   {
+      spec_container_parameters_with(true)
+   }
+
+   #[test]
+   fn container_parameters_match_the_spec_and_fixture()
+   {
+      let spec = spec_container_parameters();
+      let parameters = canonical_container_parameters();
+      assert_eq!(ContainerParameters::decode(&spec).unwrap(), parameters);
+      assert_eq!(FIXTURE_CONTAINER_PARAMETERS, spec.as_slice());
+      // The bundle's metadata map re-encodes in key order, not the fixture's
+      // insertion order, so the encoder is compared without it.
+      let unbundled = ContainerParameters {
+         credential_bundle: None,
+         ..parameters
+      };
+      assert_eq!(unbundled.encode().unwrap(), spec_container_parameters_with(false));
+      assert_eq!(ContainerParameters::decode(&spec_container_parameters_with(false)).unwrap(), unbundled);
+
+      let decoded = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
+      assert_eq!(decoded.application_name, "Inventory");
+      assert!(decoded.holds_role(ServiceRole::Clients));
+      assert!(decoded.holds_role(ServiceRole::Siblings));
+      assert!(!decoded.holds_role(ServiceRole::Cousins));
+      assert!(decoded.holds_role(ServiceRole::Seeding));
+      assert!(!decoded.holds_role(ServiceRole::Sharding));
+      assert_eq!(decoded.subscription_pairings[0].peer_application_name, "Inventory");
+      assert!(decoded.subscription_pairings[0].activate);
+      assert_eq!(decoded.advertisement_pairings[0].peer_application_name, "Gateway");
+      assert_eq!(decoded.advertisement_pairings[0].peer_shard_group, NO_SHARD_GROUP);
+      assert_eq!(decoded.isolated_child_cgroups, vec![7]);
+      assert_eq!(decoded.background_child_cgroup, 8);
+      assert_eq!(decoded.deployment_id, CANONICAL_DEPLOYMENT_ID);
+      assert_eq!(decoded.task_attempt_number, 1);
+      let bundle = decoded.credential_bundle.unwrap();
+      assert_eq!(bundle.bundle_generation, 101);
+      assert_eq!(bundle.tls_resumption_snapshots.len(), 1);
+   }
+
+   #[test]
+   fn container_parameters_roundtrip()
+   {
+      let mut parameters = canonical_container_parameters();
+      parameters.isolated_child_cgroups = vec![17, 18];
+      parameters.own_roles = ServiceRole::Sharding.bit() | ServiceRole::Cousins.bit();
+      parameters.own_services.clear();
+      parameters.subscription_pairings[0].role = ServiceRole::Sharding;
+      parameters.subscription_pairings[0].peer_shard_group = 1;
+      parameters.just_crashed = true;
+      parameters.credential_bundle = None;
+
+      let encoded = parameters.encode().unwrap();
+      assert_eq!(ContainerParameters::decode(&encoded).unwrap(), parameters);
+   }
+
+   #[test]
+   fn container_parameters_reject_malformed_startup()
+   {
+      let spec = spec_container_parameters();
+      // Offsets into the canonical bytes: the background child cgroup, the
+      // name length, the first name byte, own_roles and the first own
+      // service's role.
+      const BACKGROUND_CHILD: usize = 8 + 16 + 4 + 4 + 2 + 1 + 4;
+      const NAME_LENGTH: usize = BACKGROUND_CHILD + 4 + 12;
+      const OWN_ROLES: usize = NAME_LENGTH + 1 + 9;
+      const FIRST_OWN_SERVICE_ROLE: usize = OWN_ROLES + 1 + 4 + 4 + 4;
+      assert_eq!(&spec[NAME_LENGTH + 1..OWN_ROLES], b"Inventory");
+      let mutated = |offset: usize, value: u8| -> Vec<u8> {
+         let mut bytes = spec.clone();
+         bytes[offset] = value;
+         bytes
       };
 
-      let encoded = encode_current_container_parameters(&parameters);
-      let decoded = ContainerParameters::decode(&encoded).unwrap();
-      assert_eq!(decoded, parameters);
-      assert_eq!(decoded.isolated_child_cgroups, vec![27]);
-      assert_eq!(decoded.deployment_id, 0x1122_3344_5566_7788);
-      assert_eq!(decoded.task_attempt_number, 9);
-      assert!(ContainerParameters::decode(&encoded[..encoded.len() - 4]).is_err());
+      let mut previous = spec.clone();
+      previous[..8].copy_from_slice(b"PRDPAR01");
+      let mut full_form = spec.clone();
+      full_form[..8].copy_from_slice(b"PRDPBF02");
+      let mut long = spec.clone();
+      long.push(0);
+      let rejects = [
+         previous,
+         full_form,
+         long,
+         spec[..spec.len() - 1].to_vec(),
+         // The tail (deployment, attempt) is required.
+         spec[..spec.len() - 12].to_vec(),
+         mutated(BACKGROUND_CHILD, 2),
+         mutated(NAME_LENGTH, 0),
+         mutated(NAME_LENGTH + 1, b' '),
+         mutated(OWN_ROLES, 0x16 | 0x01),
+         mutated(OWN_ROLES, 0x16 | 0x40),
+         mutated(OWN_ROLES, 0x16 | 0x80),
+         mutated(FIRST_OWN_SERVICE_ROLE, 0),
+         mutated(FIRST_OWN_SERVICE_ROLE, 6),
+      ];
+      for bad in &rejects
+      {
+         assert!(ContainerParameters::decode(bad).is_err());
+      }
+
+      let mut unnamed = canonical_container_parameters();
+      unnamed.application_name.clear();
+      assert!(unnamed.encode().is_err());
+      let mut bad_roles = canonical_container_parameters();
+      bad_roles.own_roles = 0x01;
+      assert!(bad_roles.encode().is_err());
    }
 
    #[test]
@@ -3213,24 +3668,6 @@ mod tests {
          delta.removed_resumption_wormhole_names,
          vec!["legacy-public-api-quic"]
       );
-   }
-
-   #[test]
-   fn fixture_container_parameters_decode()
-   {
-      let parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
-      assert_eq!(parameters.memory_mb, 1536);
-      assert_eq!(parameters.advertises[0].port, 24001);
-      assert_eq!(parameters.subscription_pairings[0].application_id, 0x2233);
-      assert_eq!(parameters.advertisement_pairings[0].application_id, 0x3344);
-      assert_eq!(parameters.datacenter_unique_tag, 23);
-      assert_eq!(parameters.flags, vec![44, 55, 66]);
-      assert!(parameters.isolated_child_cgroups.is_empty());
-      assert_eq!(parameters.deployment_id, 0);
-      assert_eq!(parameters.task_attempt_number, 0);
-      let bundle = parameters.credential_bundle.unwrap();
-      assert_eq!(bundle.bundle_generation, 101);
-      assert_eq!(bundle.tls_resumption_snapshots.len(), 1);
    }
 
    #[test]
@@ -3664,11 +4101,12 @@ mod tests {
    }
 
    // Every decoded collection with its minimum encoded element size. A
-   // minimal element of every collection is that many zero bytes.
+   // minimal element of every collection is that many zero bytes, except a
+   // role (own_services) or a pairing tail, which `minimal_element` writes.
    const LIMIT_PARAMS_COLLECTIONS: &[(&str, usize)] = &[
-      ("advertises", 10),
-      ("subscription_pairings", 42),
-      ("advertisement_pairings", 40),
+      ("own_services", 7),
+      ("subscription_pairings", 54),
+      ("advertisement_pairings", 54),
       ("flags", 8),
       ("tls_identities", 52),
       ("dns_sans", 4),
@@ -3720,7 +4158,21 @@ mod tests {
          if self.elements
          {
             let min_bytes = self.collections.iter().find(|(n, _)| *n == name).unwrap().1;
-            self.zeros(self.count as usize * min_bytes);
+            let mut element = vec![0u8; min_bytes];
+            if name == "own_services" || name.ends_with("_pairings")
+            {
+               // A clients role; a pairing tail also names a one-byte peer.
+               element[0] = 1;
+               if min_bytes == WIRE_PAIRING_TAIL_MIN_BYTES
+               {
+                  element[min_bytes - 2] = 1;
+                  element[min_bytes - 1] = b'A';
+               }
+            }
+            for _ in 0..self.count
+            {
+               self.out.extend_from_slice(&element);
+            }
          }
       }
    }
@@ -3728,14 +4180,19 @@ mod tests {
    fn encode_limit_container_parameters(target: &'static str, count: u32, elements: bool) -> Vec<u8>
    {
       let mut e = LimitEncoder { out: Vec::new(), collections: LIMIT_PARAMS_COLLECTIONS, target, count, elements };
-      e.out.extend_from_slice(b"PRDPAR01");
+      e.out.extend_from_slice(b"PRDPAR02");
       e.zeros(16);
       e.u32(1);
       e.u32(1);
       e.out.extend_from_slice(&1u16.to_le_bytes());
+      e.out.push(0); // no isolated child cgroups
+      e.u32(u32::MAX); // no background child (-1)
       e.u32(3);
       e.zeros(8);
-      e.collection("advertises");
+      e.out.extend_from_slice(&[1, b'A', 0]); // name "A", no own roles
+      e.u32(NO_SHARD_GROUP);
+      e.u32(0);
+      e.collection("own_services");
       e.collection("subscription_pairings");
       e.collection("advertisement_pairings");
       e.zeros(18 + 2); // private6 prefix, just_crashed, datacenter tag
@@ -3774,6 +4231,7 @@ mod tests {
          e.zeros(8 + 4);
          e.collection("key_ring");
       }
+      e.zeros(8 + 4); // deployment, task attempt
       e.out
    }
 

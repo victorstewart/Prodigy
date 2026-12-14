@@ -308,7 +308,7 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
 
     def test_hot_retained_handoff_stays_removed(self):
         present = [name for name in self.RETIRED_SOURCE_FILES if (ROOT / name).exists()]
-        self.assertEqual(present, [], "retired Hot retained handoff sources returned")
+        self.assertEqual(present, [], "retired kv retained handoff sources returned")
         findings = self.retired_token_findings(self.RETIRED_TOKENS)
         self.assertEqual(findings, [], "\n".join(findings))
 

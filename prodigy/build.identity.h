@@ -2,7 +2,7 @@
 
 #include <prodigy/types.h>
 
-static inline MachineCpuArchitecture nametagCurrentBuildMachineArchitecture(void)
+static inline MachineCpuArchitecture prodigyCurrentBuildMachineArchitecture(void)
 {
 #if defined(__x86_64__) || defined(_M_X64)
   return MachineCpuArchitecture::x86_64;

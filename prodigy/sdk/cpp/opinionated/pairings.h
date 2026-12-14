@@ -9,29 +9,34 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace ProdigySDK::Opinionated {
+// One pairing is identified by its secret, which Prodigy draws fresh for each
+// (advertiser, subscriber, service) edge and never shares between live
+// pairings. To find the pairings to a peer service, match
+// (peerApplicationName, role, serviceShardGroup) instead.
 struct PairingKey {
   U128 secret {};
-  std::uint64_t service = 0;
 
   auto operator<=>(const PairingKey&) const = default;
 
-  static PairingKey fromAdvertisement(const AdvertisementPairing& pairing)
+  static PairingKey fromPairing(const Pairing& pairing)
   {
     return PairingKey {
         .secret = pairing.secret,
-        .service = pairing.service,
     };
+  }
+
+  static PairingKey fromAdvertisement(const AdvertisementPairing& pairing)
+  {
+    return fromPairing(pairing);
   }
 
   static PairingKey fromSubscription(const SubscriptionPairing& pairing)
   {
-    return PairingKey {
-        .secret = pairing.secret,
-        .service = pairing.service,
-    };
+    return fromPairing(pairing);
   }
 };
 
@@ -92,6 +97,26 @@ public:
   const std::map<PairingKey, SubscriptionPairing>& subscriptions(void) const
   {
     return subscriptions_;
+  }
+
+  // The active subscription pairings to one peer service, e.g.
+  // ("DNS", ServiceRole::clients, NoShardGroup) for the resolver.
+  std::vector<SubscriptionPairing> subscriptionsTo(
+      std::string_view peerApplicationName,
+      ServiceRole role,
+      std::uint32_t serviceShardGroup) const
+  {
+    std::vector<SubscriptionPairing> matches;
+    for (const auto& [key, pairing] : subscriptions_)
+    {
+      (void)key;
+      if (pairing.peerIs(peerApplicationName, role) && pairing.serviceShardGroup == serviceShardGroup)
+      {
+        matches.push_back(pairing);
+      }
+    }
+
+    return matches;
   }
 
   std::vector<ActivationAction> seedFromParameters(const ContainerParameters& parameters)

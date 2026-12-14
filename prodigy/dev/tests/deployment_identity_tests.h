@@ -181,8 +181,9 @@ static void testDeploymentIdentityReceipt(TestSuite& suite)
                    decodedRuntime.statefulRuntimeCohort.size() == 1 && decodedRuntime.statefulRuntimeCohort.front().seedCatchupGeneration == 9 &&
                    decodedRuntime.statefulRuntimeCohort.front().sourceContentWatermarkSHA256 == expected,
                "deployment_identity_v4_roundtrips_native_source_boundary");
-  // Versions 3-7 keep the retired app6 receipt container as one empty count
-  // byte at the end of the report; a populated legacy container is rejected.
+  // Versions 3-7 keep the retired single-writer mesh receipt container as one
+  // empty count byte at the end of the report; a populated legacy container
+  // is rejected.
   {
     String populatedRetiredReceipts = runtimeBytes;
     DeploymentIdentityReport rejected = {};

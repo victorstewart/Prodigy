@@ -3,6 +3,7 @@
 #include <prodigy/sdk/cpp/opinionated/aegis_stream.h>
 #include <prodigy/sdk/cpp/opinionated/pairings.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -233,11 +234,12 @@ struct LimitCollection {
 };
 
 // Every decoded collection with its minimum encoded element size. A minimal
-// element of every collection is that many zero bytes.
+// element of every collection is that many zero bytes, except own services
+// and pairings, whose role and peer name must be valid (see LimitEncoder).
 static const LimitCollection limitParamsCollections[] = {
-    {"advertises", 10},
-    {"subscriptionPairings", 42},
-    {"advertisementPairings", 40},
+    {"ownServices", 7},
+    {"subscriptionPairings", 54},
+    {"advertisementPairings", 54},
     {"flags", 8},
     {"tlsIdentities", 52},
     {"dnsSANs", 4},
@@ -303,7 +305,44 @@ public:
       zeros(static_cast<std::size_t>(count) * minBytes);
     }
   }
+
+  // A collection whose minimal element is a fixed valid template.
+  void templated(const char *name, const ProdigySDK::Bytes& element)
+  {
+    if (target != name)
+    {
+      u32(0);
+      return;
+    }
+
+    u32(count);
+    if (elements)
+    {
+      for (std::uint32_t index = 0; index < count; index += 1)
+      {
+        out.insert(out.end(), element.begin(), element.end());
+      }
+    }
+  }
 };
+
+// Minimal valid elements: an own service with role clients, and a startup
+// pairing tail with role clients and the one-byte peer name "A".
+static ProdigySDK::Bytes limitOwnServiceElement(void)
+{
+  ProdigySDK::Bytes element(7, 0);
+  element[0] = std::uint8_t(ProdigySDK::ServiceRole::clients);
+  return element;
+}
+
+static ProdigySDK::Bytes limitPairingTailElement(void)
+{
+  ProdigySDK::Bytes element(54, 0);
+  element[0] = std::uint8_t(ProdigySDK::ServiceRole::clients);
+  element[52] = 1;
+  element[53] = 'A';
+  return element;
+}
 
 static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std::uint32_t count, bool elements)
 {
@@ -311,17 +350,24 @@ static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std:
   e.target = target;
   e.count = count;
   e.elements = elements;
-  e.text("PRDPAR01");
+  e.text("PRDPAR02");
   e.zeros(16);
-  e.u32(1);
-  e.u32(1);
+  e.u32(1);        // memoryMB
+  e.u32(1);        // storageMB
   e.out.push_back(1);
   e.out.push_back(0);
-  e.u32(3);
-  e.zeros(8);
-  e.collection("advertises", 10);
-  e.collection("subscriptionPairings", 42);
-  e.collection("advertisementPairings", 40);
+  e.out.push_back(0); // no isolated child cgroups
+  e.u32(UINT32_MAX); // backgroundChildCgroup -1
+  e.u32(3);        // neuronFD
+  e.zeros(8);      // lowCPU, highCPU
+  e.out.push_back(1);
+  e.text("A");     // application name
+  e.out.push_back(0); // ownRoles
+  e.u32(ProdigySDK::NoShardGroup);
+  e.u32(0);        // shardGroups
+  e.templated("ownServices", limitOwnServiceElement());
+  e.templated("subscriptionPairings", limitPairingTailElement());
+  e.templated("advertisementPairings", limitPairingTailElement());
   e.zeros(18 + 2); // private6 prefix, justCrashed, datacenter tag
   e.collection("flags", 8);
   e.out.push_back(1); // credential bundle present
@@ -358,6 +404,7 @@ static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std:
     e.zeros(8 + 4);
     e.collection("keyRing", 73);
   }
+  e.zeros(8 + 4); // deploymentID, taskAttemptNumber
   return e.out;
 }
 
@@ -513,13 +560,13 @@ public:
   }
 };
 
-static ProdigySDK::U128 u128LE(std::uint64_t low, std::uint64_t high)
+// The canonical fixtures fill each 16-byte value with consecutive bytes.
+static ProdigySDK::U128 u128Sequence(std::uint8_t first)
 {
   ProdigySDK::U128 value {};
-  for (int index = 0; index < 8; ++index)
+  for (std::size_t index = 0; index < value.size(); ++index)
   {
-    value[index] = std::uint8_t(low >> (8 * index));
-    value[8 + index] = std::uint8_t(high >> (8 * index));
+    value[index] = std::uint8_t(first + index);
   }
   return value;
 }
@@ -531,12 +578,12 @@ static void testStatefulMemberRetired(TestSuite& suite)
 {
   const ProdigySDK::Bytes payload = readFixture("payload.stateful_member_retired.notice.bin");
   ProdigySDK::StatefulMemberRetirement decoded;
+  suite.expect(payload.size() == 77, "stateful member retired v2 notice is 77 bytes");
   suite.expect(ProdigySDK::decodeStatefulMemberRetirementPayload(payload, decoded) == ProdigySDK::Result::ok &&
-                   decoded.sequence == 7 && decoded.applicationID == 0x1234 &&
-                   decoded.deploymentID == ((std::uint64_t(0x1234) << 48) | 9) &&
-                   decoded.containerUUID == u128LE(0x11, 0xAA) && decoded.address == u128LE(0x22, 0xFD00ull << 48) &&
-                   decoded.shardGroup == 3 && decoded.replacementContainerUUID == u128LE(0x33, 0xBB) &&
-                   decoded.replacementAddress == u128LE(0x44, 0xFD00ull << 48),
+                   decoded.sequence == 9 &&
+                   decoded.containerUUID == u128Sequence(0x40) && decoded.address == u128Sequence(0x50) &&
+                   decoded.shardGroup == 2 && decoded.replacementContainerUUID == u128Sequence(0x60) &&
+                   decoded.replacementAddress == u128Sequence(0x70),
                "stateful member retired fixture decodes");
 
   const ProdigySDK::MessageFrame frame = parseFixtureFrame("frame.stateful_member_retired.notice.bin");
@@ -548,7 +595,7 @@ static void testStatefulMemberRetired(TestSuite& suite)
   std::vector<ProdigySDK::MessageFrame> automatic;
   std::vector<ProdigySDK::Bytes> drained;
   suite.expect(deferredHub.handleFrame(frame, automatic) == ProdigySDK::Result::ok && deferred.count == 1 &&
-                   deferred.last.sequence == 7 && automatic.empty(),
+                   deferred.last.sequence == 9 && automatic.empty(),
                "stateful member retired false return does not acknowledge");
   suite.expect(deferredHub.queueStatefulMemberRetiredAck(deferred.last) == ProdigySDK::Result::ok &&
                    deferredHub.drainQueuedResponseBytes(drained) == ProdigySDK::Result::ok && drained.size() == 1 &&
@@ -567,15 +614,24 @@ static void testStatefulMemberRetired(TestSuite& suite)
 
   ProdigySDK::Bytes truncated = payload;
   truncated.pop_back();
-  ProdigySDK::Bytes wrongVersion = payload;
-  wrongVersion[0] = 2;
-  ProdigySDK::Bytes otherApplication = payload;
-  otherApplication[9] ^= 1; // applicationID no longer matches the deployment
+  ProdigySDK::Bytes trailing = payload;
+  trailing.push_back(0);
+  ProdigySDK::Bytes versionOne = payload;
+  versionOne[0] = 1;
+  ProdigySDK::Bytes versionThree = payload;
+  versionThree[0] = 3;
+  ProdigySDK::Bytes zeroUUID = payload;
+  std::fill(zeroUUID.begin() + 9, zeroUUID.begin() + 25, std::uint8_t(0));
+  ProdigySDK::Bytes selfReplacement = payload;
+  std::copy(payload.begin() + 9, payload.begin() + 25, selfReplacement.begin() + 45);
   ProdigySDK::StatefulMemberRetirement rejected;
   suite.expect(ProdigySDK::decodeStatefulMemberRetirementPayload(truncated, rejected) == ProdigySDK::Result::protocol &&
-                   ProdigySDK::decodeStatefulMemberRetirementPayload(wrongVersion, rejected) == ProdigySDK::Result::protocol &&
-                   ProdigySDK::decodeStatefulMemberRetirementPayload(otherApplication, rejected) == ProdigySDK::Result::protocol,
-               "stateful member retired rejects malformed notices");
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(trailing, rejected) == ProdigySDK::Result::protocol &&
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(versionOne, rejected) == ProdigySDK::Result::protocol &&
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(versionThree, rejected) == ProdigySDK::Result::protocol &&
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(zeroUUID, rejected) == ProdigySDK::Result::protocol &&
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(selfReplacement, rejected) == ProdigySDK::Result::protocol,
+               "stateful member retired rejects malformed and version 1 notices");
   ProdigySDK::MessageFrame malformed {ProdigySDK::ContainerTopic::statefulMemberRetired, truncated};
   automatic.clear();
   suite.expect(immediateHub.handleFrame(malformed, automatic) == ProdigySDK::Result::protocol && automatic.empty() &&
@@ -589,10 +645,146 @@ static void testStatefulMemberRetired(TestSuite& suite)
                "prodigy internal topics stay rejected");
 }
 
+// The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
+// port 3210, secret 0x00.., address 0x20.., and the opaque pairingToken.
+static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
+{
+  return pairing.activate &&
+         pairing.role == ProdigySDK::ServiceRole::clients &&
+         pairing.serviceShardGroup == 2 &&
+         pairing.peerShardGroup == peerShardGroup &&
+         pairing.port == 3210 &&
+         pairing.secret == u128Sequence(0x00) &&
+         pairing.address == u128Sequence(0x20) &&
+         pairing.pairingToken == 0x0003010000000003ULL &&
+         pairing.peerApplicationName == peerName;
+}
+
+// Pairing bodies (topics 4 and 5): fixture decode and re-encode, every
+// truncation, and each strict-decode rejection.
+static void testPairings(TestSuite& suite)
+{
+  const ProdigySDK::Bytes subscription = readFixture("payload.subscription_pairing.activate.bin");
+  const ProdigySDK::Bytes advertisement = readFixture("payload.advertisement_pairing.activate.bin");
+  suite.expect(subscription.size() == 64 && advertisement.size() == 62, "pairing fixture sizes");
+
+  ProdigySDK::Pairing pairing;
+  ProdigySDK::Bytes encoded;
+  suite.expect(ProdigySDK::decodeSubscriptionPairingPayload(subscription, pairing) == ProdigySDK::Result::ok &&
+                   expectCanonicalPairing(pairing, 2, "Inventory") &&
+                   ProdigySDK::encodePairingPayload(pairing, encoded) == ProdigySDK::Result::ok &&
+                   equalBytes(encoded, subscription),
+               "subscription pairing fixture decodes and re-encodes");
+  suite.expect(ProdigySDK::decodeAdvertisementPairingPayload(advertisement, pairing) == ProdigySDK::Result::ok &&
+                   expectCanonicalPairing(pairing, ProdigySDK::NoShardGroup, "Gateway") &&
+                   ProdigySDK::encodePairingPayload(pairing, encoded) == ProdigySDK::Result::ok &&
+                   equalBytes(encoded, advertisement),
+               "advertisement pairing fixture decodes and re-encodes");
+
+  ProdigySDK::Bytes revoke = subscription;
+  revoke[1] = 0;
+  suite.expect(ProdigySDK::decodePairingPayload(revoke, pairing) == ProdigySDK::Result::ok && pairing.activate == false &&
+                   pairing.peerApplicationName == "Inventory",
+               "revoked pairing decodes");
+
+  bool everyTruncationRejected = true;
+  for (std::size_t size = 0; size < subscription.size(); size += 1)
+  {
+    everyTruncationRejected = everyTruncationRejected &&
+                              ProdigySDK::decodePairingPayload(subscription.data(), size, pairing) == ProdigySDK::Result::protocol;
+  }
+  suite.expect(everyTruncationRejected, "every truncated pairing rejected");
+
+  const auto rejects = [&](ProdigySDK::Bytes bytes) {
+    ProdigySDK::Pairing rejected;
+    return ProdigySDK::decodePairingPayload(bytes, rejected) == ProdigySDK::Result::protocol;
+  };
+  ProdigySDK::Bytes trailing = subscription;
+  trailing.push_back(0);
+  ProdigySDK::Bytes versionZero = subscription;
+  versionZero[0] = 0;
+  ProdigySDK::Bytes versionTwo = subscription;
+  versionTwo[0] = 2;
+  ProdigySDK::Bytes activateTwo = subscription;
+  activateTwo[1] = 2;
+  ProdigySDK::Bytes roleZero = subscription;
+  roleZero[2] = 0;
+  ProdigySDK::Bytes roleSix = subscription;
+  roleSix[2] = 6;
+  ProdigySDK::Bytes reserved = subscription;
+  reserved[3] = 1;
+  ProdigySDK::Bytes nameZero = subscription;
+  nameZero[54] = 0;
+  nameZero.resize(55);
+  ProdigySDK::Bytes nameLonger = subscription;
+  nameLonger[54] += 1;
+  ProdigySDK::Bytes nameShorter = subscription;
+  nameShorter[54] -= 1;
+  ProdigySDK::Bytes nameSpace = subscription;
+  nameSpace[55] = ' ';
+  ProdigySDK::Bytes nameSlash = subscription;
+  nameSlash[56] = '/';
+  ProdigySDK::Bytes nameHigh = subscription;
+  nameHigh[57] = 0x80;
+  ProdigySDK::Bytes name97(55, 0);
+  std::copy(subscription.begin(), subscription.begin() + 54, name97.begin());
+  name97[54] = 97;
+  name97.resize(55 + 97, 'a');
+  suite.expect(rejects(trailing) && rejects(versionZero) && rejects(versionTwo) && rejects(activateTwo) &&
+                   rejects(roleZero) && rejects(roleSix) && rejects(reserved) && rejects(nameZero) &&
+                   rejects(nameLonger) && rejects(nameShorter) && rejects(nameSpace) && rejects(nameSlash) &&
+                   rejects(nameHigh) && rejects(name97),
+               "malformed pairings rejected");
+
+  ProdigySDK::Bytes name96 = name97;
+  name96[54] = 96;
+  name96.pop_back();
+  name96[55] = 'Z';
+  name96[56] = '_';
+  name96[57] = '.';
+  name96[58] = '-';
+  name96[59] = '9';
+  suite.expect(ProdigySDK::decodePairingPayload(name96, pairing) == ProdigySDK::Result::ok &&
+                   pairing.peerApplicationName.size() == 96,
+               "96-byte peer name accepted");
+
+  RecordingDispatch dispatch;
+  ProdigySDK::NeuronHub hub(&dispatch, ProdigySDK::ContainerParameters {});
+  std::vector<ProdigySDK::MessageFrame> responses;
+  ProdigySDK::MessageFrame malformed {ProdigySDK::ContainerTopic::subscriptionPairing, roleSix};
+  suite.expect(hub.handleFrame(malformed, responses) == ProdigySDK::Result::protocol && dispatch.subscriptionPairingCount == 0,
+               "malformed pairing frame never reaches dispatch");
+
+  ProdigySDK::Pairing unnamed;
+  unnamed.role = ProdigySDK::ServiceRole::clients;
+  suite.expect(ProdigySDK::encodePairingPayload(unnamed, encoded) == ProdigySDK::Result::argument,
+               "pairing without a peer name does not encode");
+}
+
+static void testStartupVersions(TestSuite& suite)
+{
+  ProdigySDK::Bytes startup = readFixture("startup.container_parameters.full.bin");
+  ProdigySDK::ContainerParameters parameters;
+  ProdigySDK::Bytes legacy = startup;
+  legacy[7] = '1';
+  ProdigySDK::Bytes trailing = startup;
+  trailing.push_back(0);
+  ProdigySDK::Bytes missingTask = startup;
+  missingTask.resize(missingTask.size() - 4);
+  suite.expect(ProdigySDK::decodeContainerParameters(legacy, parameters) == ProdigySDK::Result::protocol,
+               "PRDPAR01 startup rejected");
+  suite.expect(ProdigySDK::decodeContainerParameters(trailing, parameters) == ProdigySDK::Result::protocol,
+               "startup trailing byte rejected");
+  suite.expect(ProdigySDK::decodeContainerParameters(missingTask, parameters) == ProdigySDK::Result::protocol,
+               "startup without task identity rejected");
+}
+
 int main(void)
 {
   TestSuite suite;
 
+  testPairings(suite);
+  testStartupVersions(suite);
   testStatefulMemberRetired(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
@@ -635,29 +827,53 @@ int main(void)
   suite.expect(
       ProdigySDK::decodeContainerParameters(readFixture("startup.container_parameters.full.bin"), parameters) == ProdigySDK::Result::ok,
       "decode fixture container parameters");
-  suite.expect(parameters.memoryMB == 1536, "container parameters memory");
-  suite.expect(parameters.storageMB == 4096, "container parameters storage");
-  suite.expect(parameters.logicalCores == 5, "container parameters logical cores");
-  suite.expect(parameters.deploymentID == 0 && parameters.taskAttemptNumber == 0, "container parameters legacy task identity defaults");
+  suite.expect(parameters.uuid == u128Sequence(0x80), "container parameters uuid");
+  suite.expect(parameters.memoryMB == 512, "container parameters memory");
+  suite.expect(parameters.storageMB == 1024, "container parameters storage");
+  suite.expect(parameters.logicalCores == 2, "container parameters logical cores");
+  suite.expect(parameters.isolatedChildCgroups == std::vector<std::int32_t> {7}, "container parameters isolated child cgroups");
+  suite.expect(parameters.backgroundChildCgroup == 8, "container parameters background child cgroup");
+  {
+    // magic(8) uuid(16) memory(4) storage(4) cores(2) count(1) fd 7(4)
+    ProdigySDK::Bytes bad = readFixture("startup.container_parameters.full.bin");
+    const std::int32_t two = 2;
+    std::memcpy(bad.data() + 39, &two, sizeof(two));
+    ProdigySDK::ContainerParameters ignored;
+    suite.expect(ProdigySDK::decodeContainerParameters(bad, ignored) == ProdigySDK::Result::protocol,
+                 "container parameters reject background child cgroup 2");
+  }
+  suite.expect(parameters.neuronFD == 3 && parameters.lowCPU == 4 && parameters.highCPU == 5, "container parameters fd and cpus");
+  suite.expect(parameters.applicationName == "Inventory", "container parameters application name");
+  suite.expect(
+      parameters.ownRoles == 0x16 &&
+          parameters.holdsRole(ProdigySDK::ServiceRole::clients) &&
+          parameters.holdsRole(ProdigySDK::ServiceRole::siblings) &&
+          parameters.holdsRole(ProdigySDK::ServiceRole::cousins) == false &&
+          parameters.holdsRole(ProdigySDK::ServiceRole::seeding) &&
+          parameters.holdsRole(ProdigySDK::ServiceRole::sharding) == false,
+      "container parameters own roles");
+  suite.expect(parameters.shardGroup == 2 && parameters.shardGroups == 4, "container parameters shard group");
+  suite.expect(
+      parameters.ownServices == std::vector<ProdigySDK::OwnService> {
+                                    {ProdigySDK::ServiceRole::clients, 2, 3210},
+                                    {ProdigySDK::ServiceRole::siblings, 2, 3211},
+                                },
+      "container parameters own services");
+  suite.expect(parameters.taskAttemptNumber == 1, "container parameters task identity");
+  suite.expect(
+      parameters.private6.isIPv6 && parameters.private6.cidr == 64 &&
+          parameters.private6.address[0] == 0xfd && parameters.private6.address[1] == 0x42 &&
+          parameters.justCrashed == false,
+      "container parameters private6 and crash state");
   suite.expect(parameters.datacenterUniqueTag == 23, "container parameters datacenter tag");
   suite.expect(parameters.flags.size() == 3 && parameters.flags[0] == 44 && parameters.flags[1] == 55 && parameters.flags[2] == 66, "container parameters flags");
   suite.expect(
-      parameters.advertises.size() == 1 &&
-          parameters.advertises[0].service == 0x445566778899aabbULL &&
-          parameters.advertises[0].port == 24'001,
-      "container parameters advertised port");
-  suite.expect(
       parameters.subscriptionPairings.size() == 1 &&
-          parameters.subscriptionPairings[0].service == 0x2233000000001001ULL &&
-          parameters.subscriptionPairings[0].port == 3210 &&
-          parameters.subscriptionPairings[0].applicationID == 0x2233 &&
-          parameters.subscriptionPairings[0].activate,
+          expectCanonicalPairing(parameters.subscriptionPairings[0], 2, "Inventory"),
       "container parameters subscription pairing");
   suite.expect(
       parameters.advertisementPairings.size() == 1 &&
-          parameters.advertisementPairings[0].service == 0x3344000000002002ULL &&
-          parameters.advertisementPairings[0].applicationID == 0x3344 &&
-          parameters.advertisementPairings[0].activate,
+          expectCanonicalPairing(parameters.advertisementPairings[0], ProdigySDK::NoShardGroup, "Gateway"),
       "container parameters advertisement pairing");
   suite.expect(
       parameters.credentialBundle.has_value() &&
@@ -677,7 +893,14 @@ int main(void)
           pairingBook.subscriptions().size() == 1,
       "opinionated pairing book seeds startup pairings");
 
-  ProdigySDK::Opinionated::AegisStream subscriberStream(parameters.subscriptionPairings[0]);
+  suite.expect(
+      pairingBook.subscriptionsTo("Inventory", ProdigySDK::ServiceRole::clients, 2).size() == 1 &&
+          pairingBook.subscriptionsTo("Inventory", ProdigySDK::ServiceRole::siblings, 2).empty() &&
+          pairingBook.subscriptionsTo("Inventory", ProdigySDK::ServiceRole::clients, 3).empty() &&
+          pairingBook.subscriptionsTo("Gateway", ProdigySDK::ServiceRole::clients, 2).empty(),
+      "opinionated pairing book finds pairings by peer name, role and group");
+
+  ProdigySDK::Opinionated::AegisStream subscriberStream(parameters.subscriptionPairings[0], ProdigySDK::PairingSide::subscriber);
   const ProdigySDK::Bytes subscriberTfoData = subscriberStream.tfoData();
   suite.expect(
       subscriberStream.pairingHash() != 0 &&
@@ -823,18 +1046,14 @@ int main(void)
   suite.expect(
       hub.handleFrame(parseFixtureFrame("frame.advertisement_pairing.activate.bin"), automaticResponses) == ProdigySDK::Result::ok &&
           dispatch.advertisementPairingCount == 1 &&
-          dispatch.lastAdvertisementPairing.service == 0x5566000000003003ULL &&
-          dispatch.lastAdvertisementPairing.applicationID == 0x5566 &&
-          dispatch.lastAdvertisementPairing.activate,
+          expectCanonicalPairing(dispatch.lastAdvertisementPairing, ProdigySDK::NoShardGroup, "Gateway"),
       "hub advertisement pairing dispatch");
 
   suite.expect(
       hub.handleFrame(parseFixtureFrame("frame.subscription_pairing.activate.bin"), automaticResponses) == ProdigySDK::Result::ok &&
           dispatch.subscriptionPairingCount == 1 &&
-          dispatch.lastSubscriptionPairing.service == 0x6677000000004004ULL &&
-          dispatch.lastSubscriptionPairing.port == 8123 &&
-          dispatch.lastSubscriptionPairing.applicationID == 0x6677 &&
-          dispatch.lastSubscriptionPairing.activate,
+          expectCanonicalPairing(dispatch.lastSubscriptionPairing, 2, "Inventory") &&
+          dispatch.lastSubscriptionPairing.peerIs("Inventory", ProdigySDK::ServiceRole::clients),
       "hub subscription pairing dispatch");
 
   suite.expect(
@@ -912,7 +1131,7 @@ int main(void)
   // The drain signal is the ordinary stop. An application that overrides no
   // callback (the SDK default) handles it safely: the hub records shutdown and
   // answers nothing, and Prodigy kills a process that does not exit within
-  // the 15 s stateless stop bound. The retired App6-only topic 36 is not a
+  // the 15 s stateless stop bound. The retired single-application topic 36 is not a
   // drain signal and fails closed.
   {
     ProdigySDK::Dispatch defaults;
@@ -925,7 +1144,7 @@ int main(void)
     ProdigySDK::MessageFrame retiredDrain {ProdigySDK::ContainerTopic(36), ProdigySDK::Bytes {1, 2}};
     suite.expect(
         defaultHub.handleFrame(retiredDrain, defaultResponses) == ProdigySDK::Result::protocol && defaultResponses.empty(),
-        "hub rejects the retired app6 graceful drain topic");
+        "hub rejects the retired graceful drain topic");
   }
 
   ProdigySDK::Bytes noneFrameBytes;

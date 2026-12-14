@@ -65,14 +65,12 @@ MOTHERSHIP=.run/evaluation-build/mothership
 CLUSTER=your-disposable-test-cluster
 
 "$MOTHERSHIP" reserveApplicationID "$CLUSTER" '{"applicationName":"HelloProdigy"}'
-APP_ID=1 # Replace with the appID printed by reserveApplicationID.
-SERVICE_JSON="$(python3 -c 'import json,sys; print(json.dumps({"applicationName":"HelloProdigy","applicationID":int(sys.argv[1]),"serviceName":"http","kind":"stateless"}))' "$APP_ID")"
-"$MOTHERSHIP" reserveServiceID "$CLUSTER" "$SERVICE_JSON"
 "$MOTHERSHIP" registerRoutableSubnet "$CLUSTER" '{"name":"hello-prodigy-public-ipv4","kind":"BGP","prefix":"198.18.0.10/32","usage":"wormholes","ingressScope":"singleMachine"}'
 ```
 
-Replace `APP_ID` with the `appID` from the first response and record the UUID
-from the final response. Copy the v1 plan and set `config.architecture` and
+Record the UUID from the final response. The plan's advertisement names its
+service as `${service:HelloProdigy/clients}`: Mothership resolves that role
+from the application name, so there is no service to reserve. Copy the v1 plan and set `config.architecture` and
 `wormholes[0].routablePrefixUUID` to those real values. Leave the top-level
 `"name": "HelloProdigy"`: Mothership derives the numeric application ID and the
 `apiCredentials` application from that name, and rejects any

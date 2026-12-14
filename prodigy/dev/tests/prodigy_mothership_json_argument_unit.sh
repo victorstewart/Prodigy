@@ -77,17 +77,17 @@ fi
 grep -Eqx 'deploy failed to read json file' "${workdir}/deploy-missing.log"
 
 if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/invalid.tidesdb" \
-   "${mothership_bin}" reserveServiceID local '@' >"${workdir}/empty-path.log" 2>&1
+   "${mothership_bin}" reserveApplicationID local '@' >"${workdir}/empty-path.log" 2>&1
 then
    echo "empty JSON argument path unexpectedly succeeded" >&2
    exit 1
 fi
-grep -Eqx 'reserveServiceID @path is empty' "${workdir}/empty-path.log"
+grep -Eqx 'reserveApplicationID @path is empty' "${workdir}/empty-path.log"
 
 help="$(${mothership_bin} help)"
 [[ "${help}" == *'deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob]'* ]]
 [[ "${help}" == *'reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
-[[ "${help}" == *'reserveServiceID [target: dev|prod|local|clusterName|clusterUUID] [json|-|@path]'* ]]
+[[ "${help}" != *'reserveServiceID'* ]]
 [[ "${help}" == *'upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
 
 export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/public-ingress.tidesdb"
@@ -270,8 +270,10 @@ for resource, high in [('cpu', 65535), ('memory', 4294967295), ('storage', 42949
     rule = dict(vertical_scaler, resource='ScalingDimension::' + resource)
     vertical_case(resource + '-base', [rule, rule])
     vertical_case(resource + '-largest', [dict(rule, increment=high)])
+    # CPU may go down in place; memory and storage never shrink in place.
     vertical_case(resource + '-down', [dict(rule, direction='downscale')],
-                  'stateful deployments cannot set verticalScalers.direction=downscale')
+                  'no file exists at containerPath provided' if resource == 'cpu' else
+                  'stateful deployments cannot lower memory or storage with verticalScalers.direction=downscale')
     vertical_case(resource + '-maximum', [dict(rule, maxValue=high)],
                   'verticalScalers.maxValue is removed: scalers have no plan bounds')
 vertical_case('cpu-step-too-large', [dict(vertical_scaler, increment=65536)], invalid_limit)

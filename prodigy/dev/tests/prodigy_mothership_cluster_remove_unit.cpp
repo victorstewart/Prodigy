@@ -475,7 +475,7 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   ::mkdir(state.c_str(), 0700); ::mkdir(dropins.c_str(), 0700); ::mkdir(fake.c_str(), 0700);
   std::ofstream systemctl(fake + "/systemctl"); systemctl << "#!/bin/sh\necho \"$*\" >>\"$MIGRATION_TEST_ROOT/systemctl.log\"\n"; systemctl.close();
   ::chmod((fake + "/systemctl").c_str(), 0700);
-  std::ofstream crashEvidence(dropins + "/20-nametag-crash-evidence.conf"); crashEvidence << "[Service]\nEnvironment=keep=1\n"; crashEvidence.close();
+  std::ofstream crashEvidence(dropins + "/20-crash-evidence.conf"); crashEvidence << "[Service]\nEnvironment=keep=1\n"; crashEvidence.close();
   const bool localAuthorityFence = std::string(scenario) == "local-authority";
   std::ofstream migrationFence(dropins + "/99-tidesdb-migration-0123456789abcdef.conf");
   migrationFence << "[Unit]\nConditionPathExists=!" <<
@@ -516,7 +516,7 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
     std::ifstream payload(destination + "/payload", std::ios::binary); std::string bytes((std::istreambuf_iterator<char>(payload)), {});
     bool firstState = captured && first && ::stat((destination + "/payload").c_str(), &after) == 0 && before.st_ino == after.st_ino && bytes == "retained migration bytes" &&
                       ::access(source.c_str(), F_OK) != 0 && ::access((dropins + "/99-tidesdb-migration-0123456789abcdef.conf").c_str(), F_OK) != 0 &&
-                      ::access((dropins + "/20-nametag-crash-evidence.conf").c_str(), F_OK) == 0;
+                      ::access((dropins + "/20-crash-evidence.conf").c_str(), F_OK) == 0;
     struct stat retry = {};
     bool simulatedWipe = ::rmdir(state.c_str()) == 0;
     okay = firstState && simulatedWipe && invoke() && ::stat((destination + "/payload").c_str(), &retry) == 0 && retry.st_ino == before.st_ino;
@@ -1376,8 +1376,8 @@ int main(void)
     plan.schema = "prodigy.mothership.kvm-resize.v1"_ctv; plan.clusterUUID = "0x1"_ctv; plan.targetMachineUUID = "0x2"_ctv;
     plan.controllerMachineID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv; plan.guestMachineID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv; plan.expectedGuestBootID = "01234567-0123-0123-0123-0123456789ab"_ctv;
     plan.hypervisorAddress = "fd72:6e61:6d65::2"_ctv; plan.hypervisorPort = 22; plan.hypervisorUser = "root"_ctv; plan.hypervisorPrivateKeyPath = "/root/.ssh/nuc.ed25519"_ctv; plan.hypervisorHostPublicKey = "ssh-ed25519 AAAA"_ctv; plan.hypervisorNativeID = "cccccccccccccccccccccccccccccccc"_ctv;
-    plan.supervisorPath = "/opt/nametag/kvm-supervisor"_ctv; plan.supervisorSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
-    plan.configPath = "/opt/nametag/guest.json"_ctv; plan.configSHA256 = plan.supervisorSHA256; plan.ingressPolicyPath = "/opt/nametag/ingress.json"_ctv; plan.ingressPolicySHA256 = plan.supervisorSHA256; plan.unit = "nametag-nuc2.service"_ctv; plan.expectedPID = 9; plan.expectedStarttime = 10; plan.targetCPUs = 16; plan.targetMemoryMiB = 22528; plan.operationID = "abcd0000-0000-4000-8000-000000000001"_ctv;
+    plan.supervisorPath = "/opt/prodigy-test/kvm-supervisor"_ctv; plan.supervisorSHA256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv;
+    plan.configPath = "/opt/prodigy-test/guest.json"_ctv; plan.configSHA256 = plan.supervisorSHA256; plan.ingressPolicyPath = "/opt/prodigy-test/ingress.json"_ctv; plan.ingressPolicySHA256 = plan.supervisorSHA256; plan.unit = "guest-nuc2.service"_ctv; plan.expectedPID = 9; plan.expectedStarttime = 10; plan.targetCPUs = 16; plan.targetMemoryMiB = 22528; plan.operationID = "abcd0000-0000-4000-8000-000000000001"_ctv;
     String failure = {}, command = {};
     suite.expect(mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::preflight, command, &failure) && stringContains(command, " preflight") && stringContains(command, "--operation-id 'abcd0000-0000-4000-8000-000000000001'"),
                  "machine_resize_builds_pinned_preflight_command");

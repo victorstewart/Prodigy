@@ -49,7 +49,12 @@ static ContainerParameters validParameters(void)
 {
    ContainerParameters parameters;
    parameters.private6 = IPPrefix("fd00::53", true, 128);
-   parameters.advertisesOnPorts.emplace(MeshRegistry::DNS::resolver, 5353);
+   parameters.applicationName.assign("DNS"_ctv);
+   ContainerOwnService resolver = {};
+   resolver.role = uint8_t(ProdigySDK::ServiceRole::clients);
+   resolver.shardGroup = ProdigySDK::NoShardGroup;
+   resolver.port = 5353;
+   parameters.ownServices.push_back(resolver);
 
    uint16_t port = 40000;
    uint64_t nonce = 1;
@@ -157,10 +162,14 @@ static void testRuntimeConfig(TestSuite& suite)
                 "dns_config_rejects_address_family_mismatch");
 
    ContainerParameters wrongService = validParameters();
-   wrongService.advertisesOnPorts.clear();
-   wrongService.advertisesOnPorts.emplace(MeshRegistry::DNS::resolver + 1, 5353);
+   wrongService.ownServices[0].role = uint8_t(ProdigySDK::ServiceRole::siblings);
    suite.expect(ProdigyDns::configure(wrongService, config) == false,
                 "dns_config_rejects_non_platform_service");
+
+   ContainerParameters wrongName = validParameters();
+   wrongName.applicationName.assign("Gateway"_ctv);
+   suite.expect(ProdigyDns::configure(wrongName, config) == false,
+                "dns_config_rejects_another_application_name");
 
    ContainerParameters credentialed = validParameters();
    credentialed.hasCredentialBundle = true;
@@ -168,9 +177,15 @@ static void testRuntimeConfig(TestSuite& suite)
                 "dns_config_rejects_credentials");
 
    ContainerParameters subscribed = validParameters();
-   subscribed.subscriptionPairings.insert(
-       MeshRegistry::DNS::resolver,
-       SubscriptionPairing(1, 2, MeshRegistry::DNS::resolver, 5353));
+   ProdigyPairingFrame subscription = {};
+   subscription.activate = true;
+   subscription.role = uint8_t(ProdigySDK::ServiceRole::clients);
+   subscription.port = 5353;
+   subscription.secret = 1;
+   subscription.address = 2;
+   subscription.pairingToken = MeshRegistry::DNS::resolver;
+   (void)subscription.setPeerApplicationName(reinterpret_cast<const uint8_t *>("DNS"), 3);
+   subscribed.subscriptionPairings.push_back(subscription);
    suite.expect(ProdigyDns::configure(subscribed, config) == false,
                 "dns_config_rejects_subscriptions");
 

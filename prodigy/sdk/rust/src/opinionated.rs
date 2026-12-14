@@ -16,14 +16,15 @@ use crate::{AdvertisementPairing, ContainerParameters, SubscriptionPairing, U128
 
 const INBOUND_COMPACT_THRESHOLD: usize = 4096;
 
+/// One specific pairing. Prodigy draws a fresh secret for every pairing, so
+/// the secret alone identifies it.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PairingKey
 {
    pub secret: U128,
-   pub service: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActivationAction
 {
    RegisterAdvertiser(AdvertisementPairing),
@@ -62,7 +63,6 @@ impl PairingKey
    {
       Self {
          secret: pairing.secret,
-         service: pairing.service,
       }
    }
 
@@ -70,7 +70,6 @@ impl PairingKey
    {
       Self {
          secret: pairing.secret,
-         service: pairing.service,
       }
    }
 }
@@ -95,7 +94,7 @@ impl PairingBook
 
       for pairing in &parameters.advertisement_pairings
       {
-         if let Some(action) = self.apply_advertisement_pairing(*pairing)
+         if let Some(action) = self.apply_advertisement_pairing(pairing.clone())
          {
             actions.push(action);
          }
@@ -103,7 +102,7 @@ impl PairingBook
 
       for pairing in &parameters.subscription_pairings
       {
-         if let Some(action) = self.apply_subscription_pairing(*pairing)
+         if let Some(action) = self.apply_subscription_pairing(pairing.clone())
          {
             actions.push(action);
          }
@@ -120,7 +119,7 @@ impl PairingBook
       let key = PairingKey::from_advertisement(&pairing);
       if pairing.activate
       {
-         self.advertisements.insert(key, pairing);
+         self.advertisements.insert(key, pairing.clone());
          return Some(ActivationAction::RegisterAdvertiser(pairing));
       }
 
@@ -136,7 +135,7 @@ impl PairingBook
       let key = PairingKey::from_subscription(&pairing);
       if pairing.activate
       {
-         self.subscriptions.insert(key, pairing);
+         self.subscriptions.insert(key, pairing.clone());
          return Some(ActivationAction::ConnectSubscriber(pairing));
       }
 
@@ -374,28 +373,36 @@ fn protocol_error(message: impl Into<String>) -> io::Error
 mod tests
 {
    use super::*;
-   use crate::aegis::{AegisSession, ServiceRole};
+   use crate::aegis::{AegisRole, AegisSession};
+   use crate::{ServiceRole, NO_SHARD_GROUP};
 
    fn advertisement_pairing() -> AdvertisementPairing
    {
       AdvertisementPairing {
+         activate: true,
+         role: ServiceRole::Clients,
+         service_shard_group: 2,
+         peer_shard_group: NO_SHARD_GROUP,
+         port: 3210,
          secret: U128 { bytes: [0x31; 16] },
          address: U128 { bytes: [0x41; 16] },
-         service: 0x5566_0000_0000_3003,
-         application_id: 0x5566,
-         activate: true,
+         pairing_token: 0x5566_0000_0000_3003,
+         peer_application_name: "Gateway".into(),
       }
    }
 
    fn subscription_pairing() -> SubscriptionPairing
    {
       SubscriptionPairing {
+         activate: true,
+         role: ServiceRole::Clients,
+         service_shard_group: 2,
+         peer_shard_group: 2,
+         port: 8123,
          secret: U128 { bytes: [0x51; 16] },
          address: U128 { bytes: [0x61; 16] },
-         service: 0x6677_0000_0000_4004,
-         port: 8123,
-         application_id: 0x6677,
-         activate: true,
+         pairing_token: 0x6677_0000_0000_4004,
+         peer_application_name: "Inventory".into(),
       }
    }
 
@@ -407,17 +414,17 @@ mod tests
       let subscription = subscription_pairing();
 
       assert_eq!(
-         book.apply_advertisement_pairing(advertisement),
-         Some(ActivationAction::RegisterAdvertiser(advertisement)),
+         book.apply_advertisement_pairing(advertisement.clone()),
+         Some(ActivationAction::RegisterAdvertiser(advertisement.clone())),
       );
       assert_eq!(
-         book.apply_subscription_pairing(subscription),
-         Some(ActivationAction::ConnectSubscriber(subscription)),
+         book.apply_subscription_pairing(subscription.clone()),
+         Some(ActivationAction::ConnectSubscriber(subscription.clone())),
       );
 
-      let mut removed_advertisement = advertisement;
+      let mut removed_advertisement = advertisement.clone();
       removed_advertisement.activate = false;
-      let mut removed_subscription = subscription;
+      let mut removed_subscription = subscription.clone();
       removed_subscription.activate = false;
 
       assert_eq!(
@@ -435,8 +442,8 @@ mod tests
    {
       let session = AegisSession {
          secret: U128 { bytes: [0x71; 16] },
-         service: 0x7788_0000_0000_5005,
-         role: ServiceRole::Subscriber,
+         pairing_token: 0x7788_0000_0000_5005,
+         role: AegisRole::Subscriber,
       };
       let mut advertiser = AegisStream::with_session(session);
       let mut subscriber = AegisStream::with_session(session);
@@ -464,8 +471,8 @@ mod tests
       let advertisement = advertisement_pairing();
       let subscription = subscription_pairing();
       let parameters = ContainerParameters {
-         advertisement_pairings: vec![advertisement],
-         subscription_pairings: vec![subscription],
+         advertisement_pairings: vec![advertisement.clone()],
+         subscription_pairings: vec![subscription.clone()],
          ..ContainerParameters::default()
       };
 

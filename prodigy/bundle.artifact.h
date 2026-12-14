@@ -900,7 +900,7 @@ static inline String prodigyBundleFilename(MachineCpuArchitecture architecture)
 
 static inline String prodigyBundleFilename(void)
 {
-  return prodigyBundleFilename(nametagCurrentBuildMachineArchitecture());
+  return prodigyBundleFilename(prodigyCurrentBuildMachineArchitecture());
 }
 
 static inline bool prodigyResolveBundleHomeDirectory(String& bundleHome, String *failure = nullptr)
@@ -1113,7 +1113,7 @@ static inline void prodigyResolveBundlePathForDirectory(const String& directory,
 
 static inline void prodigyResolveBundlePathForExecutable(const String& localExecutablePath, String& bundlePath)
 {
-  prodigyResolveBundlePathForExecutable(localExecutablePath, nametagCurrentBuildMachineArchitecture(), bundlePath);
+  prodigyResolveBundlePathForExecutable(localExecutablePath, prodigyCurrentBuildMachineArchitecture(), bundlePath);
 }
 
 static inline void prodigyResolveInstalledToolPathForRoot(const String& installRoot, const String& toolName, String& toolPath)
@@ -1233,7 +1233,7 @@ static inline bool prodigyResolvePreferredBootstrapBundleArtifact(const String& 
   }
 
   String colocatedInstalledBundlePath = {};
-  if (localExecutablePath.size() > 0 && architecture == nametagCurrentBuildMachineArchitecture())
+  if (localExecutablePath.size() > 0 && architecture == prodigyCurrentBuildMachineArchitecture())
   {
     String localExecutableDirectory = {};
     prodigyDirname(localExecutablePath, localExecutableDirectory);
@@ -1285,7 +1285,7 @@ static inline bool prodigyResolvePreferredBootstrapBundleArtifact(const String& 
 
 static inline bool prodigyResolveBuiltBundleArtifact(const String& localExecutablePath, String& bundlePath, String *failure = nullptr)
 {
-  return prodigyResolveBuiltBundleArtifact(localExecutablePath, nametagCurrentBuildMachineArchitecture(), bundlePath, failure);
+  return prodigyResolveBuiltBundleArtifact(localExecutablePath, prodigyCurrentBuildMachineArchitecture(), bundlePath, failure);
 }
 
 static inline bool prodigyResolveBundleArtifactInput(const String& inputPath, MachineCpuArchitecture architecture, String& bundlePath, String *failure = nullptr)
@@ -1331,7 +1331,7 @@ static inline bool prodigyResolveBundleArtifactInput(const String& inputPath, Ma
 
 static inline bool prodigyResolveBundleArtifactInput(const String& inputPath, String& bundlePath, String *failure = nullptr)
 {
-  return prodigyResolveBundleArtifactInput(inputPath, nametagCurrentBuildMachineArchitecture(), bundlePath, failure);
+  return prodigyResolveBundleArtifactInput(inputPath, prodigyCurrentBuildMachineArchitecture(), bundlePath, failure);
 }
 
 // The installer publishes a replacement with two renames (ROOT -> ROOT.prev,

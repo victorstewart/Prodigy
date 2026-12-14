@@ -230,7 +230,7 @@ static void testV1CompatibilityAndRetiredPairedFraming(TestSuite& suite)
                    !prodigyValidateContainerRetirementJournal(unknownFormat),
                "future_reader_capability_does_not_authorize_unknown_stored_format");
 
-  // Layouts six to eight carried the retired Hot retained handoff. They stay
+  // Layouts six to eight carried the retired kv retained handoff. They stay
   // reserved: the reader version stops at five, a stored journal at one of
   // them never decodes, and the upgrade gate refuses a target below it.
   suite.expect(ProdigyContainerRetirementJournal::readerVersion ==

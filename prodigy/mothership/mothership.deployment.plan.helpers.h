@@ -377,6 +377,62 @@ static inline ApplicationIDReserveRequest mothershipDeploymentApplicationIDReser
   return request;
 }
 
+// The role a ${service:App/<role>} reference names, or 0 for any other name.
+static inline uint8_t mothershipServiceRoleFromName(const String& serviceName)
+{
+  if (serviceName.equal("clients"_ctv)) return uint8_t(ProdigySDK::ServiceRole::clients);
+  if (serviceName.equal("siblings"_ctv)) return uint8_t(ProdigySDK::ServiceRole::siblings);
+  if (serviceName.equal("cousins"_ctv)) return uint8_t(ProdigySDK::ServiceRole::cousins);
+  if (serviceName.equal("seeding"_ctv)) return uint8_t(ProdigySDK::ServiceRole::seeding);
+  if (serviceName.equal("sharding"_ctv)) return uint8_t(ProdigySDK::ServiceRole::sharding);
+  return 0;
+}
+
+// Resolves ${service:App/<role>[.groupN]} once App's reserved ID is known.
+// A role is MeshServices::generateStatefulService(App, role), narrowed to
+// the group when one is given, for any reserved application, stateful or
+// stateless. Nothing else is a service name: any other name is rejected with
+// its reason.
+static inline bool mothershipResolveRoleService(const String& serviceName, bool hasGroup, uint32_t group,
+                                                uint16_t applicationID, uint64_t& service, String& failure)
+{
+  failure.clear();
+  const uint8_t role = mothershipServiceRoleFromName(serviceName);
+  if (role == 0)
+  {
+    failure.snprintf<"{} is not a role; use clients, siblings, cousins, seeding or sharding"_ctv>(serviceName);
+    return false;
+  }
+  if (applicationID == 0)
+  {
+    failure.assign("the application is not reserved"_ctv);
+    return false;
+  }
+  uint64_t resolved = MeshServices::generateStatefulService(applicationID, role);
+  if (hasGroup)
+  {
+    resolved = MeshServices::constrainPrefixToGroup(resolved, group);
+    if (MeshServices::isShard(resolved) == false)
+    {
+      failure.assign("the shard group is out of range"_ctv);
+      return false;
+    }
+  }
+  service = resolved;
+  return true;
+}
+
+// Whether an application report shows a deployment that can advertise: the
+// Brain lists live deployments, or only the newest failed one.
+static inline bool mothershipApplicationReportHasDeployment(const ApplicationStatusReport& report)
+{
+  for (const DeploymentStatusReport& deployment : report.deploymentReports)
+  {
+    if (deployment.state != DeploymentState::failed) return true;
+  }
+  return false;
+}
+
 static inline void mothershipDeriveDeploymentPlanApiCredentialsApplication(DeploymentPlan& plan)
 {
   if (plan.hasApiCredentialPolicy) plan.apiCredentialPolicy.applicationID = plan.config.applicationID;

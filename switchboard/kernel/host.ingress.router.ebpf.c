@@ -16,7 +16,7 @@
 #include <switchboard/kernel/whitehole.routing.h>
 #include <switchboard/kernel/wormhole.flow.h>
 
-#if NAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
+#if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
 // Dev/test fake-boundary probes can inject IPv4 portal packets from inside the
 // ecosystem. Production host ingress also owns portal state because a selected
 // wormhole may arrive over another machine's overlay.

@@ -62,15 +62,15 @@ Current Tier 1 SDK shapes:
 Pairings carry the minimum material required for a secure paired-service session:
 
 - `secret: u128`
-- `service: u64`
+- `pairingToken: u64`
 - subscriber pairings additionally carry:
   - `address: u128`
   - `port: u16`
 
 Behavior:
 
-- `advertisementPairing` authorizes the advertiser side for `(secret, service)`
-- `subscriptionPairing` authorizes the subscriber side to connect to `(address, port)` for `(secret, service)`
+- `advertisementPairing` authorizes the advertiser side for `(secret, pairingToken)`
+- `subscriptionPairing` authorizes the subscriber side to connect to `(address, port)` for `(secret, pairingToken)`
 - `activate = true` adds or refreshes the pairing
 - `activate = false` revokes the pairing
 
@@ -79,7 +79,7 @@ Behavior:
 The pairing hash is the stable 64-bit identifier derived from:
 
 1. `secret` as 16 little-endian bytes
-2. `service` as 8 little-endian bytes
+2. `pairingToken` as 8 little-endian bytes
 3. `gxhash64(input[24], seed=0x4d595df4d0f33173)`
 
 This hash must be byte-for-byte stable across languages and processes.
@@ -179,7 +179,7 @@ These fixtures are the canonical deterministic test vectors for the Aegis layer:
   - file: [`fixtures/aegis.hash.demo.bin`](./fixtures/aegis.hash.demo.bin)
   - input:
     - `secret = 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f`
-    - `service = 0x2233000000001001`
+    - `pairingToken = 0x2233000000001001`
   - bytes:
     - `b1 9c 73 61 44 a9 d1 5b`
 - TFO fixture:

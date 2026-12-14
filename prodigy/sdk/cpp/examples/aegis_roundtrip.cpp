@@ -48,9 +48,12 @@ int main(void)
       0x00,
       0x01,
   };
-  pairing.service = 0x2233000000001001ULL;
+  // The opaque transitional token feeds only the Aegis pairing hash; this
+  // value keeps the published Aegis vectors.
+  pairing.pairingToken = 0x2233000000001001ULL;
+  pairing.role = ProdigySDK::ServiceRole::clients;
   pairing.port = 3210;
-  pairing.applicationID = 0x2233;
+  pairing.peerApplicationName = "Inventory";
   pairing.activate = true;
 
   const ProdigySDK::AegisSession writer = ProdigySDK::AegisSession::fromSubscription(pairing);

@@ -686,6 +686,7 @@ add_executable(prodigy_artifact_io_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodig
 add_executable(prodigy_mothership_artifact_responsiveness_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_artifact_responsiveness_unit.cpp)
 add_executable(prodigy_cluster_topology_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_topology_unit.cpp)
 add_executable(prodigy_neuron_hub_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_hub_unit.cpp)
+add_executable(prodigy_pairing_by_name_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_by_name_unit.cpp)
 add_executable(prodigy_neuron_artifact_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_artifact_unit.cpp)
 add_executable(prodigy_ring_recvmsg_multishot_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_ring_recvmsg_multishot_unit.cpp)
 add_executable(prodigy_machine_pinger_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_machine_pinger_unit.cpp)
@@ -774,7 +775,7 @@ add_executable(prodigy_mothership_cluster_remove_unit ${CMAKE_CURRENT_SOURCE_DIR
 add_executable(prodigy_mothership_cluster_create_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_create_unit.cpp)
 add_executable(prodigy_mothership_physical_fault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_unit.cpp)
 add_executable(prodigy_stateful_reseed_encode EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_reseed_encode.cpp)
-add_executable(prodigy_mothership_nametag_qualification_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_nametag_qualification_unit.cpp)
+add_executable(prodigy_mothership_stateful_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_stateful_registry_unit.cpp)
 add_executable(prodigy_mothership_g6_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_g6_registry_unit.cpp)
 add_executable(prodigy_mothership_addmachines_progress_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_addmachines_progress_unit.cpp)
 add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_unix_connect_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
@@ -826,6 +827,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_artifact_responsiveness_unit
    prodigy_cluster_topology_unit
    prodigy_neuron_hub_unit
+   prodigy_pairing_by_name_unit
    prodigy_neuron_artifact_unit
    prodigy_ring_recvmsg_multishot_unit
    prodigy_machine_pinger_unit
@@ -898,7 +900,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_cluster_remove_unit
    prodigy_mothership_cluster_create_unit
    prodigy_mothership_physical_fault_unit
-   prodigy_mothership_nametag_qualification_unit
+   prodigy_mothership_stateful_registry_unit
    prodigy_stateful_reseed_encode
    prodigy_mothership_g6_registry_unit
    prodigy_mothership_addmachines_progress_unit
@@ -1066,7 +1068,7 @@ foreach(prodigy_target IN LISTS PRODIGY_PTHREAD_TARGETS)
 endforeach()
 
 target_compile_definitions(prodigy PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
-target_compile_definitions(prodigy PUBLIC NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE=1)
+target_compile_definitions(prodigy PUBLIC PRODIGY_DEV_FAKE_IPV4_ROUTE=1)
 target_compile_definitions(mothership PUBLIC PRODIGY_DEBUG=${PRODIGY_DEBUG_VALUE})
 target_compile_definitions(prodigy_ready_container PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_bundle_artifact_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
@@ -1085,7 +1087,7 @@ target_compile_definitions(prodigy_pingpong_container_google_egress PUBLIC PRODI
 target_compile_definitions(prodigy_gpu_device_mount_smoke PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_shared_cpu_affinity_seccomp_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_metrics_unit PUBLIC PRODIGY_DEBUG=1)
-target_compile_definitions(prodigy_wire_unit PUBLIC PRODIGY_DEBUG=1)
+target_compile_definitions(prodigy_wire_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_SDK_FIXTURE_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_sdk_c_selftest PUBLIC PRODIGY_SDK_FIXTURES_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_sdk_cpp_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_SDK_FIXTURE_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_mesh_unit PUBLIC PRODIGY_DEBUG=1)
@@ -1154,6 +1156,8 @@ target_compile_options(prodigy_artifact_io_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_artifact_responsiveness_unit PUBLIC -O2)
 target_compile_options(prodigy_cluster_topology_unit PUBLIC -O2)
 target_compile_options(prodigy_neuron_hub_unit PUBLIC -O2)
+target_compile_options(prodigy_pairing_by_name_unit PUBLIC -O2)
+target_compile_definitions(prodigy_pairing_by_name_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
 target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_ring_recvmsg_multishot_unit PUBLIC -O2)
@@ -1214,7 +1218,7 @@ target_compile_options(prodigy_mothership_cluster_reconcile_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_remove_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_create_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_physical_fault_unit PUBLIC -O2)
-target_compile_options(prodigy_mothership_nametag_qualification_unit PUBLIC -O2 -UNDEBUG)
+target_compile_options(prodigy_mothership_stateful_registry_unit PUBLIC -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_g6_registry_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_addmachines_progress_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_unix_connect_unit PUBLIC -O2)
@@ -1296,7 +1300,7 @@ add_custom_command(OUTPUT test-fixtures/overlay_relay_reencap_fixture.ebpf.o
 add_custom_target(overlay_relay_reencap_fixture DEPENDS test-fixtures/overlay_relay_reencap_fixture.ebpf.o)
 
 add_custom_command(OUTPUT host.ingress.router.dev.ebpf.o
-                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DNAMETAG_SWITCHBOARD_DEV_FAKE_IPV4_ROUTE=1 -MMD -MF host.ingress.router.dev.ebpf.o.d -c ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c -o host.ingress.router.dev.ebpf.o
+                   COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} -DSWITCHBOARD_DEV_FAKE_IPV4_ROUTE=1 -MMD -MF host.ingress.router.dev.ebpf.o.d -c ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c -o host.ingress.router.dev.ebpf.o
                    DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/host.ingress.router.ebpf.c
                    DEPFILE host.ingress.router.dev.ebpf.o.d)
 
@@ -1812,6 +1816,18 @@ if (PROJECT_ENABLE_TESTS)
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_source_regression_contract.py
    )
    set_tests_properties(prodigy_source_regression_contract PROPERTIES TIMEOUT 60)
+
+   add_test(
+      NAME prodigy_sdk_topic_table_contract
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_sdk_topic_table_contract.py
+   )
+   set_tests_properties(prodigy_sdk_topic_table_contract PROPERTIES TIMEOUT 30)
+
+   add_test(
+      NAME prodigy_application_neutrality_contract
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_application_neutrality_contract.py
+   )
+   set_tests_properties(prodigy_application_neutrality_contract PROPERTIES TIMEOUT 60)
 
    add_test(
       NAME prodigy_stateful_member_identity_contract
@@ -2374,6 +2390,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_neuron_hub_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_hub_unit
    )
+   add_test(NAME prodigy_pairing_by_name_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_pairing_by_name_unit)
    add_test(NAME prodigy_neuron_artifact_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_artifact_unit)
    add_test(NAME prodigy_container_artifact_verification_async
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-artifact-verification-async $<TARGET_FILE:prodigy_neuron_artifact_unit>)
@@ -2675,10 +2692,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_primary_balancer_handoff_journal_path
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=primary-balancer-journal-path ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_primary_balancer_handoff_journal_path PROPERTIES TIMEOUT 30)
-   # Nametag store admission and App6 pairing across whole Hot/Cold groups.
-   add_test(NAME prodigy_nametag_database_pairing_unit
+   # All-masters seed bootstrap and `any` pairing across whole shard groups.
+   add_test(NAME prodigy_all_masters_seed_bootstrap_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=all-masters-seed-bootstrap ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
-   set_tests_properties(prodigy_nametag_database_pairing_unit PROPERTIES TIMEOUT 60)
+   set_tests_properties(prodigy_all_masters_seed_bootstrap_unit PROPERTIES TIMEOUT 60)
    # Neuron container metrics sampled from the real slice/leaf cgroup layout
    # through the Brain's autoscaler, stateful resize and shard growth included.
    add_test(NAME prodigy_neuron_runtime_metrics_unit
@@ -2689,6 +2706,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=host-path-isolation ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_replication_unit_host_path_isolation PROPERTIES TIMEOUT 60)
+   # NeuronTopic 91 across a master failover: the Neuron's held refusal
+   # follows its state upload to the new master, which then reports it.
+   add_test(NAME prodigy_pairing_refusal_failover_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=pairing-refusal-failover ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_pairing_refusal_failover_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_brain_routable_prefix_registry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routable-prefix-registry ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_routable_prefix_registry PROPERTIES TIMEOUT 60)
@@ -3227,17 +3249,17 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
-      NAME prodigy_mothership_nametag_qualification_unit
-      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_nametag_qualification_unit
+      NAME prodigy_mothership_stateful_registry_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_stateful_registry_unit
    )
    add_test(
       NAME prodigy_mothership_stateful_reseed_unit
-      COMMAND prodigy_mothership_nametag_qualification_unit --stateful-reseed-only
+      COMMAND prodigy_mothership_stateful_registry_unit --stateful-reseed-only
    )
 
    add_test(
       NAME prodigy_mothership_stateful_reseed_handoff_unit
-      COMMAND prodigy_mothership_nametag_qualification_unit --stateful-reseed-only $<TARGET_FILE:mothership>
+      COMMAND prodigy_mothership_stateful_registry_unit --stateful-reseed-only $<TARGET_FILE:mothership>
    )
    set_tests_properties(prodigy_mothership_stateful_reseed_handoff_unit PROPERTIES TIMEOUT 30)
 

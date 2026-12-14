@@ -4,7 +4,7 @@
 #include <prodigy/dev/tests/test_selector.h>
 
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
-#define main nametag_mothership_main_disabled
+#define main mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
@@ -1326,7 +1326,7 @@ int main(void)
   }
 
   {
-    std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-pricing-unit-XXXXXX"); char *scratch = scratchPath.data();
+    std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-pricing-unit-XXXXXX"); char *scratch = scratchPath.data();
     char *created = mkdtemp(scratch);
     suite.expect(created != nullptr, "pricing_targets_mkdtemp_created");
     if (created != nullptr)

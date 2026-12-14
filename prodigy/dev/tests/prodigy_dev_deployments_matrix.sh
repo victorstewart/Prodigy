@@ -162,8 +162,8 @@ cleanup()
 }
 trap cleanup EXIT
 
-# Harness-only applications.  Production MeshRegistry IDs (Nametag, Hot, Radar)
-# carry their own admission contracts, which these fixtures do not model.
+# Harness-only applications, so the fixtures never take an ID another
+# application already reserved.
 stateless_app_id="$(prodigy_dev_harness_application_id 0)"
 stateless_app="$(prodigy_dev_harness_application_name "${stateless_app_id}")"
 stateful_app_id="$(prodigy_dev_harness_application_id 1)"

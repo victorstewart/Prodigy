@@ -1,4 +1,4 @@
-# Published Nametag-qualified TidesDB 10.2.1 recovery foundation.
+# Published qualified TidesDB 10.2.1 recovery foundation.
 NAME tidesdb
 VERSION 10.2.1.20261105.213722
 SYSTEM_LIBS ALLOW

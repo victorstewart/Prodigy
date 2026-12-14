@@ -25,7 +25,7 @@
 #endif
 
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
-#define main nametag_mothership_main_disabled
+#define main mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
 #undef main
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -110,6 +110,12 @@ static uint16_t reserveLoopbackPort(void)
   return okay ? ntohs(bound.sin_port) : 0;
 }
 
+// These cases test fallback order, not latency. Each SSH attempt opens a PAM
+// session on the host (pam_systemd registers it with logind), which took
+// longer than 2 s on a loaded shared host and timed the channel open out
+// (libssh2 error -9). The bound only guards against a hang.
+static constexpr int remoteSSHSessionGuardMs = 15'000;
+
 class ScopedControlSSHD {
 public:
 
@@ -118,6 +124,17 @@ public:
   String failure = {};
   uint16_t port = 0;
   pid_t pid = -1;
+  String logPath = {};
+
+  // A remote-unix case that fails prints sshd's own account of the session.
+  void printLogIf(bool failed, const char *caseName) const
+  {
+    if (failed == false || logPath.size() == 0) return;
+    String log = {};
+    Filesystem::openReadAtClose(-1, logPath, log);
+    std::fprintf(stderr, "sshd log after %s failed:\n%.*s\n", caseName, int(log.size()), reinterpret_cast<const char *>(log.data()));
+    std::fflush(stderr);
+  }
 
   ScopedControlSSHD()
   {
@@ -158,7 +175,6 @@ public:
     String hostKeyPath = {};
     String authorizedKeysPath = {};
     String pidPath = {};
-    String logPath = {};
     String configPath = {};
     hostKeyPath.snprintf<"{}/host_ed25519_key"_ctv>(root);
     authorizedKeysPath.snprintf<"{}/authorized_keys"_ctv>(root);
@@ -193,7 +209,7 @@ public:
     // public-key auth. Hosts that lock root's password would then fail every
     // fixture login, so leave account checks to PAM, as the remote bootstrap
     // unit's sshd fixture already does.
-    config.snprintf<"Port {itoa}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nPermitRootLogin yes\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nUsePAM yes\nStrictModes no\nAuthorizedKeysFile {}\nAllowStreamLocalForwarding yes\nLogLevel ERROR\n"_ctv>(
+    config.snprintf<"Port {itoa}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nPermitRootLogin yes\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nUsePAM yes\nStrictModes no\nAuthorizedKeysFile {}\nAllowStreamLocalForwarding yes\nLogLevel VERBOSE\n"_ctv>(
         uint64_t(port),
         hostKeyPath,
         pidPath,
@@ -234,7 +250,17 @@ public:
       }
       ::usleep(50 * 1000);
     }
-    failure.assign("sshd fixture did not become ready"_ctv);
+    // Say why: whether sshd exited, and what it logged.
+    int status = 0;
+    const pid_t reaped = ::waitpid(pid, &status, WNOHANG);
+    if (reaped == pid)
+    {
+      pid = -1;
+    }
+    String log = {};
+    Filesystem::openReadAtClose(-1, logPath, log);
+    failure.snprintf<"sshd fixture did not become ready on 127.0.0.1:{itoa} exited={itoa} status={itoa} log={}"_ctv>(
+        uint64_t(port), uint64_t(reaped > 0), uint64_t(status), log);
   }
 
   ~ScopedControlSSHD()
@@ -723,7 +749,7 @@ static bool createUnixListener(ScopedUnixListener& listener, String& failure)
   std::snprintf(
       pathBuffer,
       sizeof(pathBuffer),
-      "/tmp/nametag-mship-%d-%llu.sock",
+      "/tmp/prodigy-mship-%d-%llu.sock",
       int(::getpid()),
       (unsigned long long)unixListenerCounter.fetch_add(1, std::memory_order_relaxed));
   listener.path.assign(pathBuffer);
@@ -829,6 +855,7 @@ static void testPerClusterBootstrapSSHKey(TestSuite& suite)
   // the first-contact key for each adopted machine.
   ScopedControlSSHD sshd = {};
   suite.expect(sshd.ready(), "bootstrap_key_sshd_fixture_ready");
+  if (sshd.ready() == false) basics_log("sshd fixture failure: %s\n", sshd.failure.c_str());
   if (sshd.ready() == false) return;
   String authorizedKeysPath = {};
   authorizedKeysPath.snprintf<"{}/authorized_keys"_ctv>(sshd.root);
@@ -1726,8 +1753,10 @@ int main(void)
   }
 
   {
+    const int failedBeforeRemoteUnix = suite.failed;
     ScopedControlSSHD sshd = {};
     suite.expect(sshd.ready(), "remote_ssh_unix_streamlocal_fixture_ready");
+    if (sshd.ready() == false) basics_log("sshd fixture failure: %s\n", sshd.failure.c_str());
     ScopedUnixListener remoteListener = {};
     String remoteListenerFailure = {};
     bool remoteReady = createUnixListener(remoteListener, remoteListenerFailure);
@@ -1765,7 +1794,7 @@ int main(void)
         Vector<MothershipProdigyClusterMachine> candidates = {};
         MothershipSocket fallbackSocket = {};
         suite.expect(fallbackSocket.configureCluster(fallbackCluster, &failure), "remote_ssh_unix_streamlocal_fallback_configures");
-        fallbackSocket.setRemoteIOTimeoutMs(2'000);
+        fallbackSocket.setRemoteIOTimeoutMs(remoteSSHSessionGuardMs);
         bool connected = fallbackSocket.connect() == 0;
         suite.expect(connected, "remote_ssh_unix_streamlocal_fallback_skips_absent_remote_socket");
         if (connected)
@@ -1819,7 +1848,7 @@ int main(void)
           const bool configured = pinned && endpointSocket.configureCluster(endpointCluster, &failure);
           endpointSocket.unitTestSetExpectedClusterUUID(0);
           endpointSocket.unitTestOverrideManagementEndpointLoopbackPort(reserveLoopbackPort());
-          endpointSocket.setRemoteIOTimeoutMs(2'000);
+          endpointSocket.setRemoteIOTimeoutMs(remoteSSHSessionGuardMs);
           const bool connected = configured && endpointSocket.connect() == 0;
           suite.expect(connected && std::strcmp(endpointSocket.unitTestTransportModeName(), "remoteSshUnix") == 0 &&
                            endpointSocket.unitTestManagementEndpointFallbackCount() == 1,
@@ -1864,7 +1893,7 @@ int main(void)
         suite.expect(localMasterMovedSocket.configureCluster(localMasterMovedCluster, &failure), "local_unix_then_remote_ssh_fallback_configures");
         suite.expect(localMasterMovedSocket.unitTestRemoteMachines().size() == 1, "local_unix_then_remote_ssh_fallback_retains_remote_brain");
         localMasterMovedSocket.unitTestForceLocalUnixConnectionFailure(true);
-        localMasterMovedSocket.setRemoteIOTimeoutMs(2'000);
+        localMasterMovedSocket.setRemoteIOTimeoutMs(remoteSSHSessionGuardMs);
 
         auto roundTripAfterLocalMasterMoved = [&](const char *name) {
           bool connectedAfterFallback = localMasterMovedSocket.connect() == 0;
@@ -1921,6 +1950,7 @@ int main(void)
         suite.expect(unavailableMothership.unitTestConnectConfiguredSocket(failure) == false, "remote_ssh_unix_all_unavailable_fails_without_request");
       }
     }
+    sshd.printLogIf(suite.failed > failedBeforeRemoteUnix, "a remote unix case");
   }
 
   {

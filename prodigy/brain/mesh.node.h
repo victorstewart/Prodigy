@@ -96,4 +96,31 @@ public:
     subscriptionPairing(secret, address, service, port, applicationID, true);
   }
 
+  // This node's own shard group as its peers are told it, or NoShardGroup for
+  // a stateless node.
+  virtual uint32_t pairingShardGroup(void) const
+  {
+    return ProdigySDK::NoShardGroup;
+  }
+
+  // An advertiser's notice also names the subscriber's own shard group, so the
+  // mesh passes the subscriber node where it has it.  The node is visible to
+  // the advertisementPairing callbacks for the duration of the call.
+  const MeshNode *pairingSubscriber = nullptr;
+
+  void advertisementPairingFor(const MeshNode *subscriber, uint128_t secret, uint128_t address, uint64_t service, bool activate)
+  {
+    const MeshNode *outer = pairingSubscriber;
+    pairingSubscriber = subscriber;
+    advertisementPairing(secret, address, service, subscriber->applicationID, activate);
+    pairingSubscriber = outer;
+  }
+  void replayAdvertisementPairingFor(const MeshNode *subscriber, uint128_t secret, uint128_t address, uint64_t service)
+  {
+    const MeshNode *outer = pairingSubscriber;
+    pairingSubscriber = subscriber;
+    replayAdvertisementPairing(secret, address, service, subscriber->applicationID);
+    pairingSubscriber = outer;
+  }
+
 };

@@ -19,8 +19,10 @@ from prodigy_sdk import (
    MetricPair,
    NeuronHub,
    NeuronEvent,
+   Pairing,
    ReactorEvent,
    ResourceDelta,
+   ServiceRole,
    SubscriptionPairing,
    TlsIdentity,
 )
@@ -33,6 +35,8 @@ STAT_ACTIVE_PAIRINGS = 2
 STAT_RESOURCE_DELTAS = 3
 STAT_CREDENTIAL_REFRESHES = 4
 STAT_DATACENTER_TAG = 5
+# The subscriber dials the advertiser application's `clients` service.
+ADVERTISER_APPLICATION = "PythonMeshPingPongAdvertiser"
 
 
 class Role(Enum):
@@ -40,12 +44,13 @@ class Role(Enum):
    SUBSCRIBER = auto()
 
 
-def advertisement_key(pairing: AdvertisementPairing) -> tuple[int, int, bytes]:
-   return pairing.service, pairing.application_id, pairing.address.bytes
+# The secret is unique to one pairing, so it keys the pairing tables.
+def advertisement_key(pairing: AdvertisementPairing) -> bytes:
+   return pairing.secret.bytes
 
 
-def subscription_key(pairing: SubscriptionPairing) -> tuple[int, int, int, bytes]:
-   return pairing.service, pairing.port, pairing.application_id, pairing.address.bytes
+def subscription_key(pairing: SubscriptionPairing) -> bytes:
+   return pairing.secret.bytes
 
 
 class MeshDispatch(DefaultDispatch):
@@ -55,8 +60,8 @@ class MeshDispatch(DefaultDispatch):
       self.pairing_events = 0
       self.resource_delta_events = 0
       self.credentials_refresh_events = 0
-      self._active_advertisements: dict[tuple[int, int, bytes], AdvertisementPairing] = {}
-      self._active_subscriptions: dict[tuple[int, int, int, bytes], SubscriptionPairing] = {}
+      self._active_advertisements: dict[bytes, AdvertisementPairing] = {}
+      self._active_subscriptions: dict[bytes, SubscriptionPairing] = {}
       self._tls_identities: dict[str, TlsIdentity] = {}
 
    def seed(self, parameters: ContainerParameters) -> None:
@@ -129,10 +134,17 @@ class MeshDispatch(DefaultDispatch):
          self._active_subscriptions.pop(subscription_key(pairing), None)
 
 
-async def next_active_pairing(queue: "asyncio.Queue[AdvertisementPairing | SubscriptionPairing]") -> AdvertisementPairing | SubscriptionPairing:
+def is_advertiser_clients(pairing: Pairing) -> bool:
+   return pairing.peer_application_name == ADVERTISER_APPLICATION and pairing.role == ServiceRole.CLIENTS
+
+
+async def next_active_pairing(
+   queue: "asyncio.Queue[Pairing]",
+   accept=lambda pairing: True,
+) -> Pairing:
    while True:
       pairing = await queue.get()
-      if pairing.activate:
+      if pairing.activate and accept(pairing):
          return pairing
 
 
@@ -219,7 +231,7 @@ async def main() -> None:
    parameters = neuron.parameters()
    dispatch.seed(parameters)
    dispatch.publish_stats(async_neuron.hub)
-   role = Role.ADVERTISER if parameters.advertises else Role.SUBSCRIBER
+   role = Role.ADVERTISER if parameters.own_services else Role.SUBSCRIBER
 
    pairing_seen = False
    mesh_complete = False
@@ -228,7 +240,7 @@ async def main() -> None:
 
    if role is Role.ADVERTISER:
       server, completed = await start_advertiser_server(
-         parameters.advertises[0].port,
+         parameters.own_services[0].port,
          dispatch,
       )
       await neuron.ready()
@@ -236,14 +248,14 @@ async def main() -> None:
       reactor.source(next_active_pairing(dispatch.advertisements))
       reactor.source(run_advertiser_server(server, completed))
    else:
-      reactor.source(next_active_pairing(dispatch.subscriptions))
+      reactor.source(next_active_pairing(dispatch.subscriptions, is_advertiser_clients))
 
    while True:
       event = await reactor.next()
       match event:
-         case ReactorEvent(app=AdvertisementPairing()):
-            pairing_seen = True
-         case ReactorEvent(app=SubscriptionPairing() as pairing):
+         # Advertisement and subscription pairings share one record type; the
+         # role of this container says which queue produced it.
+         case ReactorEvent(app=Pairing() as pairing):
             pairing_seen = True
             if role is Role.SUBSCRIBER and not mesh_started:
                mesh_started = True

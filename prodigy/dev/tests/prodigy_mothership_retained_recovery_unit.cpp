@@ -10,6 +10,15 @@
 #include <prodigy/mothership/mothership.retained.recovery.command.h>
 #include <prodigy/mothership/mothership.tidesdb.migration.h>
 
+static ContainerOwnService retainedOwnService(uint64_t service, uint16_t port)
+{
+  ContainerOwnService own = {};
+  own.role = prodigyPairingServiceRole(service);
+  own.shardGroup = prodigyPairingServiceShardGroup(service);
+  own.port = port;
+  return own;
+}
+
 static bool retainedDescriptorLockChecksDrainProducer(void)
 {
   using namespace MothershipTidesMigration;
@@ -275,10 +284,13 @@ static void assertGraphReplicaSnapshotRecovery()
       std::memcpy(parameters.private6.network.v6, container_network_subnet6.value, 11);
       parameters.private6.network.v6[11] = 7; parameters.private6.network.v6[14] = index;
       parameters.private6.network.v6[15] = 1;
-      parameters.statefulMeshRoles.sibling = MeshServices::constrainPrefixToGroup(plan.stateful.siblingPrefix, 0);
-      parameters.statefulMeshRoles.seeding = MeshServices::constrainPrefixToGroup(plan.stateful.seedingPrefix, 0);
-      parameters.advertisesOnPorts[parameters.statefulMeshRoles.sibling] = 12001;
-      parameters.advertisesOnPorts[parameters.statefulMeshRoles.seeding] = 12002;
+      parameters.applicationName.assign("Inventory"_ctv);
+      parameters.ownRoles = prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings)) |
+          prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::seeding));
+      parameters.shardGroup = 0;
+      parameters.shardGroups = 1;
+      parameters.ownServices.push_back(retainedOwnService(MeshServices::constrainPrefixToGroup(plan.stateful.siblingPrefix, 0), 12001));
+      parameters.ownServices.push_back(retainedOwnService(MeshServices::constrainPrefixToGroup(plan.stateful.seedingPrefix, 0), 12002));
       prodigyPopulateDefaultStatefulTopology(parameters.statefulTopology, 0, plan.config);
       parameters.statefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
       Whitehole egress = plan.whiteholes[0]; egress.hasAddress = true;
@@ -359,12 +371,14 @@ static void assertSingleHolderCohortSnapshotRecovery()
     std::memcpy(parameters.private6.network.v6, container_network_subnet6.value, 11);
     parameters.private6.network.v6[11] = 7; parameters.private6.network.v6[14] = index;
     parameters.private6.network.v6[15] = 1;
-    parameters.statefulMeshRoles.client = roles.client;
-    parameters.statefulMeshRoles.sibling = roles.sibling;
-    parameters.statefulMeshRoles.seeding = roles.seeding;
-    parameters.advertisesOnPorts[roles.client] = 12000;
-    parameters.advertisesOnPorts[roles.sibling] = 12001;
-    parameters.advertisesOnPorts[roles.seeding] = 12002;
+    parameters.applicationName.assign("Inventory"_ctv);
+    parameters.ownRoles = prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients)) |
+        prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings)) | prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::seeding));
+    parameters.shardGroup = 0;
+    parameters.shardGroups = 1;
+    parameters.ownServices.push_back(retainedOwnService(roles.client, 12000));
+    parameters.ownServices.push_back(retainedOwnService(roles.sibling, 12001));
+    parameters.ownServices.push_back(retainedOwnService(roles.seeding, 12002));
     prodigyPopulateDefaultStatefulTopology(parameters.statefulTopology, 0, plan.config);
     machine.parameters.push_back(parameters); machine.observedCreatedAtMs.push_back(1791000000000LL + index);
     NeuronContainerBootstrap bootstrap; String failure;
@@ -395,8 +409,8 @@ static void assertSingleHolderCohortSnapshotRecovery()
   }
   assert(clientMembers == 3);
   auto clientless = machines;
-  clientless[1].parameters[0].statefulMeshRoles.client = 0;
-  clientless[1].parameters[0].advertisesOnPorts.erase(roles.client);
+  clientless[1].parameters[0].ownRoles &= uint8_t(~prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients)));
+  clientless[1].parameters[0].ownServices.erase(clientless[1].parameters[0].ownServices.begin());
   auto refused = source;
   assert(!mothershipPrepareRetainedRecoverySnapshot(refused, source.masterAuthority.deploymentPlans, clientless, bundle, &failure));
 }
@@ -1079,10 +1093,13 @@ int main()
     std::memcpy(params.private6.network.v6,container_network_subnet6.value,11);
     params.private6.network.v6[11]=7;params.private6.network.v6[12]=0;params.private6.network.v6[13]=0;params.private6.network.v6[14]=i;params.private6.network.v6[15]=1;
     for(uint64_t service=1;service<=16;++service) {
-      SubscriptionPairing subscriptionPairing = {};subscriptionPairing.secret=service;subscriptionPairing.address=service+100;subscriptionPairing.service=service;subscriptionPairing.port=uint16_t(5000+service);
-      params.subscriptionPairings.insert(service,subscriptionPairing);
-      AdvertisementPairing advertisementPairing = {};advertisementPairing.secret=service+200;advertisementPairing.address=service+300;advertisementPairing.service=service+1000;
-      params.advertisementPairings.insert(service+1000,advertisementPairing);
+      ProdigyPairingFrame subscriptionPairing = {};subscriptionPairing.role=uint8_t(ProdigySDK::ServiceRole::clients);subscriptionPairing.secret=service;subscriptionPairing.address=service+100;
+      subscriptionPairing.pairingToken=(uint64_t(service)<<48)|(uint64_t(1)<<40);subscriptionPairing.port=uint16_t(5000+service);
+      (void)subscriptionPairing.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Catalog"),7);
+      params.subscriptionPairings.push_back(subscriptionPairing);
+      ProdigyPairingFrame advertisementPairing = subscriptionPairing;advertisementPairing.secret=service+200;advertisementPairing.address=service+300;advertisementPairing.port=0;
+      (void)advertisementPairing.setPeerApplicationName(reinterpret_cast<const uint8_t *>("Gateway"),7);
+      params.advertisementPairings.push_back(advertisementPairing);
     }
     input.parameters.push_back(params);input.observedCreatedAtMs.push_back(1790040000000LL);machines.push_back(input);
   }

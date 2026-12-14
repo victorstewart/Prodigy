@@ -27,6 +27,9 @@ foreach(_prodigy_dns_forbidden IN ITEMS
   "struct ResolveRequest"
   "struct ResolveResult"
   "memcpy(&bool"
+  "<< 48"
+  "<< 40"
+  "selectService("
 )
   string(FIND
     "${_prodigy_dns_sources}"
@@ -55,9 +58,12 @@ foreach(_prodigy_dns_required IN ITEMS
   "bool sessionReady(void) const"
   "request.transportGeneration = 0"
   "void replayPending(void)"
-  "transportConnected(std::uint64_t connectedService,"
-  "serviceLost(std::uint64_t lostService,"
-  "handleFrame(std::uint64_t sourceService,"
+  "resolverApplicationName[] = \"DNS\""
+  "resolverRole = ServiceRole::clients"
+  "selectResolver(const char *peerApplicationName,"
+  "transportConnected(const PairingSecret& connectedSecret,"
+  "serviceLost(const PairingSecret& lostSecret,"
+  "handleFrame(const PairingSecret& sourceSecret,"
   "generation != transportGeneration"
 )
   string(FIND

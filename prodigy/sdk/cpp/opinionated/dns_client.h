@@ -4,10 +4,12 @@
 #pragma once
 
 #include "dns_wire.h"
+#include "../prodigy_service_role.h"
 
 #include <networking/async.dns.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -22,10 +24,16 @@ public:
 
   static constexpr std::size_t maximumPendingRequests = 64;
 
+  // The resolver is the peer application "DNS" in role `clients`. A
+  // transport is identified by its pairing's secret (ProdigySDK::U128).
+  static constexpr char resolverApplicationName[] = "DNS";
+  static constexpr ServiceRole resolverRole = ServiceRole::clients;
+  using PairingSecret = std::array<std::uint8_t, 16>;
+
   struct Transport {
     void *context = nullptr;
     bool (*send)(void *context,
-                 std::uint64_t service,
+                 const PairingSecret& pairingSecret,
                  const std::uint8_t *data,
                  std::size_t size) = nullptr;
     void (*deadlineChanged)(void *context, TimePoint deadline) = nullptr;
@@ -39,7 +47,7 @@ public:
   // The client, transport context, and callback contexts must outlive every
   // callback. Callbacks may reenter the client but must not destroy it.
   // Transport generations are nonzero and must increase for every replacement
-  // transport, including after service reselection.
+  // transport, including after resolver reselection.
 
 private:
 
@@ -73,8 +81,8 @@ private:
   };
 
   Transport transport;
-  std::uint64_t service = 0;
-  std::uint16_t applicationID = 0;
+  PairingSecret resolverSecret {};
+  bool resolverSelected = false;
   std::uint64_t transportGeneration = 0;
   std::uint64_t nextIdentifier = 1;
   std::uint64_t nextGeneration = 1;
@@ -192,12 +200,12 @@ private:
 
   bool send(const String& frame)
   {
-    if (!transport || !connected || service == 0)
+    if (!transport || !connected || !resolverSelected)
     {
       return false;
     }
     ExternalCall external(*this);
-    return transport.send(transport.context, service, frame.data(), frame.size());
+    return transport.send(transport.context, resolverSecret, frame.data(), frame.size());
   }
 
   bool activeSession(void) const
@@ -223,11 +231,14 @@ private:
            session.generation == expectedChallenge.generation;
   }
 
+  // The challenge's application and service numbers are the resolver's own
+  // and opaque here: the client echoes them, and the acknowledgement must
+  // repeat the challenge exactly. The pairing secret already binds the
+  // transport to the selected resolver.
   bool handleSession(const std::uint8_t *data, std::size_t size)
   {
     Session session;
-    if (!parseSession(data, size, session) || session.service != service ||
-        session.applicationID != applicationID || authenticated)
+    if (!parseSession(data, size, session) || authenticated)
     {
       return false;
     }
@@ -501,19 +512,26 @@ public:
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
 
-  bool selectService(std::uint64_t selectedService,
-                     std::uint16_t selectedApplicationID)
+  // Selects the resolver from an active subscription pairing; only the peer
+  // ("DNS", clients) is accepted.
+  bool selectResolver(const char *peerApplicationName,
+                      std::size_t peerApplicationNameBytes,
+                      ServiceRole peerRole,
+                      const PairingSecret& pairingSecret)
   {
-    if (stopping || selectedService == 0 || selectedApplicationID == 0)
+    constexpr std::size_t resolverNameBytes = sizeof(resolverApplicationName) - 1;
+    if (stopping || peerApplicationName == nullptr || peerApplicationNameBytes != resolverNameBytes ||
+        std::memcmp(peerApplicationName, resolverApplicationName, resolverNameBytes) != 0 ||
+        peerRole != resolverRole)
     {
       return false;
     }
-    if (service == selectedService && applicationID == selectedApplicationID)
+    if (resolverSelected && resolverSecret == pairingSecret)
     {
       return true;
     }
-    service = selectedService;
-    applicationID = selectedApplicationID;
+    resolverSecret = pairingSecret;
+    resolverSelected = true;
     connected = false;
     authenticated = false;
     echoSent = false;
@@ -522,10 +540,10 @@ public:
     return true;
   }
 
-  bool transportConnected(std::uint64_t connectedService,
+  bool transportConnected(const PairingSecret& connectedSecret,
                           std::uint64_t generation)
   {
-    if (stopping || service == 0 || connectedService != service || generation == 0)
+    if (stopping || !resolverSelected || connectedSecret != resolverSecret || generation == 0)
     {
       return false;
     }
@@ -546,10 +564,10 @@ public:
     return true;
   }
 
-  bool serviceLost(std::uint64_t lostService,
+  bool serviceLost(const PairingSecret& lostSecret,
                    std::uint64_t generation)
   {
-    if (service == 0 || lostService != service || generation == 0 ||
+    if (!resolverSelected || lostSecret != resolverSecret || generation == 0 ||
         generation != transportGeneration)
     {
       return false;
@@ -562,12 +580,12 @@ public:
     return true;
   }
 
-  bool handleFrame(std::uint64_t sourceService,
+  bool handleFrame(const PairingSecret& sourceSecret,
                    std::uint64_t generation,
                    const std::uint8_t *data,
                    std::size_t size)
   {
-    if (stopping || !connected || sourceService != service || generation == 0 ||
+    if (stopping || !connected || !resolverSelected || sourceSecret != resolverSecret || generation == 0 ||
         generation != transportGeneration)
     {
       return false;
@@ -595,7 +613,7 @@ public:
 
   bool ready(void) const override
   {
-    return !stopping && transport && service != 0 && applicationID != 0;
+    return !stopping && transport && resolverSelected;
   }
 
   bool sessionReady(void) const

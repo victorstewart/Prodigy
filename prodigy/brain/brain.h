@@ -89,8 +89,8 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #pragma once
 #include <charconv>
 
-#ifndef NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
-#define NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE 0
+#ifndef PRODIGY_DEV_FAKE_IPV4_ROUTE
+#define PRODIGY_DEV_FAKE_IPV4_ROUTE 0
 #endif
 
 enum class BrainTimeoutFlags : uint64_t {
@@ -2378,7 +2378,6 @@ public:
   bytell_hash_set<Mothership *> activeMotherships;
   bytell_hash_set<String> pendingReservedApplicationNames;
   bytell_hash_set<uint16_t> pendingReservedApplicationIDs;
-  bytell_hash_set<uint16_t> pendingServiceReservationApplications;
   bytell_hash_set<uint16_t> pendingApiCredentialApplications;
   struct PendingConfigureOwnershipReceipt
   {
@@ -2567,7 +2566,6 @@ public:
   Vector<PublicTlsDNS01CleanupIntent> publicTlsDNS01CleanupIntents;
   uint32_t publicTlsDNS01CleanupDispatchDepth = 0;
   bytell_hash_map<String, uint16_t> reservedApplicationIDsByName;
-  bytell_hash_map<uint16_t, String> reservedApplicationNamesByID;
   bytell_hash_map<String, ApplicationServiceIdentity> reservedApplicationServicesByNameKey;
   bytell_hash_map<uint64_t, ApplicationServiceIdentity> reservedApplicationServicesByID;
   bytell_hash_map<uint32_t, String> reservedApplicationServiceNamesBySlotKey;
@@ -11055,8 +11053,8 @@ public:
     if (send.sentAtMs != 0 && send.ioGeneration == neuron->ioGeneration &&
         nowMs - send.sentAtMs < statefulMemberRetirementResendMs) return;
     String payload;
-    if (!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(
-            payload, prodigyStatefulMemberRetirementNoticeFor(record))) return;
+    if (!ProdigyWire::serializeStatefulMemberRetirementControlPayload(
+            payload, prodigyStatefulMemberRetirementControlFor(record))) return;
     send.ioGeneration = neuron->ioGeneration;
     send.sentAtMs = nowMs;
     Message::construct(neuron->wBuffer, NeuronTopic::statefulMemberRetired, member->uuid, payload);
@@ -15831,12 +15829,126 @@ public:
   }
 
   // Every application, Nametag's included, takes the same generic admission:
-  // its deployment plan is the source of truth for its own shape.
+  // its deployment plan is the source of truth for its own shape, and it
+  // advertises only its own application's roles.
   bool validateDeploymentApplicationIdentity(const DeploymentPlan& plan, String& failure) const
   {
-    (void)plan;
-    failure.clear();
-    return true;
+    return prodigyValidatePlanAdvertisesOwnApplication(plan, failure);
+  }
+
+  // Whether a live deployment's plan advertises the role a subscription
+  // names: an explicit advertisement of that application and role, or a
+  // stateful plan's derived prefix for it.
+  static bool planAdvertisesSubscription(const DeploymentPlan& plan, uint64_t service)
+  {
+    for (const Advertisement& advertisement : plan.advertisements)
+    {
+      if ((advertisement.service >> 40) == (service >> 40)) return true;
+    }
+    if (plan.isStateful == false || plan.config.applicationID != uint16_t(service >> 48)) return false;
+    switch (prodigyPairingServiceRole(service))
+    {
+      case uint8_t(ProdigySDK::ServiceRole::clients): return plan.stateful.clientPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::siblings): return plan.stateful.siblingPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::cousins): return plan.stateful.cousinPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::seeding): return plan.stateful.seedingPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::sharding): return plan.stateful.shardingPrefix != 0;
+      default: return false;
+    }
+  }
+
+  static constexpr uint32_t maxRefusedPairingActivationsPerContainer = 16;
+
+  void notePairingActivationRefused(NeuronView *neuron, uint128_t containerUUID, uint64_t service, bool advertisement)
+  {
+    auto found = containers.find(containerUUID);
+    if (found == containers.end() || found->second == nullptr || neuron == nullptr ||
+        found->second->machine != neuron->machine)
+    {
+      return;
+    }
+    ContainerView *container = found->second;
+    String application = pairingApplicationName(uint16_t(service >> 48));
+    std::fprintf(stderr, "ProdigyBrain: a Neuron refused a pairing activation: container=%llx deployment=%llu %s %s role=%u group=%u (the peer could not be named)\n",
+                 (unsigned long long)container->uuid, (unsigned long long)container->deploymentID,
+                 advertisement ? "advertisement" : "subscription", application.c_str(),
+                 unsigned(prodigyPairingServiceRole(service)), unsigned(prodigyPairingServiceShardGroup(service)));
+    std::fflush(stderr);
+    const std::pair<uint64_t, bool> entry(service, advertisement);
+    auto& refused = container->refusedPairingActivations;
+    if (std::find(refused.begin(), refused.end(), entry) != refused.end()) return;
+    if (refused.size() >= maxRefusedPairingActivationsPerContainer) refused.erase(refused.begin());
+    refused.push_back(entry);
+  }
+
+  Vector<RefusedPairing> refusedPairingsOf(const ApplicationDeployment *deployment) const
+  {
+    Vector<RefusedPairing> refusedPairings = {};
+    for (const ContainerView *container : deployment->containers)
+    {
+      if (container == nullptr) continue;
+      for (const auto& [service, advertisement] : container->refusedPairingActivations)
+      {
+        RefusedPairing refused = {};
+        refused.applicationName = pairingApplicationName(uint16_t(service >> 48));
+        if (refused.applicationName.empty())
+        {
+          refused.applicationName.snprintf<"unreserved-{itoa}"_ctv>(uint64_t(service >> 48));
+        }
+        refused.role = prodigyPairingServiceRole(service);
+        refused.shardGroup = prodigyPairingServiceShardGroup(service);
+        refused.advertisement = advertisement;
+        bool merged = false;
+        for (RefusedPairing& existing : refusedPairings)
+        {
+          if (existing.applicationName.equals(refused.applicationName) && existing.role == refused.role &&
+              existing.shardGroup == refused.shardGroup && existing.advertisement == refused.advertisement)
+          {
+            existing.containers += 1;
+            merged = true;
+            break;
+          }
+        }
+        if (merged == false)
+        {
+          refused.containers = 1;
+          refusedPairings.push_back(std::move(refused));
+        }
+      }
+    }
+    return refusedPairings;
+  }
+
+  // Contract 4(b): each subscription of the plan that no live deployment of
+  // the subscribed application advertises, named so a typo or a missing role
+  // stays visible. An unreserved application is named by its ID.
+  Vector<UnpairedSubscription> unpairedSubscriptionsOf(const DeploymentPlan& plan) const
+  {
+    Vector<UnpairedSubscription> unpairedSubscriptions = {};
+    for (const Subscription& subscription : plan.subscriptions)
+    {
+      const uint16_t subscribedApplicationID = uint16_t(subscription.service >> 48);
+      bool advertised = false;
+      if (auto it = deploymentsByApp.find(subscribedApplicationID); it != deploymentsByApp.end())
+      {
+        for (const ApplicationDeployment *deployment = it->second; deployment != nullptr && advertised == false;
+             deployment = deployment->previous)
+        {
+          advertised = planAdvertisesSubscription(deployment->plan, subscription.service);
+        }
+      }
+      if (advertised) continue;
+      UnpairedSubscription unpaired = {};
+      unpaired.applicationName = pairingApplicationName(subscribedApplicationID);
+      if (unpaired.applicationName.empty())
+      {
+        unpaired.applicationName.snprintf<"unreserved-{itoa}"_ctv>(uint64_t(subscribedApplicationID));
+      }
+      unpaired.role = prodigyPairingServiceRole(subscription.service);
+      unpaired.shardGroup = prodigyPairingServiceShardGroup(subscription.service);
+      unpairedSubscriptions.push_back(std::move(unpaired));
+    }
+    return unpairedSubscriptions;
   }
 
   // The plan-only part of spinApplication admission (deployment.plan.admission.h).
@@ -24996,7 +25108,7 @@ public:
     }
 
     bool fakeIPv4Mode = false;
-#if NAMETAG_PRODIGY_DEV_FAKE_IPV4_ROUTE
+#if PRODIGY_DEV_FAKE_IPV4_ROUTE
     if (const char *mode = getenv("PRODIGY_DEV_FAKE_IPV4_MODE"); mode && mode[0] == '1' && mode[1] == '\0')
     {
       fakeIPv4Mode = true;
@@ -51733,6 +51845,16 @@ public:
               do
               {
                 DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
+                deploymentReport.unpairedSubscriptions = unpairedSubscriptionsOf(workingDeployment->plan);
+                deploymentReport.refusedPairings = refusedPairingsOf(workingDeployment);
+                for (const UnpairedSubscription& unpaired : deploymentReport.unpairedSubscriptions)
+                {
+                  if (std::find(report.unpairedSubscriptions.begin(), report.unpairedSubscriptions.end(), unpaired) ==
+                      report.unpairedSubscriptions.end())
+                  {
+                    report.unpairedSubscriptions.push_back(unpaired);
+                  }
+                }
                 summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
                 summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
                 report.deploymentReports.push_back(std::move(deploymentReport));
@@ -51758,6 +51880,7 @@ public:
               if (newestFailure)
               {
                 report.deploymentReports.push_back(newestFailure->terminalReport);
+                report.deploymentReports.back().deploymentID = newestFailure->deploymentID;
               }
             }
 
@@ -52224,7 +52347,7 @@ public:
                           return;
                         }
                         if (!pending->admitted) return;
-                        String architecture(machineCpuArchitectureName(nametagCurrentBuildMachineArchitecture()));
+                        String architecture(machineCpuArchitectureName(prodigyCurrentBuildMachineArchitecture()));
                         if (!prodigyValidateSameClusterUpgradeTarget(approved, architecture,
                             pending->admittedClusterUUID, &pending->failure)) return;
                         if (approved.contract.requiredFreeBytes == 0 ||
@@ -53001,205 +53124,6 @@ public:
           String serializedResponse;
           BitseryEngine::serialize(serializedResponse, response);
           Message::construct(mothership->wBuffer, MothershipTopic::configureManagementEndpoint, serializedResponse);
-          break;
-        }
-      case MothershipTopic::reserveServiceID:
-        {
-          // request{4}
-          String serializedRequest;
-          Message::extractToStringView(args, serializedRequest);
-
-          ApplicationServiceReserveRequest request;
-          ApplicationServiceReserveResponse response;
-          response.success = false;
-
-          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
-          {
-            response.failure.assign("invalid request payload"_ctv);
-          }
-          else if (request.serviceName.size() == 0)
-          {
-            response.failure.assign("serviceName required"_ctv);
-          }
-          else
-          {
-            uint16_t applicationID = request.applicationID;
-            if (applicationID == 0 && request.applicationName.size() > 0)
-            {
-              if (resolveReservedApplicationID(request.applicationName, applicationID) == false)
-              {
-                response.failure.assign("applicationName not reserved"_ctv);
-              }
-            }
-
-            if (response.failure.size() == 0)
-            {
-              if (applicationID == 0)
-              {
-                response.failure.assign("applicationID required"_ctv);
-              }
-              else if (pendingReservedApplicationIDs.contains(applicationID) ||
-                       pendingServiceReservationApplications.contains(applicationID))
-              {
-                response.failure.assign("service reservation durability pending; retry"_ctv);
-              }
-              else if (isApplicationIDReserved(applicationID) == false)
-              {
-                response.failure.assign("applicationID not reserved"_ctv);
-              }
-              else
-              {
-                response.applicationID = applicationID;
-                if (auto byID = reservedApplicationNamesByID.find(applicationID); byID != reservedApplicationNamesByID.end())
-                {
-                  response.applicationName = byID->second;
-                }
-                else
-                {
-                  response.applicationName.assign(request.applicationName.data(), request.applicationName.size());
-                }
-                response.serviceName.assign(request.serviceName.data(), request.serviceName.size());
-
-                ApplicationServiceIdentity existing;
-                if (resolveReservedApplicationService(applicationID, request.serviceName, existing))
-                {
-                  if (request.requestedServiceSlot != 0 && request.requestedServiceSlot != existing.serviceSlot)
-                  {
-                    response.failure.assign("serviceName already reserved with different serviceSlot"_ctv);
-                  }
-                  else if (request.kind != ApplicationServiceIdentity::Kind::unspecified && request.kind != existing.kind)
-                  {
-                    response.failure.assign("serviceName already reserved with different kind"_ctv);
-                  }
-                  else
-                  {
-                    response.service = materializeReservedService(existing);
-                    response.serviceSlot = existing.serviceSlot;
-                    response.kind = existing.kind;
-                    response.success = true;
-                    response.created = false;
-                  }
-                }
-                else if (request.createIfMissing == false)
-                {
-                  response.failure.assign("serviceName not reserved"_ctv);
-                }
-                else
-                {
-                  ApplicationServiceIdentity identity;
-                  identity.applicationID = applicationID;
-                  identity.serviceName = request.serviceName;
-                  identity.kind = request.kind;
-                  const auto priorNextServiceSlot = nextReservableServiceSlotByApplication.find(applicationID);
-                  const bool hadPreviousNextServiceSlot = priorNextServiceSlot != nextReservableServiceSlotByApplication.end();
-                  const uint8_t previousNextServiceSlot = hadPreviousNextServiceSlot ? priorNextServiceSlot->second : 0;
-
-                  if (request.kind == ApplicationServiceIdentity::Kind::unspecified)
-                  {
-                    response.failure.assign("service kind required to create service"_ctv);
-                  }
-                  else if (request.requestedServiceSlot != 0)
-                  {
-                    identity.serviceSlot = request.requestedServiceSlot;
-                  }
-                  else
-                  {
-                    identity.serviceSlot = takeNextReservableServiceSlot(applicationID);
-                    if (identity.serviceSlot == 0)
-                    {
-                      response.failure.assign("serviceSlot allocation exhausted"_ctv);
-                    }
-                  }
-
-                  if (response.failure.size() == 0)
-                  {
-                    String reserveFailure;
-                    if (reserveApplicationServiceMapping(identity, &reserveFailure) == false)
-                    {
-                      response.failure = reserveFailure;
-                    }
-                    else
-                    {
-                      response.service = materializeReservedService(identity);
-                      response.serviceSlot = identity.serviceSlot;
-                      response.kind = identity.kind;
-                      response.success = true;
-                      response.created = true;
-                      ApplicationServiceIdentity candidate = identity;
-                      candidate.serviceName.assign(identity.serviceName.data(), identity.serviceName.size());
-                      const String candidateNameKey = makeReservedServiceNameKey(candidate.applicationID, candidate.serviceName);
-                      const uint64_t candidateService = materializeReservedService(candidate);
-                      const uint32_t candidateSlotKey = makeReservedServiceSlotKey(candidate.applicationID, candidate.serviceSlot);
-                      const uint64_t authorityEpoch = masterAuthorityEpoch;
-                      const uint64_t streamIncarnation = mothership->connectionIncarnation;
-                      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-                      pendingServiceReservationApplications.insert(applicationID);
-                      persistLocalRuntimeStateAsync(
-                          [this, lifetime, mothership, streamIncarnation, authorityEpoch, candidate = std::move(candidate),
-                           candidateNameKey, candidateService, candidateSlotKey, previousNextServiceSlot,
-                           hadPreviousNextServiceSlot, response = std::move(response)](bool durable) mutable {
-                            if (lifetime.expired()) return;
-                            pendingServiceReservationApplications.erase(candidate.applicationID);
-                            if (masterAuthorityEpoch != authorityEpoch) return;
-                            auto current = reservedApplicationServicesByNameKey.find(candidateNameKey);
-                            auto currentService = reservedApplicationServicesByID.find(candidateService);
-                            auto currentSlot = reservedApplicationServiceNamesBySlotKey.find(candidateSlotKey);
-                            const bool candidateCurrent = current != reservedApplicationServicesByNameKey.end() &&
-                                                          current->second.applicationID == candidate.applicationID &&
-                                                          current->second.serviceSlot == candidate.serviceSlot &&
-                                                          current->second.kind == candidate.kind &&
-                                                          current->second.serviceName.equals(candidate.serviceName) &&
-                                                          currentService != reservedApplicationServicesByID.end() &&
-                                                          currentService->second.serviceName.equals(candidate.serviceName) &&
-                                                          currentSlot != reservedApplicationServiceNamesBySlotKey.end() &&
-                                                          currentSlot->second.equals(candidate.serviceName);
-                            if (durable == false)
-                            {
-                              if (candidateCurrent)
-                              {
-                                reservedApplicationServicesByNameKey.erase(candidateNameKey);
-                                reservedApplicationServicesByID.erase(candidateService);
-                                reservedApplicationServiceNamesBySlotKey.erase(candidateSlotKey);
-                                if (hadPreviousNextServiceSlot)
-                                {
-                                  nextReservableServiceSlotByApplication.insert_or_assign(candidate.applicationID, previousNextServiceSlot);
-                                }
-                                else
-                                {
-                                  nextReservableServiceSlotByApplication.erase(candidate.applicationID);
-                                }
-                              }
-                              response.success = false;
-                              response.created = false;
-                              response.failure.assign("failed to persist service reservation"_ctv);
-                            }
-                            else if (candidateCurrent && nBrains > 1)
-                            {
-                              String serializedIdentity;
-                              BitseryEngine::serialize(serializedIdentity, candidate);
-                              queueBrainReplication(BrainTopic::replicateApplicationServiceReservation, serializedIdentity);
-                            }
-
-                            if (activeMotherships.contains(mothership) == false ||
-                                mothership->connectionIncarnation != streamIncarnation ||
-                                streamIsActive(mothership) == false || Ring::socketIsClosing(mothership)) return;
-                            String serializedResponse = {};
-                            BitseryEngine::serialize(serializedResponse, response);
-                            Message::construct(mothership->wBuffer, MothershipTopic::reserveServiceID,
-                                               serializedResponse);
-                      (void)flushActiveMothershipSendBuffer(mothership, "request-durable");
-                          });
-                      break;
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          String serializedResponse;
-          BitseryEngine::serialize(serializedResponse, response);
-          Message::construct(mothership->wBuffer, MothershipTopic::reserveServiceID, serializedResponse);
           break;
         }
       case MothershipTopic::upsertTlsVaultFactory:
@@ -57006,6 +56930,20 @@ public:
 #endif
           noteLocalContainerHealthy(containerUUID);
 
+          break;
+        }
+      case NeuronTopic::pairingActivationRefused:
+        {
+          // containerUUID(16) service(8) advertisement(1): that Neuron
+          // refused the activation because the container cannot be told the
+          // peer. Logged and shown in the deployment report.
+          uint128_t containerUUID = 0;
+          uint64_t service = 0;
+          uint8_t advertisement = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, service);
+          Message::extractArg<ArgumentNature::fixed>(args, advertisement);
+          notePairingActivationRefused(neuron, containerUUID, service, advertisement != 0);
           break;
         }
       case NeuronTopic::containerLaunched:

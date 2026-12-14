@@ -182,7 +182,7 @@ printf 'STATEFUL_RESEED_EVIDENCE=%s\n' "$ROOT"
 PROBE=${PRODIGY_RESEED_PROBE_BIN:-}
 [[ -x $PROBE ]] || { echo 'FAIL: PRODIGY_RESEED_PROBE_BIN must name the Cold archive probe' >&2; exit 2; }
 PROBE=$(readlink -f "$PROBE")
-NAMETAG_ROOT=${NAMETAG_ROOT:-/Users/victorstewart/nametag}
+[[ -n ${NAMETAG_ROOT:-} ]] || { echo 'FAIL: NAMETAG_ROOT must name the checkout that provides the reseed helpers' >&2; exit 2; }
 PACKAGING="$NAMETAG_ROOT/infrastructure/prodigy/dev/tests/discombobulator_container_packaging.sh"
 RESEED_WORKLOAD="$NAMETAG_ROOT/infrastructure/prodigy/dev/tests/kv_cold_reseed_workload.sh"
 [[ -r $PACKAGING && -r $RESEED_WORKLOAD ]] || { echo 'FAIL: Nametag reseed helpers are unavailable' >&2; exit 2; }

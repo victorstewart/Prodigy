@@ -143,9 +143,8 @@ prodigy_dev_run_discombobulator_build()
 }
 
 # Harness fixtures deploy generic test workloads. Application IDs 1-10 are
-# production MeshRegistry applications whose plans pass production admission
-# contracts (Nametag, app 6, is one), so a fixture takes a harness ID and the
-# HarnessApp.<id> name the netns harness reserves for it.
+# pre-reserved by the Brain for other applications, so a fixture takes a
+# harness ID and the HarnessApp.<id> name the netns harness reserves for it.
 PRODIGY_DEV_HARNESS_APPLICATION_ID_BASE=40
 
 # Usage: prodigy_dev_harness_application_id [offset]

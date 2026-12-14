@@ -13,6 +13,10 @@ import (
 	neuronhub "github.com/victorstewart/prodigy/sdk/go"
 )
 
+// The advertiser's application name, as its deployment plan declares it. The
+// subscriber recognizes its pairing by this name and the clients role.
+const advertiserApplication = "GoMeshPingPongAdvertiser"
+
 const (
 	meshPingPayload          = "ping"
 	meshPongPayload          = "pong"
@@ -186,11 +190,13 @@ func run() error {
 				}
 			}
 		case eventSubscriptionPairing:
-			if !event.App.Subscription.Activate {
+			pairing := event.App.Subscription
+			if !pairing.Activate ||
+				pairing.Role != neuronhub.ServiceRoleClients ||
+				pairing.PeerApplicationName != advertiserApplication {
 				continue
 			}
 
-			pairing := event.App.Subscription
 			reactor.Once(meshEvent{Kind: eventSubscriberPong}, func() error {
 				return runSubscriberPing(pairing)
 			})
@@ -203,8 +209,10 @@ func run() error {
 }
 
 func detectRole(params neuronhub.ContainerParameters) (role, uint16) {
-	if len(params.Advertises) > 0 {
-		return roleAdvertiser, params.Advertises[0].Port
+	for _, service := range params.OwnServices {
+		if service.Role == neuronhub.ServiceRoleClients {
+			return roleAdvertiser, service.Port
+		}
 	}
 
 	return roleSubscriber, 0

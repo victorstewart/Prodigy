@@ -8,7 +8,7 @@
 #include <prodigy/stateful.shard.groups.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
-// recovery and the Nametag source baseline) relayed over control streams.
+// recovery and the source baseline) relayed over control streams.
 constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 
 #pragma once
@@ -216,76 +216,10 @@ static bool consumeBytes(uint8_t *& cursor, uint8_t *terminal, uint64_t length)
   return true;
 }
 
-static bool consumeContainerPairingPayload(uint8_t *& cursor, uint8_t *terminal, bool includesPort)
+static bool consumeNeuronPairingControlPayload(uint8_t *& cursor, uint8_t *terminal)
 {
-  if (cursor == nullptr || terminal == nullptr || cursor > terminal)
-  {
-    return false;
-  }
-
-  uint128_t secret = 0;
-  uint128_t address = 0;
-  uint64_t service = 0;
-  uint16_t applicationID = 0;
-  bool activate = false;
-  bool ok = false;
-
-  if (includesPort)
-  {
-    uint16_t port = 0;
-    ok = ProdigyWire::deserializeSubscriptionPairingPayload(
-        cursor,
-        uint64_t(terminal - cursor),
-        secret,
-        address,
-        service,
-        port,
-        applicationID,
-        activate);
-  }
-  else
-  {
-    ok = ProdigyWire::deserializeAdvertisementPairingPayload(
-        cursor,
-        uint64_t(terminal - cursor),
-        secret,
-        address,
-        service,
-        applicationID,
-        activate);
-  }
-
-  if (ok == false)
-  {
-    return false;
-  }
-
-  cursor = terminal;
-  return true;
-}
-
-static bool consumeNeuronPairingControlPayload(uint8_t *& cursor, uint8_t *terminal, bool includesPort)
-{
-  uint128_t secret = 0;
-  uint128_t address = 0;
-  uint64_t service = 0;
-  uint16_t applicationID = 0;
-  bool activate = false;
-  bool replayRuntime = false;
-  bool ok = false;
-
-  if (includesPort)
-  {
-    uint16_t port = 0;
-    ok = ProdigyWire::deserializeSubscriptionPairingControlPayload(
-        cursor, uint64_t(terminal - cursor), secret, address, service, port, applicationID, activate, replayRuntime);
-  }
-  else
-  {
-    ok = ProdigyWire::deserializeAdvertisementPairingControlPayload(
-        cursor, uint64_t(terminal - cursor), secret, address, service, applicationID, activate, replayRuntime);
-  }
-
+  ProdigyWire::NeuronPairingControl control = {};
+  bool ok = ProdigyWire::deserializeNeuronPairingControlPayload(cursor, uint64_t(terminal - cursor), control);
   if (ok)
   {
     cursor = terminal;
@@ -356,7 +290,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::addMachines:
     case MothershipTopic::reserveApplicationID:
     case MothershipTopic::reserveDeploymentVersionID:
-    case MothershipTopic::reserveServiceID:
     case MothershipTopic::upsertTlsVaultFactory:
     case MothershipTopic::upsertApiCredentialSet:
     case MothershipTopic::credentialExpiryNotices:
@@ -442,12 +375,14 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved38:
     case MothershipTopic::reserved39:
     case MothershipTopic::reserved40:
+    // Retired named-service reservation.
+    case MothershipTopic::reserved12:
     // Retired Mothership tunnel-provider configuration.
     case MothershipTopic::reserved27:
     // Retired materialized stateful recovery and retained stateful re-arm.
     case MothershipTopic::reserved31:
     case MothershipTopic::reserved68:
-    // Retired three-site Nametag qualification matrix.
+    // Retired three-site qualification matrix.
     case MothershipTopic::reserved63:
     // Retired cluster-pair enrollment, revocation and epoch rotation.
     case MothershipTopic::reserved41:
@@ -463,7 +398,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     // Retired COUSIN route authority.
     case MothershipTopic::reserved52:
     case MothershipTopic::reserved53:
-    // Retired Hot retained handoff.
+    // Retired kv retained handoff.
     case MothershipTopic::reserved54:
     // Retired MASQUE gateway authority, private BGP secret and readiness.
     case MothershipTopic::reserved55:
@@ -891,7 +826,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
 
   switch (NeuronTopic(rawTopic))
   {
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
     case NeuronTopic::reserved63:
@@ -922,7 +857,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved56:
     case NeuronTopic::reserved57:
     case NeuronTopic::reserved58:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case NeuronTopic::reserved59:
     // Retired gateway and private BGP readiness receipts.
     case NeuronTopic::reserved62:
@@ -933,7 +868,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved76:
     // Retired local topology handoff.
     case NeuronTopic::reserved78:
-    // Retired Hot retained handoff member control.
+    // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
@@ -1072,6 +1007,16 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         ProdigyRecoveryProgress progress = {};
         return ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID,
                                                                    progress, lastAdvanceMs);
+      }
+    case NeuronTopic::pairingActivationRefused:
+      {
+        // containerUUID(16) service(8) advertisement(1)
+        uint128_t containerUUID = 0;
+        uint64_t service = 0;
+        uint8_t advertisement = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+            extractFixed(cursor, terminal, service) && prodigyPairingServiceRole(service) != 0 &&
+            extractFixed(cursor, terminal, advertisement) && advertisement <= 1 && cursor == terminal;
       }
     case NeuronTopic::containerLaunched:
       {
@@ -1323,9 +1268,9 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       {
         uint128_t recipientUUID = 0;
         return extractFixed(cursor, terminal, recipientUUID) && recipientUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementNoticeBytes) && cursor == terminal;
+            consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementControlBytes) && cursor == terminal;
       }
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
     case NeuronTopic::reserved63:
@@ -1356,7 +1301,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved56:
     case NeuronTopic::reserved57:
     case NeuronTopic::reserved58:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case NeuronTopic::reserved59:
     // Retired gateway and private BGP readiness receipts.
     case NeuronTopic::reserved62:
@@ -1367,7 +1312,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved76:
     // Retired local topology handoff.
     case NeuronTopic::reserved78:
-    // Retired Hot retained handoff member control.
+    // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
@@ -1537,7 +1482,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::singleHolder:
       {
-        // containerUUID(16) body{4}: the exact 18-byte single-holder notice
+        // containerUUID(16) body{4}: the exact 16-byte single-holder notice
         uint128_t containerUUID = 0;
         String body = {};
         ProdigySingleHolderNotice notice = {};
@@ -1606,7 +1551,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         {
           return false;
         }
-        return consumeNeuronPairingControlPayload(cursor, terminal, false);
+        return consumeNeuronPairingControlPayload(cursor, terminal);
       }
     case NeuronTopic::subscriptionPairing:
       {
@@ -1615,7 +1560,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         {
           return false;
         }
-        return consumeNeuronPairingControlPayload(cursor, terminal, true);
+        return consumeNeuronPairingControlPayload(cursor, terminal);
       }
     case NeuronTopic::resetSwitchboardState:
       {
@@ -1744,7 +1689,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         ProdigyStatefulMemberRetirementAck ack = {};
         return ProdigyWire::deserializeStatefulMemberRetirementAckPayload(args, uint64_t(terminal - args), ack);
       }
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
     case ContainerTopic::reserved24:
@@ -1759,13 +1704,13 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved17:
     case ContainerTopic::reserved18:
     case ContainerTopic::reserved20:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case ContainerTopic::reserved21:
     // Retired global single-writer control.
     case ContainerTopic::reserved33:
-    // Retired App6-only graceful-drain capability and receipt.
+    // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
-    // Retired local topology handoff. The name stays until Nametag stops
+    // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
@@ -1840,7 +1785,7 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
 
   switch (ContainerTopic(rawTopic))
   {
-    // Retired cross-cluster stateful data authority and three-site Nametag
+    // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
     case ContainerTopic::reserved24:
@@ -1855,13 +1800,13 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved17:
     case ContainerTopic::reserved18:
     case ContainerTopic::reserved20:
-    // Retired app6 Truth mesh receipt.
+    // Retired single-writer mesh receipt.
     case ContainerTopic::reserved21:
     // Retired global single-writer control.
     case ContainerTopic::reserved33:
-    // Retired App6-only graceful-drain capability and receipt.
+    // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
-    // Retired local topology handoff. The name stays until Nametag stops
+    // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
@@ -1900,38 +1845,10 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
                request.phase == ProdigyWire::ResourceDeltaPhase::request;
       }
     case ContainerTopic::advertisementPairing:
-      {
-        uint128_t secret = 0;
-        uint128_t address = 0;
-        uint64_t service = 0;
-        uint16_t applicationID = 0;
-        bool activate = false;
-        return ProdigyWire::deserializeAdvertisementPairingPayload(
-            args,
-            uint64_t(terminal - args),
-            secret,
-            address,
-            service,
-            applicationID,
-            activate);
-      }
     case ContainerTopic::subscriptionPairing:
       {
-        uint128_t secret = 0;
-        uint128_t address = 0;
-        uint64_t service = 0;
-        uint16_t port = 0;
-        uint16_t applicationID = 0;
-        bool activate = false;
-        return ProdigyWire::deserializeSubscriptionPairingPayload(
-            args,
-            uint64_t(terminal - args),
-            secret,
-            address,
-            service,
-            port,
-            applicationID,
-            activate);
+        ProdigyPairingFrame pairing = {};
+        return ProdigyWire::deserializeContainerPairingPayload(args, uint64_t(terminal - args), pairing);
       }
     case ContainerTopic::datacenterUniqueTag:
       {

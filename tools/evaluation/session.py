@@ -181,8 +181,6 @@ def start(root, manifest):
             if not match:
                 raise RuntimeError("Application identity reservation failed: " + output)
             state["applicationID"] = int(match[1])
-            client.command("reserveServiceID", name, json.dumps({"applicationName": APPLICATION,
-                           "applicationID": state["applicationID"], "serviceName": "http", "kind": "stateless"}))
             output = client.command("registerRoutableSubnet", name, json.dumps({
                 "name": "hello-prodigy-public-ipv4", "kind": "BGP", "prefix": "198.18.0.10/32",
                 "usage": "wormholes", "ingressScope": "singleMachine"}))

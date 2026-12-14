@@ -56,7 +56,7 @@ _check_drain_region("prodigy/neuron/neuron.h" "      case NeuronTimeoutFlags::ki
 _check_drain_region("prodigy/neuron/containers.h" "  void enableKillSwitch(void)" "  void disableKillSwitch(void)")
 _check_drain_region("prodigy/types.h" "  uint32_t stopTimeoutSeconds(void) const" "\n  }\n")
 
-# The retired App6-only topic carries nothing: no runtime sends or accepts it.
+# The retired single-application topic carries nothing: no runtime sends or accepts it.
 file(GLOB_RECURSE _runtime "${PRODIGY_ROOT}/prodigy/*.h" "${PRODIGY_ROOT}/switchboard/*.h" "${PRODIGY_ROOT}/enums/*.h")
 foreach(_source IN LISTS _runtime)
    if(_source MATCHES "/dev/tests/")

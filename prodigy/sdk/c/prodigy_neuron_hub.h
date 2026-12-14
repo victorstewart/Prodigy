@@ -16,8 +16,8 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "1.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V1"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 3u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 8u
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 4u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 10u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -25,10 +25,22 @@ extern "C" {
  * when the remaining payload is too short to encode that many elements. */
 #define PRODIGY_MAX_MESSAGE_FRAME_BYTES (256u * 1024u * 1024u)
 #define PRODIGY_MAX_WIRE_COLLECTION_ELEMENTS (16u * 1024u)
-/* The single-holder notice body: exactly 18 bytes, little-endian, packed:
- * version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0/1). */
-#define PRODIGY_SINGLE_HOLDER_NOTICE_VERSION 1u
-#define PRODIGY_SINGLE_HOLDER_NOTICE_BYTES 18u
+/* The single-holder notice body: exactly 16 bytes, little-endian, packed:
+ * version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
+ * shard_group u32, generation u64 (never 0). */
+#define PRODIGY_SINGLE_HOLDER_NOTICE_VERSION 2u
+#define PRODIGY_SINGLE_HOLDER_NOTICE_BYTES 16u
+/* A stateless application's service, or a peer that has no shard group. */
+#define PRODIGY_NO_SHARD_GROUP 0xFFFFFFFFu
+/* Application names are 1-96 bytes of [A-Za-z0-9_.-]. */
+#define PRODIGY_MAX_APPLICATION_NAME_BYTES 96u
+#define PRODIGY_MAX_ISOLATED_CHILD_CGROUPS 64u
+/* The pairing body (topics 4 and 5): version u8 (1), activate u8 (0/1),
+ * role u8 (1-5), reserved u8 (0), service_shard_group u32,
+ * peer_shard_group u32, port u16, secret u128, address u128,
+ * pairing_token u64, name_length u8 (1-96), peer_application_name. */
+#define PRODIGY_PAIRING_FRAME_VERSION 1u
+#define PRODIGY_PAIRING_FRAME_FIXED_BYTES 55u
 #define PRODIGY_AEGIS_ALIGNMENT 16u
 #define PRODIGY_AEGIS_HEADER_BYTES 24u
 #define PRODIGY_AEGIS_MAX_FRAME_BYTES (2u * 1024u * 1024u)
@@ -109,33 +121,56 @@ typedef struct prodigy_string_pair {
   prodigy_bytes value;
 } prodigy_string_pair;
 
-typedef struct prodigy_advertised_port {
-  uint64_t service;
-  uint16_t port;
-} prodigy_advertised_port;
-
-typedef struct prodigy_advertisement_pairing {
-  prodigy_u128 secret;
-  prodigy_u128 address;
-  uint64_t service;
-  uint16_t application_id;
-  uint8_t activate;
-} prodigy_advertisement_pairing;
-
-typedef struct prodigy_subscription_pairing {
-  prodigy_u128 secret;
-  prodigy_u128 address;
-  uint64_t service;
-  uint16_t port;
-  uint16_t application_id;
-  uint8_t activate;
-} prodigy_subscription_pairing;
-
+/* The one role numbering every Prodigy application sees, mirroring
+ * ProdigySDK::ServiceRole (prodigy/sdk/cpp/prodigy_service_role.h). Zero and
+ * 6-255 are invalid on the wire. */
 typedef enum prodigy_service_role {
-  PRODIGY_SERVICE_ROLE_NONE = 0,
-  PRODIGY_SERVICE_ROLE_ADVERTISER = 1,
-  PRODIGY_SERVICE_ROLE_SUBSCRIBER = 2
+  PRODIGY_SERVICE_ROLE_CLIENTS = 1,
+  PRODIGY_SERVICE_ROLE_SIBLINGS = 2,
+  PRODIGY_SERVICE_ROLE_COUSINS = 3,
+  PRODIGY_SERVICE_ROLE_SEEDING = 4,
+  PRODIGY_SERVICE_ROLE_SHARDING = 5
 } prodigy_service_role;
+
+/* One of this member's own advertised services. */
+typedef struct prodigy_own_service {
+  prodigy_service_role role;
+  uint32_t shard_group;
+  uint16_t port;
+} prodigy_own_service;
+
+/* A pairing as this container sees it. In a subscription pairing the peer is
+ * the advertiser: its application, the role it advertises and its group. In an
+ * advertisement pairing the peer is the subscriber's application; role and
+ * service_shard_group say which of this container's own services it is for,
+ * and peer_shard_group is the subscriber's own group. Both directions use this
+ * one record; startup pairings have activate 1.
+ *
+ * pairing_token is transitional and opaque. Only the Aegis pairing hash reads
+ * it; applications must not, and it will be removed. */
+typedef struct prodigy_pairing {
+  uint8_t activate;
+  prodigy_service_role role;
+  uint32_t service_shard_group;
+  uint32_t peer_shard_group;
+  uint16_t port;
+  prodigy_u128 secret;
+  prodigy_u128 address;
+  uint64_t pairing_token;
+  uint8_t peer_application_name_length;
+  /* NUL-terminated for convenience; the length is authoritative. */
+  char peer_application_name[PRODIGY_MAX_APPLICATION_NAME_BYTES + 1u];
+} prodigy_pairing;
+
+typedef prodigy_pairing prodigy_advertisement_pairing;
+typedef prodigy_pairing prodigy_subscription_pairing;
+
+/* Which end of a pairing an Aegis session is. */
+typedef enum prodigy_pairing_side {
+  PRODIGY_PAIRING_SIDE_NONE = 0,
+  PRODIGY_PAIRING_SIDE_ADVERTISER = 1,
+  PRODIGY_PAIRING_SIDE_SUBSCRIBER = 2
+} prodigy_pairing_side;
 
 typedef struct prodigy_aegis_frame_header {
   uint32_t size;
@@ -145,8 +180,8 @@ typedef struct prodigy_aegis_frame_header {
 
 typedef struct prodigy_aegis_session {
   prodigy_u128 secret;
-  uint64_t service;
-  prodigy_service_role role;
+  uint64_t pairing_token;
+  prodigy_pairing_side side;
 } prodigy_aegis_session;
 
 #define PRODIGY_RESOURCE_DELTA_VERSION 2u
@@ -221,8 +256,6 @@ typedef struct prodigy_resize_adoption_declaration {
  * took its place; that member's pairings were delivered first. */
 typedef struct prodigy_stateful_member_retirement {
   uint64_t sequence;
-  uint16_t application_id;
-  uint64_t deployment_id;
   prodigy_u128 container_uuid;
   prodigy_u128 address;
   uint32_t shard_group;
@@ -294,14 +327,27 @@ typedef struct prodigy_container_parameters {
   uint32_t memory_mb;
   uint32_t storage_mb;
   uint16_t logical_cores;
+  int32_t isolated_child_cgroups[PRODIGY_MAX_ISOLATED_CHILD_CGROUPS];
+  size_t isolated_child_cgroup_count;
+  /* The background child's inherited cgroup FD, or -1 when there is none. */
+  int32_t background_child_cgroup;
   int32_t neuron_fd;
   int32_t low_cpu;
   int32_t high_cpu;
-  prodigy_advertised_port *advertises;
-  size_t advertise_count;
-  prodigy_subscription_pairing *subscription_pairings;
+  /* This container's own application name, NUL-terminated. */
+  uint8_t application_name_length;
+  char application_name[PRODIGY_MAX_APPLICATION_NAME_BYTES + 1u];
+  /* Bit r is set when this member holds role r (1-5); bit 5 (sharding) means
+   * the plan is sharded. */
+  uint8_t own_roles;
+  /* PRODIGY_NO_SHARD_GROUP and 0 when stateless. */
+  uint32_t shard_group;
+  uint32_t shard_groups;
+  prodigy_own_service *own_services;
+  size_t own_service_count;
+  prodigy_pairing *subscription_pairings;
   size_t subscription_pairing_count;
-  prodigy_advertisement_pairing *advertisement_pairings;
+  prodigy_pairing *advertisement_pairings;
   size_t advertisement_pairing_count;
   prodigy_ip_prefix private6;
   uint8_t just_crashed;
@@ -310,11 +356,13 @@ typedef struct prodigy_container_parameters {
   size_t flag_count;
   uint8_t has_credential_bundle;
   prodigy_credential_bundle credential_bundle;
+  uint32_t task_attempt_number;
 } prodigy_container_parameters;
 
 /* One decoded single-holder notice. */
 typedef struct prodigy_single_holder_notice {
-  uint64_t service;
+  prodigy_service_role role;
+  uint32_t shard_group;
   uint64_t generation;
   uint8_t is_holder;
 } prodigy_single_holder_notice;
@@ -376,13 +424,14 @@ typedef struct prodigy_neuron_hub_callbacks {
       void *context,
       prodigy_neuron_hub *hub,
       const prodigy_stateful_member_retirement *retirement);
-  /* This member's status for its shard group's single-holder `clients`
-   * service. Prodigy pairs subscribers of other applications only with the
-   * holder; the generation grows on every holder change. */
+  /* This member's status for its single-holder service (role, shard_group).
+   * Prodigy pairs subscribers of other applications only with the holder; the
+   * generation grows on every holder change. */
   void (*single_holder)(
       void *context,
       prodigy_neuron_hub *hub,
-      uint64_t service,
+      prodigy_service_role role,
+      uint32_t shard_group,
       uint64_t generation,
       uint8_t is_holder);
 } prodigy_neuron_hub_callbacks;
@@ -518,10 +567,9 @@ prodigy_result prodigy_build_credentials_refresh_ack_payload_frame(
     size_t payload_size,
     prodigy_bytes *frame);
 
-/* Decodes version(1) sequence(8) applicationID(2) deploymentID(8)
- * containerUUID(16) address(16) shardGroup(4) replacementContainerUUID(16)
- * replacementAddress(16); any malformed or invalid notice is
- * PRODIGY_RESULT_PROTOCOL. */
+/* Decodes version(2) sequence(8) containerUUID(16) address(16) shardGroup(4)
+ * replacementContainerUUID(16) replacementAddress(16), exactly 77 bytes; any
+ * malformed or invalid notice, version 1 included, is PRODIGY_RESULT_PROTOCOL. */
 prodigy_result prodigy_decode_stateful_member_retirement_payload(
     const uint8_t *payload,
     size_t payload_size,
@@ -546,13 +594,39 @@ prodigy_result prodigy_decode_credential_bundle(
     size_t size,
     prodigy_credential_bundle *bundle);
 
-/* Strict: exactly PRODIGY_SINGLE_HOLDER_NOTICE_BYTES, version 1, a nonzero
- * service and generation, and is_holder 0 or 1; otherwise
+/* Strict: exactly PRODIGY_SINGLE_HOLDER_NOTICE_BYTES, version 2, a role of
+ * 1-5, reserved 0, a nonzero generation, and is_holder 0 or 1; otherwise
  * PRODIGY_RESULT_PROTOCOL and `notice` is zeroed. */
 prodigy_result prodigy_decode_single_holder_notice(
     const uint8_t *data,
     size_t size,
     prodigy_single_holder_notice *notice);
+
+/* Nonzero when `role` is one of the five roles. */
+int prodigy_service_role_valid(uint32_t role);
+
+/* Nonzero when `name` is 1-96 bytes of [A-Za-z0-9_.-] not starting with a digit. */
+int prodigy_application_name_valid(const uint8_t *name, size_t size);
+
+/* Strict pairing body decode (topics 4 and 5): version 1, activate 0 or 1, a
+ * role of 1-5, reserved 0, a valid peer name, and no trailing byte; otherwise
+ * PRODIGY_RESULT_PROTOCOL and `pairing` is zeroed. */
+prodigy_result prodigy_decode_pairing_payload(
+    const uint8_t *data,
+    size_t size,
+    prodigy_pairing *pairing);
+
+/* Nonzero when the pairing's peer is application `name` (NUL-terminated) in
+ * `role`, e.g. ("DNS", PRODIGY_SERVICE_ROLE_CLIENTS) for the resolver. */
+int prodigy_pairing_peer_is(
+    const prodigy_pairing *pairing,
+    const char *name,
+    prodigy_service_role role);
+
+/* Nonzero when this member holds `role` (own_roles bit). */
+int prodigy_container_parameters_holds_role(
+    const prodigy_container_parameters *parameters,
+    prodigy_service_role role);
 
 prodigy_neuron_hub *prodigy_neuron_hub_create(
     const prodigy_neuron_hub_callbacks *callbacks,
@@ -572,11 +646,12 @@ int prodigy_neuron_hub_fd(const prodigy_neuron_hub *hub);
 const prodigy_container_parameters *prodigy_neuron_hub_parameters(
     const prodigy_neuron_hub *hub);
 
-/* The latest single-holder status of this member's advertised `service`;
- * unknown before the first notice for it. */
+/* The latest single-holder status of this member's own service
+ * (role, shard_group); unknown before the first notice for it. */
 prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
     const prodigy_neuron_hub *hub,
-    uint64_t service);
+    prodigy_service_role role,
+    uint32_t shard_group);
 
 prodigy_result prodigy_neuron_hub_handle_message_frame(
     prodigy_neuron_hub *hub,
