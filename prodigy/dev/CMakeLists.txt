@@ -3430,7 +3430,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    endforeach()
 endif()
 
-# Mothership registries and the retained-quorum observer write their scratch
+# Mothership, the retained-quorum observer and the CPU quota unit write scratch
 # under TMPDIR (tests/test_scratch.h). Point it at this build tree so parallel
 # runs never fill a small /tmp tmpfs. The unix-connect and daemon units bind
 # Unix sockets under their scratch and keep a short fixed /tmp root so each
@@ -3443,7 +3443,8 @@ foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
        NOT prodigy_scratch_test STREQUAL "prodigy_mothership_unix_connect_unit" AND
        NOT prodigy_scratch_test STREQUAL "prodigy_mothership_daemon_unit")
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
-   elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit")
+   elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit" OR
+           prodigy_scratch_test STREQUAL "prodigy_container_cpu_quota_unit")
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
    endif()
 endforeach()

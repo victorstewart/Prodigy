@@ -1,4 +1,5 @@
 #include <prodigy/neuron/container.cpu.quota.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
 #include <atomic>
 #include <cstdio>
@@ -16,11 +17,11 @@
 // when either cannot be applied.
 int main()
 {
-  char directory[] = "/tmp/prodigy-cpu-quota.XXXXXX";
-  if (mkdtemp(directory) == nullptr) return EXIT_FAILURE;
+  auto directory = prodigyTestScratchTemplate("prodigy-cpu-quota.XXXXXX");
+  if (mkdtemp(directory.data()) == nullptr) return EXIT_FAILURE;
 
   const std::filesystem::path root(directory);
-  const int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   auto set = [&](const char *name, const char *value) { std::ofstream(root / name) << value << '\n'; };
   auto get = [&](const char *name) {
     std::ifstream file(root / name);
