@@ -454,6 +454,35 @@ static void testAdmittedUpdateRejectsUnfencedRequests(TestSuite& suite)
                  "legacy_update_topic_is_not_an_admission_bypass");
   }
   else suite.expect(false, "legacy_update_topic_emits_rejection");
+  // The serial v2 request queued its bundle proof on the artifact worker, and
+  // the quiesce below drops a job the worker has not taken yet. Wait until the
+  // worker has created its stage, so the private-root staging check that reuses
+  // this fixture does not depend on scheduling. The Ring is not run here: the
+  // proof's completion would discard the stage. The five-minute bound only stops
+  // a real hang.
+  if (brain.pendingMothershipUpdateArtifact != nullptr)
+  {
+    const String& staged = brain.pendingMothershipUpdateArtifact->stagedBundlePath;
+    const std::filesystem::path stagedPath(std::string(reinterpret_cast<const char *>(staged.data()), staged.size()));
+    const std::string stagePrefix = stagedPath.filename().string() + ".incoming.";
+    const auto bound = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    bool stageCreated = false;
+    while (stageCreated == false && std::chrono::steady_clock::now() < bound)
+    {
+      std::error_code error = {};
+      for (std::filesystem::directory_iterator it(stagedPath.parent_path(), error), end; !error && it != end;
+           it.increment(error))
+      {
+        if (it->path().filename().string().rfind(stagePrefix, 0) == 0)
+        {
+          stageCreated = true;
+          break;
+        }
+      }
+      if (stageCreated == false) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    suite.expect(stageCreated, "admitted_update_serial_v2_proof_stages_bundle_before_quiesce");
+  }
   if (brain.artifactIO)
   {
     suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()),

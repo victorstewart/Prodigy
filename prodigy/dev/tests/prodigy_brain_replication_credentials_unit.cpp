@@ -2684,10 +2684,12 @@ public:
         complete = true;
         Ring::exit = true;
       }
-      // The worker finishes whatever disk work it holds; on a loaded shared
-      // disk that takes seconds. The bound only stops a hung fixture.
-      else if (++retries < 60'000)
+      else if (++retries < 300'000)
       {
+        // A hang guard, not a deadline: the I/O worker finishes whatever disk
+        // work it holds and exits when the scheduler runs it, which a loaded
+        // host or shared disk can delay well past a second. 300'000 retries of
+        // at least 1 ms is five minutes or more.
         queue(retry, 1);
       }
       else
@@ -5957,8 +5959,12 @@ static void testReplicatedMetadataDeploymentPersistenceAdmission(TestSuite& suit
 static void testReplicatedArtifactCapacityReconcilesWithoutPrematureAck(TestSuite& suite)
 {
   ScopedAsyncMothershipRing scopedRing = {};
+  // A hang guard, not a deadline: the artifact worker and the durable
+  // snapshot it acknowledges run when the scheduler lets them, which a loaded
+  // host can delay well past two seconds. Five minutes only stops a real hang.
   auto pumpUntil = [&](auto&& ready, const char *name) {
-    for (uint32_t attempt = 0; attempt < 200 && !ready(); ++attempt) scopedRing.runFor(10);
+    const auto bound = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    while (!ready() && std::chrono::steady_clock::now() < bound) scopedRing.runFor(10);
     suite.expect(ready(), name);
   };
   TestBrain follower = {};

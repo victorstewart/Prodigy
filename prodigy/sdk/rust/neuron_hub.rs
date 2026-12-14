@@ -2382,6 +2382,118 @@ impl Writer
    }
 }
 
+/// A dedicated-CPU container's cores as the kernel holds them now.
+/// `ContainerParameters::low_cpu` and `high_cpu` are only the cores the
+/// container launched on: the Neuron may move them while it runs (a defrag
+/// shifts them, an in-place step extends them) and re-pins every pinned
+/// thread to the same index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContainerCpuRange
+{
+   pub low_cpu: i32,
+   pub high_cpu: i32,
+}
+
+#[cfg(target_os = "linux")]
+mod container_cpu
+{
+   // cpu_set_t: 1024 bits.
+   pub type CpuSet = [u64; 16];
+
+   extern "C" {
+      fn sched_setaffinity(pid: i32, size: usize, mask: *const CpuSet) -> i32;
+      fn sched_getaffinity(pid: i32, size: usize, mask: *mut CpuSet) -> i32;
+   }
+
+   pub fn set_this_thread(mask: &CpuSet) -> std::io::Result<()>
+   {
+      // pid 0 is the calling thread.
+      if unsafe { sched_setaffinity(0, std::mem::size_of::<CpuSet>(), mask) } == 0
+      {
+         Ok(())
+      }
+      else
+      {
+         Err(std::io::Error::last_os_error())
+      }
+   }
+
+   pub fn this_thread() -> std::io::Result<CpuSet>
+   {
+      let mut mask: CpuSet = [0; 16];
+      if unsafe { sched_getaffinity(0, std::mem::size_of::<CpuSet>(), &mut mask) } == 0
+      {
+         Ok(mask)
+      }
+      else
+      {
+         Err(std::io::Error::last_os_error())
+      }
+   }
+}
+
+/// The container's current cores, one contiguous range. Containers do not
+/// mount cgroupfs: a short-lived thread asks for every CPU and the kernel
+/// clamps the request to the container's cpuset. A shared-CPU container may
+/// not set its affinity, so it reads the shared cores it already has.
+#[cfg(target_os = "linux")]
+pub fn container_current_cpu_range() -> io::Result<ContainerCpuRange>
+{
+   let granted = std::thread::spawn(|| {
+      let _ = container_cpu::set_this_thread(&[u64::MAX; 16]);
+      container_cpu::this_thread()
+   })
+   .join()
+   .map_err(|_| io::Error::new(io::ErrorKind::Other, "CPU range probe thread panicked"))??;
+   let mut range: Option<ContainerCpuRange> = None;
+   for cpu in 0..1024i32
+   {
+      if granted[(cpu / 64) as usize] & (1u64 << (cpu % 64)) == 0
+      {
+         continue;
+      }
+      range = match range
+      {
+         None => Some(ContainerCpuRange { low_cpu: cpu, high_cpu: cpu }),
+         Some(current) if cpu == current.high_cpu + 1 => Some(ContainerCpuRange { low_cpu: current.low_cpu, high_cpu: cpu }),
+         Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "the container's cores are not one contiguous range")),
+      };
+   }
+   range.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the container has no cores"))
+}
+
+/// Pin the calling thread to the index-th core of the container's current
+/// range, then read the range again: if the Neuron moved the cores in
+/// between, pin again on the new range. Returns the core. A move after this
+/// returns is the Neuron's to follow.
+#[cfg(target_os = "linux")]
+pub fn pin_this_thread_to_container_cpu_index(index: u32) -> io::Result<i32>
+{
+   for _ in 0..16
+   {
+      let before = container_current_cpu_range()?;
+      if i64::from(index) > i64::from(before.high_cpu - before.low_cpu)
+      {
+         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the index is past the container's last core"));
+      }
+      let cpu = before.low_cpu + index as i32;
+      let mut mask: container_cpu::CpuSet = [0; 16];
+      mask[(cpu / 64) as usize] |= 1u64 << (cpu % 64);
+      match container_cpu::set_this_thread(&mask)
+      {
+         Ok(()) => {}
+         // EINVAL: the core left the container between the read and the pin.
+         Err(error) if error.raw_os_error() == Some(22) => continue,
+         Err(error) => return Err(error),
+      }
+      if container_current_cpu_range()? == before
+      {
+         return Ok(cpu);
+      }
+   }
+   Err(io::Error::new(io::ErrorKind::WouldBlock, "the container's cores kept moving"))
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -2470,6 +2582,35 @@ mod tests {
             is_holder,
          });
       }
+   }
+
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn container_cpu_range_pins_to_an_index_of_the_current_range()
+   {
+      // Its own thread, so the test harness thread keeps its affinity.
+      std::thread::spawn(|| {
+         let range = match container_current_cpu_range()
+         {
+            Ok(range) => range,
+            // This host's cpuset is not one contiguous range.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => return,
+            Err(error) => panic!("current range unreadable: {error}"),
+         };
+         assert!(range.low_cpu >= 0 && range.high_cpu >= range.low_cpu);
+         let last = (range.high_cpu - range.low_cpu) as u32;
+         assert_eq!(pin_this_thread_to_container_cpu_index(last).unwrap(), range.high_cpu);
+         let mask = container_cpu::this_thread().unwrap();
+         let set: Vec<i32> = (0..1024).filter(|cpu| mask[(cpu / 64) as usize] & (1u64 << (cpu % 64)) != 0).collect();
+         assert_eq!(set, vec![range.high_cpu]);
+         assert_eq!(container_current_cpu_range().unwrap(), range);
+         assert_eq!(
+            pin_this_thread_to_container_cpu_index(last + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+         );
+      })
+      .join()
+      .unwrap();
    }
 
    #[test]

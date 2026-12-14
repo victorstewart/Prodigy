@@ -1,6 +1,10 @@
 /* Copyright 2026 Victor Stewart */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* sched_setaffinity and the CPU_* macros */
+#endif
+
 #include "prodigy_neuron_hub.h"
 
 #include <aegis/aegis.h>
@@ -8,6 +12,10 @@
 
 #include <errno.h>
 #include <limits.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
@@ -3524,4 +3532,90 @@ prodigy_result prodigy_neuron_hub_acknowledge_stateful_member_retired(
   result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
+}
+
+#if defined(__linux__)
+static void *prodigy_cpu_range_probe(void *argument)
+{
+  cpu_set_t *set = (cpu_set_t *)argument;
+  cpu_set_t every;
+  CPU_ZERO(&every);
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) CPU_SET(cpu, &every);
+  /* A shared-CPU container's seccomp policy refuses this; the read below then
+   * returns the affinity the thread already has. */
+  (void)sched_setaffinity(0, sizeof(every), &every);
+  CPU_ZERO(set);
+  if (sched_getaffinity(0, sizeof(*set), set) != 0) CPU_ZERO(set);
+  return NULL;
+}
+#endif
+
+prodigy_result prodigy_container_current_cpu_range(int32_t *low_cpu, int32_t *high_cpu)
+{
+  if (low_cpu == NULL || high_cpu == NULL) return PRODIGY_RESULT_ARGUMENT;
+  *low_cpu = -1;
+  *high_cpu = -1;
+#if defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  pthread_t probe;
+  int failed = pthread_create(&probe, NULL, prodigy_cpu_range_probe, &set);
+  if (failed == 0) failed = pthread_join(probe, NULL);
+  if (failed != 0)
+  {
+    errno = failed;
+    return PRODIGY_RESULT_IO;
+  }
+  int32_t low = -1, high = -1;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+  {
+    if (CPU_ISSET(cpu, &set) == 0) continue;
+    if (low < 0) low = cpu;
+    else if (cpu != high + 1) return PRODIGY_RESULT_PROTOCOL;
+    high = cpu;
+  }
+  if (low < 0) return PRODIGY_RESULT_PROTOCOL;
+  *low_cpu = low;
+  *high_cpu = high;
+  return PRODIGY_RESULT_OK;
+#else
+  errno = ENOSYS;
+  return PRODIGY_RESULT_IO;
+#endif
+}
+
+prodigy_result prodigy_pin_this_thread_to_container_cpu_index(uint32_t index, int32_t *pinned_cpu)
+{
+#if defined(__linux__)
+  for (int attempt = 0; attempt < 16; ++attempt)
+  {
+    int32_t low = -1, high = -1, low_after = -1, high_after = -1;
+    prodigy_result result = prodigy_container_current_cpu_range(&low, &high);
+    if (result != PRODIGY_RESULT_OK) return result;
+    if (index > (uint32_t)(high - low)) return PRODIGY_RESULT_ARGUMENT;
+    const int cpu = low + (int)index;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (sched_setaffinity(0, sizeof(set), &set) != 0)
+    {
+      /* EINVAL: the core left the container between the read and the pin. */
+      if (errno == EINVAL) continue;
+      return PRODIGY_RESULT_IO;
+    }
+    result = prodigy_container_current_cpu_range(&low_after, &high_after);
+    if (result != PRODIGY_RESULT_OK) return result;
+    if (low_after == low && high_after == high)
+    {
+      if (pinned_cpu != NULL) *pinned_cpu = cpu;
+      return PRODIGY_RESULT_OK;
+    }
+  }
+  return PRODIGY_RESULT_AGAIN;
+#else
+  (void)index;
+  (void)pinned_cpu;
+  errno = ENOSYS;
+  return PRODIGY_RESULT_IO;
+#endif
 }

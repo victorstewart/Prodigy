@@ -1,6 +1,7 @@
 /* Copyright 2026 Victor Stewart */
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#define _GNU_SOURCE /* the CPU_* macros for the CPU range checks */
 #define _POSIX_C_SOURCE 200809L
 
 #include "prodigy_neuron_hub.h"
@@ -12,6 +13,10 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #ifndef PRODIGY_SDK_FIXTURES_DIR
 #define PRODIGY_SDK_FIXTURES_DIR "prodigy/sdk/fixtures"
@@ -1474,6 +1479,38 @@ static void test_single_holder(void)
   free(fixture_frame);
 }
 
+#if defined(__linux__)
+/* The container CPU range helpers on the test's own cpuset: the range is
+ * contiguous on a build host, a thread pins to its last index and reads back
+ * exactly that core, and an index past the range is refused. Runs on its own
+ * thread so the main thread's affinity is left alone. */
+static void *cpu_range_checks(void *unused)
+{
+  (void)unused;
+  int32_t low = -1, high = -1;
+  const prodigy_result result = prodigy_container_current_cpu_range(&low, &high);
+  if (result == PRODIGY_RESULT_PROTOCOL)
+  {
+    puts("cpu range checks skipped: this host's cpuset is not one contiguous range");
+    return NULL;
+  }
+  expect_true(result == PRODIGY_RESULT_OK && low >= 0 && high >= low, "current cpu range unreadable");
+  int32_t pinned = -1;
+  expect_true(prodigy_pin_this_thread_to_container_cpu_index((uint32_t)(high - low), &pinned) == PRODIGY_RESULT_OK && pinned == high,
+              "pinning to the last index did not pin to the last core");
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  expect_true(sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) == 1 && CPU_ISSET(high, &set),
+              "the pinned thread is not on exactly its core");
+  int32_t low_again = -1, high_again = -1;
+  expect_true(prodigy_container_current_cpu_range(&low_again, &high_again) == PRODIGY_RESULT_OK && low_again == low && high_again == high,
+              "a pinned thread no longer reads the whole range");
+  expect_true(prodigy_pin_this_thread_to_container_cpu_index((uint32_t)(high - low) + 1u, NULL) == PRODIGY_RESULT_ARGUMENT,
+              "an index past the range was not refused");
+  return NULL;
+}
+#endif
+
 int main(void)
 {
   static const uint8_t private6[16] = {0xfdu};
@@ -2055,6 +2092,11 @@ int main(void)
   free(fixture_aegis_hash);
   free(fixture_aegis_tfo);
   free(fixture_aegis_frame);
+#if defined(__linux__)
+  pthread_t cpu_range_thread;
+  expect_true(pthread_create(&cpu_range_thread, NULL, cpu_range_checks, NULL) == 0 && pthread_join(cpu_range_thread, NULL) == 0,
+              "cpu range check thread failed");
+#endif
   puts("c neuron_hub self-test passed");
   return 0;
 }

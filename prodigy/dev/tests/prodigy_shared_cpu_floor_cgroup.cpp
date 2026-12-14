@@ -92,8 +92,11 @@ static std::vector<pid_t> spinIn(const std::string& leaf, int count)
 
 static void stop(std::vector<pid_t>& pids)
 {
-  for (pid_t pid : pids) prodigyTestKill(pid, SIGKILL);
-  for (pid_t pid : pids) waitpid(pid, nullptr, 0);
+  // spinIn keeps only forked children; prodigyTestKill never signals a pid
+  // at or below 1.
+  for (pid_t pid : pids) (void)prodigyTestKill(pid, SIGKILL);
+  for (pid_t pid : pids)
+    if (pid > 1) waitpid(pid, nullptr, 0);
   pids.clear();
 }
 
