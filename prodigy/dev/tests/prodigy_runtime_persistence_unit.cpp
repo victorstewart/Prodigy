@@ -3256,6 +3256,22 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
                    hasReservation(31, "Inventory"_ctv) && hasReservation(91, "Archive"_ctv),
                "v12_candidate_projects_both_application_id_indexes_and_exact_cursor");
 
+  bytell_hash_set<String> pendingNames;
+  bytell_hash_set<uint16_t> pendingIDs;
+  pendingNames.insert("Inventory"_ctv);
+  pendingNames.insert("Unconfirmed"_ctv);
+  pendingIDs.insert(31);
+  pendingIDs.insert(91);
+  prodigyRetireConfirmedApplicationIDMarkers(candidate.applicationIDs, pendingNames, pendingIDs);
+  suite.expect(pendingNames.size() == 1 && pendingNames.contains("Unconfirmed"_ctv) &&
+                   pendingIDs.size() == 1 && pendingIDs.contains(91),
+               "v12_follower_retires_only_confirmed_pairs");
+  pendingNames.insert("Archive"_ctv);
+  pendingIDs.erase(91);
+  prodigyRetireConfirmedApplicationIDMarkers(candidate.applicationIDs, pendingNames, pendingIDs);
+  suite.expect(pendingNames.size() == 2 && pendingNames.contains("Archive"_ctv) && pendingIDs.empty(),
+               "v12_follower_preserves_name_without_paired_id");
+
   candidate.runtimeState.generation = 13;
   candidate.applicationIDs.cursor = UINT16_MAX;
   // A projected snapshot must own both indexes even if its input is a view.
