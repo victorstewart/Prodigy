@@ -46493,7 +46493,7 @@ static void testRetiredHostReplacementIsRescheduled(TestSuite& suite, bool spare
     machines[index].fragment = 0x14b0 + index;
     machines[index].rack = &racks[index];
     machines[index].lifetime = MachineLifetime::reserved;
-    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
         machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
     machines[index].memoryMB_available = 8'192;
