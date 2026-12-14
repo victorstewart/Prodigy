@@ -4637,8 +4637,8 @@ static void testTopologyArmDeclineReasons(TestSuite& suite)
                    reason == "pending: this Brain cannot activate a topology change"_ctv,
                "topology_arm_declined_names_the_activation_blocker");
 
-  // Placement alone: a machine hosting a live member of the group is not
-  // eligible, so only the fourth machine is, for three members.
+  // The three blue members already exceed their rack's cap, leaving
+  // only the fourth machine eligible for three members.
   Vector<ApplicationDeployment::StatefulPlacement> selected;
   const Vector<uint32_t> oneGroup = {0, 0, 0};
   reason.clear();
@@ -4680,7 +4680,8 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
 {
   using Fit = ApplicationDeployment::TopologyFit;
   struct Host { uint32_t rack; uint32_t blues; };
-  auto run = [&](const Vector<Host>& layout, uint32_t greens, Vector<uint32_t>& placedOn, uint32_t& besideBlue, String& reason) -> Fit {
+  auto run = [&](const Vector<Host>& layout, uint32_t greens, Vector<uint32_t>& placedOn, uint32_t& besideBlue,
+                 String& reason, uint32_t sourceCores = 1) -> Fit {
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
@@ -4690,7 +4691,7 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
     seedCommonPlan(deployment, true);
     deployment.plan.config.type = ApplicationType::stateful;
     deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
-    deployment.plan.config.nLogicalCores = 1;
+    deployment.plan.config.nLogicalCores = sourceCores;
     deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
     deployment.nShardGroups = 1;
     for (uint32_t i = 0; i < 6; ++i) racks[i].uuid = 0x1975b000 + i;
@@ -4702,7 +4703,7 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
       host.rack = &racks[layout[i].rack];
       host.state = MachineState::healthy;
       host.lifetime = MachineLifetime::owned;
-      host.nLogicalCores_available = 8; // room for several members
+      host.nLogicalCores_available = 8 - sourceCores * layout[i].blues;
       host.memoryMB_available = 16'384;
       host.storageMB_available = 16'384;
       host.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
@@ -4727,7 +4728,7 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
       }
     }
     auto target = deployment.plan.config;
-    target.nLogicalCores = 2;
+    target.nLogicalCores = sourceCores + 1;
     Vector<uint32_t> groups = {};
     for (uint32_t g = 0; g < greens; ++g) groups.push_back(0);
     Vector<ApplicationDeployment::StatefulPlacement> selected;
@@ -4796,6 +4797,20 @@ static void testGreenBesideBluePlacement(TestSuite& suite)
   suite.expect(fit == Fit::ready && placedOn.size() == 2 && besideBlue == 1 &&
                    (placedOn[0] == 3 || placedOn[1] == 3),
                "green_placement_uses_a_free_machine_whenever_one_exists");
+
+  // Three 3-core members on four 8-core hosts. A cohort of 4-core
+  // successors can use the free host and two distinct blue hosts.
+  fit = run({{0, 1}, {1, 1}, {2, 1}, {3, 0}}, 3, placedOn, besideBlue, reason, 3);
+  suite.expect(fit == Fit::ready && placedOn.size() == 3 && placedOn[0] == 3 &&
+                   besideBlue == 2 && placedOn[1] != placedOn[2],
+               "green_three_to_four_cores_uses_one_free_and_two_distinct_blue_hosts");
+
+  // Three free hosts on one rack provide only two places. Use both before
+  // sharing a host on another rack, even though the raw host count is three.
+  fit = run({{0, 1}, {1, 1}, {2, 1}, {3, 0}, {3, 0}, {3, 0}}, 3, placedOn, besideBlue, reason, 3);
+  suite.expect(fit == Fit::ready && placedOn.size() == 3 && besideBlue == 1 &&
+                   placedOn[0] >= 3 && placedOn[1] >= 3 && placedOn[0] != placedOn[1] && placedOn[2] < 3,
+               "green_three_to_four_cores_counts_free_slots_within_the_rack_cap");
 }
 
 // Recovery progress at the Brain (contract-recovery-progress.md). A launch

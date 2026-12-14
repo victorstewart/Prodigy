@@ -5484,6 +5484,7 @@ public:
     {
       uint32_t hostingLiveMember = 0, atRackCap = 0;
       Vector<Host *> besideBlue = {};
+      Vector<Rack *> freeSlots = {};
       for (auto& host : hosts)
       {
         if (!host.retained.empty())
@@ -5501,11 +5502,21 @@ public:
             besideBlue.push_back(&host);
           continue;
         }
-        else if (replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
-                 maxReplicasPerRackForShardGroup(need.group, greenBootstrap))
+        else
         {
-          ++atRackCap;
-          continue;
+          Rack *rack = host.machine->rack;
+          const uint32_t used = replicaCountForShardGroupOnRack(need.group, rack);
+          const uint32_t limit = maxReplicasPerRackForShardGroup(need.group, greenBootstrap);
+          if (used >= limit)
+          {
+            ++atRackCap;
+            continue;
+          }
+          // Keep every free choice for reassignment, but count only as many
+          // as this rack can actually accept when deciding whether to share.
+          if (greenBootstrap && freeSlots.size() < need.count &&
+              used + std::count(freeSlots.begin(), freeSlots.end(), rack) < limit)
+            freeSlots.push_back(rack);
         }
         need.choices.push_back(&host);
         ++host.eligibleGroups;
@@ -5514,7 +5525,7 @@ public:
       // machines cannot take. Free machines come first in the choice order,
       // so each placement prefers one; the rack cap still applies below.
       uint32_t sharing = 0;
-      if (need.choices.size() < need.count)
+      if (freeSlots.size() < need.count)
         for (Host *host : besideBlue)
         {
           need.choices.push_back(host);
