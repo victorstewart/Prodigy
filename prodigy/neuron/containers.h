@@ -12606,25 +12606,6 @@ public:
     return true;
   }
 
-  // A finished receive's zstd and btrfs children hold the store lock through
-  // the descriptor they inherit. The kernel can release an exited process's
-  // files shortly after it is reaped, so the next receive on the worker may
-  // still find the lock held for a moment. Wait out that release, briefly; a
-  // receive whose processes still run keeps the store busy as before.
-  static constexpr int64_t receiveStoreReleaseMs = 1'000;
-
-  static bool lockReceiveStore(int store)
-  {
-    const int64_t deadline = Time::now<TimeResolution::ms>() + receiveStoreReleaseMs;
-    for (;;)
-    {
-      if (flock(store, LOCK_EX | LOCK_NB) == 0) return true;
-      if (errno != EWOULDBLOCK || Time::now<TimeResolution::ms>() >= deadline) return false;
-      struct timespec pause = {0, 1'000'000};
-      (void)nanosleep(&pause, nullptr);
-    }
-  }
-
   static bool materializeContainerArtifact(Container *container, const String& compressedContainerPath, String *failure)
   {
     ProdigyBundleArtifactFD pool, store, extraction;
@@ -12632,7 +12613,11 @@ public:
     if (!openContainerQuotaRoot(pool, filesystem) || filesystem != containerQuotaFilesystem)
       return ProdigyStorageOwnership::fail(failure, "image receive requires /containers on Btrfs with simple quotas");
     store = openat(pool, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (store < 0 || !lockReceiveStore(store))
+    // Within the Neuron, the store lock is taken only on the one FIFO
+    // artifact worker (here, destroyJournalLessInPlaceStage and
+    // retireContainerInPlaceArtifact), so those never contend and a busy
+    // lock means another process. A caller off that worker is the bug.
+    if (store < 0 || flock(store, LOCK_EX | LOCK_NB))
       return ProdigyStorageOwnership::fail(failure, "receive workspace unavailable or in use");
     String key;
     key.assignItoa(container->plan.config.deploymentID());

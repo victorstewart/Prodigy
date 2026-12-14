@@ -2085,7 +2085,15 @@ static void testBtrfsImageInstall(TestSuite& suite)
   auto runWorker = [&](const std::function<bool()>& done) {
     ring.timedOut = false;
     runRingUntil(ring, done);
-    const bool finished = !ring.timedOut && done();
+    // The observed effect (a destroyed stage) lands before the worker job
+    // that made it has synced and dropped the store lock. The product takes
+    // that lock only on this one FIFO worker; the test stages on its own
+    // thread, so it first waits for a later no-op job to complete.
+    auto drained = std::make_shared<bool>(false);
+    ProdigyArtifactIO *io = neuron.containerArtifactIO();
+    if (io && io->submitFinal(0, [] {}, [drained] { *drained = true; }, [drained](std::exception_ptr) { *drained = true; }))
+      runRingUntil(ring, [&] { return *drained; });
+    const bool finished = !ring.timedOut && *drained && done();
     if (!finished) std::fprintf(stderr, "btrfs-inplace worker timedOut=%d retirements=%zu\n", int(ring.timedOut),
                                 size_t(ContainerManager::inPlaceRetirements.size()));
     return finished;
