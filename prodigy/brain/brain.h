@@ -2505,6 +2505,8 @@ public:
       prepared,
       publishing,
       published,
+      persistingTask,
+      attachingTask,
       awaitingCommit
     };
 
@@ -19526,6 +19528,88 @@ public:
       }
     }
     return false;
+  }
+
+  void sendTaskAttachment(Mothership *stream, TaskExecutionRecord& existing)
+  {
+    const uint64_t executionID = existing.executionID;
+    Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay));
+    if (existing.terminal())
+    {
+      String serializedRecord = {};
+      BitseryEngine::serialize(serializedRecord, existing);
+      Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::finished), serializedRecord);
+      return;
+    }
+
+    String progress = {};
+    progress.snprintf<"attached to existing task execution state={} attempt={itoa}"_ctv>(
+        String(prodigyTaskExecutionStateName(existing.state)), existing.currentAttemptNumber);
+    auto live = deployments.find(executionID);
+    if (live != deployments.end() && live->second)
+    {
+      bindSpinApplicationMothership(live->second, stream);
+      pushSpinApplicationProgressToMothership(live->second, progress);
+    }
+    else
+    {
+      Message::construct(stream->wBuffer, MothershipTopic::spinApplication,
+                         uint8_t(SpinApplicationResponseCode::progress), progress);
+    }
+  }
+
+  void attachExistingTask(std::shared_ptr<PendingMothershipSpinArtifact> pending,
+                          TaskExecutionRecord& existing)
+  {
+    using Phase = PendingMothershipSpinArtifact::Phase;
+    if (pending->phase != Phase::prepared && pending->phase != Phase::published) return;
+    const uint64_t id = pending->deploymentID;
+    // A replay only reads the original execution. Retire its private stage
+    // without publishing it or fencing launch of the running deployment.
+    if (pending->prepared.prepared) discardPendingMothershipSpinArtifact(pending);
+    if (!boundedAuthorityEffects())
+    {
+      pendingMothershipSpinArtifacts.erase(id);
+      sendTaskAttachment(pending->stream, existing);
+      return;
+    }
+
+    pending->phase = Phase::attachingTask;
+    pending->requestFrame.clear();
+    awaitAuthorityEffect(pending->authorityEpoch, masterAuthorityRuntimeState.generation,
+        [this, pending, id](AuthorityCommitOutcome result, const String&) {
+          auto owner = pendingMothershipSpinArtifacts.find(id);
+          if (owner == pendingMothershipSpinArtifacts.end() || owner->second != pending) return;
+          pendingMothershipSpinArtifacts.erase(owner);
+          Mothership *stream = pending->stream;
+          if (result != AuthorityCommitOutcome::committed)
+          {
+            if (stream && activeMotherships.contains(stream) && stream->connectionIncarnation == pending->streamIncarnation)
+              queueCloseIfActive(stream, "task-attachment-indeterminate");
+            return;
+          }
+          if (!pendingMothershipSpinArtifactIsCurrent(pending)) return;
+          sendTaskAttachment(stream, masterAuthorityRuntimeState.taskExecutions.find(id)->second);
+          (void)flushActiveMothershipSendBuffer(stream, "task-attached");
+        }, [this, pending, id, fingerprint = existing.fingerprint, accepted = existing.acceptedAtMs] {
+          // The execution may have finished while we waited. Never report
+          // newer progress using an older generation's receipts.
+          const uint64_t current = masterAuthorityRuntimeState.generation;
+          if (committedAuthorityGeneration < current ||
+              (nBrains > 1 && !authorityElectionRequired() &&
+               !masterAuthorityGenerationAcknowledgedByTopologyPeers(current, true))) return false;
+          auto it = masterAuthorityRuntimeState.taskExecutions.find(id);
+          if (it == masterAuthorityRuntimeState.taskExecutions.end() || it->second.executionID != id ||
+              it->second.fingerprint != fingerprint || it->second.acceptedAtMs != accepted ||
+              it->second.expired(Time::now<TimeResolution::ms>())) return false;
+          auto live = deployments.find(id);
+          if (it->second.terminal() || live == deployments.end()) return true;
+          auto *deployment = live->second;
+          return deployment && deployment->plan.config.type == ApplicationType::task &&
+                 deployment->plan.config.containerBlobBytes == pending->expectedBytes &&
+                 deployment->plan.config.containerBlobSHA256.equals(pending->expectedDigest) &&
+                 deploymentReplicationAcknowledgedByAuthoritativePeers(deployment);
+        });
   }
 
   // The authority transition excludes the plan and artifact. Capture the
@@ -45768,8 +45852,12 @@ public:
               }
 
               const bool admitting = deploymentAdmissionPending(deploymentID);
-              if (admitting && (!peerCanReceiveMasterAuthorityState(bv) || bv->uuid != peerKey ||
-                                bv->existingMasterUUID != selfBrainUUID())) break;
+              const auto staged = pendingMothershipSpinArtifacts.find(deploymentID);
+              const bool attaching = staged != pendingMothershipSpinArtifacts.end() && staged->second &&
+                                     staged->second->phase == PendingMothershipSpinArtifact::Phase::attachingTask;
+              if ((admitting || attaching) &&
+                  (!peerCanReceiveMasterAuthorityState(bv) || bv->uuid != peerKey ||
+                   bv->existingMasterUUID != selfBrainUUID())) break;
               deployment->brainBlobEchoPeerKeys.insert(peerKey);
               deployment->brainEchos += 1;
               if (admitting)
@@ -45789,6 +45877,7 @@ public:
                 // inventory recovery owner can restore its queued handoff.
                 recoverDeploymentsAfterNeuronState();
               }
+              if (attaching) observeAuthorityCommits();
             }
           }
           else
@@ -55004,6 +55093,20 @@ public:
             delete deployment;
             break;
           }
+          // Only the original continuation may consume an in-flight task.
+          // A second response on its stream would settle the wrong request.
+          auto owner = pendingMothershipSpinArtifacts.find(deployment->plan.config.deploymentID());
+          if (owner != pendingMothershipSpinArtifacts.end() && owner->second &&
+              (owner->second->phase == PendingMothershipSpinArtifact::Phase::persistingTask ||
+               owner->second->phase == PendingMothershipSpinArtifact::Phase::attachingTask ||
+               owner->second->phase == PendingMothershipSpinArtifact::Phase::awaitingCommit))
+          {
+            if (owner->second->stream != mothership || owner->second->streamIncarnation != mothership->connectionIncarnation ||
+                owner->second->authorityEpoch != masterAuthorityEpoch)
+              queueCloseIfActive(mothership, "deployment-commit-pending");
+            delete deployment;
+            return;
+          }
           const ProdigyDeploymentPlacementPolicy *placementPolicy = nullptr;
           for (const auto& candidate : masterAuthorityRuntimeState.deploymentPlacementPolicies)
           {
@@ -55075,14 +55178,6 @@ public:
           // image, storage ownership, and replication state.  Tasks retain
           // their existing fingerprinted idempotency record; every other
           // collision must be rejected before any admission mutation.
-          if (deploymentAdmissionPending(deployment->plan.config.deploymentID()))
-          {
-            // The CLI interprets the usual duplicate-ID refusal as success
-            // for an exact reservation replay. Admission is still unresolved.
-            delete deployment;
-            queueCloseIfActive(mothership, "deployment-commit-pending");
-            return;
-          }
           if (deploymentIDAdmissionAllowed(deployment->plan) == false)
           {
             if (boundedAuthorityEffects())
@@ -55486,37 +55581,7 @@ public:
                 return;
               }
 
-              Mothership *stream = mothership;
-              Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay));
-              if (existing.terminal())
-              {
-                String serializedRecord = {};
-                BitseryEngine::serialize(serializedRecord, existing);
-                Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::finished), serializedRecord);
-              }
-              else if (auto liveIt = deployments.find(executionID); liveIt != deployments.end() && liveIt->second != nullptr)
-              {
-                bindSpinApplicationMothership(liveIt->second, stream);
-                String progress = {};
-                progress.snprintf<"attached to existing task execution state={} attempt={itoa}"_ctv>(String(prodigyTaskExecutionStateName(existing.state)), existing.currentAttemptNumber);
-                pushSpinApplicationProgressToMothership(liveIt->second, progress);
-              }
-              else
-              {
-                String progress = {};
-                progress.snprintf<"attached to existing task execution state={} attempt={}"_ctv>(String(prodigyTaskExecutionStateName(existing.state)), existing.currentAttemptNumber);
-                Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::progress), progress);
-              }
-              // This is an idempotent task attachment, not admission of the
-              // newly staged blob.  Its private stage must not survive the
-              // replayed request; an already published immutable final stays
-              // available for an exact later replay.
-              discardPendingMothershipSpinArtifact(pending);
-              auto pendingTask = pendingMothershipSpinArtifacts.find(deploymentID);
-              if (pendingTask != pendingMothershipSpinArtifacts.end() && pendingTask->second == pending)
-              {
-                pendingMothershipSpinArtifacts.erase(pendingTask);
-              }
+              attachExistingTask(pending, existing);
               delete deployment;
               return;
             }
@@ -55617,6 +55682,7 @@ public:
             const uint64_t authorityEpoch = masterAuthorityEpoch;
             const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
             const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+            pending->phase = PendingMothershipSpinArtifact::Phase::persistingTask;
             commitMasterAuthorityStateChangeAsync(
                 [this, lifetime, pending, previousRuntimeState, previousDurable,
                  previousDurableGeneration, authorityEpoch, operationGeneration,
@@ -55648,6 +55714,7 @@ public:
                     pendingMothershipSpinArtifacts.erase(deploymentID);
                     return;
                   }
+                  pending->phase = PendingMothershipSpinArtifact::Phase::published;
                   pending->taskAdmissionDurable = true;
                   mothershipHandler(pending->stream,
                       reinterpret_cast<Message *>(pending->requestFrame.data()));

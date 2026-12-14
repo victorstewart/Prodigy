@@ -49738,7 +49738,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
-static void testDeploymentCommitReceipts(TestSuite& suite)
+static void testDeploymentCommitReceipts(TestSuite& suite, bool taskReplay = false)
 {
   ScopedFreshRing ring;
   ScopedSocketPair sockets;
@@ -49782,6 +49782,92 @@ static void testDeploymentCommitReceipts(TestSuite& suite)
                   "cancellation_commit_transition_digest");
     brain.acknowledgeMasterAuthorityTransition(&peer, ack);
   };
+  if (taskReplay)
+  {
+    using Artifact = Brain::PendingMothershipSpinArtifact;
+    auto& task = brain.masterAuthorityRuntimeState.taskExecutions[id];
+    task.executionID = id;
+    task.applicationID = app;
+    task.versionID = 1;
+    task.fingerprint.assign("original"_ctv);
+    task.acceptedAtMs = 8;
+    task.state = TaskExecutionState::succeeded;
+    auto begin = [&] {
+      auto pending = std::make_shared<Artifact>();
+      pending->stream = &stream;
+      pending->streamIncarnation = stream.connectionIncarnation;
+      pending->authorityEpoch = brain.masterAuthorityEpoch;
+      pending->deploymentID = id;
+      pending->phase = Artifact::Phase::prepared;
+      brain.pendingMothershipSpinArtifacts.insert_or_assign(id, pending);
+      return pending;
+    };
+    DeploymentPlan plan = {};
+    plan.config.applicationID = app;
+    plan.config.versionID = 1;
+    plan.config.type = ApplicationType::task;
+    String encoded;
+    BitseryEngine::serialize(encoded, plan);
+    auto retry = [&] {
+      String frame;
+      brain.mothershipHandler(&stream, buildMothershipMessage(frame, MothershipTopic::spinApplication,
+          plan.config.applicationID, encoded, "duplicate"_ctv));
+    };
+    auto pending = begin();
+    pending->phase = Artifact::Phase::persistingTask;
+    retry();
+    suite.expect(stream.wBuffer.empty() && !stream.closeReason && brain.authorityCommitWaiters.empty() &&
+                     brain.pendingMothershipSpinArtifacts.contains(id),
+                 "task_retry_cannot_steal_local_acceptance");
+    pending->phase = Artifact::Phase::prepared;
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.attachExistingTask(pending, brain.masterAuthorityRuntimeState.taskExecutions[id]);
+    retry();
+    brain.finishRuntimePersistence(true);
+    suite.expect(stream.wBuffer.empty() && !stream.closeReason && brain.authorityCommitWaiters.size() == 1 &&
+                     !brain.deploymentLaunchFenced(id),
+                 "task_attachment_local_write_and_retry_do_not_release_or_block_launch");
+    transition();
+    brain.observeAuthorityCommits();
+    std::vector<uint8_t> codes;
+    forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+      if (message->topic == uint16_t(MothershipTopic::spinApplication) && message->payloadSize())
+        codes.push_back(message->args[0]);
+    });
+    suite.expect(codes == std::vector<uint8_t>{uint8_t(SpinApplicationResponseCode::okay),
+                                               uint8_t(SpinApplicationResponseCode::finished)} &&
+                     brain.authorityCommitWaiters.empty() && !brain.pendingMothershipSpinArtifacts.contains(id),
+                 "task_attachment_quorum_replies_once");
+    stream.wBuffer.clear();
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.attachExistingTask(begin(), brain.masterAuthorityRuntimeState.taskExecutions[id]);
+    brain.finishRuntimePersistence(true);
+    brain.masterAuthorityRuntimeState.taskExecutions[id].fingerprint.assign("replacement"_ctv);
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.finishRuntimePersistence(true);
+    transition();
+    suite.expect(stream.wBuffer.empty() && brain.authorityCommitWaiters.size() == 1 &&
+                     brain.committedAuthorityGeneration == brain.masterAuthorityRuntimeState.generation,
+                 "task_attachment_rejects_replaced_execution");
+    ++stream.connectionIncarnation;
+    brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+    suite.expect(brain.weAreMaster && stream.wBuffer.empty() && !stream.closeReason &&
+                     brain.authorityCommitWaiters.empty() && !brain.pendingMothershipSpinArtifacts.contains(id),
+                 "task_attachment_timeout_retires_wait_without_closing_reused_stream");
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.attachExistingTask(begin(), brain.masterAuthorityRuntimeState.taskExecutions[id]);
+    brain.finishRuntimePersistence(true);
+    brain.advanceMasterAuthorityEpoch();
+    suite.expect(stream.wBuffer.empty() && stream.closeReason &&
+                     !strcmp(stream.closeReason, "task-attachment-indeterminate") &&
+                     brain.authorityCommitWaiters.empty() && !brain.pendingMothershipSpinArtifacts.contains(id),
+                 "task_attachment_authority_loss_closes_without_success");
+    brain.activeMotherships.erase(&stream);
+    brain.brains.erase(&peer);
+    thisNeuron = savedNeuron;
+    thisBrain = savedBrain;
+    return;
+  }
   {
     // Exercise admission without starting a container. The queued successor
     // remains idle when its metadata receipt finally arrives.
@@ -49864,6 +49950,7 @@ static void testDeploymentCommitReceipts(TestSuite& suite)
 static void testBoundedAuthorityReplies(TestSuite& suite)
 {
   testDeploymentCommitReceipts(suite);
+  testDeploymentCommitReceipts(suite, true);
   ScopedFreshRing ring;
   StreamingTestBrain brain;
   NoopBrainIaaS iaas;
@@ -54553,6 +54640,13 @@ int main(void)
     testDeploymentIdentityReceipt(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-majority") == 0)
+  {
+    TestSuite suite;
+    testAuthorityMajorityCommit(suite);
+    testBoundedAuthorityReplies(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "designated-handoff-authority") == 0)
   {
     TestSuite suite;
@@ -54795,12 +54889,6 @@ int main(void)
       only && strcmp(only, "machine-schema-persistence") == 0)
   {
     testAsyncTopologyCallers(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-majority") == 0)
-  {
-    testAuthorityMajorityCommit(suite);
-    testBoundedAuthorityReplies(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
