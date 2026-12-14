@@ -10,10 +10,12 @@ public:
   ApplicationLifetime lifetime;
   ContainerState state = ContainerState::none;
 
-  uint128_t uuid;
-  Machine *machine;
-  uint64_t deploymentID;
-  int64_t createdAtMs;
+  uint128_t uuid = 0;
+  // Unplaced until scheduling binds a machine; code that walks a deployment's
+  // containers tests it, so it must never hold stack garbage.
+  Machine *machine = nullptr;
+  uint64_t deploymentID = 0;
+  int64_t createdAtMs = 0;
   uint32_t taskAttemptNumber = 0;
   Vector<IPPrefix> addresses;
   Vector<Wormhole> wormholes;
