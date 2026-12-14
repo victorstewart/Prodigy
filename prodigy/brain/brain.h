@@ -1471,13 +1471,24 @@ static void prodigySerializeAuthorityTransition(S& serializer, Transition& trans
   {
     if constexpr (std::is_same_v<Transition, ProdigyMasterAuthorityTransitionView>)
     {
-      if (transition.projection.canonicalElectionFrontier)
-        serializer.container(transition.servingRuntimeStates, 4096, [](auto& nested, const auto& source) {
-          auto state = source;
-          prodigyClearServingElectionMaps(state);
-          nested.object(state);
-        });
-      else serializer.container(transition.servingRuntimeStates, 4096);
+      // Reproduce the owned envelope's hash iteration order one plan at a
+      // time, without retaining a second copy of the entire serving decision.
+      const bool election = transition.projection.canonicalElectionFrontier;
+      serializer.container(transition.servingRuntimeStates, 4096, [election](auto& nested, const auto& source) {
+        const auto& plan = source.plan;
+        if (!election && plan.config.capabilities.size() <= 1 &&
+            plan.subscriptions.size() <= 1 && plan.advertisements.size() <= 1 &&
+            plan.subscriptionPairings.map.size() <= 1 && plan.advertisementPairings.map.size() <= 1 &&
+            std::none_of(plan.credentialBundle.apiCredentials.begin(), plan.credentialBundle.apiCredentials.end(),
+                         [](const auto& credential) { return credential.metadata.size() > 1; }))
+        {
+          nested.object(source);
+          return;
+        }
+        auto state = source;
+        if (election) prodigyClearServingElectionMaps(state);
+        nested.object(state);
+      });
     }
     else serializer.container(transition.servingRuntimeStates, 4096);
   }

@@ -50715,11 +50715,18 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       String expected, expectedDigest, encoded, digest;
       if (election) expected = canonicalElectionEncoding(reference);
       else BitseryEngine::serialize(expected, reference);
-      suite.expect(left.serializeCurrentMasterAuthorityTransition(encoded, digest, election) &&
-                       prodigyComputeSHA256Hex(expected, expectedDigest) &&
-                       encoded.equals(expected) && digest.equals(expectedDigest),
+      suite.require(left.serializeCurrentMasterAuthorityTransition(encoded, digest, election),
+                    election ? "authority_election_projection_serializes" :
+                               "authority_replication_projection_serializes");
+      suite.require(prodigyComputeSHA256Hex(expected, expectedDigest),
+                    election ? "authority_election_reference_hashes" :
+                               "authority_replication_reference_hashes");
+      suite.expect(encoded.equals(expected),
                    election ? "authority_election_projection_matches_owned_envelope" :
                               "authority_replication_projection_matches_owned_envelope");
+      suite.expect(digest.equals(expectedDigest),
+                   election ? "authority_election_projection_matches_owned_digest" :
+                              "authority_replication_projection_matches_owned_digest");
     }
     suite.expect(left.masterAuthorityRuntimeState.updateSelfFollowerConcurrency == 3 &&
                      left.masterAuthorityRuntimeState.updateSelfFollowerReadyPeerKeys.size() == 1 &&
