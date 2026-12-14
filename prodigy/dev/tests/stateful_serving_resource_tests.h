@@ -4,10 +4,10 @@
 #include <prodigy/dev/tests/management_endpoint_fixture.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 
-// Container half of the in-place vertical round trip: the resourceDelta frame
-// Neuron forwards after it resizes the container, and the container's
-// resourceDeltaAck back to Neuron.
-class ResourceDeltaRoundTripDispatch final : public NeuronHubDispatch {
+// Container half of the in-place vertical round trip: the resourceDelta
+// request Neuron forwards after it resizes the container, and the container's
+// adopted answer back to Neuron on the same topic.
+class ResourceDeltaRoundTripDispatch final : public NeuronHubDispatch, public ResizeAdopter {
 public:
   NeuronHub *hub = nullptr;
   uint32_t deltas = 0;
@@ -15,10 +15,10 @@ public:
   uint32_t memoryMB = 0;
   uint32_t storageMB = 0;
   void beginShutdown(void) override {}
-  void resourceDelta(uint16_t nLogicalCores, uint32_t memory, uint32_t storage, bool, uint32_t) override
+  void resourceDelta(const ProdigyWire::ResourceDelta& request) override
   {
-    ++deltas; cores = nLogicalCores; memoryMB = memory; storageMB = storage;
-    hub->acknowledgeResourceDelta(true);
+    ++deltas; cores = request.nLogicalCores; memoryMB = request.memoryMB; storageMB = request.storageMB;
+    (void)hub->adoptResourceDelta(request.deltaID, request.nLogicalCores, request.cpuMillis, request.memoryMB, request.storageMB);
   }
 };
 
@@ -54,6 +54,7 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       ResourceDeltaRoundTripDispatch dispatch = {};
       NeuronHub container(&dispatch);
       dispatch.hub = &container;
+      (void)container.registerResizeAdopter(&dispatch);
       container.parameters.nLogicalCores = 1;
       container.parameters.lowCPU = lowCPU;
       container.parameters.highCPU = lowCPU;
@@ -61,7 +62,22 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       container.parameters.storageMB = storageMB;
       // Exactly the frame Neuron forwards after its in-place resize.
       String payload = {}, frame = {};
-      delivered = ProdigyWire::serializeResourceDeltaPayload(payload, cores, memoryMB, storageMB, isDownscale, graceSeconds) &&
+      ProdigyWire::ResourceDelta request = {};
+      request.deltaID = 1;
+      request.nLogicalCores = cores;
+      request.cpuMillis = uint32_t(cores) * 1000;
+      request.memoryMB = memoryMB;
+      request.storageMB = storageMB;
+      // A dedicated grant states its CPU range; a shared one has none.
+      request.cpuMode = lowCPU >= 0 ? ProdigyWire::ResourceDeltaCPUMode::dedicated : ProdigyWire::ResourceDeltaCPUMode::shared;
+      if (lowCPU >= 0)
+      {
+        request.lowCPU = uint16_t(lowCPU);
+        request.highCPU = uint16_t(lowCPU + cores - 1);
+      }
+      request.isDownscale = isDownscale;
+      request.graceSeconds = graceSeconds;
+      delivered = ProdigyWire::serializeResourceDelta(payload, request) &&
           ProdigyWire::constructPackedFrame(frame, ContainerTopic::resourceDelta, payload);
       if (delivered) container.neuronHandler(reinterpret_cast<Message *>(frame.data()));
       delivered &= dispatch.deltas == 1 && dispatch.memoryMB == memoryMB && dispatch.cores == cores &&
@@ -69,8 +85,11 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       if (delivered)
       {
         Message *ack = reinterpret_cast<Message *>(container.neuron.wBuffer.data());
-        acknowledged = ContainerTopic(ack->topic) == ContainerTopic::resourceDeltaAck &&
-            ack->size == container.neuron.wBuffer.size() && ack->args < ack->terminal() && ack->args[0] == 1;
+        ProdigyWire::ResourceDelta answer = {};
+        acknowledged = ContainerTopic(ack->topic) == ContainerTopic::resourceDelta &&
+            ack->size == container.neuron.wBuffer.size() &&
+            ProdigyWire::deserializeResourceDelta(ack->args, uint64_t(ack->terminal() - ack->args), answer) &&
+            answer.phase == ProdigyWire::ResourceDeltaPhase::adopted && answer.deltaID == 1;
         appliedMemoryMB = container.parameters.memoryMB;
         if (appliedHighCPU) *appliedHighCPU = container.parameters.highCPU;
         if (appliedCores) *appliedCores = container.parameters.nLogicalCores;
@@ -87,6 +106,33 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
   return delivered;
 }
 
+// The Neuron's version-2 reply to a resize adoption request.
+static bool sendResizeAdoptionReply(StreamingTestBrain& brain, Machine& machine, uint128_t uuid, uint16_t cores,
+                                    uint32_t memoryMB, uint32_t storageMB, bool granted, uint64_t deltaID,
+                                    ProdigyResizeOutcome outcome, const String& reason,
+                                    ProdigyWire::ResourceDeltaReasonCode code = ProdigyWire::ResourceDeltaReasonCode::unspecified)
+{
+  // Exactly the frame the Neuron constructs (replyContainerResize).
+  String reply = {};
+  Message::construct(reply, NeuronTopic::adjustContainerResources,
+                     ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion, uuid, cores, memoryMB,
+                     storageMB, uint8_t(granted), deltaID, uint8_t(outcome), uint8_t(code), reason);
+  Message *message = reinterpret_cast<Message *>(reply.data());
+  const bool valid = ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal());
+  if (valid) brain.neuronHandler(&machine.neuron, message);
+  return valid;
+}
+
+// A resize request leaves the master only once its deltaID is durable, and
+// a recorded answer is observed only once it is durable and acknowledged.
+static void durableResizeRequests(StreamingTestBrain& brain)
+{
+  while ((!brain.pendingResizeGrants.empty() || !brain.deferredResizeObservations.empty()) &&
+         !brain.pendingRuntimePersistence.empty())
+    brain.finishRuntimePersistence(true);
+  brain.applyDeferredResizeObservations();
+}
+
 static auto servingResourceReplySender(TestSuite& suite, StreamingTestBrain& brain, Machine *machines)
 {
   // This is Neuron's authenticated resource receipt, not an inventory
@@ -94,6 +140,16 @@ static auto servingResourceReplySender(TestSuite& suite, StreamingTestBrain& bra
   return [&suite, &brain, machines](uint32_t machineIndex, uint128_t uuid, uint16_t cores,
                                uint32_t memoryMB, uint32_t storageMB, bool success,
                                uint8_t observationVersion = 1) -> void {
+    // A Neuron on this bundle answers the resize adoption request it was
+    // sent: adopted (an undeclared member's own step) or failed. With no
+    // resize outstanding, the reply is the version-1 observation.
+    if (const ProdigyResizeAdoptionRecord *record = brain.resizeAdoptionRecordView(uuid);
+        observationVersion == 1 && record != nullptr && record->outstanding())
+    {
+      sendResizeAdoptionReply(brain, machines[machineIndex], uuid, cores, memoryMB, storageMB, success, record->deltaID,
+                              success ? ProdigyResizeOutcome::adopted : ProdigyResizeOutcome::failed, String());
+      return;
+    }
     String reply = {};
     const uint32_t header = Message::appendHeader(reply, NeuronTopic::adjustContainerResources);
     Message::append(reply, observationVersion);
@@ -171,6 +227,7 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
                "sequential_move_rejects_speculative_queued_upsize");
   brain.finishRuntimePersistence(true);
   advance();
+  durableResizeRequests(brain);
   auto reply = servingResourceReplySender(suite, brain, machines);
   if (!suite.require(!frames(0, NeuronTopic::adjustContainerResources) && frames(1, NeuronTopic::adjustContainerResources) == 2 &&
                      frames(2, NeuronTopic::adjustContainerResources) == 2 && !frames(3, NeuronTopic::spinContainer),
@@ -179,6 +236,7 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
   suite.expect(brain.containers.at(second)->runtime_memoryMB == 512, "sequential_move_queued_source_rejects_resize_reply");
   for (unsigned i : {1u, 2u})
     for (auto source : {first, second}) reply(i, source + i, 1, 768, 1024, true);
+  durableResizeRequests(brain);
 
   for (unsigned step = 0; step < 2; ++step)
   {
@@ -440,6 +498,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                      "relocation_legacy_plans_resealed_without_dispatch")) return;
   brain.finishRuntimePersistence(true);
   advance();
+  durableResizeRequests(brain);
   if (!suite.require(brain.memberRelocation(id) && brain.memberRelocation(id)->operationID == operation &&
                      brain.memberRelocation(id)->replacementContainerUUID == replacement && chargedOnce(spare) &&
                      !brain.containers.contains(replacement) && !brain.statefulReseedPredecessorExcluded(source) &&
@@ -455,13 +514,16 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   sendResourceReply(1, 0x7a512002, 1, 768, 1024, true);
   sendResourceReply(2, 0x7a512002, 1, 768, 1023, true);
   sendResourceReply(2, 0x7a512002, 1, 768, 1024, false);
+  durableResizeRequests(brain);
   advance();
+  durableResizeRequests(brain);
   if (!suite.require(!brain.containers.contains(replacement) && adjustments(1) == 1 && adjustments(2) == 2 &&
                      brain.containers.at(0x7a512001)->runtime_memoryMB == 768 &&
                      brain.containers.at(0x7a512002)->runtime_memoryMB == 512 &&
                      countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 0,
                      "relocation_partial_wrong_and_negative_receipts_only_retry_pending_survivor")) return;
   sendResourceReply(2, 0x7a512002, 1, 768, 1024, true);
+  durableResizeRequests(brain);
   machines[1].neuron.wBuffer.clear();
   machines[2].neuron.wBuffer.clear();
   ContainerView observer;
@@ -751,6 +813,7 @@ static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brai
   brain.finishRuntimePersistence(true);
   suite.expect(!brain.restoreStatefulServingDecision(&deployment) && brain.memberRelocation(id),
                "relocation_waits_while_the_destination_remains");
+  durableResizeRequests(brain);
 
   // The destination leaves the fleet before any replacement launched.
   brain.machines.erase(&spare);
@@ -1100,6 +1163,15 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   brain.finishRuntimePersistence(true);
   machines[0].neuron.verifiedInstalledBundleIOGeneration = machines[0].neuron.ioGeneration + 1;
   (void)brain.restoreStatefulServingDecision(&deployment);
+  // A resize request leaves the master only once its deltaID is durable.
+  auto settle = [&]() -> void {
+    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  };
+  suite.expect(countQueuedNeuronFrames(machines[1].neuron, NeuronTopic::adjustContainerResources) == 0 &&
+                   countQueuedNeuronFrames(machines[2].neuron, NeuronTopic::adjustContainerResources) == 0 &&
+                   !brain.pendingRuntimePersistence.empty(),
+               "resize_adoption_request_waits_for_its_durable_delta_id");
+  settle();
   uint32_t supportedWitnessFrames = 0;
   for (uint32_t i = 1; i < 3; ++i)
     forEachMessageInBuffer(machines[i].neuron.wBuffer, [&](Message *message) {
@@ -1112,6 +1184,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   machines[0].neuron.verifiedInstalledBundleIOGeneration = machines[0].neuron.ioGeneration;
   suite.expect(brain.restoreStatefulServingDecision(&deployment),
                "serving_resource_durable_receipt_restores_steady_target");
+  settle();
   suite.expect(containers[0].whiteholes.size() == 1 &&
                    equalSerializedObjects(containers[0].whiteholes[0], verticalWhitehole) &&
                    brain.routableResourceLeaseRuntimeState.size() == 1,
@@ -1161,13 +1234,17 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
         bool downscale = false;
         uint32_t graceSeconds = 0;
         uint8_t requestObservation = 0;
+        uint64_t deltaID = 0;
         Message::extractArg<ArgumentNature::fixed>(args, downscale);
         Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
         Message::extractArg<ArgumentNature::fixed>(args, requestObservation);
+        Message::extractArg<ArgumentNature::fixed>(args, deltaID);
+        const ProdigyResizeAdoptionRecord *record = brain.resizeAdoptionRecordView(uuid);
         correct &= uuid == containers[i].uuid &&
                    cores == uint16_t(applicationSharedCPUCoreHint(expected)) &&
                    memory == expected.memoryMB && storage == expected.storageMB &&
-                   requestObservation == 1;
+                   requestObservation == ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion &&
+                   record != nullptr && deltaID == record->deltaID && record->outstanding();
       });
     return correct;
   };
@@ -1245,8 +1322,10 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   suite.expect(containers[0].runtime_memoryMB == base.totalMemoryMB() &&
                    machines[0].memoryMB_available == availableAfterDesiredReservation,
                "serving_resource_failed_reply_preserves_old_observation_and_capacity");
+  settle();
   clearNeuronBuffers();
   (void)brain.restoreStatefulServingDecision(&deployment);
+  settle();
   suite.expect(countFrames(NeuronTopic::adjustContainerResources) == 3 &&
                    commandsCarry(desired) &&
                    machines[0].memoryMB_available == availableAfterDesiredReservation,
@@ -1257,6 +1336,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   for (uint32_t i = 0; i < 3; ++i)
     sendResourceReply(i, containers[i].uuid, uint16_t(applicationSharedCPUCoreHint(desired)),
                       desired.memoryMB, desired.storageMB, true);
+  settle();
   (void)brain.restoreStatefulServingDecision(&deployment);
   bool desiredObserved = countFrames(NeuronTopic::adjustContainerResources) == 0;
   for (uint32_t i = 0; i < 3; ++i)
@@ -1313,6 +1393,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   clearNeuronBuffers();
   suite.expect(brain.restoreStatefulServingDecision(&deployment),
                "serving_resource_downscale_durable_receipt_restores_target");
+  settle();
   bool downscaleDispatch = countFrames(NeuronTopic::adjustContainerResources) == 3 &&
                            countFrames(NeuronTopic::stateUpload) == 0 &&
                            countFrames(NeuronTopic::resetSwitchboardState) == 0 &&
@@ -1327,8 +1408,10 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   for (uint32_t i = 0; i < 3; ++i)
     sendResourceReply(i, containers[i].uuid, uint16_t(applicationSharedCPUCoreHint(desired)),
                       desired.memoryMB, desired.storageMB, false);
+  settle();
   clearNeuronBuffers();
   (void)brain.restoreStatefulServingDecision(&deployment);
+  settle();
   suite.expect(countFrames(NeuronTopic::adjustContainerResources) == 3 &&
                    commandsCarry(smaller) &&
                    containers[0].runtime_memoryMB == desiredTotalMemory &&
@@ -1339,6 +1422,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   for (uint32_t i = 0; i < 3; ++i)
     sendResourceReply(i, containers[i].uuid, uint16_t(applicationSharedCPUCoreHint(smaller)),
                       smaller.memoryMB, smaller.storageMB, true);
+  settle();
   (void)brain.restoreStatefulServingDecision(&deployment);
   const int32_t availableAfterSmallerObservation = machines[0].memoryMB_available;
   const int32_t storageAfterSmallerObservation = machines[0].storageMB_available;
@@ -1480,8 +1564,14 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
     Message::extractArg<ArgumentNature::fixed>(args, isDownscale);
     Message::extractArg<ArgumentNature::fixed>(args, graceSeconds);
     // This fixture proves every Neuron runs the current bundle. A resize
-    // must request the corresponding versioned runtime observation.
-    if (uuid != containers[0].uuid || isDownscale || message->terminal() - args != 1 || args[0] != 1) return;
+    // must request the resize adoption reply and carry its deltaID.
+    if (uuid != containers[0].uuid || isDownscale || args >= message->terminal()) return;
+    uint8_t observationVersion = 0;
+    uint64_t deltaID = 0;
+    Message::extractArg<ArgumentNature::fixed>(args, observationVersion);
+    if (observationVersion != ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion) return;
+    Message::extractArg<ArgumentNature::fixed>(args, deltaID);
+    if (deltaID == 0 || args != message->terminal()) return;
     memberFrame = deliverResourceDeltaToContainerHub(cores, memoryMB, storageMB, isDownscale, graceSeconds,
                                                      memberAcknowledged, memberAppliedMemoryMB);
     memberFrameMemoryMB = memoryMB;
@@ -1581,21 +1671,108 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
                    ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0,
                "serving_resource_reports_each_refused_grant_once");
 
+  // Resize adoption on the next step (to eight cores). Deferred is neither
+  // capacity gained nor a refusal; a stale deltaID is ignored; a first
+  // rejection retries under a new deltaID and the second is the refusal.
+  // Nothing here grows the deployment horizontally.
+  {
+    clearNeuronBuffers();
+    deployment.recoverScalerEvaluationTime(Time::now<TimeResolution::ms>() - 600'000);
+    brain.metrics.record(deployment.plan.config.deploymentID(), containers[0].uuid,
+                         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), 1.0);
+    const uint32_t groupsBefore = deployment.nShardGroups;
+    deployment.dispatchTimeout(&legacyAutoscale);
+    const uint32_t memoryMB = deployment.plan.config.memoryMB, storageMB = deployment.plan.config.storageMB;
+    const auto *first = brain.resizeAdoptionRecordView(containers[0].uuid);
+    const auto *second = brain.resizeAdoptionRecordView(containers[1].uuid);
+    const bool stepped = deployment.plan.config.nLogicalCores == 8 && first != nullptr && second != nullptr &&
+        first->cores == 8 && first->outstanding() && second->outstanding() && first->deltaID != second->deltaID;
+    const uint64_t firstID = first ? first->deltaID : 0, secondID = second ? second->deltaID : 0;
+    sendResourceReply(2, containers[2].uuid, 8, memoryMB, storageMB, true);
+
+    String reason = {};
+    reason.assign("workers not quiescent"_ctv);
+    const bool deferredValid = sendResizeAdoptionReply(brain, machines[0], containers[0].uuid, 8, memoryMB, storageMB, true,
+                                                       firstID, ProdigyResizeOutcome::deferred, reason);
+    first = brain.resizeAdoptionRecordView(containers[0].uuid);
+    const DeploymentStatusReport report = deployment.generateReport();
+    String printed = {};
+    report.stringify(printed, 0);
+    suite.expect(stepped && deferredValid && first != nullptr && first->outstanding() && first->deferredSinceMs > 0 &&
+                     ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[0].uuid) &&
+                     deployment.statefulResizeRefusalReports == 2 &&
+                     std::string_view(reinterpret_cast<const char *>(printed.data()), printed.size()).find("storeAdoption=deferred reason=\"workers not quiescent\"") != std::string_view::npos,
+                 "resize_adoption_deferred_is_recorded_reported_and_not_capacity");
+
+    (void)sendResizeAdoptionReply(brain, machines[0], containers[0].uuid, 8, memoryMB, storageMB, true, firstID + 1000,
+                                  ProdigyResizeOutcome::adopted, String());
+    const bool staleIgnored = ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[0].uuid);
+    (void)sendResizeAdoptionReply(brain, machines[0], containers[0].uuid, 8, memoryMB, storageMB, true, firstID,
+                                  ProdigyResizeOutcome::adopted, String());
+    first = brain.resizeAdoptionRecordView(containers[0].uuid);
+    suite.expect(staleIgnored && !ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[0].uuid) &&
+                     first != nullptr && !first->outstanding() && first->outcome == uint8_t(ProdigyResizeOutcome::adopted),
+                 "resize_adoption_ignores_a_stale_delta_id_then_completes_on_the_pending_one");
+
+    clearNeuronBuffers();
+    reason.assign("cannot add a worker"_ctv);
+    (void)sendResizeAdoptionReply(brain, machines[1], containers[1].uuid, 7, memoryMB, storageMB, false, secondID,
+                                  ProdigyResizeOutcome::rejected, reason);
+    second = brain.resizeAdoptionRecordView(containers[1].uuid);
+    const uint64_t retryID = second ? second->deltaID : 0;
+    suite.expect(second != nullptr && retryID != secondID && second->outstanding() && second->failures == 1 &&
+                     countFrames(NeuronTopic::adjustContainerResources) == 1 &&
+                     deployment.statefulResizeRefusalReports == 2 &&
+                     ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[1].uuid),
+                 "resize_adoption_first_rejection_retries_under_a_new_delta_id");
+    (void)sendResizeAdoptionReply(brain, machines[1], containers[1].uuid, 7, memoryMB, storageMB, false, retryID,
+                                  ProdigyResizeOutcome::rejected, reason);
+    suite.expect(deployment.statefulResizeRefusalReports == 3 &&
+                     !ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[1].uuid) &&
+                     deployment.nShardGroups == groupsBefore,
+                 "resize_adoption_second_rejection_marks_resize_refused_without_horizontal_growth");
+
+    // A rejection that names why (relaunchRequired) is never retried: the
+    // same delta cannot succeed. It is recorded and reported with its code.
+    clearNeuronBuffers();
+    const bool dispatched = brain.dispatchResizeGrant(&containers[2], 9, memoryMB, storageMB, false, 0);
+    durableResizeRequests(brain);
+    const auto *third = brain.resizeAdoptionRecordView(containers[2].uuid);
+    const uint64_t thirdID = third ? third->deltaID : 0;
+    const bool asked = dispatched && third != nullptr && third->outstanding() &&
+        countFrames(NeuronTopic::adjustContainerResources) == 1;
+    clearNeuronBuffers();
+    reason.assign("caches sized at start"_ctv);
+    (void)sendResizeAdoptionReply(brain, machines[2], containers[2].uuid, 8, memoryMB, storageMB, false, thirdID,
+                                  ProdigyResizeOutcome::rejected, reason, ProdigyWire::ResourceDeltaReasonCode::relaunchRequired);
+    durableResizeRequests(brain);
+    third = brain.resizeAdoptionRecordView(containers[2].uuid);
+    String relaunchPrinted = {};
+    deployment.generateReport().stringify(relaunchPrinted, 0);
+    suite.expect(asked && third != nullptr && third->deltaID == thirdID && !third->outstanding() &&
+                     third->reasonCode == uint8_t(ProdigyWire::ResourceDeltaReasonCode::relaunchRequired) &&
+                     countFrames(NeuronTopic::adjustContainerResources) == 0 &&
+                     deployment.nShardGroups == groupsBefore &&
+                     std::string_view(reinterpret_cast<const char *>(relaunchPrinted.data()), relaunchPrinted.size())
+                         .find("code=relaunchRequired") != std::string_view::npos,
+                 "resize_adoption_coded_rejection_is_not_retried_and_reports_its_code");
+  }
+
   // The container hub installs the delivered core count on an accepted
-  // delta. It does not compute a CPU range from the count: the cpuset can be
-  // compacted later without telling the container, so the range is read
-  // from the kernel. No worker count crosses the frame.
+  // delta, and a dedicated grant's CPU range exactly as the frame states it:
+  // the store never infers the range from its old lowCPU. A shared grant
+  // carries no range. No worker count crosses the frame.
   bool isolatedAck = false, sharedAck = false;
   uint32_t ignoredMemoryMB = 0;
   int isolatedHighCPU = 0, sharedHighCPU = 0;
   uint16_t isolatedCores = 0, sharedCores = 0;
   suite.expect(deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, isolatedAck, ignoredMemoryMB, 8,
                                                   &isolatedHighCPU, &isolatedCores) &&
-                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 8 &&
+                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 12 &&
                    deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, sharedAck, ignoredMemoryMB, -1,
                                                       &sharedHighCPU, &sharedCores) &&
                    sharedAck && sharedCores == 5 && sharedHighCPU == -1,
-               "resource_delta_hub_installs_the_cores_and_leaves_the_cpu_range_to_the_kernel");
+               "resource_delta_hub_installs_the_cores_and_the_stated_dedicated_cpu_range");
 
   for (uint32_t i = 0; i < 3; ++i)
   {

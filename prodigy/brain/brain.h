@@ -10146,6 +10146,8 @@ public:
       durableMasterAuthorityRuntimeStateGeneration = generation;
       captureDurableElasticAddressOperations();
       finalizePendingMachineFragmentAssignmentPersistence();
+      flushDurableResizeGrants();
+      applyDeferredResizeObservations();
       if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
       // Registrations can complete while this authority revision is still
       // in flight. Its durable receipt is the last proof needed to start
@@ -11535,6 +11537,315 @@ public:
     return live != containers.end() && live->second == member;
   }
 
+  // Resize adoption records (ProdigyResizeAdoptionRecord, replicated in the
+  // master authority state). One per member, sorted by container.
+  ProdigyResizeAdoptionRecord *resizeAdoptionRecord(uint128_t containerUUID)
+  {
+    auto& records = masterAuthorityRuntimeState.resizeAdoptions;
+    auto it = std::lower_bound(records.begin(), records.end(), containerUUID,
+        [](const ProdigyResizeAdoptionRecord& record, uint128_t uuid) { return record.containerUUID < uuid; });
+    return it != records.end() && it->containerUUID == containerUUID ? &*it : nullptr;
+  }
+
+  const ProdigyResizeAdoptionRecord *resizeAdoptionRecord(uint128_t containerUUID) const
+  {
+    return const_cast<Brain *>(this)->resizeAdoptionRecord(containerUUID);
+  }
+
+  const ProdigyResizeAdoptionRecord *resizeAdoptionRecordView(uint128_t containerUUID) const override
+  {
+    return resizeAdoptionRecord(containerUUID);
+  }
+
+  bool resizeAdoptionOutstanding(uint128_t containerUUID) const override
+  {
+    const ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(containerUUID);
+    return record != nullptr && record->outstanding();
+  }
+
+  // A resize request waits here from the moment its deltaID is assigned
+  // until the revision carrying that id is durable, so a successor master
+  // knows every id a Neuron was ever asked under.
+  struct PendingResizeGrant {
+    uint64_t deltaID = 0;
+    uint64_t generation = 0;
+    uint64_t epoch = 0;
+    uint32_t graceSeconds = 0;
+  };
+  bytell_hash_map<uint128_t, PendingResizeGrant> pendingResizeGrants;
+
+  // The member's deltaID for this target: the same id while the target is
+  // outstanding, otherwise a new one (assigned sets). 0 when none can be
+  // assigned.
+  uint64_t resizeDeltaIDFor(const ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
+                            bool isDownscale, bool& assigned)
+  {
+    assigned = false;
+    if (!weAreMaster || container == nullptr || container->uuid == 0) return 0;
+    auto& records = masterAuthorityRuntimeState.resizeAdoptions;
+    ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(container->uuid);
+    const bool sameTarget = record != nullptr && record->cores == cores && record->memoryMB == memoryMB &&
+        record->storageMB == storageMB;
+    // Every send of an outstanding target is the same resize, and so is a
+    // re-send of an adopted one whose observation the master lacks.
+    if (sameTarget && (record->outstanding() || record->outcome == uint8_t(ProdigyResizeOutcome::adopted)))
+      return record->deltaID;
+    if (masterAuthorityRuntimeState.nextResizeDeltaID == UINT64_MAX) return 0;
+    // Members that are gone keep no record, except while the persisted
+    // inventory is still being recovered.
+    if (!recoveringPersistedNeuronInventory)
+    {
+      const uint8_t failures = sameTarget ? record->failures : 0;
+      std::erase_if(records, [&](const ProdigyResizeAdoptionRecord& existing) {
+        return existing.containerUUID != container->uuid && !containers.contains(existing.containerUUID);
+      });
+      record = resizeAdoptionRecord(container->uuid);
+      if (record != nullptr) record->failures = failures;
+    }
+    if (record == nullptr && records.size() >= prodigyResizeAdoptionMaximumRecords) return 0;
+    ProdigyResizeAdoptionRecord next = {};
+    next.containerUUID = container->uuid;
+    next.deploymentID = container->deploymentID;
+    next.deltaID = masterAuthorityRuntimeState.nextResizeDeltaID++;
+    next.cores = cores;
+    next.memoryMB = memoryMB;
+    next.storageMB = storageMB;
+    next.isDownscale = isDownscale;
+    // A retry of a refused target keeps its count; a new target starts over.
+    next.failures = sameTarget && record != nullptr ? record->failures : 0;
+    if (record != nullptr) *record = std::move(next);
+    else
+    {
+      auto it = std::lower_bound(records.begin(), records.end(), next.containerUUID,
+          [](const ProdigyResizeAdoptionRecord& existing, uint128_t uuid) { return existing.containerUUID < uuid; });
+      records.insert(it, std::move(next));
+    }
+    assigned = true;
+    const uint64_t deltaID = masterAuthorityRuntimeState.nextResizeDeltaID - 1;
+    noteMasterAuthorityRuntimeStateChanged();
+    return deltaID;
+  }
+
+  bool dispatchResizeGrant(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
+                           bool isDownscale, uint32_t graceSeconds) override
+  {
+    bool assigned = false;
+    const uint64_t deltaID = resizeDeltaIDFor(container, cores, memoryMB, storageMB, isDownscale, assigned);
+    if (deltaID == 0) return false;
+    auto pending = pendingResizeGrants.find(container->uuid);
+    if (assigned || (pending != pendingResizeGrants.end() && pending->second.deltaID == deltaID &&
+                     pending->second.epoch == masterAuthorityEpoch))
+    {
+      PendingResizeGrant& wait = pendingResizeGrants[container->uuid];
+      if (assigned)
+      {
+        wait.deltaID = deltaID;
+        wait.generation = masterAuthorityRuntimeState.generation;
+        wait.epoch = masterAuthorityEpoch;
+      }
+      wait.graceSeconds = graceSeconds;
+      flushDurableResizeGrants();
+      return true;
+    }
+    auto deployment = deployments.find(container->deploymentID);
+    if (deployment == deployments.end() || deployment->second == nullptr) return true;
+    deployment->second->queueResizeAdoptionRequest(container, cores, memoryMB, storageMB, isDownscale, graceSeconds, deltaID);
+    return true;
+  }
+
+  // Sends every waiting request whose deltaID is now durable.
+  void flushDurableResizeGrants()
+  {
+    if (pendingResizeGrants.empty()) return;
+    Vector<uint128_t> ready;
+    for (auto it = pendingResizeGrants.begin(); it != pendingResizeGrants.end();)
+    {
+      if (!weAreMaster || it->second.epoch != masterAuthorityEpoch) { it = pendingResizeGrants.erase(it); continue; }
+      if (masterAuthorityRuntimeStateDurable && durableMasterAuthorityRuntimeStateGeneration >= it->second.generation)
+        ready.push_back(it->first);
+      ++it;
+    }
+    for (uint128_t uuid : ready)
+    {
+      auto pending = pendingResizeGrants.find(uuid);
+      if (pending == pendingResizeGrants.end()) continue;
+      const PendingResizeGrant wait = pending->second;
+      pendingResizeGrants.erase(pending);
+      const ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(uuid);
+      auto live = containers.find(uuid);
+      if (record == nullptr || record->deltaID != wait.deltaID || !record->outstanding() ||
+          live == containers.end() || live->second == nullptr || live->second->machine == nullptr ||
+          !statefulServingResourceObservationSupported(live->second->machine)) continue;
+      auto deployment = deployments.find(live->second->deploymentID);
+      if (deployment == deployments.end() || deployment->second == nullptr) continue;
+      deployment->second->queueResizeAdoptionRequest(live->second, record->cores, record->memoryMB, record->storageMB,
+          record->isDownscale, wait.graceSeconds, record->deltaID);
+    }
+  }
+
+  // A member's resource observation: its actual allocation after an in-place
+  // grant, reported by its Neuron.
+  void applyContainerResourceObservation(Machine *machine, ContainerView *container, uint128_t uuid, uint16_t cores,
+                                         uint32_t memoryMB, uint32_t storageMB, uint8_t applied)
+  {
+    auto deployment = deployments.find(container->deploymentID);
+    auto authority = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+        masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
+          return value.deploymentID == container->deploymentID &&
+              (value.phase == StatefulWorkerTopologyUpgradePhase::none || prodigyMemberRelocationPhase(value.phase));
+        });
+    if (authority == masterAuthorityRuntimeState.statefulServingAuthorities.end())
+    {
+      if (applied && deployment != deployments.end() && deployment->second != nullptr)
+      {
+        // Runtime storage is the filesystem plus the grant's backing,
+        // as totalStorageMB() and every state upload report it.
+        const uint32_t filesystemMB = deployment->second->plan.config.filesystemMB;
+        const uint32_t backingMB = prodigyContainerStorageBackingMB(storageMB);
+        if (backingMB <= UINT32_MAX - filesystemMB)
+          deployment->second->observeVerticalResize(container, cores, memoryMB, backingMB + filesystemMB,
+                                                    Time::now<TimeResolution::ms>());
+      }
+      else if (!applied && deployment != deployments.end() && deployment->second != nullptr)
+      {
+        // The reply carries the grant the cgroup still has. This
+        // deployment charged the step, so it returns it.
+        deployment->second->refuseVerticalResize(container, cores, memoryMB, storageMB, true,
+                                                 Time::now<TimeResolution::ms>());
+      }
+      return;
+    }
+    if (authority->pendingRelocation(uuid)) return;
+    const bool preparing = authority->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember;
+    if (!std::any_of(authority->members.begin(), authority->members.end(), [&](const auto& member) {
+          // Before cutover, all original members are source-side.
+          const bool eligible = preparing ? uuid != authority->relocationSourceUUID &&
+              uuid != authority->replacementContainerUUID : !member.isSource;
+          return eligible && member.containerUUID == uuid && member.machineUUID == machine->uuid;
+        }) || prodigyContainerStorageBackingMB(storageMB) > UINT32_MAX - authority->targetConfig.filesystemMB) return;
+    // An old successful reply cannot complete a newer desired revision.
+    const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
+        memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
+    // A failed operation may report the previous allocation, but
+    // cannot supply the positive observation that releases a move.
+    if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) return;
+    container->runtime_nLogicalCores = cores;
+    container->runtime_memoryMB = memoryMB;
+    container->runtime_storageMB = prodigyContainerStorageBackingMB(storageMB) + authority->targetConfig.filesystemMB;
+    if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
+      deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
+                                                Time::now<TimeResolution::ms>());
+    // A refused grant ends the wait for this member. The serving
+    // authority keeps its own reservation.
+    else if (!preparing && !applied && authority->phase == StatefulWorkerTopologyUpgradePhase::none &&
+             deployment != deployments.end() && deployment->second != nullptr)
+      deployment->second->refuseVerticalResize(container, cores, memoryMB, storageMB, false,
+                                               Time::now<TimeResolution::ms>());
+    (void)refreshStatefulServingMachineCapacity({machine});
+    // No immediate resend from a failure reply. The existing heartbeat
+    // restore retries a still-unobserved target, without a second journal.
+  }
+
+  // Resize adoption answers recorded and not yet observed: each applies once
+  // the revision recording it is durable and acknowledged.
+  struct DeferredResizeObservation {
+    Machine *machine = nullptr;
+    uint64_t epoch = 0;
+    uint16_t cores = 0;
+    uint32_t memoryMB = 0;
+    uint32_t storageMB = 0;
+    uint8_t applied = 0;
+  };
+  bytell_hash_map<uint128_t, DeferredResizeObservation> deferredResizeObservations;
+
+  void applyDeferredResizeObservations()
+  {
+    if (deferredResizeObservations.empty()) return;
+    if (!weAreMaster)
+    {
+      deferredResizeObservations.clear();
+      return;
+    }
+    if (!masterAuthorityRuntimeStateDurable || !containerRetirementAuthorityAcknowledged()) return;
+    auto ready = std::move(deferredResizeObservations);
+    deferredResizeObservations.clear();
+    for (const auto& [uuid, observation] : ready)
+    {
+      auto live = containers.find(uuid);
+      if (observation.epoch != masterAuthorityEpoch || observation.machine == nullptr ||
+          !machines.contains(observation.machine) || live == containers.end() || live->second == nullptr ||
+          live->second->machine != observation.machine ||
+          !statefulServingResourceObservationSupported(observation.machine)) continue;
+      applyContainerResourceObservation(observation.machine, live->second, uuid, observation.cores,
+                                        observation.memoryMB, observation.storageMB, observation.applied);
+    }
+  }
+
+  // A reconnected Neuron (after its restart, its reconnect or a master
+  // takeover) is sent every outstanding resize on it again, with the same
+  // deltaID: it coalesces a resize it holds and re-answers one it finished.
+  void resendOutstandingResizes(Machine *machine)
+  {
+    if (!weAreMaster || machine == nullptr || !statefulServingResourceObservationSupported(machine)) return;
+    Vector<ProdigyResizeAdoptionRecord> outstanding;
+    for (const auto& record : masterAuthorityRuntimeState.resizeAdoptions)
+      if (record.outstanding()) outstanding.push_back(record);
+    for (const auto& record : outstanding)
+    {
+      auto live = containers.find(record.containerUUID);
+      if (live == containers.end() || live->second == nullptr || live->second->machine != machine) continue;
+      auto deployment = deployments.find(live->second->deploymentID);
+      if (deployment == deployments.end() || deployment->second == nullptr) continue;
+      deployment->second->sendResizeGrant(live->second, record.cores, record.memoryMB, record.storageMB,
+          record.isDownscale, deployment->second->plan.config.sTilKillable, true);
+    }
+  }
+
+  // Records a version-2 reply. Returns false when the reply is for another
+  // deltaID (stale) and must be ignored. sets refused when this is the
+  // second refusal (rejected or timed out) of the target, and retry when it
+  // is the first: the target is sent again under a new deltaID.
+  bool recordResizeAdoptionReply(ContainerView *container, uint64_t deltaID, ProdigyResizeOutcome outcome,
+                                 uint16_t cores, uint32_t memoryMB, uint32_t storageMB, uint8_t reasonCode,
+                                 const String& reason, bool& refused, bool& retry)
+  {
+    refused = retry = false;
+    ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(container->uuid);
+    if (record == nullptr || record->deltaID != deltaID) return false;
+    if (outcome == ProdigyResizeOutcome::deferred)
+    {
+      if (record->answered && record->outcome == uint8_t(ProdigyResizeOutcome::deferred)) return true;
+      if (record->deferredSinceMs == 0) record->deferredSinceMs = Time::now<TimeResolution::ms>();
+    }
+    else if (record->answered && record->outcome != uint8_t(ProdigyResizeOutcome::deferred))
+    {
+      // One completion per deltaID; a repeated final reply changes nothing.
+      // A replayed adoption still carries its observation, which a master
+      // that re-sent the request has not applied.
+      return outcome == ProdigyResizeOutcome::adopted && record->outcome == uint8_t(outcome);
+    }
+    record->answered = true;
+    record->outcome = uint8_t(outcome);
+    record->reasonCode = reasonCode;
+    record->reason.assign(reason.substr(0, std::min<uint64_t>(reason.size(), prodigyResizeAdoptionReasonMaxBytes), Copy::yes));
+    if (outcome == ProdigyResizeOutcome::adopted)
+    {
+      record->adoptedCores = cores;
+      record->adoptedMemoryMB = memoryMB;
+      record->adoptedStorageMB = storageMB;
+    }
+    if (outcome == ProdigyResizeOutcome::rejected || outcome == ProdigyResizeOutcome::timedOut)
+    {
+      if (record->failures < UINT8_MAX) record->failures += 1;
+      // A rejection that names why (relaunchRequired, belowAllocated) is
+      // never retried: the same delta cannot succeed.
+      refused = record->failures >= 2 || reasonCode != 0;
+      retry = !refused;
+    }
+    noteMasterAuthorityRuntimeStateChanged();
+    return true;
+  }
+
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
   {
     return neuronRunsMasterBundle(machine);
@@ -12284,6 +12595,7 @@ public:
   bool restoreStatefulServingDecision(ApplicationDeployment *deployment) override
   {
     if (deployment == nullptr) return false;
+    applyDeferredResizeObservations();
     bool restored = true;
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (authority.deploymentID == deployment->plan.config.deploymentID())
@@ -56216,6 +56528,7 @@ public:
               }))
             (void)refreshStatefulServingMachineCapacity({neuron->machine});
           resumeMachineClaimsIfSchedulingReady(neuron->machine);
+          resendOutstandingResizes(neuron->machine);
           sendNeuronSwitchboardStateSync(neuron->machine, true,
               localBundleCheckpoint ? &reportedMachineContainerUUIDs : nullptr);
           recoverDeploymentsAfterNeuronState();
@@ -56427,73 +56740,50 @@ public:
           // reports actual allocation without a full inventory/routing reset.
           if (!weAreMaster || neuron == nullptr || neuron->machine == nullptr ||
               &neuron->machine->neuron != neuron || !machines.contains(neuron->machine) ||
-              !statefulServingResourceObservationSupported(neuron->machine) ||
-              !containerRetirementAuthorityAcknowledged()) break;
+              !statefulServingResourceObservationSupported(neuron->machine)) break;
           uint8_t applied = 0;
           uint128_t uuid = 0;
           uint16_t cores = 0;
           uint32_t memoryMB = 0, storageMB = 0;
+          uint64_t deltaID = 0;
+          uint8_t outcome = 0, reasonCode = 0;
+          String reason = {};
           if (!ProdigyIngressValidation::extractContainerResourceObservation(
-              args, terminal, uuid, cores, memoryMB, storageMB, applied)) break;
+              args, terminal, uuid, cores, memoryMB, storageMB, applied, &deltaID, &outcome, &reason, &reasonCode)) break;
           auto live = containers.find(uuid);
           if (live == containers.end() || live->second == nullptr || live->second->machine != neuron->machine) break;
           ContainerView *container = live->second;
-          auto deployment = deployments.find(container->deploymentID);
-          auto authority = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
-              masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
-                return value.deploymentID == container->deploymentID &&
-                    (value.phase == StatefulWorkerTopologyUpgradePhase::none || prodigyMemberRelocationPhase(value.phase));
-              });
-          if (authority == masterAuthorityRuntimeState.statefulServingAuthorities.end())
+          if (deltaID != 0)
           {
-            if (applied && deployment != deployments.end() && deployment->second != nullptr)
+            // Resize adoption: only the member's pending deltaID counts.
+            // Deferred is neither capacity gained nor a refusal. A first
+            // refusal of a target is retried under a new deltaID; the
+            // second marks the member resizeRefused. Neither ever grows the
+            // deployment horizontally.
+            bool refused = false, retry = false;
+            const ProdigyResizeOutcome result = ProdigyResizeOutcome(outcome);
+            if (!recordResizeAdoptionReply(container, deltaID, result, cores, memoryMB, storageMB, reasonCode, reason, refused, retry) ||
+                result == ProdigyResizeOutcome::deferred) break;
+            if (retry)
             {
-              // Runtime storage is the filesystem plus the grant's backing,
-              // as totalStorageMB() and every state upload report it.
-              const uint32_t filesystemMB = deployment->second->plan.config.filesystemMB;
-              const uint32_t backingMB = prodigyContainerStorageBackingMB(storageMB);
-              if (backingMB <= UINT32_MAX - filesystemMB)
-                deployment->second->observeVerticalResize(container, cores, memoryMB, backingMB + filesystemMB,
-                                                          Time::now<TimeResolution::ms>());
+              auto deployment = deployments.find(container->deploymentID);
+              const ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(uuid);
+              if (record != nullptr && deployment != deployments.end() && deployment->second != nullptr)
+                deployment->second->sendResizeGrant(container, record->cores, record->memoryMB, record->storageMB,
+                    record->isDownscale, deployment->second->plan.config.sTilKillable, true);
+              break;
             }
-            else if (!applied && deployment != deployments.end() && deployment->second != nullptr)
-            {
-              // The reply carries the grant the cgroup still has. This
-              // deployment charged the step, so it returns it.
-              deployment->second->refuseVerticalResize(container, cores, memoryMB, storageMB, true,
-                                                       Time::now<TimeResolution::ms>());
-            }
+            // A refused grant that the cgroup still holds (a timed-out
+            // upscale in use) is reported as refused like any other.
+            if (refused) applied = 0;
+            // The recorded answer is durable and acknowledged before its
+            // observation applies.
+            deferredResizeObservations[uuid] = {neuron->machine, masterAuthorityEpoch, cores, memoryMB, storageMB, applied};
+            applyDeferredResizeObservations();
             break;
           }
-          if (authority->pendingRelocation(uuid)) break;
-          const bool preparing = authority->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember;
-          if (!std::any_of(authority->members.begin(), authority->members.end(), [&](const auto& member) {
-                // Before cutover, all original members are source-side.
-                const bool eligible = preparing ? uuid != authority->relocationSourceUUID &&
-                    uuid != authority->replacementContainerUUID : !member.isSource;
-                return eligible && member.containerUUID == uuid && member.machineUUID == neuron->machine->uuid;
-              }) || prodigyContainerStorageBackingMB(storageMB) > UINT32_MAX - authority->targetConfig.filesystemMB) break;
-          // An old successful reply cannot complete a newer desired revision.
-          const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
-              memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
-          // A failed operation may report the previous allocation, but
-          // cannot supply the positive observation that releases a move.
-          if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) break;
-          container->runtime_nLogicalCores = cores;
-          container->runtime_memoryMB = memoryMB;
-          container->runtime_storageMB = prodigyContainerStorageBackingMB(storageMB) + authority->targetConfig.filesystemMB;
-          if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
-            deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
-                                                      Time::now<TimeResolution::ms>());
-          // A refused grant ends the wait for this member. The serving
-          // authority keeps its own reservation.
-          else if (!preparing && !applied && authority->phase == StatefulWorkerTopologyUpgradePhase::none &&
-                   deployment != deployments.end() && deployment->second != nullptr)
-            deployment->second->refuseVerticalResize(container, cores, memoryMB, storageMB, false,
-                                                     Time::now<TimeResolution::ms>());
-          (void)refreshStatefulServingMachineCapacity({neuron->machine});
-          // No immediate resend from a failure reply. The existing heartbeat
-          // restore retries a still-unobserved target, without a second journal.
+          if (!containerRetirementAuthorityAcknowledged()) break;
+          applyContainerResourceObservation(neuron->machine, container, uuid, cores, memoryMB, storageMB, applied);
           break;
         }
       case NeuronTopic::containerStatistics:

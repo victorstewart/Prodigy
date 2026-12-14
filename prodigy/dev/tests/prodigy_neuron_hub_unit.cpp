@@ -416,6 +416,10 @@ static void testNeuronResourceObservationReply(TestSuite& suite)
   container.plan.config.nLogicalCores = 1;
   container.plan.config.memoryMB = 512;
   container.plan.config.storageMB = 0;
+  // The container sent its ready frame without declaring resize adoption:
+  // the Neuron's own step answers. (A resize sent before the first ready
+  // frame waits for it.)
+  container.resizeDeclarationSeen = true;
   runtime.containers.insert_or_assign(container.plan.uuid, &container);
 
   auto sendCommand = [&](uint8_t observationVersion) -> void {

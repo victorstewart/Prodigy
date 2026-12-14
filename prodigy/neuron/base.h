@@ -20,7 +20,7 @@ enum class NeuronTimeoutFlags : uint64_t {
   restartContainer,
   metricsTick,
   walSync,
-  resourceDeltaGrace,
+  resizeAdoptionTimeout,
   networkCleanup,
   bgpIPv6ReadinessRetry,
   probeContainerTCPListeners,

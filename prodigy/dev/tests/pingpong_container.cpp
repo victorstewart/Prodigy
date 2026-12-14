@@ -1337,7 +1337,7 @@ public:
   }
 };
 
-class PingPongContainer final : public NeuronHubDispatch, public TimeoutDispatcher {
+class PingPongContainer final : public NeuronHubDispatch, public ResizeAdopter, public TimeoutDispatcher {
 private:
 
   std::atomic<bool> running {true};
@@ -1698,10 +1698,11 @@ public:
     armPeriodicMetricTick();
   }
 
-  void resourceDelta(uint16_t nLogicalCores, uint32_t memoryMB, uint32_t storageMB, bool isDownscale, uint32_t graceSeconds) override
+  void resourceDelta(const ProdigyWire::ResourceDelta& request) override
   {
-    (void)isDownscale;
-    (void)graceSeconds;
+    const uint16_t nLogicalCores = request.nLogicalCores;
+    const uint32_t memoryMB = request.memoryMB;
+    const uint32_t storageMB = request.storageMB;
 
     bool success = true;
     if (nLogicalCores == 0 || memoryMB == 0 || storageMB == 0)
@@ -1733,7 +1734,8 @@ public:
 
     if (neuronHub)
     {
-      neuronHub->acknowledgeResourceDelta(success);
+      if (success) (void)neuronHub->adoptResourceDelta(request.deltaID, nLogicalCores, request.cpuMillis, memoryMB, storageMB);
+      else (void)neuronHub->rejectResourceDelta(request.deltaID, "pingpong could not apply the grant"_ctv);
     }
   }
 
@@ -1899,6 +1901,7 @@ public:
     // NeuronHub installs sockets into ring fixed-file slots during construction,
     // so it must be initialized only after Ring::createRing is live.
     neuronHub = std::make_unique<NeuronHub>(this);
+    (void)neuronHub->registerResizeAdopter(this);
     neuronHub->fillFromMainArgs(argc, argv);
     neuronHub->afterRing();
     if (serveStatefulClients)

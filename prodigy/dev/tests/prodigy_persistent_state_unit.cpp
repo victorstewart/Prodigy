@@ -1270,6 +1270,51 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     invalid = retirements; invalid.statefulMemberRetirements[0].acknowledgedBy = {record.containerUUID};
     rejected = rejected && rejects(invalid);
     suite.expect(rejected, "master_authority_runtime_state_v33_rejects_noncanonical_member_retirements");
+
+    {
+      // v45: the resize adoption tail survives a takeover with its deltaID,
+      // outcome and first-deferral time. Without it the earlier bytes stay.
+      ProdigyMasterAuthorityRuntimeState resized = retirements;
+      ProdigyResizeAdoptionRecord adoption = {};
+      adoption.containerUUID = 0x41A1;
+      adoption.deploymentID = (uint64_t(0x2BCD) << 48) | 2;
+      adoption.deltaID = 7;
+      adoption.cores = 5; adoption.memoryMB = 2048; adoption.storageMB = 4096;
+      adoption.answered = true;
+      adoption.outcome = uint8_t(ProdigyResizeOutcome::deferred);
+      adoption.failures = 1;
+      adoption.deferredSinceMs = 1'797'000'000'000;
+      adoption.reason.assign("workers not quiescent"_ctv);
+      resized.nextResizeDeltaID = 8;
+      resized.resizeAdoptions.push_back(adoption);
+      String resizedBytes = {}, earlierBytes = {};
+      BitseryEngine::serialize(resizedBytes, resized);
+      BitseryEngine::serialize(earlierBytes, retirements);
+      ProdigyMasterAuthorityRuntimeState resizedDecoded = {};
+      suite.expect(encodedVersion(resizedBytes) == 45 && BitseryEngine::deserializeSafe(resizedBytes, resizedDecoded) &&
+                       resizedDecoded == resized && resizedDecoded.resizeAdoptions[0].deltaID == 7 &&
+                       resizedDecoded.resizeAdoptions[0].outstanding() && encodedVersion(earlierBytes) == 33,
+                   "master_authority_runtime_state_v45_roundtrips_resize_adoptions");
+      String claimsV44 = resizedBytes;
+      const uint64_t v44 = 44;
+      memcpy(reinterpret_cast<uint8_t *>(claimsV44.data()) + sizeof(uint64_t), &v44, sizeof(v44));
+      ProdigyMasterAuthorityRuntimeState refusedResize = {};
+      suite.expect(!BitseryEngine::deserializeSafe(claimsV44, refusedResize),
+                   "master_authority_runtime_state_v45_tail_is_read_only_at_v45");
+      auto rejectsResize = [&](ProdigyMasterAuthorityRuntimeState invalidResize) {
+        String invalidBytes = {};
+        BitseryEngine::serialize(invalidBytes, invalidResize);
+        ProdigyMasterAuthorityRuntimeState rejectedResize = {};
+        return encodedVersion(invalidBytes) == 45 && !BitseryEngine::deserializeSafe(invalidBytes, rejectedResize);
+      };
+      auto badResize = resized; badResize.nextResizeDeltaID = 7;
+      bool resizeRejected = rejectsResize(badResize);
+      badResize = resized; badResize.resizeAdoptions.push_back(adoption);
+      resizeRejected = resizeRejected && rejectsResize(badResize);
+      badResize = resized; badResize.resizeAdoptions[0].outcome = 6;
+      resizeRejected = resizeRejected && rejectsResize(badResize);
+      suite.expect(resizeRejected, "master_authority_runtime_state_v45_rejects_noncanonical_resize_adoptions");
+    }
     String truncated = bytes;
     truncated.resize(truncated.size() - 1);
     decoded = {};

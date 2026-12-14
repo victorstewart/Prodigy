@@ -1079,6 +1079,14 @@ public:
   }
   virtual bool refreshStatefulServingMachineCapacity(const Vector<Machine *>&) { return false; }
   virtual bool statefulServingResourceObservationSupported(const Machine *) const { return false; }
+  // Resize adoption: sends a member its in-place target under the member's
+  // deltaID (the same id while that target is outstanding) once that id is
+  // durable; false when the Brain does not run the handshake for it. Also
+  // whether a resize of the member is sent and not finished (unanswered or
+  // deferred).
+  virtual bool dispatchResizeGrant(ContainerView *, uint16_t, uint32_t, uint32_t, bool, uint32_t) { return false; }
+  virtual bool resizeAdoptionOutstanding(uint128_t) const { return false; }
+  virtual const ProdigyResizeAdoptionRecord *resizeAdoptionRecordView(uint128_t) const { return nullptr; }
   virtual bool prepareStatefulClientChange(ApplicationDeployment *, uint32_t, uint128_t) { return false; }
   virtual StatefulServingLaunchAdmission prepareStatefulServingLaunch(
       ApplicationDeployment *, ContainerView *, const ContainerPlan&, uint128_t)

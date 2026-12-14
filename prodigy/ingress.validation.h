@@ -801,16 +801,41 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
   }
 }
 
+// The Neuron's reply to adjustContainerResources. Version 1: what the cgroup
+// and backing hold and whether that is the target. Version 2 (resize
+// adoption) adds the Brain's deltaID, the outcome (ProdigyResizeOutcome:
+// 0 notDeclared, 1 adopted, 2 rejected, 3 deferred, 4 timedOut, 5 failed) and
+// the container's reason (at most 256 bytes).
+constexpr inline uint8_t containerResourceObservationResizeAdoptionVersion = 2;
+constexpr inline uint8_t containerResourceObservationOutcomeMax = 5;
+constexpr inline uint32_t containerResourceObservationReasonMaxBytes = 256;
+
 static bool extractContainerResourceObservation(uint8_t *& cursor, uint8_t *terminal,
-    uint128_t& uuid, uint16_t& cores, uint32_t& memoryMB, uint32_t& storageMB, uint8_t& applied)
+    uint128_t& uuid, uint16_t& cores, uint32_t& memoryMB, uint32_t& storageMB, uint8_t& applied,
+    uint64_t *deltaID = nullptr, uint8_t *outcome = nullptr, String *reason = nullptr, uint8_t *reasonCode = nullptr)
 {
   uint8_t version = 0;
-  return extractFixed(cursor, terminal, version) && version == 1 &&
-      extractFixed(cursor, terminal, uuid) && uuid != 0 &&
-      extractFixed(cursor, terminal, cores) && cores != 0 &&
-      extractFixed(cursor, terminal, memoryMB) && memoryMB != 0 &&
-      extractFixed(cursor, terminal, storageMB) &&
-      extractFixed(cursor, terminal, applied) && applied <= 1 && cursor == terminal;
+  if (!(extractFixed(cursor, terminal, version) && (version == 1 || version == containerResourceObservationResizeAdoptionVersion) &&
+        extractFixed(cursor, terminal, uuid) && uuid != 0 &&
+        extractFixed(cursor, terminal, cores) && cores != 0 &&
+        extractFixed(cursor, terminal, memoryMB) && memoryMB != 0 &&
+        extractFixed(cursor, terminal, storageMB) &&
+        extractFixed(cursor, terminal, applied) && applied <= 1)) return false;
+  uint64_t id = 0;
+  uint8_t result = 0, code = 0;
+  String text = {};
+  if (version == containerResourceObservationResizeAdoptionVersion &&
+      !(extractFixed(cursor, terminal, id) && id != 0 &&
+        extractFixed(cursor, terminal, result) && result <= containerResourceObservationOutcomeMax &&
+        extractFixed(cursor, terminal, code) && code <= uint8_t(ProdigyWire::ResourceDeltaReasonCode::belowAllocated) &&
+        extractVariableStringView(cursor, terminal, text) && text.size() <= containerResourceObservationReasonMaxBytes))
+    return false;
+  if (cursor != terminal) return false;
+  if (deltaID) *deltaID = id;
+  if (outcome) *outcome = result;
+  if (reason) reason->assign(text);
+  if (reasonCode) *reasonCode = code;
+  return true;
 }
 
 constexpr inline uint8_t solicitWorkerBundleResetReceipt = 3;
@@ -1457,8 +1482,14 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
           return false;
         }
         if (cursor == terminal) return true;
+        // Version 2 asks for the resize adoption reply and carries the
+        // Brain's deltaID for this resize.
         uint8_t observationVersion = 0;
-        return extractFixed(cursor, terminal, observationVersion) && observationVersion == 1 && cursor == terminal;
+        if (!extractFixed(cursor, terminal, observationVersion) || observationVersion == 0 ||
+            observationVersion > containerResourceObservationResizeAdoptionVersion) return false;
+        if (observationVersion == 1) return cursor == terminal;
+        uint64_t deltaID = 0;
+        return extractFixed(cursor, terminal, deltaID) && deltaID != 0 && cursor == terminal;
       }
     case NeuronTopic::changeContainerLifetime:
       {
@@ -1736,10 +1767,15 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::ping:
     case ContainerTopic::pong:
-    case ContainerTopic::healthy:
     case ContainerTopic::runtimeReady:
       {
         return (cursor == terminal);
+      }
+    case ContainerTopic::healthy:
+      {
+        // Always the resize adoption declaration; an empty frame is refused.
+        ProdigyWire::ResizeAdoptionDeclaration declaration = {};
+        return ProdigyWire::deserializeResizeAdoptionDeclaration(args, uint64_t(terminal - args), declaration);
       }
     case ContainerTopic::statistics:
       {
@@ -1749,14 +1785,17 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       {
         return uint64_t(terminal - cursor) <= prodigyTaskResultMaxBytes;
       }
+    case ContainerTopic::resourceDelta:
+      {
+        // The container's answer: adopted, rejected or deferred.
+        ProdigyWire::ResourceDelta answer = {};
+        return ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer) &&
+               answer.phase != ProdigyWire::ResourceDeltaPhase::request;
+      }
     case ContainerTopic::resourceDeltaAck:
       {
-        bool accepted = false;
-        if (extractFixed(cursor, terminal, accepted) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        // Retired: resize answers travel on resourceDelta.
+        return false;
       }
     case ContainerTopic::credentialsRefresh:
       {
@@ -1843,19 +1882,9 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::resourceDelta:
       {
-        uint16_t nLogicalCores = 0;
-        uint32_t memoryMB = 0;
-        uint32_t storageMB = 0;
-        bool isDownscale = false;
-        uint32_t graceSeconds = 0;
-        return ProdigyWire::deserializeResourceDeltaPayload(
-            args,
-            uint64_t(terminal - args),
-            nLogicalCores,
-            memoryMB,
-            storageMB,
-            isDownscale,
-            graceSeconds);
+        ProdigyWire::ResourceDelta request = {};
+        return ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), request) &&
+               request.phase == ProdigyWire::ResourceDeltaPhase::request;
       }
     case ContainerTopic::advertisementPairing:
       {
@@ -1910,12 +1939,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::resourceDeltaAck:
       {
-        bool accepted = false;
-        if (extractFixed(cursor, terminal, accepted) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        // Retired: resize answers travel on resourceDelta.
+        return false;
       }
     case ContainerTopic::credentialsRefresh:
       {

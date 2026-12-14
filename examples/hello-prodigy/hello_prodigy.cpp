@@ -138,7 +138,6 @@ public:
     closeListener();
   }
   void beginShutdown() override { stopRequested.store(true, std::memory_order_relaxed); }
-  void resourceDelta(uint16_t, uint32_t, uint32_t, bool, uint32_t) override { if (neuronHub) neuronHub->acknowledgeResourceDelta(true); }
   void credentialsRefresh(const CredentialDelta&) override { if (neuronHub) neuronHub->acknowledgeCredentialsRefresh(); }
 
   bool prepare(int argc, char *argv[])

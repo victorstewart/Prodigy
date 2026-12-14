@@ -21643,6 +21643,34 @@ int main(void)
   }
 
   {
+    // A stateful vertical scaler may lower CPU, never memory or storage; a
+    // stateless one may lower any of them.
+    auto scaler = [](ScalingDimension resource, Scaler::Direction direction) {
+      VerticalScaler value = {};
+      value.resource = resource;
+      value.direction = direction;
+      value.increment = 1;
+      return value;
+    };
+    DeploymentPlan plan = {};
+    plan.isStateful = true;
+    plan.verticalScalers.push_back(scaler(ScalingDimension::cpu, Scaler::Direction::downscale));
+    plan.verticalScalers.push_back(scaler(ScalingDimension::memory, Scaler::Direction::upscale));
+    plan.verticalScalers.push_back(scaler(ScalingDimension::storage, Scaler::Direction::upscale));
+    const bool cpuDown = plan.statefulVerticalScalersKeepMemoryAndStorage();
+    bool refused = true;
+    for (const ScalingDimension resource : {ScalingDimension::memory, ScalingDimension::storage})
+    {
+      DeploymentPlan lowering = plan;
+      lowering.verticalScalers.push_back(scaler(resource, Scaler::Direction::downscale));
+      refused &= !lowering.statefulVerticalScalersKeepMemoryAndStorage();
+      lowering.isStateful = false;
+      refused &= lowering.statefulVerticalScalersKeepMemoryAndStorage();
+    }
+    suite.expect(cpuDown && refused, "stateful_vertical_scalers_never_lower_memory_or_storage");
+  }
+
+  {
     simdjson::dom::parser parser;
     simdjson::dom::element document;
     auto parseCgroups = [&](const char *text, ApplicationConfig& config, String& failure) -> bool {

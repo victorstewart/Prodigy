@@ -6113,9 +6113,8 @@ public:
         continue;
       if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
         expectVerticalResizeObservation(target.container);
-      queueSend(target.container->machine, NeuronTopic::adjustContainerResources,
-                target.container->uuid, target.cores, target.baseMemoryMB, target.baseStorageMB,
-                target.downscale, target.graceSeconds, uint8_t(1));
+      sendResizeGrant(target.container, target.cores, target.baseMemoryMB, target.baseStorageMB,
+                      target.downscale, target.graceSeconds, true);
     }
   }
 
@@ -7374,6 +7373,38 @@ private:
     return false;
   }
 
+public:
+
+  // Sends a member its in-place grant. A Neuron on the master's bundle gets
+  // the resize adoption request through the Brain, which sends it under the
+  // member's deltaID once that id is durable; an older Neuron gets the
+  // version-1 observation request when one is wanted.
+  void sendResizeGrant(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
+                       bool isDownscale, uint32_t graceSeconds, bool observe)
+  {
+    if (container == nullptr || container->machine == nullptr) return;
+    const bool versioned = thisBrain != nullptr && thisBrain->statefulServingResourceObservationSupported(container->machine);
+    if (versioned && thisBrain->dispatchResizeGrant(container, cores, memoryMB, storageMB, isDownscale, graceSeconds))
+      return;
+    if (observe && versioned)
+      queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid, cores, memoryMB, storageMB,
+                isDownscale, graceSeconds, uint8_t(1));
+    else
+      queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid, cores, memoryMB, storageMB,
+                isDownscale, graceSeconds);
+  }
+
+  // The resize adoption request frame (observation version 2).
+  void queueResizeAdoptionRequest(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
+                                  bool isDownscale, uint32_t graceSeconds, uint64_t deltaID)
+  {
+    if (container == nullptr || container->machine == nullptr) return;
+    queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid, cores, memoryMB, storageMB,
+              isDownscale, graceSeconds, ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion, deltaID);
+  }
+
+private:
+
   template <typename... Args>
   void queueSend(Machine *machine, NeuronTopic topic, Args&&...args)
   {
@@ -7612,6 +7643,11 @@ private:
   {
     if (plan.verticalScalers.empty()) return;
     uint64_t missing = 0;
+    // A resize sent and not yet adopted (unanswered or deferred) is not
+    // capacity gained, whatever the grant already is.
+    if (thisBrain != nullptr && thisBrain->resizeAdoptionOutstanding(container->uuid))
+      for (const VerticalScaler& scaler : plan.verticalScalers)
+        missing |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
     if (container->runtime_nLogicalCores != applicationSharedCPUCoreHint(plan.config))
       missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
     if (container->runtime_memoryMB != plan.config.totalMemoryMB())
@@ -8541,15 +8577,8 @@ private:
       container->runtime_memoryMB = nextConfig.totalMemoryMB();
       container->runtime_storageMB = nextConfig.totalStorageMB();
 
-      auto sendResources = [&](auto... observationVersion) {
-        queueSend(container->machine, NeuronTopic::adjustContainerResources, container->uuid,
-                  uint16_t(nextConfig.nLogicalCores), nextConfig.memoryMB, nextConfig.storageMB, isDownscale, graceSeconds,
-                  observationVersion...);
-      };
-      if (verticalResizeUnobservedMembers.contains(container->uuid) &&
-          thisBrain->statefulServingResourceObservationSupported(container->machine))
-        sendResources(uint8_t(1));
-      else sendResources();
+      sendResizeGrant(container, uint16_t(nextConfig.nLogicalCores), nextConfig.memoryMB, nextConfig.storageMB,
+                      isDownscale, graceSeconds, verticalResizeUnobservedMembers.contains(container->uuid));
     }
 
     // Preserve the existing ordinary DeploymentPlan publication owner
@@ -17928,6 +17957,25 @@ public:
       }
 
       report.containerRuntimes.emplace_back(cv->uuid, runtimeCores, runtimeMemoryMB, runtimeStorageMB);
+      // Only a container's own answer sets storeAdoption.
+      if (const ProdigyResizeAdoptionRecord *record = thisBrain ? thisBrain->resizeAdoptionRecordView(cv->uuid) : nullptr;
+          record != nullptr && record->answered && record->outcome != uint8_t(ProdigyResizeOutcome::failed))
+      {
+        DeploymentStatusReport::StoreAdoption adoption = {};
+        adoption.uuid = cv->uuid;
+        adoption.deltaID = record->deltaID;
+        adoption.outcome = record->outcome;
+        adoption.failures = record->failures;
+        adoption.cores = record->adoptedCores;
+        adoption.memoryMB = record->adoptedMemoryMB;
+        adoption.storageMB = record->adoptedStorageMB;
+        adoption.deferredSinceMs = record->deferredSinceMs;
+        if (record->deferredSinceMs > 0)
+          adoption.deferredAgeSeconds = std::max<int64_t>(0, (Time::now<TimeResolution::ms>() - record->deferredSinceMs) / 1000);
+        adoption.reasonCode = record->reasonCode;
+        adoption.reason.assign(record->reason);
+        report.storeAdoptions.push_back(std::move(adoption));
+      }
     }
 
     return report;

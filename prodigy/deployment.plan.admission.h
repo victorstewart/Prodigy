@@ -89,6 +89,11 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     failure.assign("invalid plan: stateful vertical cpu increment cannot exceed 65535"_ctv);
     return false;
   }
+  if (!plan.statefulVerticalScalersKeepMemoryAndStorage())
+  {
+    failure.assign("invalid plan: a stateful vertical scaler cannot lower memory or storage; a smaller size is a plan update"_ctv);
+    return false;
+  }
   if (prodigyValidateTaskDeploymentPlan(plan, failure) == false) return false;
   if (prodigyValidateApplicationContainerPrivileges(plan, failure) == false) return false;
   if (plan.isStateful && plan.canaryCount > 0)
