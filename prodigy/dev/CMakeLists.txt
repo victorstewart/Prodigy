@@ -3374,10 +3374,50 @@ foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
    endif()
 endforeach()
 
+# A Prodigy test that signals a computed pid of -1 as root kills every process
+# on the machine. Tests therefore run as root only inside a private PID
+# namespace (unshare --pid --fork --kill-child --mount-proc). CTest checks that
+# before it starts any test, and every test executable checks it again when run
+# directly.
 if (PROJECT_ENABLE_TESTS)
    add_test(
       NAME prodigy_test_signal_contract
       COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_signal_contract.py ${PRODIGY_ROOT}
    )
    set_tests_properties(prodigy_test_signal_contract PROPERTIES TIMEOUT 60)
+   file(WRITE ${CMAKE_BINARY_DIR}/CTestCustom.cmake
+        "set(CTEST_CUSTOM_PRE_TEST \"bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_pid_namespace_check.sh\")\n")
+   function(prodigy_collect_test_executables directory out)
+      set(found)
+      get_property(targets DIRECTORY ${directory} PROPERTY BUILDSYSTEM_TARGETS)
+      get_property(tests DIRECTORY ${directory} PROPERTY TESTS)
+      foreach(target IN LISTS targets)
+         get_target_property(type ${target} TYPE)
+         if (NOT type STREQUAL "EXECUTABLE")
+            continue()
+         endif()
+         get_target_property(sources ${target} SOURCES)
+         if (target IN_LIST tests OR sources MATCHES "/prodigy/dev/tests/")
+            list(APPEND found ${target})
+         endif()
+      endforeach()
+      get_property(children DIRECTORY ${directory} PROPERTY SUBDIRECTORIES)
+      foreach(child IN LISTS children)
+         prodigy_collect_test_executables(${child} child_found)
+         list(APPEND found ${child_found})
+      endforeach()
+      set(${out} ${found} PARENT_SCOPE)
+   endfunction()
+   prodigy_collect_test_executables(${CMAKE_CURRENT_SOURCE_DIR} prodigy_test_executables)
+   # Product binaries run as root in the host namespace by design.
+   foreach(prodigy_product_executable IN ITEMS prodigy mothership prodigy_dns_resolver)
+      if (prodigy_product_executable IN_LIST prodigy_test_executables)
+         message(FATAL_ERROR "the test PID namespace guard must not be linked into ${prodigy_product_executable}")
+      endif()
+   endforeach()
+   foreach(prodigy_test_executable IN LISTS prodigy_test_executables)
+      target_sources(${prodigy_test_executable} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pid_namespace_guard.c)
+   endforeach()
+   list(LENGTH prodigy_test_executables prodigy_test_executable_count)
+   message(STATUS "PID namespace guard linked into ${prodigy_test_executable_count} test executables")
 endif()
