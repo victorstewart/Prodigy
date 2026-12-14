@@ -53,11 +53,13 @@ static inline bool prodigyGraphTopologyCanonical(const DeploymentPlan& plan, con
                                                 uint32_t nShardGroups)
 {
   const bool replica = prodigyGraphDeploymentPlanCanonical(plan, true);
-  const uint32_t workers = prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores);
+  // A retained graph is one settled cohort: no operation, no bridge, and one
+  // epoch. Its worker pool is the store's own and grows live with its cores,
+  // so neither its worker count nor its epoch is compared with the plan's.
   return (replica || prodigyGraphDeploymentPlanCanonical(plan, false)) && nShardGroups == 1 &&
       topology.shardGroup == 0 && topology.operationID == 0 && topology.bridgeMode == StatefulTopologyBridgeMode::none &&
-      workers != 0 && topology.workerCount == workers && topology.topologyEpoch == workers &&
-      topology.sourceEpoch == workers && topology.targetEpoch == workers &&
+      topology.topologyEpoch != 0 && topology.sourceEpoch == topology.topologyEpoch &&
+      topology.targetEpoch == topology.topologyEpoch &&
       topology.servingMode == (replica ? StatefulTopologyServingMode::catchupOnly : StatefulTopologyServingMode::serve);
 }
 
@@ -231,7 +233,6 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
        parameters.statefulTopology.topologyEpoch == 0 ||
        parameters.statefulTopology.sourceEpoch != parameters.statefulTopology.topologyEpoch ||
        parameters.statefulTopology.targetEpoch != parameters.statefulTopology.topologyEpoch ||
-       parameters.statefulTopology.workerCount != prodigyStatefulWorkerCountForLogicalCores(config.nLogicalCores) ||
        parameters.statefulTopology.servingMode != (graphReplica ? StatefulTopologyServingMode::catchupOnly : StatefulTopologyServingMode::serve) ||
        (!graphReplica && expectedRoles.client == 0) || expectedRoles.sibling == 0 || expectedRoles.seeding == 0))
   {

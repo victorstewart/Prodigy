@@ -11439,7 +11439,7 @@ public:
     auto owner = deployments.find(config.deploymentID());
     if (owner == deployments.end() || owner->second != deployment ||
         deployment->containers.size() != 3u * deployment->nShardGroups ||
-        prodigyStatefulCPUStepRequiresTopologyUpgrade(config, target.nLogicalCores))
+        prodigyStatefulCPUStepRequiresTopologyUpgrade(config, target.nLogicalCores, deployment->plan.stateful.allowUpdateInPlace))
       return false;
     for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (previous.deploymentID == config.deploymentID() &&
@@ -11578,7 +11578,8 @@ public:
     permitted.memoryMB = targetConfig.memoryMB;
     permitted.storageMB = targetConfig.storageMB;
     if (!prodigyStatefulServingApplicationConfigEqual(permitted, targetConfig) ||
-        prodigyStatefulCPUStepRequiresTopologyUpgrade(current->targetConfig, targetConfig.nLogicalCores))
+        prodigyStatefulCPUStepRequiresTopologyUpgrade(current->targetConfig, targetConfig.nLogicalCores,
+                                                      deployment->plan.stateful.allowUpdateInPlace))
       return StatefulServingResourceAdjustmentAdmission::rejected;
     // This also closes admission while any previously submitted authority
     // revision is awaiting persistence, replication, peer ACK, or recovery.
@@ -56213,6 +56214,13 @@ public:
                 deployment->second->observeVerticalResize(container, cores, memoryMB, backingMB + filesystemMB,
                                                           Time::now<TimeResolution::ms>());
             }
+            else if (!applied && deployment != deployments.end() && deployment->second != nullptr)
+            {
+              // The reply carries the grant the cgroup still has. This
+              // deployment charged the step, so it returns it.
+              deployment->second->refuseVerticalResize(container, cores, memoryMB, storageMB, true,
+                                                       Time::now<TimeResolution::ms>());
+            }
             break;
           }
           if (authority->pendingRelocation(uuid)) break;
@@ -56235,6 +56243,12 @@ public:
           if (!preparing && applied && deployment != deployments.end() && deployment->second != nullptr)
             deployment->second->observeVerticalResize(container, cores, memoryMB, container->runtime_storageMB,
                                                       Time::now<TimeResolution::ms>());
+          // A refused grant ends the wait for this member. The serving
+          // authority keeps its own reservation.
+          else if (!preparing && !applied && authority->phase == StatefulWorkerTopologyUpgradePhase::none &&
+                   deployment != deployments.end() && deployment->second != nullptr)
+            deployment->second->refuseVerticalResize(container, cores, memoryMB, storageMB, false,
+                                                     Time::now<TimeResolution::ms>());
           (void)refreshStatefulServingMachineCapacity({neuron->machine});
           // No immediate resend from a failure reply. The existing heartbeat
           // restore retries a still-unobserved target, without a second journal.

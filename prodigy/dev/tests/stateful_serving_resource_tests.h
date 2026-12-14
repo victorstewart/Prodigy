@@ -23,7 +23,8 @@ public:
 };
 
 static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
-    bool isDownscale, uint32_t graceSeconds, bool& acknowledged, uint32_t& appliedMemoryMB)
+    bool isDownscale, uint32_t graceSeconds, bool& acknowledged, uint32_t& appliedMemoryMB,
+    int lowCPU = -1, int *appliedHighCPU = nullptr, uint16_t *appliedCores = nullptr)
 {
   acknowledged = false;
   appliedMemoryMB = 0;
@@ -53,7 +54,9 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       ResourceDeltaRoundTripDispatch dispatch = {};
       NeuronHub container(&dispatch);
       dispatch.hub = &container;
-      container.parameters.nLogicalCores = cores;
+      container.parameters.nLogicalCores = 1;
+      container.parameters.lowCPU = lowCPU;
+      container.parameters.highCPU = lowCPU;
       container.parameters.memoryMB = 1;
       container.parameters.storageMB = storageMB;
       // Exactly the frame Neuron forwards after its in-place resize.
@@ -69,6 +72,8 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
         acknowledged = ContainerTopic(ack->topic) == ContainerTopic::resourceDeltaAck &&
             ack->size == container.neuron.wBuffer.size() && ack->args < ack->terminal() && ack->args[0] == 1;
         appliedMemoryMB = container.parameters.memoryMB;
+        if (appliedHighCPU) *appliedHighCPU = container.parameters.highCPU;
+        if (appliedCores) *appliedCores = container.parameters.nLogicalCores;
       }
       container.neuron.wBuffer.clear();
     }
@@ -1392,6 +1397,87 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
                "serving_resource_vertical_scaler_round_trips_resource_delta_ack_on_a_stateful_member");
   suite.expect(replayCarries(deployment.plan.config) && deployment.plan.config.memoryMB == legacyTargetMemory,
                "serving_resource_neuron_replay_carries_the_uncovered_grown_grant");
+
+  // Hot's shape: four shared cores on a plan that allows in-place updates.
+  // Each CPU step raises every member's grant in place and delivers the new
+  // core count; the database adds its workers live. Prodigy asserts nothing
+  // about workers, and a member's topology stays as launched.
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    sendResourceReply(i, containers[i].uuid, uint16_t(applicationSharedCPUCoreHint(deployment.plan.config)),
+                      deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
+    prodigyAdjustMachineCPUCommitment(&machines[i], deployment.plan.config, -1);
+  }
+  const StatefulTopology launchedTopology = containers[0].effectiveStatefulTopology(deployment.plan);
+  deployment.plan.stateful.allowUpdateInPlace = true;
+  deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
+  deployment.plan.config.sharedCPUMillis = 4'000;
+  deployment.plan.config.nLogicalCores = 4;
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    prodigyAdjustMachineCPUCommitment(&machines[i], deployment.plan.config, 1);
+    containers[i].runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(deployment.plan.config));
+    containers[i].explicitStatefulTopology = launchedTopology;
+  }
+  brain.deploymentPlans.insert_or_assign(deployment.plan.config.deploymentID(), deployment.plan);
+  VerticalScaler legacyCPU = legacyMemory;
+  legacyCPU.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  legacyCPU.resource = ScalingDimension::cpu;
+  legacyCPU.increment = 1;
+  deployment.plan.verticalScalers.clear();
+  deployment.plan.verticalScalers.push_back(legacyCPU);
+  const int32_t sharedBeforeSteps = machines[2].sharedCPUMillis_available;
+  bool steppedInPlace = true;
+  for (const uint16_t step : {uint16_t(5), uint16_t(6)})
+  {
+    clearNeuronBuffers();
+    // Past the rule's default two-minute evaluation interval.
+    deployment.recoverScalerEvaluationTime(Time::now<TimeResolution::ms>() - 600'000);
+    brain.metrics.record(deployment.plan.config.deploymentID(), containers[0].uuid,
+                         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), 1.0);
+    deployment.dispatchTimeout(&legacyAutoscale);
+    steppedInPlace &= deployment.plan.config.nLogicalCores == step &&
+        applicationSharedCPUCoreHint(deployment.plan.config) == step &&
+        countFrames(NeuronTopic::adjustContainerResources) == 3 && commandsCarry(deployment.plan.config) &&
+        !deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending() &&
+        replayCarries(deployment.plan.config);
+    for (uint32_t i = 0; i < 3; ++i)
+      steppedInPlace &= equalSerializedObjects(containers[i].explicitStatefulTopology, launchedTopology);
+    if (step == 6) break;
+    for (uint32_t i = 0; i < 3; ++i)
+      sendResourceReply(i, containers[i].uuid, step, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
+    steppedInPlace &= ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0;
+  }
+  suite.expect(steppedInPlace, "serving_resource_hot_shape_steps_four_to_five_to_six_cores_in_place");
+
+  // The third member's Neuron cannot apply six cores and reports the five it
+  // still has. The Brain records five for it, returns the step's capacity on
+  // its machine, reports it once, and waits for it no longer.
+  sendResourceReply(0, containers[0].uuid, 6, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
+  sendResourceReply(1, containers[1].uuid, 6, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, true);
+  const bool waitingOnRefusing = ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[2].uuid);
+  sendResourceReply(2, containers[2].uuid, 5, deployment.plan.config.memoryMB, deployment.plan.config.storageMB, false);
+  suite.expect(waitingOnRefusing && ProdigyDeploymentTargetTestAccess::unobservedResizeMembers(deployment) == 0 &&
+                   containers[2].runtime_nLogicalCores == 5 && containers[0].runtime_nLogicalCores == 6 &&
+                   machines[2].sharedCPUMillis_available == sharedBeforeSteps - 1'000 &&
+                   deployment.statefulResizeRefusalReported,
+               "serving_resource_refused_grant_releases_the_member_and_records_what_its_cgroup_has");
+
+  // The container hub installs the delivered core count on an accepted
+  // delta. An isolated grant extends its range contiguously from the
+  // unchanged low CPU, as the Neuron extended the cpuset; a shared grant has
+  // no range. No worker count crosses the frame.
+  bool isolatedAck = false, sharedAck = false;
+  uint32_t ignoredMemoryMB = 0;
+  int isolatedHighCPU = 0, sharedHighCPU = 0;
+  uint16_t isolatedCores = 0, sharedCores = 0;
+  suite.expect(deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, isolatedAck, ignoredMemoryMB, 8,
+                                                  &isolatedHighCPU, &isolatedCores) &&
+                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 12 &&
+                   deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, sharedAck, ignoredMemoryMB, -1,
+                                                      &sharedHighCPU, &sharedCores) &&
+                   sharedAck && sharedCores == 5 && sharedHighCPU == -1,
+               "resource_delta_hub_installs_the_cores_and_extends_an_isolated_range_from_its_low_cpu");
 
   for (uint32_t i = 0; i < 3; ++i)
   {

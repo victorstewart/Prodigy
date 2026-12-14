@@ -36524,6 +36524,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     return deployment.verticalResizeUnobservedMembers.size();
   }
+  static bool awaitsResize(const ApplicationDeployment& deployment, uint128_t uuid)
+  {
+    return deployment.verticalResizeUnobservedMembers.contains(uuid);
+  }
 };
 
 // An uncovered stateful resize sends every member its grant in the same

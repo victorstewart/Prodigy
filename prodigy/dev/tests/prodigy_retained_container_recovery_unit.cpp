@@ -340,6 +340,29 @@ static void expectGraphAllMastersRecovery()
     assert(!prodigyBuildRetainedContainerBootstrap(plan, badParameters, machineFragment, datacenterFragment,
         observedCreatedAtMs, bootstrap, &failure));
     assert(!prodigyGraphTopologyCanonical(plan, parameters.statefulTopology, 2));
+
+    // Two in-place CPU steps, 4 to 5 to 6 cores, change the grant and the
+    // delivered cores; the store adds workers live. A Neuron restart adopts
+    // the member at the grown grant with the topology it launched with, and
+    // Prodigy compares no worker count.
+    auto stepped = plan;
+    applicationApplyCPUCoreTarget(stepped.config, 4);
+    auto steppedParameters = parametersFor(stepped);
+    const StatefulTopology launched = steppedParameters.statefulTopology;
+    for (uint32_t cores : {5u, 6u}) {
+      applicationApplyCPUCoreTarget(stepped.config, cores);
+      steppedParameters.nLogicalCores = uint16_t(applicationSharedCPUCoreHint(stepped.config));
+      steppedParameters.requestedCPUMillis = applicationRequestedCPUMillis(stepped.config);
+      assert(prodigyBuildRetainedContainerBootstrap(stepped, steppedParameters, machineFragment, datacenterFragment,
+          observedCreatedAtMs, bootstrap, &failure));
+      assert(applicationSharedCPUCoreHint(bootstrap.plan.config) == cores &&
+          bootstrap.plan.statefulTopology.topologyEpoch == launched.topologyEpoch);
+    }
+    for (uint32_t workers : {0u, 1u, 9u}) {
+      auto anyWorkers = steppedParameters; anyWorkers.statefulTopology.workerCount = workers;
+      assert(prodigyBuildRetainedContainerBootstrap(stepped, anyWorkers, machineFragment, datacenterFragment,
+          observedCreatedAtMs, bootstrap, &failure));
+    }
   }
 }
 

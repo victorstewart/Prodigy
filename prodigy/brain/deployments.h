@@ -4907,7 +4907,58 @@ public:
     return DataStrategy::genesis;
   }
 
-  uint32_t currentServingStatefulTopologyEpochForLockedShardGroups(uint32_t fallbackWorkerCount) const
+  // topologyEpoch is the cohort generation Prodigy owns. Only a green cohort
+  // takes a new one; a core step in place never changes it. The epoch the
+  // live serving members share, or 0 when none records one.
+  uint32_t statefulServingEpoch(void) const
+  {
+    for (const ContainerView *container : containers)
+    {
+      if (container == nullptr || !container->isStateful || container->state == ContainerState::destroyed) continue;
+      const StatefulTopology& topology = container->explicitStatefulTopology;
+      if (topology.operationID == 0 && topology.topologyEpoch != 0 && prodigyStatefulTopologyServesClients(topology))
+        return topology.topologyEpoch;
+    }
+    return 0;
+  }
+
+  // A launch records the member's topology, so a later core step leaves it as
+  // launched. A member joining a store (replacement, reseed target, new
+  // group) takes the epoch its serving members share; a store's first launch
+  // takes the default. The worker count is filled from the member's own
+  // grant only because the launch frame carries the field: the database
+  // decides its workers, and Prodigy never reads the field back.
+  void pinStatefulLaunchTopology(ContainerView *container, const ApplicationConfig& config)
+  {
+    if (container == nullptr || !container->isStateful || container->explicitStatefulTopology.configured()) return;
+    StatefulTopology topology = {};
+    if (const uint32_t epoch = statefulServingEpoch())
+    {
+      topology.topologyEpoch = epoch;
+      topology.sourceEpoch = epoch;
+      topology.targetEpoch = epoch;
+    }
+    prodigyPopulateDefaultStatefulTopology(topology, container->shardGroup, config);
+    container->explicitStatefulTopology = topology;
+  }
+
+  // Before a core step changes plan.config, record each live member's
+  // topology as launched; the default would otherwise follow the new cores.
+  void pinStatefulTopologies(void)
+  {
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || !container->isStateful || container->state == ContainerState::destroyed ||
+          container->explicitStatefulTopology.configured()) continue;
+      container->explicitStatefulTopology = container->effectiveStatefulTopology(plan);
+    }
+  }
+
+  // The source epoch is the cohort generation the locked groups' serving
+  // members share. A member's worker count is the database's own and may
+  // have grown live, so it does not select the epoch. fallbackEpoch is the
+  // default a launch assigns when no serving member records one.
+  uint32_t currentServingStatefulTopologyEpochForLockedShardGroups(uint32_t fallbackEpoch) const
   {
     uint32_t sourceEpoch = 0;
     for (ContainerView *container : containers)
@@ -4918,7 +4969,7 @@ public:
       }
 
       StatefulTopology topology = container->effectiveStatefulTopology(plan);
-      if (topology.topologyEpoch == 0 || topology.workerCount != fallbackWorkerCount || prodigyStatefulTopologyServesClients(topology) == false)
+      if (topology.topologyEpoch == 0 || prodigyStatefulTopologyServesClients(topology) == false)
       {
         continue;
       }
@@ -4929,11 +4980,11 @@ public:
       }
       else if (sourceEpoch != topology.topologyEpoch)
       {
-        return fallbackWorkerCount;
+        return fallbackEpoch;
       }
     }
 
-    return (sourceEpoch == 0) ? fallbackWorkerCount : sourceEpoch;
+    return (sourceEpoch == 0) ? fallbackEpoch : sourceEpoch;
   }
 
   enum class TopologyFit { ready, pending, shortfall };
@@ -5644,6 +5695,7 @@ public:
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none)
     {
       const ApplicationConfig previous = plan.config;
+      pinStatefulTopologies();
       plan.config = authority.targetConfig;
       const int64_t observedAtMs = statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining
           ? statefulWorkerTopologyUpgradePhaseChangedAtMs : Time::now<TimeResolution::ms>();
@@ -5717,6 +5769,48 @@ public:
     if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
   }
 
+  // A member's Neuron could not apply the grant (for example, an isolated
+  // range not free contiguously from its low CPU) and reported the grant
+  // its cgroup still has. The member is not resized: record that grant,
+  // return the step's capacity on its machine when this deployment holds it,
+  // and stop waiting for the member, so growth is not blocked while it lives.
+  // Reported once per deployment.
+  bool statefulResizeRefusalReported = false;
+
+  void refuseVerticalResize(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t storageMB,
+                            bool releaseCapacity, int64_t observedAtMs)
+  {
+    if (container == nullptr || !verticalResizeUnobservedMembers.contains(container->uuid)) return;
+    ApplicationConfig actual = plan.config;
+    applicationApplyCPUCoreTarget(actual, cores);
+    actual.memoryMB = memoryMB;
+    actual.storageMB = storageMB;
+    if (releaseCapacity && container->machine != nullptr)
+    {
+      Machine *machine = container->machine;
+      prodigyAdjustMachineCPUCommitment(machine, plan.config, -1);
+      prodigyAdjustMachineCPUCommitment(machine, actual, 1);
+      machine->memoryMB_available += int32_t(int64_t(plan.config.totalMemoryMB()) - int64_t(actual.totalMemoryMB()));
+      machine->storageMB_available += int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(actual.totalStorageMB()));
+      machine->storageReserved.adjust(plan.config, -1);
+      machine->storageReserved.adjust(actual, 1);
+    }
+    container->runtime_nLogicalCores = cores;
+    container->runtime_memoryMB = actual.totalMemoryMB();
+    container->runtime_storageMB = actual.totalStorageMB();
+    verticalResizeUnobservedMembers.erase(container->uuid);
+    if (!statefulResizeRefusalReported)
+    {
+      statefulResizeRefusalReported = true;
+      String message;
+      message.snprintf<"a member's Neuron could not apply the grant ({itoa} cores, {itoa} MB memory, {itoa} MB storage); it keeps {itoa} cores, {itoa} MB, {itoa} MB"_ctv>(
+          uint64_t(applicationSharedCPUCoreHint(plan.config)), uint64_t(plan.config.memoryMB), uint64_t(plan.config.storageMB),
+          uint64_t(cores), uint64_t(memoryMB), uint64_t(storageMB));
+      if (thisBrain) thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+    if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
+  }
+
   void recoverScalerEvaluationTime(int64_t observedAtMs)
   {
     // The old leader's evaluation clocks are not durable. Every plan needs
@@ -5763,7 +5857,7 @@ public:
     applicationApplyCPUCoreTarget(target, cores);
     target.memoryMB = memoryMB;
     target.storageMB = storageMB;
-    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(plan.config, target.nLogicalCores))
+    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(plan.config, target.nLogicalCores, plan.stateful.allowUpdateInPlace))
       applicationApplyCPUCoreTarget(target, plan.config.nLogicalCores);
 
     uint64_t lagging = 0;
@@ -8107,15 +8201,24 @@ private:
     nextConfig.memoryMB = nextMemoryMB;
     nextConfig.storageMB = nextStorageMB;
 
-    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores))
+    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores, plan.stateful.allowUpdateInPlace))
     {
-      // A worker-count change builds a new cohort beside the old one.
-      if (!thisBrain->statefulTopologyRetirementActivationEnabled() || tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
-        requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
-      autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u\n",
-                     (unsigned long long)live.deploymentID(), unsigned(live.nLogicalCores), unsigned(nextCores),
-                     unsigned(statefulWorkerTopologyUpgradePending));
-      return;
+      if (plan.moveConstructively)
+      {
+        // The plan forbids changing a running member: a new cohort with the
+        // larger grant is built beside the old one.
+        if (!thisBrain->statefulTopologyRetirementActivationEnabled() || tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
+          requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
+        autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u\n",
+                       (unsigned long long)live.deploymentID(), unsigned(live.nLogicalCores), unsigned(nextCores),
+                       unsigned(statefulWorkerTopologyUpgradePending));
+        return;
+      }
+      // Neither in place nor constructive: the plan leaves no way to give the
+      // store more cores. Say so once; memory and storage still step.
+      reportStatefulCPUStepRefused(nowMs);
+      applicationApplyCPUCoreTarget(nextConfig, live.nLogicalCores);
+      if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
     }
 
     bytell_hash_map<Machine *, uint32_t> containersPerMachine;
@@ -8146,6 +8249,19 @@ private:
     if (selectMemberRelocations(nextConfig, source, destination, pending, &shortfall))
       (void)thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending);
     else if (shortfall) requestStatefulShortfall(nextConfig);
+  }
+
+  bool statefulCPUStepRefusalReported = false;
+
+  void reportStatefulCPUStepRefused(int64_t nowMs)
+  {
+    String name;
+    name.assign("stateful.cpuStepRefused"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (statefulCPUStepRefusalReported) return;
+    statefulCPUStepRefusalReported = true;
+    thisBrain->pushSpinApplicationProgressToMothership(this,
+        "a CPU rule fired, but the plan neither allows in-place updates nor moves constructively; cores stay as they are"_ctv);
   }
 
   void growStatefulShardGroups(int64_t nowMs)
@@ -8235,6 +8351,7 @@ private:
       machine->storageReserved.adjust(nextConfig, count);
     }
 
+    pinStatefulTopologies();
     plan.config = nextConfig;
     awaitVerticalResizeObservation(previous, nowMs);
     auto adjustmentFromTarget = [](uint32_t base, uint32_t target) {
@@ -13252,6 +13369,7 @@ public:
             container->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(containerConfig));
             container->runtime_memoryMB = containerConfig.totalMemoryMB();
             container->runtime_storageMB = containerConfig.totalStorageMB();
+            pinStatefulLaunchTopology(container, containerConfig);
             ContainerPlan containerPlan = container->generatePlan(plan, nShardGroups, &containerConfig);
             if (containerPlan.isStateful)
             {
