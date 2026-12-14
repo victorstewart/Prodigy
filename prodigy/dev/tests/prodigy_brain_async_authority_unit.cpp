@@ -695,6 +695,43 @@ public:
   }
 };
 
+static void testApplicationIDTopologyReceipts(Suite& suite)
+{
+  ClusterTopology topology = {};
+  for (uint128_t id : {3u, 1u, 2u})
+  {
+    ClusterMachine member = {};
+    member.isBrain = true;
+    member.uuid = id;
+    topology.machines.push_back(member);
+  }
+  const String modern("\x0c"_ctv), legacy("\x0b"_ctv);
+  const String prior("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  const String current("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
+  String second = prior, third = prior;
+  auto voters = [&](const String& transition, const String& digest) {
+    return Brain::applicationIDVoters(topology, 1, 3, transition, digest,
+        [&](const ClusterMachine& member, const String& required) {
+          return member.uuid == 2 ? second.equals(required) : third.equals(required);
+        });
+  };
+  const auto approved = voters(modern, prior);
+  suite.expect(approved == std::vector<uint128_t>{1, 2, 3}, "application_id_exact_v12_all_voters_approve");
+  suite.expect(voters(legacy, prior).empty(), "application_id_legacy_receipts_do_not_prove_reader_support");
+  suite.expect(voters(modern, current).empty(), "application_id_prior_approval_cannot_confirm_new_snapshot");
+  second = current;
+  suite.expect(voters(modern, current).empty(), "application_id_majority_cannot_replace_last_digest");
+  third = current;
+  suite.expect(voters(modern, current) == approved, "application_id_all_new_digests_confirm_same_membership");
+  topology.machines[0].uuid = 4;
+  suite.expect(voters(modern, current) != approved, "application_id_member_replacement_invalidates_approval");
+  topology.machines[0].uuid = 2;
+  suite.expect(voters(modern, current).empty(), "application_id_duplicate_member_is_not_a_vote");
+  topology.machines[0].uuid = 3;
+  topology.machines[1].uuid = 4;
+  suite.expect(voters(modern, current).empty(), "application_id_missing_local_voter_blocks_approval");
+}
+
 static void testBoundedApplicationID(Suite& suite)
 {
   EffectProbeBrain brain;
@@ -806,6 +843,7 @@ static int runBoundedAuthorityEffects()
   neuron.uuid = 0xB011;
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
+  testApplicationIDTopologyReceipts(suite);
   testBoundedApplicationID(suite);
   {
     EffectProbeBrain brain;
