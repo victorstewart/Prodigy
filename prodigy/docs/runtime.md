@@ -49,6 +49,15 @@ Each selected loop device is at least 128 MiB, the smallest Btrfs loop filesyste
 
 Runtime tests manipulate namespaces, BPF, cgroups, mounts, and containers. On macOS use the approved Apple Container launcher; on Linux use the supported disposable boundary. The [test-cluster manual flow](../dev/tests/manual/test/README.md) owns setup and cleanup.
 
+## Control-plane commit outcomes
+
+Bounded authority commits are opt-in and disabled by default. In an established two-Brain cluster with this mode enabled, **both Brains must durably acknowledge the change**. If one Brain goes offline, the other cannot commit alone. Some operations also require additional receipts.
+
+Treat an **indeterminate** result or a missing initial deployment reply as an unknown outcome. A timeout does not prove rejection or rollback. Keep the original operation or deployment ID and inputs. Check the authoritative record before acting. If the result remains unclear, pause instead of submitting a new identity.
+
+- For `cancelDeployment`, repeat the same operation ID, application, active and successor versions, and reason. A matching request can wait for persistence. `alreadyAccepted` confirms acceptance only. Check the phase and durable generation, and wait for `completed` before assuming completion.
+- For a task, an identical specification with the same deployment ID can attach to the existing execution while its record is retained. A changed specification conflicts. If the record has expired or the identity conflicts, stop and reconcile before resubmitting.
+
 ## Updates and special modes
 
 `updateProdigy` requires a retained `planUpgrade` operation ID, uses an approved bundle and coordinates cluster control-path recovery. `--brain-concurrency 1|2` selects the maximum follower Brains upgrading at once (default `1`); the master upgrades last, and worker Neurons remain serial. The installed Brain fleet must run version 24 or newer to honor this option. Update execution requires the configured Brain and switch majorities. See [Inspect and update a cluster](run-clusters/inspect-and-update.md) for recovery gates and legacy-fleet limits. Bundle approval, credentials, and identity are in [Security](security.md).
