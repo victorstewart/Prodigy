@@ -2692,6 +2692,7 @@ int main()
         "btrfs-image-install",
         "container-artifact-verification-async",
         "container-materialization-async",
+        "container-start-ring",
         "hardware-inventory-retry",
         "post-exec-digest-fault",
         "storage-telemetry",

@@ -917,6 +917,7 @@ void testFreshStoreDirectory(TestSuite& suite, const std::string& base)
 int main(int argc, char **argv)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_MOTHERSHIP_DAEMON_UNIT_ONLY", {
+        "cancel-race",
         "cloexec",
         "concurrent",
         "crash-recovery",
@@ -927,8 +928,10 @@ int main(int argc, char **argv)
         "permissions",
         "refresh-race",
         "shutdown-race",
+        "silent-daemon",
         "single-instance",
         "state-removed",
+        "store-isolation",
         "terminate",
         "version"}) == false) return 2;
   if (argc >= 2 && std::strcmp(argv[1], MothershipDaemon::daemonFlag) == 0)
