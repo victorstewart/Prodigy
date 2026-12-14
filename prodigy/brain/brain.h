@@ -52510,7 +52510,8 @@ public:
           if (!admittedUpdateConcurrencySupported(request))
           { reject("brain concurrency requires every Brain to be connected and version 24 or newer"); break; }
           if (!admittedUpdateObservationIsCurrent(request)) { reject("admitted update authority observation is stale"); break; }
-          String digest = {}, failure = {}; if (!prodigyComputeSHA256Hex(targetBundle,digest,&failure) || digest != request.targetBundleSHA256) { reject("admitted update target bundle digest differs"); break; }
+          // The artifact worker hashes the bundle and rejects a digest other
+          // than request.targetBundleSHA256 (B8); this Ring does not.
           String frame = {}; Message::construct(frame,MothershipTopic::updateProdigy,targetBundle);
           admittedUpdateContractForDispatch = request.targetContractSHA256;
           admittedUpdateRequestForDispatch = request;
@@ -52573,7 +52574,10 @@ public:
             pending->admittedTargetContractSHA256 = admittedUpdateContractForDispatch;
             pending->hasExplicitFollowerConcurrency = admittedUpdateRequestForDispatch.version >= 2;
             pending->requestedFollowerConcurrency = admittedUpdateRequestForDispatch.brainConcurrency;
-            String ownedBundle(newBundle.data(), newBundle.size(), Copy::yes, newBundle.size());
+            // The worker reads the bundle out of requestFrame, which pending
+            // keeps, instead of a third bundle-sized copy.
+            const uint64_t bundleOffset = uint64_t(newBundle.data() - reinterpret_cast<uint8_t *>(message));
+            const uint64_t bundleBytes = newBundle.size();
             pendingMothershipUpdateArtifact = pending;
             if (pending->admitted && !capturePendingAdmittedUpdateCohort(*pending))
             {
@@ -52581,14 +52585,20 @@ public:
               sendFailure("admitted update cohort is no longer current"_ctv);
               break;
             }
-            if (pending->requestFrame.size() > UINT64_MAX - ownedBundle.size() || ensureArtifactIO() == false ||
+            if (ensureArtifactIO() == false ||
                 artifactIO->submit(
-                    pending->requestFrame.size() + ownedBundle.size(),
-                    [pending, ownedBundle = std::move(ownedBundle)]() mutable {
+                    pending->requestFrame.size(),
+                    [pending, bundleOffset, bundleBytes]() mutable {
+                      String ownedBundle = pending->requestFrame.substr(bundleOffset, bundleBytes, Copy::no);
                       String digestFailure = {};
                       if (prodigyComputeSHA256Hex(ownedBundle, pending->digest, &digestFailure) == false)
                       {
                         pending->failure.assign(digestFailure);
+                        return;
+                      }
+                      if (pending->admitted && pending->digest != pending->admittedRequest.targetBundleSHA256)
+                      {
+                        pending->failure.assign("admitted update target bundle digest differs"_ctv);
                         return;
                       }
                       if (prodigyPrepareBundleArtifact(
