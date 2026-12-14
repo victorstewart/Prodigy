@@ -14427,6 +14427,9 @@ public:
     container->shardGroup = plan.shardGroup;
     container->explicitStatefulMeshRoles = plan.statefulMeshRoles;
     container->explicitStatefulTopology = plan.statefulTopology;
+    // A member recorded healthy or ready has served; it never starts empty.
+    container->initialEmptyStoreAuthorized = plan.initialEmptyStoreAuthorized &&
+        plan.state != ContainerState::healthy && !plan.runtimeReady;
     container->subscriptions = plan.subscriptions;
     container->advertisements = plan.advertisements;
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);

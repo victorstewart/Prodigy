@@ -43829,6 +43829,209 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
   thisBrain = previousBrain;
 }
 
+// Every member of a stateful group subscribes to its own group's seeding
+// role whatever it was built from, so a member that comes back empty can
+// refill from its peers. Only a genesis member that has never reported
+// healthy may start empty; from its first healthy report on, every launch of
+// it must recover, on this master, after a takeover and after a retained
+// recovery.
+static void testEveryStatefulMemberPairsWithItsGroupFeeders(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'090;
+  constexpr uint32_t memberCount = 3;
+  Rack rack = {};
+  rack.uuid = 0x620900;
+  Machine machines[memberCount] = {};
+  for (uint32_t index = 0; index < memberCount; ++index)
+  {
+    machines[index].uuid = uint128_t(0x620910 + index);
+    machines[index].private4 = 0x0a000090 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x1290 + index;
+    machines[index].rack = &rack;
+    machines[index].neuron.machine = &machines[index];
+    rack.machines.insert(&machines[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = true;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+
+  ContainerView *members[memberCount] = {};
+  auto construct = [&](uint32_t index, DataStrategy data) -> ContainerView * {
+    ContainerView *member = new ContainerView();
+    members[index] = member;
+    member->uuid = uint128_t(0x620920 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::scheduled;
+    member->isStateful = true;
+    member->shardGroup = 0;
+    member->fragment = 40 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index].fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, 0, deployment.plan.config);
+    member->initialEmptyStoreAuthorized = prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, data);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(0, member);
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    deployment.declareContainerServices(member, true, data, true, {});
+    return member;
+  };
+  auto disposition = [&](ContainerView *member) -> StatefulInitialStoreDisposition {
+    ContainerPlan plan = member->generatePlan(deployment.plan, deployment.nShardGroups);
+    Vector<uint64_t> flags = {};
+    prodigyBuildContainerStartupFlags(plan, flags);
+    return prodigyStatefulInitialStoreDispositionFromStartupFlags(flags);
+  };
+  auto feeders = [&](ContainerView *member) -> uint32_t {
+    return member->subscribedTo.countEntriesFor(roles.seeding);
+  };
+  auto feedsFrom = [&](ContainerView *member, ContainerView *feeder) -> bool {
+    return member->subscribedTo.hasEntryFor(roles.seeding, feeder);
+  };
+
+  suite.expect(prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, DataStrategy::genesis) &&
+                   !prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, DataStrategy::seeding) &&
+                   !prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, DataStrategy::changelog) &&
+                   !prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::replaceOnMachine, DataStrategy::genesis) &&
+                   !prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::updateInPlace, DataStrategy::genesis),
+               "only_a_genesis_construction_authorizes_an_empty_store");
+
+  // The first member of a new deployment is alone: no feeders, and nothing
+  // to wait for, so it starts empty.
+  ContainerView *first = construct(0, DataStrategy::genesis);
+  suite.expect(first->subscriptions.contains(roles.seeding) && feeders(first) == 0 &&
+                   disposition(first) == StatefulInitialStoreDisposition::initialEmptyAuthorized,
+               "lone_genesis_member_has_a_seeding_subscription_no_feeders_and_starts_empty");
+  ContainerView *second = construct(1, DataStrategy::genesis);
+  suite.expect(second->subscriptions.contains(roles.seeding) &&
+                   disposition(second) == StatefulInitialStoreDisposition::initialEmptyAuthorized,
+               "second_genesis_member_starts_empty_on_its_first_launch");
+
+  // A master takeover before the first healthy report keeps the authorization.
+  {
+    BrainReplicatedContainerRuntimeState state = {};
+    suite.require(brain.captureReplicatedContainerRuntimeState(second, state), "unhealthy_genesis_member_state_captured");
+    ContainerView restored = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, state.plan);
+    brain.mesh = &mesh;
+    suite.expect(state.plan.initialEmptyStoreAuthorized && restored.initialEmptyStoreAuthorized,
+                 "takeover_before_first_healthy_keeps_the_empty_start");
+  }
+
+  deployment.containerIsHealthy(first);
+  deployment.containerIsHealthy(second);
+  // A member feeds others once its runtime is ready, as a serving store is.
+  deployment.containerIsRuntimeReady(first);
+  deployment.containerIsRuntimeReady(second);
+  suite.expect(first->state == ContainerState::healthy && second->state == ContainerState::healthy &&
+                   feedsFrom(first, second) && feedsFrom(second, first) && feeders(first) == 1 && feeders(second) == 1,
+               "genesis_members_receive_seeding_pairings_for_their_siblings");
+  suite.expect(!first->initialEmptyStoreAuthorized && !second->initialEmptyStoreAuthorized &&
+                   disposition(first) == StatefulInitialStoreDisposition::mustRecover &&
+                   disposition(second) == StatefulInitialStoreDisposition::mustRecover,
+               "genesis_member_relaunch_after_first_healthy_must_recover");
+
+  // A replacement is built to seed and pairs with every healthy member.
+  ContainerView *replacement = construct(2, DataStrategy::seeding);
+  suite.expect(feedsFrom(replacement, first) && feedsFrom(replacement, second) && feeders(replacement) == 2 &&
+                   disposition(replacement) == StatefulInitialStoreDisposition::mustRecover,
+               "replacement_receives_seeding_pairings_and_must_recover");
+  deployment.containerIsHealthy(replacement);
+  deployment.containerIsRuntimeReady(replacement);
+  // N members hold N(N-1) seeding pairings.
+  suite.expect(feeders(first) == 2 && feeders(second) == 2 && feeders(replacement) == 2,
+               "group_of_three_holds_six_seeding_pairings");
+
+  // An in-place restart keeps the member's subscription and its feeders;
+  // only its own advertisement waits for health again.
+  first->state = ContainerState::crashedRestarting;
+  first->runtimeReady = false;
+  deployment.handleContainerStateChange(first, false);
+  ContainerPlan restart = first->generatePlan(deployment.plan, deployment.nShardGroups);
+  uint32_t restartFeeders = 0;
+  if (auto pairings = restart.subscriptionPairings.map.find(roles.seeding); pairings != restart.subscriptionPairings.map.end())
+    restartFeeders = uint32_t(pairings->second.size());
+  suite.expect(first->subscriptions.contains(roles.seeding) && feedsFrom(first, second) && feedsFrom(first, replacement),
+               "in_place_restart_keeps_seeding_subscription_and_feeders");
+  suite.expect(restartFeeders == 2, "in_place_restart_plan_carries_both_seeding_pairings");
+  suite.expect(disposition(first) == StatefulInitialStoreDisposition::mustRecover,
+               "in_place_restart_must_recover");
+  deployment.containerIsHealthy(first);
+  deployment.containerIsRuntimeReady(first);
+  suite.expect(feedsFrom(second, first) && feedsFrom(replacement, first),
+               "restarted_member_feeds_its_siblings_again_once_healthy");
+
+  // A master takeover after the first healthy report: the replicated plan,
+  // and any plan recorded healthy or ready, never restores the empty start.
+  {
+    BrainReplicatedContainerRuntimeState state = {};
+    suite.require(brain.captureReplicatedContainerRuntimeState(second, state), "healthy_genesis_member_state_captured");
+    ContainerView restored = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, state.plan);
+    state.plan.initialEmptyStoreAuthorized = true;
+    ContainerView stale = {};
+    brain.applyContainerRuntimePlanToView(&stale, &machines[1], &deployment, state.plan);
+    brain.mesh = &mesh;
+    ContainerPlan relaunch = restored.generatePlan(deployment.plan, deployment.nShardGroups);
+    Vector<uint64_t> flags = {};
+    prodigyBuildContainerStartupFlags(relaunch, flags);
+    suite.expect(!restored.initialEmptyStoreAuthorized && !stale.initialEmptyStoreAuthorized &&
+                     prodigyStatefulInitialStoreDispositionFromStartupFlags(flags) == StatefulInitialStoreDisposition::mustRecover,
+                 "takeover_after_first_healthy_must_recover");
+  }
+
+  for (ContainerView *member : members)
+  {
+    if (member == nullptr) continue;
+    mesh.stopAllSubscriptions(member);
+    mesh.stopAllAdvertisments(member);
+    member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    delete member;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  for (Machine& machine : machines)
+  {
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
+  brain.racks.erase(rack.uuid);
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
 static ClusterMachine makeCreatedBrainClusterMachineForTest(uint128_t uuid, const String& cloudID, const String& privateAddress, const String& publicAddress)
 {
   ClusterMachine machine = {};
@@ -52130,6 +52333,7 @@ int main(void)
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
+  testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);

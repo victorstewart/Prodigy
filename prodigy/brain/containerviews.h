@@ -145,6 +145,9 @@ public:
   uint32_t shardGroup = 0; // only for stateful
   StatefulMeshRoles explicitStatefulMeshRoles = {};
   StatefulTopology explicitStatefulTopology = {};
+  // ContainerPlan::initialEmptyStoreAuthorized: set at a genesis
+  // construction, cleared at the first healthy report and never set again.
+  bool initialEmptyStoreAuthorized = false;
 
   // Runtime resource assignments tracked on the brain
   uint16_t runtime_nLogicalCores = 0;
@@ -828,6 +831,7 @@ public:
     plan.assignedGPUDevices = assignedGPUDevices;
 
     plan.isStateful = isStateful;
+    plan.initialEmptyStoreAuthorized = isStateful && initialEmptyStoreAuthorized;
     if (plan.isStateful)
     {
       plan.statefulMeshRoles = effectiveStatefulMeshRoles(dplan);

@@ -11996,6 +11996,13 @@ public:
   bool hasCredentialBundle = false;
   CredentialBundle credentialBundle;
 
+  // How this member was created, not what its topology is: true only for a
+  // member constructed from nothing (genesis) that has never reported
+  // healthy. The first healthy report clears it for good, so a member that
+  // has served and comes back empty must recover from its seeding peers
+  // instead of serving an empty store as a writer.
+  bool initialEmptyStoreAuthorized = false;
+
   template <typename T>
   static bool extractFixedArgBounded(uint8_t *& cursor, uint8_t *terminal, T& value)
   {
@@ -12276,6 +12283,7 @@ static void serialize(S&& serializer, ContainerPlan& plan)
   // which no longer decode.
   serializer.value1b(plan.hasCredentialBundle);
   serializer.object(plan.credentialBundle);
+  serializer.value1b(plan.initialEmptyStoreAuthorized);
 }
 
 class NeuronContainerMetricPolicy {
@@ -13816,6 +13824,11 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     return StatefulInitialStoreDisposition::mustRecover;
   }
 
+  // Every member subscribes to its own group's seeding role, so the
+  // subscriptions no longer say how the member was created; the plan's
+  // construction fact does.
+  if (!plan.initialEmptyStoreAuthorized) return StatefulInitialStoreDisposition::mustRecover;
+
   bool siblingDeclared = false;
   for (const auto& [service, subscription] : plan.subscriptions)
   {
@@ -13826,13 +13839,12 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     {
       siblingDeclared = true;
     }
-    else if (role == StatefulMeshRole::seeding)
+    else if (role == StatefulMeshRole::seeding && service == plan.statefulMeshRoles.seeding &&
+             subscription.startAt == ContainerState::scheduled && subscription.stopAt == ContainerState::destroying &&
+             (subscription.nature == SubscriptionNature::all ||
+              (subscription.nature == SubscriptionNature::none &&
+               prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))))
     {
-      if (subscription.nature != SubscriptionNature::none ||
-          !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))
-      {
-        return StatefulInitialStoreDisposition::mustRecover;
-      }
     }
     else
     {

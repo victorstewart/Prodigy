@@ -6643,6 +6643,9 @@ public:
     if (container->plan.state != ContainerState::healthy)
       prodigyTraceContainerStage("neuron-healthy", container->plan.config.deploymentID(), container->plan.uuid);
     container->plan.state = ContainerState::healthy;
+    // Every later launch of this member, including an in-place restart,
+    // must recover rather than start empty.
+    container->plan.initialEmptyStoreAuthorized = false;
     // Only now may this machine's Switchboard route new public flows to it;
     // its egress bindings have been installed since launch.
     admitLocalIngress(container);

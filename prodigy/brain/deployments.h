@@ -1322,6 +1322,14 @@ enum class LifecycleOp {
   replaceOnMachine
 };
 
+// Only a member constructed from nothing may start with an empty store; a
+// replacement, a retained-storage successor and an in-place update must
+// recover what the member held.
+static inline bool prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp lifecycle, DataStrategy data)
+{
+  return lifecycle == LifecycleOp::construct && data == DataStrategy::genesis;
+}
+
 class CompactionTicket {
 public:
 
@@ -12179,6 +12187,9 @@ public:
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    // From its first healthy report on, every launch of this member must
+    // recover rather than start empty.
+    container->initialEmptyStoreAuthorized = false;
     const bool resolvedGrace = eraseLateLaunchHealthGrace(container->uuid);
     if (resolvedGrace) thisBrain->noteLateLaunchHealthGraceChanged();
     const bool resolvedPromotionWait = promotionAwaitedLaunches.erase(container->uuid) > 0;
@@ -13510,6 +13521,10 @@ public:
                 prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
                 container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
               }
+              // Only a member built from nothing may start empty, and only
+              // until it first reports healthy.
+              container->initialEmptyStoreAuthorized =
+                  prodigyStatefulConstructionAuthorizesEmptyStore(work.lifecycle, work.data);
             }
             setupContainerServices(container);
             if (const auto *move = thisBrain->memberRelocation(container->deploymentID);

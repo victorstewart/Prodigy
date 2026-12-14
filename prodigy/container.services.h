@@ -193,16 +193,22 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // Bootstrap starts with an empty store, then pulls its authorized source cut
   // after ordinary readiness. Keep that direct source route available without
   // creating local legacy-seeding fan-out among bootstrap replicas.
+  // COLLAPSE: the nature-none bootstrap form leaves with the reseed protocol
+  // and seed authority; every member then takes the ordinary form below.
   if (localMemberBootstrap)
     addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::none);
+  // Every other member, whatever it was built from, pairs with each healthy
+  // member of its own group as a feeder for its whole life, so a member that
+  // restarts empty or quarantined can refill itself. The store decides when
+  // to pull; a lone member simply has no feeders. A group of N members holds
+  // N(N-1) seeding pairings, as many as its sibling pairings.
+  else
+    addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying);
   switch (context.dataStrategy) {
     case DataStrategy::genesis:
     case DataStrategy::none:
-      break;
-    case DataStrategy::changelog: // Keep seeding available for a full recovery.
+    case DataStrategy::changelog:
     case DataStrategy::seeding:
-      if (!localMemberBootstrap)
-        addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying);
       break;
     case DataStrategy::sharding:
       if (context.nShardGroups == 0 || context.priorShardRoles.size() + 1 != context.nShardGroups) return false;

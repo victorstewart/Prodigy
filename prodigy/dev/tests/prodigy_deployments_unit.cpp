@@ -6775,12 +6775,14 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
         startup.nShardGroups = groups;
         startup.statefulMeshRoles = context.roles;
         startup.statefulTopology = context.topology;
+        // The Brain authorizes an empty start only for a genesis construction.
+        startup.initialEmptyStoreAuthorized = context.dataStrategy == DataStrategy::genesis;
         for (const auto& subscription : definitions.subscriptions)
           startup.subscriptions.emplace(subscription.service, subscription);
         Vector<uint64_t> startupFlags = {};
         prodigyBuildContainerStartupFlags(startup, startupFlags);
         const bool localMember = prodigyStatefulTopologyIsLocalMemberSeedBootstrap(context.topology);
-        const auto expectedDisposition = (!localMember && (expected == 0 || expectedNature == SubscriptionNature::none))
+        const auto expectedDisposition = (!localMember && startup.initialEmptyStoreAuthorized)
             ? StatefulInitialStoreDisposition::initialEmptyAuthorized
             : StatefulInitialStoreDisposition::mustRecover;
         const auto sibling = subscriptions.find(context.roles.sibling);
@@ -6806,6 +6808,12 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
                            StatefulInitialStoreDisposition::mustRecover,
                        "startup_flags_partial_stateful_roles_fail_closed");
           startup.statefulMeshRoles = context.roles;
+          // The same member after its first healthy report.
+          startup.initialEmptyStoreAuthorized = false;
+          prodigyBuildContainerStartupFlags(startup, startupFlags);
+          suite.expect(prodigyStatefulInitialStoreDispositionFromStartupFlags(startupFlags) ==
+                           StatefulInitialStoreDisposition::mustRecover,
+                       "startup_flags_genesis_member_that_has_served_must_recover");
         }
         if (expected == 1 && expectedNature == SubscriptionNature::none) {
           ExactSeedMeshNode advertiser, subscriber;
@@ -6824,10 +6832,16 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       verify(1, SubscriptionNature::none);
       context.dataStrategy = DataStrategy::seeding;
       verify(1, SubscriptionNature::none);
+      // Every other member subscribes to its group's seeding role, whatever
+      // it was built from.
       context.topology.servingMode = StatefulTopologyServingMode::serve;
       context.dataStrategy = DataStrategy::genesis;
-      verify(0, SubscriptionNature::none);
+      verify(1, SubscriptionNature::all);
+      context.dataStrategy = DataStrategy::none;
+      verify(1, SubscriptionNature::all);
       context.dataStrategy = DataStrategy::changelog;
+      verify(1, SubscriptionNature::all);
+      context.dataStrategy = DataStrategy::seeding;
       verify(1, SubscriptionNature::all);
     }
     if (groups == 3) {
@@ -6914,8 +6928,8 @@ static void testBridgeGreenSeedSubscription(TestSuite& suite)
     verify(1, SubscriptionNature::all,
            "historical_bridge_green_target_preserves_ordinary_seeding_subscription");
     context.dataStrategy = DataStrategy::genesis;
-    verify(0, SubscriptionNature::none,
-           "historical_bridge_genesis_preserves_absent_seed_subscription");
+    verify(1, SubscriptionNature::all,
+           "historical_bridge_genesis_member_still_subscribes_to_its_group_seeding");
   }
 }
 
