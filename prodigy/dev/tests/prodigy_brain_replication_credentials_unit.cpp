@@ -21980,7 +21980,7 @@ static void testAuthorityMajorityCommit(TestSuite& suite)
     brain.awaitAuthorityCommit(brain.masterAuthorityEpoch, generation, 30'000,
         [&, generation](Outcome outcome, const String& failure) {
           if (outcome == Outcome::committed) released.push_back(generation);
-          else failures.emplace_back(failure.c_str());
+          else failures.emplace_back(failure.size() ? reinterpret_cast<const char *>(failure.data()) : "", failure.size());
         });
   };
   auto stage = [&] {
