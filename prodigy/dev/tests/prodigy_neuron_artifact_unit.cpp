@@ -8,6 +8,7 @@
 #include <prodigy/neuron/neuron.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_btrfs_fixture.h>
 
 #include <atomic>
 #include <chrono>
@@ -2720,11 +2721,13 @@ int main()
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "btrfs-image-install") == 0)
   {
     const char *root = std::getenv("PRODIGY_TEST_BTRFS_CONTAINERS_ROOT");
-    if (root == nullptr || root[0] != '/' || std::strcmp(root, "/containers") == 0)
+    const int fixture = root ? prodigyTestOpenBtrfsFixture(root) : -1;
+    if (fixture < 0)
     {
       std::fprintf(stderr, "BTRFS_IMAGE_INSTALL needs PRODIGY_TEST_BTRFS_CONTAINERS_ROOT naming the fixture's private mount\n");
       return EXIT_FAILURE;
     }
+    ::close(fixture);
     btrfsContainersRoot = root;
     ScopedContainersRoot containersRoot(btrfsString(""));
     ScopedContainerStoreRoot storeRoots(btrfsString("store"), btrfsString("system-store"));

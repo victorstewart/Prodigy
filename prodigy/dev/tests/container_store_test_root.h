@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/container.store.root.h>
+#include <prodigy/dev/tests/test_host_path_guard.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,9 +23,18 @@ public:
 
   static bool install(void)
   {
-    if (base().empty() == false) return true;
+    if (base().empty() == false) return requireIsolated("existing container store test root");
     const char *tmp = std::getenv("TMPDIR");
-    std::string pattern = (tmp && tmp[0]) ? tmp : "/tmp";
+    std::error_code error;
+    const auto scratch = std::filesystem::absolute((tmp && tmp[0]) ? tmp : "/tmp", error);
+    if (error || !prodigyTestPrivateScratchParent(scratch.lexically_normal())) return false;
+    const auto parent = std::filesystem::canonical(scratch, error);
+    if (error || !prodigyTestPrivateScratchParent(parent))
+    {
+      std::fprintf(stderr, "REFUSED: cannot isolate container store under TMPDIR\n");
+      return false;
+    }
+    std::string pattern = parent.string();
     pattern.append("/prodigy-container-store-XXXXXX");
     char *created = ::mkdtemp(pattern.data());
     if (created == nullptr)
@@ -34,7 +44,6 @@ public:
     }
     base().assign(created);
     owner() = ::getpid();
-    std::error_code error = {};
     std::filesystem::create_directories(std::filesystem::path(base()) / "store", error);
     if (error)
     {
@@ -58,31 +67,24 @@ public:
     runtime().assign(runtimeCreated);
     ContainerStoreRoot::setRuntimeParent(String(runtime().c_str()));
     std::atexit(remove);
-    return true;
+    return requireIsolated("container store test root");
   }
 
-  // Fails closed: true only while no process-wide root is, or lies below,
-  // the host's /containers.  Prints why it refused.
+  // Check scoped overrides too. A failed resolution cannot prove isolation.
   static bool requireIsolated(const char *fixture)
   {
-    const String productionRoot = String(ContainerStoreRoot::productionContainers);
-    const std::string production(reinterpret_cast<const char *>(productionRoot.data()), productionRoot.size());
-    for (const String *root : {&ContainerStoreRoot::containers(), &ContainerStoreRoot::app(), &ContainerStoreRoot::system()})
+    for (const String *root : {&ContainerStoreRoot::containers(), &ContainerStoreRoot::app(),
+                               &ContainerStoreRoot::system(), &ContainerStoreRoot::runtimeParent()})
     {
-      std::error_code error = {};
+      std::error_code error;
       const std::string text(reinterpret_cast<const char *>(root->data()), root->size());
-      const std::string resolved = std::filesystem::weakly_canonical(std::filesystem::path(text), error).lexically_normal().string();
-      const std::string checked = error ? std::filesystem::path(text).lexically_normal().string() : resolved;
-      if (checked == production || checked == production + "/" || checked.rfind(production + "/", 0) == 0)
+      const auto resolved = std::filesystem::weakly_canonical(text, error);
+      if (error || !prodigyTestPrivateScratchParent(std::filesystem::path(text).lexically_normal()) ||
+          !prodigyTestPrivateScratchParent(resolved))
       {
-        std::fprintf(stderr, "%s refused: container root %s resolves to the host's %s\n", fixture, text.c_str(), production.c_str());
+        std::fprintf(stderr, "%s refused: cannot prove private root for %s\n", fixture, text.c_str());
         return false;
       }
-    }
-    if (ContainerStoreRoot::runtimeParent() == String(ContainerStoreRoot::productionRuntimeParent))
-    {
-      std::fprintf(stderr, "%s refused: the Neuron runtime parent is the host's /run\n", fixture);
-      return false;
     }
     return true;
   }

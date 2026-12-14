@@ -258,6 +258,25 @@ if(_position EQUAL -1)
    string(APPEND _failures "\n  test_pid_namespace_guard.c no longer keeps Guardian off the host's /crashreport.txt")
 endif()
 
+# The real cgroup probes can write to a shared hierarchy even under a
+# private PID namespace. Disabled probes skip before the path-specific guard.
+file(GLOB _cgroup_tests "${PRODIGY_ROOT}/prodigy/dev/tests/*_cgroup.cpp")
+foreach(_source IN LISTS _cgroup_tests)
+   file(READ "${_source}" _text)
+   string(FIND "${_text}" "return skipped;" _skip)
+   string(FIND "${_text}" "prodigyTestRequireCgroupBoundary(" _proof)
+   if(_skip EQUAL -1 OR _proof LESS_EQUAL _skip)
+      string(APPEND _failures "\n  ${_source} must guard cgroup writes after the opt-in check")
+   endif()
+endforeach()
+foreach(_fixture IN ITEMS prodigy_container_storage_layout_unit prodigy_neuron_artifact_unit)
+   file(READ "${PRODIGY_ROOT}/prodigy/dev/tests/${_fixture}.cpp" _text)
+   string(FIND "${_text}" "prodigyTestOpenBtrfsFixture(" _proof)
+   if(_proof EQUAL -1)
+      string(APPEND _failures "\n  ${_fixture} lost the loop image ownership check")
+   endif()
+endforeach()
+
 # A test names a file under the machine's /containers or /run/prodigy only
 # through ContainerStoreRoot or its fixture's root, never as a literal it then
 # opens, creates or unlinks.

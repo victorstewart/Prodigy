@@ -5,6 +5,7 @@
 // private bpffs mounted at /sys/fs/bpf and a private network namespace.
 #include <net/if.h>
 #include <prodigy/dev/tests/test_signal.h>
+#include <prodigy/dev/tests/test_host_path_guard.h>
 #include <arpa/inet.h>
 #include <networking/includes.h>
 #include <services/debug.h>
@@ -70,27 +71,6 @@ public:
     board.additionalIngressXDPAttached = true;
   }
 };
-
-// AGENTS.md: a privileged run needs a disposable KVM guest or an
-// administrator-provisioned, root-owned sacrificial-host marker. Both
-// boundaries verify the exact marker; only the KVM boundary also requires a VM.
-static bool verifiedDisposableLinuxMarker()
-{
-  struct stat markerStat = {};
-  if (::stat("/run/prodigy-disposable-linux", &markerStat) != 0 ||
-      !S_ISREG(markerStat.st_mode) || markerStat.st_uid != 0 ||
-      (markerStat.st_mode & (S_IWGRP | S_IWOTH)) != 0)
-    return false;
-
-  FILE *marker = std::fopen("/run/prodigy-disposable-linux", "r");
-  char markerText[64] = {};
-  size_t markerBytes = marker ? std::fread(markerText, 1, sizeof(markerText), marker) : 0;
-  if (marker) std::fclose(marker);
-  if (markerBytes > 0 && markerText[markerBytes - 1] == '\n') --markerBytes;
-  constexpr const char expectedMarker[] = "prodigy-disposable-linux-v1";
-  return markerBytes == sizeof(expectedMarker) - 1 &&
-      std::memcmp(markerText, expectedMarker, sizeof(expectedMarker) - 1) == 0;
-}
 
 static bool verifiedDisposableKVMBoundary()
 {
