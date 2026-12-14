@@ -4,6 +4,7 @@
 // temporary state and daemon directories, and drives them from separate
 // client processes.  Nothing here needs privileges; the different-uid case
 // runs only as root and otherwise reports a skip.
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.daemon.hooks.h>
 #include <services/debug.h>
 
@@ -62,13 +63,12 @@ size_t occurrences(const std::string& text, const std::string& needle)
   return count;
 }
 
-// Signals one known child or daemon.  A PID read from a missing pid file or a
-// failed spawn is -1; kill(-1, ...) as root signals every process on the host,
-// so anything at or below 1 is refused.
+// Signals one known child or daemon. A PID read from a missing pid file or a
+// failed spawn is -1, so every signal goes through prodigyTestKill, which
+// refuses PIDs at or below 1.
 bool signalProcess(pid_t pid, int signal)
 {
-  if (pid <= 1) return false;
-  return ::kill(pid, signal) == 0;
+  return prodigyTestKill(pid, signal) == 0;
 }
 
 bool alive(pid_t pid)

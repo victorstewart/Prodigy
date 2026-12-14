@@ -1,4 +1,5 @@
 #include <includes.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <networking/socket.h>
 #include <networking/stream.h>
 #include <networking/message.h>
@@ -2705,7 +2706,7 @@ int main()
     runRingUntil(restoreKillRing, [&] { return restoreKillNeuron.killAcknowledgements == 1; });
 
     errno = 0;
-    const bool childGone = child > 0 && kill(child, 0) != 0 && errno == ESRCH;
+    const bool childGone = child > 0 && prodigyTestKill(child, 0) != 0 && errno == ESRCH;
     suite.expect(restoreKillRing.timedOut == false && childGone &&
                      restoreKillNeuron.killAcknowledgements == 1 &&
                      restoreKillNeuron.lastKillAcknowledgement == containerUUID,
@@ -2722,7 +2723,7 @@ int main()
                  "neuron_state_upload_restore_kill_cannot_reappear_after_control_replacement");
     if (!childGone && child > 0)
     {
-      kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       (void)waitpid(child, nullptr, 0);
     }
     thisNeuron = previousNeuron;
@@ -2760,7 +2761,7 @@ int main()
     noPidfdRestoreKillNeuron.neuronHandler(reinterpret_cast<Message *>(killFrame.data()));
     if (obsoleteCompletion) obsoleteCompletion(true);
 
-    const bool childStillAlive = child > 0 && kill(child, 0) == 0;
+    const bool childStillAlive = child > 0 && prodigyTestKill(child, 0) == 0;
     suite.expect(childStillAlive && noPidfdRestoreKillNeuron.killAcknowledgements == 0 &&
                      noPidfdRestoreKillNeuron.stateUploadRestoreOperationExistsForTest(containerUUID) &&
                      noPidfdRestoreKillNeuron.isContainerLaunchRetired(containerUUID) &&
@@ -2775,7 +2776,7 @@ int main()
     // terminal fence keeps the UUID from ever launching again.
     const auto reboundGeneration =
         noPidfdRestoreKillNeuron.pendingContainerLaunchGenerations.find(containerUUID);
-    suite.expect(child > 0 && kill(child, 0) == 0 &&
+    suite.expect(child > 0 && prodigyTestKill(child, 0) == 0 &&
                      noPidfdRestoreKillNeuron.killAcknowledgements == 0 &&
                      noPidfdRestoreKillNeuron.stateUploadRestoreOperationExistsForTest(containerUUID) &&
                      noPidfdRestoreKillNeuron.isContainerLaunchRetired(containerUUID) &&
@@ -2789,7 +2790,7 @@ int main()
 
     if (child > 0)
     {
-      kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       (void)waitpid(child, nullptr, 0);
     }
   }

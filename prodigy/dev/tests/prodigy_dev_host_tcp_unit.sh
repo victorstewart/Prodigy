@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -505,8 +506,8 @@ PY
       done
    ' >/dev/null
    then
-      kill -TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
-      kill -TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
       wait "${src_sniffer_pid}" 2>/dev/null || true
       wait "${dst_sniffer_pid}" 2>/dev/null || true
       echo "listener log: ${listener_log}" >&2
@@ -536,10 +537,10 @@ PY
       cat "${src_sniffer_log}" >&2 || true
       echo "destination sniffer log: ${dst_sniffer_log}" >&2
       cat "${dst_sniffer_log}" >&2 || true
-      kill -TERM "${listener_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${listener_pid}" >/dev/null 2>&1 || true
       wait "${listener_pid}" 2>/dev/null || true
-      kill -TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
-      kill -TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
       wait "${src_sniffer_pid}" 2>/dev/null || true
       wait "${dst_sniffer_pid}" 2>/dev/null || true
       fail "${label} client connect/send failed"
@@ -555,8 +556,8 @@ PY
       cat "${src_sniffer_log}" >&2 || true
       echo "destination sniffer log: ${dst_sniffer_log}" >&2
       cat "${dst_sniffer_log}" >&2 || true
-      kill -TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
-      kill -TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
       wait "${src_sniffer_pid}" 2>/dev/null || true
       wait "${dst_sniffer_pid}" 2>/dev/null || true
       fail "${label} listener exited unsuccessfully"
@@ -567,8 +568,8 @@ PY
    # host-router fast-pass can still complete the connection even when the
    # capture socket misses the short SYN window.
    sleep 0.2
-   kill -TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
-   kill -TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
+   prodigy_test_signal TERM "${src_sniffer_pid}" >/dev/null 2>&1 || true
+   prodigy_test_signal TERM "${dst_sniffer_pid}" >/dev/null 2>&1 || true
    wait "${src_sniffer_pid}" 2>/dev/null || true
    wait "${dst_sniffer_pid}" 2>/dev/null || true
 

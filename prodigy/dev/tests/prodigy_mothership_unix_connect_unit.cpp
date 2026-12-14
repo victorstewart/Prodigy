@@ -1,4 +1,5 @@
 #include <atomic>
+#include <prodigy/dev/tests/test_signal.h>
 #include <services/debug.h>
 #include <chrono>
 #include <cstdio>
@@ -239,7 +240,7 @@ public:
   {
     if (pid > 0)
     {
-      (void)::kill(pid, SIGTERM);
+      (void)prodigyTestKill(pid, SIGTERM);
       (void)::waitpid(pid, nullptr, 0);
     }
     if (root.size() > 0)

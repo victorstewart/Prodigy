@@ -404,6 +404,8 @@ def query_guest_linux_identity(record: dict[str, object]) -> dict[str, object]:
 def stop_persistent_qemu(record: dict[str, object], purpose: str) -> None:
     """Stop only the exact sealed QEMU process, with bounded signal fallback."""
     pid = int(record["qemuPID"])
+    # kill(-1/0/1) as root would reach every process, the caller's group or init.
+    require(pid > 1, f"refusing to signal recorded QEMU pid {pid}")
     starttime = str(record["qemuStarttime"])
     command = record["qemuCommand"]
     require(command_matches(pid, starttime, command), "exact QEMU process identity mismatch")

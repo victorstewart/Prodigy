@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 PRODIGY_BIN="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,11 +44,11 @@ cleanup()
 {
    set +e
 
-   if [[ -n "${harness_pid}" ]] && kill -0 "${harness_pid}" >/dev/null 2>&1
+   if [[ -n "${harness_pid}" ]] && prodigy_test_signal 0 "${harness_pid}" >/dev/null 2>&1
    then
-      kill -TERM "${harness_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${harness_pid}" >/dev/null 2>&1 || true
       timeout 10s bash -lc "while kill -0 ${harness_pid} >/dev/null 2>&1; do sleep 0.1; done" >/dev/null 2>&1 || true
-      kill -KILL "${harness_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal KILL "${harness_pid}" >/dev/null 2>&1 || true
    fi
 
    rm -rf "${tmpdir}"
@@ -74,7 +75,7 @@ fstype=""
 for _ in $(seq 1 300)
 do
    brain_pid="$(grep -m1 -o '"pid":[0-9]*' "${manifest_path}" | cut -d: -f2)"
-   if [[ "${brain_pid}" =~ ^[1-9][0-9]*$ ]] && kill -0 "${brain_pid}" >/dev/null 2>&1
+   if [[ "${brain_pid}" =~ ^[1-9][0-9]*$ ]] && prodigy_test_signal 0 "${brain_pid}" >/dev/null 2>&1
    then
       fstype="$(nsenter -t "${brain_pid}" -m -- stat -f -c '%T' /sys/fs/bpf 2>/dev/null || true)"
       [[ "${fstype}" != "bpf_fs" ]] || break

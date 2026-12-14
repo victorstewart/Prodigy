@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -219,7 +220,7 @@ PY_PROCESS_IDENTITY
 
    for background_pid in "${owned_background_pids[@]}"
    do
-      kill "${background_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${background_pid}" >/dev/null 2>&1 || true
       wait "${background_pid}" >/dev/null 2>&1 || true
    done
 
@@ -440,7 +441,7 @@ print(next((node.get("pid", 0) for node in manifest.get("nodes", []) if node.get
 PY
 )"
 
-if ! [[ "${brain_pid}" =~ ^[0-9]+$ ]] || [[ "${brain_pid}" -le 0 ]] || ! kill -0 "${brain_pid}" >/dev/null 2>&1
+if ! [[ "${brain_pid}" =~ ^[0-9]+$ ]] || [[ "${brain_pid}" -le 0 ]] || ! prodigy_test_signal 0 "${brain_pid}" >/dev/null 2>&1
 then
    echo "FAIL: unable to parse live brain pid"
    exit 1
@@ -1684,7 +1685,7 @@ PY_FOLLOWER_TRAFFIC_HISTORY
             runtime_identity="$(cat "${workspace_root}/virtual-datacenter.identity" 2>/dev/null || true)"
          fi
          if [[ "${provider_pid}" =~ ^[0-9]+$ && "${runtime_identity}" =~ ^[0-9]+$ ]] &&
-            kill -0 "${fault_pid}" >/dev/null 2>&1 && kill -0 "${provider_pid}" >/dev/null 2>&1 &&
+            prodigy_test_signal 0 "${fault_pid}" >/dev/null 2>&1 && prodigy_test_signal 0 "${provider_pid}" >/dev/null 2>&1 &&
             nsenter -t "${provider_pid}" -m -- ip netns exec "pvd-p-${runtime_identity}" ip -o link show vp2 >"${tmpdir}/bootstrap-fault-link-${attempt}.log" 2>&1 &&
             rg -q 'state DOWN' "${tmpdir}/bootstrap-fault-link-${attempt}.log"
          then
@@ -1702,8 +1703,8 @@ PY_FOLLOWER_TRAFFIC_HISTORY
       pending=0
       for attempt in $(seq 1 120)
       do
-         if kill -0 "${fault_pid}" >/dev/null 2>&1 &&
-            kill -0 "${interrupted_update_pid}" >/dev/null 2>&1 &&
+         if prodigy_test_signal 0 "${fault_pid}" >/dev/null 2>&1 &&
+            prodigy_test_signal 0 "${interrupted_update_pid}" >/dev/null 2>&1 &&
             env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
                timeout 8s "${MOTHERSHIP_BIN}" clusterReport "${cluster_name}" >"${tmpdir}/bootstrap-pending-cluster-${attempt}.log" 2>&1 &&
             rg -q "stagedBundleSHA256=${interrupted_bundle_sha}" "${tmpdir}/bootstrap-pending-cluster-${attempt}.log"

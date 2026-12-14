@@ -113,7 +113,7 @@ qualify_management_endpoint_fallback()
    deadline=$((SECONDS + 5))
    until [[ -r "${event_log}" ]] && rg -qF "${down_prefix} " "${event_log}"
    do
-      (( SECONDS < deadline )) && kill -0 "${management_fault_pid}" 2>/dev/null ||
+      (( SECONDS < deadline )) && prodigy_test_signal 0 "${management_fault_pid}" 2>/dev/null ||
          fail "the provider did not observe the endpoint ingress fault"
       sleep 0.05
    done
@@ -207,7 +207,7 @@ qualify_management_endpoint()
       rg -F "MOTHERSHIP_RUNTIME_FAULT_EXPIRED" "${workspace_root}/machine-exits.log" >"${tmpdir}/endpoint-warmup-expiry.log"
       ingress_pid="$(management_provider_machine_pid "${ingress_index}")" || fail "missing restarted ingress process"
       [[ "${ingress_pid}" != "${original_ingress_pid}" && ! -e "${workspace_root}/fault-machine-${ingress_index}" ]] &&
-         kill -0 "${ingress_pid}" 2>/dev/null || fail "ingress did not restart and leave fault state"
+         prodigy_test_signal 0 "${ingress_pid}" 2>/dev/null || fail "ingress did not restart and leave fault state"
       printf 'MANAGEMENT_ENDPOINT_WARMUP seed=%s ingress=%s formerPid=%s newPid=%s monotonicMs=%s\n' \
          "${seed}" "${ingress_index}" "${original_ingress_pid}" "${ingress_pid}" "$(management_boottime_ms)"
    else
@@ -228,7 +228,7 @@ qualify_management_endpoint()
 
    master_index="${primary%% *}"
    master_pid="$(management_provider_machine_pid "${master_index}")" || fail "missing measured master runtime process"
-   kill -0 "${master_pid}" 2>/dev/null || fail "measured master was not alive before the permanent crash"
+   prodigy_test_signal 0 "${master_pid}" 2>/dev/null || fail "measured master was not alive before the permanent crash"
    timeout 20s "${mothership_bin}" faultTestCluster "${cluster_name}" crash "${master_index}" 0 0 0 0 \
       >"${tmpdir}/endpoint-master-crash.log" 2>&1 || fail "Mothership permanent master crash failed"
    cp "${event_log}" "${tmpdir}/endpoint-fault-events.log"
@@ -244,7 +244,7 @@ qualify_management_endpoint()
    [[ "${successor#* }" != "${primary#* }" && "$(management_provider_machine_pid "${master_index}")" == "${master_pid}" &&
       "$(<"${workspace_root}/fault-machine-${master_index}")" == "${master_pid}" &&
       "$(management_provider_machine_pid "${ingress_index}")" == "${ingress_pid}" ]] &&
-      ! kill -0 -- "-${master_pid}" 2>/dev/null && kill -0 "${ingress_pid}" 2>/dev/null ||
+      ! prodigy_test_signal_group 0 "${master_pid}" 2>/dev/null && prodigy_test_signal 0 "${ingress_pid}" 2>/dev/null ||
       fail "the successor witness did not leave the former master down and ingress alive"
    printf 'MANAGEMENT_ENDPOINT_SUCCESSOR endpoint=%s master=%s former=%s formerPid=%s formerGroup=absent ingressPid=%s requestStartMs=%s requestEndMs=%s\n' \
       "${endpoint}" "${successor}" "${primary}" "${master_pid}" "${ingress_pid}" "${request_start}" "${request_end}"
@@ -252,7 +252,7 @@ qualify_management_endpoint()
    qualify_management_endpoint_fallback "${endpoint}" "${successor}" || fallback_status=$?
    [[ "$(management_provider_machine_pid "${master_index}")" == "${master_pid}" &&
       "$(<"${workspace_root}/fault-machine-${master_index}")" == "${master_pid}" ]] &&
-      ! kill -0 -- "-${master_pid}" 2>/dev/null || fail "the former master did not remain down through the fallback fault"
+      ! prodigy_test_signal_group 0 "${master_pid}" 2>/dev/null || fail "the former master did not remain down through the fallback fault"
    printf 'MANAGEMENT_ENDPOINT_POST_FAULT former=%s formerPid=%s formerGroup=absent monotonicMs=%s\n' \
       "${primary}" "${master_pid}" "$(management_boottime_ms)"
    [[ "${fallback_status}" == 0 ]] || fail "guest-local Unix fallback remains unproved"

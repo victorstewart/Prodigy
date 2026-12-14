@@ -8,6 +8,8 @@ import sys
 import tempfile
 import time
 
+from prodigy_test_signal import signal_group
+
 
 def main():
     provider = pathlib.Path(sys.argv[1]).read_text()
@@ -117,7 +119,7 @@ def owner_summary(provider, root):
             time.sleep(0.05)
         assert summary() == f"owner runtime=4242 workspace={workspace} provider={stand_in.pid} running", summary()
     finally:
-        os.killpg(stand_in.pid, signal.SIGKILL)
+        signal_group(stand_in.pid, signal.SIGKILL)
         stand_in.wait()
     assert summary().startswith("stale owner runtime=4242"), summary()
     print("Boundary owner summary named unrecorded, unreadable, live and stale owners without releasing the lock.")

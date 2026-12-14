@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 prodigy_bin="${1:-}"
 shift || true
@@ -647,12 +648,12 @@ cleanup()
       wait "${management_fault_pid}" || status=1
    fi
    [[ "${status}" -eq 0 ]] || preserve_tmp=1
-   if [[ -n "${update_command_pid}" ]] && kill -0 "${update_command_pid}" >/dev/null 2>&1
+   if [[ -n "${update_command_pid}" ]] && prodigy_test_signal 0 "${update_command_pid}" >/dev/null 2>&1
    then
-      kill "${update_command_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${update_command_pid}" >/dev/null 2>&1 || true
       wait "${update_command_pid}" >/dev/null 2>&1 || true
    fi
-   if [[ -n "${upgrade_fault_pid}" ]] && kill -0 "${upgrade_fault_pid}" >/dev/null 2>&1
+   if [[ -n "${upgrade_fault_pid}" ]] && prodigy_test_signal 0 "${upgrade_fault_pid}" >/dev/null 2>&1
    then
       wait "${upgrade_fault_pid}" >/dev/null 2>&1 || true
    fi
@@ -2482,7 +2483,7 @@ then
       update_deadline=$((SECONDS + update_command_timeout))
       update_prodigy &
       update_command_pid="$!"
-      while kill -0 "${update_command_pid}" >/dev/null 2>&1
+      while prodigy_test_signal 0 "${update_command_pid}" >/dev/null 2>&1
       do
          update_continuity_sample=$((update_continuity_sample + 1))
          run_update_continuity_sample "${update_continuity_sample}"
@@ -2638,7 +2639,7 @@ then
    fault_none=0
    first_change_ms=0
    monitor_deadline=$((fault_started + (fault_duration > 0 ? fault_duration * 1000 : post_fault_window * 1000)))
-   while kill -0 "${fault_pid}" >/dev/null 2>&1 || [[ "$(date +%s%3N)" -lt "${monitor_deadline}" ]]
+   while prodigy_test_signal 0 "${fault_pid}" >/dev/null 2>&1 || [[ "$(date +%s%3N)" -lt "${monitor_deadline}" ]]
    do
       sample="${tmpdir}/fault-sample.log"
       if cluster_report "${sample}"

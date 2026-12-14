@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
@@ -100,18 +101,18 @@ case "$(uname -s)" in
          local signal="$1" status="$2" waited=0
          # The disposable-run owner forwards an interrupt as TERM on top of the terminal's INT;
          # the guest gets one signal, so its cleanup is not cut short by a second.
-         if [[ "${guest_interrupted}" == 0 && -n "${command_child}" ]] && kill -0 "${command_child}" 2>/dev/null; then
+         if [[ "${guest_interrupted}" == 0 && -n "${command_child}" ]] && prodigy_test_signal 0 "${command_child}" 2>/dev/null; then
             guest_interrupted=1
             container exec --user 0 "${container_name}" sh -c \
-               'group="$(cat "$1")" && [ -n "${group}" ] && kill -s "$2" -- "-${group}"' \
+               'group="$(cat "$1")" && case "${group}" in ""|*[!0-9]*|0|1) exit 1;; esac && kill -s "$2" -- "-${group}"' \
                sh "${guest_process_group_file}" "${signal}" ||
                echo "WARN: could not deliver ${signal} inside ${container_name}" >&2
-            while kill -0 "${command_child}" 2>/dev/null && (( waited < guest_interrupt_grace_seconds ))
+            while prodigy_test_signal 0 "${command_child}" 2>/dev/null && (( waited < guest_interrupt_grace_seconds ))
             do
                sleep 1
                waited=$((waited + 1))
             done
-            kill -0 "${command_child}" 2>/dev/null &&
+            prodigy_test_signal 0 "${command_child}" 2>/dev/null &&
                echo "WARN: guest command outlived ${guest_interrupt_grace_seconds}s after ${signal}; destroying ${container_name}" >&2
          elif [[ "${guest_interrupted}" == 1 ]]; then
             return

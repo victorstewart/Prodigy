@@ -1,4 +1,5 @@
 #include <prodigy/dev/tests/test_scratch.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
@@ -2380,7 +2381,7 @@ int main(void)
     suite.expect(observed, "recovery_reads_owned_process_identity");
     MothershipVDCProcessIdentity stale = identity;
     ++stale.startTime;
-    suite.expect(mothershipVDCSignal(stale, SIGKILL) == false && ::kill(child, 0) == 0, "recovery_rejects_stale_identity_without_signaling");
+    suite.expect(mothershipVDCSignal(stale, SIGKILL) == false && prodigyTestKill(child, 0) == 0, "recovery_rejects_stale_identity_without_signaling");
     bool stopped = observed && mothershipVDCSignal(identity, SIGSTOP);
     suite.expect(stopped, "recovery_stops_only_verified_process");
     int status = 0;
@@ -2391,7 +2392,7 @@ int main(void)
     }
     suite.expect(frozen, "recovery_observes_frozen_identity");
     suite.expect(mothershipVDCSignal(identity, SIGCONT), "recovery_resumes_verified_process");
-    (void)::kill(child, SIGKILL);
+    (void)prodigyTestKill(child, SIGKILL);
     (void)::waitpid(child, &status, 0);
   }
 
@@ -2537,7 +2538,7 @@ int main(void)
       ::close(ready[0]);
       ::close(ready[1]);
     }
-    (void)::kill(guarded, SIGKILL);
+    (void)prodigyTestKill(guarded, SIGKILL);
     int guardedStatus = 0;
     (void)::waitpid(guarded, &guardedStatus, 0);
   }

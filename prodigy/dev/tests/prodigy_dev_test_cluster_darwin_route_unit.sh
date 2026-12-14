@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 source_launcher="${1:-}"
 [[ -r "${source_launcher}" ]] || {
@@ -314,16 +315,16 @@ owner_pid=$!
 for _ in $(seq 1 200)
 do
    grep -q '^APPLE_ROUTE_OWNER:' "${output}" 2>/dev/null && break
-   kill -0 "${owner_pid}" 2>/dev/null || break
+   prodigy_test_signal 0 "${owner_pid}" 2>/dev/null || break
    sleep 0.01
 done
 grep -q '^APPLE_ROUTE_OWNER:' "${output}" || {
-   kill -TERM "${owner_pid}" 2>/dev/null || true
+   prodigy_test_signal TERM "${owner_pid}" 2>/dev/null || true
    wait "${owner_pid}" 2>/dev/null || true
    cat "${output}" >&2
    fail "route owner did not announce readiness"
 }
-kill -TERM "${owner_pid}"
+prodigy_test_signal TERM "${owner_pid}"
 set +e
 wait "${owner_pid}"
 status=$?
@@ -350,9 +351,9 @@ do
    [[ -n "${launcher_pid}" ]] || fail "re-entered launcher is not running (${signal_case})"
    if [[ "${signal_case}" == terminal-int ]]
    then
-      kill -INT "${launcher_pid}"
+      prodigy_test_signal INT "${launcher_pid}"
    fi
-   kill -TERM "${run_pid}"
+   prodigy_test_signal TERM "${run_pid}"
    set +e
    wait "${run_pid}"
    status=$?

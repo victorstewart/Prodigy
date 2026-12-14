@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 prodigy_bin="${1:-}"
 mothership_bin="${2:-}"
@@ -122,7 +123,7 @@ cleanup()
    set +e
    for client_pid in "${deployment_client_pids[@]}"
    do
-      kill -TERM "${client_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${client_pid}" >/dev/null 2>&1 || true
       wait "${client_pid}" >/dev/null 2>&1 || true
    done
    if [[ "${status}" -ne 0 || "${preserve}" == 1 ]]

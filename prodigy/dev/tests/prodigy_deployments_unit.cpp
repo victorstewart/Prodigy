@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <limits.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
@@ -1991,7 +1992,7 @@ static void testRawClonedChildCredentialTransition(TestSuite& suite)
     const bool released = mapped && write(sync[1], &start, sizeof(start)) == ssize_t(sizeof(start));
     suite.expect(released, "raw_cloned_child_credentials_child_released_after_mapping");
     close(sync[1]);
-    if (!released) kill(child, SIGKILL);
+    if (!released) prodigyTestKill(child, SIGKILL);
     int status = 0;
     pid_t completed = 0;
     for (unsigned attempt = 0; released && attempt < 50 && completed == 0; ++attempt)
@@ -2001,7 +2002,7 @@ static void testRawClonedChildCredentialTransition(TestSuite& suite)
     }
     if (completed == 0)
     {
-      kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       completed = waitpid(child, &status, 0);
     }
     suite.expect(completed == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,

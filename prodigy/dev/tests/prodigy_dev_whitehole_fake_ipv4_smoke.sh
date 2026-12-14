@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -82,7 +83,7 @@ cleanup()
    # pid <= 1 value (kill -1 or 0 would reach other processes).
    if [[ "${responder_pid}" =~ ^[0-9]+$ && "${responder_pid}" -gt 1 ]]
    then
-      kill "${responder_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${responder_pid}" >/dev/null 2>&1 || true
       wait "${responder_pid}" 2>/dev/null || true
    fi
 

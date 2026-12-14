@@ -5,6 +5,7 @@
 # drain the old daemon and start its own, and `mothership stop` must drain it.
 # Unprivileged; everything lives in a private temporary directory.
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 mothership="${1:?usage: $0 /path/to/mothership}"
 mothership="$(cd "$(dirname "$mothership")" && pwd)/$(basename "$mothership")"
@@ -30,7 +31,7 @@ cleanup() {
   PRODIGY_MOTHERSHIP_TIDESDB_PATH="$root/state" PRODIGY_MOTHERSHIP_DAEMON_DIR="$root/daemon" "$root/mothership-next" stop > /dev/null 2>&1 || true
   local pid
   pid="$(daemon_pid)"
-  if alive "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+  if alive "$pid"; then prodigy_test_signal KILL "$pid" 2>/dev/null || true; fi
   rm -rf "$root"
 }
 trap cleanup EXIT

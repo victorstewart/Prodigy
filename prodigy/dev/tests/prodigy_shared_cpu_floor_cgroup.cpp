@@ -1,4 +1,5 @@
 #include <prodigy/neuron/container.cpu.quota.h>
+#include <prodigy/dev/tests/test_signal.h>
 
 #include <cerrno>
 #include <chrono>
@@ -91,7 +92,7 @@ static std::vector<pid_t> spinIn(const std::string& leaf, int count)
 
 static void stop(std::vector<pid_t>& pids)
 {
-  for (pid_t pid : pids) kill(pid, SIGKILL);
+  for (pid_t pid : pids) prodigyTestKill(pid, SIGKILL);
   for (pid_t pid : pids) waitpid(pid, nullptr, 0);
   pids.clear();
 }

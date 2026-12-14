@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 MOTHERSHIP_BIN="${1:-}"
 
@@ -29,7 +30,7 @@ cleanup()
 {
    if [[ -n "${dummy_socket_pid}" ]]
    then
-      kill "${dummy_socket_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${dummy_socket_pid}" >/dev/null 2>&1 || true
       wait "${dummy_socket_pid}" >/dev/null 2>&1 || true
    fi
    rm -rf "${tmpdir}"

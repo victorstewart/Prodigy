@@ -1,4 +1,5 @@
 #include <string_view>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/mothership/mothership.ssh.h>
 #include <services/debug.h>
@@ -347,7 +348,7 @@ public:
   {
     if (pid > 0)
     {
-      (void)::kill(pid, SIGTERM);
+      (void)prodigyTestKill(pid, SIGTERM);
       (void)::waitpid(pid, nullptr, 0);
     }
   }
@@ -516,7 +517,7 @@ public:
         failure.assign("sshd did not become ready"_ctv);
       }
 
-      ::kill(pid, SIGTERM);
+      prodigyTestKill(pid, SIGTERM);
       (void)::waitpid(pid, nullptr, 0);
       pid = -1;
     }
@@ -526,7 +527,7 @@ public:
   {
     if (pid > 0)
     {
-      ::kill(pid, SIGTERM);
+      prodigyTestKill(pid, SIGTERM);
       (void)::waitpid(pid, nullptr, 0);
     }
 
@@ -729,7 +730,7 @@ static bool sshdFixtureDiesWithOwner(String& failure)
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  (void)::kill(sshdPid, SIGKILL);
+  (void)prodigyTestKill(sshdPid, SIGKILL);
   failure.assign("sshd outlived its killed owner"_ctv);
   return false;
 }

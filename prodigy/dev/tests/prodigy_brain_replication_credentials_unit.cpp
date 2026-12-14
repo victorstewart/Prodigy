@@ -1,4 +1,5 @@
 #include <prodigy/prodigy.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/neuron.hub.h>
 #include <prodigy/persistent.writer.h>
 #include <limits.h>
@@ -30407,14 +30408,14 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
                  "neuron_drain_rogue_kill_also_kills_its_whole_cgroup_tree");
     if (escapee > 0)
     {
-      if (escapeeKilled == false) kill(escapee, SIGKILL);
+      if (escapeeKilled == false) prodigyTestKill(escapee, SIGKILL);
       (void)waitpid(escapee, nullptr, 0);
     }
 
     if (killedAtMs == 0)
     {
       // Never leave the fixture running, whatever the outcome.
-      kill(rogue, SIGKILL);
+      prodigyTestKill(rogue, SIGKILL);
     }
     siginfo_t reaped = {};
     (void)waitid(P_PID, id_t(rogue), &reaped, WEXITED);
@@ -30428,7 +30429,7 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
                                                    containerID, successorID) == 1,
                  "neuron_drain_rogue_exit_emits_the_receipt_that_releases_the_rollout");
     errno = 0;
-    suite.expect(kill(rogue, 0) != 0 && errno == ESRCH, "neuron_drain_rogue_leaves_no_process_behind");
+    suite.expect(prodigyTestKill(rogue, 0) != 0 && errno == ESRCH, "neuron_drain_rogue_leaves_no_process_behind");
 
     neuron.containers.erase(container->plan.uuid);
     RingDispatcher::eraseMultiplexee(&neuron);
@@ -30572,7 +30573,7 @@ static void testContainerHealthyWaitsForTCPListeners(TestSuite& suite)
   for (pid_t child : {serving, refusing})
   {
     if (child <= 0) continue;
-    kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     siginfo_t reaped = {};
     (void)waitid(P_PID, id_t(child), &reaped, WEXITED);
   }
@@ -30762,7 +30763,7 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
     suite.expect(!neuron.localIngressAdmissionWithheldForTest(containerID ^ 0x00010000u),
                  "local_ingress_never_withholds_another_machines_endpoint");
 
-    kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     siginfo_t reaped = {};
     (void)waitid(P_PID, id_t(child), &reaped, WEXITED);
     container->infop = reaped;
@@ -30814,7 +30815,7 @@ static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
   }
   if (child > 0)
   {
-    kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     siginfo_t reaped = {};
     (void)waitid(P_PID, id_t(child), &reaped, WEXITED | WNOHANG);
   }

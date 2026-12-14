@@ -3373,3 +3373,11 @@ foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
    endif()
 endforeach()
+
+if (PROJECT_ENABLE_TESTS)
+   add_test(
+      NAME prodigy_test_signal_contract
+      COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_signal_contract.py ${PRODIGY_ROOT}
+   )
+   set_tests_properties(prodigy_test_signal_contract PROPERTIES TIMEOUT 60)
+endif()

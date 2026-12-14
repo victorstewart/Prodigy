@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 if [[ $# -lt 1 ]]
 then
@@ -71,7 +72,7 @@ cleanup()
    set +e
    if [[ -n "${server_pid}" ]]
    then
-      kill "${server_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${server_pid}" >/dev/null 2>&1 || true
       wait "${server_pid}" >/dev/null 2>&1 || true
    fi
 

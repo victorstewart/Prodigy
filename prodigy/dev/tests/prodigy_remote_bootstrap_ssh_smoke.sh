@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 if [[ "$(id -u)" != 0 ]]
 then
@@ -60,9 +61,9 @@ cleanup()
 
    if [[ -n "${sshd_pid}" ]]
    then
-      kill "${sshd_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal TERM "${sshd_pid}" >/dev/null 2>&1 || true
       sleep 0.2
-      kill -9 "${sshd_pid}" >/dev/null 2>&1 || true
+      prodigy_test_signal KILL "${sshd_pid}" >/dev/null 2>&1 || true
       wait "${sshd_pid}" >/dev/null 2>&1 || true
    fi
 
@@ -75,7 +76,7 @@ cleanup()
          then
             for pid in ${pids}
             do
-               kill -9 "${pid}" >/dev/null 2>&1 || true
+               prodigy_test_signal KILL "${pid}" >/dev/null 2>&1 || true
             done
          fi
       fi

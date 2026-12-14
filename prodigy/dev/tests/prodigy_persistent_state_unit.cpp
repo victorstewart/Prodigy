@@ -1,4 +1,5 @@
 #include <string_view>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/brain.h>
@@ -2693,7 +2694,7 @@ static void testPersistentStateCrashDurability(TestSuite& suite,
   suite.expect(saved && persistentStateChildHasODSYNCWAL(child, secretsPath),
                "persistent_state_durability_secrets_wal_uses_odsync");
 
-  const bool killed = ::kill(child, SIGKILL) == 0;
+  const bool killed = prodigyTestKill(child, SIGKILL) == 0;
   suite.expect(killed, "persistent_state_durability_child_killed_without_close");
   int status = 0;
   const bool reaped = ::waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&

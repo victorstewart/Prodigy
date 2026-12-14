@@ -16,6 +16,7 @@
 # machines alone: Mothership starts the provider in a session of its own, and
 # removing them stays Mothership's job.
 set -uo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 
 (( $# > 0 )) || { echo "usage: $0 COMMAND [ARG...]" >&2; exit 2; }
 
@@ -81,26 +82,26 @@ while :
 do
    wait -n
    status=$?
-   if ! kill -0 "${child}" 2>/dev/null
+   if ! prodigy_test_signal 0 "${child}" 2>/dev/null
    then
-      kill "${timer_pid}" 2>/dev/null
+      prodigy_test_signal TERM "${timer_pid}" 2>/dev/null
       wait "${timer_pid}" 2>/dev/null
       exit "${status}"
    fi
-   if ! kill -0 "${timer_pid}" 2>/dev/null
+   if ! prodigy_test_signal 0 "${timer_pid}" 2>/dev/null
    then
       reason="internal deadline of ${deadline_seconds}s expired"
    fi
    [[ -z "${reason}" ]] || break
 done
 
-kill "${timer_pid}" 2>/dev/null
+prodigy_test_signal TERM "${timer_pid}" 2>/dev/null
 mapfile -t targets < <(test_processes)
 echo "FAIL: ${reason}; sending TERM to the test's ${#targets[@]} processes so its traps ask Mothership to remove its cluster" >&2
 if (( ${#targets[@]} > 0 ))
 then
    ps -o pid=,args= -p "$(IFS=,; echo "${targets[*]}")" >&2 2>/dev/null
-   kill -TERM "${targets[@]}" 2>/dev/null
+   prodigy_test_signal TERM "${targets[@]}" 2>/dev/null
 fi
 
 # The test's cleanup runs inside the processes just signalled, and a harness
