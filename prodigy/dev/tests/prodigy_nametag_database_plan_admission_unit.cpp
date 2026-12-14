@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 #include <string_view>
 
 #include <sys/socket.h>
@@ -318,6 +319,31 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
                      plan.subscriptions[1].service == MeshServices::generateStatefulService(plan.config.applicationID, 1) &&
                      reportRequests.size() == 1 && reportRequests[0] == later->second,
                  "deploy_reserves_a_referenced_application_that_is_not_reserved_and_checks_it_for_a_deployment");
+    // The warning names the referenced application and the plan.
+    {
+      const char *tmp = std::getenv("TMPDIR");
+      std::string pattern = std::string(tmp && *tmp ? tmp : "/tmp") + "/prodigy-reserve-warning-XXXXXX";
+      std::vector<char> name(pattern.begin(), pattern.end());
+      name.push_back('\0');
+      const int capture = ::mkstemp(name.data());
+      std::fflush(stderr);
+      const int saved = ::dup(STDERR_FILENO);
+      ::dup2(capture, STDERR_FILENO);
+      DeploymentPlan again = {};
+      String againFailure = {};
+      const bool reparsed = mothership.unitTestPrepareDeploymentPlan("local",
+          roleReferencePlan("RoleClient", {"${service:RoleLater/clients}"}).c_str(), again, againFailure);
+      std::fflush(stderr);
+      ::dup2(saved, STDERR_FILENO);
+      ::close(saved);
+      std::string captured(size_t(::lseek(capture, 0, SEEK_END)), '\0');
+      (void)::pread(capture, captured.data(), captured.size(), 0);
+      ::close(capture);
+      ::unlink(name.data());
+      suite.expect(reparsed && captured.find("warning: application RoleLater referenced by RoleClient has no deployment") !=
+                                   std::string::npos,
+                   "deploy_warns_by_name_about_a_referenced_application_with_no_deployment");
+    }
     ApplicationStatusReport empty = {}, failedOnly = {}, live = {};
     failedOnly.deploymentReports.emplace_back().state = DeploymentState::failed;
     live.deploymentReports.emplace_back().state = DeploymentState::deploying;

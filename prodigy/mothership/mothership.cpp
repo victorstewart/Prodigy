@@ -22693,7 +22693,8 @@ LOCAL_RUNTIME
   }
 
   // Reserve-if-missing must not let a misspelled name pass silently: name
-  // every other application the plan references that has no deployment.
+  // every other application the plan references that has no deployment. The
+  // warning goes to stderr in every build, not through the debug log.
   void warnUndeployedReferencedApplications(const DeploymentPlan& plan, const String& planName,
                                             const Vector<MothershipDeferredServiceReference>& deferred)
   {
@@ -22709,13 +22710,13 @@ LOCAL_RUNTIME
       ApplicationStatusReport report = {};
       if (exchangeApplicationReport(declared.applicationID, report) == false)
       {
-        basics_log("warning: could not confirm application %.*s referenced by %.*s has a deployment\n",
+        std::fprintf(stderr, "warning: could not confirm application %.*s referenced by %.*s has a deployment\n",
                    int(declared.applicationName.size()), reinterpret_cast<const char *>(declared.applicationName.data()),
                    int(planName.size()), reinterpret_cast<const char *>(planName.data()));
       }
       else if (mothershipApplicationReportHasDeployment(report) == false)
       {
-        basics_log("warning: application %.*s referenced by %.*s has no deployment\n",
+        std::fprintf(stderr, "warning: application %.*s referenced by %.*s has no deployment\n",
                    int(declared.applicationName.size()), reinterpret_cast<const char *>(declared.applicationName.data()),
                    int(planName.size()), reinterpret_cast<const char *>(planName.data()));
       }
