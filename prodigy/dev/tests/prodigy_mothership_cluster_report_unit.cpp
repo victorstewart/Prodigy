@@ -1405,6 +1405,207 @@ static bool handleDeployStep(
   return sendAll(clientFD, response, failure);
 }
 
+// A stand-in master Brain for the deployment selectors: it answers the name
+// lookup, the application report and the identity read on every connection
+// the command opens, and records what the command asked for.
+struct DeploymentSelectorServerState {
+  std::atomic<bool> stopRequested = false;
+  uint32_t acceptCount = 0;
+  Vector<String> lookedUpNames;
+  bool lookupCreatedIfMissing = false;
+  Vector<uint16_t> reportedApplicationIDs;
+  Vector<uint64_t> identityDeploymentIDs;
+  String failure = {};
+};
+
+static constexpr uint16_t selectorApplicationID = 0x0123;
+static constexpr uint64_t selectorCurrentDeploymentID = (uint64_t(selectorApplicationID) << 48) | 6;
+static constexpr uint64_t selectorOlderDeploymentID = (uint64_t(selectorApplicationID) << 48) | 5;
+
+static bool serveDeploymentSelectorConnection(int clientFD, DeploymentSelectorServerState& state, uint128_t clusterUUID)
+{
+  String frame = {};
+  String failure = {};
+  while (recvOneMessageFrame(clientFD, frame, failure))
+  {
+    Message *message = reinterpret_cast<Message *>(const_cast<uint8_t *>(frame.data()));
+    uint8_t *args = message->args;
+    String response = {};
+    switch (MothershipTopic(message->topic))
+    {
+      case MothershipTopic::credentialExpiryNotices:
+      {
+        ApiCredentialExpiryNoticePayload completion = {};
+        completion.clusterUUID = clusterUUID;
+        completion.snapshotComplete = true;
+        String serialized = {};
+        BitseryEngine::serialize(serialized, completion);
+        Message::construct(response, MothershipTopic::credentialExpiryNotices, serialized);
+        break;
+      }
+      case MothershipTopic::reserveApplicationID:
+      {
+        String serialized = {};
+        Message::extractToStringView(args, serialized);
+        ApplicationIDReserveRequest request = {};
+        if (BitseryEngine::deserializeSafe(serialized, request) == false)
+        {
+          state.failure.assign("application lookup did not decode"_ctv);
+          return false;
+        }
+        state.lookedUpNames.push_back(request.applicationName);
+        state.lookupCreatedIfMissing = state.lookupCreatedIfMissing || request.createIfMissing;
+        ApplicationIDReserveResponse answer = {};
+        answer.applicationName = request.applicationName;
+        if (request.applicationName.equal("Catalog"_ctv))
+        {
+          answer.success = true;
+          answer.applicationID = selectorApplicationID;
+        }
+        else
+        {
+          answer.failure.assign("application not reserved"_ctv);
+        }
+        String encoded = {};
+        BitseryEngine::serialize(encoded, answer);
+        Message::construct(response, MothershipTopic::reserveApplicationID, encoded);
+        break;
+      }
+      case MothershipTopic::pullApplicationReport:
+      {
+        uint16_t applicationID = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, applicationID);
+        state.reportedApplicationIDs.push_back(applicationID);
+        ApplicationStatusReport report = {};
+        report.applicationID = applicationID;
+        report.applicationName = "Catalog"_ctv;
+        DeploymentStatusReport current = {};
+        current.versionID = 6;
+        current.deploymentID = selectorCurrentDeploymentID;
+        current.state = DeploymentState::running;
+        DeploymentStatusReport older = {};
+        older.versionID = 5;
+        older.deploymentID = selectorOlderDeploymentID;
+        older.state = DeploymentState::decommissioning;
+        report.deploymentReports.push_back(current);
+        report.deploymentReports.push_back(older);
+        String encoded = {};
+        BitseryEngine::serialize(encoded, report);
+        Message::construct(response, MothershipTopic::pullApplicationReport, encoded);
+        break;
+      }
+      case MothershipTopic::pullDeploymentIdentity:
+      {
+        uint64_t deploymentID = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
+        state.identityDeploymentIDs.push_back(deploymentID);
+        DeploymentIdentityReport report = {};
+        report.version = ProdigyDeploymentIdentityReportCurrentVersion;
+        report.found = true;
+        report.live = true;
+        report.applicationID = selectorApplicationID;
+        report.deploymentID = deploymentID;
+        report.versionID = deploymentID & ((uint64_t(1) << 48) - 1);
+        report.clusterUUID = clusterUUID;
+        report.canonicalPlanSHA256 = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
+        report.containerBlobSHA256 = "2222222222222222222222222222222222222222222222222222222222222222"_ctv;
+        report.containerBlobBytes = 4096;
+        report.state = DeploymentState::running;
+        String encoded = {};
+        BitseryEngine::serialize(encoded, report);
+        Message::construct(response, MothershipTopic::pullDeploymentIdentity, encoded);
+        break;
+      }
+      default:
+      {
+        state.failure.snprintf<"unexpected topic {itoa} for a deployment selector"_ctv>(uint32_t(message->topic));
+        return false;
+      }
+    }
+    if (sendAll(clientFD, response, failure) == false)
+    {
+      state.failure = failure;
+      return false;
+    }
+  }
+  return true; // the command closed the connection
+}
+
+// deploymentIdentity names its deployment as NAME or NAME@VERSION; the real
+// Mothership binary resolves either over the control socket through the
+// selector helper, and an unreserved name fails without being reserved.
+static void testDeploymentSelectorsOverControlSocket(TestSuite& suite, int listenerFD, uint128_t clusterUUID,
+                                                     const String& binaryPath, const String& dbRoot)
+{
+  DeploymentSelectorServerState server = {};
+  std::thread serverThread([&]() {
+    while (server.stopRequested.load() == false)
+    {
+      struct pollfd pollFD = {};
+      pollFD.fd = listenerFD;
+      pollFD.events = POLLIN;
+      if (::poll(&pollFD, 1, 100) <= 0 || (pollFD.revents & POLLIN) == 0) continue;
+      int clientFD = ::accept(listenerFD, nullptr, nullptr);
+      if (clientFD < 0) continue;
+      server.acceptCount += 1;
+      const bool served = serveDeploymentSelectorConnection(clientFD, server, clusterUUID);
+      (void)::shutdown(clientFD, SHUT_RDWR);
+      ::close(clientFD);
+      if (served == false) return;
+    }
+  });
+
+  auto run = [&](const char *selector, String& output) -> int {
+    int exitCode = -1;
+    if (runMothershipCommand(binaryPath, dbRoot, {"deploymentIdentity", "cluster-report-test", selector}, output, exitCode) == false)
+    {
+      return -1;
+    }
+    return exitCode;
+  };
+
+  String currentOutput = {};
+  const int currentExit = run("Catalog", currentOutput);
+  String versionOutput = {};
+  const int versionExit = run("Catalog@5", versionOutput);
+  String unreservedOutput = {};
+  const int unreservedExit = run("Unreserved", unreservedOutput);
+
+  server.stopRequested.store(true);
+  serverThread.join();
+
+  String currentID = {};
+  currentID.snprintf<"deploymentID={itoa} "_ctv>(selectorCurrentDeploymentID);
+  String olderID = {};
+  olderID.snprintf<"deploymentID={itoa} "_ctv>(selectorOlderDeploymentID);
+
+  suite.expect(server.failure.size() == 0, "deployment_selector_server_no_failure");
+  suite.expect(currentExit == EXIT_SUCCESS && stringContains(currentOutput, "deploymentIdentity success=1 ") &&
+                   stringContains(currentOutput, currentID.c_str()),
+               "deployment_selector_name_resolves_the_current_deployment_over_the_socket");
+  suite.expect(versionExit == EXIT_SUCCESS && stringContains(versionOutput, olderID.c_str()),
+               "deployment_selector_name_at_version_resolves_that_version_over_the_socket");
+  suite.expect(unreservedExit == EXIT_FAILURE && stringContains(unreservedOutput, "application Unreserved is not reserved"),
+               "deployment_selector_unreserved_name_fails");
+  suite.expect(server.lookedUpNames.size() == 3 && server.lookedUpNames[0].equal("Catalog"_ctv) &&
+                   server.lookedUpNames[1].equal("Catalog"_ctv) && server.lookedUpNames[2].equal("Unreserved"_ctv),
+               "deployment_selector_looks_up_each_name_by_name");
+  suite.expect(server.lookupCreatedIfMissing == false, "deployment_selector_never_reserves_a_name");
+  suite.expect(server.reportedApplicationIDs.size() == 2 && server.reportedApplicationIDs[0] == selectorApplicationID &&
+                   server.reportedApplicationIDs[1] == selectorApplicationID,
+               "deployment_selector_reads_the_reserved_application_report");
+  suite.expect(server.identityDeploymentIDs.size() == 2 && server.identityDeploymentIDs[0] == selectorCurrentDeploymentID &&
+                   server.identityDeploymentIDs[1] == selectorOlderDeploymentID,
+               "deployment_selector_reads_the_selected_deployment_identity");
+  if (suite.failed != 0)
+  {
+    writeFailureDetail("detail deployment_selector_current_output:\n", currentOutput);
+    writeFailureDetail("detail deployment_selector_version_output:\n", versionOutput);
+    writeFailureDetail("detail deployment_selector_unreserved_output:\n", unreservedOutput);
+    writeFailureDetail("detail deployment_selector_server_failure:\n", server.failure);
+  }
+}
+
 static int runClusterReportUnit(const char *created)
 {
   TestSuite suite = {};
@@ -2119,6 +2320,8 @@ static int runClusterReportUnit(const char *created)
   suite.expect(ranLegacyConfigure, "run_legacy_configure_command");
   suite.expect(legacyConfigureExitCode == EXIT_FAILURE, "legacy_configure_exit_failure");
   suite.expect(stringContains(legacyConfigureOutput, "operation invalid"), "legacy_configure_reports_invalid_operation");
+
+  testDeploymentSelectorsOverControlSocket(suite, listener.fd, storedCluster.clusterUUID, binaryPath, dbRoot);
 
   String removedHostKeyFieldRequest = {};
   removedHostKeyFieldRequest.append("{\"name\":\"removed-host-key-field\",\"deploymentMode\":\"test\",\"nBrains\":1,\"bootstrapSshHostKeyPackage\":{},\"machineSchemas\":[{\"schema\":\"test-brain\",\"kind\":\"vm\",\"vmImageURI\":\"test://removed-host-key-field\"}],\"test\":{"_ctv);
