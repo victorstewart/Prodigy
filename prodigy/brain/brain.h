@@ -31096,6 +31096,26 @@ public:
 
   // MothershipTopic::configureManagementEndpoint. Master only. The config is
   // master-authority state: it persists and replicates to every Brain.
+  // The endpoint has no independent operation ID. Use the exact authority
+  // revision so a later replacement cannot satisfy this reply. A retry of
+  // the current value waits for that revision without submitting a write.
+  void awaitManagementEndpointConfiguration(bool changed, AuthorityCommitCompletion completion)
+  {
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + (changed ? 1 : 0);
+    if (changed) commitMasterAuthorityStateChangeAsync({});
+    awaitAuthorityEffect(epoch, generation,
+        [this, generation, completion = std::move(completion)](AuthorityCommitOutcome outcome, const String& failure) {
+          if (outcome == AuthorityCommitOutcome::committed && masterAuthorityRuntimeState.generation != generation)
+          {
+            completion(AuthorityCommitOutcome::indeterminate,
+                       "management endpoint revision superseded. The outcome is indeterminate"_ctv);
+            return;
+          }
+          completion(outcome, failure);
+        });
+  }
+
   bool applyMothershipManagementEndpointConfigure(const MothershipManagementEndpointConfigureRequest& request, String& failure)
   {
     if (!weAreMaster)
@@ -54350,7 +54370,31 @@ public:
           }
           else if (applyMothershipManagementEndpointConfigure(request, response.failure))
           {
-            if (masterAuthorityRuntimeState.mothershipManagementEndpoint == request.config)
+            const bool changed = !(masterAuthorityRuntimeState.mothershipManagementEndpoint == request.config);
+            if (boundedAuthorityEffects())
+            {
+              if (changed && masterAuthorityGenerationExhaustedInTerm())
+              {
+                response.failure.assign("master authority generation is exhausted"_ctv);
+              }
+              else
+              {
+                if (changed) masterAuthorityRuntimeState.mothershipManagementEndpoint = request.config;
+                request.config.clear();
+                PendingAuthorityReply<MothershipManagementEndpointConfigureResponse> pending = {
+                    mothership, mothership->connectionIncarnation, masterAuthorityEpoch,
+                    masterAuthorityRuntimeState.generation + (changed ? 1 : 0), {}};
+                awaitManagementEndpointConfiguration(changed,
+                    [this, pending = std::move(pending), changed](AuthorityCommitOutcome outcome, const String& failure) mutable {
+                      pending.response.success = outcome == AuthorityCommitOutcome::committed;
+                      if (!pending.response.success) pending.response.failure.assign(failure);
+                      else if (changed) reconcileMothershipManagementEndpoint();
+                      sendAuthorityReply(pending, MothershipTopic::configureManagementEndpoint, "management-endpoint-configured");
+                    });
+                break;
+              }
+            }
+            else if (!changed)
             {
               response.success = true;
             }

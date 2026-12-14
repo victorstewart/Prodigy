@@ -802,6 +802,38 @@ static int runBoundedAuthorityEffects()
     brain.advanceMasterAuthorityEpoch();
     suite.expect(issued == (voters == 1) && !refused && brain.authorityCommitWaiters.empty(),
                  "in_place_epoch_loss_is_not_a_definitive_refusal");
+
+    const auto beforeConfig = brain.writes;
+    unsigned confirmed = 0, uncertain = 0;
+    auto reply = [&](Brain::AuthorityCommitOutcome outcome, const String& failure) {
+      if (outcome == Brain::AuthorityCommitOutcome::committed) ++confirmed;
+      else if (!failure.empty()) ++uncertain;
+    };
+    brain.awaitManagementEndpointConfiguration(true, reply);
+    brain.awaitManagementEndpointConfiguration(false, reply);
+    suite.expect(!confirmed && !uncertain && brain.writes == beforeConfig + 1 &&
+                     brain.authorityCommitWaiters.size() == 2, "config_retry_waits_without_another_write");
+    brain.finishWrite();
+    suite.expect(confirmed == (voters == 1 ? 2u : 0u) && !uncertain, "config_both_replies_require_quorum");
+    expire();
+    suite.expect(confirmed + uncertain == 2 && uncertain == (voters == 2 ? 2u : 0u) &&
+                     brain.authorityCommitWaiters.empty(), "config_missing_peer_is_indeterminate");
+    brain.awaitManagementEndpointConfiguration(false, reply);
+    suite.expect(brain.writes == beforeConfig + 1 && confirmed == (voters == 1 ? 3u : 0u) &&
+                     brain.authorityCommitWaiters.size() == (voters == 2), "config_repeat_requires_committed_revision");
+    brain.advanceMasterAuthorityEpoch();
+    suite.expect(uncertain == (voters == 2 ? 3u : 0u) && brain.authorityCommitWaiters.empty(),
+                 "config_epoch_loss_settles_retry");
+    if (voters == 1)
+    {
+      brain.awaitManagementEndpointConfiguration(true, reply);
+      auto older = std::move(brain.write);
+      brain.awaitManagementEndpointConfiguration(true, reply);
+      if (older) older(true);
+      brain.finishWrite();
+      suite.expect(confirmed == 4 && uncertain == 1 && brain.authorityCommitWaiters.empty(),
+                   "config_newer_revision_cannot_confirm_replaced_value");
+    }
   }
   thisNeuron = saved;
   return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
