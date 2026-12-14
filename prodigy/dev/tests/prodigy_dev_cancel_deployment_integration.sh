@@ -132,6 +132,15 @@ cleanup()
       then
          cp -a "${workspace}/cancel-deployment-test/." "${evidence}/guest-control/" 2>/dev/null || true
       fi
+      # The provider's own record of machine exits, faults and restarts, and
+      # the cluster as it stood at failure, read before removal.
+      local provider_log=""
+      for provider_log in machine-exits.log fault-events.log virtual-datacenter.log
+      do
+         [[ -n "${workspace}" && -f "${workspace}/${provider_log}" ]] &&
+            cp -p "${workspace}/${provider_log}" "${evidence}/provider-${provider_log}" 2>/dev/null
+      done
+      cluster_report "${evidence}/failure.cluster.log" >/dev/null 2>&1 || true
       if [[ -n "${workspace}" && -f "${workspace}/test-cluster-manifest.json" ]]
       then
          cp -p "${workspace}/test-cluster-manifest.json" "${evidence}/guest-manifest.json" 2>/dev/null || true
