@@ -3215,6 +3215,63 @@ static void testMetricCheckpointPersistence(TestSuite& suite)
               (unsigned long long)ProdigyPersistentStateWriter::maximumRetainedBytes);
 }
 
+// Project into the same captured package the follower submits, without opening
+// a store or constructing a Brain. The cursor can advance past unassigned IDs.
+static void testApplicationIDCandidateProjection(TestSuite& suite)
+{
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  auto& package = snapshot.masterAuthority;
+  package.reservedApplicationIDsByName.insert_or_assign("Inventory"_ctv, 31);
+  package.reservedApplicationNamesByID.insert_or_assign(31, "Inventory"_ctv);
+  package.nextReservableApplicationID = 70;
+  auto hasReservation = [&](uint16_t id, const String& name) {
+    const auto forward = package.reservedApplicationIDsByName.find(name);
+    const auto reverse = package.reservedApplicationNamesByID.find(id);
+    return forward != package.reservedApplicationIDsByName.end() && forward->second == id &&
+           reverse != package.reservedApplicationNamesByID.end() && reverse->second.equals(name);
+  };
+
+  ProdigyMasterAuthorityStateTransition candidate = {};
+  // Legacy transitions carry no reservation tail. They still project the new
+  // generation, leaving the two captured indexes and the exact cursor intact.
+  for (uint8_t version = 1; version <= 11; ++version)
+  {
+    candidate.version = version;
+    candidate.runtimeState.generation = version;
+    prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
+    suite.expect(package.runtimeState.generation == version && package.nextReservableApplicationID == 70 &&
+                     package.reservedApplicationIDsByName.size() == 1 && package.reservedApplicationNamesByID.size() == 1 &&
+                     hasReservation(31, "Inventory"_ctv),
+                 "legacy_candidate_preserves_application_id_reservations_and_cursor");
+  }
+
+  candidate.version = 12;
+  candidate.runtimeState.generation = 12;
+  candidate.applicationIDs.cursor = 140;
+  candidate.applicationIDs.entries.emplace_back(31, "Inventory"_ctv);
+  candidate.applicationIDs.entries.emplace_back(91, "Archive"_ctv);
+  prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
+  suite.expect(package.runtimeState.generation == 12 && package.nextReservableApplicationID == 140 &&
+                   package.reservedApplicationIDsByName.size() == 2 && package.reservedApplicationNamesByID.size() == 2 &&
+                   hasReservation(31, "Inventory"_ctv) && hasReservation(91, "Archive"_ctv),
+               "v12_candidate_projects_both_application_id_indexes_and_exact_cursor");
+
+  candidate.runtimeState.generation = 13;
+  candidate.applicationIDs.cursor = UINT16_MAX;
+  // A projected snapshot must own both indexes even if its input is a view.
+  uint8_t backing[] = "LastMember";
+  constexpr auto length = sizeof(backing) - 1;
+  candidate.applicationIDs.entries.emplace_back(UINT16_MAX, String(backing, length, Copy::no, length));
+  prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
+  backing[0] = 'X';
+  candidate.applicationIDs.entries.clear();
+  suite.expect(package.runtimeState.generation == 13 && package.nextReservableApplicationID == UINT16_MAX &&
+                   package.reservedApplicationIDsByName.size() == 3 && package.reservedApplicationNamesByID.size() == 3 &&
+                   hasReservation(31, "Inventory"_ctv) && hasReservation(91, "Archive"_ctv) &&
+                   hasReservation(UINT16_MAX, "LastMember"_ctv),
+               "v12_candidate_retains_owned_names_and_saturated_application_id_cursor");
+}
+
 static void testSnapshotReservationProfileNormalizesTopologyCapacity(TestSuite& suite)
 {
   const ProdigyPersistentBrainSnapshot savedSnapshot = persistedBrainSnapshot;
@@ -4062,6 +4119,7 @@ int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
         "acme-lineage-byte-backpressure",
+        "application-id-candidate",
         "authority-commit-backpressure",
         "brain-machine-exec-carrier",
         "bundle-exec-runtime-snapshot",
@@ -4078,6 +4136,13 @@ int main(void)
         "topology-snapshot-overlap",
         "worker-carrier-rebind",
         "writer-schema-detachment"}) == false) return 2;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "application-id-candidate") == 0)
+  {
+    TestSuite suite;
+    testApplicationIDCandidateProjection(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   suite.expect(std::string(reinterpret_cast<const char *>(persistentStateStore.path().data()), persistentStateStore.path().size()) ==
@@ -4202,6 +4267,7 @@ int main(void)
     testLargeMetricHistoryUsesImmutableAsyncCapture(suite);
     return suite.failed == 0 ? 0 : 1;
   }
+  testApplicationIDCandidateProjection(suite);
   testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryRetriesOnlySynchronousBackpressure(suite);
