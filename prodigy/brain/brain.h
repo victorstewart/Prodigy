@@ -1499,7 +1499,7 @@ static inline void prodigyAssignMachineBundleReportDigests(
     if (strcmp(updateStage, "idle") != 0 && prodigyFileReadable(stagedBundlePath))
     {
       String digestFailure = {};
-      (void)prodigyComputeFileSHA256Hex(
+      (void)prodigyComputeFileSHA256HexCached(
           stagedBundlePath, report.stagedBundleSHA256, &digestFailure);
     }
     return;
