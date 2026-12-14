@@ -469,21 +469,68 @@ __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewrite
   return true;
 }
 
+// On success *containerID names the container that receives the packet: the
+// selected target, or the live owner that keeps an existing flow.
 __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewriteLocalWormholeIPv4(struct __sk_buff *skb,
                                                                                                    struct packet_description *packet,
-                                                                                                   const struct container_id *containerID,
+                                                                                                   struct container_id *containerID,
                                                                                                    __be16 targetPort,
                                                                                                    __u32 slot)
 {
   struct portal_definition portal = {};
-  if (switchboardPacketPortalDefinition(packet, false, &portal) == false ||
-      switchboardLearnPublicWormholeFlowIPv4(packet, containerID, targetPort, &portal, slot) == false ||
-      switchboardRewriteWormholeIPv4TargetSKB(skb, packet, targetPort) == false)
+  if (switchboardPacketPortalDefinition(packet, false, &portal) == false)
+  {
+    return false;
+  }
+  if (switchboardLearnPublicWormholeFlowIPv4(packet, containerID, targetPort, &portal, slot) == false)
+  {
+    // The flow already belongs to another live target on this machine (the
+    // ring moved under it, e.g. a member joined): deliver to that owner.
+    __u32 zeroidx = 0;
+    struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
+    struct container_id owner = {};
+    __u16 ownerPort = 0;
+    if (switchboardPublicWormholeFlowLiveOwnerIPv4(packet, targetPort, containerID, slot, &owner) == false ||
+        switchboardContainerIDTargetsLocalMachine(&owner, localSubnet) == false ||
+        switchboardLookupWormholeTargetPort(slot, &owner, &ownerPort) == false || ownerPort != targetPort ||
+        switchboardLearnPublicWormholeFlowIPv4(packet, &owner, ownerPort, &portal, slot) == false)
+    {
+      return false;
+    }
+    *containerID = owner;
+  }
+  if (switchboardRewriteWormholeIPv4TargetSKB(skb, packet, targetPort) == false)
   {
     return false;
   }
   skb->mark = SWITCHBOARD_WORMHOLE_SKB_MARK;
   return true;
+}
+
+// Public wormhole packets this machine selected a local target for and then
+// dropped: [0] the selected container is not a target of the portal slot,
+// [1] the flow row refused the packet (no live owner could take it). One
+// per-CPU counter each, readable with bpftool map dump name wh_ingress_drop.
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 2);
+  __type(key, __u32);
+  __type(value, __u64);
+} wh_ingress_drop SEC(".maps");
+
+enum {
+  SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET = 0,
+  SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED = 1,
+};
+
+__attribute__((__always_inline__)) static inline int switchboardCountWormholeIngressDrop(__u32 reason)
+{
+  __u64 *dropped = bpf_map_lookup_elem(&wh_ingress_drop, &reason);
+  if (dropped != NULL)
+  {
+    *dropped += 1;
+  }
+  return TC_ACT_SHOT;
 }
 
 __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_packet(struct __sk_buff *skb,
@@ -537,10 +584,13 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
   }
 
   __u16 targetPort = 0;
-  if (switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false ||
-      switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  if (switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false)
   {
-    return TC_ACT_SHOT;
+    return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
+  }
+  if (switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  {
+    return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
 
   data_end = (void *)(long)skb->data_end;
@@ -610,10 +660,13 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
   }
 
   __u16 targetPort = 0;
-  if (switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false ||
-      switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  if (switchboardLookupWormholeTargetPort(portalMeta->slot, &containerID, &targetPort) == false)
   {
-    return TC_ACT_SHOT;
+    return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
+  }
+  if (switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  {
+    return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
 
   data_end = (void *)(long)skb->data_end;
@@ -665,15 +718,17 @@ __attribute__((__always_inline__)) static inline int switchboardRedirectSelected
   struct container_id selectedContainer = *containerID;
   if (switchboardLookupWormholeTargetPort(meta->slot, &selectedContainer, &targetPort) == false)
   {
-    return TC_ACT_SHOT;
+    return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
   }
 
+  // An IPv4 flow that a live local owner already holds stays with it, so
+  // selectedContainer may name that owner after the call.
   bool rewritten = isIPv6
                        ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort, meta->slot)
                        : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort, meta->slot);
   if (rewritten == false)
   {
-    return TC_ACT_SHOT;
+    return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
 
   data_end = (void *)(long)skb->data_end;

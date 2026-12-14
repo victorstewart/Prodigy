@@ -3903,8 +3903,40 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
                   public4.disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
                   runNetkit(ingress, privateIngress4, 0, packetOutput) == NETKIT_DROP,
               "ipv4_public_first_rejects_aliasing_private_flow");
-  expectNamed(runHost(publicOverlay4Replica2, packetOutput) == TC_ACT_SHOT,
-              "ipv4_first_replica_owner_rejects_second_replica_alias");
+  // A live owner keeps its flow. Every target of an IPv4 portal shares one
+  // row per external tuple, so when the ring names another live target (a
+  // member joined) the packet goes to the recorded owner, the row stays
+  // byte-identical, and the other target never gains the flow. This holds on
+  // the overlay path (the router named the other target) and on the local
+  // public path (this machine's own ring did).
+  {
+    switchboard_wormhole_flow before = {};
+    switchboard_wormhole_flow after = {};
+    const uint64_t refusedBefore = perCPUCounterAt(host, "wh_ingress_drop"_ctv, 1);
+    expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, before) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, after) &&
+                    std::memcmp(&before, &after, sizeof(before)) == 0 &&
+                    std::memcmp(after.container, selected, sizeof(selected)) == 0,
+                "ipv4_overlay_live_owner_keeps_flow_against_another_target");
+    expectNamed(installSingleContainerPortalRing(host, meta4.slot, replica2) &&
+                    runHost(publicInner4, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, after) &&
+                    std::memcmp(&before, &after, sizeof(before)) == 0,
+                "ipv4_local_ring_live_owner_keeps_flow_against_another_target");
+    if (hostOutput.size() >= sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr))
+    {
+      const struct iphdr *delivered4 = reinterpret_cast<const struct iphdr *>(hostOutput.data() + sizeof(struct ethhdr));
+      const struct udphdr *deliveredUDP = reinterpret_cast<const struct udphdr *>(delivered4 + 1);
+      expectNamed(delivered4->daddr == external4.s_addr && deliveredUDP->dest == htons(8443),
+                  "ipv4_live_owner_delivery_rewrites_to_owner_target_port");
+    }
+    expectNamed(refusedBefore != UINT64_MAX && perCPUCounterAt(host, "wh_ingress_drop"_ctv, 1) == refusedBefore,
+                "ipv4_live_owner_delivery_is_not_counted_as_a_drop");
+    // The owner still answers through the unchanged row.
+    expectNamed(runNetkit(egress, reply4, 0, packetOutput) == NETKIT_PASS,
+                "ipv4_live_owner_still_answers_its_flow");
+  }
 
   // A flow's owner holds it only while the owner is still a target of the
   // portal slot (its wh_targets row). Once Brain's closing removes the row,
@@ -4016,23 +4048,26 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
                     std::memcmp(&pendingOwner.binding, &public4.binding, sizeof(public4.binding)) == 0,
                 "ipv4_restarted_incarnation_takes_established_flow_of_its_earlier_incarnation");
 
-    // The rule names only the selected container: a live target's row whose
-    // binding differs is never taken by another container, and another
+    // Another container never takes a live target's row, even one an earlier
+    // incarnation recorded: the live owner keeps the flow, and its current
+    // incarnation takes the row (the same supersession as above). Another
     // portal's row is never touched.
     clearWormholeFlows();
     switchboard_wormhole_flow observed = {};
     expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, ownerKey4, incarnationA) &&
-                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_SHOT &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
                     lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, observed) &&
-                    std::memcmp(&observed, &incarnationA, sizeof(observed)) == 0,
-                "ipv4_live_target_row_of_another_incarnation_is_never_taken_by_another_container");
+                    std::memcmp(observed.container, selected, sizeof(selected)) == 0 &&
+                    std::memcmp(&observed.binding, &public4.binding, sizeof(public4.binding)) == 0,
+                "ipv4_live_target_row_of_another_incarnation_passes_to_that_targets_live_incarnation");
     clearWormholeFlows();
     expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, ownerKey4, incarnationAEstablished) &&
-                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_SHOT &&
-                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey4, observed) &&
+                    runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, ownerKey4, observed) == false &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, observed) &&
                     std::memcmp(observed.container, selected, sizeof(selected)) == 0 &&
-                    std::memcmp(&observed.binding, &incarnationA.binding, sizeof(observed.binding)) == 0,
-                "ipv4_live_target_established_row_of_another_incarnation_is_never_taken_by_another_container");
+                    std::memcmp(&observed.binding, &public4.binding, sizeof(public4.binding)) == 0,
+                "ipv4_live_target_established_row_of_another_incarnation_passes_to_that_targets_live_incarnation");
     clearWormholeFlows();
     switchboard_wormhole_flow otherPortalIncarnation = incarnationA;
     otherPortalIncarnation.binding.owner_generation = binding4.owner_generation + 7u;
@@ -4045,14 +4080,28 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   }
 
   clearWormholeFlows();
-  expectNamed(runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
-                  runHost(publicOverlay4, packetOutput) == TC_ACT_SHOT,
-              "ipv4_second_replica_owner_rejects_first_replica_alias");
+  {
+    switchboard_wormhole_flow before = {};
+    switchboard_wormhole_flow after = {};
+    expectNamed(runHost(publicOverlay4Replica2, hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, before) &&
+                    std::memcmp(before.container, replica2, sizeof(replica2)) == 0 &&
+                    runHost(publicOverlay4, packetOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, after) &&
+                    std::memcmp(&before, &after, sizeof(before)) == 0,
+                "ipv4_second_replica_owner_keeps_flow_against_first_replica");
+  }
 
   clearWormholeFlows();
-  expectNamed(runNetkit(ingress, privateIngress4, 0, packetOutput) == NETKIT_PASS &&
-                  runHost(publicOverlay4, hostOutput) == TC_ACT_SHOT,
-              "ipv4_private_first_rejects_aliasing_public_flow");
+  {
+    // A refusal that no live owner can take is still dropped, and counted.
+    const uint64_t refusedBefore = perCPUCounterAt(host, "wh_ingress_drop"_ctv, 1);
+    expectNamed(runNetkit(ingress, privateIngress4, 0, packetOutput) == NETKIT_PASS &&
+                    runHost(publicOverlay4, hostOutput) == TC_ACT_SHOT,
+                "ipv4_private_first_rejects_aliasing_public_flow");
+    expectNamed(refusedBefore != UINT64_MAX && perCPUCounterAt(host, "wh_ingress_drop"_ctv, 1) == refusedBefore + 1u,
+                "ipv4_refused_public_flow_counts_wh_ingress_drop");
+  }
 
   switchboard_wormhole_egress4_key tcpExposure4 = exposure4;
   tcpExposure4.port = htons(8444);

@@ -938,13 +938,38 @@ then
    exit 1
 fi
 
+# Read-only evidence: the flow-owner and target rows and the ingress drop
+# counters Prodigy's programs hold once the change settled, again when the
+# clients are done, and in scale mode while two members serve.
+dump_wormhole_maps()
+{
+   local tag="$1"
+   command -v bpftool >/dev/null 2>&1 || return 0
+   local map
+   for map in wh_targets wh_pending wh_flows wh_ingress_drop
+   do
+      timeout 20s bpftool -j map dump name "${map}" >"${tmpdir}/maps-${tag}-${map}.json" 2>&1 || true
+   done
+}
+
 # The change is complete when the expected containers are healthy with their
 # routes applied: for an update, one version that is not the first; for a
 # kill, one healthy container after the crash; for a wide replacement, two.
 handed_over=0
 scaled_out=0
+scaled_out_at=0
+window_dumped=0
 for _ in $(seq 1 1200)
 do
+   # One dump 17 s into the two-member window, after every flow has sent at
+   # the lowered rate at least once.
+   if [[ "${HANDOVER_MODE}" == "scale" && "${scaled_out}" -eq 1 && "${window_dumped}" -eq 0 ]] &&
+      (( $(date +%s) >= scaled_out_at + 17 ))
+   then
+      window_dumped=1
+      echo "HANDOVER window_dump=$(date +%s.%N)"
+      dump_wormhole_maps window
+   fi
    if [[ "${HANDOVER_MODE}" == "tcp" && ! -e "${ready_file}" ]]
    then
       fresh="$(tcp_fresh_instance)"
@@ -984,6 +1009,7 @@ do
                   report_settled "${handover_log}" 2
                then
                   scaled_out=1
+                  scaled_out_at="$(date +%s)"
                   echo "HANDOVER scaled_out=$(date +%s.%N) uuids=$(printf '%s\n' "${uuids}" | tr '\n' ',')"
                   echo 16 > "${rate_file}"
                fi
@@ -1017,18 +1043,6 @@ then
    echo "HANDOVER versions=$(deployment_versions "${handover_log}" | tr '\n' ',')"
 fi
 
-# Read-only evidence: the flow-owner and target rows Prodigy's programs hold
-# once the change settled, and again when the clients are done.
-dump_wormhole_maps()
-{
-   local tag="$1"
-   command -v bpftool >/dev/null 2>&1 || return 0
-   local map
-   for map in wh_targets wh_pending wh_flows
-   do
-      timeout 20s bpftool -j map dump name "${map}" >"${tmpdir}/maps-${tag}-${map}.json" 2>&1 || true
-   done
-}
 dump_wormhole_maps settled
 
 # Keep the clients running against the settled state for a while.
