@@ -133,6 +133,7 @@ public:
   uint32_t mothershipCloseCallbacks = 0;
   uint32_t machineRetirementFenceFailuresRemaining = 0;
   uint32_t machineRetirementFenceCreateCalls = 0;
+  uint32_t updateSelfPersistenceAdmissionCalls = 0;
   bool overrideRetirementTopology = false;
   bool failRetirementTopologyPersist = false;
   uint32_t retirementTopologyPersistCalls = 0;
@@ -710,6 +711,7 @@ public:
 
   UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission(void) override
   {
+    ++updateSelfPersistenceAdmissionCalls;
     if (rejectUpdateSelfPersistenceAdmission)
     {
       return UpdateSelfPersistenceAdmission::rejected;
@@ -6460,6 +6462,46 @@ int main(void)
       ::close(peerFD);
       machine.neuron.fd = -1;
     }
+  }
+
+  // Each admission answer builds a full persistent snapshot (B10, up to
+  // about 9.5 ms at the 4096-container cap). A retry pass over deferred peer
+  // reconciliations stays at one such answer because every peer that does
+  // not represent the current master is dropped before admission is asked.
+  {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.weAreMaster = false;
+    brain.noMasterYet = false;
+    BrainView peers[5] = {};
+    for (uint32_t index = 0; index < 5; ++index)
+    {
+      BrainView& peer = peers[index];
+      peer.uuid = uint128_t(0xB1000 + index);
+      peer.boottimens = 100 + index;
+      peer.connected = true;
+      peer.isFixedFile = true;
+      peer.fslot = int(40 + index);
+      peer.isMasterBrain = (index == 2);
+      brain.brains.insert(&peer);
+      Brain::DeferredPeerArtifactReconciliation deferred = {};
+      deferred.peerUUID = peer.uuid;
+      deferred.peerBootTime = peer.boottimens;
+      deferred.peerGeneration = peer.ioGeneration;
+      deferred.peerSlot = peer.fslot;
+      deferred.requestPending = true;
+      brain.deferredPeerArtifactReconciliations.insert_or_assign(peer.uuid, std::move(deferred));
+    }
+    brain.retryDeferredPeerArtifactReconciliations();
+    suite.expect(brain.updateSelfPersistenceAdmissionCalls == 1 && brain.deferredPeerArtifactReconciliations.size() == 1 &&
+                     brain.deferredPeerArtifactReconciliations.contains(peers[2].uuid),
+                 "deferred_peer_reconciliation_pass_asks_admission_once_for_the_master_only");
+    for (BrainView& peer : peers)
+    {
+      peer.fslot = -1;
+      brain.brains.erase(&peer);
+    }
+    brain.deferredPeerArtifactReconciliations.clear();
   }
 
   // A bootstrap stop is limited to the Prodigy the machine's Neuron

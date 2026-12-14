@@ -2257,7 +2257,8 @@ static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
 // answer (B10, the same work) and one authority transition digest (B11) cost
 // on the Ring at a given cluster size. It asserts only that the state was
 // captured; the timings are evidence, printed for the report.
-static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentCount, uint32_t machineCount, uint32_t containerCount)
+static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentCount, uint32_t machineCount, uint32_t containerCount,
+                                          uint32_t statefulCount = 0)
 {
   PersistenceRing ring;
   ProdigyHostControlNetwork network;
@@ -2302,8 +2303,86 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     containers.push_back(std::move(container));
   }
 
+  // Authority state a real cluster carries (B11): one transport enrollment
+  // and fragment per machine, and statefulCount three-member serving
+  // authorities, each member with its full runtime descriptor.
+  brain.masterAuthorityRuntimeState.generation = 1;
+  auto& authorityRoot = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+  authorityRoot.authorityEpoch = 1;
+  authorityRoot.keyEpoch = 1;
+  authorityRoot.authorityGeneration = 1;
+  std::memset(authorityRoot.root, 0x5a, sizeof(authorityRoot.root));
+  bool servingValid = true;
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    ProdigyTransportCredentialEnrollment enrollment = {};
+    enrollment.operationUUID = uint128_t(0xE0000000ULL + index);
+    enrollment.nodeUUID = machines[index]->uuid;
+    enrollment.clusterUUID = brain.brainConfig.clusterUUID;
+    enrollment.authorityEpoch = 1;
+    enrollment.keyEpoch = 1;
+    enrollment.authorityGeneration = 1;
+    enrollment.state = ProdigyTransportCredentialEnrollmentState::active;
+    brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrollment);
+    ProdigyMachineFragmentAssignment fragment = {};
+    fragment.machineUUID = machines[index]->uuid;
+    fragment.fragment = 1 + index;
+    brain.masterAuthorityRuntimeState.machineFragmentAssignments.push_back(fragment);
+  }
+  for (uint32_t authorityIndex = 0; authorityIndex < statefulCount && servingValid; ++authorityIndex)
+  {
+    BrainReplicatedContainerRuntimeState base = {};
+    servingValid = brain.captureReplicatedContainerRuntimeState(containers[authorityIndex].get(), base);
+    base.plan.config.applicationID = uint16_t(0x4000 + authorityIndex);
+    base.plan.config.type = ApplicationType::stateful;
+    base.plan.isStateful = true;
+    base.plan.shardGroup = 0;
+    base.plan.statefulMeshRoles.client = 0x700001;
+    base.plan.statefulTopology.shardGroup = 0;
+    base.plan.statefulTopology.topologyEpoch = 23;
+    base.plan.statefulTopology.sourceEpoch = 23;
+    base.plan.statefulTopology.targetEpoch = 23;
+    base.plan.statefulTopology.servingMode = StatefulTopologyServingMode::serve;
+    for (uint64_t service = 1; service <= 16; ++service)
+    {
+      SubscriptionPairing pairing = {};
+      pairing.secret = service + 0x1000;
+      pairing.address = service + 0x2000;
+      pairing.service = service + 0x3000;
+      pairing.port = uint16_t(4000 + service);
+      base.plan.subscriptionPairings.insert(service, pairing);
+    }
+    ProdigyStatefulServingAuthority authority = {};
+    authority.deploymentID = base.plan.config.deploymentID();
+    authority.applicationID = base.plan.config.applicationID;
+    authority.operationID = 0x901239 + authorityIndex;
+    authority.revision = brain.masterAuthorityRuntimeState.generation;
+    authority.phase = StatefulWorkerTopologyUpgradePhase::none;
+    authority.sourceEpoch = 23;
+    authority.targetEpoch = 23;
+    authority.targetConfig = base.plan.config;
+    for (uint32_t member = 0; member < 3; ++member)
+    {
+      BrainReplicatedContainerRuntimeState state = base;
+      state.machineUUID = machines[(authorityIndex + member) % machineCount]->uuid;
+      state.plan.uuid = uint128_t(0xD0000000ULL) + authorityIndex * 4 + member;
+      if (member == 0)
+        state.plan.advertisements.emplace(state.plan.statefulMeshRoles.client,
+            Advertisement(state.plan.statefulMeshRoles.client, ContainerState::healthy, ContainerState::destroying, 1));
+      ProdigyStatefulServingAuthorityMember entry = {};
+      entry.containerUUID = state.plan.uuid;
+      entry.machineUUID = state.machineUUID;
+      entry.shardGroup = 0;
+      entry.advertiseClient = member == 0;
+      servingValid = servingValid && prodigyStatefulServingRuntimeDigest(state, entry.planSHA256);
+      authority.members.push_back(std::move(entry));
+      brain.statefulServingRuntimeStates.push_back(std::move(state));
+    }
+    brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(std::move(authority));
+  }
+
   constexpr uint32_t samples = 30;
-  std::vector<int64_t> snapshotUs, transitionUs;
+  std::vector<int64_t> snapshotUs, buildUs, packageUs, transitionUs;
   uint64_t retained = 0, capturedContainers = 0, plans = 0, transitionBytes = 0;
   bool ok = true;
   for (uint32_t sample = 0; sample < samples; ++sample)
@@ -2312,12 +2391,19 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     {
       auto snapshot = brain.buildPersistentBrainSnapshot();
       prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
+      buildUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
       capturedContainers = snapshot.masterAuthority.containerRuntimeStates.size();
       plans = snapshot.masterAuthority.deploymentPlans.size();
       ok = ok && ProdigyPersistentStateWriter::detach(snapshot);
       retained = ProdigyPersistentStateWriter::retainedBytesFor(snapshot);
     }
     snapshotUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    began = std::chrono::steady_clock::now();
+    {
+      ProdigyPersistentMasterAuthorityPackage package = {};
+      brain.capturePersistentMasterAuthorityPackage(package);
+    }
+    packageUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
     began = std::chrono::steady_clock::now();
     {
       String serialized = {}, digest = {};
@@ -2330,14 +2416,14 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     std::sort(values.begin(), values.end());
     return values[std::min<size_t>(values.size() - 1, (values.size() * rank + 99) / 100 - 1)];
   };
-  std::printf("SNAPSHOT_SCALE deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
-              "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
-              deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
+  std::printf("SNAPSHOT_SCALE stateful=%u servingValid=%d enrollments=%u deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
+              "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld buildP95Us=%lld authorityPackageP95Us=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
+              statefulCount, int(servingValid), machineCount, deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
               (unsigned long long)retained, (long long)percentile(snapshotUs, 50), (long long)percentile(snapshotUs, 95),
-              (long long)percentile(snapshotUs, 100), (unsigned long long)transitionBytes, (long long)percentile(transitionUs, 50),
+              (long long)percentile(snapshotUs, 100), (long long)percentile(buildUs, 95), (long long)percentile(packageUs, 95), (unsigned long long)transitionBytes, (long long)percentile(transitionUs, 50),
               (long long)percentile(transitionUs, 95), (long long)percentile(transitionUs, 100));
   std::fflush(stdout);
-  suite.expect(ok && plans == deploymentCount && capturedContainers == containerCount,
+  suite.expect(ok && servingValid && plans == deploymentCount && capturedContainers == containerCount,
                "snapshot_scale_captures_every_deployment_and_container");
   for (auto& container : containers)
   {
@@ -3923,6 +4009,8 @@ int main(void)
     measureSnapshotCaptureAtScale(suite, 20, 10, 200);
     measureSnapshotCaptureAtScale(suite, 200, 100, 2000);
     measureSnapshotCaptureAtScale(suite, 400, 200, 4000);
+    measureSnapshotCaptureAtScale(suite, 400, 200, 4000, 50);
+    measureSnapshotCaptureAtScale(suite, 400, 200, 4000, 200);
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
