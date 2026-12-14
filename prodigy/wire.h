@@ -13,7 +13,11 @@
 #include <services/memfd.h>
 
 namespace ProdigyWire {
-constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '1'};
+// Compact startup parameters (PRDPAR01 is a rejected earlier form).
+constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '2'};
+// The full (Bitsery) startup parameters, for wormholes, whiteholes and
+// stateful topology.  Each reader rejects the other's magic.
+constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '2'};
 constexpr static uint8_t credentialBundleMagic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static uint8_t credentialDeltaMagic[8] = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
 constexpr static uint8_t tlsResumptionApplyAckMagic[8] = {'P', 'R', 'D', 'A', 'C', 'K', '0', '1'};
@@ -1082,164 +1086,119 @@ static bool deserializeResizeAdoptionDeclaration(const uint8_t *input, uint64_t 
   return true;
 }
 
-static bool serializeAdvertisementPairingPayload(
-    String& output,
-    uint128_t secret,
-    uint128_t address,
-    uint64_t service,
-    uint16_t applicationID,
-    bool activate)
+// Brain to Neuron, NeuronTopic::advertisementPairing and ::subscriptionPairing
+// (after the containerUUID): one payload type, the topic supplies the
+// direction.  It carries Prodigy's internal service number for the Neuron's
+// plan and network policy, plus the peer identity the container is told.
+//   secret u128, address u128, service u64, port u16 (the advertiser's port),
+//   peerShardGroup u32, nameLength u8 (0-96), peerApplicationName,
+//   activate u8, replayRuntime u8
+// A withdrawal may leave the name empty; Neuron then names the peer from the
+// pairing it holds.  replayRuntime re-notifies a live container even when its
+// plan already holds the pairing, and never reaches the container.
+// The service slot is the role a container is told.
+static_assert(MeshStatefulRole::clients == uint8_t(ProdigySDK::ServiceRole::clients) &&
+              MeshStatefulRole::siblings == uint8_t(ProdigySDK::ServiceRole::siblings) &&
+              MeshStatefulRole::cousins == uint8_t(ProdigySDK::ServiceRole::cousins) &&
+              MeshStatefulRole::seeding == uint8_t(ProdigySDK::ServiceRole::seeding) &&
+              MeshStatefulRole::sharding == uint8_t(ProdigySDK::ServiceRole::sharding));
+
+class NeuronPairingControl {
+public:
+
+  uint128_t secret = 0;
+  uint128_t address = 0;
+  uint64_t service = 0;
+  uint16_t port = 0;
+  uint32_t peerShardGroup = ProdigySDK::NoShardGroup;
+  String peerApplicationName;
+  bool activate = false;
+  bool replayRuntime = false;
+};
+
+static bool serializeNeuronPairingControlPayload(String& output, const NeuronPairingControl& control)
 {
   output.clear();
-  Writer writer(output);
-  writer.u128(secret);
-  writer.u128(address);
-  writer.u64(service);
-  writer.u16(applicationID);
-  writer.boolean(activate);
-  return true;
-}
-
-static bool deserializeAdvertisementPairingPayload(
-    const uint8_t *input,
-    uint64_t inputSize,
-    uint128_t& secret,
-    uint128_t& address,
-    uint64_t& service,
-    uint16_t& applicationID,
-    bool& activate)
-{
-  Reader reader(input, inputSize);
-  return reader.u128(secret) &&
-         reader.u128(address) &&
-         reader.u64(service) &&
-         reader.u16(applicationID) &&
-         reader.boolean(activate) &&
-         reader.done();
-}
-
-// Brain recovery may need to re-notify a live container even when the Neuron's
-// durable plan already contains this pairing.  Keep that control-only bit off
-// the Container wire payload; Neuron consumes it before forwarding.
-static bool serializeAdvertisementPairingControlPayload(
-    String& output,
-    uint128_t secret,
-    uint128_t address,
-    uint64_t service,
-    uint16_t applicationID,
-    bool activate,
-    bool replayRuntime)
-{
-  serializeAdvertisementPairingPayload(output, secret, address, service, applicationID, activate);
-  Writer writer(output);
-  writer.boolean(replayRuntime);
-  return true;
-}
-
-static bool deserializeAdvertisementPairingControlPayload(
-    const uint8_t *input,
-    uint64_t inputSize,
-    uint128_t& secret,
-    uint128_t& address,
-    uint64_t& service,
-    uint16_t& applicationID,
-    bool& activate,
-    bool& replayRuntime)
-{
-  Reader reader(input, inputSize);
-  if (reader.u128(secret) == false ||
-      reader.u128(address) == false ||
-      reader.u64(service) == false ||
-      reader.u16(applicationID) == false ||
-      reader.boolean(activate) == false)
+  if (control.peerApplicationName.size() > ProdigySDK::MaxApplicationNameBytes ||
+      (control.peerApplicationName.size() > 0 &&
+       !ProdigySDK::applicationNameValid(control.peerApplicationName.data(), control.peerApplicationName.size())))
   {
     return false;
   }
-
-  replayRuntime = false;
-  return (reader.done() || (reader.boolean(replayRuntime) && reader.done()));
-}
-
-static bool serializeSubscriptionPairingPayload(
-    String& output,
-    uint128_t secret,
-    uint128_t address,
-    uint64_t service,
-    uint16_t port,
-    uint16_t applicationID,
-    bool activate)
-{
-  output.clear();
   Writer writer(output);
-  writer.u128(secret);
-  writer.u128(address);
-  writer.u64(service);
-  writer.u16(port);
-  writer.u16(applicationID);
-  writer.boolean(activate);
+  writer.u128(control.secret);
+  writer.u128(control.address);
+  writer.u64(control.service);
+  writer.u16(control.port);
+  writer.u32(control.peerShardGroup);
+  writer.u8(uint8_t(control.peerApplicationName.size()));
+  writer.raw(control.peerApplicationName.data(), control.peerApplicationName.size());
+  writer.boolean(control.activate);
+  writer.boolean(control.replayRuntime);
   return true;
 }
 
-static bool deserializeSubscriptionPairingPayload(
-    const uint8_t *input,
-    uint64_t inputSize,
-    uint128_t& secret,
-    uint128_t& address,
-    uint64_t& service,
-    uint16_t& port,
-    uint16_t& applicationID,
-    bool& activate)
+static bool deserializeNeuronPairingControlPayload(const uint8_t *input, uint64_t inputSize, NeuronPairingControl& control)
 {
   Reader reader(input, inputSize);
-  return reader.u128(secret) &&
-         reader.u128(address) &&
-         reader.u64(service) &&
-         reader.u16(port) &&
-         reader.u16(applicationID) &&
-         reader.boolean(activate) &&
-         reader.done();
-}
-
-static bool serializeSubscriptionPairingControlPayload(
-    String& output,
-    uint128_t secret,
-    uint128_t address,
-    uint64_t service,
-    uint16_t port,
-    uint16_t applicationID,
-    bool activate,
-    bool replayRuntime)
-{
-  serializeSubscriptionPairingPayload(output, secret, address, service, port, applicationID, activate);
-  Writer writer(output);
-  writer.boolean(replayRuntime);
-  return true;
-}
-
-static bool deserializeSubscriptionPairingControlPayload(
-    const uint8_t *input,
-    uint64_t inputSize,
-    uint128_t& secret,
-    uint128_t& address,
-    uint64_t& service,
-    uint16_t& port,
-    uint16_t& applicationID,
-    bool& activate,
-    bool& replayRuntime)
-{
-  Reader reader(input, inputSize);
-  if (reader.u128(secret) == false ||
-      reader.u128(address) == false ||
-      reader.u64(service) == false ||
-      reader.u16(port) == false ||
-      reader.u16(applicationID) == false ||
-      reader.boolean(activate) == false)
+  NeuronPairingControl decoded = {};
+  uint8_t nameLength = 0;
+  const uint8_t *name = nullptr;
+  if (reader.u128(decoded.secret) == false ||
+      reader.u128(decoded.address) == false ||
+      reader.u64(decoded.service) == false ||
+      reader.u16(decoded.port) == false ||
+      reader.u32(decoded.peerShardGroup) == false ||
+      reader.u8(nameLength) == false ||
+      nameLength > ProdigySDK::MaxApplicationNameBytes ||
+      reader.raw(name, nameLength) == false ||
+      (nameLength > 0 && !ProdigySDK::applicationNameValid(name, nameLength)) ||
+      reader.boolean(decoded.activate) == false ||
+      reader.boolean(decoded.replayRuntime) == false ||
+      reader.done() == false)
   {
     return false;
   }
+  decoded.peerApplicationName.assign(name, nameLength);
+  control = std::move(decoded);
+  return true;
+}
 
-  replayRuntime = false;
-  return (reader.done() || (reader.boolean(replayRuntime) && reader.done()));
+// What a container is told for one pairing.  Returns false when the pairing
+// is never delivered: its service is not one of the five roles (for example
+// topologyBridge), or the peer is unnamed.
+static bool containerPairingFrameFor(uint64_t service, uint32_t peerShardGroup, uint16_t port, uint128_t secret,
+                                     uint128_t address, const String& peerApplicationName, bool activate,
+                                     ProdigyPairingFrame& frame)
+{
+  frame = {};
+  frame.activate = activate;
+  frame.role = prodigyPairingServiceRole(service);
+  frame.serviceShardGroup = prodigyPairingServiceShardGroup(service);
+  frame.peerShardGroup = peerShardGroup;
+  frame.port = port;
+  frame.secret = secret;
+  frame.address = address;
+  frame.pairingToken = service;
+  return frame.role != 0 && frame.setPeerApplicationName(peerApplicationName.data(), peerApplicationName.size());
+}
+
+static bool containerPairingFrameFor(const SubscriptionPairing& pairing, bool activate, ProdigyPairingFrame& frame)
+{
+  return containerPairingFrameFor(pairing.service, pairing.peerShardGroup, pairing.port, pairing.secret, pairing.address,
+                                  pairing.peerApplicationName, activate, frame);
+}
+
+static bool containerPairingFrameFor(const AdvertisementPairing& pairing, uint16_t advertisedPort, bool activate,
+                                     ProdigyPairingFrame& frame)
+{
+  return containerPairingFrameFor(pairing.service, pairing.peerShardGroup, advertisedPort, pairing.secret, pairing.address,
+                                  pairing.peerApplicationName, activate, frame);
+}
+
+static bool deserializeContainerPairingPayload(const uint8_t *input, uint64_t inputSize, ProdigyPairingFrame& frame)
+{
+  return prodigyDecodePairingFrame(input, inputSize, frame);
 }
 
 static bool deserializeCredentialDeltaFramePayload(const uint8_t *input, uint64_t inputSize, CredentialDelta& delta)
@@ -1261,42 +1220,6 @@ static bool deserializeCredentialApplyAckFramePayload(const uint8_t *input, uint
   String payload;
   payload.setInvariant(const_cast<uint8_t *>(input), inputSize);
   return deserializeCredentialApplyAck(payload, ack);
-}
-
-static bool countSubscriptionPairings(const ContainerParameters& parameters, uint32_t& result)
-{
-  uint64_t count = 0;
-
-  for (const auto& [service, pairings] : parameters.subscriptionPairings.map)
-  {
-    (void)service;
-    if (pairings.size() > std::numeric_limits<uint32_t>::max() - count)
-    {
-      return false;
-    }
-    count += pairings.size();
-  }
-
-  result = static_cast<uint32_t>(count);
-  return true;
-}
-
-static bool countAdvertisementPairings(const ContainerParameters& parameters, uint32_t& result)
-{
-  uint64_t count = 0;
-
-  for (const auto& [service, pairings] : parameters.advertisementPairings.map)
-  {
-    (void)service;
-    if (pairings.size() > std::numeric_limits<uint32_t>::max() - count)
-    {
-      return false;
-    }
-    count += pairings.size();
-  }
-
-  result = static_cast<uint32_t>(count);
-  return true;
 }
 
 static bool serializeCredentialBundle(String& output, const CredentialBundle& bundle)
@@ -1391,24 +1314,53 @@ static bool deserializeCredentialApplyAck(const String& input, CredentialApplyAc
   return true;
 }
 
+static void appendStartupPairing(Writer& writer, const ProdigyPairingFrame& pairing)
+{
+  uint8_t tail[prodigyPairingFrameMaxBytes] = {};
+  writer.raw(tail, prodigyEncodePairingTail(pairing, tail));
+}
+
+static bool extractStartupPairings(Reader& reader, Vector<ProdigyPairingFrame>& pairings)
+{
+  uint32_t count = 0;
+  if (reader.boundedU32(count, maxWireCollectionElements) == false ||
+      uint64_t(count) * prodigyStartupPairingFixedBytes > reader.remaining())
+  {
+    return false;
+  }
+  pairings.clear();
+  pairings.reserve(count);
+  for (uint32_t index = 0; index < count; index += 1)
+  {
+    const uint8_t *bytes = nullptr;
+    if (reader.raw(bytes, 0) == false) return false;
+    ProdigyPairingFrame pairing = {};
+    uint64_t consumed = 0;
+    if (prodigyDecodePairingTail(bytes, reader.remaining(), pairing, consumed, false) == false ||
+        reader.raw(bytes, consumed) == false)
+    {
+      return false;
+    }
+    pairing.activate = true;
+    pairings.push_back(pairing);
+  }
+  return true;
+}
+
+// PRDPAR02, field by field as the SDK contract (WIRE.md) lists it.
 static bool serializeContainerParameters(String& output, const ContainerParameters& parameters)
 {
-   if (parameters.advertisesOnPorts.size() > std::numeric_limits<uint32_t>::max() ||
-      parameters.flags.size() > std::numeric_limits<uint32_t>::max() ||
-      parameters.isolatedChildCgroups.size() > 64)
-  {
-    return false;
-  }
-
-  uint32_t subscriptionCount = 0;
-  uint32_t advertisementCount = 0;
-  if (countSubscriptionPairings(parameters, subscriptionCount) == false ||
-      countAdvertisementPairings(parameters, advertisementCount) == false)
-  {
-    return false;
-  }
-
   output.clear();
+  if (parameters.ownServices.size() > maxWireCollectionElements ||
+      parameters.subscriptionPairings.size() > maxWireCollectionElements ||
+      parameters.advertisementPairings.size() > maxWireCollectionElements ||
+      parameters.flags.size() > std::numeric_limits<uint32_t>::max() ||
+      parameters.isolatedChildCgroups.size() > 64 ||
+      prodigyContainerParametersIdentityValid(parameters) == false)
+  {
+    return false;
+  }
+
   Writer writer(output);
   writer.header(containerParametersMagic);
   writer.u128(parameters.uuid);
@@ -1424,36 +1376,30 @@ static bool serializeContainerParameters(String& output, const ContainerParamete
   writer.i32(parameters.lowCPU);
   writer.i32(parameters.highCPU);
 
-  writer.u32(static_cast<uint32_t>(parameters.advertisesOnPorts.size()));
-  for (const auto& [service, port] : parameters.advertisesOnPorts)
+  writer.u8(uint8_t(parameters.applicationName.size()));
+  writer.raw(parameters.applicationName.data(), parameters.applicationName.size());
+  writer.u8(parameters.ownRoles);
+  writer.u32(parameters.shardGroup);
+  writer.u32(parameters.shardGroups);
+
+  writer.u32(static_cast<uint32_t>(parameters.ownServices.size()));
+  for (const ContainerOwnService& service : parameters.ownServices)
   {
-    writer.u64(service);
-    writer.u16(port);
+    writer.u8(service.role);
+    writer.u32(service.shardGroup);
+    writer.u16(service.port);
   }
 
-  writer.u32(subscriptionCount);
-  for (const auto& [service, pairings] : parameters.subscriptionPairings.map)
+  writer.u32(static_cast<uint32_t>(parameters.subscriptionPairings.size()));
+  for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings)
   {
-    (void)service;
-    for (const SubscriptionPairing& pairing : pairings)
-    {
-      writer.u128(pairing.secret);
-      writer.u128(pairing.address);
-      writer.u64(pairing.service);
-      writer.u16(pairing.port);
-    }
+    appendStartupPairing(writer, pairing);
   }
 
-  writer.u32(advertisementCount);
-  for (const auto& [service, pairings] : parameters.advertisementPairings.map)
+  writer.u32(static_cast<uint32_t>(parameters.advertisementPairings.size()));
+  for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings)
   {
-    (void)service;
-    for (const AdvertisementPairing& pairing : pairings)
-    {
-      writer.u128(pairing.secret);
-      writer.u128(pairing.address);
-      writer.u64(pairing.service);
-    }
+    appendStartupPairing(writer, pairing);
   }
 
   appendIPPrefix(writer, parameters.private6);
@@ -1483,169 +1429,174 @@ static bool serializeContainerParameters(String& output, const ContainerParamete
 
 static bool deserializeContainerParameters(const String& input, ContainerParameters& parameters)
 {
-  auto decode = [&]() -> bool {
-    Reader reader(input);
-    ContainerParameters decoded;
+  Reader reader(input);
+  ContainerParameters decoded;
 
-    if (reader.header(containerParametersMagic) == false ||
-        reader.u128(decoded.uuid) == false ||
-        reader.u32(decoded.memoryMB) == false ||
-        reader.u32(decoded.storageMB) == false ||
-        reader.u16(decoded.nLogicalCores) == false ||
-        [&]() {
-          uint8_t count = 0;
-          if (reader.u8(count) == false || count > 64)
+  if (reader.header(containerParametersMagic) == false ||
+      reader.u128(decoded.uuid) == false ||
+      reader.u32(decoded.memoryMB) == false ||
+      reader.u32(decoded.storageMB) == false ||
+      reader.u16(decoded.nLogicalCores) == false ||
+      [&]() {
+        uint8_t count = 0;
+        if (reader.u8(count) == false || count > 64)
+        {
+          return false;
+        }
+        decoded.isolatedChildCgroups.reserve(count);
+        for (uint8_t index = 0; index < count; index += 1)
+        {
+          int32_t fd = -1;
+          if (reader.i32(fd) == false || fd < 3)
           {
             return false;
           }
-          decoded.isolatedChildCgroups.reserve(count);
-          for (uint8_t index = 0; index < count; index += 1)
-          {
-            int32_t fd = -1;
-            if (reader.i32(fd) == false || fd < 3)
-            {
-              return false;
-            }
-            decoded.isolatedChildCgroups.push_back(fd);
-          }
-          return true;
-        }() == false ||
-        reader.i32(decoded.neuronFD) == false ||
-        reader.i32(decoded.lowCPU) == false ||
-        reader.i32(decoded.highCPU) == false)
+          decoded.isolatedChildCgroups.push_back(fd);
+        }
+        return true;
+      }() == false ||
+      reader.i32(decoded.neuronFD) == false ||
+      reader.i32(decoded.lowCPU) == false ||
+      reader.i32(decoded.highCPU) == false)
+  {
+    return false;
+  }
+
+  uint8_t nameLength = 0;
+  const uint8_t *name = nullptr;
+  if (reader.u8(nameLength) == false || reader.raw(name, nameLength) == false)
+  {
+    return false;
+  }
+  decoded.applicationName.assign(name, nameLength);
+
+  uint32_t ownServiceCount = 0;
+  if (reader.u8(decoded.ownRoles) == false ||
+      reader.u32(decoded.shardGroup) == false ||
+      reader.u32(decoded.shardGroups) == false ||
+      reader.boundedU32(ownServiceCount, maxWireCollectionElements) == false ||
+      uint64_t(ownServiceCount) * 7 > reader.remaining())
+  {
+    return false;
+  }
+  decoded.ownServices.reserve(ownServiceCount);
+  for (uint32_t index = 0; index < ownServiceCount; index += 1)
+  {
+    ContainerOwnService service = {};
+    if (reader.u8(service.role) == false || reader.u32(service.shardGroup) == false || reader.u16(service.port) == false)
+    {
+      return false;
+    }
+    decoded.ownServices.push_back(service);
+  }
+
+  if (extractStartupPairings(reader, decoded.subscriptionPairings) == false ||
+      extractStartupPairings(reader, decoded.advertisementPairings) == false ||
+      extractIPPrefix(reader, decoded.private6) == false ||
+      reader.boolean(decoded.justCrashed) == false ||
+      reader.u8(decoded.datacenterUniqueTag) == false)
+  {
+    return false;
+  }
+
+  uint32_t flagCount = 0;
+  if (reader.boundedU32(flagCount, maxWireCollectionElements) == false)
+  {
+    return false;
+  }
+
+  decoded.flags.clear();
+  decoded.flags.reserve(flagCount);
+  for (uint32_t index = 0; index < flagCount; index += 1)
+  {
+    uint64_t flag = 0;
+    if (reader.u64(flag) == false)
     {
       return false;
     }
 
-    uint32_t advertiseCount = 0;
-    if (reader.boundedU32(advertiseCount, maxWireCollectionElements) == false)
+    decoded.flags.push_back(flag);
+  }
+
+  if (reader.boolean(decoded.hasCredentialBundle) == false)
+  {
+    return false;
+  }
+
+  if (decoded.hasCredentialBundle)
+  {
+    if (extractCredentialBundleFields(reader, decoded.credentialBundle) == false)
     {
       return false;
     }
+  }
+  else
+  {
+    decoded.credentialBundle = CredentialBundle();
+  }
 
-    for (uint32_t index = 0; index < advertiseCount; index += 1)
-    {
-      uint64_t service = 0;
-      uint16_t port = 0;
-      if (reader.u64(service) == false || reader.u16(port) == false)
-      {
-        return false;
-      }
+  // A further tail (signature "PRDTRU01") was the retired global
+  // single-writer membership. A payload carrying it must never launch.
+  if (reader.u64(decoded.deploymentID) == false || reader.u32(decoded.taskAttemptNumber) == false ||
+      reader.done() == false || prodigyContainerParametersIdentityValid(decoded) == false)
+  {
+    return false;
+  }
 
-      decoded.advertisesOnPorts[service] = port;
-    }
-
-    uint32_t subscriptionCount = 0;
-    if (reader.boundedU32(subscriptionCount, maxWireCollectionElements) == false)
-    {
-      return false;
-    }
-
-    for (uint32_t index = 0; index < subscriptionCount; index += 1)
-    {
-      SubscriptionPairing pairing;
-      if (reader.u128(pairing.secret) == false ||
-          reader.u128(pairing.address) == false ||
-          reader.u64(pairing.service) == false ||
-          reader.u16(pairing.port) == false)
-      {
-        return false;
-      }
-
-      decoded.subscriptionPairings.insert(pairing.service, pairing);
-    }
-
-    uint32_t advertisementCount = 0;
-    if (reader.boundedU32(advertisementCount, maxWireCollectionElements) == false)
-    {
-      return false;
-    }
-
-    for (uint32_t index = 0; index < advertisementCount; index += 1)
-    {
-      AdvertisementPairing pairing;
-      if (reader.u128(pairing.secret) == false ||
-          reader.u128(pairing.address) == false ||
-          reader.u64(pairing.service) == false)
-      {
-        return false;
-      }
-
-      decoded.advertisementPairings.insert(pairing.service, pairing);
-    }
-
-    if (extractIPPrefix(reader, decoded.private6) == false)
-    {
-      return false;
-    }
-
-    if (reader.boolean(decoded.justCrashed) == false ||
-        reader.u8(decoded.datacenterUniqueTag) == false)
-    {
-      return false;
-    }
-
-    uint32_t flagCount = 0;
-    if (reader.boundedU32(flagCount, maxWireCollectionElements) == false)
-    {
-      return false;
-    }
-
-    decoded.flags.clear();
-    decoded.flags.reserve(flagCount);
-    for (uint32_t index = 0; index < flagCount; index += 1)
-    {
-      uint64_t flag = 0;
-      if (reader.u64(flag) == false)
-      {
-        return false;
-      }
-
-      decoded.flags.push_back(flag);
-    }
-
-    if (reader.boolean(decoded.hasCredentialBundle) == false)
-    {
-      return false;
-    }
-
-    if (decoded.hasCredentialBundle)
-    {
-      if (extractCredentialBundleFields(reader, decoded.credentialBundle) == false)
-      {
-        return false;
-      }
-    }
-    else
-    {
-      decoded.credentialBundle = CredentialBundle();
-    }
-
-    if (reader.done())
-    {
-      parameters = std::move(decoded);
-      return true;
-    }
-
-    if (reader.u64(decoded.deploymentID) == false || reader.u32(decoded.taskAttemptNumber) == false)
-    {
-      return false;
-    }
-    // A further tail (signature "PRDTRU01") was the retired global
-    // single-writer membership. A payload carrying it must never launch.
-    if (!reader.done()) return false;
-
-    parameters = std::move(decoded);
-    return true;
-  };
-
-  return decode();
+  parameters = std::move(decoded);
+  return true;
 }
 
 static bool containerParametersUsesWireHeader(const String& input)
 {
   return input.size() >= sizeof(containerParametersMagic) &&
          std::memcmp(input.data(), containerParametersMagic, sizeof(containerParametersMagic)) == 0;
+}
+
+static bool containerParametersUsesFullHeader(const String& input)
+{
+  return input.size() >= sizeof(fullContainerParametersMagic) &&
+         std::memcmp(input.data(), fullContainerParametersMagic, sizeof(fullContainerParametersMagic)) == 0;
+}
+
+// PRDPBF02 then the Bitsery ContainerParameters.
+static bool serializeFullContainerParameters(String& output, const ContainerParameters& parameters)
+{
+  output.clear();
+  if (prodigyContainerParametersIdentityValid(parameters) == false)
+  {
+    return false;
+  }
+  String body = {};
+  BitseryEngine::serialize(body, const_cast<ContainerParameters&>(parameters));
+  Writer writer(output);
+  writer.header(fullContainerParametersMagic);
+  writer.raw(body.data(), body.size());
+  return true;
+}
+
+static bool deserializeFullContainerParameters(const String& input, ContainerParameters& parameters)
+{
+  if (containerParametersUsesFullHeader(input) == false)
+  {
+    return false;
+  }
+  String body = {};
+  body.setInvariant(const_cast<uint8_t *>(input.data()) + sizeof(fullContainerParametersMagic),
+                    input.size() - sizeof(fullContainerParametersMagic));
+  ContainerParameters decoded = {};
+  if (BitseryEngine::deserializeSafe(body, decoded) == false)
+  {
+    return false;
+  }
+  for (ProdigyPairingFrame& pairing : decoded.subscriptionPairings) pairing.activate = true;
+  for (ProdigyPairingFrame& pairing : decoded.advertisementPairings) pairing.activate = true;
+  if (prodigyContainerParametersIdentityValid(decoded) == false)
+  {
+    return false;
+  }
+  parameters = std::move(decoded);
+  return true;
 }
 
 static bool deserializeStartupContainerParameters(const String& input, ContainerParameters& parameters)
@@ -1655,7 +1606,7 @@ static bool deserializeStartupContainerParameters(const String& input, Container
     return deserializeContainerParameters(input, parameters);
   }
 
-  return BitseryEngine::deserializeSafe(input, parameters);
+  return deserializeFullContainerParameters(input, parameters);
 }
 
 static bool readContainerParametersFromProcessArgs(int argc, char *argv[], ContainerParameters& parameters)
@@ -1681,24 +1632,33 @@ static bool readContainerParametersFromProcessArgs(int argc, char *argv[], Conta
 }
 
 // Fixed little-endian layouts shared by Neuron and every SDK:
-// notice: version(1) sequence(8) applicationID(2) deploymentID(8)
-//         containerUUID(16) address(16) shardGroup(4)
+// notice: version(1)=2 sequence(8) containerUUID(16) address(16) shardGroup(4)
 //         replacementContainerUUID(16) replacementAddress(16)
-// ack:    version(1) sequence(8) containerUUID(16)
-static bool serializeStatefulMemberRetirementNoticePayload(String& output, const ProdigyStatefulMemberRetirementNotice& notice)
+// ack:    version(1)=1 sequence(8) containerUUID(16)
+static void appendStatefulMemberRetirementNotice(Writer& writer, const ProdigyStatefulMemberRetirementNotice& notice)
 {
-  output.clear();
-  if (!prodigyStatefulMemberRetirementNoticeValid(notice)) return false;
-  Writer writer(output);
   writer.u8(notice.version);
   writer.u64(notice.sequence);
-  writer.u16(notice.applicationID);
-  writer.u64(notice.deploymentID);
   writer.u128(notice.containerUUID);
   writer.u128(notice.address);
   writer.u32(notice.shardGroup);
   writer.u128(notice.replacementContainerUUID);
   writer.u128(notice.replacementAddress);
+}
+
+static bool extractStatefulMemberRetirementNotice(Reader& reader, ProdigyStatefulMemberRetirementNotice& notice)
+{
+  return reader.u8(notice.version) && reader.u64(notice.sequence) && reader.u128(notice.containerUUID) &&
+         reader.u128(notice.address) && reader.u32(notice.shardGroup) && reader.u128(notice.replacementContainerUUID) &&
+         reader.u128(notice.replacementAddress);
+}
+
+static bool serializeStatefulMemberRetirementNoticePayload(String& output, const ProdigyStatefulMemberRetirementNotice& notice)
+{
+  output.clear();
+  if (!prodigyStatefulMemberRetirementNoticeValid(notice)) return false;
+  Writer writer(output);
+  appendStatefulMemberRetirementNotice(writer, notice);
   return output.size() == prodigyStatefulMemberRetirementNoticeBytes;
 }
 
@@ -1706,12 +1666,30 @@ static bool deserializeStatefulMemberRetirementNoticePayload(const uint8_t *inpu
                                                              ProdigyStatefulMemberRetirementNotice& notice)
 {
   Reader reader(input, inputSize);
-  return inputSize == prodigyStatefulMemberRetirementNoticeBytes &&
-         reader.u8(notice.version) && reader.u64(notice.sequence) && reader.u16(notice.applicationID) &&
-         reader.u64(notice.deploymentID) && reader.u128(notice.containerUUID) && reader.u128(notice.address) &&
-         reader.u32(notice.shardGroup) && reader.u128(notice.replacementContainerUUID) &&
-         reader.u128(notice.replacementAddress) && reader.done() &&
-         prodigyStatefulMemberRetirementNoticeValid(notice);
+  return inputSize == prodigyStatefulMemberRetirementNoticeBytes && extractStatefulMemberRetirementNotice(reader, notice) &&
+         reader.done() && prodigyStatefulMemberRetirementNoticeValid(notice);
+}
+
+// Brain to Neuron: applicationID(2) deploymentID(8), then the notice exactly
+// as the container receives it.
+static bool serializeStatefulMemberRetirementControlPayload(String& output, const ProdigyStatefulMemberRetirementControl& control)
+{
+  output.clear();
+  if (!prodigyStatefulMemberRetirementControlValid(control)) return false;
+  Writer writer(output);
+  writer.u16(control.applicationID);
+  writer.u64(control.deploymentID);
+  appendStatefulMemberRetirementNotice(writer, control.notice);
+  return output.size() == prodigyStatefulMemberRetirementControlBytes;
+}
+
+static bool deserializeStatefulMemberRetirementControlPayload(const uint8_t *input, uint64_t inputSize,
+                                                              ProdigyStatefulMemberRetirementControl& control)
+{
+  Reader reader(input, inputSize);
+  return inputSize == prodigyStatefulMemberRetirementControlBytes && reader.u16(control.applicationID) &&
+         reader.u64(control.deploymentID) && extractStatefulMemberRetirementNotice(reader, control.notice) &&
+         reader.done() && prodigyStatefulMemberRetirementControlValid(control);
 }
 
 // container -> Neuron: version(1) phase(1) value(8) total(8) reasonLength(2) reason

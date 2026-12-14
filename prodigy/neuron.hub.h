@@ -32,8 +32,16 @@ public:
 
   virtual void endOfDynamicArgs(void) {}
   virtual void beginShutdown(void) = 0;
-  virtual void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) {} // sent to advertiser
-  virtual void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) {} // sent to subscriber
+  // A pairing names the peer application, the role of the paired service and
+  // both shard groups (prodigy/pairing.wire.h).  The advertiser hears from its
+  // subscriber's application; the subscriber hears from the advertiser's.
+  virtual void advertisementPairing(const ProdigyPairingFrame& pairing) {} // sent to advertiser
+  virtual void subscriptionPairing(const ProdigyPairingFrame& pairing) {} // sent to subscriber
+  // TRANSITIONAL numeric bridge, removed in P2 together with pairingToken: the
+  // same pairing keyed by its opaque token, so a hub can convert its call
+  // sites one at a time.  New code must use the name-and-role callbacks.
+  virtual void numericAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t pairingToken, bool activate) {}
+  virtual void numericSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t pairingToken, uint16_t port, bool activate) {}
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
   virtual bool nametagSourceBaseline(const ProdigyNametagSourceBaselineEnvelope&) { return false; }
@@ -42,10 +50,10 @@ public:
   // NeuronHub::acknowledgeStatefulMemberRetirement later.
   virtual bool statefulMemberRetired(const ProdigyStatefulMemberRetirementNotice&) { return false; }
   virtual void messageFromProdigy(Message *message) {}
-  // This member's status for its shard group's single-holder `clients`
-  // service.  Prodigy pairs subscribers of other applications only with the
-  // holder; the generation grows on every holder change.
-  virtual void singleHolder(uint64_t service, uint64_t generation, bool isHolder) {}
+  // This member's status for one of its single-holder roles (its shard
+  // group's `clients`).  Prodigy pairs subscribers of other applications only
+  // with the holder; the generation grows on every holder change.
+  virtual void singleHolder(uint8_t role, uint32_t shardGroup, uint64_t generation, bool isHolder) {}
 };
 
 class NeuronHubSingleHolderState {
@@ -335,14 +343,19 @@ public:
   ContainerParameters parameters;
   Statistics statistics;
   ProdigyResumptionRegistry tlsResumptionRegistry;
-  // The latest single-holder notice per advertised service.
+  // The latest single-holder notice per (role, shard group).
   bytell_hash_map<uint64_t, NeuronHubSingleHolderState> singleHolderStates;
 
-  // Status of one of this member's advertised services.  Before the first
-  // notice it is unknown (and not the holder).
-  NeuronHubSingleHolderState singleHolderState(uint64_t service) const
+  static uint64_t singleHolderKey(uint8_t role, uint32_t shardGroup)
   {
-    if (auto it = singleHolderStates.find(service); it != singleHolderStates.end()) return it->second;
+    return (uint64_t(role) << 32) | shardGroup;
+  }
+
+  // Status of one of this member's roles in a shard group.  Before the first
+  // notice it is unknown (and not the holder).
+  NeuronHubSingleHolderState singleHolderState(uint8_t role, uint32_t shardGroup) const
+  {
+    if (auto it = singleHolderStates.find(singleHolderKey(role, shardGroup)); it != singleHolderStates.end()) return it->second;
     return {};
   }
 
@@ -377,134 +390,45 @@ public:
     }
 
 #if PRODIGY_DEBUG
-    basics_log("NeuronHub::fillFromMainArgs loaded=1 neuronFD=%d lowCPU=%d highCPU=%d nWormholes=%u nWhiteholes=%u nAdvertises=%u nSubPairings=%u nAdvPairings=%u\n",
+    basics_log("NeuronHub::fillFromMainArgs loaded=1 neuronFD=%d lowCPU=%d highCPU=%d nWormholes=%u nWhiteholes=%u nOwnServices=%u nSubPairings=%u nAdvPairings=%u\n",
                parameters.neuronFD,
                parameters.lowCPU,
                parameters.highCPU,
                unsigned(parameters.wormholes.size()),
                unsigned(parameters.whiteholes.size()),
-               unsigned(parameters.advertisesOnPorts.size()),
+               unsigned(parameters.ownServices.size()),
                unsigned(parameters.subscriptionPairings.size()),
                unsigned(parameters.advertisementPairings.size()));
 
     int dumpFD = open("/params.dump", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (dumpFD >= 0)
     {
-      char header[256] = {0};
-      int headerWritten = snprintf(
-          header,
-          sizeof(header),
-          "loaded=1 neuronFD=%d lowCPU=%d highCPU=%d nWormholes=%u nWhiteholes=%u nAdvertises=%u nSubPairings=%u nAdvPairings=%u\n",
-          parameters.neuronFD,
-          parameters.lowCPU,
-          parameters.highCPU,
-          unsigned(parameters.wormholes.size()),
-          unsigned(parameters.whiteholes.size()),
-          unsigned(parameters.advertisesOnPorts.size()),
-          unsigned(parameters.subscriptionPairings.size()),
-          unsigned(parameters.advertisementPairings.size()));
-      if (headerWritten > 0)
+      auto dumpLine = [&](const char *line, int written) -> void {
+        if (written > 0) (void)write(dumpFD, line, size_t(written) < 256 ? size_t(written) : size_t(255));
+      };
+      char line[256] = {0};
+      dumpLine(line, snprintf(line, sizeof(line),
+          "loaded=1 neuronFD=%d lowCPU=%d highCPU=%d nWormholes=%u nWhiteholes=%u nOwnServices=%u nSubPairings=%u nAdvPairings=%u\n",
+          parameters.neuronFD, parameters.lowCPU, parameters.highCPU, unsigned(parameters.wormholes.size()),
+          unsigned(parameters.whiteholes.size()), unsigned(parameters.ownServices.size()),
+          unsigned(parameters.subscriptionPairings.size()), unsigned(parameters.advertisementPairings.size())));
+      for (const ContainerOwnService& service : parameters.ownServices)
       {
-        size_t headerSize = size_t(headerWritten);
-        if (headerSize >= sizeof(header))
-        {
-          headerSize = sizeof(header) - 1;
-        }
-        (void)write(dumpFD, header, headerSize);
+        dumpLine(line, snprintf(line, sizeof(line), "advertise role=%u shardGroup=%u port=%u\n",
+            unsigned(service.role), unsigned(service.shardGroup), unsigned(service.port)));
       }
-    }
-
-    for (const auto& [service, port] : parameters.advertisesOnPorts)
-    {
-      basics_log("NeuronHub::fillFromMainArgs advertise service=%llu port=%u\n",
-                 (unsigned long long)service,
-                 unsigned(port));
-
-      if (dumpFD >= 0)
+      for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings)
       {
-        char line[128] = {0};
-        int lineWritten = snprintf(
-            line,
-            sizeof(line),
-            "advertise service=%llu port=%u\n",
-            (unsigned long long)service,
-            unsigned(port));
-        if (lineWritten > 0)
-        {
-          size_t lineSize = size_t(lineWritten);
-          if (lineSize >= sizeof(line))
-          {
-            lineSize = sizeof(line) - 1;
-          }
-          (void)write(dumpFD, line, lineSize);
-        }
+        dumpLine(line, snprintf(line, sizeof(line), "subpair peer=%.*s role=%u group=%u port=%u\n",
+            int(pairing.nameLength), reinterpret_cast<const char *>(pairing.peerApplicationName.data()),
+            unsigned(pairing.role), unsigned(pairing.serviceShardGroup), unsigned(pairing.port)));
       }
-    }
-
-    for (const auto& [serviceKey, pairings] : parameters.subscriptionPairings)
-    {
-      for (const SubscriptionPairing& pairing : pairings)
+      for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings)
       {
-        basics_log("NeuronHub::fillFromMainArgs subpair serviceKey=%llu pairService=%llu port=%u\n",
-                   (unsigned long long)serviceKey,
-                   (unsigned long long)pairing.service,
-                   unsigned(pairing.port));
-
-        if (dumpFD >= 0)
-        {
-          char line[256] = {0};
-          int lineWritten = snprintf(
-              line,
-              sizeof(line),
-              "subpair serviceKey=%llu pairService=%llu port=%u\n",
-              (unsigned long long)serviceKey,
-              (unsigned long long)pairing.service,
-              unsigned(pairing.port));
-          if (lineWritten > 0)
-          {
-            size_t lineSize = size_t(lineWritten);
-            if (lineSize >= sizeof(line))
-            {
-              lineSize = sizeof(line) - 1;
-            }
-            (void)write(dumpFD, line, lineSize);
-          }
-        }
+        dumpLine(line, snprintf(line, sizeof(line), "advpair peer=%.*s role=%u group=%u\n",
+            int(pairing.nameLength), reinterpret_cast<const char *>(pairing.peerApplicationName.data()),
+            unsigned(pairing.role), unsigned(pairing.serviceShardGroup)));
       }
-    }
-
-    for (const auto& [serviceKey, pairings] : parameters.advertisementPairings)
-    {
-      for (const AdvertisementPairing& pairing : pairings)
-      {
-        basics_log("NeuronHub::fillFromMainArgs advpair serviceKey=%llu pairService=%llu\n",
-                   (unsigned long long)serviceKey,
-                   (unsigned long long)pairing.service);
-
-        if (dumpFD >= 0)
-        {
-          char line[256] = {0};
-          int lineWritten = snprintf(
-              line,
-              sizeof(line),
-              "advpair serviceKey=%llu pairService=%llu\n",
-              (unsigned long long)serviceKey,
-              (unsigned long long)pairing.service);
-          if (lineWritten > 0)
-          {
-            size_t lineSize = size_t(lineWritten);
-            if (lineSize >= sizeof(line))
-            {
-              lineSize = sizeof(line) - 1;
-            }
-            (void)write(dumpFD, line, lineSize);
-          }
-        }
-      }
-    }
-
-    if (dumpFD >= 0)
-    {
       for (uint32_t index = 0; index < parameters.whiteholes.size(); ++index)
       {
         const Whitehole& whitehole = parameters.whiteholes[index];
@@ -517,34 +441,12 @@ public:
         {
           inet_ntop(AF_INET, &whitehole.address.v4, addressText, sizeof(addressText));
         }
-
-        char line[256] = {};
-        int lineWritten = snprintf(
-            line,
-            sizeof(line),
+        dumpLine(line, snprintf(line, sizeof(line),
             "whitehole index=%u transport=%u family=%u source=%u hasAddress=%u address=%s port=%u nonce=%llu\n",
-            unsigned(index),
-            unsigned(whitehole.transport),
-            unsigned(whitehole.family),
-            unsigned(whitehole.source),
-            unsigned(whitehole.hasAddress),
-            addressText[0] ? addressText : "invalid",
-            unsigned(whitehole.sourcePort),
-            (unsigned long long)whitehole.bindingNonce);
-        if (lineWritten > 0)
-        {
-          size_t lineSize = size_t(lineWritten);
-          if (lineSize >= sizeof(line))
-          {
-            lineSize = sizeof(line) - 1;
-          }
-          (void)write(dumpFD, line, lineSize);
-        }
+            unsigned(index), unsigned(whitehole.transport), unsigned(whitehole.family), unsigned(whitehole.source),
+            unsigned(whitehole.hasAddress), addressText[0] ? addressText : "invalid", unsigned(whitehole.sourcePort),
+            (unsigned long long)whitehole.bindingNonce));
       }
-    }
-
-    if (dumpFD >= 0)
-    {
       (void)close(dumpFD);
     }
 #endif
@@ -921,66 +823,32 @@ public:
           break;
         }
       case ContainerTopic::advertisementPairing:
-        {
-          uint128_t secret = 0;
-          uint128_t address = 0;
-          uint64_t service = 0;
-          uint16_t applicationID = 0;
-          bool activate = false;
-
-          if (ProdigyWire::deserializeAdvertisementPairingPayload(
-                  args,
-                  uint64_t(terminal - args),
-                  secret,
-                  address,
-                  service,
-                  applicationID,
-                  activate) == false)
-          {
-            break;
-          }
-
-          uint64_t hash = AegisStream::generateSecretServiceHash(secret, service);
-          basics_log("NeuronHub::neuronHandler advertisementPairing service=%llu app=%u activate=%d hash=%llu\n",
-                     (unsigned long long)service,
-                     unsigned(applicationID),
-                     int(activate),
-                     (unsigned long long)hash);
-
-          target->advertisementPairing(secret, address, service, applicationID, activate);
-          break;
-        }
       case ContainerTopic::subscriptionPairing:
         {
-          uint128_t secret = 0;
-          uint128_t address = 0;
-          uint64_t service = 0;
-          uint16_t port = 0;
-          uint16_t applicationID = 0;
-          bool activate = false;
-
-          if (ProdigyWire::deserializeSubscriptionPairingPayload(
-                  args,
-                  uint64_t(terminal - args),
-                  secret,
-                  address,
-                  service,
-                  port,
-                  applicationID,
-                  activate) == false)
+          ProdigyPairingFrame pairing = {};
+          if (ProdigyWire::deserializeContainerPairingPayload(args, uint64_t(terminal - args), pairing) == false)
           {
             break;
           }
 
-          uint64_t hash = AegisStream::generateSecretServiceHash(secret, service);
-          basics_log("NeuronHub::neuronHandler subscriptionPairing service=%llu port=%u app=%u activate=%d hash=%llu\n",
-                     (unsigned long long)service,
-                     unsigned(port),
-                     unsigned(applicationID),
-                     int(activate),
-                     (unsigned long long)hash);
+#if PRODIGY_DEBUG
+          basics_log("NeuronHub::neuronHandler %s peer=%.*s role=%u serviceShardGroup=%u peerShardGroup=%u activate=%d\n",
+                     topic == ContainerTopic::advertisementPairing ? "advertisementPairing" : "subscriptionPairing",
+                     int(pairing.nameLength), reinterpret_cast<const char *>(pairing.peerApplicationName.data()),
+                     unsigned(pairing.role), unsigned(pairing.serviceShardGroup), unsigned(pairing.peerShardGroup),
+                     int(pairing.activate));
+#endif
 
-          target->subscriptionPairing(secret, address, service, port, applicationID, activate);
+          if (topic == ContainerTopic::advertisementPairing)
+          {
+            target->advertisementPairing(pairing);
+            target->numericAdvertisementPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.activate);
+          }
+          else
+          {
+            target->subscriptionPairing(pairing);
+            target->numericSubscriptionPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.port, pairing.activate);
+          }
           break;
         }
       case ContainerTopic::singleHolder:
@@ -990,11 +858,11 @@ public:
           {
             break;
           }
-          NeuronHubSingleHolderState& state = singleHolderStates[notice.service];
+          NeuronHubSingleHolderState& state = singleHolderStates[singleHolderKey(notice.role, notice.shardGroup)];
           state.known = true;
           state.generation = notice.generation;
           state.isHolder = notice.isHolder;
-          target->singleHolder(notice.service, notice.generation, notice.isHolder);
+          target->singleHolder(notice.role, notice.shardGroup, notice.generation, notice.isHolder);
           break;
         }
       case ContainerTopic::datacenterUniqueTag:

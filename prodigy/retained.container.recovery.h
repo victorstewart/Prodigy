@@ -184,6 +184,60 @@ static inline bool prodigyRetainedRecoveryGeneratedStatefulRoles(
   return true;
 }
 
+// The port a retained container was told for one of its own services, or 0.
+static inline uint16_t prodigyRetainedOwnServicePort(const ContainerParameters& parameters, uint64_t service)
+{
+  const uint8_t role = prodigyPairingServiceRole(service);
+  const uint32_t group = prodigyPairingServiceShardGroup(service);
+  if (service == 0 || role == 0) return 0;
+  for (const ContainerOwnService& own : parameters.ownServices)
+  {
+    if (own.role == role && own.shardGroup == group) return own.port;
+  }
+  return 0;
+}
+
+// Whether the container was paired to `service` of its own application.
+static inline bool prodigyRetainedSubscribesToOwnService(const ContainerParameters& parameters, uint64_t service)
+{
+  const uint8_t role = prodigyPairingServiceRole(service);
+  if (service == 0 || role == 0) return false;
+  for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings)
+  {
+    if (pairing.role == role && pairing.serviceShardGroup == prodigyPairingServiceShardGroup(service) &&
+        pairing.nameLength == parameters.applicationName.size() &&
+        std::memcmp(pairing.peerApplicationName.data(), parameters.applicationName.data(), pairing.nameLength) == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static inline uint8_t prodigyRetainedOwnRoleBits(const StatefulMeshRoles& roles)
+{
+  uint8_t bits = 0;
+  if (roles.client) bits |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients));
+  if (roles.sibling) bits |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings));
+  if (roles.cousin) bits |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::cousins));
+  if (roles.seeding) bits |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::seeding));
+  if (roles.sharding) bits |= prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::sharding));
+  return bits;
+}
+
+static inline bool prodigyRetainedPairingTokenMatches(const ProdigyPairingFrame& pairing)
+{
+  return prodigyPairingServiceRole(pairing.pairingToken) == pairing.role &&
+      prodigyPairingServiceShardGroup(pairing.pairingToken) == pairing.serviceShardGroup;
+}
+
+static inline String prodigyRetainedPeerName(const ProdigyPairingFrame& pairing)
+{
+  String name = {};
+  name.assign(pairing.peerApplicationName.data(), pairing.nameLength);
+  return name;
+}
+
 // The caller establishes canonical base membership and binds parameters to the
 // selected machine before calling this pure reconstruction. observedCreatedAtMs
 // is the recovery observation time; it is deliberately not the original start.
@@ -253,7 +307,9 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   }
   ProdigyContainerServiceDefinitions definitions = {};
   StatefulMeshRoles expectedRetainedRoles = {};
-  const bool advertiseClient = deployment.isStateful && parameters.statefulMeshRoles.client != 0 && parameters.advertisesOnPorts.contains(expectedRoles.client);
+  const bool advertiseClient = deployment.isStateful &&
+      (parameters.ownRoles & prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients))) != 0 &&
+      prodigyRetainedOwnServicePort(parameters, expectedRoles.client) != 0;
   // Every member declares its group's clients service under every writer
   // mode; a single holder only gates which member other applications pair
   // with.  A graph replica deployment has no client role at all.
@@ -261,27 +317,15 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
     return prodigyRetainedRecoveryFail(failure, "retained stateful member is missing its client service");
   if (prodigyRetainedRecoveryGeneratedStatefulRoles(
           deployment, parameters.statefulTopology, advertiseClient,
-          parameters.subscriptionPairings.map.contains(expectedRoles.seeding),
+          prodigyRetainedSubscribesToOwnService(parameters, expectedRoles.seeding),
           expectedRetainedRoles, &definitions) == false)
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery service definition is ambiguous");
   }
 
-  // Validate the historical slot as sealed, but do not normalize it here.
-  // The serving-authority revision owner performs that only after every peer
-  // has acknowledged the capability and its replacement is materialized.
-  const bool dormantLegacyBridge = deployment.isStateful &&
-      expectedRetainedRoles.topologyBridge == 0 &&
-      parameters.statefulMeshRoles.topologyBridge == expectedRoles.topologyBridge &&
-      prodigyStatefulBridgeServicesAbsent(expectedRoles.topologyBridge, parameters.advertisesOnPorts,
-          parameters.advertisementPairings.map, parameters.subscriptionPairings.map);
-  if (deployment.isStateful &&
-      (parameters.statefulMeshRoles.client != expectedRetainedRoles.client ||
-       parameters.statefulMeshRoles.sibling != expectedRetainedRoles.sibling ||
-       parameters.statefulMeshRoles.cousin != expectedRetainedRoles.cousin ||
-       parameters.statefulMeshRoles.seeding != expectedRetainedRoles.seeding ||
-       parameters.statefulMeshRoles.sharding != expectedRetainedRoles.sharding ||
-       (parameters.statefulMeshRoles.topologyBridge != expectedRetainedRoles.topologyBridge && !dormantLegacyBridge)))
+  // The roles a container is told are the generated ones exactly.
+  // topologyBridge is never told; it is taken as generated.
+  if (deployment.isStateful && parameters.ownRoles != prodigyRetainedOwnRoleBits(expectedRetainedRoles))
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery stateful roles differ from generated launch services");
   }
@@ -295,22 +339,39 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   }
   for (const Advertisement& definition : definitions.advertisements)
   {
-    auto port = parameters.advertisesOnPorts.find(definition.service);
-    if (port == parameters.advertisesOnPorts.end() || port->second == 0)
+    const uint16_t port = prodigyRetainedOwnServicePort(parameters, definition.service);
+    if (port == 0)
     {
       return prodigyRetainedRecoveryFail(failure, "retained recovery advertised ports do not match authoritative services");
     }
     Advertisement advertisement = definition;
-    advertisement.port = port->second;
+    advertisement.port = port;
     plan.advertisements.emplace(advertisement.service, advertisement);
   }
-  if (plan.advertisements.size() != parameters.advertisesOnPorts.size())
+  if (plan.advertisements.size() != parameters.ownServices.size())
   {
     return prodigyRetainedRecoveryFail(failure, "retained recovery parameters contain an unknown advertised service");
   }
 
-  plan.subscriptionPairings = parameters.subscriptionPairings;
-  plan.advertisementPairings = parameters.advertisementPairings;
+  // The launch snapshot's pairings; mesh re-attachment reconciles them.
+  // pairingToken is the internal service each was delivered for.
+  for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings)
+  {
+    if (!prodigyRetainedPairingTokenMatches(pairing))
+      return prodigyRetainedRecoveryFail(failure, "retained recovery subscription pairing role differs from its service");
+    plan.subscriptionPairings.insert(pairing.pairingToken,
+        SubscriptionPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.port, pairing.peerShardGroup,
+                            prodigyRetainedPeerName(pairing)));
+  }
+  for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings)
+  {
+    if (!prodigyRetainedPairingTokenMatches(pairing))
+      return prodigyRetainedRecoveryFail(failure, "retained recovery advertisement pairing role differs from its service");
+    plan.advertisementPairings.insert(pairing.pairingToken,
+        AdvertisementPairing(pairing.secret, pairing.address, pairing.pairingToken, pairing.peerShardGroup,
+                             prodigyRetainedPeerName(pairing)));
+  }
+  plan.applicationName = parameters.applicationName;
   plan.restartOnFailure = true;
   plan.taskAttemptNumber = parameters.taskAttemptNumber;
   plan.fragment = parameters.private6.network.v6[15];
@@ -327,7 +388,7 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
   plan.nShardGroups = deployment.isStateful ? 1 : 0;
   plan.requiresDatacenterUniqueTag = deployment.requiresDatacenterUniqueTag;
   plan.isStateful = deployment.isStateful;
-  plan.statefulMeshRoles = parameters.statefulMeshRoles;
+  plan.statefulMeshRoles = deployment.isStateful ? expectedRetainedRoles : StatefulMeshRoles{};
   plan.statefulTopology = parameters.statefulTopology;
   plan.hasCredentialBundle = parameters.hasCredentialBundle;
   plan.credentialBundle = parameters.credentialBundle;

@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import sys
 
-from prodigy_sdk import AegisSession, ContainerParameters, SubscriptionPairing, U128
+from prodigy_sdk import NO_SHARD_GROUP, AegisSession, ContainerParameters, ServiceRole, SubscriptionPairing, U128
 
 
 def main() -> int:
    pairing = SubscriptionPairing(
+      activate=True,
+      role=ServiceRole.CLIENTS,
+      service_shard_group=NO_SHARD_GROUP,
+      peer_shard_group=NO_SHARD_GROUP,
+      port=3210,
       secret=U128(bytes=bytes([
          0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
          0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
@@ -18,10 +23,8 @@ def main() -> int:
          0xFD, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
       ])),
-      service=0x2233000000001001,
-      port=3210,
-      application_id=0x2233,
-      activate=True,
+      pairing_token=0x2233000000001001,
+      peer_application_name="Inventory",
    )
    parameters = ContainerParameters(
       uuid=U128(bytes=b"\0" * 16),
@@ -31,6 +34,7 @@ def main() -> int:
       neuron_fd=-1,
       low_cpu=0,
       high_cpu=0,
+      application_name="Gateway",
       subscription_pairings=[pairing],
    )
 

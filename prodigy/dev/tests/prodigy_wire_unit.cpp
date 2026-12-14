@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -320,42 +321,6 @@ static bool equalWormhole(const Wormhole& lhs, const Wormhole& rhs)
 
 static bool equalContainerParameters(const ContainerParameters& lhs, const ContainerParameters& rhs)
 {
-  auto hasSubscriptionPairing = [](const ContainerParameters& parameters, const SubscriptionPairing& pairing) {
-    auto it = parameters.subscriptionPairings.map.find(pairing.service);
-    if (it == parameters.subscriptionPairings.map.end())
-    {
-      return false;
-    }
-
-    for (const SubscriptionPairing& candidate : it->second)
-    {
-      if (candidate == pairing)
-      {
-        return true;
-      }
-    }
-
-    return false;
-  };
-
-  auto hasAdvertisementPairing = [](const ContainerParameters& parameters, const AdvertisementPairing& pairing) {
-    auto it = parameters.advertisementPairings.map.find(pairing.service);
-    if (it == parameters.advertisementPairings.map.end())
-    {
-      return false;
-    }
-
-    for (const AdvertisementPairing& candidate : it->second)
-    {
-      if (candidate == pairing)
-      {
-        return true;
-      }
-    }
-
-    return false;
-  };
-
   if (lhs.uuid != rhs.uuid ||
       lhs.deploymentID != rhs.deploymentID ||
       lhs.taskAttemptNumber != rhs.taskAttemptNumber ||
@@ -371,13 +336,14 @@ static bool equalContainerParameters(const ContainerParameters& lhs, const Conta
       lhs.whiteholes.size() != rhs.whiteholes.size() ||
       lhs.justCrashed != rhs.justCrashed ||
       lhs.datacenterUniqueTag != rhs.datacenterUniqueTag ||
-      lhs.statefulMeshRoles.client != rhs.statefulMeshRoles.client ||
-      lhs.statefulMeshRoles.sibling != rhs.statefulMeshRoles.sibling ||
-      lhs.statefulMeshRoles.cousin != rhs.statefulMeshRoles.cousin ||
-      lhs.statefulMeshRoles.seeding != rhs.statefulMeshRoles.seeding ||
-      lhs.statefulMeshRoles.sharding != rhs.statefulMeshRoles.sharding ||
+      lhs.applicationName.equals(rhs.applicationName) == false ||
+      lhs.ownRoles != rhs.ownRoles ||
+      lhs.shardGroup != rhs.shardGroup ||
+      lhs.shardGroups != rhs.shardGroups ||
       lhs.flags.size() != rhs.flags.size() ||
-      lhs.advertisesOnPorts.size() != rhs.advertisesOnPorts.size() ||
+      lhs.ownServices.size() != rhs.ownServices.size() ||
+      lhs.subscriptionPairings.size() != rhs.subscriptionPairings.size() ||
+      lhs.advertisementPairings.size() != rhs.advertisementPairings.size() ||
       lhs.hasCredentialBundle != rhs.hasCredentialBundle)
   {
     return false;
@@ -399,55 +365,30 @@ static bool equalContainerParameters(const ContainerParameters& lhs, const Conta
     }
   }
 
-  for (const auto& [service, port] : lhs.advertisesOnPorts)
+  for (uint32_t index = 0; index < lhs.ownServices.size(); index += 1)
   {
-    auto it = rhs.advertisesOnPorts.find(service);
-    if (it == rhs.advertisesOnPorts.end() || it->second != port)
+    const ContainerOwnService& left = lhs.ownServices[index];
+    const ContainerOwnService& right = rhs.ownServices[index];
+    if (left.role != right.role || left.shardGroup != right.shardGroup || left.port != right.port)
     {
       return false;
     }
   }
 
-  uint32_t lhsSubscriptionCount = 0;
-  uint32_t rhsSubscriptionCount = 0;
-  for (const auto& [service, pairings] : lhs.subscriptionPairings.map)
+  for (uint32_t index = 0; index < lhs.subscriptionPairings.size(); index += 1)
   {
-    auto rhsIt = rhs.subscriptionPairings.map.find(service);
-    rhsSubscriptionCount += rhsIt == rhs.subscriptionPairings.map.end() ? 0 : rhsIt->second.size();
-    lhsSubscriptionCount += pairings.size();
-    for (const SubscriptionPairing& pairing : pairings)
+    if (!(lhs.subscriptionPairings[index] == rhs.subscriptionPairings[index]))
     {
-      if (hasSubscriptionPairing(rhs, pairing) == false)
-      {
-        return false;
-      }
+      return false;
     }
   }
 
-  if (lhsSubscriptionCount != rhsSubscriptionCount)
+  for (uint32_t index = 0; index < lhs.advertisementPairings.size(); index += 1)
   {
-    return false;
-  }
-
-  uint32_t lhsAdvertisementCount = 0;
-  uint32_t rhsAdvertisementCount = 0;
-  for (const auto& [service, pairings] : lhs.advertisementPairings.map)
-  {
-    auto rhsIt = rhs.advertisementPairings.map.find(service);
-    rhsAdvertisementCount += rhsIt == rhs.advertisementPairings.map.end() ? 0 : rhsIt->second.size();
-    lhsAdvertisementCount += pairings.size();
-    for (const AdvertisementPairing& pairing : pairings)
+    if (!(lhs.advertisementPairings[index] == rhs.advertisementPairings[index]))
     {
-      if (hasAdvertisementPairing(rhs, pairing) == false)
-      {
-        return false;
-      }
+      return false;
     }
-  }
-
-  if (lhsAdvertisementCount != rhsAdvertisementCount)
-  {
-    return false;
   }
 
   for (uint32_t index = 0; index < lhs.wormholes.size(); index += 1)
@@ -577,6 +518,45 @@ static CredentialApplyAck makeCredentialApplyAck(void)
   return ack;
 }
 
+static ContainerOwnService makeOwnService(uint8_t role, uint32_t shardGroup, uint16_t port)
+{
+  ContainerOwnService own = {};
+  own.role = role;
+  own.shardGroup = shardGroup;
+  own.port = port;
+  return own;
+}
+
+static ProdigyPairingFrame makePairingFrame(uint8_t role, uint32_t serviceShardGroup, uint32_t peerShardGroup, uint16_t port,
+                                            uint128_t secret, uint128_t address, uint64_t pairingToken, const char *peer)
+{
+  ProdigyPairingFrame frame = {};
+  frame.activate = true;
+  frame.role = role;
+  frame.serviceShardGroup = serviceShardGroup;
+  frame.peerShardGroup = peerShardGroup;
+  frame.port = port;
+  frame.secret = secret;
+  frame.address = address;
+  frame.pairingToken = pairingToken;
+  (void)frame.setPeerApplicationName(reinterpret_cast<const uint8_t *>(peer), strlen(peer));
+  return frame;
+}
+
+static String readSDKFixture(const char *name)
+{
+  String bytes = {};
+  char path[1024] = {};
+  std::snprintf(path, sizeof(path), "%s/%s", PRODIGY_SDK_FIXTURE_DIR, name);
+  FILE *file = std::fopen(path, "rb");
+  if (file == nullptr) return bytes;
+  uint8_t buffer[4096];
+  size_t got = 0;
+  while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) bytes.append(buffer, got);
+  std::fclose(file);
+  return bytes;
+}
+
 static ContainerParameters makeContainerParameters(void)
 {
   ContainerParameters parameters;
@@ -593,11 +573,15 @@ static ContainerParameters makeContainerParameters(void)
   parameters.neuronFD = 5;
   parameters.lowCPU = 7;
   parameters.highCPU = 9;
-  parameters.advertisesOnPorts[0xABCDEF0000000001ULL] = 19'111;
-  parameters.advertisesOnPorts[0xABCDEF0000000002ULL] = 19'112;
-  parameters.subscriptionPairings.insert(0xABCDEF0000000003ULL, SubscriptionPairing(uint128_t(11), uint128_t(12), 0xABCDEF0000000003ULL, 3210));
-  parameters.subscriptionPairings.insert(0xABCDEF0000000004ULL, SubscriptionPairing(uint128_t(21), uint128_t(22), 0xABCDEF0000000004ULL, 6543));
-  parameters.advertisementPairings.insert(0xABCDEF0000000005ULL, AdvertisementPairing(uint128_t(31), uint128_t(32), 0xABCDEF0000000005ULL));
+  parameters.applicationName.assign("Inventory"_ctv);
+  parameters.ownServices.push_back(makeOwnService(uint8_t(ProdigySDK::ServiceRole::clients), ProdigySDK::NoShardGroup, 19'111));
+  parameters.ownServices.push_back(makeOwnService(uint8_t(ProdigySDK::ServiceRole::siblings), ProdigySDK::NoShardGroup, 19'112));
+  parameters.subscriptionPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), 2, 2, 3210, 11, 12,
+                                                             0x0003010000000003ULL, "Catalog"));
+  parameters.subscriptionPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), ProdigySDK::NoShardGroup,
+                                                             ProdigySDK::NoShardGroup, 6543, 21, 22, 0x0004010000000000ULL, "Ledger"));
+  parameters.advertisementPairings.push_back(makePairingFrame(uint8_t(ProdigySDK::ServiceRole::clients), ProdigySDK::NoShardGroup,
+                                                              ProdigySDK::NoShardGroup, 19'111, 31, 32, 0x0005010000000000ULL, "Gateway"));
   parameters.private6 = IPPrefix("fd00::10", true, 64);
   parameters.justCrashed = true;
   parameters.datacenterUniqueTag = 17;
@@ -1630,17 +1614,21 @@ static void testContainerInPlaceRootsOnBtrfs(TestSuite& suite, const char *fixtu
                "inplace_btrfs_root_keeps_its_identity_across_a_rename");
 }
 
+// The values of the SDK fixture payload.stateful_member_retired.notice.bin.
 static ProdigyStatefulMemberRetirementNotice statefulMemberRetirementNoticeFixture(void)
 {
+  auto range = [](uint8_t start) -> uint128_t {
+    uint128_t value = 0;
+    for (int index = 15; index >= 0; index -= 1) value = (value << 8) | uint8_t(start + index);
+    return value;
+  };
   ProdigyStatefulMemberRetirementNotice notice = {};
-  notice.sequence = 7;
-  notice.applicationID = 0x1234;
-  notice.deploymentID = (uint64_t(0x1234) << 48) | 9;
-  notice.containerUUID = (uint128_t(0xAA) << 64) | 0x11;
-  notice.address = (uint128_t(0xFD00) << 112) | 0x22;
-  notice.shardGroup = 3;
-  notice.replacementContainerUUID = (uint128_t(0xBB) << 64) | 0x33;
-  notice.replacementAddress = (uint128_t(0xFD00) << 112) | 0x44;
+  notice.sequence = 9;
+  notice.containerUUID = range(0x40);
+  notice.address = range(0x50);
+  notice.shardGroup = 2;
+  notice.replacementContainerUUID = range(0x60);
+  notice.replacementAddress = range(0x70);
   return notice;
 }
 
@@ -1651,34 +1639,45 @@ static void testStatefulMemberRetirementWire(TestSuite& suite)
   using namespace ProdigyIngressValidation;
   static_assert(uint16_t(NeuronTopic::statefulMemberRetired) == 82);
   static_assert(uint16_t(ContainerTopic::statefulMemberRetired) == 37);
-  static_assert(prodigyStatefulMemberRetirementNoticeBytes == 87);
+  static_assert(prodigyStatefulMemberRetirementNoticeBytes == 77);
+  static_assert(prodigyStatefulMemberRetirementControlBytes == 87);
   static_assert(prodigyStatefulMemberRetirementAckBytes == 25);
 
   const ProdigyStatefulMemberRetirementNotice notice = statefulMemberRetirementNoticeFixture();
   String payload;
   suite.expect(ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice) &&
-               payload.size() == 87, "member_retirement_notice_serializes_fixed_layout");
+               payload.size() == 77, "member_retirement_notice_serializes_fixed_layout");
   const uint8_t *bytes = reinterpret_cast<const uint8_t *>(payload.data());
   uint64_t sequence = 0;
   memcpy(&sequence, bytes + 1, 8);
-  suite.expect(bytes[0] == 1 && sequence == 7 && bytes[9] == 0x34 && bytes[10] == 0x12,
-               "member_retirement_notice_is_little_endian_version_sequence_application");
+  uint32_t shardGroup = 0;
+  memcpy(&shardGroup, bytes + 41, 4);
+  suite.expect(bytes[0] == 2 && sequence == 9 && bytes[9] == 0x40 && bytes[25] == 0x50 && shardGroup == 2 &&
+                   bytes[45] == 0x60 && bytes[61] == 0x70,
+               "member_retirement_notice_v2_has_no_application_or_deployment");
   ProdigyStatefulMemberRetirementNotice decoded = {};
   suite.expect(ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(bytes, payload.size(), decoded) &&
                decoded == notice, "member_retirement_notice_round_trips");
   suite.expect(!ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(bytes, payload.size() - 1, decoded),
                "member_retirement_notice_rejects_short_payload");
+  {
+    String tailed = payload;
+    tailed.append(uint8_t(0));
+    suite.expect(!ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
+                     reinterpret_cast<const uint8_t *>(tailed.data()), tailed.size(), decoded),
+                 "member_retirement_notice_rejects_trailing_bytes");
+    String v1 = payload;
+    v1.data()[0] = 1;
+    suite.expect(!ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
+                     reinterpret_cast<const uint8_t *>(v1.data()), v1.size(), decoded),
+                 "member_retirement_notice_rejects_version_1");
+  }
   // Every SDK decodes the shared fixture built from these same values.
-  String digest;
-  suite.expect(prodigyComputeSHA256Hex(payload, digest) &&
-                   digest.equals("e68ecb014bf169464a1126878e69ff7719a542acfe42b6d222b53fb99bb6999d"_ctv),
+  const String fixture = readSDKFixture("payload.stateful_member_retired.notice.bin");
+  suite.expect(fixture.size() == prodigyStatefulMemberRetirementNoticeBytes && fixture.equals(payload),
                "member_retirement_notice_matches_sdk_fixture_bytes");
 
   ProdigyStatefulMemberRetirementNotice invalid = notice;
-  invalid.deploymentID = (uint64_t(0x4321) << 48) | 9;
-  suite.expect(!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, invalid),
-               "member_retirement_notice_binds_deployment_to_application");
-  invalid = notice;
   invalid.replacementContainerUUID = notice.containerUUID;
   suite.expect(!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, invalid),
                "member_retirement_notice_rejects_self_replacement");
@@ -1686,6 +1685,28 @@ static void testStatefulMemberRetirementWire(TestSuite& suite)
   invalid.replacementContainerUUID = 0;
   suite.expect(!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, invalid),
                "member_retirement_notice_rejects_replacement_address_without_member");
+
+  // Brain to Neuron: the application and deployment ahead of the notice.
+  ProdigyStatefulMemberRetirementControl control = {};
+  control.applicationID = 0x1234;
+  control.deploymentID = (uint64_t(0x1234) << 48) | 9;
+  control.notice = notice;
+  String controlPayload;
+  ProdigyStatefulMemberRetirementControl decodedControl = {};
+  suite.expect(ProdigyWire::serializeStatefulMemberRetirementControlPayload(controlPayload, control) &&
+                   controlPayload.size() == 87 &&
+                   ProdigyWire::deserializeStatefulMemberRetirementControlPayload(
+                       reinterpret_cast<const uint8_t *>(controlPayload.data()), controlPayload.size(), decodedControl) &&
+                   decodedControl == control,
+               "member_retirement_control_round_trips");
+  ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice);
+  suite.expect(memcmp(controlPayload.data() + 10, payload.data(), payload.size()) == 0,
+               "member_retirement_control_carries_the_exact_notice");
+  ProdigyStatefulMemberRetirementControl invalidControl = control;
+  invalidControl.deploymentID = (uint64_t(0x4321) << 48) | 9;
+  suite.expect(!ProdigyWire::serializeStatefulMemberRetirementControlPayload(controlPayload, invalidControl),
+               "member_retirement_control_binds_deployment_to_application");
+  ProdigyWire::serializeStatefulMemberRetirementControlPayload(controlPayload, control);
 
   ProdigyStatefulMemberRetirementAck ack = {};
   ack.sequence = 7;
@@ -1696,18 +1717,23 @@ static void testStatefulMemberRetirementWire(TestSuite& suite)
                ProdigyWire::deserializeStatefulMemberRetirementAckPayload(
                    reinterpret_cast<const uint8_t *>(ackPayload.data()), ackPayload.size(), decodedAck) &&
                decodedAck == ack, "member_retirement_ack_round_trips");
-  suite.expect(prodigyComputeSHA256Hex(ackPayload, digest) &&
-                   digest.equals("0f970a26ccb3a9ab33dd6286e775f07e82f523e3cbde416c533621fe79d64941"_ctv),
-               "member_retirement_ack_matches_sdk_fixture_bytes");
+  {
+    ProdigyStatefulMemberRetirementAck fixtureAck = {};
+    fixtureAck.sequence = 9;
+    fixtureAck.containerUUID = notice.containerUUID;
+    String fixtureAckPayload;
+    suite.expect(ProdigyWire::serializeStatefulMemberRetirementAckPayload(fixtureAckPayload, fixtureAck) &&
+                     fixtureAckPayload.equals(readSDKFixture("payload.stateful_member_retired_ack.notice.bin")),
+                 "member_retirement_ack_matches_sdk_fixture_bytes");
+  }
 
-  ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice);
   String frame;
-  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), payload);
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), controlPayload);
   auto *message = reinterpret_cast<Message *>(frame.data());
   suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
                "member_retirement_brain_to_neuron_frame_accepted");
   frame.clear();
-  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(0), payload);
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(0), controlPayload);
   message = reinterpret_cast<Message *>(frame.data());
   suite.expect(!validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
                "member_retirement_brain_to_neuron_requires_recipient");
@@ -1717,7 +1743,7 @@ static void testStatefulMemberRetirementWire(TestSuite& suite)
   suite.expect(validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
                "member_retirement_neuron_to_brain_ack_accepted");
   frame.clear();
-  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), payload);
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), controlPayload);
   message = reinterpret_cast<Message *>(frame.data());
   suite.expect(!validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
                "member_retirement_neuron_to_brain_rejects_oversized_payload");
@@ -2006,6 +2032,337 @@ static void testResizeAdoptionDecisions(TestSuite& suite)
   }
 }
 
+static uint128_t fixtureByteRange(uint8_t start)
+{
+  uint128_t value = 0;
+  for (int index = 15; index >= 0; index -= 1) value = (value << 8) | uint8_t(start + index);
+  return value;
+}
+
+static bool everyTruncationRejected(const String& bytes, auto&& decode)
+{
+  for (uint64_t size = 0; size < bytes.size(); size += 1)
+  {
+    if (decode(reinterpret_cast<const uint8_t *>(bytes.data()), size)) return false;
+  }
+  return true;
+}
+
+// Topics 4/5: the container is told the peer application, the role and both
+// shard groups.  The bytes are the SDK fixtures every SDK decodes.
+static void testPairingByNameWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  constexpr uint64_t token = 0x0003010000000003ULL; // application 3, clients, shard group 2
+  static_assert(prodigyPairingServiceRole(token) == uint8_t(ProdigySDK::ServiceRole::clients));
+  static_assert(prodigyPairingServiceShardGroup(token) == 2);
+  static_assert(prodigyPairingFrameFixedBytes == 55 && prodigyStartupPairingFixedBytes == 53);
+
+  SubscriptionPairing subscription(fixtureByteRange(0x00), fixtureByteRange(0x20), token, 3210, 2, "Inventory"_ctv);
+  ProdigyPairingFrame subscriptionFrame = {};
+  String subscriptionPayload;
+  suite.expect(ProdigyWire::containerPairingFrameFor(subscription, true, subscriptionFrame) &&
+                   prodigyEncodePairingFrame(subscriptionFrame, subscriptionPayload) &&
+                   subscriptionPayload.size() == 55 + 9 &&
+                   subscriptionPayload.equals(readSDKFixture("payload.subscription_pairing.activate.bin")),
+               "pairing_subscription_frame_matches_sdk_fixture_bytes");
+
+  AdvertisementPairing advertisement(fixtureByteRange(0x00), fixtureByteRange(0x20), token, ProdigySDK::NoShardGroup, "Gateway"_ctv);
+  ProdigyPairingFrame advertisementFrame = {};
+  String advertisementPayload;
+  suite.expect(ProdigyWire::containerPairingFrameFor(advertisement, 3210, true, advertisementFrame) &&
+                   prodigyEncodePairingFrame(advertisementFrame, advertisementPayload) &&
+                   advertisementPayload.size() == 55 + 7 &&
+                   advertisementPayload.equals(readSDKFixture("payload.advertisement_pairing.activate.bin")),
+               "pairing_advertisement_frame_matches_sdk_fixture_bytes");
+
+  ProdigyPairingFrame decoded = {};
+  suite.expect(ProdigyWire::deserializeContainerPairingPayload(reinterpret_cast<const uint8_t *>(subscriptionPayload.data()),
+                                                                subscriptionPayload.size(), decoded) &&
+                   decoded == subscriptionFrame && decoded.role == uint8_t(ProdigySDK::ServiceRole::clients) &&
+                   decoded.serviceShardGroup == 2 && decoded.peerShardGroup == 2 && decoded.port == 3210 &&
+                   decoded.nameLength == 9 && memcmp(decoded.peerApplicationName.data(), "Inventory", 9) == 0,
+               "pairing_frame_decodes_name_role_groups");
+
+  auto decodeFrame = [](const uint8_t *bytes, uint64_t size) {
+    ProdigyPairingFrame frame = {};
+    return prodigyDecodePairingFrame(bytes, size, frame);
+  };
+  suite.expect(everyTruncationRejected(subscriptionPayload, decodeFrame), "pairing_frame_rejects_every_truncation");
+  auto mutated = [&](uint64_t offset, uint8_t value) {
+    String bytes = subscriptionPayload;
+    bytes[offset] = char(value);
+    return decodeFrame(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+  };
+  {
+    String tailed = subscriptionPayload;
+    tailed.append(char(0));
+    suite.expect(!decodeFrame(reinterpret_cast<const uint8_t *>(tailed.data()), tailed.size()),
+                 "pairing_frame_rejects_trailing_bytes");
+  }
+  suite.expect(!mutated(0, 0) && !mutated(0, 2), "pairing_frame_rejects_unknown_versions");
+  suite.expect(!mutated(1, 2), "pairing_frame_rejects_activate_above_one");
+  suite.expect(!mutated(2, 0) && !mutated(2, 6) && !mutated(2, 255), "pairing_frame_rejects_roles_0_6_255");
+  suite.expect(!mutated(3, 1), "pairing_frame_rejects_nonzero_reserved");
+  suite.expect(!mutated(55, ' ') && !mutated(55, 0) && !mutated(54, 0) && !mutated(54, 97),
+               "pairing_frame_rejects_bad_names");
+
+  // A pairing outside the five roles (topologyBridge, slot 6) or with no
+  // valid peer name is never framed.
+  const uint64_t bridge = (uint64_t(3) << 48) | (uint64_t(6) << 40) | 3;
+  suite.expect(!ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, bridge, 7, 2, "Inventory"_ctv), true, subscriptionFrame) &&
+                   !ProdigyWire::containerPairingFrameFor(AdvertisementPairing(1, 2, bridge, 2, "Inventory"_ctv), 7, true, advertisementFrame),
+               "pairing_on_slot_6_is_never_framed");
+  suite.expect(!ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, token, 7, 2, String()), true, subscriptionFrame) &&
+                   !ProdigyWire::containerPairingFrameFor(SubscriptionPairing(1, 2, token, 7, 2, "Bad Name"_ctv), true, subscriptionFrame),
+               "pairing_without_a_valid_peer_name_is_never_framed");
+
+  // Ingress validates both topics in the new layout, Neuron to container only.
+  String frame;
+  suite.expect(ProdigyWire::constructPackedFrame(frame, ContainerTopic::subscriptionPairing, subscriptionPayload), "pairing_frame_pack");
+  Message *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "pairing_subscription_frame_accepted_by_hub");
+  suite.expect(frame.equals(readSDKFixture("frame.subscription_pairing.activate.bin")),
+               "pairing_subscription_message_matches_sdk_fixture_bytes");
+  frame.clear();
+  String shortPayload = advertisementPayload;
+  shortPayload.resize(shortPayload.size() - 1);
+  ProdigyWire::constructPackedFrame(frame, ContainerTopic::advertisementPairing, shortPayload);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "pairing_short_advertisement_frame_rejected_by_hub");
+
+  // Brain to Neuron: service, port, peer group and peer name, always with the
+  // replay byte.
+  ProdigyWire::NeuronPairingControl control = {};
+  control.secret = 0x11;
+  control.address = 0x22;
+  control.service = token;
+  control.port = 3210;
+  control.peerShardGroup = 2;
+  control.peerApplicationName.assign("Inventory"_ctv);
+  control.activate = true;
+  control.replayRuntime = true;
+  String controlPayload;
+  ProdigyWire::NeuronPairingControl decodedControl = {};
+  suite.expect(ProdigyWire::serializeNeuronPairingControlPayload(controlPayload, control) &&
+                   controlPayload.size() == 16 + 16 + 8 + 2 + 4 + 1 + 9 + 1 + 1 &&
+                   uint8_t(controlPayload[46]) == 9 && uint8_t(controlPayload[56]) == 1 && uint8_t(controlPayload[57]) == 1 &&
+                   ProdigyWire::deserializeNeuronPairingControlPayload(
+                       reinterpret_cast<const uint8_t *>(controlPayload.data()), controlPayload.size(), decodedControl) &&
+                   decodedControl.service == token && decodedControl.peerShardGroup == 2 &&
+                   decodedControl.peerApplicationName.equals("Inventory"_ctv) && decodedControl.replayRuntime,
+               "pairing_control_round_trips_with_peer_name_and_replay");
+  auto decodeControl = [](const uint8_t *bytes, uint64_t size) {
+    ProdigyWire::NeuronPairingControl value = {};
+    return ProdigyWire::deserializeNeuronPairingControlPayload(bytes, size, value);
+  };
+  suite.expect(everyTruncationRejected(controlPayload, decodeControl), "pairing_control_rejects_every_truncation");
+  {
+    String tailed = controlPayload;
+    tailed.append(char(0));
+    String badName = controlPayload;
+    badName[47] = ' ';
+    String longName = controlPayload;
+    longName[46] = char(97);
+    suite.expect(!decodeControl(reinterpret_cast<const uint8_t *>(tailed.data()), tailed.size()) &&
+                     !decodeControl(reinterpret_cast<const uint8_t *>(badName.data()), badName.size()) &&
+                     !decodeControl(reinterpret_cast<const uint8_t *>(longName.data()), longName.size()),
+                 "pairing_control_rejects_trailing_and_bad_names");
+  }
+  // As the Brain sends it: the container UUID, then the control unprefixed.
+  String brainFrame;
+  const uint32_t brainOffset = Message::appendHeader(brainFrame, NeuronTopic::subscriptionPairing);
+  Message::append(brainFrame, uint128_t(5));
+  Message::append<Alignment::one>(brainFrame, controlPayload.data(), uint32_t(controlPayload.size()));
+  Message::finish(brainFrame, brainOffset);
+  message = reinterpret_cast<Message *>(brainFrame.data());
+  suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "pairing_control_accepted_by_neuron");
+}
+
+// The single-holder notice v2 names the member's role and shard group.
+static void testSingleHolderWire(TestSuite& suite)
+{
+  static_assert(prodigySingleHolderNoticeBytes == 16);
+  ProdigySingleHolderNotice notice = {};
+  notice.role = uint8_t(ProdigySDK::ServiceRole::clients);
+  notice.shardGroup = 2;
+  notice.generation = 7;
+  notice.isHolder = true;
+  String payload;
+  prodigyEncodeSingleHolderNotice(notice, payload);
+  suite.expect(payload.size() == 16 && payload.equals(readSDKFixture("payload.single_holder.holder.bin")),
+               "single_holder_v2_matches_sdk_fixture_bytes");
+  ProdigySingleHolderNotice decoded = {};
+  suite.expect(prodigyDecodeSingleHolderNotice(reinterpret_cast<const uint8_t *>(payload.data()), payload.size(), decoded) &&
+                   decoded == notice,
+               "single_holder_v2_round_trips");
+  auto decode = [](const uint8_t *bytes, uint64_t size) {
+    ProdigySingleHolderNotice value = {};
+    return prodigyDecodeSingleHolderNotice(bytes, size, value);
+  };
+  suite.expect(everyTruncationRejected(payload, decode), "single_holder_rejects_every_truncation");
+  auto mutated = [&](uint64_t offset, uint8_t value) {
+    String bytes = payload;
+    bytes[offset] = char(value);
+    return decode(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+  };
+  String tailed = payload;
+  tailed.append(char(0));
+  suite.expect(!decode(reinterpret_cast<const uint8_t *>(tailed.data()), tailed.size()), "single_holder_rejects_trailing_bytes");
+  suite.expect(!mutated(0, 1) && !mutated(0, 3), "single_holder_rejects_version_1_and_unknown_versions");
+  suite.expect(!mutated(1, 0) && !mutated(1, 6) && !mutated(1, 255), "single_holder_rejects_roles_0_6_255");
+  suite.expect(!mutated(2, 2) && !mutated(3, 1), "single_holder_rejects_bad_holder_and_reserved");
+  String zeroGeneration = payload;
+  for (uint32_t index = 8; index < 16; index += 1) zeroGeneration[index] = 0;
+  suite.expect(!decode(reinterpret_cast<const uint8_t *>(zeroGeneration.data()), zeroGeneration.size()),
+               "single_holder_rejects_generation_zero");
+
+  using namespace ProdigyIngressValidation;
+  String frame;
+  Message::construct(frame, NeuronTopic::singleHolder, uint128_t(5), payload);
+  Message *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "single_holder_v2_accepted_by_neuron");
+  frame.clear();
+  ProdigyWire::constructPackedFrame(frame, ContainerTopic::singleHolder, payload);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "single_holder_v2_accepted_by_hub");
+}
+
+// PRDPAR02 is the compact startup form: the container is told its own name,
+// roles and groups, own services and pairing tails.  PRDPBF02 prefixes the
+// full Bitsery form; each reader rejects the other's magic.
+static void testStartupParametersV2(TestSuite& suite)
+{
+  const String fixture = readSDKFixture("startup.container_parameters.full.bin");
+  ContainerParameters decoded = {};
+  suite.expect(fixture.size() > 8 && ProdigyWire::deserializeContainerParameters(fixture, decoded),
+               "startup_v2_decodes_sdk_fixture");
+  suite.expect(decoded.applicationName.equals("Inventory"_ctv) && decoded.ownRoles == 0x16 && decoded.shardGroup == 2 &&
+                   decoded.shardGroups == 4 && decoded.ownServices.size() == 2 &&
+                   decoded.ownServices[0].role == uint8_t(ProdigySDK::ServiceRole::clients) && decoded.ownServices[0].port == 3210 &&
+                   decoded.ownServices[1].role == uint8_t(ProdigySDK::ServiceRole::siblings) && decoded.ownServices[1].port == 3211 &&
+                   decoded.subscriptionPairings.size() == 1 && decoded.advertisementPairings.size() == 1 &&
+                   decoded.subscriptionPairings[0].activate && decoded.subscriptionPairings[0].peerShardGroup == 2 &&
+                   decoded.advertisementPairings[0].peerShardGroup == ProdigySDK::NoShardGroup &&
+                   decoded.advertisementPairings[0].nameLength == 7 &&
+                   decoded.deploymentID == 0x0005000000000009ULL && decoded.taskAttemptNumber == 1,
+               "startup_v2_fixture_fields");
+  // Every byte this layout owns re-encodes exactly.  The embedded credential
+  // bundle writes its metadata map in hash order, so only its decoded value
+  // is compared.
+  String reencoded;
+  ContainerParameters withoutBundle = decoded;
+  withoutBundle.hasCredentialBundle = false;
+  String unbundled;
+  const bool encodedBoth = ProdigyWire::serializeContainerParameters(reencoded, decoded) &&
+      ProdigyWire::serializeContainerParameters(unbundled, withoutBundle);
+  // has_credential_bundle(1) then deployment_id(8) task_attempt_number(4).
+  const uint64_t ownedPrefix = unbundled.size() - 12;
+  ContainerParameters redecoded = {};
+  suite.expect(encodedBoth && reencoded.size() == fixture.size() && ownedPrefix < fixture.size() &&
+                   std::memcmp(reencoded.data(), fixture.data(), ownedPrefix) == 0 &&
+                   std::memcmp(reencoded.data() + reencoded.size() - 12, fixture.data() + fixture.size() - 12, 12) == 0 &&
+                   ProdigyWire::deserializeContainerParameters(reencoded, redecoded) && equalContainerParameters(decoded, redecoded),
+               "startup_v2_reencodes_sdk_fixture_bytes");
+  ContainerParameters ignored = {};
+  suite.expect(everyTruncationRejected(fixture, [&](const uint8_t *bytes, uint64_t size) {
+                 String view = {};
+                 view.assign(bytes, size);
+                 return ProdigyWire::deserializeContainerParameters(view, ignored);
+               }),
+               "startup_v2_rejects_every_truncation");
+  String version1 = fixture;
+  version1[7] = '1';
+  suite.expect(!ProdigyWire::deserializeContainerParameters(version1, ignored) &&
+                   !ProdigyWire::deserializeStartupContainerParameters(version1, ignored),
+               "startup_rejects_prdpar01");
+
+  // The application name sits after the isolated cgroups and three fds.
+  const uint64_t nameOffset = 8 + 16 + 4 + 4 + 2 + 1 + 4 + 4 + 4 + 4;
+  suite.expect(uint8_t(fixture[nameOffset]) == 9 && fixture[nameOffset + 1] == 'I', "startup_v2_name_offset");
+  auto mutated = [&](uint64_t offset, uint8_t value) {
+    String bytes = fixture;
+    bytes[offset] = char(value);
+    ContainerParameters out = {};
+    return ProdigyWire::deserializeContainerParameters(bytes, out);
+  };
+  const uint64_t rolesOffset = nameOffset + 1 + 9;
+  const uint64_t firstOwnRoleOffset = rolesOffset + 1 + 4 + 4 + 4;
+  suite.expect(!mutated(nameOffset + 1, ' ') && !mutated(nameOffset, 0) && !mutated(nameOffset, 97),
+               "startup_v2_rejects_bad_application_names");
+  suite.expect(!mutated(rolesOffset, 0x01) && !mutated(rolesOffset, 0x40) && !mutated(rolesOffset, 0x80),
+               "startup_v2_rejects_own_role_bits_outside_1_to_5");
+  suite.expect(!mutated(firstOwnRoleOffset, 0) && !mutated(firstOwnRoleOffset, 6) && !mutated(firstOwnRoleOffset, 255),
+               "startup_v2_rejects_own_service_roles_0_6_255");
+  const uint64_t firstSubscriptionRoleOffset = firstOwnRoleOffset + 2 * (1 + 4 + 2) + 4;
+  suite.expect(uint8_t(fixture[firstSubscriptionRoleOffset]) == uint8_t(ProdigySDK::ServiceRole::clients) &&
+                   !mutated(firstSubscriptionRoleOffset, 0) && !mutated(firstSubscriptionRoleOffset, 6) &&
+                   !mutated(firstSubscriptionRoleOffset, 255),
+               "startup_v2_rejects_pairing_roles_0_6_255");
+  {
+    String tailed = fixture;
+    tailed.append(char(0));
+    suite.expect(!ProdigyWire::deserializeContainerParameters(tailed, ignored), "startup_v2_rejects_trailing_bytes");
+  }
+
+  // The full form carries the same identity, and the readers do not cross.
+  ContainerParameters full = makeContainerParameters();
+  full.ownRoles = prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients)) | prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings));
+  full.shardGroup = 2;
+  full.shardGroups = 4;
+  full.wormholes.push_back(makeContainerParametersWormhole());
+  String fullBytes;
+  ContainerParameters fullDecoded = {};
+  suite.expect(ProdigyWire::serializeFullContainerParameters(fullBytes, full) &&
+                   memcmp(fullBytes.data(), "PRDPBF02", 8) == 0 &&
+                   ProdigyWire::deserializeFullContainerParameters(fullBytes, fullDecoded) &&
+                   equalContainerParameters(full, fullDecoded) &&
+                   ProdigyWire::deserializeStartupContainerParameters(fullBytes, fullDecoded) &&
+                   equalContainerParameters(full, fullDecoded),
+               "startup_full_form_round_trips_under_prdpbf02");
+  suite.expect(!ProdigyWire::deserializeContainerParameters(fullBytes, ignored), "startup_compact_reader_rejects_prdpbf02");
+  suite.expect(!ProdigyWire::deserializeFullContainerParameters(fixture, ignored), "startup_full_reader_rejects_prdpar02");
+  suite.expect(ProdigyWire::deserializeStartupContainerParameters(fixture, ignored) && equalContainerParameters(decoded, ignored),
+               "startup_dispatch_reads_prdpar02");
+  String unprefixed;
+  BitseryEngine::serialize(unprefixed, full);
+  suite.expect(!ProdigyWire::deserializeStartupContainerParameters(unprefixed, ignored), "startup_rejects_unprefixed_bitsery");
+  String fullTailed = fullBytes;
+  fullTailed.append(char(0));
+  suite.expect(!ProdigyWire::deserializeFullContainerParameters(fullTailed, ignored), "startup_full_rejects_trailing_bytes");
+}
+
+// The application report names each plan subscription that cannot pair
+// because its application has no deployment.
+static void testUnpairedSubscriptionReport(TestSuite& suite)
+{
+  ApplicationStatusReport report = {};
+  report.applicationID = 0x2BC2;
+  report.applicationName.assign("Gateway"_ctv);
+  UnpairedSubscription unpaired = {};
+  unpaired.applicationName.assign("Catalog"_ctv);
+  unpaired.role = uint8_t(ProdigySDK::ServiceRole::clients);
+  unpaired.shardGroup = 2;
+  report.unpairedSubscriptions.push_back(unpaired);
+  String encoded;
+  BitseryEngine::serialize(encoded, report);
+  ApplicationStatusReport decoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(encoded, decoded) && decoded.unpairedSubscriptions.size() == 1 &&
+                   decoded.unpairedSubscriptions[0].applicationName.equals("Catalog"_ctv) &&
+                   decoded.unpairedSubscriptions[0].role == unpaired.role && decoded.unpairedSubscriptions[0].shardGroup == 2,
+               "application_report_round_trips_unpaired_subscriptions");
+  String text;
+  decoded.stringify(text);
+  std::string_view view(reinterpret_cast<const char *>(text.data()), text.size());
+  suite.expect(view.find("unpairedSubscription: Catalog clients shardGroup=2") != std::string_view::npos,
+               "application_report_prints_unpaired_subscriptions");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
@@ -2020,6 +2377,10 @@ int main(int argc, char **argv)
                            "statefulStoreSeedPairingPreflight") == 0,
                "mothership_names_stateful_seed_pairing_preflight");
   testStatefulMemberRetirementWire(suite);
+  testPairingByNameWire(suite);
+  testSingleHolderWire(suite);
+  testStartupParametersV2(suite);
+  testUnpairedSubscriptionReport(suite);
   testStatefulShardGroupsWire(suite);
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
@@ -2656,46 +3017,6 @@ int main(int argc, char **argv)
   }
 
   {
-    ContainerParameters expected = makeContainerParameters();
-    expected.subscriptionPairings.clear();
-    expected.subscriptionPairings.map[0xABCDEF0000000006ULL] = {};
-    String encoded;
-    suite.expect(ProdigyWire::serializeContainerParameters(encoded, expected), "container_params_encode_empty_subscription_pairing_bucket");
-
-    ContainerParameters decoded;
-    suite.expect(ProdigyWire::deserializeContainerParameters(encoded, decoded), "container_params_decode_empty_subscription_pairing_bucket");
-    suite.expect(decoded.subscriptionPairings.map.contains(0xABCDEF0000000006ULL) == false,
-                 "container_params_decode_drops_empty_subscription_pairing_bucket");
-    suite.expect(equalContainerParameters(expected, decoded), "container_params_empty_subscription_pairing_bucket_semantic_roundtrip");
-  }
-
-  {
-    ContainerParameters expected = makeContainerParameters();
-    expected.advertisementPairings.clear();
-    expected.advertisementPairings.map[0xABCDEF0000000007ULL] = {};
-    String encoded;
-    suite.expect(ProdigyWire::serializeContainerParameters(encoded, expected), "container_params_encode_empty_advertisement_pairing_bucket");
-
-    ContainerParameters decoded;
-    suite.expect(ProdigyWire::deserializeContainerParameters(encoded, decoded), "container_params_decode_empty_advertisement_pairing_bucket");
-    suite.expect(decoded.advertisementPairings.map.contains(0xABCDEF0000000007ULL) == false,
-                 "container_params_decode_drops_empty_advertisement_pairing_bucket");
-    suite.expect(equalContainerParameters(expected, decoded), "container_params_empty_advertisement_pairing_bucket_semantic_roundtrip");
-  }
-
-  {
-    ContainerParameters expected = makeContainerParameters();
-    expected.subscriptionPairings.map[0xABCDEF0000000006ULL] = {};
-    expected.advertisementPairings.map[0xABCDEF0000000007ULL] = {};
-    String encoded;
-    suite.expect(ProdigyWire::serializeContainerParameters(encoded, expected), "container_params_encode_mixed_empty_pairing_buckets");
-
-    ContainerParameters decoded;
-    suite.expect(ProdigyWire::deserializeContainerParameters(encoded, decoded), "container_params_decode_mixed_empty_pairing_buckets");
-    suite.expect(equalContainerParameters(expected, decoded), "container_params_mixed_empty_pairing_buckets_semantic_roundtrip");
-  }
-
-  {
     ContainerPlan plan = {};
     ContainerParameters expected = makeContainerParameters();
     suite.expect(plan.statefulStoreSeedAuthority.protocolVersion == 0 &&
@@ -2825,7 +3146,7 @@ int main(int argc, char **argv)
     expected.wormholes.push_back(makeContainerParametersWormhole());
 
     String encoded;
-    BitseryEngine::serialize(encoded, expected);
+    suite.expect(ProdigyWire::serializeFullContainerParameters(encoded, expected), "container_params_full_payload_encode");
     int fd = Memfd::create("test.container.params"_ctv);
     suite.expect(fd >= 0 && Memfd::writeAll(fd, encoded), "container_params_full_payload_memfd_write");
 
@@ -3023,67 +3344,6 @@ int main(int argc, char **argv)
     }
     suite.expect(!ProdigyWire::deserializeResizeAdoptionDeclaration(overlong.data(), overlong.size(), decoded),
                  "resize_adoption_declared_timeout_over_600_is_refused");
-  }
-
-  {
-    String encoded;
-    suite.expect(
-        ProdigyWire::serializeAdvertisementPairingPayload(
-            encoded,
-            uint128_t(0x101),
-            uint128_t(0x202),
-            0xABCD000000000111ULL,
-            uint16_t(0xABCD),
-            true),
-        "advertisement_pairing_encode_wire");
-
-    uint128_t secret = 0;
-    uint128_t address = 0;
-    uint64_t service = 0;
-    uint16_t applicationID = 0;
-    bool activate = false;
-    suite.expect(
-        ProdigyWire::deserializeAdvertisementPairingPayload(encoded.data(), encoded.size(), secret, address, service, applicationID, activate),
-        "advertisement_pairing_decode_wire");
-    suite.expect(
-        secret == uint128_t(0x101) &&
-            address == uint128_t(0x202) &&
-            service == 0xABCD000000000111ULL &&
-            applicationID == uint16_t(0xABCD) &&
-            activate,
-        "advertisement_pairing_roundtrip_wire");
-  }
-
-  {
-    String encoded;
-    suite.expect(
-        ProdigyWire::serializeSubscriptionPairingPayload(
-            encoded,
-            uint128_t(0x505),
-            uint128_t(0x606),
-            0x4321000000000333ULL,
-            uint16_t(19'111),
-            uint16_t(0x4321),
-            false),
-        "subscription_pairing_encode_wire");
-
-    uint128_t secret = 0;
-    uint128_t address = 0;
-    uint64_t service = 0;
-    uint16_t port = 0;
-    uint16_t applicationID = 0;
-    bool activate = true;
-    suite.expect(
-        ProdigyWire::deserializeSubscriptionPairingPayload(encoded.data(), encoded.size(), secret, address, service, port, applicationID, activate),
-        "subscription_pairing_decode_wire");
-    suite.expect(
-        secret == uint128_t(0x505) &&
-            address == uint128_t(0x606) &&
-            service == 0x4321000000000333ULL &&
-            port == uint16_t(19'111) &&
-            applicationID == uint16_t(0x4321) &&
-            activate == false,
-        "subscription_pairing_roundtrip_wire");
   }
 
   {

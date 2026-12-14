@@ -16,11 +16,12 @@ type limitCollection struct {
 }
 
 // Every decoded collection with its minimum encoded element size. A minimal
-// element of every collection is that many zero bytes.
+// element of every collection is that many zero bytes, except a role
+// (ownServices) or a pairing tail, which collection writes.
 var limitParamsCollections = []limitCollection{
-	{"advertises", 10},
-	{"subscriptionPairings", 42},
-	{"advertisementPairings", 40},
+	{"ownServices", 7},
+	{"subscriptionPairings", 54},
+	{"advertisementPairings", 54},
 	{"flags", 8},
 	{"tlsIdentities", 52},
 	{"dnsSANs", 4},
@@ -72,20 +73,35 @@ func (encoder *limitEncoder) collection(name string) {
 	}
 	encoder.u32(encoder.count)
 	if encoder.elements {
-		encoder.zeros(int(encoder.count) * encoder.minimum[name])
+		element := make([]byte, encoder.minimum[name])
+		if name == "ownServices" || strings.HasSuffix(name, "Pairings") {
+			// A clients role; a pairing tail also names a one-byte peer.
+			element[0] = byte(ServiceRoleClients)
+			if len(element) == wirePairingTailMinBytes {
+				element[len(element)-2] = 1
+				element[len(element)-1] = 'A'
+			}
+		}
+		for index := uint32(0); index < encoder.count; index += 1 {
+			encoder.out.Write(element)
+		}
 	}
 }
 
 func encodeLimitContainerParameters(target string, count uint32, elements bool) []byte {
 	encoder := newLimitEncoder(limitParamsCollections, target, count, elements)
-	encoder.out.WriteString("PRDPAR01")
+	encoder.out.WriteString("PRDPAR02")
 	encoder.zeros(16)
 	encoder.u32(1)
 	encoder.u32(1)
 	_ = binary.Write(&encoder.out, binary.LittleEndian, uint16(1))
+	encoder.out.WriteByte(0) // no isolated child cgroups
 	encoder.u32(3)
 	encoder.zeros(8)
-	encoder.collection("advertises")
+	encoder.out.Write([]byte{1, 'A', 0}) // name "A", no own roles
+	encoder.u32(NoShardGroup)
+	encoder.u32(0)
+	encoder.collection("ownServices")
 	encoder.collection("subscriptionPairings")
 	encoder.collection("advertisementPairings")
 	encoder.zeros(18 + 2) // private6 prefix, justCrashed, datacenter tag
@@ -115,6 +131,7 @@ func encodeLimitContainerParameters(target string, count uint32, elements bool) 
 		encoder.zeros(8 + 4)
 		encoder.collection("keyRing")
 	}
+	encoder.zeros(8 + 4) // deployment, task attempt
 	return encoder.out.Bytes()
 }
 

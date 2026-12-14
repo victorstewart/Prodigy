@@ -74,6 +74,25 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     failure.assign("invalid plan: stateful mesh role prefixes must be derived from config.applicationID"_ctv);
     return false;
   }
+  // A container is told every pairing as (application, role, group), so a
+  // declared service must sit on one of the five roles.  topologyBridge is
+  // never declared: the runtime derives it.
+  for (const Advertisement& advertisement : plan.advertisements)
+  {
+    if (prodigyPairingServiceRole(advertisement.service) == 0)
+    {
+      failure.assign("invalid plan: every advertisement must name a role: clients, siblings, cousins, seeding or sharding"_ctv);
+      return false;
+    }
+  }
+  for (const Subscription& subscription : plan.subscriptions)
+  {
+    if (prodigyPairingServiceRole(subscription.service) == 0)
+    {
+      failure.assign("invalid plan: every subscription must name a role: clients, siblings, cousins, seeding or sharding"_ctv);
+      return false;
+    }
+  }
   if (plan.isStateful && !StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).hasDistinctServices())
   {
     failure.assign("invalid plan: stateful mesh roles must identify distinct services"_ctv);

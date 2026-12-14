@@ -207,9 +207,16 @@ inline void BrainBase::sendSingleHolderNotice(ContainerView *member, const Prodi
     // The machine's next state upload replays it.
     return;
   }
+  // The member learns the role and group of its own service, never its number.
   ProdigySingleHolderNotice notice = {};
-  notice.service = record.service;
+  notice.role = prodigyPairingServiceRole(record.service);
+  notice.shardGroup = prodigyPairingServiceShardGroup(record.service);
   notice.generation = record.generation;
+  if (notice.role == 0)
+  {
+    basics_log("single-holder notice skipped: service slot is not a deliverable role\n");
+    return;
+  }
   notice.isHolder = record.holderUUID != 0 && record.holderUUID == member->uuid;
   String body = {};
   prodigyEncodeSingleHolderNotice(notice, body);

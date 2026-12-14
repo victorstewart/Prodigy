@@ -1625,17 +1625,15 @@ public:
     armPeriodicMetricTick();
   }
 
-  void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) override
+  void subscriptionPairing(const ProdigyPairingFrame& pairing) override
   {
-    (void)service;
-    (void)applicationID;
-    applyRelayPairing(secret, address, port, activate);
+    applyRelayPairing(pairing.secret, pairing.address, pairing.port, pairing.activate);
   }
 
-  void singleHolder(uint64_t service, uint64_t generation, bool isHolder) override
+  void singleHolder(uint8_t role, uint32_t shardGroup, uint64_t generation, bool isHolder) override
   {
-    basics_log("pingpong single-holder service=%llu generation=%llu holder=%d\n",
-               (unsigned long long)service, (unsigned long long)generation, int(isHolder));
+    basics_log("pingpong single-holder role=%u shardGroup=%u generation=%llu holder=%d\n",
+               unsigned(role), unsigned(shardGroup), (unsigned long long)generation, int(isHolder));
     // Fault workload for the deployments matrix: the first holder of the
     // first generation exits once, after the configured delay, so Prodigy
     // must move the role.  The marker on its storage keeps the restarted
@@ -1906,24 +1904,26 @@ public:
     neuronHub->afterRing();
     if (serveStatefulClients)
     {
-      const uint64_t client = neuronHub->parameters.statefulMeshRoles.client;
-      auto assigned = neuronHub->parameters.advertisesOnPorts.find(client);
-      if (client == 0 || assigned == neuronHub->parameters.advertisesOnPorts.end() || assigned->second == 0)
+      // Its own group's clients service.
+      const ContainerParameters& parameters = neuronHub->parameters;
+      uint16_t port = 0;
+      for (const ContainerOwnService& own : parameters.ownServices)
+      {
+        if (own.role == uint8_t(ProdigySDK::ServiceRole::clients) && own.shardGroup == parameters.shardGroup) port = own.port;
+      }
+      if ((parameters.ownRoles & prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::clients))) == 0 || port == 0)
       {
         basics_log("PingPongContainer::prepare stateful client advertisement has no port\n");
         std::exit(EXIT_FAILURE);
       }
       server.useIPv6Listener();
-      server.setPort(assigned->second);
+      server.setPort(port);
     }
     if (relay)
     {
-      for (const auto& [service, pairings] : neuronHub->parameters.subscriptionPairings)
+      for (const ProdigyPairingFrame& pairing : neuronHub->parameters.subscriptionPairings)
       {
-        for (const SubscriptionPairing& pairing : pairings)
-        {
-          applyRelayPairing(pairing.secret, pairing.address, pairing.port, true);
-        }
+        applyRelayPairing(pairing.secret, pairing.address, pairing.port, true);
       }
       server.relayTo(&relayTargets);
     }

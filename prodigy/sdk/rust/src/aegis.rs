@@ -17,8 +17,10 @@ pub const AEGIS_NONCE_BYTES: usize = 16;
 pub const AEGIS_PAIRING_HASH_SEED: i64 = 0x4d59_5df4_d0f3_3173;
 pub const AEGIS_TAG_BYTES: usize = 16;
 
+/// Which side of a pairing this session is. Distinct from the crate's
+/// `ServiceRole` (clients, siblings, ...), which names the paired service.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ServiceRole
+pub enum AegisRole
 {
    #[default]
    None,
@@ -38,8 +40,9 @@ pub struct AegisFrameHeader
 pub struct AegisSession
 {
    pub secret: U128,
-   pub service: u64,
-   pub role: ServiceRole,
+   /// The pairing's transitional opaque token, hashed with the secret.
+   pub pairing_token: u64,
+   pub role: AegisRole,
 }
 
 impl AegisSession
@@ -48,8 +51,8 @@ impl AegisSession
    {
       Self {
          secret: pairing.secret,
-         service: pairing.service,
-         role: ServiceRole::Advertiser,
+         pairing_token: pairing.pairing_token,
+         role: AegisRole::Advertiser,
       }
    }
 
@@ -57,14 +60,14 @@ impl AegisSession
    {
       Self {
          secret: pairing.secret,
-         service: pairing.service,
-         role: ServiceRole::Subscriber,
+         pairing_token: pairing.pairing_token,
+         role: AegisRole::Subscriber,
       }
    }
 
    pub fn pairing_hash(&self) -> u64
    {
-      pairing_hash(&self.secret, self.service)
+      pairing_hash(&self.secret, self.pairing_token)
    }
 
    pub fn build_tfo_data(&self, aux: &[u8]) -> Vec<u8>
@@ -174,11 +177,12 @@ impl AegisSession
    }
 }
 
-pub fn pairing_hash(secret: &U128, service: u64) -> u64
+/// `gxhash64(secret[16] || pairing_token[8], AEGIS_PAIRING_HASH_SEED)`.
+pub fn pairing_hash(secret: &U128, pairing_token: u64) -> u64
 {
    let mut input = [0u8; 24];
    input[..16].copy_from_slice(&secret.bytes);
-   input[16..].copy_from_slice(&service.to_le_bytes());
+   input[16..].copy_from_slice(&pairing_token.to_le_bytes());
    gxhash64(&input, AEGIS_PAIRING_HASH_SEED)
 }
 
@@ -285,8 +289,8 @@ mod tests
                0x1e, 0x1f,
             ],
          },
-         service: 0x2233_0000_0000_1001,
-         role: ServiceRole::Subscriber,
+         pairing_token: 0x2233_0000_0000_1001,
+         role: AegisRole::Subscriber,
       }
    }
 
@@ -296,6 +300,29 @@ mod tests
       let session = demo_session();
       assert_eq!(session.pairing_hash().to_le_bytes().as_slice(), FIXTURE_AEGIS_HASH);
       assert_eq!(session.build_tfo_data(FIXTURE_AUX), FIXTURE_AEGIS_TFO);
+   }
+
+   #[test]
+   fn sessions_from_pairings_keep_the_fixture_hash()
+   {
+      let demo = demo_session();
+      let pairing = crate::Pairing {
+         activate: true,
+         role: crate::ServiceRole::Clients,
+         service_shard_group: crate::NO_SHARD_GROUP,
+         peer_shard_group: crate::NO_SHARD_GROUP,
+         port: 3210,
+         secret: demo.secret,
+         address: U128::default(),
+         pairing_token: demo.pairing_token,
+         peer_application_name: "Inventory".into(),
+      };
+      let subscriber = AegisSession::from_subscription(&pairing);
+      let advertiser = AegisSession::from_advertisement(&pairing);
+      assert_eq!(subscriber, demo);
+      assert_eq!(advertiser.role, AegisRole::Advertiser);
+      assert_eq!(subscriber.pairing_hash().to_le_bytes().as_slice(), FIXTURE_AEGIS_HASH);
+      assert_eq!(advertiser.pairing_hash(), subscriber.pairing_hash());
    }
 
    #[test]

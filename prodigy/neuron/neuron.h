@@ -668,7 +668,7 @@ protected:
   bytell_hash_map<uint128_t, Vector<String>> pendingAdvertisementPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingSubscriptionPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingCredentialRefreshes;
-  // The latest single-holder notice per (container, service).  Brain owns the
+  // The latest single-holder notice per (container, role, group).  Brain owns the
   // decision; the Neuron only relays it and replays it to the container's
   // control stream whenever that stream (re)connects.
   bytell_hash_map<uint128_t, Vector<ProdigySingleHolderNotice>> singleHolderNotices;
@@ -685,7 +685,7 @@ protected:
     Vector<ProdigySingleHolderNotice>& notices = singleHolderNotices[containerUUID];
     for (ProdigySingleHolderNotice& existing : notices)
     {
-      if (existing.service == notice.service)
+      if (existing.role == notice.role && existing.shardGroup == notice.shardGroup)
       {
         existing = notice;
         return;
@@ -3654,20 +3654,71 @@ protected:
   static bool pendingPairingActivationMatches(const String& payload, bool advertisement,
                                               uint128_t secret, uint128_t address, uint64_t service)
   {
-    uint128_t queuedSecret = 0, queuedAddress = 0;
-    uint64_t queuedService = 0;
-    uint16_t applicationID = 0, port = 0;
-    bool activate = false, replayRuntime = false;
-    const bool decoded = advertisement ?
-        ProdigyWire::deserializeAdvertisementPairingControlPayload(payload.data(), payload.size(), queuedSecret, queuedAddress,
-            queuedService, applicationID, activate, replayRuntime) :
-        ProdigyWire::deserializeSubscriptionPairingControlPayload(payload.data(), payload.size(), queuedSecret, queuedAddress,
-            queuedService, port, applicationID, activate, replayRuntime);
+    (void)advertisement;
+    ProdigyWire::NeuronPairingControl queued = {};
+    const bool decoded = ProdigyWire::deserializeNeuronPairingControlPayload(payload.data(), payload.size(), queued);
     // A removal is scoped by the service-secret capability. Its peer address
     // may already have been replaced by a newer forwarding projection, but it
     // must still cancel this exact deferred activation rather than revive it.
     (void)address;
-    return decoded && activate && queuedSecret == secret && queuedService == service;
+    return decoded && queued.activate && queued.secret == secret && queued.service == service;
+  }
+
+  // A withdrawal the Brain could not name still names the peer the container
+  // was told, from the pairing this plan holds.
+  static void pairingIdentityFromPlan(const ContainerPlan& plan, bool advertisement, ProdigyWire::NeuronPairingControl& control)
+  {
+    if (control.peerApplicationName.size() > 0) return;
+    if (advertisement)
+    {
+      if (const AdvertisementPairing *held = ContainerPlan::findPairing(plan.advertisementPairings,
+              AdvertisementPairing(control.secret, control.address, control.service)))
+      {
+        control.peerShardGroup = held->peerShardGroup;
+        control.peerApplicationName = held->peerApplicationName;
+      }
+      return;
+    }
+    if (const SubscriptionPairing *held = ContainerPlan::findPairing(plan.subscriptionPairings,
+            SubscriptionPairing(control.secret, control.address, control.service, control.port)))
+    {
+      control.peerShardGroup = held->peerShardGroup;
+      control.peerApplicationName = held->peerApplicationName;
+    }
+  }
+
+  static bool applyPairingControlToPlan(ContainerPlan& plan, bool advertisement, const ProdigyWire::NeuronPairingControl& control)
+  {
+    if (advertisement)
+    {
+      return plan.applyAdvertisementPairing(AdvertisementPairing(control.secret, control.address, control.service,
+                                                                 control.peerShardGroup, control.peerApplicationName),
+                                            control.activate);
+    }
+    return plan.applySubscriptionPairing(SubscriptionPairing(control.secret, control.address, control.service, control.port,
+                                                             control.peerShardGroup, control.peerApplicationName),
+                                         control.activate);
+  }
+
+  // Frames one pairing for the container.  A pairing on a slot that is not
+  // one of the five roles is never delivered; one without a valid peer name
+  // is an error and is skipped.  Returns true when a frame was queued.
+  static bool framePairingForContainer(Container *container, bool advertisement, const ProdigyWire::NeuronPairingControl& control,
+                                       uint16_t advertisedPort)
+  {
+    ProdigyPairingFrame frame = {};
+    String packedPayload;
+    if (ProdigyWire::containerPairingFrameFor(control.service, control.peerShardGroup,
+                                              advertisement ? advertisedPort : control.port, control.secret, control.address,
+                                              control.peerApplicationName, control.activate, frame) == false ||
+        prodigyEncodePairingFrame(frame, packedPayload) == false)
+    {
+      prodigyLogUndeliveredPairing(advertisement ? "neuron advertisementPairing" : "neuron subscriptionPairing",
+                                   container->plan.uuid, control.service, control.peerApplicationName);
+      return false;
+    }
+    return ProdigyWire::constructPackedFrame(container->wBuffer,
+        advertisement ? ContainerTopic::advertisementPairing : ContainerTopic::subscriptionPairing, packedPayload);
   }
 
   static void cancelPendingPairingActivation(Vector<String>& payloads, bool advertisement,
@@ -3735,134 +3786,44 @@ protected:
 
       for (String& payload : payloads)
       {
-        if (advertisement)
+        ProdigyWire::NeuronPairingControl control = {};
+        if (ProdigyWire::deserializeNeuronPairingControlPayload(payload.data(), payload.size(), control) == false)
         {
-          uint128_t secret = 0;
-          uint128_t address = 0;
-          uint64_t service = 0;
-          uint16_t applicationID = 0;
-          bool activate = false;
-          bool replayRuntime = false;
-          if (ProdigyWire::deserializeAdvertisementPairingControlPayload(
-                  payload.data(),
-                  payload.size(),
-                  secret,
-                  address,
-                  service,
-                  applicationID,
-                  activate,
-                  replayRuntime) == false)
-          {
-            continue;
-          }
-
-          if (activate && !container->pairingForwardingReady(address))
-          {
-            deferredPayloads.push_back(std::move(payload));
-            continue;
-          }
-          if (!activate)
-            cancelPendingPairingActivation(deferredPayloads, true, secret, address, service);
-
-          uint16_t advertisedPort = 0;
-          if (auto advertisement = container->plan.advertisements.find(service);
-              advertisement != container->plan.advertisements.end())
-          {
-            advertisedPort = advertisement->second.port;
-          }
-          const bool changed = container->plan.applyAdvertisementPairing(AdvertisementPairing(secret, address, service), activate);
-          if ((changed || replayRuntime) &&
-              container->syncDeclaredNetworkPairingPolicy(activate == false, address, advertisedPort, true) == false)
-          {
-            basics_log("neuron advertisementPairing network policy sync failed containerUUID=%llu\n",
-                       (unsigned long long)container->plan.uuid);
-            if (container->pid > 0)
-            {
-              ContainerManager::signalLiveContainerProcess(container, SIGKILL);
-            }
-            continue;
-          }
-          if (!activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
-            container->syncPeerOverlayRoutingProgram();
-          String packedPayload;
-          if (ProdigyWire::serializeAdvertisementPairingPayload(
-                  packedPayload,
-                  secret,
-                  address,
-                  service,
-                  applicationID,
-                  activate) == false)
-          {
-            continue;
-          }
-
-          if (ProdigyWire::constructPackedFrame(container->wBuffer, topic, packedPayload))
-          {
-            queuedMessages = true;
-          }
+          continue;
         }
-        else
+
+        if (control.activate && !container->pairingForwardingReady(control.address))
         {
-          uint128_t secret = 0;
-          uint128_t address = 0;
-          uint64_t service = 0;
-          uint16_t port = 0;
-          uint16_t applicationID = 0;
-          bool activate = false;
-          bool replayRuntime = false;
-          if (ProdigyWire::deserializeSubscriptionPairingControlPayload(
-                  payload.data(),
-                  payload.size(),
-                  secret,
-                  address,
-                  service,
-                  port,
-                  applicationID,
-                  activate,
-                  replayRuntime) == false)
-          {
-            continue;
-          }
+          deferredPayloads.push_back(std::move(payload));
+          continue;
+        }
+        if (!control.activate)
+        {
+          cancelPendingPairingActivation(deferredPayloads, advertisement, control.secret, control.address, control.service);
+          pairingIdentityFromPlan(container->plan, advertisement, control);
+        }
 
-          if (activate && !container->pairingForwardingReady(address))
+        const uint16_t advertisedPort = prodigyContainerAdvertisedPort(container->plan, control.service);
+        const bool changed = applyPairingControlToPlan(container->plan, advertisement, control);
+        if ((changed || control.replayRuntime) &&
+            container->syncDeclaredNetworkPairingPolicy(control.activate == false, control.address,
+                                                        advertisement ? advertisedPort : control.port, advertisement) == false)
+        {
+          basics_log("neuron %s network policy sync failed containerUUID=%llu\n",
+                     advertisement ? "advertisementPairing" : "subscriptionPairing",
+                     (unsigned long long)container->plan.uuid);
+          if (container->pid > 0)
           {
-            deferredPayloads.push_back(std::move(payload));
-            continue;
+            ContainerManager::signalLiveContainerProcess(container, SIGKILL);
           }
-          if (!activate)
-            cancelPendingPairingActivation(deferredPayloads, false, secret, address, service);
-
-          const bool changed = container->plan.applySubscriptionPairing(SubscriptionPairing(secret, address, service, port), activate);
-          if ((changed || replayRuntime) &&
-              container->syncDeclaredNetworkPairingPolicy(activate == false, address, port, false) == false)
-          {
-            basics_log("neuron subscriptionPairing network policy sync failed containerUUID=%llu\n",
-                       (unsigned long long)container->plan.uuid);
-            if (container->pid > 0)
-            {
-              ContainerManager::signalLiveContainerProcess(container, SIGKILL);
-            }
-            continue;
-          }
-          if (!activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
-            container->syncPeerOverlayRoutingProgram();
-          String packedPayload;
-          if (ProdigyWire::serializeSubscriptionPairingPayload(
-                  packedPayload,
-                  secret,
-                  address,
-                  service,
-                  port,
-                  applicationID,
-                  activate) == false)
-          {
-            continue;
-          }
-
-          if (ProdigyWire::constructPackedFrame(container->wBuffer, topic, packedPayload))
-          {
-            queuedMessages = true;
-          }
+          continue;
+        }
+        if (!control.activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
+          container->syncPeerOverlayRoutingProgram();
+        (void)topic;
+        if (framePairingForContainer(container, advertisement, control, advertisedPort))
+        {
+          queuedMessages = true;
         }
       }
       if (!deferredPayloads.empty()) pendingPairings.insert_or_assign(container->plan.uuid, std::move(deferredPayloads));
@@ -5492,10 +5453,11 @@ public:
   // notice. A dropped notice is not acknowledged; Brain resends it. Returns
   // nullptr once the notice was delivered or its recorded acknowledgement
   // re-sent, otherwise the reason it was held.
-  const char *relayStatefulMemberRetirement(Container *container, const ProdigyStatefulMemberRetirementNotice& notice,
+  const char *relayStatefulMemberRetirement(Container *container, const ProdigyStatefulMemberRetirementControl& control,
                                             const String& payload)
   {
-    if (!container->plan.isStateful || container->plan.config.applicationID != notice.applicationID ||
+    const ProdigyStatefulMemberRetirementNotice& notice = control.notice;
+    if (!container->plan.isStateful || container->plan.config.applicationID != control.applicationID ||
         container->plan.uuid == notice.containerUUID) return "not-a-recipient";
     if (container->pendingDestroy || container->pid <= 0 || !streamIsActive(container) ||
         !container->plan.runtimeReady || hasPendingStartupPairings(container->plan.uuid)) return "recipient-not-ready";
@@ -9637,16 +9599,20 @@ public:
         }
       case NeuronTopic::statefulMemberRetired:
         {
-          // recipientUUID(16) notice(variable)
+          // recipientUUID(16) control(variable): the recipient's application
+          // and deployment, then the notice the container receives as is.
           uint128_t uuid = 0; String encoded = {};
           Message::extractArg<ArgumentNature::fixed>(args, uuid);
           Message::extractToStringView(args, encoded);
-          ProdigyStatefulMemberRetirementNotice notice = {};
+          ProdigyStatefulMemberRetirementControl control = {};
           auto live = containers.find(uuid);
           if (args != terminal || live == containers.end() || !live->second ||
-              !ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
-                  reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), notice)) break;
-          (void)relayStatefulMemberRetirement(live->second, notice, encoded);
+              !ProdigyWire::deserializeStatefulMemberRetirementControlPayload(
+                  reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), control)) break;
+          String notice = {};
+          notice.setInvariant(encoded.data() + (prodigyStatefulMemberRetirementControlBytes - prodigyStatefulMemberRetirementNoticeBytes),
+                              prodigyStatefulMemberRetirementNoticeBytes);
+          (void)relayStatefulMemberRetirement(live->second, control, notice);
           break;
         }
       case NeuronTopic::statefulStoreSeedAuthority:
@@ -11037,152 +11003,28 @@ public:
           break;
         }
       case NeuronTopic::advertisementPairing:
-        {
-          // containerUUID(16) secret(16) address(16) service(8) applicationID(2) activate(1)
-
-          uint128_t containerUUID = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
-
-          if (args > terminal)
-          {
-            basics_log("neuron advertisementPairing malformed bounds args=%p terminal=%p\n", args, terminal);
-            break;
-          }
-
-          uint32_t payloadBytes = uint32_t(terminal - args);
-          uint128_t secret = 0;
-          uint128_t address = 0;
-          uint64_t service = 0;
-          uint16_t applicationID = 0;
-          bool activate = false;
-          bool replayRuntime = false;
-          if (ProdigyWire::deserializeAdvertisementPairingControlPayload(
-                  args,
-                  uint64_t(terminal - args),
-                  secret,
-                  address,
-                  service,
-                  applicationID,
-                  activate,
-                  replayRuntime) == false)
-          {
-            basics_log("neuron advertisementPairing malformed payload containerUUID=%llu payloadBytes=%u\n",
-                       (unsigned long long)containerUUID,
-                       unsigned(payloadBytes));
-            break;
-          }
-
-          if (auto it = containers.find(containerUUID); it != containers.end())
-          {
-            Container *container = it->second;
-            if (container->pendingDestroy)
-            {
-              basics_log("neuron advertisementPairing skip pendingDestroy containerUUID=%llu payloadBytes=%u\n",
-                         (unsigned long long)containerUUID,
-                         unsigned(payloadBytes));
-              break;
-            }
-
-            uint16_t advertisedPort = 0;
-            if (auto advertisement = container->plan.advertisements.find(service);
-                advertisement != container->plan.advertisements.end())
-            {
-              advertisedPort = advertisement->second.port;
-            }
-            if (activate && !container->pairingForwardingReady(address))
-            {
-              queuePendingPairing(pendingAdvertisementPairings, containerUUID, args, terminal);
-              break;
-            }
-            if (!activate)
-              cancelPendingPairingActivation(pendingAdvertisementPairings, containerUUID, true, secret, address, service);
-            bool changed = container->plan.applyAdvertisementPairing(AdvertisementPairing(secret, address, service), activate);
-            basics_log("neuron advertisementPairing apply containerUUID=%llu payloadBytes=%u streamActive=%d\n",
-                       (unsigned long long)containerUUID,
-                       unsigned(payloadBytes),
-                       int(streamIsActive(container)));
-
-            if (changed || replayRuntime)
-            {
-              if ((changed || replayRuntime) &&
-                  container->syncDeclaredNetworkPairingPolicy(activate == false, address, advertisedPort, true) == false)
-              {
-                basics_log("neuron advertisementPairing network policy sync failed containerUUID=%llu\n",
-                           (unsigned long long)containerUUID);
-                if (container->pid > 0)
-                {
-                  ContainerManager::signalLiveContainerProcess(container, SIGKILL);
-                }
-                break;
-              }
-              if (streamIsActive(container))
-              {
-                String packedPayload;
-                if (ProdigyWire::serializeAdvertisementPairingPayload(
-                        packedPayload,
-                        secret,
-                        address,
-                        service,
-                        applicationID,
-                        activate) &&
-                    ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::advertisementPairing, packedPayload))
-                {
-                  Ring::queueSend(container);
-                }
-              }
-              else
-              {
-                queuePendingPairing(pendingAdvertisementPairings, containerUUID, args, terminal);
-              }
-            }
-            if (!activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
-              container->syncPeerOverlayRoutingProgram();
-          }
-          else
-          {
-            if (!activate)
-              cancelPendingPairingActivation(pendingAdvertisementPairings, containerUUID, true, secret, address, service);
-            queuePendingPairing(pendingAdvertisementPairings, containerUUID, args, terminal);
-            basics_log("neuron advertisementPairing missing containerUUID=%llu payloadBytes=%u\n",
-                       (unsigned long long)containerUUID,
-                       unsigned(payloadBytes));
-          }
-
-          break;
-        }
       case NeuronTopic::subscriptionPairing:
         {
-          // containerUUID(16) secret(16) address(16) service(8) port(2) applicationID(2) activate(1)
+          // containerUUID(16) then ProdigyWire::NeuronPairingControl
+          const bool advertisement = NeuronTopic(message->topic) == NeuronTopic::advertisementPairing;
+          const char *topicName = advertisement ? "advertisementPairing" : "subscriptionPairing";
+          auto& pendingPairings = advertisement ? pendingAdvertisementPairings : pendingSubscriptionPairings;
 
           uint128_t containerUUID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
 
           if (args > terminal)
           {
-            basics_log("neuron subscriptionPairing malformed bounds args=%p terminal=%p\n", args, terminal);
+            basics_log("neuron %s malformed bounds args=%p terminal=%p\n", topicName, args, terminal);
             break;
           }
 
           uint32_t payloadBytes = uint32_t(terminal - args);
-          uint128_t secret = 0;
-          uint128_t address = 0;
-          uint64_t service = 0;
-          uint16_t port = 0;
-          uint16_t applicationID = 0;
-          bool activate = false;
-          bool replayRuntime = false;
-          if (ProdigyWire::deserializeSubscriptionPairingControlPayload(
-                  args,
-                  uint64_t(terminal - args),
-                  secret,
-                  address,
-                  service,
-                  port,
-                  applicationID,
-                  activate,
-                  replayRuntime) == false)
+          ProdigyWire::NeuronPairingControl control = {};
+          if (ProdigyWire::deserializeNeuronPairingControlPayload(args, uint64_t(terminal - args), control) == false)
           {
-            basics_log("neuron subscriptionPairing malformed payload containerUUID=%llu payloadBytes=%u\n",
+            basics_log("neuron %s malformed payload containerUUID=%llu payloadBytes=%u\n",
+                       topicName,
                        (unsigned long long)containerUUID,
                        unsigned(payloadBytes));
             break;
@@ -11193,30 +11035,42 @@ public:
             Container *container = it->second;
             if (container->pendingDestroy)
             {
-              basics_log("neuron subscriptionPairing skip pendingDestroy containerUUID=%llu payloadBytes=%u\n",
+              basics_log("neuron %s skip pendingDestroy containerUUID=%llu payloadBytes=%u\n",
+                         topicName,
                          (unsigned long long)containerUUID,
                          unsigned(payloadBytes));
               break;
             }
 
-            if (activate && !container->pairingForwardingReady(address))
+            const uint16_t advertisedPort = prodigyContainerAdvertisedPort(container->plan, control.service);
+            if (control.activate && !container->pairingForwardingReady(control.address))
             {
-              queuePendingPairing(pendingSubscriptionPairings, containerUUID, args, terminal);
+              queuePendingPairing(pendingPairings, containerUUID, args, terminal);
               break;
             }
-            if (!activate)
-              cancelPendingPairingActivation(pendingSubscriptionPairings, containerUUID, false, secret, address, service);
-            bool changed = container->plan.applySubscriptionPairing(SubscriptionPairing(secret, address, service, port), activate);
-            basics_log("neuron subscriptionPairing apply containerUUID=%llu payloadBytes=%u streamActive=%d\n",
+            if (!control.activate)
+            {
+              cancelPendingPairingActivation(pendingPairings, containerUUID, advertisement, control.secret, control.address,
+                                             control.service);
+              pairingIdentityFromPlan(container->plan, advertisement, control);
+            }
+            bool changed = applyPairingControlToPlan(container->plan, advertisement, control);
+            basics_log("neuron %s apply containerUUID=%llu payloadBytes=%u streamActive=%d\n",
+                       topicName,
                        (unsigned long long)containerUUID,
                        unsigned(payloadBytes),
                        int(streamIsActive(container)));
 
-            if (changed || replayRuntime)
+            if (changed || control.replayRuntime)
             {
-              if ((changed || replayRuntime) && container->syncDeclaredNetworkPairingPolicy(activate == false, address, port, false) == false)
+              const bool activate = control.activate;
+              const uint128_t address = control.address;
+              if (container->syncDeclaredNetworkPairingPolicy(activate == false, address,
+                                                              advertisement ? advertisedPort : control.port,
+                                                              advertisement) == false)
               {
-                basics_log("neuron subscriptionPairing network policy sync failed containerUUID=%llu\n",
+                basics_log("neuron %s network policy sync failed containerUUID=%llu\n",
+                           topicName,
                            (unsigned long long)containerUUID);
                 if (container->pid > 0)
                 {
@@ -11226,34 +11080,30 @@ public:
               }
               if (streamIsActive(container))
               {
-                String packedPayload;
-                if (ProdigyWire::serializeSubscriptionPairingPayload(
-                        packedPayload,
-                        secret,
-                        address,
-                        service,
-                        port,
-                        applicationID,
-                        activate) &&
-                    ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::subscriptionPairing, packedPayload))
+                if (framePairingForContainer(container, advertisement, control, advertisedPort))
                 {
                   Ring::queueSend(container);
                 }
               }
               else
               {
-                queuePendingPairing(pendingSubscriptionPairings, containerUUID, args, terminal);
+                // The queued control keeps the identity filled from the plan.
+                String identified = {};
+                if (ProdigyWire::serializeNeuronPairingControlPayload(identified, control))
+                  queuePendingPairing(pendingPairings, containerUUID, identified.data(), identified.data() + identified.size());
               }
             }
-            if (!activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
+            if (!control.activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
               container->syncPeerOverlayRoutingProgram();
           }
           else
           {
-            if (!activate)
-              cancelPendingPairingActivation(pendingSubscriptionPairings, containerUUID, false, secret, address, service);
-            queuePendingPairing(pendingSubscriptionPairings, containerUUID, args, terminal);
-            basics_log("neuron subscriptionPairing missing containerUUID=%llu payloadBytes=%u\n",
+            if (!control.activate)
+              cancelPendingPairingActivation(pendingPairings, containerUUID, advertisement, control.secret, control.address,
+                                             control.service);
+            queuePendingPairing(pendingPairings, containerUUID, args, terminal);
+            basics_log("neuron %s missing containerUUID=%llu payloadBytes=%u\n",
+                       topicName,
                        (unsigned long long)containerUUID,
                        unsigned(payloadBytes));
           }

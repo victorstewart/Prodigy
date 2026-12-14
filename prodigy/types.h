@@ -19,6 +19,7 @@
 #include <prodigy/biphasal.key.h>
 #include <prodigy/server.state.h>
 #include <prodigy/sha256.digest.h>
+#include <prodigy/pairing.wire.h>
 #include <macros/datacenter.h>
 #include <switchboard/common/constants.h>
 
@@ -5942,6 +5943,9 @@ class DeploymentStatusReport {
 public:
 
   uint64_t versionID;
+  // The Brain's ID for this deployment, so an operator command can name it
+  // as NAME@VERSION without composing it.
+  uint64_t deploymentID = 0;
 
   DeploymentState state = DeploymentState::none;
   int64_t stateSinceMs;
@@ -6136,6 +6140,7 @@ public:
   {
     string.appendTabs(nTabs);
     string.snprintf_tab_add<"versionID: {itoa}\n"_ctv>(nTabs, versionID);
+    string.snprintf_tab_add<"deploymentID: {itoa}\n"_ctv>(nTabs, deploymentID);
 
     string.appendTabs(nTabs);
     string.append("state: "_ctv);
@@ -6271,6 +6276,7 @@ template <typename S>
 static void serialize(S&& serializer, DeploymentStatusReport& report)
 {
   serializer.value8b(report.versionID);
+  serializer.value8b(report.deploymentID);
 
   serializer.value1b(report.state);
   serializer.value8b(report.stateSinceMs);
@@ -6310,12 +6316,47 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
       [](auto& nested, DeploymentStatusReport::StoreAdoption& adoption) { DeploymentStatusReport::serialize(nested, adoption); });
 }
 
+// A subscription of an application's current plan whose application has no
+// deployment to advertise it yet, so it is not paired.  A reserved name that
+// never deploys (a typo) stays visible here.
+class UnpairedSubscription {
+public:
+
+  String applicationName;
+  uint8_t role = 0; // ProdigySDK::ServiceRole
+  uint32_t shardGroup = ProdigySDK::NoShardGroup;
+
+  bool operator==(const UnpairedSubscription&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, UnpairedSubscription& subscription)
+{
+  serializer.text1b(subscription.applicationName, ProdigySDK::MaxApplicationNameBytes);
+  serializer.value1b(subscription.role);
+  serializer.value4b(subscription.shardGroup);
+}
+
+static inline const char *prodigyServiceRoleName(uint8_t role)
+{
+  switch (role)
+  {
+    case uint8_t(ProdigySDK::ServiceRole::clients): return "clients";
+    case uint8_t(ProdigySDK::ServiceRole::siblings): return "siblings";
+    case uint8_t(ProdigySDK::ServiceRole::cousins): return "cousins";
+    case uint8_t(ProdigySDK::ServiceRole::seeding): return "seeding";
+    case uint8_t(ProdigySDK::ServiceRole::sharding): return "sharding";
+    default: return "invalid";
+  }
+}
+
 class ApplicationStatusReport {
 public:
 
   uint16_t applicationID;
   String applicationName;
   Vector<DeploymentStatusReport> deploymentReports;
+  Vector<UnpairedSubscription> unpairedSubscriptions;
 
   void stringify(String& string, uint8_t nTabs = 0) const
   {
@@ -6337,6 +6378,22 @@ public:
     {
       dreport.stringify(string, nTabs + 1);
       string.append("\n");
+    }
+
+    for (const UnpairedSubscription& unpaired : unpairedSubscriptions)
+    {
+      String role = {};
+      role.assign(prodigyServiceRoleName(unpaired.role));
+      if (unpaired.shardGroup == ProdigySDK::NoShardGroup)
+      {
+        string.snprintf_tab_add<"unpairedSubscription: {} {} (application has no deployment)\n"_ctv>(
+            nTabs + 1, unpaired.applicationName, role);
+      }
+      else
+      {
+        string.snprintf_tab_add<"unpairedSubscription: {} {} shardGroup={itoa} (application has no deployment)\n"_ctv>(
+            nTabs + 1, unpaired.applicationName, role, unpaired.shardGroup);
+      }
     }
   }
 };
@@ -7166,6 +7223,7 @@ static void serialize(S&& serializer, ApplicationStatusReport& report)
   serializer.value2b(report.applicationID);
   serializer.text1b(report.applicationName, UINT32_MAX);
   serializer.object(report.deploymentReports);
+  serializer.object(report.unpairedSubscriptions);
 }
 
 static inline bool prodigyReportRenderIPAddressLiteral(const IPAddress& address, String& text)
@@ -11350,17 +11408,22 @@ static inline bool prodigyRecoveryProgressValid(const ProdigyRecoveryProgress& p
 
 // The notice Neuron forwards to a surviving member, and that member's
 // acknowledgement. Both are fixed little-endian layouts (ProdigyWire) so
-// every SDK decodes them without a serializer.
-constexpr static uint8_t prodigyStatefulMemberRetirementNoticeVersion = 1;
-constexpr static uint32_t prodigyStatefulMemberRetirementNoticeBytes = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16;
+// every SDK decodes them without a serializer. The container-facing notice
+// (version 2) names only members; Brain hands Neuron the recipient's own
+// application and deployment beside it (ProdigyStatefulMemberRetirementControl).
+constexpr static uint8_t prodigyStatefulMemberRetirementNoticeVersion = 2;
+constexpr static uint8_t prodigyStatefulMemberRetirementAckVersion = 1;
+// version, sequence, containerUUID, address, shardGroup,
+// replacementContainerUUID, replacementAddress
+constexpr static uint32_t prodigyStatefulMemberRetirementNoticeBytes = 1 + 8 + 16 + 16 + 4 + 16 + 16;
 constexpr static uint32_t prodigyStatefulMemberRetirementAckBytes = 1 + 8 + 16;
+// applicationID, deploymentID, then the notice
+constexpr static uint32_t prodigyStatefulMemberRetirementControlBytes = 2 + 8 + prodigyStatefulMemberRetirementNoticeBytes;
 
 class ProdigyStatefulMemberRetirementNotice {
 public:
   uint8_t version = prodigyStatefulMemberRetirementNoticeVersion;
   uint64_t sequence = 0;
-  uint16_t applicationID = 0;
-  uint64_t deploymentID = 0;
   uint128_t containerUUID = 0;
   uint128_t address = 0;
   uint32_t shardGroup = 0;
@@ -11370,9 +11433,20 @@ public:
   bool operator==(const ProdigyStatefulMemberRetirementNotice&) const = default;
 };
 
+// Brain to Neuron only: the notice plus the application and deployment whose
+// members may receive it.
+class ProdigyStatefulMemberRetirementControl {
+public:
+  uint16_t applicationID = 0;
+  uint64_t deploymentID = 0;
+  ProdigyStatefulMemberRetirementNotice notice;
+
+  bool operator==(const ProdigyStatefulMemberRetirementControl&) const = default;
+};
+
 class ProdigyStatefulMemberRetirementAck {
 public:
-  uint8_t version = prodigyStatefulMemberRetirementNoticeVersion;
+  uint8_t version = prodigyStatefulMemberRetirementAckVersion;
   uint64_t sequence = 0;
   uint128_t containerUUID = 0;
 
@@ -11382,31 +11456,36 @@ public:
 static inline bool prodigyStatefulMemberRetirementNoticeValid(const ProdigyStatefulMemberRetirementNotice& notice)
 {
   return notice.version == prodigyStatefulMemberRetirementNoticeVersion && notice.sequence != 0 &&
-      notice.sequence != UINT64_MAX && notice.applicationID != 0 &&
-      uint16_t(notice.deploymentID >> 48) == notice.applicationID && notice.containerUUID != 0 &&
+      notice.sequence != UINT64_MAX && notice.containerUUID != 0 &&
       notice.replacementContainerUUID != notice.containerUUID &&
       (notice.replacementContainerUUID != 0 || notice.replacementAddress == 0);
 }
 
+static inline bool prodigyStatefulMemberRetirementControlValid(const ProdigyStatefulMemberRetirementControl& control)
+{
+  return control.applicationID != 0 && uint16_t(control.deploymentID >> 48) == control.applicationID &&
+      prodigyStatefulMemberRetirementNoticeValid(control.notice);
+}
+
 static inline bool prodigyStatefulMemberRetirementAckValid(const ProdigyStatefulMemberRetirementAck& ack)
 {
-  return ack.version == prodigyStatefulMemberRetirementNoticeVersion && ack.sequence != 0 &&
+  return ack.version == prodigyStatefulMemberRetirementAckVersion && ack.sequence != 0 &&
       ack.sequence != UINT64_MAX && ack.containerUUID != 0;
 }
 
-static inline ProdigyStatefulMemberRetirementNotice prodigyStatefulMemberRetirementNoticeFor(
+static inline ProdigyStatefulMemberRetirementControl prodigyStatefulMemberRetirementControlFor(
     const ProdigyStatefulMemberRetirement& record)
 {
-  ProdigyStatefulMemberRetirementNotice notice = {};
-  notice.sequence = record.sequence;
-  notice.applicationID = record.applicationID;
-  notice.deploymentID = record.deploymentID;
-  notice.containerUUID = record.containerUUID;
-  notice.address = record.address;
-  notice.shardGroup = record.shardGroup;
-  notice.replacementContainerUUID = record.replacementContainerUUID;
-  notice.replacementAddress = record.replacementAddress;
-  return notice;
+  ProdigyStatefulMemberRetirementControl control = {};
+  control.applicationID = record.applicationID;
+  control.deploymentID = record.deploymentID;
+  control.notice.sequence = record.sequence;
+  control.notice.containerUUID = record.containerUUID;
+  control.notice.address = record.address;
+  control.notice.shardGroup = record.shardGroup;
+  control.notice.replacementContainerUUID = record.replacementContainerUUID;
+  control.notice.replacementAddress = record.replacementAddress;
+  return control;
 }
 
 // The serial rollout coordinator's durable record (master-authority v34
@@ -12125,6 +12204,10 @@ static void serialize(S&& serializer, VerticalScaler& scaler)
   serializer.value4b(scaler.increment);
 }
 
+// A pairing as Prodigy holds it: the internal service number plus the peer's
+// identity, so a container can be told the peer by name.  The identity does
+// not take part in equality: one pairing is its secret, address, service (and
+// port), whatever name it was delivered under.
 class SubscriptionPairing {
 public:
 
@@ -12132,6 +12215,8 @@ public:
   uint128_t address; // this is the address of the advertiser
   uint64_t service;
   uint16_t port; // the port on which the advertiser advertises this service
+  uint32_t peerShardGroup = ProdigySDK::NoShardGroup; // the advertiser's own shard group
+  String peerApplicationName; // the advertiser's application
 
   bool operator==(const SubscriptionPairing& other) const
   {
@@ -12145,6 +12230,15 @@ public:
         service(_service),
         port(_port)
   {}
+  SubscriptionPairing(uint128_t _secret, uint128_t _address, uint64_t _service, uint16_t _port,
+                      uint32_t _peerShardGroup, const String& _peerApplicationName)
+      : secret(_secret),
+        address(_address),
+        service(_service),
+        port(_port),
+        peerShardGroup(_peerShardGroup),
+        peerApplicationName(_peerApplicationName)
+  {}
 };
 
 template <typename S>
@@ -12154,6 +12248,8 @@ static void serialize(S&& serializer, SubscriptionPairing& pairing)
   serializer.value16b(pairing.address);
   serializer.value8b(pairing.service);
   serializer.value2b(pairing.port);
+  serializer.value4b(pairing.peerShardGroup);
+  serializer.text1b(pairing.peerApplicationName, ProdigySDK::MaxApplicationNameBytes);
 }
 
 class AdvertisementPairing {
@@ -12162,6 +12258,8 @@ public:
   uint128_t secret;
   uint128_t address; // this is the address of the subscriber
   uint64_t service;
+  uint32_t peerShardGroup = ProdigySDK::NoShardGroup; // the subscriber's own shard group
+  String peerApplicationName; // the subscriber's application
 
   bool operator==(const AdvertisementPairing& other) const
   {
@@ -12174,6 +12272,14 @@ public:
         address(_address),
         service(_service)
   {}
+  AdvertisementPairing(uint128_t _secret, uint128_t _address, uint64_t _service,
+                       uint32_t _peerShardGroup, const String& _peerApplicationName)
+      : secret(_secret),
+        address(_address),
+        service(_service),
+        peerShardGroup(_peerShardGroup),
+        peerApplicationName(_peerApplicationName)
+  {}
 };
 
 template <typename S>
@@ -12182,6 +12288,8 @@ static void serialize(S&& serializer, AdvertisementPairing& pairing)
   serializer.value16b(pairing.secret);
   serializer.value16b(pairing.address);
   serializer.value8b(pairing.service);
+  serializer.value4b(pairing.peerShardGroup);
+  serializer.text1b(pairing.peerApplicationName, ProdigySDK::MaxApplicationNameBytes);
 }
 
 class ServiceBlueprint {
@@ -12311,6 +12419,7 @@ public:
 
   uint128_t uuid;
   ApplicationConfig config;
+  String applicationName; // the container's own application; the Brain names it from its reservations
   bytell_hash_map<uint64_t, Subscription> subscriptions;
   bytell_hash_map<uint64_t, Advertisement> advertisements;
   bytell_hash_subvector<uint64_t, SubscriptionPairing> subscriptionPairings;
@@ -12419,6 +12528,38 @@ public:
     return applyAdvertisementPairing(pairing, activate);
   }
 
+  // A re-delivered pairing keeps its place; only a known peer identity
+  // replaces the one held.
+  template <typename Pairing>
+  static void refreshPairingIdentity(bytell_hash_subvector<uint64_t, Pairing>& pairings, const Pairing& pairing)
+  {
+    if (pairing.peerApplicationName.size() == 0) return;
+    auto it = pairings.find(pairing.service);
+    if (it == pairings.end()) return;
+    for (Pairing& existing : it->second)
+    {
+      if (existing == pairing)
+      {
+        existing.peerShardGroup = pairing.peerShardGroup;
+        existing.peerApplicationName = pairing.peerApplicationName;
+      }
+    }
+  }
+
+  // The held record of a pairing, so a withdrawal that names only the
+  // capability can still tell the container which peer it was.
+  template <typename Pairing>
+  static const Pairing *findPairing(const bytell_hash_subvector<uint64_t, Pairing>& pairings, const Pairing& pairing)
+  {
+    auto it = pairings.map.find(pairing.service);
+    if (it == pairings.map.end()) return nullptr;
+    for (const Pairing& existing : it->second)
+    {
+      if (existing == pairing) return &existing;
+    }
+    return nullptr;
+  }
+
   bool applyAdvertisementPairing(const AdvertisementPairing& pairing, bool activate)
   {
     if (activate)
@@ -12451,6 +12592,7 @@ public:
         return true;
       }
 
+      refreshPairingIdentity(advertisementPairings, pairing);
       return replaced;
     }
 
@@ -12539,6 +12681,7 @@ public:
         return true;
       }
 
+      refreshPairingIdentity(subscriptionPairings, pairing);
       return replaced;
     }
 
@@ -12641,6 +12784,7 @@ static void serialize(S&& serializer, ContainerPlan& plan)
   // which no longer decode.
   serializer.value1b(plan.hasCredentialBundle);
   serializer.object(plan.credentialBundle);
+  serializer.text1b(plan.applicationName, ProdigySDK::MaxApplicationNameBytes);
   serializer.value1b(plan.initialEmptyStoreAuthorized);
   serializer.value1b(plan.recoveryHeld);
   serializer.text1b(plan.recoveryHeldReason, prodigyRecoveryProgressReasonMaxBytes);
@@ -14201,7 +14345,51 @@ static void serialize(S&& serializer, ProdigyPersistentMasterAuthorityPackage& p
       serializer, package.runtimeState, &package.containerRuntimeStates, &package.servingRuntimeStates);
 }
 
-class ContainerParameters { // startup payload for container launch; stateful mesh and topology metadata use the full serializer path
+// One service this member advertises, as its startup parameters name it.
+class ContainerOwnService {
+public:
+
+  uint8_t role = 0; // ProdigySDK::ServiceRole
+  uint32_t shardGroup = ProdigySDK::NoShardGroup;
+  uint16_t port = 0;
+
+  bool operator==(const ContainerOwnService&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ContainerOwnService& service)
+{
+  serializer.value1b(service.role);
+  serializer.value4b(service.shardGroup);
+  serializer.value2b(service.port);
+}
+
+// A startup pairing in the full form: the pairing body from `role` onward,
+// activate implied.  The name is carried in a fixed field and checked by
+// prodigyContainerParametersIdentityValid after decoding.
+template <typename S>
+static void serialize(S&& serializer, ProdigyPairingFrame& frame)
+{
+  serializer.value1b(frame.role);
+  serializer.value4b(frame.serviceShardGroup);
+  serializer.value4b(frame.peerShardGroup);
+  serializer.value2b(frame.port);
+  serializer.value16b(frame.secret);
+  serializer.value16b(frame.address);
+  serializer.value8b(frame.pairingToken);
+  serializer.value1b(frame.nameLength);
+  // An impossible length reads as no name, which no reader accepts.
+  if (frame.nameLength > ProdigySDK::MaxApplicationNameBytes) frame.nameLength = 0;
+  for (uint8_t& byte : frame.peerApplicationName) serializer.value1b(byte);
+}
+
+// The own-roles bit of a role: bit r is set when this member holds role r.
+constexpr static uint8_t prodigyOwnRoleBit(uint8_t role)
+{
+  return uint8_t(1u << role);
+}
+
+class ContainerParameters { // startup payload for container launch; stateful topology metadata uses the full serializer path
 public:
 
   uint128_t uuid;
@@ -14219,9 +14407,16 @@ public:
   int lowCPU;
   int highCPU;
 
-  bytell_hash_map<uint64_t, uint16_t> advertisesOnPorts;
-  bytell_hash_subvector<uint64_t, SubscriptionPairing> subscriptionPairings;
-  bytell_hash_subvector<uint64_t, AdvertisementPairing> advertisementPairings;
+  // What a container learns about its place in the mesh: its own name, the
+  // roles it holds, its group, what it advertises, and its peers by name.
+  // Prodigy's numeric services stay in the Neuron's ContainerPlan.
+  String applicationName;
+  uint8_t ownRoles = 0;
+  uint32_t shardGroup = ProdigySDK::NoShardGroup;
+  uint32_t shardGroups = 0;
+  Vector<ContainerOwnService> ownServices;
+  Vector<ProdigyPairingFrame> subscriptionPairings; // startup tails, activate implied
+  Vector<ProdigyPairingFrame> advertisementPairings;
 
   IPPrefix private6;
   Vector<Wormhole> wormholes;
@@ -14233,7 +14428,6 @@ public:
 
   bool hasCredentialBundle = false;
   CredentialBundle credentialBundle;
-  StatefulMeshRoles statefulMeshRoles;
   StatefulTopology statefulTopology;
 
   Vector<uint64_t> flags;
@@ -14243,6 +14437,33 @@ public:
   // appended tail.
   ProdigyStatefulStoreSeedAuthority statefulStoreSeedAuthority = {.protocolVersion = 0};
 };
+
+// Every reader of either startup form applies this: an own name of 1-96
+// bytes of [A-Za-z0-9_.-], role bits 1-5 only, own services and peers on one
+// of the five roles, and every peer named.
+static inline bool prodigyContainerParametersIdentityValid(const ContainerParameters& parameters)
+{
+  constexpr uint8_t roleBits = prodigyOwnRoleBit(1) | prodigyOwnRoleBit(2) | prodigyOwnRoleBit(3) |
+      prodigyOwnRoleBit(4) | prodigyOwnRoleBit(5);
+  if (!ProdigySDK::applicationNameValid(parameters.applicationName.data(), parameters.applicationName.size()) ||
+      (parameters.ownRoles & uint8_t(~roleBits)) != 0)
+  {
+    return false;
+  }
+  for (const ContainerOwnService& service : parameters.ownServices)
+  {
+    if (!ProdigySDK::serviceRoleValid(service.role)) return false;
+  }
+  for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings)
+  {
+    if (!prodigyPairingFrameEncodable(pairing)) return false;
+  }
+  for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings)
+  {
+    if (!prodigyPairingFrameEncodable(pairing)) return false;
+  }
+  return true;
+}
 
 enum class StatefulInitialStoreDisposition : uint64_t {
   mustRecover = 0,
@@ -14342,20 +14563,13 @@ static void prodigySerializeContainerParameterFields(S&& serializer, ContainerPa
   serializer.value4b(params.lowCPU);
   serializer.value4b(params.highCPU);
 
-  serializer.ext(params.advertisesOnPorts, bitsery::ext::BytellHashMap {}, [](S& serializer, uint64_t& service, uint16_t& port) {
-    serializer.value8b(service);
-    serializer.value2b(port);
-  });
-
-  serializer.ext(params.subscriptionPairings, bitsery::ext::BytellHashSubvector {}, [](S& serializer, uint64_t& service, Vector<SubscriptionPairing>& pairings) {
-    serializer.value8b(service);
-    serializer.container(pairings, UINT32_MAX);
-  });
-
-  serializer.ext(params.advertisementPairings, bitsery::ext::BytellHashSubvector {}, [](S& serializer, uint64_t& service, Vector<AdvertisementPairing>& pairings) {
-    serializer.value8b(service);
-    serializer.container(pairings, UINT32_MAX);
-  });
+  serializer.text1b(params.applicationName, ProdigySDK::MaxApplicationNameBytes);
+  serializer.value1b(params.ownRoles);
+  serializer.value4b(params.shardGroup);
+  serializer.value4b(params.shardGroups);
+  serializer.container(params.ownServices, UINT16_MAX);
+  serializer.container(params.subscriptionPairings, UINT16_MAX);
+  serializer.container(params.advertisementPairings, UINT16_MAX);
 
   serializer.object(params.private6);
   serializer.object(params.wormholes);
@@ -14366,7 +14580,6 @@ static void prodigySerializeContainerParameterFields(S&& serializer, ContainerPa
 
   serializer.value1b(params.hasCredentialBundle);
   serializer.object(params.credentialBundle);
-  serializer.object(params.statefulMeshRoles);
   serializer.object(params.statefulTopology);
   serializer.container8b(params.flags, UINT32_MAX);
 }

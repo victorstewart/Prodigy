@@ -19,6 +19,7 @@ use prodigy_sdk::{
    MetricPair,
    NeuronHub,
    ResourceDelta,
+   ServiceRole,
    SubscriptionPairing,
    TlsIdentity,
 };
@@ -26,6 +27,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout, Instant};
 
+// The advertiser's application name, as its deployment plan declares it. The
+// subscriber recognizes its pairing by this name and the `clients` role.
+const ADVERTISER_APPLICATION: &str = "RustMeshPingPongAdvertiser";
 const PINGPONG_ROUNDS: u32 = 3;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -50,7 +54,7 @@ enum Role
    Subscriber,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Event
 {
    AdvertisementPairing(AdvertisementPairing),
@@ -177,11 +181,11 @@ async fn main() -> io::Result<()>
    let private6 = private6_addr(&parameters)?;
 
    let bootstrap_sink = reactor.sink();
-   for pairing in parameters.advertisement_pairings.iter().copied()
+   for pairing in parameters.advertisement_pairings.iter().cloned()
    {
       let _ = bootstrap_sink.app(Event::AdvertisementPairing(pairing));
    }
-   for pairing in parameters.subscription_pairings.iter().copied()
+   for pairing in parameters.subscription_pairings.iter().cloned()
    {
       let _ = bootstrap_sink.app(Event::SubscriptionPairing(pairing));
    }
@@ -220,6 +224,8 @@ async fn main() -> io::Result<()>
          ReactorEvent::App(Event::SubscriptionPairing(pairing)) =>
          {
             if pairing.activate
+               && pairing.role == ServiceRole::Clients
+               && pairing.peer_application_name == ADVERTISER_APPLICATION
             {
                saw_pairing = true;
                if mesh_started == false
@@ -251,9 +257,9 @@ async fn main() -> io::Result<()>
 
 fn role_from_parameters(parameters: &ContainerParameters) -> io::Result<Role>
 {
-   if let Some(advertise) = parameters.advertises.first()
+   if let Some(service) = parameters.own_services.iter().find(|service| service.role == ServiceRole::Clients)
    {
-      return Ok(Role::Advertiser { port: advertise.port });
+      return Ok(Role::Advertiser { port: service.port });
    }
 
    Ok(Role::Subscriber)

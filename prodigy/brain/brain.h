@@ -2374,7 +2374,6 @@ public:
   bytell_hash_set<Mothership *> activeMotherships;
   bytell_hash_set<String> pendingReservedApplicationNames;
   bytell_hash_set<uint16_t> pendingReservedApplicationIDs;
-  bytell_hash_set<uint16_t> pendingServiceReservationApplications;
   bytell_hash_set<uint16_t> pendingApiCredentialApplications;
   struct PendingConfigureOwnershipReceipt
   {
@@ -2563,7 +2562,6 @@ public:
   Vector<PublicTlsDNS01CleanupIntent> publicTlsDNS01CleanupIntents;
   uint32_t publicTlsDNS01CleanupDispatchDepth = 0;
   bytell_hash_map<String, uint16_t> reservedApplicationIDsByName;
-  bytell_hash_map<uint16_t, String> reservedApplicationNamesByID;
   bytell_hash_map<String, ApplicationServiceIdentity> reservedApplicationServicesByNameKey;
   bytell_hash_map<uint64_t, ApplicationServiceIdentity> reservedApplicationServicesByID;
   bytell_hash_map<uint32_t, String> reservedApplicationServiceNamesBySlotKey;
@@ -11035,8 +11033,8 @@ public:
     if (send.sentAtMs != 0 && send.ioGeneration == neuron->ioGeneration &&
         nowMs - send.sentAtMs < statefulMemberRetirementResendMs) return;
     String payload;
-    if (!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(
-            payload, prodigyStatefulMemberRetirementNoticeFor(record))) return;
+    if (!ProdigyWire::serializeStatefulMemberRetirementControlPayload(
+            payload, prodigyStatefulMemberRetirementControlFor(record))) return;
     send.ioGeneration = neuron->ioGeneration;
     send.sentAtMs = nowMs;
     Message::construct(neuron->wBuffer, NeuronTopic::statefulMemberRetired, member->uuid, payload);
@@ -51584,6 +51582,19 @@ public:
             {
               ApplicationDeployment *workingDeployment = it->second;
 
+              // A subscription of the current plan to an application with no
+              // deployment yet cannot pair; name it so a typo stays visible.
+              for (const Subscription& subscription : workingDeployment->plan.subscriptions)
+              {
+                const uint16_t subscribedApplicationID = uint16_t(subscription.service >> 48);
+                if (deploymentsByApp.contains(subscribedApplicationID)) continue;
+                UnpairedSubscription unpaired = {};
+                unpaired.applicationName = pairingApplicationName(subscribedApplicationID);
+                unpaired.role = prodigyPairingServiceRole(subscription.service);
+                unpaired.shardGroup = prodigyPairingServiceShardGroup(subscription.service);
+                report.unpairedSubscriptions.push_back(std::move(unpaired));
+              }
+
               do
               {
                 DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
@@ -51612,6 +51623,7 @@ public:
               if (newestFailure)
               {
                 report.deploymentReports.push_back(newestFailure->terminalReport);
+                report.deploymentReports.back().deploymentID = newestFailure->deploymentID;
               }
             }
 
@@ -52855,205 +52867,6 @@ public:
           String serializedResponse;
           BitseryEngine::serialize(serializedResponse, response);
           Message::construct(mothership->wBuffer, MothershipTopic::configureManagementEndpoint, serializedResponse);
-          break;
-        }
-      case MothershipTopic::reserveServiceID:
-        {
-          // request{4}
-          String serializedRequest;
-          Message::extractToStringView(args, serializedRequest);
-
-          ApplicationServiceReserveRequest request;
-          ApplicationServiceReserveResponse response;
-          response.success = false;
-
-          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
-          {
-            response.failure.assign("invalid request payload"_ctv);
-          }
-          else if (request.serviceName.size() == 0)
-          {
-            response.failure.assign("serviceName required"_ctv);
-          }
-          else
-          {
-            uint16_t applicationID = request.applicationID;
-            if (applicationID == 0 && request.applicationName.size() > 0)
-            {
-              if (resolveReservedApplicationID(request.applicationName, applicationID) == false)
-              {
-                response.failure.assign("applicationName not reserved"_ctv);
-              }
-            }
-
-            if (response.failure.size() == 0)
-            {
-              if (applicationID == 0)
-              {
-                response.failure.assign("applicationID required"_ctv);
-              }
-              else if (pendingReservedApplicationIDs.contains(applicationID) ||
-                       pendingServiceReservationApplications.contains(applicationID))
-              {
-                response.failure.assign("service reservation durability pending; retry"_ctv);
-              }
-              else if (isApplicationIDReserved(applicationID) == false)
-              {
-                response.failure.assign("applicationID not reserved"_ctv);
-              }
-              else
-              {
-                response.applicationID = applicationID;
-                if (auto byID = reservedApplicationNamesByID.find(applicationID); byID != reservedApplicationNamesByID.end())
-                {
-                  response.applicationName = byID->second;
-                }
-                else
-                {
-                  response.applicationName.assign(request.applicationName.data(), request.applicationName.size());
-                }
-                response.serviceName.assign(request.serviceName.data(), request.serviceName.size());
-
-                ApplicationServiceIdentity existing;
-                if (resolveReservedApplicationService(applicationID, request.serviceName, existing))
-                {
-                  if (request.requestedServiceSlot != 0 && request.requestedServiceSlot != existing.serviceSlot)
-                  {
-                    response.failure.assign("serviceName already reserved with different serviceSlot"_ctv);
-                  }
-                  else if (request.kind != ApplicationServiceIdentity::Kind::unspecified && request.kind != existing.kind)
-                  {
-                    response.failure.assign("serviceName already reserved with different kind"_ctv);
-                  }
-                  else
-                  {
-                    response.service = materializeReservedService(existing);
-                    response.serviceSlot = existing.serviceSlot;
-                    response.kind = existing.kind;
-                    response.success = true;
-                    response.created = false;
-                  }
-                }
-                else if (request.createIfMissing == false)
-                {
-                  response.failure.assign("serviceName not reserved"_ctv);
-                }
-                else
-                {
-                  ApplicationServiceIdentity identity;
-                  identity.applicationID = applicationID;
-                  identity.serviceName = request.serviceName;
-                  identity.kind = request.kind;
-                  const auto priorNextServiceSlot = nextReservableServiceSlotByApplication.find(applicationID);
-                  const bool hadPreviousNextServiceSlot = priorNextServiceSlot != nextReservableServiceSlotByApplication.end();
-                  const uint8_t previousNextServiceSlot = hadPreviousNextServiceSlot ? priorNextServiceSlot->second : 0;
-
-                  if (request.kind == ApplicationServiceIdentity::Kind::unspecified)
-                  {
-                    response.failure.assign("service kind required to create service"_ctv);
-                  }
-                  else if (request.requestedServiceSlot != 0)
-                  {
-                    identity.serviceSlot = request.requestedServiceSlot;
-                  }
-                  else
-                  {
-                    identity.serviceSlot = takeNextReservableServiceSlot(applicationID);
-                    if (identity.serviceSlot == 0)
-                    {
-                      response.failure.assign("serviceSlot allocation exhausted"_ctv);
-                    }
-                  }
-
-                  if (response.failure.size() == 0)
-                  {
-                    String reserveFailure;
-                    if (reserveApplicationServiceMapping(identity, &reserveFailure) == false)
-                    {
-                      response.failure = reserveFailure;
-                    }
-                    else
-                    {
-                      response.service = materializeReservedService(identity);
-                      response.serviceSlot = identity.serviceSlot;
-                      response.kind = identity.kind;
-                      response.success = true;
-                      response.created = true;
-                      ApplicationServiceIdentity candidate = identity;
-                      candidate.serviceName.assign(identity.serviceName.data(), identity.serviceName.size());
-                      const String candidateNameKey = makeReservedServiceNameKey(candidate.applicationID, candidate.serviceName);
-                      const uint64_t candidateService = materializeReservedService(candidate);
-                      const uint32_t candidateSlotKey = makeReservedServiceSlotKey(candidate.applicationID, candidate.serviceSlot);
-                      const uint64_t authorityEpoch = masterAuthorityEpoch;
-                      const uint64_t streamIncarnation = mothership->connectionIncarnation;
-                      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-                      pendingServiceReservationApplications.insert(applicationID);
-                      persistLocalRuntimeStateAsync(
-                          [this, lifetime, mothership, streamIncarnation, authorityEpoch, candidate = std::move(candidate),
-                           candidateNameKey, candidateService, candidateSlotKey, previousNextServiceSlot,
-                           hadPreviousNextServiceSlot, response = std::move(response)](bool durable) mutable {
-                            if (lifetime.expired()) return;
-                            pendingServiceReservationApplications.erase(candidate.applicationID);
-                            if (masterAuthorityEpoch != authorityEpoch) return;
-                            auto current = reservedApplicationServicesByNameKey.find(candidateNameKey);
-                            auto currentService = reservedApplicationServicesByID.find(candidateService);
-                            auto currentSlot = reservedApplicationServiceNamesBySlotKey.find(candidateSlotKey);
-                            const bool candidateCurrent = current != reservedApplicationServicesByNameKey.end() &&
-                                                          current->second.applicationID == candidate.applicationID &&
-                                                          current->second.serviceSlot == candidate.serviceSlot &&
-                                                          current->second.kind == candidate.kind &&
-                                                          current->second.serviceName.equals(candidate.serviceName) &&
-                                                          currentService != reservedApplicationServicesByID.end() &&
-                                                          currentService->second.serviceName.equals(candidate.serviceName) &&
-                                                          currentSlot != reservedApplicationServiceNamesBySlotKey.end() &&
-                                                          currentSlot->second.equals(candidate.serviceName);
-                            if (durable == false)
-                            {
-                              if (candidateCurrent)
-                              {
-                                reservedApplicationServicesByNameKey.erase(candidateNameKey);
-                                reservedApplicationServicesByID.erase(candidateService);
-                                reservedApplicationServiceNamesBySlotKey.erase(candidateSlotKey);
-                                if (hadPreviousNextServiceSlot)
-                                {
-                                  nextReservableServiceSlotByApplication.insert_or_assign(candidate.applicationID, previousNextServiceSlot);
-                                }
-                                else
-                                {
-                                  nextReservableServiceSlotByApplication.erase(candidate.applicationID);
-                                }
-                              }
-                              response.success = false;
-                              response.created = false;
-                              response.failure.assign("failed to persist service reservation"_ctv);
-                            }
-                            else if (candidateCurrent && nBrains > 1)
-                            {
-                              String serializedIdentity;
-                              BitseryEngine::serialize(serializedIdentity, candidate);
-                              queueBrainReplication(BrainTopic::replicateApplicationServiceReservation, serializedIdentity);
-                            }
-
-                            if (activeMotherships.contains(mothership) == false ||
-                                mothership->connectionIncarnation != streamIncarnation ||
-                                streamIsActive(mothership) == false || Ring::socketIsClosing(mothership)) return;
-                            String serializedResponse = {};
-                            BitseryEngine::serialize(serializedResponse, response);
-                            Message::construct(mothership->wBuffer, MothershipTopic::reserveServiceID,
-                                               serializedResponse);
-                      (void)flushActiveMothershipSendBuffer(mothership, "request-durable");
-                          });
-                      break;
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          String serializedResponse;
-          BitseryEngine::serialize(serializedResponse, response);
-          Message::construct(mothership->wBuffer, MothershipTopic::reserveServiceID, serializedResponse);
           break;
         }
       case MothershipTopic::upsertTlsVaultFactory:

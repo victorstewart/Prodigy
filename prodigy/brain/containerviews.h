@@ -316,25 +316,42 @@ public:
     heldAdvertisementPairings.clear();
   }
 
-  bool sendAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate, bool replayRuntime)
+  // The peer's name as the container is told it.  A subscriber's peer is the
+  // service's own application; an advertiser's is the subscriber's.
+  String pairingPeerName(uint16_t peerApplicationID) const
   {
-    String payload;
-    bool serialized = replayRuntime
-        ? ProdigyWire::serializeAdvertisementPairingControlPayload(payload, secret, address, service, applicationID, activate, true)
-        : ProdigyWire::serializeAdvertisementPairingPayload(payload, secret, address, service, applicationID, activate);
-    return serialized && proxySendPairingPayload(NeuronTopic::advertisementPairing, payload, address, activate);
+    return thisBrain ? thisBrain->pairingApplicationName(peerApplicationID) : String();
   }
 
-  bool sendSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate, bool replayRuntime)
+  bool sendPairing(NeuronTopic topic, uint128_t secret, uint128_t address, uint64_t service, uint16_t port,
+                   uint32_t peerShardGroup, const String& peerApplicationName, bool activate, bool replayRuntime)
   {
+    ProdigyWire::NeuronPairingControl control = {};
+    control.secret = secret;
+    control.address = address;
+    control.service = service;
+    control.port = port;
+    control.peerShardGroup = peerShardGroup;
+    control.peerApplicationName = peerApplicationName;
+    control.activate = activate;
+    control.replayRuntime = replayRuntime;
     String payload;
-    bool serialized = replayRuntime
-        ? ProdigyWire::serializeSubscriptionPairingControlPayload(payload, secret, address, service, port, applicationID, activate, true)
-        : ProdigyWire::serializeSubscriptionPairingPayload(payload, secret, address, service, port, applicationID, activate);
-    return serialized && proxySendPairingPayload(NeuronTopic::subscriptionPairing, payload, address, activate);
+    if (ProdigyWire::serializeNeuronPairingControlPayload(payload, control) == false)
+    {
+      basics_log("containerview pairing not sent: invalid peer application name\n");
+      return false;
+    }
+    return proxySendPairingPayload(topic, payload, address, activate);
   }
 
-  void deliverAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate, bool replayRuntime)
+  uint16_t advertisedPort(uint64_t service) const
+  {
+    auto it = advertisements.find(service);
+    return it == advertisements.end() ? uint16_t(0) : it->second.port;
+  }
+
+  void deliverAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t subscriberApplicationID,
+                                   const uint32_t *subscriberShardGroup, bool activate, bool replayRuntime)
   {
     if (suppressStartupPairingNotifications)
     {
@@ -344,22 +361,29 @@ public:
     AdvertisementPairing *held = findHeldPairing(heldAdvertisementPairings, address, service);
     if (activate == false)
     {
+      // A withdrawal repeats exactly what the process holds, its peer included.
       if (held == nullptr) return;
-      if (sendAdvertisementPairing(held->secret, address, service, applicationID, false, false))
+      if (sendPairing(NeuronTopic::advertisementPairing, held->secret, address, service, advertisedPort(service),
+                      held->peerShardGroup, held->peerApplicationName, false, false))
         eraseHeldPairing(heldAdvertisementPairings, address, service);
       return;
     }
 
+    AdvertisementPairing pairing(secret, address, service,
+        subscriberShardGroup ? *subscriberShardGroup : (held ? held->peerShardGroup : ProdigySDK::NoShardGroup),
+        pairingPeerName(subscriberApplicationID));
     if (held != nullptr && held->secret != secret)
     {
-      if (sendAdvertisementPairing(held->secret, address, service, applicationID, false, false) == false) return;
+      if (sendPairing(NeuronTopic::advertisementPairing, held->secret, address, service, advertisedPort(service),
+                      held->peerShardGroup, held->peerApplicationName, false, false) == false) return;
       eraseHeldPairing(heldAdvertisementPairings, address, service);
     }
-    if (sendAdvertisementPairing(secret, address, service, applicationID, true, replayRuntime))
-      holdPairing(heldAdvertisementPairings, AdvertisementPairing(secret, address, service));
+    if (sendPairing(NeuronTopic::advertisementPairing, secret, address, service, advertisedPort(service),
+                    pairing.peerShardGroup, pairing.peerApplicationName, true, replayRuntime))
+      holdPairing(heldAdvertisementPairings, pairing);
   }
 
-  void deliverSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate, bool replayRuntime)
+  void deliverSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, bool activate, bool replayRuntime)
   {
     if (suppressStartupPairingNotifications)
     {
@@ -382,38 +406,56 @@ public:
                    int(runtimeReady));
       PRODIGY_DEBUG_FLUSH();
       if (held == nullptr) return;
-      if (sendSubscriptionPairing(held->secret, address, service, held->port, applicationID, false, false))
+      if (sendPairing(NeuronTopic::subscriptionPairing, held->secret, address, service, held->port, held->peerShardGroup,
+                      held->peerApplicationName, false, false))
         eraseHeldPairing(heldSubscriptionPairings, address, service);
       return;
     }
 
+    // The advertiser member is its service's own group, and the service's
+    // application is the advertiser's.
+    SubscriptionPairing pairing(secret, address, service, port, prodigyPairingServiceShardGroup(service),
+                                pairingPeerName(uint16_t(service >> 48)));
     if (held != nullptr && (held->secret != secret || held->port != port))
     {
-      if (sendSubscriptionPairing(held->secret, address, service, held->port, applicationID, false, false) == false) return;
+      if (sendPairing(NeuronTopic::subscriptionPairing, held->secret, address, service, held->port, held->peerShardGroup,
+                      held->peerApplicationName, false, false) == false) return;
       eraseHeldPairing(heldSubscriptionPairings, address, service);
     }
-    if (sendSubscriptionPairing(secret, address, service, port, applicationID, true, replayRuntime))
-      holdPairing(heldSubscriptionPairings, SubscriptionPairing(secret, address, service, port));
+    if (sendPairing(NeuronTopic::subscriptionPairing, secret, address, service, port, pairing.peerShardGroup,
+                    pairing.peerApplicationName, true, replayRuntime))
+      holdPairing(heldSubscriptionPairings, pairing);
   }
 
+  // The subscriber's shard group comes from the node the mesh is pairing
+  // (advertisementPairingFor); without one, from the held record.
   void advertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID, bool activate) override
   {
-    deliverAdvertisementPairing(secret, address, service, applicationID, activate, false);
+    const uint32_t group = pairingSubscriber ? pairingSubscriber->pairingShardGroup() : ProdigySDK::NoShardGroup;
+    deliverAdvertisementPairing(secret, address, service, applicationID, pairingSubscriber ? &group : nullptr, activate, false);
   }
 
   void replayAdvertisementPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t applicationID) override
   {
-    deliverAdvertisementPairing(secret, address, service, applicationID, true, true);
+    const uint32_t group = pairingSubscriber ? pairingSubscriber->pairingShardGroup() : ProdigySDK::NoShardGroup;
+    deliverAdvertisementPairing(secret, address, service, applicationID, pairingSubscriber ? &group : nullptr, true, true);
   }
 
   void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) override
   {
-    deliverSubscriptionPairing(secret, address, service, port, applicationID, activate, false);
+    (void)applicationID;
+    deliverSubscriptionPairing(secret, address, service, port, activate, false);
   }
 
   void replaySubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID) override
   {
-    deliverSubscriptionPairing(secret, address, service, port, applicationID, true, true);
+    (void)applicationID;
+    deliverSubscriptionPairing(secret, address, service, port, true, true);
+  }
+
+  uint32_t pairingShardGroup(void) const override
+  {
+    return isStateful ? shardGroup : ProdigySDK::NoShardGroup;
   }
 
   uint128_t pairingAddress(void) const override
@@ -647,11 +689,11 @@ public:
 
         if (replayRuntime)
         {
-          replayAdvertisementPairing(secret, subscriber->pairingAddress(), service, subscriber->applicationID);
+          replayAdvertisementPairingFor(subscriber, secret, subscriber->pairingAddress(), service);
         }
         else
         {
-          advertisementPairing(secret, subscriber->pairingAddress(), service, subscriber->applicationID, true);
+          advertisementPairingFor(subscriber, secret, subscriber->pairingAddress(), service, true);
         }
       }
     }
@@ -759,7 +801,7 @@ public:
         const auto *held = findHeldPairing(advertiser->heldAdvertisementPairings, address, service);
         if (secret != 0 && (held == nullptr || held->secret != secret))
         {
-          advertiser->advertisementPairing(secret, address, service, applicationID, true);
+          advertiser->advertisementPairingFor(this, secret, address, service, true);
         }
       }
     }
@@ -807,7 +849,9 @@ public:
           continue;
         }
 
-        plan.subscriptionPairings.emplace(service, thisBrain->mesh->pairingSecretFor(advertiser, this, service), advertiser->pairingAddress(), service, advertisementIt->second.port);
+        plan.subscriptionPairings.emplace(service, thisBrain->mesh->pairingSecretFor(advertiser, this, service), advertiser->pairingAddress(), service,
+                                          advertisementIt->second.port, prodigyPairingServiceShardGroup(service),
+                                          pairingPeerName(uint16_t(service >> 48)));
       }
     }
 
@@ -820,7 +864,8 @@ public:
           continue;
         }
 
-        plan.advertisementPairings.emplace(service, thisBrain->mesh->pairingSecretFor(this, subscriber, service), subscriber->pairingAddress(), service);
+        plan.advertisementPairings.emplace(service, thisBrain->mesh->pairingSecretFor(this, subscriber, service), subscriber->pairingAddress(), service,
+                                           subscriber->pairingShardGroup(), pairingPeerName(subscriber->applicationID));
       }
     }
   }
@@ -831,6 +876,7 @@ public:
 
     plan.uuid = uuid;
     plan.config = (configOverride ? *configOverride : dplan.config);
+    plan.applicationName = pairingPeerName(plan.config.applicationID);
     plan.subscriptions = subscriptions;
     plan.advertisements = advertisements;
     plan.requiresDatacenterUniqueTag = dplan.requiresDatacenterUniqueTag;

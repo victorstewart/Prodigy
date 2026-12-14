@@ -26,7 +26,7 @@ boundary](WIRE.md#containerparameters) before choosing an integration path.
 
 The shared lifecycle is short:
 
-1. Load packed `PRDPAR01` `ContainerParameters`, preferring `PRODIGY_PARAMS_FD`, then `argv[1]`.
+1. Load packed `PRDPAR02` `ContainerParameters`, preferring `PRODIGY_PARAMS_FD`, then `argv[1]`.
 2. Seed local state from initial pairings before consuming live control frames.
 3. Incrementally decode the shared framed control stream.
 4. Apply pairing, resource, and credentials callbacks; acknowledge updates according to the contract.

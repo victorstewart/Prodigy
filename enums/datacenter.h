@@ -28,7 +28,10 @@ enum class MothershipTopic : uint16_t {
   pullApplicationReport,
   updateProdigy,
   reserveApplicationID,
-  reserveServiceID,
+  // 12 carried the retired named-service reservation; pairing uses only
+  // application names and roles. The slot stays reserved (never reuse or
+  // renumber); Brain ingress rejects it.
+  reserved12,
   upsertTlsVaultFactory,
   upsertApiCredentialSet,
   mintClientTlsIdentity,
@@ -186,8 +189,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "updateProdigy";
     case MothershipTopic::reserveApplicationID:
       return "reserveApplicationID";
-    case MothershipTopic::reserveServiceID:
-      return "reserveServiceID";
+    case MothershipTopic::reserved12:
+      return "reserved12";
     case MothershipTopic::upsertTlsVaultFactory:
       return "upsertTlsVaultFactory";
     case MothershipTopic::upsertApiCredentialSet:

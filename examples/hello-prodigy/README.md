@@ -35,9 +35,9 @@ archive in `.run/releases/`; it does not publish anything.
 
 ## Deploy versions
 
-Mothership reserves the `HelloProdigy` application ID and `http` stateless
-service, registers `hello-prodigy-public-ipv4`, and materializes the symbolic
-plan values before deployment. `tools/evaluation/session.py` follows that flow.
+Mothership reserves the `HelloProdigy` application ID, resolves its
+`clients` role service from the name, registers `hello-prodigy-public-ipv4`,
+and materializes the symbolic plan values before deployment. `tools/evaluation/session.py` follows that flow.
 Deploy v1 first; deploy v2 with its v2 artifact as an application update, not a
 runtime update. The plans carry no `config.versionID`: Mothership assigns
 version 1 to the first submit and version 2 to the update. Once live, the expected endpoint is

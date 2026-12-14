@@ -9,7 +9,7 @@ import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "1.0.0"
 export const WIRE_SERIES = "WIRE_V1"
-export const WIRE_PROTOCOL_VERSION = 3
+export const WIRE_PROTOCOL_VERSION = 4
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -18,7 +18,7 @@ export const AEGIS_NONCE_BYTES = 16
 export const AEGIS_PAIRING_HASH_SEED = 0x4d595df4d0f33173n
 export const AEGIS_TAG_BYTES = 16
 
-const CONTAINER_PARAMETERS_MAGIC = Buffer.from("PRDPAR01", "ascii")
+const CONTAINER_PARAMETERS_MAGIC = Buffer.from("PRDPAR02", "ascii")
 const CREDENTIAL_BUNDLE_MAGIC = Buffer.from("PRDBUN01", "ascii")
 const CREDENTIAL_DELTA_MAGIC = Buffer.from("PRDDEL01", "ascii")
 const FRAME_HEADER_SIZE = 8
@@ -41,9 +41,8 @@ const WIRE_TLS_IDENTITY_MIN_BYTES = 52 // 4 strings, u64, 2 i64, 3 arrays
 const WIRE_API_CREDENTIAL_MIN_BYTES = 48 // 3 strings, u64, 3 i64, map
 const WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES = 73 // u64, u8, 16, 32, 2 i64
 const WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES = 16 // u64, string, array
-const WIRE_ADVERTISED_PORT_MIN_BYTES = 10 // u64, u16
-const WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES = 42 // 2 u128, u64, u16
-const WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES = 40 // 2 u128, u64
+const WIRE_OWN_SERVICE_MIN_BYTES = 7 // u8, u32, u16
+const WIRE_STARTUP_PAIRING_MIN_BYTES = 54 // pairing tail with a 1-byte name
 const WIRE_FLAG_MIN_BYTES = 8 // u64
 
 export class ProtocolError extends Error
@@ -106,30 +105,90 @@ export class IPPrefix
    }
 }
 
-export interface AdvertisedPort
+// The role of a paired service. The values match Prodigy's
+// prodigy/sdk/cpp/prodigy_service_role.h; 0 and 6-255 are invalid on the wire.
+export const ServiceRole =
 {
-   service: bigint
+   Clients: 1,
+   Siblings: 2,
+   Cousins: 3,
+   Seeding: 4,
+   Sharding: 5
+} as const
+
+export type ServiceRole = (typeof ServiceRole)[keyof typeof ServiceRole]
+
+// A stateless application's service, or a peer that has no shard group.
+export const NO_SHARD_GROUP = 0xffffffff
+export const MAX_APPLICATION_NAME_BYTES = 96
+
+export function serviceRoleValid(role: number): role is ServiceRole
+{
+   return Number.isInteger(role) && role >= ServiceRole.Clients && role <= ServiceRole.Sharding
+}
+
+// Application names are 1-96 bytes of [A-Za-z0-9_.-].
+export function applicationNameValid(name: string | Uint8Array): boolean
+{
+   const bytes = typeof name === "string" ? Buffer.from(name, "latin1") : name
+   if (typeof name === "string" && Buffer.byteLength(name, "utf8") !== bytes.length)
+   {
+      return false
+   }
+   if (bytes.length === 0 || bytes.length > MAX_APPLICATION_NAME_BYTES)
+   {
+      return false
+   }
+
+   for (const byte of bytes)
+   {
+      const valid = (byte >= 0x61 && byte <= 0x7a) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x30 && byte <= 0x39)
+         || byte === 0x5f || byte === 0x2d || byte === 0x2e
+      if (!valid)
+      {
+         return false
+      }
+   }
+
+   return true
+}
+
+// One service this member advertises.
+export interface OwnService
+{
+   role: ServiceRole
+   shardGroup: number
    port: number
 }
 
-export interface AdvertisementPairing
+// A pairing as a container sees it: the peer application's name, the role of
+// the paired service and its shard groups, then the address and the rest. The
+// subscription (topic 5) and advertisement (topic 4) frames carry this one
+// record; the direction supplies the meaning. In a subscriber's pairing the
+// peer is the advertiser. In an advertiser's pairing the peer is the
+// subscriber, and role/serviceShardGroup say which of this container's own
+// services it is for.
+export interface Pairing
 {
-   secret: U128
-   address: U128
-   service: bigint
-   applicationId: number
    activate: boolean
+   role: ServiceRole
+   // The paired service's group, or NO_SHARD_GROUP for a stateless advertiser.
+   serviceShardGroup: number
+   // The peer member's own group, or NO_SHARD_GROUP if the peer is stateless.
+   peerShardGroup: number
+   // The advertiser's port.
+   port: number
+   secret: U128
+   // The peer container's address.
+   address: U128
+   // Transitional and opaque: Prodigy removes it in a later wire version.
+   // Applications must not read it; AegisSession uses it for the pairing hash.
+   pairingToken: bigint
+   peerApplicationName: string
 }
 
-export interface SubscriptionPairing
-{
-   secret: U128
-   address: U128
-   service: bigint
-   port: number
-   applicationId: number
-   activate: boolean
-}
+export type AdvertisementPairing = Pairing
+export type SubscriptionPairing = Pairing
 
 // One resize operation on ContainerTopic.ResourceDelta, both directions. The
 // Neuron sends phase Request with the target; the container answers with the
@@ -208,8 +267,6 @@ export interface ResizeAdoptionDeclaration
 export interface StatefulMemberRetirement
 {
    sequence: bigint
-   applicationId: number
-   deploymentId: bigint
    containerUuid: U128
    address: U128
    shardGroup: number
@@ -292,10 +349,21 @@ export interface ContainerParameters
    memoryMB: number
    storageMB: number
    logicalCores: number
+   // Inherited cgroup FDs supplied by the runtime before the neuron FD.
+   isolatedChildCgroups: number[]
    neuronFD: number
    lowCPU: number
    highCPU: number
-   advertises: AdvertisedPort[]
+   // This container's own application name.
+   applicationName: string
+   // Bit r is set when this member holds role r (siblings, cousins, seeding,
+   // sharding). The sharding bit means the plan is sharded.
+   ownRoles: number
+   // This member's shard group, or NO_SHARD_GROUP when stateless.
+   shardGroup: number
+   // The plan's shard group count, or 0 when stateless.
+   shardGroups: number
+   ownServices: OwnService[]
    subscriptionPairings: SubscriptionPairing[]
    advertisementPairings: AdvertisementPairing[]
    private6: IPPrefix
@@ -303,16 +371,20 @@ export interface ContainerParameters
    datacenterUniqueTag: number
    flags: bigint[]
    credentialBundle: CredentialBundle | null
+   // The container's own deployment, an opaque identity.
+   deploymentID: bigint
+   taskAttemptNumber: number
 }
 
-export const ServiceRole =
+// Which side of a pairing an Aegis session serves.
+export const AegisRole =
 {
    None: 0,
    Advertiser: 1,
    Subscriber: 2
 } as const
 
-export type ServiceRole = (typeof ServiceRole)[keyof typeof ServiceRole]
+export type AegisRole = (typeof AegisRole)[keyof typeof AegisRole]
 
 export interface AegisFrameHeader
 {
@@ -324,31 +396,32 @@ export interface AegisFrameHeader
 export class AegisSession
 {
    readonly secret: U128
-   readonly service: bigint
-   readonly role: ServiceRole
+   readonly pairingToken: bigint
+   readonly role: AegisRole
 
-   constructor(secret: U128, service: bigint, role: ServiceRole = ServiceRole.None)
+   constructor(secret: U128, pairingToken: bigint, role: AegisRole = AegisRole.None)
    {
       this.secret = secret
-      this.service = service
+      this.pairingToken = pairingToken
       this.role = role
    }
 
    static fromAdvertisement(pairing: AdvertisementPairing): AegisSession
    {
-      return new AegisSession(pairing.secret, pairing.service, ServiceRole.Advertiser)
+      return new AegisSession(pairing.secret, pairing.pairingToken, AegisRole.Advertiser)
    }
 
    static fromSubscription(pairing: SubscriptionPairing): AegisSession
    {
-      return new AegisSession(pairing.secret, pairing.service, ServiceRole.Subscriber)
+      return new AegisSession(pairing.secret, pairing.pairingToken, AegisRole.Subscriber)
    }
 
+   // gxhash64(secret[16] || pairingToken[8], AEGIS_PAIRING_HASH_SEED)
    pairingHash(): bigint
    {
       const input = Buffer.allocUnsafe(24)
       input.set(this.secret.bytes, 0)
-      input.writeBigUInt64LE(this.service, 16)
+      input.writeBigUInt64LE(this.pairingToken, 16)
       return gxhash24(input)
    }
 
@@ -848,72 +921,139 @@ export function decodeCredentialDelta(data: Uint8Array): CredentialDelta
    return delta
 }
 
+// The pairing body from `role` onward, as the startup parameters carry it:
+// role u8, reserved u8 (0), serviceShardGroup u32, peerShardGroup u32, port u16,
+// secret u128, address u128, pairingToken u64, nameLength u8, name.
+function decodePairingTail(reader: Reader, activate: boolean): Pairing
+{
+   const role = reader.u8()
+   const reserved = reader.u8()
+   const serviceShardGroup = reader.u32()
+   const peerShardGroup = reader.u32()
+   const port = reader.u16()
+   const secret = reader.u128()
+   const address = reader.u128()
+   const pairingToken = reader.u64()
+   const name = reader.raw(reader.u8())
+   if (reserved !== 0)
+   {
+      throw new ProtocolError("pairing reserved byte is not zero")
+   }
+   if (!serviceRoleValid(role))
+   {
+      throw new ProtocolError(`invalid pairing role ${role}`)
+   }
+   if (!applicationNameValid(name))
+   {
+      throw new ProtocolError("invalid pairing peer application name")
+   }
+
+   return {
+      activate,
+      role,
+      serviceShardGroup,
+      peerShardGroup,
+      port,
+      secret,
+      address,
+      pairingToken,
+      peerApplicationName: name.toString("latin1")
+   }
+}
+
+function decodeStartupPairings(reader: Reader): Pairing[]
+{
+   const pairings: Pairing[] = []
+   const count = reader.collectionCount(WIRE_STARTUP_PAIRING_MIN_BYTES)
+   for (let index = 0; index < count; index += 1)
+   {
+      pairings.push(decodePairingTail(reader, true))
+   }
+
+   return pairings
+}
+
+const MAX_ISOLATED_CHILD_CGROUPS = 64
+const OWN_ROLES_VALID_BITS = 0b0011_1110
+
 export function decodeContainerParameters(data: Uint8Array): ContainerParameters
 {
    const reader = new Reader(data)
    reader.expect(CONTAINER_PARAMETERS_MAGIC)
 
+   const uuid = reader.u128()
+   const memoryMB = reader.u32()
+   const storageMB = reader.u32()
+   const logicalCores = reader.u16()
+   const isolatedChildCgroups: number[] = []
+   const cgroupCount = reader.u8()
+   if (cgroupCount > MAX_ISOLATED_CHILD_CGROUPS)
+   {
+      throw new ProtocolError("too many isolated child cgroups")
+   }
+   for (let index = 0; index < cgroupCount; index += 1)
+   {
+      const fd = reader.i32()
+      if (fd < 3)
+      {
+         throw new ProtocolError("invalid isolated child cgroup fd")
+      }
+      isolatedChildCgroups.push(fd)
+   }
+
+   const neuronFD = reader.i32()
+   const lowCPU = reader.i32()
+   const highCPU = reader.i32()
+   const applicationName = reader.raw(reader.u8())
+   if (!applicationNameValid(applicationName))
+   {
+      throw new ProtocolError("invalid application name")
+   }
+
+   const ownRoles = reader.u8()
+   if ((ownRoles & ~OWN_ROLES_VALID_BITS) !== 0)
+   {
+      throw new ProtocolError("invalid own roles")
+   }
+
+   const shardGroup = reader.u32()
+   const shardGroups = reader.u32()
+   const ownServices: OwnService[] = []
+   const ownServiceCount = reader.collectionCount(WIRE_OWN_SERVICE_MIN_BYTES)
+   for (let index = 0; index < ownServiceCount; index += 1)
+   {
+      const role = reader.u8()
+      if (!serviceRoleValid(role))
+      {
+         throw new ProtocolError(`invalid own service role ${role}`)
+      }
+      ownServices.push({ role, shardGroup: reader.u32(), port: reader.u16() })
+   }
+
    const parameters: ContainerParameters = {
-      uuid: reader.u128(),
-      memoryMB: reader.u32(),
-      storageMB: reader.u32(),
-      logicalCores: reader.u16(),
-      neuronFD: reader.i32(),
-      lowCPU: reader.i32(),
-      highCPU: reader.i32(),
-      advertises: [],
-      subscriptionPairings: [],
-      advertisementPairings: [],
-      private6: new IPPrefix(new Uint8Array(16), 0, false),
-      justCrashed: false,
-      datacenterUniqueTag: 0,
+      uuid,
+      memoryMB,
+      storageMB,
+      logicalCores,
+      isolatedChildCgroups,
+      neuronFD,
+      lowCPU,
+      highCPU,
+      applicationName: applicationName.toString("latin1"),
+      ownRoles,
+      shardGroup,
+      shardGroups,
+      ownServices,
+      subscriptionPairings: decodeStartupPairings(reader),
+      advertisementPairings: decodeStartupPairings(reader),
+      private6: decodeIPPrefix(reader),
+      justCrashed: reader.boolean(),
+      datacenterUniqueTag: reader.u8(),
       flags: [],
-      credentialBundle: null
+      credentialBundle: null,
+      deploymentID: 0n,
+      taskAttemptNumber: 0
    }
-   const advertiseCount = reader.collectionCount(WIRE_ADVERTISED_PORT_MIN_BYTES)
-
-   for (let index = 0; index < advertiseCount; index += 1)
-   {
-      parameters.advertises.push({
-         service: reader.u64(),
-         port: reader.u16()
-      })
-   }
-
-   const subscriptionPairingCount = reader.collectionCount(WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES)
-   for (let index = 0; index < subscriptionPairingCount; index += 1)
-   {
-      const secret = reader.u128()
-      const address = reader.u128()
-      const service = reader.u64()
-      parameters.subscriptionPairings.push({
-         secret,
-         address,
-         service,
-         port: reader.u16(),
-         applicationId: Number((service >> 48n) & 0xffffn),
-         activate: true
-      })
-   }
-
-   const advertisementPairingCount = reader.collectionCount(WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES)
-   for (let index = 0; index < advertisementPairingCount; index += 1)
-   {
-      const secret = reader.u128()
-      const address = reader.u128()
-      const service = reader.u64()
-      parameters.advertisementPairings.push({
-         secret,
-         address,
-         service,
-         applicationId: Number((service >> 48n) & 0xffffn),
-         activate: true
-      })
-   }
-
-   parameters.private6 = decodeIPPrefix(reader)
-   parameters.justCrashed = reader.boolean()
-   parameters.datacenterUniqueTag = reader.u8()
 
    const flagCount = reader.collectionCount(WIRE_FLAG_MIN_BYTES)
    for (let index = 0; index < flagCount; index += 1)
@@ -925,6 +1065,9 @@ export function decodeContainerParameters(data: Uint8Array): ContainerParameters
    {
       parameters.credentialBundle = decodeCredentialBundleFields(reader)
    }
+
+   parameters.deploymentID = reader.u64()
+   parameters.taskAttemptNumber = reader.u32()
 
    if (!reader.done())
    {
@@ -1158,8 +1301,9 @@ export function buildCredentialsRefreshAckFrame(payload: Uint8Array = Buffer.all
    return buildMessageFrame(ContainerTopic.CredentialsRefresh, payload)
 }
 
-const STATEFUL_MEMBER_RETIREMENT_VERSION = 1
-const STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16
+const STATEFUL_MEMBER_RETIREMENT_VERSION = 2
+const STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES = 1 + 8 + 16 + 16 + 4 + 16 + 16
+const STATEFUL_MEMBER_RETIREMENT_ACK_VERSION = 1
 const U64_MAX = 0xffffffffffffffffn
 
 function isZeroU128(value: U128): boolean
@@ -1172,8 +1316,8 @@ function sameU128(left: U128, right: U128): boolean
    return Buffer.from(left.bytes).equals(Buffer.from(right.bytes))
 }
 
-// version(1) sequence(8) applicationID(2) deploymentID(8) containerUUID(16)
-// address(16) shardGroup(4) replacementContainerUUID(16) replacementAddress(16)
+// version(1) = 2, sequence(8) containerUUID(16) address(16) shardGroup(4)
+// replacementContainerUUID(16) replacementAddress(16): exactly 77 bytes.
 export function decodeStatefulMemberRetirementPayload(payload: Uint8Array): StatefulMemberRetirement
 {
    if (payload.length !== STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES)
@@ -1189,8 +1333,6 @@ export function decodeStatefulMemberRetirementPayload(payload: Uint8Array): Stat
 
    const retirement: StatefulMemberRetirement = {
       sequence: reader.u64(),
-      applicationId: reader.u16(),
-      deploymentId: reader.u64(),
       containerUuid: reader.u128(),
       address: reader.u128(),
       shardGroup: reader.u32(),
@@ -1201,8 +1343,6 @@ export function decodeStatefulMemberRetirementPayload(payload: Uint8Array): Stat
    if (!reader.done()
       || retirement.sequence === 0n
       || retirement.sequence === U64_MAX
-      || retirement.applicationId === 0
-      || Number(retirement.deploymentId >> 48n) !== retirement.applicationId
       || isZeroU128(retirement.containerUuid)
       || sameU128(retirement.replacementContainerUuid, retirement.containerUuid)
       || (isZeroU128(retirement.replacementContainerUuid) && !isZeroU128(retirement.replacementAddress)))
@@ -1222,7 +1362,7 @@ export function buildStatefulMemberRetiredAckPayload(retirement: StatefulMemberR
    }
 
    const writer = new Writer()
-   writer.u8(STATEFUL_MEMBER_RETIREMENT_VERSION)
+   writer.u8(STATEFUL_MEMBER_RETIREMENT_ACK_VERSION)
    writer.u64(retirement.sequence)
    writer.raw(retirement.containerUuid.bytes)
    return writer.finish()
@@ -1435,43 +1575,61 @@ export function decodeMetricPairs(payload: Uint8Array): MetricPair[]
    return metrics
 }
 
-function decodeAdvertisementPairingPayload(payload: Uint8Array): AdvertisementPairing
+export const PAIRING_FRAME_VERSION = 1
+export const PAIRING_FRAME_FIXED_BYTES = 55
+
+// Strict: version 1, activate 0 or 1, a role of 1-5, reserved 0, a valid peer
+// name of 1-96 bytes, and no byte beyond the name.
+export function decodePairingPayload(payload: Uint8Array): Pairing
 {
-   const reader = new Reader(payload)
-   const pairing: AdvertisementPairing = {
-      secret: reader.u128(),
-      address: reader.u128(),
-      service: reader.u64(),
-      applicationId: reader.u16(),
-      activate: reader.boolean()
+   if (payload.length < PAIRING_FRAME_FIXED_BYTES)
+   {
+      throw new ProtocolError("pairing is truncated")
    }
 
+   const reader = new Reader(payload)
+   if (reader.u8() !== PAIRING_FRAME_VERSION)
+   {
+      throw new ProtocolError("unsupported pairing version")
+   }
+
+   const activate = reader.u8()
+   if (activate > 1)
+   {
+      throw new ProtocolError("invalid pairing activate flag")
+   }
+
+   const pairing = decodePairingTail(reader, activate === 1)
    if (!reader.done())
    {
-      throw new ProtocolError("advertisement pairing has trailing bytes")
+      throw new ProtocolError("pairing has trailing bytes")
    }
 
    return pairing
 }
 
-function decodeSubscriptionPairingPayload(payload: Uint8Array): SubscriptionPairing
+export function encodePairingPayload(pairing: Pairing): Buffer
 {
-   const reader = new Reader(payload)
-   const pairing: SubscriptionPairing = {
-      secret: reader.u128(),
-      address: reader.u128(),
-      service: reader.u64(),
-      port: reader.u16(),
-      applicationId: reader.u16(),
-      activate: reader.boolean()
-   }
-
-   if (!reader.done())
+   const name = Buffer.from(pairing.peerApplicationName, "latin1")
+   if (!serviceRoleValid(pairing.role) || !applicationNameValid(pairing.peerApplicationName))
    {
-      throw new ProtocolError("subscription pairing has trailing bytes")
+      throw new RangeError("pairing needs a role of 1-5 and a valid peer application name")
    }
 
-   return pairing
+   const writer = new Writer()
+   writer.u8(PAIRING_FRAME_VERSION)
+   writer.boolean(pairing.activate)
+   writer.u8(pairing.role)
+   writer.u8(0)
+   writer.u32(pairing.serviceShardGroup)
+   writer.u32(pairing.peerShardGroup)
+   writer.u16(pairing.port)
+   writer.raw(pairing.secret.bytes)
+   writer.raw(pairing.address.bytes)
+   writer.u64(BigInt.asUintN(64, pairing.pairingToken))
+   writer.u8(name.length)
+   writer.raw(name)
+   return writer.finish()
 }
 
 export function decodeResourceDeltaPayload(payload: Uint8Array): ResourceDelta
@@ -1535,14 +1693,16 @@ export function decodeResourceDeltaPayload(payload: Uint8Array): ResourceDelta
    return delta
 }
 
-// The single-holder notice body: exactly 18 bytes, little-endian, packed:
-// version u8 (1), service u64, generation u64 (never 0), is_holder u8 (0 or 1).
-export const SINGLE_HOLDER_NOTICE_VERSION = 1
-export const SINGLE_HOLDER_NOTICE_BYTES = 18
+// The single-holder notice body: exactly 16 bytes, little-endian, packed:
+// version u8 (2), role u8 (1-5), is_holder u8 (0 or 1), reserved u8 (0),
+// shard_group u32, generation u64 (never 0).
+export const SINGLE_HOLDER_NOTICE_VERSION = 2
+export const SINGLE_HOLDER_NOTICE_BYTES = 16
 
 export interface SingleHolderNotice
 {
-   service: bigint
+   role: ServiceRole
+   shardGroup: number
    generation: bigint
    isHolder: boolean
 }
@@ -1556,41 +1716,56 @@ export interface SingleHolderState
    isHolder: boolean
 }
 
-// Strict: exactly 18 bytes, version 1, a nonzero service and generation, and
-// is_holder 0 or 1.
+// Strict: exactly 16 bytes, version 2, a role of 1-5, is_holder 0 or 1,
+// reserved 0 and a nonzero generation.
 export function decodeSingleHolderNotice(payload: Uint8Array): SingleHolderNotice
 {
    if (payload.length !== SINGLE_HOLDER_NOTICE_BYTES)
    {
-      throw new ProtocolError("single holder notice must be exactly 18 bytes")
+      throw new ProtocolError("single holder notice must be exactly 16 bytes")
    }
    const buffer = Buffer.from(payload.buffer, payload.byteOffset, payload.length)
    if (buffer[0] !== SINGLE_HOLDER_NOTICE_VERSION)
    {
       throw new ProtocolError("unsupported single holder notice version")
    }
-   const isHolder = buffer[17]!
+   const role = buffer[1]!
+   if (!serviceRoleValid(role))
+   {
+      throw new ProtocolError(`invalid single holder role ${role}`)
+   }
+   const isHolder = buffer[2]!
    if (isHolder > 1)
    {
       throw new ProtocolError("invalid single holder flag")
    }
-   const service = buffer.readBigUInt64LE(1)
-   const generation = buffer.readBigUInt64LE(9)
-   if (service === 0n || generation === 0n)
+   if (buffer[3] !== 0)
    {
-      throw new ProtocolError("single holder notice needs a nonzero service and generation")
+      throw new ProtocolError("single holder reserved byte is not zero")
    }
-   return { service, generation, isHolder: isHolder === 1 }
+   const shardGroup = buffer.readUInt32LE(4)
+   const generation = buffer.readBigUInt64LE(8)
+   if (generation === 0n)
+   {
+      throw new ProtocolError("single holder notice needs a nonzero generation")
+   }
+   return { role, shardGroup, generation, isHolder: isHolder === 1 }
 }
 
 export function encodeSingleHolderNotice(notice: SingleHolderNotice): Buffer
 {
    const body = Buffer.alloc(SINGLE_HOLDER_NOTICE_BYTES)
    body[0] = SINGLE_HOLDER_NOTICE_VERSION
-   body.writeBigUInt64LE(BigInt.asUintN(64, notice.service), 1)
-   body.writeBigUInt64LE(BigInt.asUintN(64, notice.generation), 9)
-   body[17] = notice.isHolder ? 1 : 0
+   body[1] = notice.role
+   body[2] = notice.isHolder ? 1 : 0
+   body.writeUInt32LE(notice.shardGroup >>> 0, 4)
+   body.writeBigUInt64LE(BigInt.asUintN(64, notice.generation), 8)
    return body
+}
+
+function singleHolderKey(role: ServiceRole, shardGroup: number): string
+{
+   return `${role}:${shardGroup >>> 0}`
 }
 
 export class NeuronHubDispatch
@@ -1644,10 +1819,10 @@ export class NeuronHubDispatch
       return false
    }
 
-   // This member's status for its shard group's single-holder `clients`
-   // service.  Prodigy pairs subscribers of other applications only with the
-   // holder; the generation grows on every holder change.
-   singleHolder(_hub: NeuronHub, _service: bigint, _generation: bigint, _isHolder: boolean): void
+   // This member's status for its shard group's single-holder service, named
+   // by role and shard group.  Prodigy pairs subscribers of other applications
+   // only with the holder; the generation grows on every holder change.
+   singleHolder(_hub: NeuronHub, _role: ServiceRole, _shardGroup: number, _generation: bigint, _isHolder: boolean): void
    {
    }
 }
@@ -1662,8 +1837,8 @@ export class NeuronHub
    readonly fd: number
    readonly ownsTransport: boolean
    parameters: ContainerParameters
-   // The latest single-holder notice per advertised service number.
-   private readonly singleHolderStates = new Map<bigint, SingleHolderState>()
+   // The latest single-holder notice per (role, shard group).
+   private readonly singleHolderStates = new Map<string, SingleHolderState>()
    // Set by declareResizeAdoption; null declares that this container does not
    // answer resizes.
    private resizeAdoptionTimeoutSeconds: number | null = null
@@ -1888,11 +2063,11 @@ export class NeuronHub
       this.sendEncoded(buildStatefulMemberRetiredAckFrame(retirement))
    }
 
-   // Status of one of this member's advertised services.  Before the first
-   // notice it is unknown (and not the holder).
-   singleHolderState(service: bigint): SingleHolderState
+   // Status of one of this member's advertised services, by role and shard
+   // group.  Before the first notice it is unknown (and not the holder).
+   singleHolderState(role: ServiceRole, shardGroup: number): SingleHolderState
    {
-      const state = this.singleHolderStates.get(service)
+      const state = this.singleHolderStates.get(singleHolderKey(role, shardGroup))
       return state === undefined ? { known: false, generation: 0n, isHolder: false } : { ...state }
    }
 
@@ -1929,12 +2104,12 @@ export class NeuronHub
          }
          case ContainerTopic.AdvertisementPairing:
          {
-            this.dispatch.advertisementPairing(this, decodeAdvertisementPairingPayload(frame.payload))
+            this.dispatch.advertisementPairing(this, decodePairingPayload(frame.payload))
             break
          }
          case ContainerTopic.SubscriptionPairing:
          {
-            this.dispatch.subscriptionPairing(this, decodeSubscriptionPairingPayload(frame.payload))
+            this.dispatch.subscriptionPairing(this, decodePairingPayload(frame.payload))
             break
          }
          case ContainerTopic.ResourceDelta:
@@ -2007,8 +2182,8 @@ export class NeuronHub
          case ContainerTopic.SingleHolder:
          {
             const notice = decodeSingleHolderNotice(frame.payload)
-            this.singleHolderStates.set(notice.service, { known: true, generation: notice.generation, isHolder: notice.isHolder })
-            this.dispatch.singleHolder(this, notice.service, notice.generation, notice.isHolder)
+            this.singleHolderStates.set(singleHolderKey(notice.role, notice.shardGroup), { known: true, generation: notice.generation, isHolder: notice.isHolder })
+            this.dispatch.singleHolder(this, notice.role, notice.shardGroup, notice.generation, notice.isHolder)
             break
          }
          default:
@@ -2219,9 +2394,9 @@ class NodeNeuronDispatch extends NeuronHubDispatch
       return this.inner.statefulMemberRetired(hub, retirement)
    }
 
-   override singleHolder(hub: NeuronHub, service: bigint, generation: bigint, isHolder: boolean): void
+   override singleHolder(hub: NeuronHub, role: ServiceRole, shardGroup: number, generation: bigint, isHolder: boolean): void
    {
-      this.inner.singleHolder(hub, service, generation, isHolder)
+      this.inner.singleHolder(hub, role, shardGroup, generation, isHolder)
    }
 }
 
@@ -2361,9 +2536,9 @@ export class AsyncNeuronHandle
       return this.private6Address()
    }
 
-   singleHolderState(service: bigint): SingleHolderState
+   singleHolderState(role: ServiceRole, shardGroup: number): SingleHolderState
    {
-      return this.hub.singleHolderState(service)
+      return this.hub.singleHolderState(role, shardGroup)
    }
 
    async ready(): Promise<void>

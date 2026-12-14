@@ -1,6 +1,6 @@
 # Prodigy Wire
 
-Document version: `4`
+Document version: `5`
 
 Wire series: `WIRE_V1`
 
@@ -33,6 +33,7 @@ All scalar fields are little-endian.
 - `string`: `bytes`, UTF-8 by convention
 - `array<T>`: `u32 count` followed by `count` encoded elements
 - `map<string,string>`: `u32 count` followed by repeated `string key, string value`
+- `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`; an application name
 
 The wire format never uses host alignment, native `bool`, native `int`, or compiler padding as protocol semantics.
 
@@ -50,9 +51,10 @@ Decoder limits (identical in every SDK, exported as `MaxMessageFrameBytes` /
 
 ### `ContainerParameters`
 
-Magic: `PRDPAR01`
+Magic: `PRDPAR02`
 
-Readers must reject any startup payload whose magic is not `PRDPAR01`.
+Readers must reject any startup payload whose magic is not `PRDPAR02`, including the retired
+`PRDPAR01`.
 
 Field order:
 
@@ -60,18 +62,28 @@ Field order:
 2. `memory_mb: u32`
 3. `storage_mb: u32`
 4. `logical_cores: u16`
-5. `neuron_fd: i32`
-6. `low_cpu: i32`
-7. `high_cpu: i32`
-8. `advertises: array<{ service: u64, port: u16 }>`
-9. `subscription_pairings: array<{ secret: u128, address: u128, service: u64, port: u16 }>`
-10. `advertisement_pairings: array<{ secret: u128, address: u128, service: u64 }>`
-11. `private6: { address: u128, is_ipv6: bool, cidr: u8 }`
-12. `just_crashed: bool`
-13. `datacenter_unique_tag: u8`
-14. `flags: array<u64>`
-15. `has_credential_bundle: bool`
-16. `credential_bundle` if present
+5. `isolated_child_cgroups: u8 count` (at most 64), then `count × i32` (each at least 3)
+6. `neuron_fd: i32`
+7. `low_cpu: i32`
+8. `high_cpu: i32`
+9. `application_name: name`, this container's own application
+10. `own_roles: u8`, bit `r` set when this member holds role `r` (1-5); bits 0, 6 and 7 must be 0.
+    The sharding bit (5) means the plan is sharded.
+11. `shard_group: u32`, this member's group, `0xFFFFFFFF` (`NoShardGroup`) when stateless
+12. `shard_groups: u32`, the plan's group count, `0` when stateless
+13. `own_services: array<{ role: u8 (1-5), shard_group: u32, port: u16 }>`, what this member advertises
+14. `subscription_pairings: array<pairing tail>`
+15. `advertisement_pairings: array<pairing tail>`
+16. `private6: { address: u128, is_ipv6: bool, cidr: u8 }`
+17. `just_crashed: bool`
+18. `datacenter_unique_tag: u8`
+19. `flags: array<u64>` (index 2 is the initial-store disposition)
+20. `has_credential_bundle: bool`
+21. `credential_bundle` if present
+22. `deployment_id: u64`, the container's own deployment, an opaque identity
+23. `task_attempt_number: u32`
+
+No byte may follow `task_attempt_number`.
 
 Bootstrap loading precedence:
 
@@ -81,14 +93,16 @@ Bootstrap loading precedence:
 
 Bootstrap pairing rules:
 
-- startup pairings do not carry `application_id`
-- startup readers infer `application_id` from the top 16 bits of `service`
-- startup pairings imply `activate = true`
+- a startup pairing is the pairing body (see `advertisementPairing` and `subscriptionPairing`)
+  from `role` onward: `role`, `reserved`, `service_shard_group`, `peer_shard_group`, `port`,
+  `secret`, `address`, `pairing_token`, `peer_application_name`, so 53 + n bytes
+- it carries no `version` and no `activate`; startup pairings imply `activate = true`
+- it is validated exactly like a live pairing body
 
 Current writer boundary:
 
-- The compact stateless startup path is serialized as `PRDPAR01`.
-- The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer when wormholes, whiteholes, or full stateful topology are present. The public C++ SDK’s `PRDPAR01` reader does not accept that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
+- The compact startup path is serialized as `PRDPAR02`.
+- The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer, prefixed with `PRDPBF02`, when wormholes, whiteholes, or full stateful topology are present. The public SDK `PRDPAR02` readers reject that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
 
 Compatibility note:
 
@@ -274,30 +288,60 @@ Packed payload length: 37 bytes plus the reason bytes. A request and an adopted 
 
 A request carries the target for every dimension (an unchanged dimension carries its current value). An adopted answer carries what the container now uses and may be sent more than once as adoption progresses; the latest wins. Rejected and deferred carry the request's values with a reason code and reason. Every answer echoes the request's `cpu_mode`, `low_cpu`, `high_cpu`, `is_downscale` and `grace_seconds`. Deferred means the grant is fine and an adopted answer will follow with the same `delta_id`.
 
-#### `advertisementPairing`
+#### `advertisementPairing` and `subscriptionPairing`
+
+Topics `4` (`advertisementPairing`) and `5` (`subscriptionPairing`) carry one payload type; the
+direction supplies the meaning. The reference encoder and decoder is
+[`../pairing.wire.h`](../pairing.wire.h); the role enum is
+[`cpp/prodigy_service_role.h`](./cpp/prodigy_service_role.h).
 
 Payload:
 
-1. `secret: u128`
-2. `address: u128`
-3. `service: u64`
-4. `application_id: u16`
-5. `activate: bool`
+1. `version: u8`, always `1`
+2. `activate: u8`, `0` revoke, `1` add or refresh
+3. `role: u8`, the paired service's role: `clients = 1`, `siblings = 2`, `cousins = 3`,
+   `seeding = 4`, `sharding = 5`
+4. `reserved: u8`, always `0`
+5. `service_shard_group: u32`, the paired service's group: the advertiser's group, or
+   `0xFFFFFFFF` (`NoShardGroup`) for a stateless advertiser
+6. `peer_shard_group: u32`, the peer member's own group, or `NoShardGroup` if the peer is stateless
+7. `port: u16`, the advertiser's port (in the advertiser's own frame, its own port)
+8. `secret: u128`
+9. `address: u128`, the peer container's address
+10. `pairing_token: u64`, transitional and opaque (see below)
+11. `peer_application_name: name`
 
-Packed payload length: 43 bytes
+Packed payload length: 55 + n bytes, at most 151
 
-#### `subscriptionPairing`
+Meaning in each direction:
 
-Payload:
+- In a subscriber's frame (topic 5) the peer is the advertiser: its application, the role it
+  advertises, and its group.
+- In an advertiser's frame (topic 4) the peer is the subscriber's application. `role` and
+  `service_shard_group` say which of the container's own services the pairing is for;
+  `peer_shard_group` is the subscriber's own group.
 
-1. `secret: u128`
-2. `address: u128`
-3. `service: u64`
-4. `port: u16`
-5. `application_id: u16`
-6. `activate: bool`
+Decode is strict. A reader rejects the whole frame, with no event, when:
 
-Packed payload length: 45 bytes
+- the payload is shorter than 55 bytes, or any byte follows the name
+- `version != 1`
+- `activate > 1`
+- `role` is `0` or above `5`
+- `reserved != 0`
+- the name length is `0` or above `96`, or a name byte is outside `[A-Za-z0-9_.-]`
+
+`pairing_token` is Prodigy's internal service number. It exists only for the transition and will
+be removed in a later frame version. Applications must not read it; SDKs keep it only to feed the
+Aegis pairing hash ([`AEGIS.md`](./AEGIS.md)).
+
+Fixtures:
+
+- `payload.subscription_pairing.activate.bin` (64 bytes): `activate = 1`, `clients`,
+  `service_shard_group = 2`, `peer_shard_group = 2`, port `3210`, peer `"Inventory"`
+- `payload.advertisement_pairing.activate.bin` (62 bytes): `activate = 1`, `clients`,
+  `service_shard_group = 2`, `peer_shard_group = NoShardGroup`, port `3210`, peer `"Gateway"`
+- both: `secret` bytes `0x00..0x0f`, `address` bytes `0x20..0x2f`,
+  `pairing_token = 0x0003010000000003`
 
 #### `datacenterUniqueTag`
 
@@ -325,43 +369,45 @@ Topic value: `37`. Topics `30` through `36` are Prodigy-internal; SDK frame pars
 
 Payload:
 
-1. `version: u8` (currently `1`)
+1. `version: u8`, always `2` (version `1` is rejected)
 2. `sequence: u64`
-3. `application_id: u16`
-4. `deployment_id: u64`
-5. `container_uuid: u128` (the retired member)
-6. `address: u128`
-7. `shard_group: u32`
-8. `replacement_container_uuid: u128` (zero when nothing replaced the member)
-9. `replacement_address: u128`
+3. `container_uuid: u128` (the retired member)
+4. `address: u128`
+5. `shard_group: u32`
+6. `replacement_container_uuid: u128` (zero when nothing replaced the member)
+7. `replacement_address: u128`
 
-Packed payload length: 87 bytes
+Packed payload length: exactly 77 bytes
 
 #### `singleHolder` (topic 38)
 
 Direction: Neuron -> container only. A container never sends it.
 
-This member's status for its shard group's single-holder `clients` service (a stateful deployment whose `stateful.writerMode` is not `allMasters`). The core encoder and decoder live in [`../single.holder.wire.h`](../single.holder.wire.h); Brain relays the same body through the member's Neuron unchanged.
+This member's status for its shard group's single-holder service (a stateful deployment whose `stateful.writerMode` is not `allMasters`), named by role and shard group. The core encoder and decoder live in [`../single.holder.wire.h`](../single.holder.wire.h); Brain relays the same body through the member's Neuron unchanged.
 
 Payload, little-endian, packed:
 
-1. `version: u8`, always `1`
-2. `service: u64`, the member's own service number for the role
-3. `generation: u64`, the holder generation of that service number, never `0`
-4. `is_holder: u8`, `1` when this member holds the role, `0` when it does not
+1. `version: u8`, always `2` (version `1` is rejected)
+2. `role: u8`, `1`-`5`
+3. `is_holder: u8`, `1` when this member holds the role, `0` when it does not
+4. `reserved: u8`, always `0`
+5. `shard_group: u32`
+6. `generation: u64`, the holder generation of that service, never `0`
 
-Packed payload length: exactly 18 bytes
+Packed payload length: exactly 16 bytes
 
 Decode is strict. A reader rejects the whole frame, with no event and no state change, when:
 
-- the payload is not exactly 18 bytes
-- `version != 1`
+- the payload is not exactly 16 bytes
+- `version != 2`
+- `role` is `0` or above `5`
 - `is_holder` is not `0` or `1`
-- `service == 0` or `generation == 0`
+- `reserved != 0`
+- `generation == 0`
 
-A later notice for the same `service` replaces the earlier one. Readers store the latest notice as delivered and do not enforce generation order themselves; Prodigy never sends a member a lower generation for a service.
+A later notice for the same `(role, shard_group)` replaces the earlier one. Readers store the latest notice as delivered and do not enforce generation order themselves; Prodigy never sends a member a lower generation for a service.
 
-Fixtures: `payload.single_holder.holder.bin` and `frame.single_holder.holder.bin` (service `0x0102010000000001`, generation `7`, holder).
+Fixtures: `payload.single_holder.holder.bin` and `frame.single_holder.holder.bin` (`clients`, shard group `2`, generation `7`, holder).
 
 ### Container -> Neuron
 
@@ -404,7 +450,7 @@ Acknowledgement of a `statefulMemberRetired` notice.
 
 Payload:
 
-1. `version: u8` (currently `1`)
+1. `version: u8`, always `1` (the acknowledgement keeps version `1` while the notice is version `2`)
 2. `sequence: u64` (copied from the notice)
 3. `container_uuid: u128` (the retired member's UUID, copied from the notice)
 
@@ -420,13 +466,18 @@ These checks should be enforced even in high-performance implementations.
 - frames above 256 MiB and collection counts above 16384 (or above what the remaining bytes can
   encode) must be rejected before buffering or allocating
 - `datacenterUniqueTag` payload length must be exactly 1 byte
-- `singleHolder` payload length must be exactly 18 bytes, with `version == 1`, `is_holder` of `0` or `1`, and a nonzero `service` and `generation`
+- `advertisementPairing` and `subscriptionPairing` payloads must be exactly 55 + n bytes with
+  `version == 1`, `activate` of `0` or `1`, a `role` of `1`-`5`, `reserved == 0`, and a name of
+  1-96 bytes of `[A-Za-z0-9_.-]`; startup pairing tails follow the same rules
+- `ContainerParameters` must start with `PRDPAR02`, carry at most 64 isolated child cgroup FDs of at
+  least 3, a valid `application_name`, `own_roles` with bits 0, 6 and 7 clear, own service roles of
+  `1`-`5`, and end exactly after `task_attempt_number`
+- `singleHolder` payload length must be exactly 16 bytes, with `version == 2`, a `role` of `1`-`5`, `is_holder` of `0` or `1`, `reserved == 0`, and a nonzero `generation`
 - `resourceDelta` payloads must have `version == 2`, a phase of at most `3`, a non-zero `delta_id`, a `cpu_mode` of `0` or `1`, a `reason_code` of at most `2`, at most 256 reason bytes, no reason code or reason outside rejected and deferred, `low_cpu == high_cpu == 0` when shared and `low_cpu <= high_cpu` when dedicated, and no trailing bytes
 - `healthy` payloads must be exactly 4 bytes with `version == 1`, `acknowledges_resize` of `0` or `1`, and a timeout of `1` through `600` when it is `1`
 - topic `11` is rejected
-- `statefulMemberRetired` notices must be exactly 87 bytes with `version == 1`, `sequence` neither `0`
-  nor `2^64 - 1`, non-zero `application_id`, `deployment_id >> 48 == application_id`, non-zero
-  `container_uuid`, `replacement_container_uuid != container_uuid`, and a zero
+- `statefulMemberRetired` notices must be exactly 77 bytes with `version == 2`, `sequence` neither `0`
+  nor `2^64 - 1`, non-zero `container_uuid`, `replacement_container_uuid != container_uuid`, and a zero
   `replacement_address` whenever `replacement_container_uuid` is zero; any other notice is a
   protocol error
 - `statefulMemberRetired` acknowledgements are exactly 25 bytes; builders reject a `sequence` of `0`

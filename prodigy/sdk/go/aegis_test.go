@@ -19,13 +19,22 @@ func TestAegisSessionFixtures(t *testing.T) {
 			0xfd, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 		},
-		Service:       0x2233000000001001,
-		Port:          3210,
-		ApplicationID: 0x2233,
-		Activate:      true,
+		Activate:            true,
+		Role:                ServiceRoleClients,
+		ServiceShardGroup:   NoShardGroup,
+		PeerShardGroup:      NoShardGroup,
+		Port:                3210,
+		PairingToken:        0x2233000000001001,
+		PeerApplicationName: "Inventory",
 	}
 
 	session := AegisSessionFromSubscription(pairing)
+	if advertiser := AegisSessionFromAdvertisement(pairing); advertiser.Role != AegisRoleAdvertiser || advertiser.PairingHash() != session.PairingHash() {
+		t.Fatalf("advertiser session = %+v", advertiser)
+	}
+	if session.Role != AegisRoleSubscriber || session.PairingToken != pairing.PairingToken {
+		t.Fatalf("subscriber session = %+v", session)
+	}
 	aux := []byte("mesh-aegis")
 	plaintext := []byte("frame-one")
 	fixtureHash := fixtureBytes(t, "aegis.hash.demo.bin")

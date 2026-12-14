@@ -77,17 +77,17 @@ fi
 grep -Eqx 'deploy failed to read json file' "${workdir}/deploy-missing.log"
 
 if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/invalid.tidesdb" \
-   "${mothership_bin}" reserveServiceID local '@' >"${workdir}/empty-path.log" 2>&1
+   "${mothership_bin}" reserveApplicationID local '@' >"${workdir}/empty-path.log" 2>&1
 then
    echo "empty JSON argument path unexpectedly succeeded" >&2
    exit 1
 fi
-grep -Eqx 'reserveServiceID @path is empty' "${workdir}/empty-path.log"
+grep -Eqx 'reserveApplicationID @path is empty' "${workdir}/empty-path.log"
 
 help="$(${mothership_bin} help)"
 [[ "${help}" == *'deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob]'* ]]
 [[ "${help}" == *'reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
-[[ "${help}" == *'reserveServiceID [target: dev|prod|local|clusterName|clusterUUID] [json|-|@path]'* ]]
+[[ "${help}" != *'reserveServiceID'* ]]
 [[ "${help}" == *'upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
 
 export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/public-ingress.tidesdb"

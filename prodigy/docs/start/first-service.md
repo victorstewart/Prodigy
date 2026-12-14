@@ -51,7 +51,7 @@ Return to the foreground terminal and press Ctrl-C. The launcher removes the tes
 
 Mothership is the operator CLI. The evaluation client calls its ordinary
 operations in order: `createCluster @cluster.json`, `clusterReport`,
-`reserveApplicationID`, `reserveServiceID`, `registerRoutableSubnet`, and
+`reserveApplicationID`, `registerRoutableSubnet`, and
 `deploy` with the resolved plan file and a Discombobulator-built artifact.
 It waits for the real HTTP response and retrieves `applicationReport`.
 The update repeats `deploy` with application version two.

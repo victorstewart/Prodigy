@@ -708,7 +708,7 @@ private:
       }
       if (shouldNotifyAdvertiser && hadAdvertiserEdge == false)
       {
-        advertiser->advertisementPairing(secret, subscriber->pairingAddress(), service, subscriber->applicationID, true);
+        advertiser->advertisementPairingFor(subscriber, secret, subscriber->pairingAddress(), service, true);
       }
       if (shouldNotifySubscriber && hadSubscriberEdge == false)
       {
@@ -728,7 +728,7 @@ private:
     // secret(16) address(16) service(8) activate(1)
     if (shouldNotifyAdvertiser)
     {
-      advertiser->advertisementPairing(secret, subscriber->pairingAddress(), service, subscriber->applicationID, true);
+      advertiser->advertisementPairingFor(subscriber, secret, subscriber->pairingAddress(), service, true);
     }
 
     subscriber->subscribedTo.insert(service, advertiser);
@@ -826,7 +826,7 @@ private:
     // secret(16) service(8) activate(1)
     if (notifyAdvertiser)
     {
-      advertiser->advertisementPairing(oldSecret, subscriber->pairingAddress(), service, subscriber->applicationID, false);
+      advertiser->advertisementPairingFor(subscriber, oldSecret, subscriber->pairingAddress(), service, false);
     }
 
     if (eraseFromSubscriber)
@@ -1067,8 +1067,8 @@ public:
       {
         const uint64_t group = pairing.conflicting ? 0 : anyShardGroupForPairing(pairing.subscriber, pairing.service);
         if (pairing.conflicting || (group && anyGroups[pairing.subscriber][group].secret != secret)) {
-          pairing.advertiser->advertisementPairing(secret, pairing.subscriberAddress, pairing.advertisementService,
-              pairing.subscriber->applicationID, false);
+          pairing.advertiser->advertisementPairingFor(pairing.subscriber, secret, pairing.subscriberAddress,
+              pairing.advertisementService, false);
           pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.subscriptionService,
               pairing.advertisingPort, pairing.advertiser->applicationID, false);
           if (pairing.advertiserCharged) ++pairing.advertiser->remainingSubscriberCapacity;
@@ -1118,8 +1118,8 @@ public:
         (void)group;
         if (!selected.replay || !selected.secret) continue;
         const auto& keeper = bootingPairings.find(selected.secret)->second;
-        keeper.advertiser->replayAdvertisementPairing(selected.secret, keeper.subscriberAddress, keeper.service,
-            subscriber->applicationID);
+        keeper.advertiser->replayAdvertisementPairingFor(subscriber, selected.secret, keeper.subscriberAddress,
+            keeper.service);
         if (subscriber->readyForSubscriptionPairingNotifications())
           subscriber->replaySubscriptionPairing(selected.secret, keeper.advertiserAddress, keeper.service,
               keeper.advertisingPort, keeper.advertiser->applicationID);

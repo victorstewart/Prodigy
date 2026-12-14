@@ -8569,12 +8569,11 @@ struct RoutineStatefulHeldSubscriptions {
         {
           Message::extractArg<ArgumentNature::fixed>(args, uuid);
           SubscriptionPairing pairing = {};
-          uint16_t applicationID = 0;
-          bool activate = false;
-          bool replay = false;
-          if (member.view != nullptr && uuid == member.view->uuid &&
-              ProdigyWire::deserializeSubscriptionPairingControlPayload(args, uint64_t(end - args), pairing.secret, pairing.address,
-                                                                        pairing.service, pairing.port, applicationID, activate, replay))
+          ProdigyWire::NeuronPairingControl control = {};
+          const bool decoded = ProdigyWire::deserializeNeuronPairingControlPayload(args, uint64_t(end - args), control);
+          pairing.secret = control.secret; pairing.address = control.address; pairing.service = control.service; pairing.port = control.port;
+          const bool activate = control.activate;
+          if (member.view != nullptr && uuid == member.view->uuid && decoded)
           {
             String line = {};
             line.snprintf<"m{itoa} activate={itoa} secretLo={itoa} port={itoa}\n"_ctv>(uint64_t(index), uint64_t(activate),
@@ -11257,6 +11256,12 @@ static uint32_t singleHolderAdvertisers(TestBrain& brain, uint64_t service)
 
 // Across every machine's queued notices: a member's generations never go
 // back, and no generation names two holders.
+// A single-holder notice names the role and shard group of one service.
+static bool singleHolderNoticeNames(const ProdigySingleHolderNotice& notice, uint64_t service)
+{
+  return notice.role == prodigyPairingServiceRole(service) && notice.shardGroup == prodigyPairingServiceShardGroup(service);
+}
+
 static bool singleHolderNoticesConsistent(Machine *machines, uint32_t nMachines, uint64_t service)
 {
   std::map<uint128_t, uint64_t> lastGeneration;
@@ -11266,7 +11271,7 @@ static bool singleHolderNoticesConsistent(Machine *machines, uint32_t nMachines,
     bool framesValid = true;
     for (const SingleHolderMachineEvent& event : singleHolderMachineEvents(machines[index], &framesValid))
     {
-      if (event.update || event.notice.service != service) continue;
+      if (event.update || !singleHolderNoticeNames(event.notice, service)) continue;
       auto [last, inserted] = lastGeneration.try_emplace(event.uuid, event.notice.generation);
       if (!inserted)
       {
@@ -11398,7 +11403,7 @@ static void testSingleHolderChoosesAtRandomAmongHealthyMembers(TestSuite& suite)
   {
     ProdigySingleHolderNotice notice = {};
     toldEveryMember = toldEveryMember && singleHolderLastNotice(*member->machine, member->uuid, notice) &&
-        notice.service == fx.client && notice.generation == 1 && notice.isHolder == (member == holder);
+        singleHolderNoticeNames(notice, fx.client) && notice.generation == 1 && notice.isHolder == (member == holder);
   }
   suite.expect(toldEveryMember, "single_holder_first_assignment_tells_every_member_its_status_and_generation");
 
@@ -11920,24 +11925,14 @@ static std::vector<SingleHolderWireEvent> singleHolderWireEvents(Machine& machin
     else if (topic == NeuronTopic::advertisementPairing || topic == NeuronTopic::subscriptionPairing)
     {
       Message::extractArg<ArgumentNature::fixed>(args, event.uuid);
-      bool replayRuntime = false;
-      bool decoded = false;
-      if (topic == NeuronTopic::advertisementPairing)
+      ProdigyWire::NeuronPairingControl control = {};
+      if (ProdigyWire::deserializeNeuronPairingControlPayload(args, uint64_t(end - args), control))
       {
-        uint128_t secret = 0;
-        uint16_t applicationID = 0;
-        decoded = ProdigyWire::deserializeAdvertisementPairingControlPayload(args, uint64_t(end - args), secret, event.address,
-                                                                            event.service, applicationID, event.activate, replayRuntime);
+        event.address = control.address;
+        event.service = control.service;
+        event.activate = control.activate;
+        events.push_back(event);
       }
-      else
-      {
-        uint128_t secret = 0;
-        uint16_t port = 0;
-        uint16_t applicationID = 0;
-        decoded = ProdigyWire::deserializeSubscriptionPairingControlPayload(args, uint64_t(end - args), secret, event.address,
-                                                                           event.service, port, applicationID, event.activate, replayRuntime);
-      }
-      if (decoded) events.push_back(event);
     }
     cursor += message->size;
   }
@@ -11997,7 +11992,7 @@ static SingleHolderPromotionOrder singleHolderPromotionOrder(SingleHolderFixture
     {
       if (event.topic == NeuronTopic::singleHolder)
       {
-        if (event.notice.service != fx.client || event.notice.generation < generation) continue;
+        if (!singleHolderNoticeNames(event.notice, fx.client) || event.notice.generation < generation) continue;
         if (!subscriberHalf || (advertiserHalf && !advertiserHalfRevoked)) order.revokedFirst = false;
         if (event.uuid == survivor->uuid && event.notice.generation == generation)
         {
@@ -12243,7 +12238,7 @@ static void testSingleHolderStreamLossDemotionRevokesSiblingPairings(TestSuite& 
     if (event.uuid != holder->uuid) continue;
     if (event.topic == NeuronTopic::singleHolder)
     {
-      if (event.notice.service != fx.client) continue;
+      if (!singleHolderNoticeNames(event.notice, fx.client)) continue;
       if (noticed || event.notice.generation != generation + 1 || event.notice.isHolder) ordered = false;
       if (subscriberHalves || advertiserHalves || staleRevoked != 2 * survivors.size()) ordered = false;
       noticed = true;
@@ -14394,7 +14389,15 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
   deployment.containerIsRuntimeReady(&subscriber);
 
   String payload, expected;
-  ProdigyWire::serializeAdvertisementPairingPayload(payload, missedSecret, address, missedService, subscriber.applicationID, true);
+  ProdigyWire::NeuronPairingControl missedControl = {};
+  missedControl.secret = missedSecret;
+  missedControl.address = address;
+  missedControl.service = missedService;
+  missedControl.port = 9288;
+  missedControl.peerShardGroup = subscriber.pairingShardGroup();
+  missedControl.peerApplicationName = brain.pairingApplicationName(subscriber.applicationID);
+  missedControl.activate = true;
+  ProdigyWire::serializeNeuronPairingControlPayload(payload, missedControl);
   const uint32_t offset = Message::appendHeader(expected, NeuronTopic::advertisementPairing);
   Message::append(expected, donor.uuid);
   Message::append<Alignment::one>(expected, payload.data(), uint32_t(payload.size()));
@@ -19150,8 +19153,18 @@ int main(void)
     parameters.nLogicalCores = 6;
     parameters.lowCPU = 2;
     parameters.highCPU = 7;
-    parameters.statefulMeshRoles.sibling = 0x0100000000000101ULL;
-    parameters.statefulMeshRoles.topologyBridge = 0x0100000000000102ULL;
+    // The container is told its own roles and the peer of each pairing by
+    // name and role; the internal sibling service is only the pairing token.
+    constexpr uint64_t sibling = (uint64_t(0x0100) << 48) | (uint64_t(2) << 40) | 6;
+    parameters.applicationName.assign("Inventory"_ctv);
+    parameters.ownRoles = prodigyOwnRoleBit(uint8_t(ProdigySDK::ServiceRole::siblings));
+    parameters.shardGroup = 5;
+    parameters.shardGroups = 6;
+    ContainerOwnService own = {};
+    own.role = uint8_t(ProdigySDK::ServiceRole::siblings);
+    own.shardGroup = 5;
+    own.port = 8443;
+    parameters.ownServices.push_back(own);
     parameters.statefulTopology.operationID = 88;
     parameters.statefulTopology.shardGroup = 5;
     parameters.statefulTopology.topologyEpoch = 400;
@@ -19160,12 +19173,17 @@ int main(void)
     parameters.statefulTopology.sourceEpoch = 200;
     parameters.statefulTopology.targetEpoch = 400;
     parameters.statefulTopology.bridgeMode = StatefulTopologyBridgeMode::targetToSource;
-    parameters.subscriptionPairings.insert(
-        0x0100000000000101ULL,
-        SubscriptionPairing(uint128_t(0x1111222233334444ULL), uint128_t(0x5555666677778888ULL), 0x0100000000000101ULL, 8443));
-    parameters.advertisementPairings.insert(
-        0x0100000000000102ULL,
-        AdvertisementPairing(uint128_t(0x9999aaaabbbbccccULL), uint128_t(0xddddeeeeffff0001ULL), 0x0100000000000102ULL));
+    ProdigyPairingFrame subscription = {};
+    ProdigyPairingFrame advertisement = {};
+    suite.expect(ProdigyWire::containerPairingFrameFor(
+                     SubscriptionPairing(uint128_t(0x1111222233334444ULL), uint128_t(0x5555666677778888ULL), sibling, 8443, 5, "Inventory"_ctv),
+                     true, subscription) &&
+                     ProdigyWire::containerPairingFrameFor(
+                         AdvertisementPairing(uint128_t(0x9999aaaabbbbccccULL), uint128_t(0xddddeeeeffff0001ULL), sibling, 5, "Inventory"_ctv),
+                         8443, true, advertisement),
+                 "container_parameters_roundtrip_pairing_frames");
+    parameters.subscriptionPairings.push_back(subscription);
+    parameters.advertisementPairings.push_back(advertisement);
 
     String serialized;
     BitseryEngine::serialize(serialized, parameters);
@@ -19174,8 +19192,11 @@ int main(void)
     bool decoded = BitseryEngine::deserializeSafe(serialized, roundtrip);
 
     suite.expect(decoded, "container_parameters_roundtrip_deserializes");
-    suite.expect(roundtrip.statefulMeshRoles.sibling == parameters.statefulMeshRoles.sibling, "container_parameters_roundtrip_preserves_stateful_sibling_role");
-    suite.expect(roundtrip.statefulMeshRoles.topologyBridge == parameters.statefulMeshRoles.topologyBridge, "container_parameters_roundtrip_preserves_topology_bridge_role");
+    suite.expect(roundtrip.applicationName.equals("Inventory"_ctv) && roundtrip.ownRoles == parameters.ownRoles &&
+                     roundtrip.shardGroup == 5 && roundtrip.shardGroups == 6 && roundtrip.ownServices.size() == 1 &&
+                     roundtrip.ownServices[0].role == own.role && roundtrip.ownServices[0].shardGroup == 5 &&
+                     roundtrip.ownServices[0].port == 8443,
+                 "container_parameters_roundtrip_preserves_stateful_sibling_role");
     suite.expect(roundtrip.statefulTopology.operationID == 88, "container_parameters_roundtrip_preserves_topology_operation_id");
     suite.expect(roundtrip.statefulTopology.shardGroup == 5, "container_parameters_roundtrip_preserves_topology_shard_group");
     suite.expect(roundtrip.statefulTopology.topologyEpoch == 400, "container_parameters_roundtrip_preserves_topology_epoch");
@@ -19184,22 +19205,17 @@ int main(void)
     suite.expect(roundtrip.statefulTopology.sourceEpoch == 200, "container_parameters_roundtrip_preserves_topology_source_epoch");
     suite.expect(roundtrip.statefulTopology.targetEpoch == 400, "container_parameters_roundtrip_preserves_topology_target_epoch");
     suite.expect(roundtrip.statefulTopology.bridgeMode == StatefulTopologyBridgeMode::targetToSource, "container_parameters_roundtrip_preserves_topology_bridge_mode");
-    auto subscriptionIt = roundtrip.subscriptionPairings.find(0x0100000000000101ULL);
-    bool subscriptionPreserved =
-        subscriptionIt != roundtrip.subscriptionPairings.end() &&
-        subscriptionIt->second.size() == 1 &&
-        subscriptionIt->second[0] == SubscriptionPairing(uint128_t(0x1111222233334444ULL), uint128_t(0x5555666677778888ULL), 0x0100000000000101ULL, 8443);
+    // The Bitsery form does not carry activate; every startup pairing is live.
+    subscription.activate = false;
+    advertisement.activate = false;
+    bool subscriptionPreserved = roundtrip.subscriptionPairings.size() == 1 && roundtrip.subscriptionPairings[0] == subscription;
     suite.expect(subscriptionPreserved, "container_parameters_roundtrip_preserves_subscription_pairings");
     if (subscriptionPreserved)
     {
-      uint64_t hash = AegisStream::generateSecretServiceHash(subscriptionIt->second[0].secret, subscriptionIt->second[0].service);
+      uint64_t hash = AegisStream::generateSecretServiceHash(roundtrip.subscriptionPairings[0].secret, roundtrip.subscriptionPairings[0].pairingToken);
       suite.expect(hash != 0, "container_parameters_roundtrip_subscription_pairing_hashes");
     }
-    auto advertisementIt = roundtrip.advertisementPairings.find(0x0100000000000102ULL);
-    suite.expect(
-        advertisementIt != roundtrip.advertisementPairings.end() &&
-        advertisementIt->second.size() == 1 &&
-        advertisementIt->second[0] == AdvertisementPairing(uint128_t(0x9999aaaabbbbccccULL), uint128_t(0xddddeeeeffff0001ULL), 0x0100000000000102ULL),
+    suite.expect(roundtrip.advertisementPairings.size() == 1 && roundtrip.advertisementPairings[0] == advertisement,
         "container_parameters_roundtrip_preserves_advertisement_pairings");
   }
 

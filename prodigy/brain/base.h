@@ -684,6 +684,15 @@ public:
     (void)delayMs;
   }
   virtual int64_t singleHolderNowMs(void) const { return Time::now<TimeResolution::ms>(); }
+  // Reserved application names by ID.  Pairings name each peer from here.
+  bytell_hash_map<uint16_t, String> reservedApplicationNamesByID;
+  // The name a container is told for an application, or empty when none is
+  // reserved (that pairing is then not delivered to the container).
+  String pairingApplicationName(uint16_t applicationID) const
+  {
+    if (auto it = reservedApplicationNamesByID.find(applicationID); it != reservedApplicationNamesByID.end()) return it->second;
+    return String();
+  }
   uint64_t singleHolderRandom(void);
   bool singleHolderDeclared(const ContainerView *container, uint64_t service) const;
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;

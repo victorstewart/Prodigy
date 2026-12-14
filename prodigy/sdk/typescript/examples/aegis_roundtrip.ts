@@ -1,10 +1,15 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
-import { AegisSession, U128 } from "../neuron_hub.ts"
-import type { ContainerParameters } from "../neuron_hub.ts"
+import { AegisSession, NO_SHARD_GROUP, ServiceRole, U128 } from "../neuron_hub.ts"
+import type { ContainerParameters, SubscriptionPairing } from "../neuron_hub.ts"
 
-const pairing = {
+const pairing: SubscriptionPairing = {
+   activate: true,
+   role: ServiceRole.Clients,
+   serviceShardGroup: NO_SHARD_GROUP,
+   peerShardGroup: NO_SHARD_GROUP,
+   port: 3210,
    secret: new U128(Uint8Array.from([
       0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
       0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
@@ -13,10 +18,8 @@ const pairing = {
       0xfd, 0x42, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
    ])),
-   service: 0x2233000000001001n,
-   port: 3210,
-   applicationId: 0x2233,
-   activate: true,
+   pairingToken: 0x2233000000001001n,
+   peerApplicationName: "Inventory",
 }
 
 const parameters: ContainerParameters = {
@@ -24,10 +27,15 @@ const parameters: ContainerParameters = {
    memoryMB: 0,
    storageMB: 0,
    logicalCores: 0,
+   isolatedChildCgroups: [],
    neuronFD: -1,
    lowCPU: 0,
    highCPU: 0,
-   advertises: [],
+   applicationName: "Gateway",
+   ownRoles: 0,
+   shardGroup: NO_SHARD_GROUP,
+   shardGroups: 0,
+   ownServices: [],
    subscriptionPairings: [pairing],
    advertisementPairings: [],
    private6: { address: new Uint8Array(16), cidr: 0, isIPv6: true },
@@ -35,6 +43,8 @@ const parameters: ContainerParameters = {
    datacenterUniqueTag: 0,
    flags: [],
    credentialBundle: null,
+   deploymentID: 0n,
+   taskAttemptNumber: 0,
 }
 
 const writer = AegisSession.fromSubscription(parameters.subscriptionPairings[0]!)

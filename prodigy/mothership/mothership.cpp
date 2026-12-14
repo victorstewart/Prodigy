@@ -61,6 +61,7 @@
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
+#include <prodigy/mothership/mothership.deployment.selector.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
 #include <prodigy/mothership/mothership.ssh.h>
@@ -2858,6 +2859,33 @@ static bool parseServiceReferenceSymbol(const String& value, String& application
   group = parsedGroup;
   serviceName.assign(serviceSpec.substr(0, uint64_t(dot), Copy::no));
   return serviceName.size() > 0;
+}
+
+// A ${service:App/<role>[.groupN]} reference a plan declares. Parsing checks
+// its form and role and holds a placeholder in the plan; App is resolved (and
+// reserved if missing) only after the plan passes Mothership's own checks, so
+// a plan Mothership refuses never reserves a name.
+struct MothershipDeferredServiceReference {
+  String reference;
+  String applicationName;
+  String serviceName;
+  bool hasGroup = false;
+  uint32_t group = 0;
+  uint64_t placeholder = 0;
+  uint16_t applicationID = 0;
+};
+
+// Placeholders are application 0 (the Brain, which has no services), slot 0:
+// no resolved service can equal one.
+static inline uint64_t mothershipServiceReferencePlaceholder(uint64_t index)
+{
+  return index + 1;
+}
+
+static void logRejectedServiceReference(const String& reference, const String& reason)
+{
+  basics_log("service reference %.*s rejected: %.*s\n", int(reference.size()), reinterpret_cast<const char *>(reference.data()),
+             int(reason.size()), reinterpret_cast<const char *>(reason.data()));
 }
 
 static bool parseScalingDimensionAlias(const String& value, ScalingDimension& dimension)
@@ -9801,60 +9829,20 @@ public:
     return BitseryEngine::deserializeSafe(serializedResponse, response);
   }
 
-  bool requestServiceID(ApplicationServiceReserveRequest& request, ApplicationServiceReserveResponse& response)
+  // The master's report for one application: its deployments, newest
+  // first, each with the Brain's deployment ID.
+  bool requestApplicationReport(uint16_t applicationID, ApplicationStatusReport& report)
   {
-    const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
-
-    if (ensureConnected() == false)
-    {
-      if (debugDeploy)
-      {
-        basics_log("DEPLOY_DEBUG requestServiceID ensureConnected_failed\n");
-        std::fflush(stdout);
-      }
-      return false;
-    }
-
-    if (debugDeploy)
-    {
-      basics_log("DEPLOY_DEBUG requestServiceID app_id=%u app_name_len=%llu service_name_len=%llu kind=%u create=%u\n",
-                 uint32_t(request.applicationID),
-                 static_cast<unsigned long long>(request.applicationName.size()),
-                 static_cast<unsigned long long>(request.serviceName.size()),
-                 uint32_t(request.kind),
-                 uint32_t(request.createIfMissing));
-      std::fflush(stdout);
-    }
-
-    uint32_t headerOffset = Message::appendHeader(wBuffer, MothershipTopic::reserveServiceID);
-    Message::serializeAndAppendObject(wBuffer, request);
-    Message::finish(wBuffer, headerOffset);
-
-    if (send() == false)
-    {
-      return false;
-    }
-
-    Message *responseMessage = recvExpectedTopic(MothershipTopic::reserveServiceID);
-    if (responseMessage == nullptr)
-    {
-      if (debugDeploy)
-      {
-        basics_log("DEPLOY_DEBUG requestServiceID recv_failed\n");
-        std::fflush(stdout);
-      }
-      return false;
-    }
-
-    String serializedResponse;
+    report = {};
+    if (ensureConnected() == false) return false;
+    Message::construct(wBuffer, MothershipTopic::pullApplicationReport, applicationID);
+    if (send() == false) return false;
+    Message *responseMessage = recvExpectedTopic(MothershipTopic::pullApplicationReport);
+    if (responseMessage == nullptr) return false;
+    String serializedReport;
     uint8_t *args = responseMessage->args;
-    if (debugDeploy)
-    {
-      basics_log("DEPLOY_DEBUG requestServiceID response_size=%u\n", responseMessage->size);
-      std::fflush(stdout);
-    }
-    Message::extractToStringView(args, serializedResponse);
-    return BitseryEngine::deserializeSafe(serializedResponse, response);
+    Message::extractToStringView(args, serializedReport);
+    return BitseryEngine::deserializeSafe(serializedReport, report) && report.applicationID == applicationID;
   }
 
   bool resolveApplicationIDReference(const String& reference, uint16_t& applicationID, bool createIfMissing = false)
@@ -9881,113 +9869,6 @@ public:
     }
 
     applicationID = response.applicationID;
-    return true;
-  }
-
-  bool resolveServiceReference(const String& reference, uint64_t& service)
-  {
-    const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
-
-    if (resolveServiceName(reference, service))
-    {
-      if (debugDeploy)
-      {
-        basics_log("DEPLOY_DEBUG resolveServiceReference builtin=%llu\n", static_cast<unsigned long long>(service));
-        std::fflush(stdout);
-      }
-      return true;
-    }
-
-    String applicationName;
-    String serviceName;
-    bool hasGroup = false;
-    uint32_t group = 0;
-    if (parseServiceReferenceSymbol(reference, applicationName, serviceName, hasGroup, group) == false)
-    {
-      if (debugDeploy)
-      {
-        basics_log("DEPLOY_DEBUG resolveServiceReference parse_failed len=%llu\n", static_cast<unsigned long long>(reference.size()));
-        std::fflush(stdout);
-      }
-      return false;
-    }
-
-    if (debugDeploy)
-    {
-      basics_log("DEPLOY_DEBUG resolveServiceReference parsed app_len=%llu service_len=%llu has_group=%u group=%u\n",
-                 static_cast<unsigned long long>(applicationName.size()),
-                 static_cast<unsigned long long>(serviceName.size()),
-                 uint32_t(hasGroup),
-                 uint32_t(group));
-      (void)std::fwrite(applicationName.data(), 1, applicationName.size(), stdout);
-      basics_log(" / ");
-      (void)std::fwrite(serviceName.data(), 1, serviceName.size(), stdout);
-      basics_log("\n");
-      std::fflush(stdout);
-    }
-
-    ApplicationIDReserveRequest appRequest;
-    appRequest.applicationName = applicationName;
-    appRequest.createIfMissing = false;
-
-    ApplicationIDReserveResponse appResponse;
-    if (requestApplicationID(appRequest, appResponse) == false || appResponse.success == false || appResponse.applicationID == 0)
-    {
-      if (debugDeploy)
-      {
-        basics_log("DEPLOY_DEBUG resolveServiceReference app_lookup_failed success=%u app_id=%u\n",
-                   uint32_t(appResponse.success),
-                   uint32_t(appResponse.applicationID));
-        std::fflush(stdout);
-      }
-      return false;
-    }
-
-    if (debugDeploy)
-    {
-      basics_log("DEPLOY_DEBUG resolveServiceReference app_lookup_ok app_id=%u\n", uint32_t(appResponse.applicationID));
-      std::fflush(stdout);
-    }
-
-    ApplicationServiceReserveRequest serviceRequest;
-    serviceRequest.applicationID = appResponse.applicationID;
-    serviceRequest.applicationName = applicationName;
-    serviceRequest.serviceName = serviceName;
-    serviceRequest.createIfMissing = false;
-
-    ApplicationServiceReserveResponse serviceResponse;
-    if (requestServiceID(serviceRequest, serviceResponse) == false || serviceResponse.success == false || serviceResponse.service == 0)
-    {
-      if (debugDeploy)
-      {
-        basics_log("DEPLOY_DEBUG resolveServiceReference service_lookup_failed success=%u service=%llu\n",
-                   uint32_t(serviceResponse.success),
-                   static_cast<unsigned long long>(serviceResponse.service));
-        std::fflush(stdout);
-      }
-      return false;
-    }
-
-    service = serviceResponse.service;
-    if (debugDeploy)
-    {
-      basics_log("DEPLOY_DEBUG resolveServiceReference service_lookup_ok service=%llu kind=%u slot=%u\n",
-                 static_cast<unsigned long long>(service),
-                 uint32_t(serviceResponse.kind),
-                 uint32_t(serviceResponse.serviceSlot));
-      std::fflush(stdout);
-    }
-    if (hasGroup)
-    {
-      if (MeshServices::isPrefix(service) == false)
-      {
-        return false;
-      }
-
-      service = MeshServices::constrainPrefixToGroup(service, group);
-      if (!MeshServices::isShard(service)) return false;
-    }
-
     return true;
   }
 
@@ -17503,7 +17384,7 @@ REMOTE_RUNTIME
   {
     if (argc != 4 && argc != 5)
     {
-      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
       exit(EXIT_FAILURE);
     }
     String identity(argv[0]), failure;
@@ -17530,7 +17411,9 @@ REMOTE_RUNTIME
     if (request.bySelector)
     {
       DeploymentIdentityReport view = {};
-      if (!readDeploymentIdentity(cluster, request.deploymentID, view, failure) ||
+      const std::string_view target(argv[3]);
+      if (!resolveDeploymentSelector(cluster, target.substr(0, target.find('/')), request.deploymentID, failure) ||
+          !readDeploymentIdentity(cluster, request.deploymentID, view, failure) ||
           !mothershipResolveTestContainerKillSelector(view, request, cluster.clusterUUID, machine->uuid, containerUUID, failure))
         reject("kill selector is unresolved");
     }
@@ -17619,7 +17502,7 @@ REMOTE_RUNTIME
     }
     if (argc != 7)
     {
-      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -17763,7 +17646,7 @@ REMOTE_RUNTIME
   {
     if (argc != 6)
     {
-      basics_log("usage: faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
+      basics_log("usage: faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX NAME|NAME@VERSION|DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
       exit(EXIT_FAILURE);
     }
 
@@ -17782,14 +17665,17 @@ REMOTE_RUNTIME
                 identity.c_str(), action.c_str(), failure.empty() ? reason : failure.c_str());
       exit(EXIT_FAILURE);
     };
+    MothershipDeploymentSelector selector = {};
     if ((action != "capture"_ctv && action != "restore"_ctv) ||
-        !mothershipParseUnsignedArgument(argv[3], UINT64_MAX, deploymentID) || deploymentID == 0 ||
+        !mothershipParseDeploymentSelector(argv[3], selector, failure) ||
         !parseUUID(argv[4], memberUUID) || !parseUUID(argv[5], operationUUID))
       reject("invalid stateful member fault identity");
     if (!loadClusterForScopedMutation("faultTestClusterMemberStorage", identity, cluster, failure) ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.test.storageDeviceCount != 0 ||
         !mothershipParseUnsignedArgument(argv[2], cluster.test.initialMachineCount(), machineIndex) || machineIndex == 0)
       reject("requires a disposable VDC with direct container storage and an exact machine");
+    if (!resolveDeploymentSelector(cluster, argv[3], deploymentID, failure))
+      reject("deployment selector is unresolved");
 
     const auto machine = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
         [&](const ClusterMachine& value) { return value.rackUUID == machineIndex; });
@@ -18553,6 +18439,56 @@ REMOTE_RUNTIME
       if (member.shardGroup == group && (!selected || member.containerUUID < selected->containerUUID))
         selected = &member;
     return selected;
+  }
+
+  // Resolves NAME, NAME@VERSION or a numeric deployment ID on one cluster.
+  // The name resolves through the Brain's reservations and the deployment
+  // through the master's application report.
+  bool resolveDeploymentSelector(const MothershipProdigyCluster& cluster, std::string_view text,
+                                 uint64_t& deploymentID, String& failure)
+  {
+    deploymentID = 0;
+    MothershipDeploymentSelector selector = {};
+    if (mothershipParseDeploymentSelector(text, selector, failure) == false) return false;
+    if (selector.deploymentID != 0)
+    {
+      deploymentID = selector.deploymentID;
+      return true;
+    }
+    socket.close();
+    if (!socket.configureCluster(cluster, &failure)) return false;
+    const bool resolved = resolveNamedDeployment(selector, deploymentID, failure);
+    socket.close();
+    return resolved;
+  }
+
+  // NAME or NAME@VERSION against the connected master: the name must be
+  // reserved (it is never reserved here), and the deployment is the one the
+  // master reports.
+  bool resolveNamedDeployment(const MothershipDeploymentSelector& selector, uint64_t& deploymentID, String& failure)
+  {
+    deploymentID = 0;
+    ApplicationIDReserveRequest request = {};
+    request.applicationName = selector.applicationName;
+    request.createIfMissing = false;
+    ApplicationIDReserveResponse response = {};
+    ApplicationStatusReport report = {};
+    if (exchangeApplicationID(request, response) == false)
+    {
+      failure.assign("the master Brain did not answer the application lookup"_ctv);
+      return false;
+    }
+    if (response.success == false || response.applicationID == 0)
+    {
+      failure.snprintf<"application {} is not reserved"_ctv>(selector.applicationName);
+      return false;
+    }
+    if (exchangeApplicationReport(response.applicationID, report) == false)
+    {
+      failure.assign("the master Brain did not answer the application report"_ctv);
+      return false;
+    }
+    return mothershipSelectReportedDeployment(report, selector, deploymentID, failure);
   }
 
   bool readDeploymentIdentity(const MothershipProdigyCluster& cluster, uint64_t deploymentID,
@@ -21585,21 +21521,23 @@ LOCAL_RUNTIME
     uint64_t deploymentID = 0, shardGroup = 0, shardCount = 0;
     uint128_t containerUUID = 0, operationUUID = 0;
     MothershipProdigyCluster cluster = {};
+    MothershipDeploymentSelector selector = {};
     bool valid = argc == 6 &&
-        mothershipParseUnsignedArgument(argv[1], UINT64_MAX, deploymentID) && deploymentID != 0 &&
+        mothershipParseDeploymentSelector(argv[1], selector, failure) &&
         prodigyParseCanonicalHex128(String(argv[2]), containerUUID) && containerUUID != 0 &&
         prodigyParseCanonicalHex128(String(argv[3]), operationUUID) && operationUUID != 0 &&
         mothershipParseUnsignedArgument(argv[4], UINT32_MAX, shardGroup) &&
         mothershipParseUnsignedArgument(argv[5], UINT32_MAX, shardCount) && shardGroup < shardCount;
     if (!valid)
     {
-      failure.assign("usage: observeStatefulStoreSourceCut CLUSTER KV_DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID SHARD_GROUP SHARD_COUNT"_ctv);
+      failure.assign("usage: observeStatefulStoreSourceCut CLUSTER NAME|NAME@VERSION|KV_DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID SHARD_GROUP SHARD_COUNT"_ctv);
     }
     if (valid)
     {
       auto registry = openClusterRegistry();
       valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure) && cluster.clusterUUID != 0;
     }
+    if (valid) valid = resolveDeploymentSelector(cluster, argv[1], deploymentID, failure);
     // The source-cut validator owns the complete live-incarnation proof. Keep
     // this CLI narrow: it asks for a kv-store cut only, and Brain refuses it
     // unless the named deployment's plan declares a kv store with this shard
@@ -22606,12 +22544,7 @@ LOCAL_RUNTIME
   {
     ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(applicationName);
     ApplicationIDReserveResponse response = {};
-    bool exchanged = false;
-#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
-    if (unitTestReserveApplicationID) exchanged = unitTestReserveApplicationID(request, response);
-    else
-#endif
-      exchanged = socket.requestApplicationID(request, response);
+    const bool exchanged = exchangeApplicationID(request, response);
     if (exchanged == false || response.success == false || response.applicationID == 0 ||
         response.applicationName.equals(applicationName) == false)
     {
@@ -22626,6 +22559,160 @@ LOCAL_RUNTIME
     }
     applicationID = response.applicationID;
     return true;
+  }
+
+  bool exchangeApplicationID(ApplicationIDReserveRequest& request, ApplicationIDReserveResponse& response)
+  {
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    if (unitTestReserveApplicationID) return unitTestReserveApplicationID(request, response);
+#endif
+    return socket.requestApplicationID(request, response);
+  }
+
+  bool exchangeApplicationReport(uint16_t applicationID, ApplicationStatusReport& report)
+  {
+#ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
+    if (unitTestPullApplicationReport) return unitTestPullApplicationReport(applicationID, report);
+#endif
+    return socket.requestApplicationReport(applicationID, report);
+  }
+
+  // A plan's service value: a MeshRegistry name (kept until those strings are
+  // retired), or ${service:App/<role>[.groupN]}, which takes a placeholder
+  // until resolveDeferredServiceReferences. Any other value is rejected.
+  bool declareServiceReference(const String& reference, Vector<MothershipDeferredServiceReference>& deferred, uint64_t& service)
+  {
+    if (resolveServiceName(reference, service)) return true;
+
+    MothershipDeferredServiceReference declared = {};
+    if (parseServiceReferenceSymbol(reference, declared.applicationName, declared.serviceName, declared.hasGroup, declared.group) == false)
+    {
+      logRejectedServiceReference(reference, "it is not ${service:Application/role[.groupN]}"_ctv);
+      return false;
+    }
+    if (ProdigySDK::applicationNameValid(declared.applicationName.data(), declared.applicationName.size()) == false)
+    {
+      logRejectedServiceReference(reference, "the application name is invalid"_ctv);
+      return false;
+    }
+    String failure = {};
+    uint64_t validated = 0;
+    // The role and group are checked now; the application's ID comes later.
+    if (mothershipResolveRoleService(declared.serviceName, declared.hasGroup, declared.group, 1, validated, failure) == false)
+    {
+      logRejectedServiceReference(reference, failure);
+      return false;
+    }
+    for (const MothershipDeferredServiceReference& existing : deferred)
+    {
+      if (existing.reference.equals(reference))
+      {
+        service = existing.placeholder;
+        return true;
+      }
+    }
+    declared.reference.assign(reference);
+    declared.placeholder = mothershipServiceReferencePlaceholder(deferred.size());
+    service = declared.placeholder;
+    deferred.push_back(std::move(declared));
+    return true;
+  }
+
+  // Reserves each referenced application that is missing, so deploy order does
+  // not matter, and replaces every placeholder with its role service.
+  bool resolveDeferredServiceReferences(DeploymentPlan& plan, Vector<MothershipDeferredServiceReference>& deferred, String& failure)
+  {
+    failure.clear();
+    for (MothershipDeferredServiceReference& declared : deferred)
+    {
+      ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(declared.applicationName);
+      ApplicationIDReserveResponse response = {};
+      String reason = {};
+      if (exchangeApplicationID(request, response) == false)
+      {
+        reason.assign("the master Brain did not answer the application lookup"_ctv);
+      }
+      else if (response.success == false || response.applicationID == 0)
+      {
+        reason.snprintf<"application {} could not be reserved: {}"_ctv>(declared.applicationName, response.failure);
+      }
+      uint64_t service = 0;
+      if (reason.empty() &&
+          mothershipResolveRoleService(declared.serviceName, declared.hasGroup, declared.group, response.applicationID, service, reason))
+      {
+        declared.applicationID = response.applicationID;
+        for (Subscription& subscription : plan.subscriptions)
+          if (subscription.service == declared.placeholder) subscription.service = service;
+        for (Advertisement& advertisement : plan.advertisements)
+          if (advertisement.service == declared.placeholder) advertisement.service = service;
+        continue;
+      }
+      logRejectedServiceReference(declared.reference, reason);
+      failure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
+    // Two spellings of one service are one service: a repeated subscription is
+    // refused and a repeated advertisement keeps the last declaration, as the
+    // parser does for one spelling.
+    for (uint32_t index = 0; index < plan.subscriptions.size(); ++index)
+    {
+      for (uint32_t earlier = 0; earlier < index; ++earlier)
+      {
+        if (plan.subscriptions[earlier].service == plan.subscriptions[index].service)
+        {
+          failure.assign("deployment plan contains a duplicate resolved subscription service"_ctv);
+          return false;
+        }
+      }
+    }
+    Vector<Advertisement> advertisements = {};
+    for (const Advertisement& advertisement : plan.advertisements)
+    {
+      bool replaced = false;
+      for (Advertisement& kept : advertisements)
+      {
+        if (kept.service == advertisement.service)
+        {
+          kept = advertisement;
+          replaced = true;
+          break;
+        }
+      }
+      if (replaced == false) advertisements.push_back(advertisement);
+    }
+    plan.advertisements = std::move(advertisements);
+    return true;
+  }
+
+  // Reserve-if-missing must not let a misspelled name pass silently: name
+  // every other application the plan references that has no deployment.
+  void warnUndeployedReferencedApplications(const DeploymentPlan& plan, const String& planName,
+                                            const Vector<MothershipDeferredServiceReference>& deferred)
+  {
+    Vector<uint16_t> checked = {};
+    for (const MothershipDeferredServiceReference& declared : deferred)
+    {
+      if (declared.applicationID == plan.config.applicationID ||
+          std::find(checked.begin(), checked.end(), declared.applicationID) != checked.end())
+      {
+        continue;
+      }
+      checked.push_back(declared.applicationID);
+      ApplicationStatusReport report = {};
+      if (exchangeApplicationReport(declared.applicationID, report) == false)
+      {
+        basics_log("warning: could not confirm application %.*s referenced by %.*s has a deployment\n",
+                   int(declared.applicationName.size()), reinterpret_cast<const char *>(declared.applicationName.data()),
+                   int(planName.size()), reinterpret_cast<const char *>(planName.data()));
+      }
+      else if (mothershipApplicationReportHasDeployment(report) == false)
+      {
+        basics_log("warning: application %.*s referenced by %.*s has no deployment\n",
+                   int(declared.applicationName.size()), reinterpret_cast<const char *>(declared.applicationName.data()),
+                   int(planName.size()), reinterpret_cast<const char *>(planName.data()));
+      }
+    }
   }
 
   // The master Brain assigns the release's version ID and answers only once
@@ -22754,6 +22841,7 @@ LOCAL_RUNTIME
     }
 
     DeploymentPlan plan {};
+    Vector<MothershipDeferredServiceReference> deferredServiceReferences;
 
     bool sawSubnet = false;
     bool statefulSectionPresent = false;
@@ -24779,7 +24867,7 @@ LOCAL_RUNTIME
                 std::fflush(stdout);
               }
 
-              if (socket.resolveServiceReference(value, subscription.service))
+              if (declareServiceReference(value, deferredServiceReferences, subscription.service))
               {
                 if (debugDeploy)
                 {
@@ -24972,7 +25060,7 @@ LOCAL_RUNTIME
                 std::fflush(stdout);
               }
 
-              if (socket.resolveServiceReference(value, advertisement.service))
+              if (declareServiceReference(value, deferredServiceReferences, advertisement.service))
               {
                 if (debugDeploy)
                 {
@@ -25420,6 +25508,13 @@ LOCAL_RUNTIME
       if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
       return false;
     }
+
+    if (resolveDeferredServiceReferences(plan, deferredServiceReferences, deploymentFailure) == false)
+    {
+      if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
+      return false;
+    }
+    warnUndeployedReferencedApplications(plan, applicationName, deferredServiceReferences);
 
     if (std::strcmp(target, "local") != 0)
     {
@@ -28245,12 +28340,12 @@ LOCAL_RUNTIME
     MothershipProdigyCluster cluster = {};
     DeploymentIdentityReport report = {};
     const bool seedDetails = argc == 3 && String(argv[2]) == "--seed-details"_ctv;
-    bool valid = (argc == 2 || seedDetails) && argv[1][0] >= '0' && argv[1][0] <= '9' &&
-        mothershipParseUnsignedArgument(argv[1], UINT64_MAX, deploymentID) && deploymentID != 0;
+    bool valid = argc == 2 || seedDetails;
     if (valid) {
       auto registry = openClusterRegistry();
       valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure);
     }
+    if (valid) valid = resolveDeploymentSelector(cluster, argv[1], deploymentID, failure);
     if (valid) {
       valid = (seedDetails && readDeploymentIdentity(cluster, deploymentID, report, failure, true, false, true)) ||
           readDeploymentIdentity(cluster, deploymentID, report, failure);
@@ -28259,7 +28354,7 @@ LOCAL_RUNTIME
           prodigyIsSHA256HexDigest(report.canonicalPlanSHA256) &&
           prodigyIsSHA256HexDigest(report.containerBlobSHA256) && report.containerBlobBytes != 0;
     }
-    if (!valid && failure.empty()) failure.assign("usage: deploymentIdentity CLUSTER DEPLOYMENT_ID [--seed-details]; requires a live deployment"_ctv);
+    if (!valid && failure.empty()) failure.assign("usage: deploymentIdentity CLUSTER NAME|NAME@VERSION|DEPLOYMENT_ID [--seed-details]; requires a live deployment"_ctv);
     basics_log("deploymentIdentity success=%u clusterUUID=%016llx%016llx deploymentID=%llu applicationID=%u planSHA256=%s artifactSHA256=%s artifactBytes=%llu failure=%s\n",
         unsigned(valid), (unsigned long long)(report.clusterUUID >> 64), (unsigned long long)report.clusterUUID,
         (unsigned long long)report.deploymentID, unsigned(report.applicationID), report.canonicalPlanSHA256.c_str(),
@@ -30954,157 +31049,6 @@ LOCAL_RUNTIME
     }
   }
 
-  void runReserveServiceID(int argc, char *argv[])
-  {
-    if (argc < 2)
-    {
-      basics_log("too few arguments. ex: reserveServiceID [target: dev|prod|local|clusterName|clusterUUID] [json|-|@path]\n");
-      exit(EXIT_FAILURE);
-    }
-
-    String json;
-    if (resolveJSONArgument("reserveServiceID", argv[1], json) == false)
-    {
-      exit(EXIT_FAILURE);
-    }
-    json.need(simdjson::SIMDJSON_PADDING);
-
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
-    {
-      basics_log("invalid json for reserveServiceID\n");
-      exit(EXIT_FAILURE);
-    }
-
-    if (configureControlTarget(argv[0]) == false)
-    {
-      exit(EXIT_FAILURE);
-    }
-
-    ApplicationServiceReserveRequest request = {};
-    request.createIfMissing = true;
-
-    for (auto field : doc.get_object())
-    {
-      String key;
-      key.setInvariant(field.key.data(), field.key.size());
-
-      if (key.equal("applicationName"_ctv))
-      {
-        if (field.value.type() != simdjson::dom::element_type::STRING)
-        {
-          basics_log("reserveServiceID.applicationName requires string\n");
-          exit(EXIT_FAILURE);
-        }
-
-        request.applicationName.assign(field.value.get_c_str());
-      }
-      else if (key.equal("applicationID"_ctv))
-      {
-        int64_t value = 0;
-        if (field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(value) != simdjson::SUCCESS || value <= 0 || value > UINT16_MAX)
-        {
-          basics_log("reserveServiceID.applicationID invalid\n");
-          exit(EXIT_FAILURE);
-        }
-
-        request.applicationID = uint16_t(value);
-      }
-      else if (key.equal("serviceName"_ctv))
-      {
-        if (field.value.type() != simdjson::dom::element_type::STRING)
-        {
-          basics_log("reserveServiceID.serviceName requires string\n");
-          exit(EXIT_FAILURE);
-        }
-
-        request.serviceName.assign(field.value.get_c_str());
-      }
-      else if (key.equal("requestedServiceSlot"_ctv))
-      {
-        int64_t value = 0;
-        if (field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(value) != simdjson::SUCCESS || value <= 0 || value > UINT8_MAX)
-        {
-          basics_log("reserveServiceID.requestedServiceSlot invalid\n");
-          exit(EXIT_FAILURE);
-        }
-
-        request.requestedServiceSlot = uint8_t(value);
-      }
-      else if (key.equal("kind"_ctv))
-      {
-        if (field.value.type() != simdjson::dom::element_type::STRING)
-        {
-          basics_log("reserveServiceID.kind requires string\n");
-          exit(EXIT_FAILURE);
-        }
-
-        String kind;
-        kind.setInvariant(field.value.get_c_str());
-        if (kind.equal("stateless"_ctv))
-        {
-          request.kind = ApplicationServiceIdentity::Kind::stateless;
-        }
-        else if (kind.equal("stateful"_ctv))
-        {
-          request.kind = ApplicationServiceIdentity::Kind::stateful;
-        }
-        else
-        {
-          basics_log("reserveServiceID.kind invalid\n");
-          exit(EXIT_FAILURE);
-        }
-      }
-      else if (key.equal("createIfMissing"_ctv))
-      {
-        if (field.value.type() != simdjson::dom::element_type::BOOL)
-        {
-          basics_log("reserveServiceID.createIfMissing requires bool\n");
-          exit(EXIT_FAILURE);
-        }
-
-        bool value = true;
-        (void)field.value.get(value);
-        request.createIfMissing = value;
-      }
-      else
-      {
-        basics_log("reserveServiceID invalid field\n");
-        exit(EXIT_FAILURE);
-      }
-    }
-
-    if (request.serviceName.size() == 0)
-    {
-      basics_log("reserveServiceID.serviceName required\n");
-      exit(EXIT_FAILURE);
-    }
-
-    ApplicationServiceReserveResponse response;
-    if (socket.requestServiceID(request, response) == false)
-    {
-      printConnectFailure();
-      exit(EXIT_FAILURE);
-    }
-
-    basics_log("reserveServiceID success=%d app=%s appID=%u service=%s slot=%u kind=%u value=%llu created=%d failure=%s\n",
-               int(response.success),
-               response.applicationName.c_str(),
-               unsigned(response.applicationID),
-               response.serviceName.c_str(),
-               unsigned(response.serviceSlot),
-               unsigned(response.kind),
-               static_cast<unsigned long long>(response.service),
-               int(response.created),
-               (response.failure.size() ? response.failure.c_str() : ""));
-
-    if (response.success == false)
-    {
-      exit(EXIT_FAILURE);
-    }
-  }
-
   void runAuthorizeBGPOriginPrefix(int argc, char *argv[])
   {
     if (argc < 2) { basics_log("usage: authorizeBGPOriginPrefix [cluster] [canonical CIDR]\n"); exit(EXIT_FAILURE); }
@@ -32937,6 +32881,19 @@ public:
   // answers during plan preparation.
   std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;
   std::function<bool(DeploymentVersionReserveRequest&, DeploymentVersionReserveResponse&)> unitTestReserveDeploymentVersionID;
+  std::function<bool(uint16_t, ApplicationStatusReport&)> unitTestPullApplicationReport;
+
+  bool unitTestResolveNamedDeployment(std::string_view text, uint64_t& deploymentID, String& failure)
+  {
+    MothershipDeploymentSelector selector = {};
+    if (mothershipParseDeploymentSelector(text, selector, failure) == false) return false;
+    if (selector.deploymentID != 0)
+    {
+      deploymentID = selector.deploymentID;
+      return true;
+    }
+    return resolveNamedDeployment(selector, deploymentID, failure);
+  }
 
   // The deploy command's plan parser, without an artifact or dispatch.
   bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure)
@@ -33248,7 +33205,6 @@ public:
         {"repairTestClusterTransport",      &Mothership::runRepairTestClusterTransport     },
         {"reseedStatefulStore",              &Mothership::runReseedStatefulStore             },
         {"reserveApplicationID",            &Mothership::runReserveApplicationID           },
-        {"reserveServiceID",                &Mothership::runReserveServiceID               },
         {"resizeKvmMachine",               &Mothership::runResizeKvmMachine               },
         {"resolveMachinePurchase",          &Mothership::runResolveMachinePurchase         },
         {"restoreTestClusterLegacyControllerSource", &Mothership::runRestoreTestClusterLegacyControllerSource},
@@ -33334,7 +33290,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33350,7 +33306,7 @@ int main(int argc, char *argv[])
     message.append("restoreTestClusterLegacyControllerSource [name|clusterUUID] [source operation UUID] [source bundle SHA256] [successor bundle SHA256] [--status]\n");
     message.append("\tvalidates or reports a retained, test-only v6 legacy bootstrap source restore; a lifecycle transaction fails closed until its durable restore journal is admitted\n");
     message.append("\treplaces an idle sole test Brain through the retained provider and reconciles its exact worker cohort to the approved bundle\n");
-    message.append("observeStatefulStoreSourceCut [cluster] [kv deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
+    message.append("observeStatefulStoreSourceCut [cluster] [NAME|NAME@VERSION|kv deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
     message.append("\tcaptures, checks, and releases one exact healthy Hot native source-cut proof\n");
     message.append("reseedStatefulStore [serialized MothershipStatefulReseedIntent path]\n");
     message.append("\tverifies a history-gap report, seeds a held replacement from one exact local member, and checks native serving readiness\n");
@@ -33439,12 +33395,12 @@ int main(int argc, char *argv[])
     message.append("withdrawRemoteRuntimeRecovery [cluster] [original approved target bundle] [operationUUID] [--check]\n");
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
     message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
-    message.append("faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
+    message.append("faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
     message.append("faultTestCluster [name|clusterUUID] management-endpoint [durationMs: 1..60000]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");
     message.append("armTestWorkerExecFault CLUSTER MACHINE_UUID MACHINE_INDEX OPERATION_UUID SOURCE_SHA256 TARGET_SHA256 late-revocation|target-exec-failed\n");
     message.append("\ttest-VDC-only one-shot worker transition fault, bound to one admitted machine and exact protected transition\n");
-    message.append("faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
+    message.append("faultTestClusterMemberStorage CLUSTER capture|restore MACHINE_INDEX NAME|NAME@VERSION|DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID\n");
     message.append("\tgrows only the selected VM's Mothership-owned /containers Btrfs loop pool after whole-cluster health checks\n");
     message.append("probeTestCluster [name|clusterUUID] [address] [port] [payload] [expected] [timeoutMs] [sourceMachineIndex: 0=datacenter]\n");
     message.append("\truns a bounded application traffic probe through the Mothership-owned test provider\n");
@@ -33490,7 +33446,7 @@ int main(int argc, char *argv[])
     message.append("\tdeploys an application on the cluster\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
     message.append("\tread-only: validates JSON with the deployment parser and compares its normalized Bitsery plan to an accepted plan after masking version and artifact identity\n");
-    message.append("deploymentIdentity [clusterName|clusterUUID] [deploymentID] [--seed-details]\n");
+    message.append("deploymentIdentity [clusterName|clusterUUID] [NAME|NAME@VERSION|deploymentID] [--seed-details]\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
     message.append("\tfetches the state of each deployment of the application\n");
     message.append("\tex: applicationReport local Inventory\n");
@@ -33506,7 +33462,6 @@ int main(int argc, char *argv[])
     message.append("\tread-only: verifies the approved flat bundle and prints its embedded upgrade compatibility policy\n");
     message.append("reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\treserves and returns an applicationID for an application name\n");
-    message.append("reserveServiceID [target: dev|prod|local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\treserves and returns a serviceID for a reserved application service name\n");
     message.append("registerDelegatedPublicIPv6Origin [site cluster] [relay VM UUID canonical hex] [site-router link-local IPv6]\n");
     message.append("queryDelegatedPublicIPv6Origin [site cluster] | revokeDelegatedPublicIPv6Origin [site cluster]\n");

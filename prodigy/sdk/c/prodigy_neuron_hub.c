@@ -18,8 +18,8 @@ struct prodigy_neuron_hub {
   void *context;
   prodigy_neuron_hub_callbacks callbacks;
   prodigy_container_parameters parameters;
-  /* The latest single-holder notice per advertised service, parallel to
-   * parameters.advertises (allocated on the first notice). */
+  /* The latest single-holder notice per own service, parallel to
+   * parameters.own_services (allocated on the first notice). */
   prodigy_single_holder_state *single_holder_states;
   /* Set by prodigy_neuron_hub_declare_resize_adoption; 0 declares that this
    * container does not answer resizes. */
@@ -40,7 +40,7 @@ typedef struct prodigy_reader {
   const uint8_t *terminal;
 } prodigy_reader;
 
-static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '1'};
+static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '2'};
 static const uint8_t prodigy_credential_bundle_magic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 
 /* Smallest wire encoding of one element of each decoded collection. */
@@ -51,9 +51,9 @@ static const uint8_t prodigy_credential_bundle_magic[8] = {'P', 'R', 'D', 'B', '
 #define PRODIGY_WIRE_API_CREDENTIAL_MIN_BYTES 48u           /* 3 strings, u64, 3 i64, map */
 #define PRODIGY_WIRE_TLS_RESUMPTION_KEY_EPOCH_MIN_BYTES 73u /* u64, u8, 16, 32, 2 i64 */
 #define PRODIGY_WIRE_TLS_RESUMPTION_SNAPSHOT_MIN_BYTES 16u  /* u64, string, array */
-#define PRODIGY_WIRE_ADVERTISED_PORT_MIN_BYTES 10u          /* u64, u16 */
-#define PRODIGY_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES 42u     /* 2 u128, u64, u16 */
-#define PRODIGY_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES 40u    /* 2 u128, u64 */
+#define PRODIGY_WIRE_OWN_SERVICE_MIN_BYTES 7u              /* u8, u32, u16 */
+#define PRODIGY_WIRE_PAIRING_TAIL_FIXED_BYTES 53u           /* pairing body from role */
+#define PRODIGY_WIRE_PAIRING_TAIL_MIN_BYTES 54u             /* fixed tail, 1-byte name */
 #define PRODIGY_WIRE_FLAG_MIN_BYTES 8u                      /* u64 */
 
 extern uint64_t gxhash64(const void *buf, size_t len, int64_t seed);
@@ -181,8 +181,8 @@ prodigy_aegis_session prodigy_aegis_session_from_advertisement(
   }
 
   session.secret = pairing->secret;
-  session.service = pairing->service;
-  session.role = PRODIGY_SERVICE_ROLE_ADVERTISER;
+  session.pairing_token = pairing->pairing_token;
+  session.side = PRODIGY_PAIRING_SIDE_ADVERTISER;
   return session;
 }
 
@@ -198,8 +198,8 @@ prodigy_aegis_session prodigy_aegis_session_from_subscription(
   }
 
   session.secret = pairing->secret;
-  session.service = pairing->service;
-  session.role = PRODIGY_SERVICE_ROLE_SUBSCRIBER;
+  session.pairing_token = pairing->pairing_token;
+  session.side = PRODIGY_PAIRING_SIDE_SUBSCRIBER;
   return session;
 }
 
@@ -213,7 +213,7 @@ uint64_t prodigy_aegis_pairing_hash(const prodigy_aegis_session *session)
   }
 
   memcpy(input, session->secret.bytes, sizeof(session->secret.bytes));
-  prodigy_write_u64_le(input + sizeof(session->secret.bytes), session->service);
+  prodigy_write_u64_le(input + sizeof(session->secret.bytes), session->pairing_token);
   return gxhash64(input, sizeof(input), PRODIGY_AEGIS_PAIRING_HASH_SEED);
 }
 
@@ -613,9 +613,9 @@ void prodigy_container_parameters_free(prodigy_container_parameters *parameters)
     return;
   }
 
-  free(parameters->advertises);
-  parameters->advertises = NULL;
-  parameters->advertise_count = 0;
+  free(parameters->own_services);
+  parameters->own_services = NULL;
+  parameters->own_service_count = 0;
 
   free(parameters->subscription_pairings);
   parameters->subscription_pairings = NULL;
@@ -902,6 +902,166 @@ static prodigy_result prodigy_read_ip_prefix(prodigy_reader *reader, prodigy_ip_
   }
 
   return prodigy_read_u8(reader, &prefix->cidr);
+}
+
+int prodigy_service_role_valid(uint32_t role)
+{
+  return role >= (uint32_t)PRODIGY_SERVICE_ROLE_CLIENTS && role <= (uint32_t)PRODIGY_SERVICE_ROLE_SHARDING;
+}
+
+int prodigy_application_name_valid(const uint8_t *name, size_t size)
+{
+  size_t index = 0;
+
+  if (name == NULL || size == 0u || size > PRODIGY_MAX_APPLICATION_NAME_BYTES)
+  {
+    return 0;
+  }
+  for (index = 0; index < size; index += 1)
+  {
+    const uint8_t c = name[index];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '_' || c == '-' || c == '.'))
+    {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Reads `name_length u8` then the name; rejects an invalid name. */
+static prodigy_result prodigy_read_application_name(prodigy_reader *reader, uint8_t *length, char *name)
+{
+  prodigy_result result = prodigy_read_u8(reader, length);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  if (prodigy_reader_remaining(reader) < *length ||
+      prodigy_application_name_valid(reader->cursor, *length) == 0)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+  memcpy(name, reader->cursor, *length);
+  name[*length] = '\0';
+  reader->cursor += *length;
+  return PRODIGY_RESULT_OK;
+}
+
+/* The pairing body from `role` onward, as startup carries it. */
+static prodigy_result prodigy_read_pairing_tail(prodigy_reader *reader, prodigy_pairing *pairing)
+{
+  uint8_t role = 0;
+  uint8_t reserved = 0;
+
+  if (prodigy_read_u8(reader, &role) != PRODIGY_RESULT_OK ||
+      prodigy_read_u8(reader, &reserved) != PRODIGY_RESULT_OK ||
+      prodigy_service_role_valid(role) == 0 ||
+      reserved != 0u ||
+      prodigy_read_u32(reader, &pairing->service_shard_group) != PRODIGY_RESULT_OK ||
+      prodigy_read_u32(reader, &pairing->peer_shard_group) != PRODIGY_RESULT_OK ||
+      prodigy_read_u16(reader, &pairing->port) != PRODIGY_RESULT_OK ||
+      prodigy_read_u128(reader, &pairing->secret) != PRODIGY_RESULT_OK ||
+      prodigy_read_u128(reader, &pairing->address) != PRODIGY_RESULT_OK ||
+      prodigy_read_u64(reader, &pairing->pairing_token) != PRODIGY_RESULT_OK)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+  pairing->role = (prodigy_service_role)role;
+  return prodigy_read_application_name(reader, &pairing->peer_application_name_length, pairing->peer_application_name);
+}
+
+prodigy_result prodigy_decode_pairing_payload(
+    const uint8_t *data,
+    size_t size,
+    prodigy_pairing *pairing)
+{
+  prodigy_reader reader;
+  prodigy_pairing decoded;
+  uint8_t version = 0;
+
+  if (pairing == NULL || (data == NULL && size > 0u))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  memset(pairing, 0, sizeof(*pairing));
+  if (size < PRODIGY_PAIRING_FRAME_FIXED_BYTES)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  memset(&decoded, 0, sizeof(decoded));
+  prodigy_reader_init(&reader, data, size);
+  if (prodigy_read_u8(&reader, &version) != PRODIGY_RESULT_OK ||
+      version != PRODIGY_PAIRING_FRAME_VERSION ||
+      prodigy_read_bool(&reader, &decoded.activate) != PRODIGY_RESULT_OK ||
+      prodigy_read_pairing_tail(&reader, &decoded) != PRODIGY_RESULT_OK ||
+      prodigy_reader_remaining(&reader) != 0u)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  *pairing = decoded;
+  return PRODIGY_RESULT_OK;
+}
+
+int prodigy_pairing_peer_is(
+    const prodigy_pairing *pairing,
+    const char *name,
+    prodigy_service_role role)
+{
+  size_t length = 0;
+
+  if (pairing == NULL || name == NULL || pairing->role != role)
+  {
+    return 0;
+  }
+  length = strlen(name);
+  return length == pairing->peer_application_name_length &&
+         memcmp(pairing->peer_application_name, name, length) == 0;
+}
+
+int prodigy_container_parameters_holds_role(
+    const prodigy_container_parameters *parameters,
+    prodigy_service_role role)
+{
+  return parameters != NULL && prodigy_service_role_valid((uint32_t)role) &&
+         (parameters->own_roles & (uint8_t)(1u << (uint32_t)role)) != 0u;
+}
+
+static prodigy_result prodigy_read_pairing_array(prodigy_reader *reader, prodigy_pairing **values, size_t *count)
+{
+  uint32_t wire_count = 0;
+  size_t index = 0;
+  prodigy_result result = prodigy_read_collection_count(reader, PRODIGY_WIRE_PAIRING_TAIL_MIN_BYTES, &wire_count);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  *count = (size_t)wire_count;
+  if (*count == 0)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+
+  *values = (prodigy_pairing *)prodigy_calloc_array(*count, sizeof(**values));
+  if (*values == NULL)
+  {
+    *count = 0;
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  for (index = 0; index < *count; index += 1)
+  {
+    (*values)[index].activate = 1;
+    result = prodigy_read_pairing_tail(reader, &(*values)[index]);
+    if (result != PRODIGY_RESULT_OK)
+    {
+      return result;
+    }
+  }
+  return PRODIGY_RESULT_OK;
 }
 
 static prodigy_result prodigy_read_string_array(prodigy_reader *reader, prodigy_bytes **values, size_t *count)
@@ -1361,6 +1521,7 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
 {
   prodigy_reader reader;
   uint32_t count = 0;
+  uint8_t cgroup_count = 0;
   size_t index = 0;
   prodigy_result result = PRODIGY_RESULT_OK;
 
@@ -1397,6 +1558,30 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
   {
     goto fail;
   }
+  result = prodigy_read_u8(&reader, &cgroup_count);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
+  }
+  if (cgroup_count > PRODIGY_MAX_ISOLATED_CHILD_CGROUPS)
+  {
+    result = PRODIGY_RESULT_PROTOCOL;
+    goto fail;
+  }
+  parameters->isolated_child_cgroup_count = (size_t)cgroup_count;
+  for (index = 0; index < parameters->isolated_child_cgroup_count; index += 1)
+  {
+    result = prodigy_read_i32(&reader, &parameters->isolated_child_cgroups[index]);
+    if (result != PRODIGY_RESULT_OK)
+    {
+      goto fail;
+    }
+    if (parameters->isolated_child_cgroups[index] < 3)
+    {
+      result = PRODIGY_RESULT_PROTOCOL;
+      goto fail;
+    }
+  }
   result = prodigy_read_i32(&reader, &parameters->neuron_fd);
   if (result != PRODIGY_RESULT_OK)
   {
@@ -1413,117 +1598,84 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     goto fail;
   }
 
-  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_ADVERTISED_PORT_MIN_BYTES, &count);
+  result = prodigy_read_application_name(&reader, &parameters->application_name_length, parameters->application_name);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
   }
-  parameters->advertise_count = (size_t)count;
-  if (parameters->advertise_count > 0)
-  {
-    parameters->advertises = (prodigy_advertised_port *)prodigy_calloc_array(parameters->advertise_count, sizeof(*parameters->advertises));
-    if (parameters->advertises == NULL)
-    {
-      result = PRODIGY_RESULT_MEMORY;
-      goto fail;
-    }
-
-    for (index = 0; index < parameters->advertise_count; index += 1)
-    {
-      result = prodigy_read_u64(&reader, &parameters->advertises[index].service);
-      if (result != PRODIGY_RESULT_OK)
-      {
-        goto fail;
-      }
-      result = prodigy_read_u16(&reader, &parameters->advertises[index].port);
-      if (result != PRODIGY_RESULT_OK)
-      {
-        goto fail;
-      }
-    }
-  }
-
-  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_SUBSCRIPTION_PAIRING_MIN_BYTES, &count);
+  result = prodigy_read_u8(&reader, &parameters->own_roles);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
   }
-  parameters->subscription_pairing_count = (size_t)count;
-  if (parameters->subscription_pairing_count > 0)
+  if ((parameters->own_roles & 0xC1u) != 0u)
   {
-    parameters->subscription_pairings = (prodigy_subscription_pairing *)prodigy_calloc_array(
-        parameters->subscription_pairing_count,
-        sizeof(*parameters->subscription_pairings));
-    if (parameters->subscription_pairings == NULL)
-    {
-      result = PRODIGY_RESULT_MEMORY;
-      goto fail;
-    }
-
-    for (index = 0; index < parameters->subscription_pairing_count; index += 1)
-    {
-      result = prodigy_read_u128(&reader, &parameters->subscription_pairings[index].secret);
-      if (result != PRODIGY_RESULT_OK)
-      {
-        goto fail;
-      }
-      result = prodigy_read_u128(&reader, &parameters->subscription_pairings[index].address);
-      if (result != PRODIGY_RESULT_OK)
-      {
-        goto fail;
-      }
-      result = prodigy_read_u64(&reader, &parameters->subscription_pairings[index].service);
-      if (result != PRODIGY_RESULT_OK)
-      {
-        goto fail;
-      }
-      result = prodigy_read_u16(&reader, &parameters->subscription_pairings[index].port);
-      if (result != PRODIGY_RESULT_OK)
-      {
-        goto fail;
-      }
-      parameters->subscription_pairings[index].application_id = (uint16_t)(parameters->subscription_pairings[index].service >> 48);
-      parameters->subscription_pairings[index].activate = 1;
-    }
+    result = PRODIGY_RESULT_PROTOCOL;
+    goto fail;
   }
-
-  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_ADVERTISEMENT_PAIRING_MIN_BYTES, &count);
+  result = prodigy_read_u32(&reader, &parameters->shard_group);
   if (result != PRODIGY_RESULT_OK)
   {
     goto fail;
   }
-  parameters->advertisement_pairing_count = (size_t)count;
-  if (parameters->advertisement_pairing_count > 0)
+  result = prodigy_read_u32(&reader, &parameters->shard_groups);
+  if (result != PRODIGY_RESULT_OK)
   {
-    parameters->advertisement_pairings = (prodigy_advertisement_pairing *)prodigy_calloc_array(
-        parameters->advertisement_pairing_count,
-        sizeof(*parameters->advertisement_pairings));
-    if (parameters->advertisement_pairings == NULL)
+    goto fail;
+  }
+
+  result = prodigy_read_collection_count(&reader, PRODIGY_WIRE_OWN_SERVICE_MIN_BYTES, &count);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
+  }
+  parameters->own_service_count = (size_t)count;
+  if (parameters->own_service_count > 0)
+  {
+    parameters->own_services = (prodigy_own_service *)prodigy_calloc_array(parameters->own_service_count, sizeof(*parameters->own_services));
+    if (parameters->own_services == NULL)
     {
+      parameters->own_service_count = 0;
       result = PRODIGY_RESULT_MEMORY;
       goto fail;
     }
 
-    for (index = 0; index < parameters->advertisement_pairing_count; index += 1)
+    for (index = 0; index < parameters->own_service_count; index += 1)
     {
-      result = prodigy_read_u128(&reader, &parameters->advertisement_pairings[index].secret);
+      uint8_t role = 0;
+      result = prodigy_read_u8(&reader, &role);
       if (result != PRODIGY_RESULT_OK)
       {
         goto fail;
       }
-      result = prodigy_read_u128(&reader, &parameters->advertisement_pairings[index].address);
+      if (prodigy_service_role_valid(role) == 0)
+      {
+        result = PRODIGY_RESULT_PROTOCOL;
+        goto fail;
+      }
+      parameters->own_services[index].role = (prodigy_service_role)role;
+      result = prodigy_read_u32(&reader, &parameters->own_services[index].shard_group);
       if (result != PRODIGY_RESULT_OK)
       {
         goto fail;
       }
-      result = prodigy_read_u64(&reader, &parameters->advertisement_pairings[index].service);
+      result = prodigy_read_u16(&reader, &parameters->own_services[index].port);
       if (result != PRODIGY_RESULT_OK)
       {
         goto fail;
       }
-      parameters->advertisement_pairings[index].application_id = (uint16_t)(parameters->advertisement_pairings[index].service >> 48);
-      parameters->advertisement_pairings[index].activate = 1;
     }
+  }
+
+  result = prodigy_read_pairing_array(&reader, &parameters->subscription_pairings, &parameters->subscription_pairing_count);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
+  }
+  result = prodigy_read_pairing_array(&reader, &parameters->advertisement_pairings, &parameters->advertisement_pairing_count);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
   }
 
   result = prodigy_read_ip_prefix(&reader, &parameters->private6);
@@ -1579,6 +1731,17 @@ static prodigy_result prodigy_decode_container_parameters_with_magic(
     {
       goto fail;
     }
+  }
+
+  result = prodigy_read_u64(&reader, &parameters->deployment_id);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
+  }
+  result = prodigy_read_u32(&reader, &parameters->task_attempt_number);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    goto fail;
   }
 
   if (prodigy_reader_remaining(&reader) != 0)
@@ -1826,6 +1989,7 @@ prodigy_result prodigy_decode_single_holder_notice(
     prodigy_single_holder_notice *notice)
 {
   size_t index = 0;
+  uint64_t generation = 0;
 
   if (notice == NULL)
   {
@@ -1833,32 +1997,40 @@ prodigy_result prodigy_decode_single_holder_notice(
   }
   memset(notice, 0, sizeof(*notice));
   if (data == NULL || size != PRODIGY_SINGLE_HOLDER_NOTICE_BYTES ||
-      data[0] != PRODIGY_SINGLE_HOLDER_NOTICE_VERSION || data[17] > 1u)
+      data[0] != PRODIGY_SINGLE_HOLDER_NOTICE_VERSION ||
+      prodigy_service_role_valid(data[1]) == 0 ||
+      data[2] > 1u || data[3] != 0u)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
   for (index = 0; index < 8u; index += 1)
   {
-    notice->service |= (uint64_t)data[1u + index] << (8u * index);
-    notice->generation |= (uint64_t)data[9u + index] << (8u * index);
+    generation |= (uint64_t)data[8u + index] << (8u * index);
   }
-  notice->is_holder = data[17];
-  if (notice->service == 0 || notice->generation == 0)
+  if (generation == 0)
   {
-    memset(notice, 0, sizeof(*notice));
     return PRODIGY_RESULT_PROTOCOL;
   }
+  notice->role = (prodigy_service_role)data[1];
+  notice->is_holder = data[2];
+  notice->shard_group = prodigy_read_u32_le(data + 4);
+  notice->generation = generation;
   return PRODIGY_RESULT_OK;
 }
 
-/* The first advertises index carrying `service`, or advertise_count. */
-static size_t prodigy_advertise_index_for_service(const prodigy_container_parameters *parameters, uint64_t service)
+/* The first own_services index carrying (role, shard_group), or
+ * own_service_count. */
+static size_t prodigy_own_service_index(
+    const prodigy_container_parameters *parameters,
+    prodigy_service_role role,
+    uint32_t shard_group)
 {
   size_t index = 0;
 
-  for (index = 0; index < parameters->advertise_count; index += 1)
+  for (index = 0; index < parameters->own_service_count; index += 1)
   {
-    if (parameters->advertises[index].service == service)
+    if (parameters->own_services[index].role == role &&
+        parameters->own_services[index].shard_group == shard_group)
     {
       break;
     }
@@ -2272,8 +2444,9 @@ prodigy_result prodigy_build_credentials_refresh_ack_payload_frame(
       frame);
 }
 
-#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION 1u
-#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES (1u + 8u + 2u + 8u + 16u + 16u + 4u + 16u + 16u)
+#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION 2u
+#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES (1u + 8u + 16u + 16u + 4u + 16u + 16u)
+#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_ACK_VERSION 1u
 #define PRODIGY_STATEFUL_MEMBER_RETIREMENT_ACK_BYTES (1u + 8u + 16u)
 
 static int prodigy_u128_is_zero(const prodigy_u128 *value)
@@ -2318,8 +2491,6 @@ prodigy_result prodigy_decode_stateful_member_retirement_payload(
   if (prodigy_read_u8(&reader, &version) != PRODIGY_RESULT_OK ||
       version != PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION ||
       prodigy_read_u64(&reader, &decoded.sequence) != PRODIGY_RESULT_OK ||
-      prodigy_read_u16(&reader, &decoded.application_id) != PRODIGY_RESULT_OK ||
-      prodigy_read_u64(&reader, &decoded.deployment_id) != PRODIGY_RESULT_OK ||
       prodigy_read_u128(&reader, &decoded.container_uuid) != PRODIGY_RESULT_OK ||
       prodigy_read_u128(&reader, &decoded.address) != PRODIGY_RESULT_OK ||
       prodigy_read_u32(&reader, &decoded.shard_group) != PRODIGY_RESULT_OK ||
@@ -2332,8 +2503,6 @@ prodigy_result prodigy_decode_stateful_member_retirement_payload(
 
   if (decoded.sequence == 0u ||
       decoded.sequence == UINT64_MAX ||
-      decoded.application_id == 0u ||
-      (uint16_t)(decoded.deployment_id >> 48) != decoded.application_id ||
       prodigy_u128_is_zero(&decoded.container_uuid) ||
       prodigy_u128_equal(&decoded.replacement_container_uuid, &decoded.container_uuid) ||
       (prodigy_u128_is_zero(&decoded.replacement_container_uuid) &&
@@ -2374,7 +2543,7 @@ prodigy_result prodigy_build_stateful_member_retired_ack_payload(
     return PRODIGY_RESULT_MEMORY;
   }
 
-  encoded[0] = (uint8_t)PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION;
+  encoded[0] = (uint8_t)PRODIGY_STATEFUL_MEMBER_RETIREMENT_ACK_VERSION;
   prodigy_write_u64_le(encoded + 1, retirement->sequence);
   memcpy(encoded + 9, retirement->container_uuid.bytes, sizeof(retirement->container_uuid.bytes));
 
@@ -2713,36 +2882,11 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_ADVERTISEMENT_PAIRING:
       {
-        prodigy_advertisement_pairing pairing;
-        memset(&pairing, 0, sizeof(pairing));
-        result = prodigy_read_u128(&reader, &pairing.secret);
+        prodigy_pairing pairing;
+        result = prodigy_decode_pairing_payload(payload, payload_size, &pairing);
         if (result != PRODIGY_RESULT_OK)
         {
           return result;
-        }
-        result = prodigy_read_u128(&reader, &pairing.address);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_u64(&reader, &pairing.service);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_u16(&reader, &pairing.application_id);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_bool(&reader, &pairing.activate);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        if (prodigy_reader_remaining(&reader) != 0)
-        {
-          return PRODIGY_RESULT_PROTOCOL;
         }
         if (hub->callbacks.advertisement_pairing != NULL)
         {
@@ -2752,41 +2896,11 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_SUBSCRIPTION_PAIRING:
       {
-        prodigy_subscription_pairing pairing;
-        memset(&pairing, 0, sizeof(pairing));
-        result = prodigy_read_u128(&reader, &pairing.secret);
+        prodigy_pairing pairing;
+        result = prodigy_decode_pairing_payload(payload, payload_size, &pairing);
         if (result != PRODIGY_RESULT_OK)
         {
           return result;
-        }
-        result = prodigy_read_u128(&reader, &pairing.address);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_u64(&reader, &pairing.service);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_u16(&reader, &pairing.port);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_u16(&reader, &pairing.application_id);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        result = prodigy_read_bool(&reader, &pairing.activate);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        if (prodigy_reader_remaining(&reader) != 0)
-        {
-          return PRODIGY_RESULT_PROTOCOL;
         }
         if (hub->callbacks.subscription_pairing != NULL)
         {
@@ -2913,13 +3027,13 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
         {
           return result;
         }
-        index = prodigy_advertise_index_for_service(&hub->parameters, notice.service);
-        if (index < hub->parameters.advertise_count)
+        index = prodigy_own_service_index(&hub->parameters, notice.role, notice.shard_group);
+        if (index < hub->parameters.own_service_count)
         {
           if (hub->single_holder_states == NULL)
           {
             hub->single_holder_states = (prodigy_single_holder_state *)calloc(
-                hub->parameters.advertise_count,
+                hub->parameters.own_service_count,
                 sizeof(*hub->single_holder_states));
             if (hub->single_holder_states == NULL)
             {
@@ -2935,7 +3049,8 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
           hub->callbacks.single_holder(
               hub->context,
               hub,
-              notice.service,
+              notice.role,
+              notice.shard_group,
               notice.generation,
               notice.is_holder);
         }
@@ -3040,18 +3155,19 @@ const prodigy_container_parameters *prodigy_neuron_hub_parameters(const prodigy_
 
 prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
     const prodigy_neuron_hub *hub,
-    uint64_t service)
+    prodigy_service_role role,
+    uint32_t shard_group)
 {
   prodigy_single_holder_state state;
   size_t index = 0;
 
   memset(&state, 0, sizeof(state));
-  if (hub == NULL || service == 0 || hub->single_holder_states == NULL)
+  if (hub == NULL || hub->single_holder_states == NULL)
   {
     return state;
   }
-  index = prodigy_advertise_index_for_service(&hub->parameters, service);
-  if (index < hub->parameters.advertise_count)
+  index = prodigy_own_service_index(&hub->parameters, role, shard_group);
+  if (index < hub->parameters.own_service_count)
   {
     state = hub->single_holder_states[index];
   }

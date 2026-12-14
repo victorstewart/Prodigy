@@ -38,6 +38,38 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+
+// Brain-to-Neuron pairing controls as the Brain sends them: the peer is named
+// (the numeric application argument of the retired layout is ignored).
+// Pairing services in these tests sit in role slot 1 (0x10000000000): a
+// service outside the five roles is never framed to a container.
+static bool testAdvertisementPairingControl(String& payload, uint128_t secret, uint128_t address, uint64_t service,
+                                            uint16_t, bool activate, bool replayRuntime = false)
+{
+  ProdigyWire::NeuronPairingControl control = {};
+  control.secret = secret;
+  control.address = address;
+  control.service = service;
+  control.peerApplicationName.assign("Gateway"_ctv);
+  control.activate = activate;
+  control.replayRuntime = replayRuntime;
+  return ProdigyWire::serializeNeuronPairingControlPayload(payload, control);
+}
+
+static bool testSubscriptionPairingControl(String& payload, uint128_t secret, uint128_t address, uint64_t service,
+                                           uint16_t port, uint16_t, bool activate, bool replayRuntime = false)
+{
+  ProdigyWire::NeuronPairingControl control = {};
+  control.secret = secret;
+  control.address = address;
+  control.service = service;
+  control.port = port;
+  control.peerApplicationName.assign("Inventory"_ctv);
+  control.activate = activate;
+  control.replayRuntime = replayRuntime;
+  return ProdigyWire::serializeNeuronPairingControlPayload(payload, control);
+}
+
 class TestSuite {
 public:
 
@@ -24821,51 +24853,6 @@ static void testPersistentReservedServiceCaptureAndRestore(TestSuite& suite)
   suite.expect(restored.takeNextReservableServiceSlot(63'000) == 3, "persistent_service_restore_restores_next_slot");
 }
 
-static void testMothershipReserveServiceTopic(TestSuite& suite)
-{
-  TestBrain brain;
-  brain.weAreMaster = true;
-
-  String reserveFailure;
-  suite.expect(brain.reserveApplicationIDMapping("TopicServiceApp"_ctv, 52'000, &reserveFailure), "mothership_service_topic_seed_application");
-
-  Mothership mothership;
-  mothership.isFixedFile = true;
-  mothership.fslot = 1;
-  (void)brain.activateMothershipConnection(&mothership);
-  String requestBuffer;
-  ApplicationServiceReserveRequest request;
-  request.applicationID = 52'000;
-  request.applicationName.assign("TopicServiceApp"_ctv);
-  request.serviceName.assign("clients"_ctv);
-  request.kind = ApplicationServiceIdentity::Kind::stateless;
-
-  {
-    String serializedRequest;
-    BitseryEngine::serialize(serializedRequest, request);
-    Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::reserveServiceID, serializedRequest);
-    brain.mothershipHandler(&mothership, message);
-  }
-
-  suite.expect(mothership.wBuffer.size() >= sizeof(Message), "mothership_service_topic_emits_response");
-
-  ApplicationServiceReserveResponse response;
-  response.success = false;
-  if (mothership.wBuffer.size() >= sizeof(Message))
-  {
-    Message *message = reinterpret_cast<Message *>(mothership.wBuffer.data());
-    String serializedResponse;
-    uint8_t *args = message->args;
-    Message::extractToStringView(args, serializedResponse);
-    (void)BitseryEngine::deserializeSafe(serializedResponse, response);
-  }
-
-  suite.expect(response.success, "mothership_service_topic_success");
-  suite.expect(response.applicationID == 52'000, "mothership_service_topic_returns_application_id");
-  suite.expect(response.serviceName.equal("clients"_ctv), "mothership_service_topic_returns_service_name");
-  suite.expect(response.service != 0, "mothership_service_topic_returns_service_value");
-}
-
 static void testNeuronInitialFramesDoNotRequireHardwareProfile(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -26277,11 +26264,11 @@ static void testNeuronPendingReplayHelpers(TestSuite& suite)
 
   String advertisementPayload = {};
   suite.expect(
-      ProdigyWire::serializeAdvertisementPairingPayload(
+      testAdvertisementPairingControl(
           advertisementPayload,
           uint128_t(0x1111),
           uint128_t(0x2222),
-          uint64_t(0x3333),
+          uint64_t(0x10000003333),
           uint16_t(62'022),
           true),
       "neuron_pending_replay_serializes_advertisement_payload");
@@ -26291,11 +26278,11 @@ static void testNeuronPendingReplayHelpers(TestSuite& suite)
 
   String subscriptionPayload = {};
   suite.expect(
-      ProdigyWire::serializeSubscriptionPairingPayload(
+      testSubscriptionPairingControl(
           subscriptionPayload,
           uint128_t(0x4444),
           uint128_t(0x5555),
-          uint64_t(0x6666),
+          uint64_t(0x10000006666),
           uint16_t(8443),
           uint16_t(62'022),
           true),
@@ -26311,32 +26298,32 @@ static void testNeuronPendingReplayHelpers(TestSuite& suite)
   delayed.plan.uuid = uint128_t(0x7110);
   neuron.registerContainerForTest(&delayed);
   String staleAdvertisement = {}, retainedAdvertisement = {};
-  suite.expect(ProdigyWire::serializeAdvertisementPairingPayload(staleAdvertisement, uint128_t(0xa111), uint128_t(0xa222),
-      uint64_t(0xa333), uint16_t(62'022), true) &&
-      ProdigyWire::serializeAdvertisementPairingPayload(retainedAdvertisement, uint128_t(0xb111), uint128_t(0xb222),
-      uint64_t(0xb333), uint16_t(62'022), true), "neuron_pending_route_order_serializes_advertisement_pairings");
+  suite.expect(testAdvertisementPairingControl(staleAdvertisement, uint128_t(0xa111), uint128_t(0xa222),
+      uint64_t(0x1000000a333), uint16_t(62'022), true) &&
+      testAdvertisementPairingControl(retainedAdvertisement, uint128_t(0xb111), uint128_t(0xb222),
+      uint64_t(0x1000000b333), uint16_t(62'022), true), "neuron_pending_route_order_serializes_advertisement_pairings");
   neuron.queuePendingAdvertisementPayloadForTest(delayed.plan.uuid, staleAdvertisement);
   neuron.queuePendingAdvertisementPayloadForTest(delayed.plan.uuid, retainedAdvertisement);
-  neuron.cancelPendingAdvertisementActivationForTest(delayed.plan.uuid, uint128_t(0xa111), uint128_t(0xdead), uint64_t(0xa333));
+  neuron.cancelPendingAdvertisementActivationForTest(delayed.plan.uuid, uint128_t(0xa111), uint128_t(0xdead), uint64_t(0x1000000a333));
   suite.expect(neuron.pendingAdvertisementPayloadCountForTest(delayed.plan.uuid) == 1,
       "neuron_pending_route_order_teardown_cancels_only_exact_stale_advertisement");
 
   String staleSubscription = {}, retainedSubscription = {};
-  suite.expect(ProdigyWire::serializeSubscriptionPairingPayload(staleSubscription, uint128_t(0xc111), uint128_t(0xc222),
-      uint64_t(0xc333), uint16_t(9443), uint16_t(62'022), true) &&
-      ProdigyWire::serializeSubscriptionPairingPayload(retainedSubscription, uint128_t(0xd111), uint128_t(0xd222),
-      uint64_t(0xd333), uint16_t(10443), uint16_t(62'022), true), "neuron_pending_route_order_serializes_subscription_pairings");
+  suite.expect(testSubscriptionPairingControl(staleSubscription, uint128_t(0xc111), uint128_t(0xc222),
+      uint64_t(0x1000000c333), uint16_t(9443), uint16_t(62'022), true) &&
+      testSubscriptionPairingControl(retainedSubscription, uint128_t(0xd111), uint128_t(0xd222),
+      uint64_t(0x1000000d333), uint16_t(10443), uint16_t(62'022), true), "neuron_pending_route_order_serializes_subscription_pairings");
   neuron.queuePendingSubscriptionPayloadForTest(delayed.plan.uuid, staleSubscription);
   neuron.queuePendingSubscriptionPayloadForTest(delayed.plan.uuid, retainedSubscription);
-  neuron.cancelPendingSubscriptionActivationForTest(delayed.plan.uuid, uint128_t(0xc111), uint128_t(0xdead), uint64_t(0xc333));
+  neuron.cancelPendingSubscriptionActivationForTest(delayed.plan.uuid, uint128_t(0xc111), uint128_t(0xdead), uint64_t(0x1000000c333));
   suite.expect(neuron.pendingSubscriptionPayloadCountForTest(delayed.plan.uuid) == 1,
       "neuron_pending_route_order_teardown_cancels_only_exact_stale_subscription");
   neuron.applyPendingPairingsForTest(&delayed);
-  suite.expect(delayed.plan.advertisementPairings.hasEntryFor(uint64_t(0xb333), AdvertisementPairing(uint128_t(0xb111), uint128_t(0xb222), uint64_t(0xb333))) &&
-      !delayed.plan.advertisementPairings.hasEntryFor(uint64_t(0xa333), AdvertisementPairing(uint128_t(0xa111), uint128_t(0xa222), uint64_t(0xa333))),
+  suite.expect(delayed.plan.advertisementPairings.hasEntryFor(uint64_t(0x1000000b333), AdvertisementPairing(uint128_t(0xb111), uint128_t(0xb222), uint64_t(0x1000000b333))) &&
+      !delayed.plan.advertisementPairings.hasEntryFor(uint64_t(0x1000000a333), AdvertisementPairing(uint128_t(0xa111), uint128_t(0xa222), uint64_t(0x1000000a333))),
       "neuron_pending_route_order_stale_advertisement_never_resurrects");
-  suite.expect(delayed.plan.subscriptionPairings.hasEntryFor(uint64_t(0xd333), SubscriptionPairing(uint128_t(0xd111), uint128_t(0xd222), uint64_t(0xd333), uint16_t(10443))) &&
-      !delayed.plan.subscriptionPairings.hasEntryFor(uint64_t(0xc333), SubscriptionPairing(uint128_t(0xc111), uint128_t(0xc222), uint64_t(0xc333), uint16_t(9443))),
+  suite.expect(delayed.plan.subscriptionPairings.hasEntryFor(uint64_t(0x1000000d333), SubscriptionPairing(uint128_t(0xd111), uint128_t(0xd222), uint64_t(0x1000000d333), uint16_t(10443))) &&
+      !delayed.plan.subscriptionPairings.hasEntryFor(uint64_t(0x1000000c333), SubscriptionPairing(uint128_t(0xc111), uint128_t(0xc222), uint64_t(0x1000000c333), uint16_t(9443))),
       "neuron_pending_route_order_second_active_pairing_survives_exact_teardown");
 
   const uint128_t overflowContainerUUID = uint128_t(0x7109);
@@ -26369,12 +26356,12 @@ static void testNeuronPendingReplayHelpers(TestSuite& suite)
   suite.expect(neuron.pendingSubscriptionPayloadCountForTest(container.plan.uuid) == 0, "neuron_pending_replay_clears_subscription_queue_after_apply");
   suite.expect(neuron.pendingCredentialRefreshPayloadCountForTest(container.plan.uuid) == 0, "neuron_pending_replay_clears_credential_queue_after_apply");
 
-  auto advertisementIt = container.plan.advertisementPairings.find(uint64_t(0x3333));
+  auto advertisementIt = container.plan.advertisementPairings.find(uint64_t(0x10000003333));
   suite.expect(
       advertisementIt != container.plan.advertisementPairings.end() && advertisementIt->second.size() == 1 && advertisementIt->second[0].secret == uint128_t(0x1111),
       "neuron_pending_replay_applies_advertisement_pairing");
 
-  auto subscriptionIt = container.plan.subscriptionPairings.find(uint64_t(0x6666));
+  auto subscriptionIt = container.plan.subscriptionPairings.find(uint64_t(0x10000006666));
   suite.expect(
       subscriptionIt != container.plan.subscriptionPairings.end() && subscriptionIt->second.size() == 1 && subscriptionIt->second[0].port == 8443,
       "neuron_pending_replay_applies_subscription_pairing");
@@ -27548,11 +27535,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String advertisementPayload = {};
       suite.expect(
-          ProdigyWire::serializeAdvertisementPairingPayload(
+          testAdvertisementPairingControl(
               advertisementPayload,
               uint128_t(0x1101),
               uint128_t(0x2202),
-              uint64_t(0x3303),
+              uint64_t(0x10000003303),
               uint16_t(77),
               true),
           "neuron_recv_advertisement_active_serializes_payload");
@@ -27565,7 +27552,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
       uint32_t dispatchCount = recvAndDispatchBrainForTest(fixture.brain.neuron, int(inbound.size()));
 
       suite.expect(dispatchCount == 1, "neuron_recv_advertisement_active_dispatches_once");
-      auto it = fixture.container.plan.advertisementPairings.find(uint64_t(0x3303));
+      auto it = fixture.container.plan.advertisementPairings.find(uint64_t(0x10000003303));
       suite.expect(
           it != fixture.container.plan.advertisementPairings.end() && it->second.size() == 1 && it->second[0].secret == uint128_t(0x1101) && it->second[0].address == uint128_t(0x2202),
           "neuron_recv_advertisement_active_applies_pairing");
@@ -27608,11 +27595,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String advertisementPayload = {};
       suite.expect(
-          ProdigyWire::serializeAdvertisementPairingPayload(
+          testAdvertisementPairingControl(
               advertisementPayload,
               uint128_t(0x7701),
               uint128_t(0x7702),
-              uint64_t(0x7703),
+              uint64_t(0x10000007703),
               uint16_t(91),
               true),
           "neuron_recv_advertisement_missing_serializes_payload");
@@ -27637,11 +27624,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String advertisementPayload = {};
       suite.expect(
-          ProdigyWire::serializeAdvertisementPairingPayload(
+          testAdvertisementPairingControl(
               advertisementPayload,
               uint128_t(0x7711),
               uint128_t(0x7712),
-              uint64_t(0x7713),
+              uint64_t(0x10000007713),
               uint16_t(92),
               true),
           "neuron_recv_advertisement_inactive_serializes_payload");
@@ -27653,7 +27640,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
           "neuron_recv_advertisement_inactive_seeds_inbound");
       recvAndDispatchBrainForTest(fixture.brain.neuron, int(inbound.size()));
 
-      auto it = fixture.container.plan.advertisementPairings.find(uint64_t(0x7713));
+      auto it = fixture.container.plan.advertisementPairings.find(uint64_t(0x10000007713));
       suite.expect(
           it != fixture.container.plan.advertisementPairings.end() && it->second.size() == 1 && it->second[0].secret == uint128_t(0x7711) && it->second[0].address == uint128_t(0x7712),
           "neuron_recv_advertisement_inactive_applies_pairing");
@@ -27693,11 +27680,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String subscriptionPayload = {};
       suite.expect(
-          ProdigyWire::serializeSubscriptionPairingPayload(
+          testSubscriptionPairingControl(
               subscriptionPayload,
               uint128_t(0x4401),
               uint128_t(0x5502),
-              uint64_t(0x6603),
+              uint64_t(0x10000006603),
               uint16_t(7443),
               uint16_t(77),
               true),
@@ -27711,7 +27698,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
       uint32_t dispatchCount = recvAndDispatchBrainForTest(fixture.brain.neuron, int(inbound.size()));
 
       suite.expect(dispatchCount == 1, "neuron_recv_subscription_active_dispatches_once");
-      auto it = fixture.container.plan.subscriptionPairings.find(uint64_t(0x6603));
+      auto it = fixture.container.plan.subscriptionPairings.find(uint64_t(0x10000006603));
       suite.expect(
           it != fixture.container.plan.subscriptionPairings.end() && it->second.size() == 1 && it->second[0].secret == uint128_t(0x4401) && it->second[0].address == uint128_t(0x5502) && it->second[0].port == 7443,
           "neuron_recv_subscription_active_applies_pairing");
@@ -27745,11 +27732,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
 
       String replayPayload = {};
       suite.expect(
-          ProdigyWire::serializeSubscriptionPairingControlPayload(
+          testSubscriptionPairingControl(
               replayPayload,
               uint128_t(0x4401),
               uint128_t(0x5502),
-              uint64_t(0x6603),
+              uint64_t(0x10000006603),
               uint16_t(7443),
               uint16_t(77),
               true,
@@ -27776,7 +27763,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
       suite.expect(fixture.container.pendingSend, "neuron_recv_subscription_recovery_replay_queues_container_send");
       suite.expect(replayFrames == 1, "neuron_recv_subscription_recovery_replay_emits_container_frame");
       suite.expect(
-          fixture.container.plan.subscriptionPairings.find(uint64_t(0x6603))->second.size() == 1,
+          fixture.container.plan.subscriptionPairings.find(uint64_t(0x10000006603))->second.size() == 1,
           "neuron_recv_subscription_recovery_replay_keeps_single_durable_pairing");
     }
   }
@@ -27807,11 +27794,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String subscriptionPayload = {};
       suite.expect(
-          ProdigyWire::serializeSubscriptionPairingPayload(
+          testSubscriptionPairingControl(
               subscriptionPayload,
               uint128_t(0x7701),
               uint128_t(0x7702),
-              uint64_t(0x7703),
+              uint64_t(0x10000007703),
               uint16_t(8443),
               uint16_t(91),
               true),
@@ -27837,11 +27824,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String subscriptionPayload = {};
       suite.expect(
-          ProdigyWire::serializeSubscriptionPairingPayload(
+          testSubscriptionPairingControl(
               subscriptionPayload,
               uint128_t(0x8811),
               uint128_t(0x8812),
-              uint64_t(0x8813),
+              uint64_t(0x10000008813),
               uint16_t(9444),
               uint16_t(93),
               true),
@@ -27854,7 +27841,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
           "neuron_recv_subscription_inactive_seeds_inbound");
       recvAndDispatchBrainForTest(fixture.brain.neuron, int(inbound.size()));
 
-      auto it = fixture.container.plan.subscriptionPairings.find(uint64_t(0x8813));
+      auto it = fixture.container.plan.subscriptionPairings.find(uint64_t(0x10000008813));
       suite.expect(
           it != fixture.container.plan.subscriptionPairings.end() && it->second.size() == 1 && it->second[0].secret == uint128_t(0x8811) && it->second[0].address == uint128_t(0x8812) && it->second[0].port == 9444,
           "neuron_recv_subscription_inactive_applies_pairing");
@@ -27894,11 +27881,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String advertisementPayload = {};
       suite.expect(
-          ProdigyWire::serializeAdvertisementPairingPayload(
+          testAdvertisementPairingControl(
               advertisementPayload,
               uint128_t(0x8801),
               uint128_t(0x8802),
-              uint64_t(0x8803),
+              uint64_t(0x10000008803),
               uint16_t(33),
               true),
           "neuron_recv_advertisement_pending_destroy_serializes_payload");
@@ -27911,7 +27898,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
       recvAndDispatchBrainForTest(fixture.brain.neuron, int(inbound.size()));
 
       suite.expect(
-          fixture.container.plan.advertisementPairings.find(uint64_t(0x8803)) == fixture.container.plan.advertisementPairings.end(),
+          fixture.container.plan.advertisementPairings.find(uint64_t(0x10000008803)) == fixture.container.plan.advertisementPairings.end(),
           "neuron_recv_advertisement_pending_destroy_skips_pairing");
       suite.expect(
           fixture.brain.neuron.pendingAdvertisementPayloadCountForTest(fixture.container.plan.uuid) == 0,
@@ -28058,11 +28045,11 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
     {
       String subscriptionPayload = {};
       suite.expect(
-          ProdigyWire::serializeSubscriptionPairingPayload(
+          testSubscriptionPairingControl(
               subscriptionPayload,
               uint128_t(0x9901),
               uint128_t(0x9902),
-              uint64_t(0x9903),
+              uint64_t(0x10000009903),
               uint16_t(9443),
               uint16_t(45),
               true),
@@ -28076,7 +28063,7 @@ static void testNeuronRecvDispatchesPairingAndCredentialMessages(TestSuite& suit
       recvAndDispatchBrainForTest(fixture.brain.neuron, int(inbound.size()));
 
       suite.expect(
-          fixture.container.plan.subscriptionPairings.find(uint64_t(0x9903)) == fixture.container.plan.subscriptionPairings.end(),
+          fixture.container.plan.subscriptionPairings.find(uint64_t(0x10000009903)) == fixture.container.plan.subscriptionPairings.end(),
           "neuron_recv_subscription_pending_destroy_skips_pairing");
       suite.expect(
           fixture.brain.neuron.pendingSubscriptionPayloadCountForTest(fixture.container.plan.uuid) == 0,
@@ -32135,9 +32122,13 @@ static Vector<DeliveredRetirement> deliveredRetirements(Machine& machine)
       String payload = {};
       Message::extractArg<ArgumentNature::fixed>(args, entry.recipient);
       Message::extractToStringView(args, payload);
-      if (ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
-              reinterpret_cast<const uint8_t *>(payload.data()), payload.size(), entry.notice))
+      ProdigyStatefulMemberRetirementControl control = {};
+      if (ProdigyWire::deserializeStatefulMemberRetirementControlPayload(
+              reinterpret_cast<const uint8_t *>(payload.data()), payload.size(), control))
+      {
+        entry.notice = control.notice;
         delivered.push_back(entry);
+      }
     }
     cursor += message->size;
   }
@@ -54214,7 +54205,6 @@ int main(void)
   testApplicationReservationInitializersAndAllocators(suite);
   testApplicationReservationValidationFailures(suite);
   testPersistentReservedServiceCaptureAndRestore(suite);
-  testMothershipReserveServiceTopic(suite);
   testNeuronBaseInitializesLocalContainerSubnet(suite);
   testNeuronInitialFramesDoNotRequireHardwareProfile(suite);
   testNeuronRegistrationBootTimeUsesEpochMs(suite);

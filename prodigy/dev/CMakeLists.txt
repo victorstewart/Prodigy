@@ -686,6 +686,7 @@ add_executable(prodigy_artifact_io_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodig
 add_executable(prodigy_mothership_artifact_responsiveness_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_artifact_responsiveness_unit.cpp)
 add_executable(prodigy_cluster_topology_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_topology_unit.cpp)
 add_executable(prodigy_neuron_hub_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_hub_unit.cpp)
+add_executable(prodigy_pairing_by_name_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_by_name_unit.cpp)
 add_executable(prodigy_neuron_artifact_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_artifact_unit.cpp)
 add_executable(prodigy_ring_recvmsg_multishot_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_ring_recvmsg_multishot_unit.cpp)
 add_executable(prodigy_machine_pinger_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_machine_pinger_unit.cpp)
@@ -826,6 +827,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_artifact_responsiveness_unit
    prodigy_cluster_topology_unit
    prodigy_neuron_hub_unit
+   prodigy_pairing_by_name_unit
    prodigy_neuron_artifact_unit
    prodigy_ring_recvmsg_multishot_unit
    prodigy_machine_pinger_unit
@@ -1085,7 +1087,7 @@ target_compile_definitions(prodigy_pingpong_container_google_egress PUBLIC PRODI
 target_compile_definitions(prodigy_gpu_device_mount_smoke PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_shared_cpu_affinity_seccomp_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_metrics_unit PUBLIC PRODIGY_DEBUG=1)
-target_compile_definitions(prodigy_wire_unit PUBLIC PRODIGY_DEBUG=1)
+target_compile_definitions(prodigy_wire_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_SDK_FIXTURE_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_sdk_c_selftest PUBLIC PRODIGY_SDK_FIXTURES_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_sdk_cpp_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_SDK_FIXTURE_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_mesh_unit PUBLIC PRODIGY_DEBUG=1)
@@ -1154,6 +1156,8 @@ target_compile_options(prodigy_artifact_io_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_artifact_responsiveness_unit PUBLIC -O2)
 target_compile_options(prodigy_cluster_topology_unit PUBLIC -O2)
 target_compile_options(prodigy_neuron_hub_unit PUBLIC -O2)
+target_compile_options(prodigy_pairing_by_name_unit PUBLIC -O2)
+target_compile_definitions(prodigy_pairing_by_name_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
 target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_ring_recvmsg_multishot_unit PUBLIC -O2)
@@ -2338,6 +2342,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_neuron_hub_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_hub_unit
    )
+   add_test(NAME prodigy_pairing_by_name_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_pairing_by_name_unit)
    add_test(NAME prodigy_neuron_artifact_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_artifact_unit)
    add_test(NAME prodigy_container_artifact_verification_async
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-artifact-verification-async $<TARGET_FILE:prodigy_neuron_artifact_unit>)

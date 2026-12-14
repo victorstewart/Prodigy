@@ -216,76 +216,10 @@ static bool consumeBytes(uint8_t *& cursor, uint8_t *terminal, uint64_t length)
   return true;
 }
 
-static bool consumeContainerPairingPayload(uint8_t *& cursor, uint8_t *terminal, bool includesPort)
+static bool consumeNeuronPairingControlPayload(uint8_t *& cursor, uint8_t *terminal)
 {
-  if (cursor == nullptr || terminal == nullptr || cursor > terminal)
-  {
-    return false;
-  }
-
-  uint128_t secret = 0;
-  uint128_t address = 0;
-  uint64_t service = 0;
-  uint16_t applicationID = 0;
-  bool activate = false;
-  bool ok = false;
-
-  if (includesPort)
-  {
-    uint16_t port = 0;
-    ok = ProdigyWire::deserializeSubscriptionPairingPayload(
-        cursor,
-        uint64_t(terminal - cursor),
-        secret,
-        address,
-        service,
-        port,
-        applicationID,
-        activate);
-  }
-  else
-  {
-    ok = ProdigyWire::deserializeAdvertisementPairingPayload(
-        cursor,
-        uint64_t(terminal - cursor),
-        secret,
-        address,
-        service,
-        applicationID,
-        activate);
-  }
-
-  if (ok == false)
-  {
-    return false;
-  }
-
-  cursor = terminal;
-  return true;
-}
-
-static bool consumeNeuronPairingControlPayload(uint8_t *& cursor, uint8_t *terminal, bool includesPort)
-{
-  uint128_t secret = 0;
-  uint128_t address = 0;
-  uint64_t service = 0;
-  uint16_t applicationID = 0;
-  bool activate = false;
-  bool replayRuntime = false;
-  bool ok = false;
-
-  if (includesPort)
-  {
-    uint16_t port = 0;
-    ok = ProdigyWire::deserializeSubscriptionPairingControlPayload(
-        cursor, uint64_t(terminal - cursor), secret, address, service, port, applicationID, activate, replayRuntime);
-  }
-  else
-  {
-    ok = ProdigyWire::deserializeAdvertisementPairingControlPayload(
-        cursor, uint64_t(terminal - cursor), secret, address, service, applicationID, activate, replayRuntime);
-  }
-
+  ProdigyWire::NeuronPairingControl control = {};
+  bool ok = ProdigyWire::deserializeNeuronPairingControlPayload(cursor, uint64_t(terminal - cursor), control);
   if (ok)
   {
     cursor = terminal;
@@ -356,7 +290,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::addMachines:
     case MothershipTopic::reserveApplicationID:
     case MothershipTopic::reserveDeploymentVersionID:
-    case MothershipTopic::reserveServiceID:
     case MothershipTopic::upsertTlsVaultFactory:
     case MothershipTopic::upsertApiCredentialSet:
     case MothershipTopic::credentialExpiryNotices:
@@ -442,6 +375,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved38:
     case MothershipTopic::reserved39:
     case MothershipTopic::reserved40:
+    // Retired named-service reservation.
+    case MothershipTopic::reserved12:
     // Retired Mothership tunnel-provider configuration.
     case MothershipTopic::reserved27:
     // Retired materialized stateful recovery and retained stateful re-arm.
@@ -1323,7 +1258,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       {
         uint128_t recipientUUID = 0;
         return extractFixed(cursor, terminal, recipientUUID) && recipientUUID != 0 &&
-            consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementNoticeBytes) && cursor == terminal;
+            consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementControlBytes) && cursor == terminal;
       }
     // Retired cross-cluster stateful data authority and three-site
     // qualification. The slots stay reserved; every payload is rejected.
@@ -1537,7 +1472,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::singleHolder:
       {
-        // containerUUID(16) body{4}: the exact 18-byte single-holder notice
+        // containerUUID(16) body{4}: the exact 16-byte single-holder notice
         uint128_t containerUUID = 0;
         String body = {};
         ProdigySingleHolderNotice notice = {};
@@ -1606,7 +1541,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         {
           return false;
         }
-        return consumeNeuronPairingControlPayload(cursor, terminal, false);
+        return consumeNeuronPairingControlPayload(cursor, terminal);
       }
     case NeuronTopic::subscriptionPairing:
       {
@@ -1615,7 +1550,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         {
           return false;
         }
-        return consumeNeuronPairingControlPayload(cursor, terminal, true);
+        return consumeNeuronPairingControlPayload(cursor, terminal);
       }
     case NeuronTopic::resetSwitchboardState:
       {
@@ -1900,38 +1835,10 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
                request.phase == ProdigyWire::ResourceDeltaPhase::request;
       }
     case ContainerTopic::advertisementPairing:
-      {
-        uint128_t secret = 0;
-        uint128_t address = 0;
-        uint64_t service = 0;
-        uint16_t applicationID = 0;
-        bool activate = false;
-        return ProdigyWire::deserializeAdvertisementPairingPayload(
-            args,
-            uint64_t(terminal - args),
-            secret,
-            address,
-            service,
-            applicationID,
-            activate);
-      }
     case ContainerTopic::subscriptionPairing:
       {
-        uint128_t secret = 0;
-        uint128_t address = 0;
-        uint64_t service = 0;
-        uint16_t port = 0;
-        uint16_t applicationID = 0;
-        bool activate = false;
-        return ProdigyWire::deserializeSubscriptionPairingPayload(
-            args,
-            uint64_t(terminal - args),
-            secret,
-            address,
-            service,
-            port,
-            applicationID,
-            activate);
+        ProdigyPairingFrame pairing = {};
+        return ProdigyWire::deserializeContainerPairingPayload(args, uint64_t(terminal - args), pairing);
       }
     case ContainerTopic::datacenterUniqueTag:
       {

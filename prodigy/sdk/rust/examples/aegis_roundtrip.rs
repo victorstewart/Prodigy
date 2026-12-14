@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use prodigy_sdk::aegis::AegisSession;
-use prodigy_sdk::{SubscriptionPairing, U128};
+use prodigy_sdk::{ServiceRole, SubscriptionPairing, NO_SHARD_GROUP, U128};
 
 fn main() -> Result<(), Box<dyn std::error::Error>>
 {
    let pairing = SubscriptionPairing {
+      activate: true,
+      role: ServiceRole::Clients,
+      service_shard_group: NO_SHARD_GROUP,
+      peer_shard_group: NO_SHARD_GROUP,
+      port: 3210,
       secret: U128 {
          bytes: [
             0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
@@ -19,10 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
             0x00, 0x01,
          ],
       },
-      service: 0x2233_0000_0000_1001,
-      port: 3210,
-      application_id: 0x2233,
-      activate: true,
+      pairing_token: 0x2233_0000_0000_1001,
+      peer_application_name: "Inventory".into(),
    };
 
    let writer = AegisSession::from_subscription(&pairing);

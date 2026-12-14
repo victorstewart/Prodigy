@@ -4,9 +4,9 @@ Canonical SDK contract and implementer guide for writing Prodigy runtimes in any
 
 ## Status
 
-- Document version: `3`
+- Document version: `4`
 - Wire series: `WIRE_V1`
-- Protocol version: `1`
+- Protocol version: `3`
 
 Latest writer and launcher references:
 
@@ -78,6 +78,7 @@ All scalar fields are little-endian.
 - `string`: `bytes`, UTF-8 by convention
 - `array<T>`: `u32 count` followed by `count` encoded elements
 - `map<string,string>`: `u32 count` followed by repeated `string key, string value`
+- `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`; an application name
 
 The protocol never uses host alignment, native `bool`, compiler padding, or object layout as wire semantics.
 
@@ -164,7 +165,7 @@ Field order:
 
 ### `ContainerParameters`
 
-Magic: `PRDPAR01`
+Magic: `PRDPAR02`. Readers reject any other magic, including the retired `PRDPAR01`.
 
 Bootstrap acquisition precedence:
 
@@ -178,34 +179,45 @@ Latest startup field order:
 2. `memory_mb: u32`
 3. `storage_mb: u32`
 4. `logical_cores: u16`
-5. `neuron_fd: i32`
-6. `low_cpu: i32`
-7. `high_cpu: i32`
-8. `advertises: array<{ service: u64, port: u16 }>`
-9. `subscription_pairings: array<{ secret: u128, address: u128, service: u64, port: u16 }>`
-10. `advertisement_pairings: array<{ secret: u128, address: u128, service: u64 }>`
-11. `private6: IPPrefix`
-12. `just_crashed: bool`
-13. `datacenter_unique_tag: u8`
-14. `flags: array<u64>`
-15. `has_credential_bundle: bool`
-16. `credential_bundle` if present
+5. `isolated_child_cgroups: u8 count` (at most 64), then `count × i32` (each at least 3)
+6. `neuron_fd: i32`
+7. `low_cpu: i32`
+8. `high_cpu: i32`
+9. `application_name: name`, this container's own application
+10. `own_roles: u8`, bit `r` set when this member holds role `r`; bits 0, 6 and 7 must be 0
+11. `shard_group: u32`, `NoShardGroup` (`0xFFFFFFFF`) when stateless
+12. `shard_groups: u32`, `0` when stateless
+13. `own_services: array<{ role: u8, shard_group: u32, port: u16 }>`
+14. `subscription_pairings: array<pairing tail>`
+15. `advertisement_pairings: array<pairing tail>`
+16. `private6: IPPrefix`
+17. `just_crashed: bool`
+18. `datacenter_unique_tag: u8`
+19. `flags: array<u64>`
+20. `has_credential_bundle: bool`
+21. `credential_bundle` if present
+22. `deployment_id: u64`
+23. `task_attempt_number: u32`
+
+The SDK record exposes `application_name`, `own_roles`, `shard_group`, `shard_groups`, `own_services` (`{ role, shard_group, port }`), the two pairing arrays, `isolated_child_cgroups`, `deployment_id` and `task_attempt_number`, plus the unchanged fields. It has no `advertises` table: what the member advertises is `own_services`, keyed by role and shard group.
 
 Startup pairing rules:
 
-- bootstrap pairings do not carry `application_id`
-- bootstrap readers infer `application_id` from the top 16 bits of `service`
-- bootstrap pairings imply `activate = true`
+- a startup pairing is the [pairing body](#pairings) from `role` onward (53 + n bytes): no `version`, no `activate`
+- bootstrap pairings imply `activate = true` and decode into the same record type as live pairings
+- every startup pairing is validated exactly like a live one
 
 Startup state rules:
 
 - seed your local pairing state from the startup pairing arrays before processing live control frames
+- `application_name` and `own_roles` identify this container; `own_roles` bit 5 (`sharding`) means the plan is sharded
+- `deployment_id` is the container's own deployment, an opaque identity; do not decode it
 - `private6` is the container's private IPv6 prefix for mesh traffic and local binding decisions
 - `datacenter_unique_tag` is mutable state and may later be updated by a control frame
 
 Current scope note:
 
-- Startup payloads with `wormholes`, `whiteholes`, or full stateful topology currently use the runtime’s full serializer, rather than the public SDK’s compact startup format. See the [writer compatibility boundary](WIRE.md#containerparameters).
+- Startup payloads with `wormholes`, `whiteholes`, or full stateful topology currently use the runtime’s full serializer (prefixed `PRDPBF02`), rather than the public SDK’s compact startup format. See the [writer compatibility boundary](WIRE.md#containerparameters).
 
 Compatibility note:
 
@@ -300,11 +312,11 @@ Inbound semantics for the shared frame handler:
   - bound: a stateless container still running 15 seconds after `stop` (or its shorter `sTilKillable`) is killed with every process in its cgroup, so an application that ignores `stop` or leaves `beginShutdown` at its no-op default only delays its own exit to that bound
   - topic `36` (a retired single-application graceful-drain capability and receipt) is reserved and rejected; there is no separate drain topic or opt-in
 - `advertisementPairing`
-  - payload: packed `AdvertisementPairing`
-  - handler behavior: decode and notify the advertisement-pairing callback
+  - payload: the packed [pairing body](#pairings); the peer is the subscriber
+  - handler behavior: decode strictly and notify the advertisement-pairing callback; a malformed body rejects the frame with no callback
 - `subscriptionPairing`
-  - payload: packed `SubscriptionPairing`
-  - handler behavior: decode and notify the subscription-pairing callback
+  - payload: the packed [pairing body](#pairings); the peer is the advertiser
+  - handler behavior: decode strictly and notify the subscription-pairing callback; a malformed body rejects the frame with no callback
 - `healthy`
   - payload: `ResizeAdoptionDeclaration` (never empty)
   - meaning: outbound from container to neuron; the SDK re-sends its latest answer to the pending resize right after it
@@ -335,46 +347,46 @@ Inbound semantics for the shared frame handler:
   - typed ack behavior: `CredentialApplyAck` reports `TlsIdentity` generation success or rejection and may also include per-wormhole resumption results
   - resumption ack behavior: legacy resumption-only ACKs may still carry `TlsResumptionApplyAck` with only per-wormhole resumption results
 - `statefulMemberRetired`
-  - inbound payload: packed retirement notice (87 bytes); any notice failing the [`WIRE.md`](./WIRE.md#validation-requirements) rules is a protocol error and never reaches the application
+  - inbound payload: packed retirement notice (77 bytes, version `2`); any notice failing the [`WIRE.md`](./WIRE.md#validation-requirements) rules is a protocol error and never reaches the application
   - meaning: another member of this container's stateful application is permanently retired; its identity never returns. Restarts, in-place updates and transient disconnects never produce one. A non-zero replacement names the member that took its place; its pairings were delivered first
   - handler behavior: decode and notify the stateful-member-retired callback, which returns whether the retirement is durably applied
   - ack behavior: when the callback returns true the handler emits the 25-byte `statefulMemberRetired` acknowledgement among its automatic responses; when it returns false (or no callback is installed) nothing is emitted and the application acknowledges later through the SDK's explicit ack helper
   - redelivery: until acknowledged, Prodigy redelivers the notice to each new process incarnation, so applications must apply it idempotently
 
 - `singleHolder`
-  - payload: exactly 18 bytes, `{ version: u8 = 1, service: u64, generation: u64, is_holder: u8 }`
-  - handler behavior: decode strictly, store the notice as the latest state for `service`, then notify the single-holder callback with `(service, generation, is_holder)`
-  - a service missing from the startup `advertises` table still delivers
-  - a malformed payload (wrong size, `version != 1`, `is_holder > 1`, `service == 0`, or `generation == 0`) rejects the frame with no callback and no state change
+  - payload: exactly 16 bytes, `{ version: u8 = 2, role: u8, is_holder: u8, reserved: u8 = 0, shard_group: u32, generation: u64 }`
+  - handler behavior: decode strictly, store the notice as the latest state for `(role, shard_group)`, then notify the single-holder callback with `(role, shard_group, generation, is_holder)`
+  - a `(role, shard_group)` missing from the startup `own_services` table still delivers
+  - a malformed payload (wrong size, `version != 2`, a role outside `1`-`5`, `is_holder > 1`, `reserved != 0`, or `generation == 0`) rejects the frame with no callback and no state change
   - no ack is sent
 
 ## Single-Holder Advertisements
 
 A stateful deployment whose `stateful.writerMode` is not `allMasters` (for example `localSingleWriter`) has one holder per shard group. Every member still declares its group's `clients` service with its own port at launch, but Prodigy pairs subscribers of other applications with only one member per shard group, the holder; subscribers of the same application (siblings, cousins, seeding) are paired with every member. Prodigy picks the holder at random among healthy members and moves the role when the holder dies, fails health checks, is updated, or fails over.
 
-Prodigy tells each member its own status per service with the `singleHolder` notice:
+Prodigy tells each member its own status per `(role, shard_group)` with the `singleHolder` notice:
 
 - only the holder receives pairings with subscribers of other applications; the other members keep their advertised port but get no such traffic
 - `generation` is never `0` and grows on every holder change, including a revoke that leaves no holder
 - the member that lost the role receives a notice with `is_holder = 0` and the new generation, so an ex-holder learns it no longer holds the role
 - the other members (siblings) also receive the new generation with `is_holder = 0`
 - the application fences its own writes with the generation: it accepts a write only under the generation it currently holds, and treats a larger generation from anywhere as proof that its hold has ended
-- a later notice for the same service replaces the earlier one; SDKs store the latest notice and do not enforce generation order themselves (Prodigy never sends a member a lower generation)
+- a later notice for the same `(role, shard_group)` replaces the earlier one; SDKs store the latest notice and do not enforce generation order themselves (Prodigy never sends a member a lower generation)
 
-Each SDK exposes the notice as a no-op-by-default event plus a getter by advertised service number. Before the first notice for a service, the getter returns `known = false`, `generation = 0`, `is_holder = false`.
+Each SDK exposes the notice as a no-op-by-default event plus a getter keyed by `(role, shard_group)`. Before the first notice for a key, the getter returns `known = false`, `generation = 0`, `is_holder = false`.
 
 | SDK | Event | Getter |
 | --- | --- | --- |
-| C | `prodigy_neuron_hub_callbacks.single_holder(context, hub, service, generation, is_holder)` | `prodigy_neuron_hub_single_holder_state(hub, service)` returning `prodigy_single_holder_state { known, generation, is_holder }` |
-| C++ | `virtual void Dispatch::singleHolder(NeuronHub&, std::uint64_t service, std::uint64_t generation, bool isHolder)` | `NeuronHub::singleHolderState(std::uint64_t)` returning `SingleHolderState { known, generation, isHolder }` |
-| Rust | `Dispatch::single_holder(&mut self, hub, service: u64, generation: u64, is_holder: bool)` (default no-op) | `NeuronHub::single_holder_state(&self, u64) -> SingleHolderState { known, generation, is_holder }` |
-| Go | optional `SingleHolderDispatch` interface: `SingleHolder(hub *NeuronHub, service uint64, generation uint64, isHolder bool)` (no-op on `DispatchBase`) | `(*NeuronHub).SingleHolderState(service uint64) SingleHolderState { Known, Generation, IsHolder }` |
-| Python | `NeuronHubDispatch.single_holder(self, hub, service, generation, is_holder)` | `NeuronHub.single_holder_state(service) -> SingleHolderState(known, generation, is_holder)` |
-| TypeScript | `NeuronHubDispatch.singleHolder(hub, service: bigint, generation: bigint, isHolder: boolean)` | `NeuronHub.singleHolderState(service: bigint): SingleHolderState { known, generation, isHolder }` (also on `AsyncNeuronHandle`) |
+| C | `prodigy_neuron_hub_callbacks.single_holder(context, hub, role, shard_group, generation, is_holder)` | `prodigy_neuron_hub_single_holder_state(hub, role, shard_group)` returning `prodigy_single_holder_state { known, generation, is_holder }` |
+| C++ | `virtual void Dispatch::singleHolder(NeuronHub&, ServiceRole role, std::uint32_t shardGroup, std::uint64_t generation, bool isHolder)` | `NeuronHub::singleHolderState(ServiceRole, std::uint32_t)` returning `SingleHolderState { known, generation, isHolder }` |
+| Rust | `Dispatch::single_holder(&mut self, hub, role: ServiceRole, shard_group: u32, generation: u64, is_holder: bool)` (default no-op) | `NeuronHub::single_holder_state(&self, ServiceRole, u32) -> SingleHolderState { known, generation, is_holder }` |
+| Go | optional `SingleHolderDispatch` interface: `SingleHolder(hub *NeuronHub, role ServiceRole, shardGroup uint32, generation uint64, isHolder bool)` (no-op on `DispatchBase`) | `(*NeuronHub).SingleHolderState(role ServiceRole, shardGroup uint32) SingleHolderState { Known, Generation, IsHolder }` |
+| Python | `NeuronHubDispatch.single_holder(self, hub, role, shard_group, generation, is_holder)` | `NeuronHub.single_holder_state(role, shard_group) -> SingleHolderState(known, generation, is_holder)` |
+| TypeScript | `NeuronHubDispatch.singleHolder(hub, role: ServiceRole, shardGroup: number, generation: bigint, isHolder: boolean)` | `NeuronHub.singleHolderState(role: ServiceRole, shardGroup: number): SingleHolderState { known, generation, isHolder }` (also on `AsyncNeuronHandle`) |
 
-Each SDK also exports a strict decoder for the 18-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
+Each SDK also exports a strict decoder for the 16-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
 
-The C SDK's resource delta record and ready-frame helpers changed, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `8`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
+The C SDK's callback table, pairing record, resource delta record and ready-frame helpers changed, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `9`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 
@@ -410,26 +422,61 @@ Declaring is how a container registers its resize handler: C `prodigy_neuron_hub
 
 The answers are `adoptResourceDelta(delta_id, logical_cores, cpu_millis, memory_mb, storage_mb)`, `rejectResourceDelta(delta_id, reason, reason_code)` and `deferResourceDelta(delta_id, reason, reason_code)` (each language's own spelling). They refuse a `delta_id` that is not the pending one. The SDK keeps the latest answer for the pending `delta_id` and re-sends it after every ready frame and whenever the Neuron repeats the request, so answers are idempotent and an adoption finished while disconnected is still heard.
 
-### `advertisementPairing`
+### Pairings
 
-Field order:
+Topics `4` (`advertisementPairing`) and `5` (`subscriptionPairing`) carry one body; the direction supplies the meaning. The reference encoder and decoder is [`../pairing.wire.h`](../pairing.wire.h).
 
-1. `secret: u128`
-2. `address: u128`
-3. `service: u64`
-4. `application_id: u16`
-5. `activate: bool`
+Field order (55 + n bytes, at most 151):
 
-### `subscriptionPairing`
+1. `version: u8`, always `1`
+2. `activate: u8`, `0` revoke, `1` add or refresh
+3. `role: u8`, `ServiceRole` of the paired service
+4. `reserved: u8`, always `0`
+5. `service_shard_group: u32`, the paired service's group, or `NoShardGroup` for a stateless advertiser
+6. `peer_shard_group: u32`, the peer member's own group, or `NoShardGroup` if the peer is stateless
+7. `port: u16`, the advertiser's port
+8. `secret: u128`
+9. `address: u128`, the peer container's address
+10. `pairing_token: u64`, transitional and opaque
+11. `peer_application_name: name`
 
-Field order:
+Readers reject the frame for a wrong length, trailing bytes, `version != 1`, `activate > 1`, `reserved != 0`, a role outside `1`-`5`, a name length of `0` or above `96`, or a name byte outside `[A-Za-z0-9_.-]`.
 
-1. `secret: u128`
-2. `address: u128`
-3. `service: u64`
-4. `port: u16`
-5. `application_id: u16`
-6. `activate: bool`
+Meaning in each direction:
+
+- subscriber's frame (topic 5): the peer is the advertiser, with the role it advertises and its group
+- advertiser's frame (topic 4): the peer is the subscriber's application; `role` and `service_shard_group` say which of the container's own services the pairing is for, and `peer_shard_group` is the subscriber's own group
+
+The one role enum, with the same values in every language:
+
+| Role | Value |
+| --- | --- |
+| `clients` | `1` |
+| `siblings` | `2` |
+| `cousins` | `3` |
+| `seeding` | `4` |
+| `sharding` | `5` |
+
+`NoShardGroup` is `0xFFFFFFFF`. `0` and `6`-`255` are invalid roles on the wire.
+
+Every SDK delivers both directions as one record with the fields `activate`, `role`, `service_shard_group`, `peer_shard_group`, `port`, `secret`, `address`, `pairing_token` and `peer_application_name` (in the language's naming convention). There is no `service` and no `application_id`.
+
+| SDK | Record | Role enum | No group |
+| --- | --- | --- | --- |
+| C | `prodigy_pairing` (`prodigy_advertisement_pairing` and `prodigy_subscription_pairing` are typedefs) | `prodigy_service_role` (`PRODIGY_SERVICE_ROLE_CLIENTS` ...) | `PRODIGY_NO_SHARD_GROUP` |
+| C++ | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are aliases) | `ProdigySDK::ServiceRole` ([`cpp/prodigy_service_role.h`](./cpp/prodigy_service_role.h)) | `ProdigySDK::NoShardGroup` |
+| Rust | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are type aliases) | `ServiceRole` | `NO_SHARD_GROUP` |
+| Go | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are type aliases) | `ServiceRole` (`ServiceRoleClients` ...) | `NoShardGroup` |
+| Python | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are aliases) | `ServiceRole` (`CLIENTS` ...) | `NO_SHARD_GROUP` |
+| TypeScript | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are type aliases) | `ServiceRole` (`Clients` ...) | `NO_SHARD_GROUP` |
+
+Identifying a peer:
+
+- name a peer service by `(peer_application_name, role, service_shard_group)`, and one specific pairing by its `secret`; key pairing tables, connection pools, and DNS clients that way
+- the DNS resolver is the peer named `"DNS"` with role `clients`
+- applications must not compute or compare internal service numbers
+
+`pairing_token` is Prodigy's internal service number. It exists only for the transition: Prodigy will remove it, bump the body to version `2`, and change the Aegis hash to the secret alone. Applications must not read it; SDKs keep it only to feed the Aegis pairing hash.
 
 ### `datacenterUniqueTag`
 
@@ -462,23 +509,23 @@ Payload length must be a multiple of 16 bytes.
 
 Neuron -> container field order:
 
-1. `version: u8` (currently `1`)
+1. `version: u8`, always `2` (version `1` is rejected)
 2. `sequence: u64`
-3. `application_id: u16`
-4. `deployment_id: u64`
-5. `container_uuid: u128`
-6. `address: u128`
-7. `shard_group: u32`
-8. `replacement_container_uuid: u128`
-9. `replacement_address: u128`
+3. `container_uuid: u128`
+4. `address: u128`
+5. `shard_group: u32`
+6. `replacement_container_uuid: u128`
+7. `replacement_address: u128`
 
-Container -> neuron acknowledgement field order:
+Exactly 77 bytes. The notice carries no application or deployment ID; the retired member is another member of the container's own application.
 
-1. `version: u8` (currently `1`)
+Container -> neuron acknowledgement field order (25 bytes, unchanged):
+
+1. `version: u8`, always `1`
 2. `sequence: u64`
 3. `container_uuid: u128` (the retired member's UUID from the notice)
 
-SDK surface:
+SDK surface (every record carries `sequence`, `container_uuid`, `address`, `shard_group`, `replacement_container_uuid` and `replacement_address`, and no application or deployment ID):
 
 | Language | Record | Callback | Decode | Ack payload / frame | Explicit ack |
 | --- | --- | --- | --- | --- | --- |
@@ -491,43 +538,47 @@ SDK surface:
 
 ### `singleHolder`
 
-Field order, exactly 18 bytes:
+Field order, exactly 16 bytes:
 
-1. `version: u8` (always `1`)
-2. `service: u64` (the member's own service number for the role)
-3. `generation: u64` (never `0`)
-4. `is_holder: u8` (`1` holds the role, `0` does not)
+1. `version: u8` (always `2`)
+2. `role: u8` (`1`-`5`)
+3. `is_holder: u8` (`1` holds the role, `0` does not)
+4. `reserved: u8` (always `0`)
+5. `shard_group: u32`
+6. `generation: u64` (never `0`)
 
 ## Implementation Recipe
 
 This is the intended order for a clean-room SDK implementation.
 
 1. Implement the primitive readers and writers from [`WIRE.md`](./WIRE.md).
-2. Implement `ContainerParameters` and `CredentialBundle` decoding. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
-3. Implement startup loading with the exact precedence:
+2. Implement the `ServiceRole` enum (`clients = 1` through `sharding = 5`), `NoShardGroup = 0xFFFFFFFF`, and the application-name check (1-96 bytes of `[A-Za-z0-9_.-]`).
+3. Implement the strict pairing-body decoder and its tail form, producing one pairing record for both directions.
+4. Implement `PRDPAR02` `ContainerParameters` and `CredentialBundle` decoding, reusing the pairing tail decoder for both startup pairing arrays. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
+5. Implement startup loading with the exact precedence:
    - `PRODIGY_PARAMS_FD`
    - `argv[1]`
    - fail if neither exists
-4. Implement the outer control-frame decoder as an incremental parser over arbitrary byte chunks.
-5. Implement a transport-neutral frame handler with the topic semantics above.
-6. Expose outbound helpers for:
+6. Implement the outer control-frame decoder as an incremental parser over arbitrary byte chunks.
+7. Implement a transport-neutral frame handler with the topic semantics above, keeping single-holder state per `(role, shard_group)`.
+8. Expose outbound helpers for:
    - `healthy` with the resize adoption declaration, followed by the latest resize answer
    - `statistics`
    - `resourceDelta` answers: adopted, rejected and deferred
    - empty `credentialsRefresh` ack
    - `statefulMemberRetired` ack
-7. Seed local pairing state from startup pairings before processing live pairing updates.
-8. Treat automatic responses as a separate output stream from the parser:
+9. Seed local pairing state from startup pairings before processing live pairing updates. Key it by `secret`, or by `(peer_application_name, role, service_shard_group)`, never by a service number.
+10. Treat automatic responses as a separate output stream from the parser:
    - `ping` echo
    - optional auto-queued acks
    - `statefulMemberRetired` acks for retirements the callback reported as applied
-9. Add examples that show:
+11. Add examples that show:
    - borrowed transport integration
    - startup-seeded pairings
    - live pairing updates
    - explicit or configured ack behavior, and the undeclared resize path
    - ready signaling
-10. Only after the control contract is correct should you add the optional Aegis helper layer.
+12. Only after the control contract is correct should you add the optional Aegis helper layer.
 
 ## Aegis Paired-Service Interface
 
@@ -535,8 +586,9 @@ Pairing events are not sufficient by themselves. For paired-service traffic, the
 
 ### Pairing Semantics
 
-- `advertisementPairing` authorizes the advertiser side for `(secret, service)`
-- `subscriptionPairing` authorizes the subscriber side to connect to `(address, port)` for `(secret, service)`
+- `advertisementPairing` authorizes the advertiser side for `(secret, pairing_token)`
+- `subscriptionPairing` authorizes the subscriber side to connect to `(address, port)` for `(secret, pairing_token)`
+- an Aegis session is built from the pairing record itself; applications never pass the token by hand
 - `activate = true` means add or refresh the pairing
 - `activate = false` means revoke the pairing
 
@@ -545,7 +597,7 @@ Pairing events are not sufficient by themselves. For paired-service traffic, the
 Derive the pairing hash from:
 
 1. `secret` as 16 little-endian bytes
-2. `service` as 8 little-endian bytes
+2. `pairing_token` as 8 little-endian bytes (the same bytes the retired `service` field carried)
 3. `gxhash64(input[24], seed=0x4d595df4d0f33173)`
 
 This hash must be stable across processes and languages.
@@ -631,7 +683,8 @@ An SDK implementation is conformant when it can:
 - parse and build control frames incrementally
 - handle all current control topics with the semantics in this file
 - maintain cached `datacenter_unique_tag` state from bootstrap and live updates
-- decode `singleHolder` strictly, keep the latest state per advertised service, and expose the event and getter described under Single-Holder Advertisements
+- decode pairing bodies and startup pairing tails strictly into one record with `peer_application_name`, `role` and both shard groups
+- decode `singleHolder` strictly, keep the latest state per `(role, shard_group)`, and expose the event and getter described under Single-Holder Advertisements
 - publish `healthy`, `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, typed `CredentialApplyAck` frames, and legacy typed resumption ACK frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly
 - reject removed compatibility payloads in the in-tree contract

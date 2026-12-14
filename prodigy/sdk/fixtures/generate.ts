@@ -20,9 +20,12 @@ import {
    decodeCredentialBundle,
    decodeCredentialDelta,
    decodeMetricPairs,
+   decodePairingPayload,
    decodeStatefulMemberRetirementPayload,
    decodeSingleHolderNotice,
-   parseMessageFrame
+   NO_SHARD_GROUP,
+   parseMessageFrame,
+   ServiceRole
 } from "../typescript/neuron_hub.ts"
 
 const FIXTURE_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -324,32 +327,111 @@ function encodeCredentialDelta(delta: DeltaFixture): Buffer
    return writer.finish()
 }
 
+function byteRange(first: number): Uint8Array
+{
+   return Uint8Array.from(Array.from({ length: 16 }, (_value, index) => first + index))
+}
+
+// The canonical pairing every SDK asserts: secret 0x00..0x0f, address
+// 0x20..0x2f, the transitional pairing token, role clients, port 3210.
+interface PairingFixture
+{
+   activate: boolean
+   role: number
+   serviceShardGroup: number
+   peerShardGroup: number
+   port: number
+   peerApplicationName: string
+}
+
+const PAIRING_FIXTURE_SECRET = byteRange(0x00)
+const PAIRING_FIXTURE_ADDRESS = byteRange(0x20)
+const PAIRING_FIXTURE_TOKEN = 0x0003010000000003n
+
+// The subscriber is paired with an Inventory member in shard group 2.
+const SUBSCRIPTION_PAIRING_FIXTURE: PairingFixture = {
+   activate: true,
+   role: ServiceRole.Clients,
+   serviceShardGroup: 2,
+   peerShardGroup: 2,
+   port: 3210,
+   peerApplicationName: "Inventory"
+}
+
+// The advertiser (shard group 2) is paired with a stateless Gateway subscriber.
+const ADVERTISEMENT_PAIRING_FIXTURE: PairingFixture = {
+   activate: true,
+   role: ServiceRole.Clients,
+   serviceShardGroup: 2,
+   peerShardGroup: NO_SHARD_GROUP,
+   port: 3210,
+   peerApplicationName: "Gateway"
+}
+
+// The pairing body from `role` onward (the startup form, activate implied 1).
+function encodePairingTail(pairing: PairingFixture): Buffer
+{
+   const name = Buffer.from(pairing.peerApplicationName, "ascii")
+   const writer = new Writer()
+   writer.u8(pairing.role)
+   writer.u8(0)
+   writer.u32(pairing.serviceShardGroup)
+   writer.u32(pairing.peerShardGroup)
+   writer.u16(pairing.port)
+   writeU128(writer, PAIRING_FIXTURE_SECRET)
+   writeU128(writer, PAIRING_FIXTURE_ADDRESS)
+   writer.u64(PAIRING_FIXTURE_TOKEN)
+   writer.u8(name.length)
+   writer.raw(name)
+   return writer.finish()
+}
+
+// version u8 (1), activate u8, then the tail: 55 + n bytes.
+function encodePairingPayload(pairing: PairingFixture): Buffer
+{
+   const writer = new Writer()
+   writer.u8(1)
+   writer.boolean(pairing.activate)
+   writer.raw(encodePairingTail(pairing))
+   return writer.finish()
+}
+
 function encodeContainerParameters(bundle: BundleFixture): Buffer
 {
    const writer = new Writer()
    writer.raw(CONTAINER_PARAMETERS_MAGIC)
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0xa0 + index)))
-   writer.u32(1536)
-   writer.u32(4096)
-   writer.u16(5)
-   writer.i32(11)
-   writer.i32(2)
+   writeU128(writer, byteRange(0x80))
+   writer.u32(512)
+   writer.u32(1024)
+   writer.u16(2)
+
+   // isolated_child_cgroups: u8 count, then i32 fds
+   writer.u8(1)
+   writer.i32(7)
+   writer.i32(3)
    writer.i32(4)
+   writer.i32(5)
 
-   writer.u32(1)
-   writer.u64(0x445566778899aabbn)
-   writer.u16(24001)
+   const applicationName = Buffer.from("Inventory", "ascii")
+   writer.u8(applicationName.length)
+   writer.raw(applicationName)
+   writer.u8(0x16)
+   writer.u32(2)
+   writer.u32(4)
 
-   writer.u32(1)
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x10 + index)))
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x20 + index)))
-   writer.u64(0x2233000000001001n)
+   // own_services: { role u8, shard_group u32, port u16 }
+   writer.u32(2)
+   writer.u8(ServiceRole.Clients)
+   writer.u32(2)
    writer.u16(3210)
+   writer.u8(ServiceRole.Siblings)
+   writer.u32(2)
+   writer.u16(3211)
 
    writer.u32(1)
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x30 + index)))
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x40 + index)))
-   writer.u64(0x3344000000002002n)
+   writer.raw(encodePairingTail(SUBSCRIPTION_PAIRING_FIXTURE))
+   writer.u32(1)
+   writer.raw(encodePairingTail(ADVERTISEMENT_PAIRING_FIXTURE))
 
    writeIPPrefix(writer, Buffer.concat([Buffer.from([0xfd, 0x42]), Buffer.alloc(14)]), 64, true)
    writer.boolean(false)
@@ -360,6 +442,8 @@ function encodeContainerParameters(bundle: BundleFixture): Buffer
    writer.u64(66n)
    writer.boolean(true)
    writer.raw(encodeCredentialBundleFields(bundle))
+   writer.u64(0x0005000000000009n)
+   writer.u32(1)
    return writer.finish()
 }
 
@@ -415,63 +499,42 @@ const RESOURCE_DELTA_REJECTED_RELAUNCH_REQUIRED = resourceDeltaAnswer(ResourceDe
 const RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED = resourceDeltaAnswer(ResourceDeltaPhase.Rejected, ResourceDeltaReasonCode.BelowAllocated, "storage below allocated")
 const RESOURCE_DELTA_DEFERRED = resourceDeltaAnswer(ResourceDeltaPhase.Deferred, ResourceDeltaReasonCode.Unspecified, "workers quiescing")
 
-function encodeAdvertisementPairingPayload(): Buffer
-{
-   const writer = new Writer()
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x51 + index)))
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x61 + index)))
-   writer.u64(0x5566000000003003n)
-   writer.u16(0x5566)
-   writer.boolean(true)
-   return writer.finish()
-}
-
-function encodeSubscriptionPairingPayload(): Buffer
-{
-   const writer = new Writer()
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x71 + index)))
-   writeU128(writer, Uint8Array.from(Array.from({ length: 16 }, (_value, index) => 0x81 + index)))
-   writer.u64(0x6677000000004004n)
-   writer.u16(8123)
-   writer.u16(0x6677)
-   writer.boolean(true)
-   return writer.finish()
-}
-
-function u128LE(value: bigint): Uint8Array
-{
-   const bytes = Buffer.alloc(16)
-   bytes.writeBigUInt64LE(value & 0xffffffffffffffffn, 0)
-   bytes.writeBigUInt64LE(value >> 64n, 8)
-   return bytes
-}
-
+// version u8 (2), sequence u64, container_uuid u128, address u128,
+// shard_group u32, replacement_container_uuid u128, replacement_address u128.
 function encodeStatefulMemberRetirementPayload(): Buffer
 {
    const writer = new Writer()
-   writer.u8(1)
-   writer.u64(7n)
-   writer.u16(0x1234)
-   writer.u64((0x1234n << 48n) | 9n)
-   writeU128(writer, u128LE((0xaan << 64n) | 0x11n))
-   writeU128(writer, u128LE((0xfd00n << 112n) | 0x22n))
-   writer.u32(3)
-   writeU128(writer, u128LE((0xbbn << 64n) | 0x33n))
-   writeU128(writer, u128LE((0xfd00n << 112n) | 0x44n))
+   writer.u8(2)
+   writer.u64(9n)
+   writeU128(writer, byteRange(0x40))
+   writeU128(writer, byteRange(0x50))
+   writer.u32(2)
+   writeU128(writer, byteRange(0x60))
+   writeU128(writer, byteRange(0x70))
    return writer.finish()
 }
 
-// The single-holder notice: version 1, the member's own service number for the
-// role (application 0x0102, slot 1, shard group 0), generation 7, holder.
-const SINGLE_HOLDER_FIXTURE_SERVICE = (0x0102n << 48n) | (1n << 40n) | 1n
-
-function encodeSingleHolderPayload(): Buffer
+// version u8 (1), sequence u64, container_uuid u128: the notice's ack.
+function encodeStatefulMemberRetiredAckPayload(): Buffer
 {
    const writer = new Writer()
    writer.u8(1)
-   writer.u64(SINGLE_HOLDER_FIXTURE_SERVICE)
-   writer.u64(7n)
+   writer.u64(9n)
+   writeU128(writer, byteRange(0x40))
+   return writer.finish()
+}
+
+// The single-holder notice: version 2, role clients, holder, reserved 0,
+// shard group 2, generation 7.
+function encodeSingleHolderPayload(): Buffer
+{
+   const writer = new Writer()
+   writer.u8(2)
+   writer.u8(ServiceRole.Clients)
    writer.boolean(true)
+   writer.u8(0)
+   writer.u32(2)
+   writer.u64(7n)
    return writer.finish()
 }
 
@@ -593,14 +656,14 @@ function main(): void
    const resourceDeltaPayload = (name: string): Buffer => resourceDeltaPayloads.find((entry) => entry.name === name)!.bytes
    const declaredPayload = encodeResizeAdoptionDeclaration({ acknowledgesResize: true, adoptionTimeoutSeconds: 45 })
    const undeclaredPayload = encodeResizeAdoptionDeclaration({ acknowledgesResize: false, adoptionTimeoutSeconds: 30 })
-   const advertisementPairingPayload = encodeAdvertisementPairingPayload()
-   const subscriptionPairingPayload = encodeSubscriptionPairingPayload()
+   const advertisementPairingPayload = encodePairingPayload(ADVERTISEMENT_PAIRING_FIXTURE)
+   const subscriptionPairingPayload = encodePairingPayload(SUBSCRIPTION_PAIRING_FIXTURE)
    const datacenterUniqueTagPayload = Buffer.from([23])
    const statisticsPayload = encodeStatisticsPayload()
    const messagePayload = Buffer.from("hello-prodigy", "utf8")
    const statefulMemberRetirementPayload = encodeStatefulMemberRetirementPayload()
    const statefulMemberRetirement = decodeStatefulMemberRetirementPayload(statefulMemberRetirementPayload)
-   const statefulMemberRetiredAckPayload = buildStatefulMemberRetiredAckPayload(statefulMemberRetirement)
+   const statefulMemberRetiredAckPayload = encodeStatefulMemberRetiredAckPayload()
    const singleHolderPayload = encodeSingleHolderPayload()
 
    const frames = [
@@ -767,6 +830,20 @@ function main(): void
    assert.deepEqual(decodedDelta.removedResumptionWormholeNames, ["legacy-public-api-quic"])
 
    const decodedParameters = decodeContainerParameters(containerParametersBytes)
+   assert.deepEqual(decodedParameters.isolatedChildCgroups, [7])
+   assert.equal(decodedParameters.neuronFD, 3)
+   assert.equal(decodedParameters.applicationName, "Inventory")
+   assert.equal(decodedParameters.ownRoles, 0x16)
+   assert.equal(decodedParameters.shardGroup, 2)
+   assert.equal(decodedParameters.shardGroups, 4)
+   assert.deepEqual(decodedParameters.ownServices, [
+      { role: ServiceRole.Clients, shardGroup: 2, port: 3210 },
+      { role: ServiceRole.Siblings, shardGroup: 2, port: 3211 }
+   ])
+   assert.equal(decodedParameters.subscriptionPairings[0]?.peerApplicationName, "Inventory")
+   assert.equal(decodedParameters.advertisementPairings[0]?.peerShardGroup, NO_SHARD_GROUP)
+   assert.equal(decodedParameters.deploymentID, 0x0005000000000009n)
+   assert.equal(decodedParameters.taskAttemptNumber, 1)
    assert.equal(decodedParameters.datacenterUniqueTag, 23)
    assert.equal(decodedParameters.flags.length, 3)
    assert.equal(decodedParameters.credentialBundle?.bundleGeneration, 101n)
@@ -789,15 +866,36 @@ function main(): void
    assert.deepEqual(decodeResizeAdoptionDeclaration(declaredPayload), { acknowledgesResize: true, adoptionTimeoutSeconds: 45 })
    assert.deepEqual(decodeResizeAdoptionDeclaration(undeclaredPayload), { acknowledgesResize: false, adoptionTimeoutSeconds: 30 })
 
-   assert.equal(statefulMemberRetirementPayload.length, 87)
+   assert.equal(subscriptionPairingPayload.length, 64)
+   assert.equal(advertisementPairingPayload.length, 62)
+   for (const [payload, fixture] of [
+      [subscriptionPairingPayload, SUBSCRIPTION_PAIRING_FIXTURE],
+      [advertisementPairingPayload, ADVERTISEMENT_PAIRING_FIXTURE]
+   ] as const)
+   {
+      const pairing = decodePairingPayload(payload)
+      assert.equal(pairing.activate, fixture.activate)
+      assert.equal(pairing.role, fixture.role)
+      assert.equal(pairing.serviceShardGroup, fixture.serviceShardGroup)
+      assert.equal(pairing.peerShardGroup, fixture.peerShardGroup)
+      assert.equal(pairing.port, fixture.port)
+      assert.deepEqual(pairing.secret.bytes, PAIRING_FIXTURE_SECRET)
+      assert.deepEqual(pairing.address.bytes, PAIRING_FIXTURE_ADDRESS)
+      assert.equal(pairing.pairingToken, PAIRING_FIXTURE_TOKEN)
+      assert.equal(pairing.peerApplicationName, fixture.peerApplicationName)
+   }
+   assert.deepEqual(decodedParameters.subscriptionPairings[0], decodePairingPayload(subscriptionPairingPayload))
+   assert.deepEqual(decodedParameters.advertisementPairings[0], decodePairingPayload(advertisementPairingPayload))
+
+   assert.equal(statefulMemberRetirementPayload.length, 77)
    assert.equal(statefulMemberRetiredAckPayload.length, 25)
-   assert.equal(statefulMemberRetirement.sequence, 7n)
-   assert.equal(statefulMemberRetirement.applicationId, 0x1234)
-   assert.equal(statefulMemberRetirement.deploymentId, (0x1234n << 48n) | 9n)
-   assert.equal(statefulMemberRetirement.shardGroup, 3)
-   assert.equal(singleHolderPayload.length, 18)
+   assert.equal(statefulMemberRetirement.sequence, 9n)
+   assert.equal(statefulMemberRetirement.shardGroup, 2)
+   assert.deepEqual(buildStatefulMemberRetiredAckPayload(statefulMemberRetirement), statefulMemberRetiredAckPayload)
+   assert.equal(singleHolderPayload.length, 16)
    assert.deepEqual(decodeSingleHolderNotice(singleHolderPayload), {
-      service: SINGLE_HOLDER_FIXTURE_SERVICE,
+      role: ServiceRole.Clients,
+      shardGroup: 2,
       generation: 7n,
       isHolder: true
    })

@@ -3683,47 +3683,6 @@ int main(void)
   suite.expect(backfilledBrainConfig.bootstrapSshPrivateKeyPath.equals(parsedBootState.bootstrapSshPrivateKeyPath), "boot_state_backfills_brain_config_ssh_private_key_path");
 
   {
-    PersistentStateTestBrain masterBrain = {};
-    masterBrain.weAreMaster = true;
-
-    String reserveFailure = {};
-    suite.expect(masterBrain.reserveApplicationIDMapping("TopicServiceApp"_ctv, 52'000, &reserveFailure), "persistent_master_service_topic_seed_application");
-
-    Mothership mothership = {};
-    mothership.isFixedFile = true;
-    mothership.fslot = 1;
-    suite.expect(masterBrain.activateMothershipConnection(&mothership),
-                 "persistent_master_service_topic_activates_mothership");
-    String requestBuffer = {};
-    ApplicationServiceReserveRequest request = {};
-    request.applicationID = 52'000;
-    request.applicationName.assign("TopicServiceApp"_ctv);
-    request.serviceName.assign("clients"_ctv);
-    request.kind = ApplicationServiceIdentity::Kind::stateless;
-
-    String serializedRequest = {};
-    BitseryEngine::serialize(serializedRequest, request);
-    Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::reserveServiceID, serializedRequest);
-    masterBrain.mothershipHandler(&mothership, message);
-
-    ApplicationServiceReserveResponse response = {};
-    response.success = false;
-    suite.expect(mothership.wBuffer.size() >= sizeof(Message), "persistent_master_service_topic_emits_response");
-    if (mothership.wBuffer.size() >= sizeof(Message))
-    {
-      Message *responseMessage = reinterpret_cast<Message *>(mothership.wBuffer.data());
-      String serializedResponse = {};
-      uint8_t *args = responseMessage->args;
-      Message::extractToStringView(args, serializedResponse);
-      suite.expect(BitseryEngine::deserializeSafe(serializedResponse, response), "persistent_master_service_topic_deserializes_response");
-    }
-
-    suite.expect(response.success, "persistent_master_service_topic_creates_service");
-    suite.expect(masterBrain.persistCalls == 1, "persistent_master_service_topic_persists_created_service");
-    masterBrain.activeMotherships.erase(&mothership);
-  }
-
-  {
     PersistentStateTestBrain followerBrain = {};
     followerBrain.noMasterYet = false;
 

@@ -331,6 +331,7 @@ install(FILES
 )
 install(FILES
    "${CMAKE_CURRENT_LIST_DIR}/cpp/neuron_hub.h"
+   "${CMAKE_CURRENT_LIST_DIR}/cpp/prodigy_service_role.h"
    "${CMAKE_CURRENT_LIST_DIR}/cpp/aegis_session.h"
    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/prodigy"
 )

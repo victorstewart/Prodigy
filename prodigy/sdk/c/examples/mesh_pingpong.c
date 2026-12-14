@@ -47,6 +47,9 @@ static const uint64_t stat_pairing_activity = UINT64_C(1);
 static const uint64_t stat_resource_activity = UINT64_C(2);
 static const uint64_t stat_credential_activity = UINT64_C(3);
 static const uint64_t stat_startup_pairings = UINT64_C(4);
+/* The subscriber dials only the advertiser application's `clients` service,
+ * matched by name and role (see mesh_pingpong.advertiser.deployment.plan.v1.json). */
+static const char mesh_pingpong_advertiser_name[] = "CMeshPingPongAdvertiser";
 
 static void mesh_pingpong_close_fd(int *fd)
 {
@@ -403,7 +406,8 @@ static prodigy_result mesh_pingpong_handle_subscription_pairing(
     return result;
   }
 
-  if (pairing->activate == 0)
+  if (pairing->activate == 0 ||
+      prodigy_pairing_peer_is(pairing, mesh_pingpong_advertiser_name, PRODIGY_SERVICE_ROLE_CLIENTS) == 0)
   {
     return PRODIGY_RESULT_OK;
   }
@@ -718,10 +722,10 @@ static int run(int argc, char **argv)
     return 1;
   }
 
-  if (parameters->advertise_count > 0u)
+  if (parameters->own_service_count > 0u)
   {
     state.role = MESH_PINGPONG_ROLE_ADVERTISER;
-    state.listen_port = parameters->advertises[0].port;
+    state.listen_port = parameters->own_services[0].port;
   }
   else
   {

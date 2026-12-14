@@ -245,7 +245,7 @@ foreach(_forbidden IN ITEMS "ip netns" "unshare" "mount --" "bpftool")
       message(FATAL_ERROR "two-cluster coexistence client assumes a forbidden runtime or infrastructure owner: ${_forbidden}")
    endif()
 endforeach()
-if(_two_cluster_source MATCHES "mship[^\n]*[[:space:]](deploy|reserveApplicationID|reserveServiceID|probeTestCluster)([[:space:]]|$)")
+if(_two_cluster_source MATCHES "mship[^\n]*[[:space:]](deploy|reserveApplicationID|probeTestCluster)([[:space:]]|$)")
    message(FATAL_ERROR "two-cluster coexistence client must use only the declared lifecycle/report/fault Mothership operations")
 endif()
 string(FIND "${_source}" "--two-cluster-coexistence=*)" _two_cluster_option)
@@ -331,7 +331,6 @@ foreach(_required IN ITEMS
    "\${mothership_bin}\" createCluster"
    "\${mothership_bin}\" removeCluster"
    "\${mothership_bin}\" reserveApplicationID"
-   "\${mothership_bin}\" reserveServiceID"
    "\${mothership_bin}\" deploy"
    "\${mothership_bin}\" clusterReport"
    "\${mothership_bin}\" applicationReport"

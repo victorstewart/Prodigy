@@ -1,9 +1,9 @@
 {
    "manifestVersion": 1,
    "wireSeries": "WIRE_V1",
-   "wireProtocolVersion": 3,
-   "fixtureCorpusVersion": 4,
-   "containerParametersMagic": "PRDPAR01",
+   "wireProtocolVersion": 4,
+   "fixtureCorpusVersion": 5,
+   "containerParametersMagic": "PRDPAR02",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
    "policy": {
@@ -18,8 +18,8 @@
          "file": "frame.advertisement_pairing.activate.bin",
          "kind": "frame",
          "name": "frame.advertisement_pairing.activate",
-         "sha256": "35bbff47810bc6cf4f3dfc71acb20e4c2a82d0f55816f2e4fe9037bcd99b3d1f",
-         "size": 64,
+         "sha256": "cb597328462e4e8f1e787a5eace2aefb736465bf0ae72798b20e715ae54f6eea",
+         "size": 80,
          "topic": "advertisementPairing"
       },
       {
@@ -126,7 +126,7 @@
          "file": "frame.single_holder.holder.bin",
          "kind": "frame",
          "name": "frame.single_holder.holder",
-         "sha256": "b206cd56256bdc46bd744a446c73dd7d5964da5ef5d0bc7e970cbaebfd8b0992",
+         "sha256": "f9b211991820eae93e56c846f0f71d1b32a9f289e7ba6833c8cfcb4fa7a7959d",
          "size": 32,
          "topic": "singleHolder"
       },
@@ -135,7 +135,7 @@
          "file": "frame.stateful_member_retired_ack.notice.bin",
          "kind": "frame",
          "name": "frame.stateful_member_retired_ack.notice",
-         "sha256": "5c7766fb79c77d1f2dc8af61e2074d73eb7e9a5030808cd114d189cb187632ca",
+         "sha256": "caeb393a876533efe2c4bf4cef258019a9ec05f1a04050558241cef19b5c546c",
          "size": 48,
          "topic": "statefulMemberRetired"
       },
@@ -144,7 +144,7 @@
          "file": "frame.stateful_member_retired.notice.bin",
          "kind": "frame",
          "name": "frame.stateful_member_retired.notice",
-         "sha256": "fc23e4ef19249ff405aab5e131a4f9e62764c222333c09f269efa8cfd05da3a5",
+         "sha256": "d4cbd3c0a064dade31d763aaf5449f74f3660847661479beb30ff41b99562326",
          "size": 96,
          "topic": "statefulMemberRetired"
       },
@@ -171,8 +171,8 @@
          "file": "frame.subscription_pairing.activate.bin",
          "kind": "frame",
          "name": "frame.subscription_pairing.activate",
-         "sha256": "1982602bc2e999e919c4c50af99564440f5d859681561365b7565537efd5ace0",
-         "size": 64,
+         "sha256": "b548ef30429f5b9140588c265ead7ca14535d7bf2d291e714b042d2fb43f59e5",
+         "size": 80,
          "topic": "subscriptionPairing"
       },
       {
@@ -180,8 +180,8 @@
          "file": "payload.advertisement_pairing.activate.bin",
          "kind": "payload",
          "name": "payload.advertisement_pairing.activate",
-         "sha256": "fcc7bf657e25e9ab73e3e6b4c8e8c41ea362a7e2e2f1119cf6fb9bcc44ae9e18",
-         "size": 43,
+         "sha256": "ec4c608f26a90d0a1e1c871d5f2fde2f1049df42c63f8b6461a52b4c99f09093",
+         "size": 62,
          "topic": "advertisementPairing"
       },
       {
@@ -288,8 +288,8 @@
          "file": "payload.single_holder.holder.bin",
          "kind": "payload",
          "name": "payload.single_holder.holder",
-         "sha256": "51f864bdb0bc8b45a23ca3347e877aec717005ed027bf691376132138f4b514d",
-         "size": 18,
+         "sha256": "a8cfb9400d8bc3739d6359feca348e990a1dd4e98405a6d99510c45be6b00fc6",
+         "size": 16,
          "topic": "singleHolder"
       },
       {
@@ -297,7 +297,7 @@
          "file": "payload.stateful_member_retired_ack.notice.bin",
          "kind": "payload",
          "name": "payload.stateful_member_retired_ack.notice",
-         "sha256": "0f970a26ccb3a9ab33dd6286e775f07e82f523e3cbde416c533621fe79d64941",
+         "sha256": "3fc77e5feef62740a1e4a61fed1097b7fe987a9b7b99652bbf3c6df463f48a91",
          "size": 25,
          "topic": "statefulMemberRetired"
       },
@@ -306,8 +306,8 @@
          "file": "payload.stateful_member_retired.notice.bin",
          "kind": "payload",
          "name": "payload.stateful_member_retired.notice",
-         "sha256": "e68ecb014bf169464a1126878e69ff7719a542acfe42b6d222b53fb99bb6999d",
-         "size": 87,
+         "sha256": "ff6c0bc3787f002c6a625396da7d18077957bad108305cbfb80887c263d3a089",
+         "size": 77,
          "topic": "statefulMemberRetired"
       },
       {
@@ -324,8 +324,8 @@
          "file": "payload.subscription_pairing.activate.bin",
          "kind": "payload",
          "name": "payload.subscription_pairing.activate",
-         "sha256": "f2b4415965e707a0580aad459cac49bf8e1ade99ab717e24a5ab76d5171216cf",
-         "size": 45,
+         "sha256": "faf73bdc832e6bf8f146a0613525b9b5676f2c7287cacd8f74ca4e58353a1215",
+         "size": 64,
          "topic": "subscriptionPairing"
       },
       {
@@ -333,8 +333,8 @@
          "file": "startup.container_parameters.full.bin",
          "kind": "startup",
          "name": "startup.container_parameters.full",
-         "sha256": "349bf82e628e97e1ff5ad4403fce624e7261c55c11fcf99f8066082350951411",
-         "size": 768
+         "sha256": "bdf98db623be59440d63f4c40113ad10d51401ec63abf67e5e7a87c7b6a55392",
+         "size": 848
       },
       {
          "description": "Standalone CredentialBundle fixture",
