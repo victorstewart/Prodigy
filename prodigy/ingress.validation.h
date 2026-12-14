@@ -114,16 +114,25 @@ static bool extractVariableStringView(uint8_t *& cursor, uint8_t *terminal, Stri
   return true;
 }
 
-// Brain -> Neuron carries the recipient container UUID before the frame.
+// Brain -> Neuron carries the recipient container UUID before the frame,
+// which names the deployment. Neuron -> container carries the member-facing
+// notice, which names none.
 static bool validateShardGroups(uint8_t *cursor, uint8_t *terminal, bool relay)
 {
   uint128_t recipient = 0;
   String encoded;
-  StatefulShardGroups frame;
-  return (!relay || (extractFixed(cursor, terminal, recipient) && recipient)) &&
-      extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
-      encoded.size() == prodigyStatefulShardGroupsWireBytes &&
-      BitseryEngine::deserializeSafe(encoded, frame) && prodigyStatefulShardGroupsValid(frame);
+  if (relay)
+  {
+    StatefulShardGroups frame;
+    return extractFixed(cursor, terminal, recipient) && recipient &&
+        extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
+        encoded.size() == prodigyStatefulShardGroupsWireBytes &&
+        BitseryEngine::deserializeSafe(encoded, frame) && prodigyStatefulShardGroupsValid(frame);
+  }
+  StatefulShardGroupsNotice notice;
+  return extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
+      encoded.size() == prodigyStatefulShardGroupsNoticeWireBytes &&
+      BitseryEngine::deserializeSafe(encoded, notice) && prodigyStatefulShardGroupsNoticeValid(notice);
 }
 
 template <typename LengthType = uint32_t>

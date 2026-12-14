@@ -9247,7 +9247,13 @@ public:
           // A restart of this member boots with the current count.
           local->plan.nShardGroups = frame.groups;
           if (local->pendingDestroy || !streamIsActive(local)) break;
-          Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, encoded);
+          // The member learns only its own group and the count.
+          StatefulShardGroupsNotice notice;
+          notice.shardGroup = frame.shardGroup;
+          notice.groups = frame.groups;
+          String member;
+          BitseryEngine::serialize(member, notice);
+          Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, member);
           Ring::queueSend(local);
           break;
         }
