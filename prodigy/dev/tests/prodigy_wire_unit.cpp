@@ -2337,6 +2337,85 @@ static void testStartupParametersV2(TestSuite& suite)
   suite.expect(!ProdigyWire::deserializeFullContainerParameters(fullTailed, ignored), "startup_full_rejects_trailing_bytes");
 }
 
+// PRDPBF02 carries each pairing as exactly its startup tail (reserved byte
+// included, then nameLength name bytes), refuses a nonzero reserved byte and a
+// name length of 0 or above 96, and holds at most prodigyContainerPairingsMax
+// pairings in each direction, as PRDPAR02 does.
+static void testFullStartupPairingsAreTails(TestSuite& suite)
+{
+  ContainerParameters full = makeContainerParameters();
+  full.subscriptionPairings.resize(1);
+  full.advertisementPairings.clear();
+  String fullBytes;
+  suite.expect(ProdigyWire::serializeFullContainerParameters(fullBytes, full), "full_pairing_encodes");
+  uint8_t tail[prodigyPairingFrameMaxBytes] = {};
+  const uint32_t tailBytes = prodigyEncodePairingTail(full.subscriptionPairings[0], tail);
+  const uint8_t *found = static_cast<const uint8_t *>(memmem(fullBytes.data(), fullBytes.size(), tail, tailBytes));
+  suite.expect(tailBytes == prodigyStartupPairingFixedBytes + full.subscriptionPairings[0].nameLength && found != nullptr &&
+                   memmem(found + 1, fullBytes.data() + fullBytes.size() - found - 1, tail, tailBytes) == nullptr,
+               "full_pairing_is_exactly_the_startup_tail");
+  if (found == nullptr) return;
+  const uint64_t at = uint64_t(found - fullBytes.data());
+  ContainerParameters ignored = {};
+  auto mutated = [&](uint64_t offset, uint8_t value) {
+    String bytes = fullBytes;
+    bytes[offset] = char(value);
+    ContainerParameters out = {};
+    return ProdigyWire::deserializeFullContainerParameters(bytes, out);
+  };
+  suite.expect(!mutated(at + 1, 1) && !mutated(at + 1, 0xFF), "full_pairing_rejects_a_nonzero_reserved_byte");
+  suite.expect(!mutated(at + tailBytes - full.subscriptionPairings[0].nameLength - 1, 0) &&
+                   !mutated(at + tailBytes - full.subscriptionPairings[0].nameLength - 1, 97),
+               "full_pairing_rejects_name_length_0_and_97");
+
+  // One more name byte costs one more byte: nothing rides after the name.
+  ContainerParameters longer = full;
+  uint8_t extended[ProdigySDK::MaxApplicationNameBytes] = {};
+  std::memcpy(extended, full.subscriptionPairings[0].peerApplicationName.data(), full.subscriptionPairings[0].nameLength);
+  extended[full.subscriptionPairings[0].nameLength] = 'X';
+  String longerBytes;
+  suite.expect(longer.subscriptionPairings[0].setPeerApplicationName(extended, full.subscriptionPairings[0].nameLength + 1) &&
+                   ProdigyWire::serializeFullContainerParameters(longerBytes, longer) &&
+                   longerBytes.size() == fullBytes.size() + 1,
+               "full_pairing_carries_only_name_length_name_bytes");
+
+  // The cap: a writer refuses one more than prodigyContainerPairingsMax, and
+  // a reader refuses an array that claims and carries one more.
+  ContainerParameters atLimit = full;
+  atLimit.subscriptionPairings.assign(prodigyContainerPairingsMax, full.subscriptionPairings[0]);
+  String limitBytes;
+  ContainerParameters limitDecoded = {};
+  suite.expect(ProdigyWire::serializeFullContainerParameters(limitBytes, atLimit) &&
+                   ProdigyWire::deserializeFullContainerParameters(limitBytes, limitDecoded) &&
+                   limitDecoded.subscriptionPairings.size() == prodigyContainerPairingsMax,
+               "full_startup_carries_the_pairing_limit");
+  ContainerParameters beyond = atLimit;
+  beyond.subscriptionPairings.push_back(full.subscriptionPairings[0]);
+  String refused;
+  suite.expect(!ProdigyWire::serializeFullContainerParameters(refused, beyond) &&
+                   !ProdigyWire::serializeContainerParameters(refused, beyond),
+               "startup_writers_refuse_one_pairing_past_the_limit");
+  // Bitsery's size prefix for one element is the single byte before the
+  // tail; for limit + 1 it is 0xC0 | (n >> 24), n >> 16, then n as u16 LE.
+  const uint32_t over = prodigyContainerPairingsMax + 1;
+  String crafted = {};
+  crafted.append(fullBytes.data(), at - 1);
+  const uint8_t size[4] = {uint8_t(0xC0u | (over >> 24)), uint8_t(over >> 16), uint8_t(over), uint8_t(over >> 8)};
+  crafted.append(size, sizeof(size));
+  for (uint32_t index = 0; index < over; ++index) crafted.append(tail, tailBytes);
+  crafted.append(fullBytes.data() + at + tailBytes, fullBytes.size() - at - tailBytes);
+  String craftedAtLimit = {};
+  craftedAtLimit.append(fullBytes.data(), at - 1);
+  const uint8_t limitSize[4] = {uint8_t(0xC0u | (prodigyContainerPairingsMax >> 24)), uint8_t(prodigyContainerPairingsMax >> 16),
+                                uint8_t(prodigyContainerPairingsMax), uint8_t(prodigyContainerPairingsMax >> 8)};
+  craftedAtLimit.append(limitSize, sizeof(limitSize));
+  for (uint32_t index = 0; index < prodigyContainerPairingsMax; ++index) craftedAtLimit.append(tail, tailBytes);
+  craftedAtLimit.append(fullBytes.data() + at + tailBytes, fullBytes.size() - at - tailBytes);
+  suite.expect(uint8_t(fullBytes[at - 1]) == 1 && ProdigyWire::deserializeFullContainerParameters(craftedAtLimit, ignored) &&
+                   !ProdigyWire::deserializeFullContainerParameters(crafted, ignored),
+               "full_reader_refuses_one_pairing_past_the_limit");
+}
+
 // The application report names each plan subscription that cannot pair
 // because its application has no deployment.
 static void testUnpairedSubscriptionReport(TestSuite& suite)
@@ -2380,6 +2459,7 @@ int main(int argc, char **argv)
   testPairingByNameWire(suite);
   testSingleHolderWire(suite);
   testStartupParametersV2(suite);
+  testFullStartupPairingsAreTails(suite);
   testUnpairedSubscriptionReport(suite);
   testStatefulShardGroupsWire(suite);
   testWorkerBundleTransitionWire(suite);

@@ -1519,6 +1519,62 @@ static void testNeuronFramesPairingsByName(TestSuite& suite)
   suite.expect(refusalsSent > 0 && uploads == 1 && resent == 1 && afterUpload,
                "neuron_resends_held_refusals_after_its_state_upload");
 
+  // A container holds at most prodigyContainerPairingsMax pairings in each
+  // direction, the most its startup parameters carry. At the limit a new
+  // activation is refused as a whole and reported; a held endpoint whose
+  // secret rotates is still the same pairing and is applied.
+  {
+    member.wBuffer.clear();
+    brain.wBuffer.clear();
+    uint32_t alreadyHeld = 0;
+    for (const auto& [service, entries] : member.plan.subscriptionPairings.map) alreadyHeld += uint32_t(entries.size());
+    String fillerName = {};
+    fillerName.assign("Inventory"_ctv);
+    for (uint32_t index = alreadyHeld; index < prodigyContainerPairingsMax; ++index)
+    {
+      SubscriptionPairing filler(uint128_t(0xF000000) + index, uint128_t(0xE000000) + index, inventoryClients, 3210,
+                                 2, fillerName);
+      member.plan.subscriptionPairings.insert(inventoryClients, filler);
+    }
+    ContainerParameters atLimit = {};
+    String compactAtLimit = {}, fullAtLimit = {};
+    suite.expect(prodigyFillContainerStartupIdentity(member.plan, true, atLimit) &&
+                     atLimit.subscriptionPairings.size() == prodigyContainerPairingsMax &&
+                     ProdigyWire::serializeContainerParameters(compactAtLimit, atLimit) &&
+                     ProdigyWire::serializeFullContainerParameters(fullAtLimit, atLimit),
+                 "neuron_container_at_the_pairing_limit_still_starts");
+
+    ProdigyWire::NeuronPairingControl beyond = subscription;
+    beyond.secret = 0x5B;
+    beyond.address = 0x6B;
+    handled(NeuronTopic::subscriptionPairing, beyond);
+    uint32_t reports = 0;
+    for (uint8_t *cursor = brain.wBuffer.data(), *end = cursor + brain.wBuffer.size(); cursor < end;)
+    {
+      Message *message = reinterpret_cast<Message *>(cursor);
+      if (message->size == 0) break;
+      if (NeuronTopic(message->topic) == NeuronTopic::pairingActivationRefused) reports += 1;
+      cursor += message->size;
+    }
+    suite.expect(reports == 1 && countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 0 &&
+                     ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                                SubscriptionPairing(beyond.secret, beyond.address, inventoryClients, 3210)) == nullptr,
+                 "neuron_refuses_a_pairing_past_the_container_limit");
+
+    ProdigyWire::NeuronPairingControl rotated = subscription;
+    rotated.secret = 0x5C;
+    rotated.address = uint128_t(0xE000000) + 7;
+    brain.wBuffer.clear();
+    handled(NeuronTopic::subscriptionPairing, rotated);
+    suite.expect(countFrames(member.wBuffer, uint16_t(ContainerTopic::subscriptionPairing)) == 1 &&
+                     ContainerPlan::findPairing(member.plan.subscriptionPairings,
+                                                SubscriptionPairing(rotated.secret, rotated.address, inventoryClients, 3210)) != nullptr,
+                 "neuron_applies_a_rotated_secret_for_a_held_pairing_at_the_limit");
+    member.plan.subscriptionPairings.map.erase(inventoryClients);
+    member.wBuffer.clear();
+    brain.wBuffer.clear();
+  }
+
   // topologyBridge (slot 6) stays internal: applied to the plan, never told.
   ProdigyWire::NeuronPairingControl bridged = subscription;
   bridged.secret = 0x53;

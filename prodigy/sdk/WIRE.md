@@ -103,6 +103,8 @@ Current writer boundary:
 
 - The compact startup path is serialized as `PRDPAR02`.
 - The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer, prefixed with `PRDPBF02`, when wormholes, whiteholes, or full stateful topology are present. The public SDK `PRDPAR02` readers reject that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
+- In `PRDPBF02` each pairing element is exactly the startup pairing above (53 + n bytes, `reserved` = 0, then n name bytes); the native reader rejects a nonzero `reserved` byte and a name length of 0 or above 96.
+- Both forms carry at most 16384 own services and 16384 pairings in each direction. The Neuron refuses a pairing activation that would give a container more, and reports the refusal to the Brain, so a container's startup parameters can always be written.
 
 Compatibility note:
 

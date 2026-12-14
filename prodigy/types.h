@@ -14409,13 +14409,21 @@ static void serialize(S&& serializer, ContainerOwnService& service)
   serializer.value2b(service.port);
 }
 
-// A startup pairing in the full form: the pairing body from `role` onward,
-// activate implied.  The name is carried in a fixed field and checked by
-// prodigyContainerParametersIdentityValid after decoding.
+// A startup pairing in the full form: exactly the startup tail of
+// prodigy/pairing.wire.h (the body from `role` onward, activate implied), so
+// the reserved byte is carried and must be 0, and only nameLength name bytes
+// follow.  A reader refuses a nonzero reserved byte and a length of 0 or above
+// 96; the name's alphabet is checked by prodigyContainerParametersIdentityValid
+// after decoding.
 template <typename S>
 static void serialize(S&& serializer, ProdigyPairingFrame& frame)
 {
+  using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
+  constexpr bool reader = !ProdigyPersistentSerializerIsWriter<Serializer>::value &&
+      requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); };
+  uint8_t reserved = 0;
   serializer.value1b(frame.role);
+  serializer.value1b(reserved);
   serializer.value4b(frame.serviceShardGroup);
   serializer.value4b(frame.peerShardGroup);
   serializer.value2b(frame.port);
@@ -14423,9 +14431,20 @@ static void serialize(S&& serializer, ProdigyPairingFrame& frame)
   serializer.value16b(frame.address);
   serializer.value8b(frame.pairingToken);
   serializer.value1b(frame.nameLength);
-  // An impossible length reads as no name, which no reader accepts.
-  if (frame.nameLength > ProdigySDK::MaxApplicationNameBytes) frame.nameLength = 0;
-  for (uint8_t& byte : frame.peerApplicationName) serializer.value1b(byte);
+  if constexpr (reader)
+  {
+    frame.peerApplicationName = {};
+    if (reserved != 0 || frame.nameLength == 0 || frame.nameLength > ProdigySDK::MaxApplicationNameBytes)
+    {
+      frame.nameLength = 0;
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+  }
+  // A writer never holds an impossible length: the encoders refuse such a
+  // frame before serializing (prodigyContainerParametersIdentityValid).
+  const uint8_t nameLength = frame.nameLength > ProdigySDK::MaxApplicationNameBytes ? 0 : frame.nameLength;
+  for (uint8_t index = 0; index < nameLength; ++index) serializer.value1b(frame.peerApplicationName[index]);
 }
 
 // The own-roles bit of a role: bit r is set when this member holds role r.
@@ -14612,9 +14631,9 @@ static void prodigySerializeContainerParameterFields(S&& serializer, ContainerPa
   serializer.value1b(params.ownRoles);
   serializer.value4b(params.shardGroup);
   serializer.value4b(params.shardGroups);
-  serializer.container(params.ownServices, UINT16_MAX);
-  serializer.container(params.subscriptionPairings, UINT16_MAX);
-  serializer.container(params.advertisementPairings, UINT16_MAX);
+  serializer.container(params.ownServices, size_t(prodigyContainerPairingsMax));
+  serializer.container(params.subscriptionPairings, size_t(prodigyContainerPairingsMax));
+  serializer.container(params.advertisementPairings, size_t(prodigyContainerPairingsMax));
 
   serializer.object(params.private6);
   serializer.object(params.wormholes);

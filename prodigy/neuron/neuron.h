@@ -3732,15 +3732,53 @@ protected:
     ProdigyPairingFrame frame = {};
     if (ProdigyWire::containerPairingFrameFor(control.service, control.peerShardGroup,
                                               advertisement ? advertisedPort : control.port, control.secret, control.address,
-                                              control.peerApplicationName, true, frame))
+                                              control.peerApplicationName, true, frame) == false)
     {
-      return false;
+      basics_log("neuron %s refused: the peer cannot be framed containerUUID=%llu service=%llu nameBytes=%llu\n",
+                 advertisement ? "advertisementPairing" : "subscriptionPairing",
+                 (unsigned long long)container->plan.uuid, (unsigned long long)control.service,
+                 (unsigned long long)control.peerApplicationName.size());
+      return true;
     }
-    basics_log("neuron %s refused: the peer cannot be framed containerUUID=%llu service=%llu nameBytes=%llu\n",
-               advertisement ? "advertisementPairing" : "subscriptionPairing",
-               (unsigned long long)container->plan.uuid, (unsigned long long)control.service,
-               (unsigned long long)control.peerApplicationName.size());
-    return true;
+    // A new pairing past prodigyContainerPairingsMax could never be carried
+    // in the container's startup parameters after a restart.
+    if (pairingWouldPassContainerLimit(container->plan, advertisement, control))
+    {
+      basics_log("neuron %s refused: the container already holds %u pairings in this direction containerUUID=%llu service=%llu\n",
+                 advertisement ? "advertisementPairing" : "subscriptionPairing", unsigned(prodigyContainerPairingsMax),
+                 (unsigned long long)container->plan.uuid, (unsigned long long)control.service);
+      return true;
+    }
+    return false;
+  }
+
+  // True when the activation adds a pairing the plan does not already hold
+  // (a subscription endpoint whose secret rotates is the same pairing) and
+  // the plan already holds prodigyContainerPairingsMax in that direction.
+  static bool pairingWouldPassContainerLimit(const ContainerPlan& plan, bool advertisement,
+                                             const ProdigyWire::NeuronPairingControl& control)
+  {
+    auto heldAndCount = [&](const auto& pairings, auto&& sameEndpoint) -> bool {
+      uint64_t held = 0;
+      for (const auto& [service, entries] : pairings.map)
+      {
+        for (const auto& existing : entries)
+        {
+          if (service == control.service && sameEndpoint(existing)) return false;
+          held += 1;
+        }
+      }
+      return held >= prodigyContainerPairingsMax;
+    };
+    if (advertisement)
+    {
+      return heldAndCount(plan.advertisementPairings, [&](const AdvertisementPairing& existing) {
+        return existing.secret == control.secret && existing.address == control.address;
+      });
+    }
+    return heldAndCount(plan.subscriptionPairings, [&](const SubscriptionPairing& existing) {
+      return existing.address == control.address && existing.port == control.port;
+    });
   }
 
   static void cancelPendingPairingActivation(Vector<String>& payloads, bool advertisement,

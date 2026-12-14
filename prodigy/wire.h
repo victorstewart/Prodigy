@@ -25,6 +25,7 @@ constexpr static uint8_t credentialApplyAckMagic[8] = {'P', 'R', 'D', 'C', 'A', 
 constexpr static uint32_t maxControlFrameBytes = 256u * 1024u * 1024u;
 constexpr static uint32_t maxWireStringBytes = 16u * 1024u * 1024u;
 constexpr static uint32_t maxWireCollectionElements = 16u * 1024u;
+static_assert(maxWireCollectionElements == prodigyContainerPairingsMax);
 
 static bool deserializeCredentialDelta(const String& input, CredentialDelta& delta);
 static bool deserializeTlsResumptionApplyAck(const String& input, TlsResumptionApplyAck& ack);
@@ -1563,7 +1564,10 @@ static bool containerParametersUsesFullHeader(const String& input)
 static bool serializeFullContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();
-  if (prodigyContainerParametersIdentityValid(parameters) == false)
+  if (parameters.ownServices.size() > prodigyContainerPairingsMax ||
+      parameters.subscriptionPairings.size() > prodigyContainerPairingsMax ||
+      parameters.advertisementPairings.size() > prodigyContainerPairingsMax ||
+      prodigyContainerParametersIdentityValid(parameters) == false)
   {
     return false;
   }
