@@ -51065,6 +51065,18 @@ public:
     if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
   }
 
+  bool machineBudgetReceiptMatches(const String& schema, uint32_t budget) const
+  {
+    // A later generation may have coalesced this write or replaced its value.
+    // Never certify the live cap from receipts for an older revision.
+    const auto& state = masterAuthorityRuntimeState;
+    if (!nBrains || !state.generation || committedAuthorityGeneration != state.generation ||
+        (nBrains > 1 && !authorityElectionRequired() &&
+         !masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true))) return false;
+    const auto *current = prodigyFindManagedMachineSchema(state.machineSchemas, schema);
+    return current && current->budget == budget;
+  }
+
   template <typename Response>
   void completeMachineSchemaMutation(Mothership *stream, MothershipTopic topic, Response response,
                                       Vector<ProdigyManagedMachineSchema> previousSchemas)
@@ -51074,9 +51086,21 @@ public:
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
     const uint64_t incarnation = stream->connectionIncarnation;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    auto reply = [this, lifetime, epoch, stream, incarnation, topic, startedNs, response = std::move(response)]
+    const bool boundedBudget = std::is_same_v<Response, DeltaMachineBudget> && boundedAuthorityEffects();
+    std::function<bool()> matchesBudget;
+    if constexpr (std::is_same_v<Response, DeltaMachineBudget>)
+    {
+      if (boundedBudget)
+        matchesBudget = [this, epoch, schema = response.schema, budget = response.budget] {
+          return masterAuthorityEpoch == epoch && isActiveMaster() && machineBudgetReceiptMatches(schema, budget);
+        };
+    }
+    auto reply = [this, lifetime, epoch, stream, incarnation, topic, startedNs, boundedBudget, response = std::move(response)]
         (bool success, String failure, ClusterTopology topology, ProdigyTimingAttribution timing) mutable {
-      if (lifetime.expired() || masterAuthorityEpoch != epoch) return;
+      if (lifetime.expired()) return;
+      // Epoch loss drains authority waiters. An indeterminate result can still
+      // reach the original stream, but an old owner can never publish success.
+      if (masterAuthorityEpoch != epoch && (success || !boundedBudget)) return;
       response.success = success;
       response.failure = std::move(failure);
       response.hasTopology = success;
@@ -51119,11 +51143,9 @@ public:
     if (topic != MothershipTopic::deltaMachineBudget)
       syncManagedMachineSchemaConfigs(previousSchemas, masterAuthorityRuntimeState.machineSchemas);
 
-    // Machine-schema requests are ordinary retryable control operations.  A
-    // full ArtifactIO queue is bounded contention, not a failed durable
-    // mutation: restore the pre-request view and close without a response so
-    // Mothership's existing transport retry can resubmit the unchanged
-    // request after the current writer receipts release their leases.
+    // No write was admitted. Restore the pre-request view before the
+    // transport retry path. For a bounded delta, report this known refusal
+    // explicitly because a lost reply cannot safely trigger another addition.
     const UpdateSelfPersistenceAdmission admission = updateSelfPersistenceAdmission();
     if (admission != UpdateSelfPersistenceAdmission::admitted)
     {
@@ -51131,11 +51153,53 @@ public:
       masterAuthorityRuntimeState.machineSchemas = std::move(previousSchemas);
       if (admission == UpdateSelfPersistenceAdmission::backpressured)
       {
-        queueCloseIfActive(stream, "machine-schema-persistence-backpressure");
+        if (boundedBudget) reply(false, "machine budget change not admitted: persistence busy"_ctv, {}, {});
+        else queueCloseIfActive(stream, "machine-schema-persistence-backpressure");
         return;
       }
       reply(false, "machine schema persistence unavailable"_ctv, {}, {});
       return;
+    }
+
+    if constexpr (std::is_same_v<Response, DeltaMachineBudget>)
+    {
+      if (boundedBudget)
+      {
+        // A delta has no replay identity. Once submitted it may survive in a
+        // later snapshot even if its own write fails. Never roll it back here.
+        commitMasterAuthorityStateChangeAsync({});
+        if (lifetime.expired()) return;
+        awaitAuthorityEffect(epoch, generation,
+            [this, epoch, lifetime, reply = std::move(reply), matchesBudget = std::move(matchesBudget)]
+            (AuthorityCommitOutcome outcome, const String& reason) mutable {
+              if (lifetime.expired()) return;
+              if (outcome != AuthorityCommitOutcome::committed || !matchesBudget())
+              {
+                String failure;
+                failure.assign(reason);
+                if (failure.empty()) failure.assign("machine budget outcome is indeterminate"_ctv);
+                failure.append(". Read back the budget before another change. Do not retry the delta"_ctv);
+                reply(false, std::move(failure), {}, {});
+                if (!lifetime.expired() && outcome != AuthorityCommitOutcome::committed)
+                  withdrawIndeterminateAuthority(epoch);
+                return;
+              }
+              reconcileManagedMachineSchemasAsync([this, lifetime, matchesBudget = std::move(matchesBudget), reply = std::move(reply)]
+                  (bool ok, String error, ClusterTopology topology, ProdigyTimingAttribution timing) mutable {
+                if (lifetime.expired()) return;
+                if (!ok || !matchesBudget())
+                {
+                  if (error.empty()) error.assign("current budget could not be verified after reconciliation"_ctv);
+                  error.append(". Budget was committed. Read back the budget and do not retry the delta"_ctv);
+                  reply(false, std::move(error), {}, timing);
+                  return;
+                }
+                reply(true, {}, std::move(topology), timing);
+                if (!lifetime.expired() && matchesBudget()) retryManagedDeploymentSupply();
+              });
+            });
+        return;
+      }
     }
 
     commitMasterAuthorityStateChangeAsync([this, epoch, generation, previousSchemas = std::move(previousSchemas),

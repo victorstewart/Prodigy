@@ -5619,6 +5619,28 @@ static String pendingShardQuote(uint64_t deploymentID)
   return pending;
 }
 
+static void testMachineBudgetReceipt(TestSuite& suite)
+{
+  AuthorityBrain brain;
+  brain.nBrains = 1;
+  auto& state = brain.masterAuthorityRuntimeState;
+  auto& cap = state.machineSchemas.emplace_back();
+  cap.schema.assign("workers"_ctv);
+  cap.budget = 3;
+  state.generation = 7;
+  brain.committedAuthorityGeneration = 6;
+  suite.expect(!brain.machineBudgetReceiptMatches(cap.schema, 3), "budget_local_write_is_not_a_commit");
+  brain.committedAuthorityGeneration = 7;
+  suite.expect(brain.machineBudgetReceiptMatches(cap.schema, 3), "budget_exact_commit");
+  suite.expect(!brain.machineBudgetReceiptMatches("other"_ctv, 3), "budget_requires_schema_identity");
+  ++state.generation;
+  suite.expect(!brain.machineBudgetReceiptMatches(cap.schema, 3), "budget_newer_revision_needs_receipts");
+  cap.budget = 0;
+  brain.committedAuthorityGeneration = state.generation;
+  suite.expect(!brain.machineBudgetReceiptMatches(cap.schema, 3), "budget_superseded_cap_is_not_success");
+  suite.expect(brain.machineBudgetReceiptMatches(cap.schema, 0), "budget_zero_is_a_valid_cap");
+}
+
 static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -14725,6 +14747,7 @@ int main(void)
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
     testApprovedVerticalMaximum(suite);
+    testMachineBudgetReceipt(suite);
     testConcurrentStatefulBudgetHolds(suite);
     testStatefulVerticalGrowthRule(suite);
     testContestedTopologyPlacement(suite);
