@@ -14,6 +14,7 @@
 #include <prodigy/dev/tests/test_selector.h>
 
 #include <chrono>
+#include <fstream>
 #include <optional>
 #include <cstdlib>
 #include <linux/btrfs.h>
@@ -17982,6 +17983,73 @@ int main(void)
               logs.entries[0].standardOutput.equal("stdout-line\n"_ctv) &&
               logs.entries[0].standardError.equal("stderr-line\n"_ctv),
           "failed_container_retention_logs_are_retrievable");
+    }
+  }
+
+  // waitidHandler retains a failed container's files on the Neuron's Ring. A
+  // container's log can be as large as its storage, so each retained file
+  // keeps only its last failedContainerArtifactMaximumBytes and the copy time
+  // stays bounded whatever the log size; a link is not followed.
+  {
+    TemporaryDirectory artifactRoot;
+    TemporaryDirectory retentionRoot;
+    suite.expect(artifactRoot.create() && retentionRoot.create(), "failed_container_retention_bound_fixture_created");
+    if (artifactRoot.path.size() > 0 && retentionRoot.path.size() > 0)
+    {
+      std::filesystem::path artifactRootPath = filesystemPathFromString(artifactRoot.path);
+      std::filesystem::path rootfsPath = artifactRootPath / "rootfs";
+      suite.expect(createDirectoryFixture(rootfsPath / "logs"), "failed_container_retention_bound_logs_dir_created");
+      constexpr uint64_t logBytes = 256ull << 20;
+      {
+        std::ofstream log(rootfsPath / "logs" / "stdout.log", std::ios::binary);
+        std::string block(1 << 20, 'o');
+        for (uint64_t written = block.size(); written < logBytes; written += block.size()) log << block;
+        block.assign(1 << 20, 't');
+        log << block;
+      }
+      suite.expect(writeFileFixture(rootfsPath / "crashreport.txt", "crash=segv\n"), "failed_container_retention_bound_crashreport_written");
+
+      Container container = {};
+      container.plan.uuid = uint128_t(0x7124);
+      container.plan.config.applicationID = 78;
+      container.name.assign("15947919734958006184"_ctv);
+      container.pid = 4243;
+      container.artifactRootPath.assign(artifactRoot.path);
+      container.rootfsPath.assign(stringFromFilesystemPath(rootfsPath));
+      siginfo_t info = {};
+      info.si_code = CLD_DUMPED;
+      info.si_status = SIGSEGV;
+      info.si_pid = container.pid;
+
+      String retainedBundlePath = {};
+      String failure = {};
+      const auto started = std::chrono::steady_clock::now();
+      bool preserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+          retentionRoot.path, &container, info, Time::now<TimeResolution::ms>(), SIGSEGV, &retainedBundlePath, &failure);
+      const long long tookMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+      std::printf("failed-container retention of a %llu MiB log took %lld ms\n", (unsigned long long)(logBytes >> 20), tookMs);
+      suite.expect(preserved && failure.size() == 0, "failed_container_retention_bound_preserves_bundle");
+      std::filesystem::path kept = filesystemPathFromString(retainedBundlePath) / "logs" / "stdout.log";
+      std::error_code sizeError = {};
+      suite.expect(std::filesystem::file_size(kept, sizeError) == ContainerManager::failedContainerArtifactMaximumBytes,
+                   "failed_container_retention_bound_keeps_only_the_log_tail");
+      {
+        std::ifstream tail(kept, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(tail)), std::istreambuf_iterator<char>());
+        suite.expect(bytes.size() == ContainerManager::failedContainerArtifactMaximumBytes && bytes.size() > 0 &&
+                         bytes.back() == 't' && bytes.front() == 'o',
+                     "failed_container_retention_bound_tail_is_the_newest_output");
+      }
+      suite.expect(std::filesystem::file_size(filesystemPathFromString(retainedBundlePath) / "crashreport.txt", sizeError) == 11,
+                   "failed_container_retention_bound_small_file_is_whole");
+
+      std::filesystem::remove(rootfsPath / "crashreport.txt");
+      suite.expect(writeFileFixture(artifactRootPath / "host-file", "host-only"), "failed_container_retention_bound_link_target_written");
+      std::filesystem::create_symlink(artifactRootPath / "host-file", rootfsPath / "crashreport.txt");
+      failure.clear();
+      suite.expect(ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+                       retentionRoot.path, &container, info, Time::now<TimeResolution::ms>() + 1, SIGSEGV, &retainedBundlePath, &failure) == false,
+                   "failed_container_retention_bound_refuses_a_linked_report");
     }
   }
 

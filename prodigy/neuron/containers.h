@@ -6522,25 +6522,77 @@ private:
       return false;
     }
 
-    std::error_code copyError = {};
-    if (std::filesystem::copy_file(
-            sourcePath,
-            destinationPath,
-            std::filesystem::copy_options::overwrite_existing,
-            copyError) == false &&
-        copyError)
-    {
+    // The container wrote these files and its logs grow without bound, and
+    // this copy runs on the Ring when a container fails: keep at most the
+    // last failedContainerArtifactMaximumBytes of each file, opened without
+    // following a link and without blocking on anything but a regular file.
+    auto copyFailure = [&](int error) -> bool {
       if (failureReport)
       {
         failureReport->snprintf<"failed to copy failure artifact {} to {} reason={}"_ctv>(
             prodigyStringFromFilesystemPath(sourcePath),
             prodigyStringFromFilesystemPath(destinationPath),
-            String(copyError.message().c_str()));
+            String(strerror(error)));
       }
-
       return false;
+    };
+    const int source = ::open(sourcePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    if (source < 0)
+    {
+      if (errno == ENOENT) return true;
+      return copyFailure(errno);
     }
-
+    struct stat sourceStatus = {};
+    const bool statted = ::fstat(source, &sourceStatus) == 0;
+    if (statted == false || S_ISREG(sourceStatus.st_mode) == false)
+    {
+      const int error = statted ? EINVAL : errno;
+      ::close(source);
+      return copyFailure(error);
+    }
+    const uint64_t sourceBytes = uint64_t(sourceStatus.st_size);
+    const uint64_t keptBytes = std::min<uint64_t>(sourceBytes, failedContainerArtifactMaximumBytes);
+    const int destination = ::open(destinationPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                                   sourceStatus.st_mode & 0777);
+    if (destination < 0)
+    {
+      const int error = errno;
+      ::close(source);
+      return copyFailure(error);
+    }
+    (void)::fchmod(destination, sourceStatus.st_mode & 0777);
+    off_t readOffset = off_t(sourceBytes - keptBytes);
+    uint64_t copied = 0;
+    int error = 0;
+    uint8_t buffer[64 * 1024];
+    while (copied < keptBytes)
+    {
+      const ssize_t got = ::pread(source, buffer, size_t(std::min<uint64_t>(sizeof(buffer), keptBytes - copied)), readOffset);
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0)
+      {
+        error = got < 0 ? errno : 0;
+        break;
+      }
+      ssize_t written = 0;
+      while (written < got)
+      {
+        const ssize_t put = ::write(destination, buffer + written, size_t(got - written));
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0)
+        {
+          error = put < 0 ? errno : EIO;
+          break;
+        }
+        written += put;
+      }
+      if (error != 0) break;
+      readOffset += got;
+      copied += uint64_t(got);
+    }
+    ::close(source);
+    if (::close(destination) != 0 && error == 0) error = errno;
+    if (error != 0) return copyFailure(error);
     return true;
   }
 
@@ -12691,6 +12743,9 @@ public:
   static constexpr int64_t imageReceiveIdleTimeoutMs = 120'000;
   static constexpr int64_t imageReceiveTimeoutMs = 30 * 60'000;
   static constexpr int64_t externalCommandTimeoutMs = 120'000;
+  // Each file a failed container leaves (its logs included) is retained up to
+  // its last 4 MiB.
+  static constexpr uint64_t failedContainerArtifactMaximumBytes = 4ull * 1024 * 1024;
 
   // Reap a child within the deadline, killing it once the deadline passes.
   static bool waitBoundedChild(pid_t pid, int& status, int64_t deadlineMs)
