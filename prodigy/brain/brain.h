@@ -12789,20 +12789,23 @@ public:
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, retirementJournal)) return false;
     String serialized, digest;
     if (!serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
-    bool allAcknowledged = true;
+    uint32_t peers = 0;
+    uint32_t acknowledged = 0;
     for (const ClusterMachine& member : topology.machines)
     {
       if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      if (peerHasAcknowledgedCurrentMasterAuthority(brainPeerForTopologyMember(member), digest))
-      {
-        if (acknowledgedPeers != nullptr) ++*acknowledgedPeers;
-      }
-      else
-      {
-        allAcknowledged = false;
-      }
+      ++peers;
+      if (peerHasAcknowledgedCurrentMasterAuthority(brainPeerForTopologyMember(member), digest)) ++acknowledged;
     }
-    return allAcknowledged;
+    if (acknowledgedPeers != nullptr) *acknowledgedPeers = acknowledged;
+    // Under the authenticated frontier election a majority suffices: a later
+    // master is chosen from a majority by the highest (term, generation), so
+    // it holds this revision. A peer that never acknowledges, because it is
+    // gone for good or refuses a divergent revision, no longer stalls
+    // retirement; replication keeps offering it the current revision. Without
+    // that election any Brain may be promoted, so every peer must hold it.
+    if (authorityElectionRequired()) return acknowledged + 1 > (peers + 1) / 2;
+    return acknowledged == peers;
   }
 
   static const ProdigyContainerRetirementIntent *relocationReceipt(

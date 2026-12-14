@@ -51961,6 +51961,7 @@ int main(void)
   {
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
+    testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite, true);
     testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
