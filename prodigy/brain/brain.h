@@ -1443,6 +1443,20 @@ static inline void prodigyInstallApplicationIDs(const ProdigyApplicationIDFronti
   cursor = f.cursor;
 }
 
+// Retire only complete provisional pairs in the confirmed follower map.
+// An earlier client request keeps its original outcome.
+static inline void prodigyRetireConfirmedApplicationIDMarkers(
+    const ProdigyApplicationIDFrontier& confirmed,
+    bytell_hash_set<String>& pendingNames, bytell_hash_set<uint16_t>& pendingIDs)
+{
+  for (const auto& [id, name] : confirmed.entries)
+  {
+    if (!pendingIDs.contains(id) || !pendingNames.contains(name)) continue;
+    pendingNames.erase(name);
+    pendingIDs.erase(id);
+  }
+}
+
 class ProdigyMasterAuthorityStateTransition
 {
 public:
@@ -15234,8 +15248,21 @@ public:
                                    reservedApplicationNamesByID, nextReservableApplicationID);
     // This transition carries the full config. Schema-only projection would
     // change its bytes after the durable receipt and invalidate its replay.
+    const auto epoch = masterAuthorityEpoch;
+    const auto generation = prepared.runtime.runtimeState.generation;
     if (applyPreparedMasterAuthorityRuntimeState(std::move(prepared.runtime), persist, alreadyDurable, false))
     {
+      // Apply hooks can change authority. Equal size and cursor turn the
+      // install check's retention guarantee into an exact live-map check.
+      if (prepared.applicationIDs.cursor && (persist || alreadyDurable) &&
+          !weAreMaster && masterAuthorityEpoch == epoch && masterAuthorityRuntimeState.generation == generation &&
+          authorityCommitTimeoutMs && applicationIDFrontierReady() &&
+          !pendingReservedApplicationNames.empty() && !pendingReservedApplicationIDs.empty() &&
+          nextReservableApplicationID == prepared.applicationIDs.cursor &&
+          reservedApplicationNamesByID.size() == prepared.applicationIDs.entries.size() &&
+          canInstallApplicationIDFrontier(prepared.applicationIDs))
+        prodigyRetireConfirmedApplicationIDMarkers(prepared.applicationIDs, pendingReservedApplicationNames,
+                                                  pendingReservedApplicationIDs);
       if (prepared.configChanged)
       {
         refreshMachineFragmentAssignmentsIfPossible();
