@@ -20625,6 +20625,114 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
                "routable_prefix_overlap_unregistration_stays_removed");
   mothership.wBuffer.clear();
 
+  // The four outcomes when a newer revision is staged on top of a registry
+  // change: its own write durable (above), its own write failed but the
+  // newer one durable, both failed, and its own write failed alone (below).
+  auto registrationReplies = [&](void) {
+    Vector<RoutableSubnetRegistration> replies = {};
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *reply) {
+      if (MothershipTopic(reply->topic) != MothershipTopic::registerRoutableSubnet) return;
+      String serialized = {};
+      uint8_t *args = reply->args;
+      Message::extractToStringView(args, serialized);
+      RoutableSubnetRegistration decoded = {};
+      if (BitseryEngine::deserializeSafe(serialized, decoded)) replies.push_back(std::move(decoded));
+    });
+    return replies;
+  };
+  auto hasPrefix = [&](const BrainConfig& config, auto name) {
+    for (const DistributableExternalSubnet& subnet : config.distributableExternalSubnets)
+    {
+      if (subnet.name.equals(name)) return true;
+    }
+    return false;
+  };
+  auto registerPrefix = [&](String& buffer, auto name, const char *address) {
+    RoutableSubnetRegistration staged = {};
+    staged.subnet.name.assign(name);
+    staged.subnet.subnet = IPPrefix(address, false, 32);
+    staged.subnet.usage = ExternalSubnetUsage::wormholes;
+    staged.subnet.ingressScope = RoutableIngressScope::singleMachine;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, staged);
+    brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::registerRoutableSubnet, serialized));
+  };
+  auto unregisterPrefix = [&](String& buffer, auto name) {
+    RoutableSubnetUnregistration staged = {};
+    staged.name.assign(name);
+    String serialized = {};
+    BitseryEngine::serialize(serialized, staged);
+    brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::unregisterRoutableSubnet, serialized));
+  };
+
+  // Own write fails, the newer registration's write is durable: both
+  // changes are in storage, so both replies report success, and neither is
+  // sent before the newer write settles.
+  String ownBuffer = {};
+  String newerBuffer = {};
+  registerPrefix(ownBuffer, "overlap-own"_ctv, "198.18.0.4");
+  registerPrefix(newerBuffer, "overlap-newer"_ctv, "198.18.0.5");
+  suite.expect(brain.pendingRuntimePersistence.size() == 2, "routable_prefix_overlap_two_registrations_in_flight");
+  brain.finishRuntimePersistence(false);
+  suite.expect(mothership.wBuffer.empty(), "routable_prefix_overlap_failed_own_write_waits_for_newer_write");
+  brain.finishRuntimePersistence(true);
+  Vector<RoutableSubnetRegistration> replies = registrationReplies();
+  suite.expect(replies.size() == 2 && replies[0].success && replies[1].success &&
+                   (replies[0].subnet.name.equal("overlap-own"_ctv) || replies[1].subnet.name.equal("overlap-own"_ctv)),
+               "routable_prefix_overlap_failed_own_write_durable_in_newer_reports_success");
+  suite.expect(hasPrefix(brain.brainConfig, "overlap-own"_ctv) && hasPrefix(brain.lastPersistedBrainConfig, "overlap-own"_ctv) &&
+                   hasPrefix(brain.lastPersistedBrainConfig, "overlap-newer"_ctv),
+               "routable_prefix_overlap_failed_own_write_kept_by_newer_write");
+  mothership.wBuffer.clear();
+
+  // Both writes fail: neither change is in storage, so both replies report
+  // failure and both changes are rolled back.
+  String bothOwnBuffer = {};
+  String bothNewerBuffer = {};
+  registerPrefix(bothOwnBuffer, "overlap-lost"_ctv, "198.18.0.6");
+  registerPrefix(bothNewerBuffer, "overlap-lost-newer"_ctv, "198.18.0.7");
+  brain.finishRuntimePersistence(false);
+  suite.expect(mothership.wBuffer.empty(), "routable_prefix_overlap_both_failed_waits_for_newer_write");
+  brain.finishRuntimePersistence(false);
+  replies = registrationReplies();
+  suite.expect(replies.size() == 2 && replies[0].success == false && replies[1].success == false,
+               "routable_prefix_overlap_both_failed_reports_failure");
+  suite.expect(hasPrefix(brain.brainConfig, "overlap-lost"_ctv) == false &&
+                   hasPrefix(brain.brainConfig, "overlap-lost-newer"_ctv) == false &&
+                   hasPrefix(brain.brainConfig, "overlap-own"_ctv) && hasPrefix(brain.brainConfig, "overlap-newer"_ctv),
+               "routable_prefix_overlap_both_failed_rolls_back_only_failed_changes");
+  mothership.wBuffer.clear();
+
+  // Unregistration, own write fails under a newer durable revision: removed.
+  String unregisterOwnBuffer = {};
+  unregisterPrefix(unregisterOwnBuffer, "overlap-own"_ctv);
+  brain.commitMasterAuthorityStateChangeAsync({});
+  brain.finishRuntimePersistence(false);
+  suite.expect(mothership.wBuffer.empty(), "routable_prefix_overlap_failed_unregistration_waits_for_newer_write");
+  brain.finishRuntimePersistence(true);
+  unregisterResponse = {};
+  suite.expect(extractRoutableSubnetUnregistrationResponse(mothership.wBuffer, unregisterResponse) &&
+                   unregisterResponse.success && unregisterResponse.removed,
+               "routable_prefix_overlap_failed_unregistration_durable_in_newer_reports_success");
+  suite.expect(hasPrefix(brain.brainConfig, "overlap-own"_ctv) == false &&
+                   hasPrefix(brain.lastPersistedBrainConfig, "overlap-own"_ctv) == false,
+               "routable_prefix_overlap_failed_unregistration_stays_removed");
+  mothership.wBuffer.clear();
+
+  // Unregistration, both writes fail: failure, and the prefix is restored
+  // without undoing anything else.
+  String unregisterLostBuffer = {};
+  unregisterPrefix(unregisterLostBuffer, "overlap-newer"_ctv);
+  brain.commitMasterAuthorityStateChangeAsync({});
+  brain.finishRuntimePersistence(false);
+  brain.finishRuntimePersistence(false);
+  unregisterResponse = {};
+  suite.expect(extractRoutableSubnetUnregistrationResponse(mothership.wBuffer, unregisterResponse) &&
+                   unregisterResponse.success == false && hasPrefix(brain.brainConfig, "overlap-newer"_ctv) &&
+                   hasPrefix(brain.brainConfig, "overlap-own"_ctv) == false,
+               "routable_prefix_overlap_both_failed_unregistration_restores_prefix");
+  mothership.wBuffer.clear();
+
   // A registry write whose own receipt fails is still a failure.
   String failedBuffer = {};
   brain.mothershipHandler(&mothership, buildMothershipMessage(failedBuffer, MothershipTopic::registerRoutableSubnet,
@@ -20633,7 +20741,7 @@ static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& sui
   response = {};
   suite.expect(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) && response.success == false &&
                    response.failure.equal("failed to persist routable prefix registry transition"_ctv) &&
-                   brain.brainConfig.distributableExternalSubnets.empty(),
+                   hasPrefix(brain.brainConfig, "overlap-prefix"_ctv) == false,
                "routable_prefix_overlap_failed_registry_write_reports_failure");
   brain.holdRuntimePersistence = false;
   brain.activeMotherships.erase(&mothership);
