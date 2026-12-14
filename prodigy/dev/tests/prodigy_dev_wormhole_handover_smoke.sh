@@ -14,12 +14,20 @@ set -euo pipefail
 #          answers and must see no reset and no unanswered line; a laggard
 #          held past the predecessor's exit must end (EOF or reset) instead
 #          of hanging; new connections reach the successor.
+#   tcpkill  The provider kills the only container while one TCP connection
+#          from a fixed client port runs. Once the replacement settled, the
+#          client resets that connection and reconnects from the same port:
+#          it must be answered, reset or refused within 3 s, never left in
+#          silence until the dead incarnation's flow row expires.
 #   kill   The provider kills the only container while one UDP flow runs.
 #          Loss is bounded by the replacement settling (healthy with routes
 #          applied, whether restarted in place or replaced) plus 1 s: no
 #          datagram of the same flow sent after that may be lost.
-#   scale  The same artifact is deployed again with nBase 2 while 64 UDP
-#          flows (one source port each) run. No flow may lose a datagram.
+#   widereplace  A new version with nBase 2 replaces the only container
+#          while 64 UDP flows (one source port each) run, so the flows spread
+#          over two successors. No flow may lose a datagram. Submitting a plan
+#          always makes a new version: this is a replacement, not an in-place
+#          change of the instance count.
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -27,9 +35,9 @@ WORMHOLE_PROBE_BIN="${3:-}"
 HANDOVER_MODE="${4:-udp}"
 
 case "${HANDOVER_MODE}" in
-   udp|tcp|kill|scale) ;;
+   udp|tcp|kill|tcpkill|widereplace) ;;
    *)
-      echo "usage: $0 prodigy mothership probe [udp|tcp|kill|scale]"
+      echo "usage: $0 prodigy mothership probe [udp|tcp|kill|tcpkill|widereplace]"
       exit 2
       ;;
 esac
@@ -280,6 +288,10 @@ fi
 
 plan_layer4="UDP"
 plan_killable=30
+if [[ "${HANDOVER_MODE}" == "tcpkill" ]]
+then
+   plan_layer4="TCP"
+fi
 if [[ "${HANDOVER_MODE}" == "tcp" ]]
 then
    plan_layer4="TCP"
@@ -439,6 +451,7 @@ import json
 import os
 import select
 import socket
+import struct
 import time
 
 mode = os.environ["MODE"]
@@ -670,7 +683,88 @@ def tcp_client():
     }
 
 
-summary = udp_client() if mode != "tcp" else tcp_client()
+def tcp_reuse_client():
+    # One connection from a fixed client port, answered steadily until the
+    # container is killed. After the replacement settled (COMPLETE_FILE), the
+    # client resets it and connects again from the same port.
+    port = int(os.environ.get("REUSE_PORT", "47123"))
+    complete_file = os.environ["COMPLETE_FILE"]
+
+    def connect():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", port))
+        sock.settimeout(3.0)
+        sock.connect(address)
+        return sock
+
+    sock = connect()
+    sock.settimeout(0.5)
+    seq = 0
+    answered = 0
+    first = None
+    broken = None
+    pending = b""
+    deadline = time.time() + 900
+    while time.time() < deadline and not os.path.exists(stop_file) and not os.path.exists(complete_file):
+        if broken is None:
+            seq += 1
+            try:
+                sock.sendall(b"wormhole-echo:%d\n" % seq)
+                data = sock.recv(512)
+                if not data:
+                    broken = "eof"
+                pending += data
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    _, instance = parse(line.decode("ascii", "replace"))
+                    if instance is not None:
+                        answered += 1
+                        if first is None:
+                            first = instance
+                            log(f"first_reply instance={instance}")
+            except socket.timeout:
+                pass
+            except OSError as error:
+                broken = type(error).__name__
+                log(f"connection_broken {broken}")
+        time.sleep(0.02)
+
+    outcome = {"outcome": "not_run"}
+    if os.path.exists(complete_file):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        started = time.time()
+        instance = None
+        try:
+            again = connect()
+            again.sendall(b"wormhole-echo:990001\n")
+            reply = again.recv(512).decode("ascii", "replace").strip()
+            _, instance = parse(reply)
+            result = "answered" if instance is not None else ("eof" if not reply else "garbled")
+            again.close()
+        except socket.timeout:
+            result = "timeout"
+        except ConnectionRefusedError:
+            result = "refused"
+        except ConnectionResetError:
+            result = "reset"
+        except OSError as error:
+            result = f"error:{type(error).__name__}:{error.errno}"
+        outcome = {"outcome": result, "instance": instance, "seconds": round(time.time() - started, 3)}
+        log(f"reuse {outcome}")
+    else:
+        sock.close()
+    return {"mode": mode, "port": port, "sent": seq, "answered": answered, "firstInstance": first,
+            "broken": broken, "reuse": outcome}
+
+
+if mode == "tcp":
+    summary = tcp_client()
+elif mode == "tcpkill":
+    summary = tcp_reuse_client()
+else:
+    summary = udp_client()
 with open(summary_path, "w") as handle:
     json.dump(summary, handle)
 print(json.dumps(summary), flush=True)
@@ -678,7 +772,7 @@ CLIENT_PY
 
 client_flows=1
 client_interval=0.02
-if [[ "${HANDOVER_MODE}" == "scale" ]]
+if [[ "${HANDOVER_MODE}" == "widereplace" ]]
 then
    client_flows=64
    client_interval=0.1
@@ -748,14 +842,14 @@ case "${HANDOVER_MODE}" in
          "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${plan_json}")" "${successor_blob}" \
          >"${successor_deploy_log}" 2>&1 || change_failed=1
       ;;
-   scale)
-      scaled_plan_json="${tmpdir}/wormhole-handover.scaled.plan.json"
-      write_plan "${scaled_plan_json}" 2
+   widereplace)
+      wide_plan_json="${tmpdir}/wormhole-handover.wide.plan.json"
+      write_plan "${wide_plan_json}" 2
       env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-         "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${scaled_plan_json}")" "${container_blob}" \
+         "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${wide_plan_json}")" "${successor_blob}" \
          >"${successor_deploy_log}" 2>&1 || change_failed=1
       ;;
-   kill)
+   kill|tcpkill)
       first_uuid_hex="$(python3 -c 'import sys; print(hex(int(sys.argv[1])))' "${first_uuids}")"
       echo "HANDOVER kill_at=$(date +%s.%N) container=${first_uuid_hex}"
       timeout 60s env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
@@ -774,7 +868,7 @@ fi
 
 # The change is complete when the expected containers are healthy with their
 # routes applied: for an update, one version that is not the first; for a
-# kill, one container that is not the first; for a scale-out, two.
+# kill, one healthy container after the crash; for a wide replacement, two.
 handed_over=0
 for _ in $(seq 1 600)
 do
@@ -799,7 +893,7 @@ do
                handed_over=1
             fi
             ;;
-         kill)
+         kill|tcpkill)
             # The Neuron may restart the killed container in place (same
             # identity, one crash recorded) or the Brain may replace it.
             if [[ "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 1 ]] &&
@@ -809,8 +903,9 @@ do
                handed_over=1
             fi
             ;;
-         scale)
-            if [[ "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 2 ]] && report_settled "${handover_log}" 2
+         widereplace)
+            if [[ "$(printf '%s\n' "${versions}" | grep -c .)" -eq 1 && "${versions}" != "${first_version}" ]] &&
+               [[ "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 2 ]] && report_settled "${handover_log}" 2
             then
                handed_over=1
             fi
@@ -822,14 +917,9 @@ do
 done
 settled_at="$(date +%s.%N)"
 echo "HANDOVER change_done=${settled_at} handedOver=${handed_over}"
-if [[ "${HANDOVER_MODE}" == "scale" ]]
+if [[ "${HANDOVER_MODE}" == "widereplace" ]]
 then
-   if container_uuids "${handover_log}" | grep -qx "${first_uuids}"
-   then
-      echo "HANDOVER scale_in_place=1 versions=$(deployment_versions "${handover_log}" | tr '\n' ',')"
-   else
-      echo "HANDOVER scale_in_place=0 (the first container was replaced) versions=$(deployment_versions "${handover_log}" | tr '\n' ',')"
-   fi
+   echo "HANDOVER versions=$(deployment_versions "${handover_log}" | tr '\n' ',')"
 fi
 
 # Read-only evidence: the flow-owner and target rows Prodigy's programs hold
@@ -920,7 +1010,16 @@ import sys
 summary = json.load(open(sys.argv[1]))
 mode, first, settled, fresh_tcp_ok = sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5] == "1"
 problems = []
-if mode == "tcp":
+if mode == "tcpkill":
+    reuse = summary["reuse"]
+    if not summary["answered"]:
+        problems.append("the connection was never answered before the kill")
+    if reuse["outcome"] not in ("answered", "reset", "refused"):
+        problems.append(f"the connection reopened from port {summary['port']} ended {reuse['outcome']} instead of an answer or a reset")
+    elif reuse["seconds"] > 3.0:
+        problems.append(f"the reopened connection took {reuse['seconds']} s to be answered or reset")
+    shape = f"answeredBeforeKill={summary['answered']} broken={summary['broken']} reuse={reuse}"
+elif mode == "tcp":
     for held in summary["held"]:
         if held["ended"] is not None:
             problems.append(f"drained connection {held['index']} ended {held['ended']}")
