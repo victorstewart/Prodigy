@@ -53,7 +53,7 @@ static DeploymentIdentityReport allMastersReceipt(uint128_t clusterUUID, uint64_
 
 // Role prefixes are Mothership's derivation for the plan's application and
 // neverShard choice; set neverShard first.
-static void setNametagDatabaseRoles(DeploymentPlan& plan)
+static void setStatefulRoles(DeploymentPlan& plan)
 {
   prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
 }
@@ -73,7 +73,7 @@ static DeploymentIdentityReport planReport(const DeploymentPlan& plan, uint32_t 
 // removed Nametag gates refused (horizontal scalers on any store, partial
 // group bounds, vertical scalers, sharded graphs, single-writer Hot, App6
 // with `all` client subscriptions) all pass, while forged bytes do not.
-static void nametagPlansTakeGenericAdmission()
+static void plansTakeGenericAdmission()
 {
   for (uint16_t app : {MeshRegistry::Hot::applicationID, MeshRegistry::Cold::applicationID,
                        MeshRegistry::Radar::applicationID, MeshRegistry::Pulse::applicationID,
@@ -84,7 +84,7 @@ static void nametagPlansTakeGenericAdmission()
     plan.config.versionID = 1;
     plan.config.applicationID = app;
     plan.stateful.neverShard = app != MeshRegistry::Hot::applicationID && app != MeshRegistry::Cold::applicationID;
-    setNametagDatabaseRoles(plan);
+    setStatefulRoles(plan);
     plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
     HorizontalScaler grow = {};
     grow.name.assign("runtime.container.cpu_util_pct"_ctv);
@@ -136,7 +136,7 @@ static void nametagPlansTakeGenericAdmission()
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
     const bool graph = index == 0 || index == 3;
     plan.stateful.neverShard = graph;
-    setNametagDatabaseRoles(plan);
+    setStatefulRoles(plan);
     VerticalScaler resize = {};
     resize.name.assign("runtime.container.memory_util_pct"_ctv);
     resize.percentile = 95; resize.lookbackSeconds = 60; resize.threshold = 80;
@@ -696,8 +696,8 @@ int main(int argc, char **argv)
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
     return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
-  nametagPlansTakeGenericAdmission();
+  plansTakeGenericAdmission();
   testSourceBaseline();
-  std::puts("PASS: nametag source baseline");
+  std::puts("PASS: stateful registry");
   return 0;
 }

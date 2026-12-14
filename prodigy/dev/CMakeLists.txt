@@ -774,7 +774,7 @@ add_executable(prodigy_mothership_cluster_remove_unit ${CMAKE_CURRENT_SOURCE_DIR
 add_executable(prodigy_mothership_cluster_create_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_create_unit.cpp)
 add_executable(prodigy_mothership_physical_fault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_unit.cpp)
 add_executable(prodigy_stateful_reseed_encode EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_reseed_encode.cpp)
-add_executable(prodigy_mothership_nametag_qualification_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_nametag_qualification_unit.cpp)
+add_executable(prodigy_mothership_stateful_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_stateful_registry_unit.cpp)
 add_executable(prodigy_mothership_g6_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_g6_registry_unit.cpp)
 add_executable(prodigy_mothership_addmachines_progress_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_addmachines_progress_unit.cpp)
 add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_unix_connect_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
@@ -898,7 +898,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_cluster_remove_unit
    prodigy_mothership_cluster_create_unit
    prodigy_mothership_physical_fault_unit
-   prodigy_mothership_nametag_qualification_unit
+   prodigy_mothership_stateful_registry_unit
    prodigy_stateful_reseed_encode
    prodigy_mothership_g6_registry_unit
    prodigy_mothership_addmachines_progress_unit
@@ -1214,7 +1214,7 @@ target_compile_options(prodigy_mothership_cluster_reconcile_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_remove_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_create_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_physical_fault_unit PUBLIC -O2)
-target_compile_options(prodigy_mothership_nametag_qualification_unit PUBLIC -O2 -UNDEBUG)
+target_compile_options(prodigy_mothership_stateful_registry_unit PUBLIC -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_g6_registry_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_addmachines_progress_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_unix_connect_unit PUBLIC -O2)
@@ -2626,10 +2626,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_primary_balancer_handoff_journal_path
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=primary-balancer-journal-path ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_primary_balancer_handoff_journal_path PROPERTIES TIMEOUT 30)
-   # Nametag store admission and App6 pairing across whole Hot/Cold groups.
-   add_test(NAME prodigy_nametag_database_pairing_unit
+   # All-masters seed bootstrap and `any` pairing across whole shard groups.
+   add_test(NAME prodigy_all_masters_seed_bootstrap_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=all-masters-seed-bootstrap ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
-   set_tests_properties(prodigy_nametag_database_pairing_unit PROPERTIES TIMEOUT 60)
+   set_tests_properties(prodigy_all_masters_seed_bootstrap_unit PROPERTIES TIMEOUT 60)
    # Neuron container metrics sampled from the real slice/leaf cgroup layout
    # through the Brain's autoscaler, stateful resize and shard growth included.
    add_test(NAME prodigy_neuron_runtime_metrics_unit
@@ -3174,17 +3174,17 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
 
    add_test(
-      NAME prodigy_mothership_nametag_qualification_unit
-      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_nametag_qualification_unit
+      NAME prodigy_mothership_stateful_registry_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_stateful_registry_unit
    )
    add_test(
       NAME prodigy_mothership_stateful_reseed_unit
-      COMMAND prodigy_mothership_nametag_qualification_unit --stateful-reseed-only
+      COMMAND prodigy_mothership_stateful_registry_unit --stateful-reseed-only
    )
 
    add_test(
       NAME prodigy_mothership_stateful_reseed_handoff_unit
-      COMMAND prodigy_mothership_nametag_qualification_unit --stateful-reseed-only $<TARGET_FILE:mothership>
+      COMMAND prodigy_mothership_stateful_registry_unit --stateful-reseed-only $<TARGET_FILE:mothership>
    )
    set_tests_properties(prodigy_mothership_stateful_reseed_handoff_unit PROPERTIES TIMEOUT 30)
 
