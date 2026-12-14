@@ -451,6 +451,39 @@ static void testDeploymentSelector(TestSuite& suite, Mothership& mothership, Fak
                "deployment_selector_rejects_a_name_with_no_current_deployment");
   mothership.unitTestPullApplicationReport = nullptr;
 
+  // NAME means the serving deployment: the running predecessor during a
+  // rollout, then the successor once it runs; with none running, the newest
+  // that has not failed.
+  {
+    MothershipDeploymentSelector byName = {};
+    mothershipParseDeploymentSelector("Rollout", byName, failure);
+    auto pick = [&](std::initializer_list<DeploymentState> newestFirst) -> uint64_t {
+      ApplicationStatusReport report = {};
+      uint64_t version = newestFirst.size();
+      for (DeploymentState state : newestFirst)
+      {
+        DeploymentStatusReport& deployment = report.deploymentReports.emplace_back();
+        deployment.versionID = version;
+        deployment.deploymentID = (uint64_t(40'009) << 48) | version;
+        deployment.state = state;
+        version -= 1;
+      }
+      uint64_t selected = 0;
+      String reason = {};
+      return mothershipSelectReportedDeployment(report, byName, selected, reason) ? (selected & 0xFFFF) : 0;
+    };
+    suite.expect(pick({DeploymentState::deploying, DeploymentState::running}) == 1 &&
+                     pick({DeploymentState::canaries, DeploymentState::running}) == 1,
+                 "deployment_selector_name_stays_on_the_serving_deployment_during_a_rollout");
+    suite.expect(pick({DeploymentState::running, DeploymentState::decommissioning}) == 2,
+                 "deployment_selector_name_moves_to_the_successor_once_it_serves");
+    suite.expect(pick({DeploymentState::failed, DeploymentState::running}) == 1,
+                 "deployment_selector_name_skips_a_failed_newest_for_the_live_older");
+    suite.expect(pick({DeploymentState::failed, DeploymentState::deploying}) == 1 &&
+                     pick({DeploymentState::failed}) == 0,
+                 "deployment_selector_name_without_a_serving_deployment_takes_the_newest_not_failed");
+  }
+
   // faultTestCluster kill takes the same selector before /shardGroup.
   MothershipTestContainerKillRequest kill = {};
   suite.expect(mothershipParseTestContainerKillRequest("1", "SelectorStore@9/2", "", 3, kill, failure) && kill.bySelector &&

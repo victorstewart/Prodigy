@@ -81,14 +81,25 @@ static inline bool mothershipSelectReportedDeployment(const ApplicationStatusRep
     failure.snprintf<"application {} has no deployment of version {itoa}"_ctv>(selector.applicationName, selector.versionID);
     return false;
   }
-  // The Brain lists the newest deployment first; a lone failed record is not
-  // a current deployment.
-  if (report.deploymentReports.empty() || report.deploymentReports[0].state == DeploymentState::failed ||
-      report.deploymentReports[0].deploymentID == 0)
+  // NAME means the serving deployment: during a rollout the running
+  // predecessor until its successor runs. With none running, the newest that
+  // has not failed. The Brain lists the newest deployment first.
+  for (const DeploymentStatusReport& deployment : report.deploymentReports)
   {
-    failure.snprintf<"application {} has no current deployment"_ctv>(selector.applicationName);
-    return false;
+    if (deployment.state == DeploymentState::running && deployment.deploymentID != 0)
+    {
+      deploymentID = deployment.deploymentID;
+      return true;
+    }
   }
-  deploymentID = report.deploymentReports[0].deploymentID;
-  return true;
+  for (const DeploymentStatusReport& deployment : report.deploymentReports)
+  {
+    if (deployment.state != DeploymentState::failed && deployment.deploymentID != 0)
+    {
+      deploymentID = deployment.deploymentID;
+      return true;
+    }
+  }
+  failure.snprintf<"application {} has no current deployment"_ctv>(selector.applicationName);
+  return false;
 }
