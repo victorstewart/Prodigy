@@ -21950,8 +21950,131 @@ static void testCombinedMasterAuthorityAuthorizationAndAckBinding(TestSuite& sui
 
 }
 
+static void testAuthorityPromotion(TestSuite& suite, uint8_t voters)
+{
+  ScopedFreshRing ring;
+  ScopedTempDir directory;
+  ScopedSocketPair sockets;
+  if (!suite.require(directory.valid(), "promotion_private_directory") ||
+      !sockets.create(suite, "promotion_peer_socket")) return;
+  struct Candidate final : ResumableAddMachinesBrain {
+    unsigned recoveries = 0;
+    void reconcileManagedMachineSchemasOnSelfElectionAsync(PersistenceCompletion completion) override
+    {
+      ++recoveries;
+      completion(true);
+    }
+  } brain;
+  NoopBrainIaaS iaas;
+  TestNeuron self;
+  self.uuid = 0x7731;
+  auto *savedNeuron = thisNeuron;
+  auto *savedBrain = thisBrain;
+  thisNeuron = &self;
+  thisBrain = &brain;
+  const char *original = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+  const std::string saved = original ? original : "";
+  const auto path = directory.path / "promotion.sock";
+  ::setenv("PRODIGY_MOTHERSHIP_SOCKET", path.c_str(), 1);
+
+  brain.iaas = &iaas;
+  brain.nBrains = voters;
+  brain.brainConfig.clusterUUID = 0x7710;
+  brain.hasCompletedInitialMasterElection = true;
+  brain.masterAuthorityRuntimeState.generation = brain.durableMasterAuthorityRuntimeStateGeneration = 15;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.holdRuntimePersistence = true;
+  brain.promotionCommitTimeoutMs = 30'000;
+  for (uint8_t index = 0; index < voters; ++index)
+  {
+    ClusterMachine member = {};
+    member.uuid = self.uuid + index;
+    member.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(member);
+  }
+  BrainView peer;
+  if (voters == 1)
+    suite.expect(!brain.selfElectAsMasterForTest("single-promotion"), "promotion_one_awaits_local_write");
+  else
+  {
+    peer.uuid = self.uuid + 1;
+    peer.boottimens = 7732;
+    peer.connected = peer.registrationFresh = peer.isFixedFile = true;
+    peer.fslot = sockets.adoptLeftIntoFixedFileSlot();
+    peer.existingMasterUUID = self.uuid;
+    peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+    brain.brains.insert(&peer);
+    // Start at the authenticated election's decision. The fixture uses a
+    // socket pair to exercise the actual replication and ACK handlers.
+    brain.advanceMasterAuthorityEpoch();
+    brain.beginAuthorityPromotion(1, false);
+  }
+  const auto generation = brain.masterAuthorityRuntimeState.generation;
+  const auto epoch = brain.masterAuthorityEpoch;
+  auto fenced = [&] {
+    return !brain.weAreMaster && !brain.isActiveMaster() && !brain.canControlNeurons() &&
+           !brain.recoveries && !std::filesystem::exists(path);
+  };
+  suite.expect(brain.promotionPending && fenced() && brain.authorityCommitWaiters.size() == 1,
+               "promotion_no_listener_neuron_or_recovery_before_persistence");
+  brain.finishRuntimePersistence(true);
+  if (voters > 1)
+  {
+    String bytes, digest;
+    suite.expect(fenced() && brain.promotionPending &&
+                     brain.serializeCurrentMasterAuthorityTransition(bytes, digest) &&
+                     brain.masterAuthorityReplicationByPeer.contains(&peer) &&
+                     brain.masterAuthorityReplicationByPeer.at(&peer).sentTransitionDigestsByGeneration.contains(generation),
+                 "promotion_replicates_while_external_work_is_fenced");
+    BrainReconcileStateRequest request = {};
+    String inventory, requestFrame;
+    BitseryEngine::serialize(inventory, request);
+    brain.brainHandler(&peer, buildBrainMessage(requestFrame, BrainTopic::reconcileState, inventory));
+    suite.expect(!brain.masterAuthorityReplicationByPeer[&peer].deferredPromotionReconciliation.empty() && fenced(),
+                 "promotion_holds_inventory_until_commit");
+    ProdigyMasterAuthorityStateTransitionAck ack = {};
+    ack.generation = generation;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    ack.transitionDigest.assign(digest);
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, ack);
+    if (voters == 2)
+    {
+      brain.observeAuthorityCommits(Time::msSinceBoot() + brain.promotionCommitTimeoutMs);
+      suite.expect(fenced() && !brain.promotionPending && brain.noMasterYet &&
+                       brain.masterAuthorityEpoch != epoch && brain.authorityCommitWaiters.empty(),
+                   "promotion_two_timeout_withdraws_candidate");
+    }
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateMasterAuthorityState, serialized));
+    if (voters == 2)
+      suite.expect(fenced() && brain.masterAuthorityReplicationByPeer.empty(),
+                   "promotion_late_ack_cannot_activate_abandoned_epoch");
+    else
+      suite.expect(brain.masterAuthorityReplicationByPeer[&peer].deferredPromotionReconciliation.empty() &&
+                       brain.masterAuthorityReplicationByPeer[&peer].sentTransitionDigestsByGeneration.contains(generation),
+                   "promotion_replays_inventory_through_the_normal_transition_sender");
+  }
+  if (voters != 2)
+  {
+    suite.expect(brain.weAreMaster && !brain.promotionPending && brain.canControlNeurons() &&
+                     brain.committedAuthorityGeneration == generation && std::filesystem::exists(path) &&
+                     brain.recoveries == 1 && brain.initialBootstrapMasterEpoch == epoch,
+                 "promotion_committed_term_arms_listener_and_resumes_recovery_once");
+    brain.observeAuthorityCommits();
+    suite.expect(brain.recoveries == 1, "promotion_repeated_observation_does_not_repeat_activation");
+  }
+  brain.brains.erase(&peer);
+  if (brain.ownsAuthorityReplication()) brain.forfeitMasterStatus();
+  if (original) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", saved.c_str(), 1);
+  else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  thisBrain = savedBrain;
+  thisNeuron = savedNeuron;
+}
+
 static void testAuthorityMajorityCommit(TestSuite& suite)
 {
+  for (uint8_t voters = 1; voters <= 3; ++voters) testAuthorityPromotion(suite, voters);
   ScopedFreshRing ring;
   ScopedSocketPair sockets;
   if (!sockets.create(suite, "majority_authority_peer_socket")) return;

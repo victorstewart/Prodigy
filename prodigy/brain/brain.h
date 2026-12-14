@@ -1925,6 +1925,7 @@ public:
     int fileSlot = -1;
     uint64_t acknowledgedGeneration = 0;
     String acknowledgedTransitionDigest;
+    String deferredPromotionReconciliation;
     bool matchesPeer(const BrainView *peer) const
     {
       return peer != nullptr && uuid == peer->uuid && bootNs == peer->boottimens &&
@@ -2018,6 +2019,7 @@ public:
     int peerFileSlot = -1;
     uint32_t transportEpoch = 0;
     uint64_t authorityEpoch = 0;
+    bool formerMasterExecs = true;
   } pendingHandoffAuthoritySource = {};
   bool updateSelfUseStagedBundleOnly = false;
   bool updateSelfTransitionAfterMothershipAck = false;
@@ -10206,7 +10208,7 @@ public:
   {
     if (refreshLiveFields && !onlyUnacknowledged)
       refreshMasterAuthorityRuntimeStateFromLiveFields();
-    if (weAreMaster == false || nBrains <= 1)
+    if (!ownsAuthorityReplication() || nBrains <= 1)
     {
       return;
     }
@@ -10360,10 +10362,9 @@ public:
   }
 #endif
 
-  // Observe majority durability without changing the release policy of any
-  // caller. The first explicit wait (or a debug trace) enables observation
+  // The first explicit wait (or a debug trace) enables observation
   // for this epoch, including late receipts after a caller timed out.
-  // Before switching policy, gate promotion and Mothership replies, provider
+  // Before switching policy, gate Mothership replies, provider
   // purchases/provisioning, address and DNS changes, TLS, reservations,
   // resize and Neuron actions here. Preserve stronger capability fences.
   enum class AuthorityCommitOutcome { committed, indeterminate };
@@ -10377,13 +10378,35 @@ public:
   std::multimap<uint64_t, AuthorityCommitWaiter> authorityCommitWaiters;
   bool observingAuthorityCommits = false;
 
+  // Opt in after choosing a deadline from the measured commit distribution.
+  // The candidate can replicate its promotion, but weAreMaster stays false
+  // until the listener, provider and Neuron owners may actually run.
+  uint32_t promotionCommitTimeoutMs = 0;
+  bool promotionPending = false;
+  bool ownsAuthorityReplication() const { return weAreMaster || promotionPending; }
+
+  MasterAuthorityReplicationPeerState& authorityReplicationPeer(BrainView *peer)
+  {
+    MasterAuthorityReplicationPeerState& tracking = masterAuthorityReplicationByPeer[peer];
+    if (!tracking.matchesPeer(peer))
+    {
+      tracking = {};
+      tracking.uuid = peer->uuid;
+      tracking.bootNs = peer->boottimens;
+      tracking.ioGeneration = peer->ioGeneration;
+      tracking.transportEpoch = peer->transportEpoch;
+      tracking.fileSlot = peer->fslot;
+    }
+    return tracking;
+  }
+
   // A disconnected Brain retains its seat. Only a verified transition ack
   // from its current registration can supply that seat's generation.
   std::vector<uint64_t> authorityCommitVotes() const
   {
     ClusterTopology topology = {};
     const uint128_t local = selfBrainUUID();
-    if (!weAreMaster || !local || !nBrains || !loadAuthoritativeClusterTopology(topology)) return {};
+    if (!ownsAuthorityReplication() || !local || !nBrains || !loadAuthoritativeClusterTopology(topology)) return {};
     std::vector<uint64_t> votes;
     bytell_hash_set<uint128_t> identities;
     for (const auto& member : topology.machines)
@@ -10413,7 +10436,7 @@ public:
 #if PRODIGY_DEBUG
     if (prodigyRuntimeTraceEnabled()) observingAuthorityCommits = true;
 #endif
-    if (!observingAuthorityCommits || !weAreMaster) return;
+    if (!observingAuthorityCommits || !ownsAuthorityReplication()) return;
     if (nowMs < 0) nowMs = Time::msSinceBoot();
     const uint64_t epoch = masterAuthorityEpoch;
     auto votes = authorityCommitVotes();
@@ -10472,7 +10495,7 @@ public:
                             AuthorityCommitCompletion completion)
   {
     if (!completion) return;
-    if (!weAreMaster || authorityWriterFenced || epoch != masterAuthorityEpoch || !generation ||
+    if (!ownsAuthorityReplication() || authorityWriterFenced || epoch != masterAuthorityEpoch || !generation ||
         generation > masterAuthorityRuntimeState.generation || !timeoutMs)
     {
       completion(AuthorityCommitOutcome::indeterminate, "control-plane change not committed: invalid authority wait. The outcome is indeterminate"_ctv);
@@ -10572,7 +10595,7 @@ public:
 
   bool stepDownForStalledAuthorityWriter(int64_t nowMs)
   {
-    if (!authorityWriterStallLimitMs || !weAreMaster || authorityWriterFenced ||
+    if (!authorityWriterStallLimitMs || !ownsAuthorityReplication() || authorityWriterFenced ||
         masterAuthorityPersistencePending <= backpressuredMasterAuthorityCommits.size() ||
         nowMs - authorityWriterProgressMs < authorityWriterStallLimitMs) return false;
 #if PRODIGY_DEBUG
@@ -10633,6 +10656,15 @@ public:
     {
       masterAuthorityRuntimeStateDurable = true;
       durableMasterAuthorityRuntimeStateGeneration = generation;
+      if (promotionPending)
+      {
+        // Peers must select this candidate before accepting its transition.
+        publishLocalMasterIdentity();
+        if (replicate) queueMasterAuthorityRuntimeStateReplication(false, false);
+        if (completion) completion(result);
+        observeAuthorityCommits();
+        return;
+      }
       captureDurableElasticAddressOperations();
       finalizePendingMachineFragmentAssignmentPersistence();
       flushDurableResizeGrants();
@@ -15022,7 +15054,7 @@ public:
 
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
-    return weAreMaster && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
+    return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
@@ -20354,7 +20386,7 @@ public:
   {
     uint128_t existingMasterUUID = 0;
 
-    if (weAreMaster)
+    if (weAreMaster || (promotionPending && masterAuthorityRuntimeStateDurable))
     {
       existingMasterUUID = selfBrainUUID();
     }
@@ -21609,6 +21641,9 @@ public:
       if (deployment != nullptr) deployment->confirmRecoveredScalerResources(recoveredAtMs);
     }
     recoveringPersistedNeuronInventory = false;
+#if PRODIGY_DEBUG
+    traceAuthorityCommit("inventory-recovered", masterAuthorityRuntimeState.generation);
+#endif
     persistedInventoryConfirmedAbsentContainers.clear();
     // Keep each persisted holder that is still healthy and reachable, revoke
     // replayed pairings of every other member, and move the rest.
@@ -23396,7 +23431,7 @@ public:
 
   void driveMasterPeerIdentityConvergence(BrainView *peer, int64_t nowMs)
   {
-    if (weAreMaster == false || peer == nullptr)
+    if (!ownsAuthorityReplication() || peer == nullptr)
     {
       return;
     }
@@ -23635,9 +23670,8 @@ public:
     }
   }
 
-  void runBrainPeerHeartbeatTick(void)
+  bool runBrainMaintenanceTick()
   {
-    if (authorityWriterStallLimitMs && stepDownForStalledAuthorityWriter(Time::msSinceBoot())) return;
     // This fence owns an ArtifactIO wake that might otherwise never arrive
     // after the old authority loses its stream. It is independent of whether
     // peer heartbeats themselves are configured.
@@ -23656,17 +23690,13 @@ public:
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
-      return;
+      return false;
     }
+    return true;
+  }
 
-    int64_t nowMs = Time::msSinceBoot();
-    int64_t tickLagMs = 0;
-    if (lastBrainPeerHeartbeatTickMs > 0 && nowMs > lastBrainPeerHeartbeatTickMs)
-    {
-      tickLagMs = nowMs - lastBrainPeerHeartbeatTickMs;
-    }
-    lastBrainPeerHeartbeatTickMs = nowMs;
-    const bool localHeartbeatTickLagged = (tickLagMs >= int64_t(brainPeerHeartbeatTimeoutMs));
+  void retryBrainPeerWork()
+  {
     // Retry before appending heartbeats, so an already queued control frame
     // suppresses duplicate authority work without starving it behind this tick.
     retryPendingPeerMasterElectionPersistence();
@@ -23715,6 +23745,34 @@ public:
     // owner on the heartbeat so those replies complete a live split rather
     // than waiting for another unrelated registration.
     (void)reconcileQualifiedLiveMasterConflict();
+  }
+
+  void runBrainPeerHeartbeatTick(void)
+  {
+    if (authorityWriterStallLimitMs && stepDownForStalledAuthorityWriter(Time::msSinceBoot())) return;
+    if (promotionPending)
+    {
+      // During promotion only replication and peer liveness may progress.
+      expireBackpressuredMasterAuthorityCommits(Time::msSinceBoot());
+      observeAuthorityCommits();
+      if (!promotionPending) return;
+      if (!masterAuthorityPersistencePending && !masterAuthorityRuntimeStateDurable)
+        commitMasterAuthorityStateChangeAsync({}, false);
+      if (!promotionPending) return;
+      queueMasterAuthorityRuntimeStateReplication(true);
+      if (!brainPeerHeartbeatIntervalMs || !brainPeerHeartbeatTimeoutMs) return;
+    }
+    else if (!runBrainMaintenanceTick()) return;
+
+    int64_t nowMs = Time::msSinceBoot();
+    int64_t tickLagMs = 0;
+    if (lastBrainPeerHeartbeatTickMs > 0 && nowMs > lastBrainPeerHeartbeatTickMs)
+    {
+      tickLagMs = nowMs - lastBrainPeerHeartbeatTickMs;
+    }
+    lastBrainPeerHeartbeatTickMs = nowMs;
+    const bool localHeartbeatTickLagged = (tickLagMs >= int64_t(brainPeerHeartbeatTimeoutMs));
+    if (!promotionPending) retryBrainPeerWork();
     for (BrainView *peer : brains)
     {
       auto noteMasterPeerHeartbeatEligibility = [&](uint8_t state, const char *reason) -> void {
@@ -23856,7 +23914,7 @@ public:
       // handoff command until that peer has acknowledged it.  The receiver
       // recognizes an already-applied designated handoff, so this cannot
       // repeat election side effects after a lost acknowledgement.
-      if (heartbeatDue && updateSelfState == UpdateSelfState::waitingForRelinquishEchos)
+      if (!promotionPending && heartbeatDue && updateSelfState == UpdateSelfState::waitingForRelinquishEchos)
       {
         uint128_t peerKey = updateSelfPeerTrackingKey(peer);
         if (peerKey != 0 &&
@@ -23873,6 +23931,7 @@ public:
         peer->sendPeerHeartbeat(nowMs);
       }
     }
+    if (promotionPending) return;
     reconcileUpdateSelfRolloutReceipts();
     maybeResumeInheritedUpgradeRollout();
     if (updateSelfState == UpdateSelfState::waitingForFollowerReboots)
@@ -30388,6 +30447,7 @@ public:
 
   void resetMasterBrainAssignment(void)
   {
+    if (promotionPending) forfeitMasterStatus();
     noMasterYet = true;
     peerMasterIdentityPublicationPending = false;
     pendingPeerMasterElectionPersistence = {};
@@ -30994,6 +31054,7 @@ public:
     {
       masterAuthorityEpoch = 1;
     }
+    promotionPending = false;
     committedAuthorityGeneration = 0;
     observingAuthorityCommits = false;
     auto abandoned = std::move(authorityCommitWaiters);
@@ -31172,6 +31233,7 @@ public:
       return true;
     }
 
+    if (promotionPending) return false;
     if (authorityElectionRequired())
     {
       bool eligible = false;
@@ -31187,15 +31249,80 @@ public:
 
     advanceMasterAuthorityEpoch();
 
-    // Promotion must flip master ownership before listener arm so any immediate
-    // close CQE races on mothership control-listener re-arm through closeHandler.
     initialBootstrapMasterEpoch = 0;
     initialBootstrapReleaseStarted = false;
-    weAreMaster = true;
-    pendingHandoffAuthoritySource = {};
     masterAuthorityReplicationByPeer.clear();
     cancelAllBrainLivenessWaiters("self-elect");
 
+#if PRODIGY_DEBUG
+    traceAuthorityCommit("elected", openedTerm << prodigyMasterAuthorityTermShift);
+#endif
+    // Bootstrap needs the listener to establish topology. Legacy multi-Brain
+    // elections have no authenticated frontier and cannot use a majority.
+    if (promotionCommitTimeoutMs && openedTerm && hasCompletedInitialMasterElection &&
+        brainConfig.clusterUUID && (nBrains == 1 || authorityElectionRequired()))
+    {
+      beginAuthorityPromotion(openedTerm, replaceLiveMothershipListener);
+      return weAreMaster;
+    }
+    return activateElectedMaster(openedTerm, replaceLiveMothershipListener);
+  }
+
+  void beginAuthorityPromotion(uint64_t openedTerm, bool replaceLiveMothershipListener)
+  {
+    const uint64_t epoch = masterAuthorityEpoch;
+    const auto source = pendingHandoffAuthoritySource;
+    const uint128_t designated = pendingDesignatedMasterPeerKey;
+    promotionPending = true;
+    noMasterYet = false;
+    openMasterAuthorityTerm(openedTerm);
+    noteMasterAuthorityRuntimeStateChanged();
+    const uint64_t promotion = masterAuthorityRuntimeState.generation;
+    awaitAuthorityCommit(epoch, promotion, promotionCommitTimeoutMs,
+        [this, epoch, promotion, source, designated, replaceLiveMothershipListener]
+        (AuthorityCommitOutcome outcome, const String& failure) {
+          if (epoch != masterAuthorityEpoch || !promotionPending) return;
+          if (outcome != AuthorityCommitOutcome::committed ||
+              masterAuthorityRuntimeState.generation != promotion || !localBrainEligibleForMasterElection())
+          {
+            std::fprintf(stderr, "ProdigyBrain promotion failed generation=%llu %.*s\n",
+                         (unsigned long long)promotion, int(failure.size()), failure.empty() ? "" : reinterpret_cast<const char *>(failure.data()));
+            if (masterAuthorityPersistencePending) authorityWriterFenced = true;
+            forfeitMasterStatus();
+            return;
+          }
+          if (!activateElectedMaster(prodigyMasterAuthorityTerm(promotion), replaceLiveMothershipListener))
+          {
+            forfeitMasterStatus();
+            return;
+          }
+          if (epoch != masterAuthorityEpoch || !weAreMaster) return;
+          for (BrainView *peer : brains)
+          {
+            auto it = masterAuthorityReplicationByPeer.find(peer);
+            if (it == masterAuthorityReplicationByPeer.end() || it->second.deferredPromotionReconciliation.empty()) continue;
+            String frame = std::move(it->second.deferredPromotionReconciliation);
+            if (it->second.matchesPeer(peer) && peerCanReceiveMasterAuthorityState(peer))
+              brainHandler(peer, reinterpret_cast<Message *>(frame.data()));
+            if (epoch != masterAuthorityEpoch || !weAreMaster) return;
+          }
+          if (source.peerUUID && designated)
+          {
+            auto *peer = findBrainViewByUUID(source.peerUUID);
+            if (peer && peer->boottimens == source.peerBootTime && peer->ioGeneration == source.peerGeneration &&
+                peer->fslot == source.peerFileSlot && peer->transportEpoch == source.transportEpoch && peerSocketActive(peer))
+              acknowledgeDurableRelinquish(peer, source.formerMasterExecs ? designated : 0);
+          }
+        });
+  }
+
+  bool activateElectedMaster(uint64_t openedTerm, bool replaceLiveMothershipListener)
+  {
+    const bool promotionCommitted = promotionPending;
+    promotionPending = false;
+    // Set ownership before listener arm for immediate close CQE re-arm.
+    weAreMaster = true;
+    pendingHandoffAuthoritySource = {};
     if (armMothershipUnixListener(replaceLiveMothershipListener) == false)
     {
       weAreMaster = false;
@@ -31206,8 +31333,16 @@ public:
     pendingDesignatedMasterPeerKey = 0;
     masterQuorumDegraded = false;
     hasCompletedInitialMasterElection = true;
-    openMasterAuthorityTerm(openedTerm);
-    noteMasterAuthorityRuntimeStateChanged();
+    if (promotionCommitted)
+      captureDurableElasticAddressOperations();
+    else
+    {
+      openMasterAuthorityTerm(openedTerm);
+      noteMasterAuthorityRuntimeStateChanged();
+    }
+#if PRODIGY_DEBUG
+    traceAuthorityCommit("listener-ready", masterAuthorityRuntimeState.generation);
+#endif
     // The unix control socket is armed above: the endpoint can now serve.
     reconcileMothershipManagementEndpoint();
 
@@ -31628,7 +31763,7 @@ public:
     }
     pendingPeerMasterElectionPersistence = {};
 
-    if (weAreMaster)
+    if (ownsAuthorityReplication())
     {
       forfeitMasterStatus();
       resetMasterBrainAssignment();
@@ -45173,6 +45308,25 @@ public:
         return;
       }
     }
+    // A follower can ask for the inventory as soon as it sees the
+    // candidate's registration. Keep its latest request on this transport
+    // and let the ordinary reconcileState handler answer after promotion.
+    if (promotionPending && incomingTopic == BrainTopic::reconcileState)
+    {
+      if (peerCanExchangeMasterAuthorityState(bv) && brains.contains(bv))
+        authorityReplicationPeer(bv).deferredPromotionReconciliation = String(
+            reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
+      return;
+    }
+    // An elected candidate participates only in peer convergence. In
+    // particular it cannot apply a different payload as a follower or
+    // publish a deployment as master before the promotion is committed.
+    if (promotionPending && incomingTopic != BrainTopic::registration &&
+        incomingTopic != BrainTopic::peerAddressCandidates && incomingTopic != BrainTopic::peerHeartbeat &&
+        incomingTopic != BrainTopic::masterMissing && incomingTopic != BrainTopic::observeAuthorityElection &&
+        incomingTopic != BrainTopic::advertiseCapabilities && incomingTopic != BrainTopic::acknowledgeCapabilities &&
+        incomingTopic != BrainTopic::replicateMasterAuthorityState && incomingTopic != BrainTopic::relinquishMasterStatus)
+      return;
     uint8_t *args = message->args;
     if ((incomingTopic == BrainTopic::replicateDeployment ||
          incomingTopic == BrainTopic::reserved25 ||
@@ -46302,6 +46456,9 @@ public:
                 bv,
                 &matchesLocalLegacyAddress,
                 &legacyAddressAmbiguous);
+            // A retried handoff cannot restart the same promotion deadline.
+            if (promotionPending && designatedMasterPeerKey == pendingDesignatedMasterPeerKey &&
+                updateSelfPeerKeyMatchesLocal(designatedMasterPeerKey, bv)) break;
             if (relinquishMasterStatusAlreadyApplied(
                     bv, designatedMasterPeerKey, peer))
             {
@@ -46315,7 +46472,7 @@ public:
                 bv->transportAEGISEnabled() && bv->isTransportNegotiated() &&
                 bv->tlsPeerVerified && bv->tlsPeerUUID == bv->uuid)
             {
-              handoffSource = {bv->uuid, bv->boottimens, bv->ioGeneration, bv->fslot, bv->transportEpoch, masterAuthorityEpoch};
+              handoffSource = {bv->uuid, bv->boottimens, bv->ioGeneration, bv->fslot, bv->transportEpoch, masterAuthorityEpoch, formerMasterExecs};
             }
             resetMasterBrainAssignment();
             pendingDesignatedMasterPeerKey = designatedMasterPeerKey;
@@ -46352,6 +46509,7 @@ public:
               designatedMasterKnown = true;
             }
 
+            if (promotionPending) break;
             if (electedDesignatedMaster == false)
             {
               if (designatedMasterPeerKey > 0 && designatedMasterKnown)
@@ -46588,7 +46746,7 @@ public:
           String serialized;
           Message::extractToStringView(args, serialized);
 
-          if (weAreMaster)
+          if (ownsAuthorityReplication())
           {
             if (lifecycleCatchup)
             {
@@ -46609,6 +46767,7 @@ public:
             if (BitseryEngine::deserializeSafe(serialized, acknowledgement))
             {
               acknowledgeMasterAuthorityTransition(bv, acknowledgement);
+              if (!weAreMaster) break;
               flushProvisioningAcknowledgements();
               flushLateLaunchHealthGraceProgress();
               // A follower's ready checkpoint is fenced by this exact

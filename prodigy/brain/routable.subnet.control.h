@@ -456,16 +456,7 @@ inline void Brain::noteMasterAuthorityTransitionSentToPeer(
 {
   if (!peerCanReceiveMasterAuthorityState(peer)) return;
 
-  MasterAuthorityReplicationPeerState& tracking = masterAuthorityReplicationByPeer[peer];
-  if (!tracking.matchesPeer(peer))
-  {
-    tracking = {};
-    tracking.uuid = peer->uuid;
-    tracking.bootNs = peer->boottimens;
-    tracking.ioGeneration = peer->ioGeneration;
-    tracking.transportEpoch = peer->transportEpoch;
-    tracking.fileSlot = peer->fslot;
-  }
+  auto& tracking = authorityReplicationPeer(peer);
 
   bytell_hash_set<uint64_t> liveOperationIDs;
   for (const ProdigyPendingElasticAddressAssignment& assignment : state.pendingElasticAddressAssignments)
@@ -586,6 +577,11 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
     tracking.sentElasticOperationIDsByGeneration.erase(sentIt);
   }
   tracking.sentTransitionDigestsByGeneration.erase(digestIt);
+  if (promotionPending)
+  {
+    observeAuthorityCommits();
+    if (!weAreMaster || !brains.contains(peer) || !peerCanReceiveMasterAuthorityState(peer)) return;
+  }
   flushCommittedAuthorityReplies();
   applyDeferredResizeObservations();
   reconcilePendingElasticAddressAssignments();
