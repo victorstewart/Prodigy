@@ -100,6 +100,19 @@ fi
 
 mkdir -p "$(dirname "${BUILD_DIR}")"
 
+# A caller that fetches Depos from a mirror or keeps release DepoFiles
+# elsewhere (prodigy_dev_sdk_compatibility_matrix forwards its own configure's
+# values) must reach the SDK configure too; otherwise it fetches Depos main from
+# GitHub and stops when that commit's .depos.cmake differs from the tree's.
+SDK_CONFIGURE_OVERRIDES=()
+for override in PRODIGY_DEPOS_GIT_URL PRODIGY_DEPOS_GIT_BRANCH PRODIGY_RELEASE_DEPOFILE_CACHE_DIR
+do
+   if [[ -n "${!override:-}" ]]
+   then
+      SDK_CONFIGURE_OVERRIDES+=("-D${override}=${!override}")
+   fi
+done
+
 run_check configure-sdk \
    cmake \
    -S "${SDK_DIR}" \
@@ -108,7 +121,8 @@ run_check configure-sdk \
    -DPRODIGY_SDK_ENABLE_TESTS=ON \
    -DCMAKE_C_COMPILER=clang \
    -DCMAKE_CXX_COMPILER=clang++ \
-   -DCMAKE_CXX_STANDARD=26
+   -DCMAKE_CXX_STANDARD=26 \
+   ${SDK_CONFIGURE_OVERRIDES[@]+"${SDK_CONFIGURE_OVERRIDES[@]}"}
 
 run_check build-sdk \
    cmake \
