@@ -3358,13 +3358,16 @@ endif()
 
 # Mothership registries and the retained-quorum observer write their scratch
 # under TMPDIR (tests/test_scratch.h). Point it at this build tree so parallel
-# runs never fill a small /tmp tmpfs.
+# runs never fill a small /tmp tmpfs. The unix-connect and daemon units bind
+# Unix sockets under their scratch and keep a short fixed /tmp root so each
+# socket path fits sockaddr_un::sun_path.
 set(PRODIGY_TEST_SCRATCH_ROOT ${CMAKE_BINARY_DIR}/test-scratch)
 file(MAKE_DIRECTORY ${PRODIGY_TEST_SCRATCH_ROOT})
 get_property(prodigy_scratch_tests DIRECTORY PROPERTY TESTS)
 foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
    if (prodigy_scratch_test MATCHES "^prodigy_mothership_" AND
-       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_unix_connect_unit")
+       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_unix_connect_unit" AND
+       NOT prodigy_scratch_test STREQUAL "prodigy_mothership_daemon_unit")
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
    elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit")
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
