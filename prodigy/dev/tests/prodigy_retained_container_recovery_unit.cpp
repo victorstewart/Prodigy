@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // This fixture deliberately stops before retained recovery admission.  It
@@ -538,9 +539,56 @@ static void expectRetainedContainerRemainsInventoryOwnedAcrossControlReplacement
   std::filesystem::remove_all(root);
 }
 
+// waitidHandler reads crashreport.txt and bootstage.txt, which the exited
+// container controls, on the Neuron's Ring. A FIFO there must not block the
+// Ring, a link must not expose a host file, and a huge file is read only up
+// to the report bound.
+static void expectContainerReportFileReadIsBounded(void)
+{
+  const std::filesystem::path root = std::filesystem::temp_directory_path() / ("prodigy-report-file-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  auto text = [](const std::filesystem::path& path) {
+    String value = {};
+    value.assign(path.c_str());
+    return value;
+  };
+  String report = {};
+
+  const std::filesystem::path fifo = root / "crashreport.txt";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  ::alarm(5);
+  prodigyReadContainerReportFile(text(fifo), report);
+  ::alarm(0);
+  assert(report.size() == 0);
+  std::filesystem::remove(fifo);
+
+  const std::filesystem::path secret = root / "host-secret";
+  std::ofstream(secret) << "host-only";
+  std::filesystem::create_symlink(secret, fifo);
+  prodigyReadContainerReportFile(text(fifo), report);
+  assert(report.size() == 0);
+  std::filesystem::remove(fifo);
+
+  {
+    std::ofstream large(fifo, std::ios::binary);
+    const std::string block(1 << 20, 'r');
+    for (int index = 0; index < 8; ++index) large << block;
+  }
+  prodigyReadContainerReportFile(text(fifo), report);
+  assert(report.size() == prodigyContainerReportFileMaximumBytes);
+  std::filesystem::remove(fifo);
+
+  std::ofstream(fifo) << "crash=segv\n";
+  prodigyReadContainerReportFile(text(fifo), report);
+  assert(report == "crash=segv\n"_ctv);
+  std::filesystem::remove_all(root);
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  expectContainerReportFileReadIsBounded();
   expectGraphReplicaRecovery();
   expectGraphAllMastersRecovery();
   expectLegacyGraphWriterEgressRecovery();

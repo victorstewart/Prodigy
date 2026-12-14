@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <services/filesystem.h>
@@ -148,6 +150,43 @@ static inline String prodigyContainerErrnoString(int err)
 }
 
 constexpr static uint32_t prodigyDiscombobulatorAppContractVersion = 1;
+
+// Report files a container can write (crashreport.txt, bootstage.txt) are
+// read by the Neuron on its Ring when the container exits. The container
+// controls them, so the read never follows a link, never opens a FIFO or
+// device (O_NONBLOCK, regular files only) and takes at most maxBytes. Returns
+// the bytes read; an unreadable or non-regular file reads as empty.
+constexpr static uint64_t prodigyContainerReportFileMaximumBytes = 64 * 1024;
+
+static inline void prodigyReadContainerReportFile(const String& path, String& output,
+    uint64_t maxBytes = prodigyContainerReportFileMaximumBytes)
+{
+  output.clear();
+  String pathText = {};
+  pathText.assign(path);
+  const int fd = ::open(pathText.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0) return;
+  struct stat status = {};
+  if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode))
+  {
+    ::close(fd);
+    return;
+  }
+  const uint64_t want = std::min<uint64_t>(maxBytes, uint64_t(status.st_size));
+  if (want > 0)
+  {
+    output.reserve(want);
+    uint8_t buffer[4096];
+    while (output.size() < want)
+    {
+      const ssize_t got = ::read(fd, buffer, size_t(std::min<uint64_t>(sizeof(buffer), want - output.size())));
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) break;
+      output.append(buffer, uint64_t(got));
+    }
+  }
+  ::close(fd);
+}
 
 static inline String prodigyDiscombobulatorBlobHeaderText(void)
 {

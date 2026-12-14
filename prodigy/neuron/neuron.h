@@ -6534,7 +6534,7 @@ public:
         String path;
         (void)ContainerStoreRoot::containersEntry(containerName, path, "crash report", "/crashreport.txt");
 
-        Filesystem::openReadAtClose(-1, path, crashReport);
+        prodigyReadContainerReportFile(path, crashReport);
         Filesystem::eraseFile(path);
 
         if (crashReport.size() == 0)
@@ -6543,7 +6543,7 @@ public:
           (void)ContainerStoreRoot::containersEntry(containerName, stagePath, "boot stage", "/bootstage.txt");
 
           String bootStage;
-          Filesystem::openReadAtClose(-1, stagePath, bootStage);
+          prodigyReadContainerReportFile(stagePath, bootStage);
           Filesystem::eraseFile(stagePath);
 
           if (bootStage.size() > 0)
@@ -6578,7 +6578,7 @@ public:
       {
         String path;
         (void)ContainerStoreRoot::containersEntry(containerName, path, "crash report", "/crashreport.txt");
-        Filesystem::openReadAtClose(-1, path, crashReport);
+        prodigyReadContainerReportFile(path, crashReport);
         if (crashReport.size() > 0)
         {
           Filesystem::eraseFile(path);
@@ -6587,7 +6587,7 @@ public:
         {
           path.assign(container->rootfsPath);
           path.append("/crashreport.txt"_ctv);
-          Filesystem::openReadAtClose(-1, path, crashReport);
+          prodigyReadContainerReportFile(path, crashReport);
           if (crashReport.size() > 0)
           {
             Filesystem::eraseFile(path);

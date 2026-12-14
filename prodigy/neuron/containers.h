@@ -14801,7 +14801,7 @@ public:
       String path = {};
       path.assign(container->rootfsPath);
       path.append("/crashreport.txt"_ctv);
-      Filesystem::openReadAtClose(-1, path, crashReport);
+      prodigyReadContainerReportFile(path, crashReport);
     }
     if (crashReport.size() > 0 && isContainerStartupFailureReason(crashReport))
     {
@@ -18108,7 +18108,7 @@ public:
       fullPath.append(relativePath);
 
       String contents = {};
-      Filesystem::openReadAtClose(-1, fullPath, contents);
+      prodigyReadContainerReportFile(fullPath, contents);
       if (contents.size() == 0)
       {
         return;
