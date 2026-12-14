@@ -92,8 +92,9 @@ endif()
 # Linux 7.1 SIGKILLs every process later cloned (CLONE_INTO_CGROUP) into a
 # cgroup that cgroup.kill was ever written to, and an in-place update restarts
 # its member in the same cgroup after the stop deadline. The kill signals each
-# process in the tree instead.
-_drain_region("prodigy/neuron/containers.h" "  struct ContainerCgroupSignalOps\n" "  static bool prepareColdRestartContainer(" _treeKill)
+# process in the tree instead. The region ends at the next function's name,
+# not its return type, which changed when cold restarts moved to a task.
+_drain_region("prodigy/neuron/containers.h" "  struct ContainerCgroupSignalOps\n" " prepareColdRestartContainer(" _treeKill)
 if(_treeKill MATCHES "cgroup\\.kill\"" OR NOT _treeKill MATCHES "signalContainerCgroupTreeProcesses\\(tree, SIGKILL\\)")
    string(APPEND _violations "\n  prodigy/neuron/containers.h: killContainer must signal each process and never write cgroup.kill to a reusable cgroup")
 endif()
