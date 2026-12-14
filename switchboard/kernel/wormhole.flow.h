@@ -48,8 +48,8 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwn
       .slot = ownerSlot,
   };
   bpf_memcpy(key.container, state->container, sizeof(key.container));
-  __u16 *targetPort = bpf_map_lookup_elem(&wh_targets, &key);
-  return targetPort == NULL || *targetPort == 0;
+  // A retired target has no row. Switchboard never publishes a zero port.
+  return bpf_map_lookup_elem(&wh_targets, &key) == NULL;
 }
 
 // A row no longer belongs to a live owner when that owner left the slot's
@@ -1246,6 +1246,23 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, configured->owner_generation);
   struct switchboard_wormhole_flow *established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
   struct switchboard_wormhole_flow *pending = established == NULL ? bpf_map_lookup_elem(&wh_pending, &ownerKey) : NULL;
+  // Reply rule (iv): every member of an IPv4 portal shares one row per
+  // external tuple, so when a flow passes to a successor the row names the
+  // successor while datagrams already delivered to the previous owner are
+  // still being answered. A UDP reply from a container that still holds a
+  // current exposure binding on this portal passes, rewritten from that
+  // container's own binding: the portal's own external address and port,
+  // never anything else. It neither claims, refreshes nor extends the row.
+  // TCP stays strict.
+  struct switchboard_wormhole_flow *owner = established != NULL ? established : pending;
+  if (iph->protocol == IPPROTO_UDP && owner != NULL &&
+      owner->disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
+      bpf_memcmp(owner->container, container, sizeof(owner->container)) != 0 &&
+      switchboardWormholeFlowAtomicExpiry(owner) > bpf_ktime_get_ns() &&
+      switchboardWormholeFlowReservedAdmissionClear(owner))
+  {
+    return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
+  }
   return switchboardResolveWormholeReplyOwnership(established,
                                                   pending,
                                                   configured,

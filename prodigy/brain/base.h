@@ -594,6 +594,9 @@ public:
   bytell_hash_set<BrainView *> brains;
   bytell_hash_map<uint128_t, ContainerView *> containers;
   bytell_hash_set<uint128_t> pendingReplacementTCPRetirements;
+  // Sources whose drain was restored after their successor was lost; each
+  // drains again once a successor covers every endpoint.
+  bytell_hash_set<uint128_t> replacementSuccessorWaits;
   bytell_hash_map<uint64_t, ApplicationDeployment *> deployments;
   // Claim batches being consumed right now, so shard-group separation still
   // counts the claims that left machine->claims for that pass.

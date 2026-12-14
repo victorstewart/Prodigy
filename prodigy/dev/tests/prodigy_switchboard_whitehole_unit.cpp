@@ -3951,11 +3951,52 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
                     lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
                     std::memcmp(pendingOwner.container, replica2, sizeof(replica2)) == 0,
                 "ipv4_retired_owner_passes_pending_flow_to_live_target");
-    expectNamed(runNetkit(egress, reply4, 0, packetOutput) == NETKIT_DROP &&
-                    runHost(publicOverlay4, packetOutput) == TC_ACT_SHOT &&
-                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, pendingOwner) &&
-                    std::memcmp(pendingOwner.container, replica2, sizeof(replica2)) == 0,
-                "ipv4_late_reply_from_retired_owner_is_dropped_and_cannot_reclaim");
+    // Reply rule (iv), reversing the former drop: datagram N went to the
+    // first replica, its target was withdrawn and N+1 passed the flow to
+    // replica2. The first replica's late UDP reply to N egresses from its own
+    // binding without touching the row (owner, expiry and generation are
+    // byte-identical), and it can never reclaim the flow.
+    {
+      switchboard_wormhole_flow beforeReply = {};
+      switchboard_wormhole_flow afterReply = {};
+      const bool held = lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, beforeReply);
+      expectNamed(held && runNetkit(egress, reply4, 0, packetOutput) == NETKIT_PASS &&
+                      lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, afterReply) &&
+                      std::memcmp(&beforeReply, &afterReply, sizeof(beforeReply)) == 0 &&
+                      std::memcmp(afterReply.container, replica2, sizeof(replica2)) == 0,
+                  "ipv4_late_udp_reply_from_retired_owner_passes_and_leaves_row_byte_identical");
+      if (packetOutput.size() >= sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr))
+      {
+        const struct iphdr *late4 = reinterpret_cast<const struct iphdr *>(packetOutput.data() + sizeof(struct ethhdr));
+        const struct udphdr *lateUDP = reinterpret_cast<const struct udphdr *>(late4 + 1);
+        expectNamed(late4->saddr == external4.s_addr && lateUDP->source == portal4.port,
+                    "ipv4_late_udp_reply_carries_only_the_portals_own_address_and_port");
+      }
+      // The phase-2 window: a remote router that has not yet applied the
+      // ring change still names the retired source and forwards a datagram
+      // of an existing flow to this machine after the local target was
+      // deleted. It is not delivered to the retired source and does not move
+      // the row; it drops, counted in wh_ingress_drop[0] (selected container
+      // is not a target), never silently. Phase 2 starts only after every
+      // live router acknowledged the ring change or the 120 s hard end, so
+      // only a router past the hard end can still do this.
+      const uint64_t notTargetBefore = perCPUCounterAt(host, "wh_ingress_drop"_ctv, 0);
+      const uint64_t refusedBefore = perCPUCounterAt(host, "wh_ingress_drop"_ctv, 1);
+      expectNamed(runHost(publicOverlay4, packetOutput) == TC_ACT_SHOT &&
+                      lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, afterReply) &&
+                      std::memcmp(&beforeReply, &afterReply, sizeof(beforeReply)) == 0,
+                  "ipv4_late_udp_reply_from_retired_owner_cannot_reclaim");
+      expectNamed(notTargetBefore != UINT64_MAX &&
+                      perCPUCounterAt(host, "wh_ingress_drop"_ctv, 0) == notTargetBefore + 1 &&
+                      perCPUCounterAt(host, "wh_ingress_drop"_ctv, 1) == refusedBefore,
+                  "ipv4_stale_router_forward_to_retired_source_counts_wh_ingress_drop_not_target");
+      // Without any row the reply is unsolicited and still drops.
+      clearWormholeFlows();
+      expectNamed(runNetkit(egress, reply4, 0, packetOutput) == NETKIT_DROP,
+                  "ipv4_udp_reply_without_a_flow_row_still_drops");
+      expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, ownerKey4, afterReply),
+                  "ipv4_restores_successor_row_after_rule_iv_checks");
+    }
 
     // An established owner that left the targets is retired the same way.
     clearWormholeFlows();
@@ -4183,6 +4224,30 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
                   updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4) &&
                   runNetkit(ingress, privateTCPPayload4, 0, packetOutput) == NETKIT_PASS,
               "private_ipv4_restored_fragment_generation_admits_established_owner");
+  {
+    // Reply rule (iv) is UDP only: a TCP reply from another member holding a
+    // current binding on the same portal never passes on the owner's row.
+    switchboard_wormhole_egress_key tcpExposure4Replica2 = tcpExposure4Selected;
+    std::memcpy(tcpExposure4Replica2.container, replica2, sizeof(tcpExposure4Replica2.container));
+    switchboard_wormhole_flow publicTCP = privateTCPEstablished4;
+    publicTCP.disposition = SWITCHBOARD_WORMHOLE_FLOW_PUBLIC;
+    publicTCP.expiresAtNs = UINT64_MAX;
+    switchboard_wormhole_flow publicTCPAfter = {};
+    clearWormholeFlows();
+    policy.containerFragment = replica2[4];
+    egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+    expectNamed(updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Replica2, tcpBinding4) &&
+                    updateProgramMapElement(host, "wh_flows"_ctv, privateTCPOwnerKey4, publicTCP) &&
+                    runNetkit(egress, privateTCPReply4, 0, packetOutput) == NETKIT_DROP &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, privateTCPOwnerKey4, publicTCPAfter) &&
+                    std::memcmp(&publicTCP, &publicTCPAfter, sizeof(publicTCP)) == 0,
+                "ipv4_tcp_reply_from_another_member_stays_strict_under_rule_iv");
+    policy.containerFragment = selected[4];
+    egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+    expectNamed(deleteProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Replica2),
+                "ipv4_tcp_rule_iv_check_removes_second_replica_binding");
+    clearWormholeFlows();
+  }
 
   clearWormholeFlows();
   expectNamed(runHost(publicOverlay4, hostOutput) == TC_ACT_REDIRECT &&
@@ -4190,8 +4255,18 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
               "ipv4_public_reply_establishes_first_replica_owner");
   policy.containerFragment = replica2[4];
   egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
-  expectNamed(runNetkit(egress, reply4, 0, packetOutput) == NETKIT_DROP,
-              "ipv4_second_replica_cannot_consume_first_replica_owner");
+  {
+    // Reply rule (iv): another member holding a current binding on the same
+    // portal may answer over UDP, but it never consumes the owner's row.
+    switchboard_wormhole_flow ownerRow = {};
+    switchboard_wormhole_flow ownerRowAfter = {};
+    expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, ownerRow) &&
+                    runNetkit(egress, reply4, 0, packetOutput) == NETKIT_PASS &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, ownerKey4, ownerRowAfter) &&
+                    std::memcmp(&ownerRow, &ownerRowAfter, sizeof(ownerRow)) == 0 &&
+                    std::memcmp(ownerRowAfter.container, selected, sizeof(selected)) == 0,
+                "ipv4_second_replica_udp_reply_passes_without_consuming_first_replica_owner");
+  }
   policy.containerFragment = selected[4];
   egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
   std::vector<uint8_t> wrongClientPortReply4 = makeIPv4L4EthernetFrame(external4, client4, IPPROTO_UDP, 8443, 49'155);

@@ -531,27 +531,27 @@ static void testReplacementTCPRetirementDesiredContract(TestSuite& suite)
   plan.wormholes[0].deliveryAddress = plan.wormholes[0].externalAddress;
   SwitchboardWormholeDesiredState desired = {};
   desired.wormholes = plan.wormholes;
-  desired.protocolVersion = 2;
+  desired.retirement = SwitchboardWormholeRetirement::drain;
   desired.replacementSourceUUID = uint128_t(0x7101);
-  desired.replacementTCPDrain = (uint64_t(62'710) << 48) | 6;
+  desired.replacementSuccessorDeploymentID = (uint64_t(62'710) << 48) | 6;
   desired.replacementWaiterDeploymentID = (uint64_t(62'711) << 48) | 7;
   String encoded = {};
   SwitchboardWormholeDesiredState decoded = {};
   suite.expect(prodigyWormholeDesiredStateValid(desired) &&
                    prodigyEncodeWormholeDesiredState(desired, encoded) &&
                    prodigyDecodeWormholeDesiredState(encoded, decoded) &&
-                   decoded.protocolVersion == 2 &&
+                   decoded.retirement == SwitchboardWormholeRetirement::drain &&
                    decoded.replacementSourceUUID == desired.replacementSourceUUID &&
-                   decoded.replacementTCPDrain == desired.replacementTCPDrain &&
+                   decoded.replacementSuccessorDeploymentID == desired.replacementSuccessorDeploymentID &&
                    decoded.replacementWaiterDeploymentID == desired.replacementWaiterDeploymentID,
-               "replacement_tcp_v2_desired_roundtrip_binds_exact_source_successor_and_waiter");
-  decoded.replacementTCPDrain = 0;
+               "replacement_drain_marker_roundtrip_binds_exact_source_successor_and_waiter");
+  decoded.replacementSuccessorDeploymentID = 0;
   suite.expect(!prodigyWormholeDesiredStateValid(decoded),
-               "replacement_tcp_v2_desired_rejects_missing_successor_before_router_ack");
+               "replacement_drain_marker_rejects_missing_successor_before_router_ack");
   decoded = desired;
   decoded.wormholes.clear();
   suite.expect(!prodigyWormholeDesiredStateValid(decoded),
-               "replacement_tcp_v2_desired_rejects_empty_tcp_coverage_before_source_stop");
+               "replacement_drain_marker_rejects_empty_coverage_before_source_stop");
 }
 
 // Every application drains the same way: the decision reads only the
@@ -569,28 +569,32 @@ static void testReplacementTCPDrainAppliesToEveryApplication(TestSuite& suite)
   ContainerView source = {};
   source.applicationID = replacementTCPDrainApplicationID;
   source.wormholes = owner.plan.wormholes;
-  suite.expect(ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+  suite.expect(ApplicationDeployment::statelessReplacementDrains(owner, source),
                "tcp_drain_applies_to_a_non_nametag_stateless_replacement");
   for (uint16_t applicationID : {uint16_t(6), uint16_t(7), uint16_t(41'001)})
   {
     source.applicationID = applicationID;
     owner.plan.config.applicationID = applicationID;
-    suite.expect(ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+    suite.expect(ApplicationDeployment::statelessReplacementDrains(owner, source),
                  "tcp_drain_decision_is_independent_of_application_id");
   }
+  // One retirement marker for every protocol: a UDP-only source drains too.
   source.wormholes[0].layer4 = IPPROTO_UDP;
-  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
-               "tcp_drain_skips_a_container_without_a_tcp_wormhole");
+  suite.expect(ApplicationDeployment::statelessReplacementDrains(owner, source),
+               "drain_applies_to_a_udp_only_stateless_replacement");
+  source.wormholes[0].layer4 = IPPROTO_ICMPV6;
+  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
+               "drain_skips_a_container_without_a_tcp_or_udp_wormhole");
   source.wormholes.clear();
-  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
                "tcp_drain_skips_a_container_without_wormholes");
   source.wormholes = owner.plan.wormholes;
   owner.next = nullptr;
-  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
                "tcp_drain_requires_a_successor_deployment");
   owner.next = &successor;
   owner.plan.config.type = ApplicationType::stateful;
-  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+  suite.expect(!ApplicationDeployment::statelessReplacementDrains(owner, source),
                "tcp_drain_never_applies_to_stateful_members");
   owner.next = successor.previous = nullptr;
 }
@@ -625,6 +629,8 @@ static void testReplacementTCPRetirementSuccessor(TestSuite& suite)
   suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_holds_source_before_successor_ready");
   member.state = ContainerState::healthy;
   member.runtimeReady = true;
+  // Its routes are applied: a published revision with nothing pending.
+  member.wormholeRuntimeRevision.assign("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"_ctv);
   suite.expect(brain.replacementTCPHasSuccessor(&source), "tcp_retirement_accepts_healthy_matching_listener");
   member.wormholeRuntimePendingMachines.insert(1);
   suite.expect(!brain.replacementTCPHasSuccessor(&source), "tcp_retirement_waits_for_successor_routing_ack");
@@ -660,6 +666,365 @@ static bool replacementTCPStopQueuedForTest(Machine& machine, uint128_t sourceUU
 // A router that never confirms a drain's withdrawal must not hold the rollout
 // forever, and no live router may still admit new flows to the source when it
 // is stopped.
+static bool drainReportHas(const String& report, std::string_view needle)
+{
+  return std::string_view(reinterpret_cast<const char *>(report.data()), report.size()).find(needle) != std::string_view::npos;
+}
+
+static bool drainReportHasText(const String& report, const String& needle)
+{
+  return drainReportHas(report, std::string_view(reinterpret_cast<const char *>(needle.data()), needle.size()));
+}
+
+// A draining source, its covering successor, and one other router.
+struct ReplacementDrainFixture
+{
+  TransportCredentialCohortTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  TestNeuron self = {};
+  NeuronBase *previousNeuron = nullptr;
+  BrainBase *previousBrain = nullptr;
+  ScopedFreshRing ring = {};
+  Machine owner = {}, router = {};
+  ApplicationDeployment retiring = {}, successor = {};
+  // A completed destruction deletes the source's view, as in production.
+  ContainerView *sourceView = new ContainerView();
+  ContainerView& source = *sourceView;
+  ContainerView member = {};
+  uint128_t sourceUUID = uint128_t(0x5B21);
+
+  explicit ReplacementDrainFixture(uint8_t layer4)
+  {
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.ignited = true;
+    brain.nBrains = 1;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.brainConfig.datacenterFragment = 1;
+    brain.captureNeuronControlRenewals = true;
+    self.uuid = uint128_t(0x5B10);
+    previousNeuron = thisNeuron;
+    thisNeuron = &self;
+    ClusterMachine selfMember = {};
+    selfMember.uuid = self.uuid;
+    selfMember.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(selfMember);
+    previousBrain = thisBrain;
+    thisBrain = &brain;
+    owner.uuid = uint128_t(0x5B11);
+    owner.fragment = 0x5B1u;
+    router.uuid = uint128_t(0x5B12);
+    router.fragment = 0x5B2u;
+    uint16_t slot = 44;
+    for (Machine *machine : {&owner, &router})
+    {
+      machine->state = MachineState::healthy;
+      machine->runtimeReady = true;
+      machine->neuron.machine = machine;
+      machine->neuron.connected = true;
+      machine->neuron.isFixedFile = true;
+      machine->neuron.fslot = slot++;
+      machine->neuron.pendingSend = true;
+      brain.machines.insert(machine);
+      brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    }
+    owner.neuron.ioGeneration = 31;
+    router.neuron.ioGeneration = 41;
+    retiring.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 1);
+    successor.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 2);
+    retiring.plan.wormholes[0].externalAddress = IPAddress("198.18.0.3", false);
+    retiring.plan.wormholes[0].layer4 = layer4;
+    successor.plan.wormholes = retiring.plan.wormholes;
+    retiring.state = DeploymentState::decommissioning;
+    retiring.next = &successor;
+    successor.previous = &retiring;
+    source.uuid = uint128_t(0x5B21);
+    member.uuid = uint128_t(0x5B22);
+    source.machine = member.machine = &owner;
+    source.fragment = 9;
+    member.fragment = 10;
+    source.applicationID = member.applicationID = replacementTCPDrainApplicationID;
+    source.deploymentID = retiring.plan.config.deploymentID();
+    member.deploymentID = successor.plan.config.deploymentID();
+    source.state = member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+    source.replacementTCPDrain = source.destructionWaiterDeploymentID = member.deploymentID;
+    source.wormholes = member.wormholes = retiring.plan.wormholes;
+    member.wormholeRuntimeRevision.assign("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"_ctv);
+    retiring.containers.insert(&source);
+    successor.containers.insert(&member);
+    brain.deployments.emplace(source.deploymentID, &retiring);
+    brain.deployments.emplace(member.deploymentID, &successor);
+    brain.containers.insert_or_assign(source.uuid, &source);
+    brain.containers.insert_or_assign(member.uuid, &member);
+  }
+
+  ~ReplacementDrainFixture()
+  {
+    if (!sourceDestroyed()) delete sourceView;
+    brain.deployments.clear();
+    brain.containers.clear();
+    brain.machines.clear();
+    brain.machinesByUUID.clear();
+    brain.pendingReplacementTCPRetirements.clear();
+    brain.replacementSuccessorWaits.clear();
+    retiring.containers.clear();
+    successor.containers.clear();
+    retiring.next = successor.previous = nullptr;
+    owner.neuron.fslot = router.neuron.fslot = -1;
+    owner.neuron.connected = router.neuron.connected = false;
+    thisBrain = previousBrain;
+    thisNeuron = previousNeuron;
+  }
+
+  bool sourceDestroyed() const
+  {
+    return !brain.containers.contains(sourceUUID);
+  }
+
+  void clearQueues()
+  {
+    owner.neuron.wBuffer.clear();
+    router.neuron.wBuffer.clear();
+  }
+
+  void receipt(Machine& machine, SwitchboardWormholeOperationStatus status)
+  {
+    source.wormholeRuntimePendingMachines.insert(machine.fragment);
+    source.wormholeRuntimeFailedMachines.erase(machine.fragment);
+    source.wormholeRuntimePendingIOGenerations.insert_or_assign(machine.fragment, machine.neuron.ioGeneration);
+    String inbound = {};
+    brain.neuronHandler(&machine.neuron, buildNeuronSwitchboardWormholeAcknowledgement(
+        inbound, source.generateContainerID(), source.wormholeRuntimeRevision, status, machine.neuron.ioGeneration));
+  }
+
+  void confirmEveryRouter()
+  {
+    receipt(owner, SwitchboardWormholeOperationStatus::applied);
+    receipt(router, SwitchboardWormholeOperationStatus::applied);
+  }
+
+  // The retirement action of the last route publication queued to a machine
+  // for the source; none when it published an ordinary state or nothing.
+  bool lastPublication(Machine& machine, SwitchboardWormholeRetirement& action)
+  {
+    bool found = false;
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::openSwitchboardWormholes) return;
+      String serialized = {};
+      uint8_t *args = queued->args;
+      Message::extractToStringView(args, serialized);
+      SwitchboardWormholeOperation operation = {};
+      SwitchboardWormholeDesiredState desired = {};
+      if (!BitseryEngine::deserializeSafe(serialized, operation) ||
+          operation.containerID != source.generateContainerID() ||
+          !prodigyDecodeWormholeDesiredState(operation.desired, desired)) return;
+      found = true;
+      action = desired.retirement;
+    });
+    return found;
+  }
+
+  bool queued(NeuronTopic topic)
+  {
+    bool found = false;
+    forEachMessageInBuffer(owner.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != topic) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      found = found || uuid == sourceUUID;
+    });
+    return found;
+  }
+
+  void deliverStopReceipt()
+  {
+    String inbound = {};
+    const uint64_t deploymentID = source.deploymentID;
+    const uint32_t containerID = source.generateContainerID();
+    brain.neuronHandler(&owner.neuron, buildNeuronMessage(inbound, NeuronTopic::stopDrainedReplacement, sourceUUID,
+        deploymentID, containerID, member.deploymentID, uint8_t(1)));
+  }
+
+  // Drain published and confirmed by every router, stop not yet sent.
+  void drainConfirmed()
+  {
+    brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+    confirmEveryRouter();
+    clearQueues();
+  }
+};
+
+// One retirement marker for every protocol: a UDP-only source drains behind
+// its successor and is stopped only after every router withdrew it.
+static void testReplacementDrainCoversUDPOnlySource(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  suite.require(fixture.brain.replacementTCPHasSuccessor(&fixture.source),
+                "udp_drain_fixture_has_a_covering_successor");
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&fixture.source, fixture.source.wormholes);
+  SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+  suite.expect(fixture.lastPublication(fixture.router, action) && action == SwitchboardWormholeRetirement::drain,
+               "udp_only_source_publishes_the_drain_marker_to_every_router");
+  fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
+  fixture.clearQueues();
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(!fixture.queued(NeuronTopic::stopDrainedReplacement),
+               "udp_only_source_is_held_until_every_router_withdrew_it");
+  fixture.receipt(fixture.router, SwitchboardWormholeOperationStatus::applied);
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "udp_only_source_is_stopped_through_the_drain_not_killed");
+  fixture.deliverStopReceipt();
+  suite.expect(fixture.sourceDestroyed() &&
+                   !fixture.brain.pendingReplacementTCPRetirements.contains(fixture.sourceUUID),
+               "udp_only_drain_receipt_completes_the_stop_and_leaves_no_drain_set");
+}
+
+// Successor lost mid-drain: the source is restored, nothing is killed, and
+// it drains again once a successor covers it.
+static void testReplacementDrainRestoresOnSuccessorLoss(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.drainConfirmed();
+  fixture.member.state = ContainerState::crashedRestarting;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+  suite.expect(fixture.source.replacementRestoring &&
+                   fixture.lastPublication(fixture.router, action) && action == SwitchboardWormholeRetirement::restore &&
+                   !fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "successor_lost_mid_drain_publishes_the_restore_marker");
+  fixture.clearQueues();
+  fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(fixture.source.replacementTCPDrain != 0 && fixture.source.replacementRestoring,
+               "restore_waits_for_every_router");
+  fixture.receipt(fixture.router, SwitchboardWormholeOperationStatus::applied);
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(fixture.source.replacementTCPDrain == 0 && !fixture.source.replacementRestoring &&
+                   fixture.source.replacementAwaitingSuccessor == fixture.member.deploymentID &&
+                   fixture.brain.replacementSuccessorWaits.contains(fixture.source.uuid) &&
+                   !fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "successor_lost_mid_drain_restores_the_source_and_nothing_is_killed");
+  fixture.brain.driveRestoredReplacement(&fixture.source);
+  suite.expect(fixture.source.replacementTCPDrain == 0 && fixture.source.replacementAwaitingSuccessor != 0,
+               "restored_source_keeps_serving_without_a_successor");
+  fixture.member.state = ContainerState::healthy;
+  fixture.brain.driveRestoredReplacement(&fixture.source);
+  action = SwitchboardWormholeRetirement::none;
+  suite.expect(fixture.source.replacementTCPDrain == fixture.member.deploymentID &&
+                   fixture.source.replacementAwaitingSuccessor == 0 &&
+                   !fixture.brain.replacementSuccessorWaits.contains(fixture.source.uuid) &&
+                   fixture.lastPublication(fixture.router, action) && action == SwitchboardWormholeRetirement::drain,
+               "restored_source_drains_again_once_a_successor_covers_it");
+}
+
+// A restore racing the stop: once the stop was sent the source leaves on the
+// stop path. Nothing is restored, so no target can return for it.
+static void testReplacementDrainRestoreRacingStop(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.drainConfirmed();
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.require(fixture.source.replacementTCPStopSent, "restore_race_fixture_sent_the_stop");
+  fixture.clearQueues();
+  fixture.member.state = ContainerState::crashedRestarting;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+  suite.expect(!fixture.source.replacementRestoring && !fixture.lastPublication(fixture.router, action) &&
+                   !fixture.lastPublication(fixture.owner, action),
+               "successor_lost_after_the_stop_publishes_no_restore");
+  fixture.deliverStopReceipt();
+  suite.expect(fixture.sourceDestroyed() &&
+                   !fixture.brain.pendingReplacementTCPRetirements.contains(fixture.sourceUUID) &&
+                   !fixture.brain.replacementSuccessorWaits.contains(fixture.sourceUUID),
+               "restore_racing_the_stop_completes_on_the_stop_path_with_nothing_draining");
+}
+
+// A restore that a router never confirms ends at the bound on the immediate
+// stop path, and names that router.
+static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.drainConfirmed();
+  fixture.member.state = ContainerState::crashedRestarting;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
+  fixture.clearQueues();
+  fixture.source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
+  fixture.brain.spinApplicationProgressMessages.clear();
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  String routerName = {};
+  routerName.snprintf<" {itoa}"_ctv>(uint64_t(fixture.router.fragment));
+  suite.expect(fixture.queued(NeuronTopic::killContainer) && fixture.source.replacementTCPDrain == 0 &&
+                   !fixture.source.replacementRestoring &&
+                   fixture.brain.spinApplicationProgressMessages.size() == 1 &&
+                   drainReportHas(fixture.brain.spinApplicationProgressMessages[0], std::string_view("restore unconfirmed")) &&
+                   drainReportHasText(fixture.brain.spinApplicationProgressMessages[0], routerName),
+               "unconfirmed_restore_stops_immediately_at_the_bound_and_names_the_router");
+}
+
+// A Brain takeover mid-drain: the new master rebuilds the drain, or the
+// restore, from the replicated marker and finishes it within the bound.
+static void testReplacementDrainSurvivesTakeover(TestSuite& suite)
+{
+  for (bool restoring : {false, true})
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    fixture.drainConfirmed();
+    if (restoring)
+    {
+      fixture.member.state = ContainerState::crashedRestarting;
+      fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    }
+    BrainReplicatedContainerRuntimeState state = {};
+    state.plan.uuid = fixture.source.uuid;
+    state.plan.config = fixture.retiring.plan.config;
+    state.plan.fragment = fixture.source.fragment;
+    state.plan.wormholes = fixture.source.wormholes;
+    state.machineUUID = fixture.owner.uuid;
+    state.wormholeRuntimeDesired = fixture.source.wormholeRuntimeDesired;
+    state.wormholeRuntimeRevision = fixture.source.wormholeRuntimeRevision;
+    // The promoted master holds only replicated state.
+    fixture.source.replacementTCPDrain = 0;
+    fixture.source.replacementRestoring = false;
+    fixture.source.destructionWaiterDeploymentID = 0;
+    fixture.source.replacementTCPRouterAcks.clear();
+    fixture.brain.pendingReplacementTCPRetirements.clear();
+    fixture.clearQueues();
+    const auto applied = fixture.brain.applyReplicatedContainerRuntimeStateNow(state);
+    suite.expect(applied == Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
+                     fixture.source.replacementTCPDrain == fixture.member.deploymentID &&
+                     fixture.source.replacementRestoring == restoring &&
+                     fixture.source.destructionWaiterDeploymentID == fixture.member.deploymentID &&
+                     fixture.brain.pendingReplacementTCPRetirements.contains(fixture.source.uuid),
+                 restoring ? "takeover_rebuilds_a_restore_from_the_replicated_marker"
+                           : "takeover_rebuilds_a_drain_from_the_replicated_marker");
+    // The new master republishes the replicated marker on every router's
+    // current stream; the routers confirm and their frames are delivered.
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    fixture.confirmEveryRouter();
+    fixture.clearQueues();
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    if (restoring)
+      suite.expect(fixture.source.replacementTCPDrain == 0 && !fixture.source.replacementRestoring &&
+                       fixture.source.replacementAwaitingSuccessor == fixture.member.deploymentID &&
+                       !fixture.queued(NeuronTopic::killContainer),
+                   "takeover_mid_restore_finishes_the_restore_and_clears_the_drain");
+    else
+    {
+      suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement),
+                   "takeover_mid_drain_finishes_the_drain");
+      fixture.deliverStopReceipt();
+      suite.expect(fixture.sourceDestroyed() &&
+                       !fixture.brain.pendingReplacementTCPRetirements.contains(fixture.sourceUUID),
+                   "takeover_mid_drain_completes_the_stop_and_leaves_no_drain_set");
+    }
+  }
+}
+
 static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
 {
   TransportCredentialCohortTestBrain brain = {};
@@ -730,6 +1095,7 @@ static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
   source.replacementTCPDrain = source.destructionWaiterDeploymentID = member.deploymentID;
   source.wormholes = member.wormholes = retiring.plan.wormholes;
   source.wormholeRuntimeRevision.assign("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"_ctv);
+  member.wormholeRuntimeRevision.assign("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"_ctv);
   retiring.containers.insert(&source);
   successor.containers.insert(&member);
   brain.deployments.emplace(source.deploymentID, &retiring);
@@ -784,19 +1150,34 @@ static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
   suite.expect(replacementTCPStopQueuedForTest(owner, source.uuid),
                "drain_stops_source_once_every_live_router_has_withdrawn");
 
-  // Dead or partitioned: never stop past an unreachable router, however late,
-  // until Brain's liveness logic declares it gone.
+  // Dead or partitioned: before the hard end, wait for Brain's liveness
+  // logic to declare an unreachable router gone.
   resetStop();
   source.replacementTCPRouterAcks.erase(router.fragment);
   router.neuron.connected = false;
-  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - 10 * Brain::replacementTCPRouterWithdrawalTimeoutMs;
+  source.replacementTCPDrainStartedAtMs =
+      Time::msSinceBoot() - (Brain::replacementTCPRouterWithdrawalTimeoutMs + Brain::replacementDrainHardEndMs) / 2;
   brain.driveReplacementTCPRetirement(&source);
   suite.expect(!replacementTCPStopQueuedForTest(owner, source.uuid) && brain.renewedNeuronControlFragments.size() == 1,
-               "drain_waits_for_the_liveness_verdict_on_an_unreachable_router");
+               "drain_waits_for_the_liveness_verdict_on_an_unreachable_router_before_the_hard_end");
   router.state = MachineState::hardwareFailure;
   brain.driveReplacementTCPRetirement(&source);
   suite.expect(replacementTCPStopQueuedForTest(owner, source.uuid),
                "drain_proceeds_once_an_unreachable_router_is_evicted");
+
+  // At the hard end the drain stops the source anyway and names the router.
+  resetStop();
+  router.state = MachineState::healthy;
+  brain.spinApplicationProgressMessages.clear();
+  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
+  brain.driveReplacementTCPRetirement(&source);
+  String routerName = {};
+  routerName.snprintf<" {itoa}"_ctv>(uint64_t(router.fragment));
+  suite.expect(replacementTCPStopQueuedForTest(owner, source.uuid) &&
+                   brain.spinApplicationProgressMessages.size() == 1 &&
+                   drainReportHas(brain.spinApplicationProgressMessages[0], std::string_view("never confirmed")) &&
+                   drainReportHasText(brain.spinApplicationProgressMessages[0], routerName),
+               "drain_hard_end_stops_past_an_unreachable_router_and_reports_it");
 
   brain.deployments.clear();
   brain.containers.clear();

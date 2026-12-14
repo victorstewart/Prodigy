@@ -53542,6 +53542,11 @@ int main(void)
     testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
     testReplacementTCPDrainBoundsRouterWithdrawal(suite);
+    testReplacementDrainCoversUDPOnlySource(suite);
+    testReplacementDrainRestoresOnSuccessorLoss(suite);
+    testReplacementDrainRestoreRacingStop(suite);
+    testReplacementDrainUnconfirmedRestoreEndsAtBound(suite);
+    testReplacementDrainSurvivesTakeover(suite);
     testContainerHealthyWaitsForTCPListeners(suite);
     testLocalIngressAdmissionFollowsHealth(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));

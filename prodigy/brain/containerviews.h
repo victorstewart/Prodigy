@@ -132,6 +132,13 @@ public:
   uint64_t replacementTCPStopGeneration = 0;
   int64_t replacementTCPStopSentAtMs = 0;
   bool replacementTCPStopSent = false;
+  // The successor was lost before the stop: the restore marker is out and
+  // the source returns to the rings once every router confirms it. Restored
+  // from the revision-bound desired bytes like replacementTCPDrain.
+  bool replacementRestoring = false;
+  // Brain-local: after a restore, the successor deployment this source
+  // still waits on; the drain starts again once it covers every endpoint.
+  uint64_t replacementAwaitingSuccessor = 0;
   String wormholeRuntimeRevision;
   String wormholeRuntimeDesired;
   bytell_hash_set<uint32_t> wormholeRuntimePendingMachines;

@@ -386,6 +386,20 @@ struct FakeBPFKernel {
         std::string(reinterpret_cast<const char*>(&value), sizeof(value));
   }
 
+  // True when a map holds a value of exactly `size` zero bytes.
+  bool routingHoldsZeroValue(int fd, size_t size)
+  {
+    std::lock_guard lock(mutex);
+    const auto map = routingMaps.find(mapIDForFD(fd));
+    if (map == routingMaps.end()) return false;
+    for (const auto& [key, value] : map->second)
+    {
+      (void)key;
+      if (value.size() == size && value.find_first_not_of('\0') == std::string::npos) return true;
+    }
+    return false;
+  }
+
   uint32_t routingLookupCount(int fd)
   {
     std::lock_guard lock(mutex);
@@ -946,6 +960,9 @@ public:
     }
     auto *wormhole = new switchboard_runtime::Wormhole();
     wormhole->containerID = containerID;
+    // A target row always names a real port; a zero port fails closed.
+    wormhole->port = uint16_t(8000 + (containerID & 0xFF));
+    wormhole->proto = portal->proto;
     wormhole->weight = 1;
     wormhole->portal = portal;
     portal->wormholes.insert(wormhole);
@@ -982,6 +999,22 @@ public:
     wormhole->portal = portal;
     portal->wormholes.insert(wormhole);
     board.wormholesByContainer.emplace(containerID, wormhole);
+  }
+
+  static void setPortalProto(SwitchboardPortal *portal, uint8_t proto)
+  {
+    portal->proto = proto;
+    for (auto *wormhole : portal->wormholes)
+      if (wormhole) wormhole->proto = proto;
+  }
+
+  static bool endpointRetired(Switchboard& board, uint32_t containerID)
+  {
+    auto it = board.wormholesByContainer.find(containerID);
+    if (it == board.wormholesByContainer.end()) return false;
+    for (const auto *wormhole : it->second)
+      if (wormhole && wormhole->retired) return true;
+    return false;
   }
 
   static void removeReplica(Switchboard& board, SwitchboardPortal *portal, uint32_t containerID)
@@ -1841,9 +1874,9 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   listener.externalPort = portal->port;
   listener.containerPort = port;
   listener.layer4 = IPPROTO_TCP;
-  drain.protocolVersion = 2;
+  drain.retirement = SwitchboardWormholeRetirement::drain;
   drain.replacementSourceUUID = 123;
-  drain.replacementTCPDrain = 42;
+  drain.replacementSuccessorDeploymentID = 42;
   drain.replacementWaiterDeploymentID = 43;
   drain.wormholes.push_back(listener);
   suite.expect(SwitchboardRingTestAccess::recordListenerRevision(board, first, listener) &&
@@ -1851,7 +1884,7 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
                "switchboard_tcp_drain_uses_applied_listener_revisions");
   auto rejectedDrain = [&](uint32_t id, const SwitchboardWormholeDesiredState& requested) {
     bool rejected = false;
-    board.drainTCPWormholes(id, requested, [&](bool ok) { rejected = !ok; });
+    board.drainRetiringWormholes(id, requested, [&](bool ok) { rejected = !ok; });
     return rejected;
   };
   auto mismatch = drain;
@@ -1859,7 +1892,7 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   suite.expect(rejectedDrain(first, mismatch) && rejectedDrain(0x880000a1u, drain),
                "switchboard_tcp_drain_rejects_unapplied_listener_and_missing_target");
   bool drainAck = false, drainSucceeded = false;
-  board.drainTCPWormholes(first, drain, [&](bool ok) { drainAck = true; drainSucceeded = ok; });
+  board.drainRetiringWormholes(first, drain, [&](bool ok) { drainAck = true; drainSucceeded = ok; });
   switchboard_wormhole_target_key heldTarget = {};
   suite.expect(ring.runUntil([&] { return drainAck; }, 1500) && drainSucceeded &&
                fakeKernel.outerSlotComplete(routerRingMapFD, portal->slot, 4) &&
@@ -1885,6 +1918,107 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   SwitchboardRingTestAccess::removeReplica(board, portal, second);
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
                "switchboard_ipv4_shared_owner_group_removal_quiesces");
+  SwitchboardRingTestAccess::useSecondEgressProgram(board, nullptr);
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
+// One retirement marker for every protocol: a UDP source drains from the
+// rings, a restore before its stop returns it, and at its stop its target row
+// is deleted (never written as a zero port) while its egress binding stays.
+static void runUDPRetirementPublication(TestSuite& suite)
+{
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+  SwitchboardRingTestAccess::useSecondEgressProgram(board, &router);
+  constexpr uint32_t first = 0x030000a2u, second = 0x040000a2u;
+  auto *portal = SwitchboardRingTestAccess::addPortal(board, first);
+  SwitchboardRingTestAccess::setPortalAddress(board, portal, IPAddress("198.18.0.162", false));
+  const uint16_t port = uint16_t(8000 + (first & 0xff));
+  SwitchboardRingTestAccess::addReplica(board, portal, second, port, 9);
+  SwitchboardRingTestAccess::setPortalProto(portal, IPPROTO_UDP);
+  auto settle = [&](uint64_t token) {
+    bool receipt = false, value = false;
+    board.whenRingsReady(token, [&](bool ready) { receipt = true; value = ready; });
+    SwitchboardRingTestAccess::generate(board, portal);
+    SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+    SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+    return ring.runUntil([&] { return receipt; }, 1500) && value;
+  };
+  switchboard_wormhole_target_key firstTarget = {}, secondTarget = {};
+  switchboard_wormhole_egress4_key egress4 = {};
+  suite.expect(settle(9811) && SwitchboardRingTestAccess::targetKey(board, portal, first, firstTarget) &&
+                   SwitchboardRingTestAccess::targetKey(board, portal, second, secondTarget) &&
+                   SwitchboardRingTestAccess::egress4Key(board, portal->address, port, IPPROTO_UDP, egress4) &&
+                   fakeKernel.routingContains(ingressTargetMapFD, firstTarget) &&
+                   fakeKernel.routingContains(ingressTargetMapFD, secondTarget) &&
+                   SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 2,
+               "switchboard_udp_retirement_fixture_publishes_two_targets");
+  SwitchboardWormholeDesiredState drain = {};
+  Wormhole listener = {};
+  listener.externalAddress = portal->address;
+  listener.externalPort = portal->port;
+  listener.containerPort = port;
+  listener.layer4 = IPPROTO_UDP;
+  drain.retirement = SwitchboardWormholeRetirement::drain;
+  drain.replacementSourceUUID = 124;
+  drain.replacementSuccessorDeploymentID = 44;
+  drain.replacementWaiterDeploymentID = 45;
+  drain.wormholes.push_back(listener);
+  suite.expect(SwitchboardRingTestAccess::recordListenerRevision(board, first, listener) &&
+                   SwitchboardRingTestAccess::recordListenerRevision(board, second, listener),
+               "switchboard_udp_retirement_uses_applied_listener_revisions");
+  auto transition = [&](auto&& start) {
+    bool ack = false, ok = false;
+    start([&](bool ready) { ack = true; ok = ready; });
+    SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+    SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+    return ring.runUntil([&] { return ack; }, 1500) && ok;
+  };
+  bool retiredBeforeDrain = true;
+  board.retireDrainedUDPTargets(first, [&](bool ok) { retiredBeforeDrain = ok; });
+  suite.expect(!retiredBeforeDrain && !SwitchboardRingTestAccess::endpointRetired(board, first),
+               "switchboard_udp_target_retirement_requires_a_drained_source");
+  suite.expect(transition([&](auto done) { board.drainRetiringWormholes(first, drain, done); }) &&
+                   SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 1 &&
+                   fakeKernel.routingContains(ingressTargetMapFD, firstTarget),
+               "switchboard_udp_drain_leaves_new_flow_ring_and_keeps_target");
+  SwitchboardWormholeDesiredState restore = drain;
+  restore.retirement = SwitchboardWormholeRetirement::restore;
+  suite.expect(transition([&](auto done) { board.restoreRetiringWormholes(first, restore, done); }) &&
+                   SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 2 &&
+                   fakeKernel.routingContains(ingressTargetMapFD, firstTarget),
+               "switchboard_udp_restore_returns_source_to_new_flow_ring");
+  suite.expect(transition([&](auto done) { board.drainRetiringWormholes(first, drain, done); }) &&
+                   SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 1,
+               "switchboard_udp_drains_again_after_restore");
+  suite.expect(transition([&](auto done) { board.retireDrainedUDPTargets(first, done); }) &&
+                   SwitchboardRingTestAccess::endpointRetired(board, first) &&
+                   !fakeKernel.routingContains(ingressTargetMapFD, firstTarget) &&
+                   !fakeKernel.routingContains(routerTargetMapFD, firstTarget) &&
+                   fakeKernel.routingContains(ingressTargetMapFD, secondTarget) &&
+                   fakeKernel.routingContains(ingressEgress4MapFD, egress4),
+               "switchboard_udp_retirement_deletes_target_row_and_keeps_egress_binding");
+  suite.expect(!fakeKernel.routingHoldsZeroValue(ingressTargetMapFD, sizeof(__u16)) &&
+                   !fakeKernel.routingHoldsZeroValue(routerTargetMapFD, sizeof(__u16)),
+               "switchboard_no_path_writes_a_zero_target_port");
+  bool restoredAfterStop = true;
+  board.restoreRetiringWormholes(first, restore, [&](bool ok) { restoredAfterStop = ok; });
+  suite.expect(!restoredAfterStop && !fakeKernel.routingContains(ingressTargetMapFD, firstTarget),
+               "switchboard_restore_never_readds_a_retired_target");
+  // A zero port can never be published: reconciliation fails closed.
+  SwitchboardRingTestAccess::addReplica(board, portal, 0x050000a2u, 0, 11);
+  SwitchboardRingTestAccess::setPortalProto(portal, IPPROTO_UDP);
+  suite.expect(!settle(9812) && !fakeKernel.routingHoldsZeroValue(ingressTargetMapFD, sizeof(__u16)),
+               "switchboard_zero_target_port_fails_reconciliation_closed");
+  SwitchboardRingTestAccess::removeReplica(board, portal, 0x050000a2u);
+  SwitchboardRingTestAccess::removeReplica(board, portal, first);
+  SwitchboardRingTestAccess::removeReplica(board, portal, second);
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_udp_retirement_group_removal_quiesces");
   SwitchboardRingTestAccess::useSecondEgressProgram(board, nullptr);
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
@@ -3043,6 +3177,7 @@ int main()
   runOwnerFailuresRetry(suite, PublicationFailure::Metadata);
   runNonQuicBalancerOptionalEgressMaps(suite);
   runIPv4SharedOwnerPublication(suite);
+  runUDPRetirementPublication(suite);
   runIPv6EgressBindingPublication(suite);
   runLocalIngressAdmissionFollowsNeuronVerdict(suite);
   runPortalIdentityIgnoresPadding(suite);

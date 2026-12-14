@@ -1647,12 +1647,15 @@ public:
   // depends only on the container's shape, never on which application it is:
   // a stateless container with a TCP wormhole that a successor deployment is
   // replacing.
-  static bool statelessReplacementDrainsTCP(const ApplicationDeployment& owner, const ContainerView& container)
+  // Every planned replacement of a stateless member with wormholes drains,
+  // whatever their transport: TCP connections finish on the source, and UDP
+  // flows pass to the successor without losing a datagram.
+  static bool statelessReplacementDrains(const ApplicationDeployment& owner, const ContainerView& container)
   {
     return owner.plan.config.type == ApplicationType::stateless && owner.next != nullptr &&
            owner.state == DeploymentState::decommissioning &&
            std::any_of(container.wormholes.begin(), container.wormholes.end(),
-               [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP; });
+               [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP || w.layer4 == IPPROTO_UDP; });
   }
 
 private:
@@ -14280,9 +14283,9 @@ public:
 
             container->destructionWaiterDeploymentID = plan.config.deploymentID();
             bool drainTCP = false;
-            if (statelessReplacementDrainsTCP(*destructionOwner, *container))
+            if (statelessReplacementDrains(*destructionOwner, *container))
             {
-              // Drain only behind a successor that already serves every TCP
+              // Drain only behind a successor that already serves every
               // endpoint (an application may never report runtime readiness,
               // or a new version may drop a port); otherwise waiting for one
               // could hold the rollout indefinitely, so stop it as usual.
