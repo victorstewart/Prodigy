@@ -349,6 +349,74 @@ static bool directPurchaseSlots(ResumableAddMachinesBrain& brain, uint32_t slots
   return !brain.managedMachineSchemaUsage(brain.authoritativeTopology, schema, used, reserved);
 }
 
+static void testPurchaseAuthorityDeadline(TestSuite& suite)
+{
+  struct ReceiptBrain final : ResumableAddMachinesBrain {
+    RuntimePersistenceCompletion write;
+    void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
+    {
+      write = std::move(completion);
+    }
+  } brain;
+  brain.weAreMaster = brain.hasCompletedInitialMasterElection = true;
+  brain.brainConfig.clusterUUID = 17;
+  brain.masterAuthorityEpoch = 3;
+  suite.expect(!brain.boundedAuthorityEffects(), "purchase_deadline_is_opt_in");
+  brain.authorityCommitTimeoutMs = 30'000;
+  auto& state = brain.masterAuthorityRuntimeState;
+  state.generation = 7;
+  auto d = std::make_shared<Brain::PurchaseDispatch>();
+  d->epoch = brain.masterAuthorityEpoch;
+  d->generation = state.generation;
+  d->operation.operationID = d->intent.operationID = 5;
+  d->operation.request.clusterUUID = brain.brainConfig.clusterUUID;
+  auto& instruction = d->intent.instructions.emplace_back();
+  instruction.count = 1;
+  instruction.region.assign("fixture"_ctv);
+  instruction.cloud.schema.assign("worker"_ctv);
+  instruction.cloud.providerMachineType.assign("small"_ctv);
+  auto& attempt = d->intent.purchaseAttempts.emplace_back();
+  attempt.operationID = d->operation.operationID;
+  attempt.clusterUUID = d->operation.request.clusterUUID;
+  attempt.instruction = instruction;
+  attempt.count = instruction.count;
+  attempt.provider.assign("aws"_ctv);
+  attempt.scope.assign("fixture"_ctv);
+  attempt.requestIdentity.assign(
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  suite.expect(prodigyPurchaseAttemptsValid(d->operation, d->intent), "purchase_deadline_valid_attempt");
+  state.pendingAddMachinesOperations.push_back(d->operation);
+  state.pendingAddMachinesProvisioningIntents.push_back(d->intent);
+  brain.activeAddMachinesOperations.insert(5);
+  unsigned receipts = 0;
+  brain.awaitBoundedPurchase(d, [&](bool permit) {
+    ++receipts;
+    suite.expect(!permit && brain.authorityCommitWaiters.empty(), "purchase_timeout_detaches_before_refusal");
+    auto stale = *d;
+    stale.intent.purchaseAttempts.front().requestIdentity.clear();
+    brain.holdIndeterminatePurchase(stale);
+    suite.expect(!brain.write && state.generation == 7, "purchase_timeout_ignores_replaced_attempt");
+    brain.holdIndeterminatePurchase(*d);
+  });
+  suite.expect(brain.boundedAuthorityEffects() && receipts == 0 && brain.authorityCommitWaiters.size() == 1 &&
+                   brain.purchaseWaiters.empty(), "purchase_deadline_uses_one_waiter");
+  brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+  const auto generation = state.generation;
+  suite.expect(receipts == 1 && !d->authorityFailure.empty() && brain.write && generation == 8 &&
+                   brain.machinePurchaseHold(state.pendingAddMachinesOperations.front(),
+                                             state.pendingAddMachinesProvisioningIntents.front()) ==
+                       ListMachinePurchases::unresolvedPurchase,
+               "purchase_timeout_keeps_attempt_without_waiting_for_hold_write");
+  brain.committedAuthorityGeneration = generation;
+  brain.observeAuthorityCommits();
+  brain.flushPurchaseWaiters();
+  brain.holdIndeterminatePurchase(*d);
+  suite.expect(receipts == 1 && !brain.currentPurchase(*d) && state.generation == generation &&
+                   state.pendingAddMachinesProvisioningIntents.front() == d->intent &&
+                   state.pendingAddMachinesOperations.front().lastFailure.equals(d->authorityFailure),
+               "purchase_late_commit_does_not_reissue_or_release_attempt");
+}
+
 static void testDirectPurchaseInstructionBoundary(TestSuite& suite)
 {
   enum class Cut { complete, stale, failure };
@@ -458,6 +526,7 @@ static void testDirectPurchaseInstructionBoundary(TestSuite& suite)
 
 static void testAsyncAddMachinesProviderJournalDurability(TestSuite& suite)
 {
+ testPurchaseAuthorityDeadline(suite);
  testDirectPurchaseInstructionBoundary(suite);
  enum class Outcome { failedReceipt, success, staleReceipt, providerError, partial };
  for (Outcome outcome : {Outcome::failedReceipt, Outcome::success, Outcome::staleReceipt, Outcome::providerError, Outcome::partial})
