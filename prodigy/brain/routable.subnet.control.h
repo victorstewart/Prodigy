@@ -2013,8 +2013,10 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
               PendingElasticAddressControlOperation reply;
               reply.mothership = stream;
               reply.mothershipIncarnation = mothershipIncarnation;
+              // A durable receipt proves this change reached storage. A newer
+              // revision staged while it was in flight is built on top of it.
               if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                  masterAuthorityRuntimeState.generation == operationGeneration)
+                  masterAuthorityRuntimeState.generation >= operationGeneration)
               {
                 response.success = true;
                 response.created = !replaced;
@@ -2140,8 +2142,10 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
             PendingElasticAddressControlOperation reply;
             reply.mothership = stream;
             reply.mothershipIncarnation = mothershipIncarnation;
+            // A durable receipt proves this change reached storage. A newer
+            // revision staged while it was in flight is built on top of it.
             if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                masterAuthorityRuntimeState.generation == operationGeneration)
+                masterAuthorityRuntimeState.generation >= operationGeneration)
             {
               response.success = true;
               response.removed = true;

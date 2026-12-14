@@ -20542,6 +20542,103 @@ static void testRoutablePrefixRegistryRetriesWriterBackpressure(TestSuite& suite
   brain.activeMotherships.erase(&mothership);
 }
 
+static bool extractRoutableSubnetUnregistrationResponse(String& buffer,
+                                                         RoutableSubnetUnregistration& response);
+
+// A newer authority revision can be staged while a routable prefix registry
+// write is still in flight. That revision is built on the registry change, so
+// once the registry write's own receipt is durable the operator must be told
+// it succeeded, for both registration and unregistration.
+static void testRoutablePrefixRegistryReplyJudgesItsOwnDurability(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  ScopedSocketPair mothershipSockets = {};
+  TestBrain brain;
+  Mothership mothership;
+  NoopBrainIaaS iaas;
+  if (suite.require(mothershipSockets.create(suite, "routable_prefix_overlap_creates_socket"),
+                    "routable_prefix_overlap_requires_socket") == false)
+  {
+    return;
+  }
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  mothership.isFixedFile = true;
+  mothership.fslot = mothershipSockets.adoptLeftIntoFixedFileSlot();
+  if (suite.require(mothership.fslot >= 0, "routable_prefix_overlap_adopts_socket") == false ||
+      suite.require(brain.activateMothershipConnection(&mothership), "routable_prefix_overlap_activates_mothership") == false)
+  {
+    return;
+  }
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x3358);
+  machine.slug.assign("prefix-overlap-host"_ctv);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  RoutableSubnetRegistration request = {};
+  request.subnet.name.assign("overlap-prefix"_ctv);
+  request.subnet.subnet = IPPrefix("198.18.0.2", false, 32);
+  request.subnet.usage = ExternalSubnetUsage::wormholes;
+  request.subnet.ingressScope = RoutableIngressScope::singleMachine;
+  String serializedRequest = {};
+  BitseryEngine::serialize(serializedRequest, request);
+  String messageBuffer = {};
+  Message *message = buildMothershipMessage(messageBuffer, MothershipTopic::registerRoutableSubnet, serializedRequest);
+
+  brain.holdRuntimePersistence = true;
+  brain.mothershipHandler(&mothership, message);
+  brain.commitMasterAuthorityStateChangeAsync({});
+  suite.expect(brain.pendingRuntimePersistence.size() == 2 && mothership.wBuffer.empty(),
+               "routable_prefix_overlap_registration_and_newer_revision_in_flight");
+
+  brain.finishRuntimePersistence(true);
+  RoutableSubnetRegistration response = {};
+  suite.expect(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) && response.success &&
+                   response.created && response.failure.empty(),
+               "routable_prefix_overlap_durable_registration_reports_success");
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.brainConfig.distributableExternalSubnets.size() == 1 &&
+                   brain.lastPersistedBrainConfig.distributableExternalSubnets.size() == 1,
+               "routable_prefix_overlap_registration_stays_registered");
+  mothership.wBuffer.clear();
+
+  RoutableSubnetUnregistration unregisterRequest = {};
+  unregisterRequest.name.assign("overlap-prefix"_ctv);
+  String serializedUnregister = {};
+  BitseryEngine::serialize(serializedUnregister, unregisterRequest);
+  String unregisterBuffer = {};
+  Message *unregisterMessage = buildMothershipMessage(unregisterBuffer, MothershipTopic::unregisterRoutableSubnet,
+                                                      serializedUnregister);
+  brain.mothershipHandler(&mothership, unregisterMessage);
+  brain.commitMasterAuthorityStateChangeAsync({});
+  brain.finishRuntimePersistence(true);
+  RoutableSubnetUnregistration unregisterResponse = {};
+  suite.expect(extractRoutableSubnetUnregistrationResponse(mothership.wBuffer, unregisterResponse) &&
+                   unregisterResponse.success && unregisterResponse.removed && unregisterResponse.failure.empty(),
+               "routable_prefix_overlap_durable_unregistration_reports_success");
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.brainConfig.distributableExternalSubnets.empty() &&
+                   brain.lastPersistedBrainConfig.distributableExternalSubnets.empty(),
+               "routable_prefix_overlap_unregistration_stays_removed");
+  mothership.wBuffer.clear();
+
+  // A registry write whose own receipt fails is still a failure.
+  String failedBuffer = {};
+  brain.mothershipHandler(&mothership, buildMothershipMessage(failedBuffer, MothershipTopic::registerRoutableSubnet,
+                                                              serializedRequest));
+  brain.finishRuntimePersistence(false);
+  response = {};
+  suite.expect(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) && response.success == false &&
+                   response.failure.equal("failed to persist routable prefix registry transition"_ctv) &&
+                   brain.brainConfig.distributableExternalSubnets.empty(),
+               "routable_prefix_overlap_failed_registry_write_reports_failure");
+  brain.holdRuntimePersistence = false;
+  brain.activeMotherships.erase(&mothership);
+}
+
 static void testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -50632,6 +50729,7 @@ int main(void)
     thisNeuron = &registryTestSelf;
     testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
     testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
+    testRoutablePrefixRegistryReplyJudgesItsOwnDurability(suite);
     thisNeuron = previousNeuron;
     std::printf("ROUTABLE_PREFIX_REGISTRY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -51946,6 +52044,7 @@ int main(void)
     thisNeuron = &elasticTestSelf;
     testRegisterRoutablePrefixAcceptsSingleMachineHostPrefix(suite);
     testRoutablePrefixRegistryRetriesWriterBackpressure(suite);
+    testRoutablePrefixRegistryReplyJudgesItsOwnDurability(suite);
     testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(suite);
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
