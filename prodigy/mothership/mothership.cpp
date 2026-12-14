@@ -12165,7 +12165,20 @@ private:
 
   bool requestDeltaMachineBudget(const DeltaMachineBudget& request, DeltaMachineBudget& response, String& failure)
   {
-    return requestTopicRoundTrip(MothershipTopic::deltaMachineBudget, request, response, failure);
+    // A lost response cannot distinguish an unapplied delta from a committed
+    // one. Never repeat the addition, even if the transport calls it retryable.
+    if (requestTopicRoundTrip(MothershipTopic::deltaMachineBudget, request, response, failure))
+    {
+      if (response.schema.equals(request.schema) && response.hasTopology && response.budget <= INT32_MAX)
+        return true;
+      failure.assign("invalid deltaMachineBudget receipt"_ctv);
+    }
+    if (!mothershipFailureIsNonRetryable(failure))
+    {
+      failure.append(". Budget outcome is indeterminate. Read back the budget and do not retry the delta"_ctv);
+      mothershipMarkFailureNonRetryable(failure);
+    }
+    return false;
   }
 
   bool requestDeleteMachineSchema(const DeleteMachineSchema& request, DeleteMachineSchema& response, String& failure)
@@ -22225,8 +22238,7 @@ LOCAL_RUNTIME
     }
 
     MothershipProdigyCluster desiredCluster = controlCluster;
-    uint32_t finalBudget = 0;
-    if (mothershipDeltaClusterMachineBudget(desiredCluster.machineSchemas, schema, delta, &finalBudget, &failure) == false)
+    if (mothershipDeltaClusterMachineBudget(desiredCluster.machineSchemas, schema, delta, nullptr, &failure) == false)
     {
       basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -22238,8 +22250,6 @@ LOCAL_RUNTIME
       basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
     }
-
-    bool changed = mothershipEqualClusterMachineSchemas(controlCluster.machineSchemas, desiredCluster.machineSchemas) == false;
 
     if (socket.configureCluster(controlCluster, &failure) == false)
     {
@@ -22260,6 +22270,10 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
+    // The local preflight can be stale. Persist and display the cap confirmed
+    // by the Brain, including zero, without applying the delta a second time.
+    mothershipFindClusterMachineSchema(desiredCluster.machineSchemas, schema)->budget = response.budget;
+    const bool changed = !mothershipEqualClusterMachineSchemas(controlCluster.machineSchemas, desiredCluster.machineSchemas);
     desiredCluster.topology = response.topology;
     desiredCluster.lastRefreshMs = Time::now<TimeResolution::ms>();
     desiredCluster.lastRefreshFailure.clear();
@@ -22268,7 +22282,8 @@ LOCAL_RUNTIME
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
       if (clusterRegistry.upsertCluster(desiredCluster, &desiredCluster, &failure) == false)
       {
-        basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
+        basics_log("deltaMachineBudget success=0 name=%s budget=%u confirmed but registry update failed. Read back the budget and do not retry the delta. failure=%s\n",
+                   controlCluster.name.c_str(), unsigned(response.budget), failure.c_str());
         exit(EXIT_FAILURE);
       }
     }
@@ -22276,7 +22291,7 @@ LOCAL_RUNTIME
     basics_log("deltaMachineBudget success=1 name=%s schema=%s budget=%u changed=%d topologyVersion=%llu topologyMachines=%u\n",
                desiredCluster.name.c_str(),
                schema.c_str(),
-               unsigned(finalBudget),
+               unsigned(response.budget),
                int(changed),
                (unsigned long long)desiredCluster.topology.version,
                unsigned(desiredCluster.topology.machines.size()));
