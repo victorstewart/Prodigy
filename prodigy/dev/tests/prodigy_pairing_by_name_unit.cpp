@@ -303,6 +303,102 @@ static void testSubscriberNamesTheAdvertisersApplication(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A member of the newest shard group subscribes to every earlier group's
+// sharding and cousins roles (container.services.h). Each delivered pairing,
+// live and at startup, carries that role and the earlier group, both as the
+// service's group and as the peer's.
+static void testShardingMemberReceivesEarlierGroupsFeeders(TestSuite& suite)
+{
+  PairingBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t storeID = 0x2BE1;
+  brain.reservedApplicationNamesByID.insert_or_assign(storeID, "Store"_ctv);
+  StatefulDeploymentPlan stateful = {};
+  stateful.cousinPrefix = MeshServices::generateStatefulService(storeID, MeshStatefulRole::cousins);
+  stateful.shardingPrefix = MeshServices::generateStatefulService(storeID, MeshStatefulRole::sharding);
+
+  Machine machines[3];
+  ContainerView members[3] = {};
+  for (uint32_t group = 0; group < 3; ++group)
+  {
+    armControl(machines[group]);
+    ContainerView& member = members[group];
+    member.uuid = uint128_t(0x9900 + group);
+    member.meshAddress = member.uuid;
+    member.machine = &machines[group];
+    member.applicationID = storeID;
+    member.deploymentID = (uint64_t(storeID) << 48) | 1;
+    member.lifetime = ApplicationLifetime::base;
+    member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+    member.isStateful = true;
+    member.shardGroup = group;
+  }
+
+  ContainerView& newest = members[2];
+  for (uint32_t group = 0; group < 2; ++group)
+  {
+    const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(stateful, storeID, group);
+    for (uint64_t service : {roles.sharding, roles.cousin})
+    {
+      members[group].advertisements.emplace(service,
+          Advertisement(service, ContainerState::scheduled, ContainerState::destroying, uint16_t(3400 + group)));
+      brain.mesh->advertise(service, &members[group], uint16_t(3400 + group), false);
+      newest.subscriptions.emplace(service, Subscription(service, ContainerState::scheduled, ContainerState::none, SubscriptionNature::all));
+      brain.mesh->subscribe(service, &newest, SubscriptionNature::all, true);
+    }
+  }
+
+  // (role, group) pairs seen; each must appear exactly once.
+  auto expectFeeders = [&](const Vector<ProdigyPairingFrame>& frames, const char *name) {
+    uint32_t seen[2][2] = {};
+    bool valid = frames.size() == 4;
+    for (const ProdigyPairingFrame& frame : frames)
+    {
+      const bool roleKnown = frame.role == uint8_t(ProdigySDK::ServiceRole::sharding) ||
+          frame.role == uint8_t(ProdigySDK::ServiceRole::cousins);
+      valid = valid && frame.activate && roleKnown && frame.serviceShardGroup < 2 &&
+          frame.peerShardGroup == frame.serviceShardGroup && frame.port == 3400 + frame.serviceShardGroup &&
+          frame.nameLength == 5 && memcmp(frame.peerApplicationName.data(), "Store", 5) == 0;
+      if (roleKnown && frame.serviceShardGroup < 2)
+        seen[frame.role == uint8_t(ProdigySDK::ServiceRole::sharding) ? 0 : 1][frame.serviceShardGroup] += 1;
+    }
+    for (auto& role : seen)
+      for (uint32_t count : role) valid = valid && count == 1;
+    suite.expect(valid, name);
+  };
+
+  Vector<ProdigyPairingFrame> live = {};
+  for (const ProdigyWire::NeuronPairingControl& control :
+       pairingControls(machines[2], NeuronTopic::subscriptionPairing, newest.uuid))
+  {
+    ProdigyPairingFrame frame = {};
+    if (ProdigyWire::containerPairingFrameFor(control.service, control.peerShardGroup, control.port, control.secret,
+                                              control.address, control.peerApplicationName, control.activate, frame))
+      live.push_back(frame);
+  }
+  expectFeeders(live, "sharding_member_is_told_each_earlier_groups_sharding_and_cousins_live");
+
+  ContainerPlan plan = {};
+  newest.populateActivePairings(plan);
+  Vector<ProdigyPairingFrame> startup = {};
+  for (const auto& [service, pairings] : plan.subscriptionPairings.map)
+  {
+    for (const SubscriptionPairing& pairing : pairings)
+    {
+      ProdigyPairingFrame frame = {};
+      if (ProdigyWire::containerPairingFrameFor(pairing, true, frame)) startup.push_back(frame);
+    }
+  }
+  expectFeeders(startup, "sharding_member_starts_with_each_earlier_groups_sharding_and_cousins");
+
+  brain.mesh->stopAllSubscriptions(&newest);
+  for (uint32_t group = 0; group < 2; ++group) brain.mesh->stopAllAdvertisments(&members[group]);
+  thisBrain = savedBrain;
+}
+
 // A name never starts with a digit, so a deployment selector never reads one
 // as a numeric deployment ID.
 static void testApplicationNameRule(TestSuite& suite)
@@ -321,6 +417,7 @@ int main(void)
   TestSuite suite = {};
   testBrainNamesBothHalves(suite);
   testSubscriberNamesTheAdvertisersApplication(suite);
+  testShardingMemberReceivesEarlierGroupsFeeders(suite);
   testApplicationNameRule(suite);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
