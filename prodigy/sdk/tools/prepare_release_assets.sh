@@ -40,6 +40,9 @@ do
    esac
 done
 
+# shellcheck source=depos_release_check.sh
+source "${SDK_DIR}/tools/depos_release_check.sh"
+
 copy_file()
 {
    local source_path="$1"
@@ -117,6 +120,8 @@ cmake \
    -DCMAKE_C_COMPILER=clang \
    -DCMAKE_CXX_COMPILER=clang++ \
    -DCMAKE_CXX_STANDARD=26
+require_published_depos_version \
+   "$(sed -n 's/^DEPOS_BOOTSTRAP_VERSION:[A-Z]*=//p' "${BUILD_DIR}/CMakeCache.txt")"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
 ctest --test-dir "${BUILD_DIR}" -R '^prodigy_sdk_' --output-on-failure
 cmake --install "${BUILD_DIR}" --prefix "${INSTALL_DIR}"

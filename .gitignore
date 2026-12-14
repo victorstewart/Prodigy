@@ -1,5 +1,4 @@
 /.depos/
-/.depos.cmake
 /.discombobulator/
 /.github/*
 !/.github/workflows/

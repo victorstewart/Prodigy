@@ -34,36 +34,46 @@ if (_prodigy_async_recovery_ctest_index EQUAL -1)
       "The three-Neuron durable recovery composition must be registered with CTest.")
 endif()
 
+# Prodigy tracks Depos main: configure builds the fetched branch commit, never
+# a pinned crates.io release, and refuses a tracked .depos.cmake that differs
+# from that commit's helper. build-evaluation consumes the tracked helper
+# instead of downloading one.
+if (NOT EXISTS "${PRODIGY_ROOT}/.depos.cmake")
+   message(FATAL_ERROR "Prodigy must track its Depos helper in .depos.cmake.")
+endif()
 file(READ "${PRODIGY_ROOT}/depos.project.cmake" _prodigy_depos_project)
-file(SHA256 "${PRODIGY_ROOT}/.depos.cmake" _prodigy_depos_interface_sha256)
-if (NOT _prodigy_depos_interface_sha256 STREQUAL
-   "311946a0ddf81ddcacd795201450cc9c5356f81e42698cb9d880685432444e06")
-   message(FATAL_ERROR "Prodigy's Depos interface must match the published 0.5.8 helper byte-for-byte.")
+if (_prodigy_depos_project MATCHES "DEPOS_BOOTSTRAP_VERSION \"[0-9]")
+   message(FATAL_ERROR "Prodigy must not pin DEPOS_BOOTSTRAP_VERSION; it builds Depos from its tracked branch.")
 endif()
-if (NOT _prodigy_depos_project MATCHES
-   "set\\(DEPOS_BOOTSTRAP_VERSION \"0\\.5\\.8\" CACHE STRING \"Pinned depos version used by prodigy\" FORCE\\)")
-   message(FATAL_ERROR "Prodigy must pin Depos bootstrap 0.5.8.")
-endif()
+foreach(_prodigy_depos_contract IN ITEMS
+   [[set(PRODIGY_DEPOS_GIT_URL "https://github.com/victorstewart/depos.git"]]
+   [[set(PRODIGY_DEPOS_GIT_BRANCH "main"]]
+   [[set(DEPOS_ALLOW_CARGO_BOOTSTRAP OFF CACHE BOOL "Prodigy builds Depos from its default branch" FORCE)]]
+   [[hash-object --no-filters "${_prodigy_checked_in_interface}"]]
+   [[status --porcelain --untracked-files=all --ignored]]
+   [[cargo}" build --locked --release]]
+   [[if (NOT CMAKE_SCRIPT_MODE_FILE AND COMMAND _depos_host_runtime AND NOT PRODIGY_VALIDATE_DEPOS_STATE_PATHS_ONLY)]]
+   [["-DBASICS_DEPOS_GIT_URL=${PRODIGY_DEPOS_GIT_URL}"]]
+)
+   string(FIND "${_prodigy_depos_project}" "${_prodigy_depos_contract}" _prodigy_depos_contract_index)
+   if (_prodigy_depos_contract_index EQUAL -1)
+      message(FATAL_ERROR "depos.project.cmake lost its Depos track-main contract: ${_prodigy_depos_contract}")
+   endif()
+endforeach()
 
 file(READ "${PRODIGY_ROOT}/tools/build-evaluation.sh" _prodigy_build_evaluation)
-if (NOT _prodigy_build_evaluation MATCHES
-   "raw.githubusercontent.com/victorstewart/depos/v0\\.5\\.8/.depos.cmake")
-   message(FATAL_ERROR "build-evaluation must bootstrap Depos 0.5.8.")
+if (_prodigy_build_evaluation MATCHES "raw\\.githubusercontent\\.com/victorstewart/depos|cargo install")
+   message(FATAL_ERROR "build-evaluation must not download a Depos release helper or runtime.")
 endif()
-if (NOT _prodigy_build_evaluation MATCHES
-   "311946a0ddf81ddcacd795201450cc9c5356f81e42698cb9d880685432444e06")
-   message(FATAL_ERROR "build-evaluation must verify the Depos 0.5.8 helper checksum.")
-endif()
-string(FIND "${_prodigy_build_evaluation}"
-   [[sha256sum "${depos_interface}"]] _prodigy_existing_depos_checksum_index)
-if (_prodigy_existing_depos_checksum_index EQUAL -1)
-   message(FATAL_ERROR "build-evaluation must validate an existing Depos helper before reusing it.")
-endif()
-string(FIND "${_prodigy_build_evaluation}"
-   [[mv "${bootstrap}" "${depos_interface}"]] _prodigy_depos_atomic_replace_index)
-if (_prodigy_depos_atomic_replace_index EQUAL -1)
-   message(FATAL_ERROR "build-evaluation must atomically replace a missing or stale Depos helper.")
-endif()
+foreach(_prodigy_build_evaluation_contract IN ITEMS
+   [=[if [[ ! -f "${repo_root}/.depos.cmake" ]]; then]=]
+   [["-DPRODIGY_DEPOS_GIT_URL=${PRODIGY_DEPOS_GIT_URL}"]]
+)
+   string(FIND "${_prodigy_build_evaluation}" "${_prodigy_build_evaluation_contract}" _prodigy_build_evaluation_index)
+   if (_prodigy_build_evaluation_index EQUAL -1)
+      message(FATAL_ERROR "build-evaluation lost its Depos track-main contract: ${_prodigy_build_evaluation_contract}")
+   endif()
+endforeach()
 
 file(READ "${PRODIGY_ROOT}/depofiles/rust-toolchain.DepoFile" _prodigy_rust_toolchain)
 if (_prodigy_rust_toolchain MATCHES "ARTIFACT lib(\\r?\\n|$)")
