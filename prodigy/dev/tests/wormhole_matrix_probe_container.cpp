@@ -32,6 +32,11 @@ constexpr static const char *kOpenPayload = "wormhole-open";
 // itself plus this container's UUID, for as long as the container serves.
 constexpr static std::string_view kEchoPrefix = "wormhole-echo:";
 constexpr static int kPollTimeoutMs = 1000;
+// Every second the probe publishes how many echo requests it answered in
+// that second, so a plan's horizontal scalers can act on the request rate a
+// client drives. PROBE_METRIC_NAME renames the metric.
+constexpr static uint32_t kRequestRateIntervalMs = 1000;
+constexpr static const char *kRequestRateMetricName = "wormhole-probe.requests";
 
 void appendTrace(const char *stage, const char *detail = nullptr)
 {
@@ -69,7 +74,7 @@ std::string wormholeLabel(const Wormhole& wormhole)
 }
 } // namespace
 
-class WormholeMatrixProbeContainer final : public NeuronHubDispatch {
+class WormholeMatrixProbeContainer final : public NeuronHubDispatch, public TimeoutDispatcher {
 private:
 
   class Listener {
@@ -82,6 +87,27 @@ private:
   };
 
   std::string instanceID;
+
+  // Counted on the serving thread, published from the ring thread: the hub's
+  // stream belongs to the ring.
+  std::atomic<uint64_t> answeredRequests {0};
+  uint64_t requestRateMetricKey = 0;
+  TimeoutPacket requestRateTick = {};
+
+  void armRequestRateTick(void)
+  {
+    requestRateTick.clear();
+    requestRateTick.dispatcher = this;
+    requestRateTick.setTimeoutMs(kRequestRateIntervalMs);
+    Ring::queueTimeout(&requestRateTick);
+  }
+
+  void dispatchTimeout(TimeoutPacket *packet) override
+  {
+    if (packet != &requestRateTick) return;
+    neuronHub->publishStatistic(requestRateMetricKey, answeredRequests.exchange(0, std::memory_order_relaxed));
+    armRequestRateTick();
+  }
 
   // A TCP connection that opened with an echo line stays open: every
   // "wormhole-echo:<n>" line is answered with "<line>:<instance>" so a client
@@ -108,6 +134,7 @@ private:
       reply.push_back(':');
       reply.append(instanceID);
       reply.push_back('\n');
+      answeredRequests.fetch_add(1, std::memory_order_relaxed);
       if (send(session.fd, reply.data(), reply.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(reply.size()))
       {
         return false;
@@ -268,6 +295,7 @@ private:
       std::string echo(payload);
       echo.push_back(':');
       echo.append(instanceID);
+      answeredRequests.fetch_add(1, std::memory_order_relaxed);
       (void)sendto(listener.fd, echo.data(), echo.size(), MSG_NOSIGNAL, reinterpret_cast<const struct sockaddr *>(&source), sourceLen);
       return true;
     }
@@ -478,8 +506,17 @@ public:
     const String uuidHex = String::toHex(neuronHub->parameters.uuid);
     instanceID.assign(reinterpret_cast<const char *>(uuidHex.data()), uuidHex.size());
 
+    {
+      String metricName = {};
+      metricName.assign(kRequestRateMetricName);
+      if (const char *configured = getenv("PROBE_METRIC_NAME"); configured && configured[0] != '\0')
+        metricName.assign(configured);
+      requestRateMetricKey = ProdigyMetrics::metricKeyForName(metricName);
+    }
+
     neuronHub->signalReady();
     neuronHub->signalRuntimeReady();
+    armRequestRateTick();
 
     std::thread([this] {
       serveProbes();

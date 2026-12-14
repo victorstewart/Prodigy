@@ -2062,6 +2062,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_dev_wormhole_handover_widereplace_smoke PROPERTIES SKIP_RETURN_CODE 77)
 
    add_test(
+      NAME prodigy_dev_wormhole_handover_scale_smoke
+      COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_wormhole_handover_smoke.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_wormhole_matrix_probe_container scale
+   )
+   set_tests_properties(prodigy_dev_wormhole_handover_scale_smoke PROPERTIES SKIP_RETURN_CODE 77)
+
+   add_test(
       NAME prodigy_g6_byo_probe_container_unit
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_g6_byo_probe_container_unit.py ${CMAKE_BINARY_DIR}/prodigy_g6_byo_probe_container
    )
@@ -2209,6 +2215,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_wormhole_handover_kill_smoke
       prodigy_dev_wormhole_handover_tcpkill_smoke
       prodigy_dev_wormhole_handover_widereplace_smoke
+      prodigy_dev_wormhole_handover_scale_smoke
       prodigy_dev_resumption_readiness_smoke
       prodigy_dev_task_container_smoke
       prodigy_dev_deployments_matrix_smoke
@@ -2264,6 +2271,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_wormhole_handover_kill_smoke
       prodigy_dev_wormhole_handover_tcpkill_smoke
       prodigy_dev_wormhole_handover_widereplace_smoke
+      prodigy_dev_wormhole_handover_scale_smoke
       prodigy_dev_resumption_readiness_smoke
       prodigy_dev_task_container_smoke
       prodigy_dev_deployments_matrix_smoke

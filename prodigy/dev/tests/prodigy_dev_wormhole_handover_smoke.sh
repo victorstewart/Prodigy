@@ -28,6 +28,13 @@ set -euo pipefail
 #          over two successors. No flow may lose a datagram. Submitting a plan
 #          always makes a new version: this is a replacement, not an in-place
 #          change of the instance count.
+#   scale  An in-place change of the instance count, made by the
+#          deployment's own horizontal scalers on the probe's request rate
+#          (wormhole-probe.requests, answered requests per second). 64 UDP
+#          flows at 40/s scale the deployment out to a surge member; at 4/s
+#          the surge member is removed again (2 to 1). No flow may lose a
+#          datagram. Surge scalers are used because a base member is demoted
+#          only after the promotion window (24 h by default).
 
 PRODIGY_BIN="${1:-}"
 MOTHERSHIP_BIN="${2:-}"
@@ -35,9 +42,9 @@ WORMHOLE_PROBE_BIN="${3:-}"
 HANDOVER_MODE="${4:-udp}"
 
 case "${HANDOVER_MODE}" in
-   udp|tcp|kill|tcpkill|widereplace) ;;
+   udp|tcp|kill|tcpkill|widereplace|scale) ;;
    *)
-      echo "usage: $0 prodigy mothership probe [udp|tcp|kill|tcpkill|widereplace]"
+      echo "usage: $0 prodigy mothership probe [udp|tcp|kill|tcpkill|widereplace|scale]"
       exit 2
       ;;
 esac
@@ -131,10 +138,17 @@ trap cleanup EXIT
 application_id="$(prodigy_dev_harness_application_id)"
 application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 
+autoscale_json=""
+if [[ "${HANDOVER_MODE}" == "scale" ]]
+then
+   autoscale_json='"autoscaleIntervalSeconds": 3,'
+fi
+
 read -r -d '' CREATE_REQUEST <<EOF || true
 {
   "name": "${cluster_name}",
   "deploymentMode": "test",
+  ${autoscale_json}
   "nBrains": 1,
   "machineSchemas": [
     {
@@ -299,6 +313,38 @@ then
    plan_killable=20
 fi
 
+# Scale mode: one surge member while every member answers at least 30
+# requests per second (percentile 1, so a member still without flows holds
+# it back), and none while every member answers at most 8 (percentile 100).
+# A 30 s evaluation interval keeps samples from before a change from
+# changing it again.
+scalers_json=""
+if [[ "${HANDOVER_MODE}" == "scale" ]]
+then
+   read -r -d '' scalers_json <<'EOF' || true
+  "horizontalScalers": [
+    {
+      "name": "wormhole-probe.requests",
+      "percentile": 1,
+      "lookbackSeconds": 10,
+      "minEvaluationIntervalSeconds": 30,
+      "threshold": 30.0,
+      "direction": "upscale",
+      "lifetime": "ApplicationLifetime::surge"
+    },
+    {
+      "name": "wormhole-probe.requests",
+      "percentile": 100,
+      "lookbackSeconds": 10,
+      "minEvaluationIntervalSeconds": 30,
+      "threshold": 8.0,
+      "direction": "downscale",
+      "lifetime": "ApplicationLifetime::surge"
+    }
+  ],
+EOF
+fi
+
 write_plan()
 {
    local path="$1"
@@ -328,6 +374,7 @@ write_plan()
     "maxPerMachineRatio": 1.0,
     "moveableDuringCompaction": true
   },
+${scalers_json}
   "wormholes": [
     {
       "source": "registeredRoutablePrefix",
@@ -476,6 +523,9 @@ def udp_client():
     # in turn; a reply later than 2 s counts as lost.
     flows = int(os.environ.get("FLOWS", "1"))
     interval = float(os.environ.get("INTERVAL", "0.02"))
+    # The scale mode lowers the rate by writing a new interval here.
+    rate_file = os.environ.get("RATE_FILE", "")
+    rate_checked = 0.0
     socks = []
     for _ in range(flows):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -494,6 +544,17 @@ def udp_client():
         now = time.time()
         if stopping_at is None and os.path.exists(stop_file):
             stopping_at = now
+        if rate_file and now - rate_checked > 0.5:
+            rate_checked = now
+            try:
+                with open(rate_file) as handle:
+                    wanted = float(handle.read().strip())
+                if wanted > 0 and wanted != interval:
+                    log(f"rate interval={wanted}")
+                    interval = wanted
+                    slot = interval / flows
+            except (OSError, ValueError):
+                pass
         if stopping_at is not None and now - stopping_at > 2.0:
             break
         if stopping_at is None and now >= next_send:
@@ -772,15 +833,23 @@ CLIENT_PY
 
 client_flows=1
 client_interval=0.02
+rate_file="${tmpdir}/client-rate"
 if [[ "${HANDOVER_MODE}" == "widereplace" ]]
 then
    client_flows=64
    client_interval=0.1
 fi
+if [[ "${HANDOVER_MODE}" == "scale" ]]
+then
+   # INTERVAL is each flow's period: 64 flows every 1.6 s is 40/s in all,
+   # and every 16 s (written to the rate file once scaled out) is 4/s.
+   client_flows=64
+   client_interval=1.6
+fi
 
 "${PRODIGY_DEV_VDC_PARENT_NET[@]}" \
    env MODE="${HANDOVER_MODE}" WORMHOLE_V4="${routable4_address}" STOP_FILE="${stop_file}" SUMMARY="${summary_json}" \
-      FLOWS="${client_flows}" INTERVAL="${client_interval}" HELD=4 \
+      FLOWS="${client_flows}" INTERVAL="${client_interval}" RATE_FILE="${rate_file}" HELD=4 \
       READY_FILE="${ready_file}" COMPLETE_FILE="${complete_file}" \
    python3 "${client_py}" >"${sender_log}" 2>&1 &
 sender_pid=$!
@@ -849,6 +918,9 @@ case "${HANDOVER_MODE}" in
          "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${wide_plan_json}")" "${successor_blob}" \
          >"${successor_deploy_log}" 2>&1 || change_failed=1
       ;;
+   scale)
+      # Nothing is submitted: the request rate drives the scalers.
+      ;;
    kill|tcpkill)
       first_uuid_hex="$(python3 -c 'import sys; print(hex(int(sys.argv[1])))' "${first_uuids}")"
       echo "HANDOVER kill_at=$(date +%s.%N) container=${first_uuid_hex}"
@@ -870,7 +942,8 @@ fi
 # routes applied: for an update, one version that is not the first; for a
 # kill, one healthy container after the crash; for a wide replacement, two.
 handed_over=0
-for _ in $(seq 1 600)
+scaled_out=0
+for _ in $(seq 1 1200)
 do
    if [[ "${HANDOVER_MODE}" == "tcp" && ! -e "${ready_file}" ]]
    then
@@ -903,6 +976,24 @@ do
                handed_over=1
             fi
             ;;
+         scale)
+            # Out to two members on the same version, then back to one.
+            if [[ "${scaled_out}" -eq 0 ]]
+            then
+               if [[ "${versions}" == "${first_version}" && "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 2 ]] &&
+                  report_settled "${handover_log}" 2
+               then
+                  scaled_out=1
+                  echo "HANDOVER scaled_out=$(date +%s.%N) uuids=$(printf '%s\n' "${uuids}" | tr '\n' ',')"
+                  echo 16 > "${rate_file}"
+               fi
+            elif [[ "${versions}" == "${first_version}" && "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 1 ]] &&
+                 report_settled "${handover_log}" 1
+            then
+               echo "HANDOVER scaled_in=$(date +%s.%N) uuid=${uuids}"
+               handed_over=1
+            fi
+            ;;
          widereplace)
             if [[ "$(printf '%s\n' "${versions}" | grep -c .)" -eq 1 && "${versions}" != "${first_version}" ]] &&
                [[ "$(printf '%s\n' "${uuids}" | grep -c .)" -eq 2 ]] && report_settled "${handover_log}" 2
@@ -917,6 +1008,10 @@ do
 done
 settled_at="$(date +%s.%N)"
 echo "HANDOVER change_done=${settled_at} handedOver=${handed_over}"
+if [[ "${HANDOVER_MODE}" == "scale" ]]
+then
+   echo "HANDOVER scaled_out=${scaled_out} final: $(rg '^[[:space:]]*(nTarget|nTargetBase|nTargetSurge|nHealthy):' "${handover_log}" | tr -s '[:space:]' ' ')"
+fi
 if [[ "${HANDOVER_MODE}" == "widereplace" ]]
 then
    echo "HANDOVER versions=$(deployment_versions "${handover_log}" | tr '\n' ',')"
