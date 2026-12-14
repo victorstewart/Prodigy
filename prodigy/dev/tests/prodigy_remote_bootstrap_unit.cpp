@@ -897,6 +897,54 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
                  "remote_bootstrap_waits_for_a_stop_already_running_on_the_machine");
   }
 
+  // A stop is limited to the Prodigy instance it was decided for: when the
+  // instance changes between the decision and the stop's execution (another
+  // bootstrap, perhaps by a new master, restarted the unit), it does nothing.
+  {
+    String instance = {};
+    suite.expect(prodigyParseRemoteBootstrapInstance("installed\nprodigy-instance=0f3a9c\n"_ctv, instance) &&
+                     instance.equals("0f3a9c"_ctv) &&
+                     !prodigyParseRemoteBootstrapInstance("prodigy-instance=\n"_ctv, instance) &&
+                     !prodigyParseRemoteBootstrapInstance("prodigy-instance=a b\n"_ctv, instance) &&
+                     !prodigyParseRemoteBootstrapInstance("no instance\n"_ctv, instance),
+                 "remote_bootstrap_install_reports_its_prodigy_instance");
+    ProdigyRemoteBootstrapInstances::record(machine, "instance-a"_ctv);
+    suite.expect(ProdigyRemoteBootstrapInstances::take(machine, instance) && instance.equals("instance-a"_ctv) &&
+                     !ProdigyRemoteBootstrapInstances::take(machine, instance),
+                 "remote_bootstrap_stop_takes_the_instance_its_bootstrap_started");
+
+    const String instanceFile = markerPath("instance");
+    const String stopRan = markerPath("conditional-stop-ran");
+    auto writeInstance = [&](const char *value) {
+      String path = {};
+      path.assign(instanceFile);
+      FILE *file = std::fopen(path.c_str(), "w");
+      if (file) { std::fputs(value, file); std::fclose(file); }
+    };
+    String query = {};
+    query.snprintf<"cat {}"_ctv>(instanceFile);
+    String stop = {};
+    stop.snprintf<"touch {}"_ctv>(stopRan);
+
+    // Decided while instance-a runs; instance-b is running when it executes.
+    writeInstance("instance-a");
+    prodigyBuildInstanceConditionalStopCommand(query, "instance-a"_ctv, stop, plan.stopCommand);
+    writeInstance("instance-b");
+    settled = stopped = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String&) { settled = true; stopped = ok; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    const bool skipped = !guardHit && settled && stopped && !exists(stopRan);
+
+    // The instance it was decided for is still running: it stops it.
+    prodigyBuildInstanceConditionalStopCommand(query, "instance-b"_ctv, stop, plan.stopCommand);
+    settled = stopped = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String&) { settled = true; stopped = ok; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    std::fprintf(stderr, "REMOTE_STOP instance skipped=%d matched=%d\n", int(skipped), int(exists(stopRan)));
+    suite.expect(skipped, "remote_bootstrap_stop_skips_a_prodigy_started_after_the_decision");
+    suite.expect(!guardHit && settled && stopped && exists(stopRan), "remote_bootstrap_stop_stops_the_instance_it_was_decided_for");
+  }
+
   // No stop in flight: the bootstrap proceeds at once.
   {
     bool ready = false;
@@ -1942,6 +1990,8 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "apt-get install -y --no-install-recommends zstd"), "plan_install_command_zstd_install_fallback");
   suite.expect(stringContains(singleSeedPlan.installCommand, "pacman -Syu --noconfirm --needed zstd btrfs-progs"), "plan_install_command_arch_zstd_btrfs_install_fallback");
   suite.expect(shellSyntaxValid(singleSeedPlan.installCommand), "plan_install_command_shell_syntax_valid");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "printf 'prodigy-instance=%s\\n' \"$(systemctl show -p InvocationID --value prodigy)\""),
+               "plan_install_command_reports_the_started_instance");
   suite.expect(stringContains(singleSeedPlan.installCommand, "btrfs-progs"), "plan_install_command_btrfs_install_fallback");
   suite.expect(stringContains(singleSeedPlan.installCommand, "btrfs-progs kmod"), "plan_install_command_kmod_install_fallback");
   suite.expect(!stringContains(singleSeedPlan.installCommand, "truncate -s") &&

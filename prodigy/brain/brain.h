@@ -8399,6 +8399,21 @@ public:
     return key;
   }
 
+  // The stop for machineKey. When this process bootstrapped the machine, it
+  // stops only the Prodigy that bootstrap started: a later start (another
+  // bootstrap, perhaps by a Brain that took over as master) changes the
+  // unit's InvocationID and makes this stop a no-op. Otherwise it stops
+  // whatever Prodigy runs.
+  static String remoteBootstrapStopCommand(const String& machineKey)
+  {
+    String stop = "systemctl stop prodigy"_ctv;
+    String instance = {};
+    if (ProdigyRemoteBootstrapInstances::take(machineKey, instance) == false) return stop;
+    String command = {};
+    prodigyBuildInstanceConditionalStopCommand(prodigyRemoteBootstrapInstanceQuery, instance, stop, command);
+    return command;
+  }
+
   virtual bool canSuspendRemoteBootstrap(void) const
   {
     return RingDispatcher::dispatcher != nullptr && Ring::getRingFD() > 0;
@@ -8439,6 +8454,7 @@ public:
     {
       return false;
     }
+    prepared.instanceKey = remoteBootstrapMachineKey(clusterMachine);
 
     if (projectionPtr != nullptr)
     {
@@ -8504,6 +8520,7 @@ public:
     {
       return failBootstrap();
     }
+    prepared.instanceKey = remoteBootstrapMachineKey(clusterMachine);
 
     if (projectionPtr != nullptr)
     {
@@ -8542,7 +8559,8 @@ public:
     plan.ssh.user = clusterMachine.ssh.user;
     plan.ssh.privateKeyPath = clusterMachine.ssh.privateKeyPath;
     plan.ssh.hostPublicKeyOpenSSH = clusterMachine.ssh.hostPublicKeyOpenSSH;
-    plan.stopCommand.assign("systemctl stop prodigy"_ctv);
+    const String machineKey = remoteBootstrapMachineKey(clusterMachine);
+    plan.stopCommand = remoteBootstrapStopCommand(machineKey);
 
     bool useBootstrapSshKeyPackage = prodigyBootstrapSSHKeyPackageConfigured(brainConfig.bootstrapSshKeyPackage) && (plan.ssh.privateKeyPath.size() == 0 || plan.ssh.privateKeyPath.equals(brainConfig.bootstrapSshPrivateKeyPath) || ::access(plan.ssh.privateKeyPath.c_str(), R_OK) != 0);
     if (useBootstrapSshKeyPackage == false && plan.ssh.privateKeyPath.size() == 0)
@@ -8561,7 +8579,7 @@ public:
         plan.bootstrapSshKeyPackage = brainConfig.bootstrapSshKeyPackage;
       }
       plan.connectRetryBudgetMs = 10'000;
-      (void)ProdigyRemoteBootstrapStopper::start(remoteBootstrapMachineKey(clusterMachine), plan);
+      (void)ProdigyRemoteBootstrapStopper::start(machineKey, plan);
       return;
     }
 

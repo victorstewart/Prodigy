@@ -2278,6 +2278,77 @@ static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& pat
   return true;
 }
 
+// The running Prodigy on a machine is identified by its systemd unit's
+// InvocationID, which changes on every start of the unit.
+static constexpr auto prodigyRemoteBootstrapInstanceQuery = "systemctl show -p InvocationID --value prodigy"_ctv;
+
+// Reads the last "prodigy-instance=<id>" line an install printed. An id is
+// 1..64 characters of [0-9A-Za-z-].
+static inline bool prodigyParseRemoteBootstrapInstance(const String& output, String& instance)
+{
+  instance.clear();
+  static constexpr auto marker = "prodigy-instance="_ctv;
+  uint64_t found = UINT64_MAX;
+  for (uint64_t index = 0; index + marker.size() <= output.size(); ++index)
+  {
+    if ((index == 0 || output[index - 1] == '\n') && memcmp(output.data() + index, marker.data(), marker.size()) == 0) found = index;
+  }
+  if (found == UINT64_MAX) return false;
+  uint64_t end = found + marker.size();
+  while (end < output.size() && output[end] != '\n' && output[end] != '\r') end += 1;
+  const uint64_t length = end - found - marker.size();
+  if (length == 0 || length > 64) return false;
+  for (uint64_t index = found + marker.size(); index < end; ++index)
+  {
+    const char c = output[index];
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-') return false;
+  }
+  instance.assign(output.data() + found + marker.size(), length);
+  return true;
+}
+
+// Runs stop only while query still prints instance, so a stop decided for
+// one Prodigy is a no-op on a Prodigy started after the decision.
+static inline void prodigyBuildInstanceConditionalStopCommand(const String& query, const String& instance,
+                                                              const String& stop, String& command)
+{
+  command.assign("if [ \"$("_ctv);
+  command.append(query);
+  command.append(")\" = "_ctv);
+  prodigyAppendShellSingleQuoted(command, instance);
+  command.append(" ]; then "_ctv);
+  command.append(stop);
+  command.append("; else echo 'prodigy instance changed; stop skipped'; fi"_ctv);
+}
+
+// The Prodigy instance each machine's last successful bootstrap from this
+// process started, by machine key. A stop takes it to limit itself to that
+// instance.
+class ProdigyRemoteBootstrapInstances {
+  static bytell_hash_map<String, String>& started(void)
+  {
+    static bytell_hash_map<String, String> instances;
+    return instances;
+  }
+
+public:
+
+  static void record(const String& machineKey, const String& instance)
+  {
+    if (machineKey.size() == 0) return;
+    started().insert_or_assign(machineKey, instance);
+  }
+
+  static bool take(const String& machineKey, String& instance)
+  {
+    auto it = started().find(machineKey);
+    if (it == started().end()) return false;
+    instance = it->second;
+    started().erase(it);
+    return true;
+  }
+};
+
 static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& clusterMachine, const AddMachines& request, const ClusterTopology& topology, const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, ProdigyRemoteBootstrapPlan& plan, String *failure = nullptr,
     const ProdigyInitialTransportCredentialProjection *transportProjection = nullptr)
 {
@@ -2590,6 +2661,12 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   plan.installCommand.append(" && rm -rf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRootPrevious);
 
+  // Report which Prodigy this install started, so a later stop can be
+  // limited to it (prodigyBuildInstanceConditionalStopCommand).
+  plan.installCommand.append(" && printf 'prodigy-instance=%s\\n' \"$("_ctv);
+  plan.installCommand.append(prodigyRemoteBootstrapInstanceQuery);
+  plan.installCommand.append(")\""_ctv);
+
   plan.stopCommand.assign("systemctl stop prodigy || true"_ctv);
   return true;
 }
@@ -2599,6 +2676,9 @@ public:
 
   ClusterMachine clusterMachine = {};
   ProdigyRemoteBootstrapPlan plan = {};
+  // Where a successful install records the instance it started
+  // (ProdigyRemoteBootstrapInstances); empty records nothing.
+  String instanceKey = {};
   String bundleSHA256 = {};
   String bundleSHA256Content = {};
   uint64_t bundleBytes = 0;
@@ -3240,7 +3320,7 @@ public:
       attemptConnect();
     }
 
-    void runCommandStep(const char *step, const String& command, int timeoutMs = 120'000)
+    void runCommandStep(const char *step, const String& command, int timeoutMs = 120'000, String *output = nullptr)
     {
       activeStep.assign(step);
       prodigyLogRemoteBootstrapStep("start", step, prepared.plan, nullptr);
@@ -3258,6 +3338,7 @@ public:
         co_return;
       }
 
+      if (output) output->assign(commandResult.stdoutOutput);
       prodigyLogRemoteBootstrapStep("ok", step, prepared.plan, nullptr);
     }
 
@@ -3362,7 +3443,8 @@ public:
       }
 
       suspendIndex = nextSuspendIndex();
-      runCommandStep("install", prepared.plan.installCommand, 600'000);
+      String installOutput = {};
+      runCommandStep("install", prepared.plan.installCommand, 600'000, &installOutput);
       if (suspendIndex < nextSuspendIndex())
       {
         co_await suspendAtIndex(suspendIndex);
@@ -3370,6 +3452,12 @@ public:
       if (done)
       {
         co_return;
+      }
+
+      String instance = {};
+      if (prodigyParseRemoteBootstrapInstance(installOutput, instance))
+      {
+        ProdigyRemoteBootstrapInstances::record(prepared.instanceKey, instance);
       }
 
       prodigyLogRemoteBootstrapStep("ok", "complete", prepared.plan, nullptr);
