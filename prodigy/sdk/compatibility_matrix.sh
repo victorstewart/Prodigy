@@ -106,7 +106,15 @@ mkdir -p "$(dirname "${BUILD_DIR}")"
 # elsewhere (prodigy_dev_sdk_compatibility_matrix forwards its own configure's
 # values) must reach the SDK configure too; otherwise it fetches Depos main from
 # GitHub and stops when that commit's .depos.cmake differs from the tree's.
-SDK_CONFIGURE_OVERRIDES=()
+#
+# The SDK configure loads the repository's .depos.cmake, whose default Depos
+# bootstrap directory is the source tree's .depos. Keep this build's Depos
+# runtime and package root under its own build directory instead, so the
+# matrix never rewrites source-tree state.
+SDK_CONFIGURE_OVERRIDES=(
+   "-DDEPOS_BOOTSTRAP_DIR=${BUILD_DIR}/depos-bootstrap"
+   "-DDEPOS_ROOT=${BUILD_DIR}/depos-root"
+)
 for override in PRODIGY_DEPOS_GIT_URL PRODIGY_DEPOS_GIT_BRANCH PRODIGY_RELEASE_DEPOFILE_CACHE_DIR
 do
    if [[ -n "${!override:-}" ]]
