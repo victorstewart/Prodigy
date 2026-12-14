@@ -668,6 +668,36 @@ void testVersionMismatchDrains(TestSuite& suite, const std::string& base)
   c.stop();
 }
 
+// A daemon that holds the lock and whose socket takes connections but never
+// answers (stuck, or still warming its stores): a command must give up after
+// its start wait instead of waiting in its hello forever.
+void testSilentDaemon(TestSuite& suite, const std::string& base)
+{
+  Case c(base, "silent-daemon");
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_START_WAIT_SECONDS", "2", 1);
+  std::filesystem::create_directories(c.daemon);
+  ::chmod(c.daemon.c_str(), 0700);
+  int lockFD = -1;
+  const bool locked = MothershipDaemon::tryLock(c.daemon + "/lock", lockFD);
+  const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  const std::string socketPath = c.daemon + "/sock";
+  std::memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
+  const bool listening = listener >= 0 && ::bind(listener, reinterpret_cast<sockaddr *>(&address), socklen_t(sizeof(address))) == 0 &&
+                         ::listen(listener, 64) == 0;
+  suite.expect(locked && listening, "a silent stand-in daemon holds the lock and listens");
+  const int64_t started = nowMs();
+  const int status = waitStatusFor(spawn({"client-read", c.state}), 20'000);
+  const int64_t took = nowMs() - started;
+  suite.expect(status != -1 && !exitedZero(status) && took < 15'000,
+               "a command gives up on a daemon that never answers its hello");
+  if (listener >= 0) ::close(listener);
+  if (lockFD >= 0) ::close(lockFD);
+  (void)::unlink(socketPath.c_str());
+  ::unsetenv("PRODIGY_MOTHERSHIP_DAEMON_START_WAIT_SECONDS");
+}
+
 void testPermissions(TestSuite& suite, const std::string& base)
 {
   {
@@ -850,6 +880,7 @@ int main(int argc, char **argv)
   run("fresh-store", testFreshStoreDirectory);
   run("cloexec", testStoreDescriptorsCloseOnExec);
   run("permissions", testPermissions);
+  run("silent-daemon", testSilentDaemon);
   run("version", testVersionMismatchDrains);
   run("terminate", testTerminateCancelsCommands);
   run("shutdown-race", testShutdownRace);

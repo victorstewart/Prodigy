@@ -1368,11 +1368,24 @@ inline bool exchangeHello(int fd, Intent intent, const std::string& token, bool 
   return in.done();
 }
 
+// The hello is bounded by the start wait: a daemon that accepted (or whose
+// backlog holds) the connection but never answers, because it is stuck or
+// still warming its stores, makes the command retry and then fail with
+// "unavailable" instead of waiting forever. The bound is cleared after the
+// hello so a session keeps the timeouts its caller sets.
 inline bool hello(int fd, Intent intent, const std::string& token, HelloResult& result)
 {
-  if (!exchangeHello(fd, intent, token, false, result)) return false;
-  if (result.status != Reply::needDigest) return true;
-  return exchangeHello(fd, intent, token, true, result) && result.status != Reply::needDigest;
+  const int64_t waitMs = startWaitMs();
+  struct timeval bounded = {time_t(waitMs / 1000), suseconds_t((waitMs % 1000) * 1000)};
+  struct timeval unbounded = {0, 0};
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &bounded, sizeof(bounded));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &bounded, sizeof(bounded));
+  bool answered = exchangeHello(fd, intent, token, false, result);
+  if (answered && result.status == Reply::needDigest)
+    answered = exchangeHello(fd, intent, token, true, result) && result.status != Reply::needDigest;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &unbounded, sizeof(unbounded));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &unbounded, sizeof(unbounded));
+  return answered;
 }
 
 inline bool tryLock(const std::string& path, int& fd)
@@ -1488,7 +1501,7 @@ inline int connectSession(std::string& why)
       else
       {
         ::close(fd);
-        last = "the Mothership daemon closed the connection";
+        last = "the Mothership daemon closed the connection or did not answer";
       }
     }
     int lockFD = -1;
