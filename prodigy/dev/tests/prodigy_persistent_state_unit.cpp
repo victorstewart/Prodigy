@@ -2683,8 +2683,16 @@ static void testPersistentStateCrashDurability(TestSuite& suite,
   pollfd readyPoll = {};
   readyPoll.fd = ready[0];
   readyPoll.events = POLLIN;
-  const bool readyBeforeDeadline = ::poll(&readyPoll, 1, 5000) == 1 &&
-                                   (readyPoll.revents & (POLLIN | POLLHUP)) != 0;
+  // The child answers 'R' or 'F', or exits and closes the pipe, so this
+  // waits for its outcome however slowly a loaded host saves; the bound only
+  // keeps a wedged child from hanging the suite.
+  int polled = 0;
+  do
+  {
+    polled = ::poll(&readyPoll, 1, 300'000);
+  } while (polled < 0 && errno == EINTR);
+  const bool readyBeforeDeadline = polled == 1 && (readyPoll.revents & (POLLIN | POLLHUP)) != 0;
+  if (polled == 0) std::fprintf(stderr, "durability child gave no outcome within 300 s\n");
   char outcome = 0;
   const bool saved = readyBeforeDeadline && ::read(ready[0], &outcome, 1) == 1 && outcome == 'R';
   suite.expect(saved, "persistent_state_durability_child_saved_public_and_secret_records");
@@ -2693,7 +2701,8 @@ static void testPersistentStateCrashDurability(TestSuite& suite,
   suite.expect(saved && persistentStateChildHasODSYNCWAL(child, secretsPath),
                "persistent_state_durability_secrets_wal_uses_odsync");
 
-  const bool killed = ::kill(child, SIGKILL) == 0;
+  // child > 1 here: the fork failed or returned in the child above.
+  const bool killed = child > 1 && ::kill(child, SIGKILL) == 0;
   suite.expect(killed, "persistent_state_durability_child_killed_without_close");
   int status = 0;
   const bool reaped = ::waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&

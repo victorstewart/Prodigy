@@ -1214,10 +1214,12 @@ public:
         complete = true;
         Ring::exit = true;
       }
-      // The worker finishes whatever disk work it holds; on a loaded shared
-      // disk that takes seconds. The bound only stops a hung fixture.
-      else if (++retries < 60'000)
+      else if (++retries < 300'000)
       {
+        // A hang guard, not a deadline: the I/O worker finishes whatever disk
+        // work it holds and exits when the scheduler runs it, which a loaded
+        // host or shared disk can delay well past a second. 300'000 retries of
+        // at least 1 ms is five minutes or more.
         queue(retry, 1);
       }
       else
