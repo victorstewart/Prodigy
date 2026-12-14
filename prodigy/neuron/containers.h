@@ -75,7 +75,7 @@
 #include <switchboard/container.tcp.flow.route.h>
 #include <switchboard/container.link.ingress.retention.h>
 
-#define nReservedCores 2
+#define nReservedCores prodigyNeuronReservedLogicalCores
 constexpr static int containerStartupFailureExitCode = 125;
 constexpr static int containerExecInheritedFDMinimum = 64;
 constexpr static auto containerNeuronListenerFDEnvironment = "PRODIGY_NEURON_LISTENER_FD"_ctv;
@@ -135,7 +135,7 @@ static inline bool prodigyClearInheritedContainerEnvironment(void)
 
 static inline uint16_t prodigyContainerReservedCoreCount(uint32_t lcoreCount)
 {
-  return (lcoreCount > nReservedCores) ? uint16_t(nReservedCores) : uint16_t(0);
+  return uint16_t(prodigyNeuronReservedLogicalCoreCount(lcoreCount));
 }
 
 struct ProdigyLinuxCPUList {
@@ -11365,6 +11365,42 @@ public:
             // change the cores the cgroup owns
             workingString.snprintf<"{itoa}-{itoa}"_ctv>(owner->lcores[0], owner->lcores[ownerCores - 1]);
             Filesystem::openWriteAtClose(slicefd, "cpuset.cpus"_ctv, workingString);
+
+            // The kernel accepts a range it cannot honour and reports the
+            // partition invalid instead. Leave the owner where it was, with
+            // its partition revalidated, and stop compacting past it; the
+            // allocation below then fails closed if no span is left.
+            std::string partition;
+            if (prodigyTestClusterOvercommitsCPUs() == false &&
+                prodigyRequireRootPartitionAt(slicefd, partition) != nullptr)
+            {
+              for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
+              {
+                thisNeuron->lcores[uint16_t(holeIndex + subIndex)] = 0;
+              }
+              for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
+              {
+                owner->lcores[subIndex] = uint16_t(index + subIndex);
+                thisNeuron->lcores[uint16_t(index + subIndex)] = ownerCores;
+              }
+              String previous;
+              previous.snprintf<"{itoa}-{itoa}"_ctv>(index, uint16_t(index + ownerCores - 1));
+              Filesystem::openWriteAtClose(slicefd, "cpuset.cpus"_ctv, previous);
+              std::string restored;
+              const char *restoreFailure = prodigyRequireRootPartitionAt(slicefd, restored);
+              std::fprintf(stderr,
+                           "allocateCores defrag left container %s on %s: partition for %s was %s%s%s\n",
+                           owner->name.c_str(), previous.c_str(), workingString.c_str(), partition.c_str(),
+                           restoreFailure ? "; restored partition is " : "", restoreFailure ? restored.c_str() : "");
+              std::fflush(stderr);
+              if (slicefd >= 0)
+              {
+                close(slicefd);
+              }
+              holeIndex = uint16_t(index + ownerCores);
+              index = uint16_t(index + ownerCores);
+              continue;
+            }
 
             // if any pinned threads, shift them by nShift
             int leaffd = Filesystem::openDirectoryAt(slicefd, "leaf"_ctv);

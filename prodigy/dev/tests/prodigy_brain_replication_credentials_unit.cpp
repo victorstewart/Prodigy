@@ -10377,7 +10377,9 @@ static void testMothershipConfigureLowersSharedCPUOvercommitWithoutMovingClaims(
 
   suite.expect(brain.brainConfig.sharedCPUOvercommitPermille == 1000, "mothership_configure_applies_shared_cpu_overcommit");
   suite.expect(brain.brainConfig.machineReservedResources == prodigySmokeMachineReservedResources, "mothership_configure_applies_resource_reservation");
-  suite.expect(machine.ownedLogicalCores == 4, "mothership_configure_resource_reservation_keeps_smoke_cores");
+  // Smoke reserves no memory or storage, but the Neuron still keeps its two
+  // host cores of the four, so the Brain owns only the other two.
+  suite.expect(machine.ownedLogicalCores == 2, "mothership_configure_resource_reservation_leaves_the_neurons_cores");
   suite.expect(machine.ownedMemoryMB == 8192 && machine.ownedStorageMB == 8192,
                "mothership_configure_resource_reservation_refreshes_unconfigured_local_seed");
   suite.expect(brain.persistCalls == 1, "mothership_configure_shared_cpu_overcommit_persists_runtime_state");

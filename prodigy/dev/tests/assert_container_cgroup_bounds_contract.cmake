@@ -53,6 +53,31 @@ foreach(FORBIDDEN IN ITEMS
    endif()
 endforeach()
 
+# Every rewrite of a dedicated container's cores reads its partition back and
+# restores the previous range when the kernel reports it invalid: the defrag
+# in allocateCores and the in-place step in applyContainerCPUCoreTarget. A new
+# cpuset.cpus write site must join this list with the same guard.
+foreach(FUNCTION IN ITEMS "static bool allocateCores(" "static bool applyContainerCPUCoreTarget(")
+   string(FIND "${CONTAINERS}" "${FUNCTION}" START)
+   if(START EQUAL -1)
+      message(FATAL_ERROR "dedicated cpuset rewrite owner is missing: ${FUNCTION}")
+   endif()
+   string(SUBSTRING "${CONTAINERS}" ${START} -1 BODY)
+   string(FIND "${BODY}" "\n  }\n" END)
+   string(SUBSTRING "${BODY}" 0 ${END} BODY)
+   foreach(REQUIRED IN ITEMS "\"cpuset.cpus\"_ctv, previous)" "prodigyRequireRootPartitionAt(")
+      string(FIND "${BODY}" "${REQUIRED}" POSITION)
+      if(POSITION EQUAL -1)
+         message(FATAL_ERROR "${FUNCTION} rewrites cpuset.cpus without the invalid-partition restore: missing ${REQUIRED}")
+      endif()
+   endforeach()
+endforeach()
+string(REGEX MATCHALL "openWriteAtClose\\([A-Za-z]+, \"cpuset\\.cpus\"_ctv" CPUSET_WRITES "${CONTAINERS}")
+list(LENGTH CPUSET_WRITES CPUSET_WRITE_COUNT)
+if(NOT CPUSET_WRITE_COUNT EQUAL 4)
+   message(FATAL_ERROR "containers.h has ${CPUSET_WRITE_COUNT} direct cpuset.cpus writes; each must read the partition back and restore on failure")
+endif()
+
 # Every shared-CPU grant (creation above, an in-place core step, adoption
 # after a Neuron restart) goes through the one owner of cpu.max and cpu.weight.
 file(READ "${PRODIGY_ROOT}/prodigy/neuron/neuron.h" NEURON)

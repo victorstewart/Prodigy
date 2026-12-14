@@ -2683,6 +2683,17 @@ static inline bool clusterTopologyBrainCountSatisfiesQuorum(uint32_t nBrains)
   return (nBrains >= 3) && ((nBrains % 2) == 1);
 }
 
+// The Neuron leaves the first cores of its CPU set to the host and never
+// gives them to a container. The Brain derives a machine's owned cores from
+// the same count, so it cannot admit a core the Neuron will not give; a
+// cluster's machineReservedResources may only reserve more.
+constexpr static uint32_t prodigyNeuronReservedLogicalCores = 2;
+
+static inline uint32_t prodigyNeuronReservedLogicalCoreCount(uint32_t totalLogicalCores)
+{
+  return (totalLogicalCores > prodigyNeuronReservedLogicalCores) ? prodigyNeuronReservedLogicalCores : 0;
+}
+
 class ProdigyMachineReservedResources {
 public:
 
@@ -2766,7 +2777,8 @@ static inline bool clusterMachineResolveOwnedResources(const ClusterMachineOwner
   nMemoryMB = 0;
   nStorageMB = 0;
 
-  const uint32_t logicalCoresPool = clusterMachineResolveDistributableResourcePool(totalLogicalCores, reservedResources.logicalCores);
+  const uint32_t logicalCoresPool = clusterMachineResolveDistributableResourcePool(
+      totalLogicalCores, std::max(reservedResources.logicalCores, prodigyNeuronReservedLogicalCoreCount(totalLogicalCores)));
   const uint32_t memoryMBPool = clusterMachineResolveDistributableResourcePool(totalMemoryMB, reservedResources.memoryMB);
   const uint32_t storageMBPool = clusterMachineResolveDistributableResourcePool(totalStorageMB, reservedResources.storageMB);
 

@@ -782,6 +782,30 @@ int main(int argc, char **argv)
   suite.expect(prodigyContainerReservedCoreCount(2) == 0, "small_cpuset_reserves_zero_container_cores_two_cpus");
   suite.expect(prodigyContainerReservedCoreCount(3) == nReservedCores, "larger_cpuset_keeps_default_reserved_cores");
 
+  // The Brain never owns a core the Neuron keeps for the host, whatever the
+  // cluster's reservation profile: smoke reserves no memory or storage, but
+  // the Neuron still keeps its cores. A larger configured reserve still wins.
+  bool ownedMatchesNeuron = true;
+  for (uint32_t total = 1; total <= 64; ++total)
+  {
+    for (const ProdigyMachineReservedResources& reserve : {prodigySmokeMachineReservedResources, prodigyMachineReservedResources})
+    {
+      uint32_t cores = 0, memoryMB = 0, storageMB = 0;
+      ownedMatchesNeuron = ownedMatchesNeuron &&
+          clusterMachineResolveOwnedResources(ClusterMachineOwnership {}, total, 8192, 8192, cores, memoryMB, storageMB, reserve) &&
+          cores == clusterMachineResolveDistributableResourcePool(total, std::max<uint32_t>(reserve.logicalCores, prodigyContainerReservedCoreCount(total))) &&
+          cores <= total - prodigyContainerReservedCoreCount(total);
+    }
+  }
+  suite.expect(ownedMatchesNeuron, "brain_owned_cores_never_include_the_neurons_reserved_cores");
+  uint32_t cores = 0, memoryMB = 0, storageMB = 0;
+  suite.expect(clusterMachineResolveOwnedResources(ClusterMachineOwnership {}, 8, 8192, 8192, cores, memoryMB, storageMB, prodigySmokeMachineReservedResources) &&
+                   cores == 6 && memoryMB == 8192 && storageMB == 8192,
+               "smoke_profile_owns_all_memory_and_storage_but_not_the_neurons_cores");
+  ProdigyMachineReservedResources larger = {4, 0, 0};
+  suite.expect(clusterMachineResolveOwnedResources(ClusterMachineOwnership {}, 8, 8192, 8192, cores, memoryMB, storageMB, larger) && cores == 4,
+               "a_larger_configured_core_reserve_still_applies");
+
   const char *savedDevMode = getenv("PRODIGY_DEV_MODE");
   const char *savedOvercommit = getenv("PRODIGY_DEV_TEST_OVERCOMMIT_CPUS");
   String savedDevModeText;
