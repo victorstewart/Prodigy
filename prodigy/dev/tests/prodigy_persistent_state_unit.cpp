@@ -655,6 +655,241 @@ static void testPersistentBrainSnapshotLargeMetricSampleRoundtrip(TestSuite& sui
       "persistent_snapshot_large_metric_sample_edges");
 }
 
+static std::string persistentStoreText(const String& value)
+{
+  return std::string(reinterpret_cast<const char *>(value.data()), value.size());
+}
+
+// Reads a closed store's layout through TidesDB directly: whether every family
+// keeps its values inline and how many value-log segments hold data.
+static bool persistentStoreLayout(const String& dbPath, bool& allInline, uint64_t& occupiedSegments, std::vector<std::string>& families, String *failure)
+{
+  const std::string path = persistentStoreText(dbPath);
+  std::vector<ProdigyInlineTidesDBStore::Segment> segments;
+  std::string why;
+  if (!ProdigyInlineTidesDBStore::listSegments(path, segments, why))
+  {
+    if (failure) failure->assign(why.c_str());
+    return false;
+  }
+  occupiedSegments = ProdigyInlineTidesDBStore::occupiedSegmentCount(segments);
+
+  tidesdb_t *db = nullptr;
+  int rc = ProdigyInlineTidesDBStore::openStore(path, true, &db);
+  if (rc != TDB_SUCCESS)
+  {
+    if (failure) failure->assign(ProdigyInlineTidesDBStore::openFailure(rc).c_str());
+    return false;
+  }
+  allInline = true;
+  bool ok = ProdigyInlineTidesDBStore::listFamilies(db, families, why);
+  for (const std::string& name : families)
+  {
+    bool keepsInline = false;
+    rc = ProdigyInlineTidesDBStore::familyInline(tidesdb_get_column_family(db, name.c_str()), keepsInline);
+    ok = ok && rc == TDB_SUCCESS;
+    allInline = allInline && keepsInline;
+  }
+  ok = ProdigyInlineTidesDBStore::closeStore(db) && ok;
+  if (!ok && failure) failure->assign("persistent store layout could not be read"_ctv);
+  return ok;
+}
+
+static ProdigyPersistentBrainSnapshot persistentInlineTestSnapshot(uint64_t generation, uint64_t blobBytes)
+{
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  snapshot.brainConfig.clusterUUID = uint128_t(0x7155);
+  snapshot.brainConfig.datacenterFragment = 1;
+  snapshot.masterAuthority.runtimeState.generation = generation;
+  snapshot.masterAuthority.runtimeState.updateSelf.state =
+      uint8_t(ProdigyPersistentUpdateSelfState::Phase::waitingForBundleEchos);
+  std::string bytes(blobBytes, '\0');
+  uint64_t state = 0x9e3779b97f4a7c15ULL ^ generation;
+  for (char& byte : bytes)
+  {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    byte = char(state);
+  }
+  snapshot.masterAuthority.runtimeState.updateSelf.bundleBlob.append(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+  return snapshot;
+}
+
+static bool persistentInlineSnapshotMatches(const ProdigyPersistentBrainSnapshot& expected, const ProdigyPersistentBrainSnapshot& loaded)
+{
+  const auto& want = expected.masterAuthority.runtimeState.updateSelf;
+  const auto& got = loaded.masterAuthority.runtimeState.updateSelf;
+  return loaded.masterAuthority.runtimeState.generation == expected.masterAuthority.runtimeState.generation &&
+      got.bundleBlob.size() == want.bundleBlob.size() &&
+      std::memcmp(got.bundleBlob.data(), want.bundleBlob.data(), want.bundleBlob.size()) == 0;
+}
+
+// TidesDB 10.2 value-log reclaim races a concurrent flush and unlinks segments
+// an acknowledged write still names (prodigy/tidesdb.inline.store.h).  Every
+// family of both persistent stores must therefore keep its values inline, so a
+// snapshot read back after a restart never depends on the value log.
+static void testPersistentStateKeepsValuesInline(TestSuite& suite)
+{
+  char scratch[] = "/tmp/prodigy-persistent-inline-XXXXXX";
+  char *created = ::mkdtemp(scratch);
+  suite.expect(created != nullptr, "persistent_inline_scratch_created");
+  if (created == nullptr) return;
+  String dbPath = {};
+  dbPath.assign(created);
+  dbPath.append("/state"_ctv);
+  String secretsPath = {};
+  resolveProdigyPersistentSecretsDBPath(dbPath, secretsPath);
+
+  // Far above TidesDB's 1 KiB separation threshold, as an update bundle is.
+  const ProdigyPersistentBrainSnapshot snapshot = persistentInlineTestSnapshot(7, 256 * 1024);
+  String failure = {};
+  {
+    ProdigyPersistentStateStore store(dbPath);
+    suite.expect(store.saveBrainSnapshot(snapshot, &failure), "persistent_inline_saves_large_snapshot");
+    store.close();
+  }
+
+  for (const String *path : {&dbPath, &secretsPath})
+  {
+    // The secrets store opens only for a snapshot that carries secrets.
+    if (path == &secretsPath && !std::filesystem::exists(persistentStoreText(secretsPath))) continue;
+    bool allInline = false;
+    uint64_t occupiedSegments = 0;
+    std::vector<std::string> families;
+    failure.clear();
+    const bool read = persistentStoreLayout(*path, allInline, occupiedSegments, families, &failure);
+    suite.expect(read, "persistent_inline_layout_readable");
+    suite.expect(read && families == std::vector<std::string>({"boot", "brain"}), "persistent_inline_declares_boot_and_brain");
+    suite.expect(read && allInline, "persistent_inline_every_family_keeps_values_inline");
+    suite.expect(read && occupiedSegments == 0, "persistent_inline_value_log_holds_nothing");
+  }
+
+  {
+    ProdigyPersistentStateStore store(dbPath);
+    ProdigyPersistentBrainSnapshot loaded = {};
+    failure.clear();
+    const bool loadedSnapshot = store.loadBrainSnapshot(loaded, &failure);
+    suite.expect(loadedSnapshot && persistentInlineSnapshotMatches(snapshot, loaded), "persistent_inline_snapshot_reads_back_exactly");
+    store.close();
+  }
+
+  // An undeclared family would be created by the Basics wrapper with value
+  // separation on, so the private store refuses it.
+  {
+    ProdigyPrivateTidesDB store(dbPath, TidesDB::Durability::full, 0, {"boot", "brain"});
+    failure.clear();
+    suite.expect(store.write("separating"_ctv, "key"_ctv, "value"_ctv, &failure) == false &&
+                     stringContains(failure, "is not declared"),
+                 "persistent_inline_refuses_undeclared_family");
+    store.close();
+  }
+
+  std::error_code ignored = {};
+  std::filesystem::remove_all(created, ignored);
+}
+
+// A store written before families were kept inline still reads back: its
+// separated values stay readable and its families are converted in place.
+static void testPersistentStateConvertsSeparatingStore(TestSuite& suite)
+{
+  char scratch[] = "/tmp/prodigy-persistent-legacy-XXXXXX";
+  char *created = ::mkdtemp(scratch);
+  suite.expect(created != nullptr, "persistent_legacy_scratch_created");
+  if (created == nullptr) return;
+  String dbPath = {};
+  dbPath.assign(created);
+  dbPath.append("/state"_ctv);
+
+  String value = {};
+  const std::string legacyBytes(64 * 1024, 'l');
+  value.append(reinterpret_cast<const uint8_t *>(legacyBytes.data()), legacyBytes.size());
+  String failure = {};
+  {
+    // The Basics wrapper alone creates families with value separation on.
+    TidesDB legacy(dbPath, TidesDB::Durability::full);
+    suite.expect(legacy.write("brain"_ctv, "legacy"_ctv, value, &failure), "persistent_legacy_writes_separated_value");
+    suite.expect(legacy.flushMemtable(&failure), "persistent_legacy_flushes_separated_value");
+    suite.expect(legacy.write("boot"_ctv, "unflushed"_ctv, value, &failure), "persistent_legacy_leaves_separated_value_in_wal");
+    legacy.close();
+  }
+  bool allInline = true;
+  uint64_t occupiedSegments = 0;
+  std::vector<std::string> families;
+  suite.expect(persistentStoreLayout(dbPath, allInline, occupiedSegments, families, &failure) && !allInline && occupiedSegments > 0,
+               "persistent_legacy_fixture_separates_values");
+
+  {
+    ProdigyPrivateTidesDB store(dbPath, TidesDB::Durability::full, 0, {"boot", "brain"});
+    String flushed = {}, replayed = {};
+    failure.clear();
+    suite.expect(store.read("brain"_ctv, "legacy"_ctv, flushed, &failure) && flushed.equals(value),
+                 "persistent_legacy_flushed_separated_value_reads_back");
+    suite.expect(store.read("boot"_ctv, "unflushed"_ctv, replayed, &failure) && replayed.equals(value),
+                 "persistent_legacy_replayed_separated_value_reads_back");
+    store.close();
+  }
+  suite.expect(persistentStoreLayout(dbPath, allInline, occupiedSegments, families, &failure) && allInline,
+               "persistent_legacy_families_converted_inline");
+
+  std::error_code ignored = {};
+  std::filesystem::remove_all(created, ignored);
+}
+
+// Opt-in proof against a TidesDB built with the race-forcing probe
+// (.run/reports/P-T.md): enough dead value-log bytes for a reclaim pass to run
+// on open, a last snapshot left in the write-ahead log, and a restart.  With
+// separated values the last snapshot reads back as an I/O error; inline it is
+// exact.
+static int runPersistentReclaimRaceProof(TestSuite& suite)
+{
+  char scratch[] = "/tmp/prodigy-persistent-reclaim-race-XXXXXX";
+  char *created = ::mkdtemp(scratch);
+  suite.expect(created != nullptr, "persistent_reclaim_race_scratch_created");
+  if (created == nullptr) return EXIT_FAILURE;
+  String dbPath = {};
+  dbPath.assign(created);
+  dbPath.append("/state"_ctv);
+
+  // Seven 48 MiB snapshots leave over 256 MiB, TidesDB's default segment size,
+  // of dead value log behind the last one, and with the 64 MiB flush budget
+  // the last one is still in the write-ahead log at close.
+  constexpr uint32_t saves = 7;
+  ProdigyPersistentBrainSnapshot last = {};
+  String failure = {};
+  {
+    ProdigyPersistentStateStore store(dbPath);
+    for (uint32_t index = 0; index < saves; ++index)
+    {
+      last = persistentInlineTestSnapshot(index + 1, 48ULL * 1024 * 1024);
+      failure.clear();
+      suite.expect(store.saveBrainSnapshot(last, &failure), "persistent_reclaim_race_saves_snapshot");
+    }
+    store.close();
+  }
+
+  ProdigyPersistentBrainSnapshot loaded = {};
+  bool matches = false;
+  {
+    ProdigyPersistentStateStore store(dbPath);
+    failure.clear();
+    // The reclaim pass runs about a second after the open, alongside the
+    // flush of the replayed log; read once both have had time to finish.
+    (void)store.loadBrainSnapshot(loaded, &failure);
+    ::sleep(6);
+    loaded = {};
+    failure.clear();
+    matches = store.loadBrainSnapshot(loaded, &failure) && persistentInlineSnapshotMatches(last, loaded);
+    store.close();
+  }
+  if (!matches) std::fprintf(stderr, "persistent_reclaim_race readback failed: %s\n", failure.c_str());
+  suite.expect(matches, "persistent_reclaim_race_last_snapshot_reads_back_exactly");
+
+  std::error_code ignored = {};
+  std::filesystem::remove_all(created, ignored);
+  return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 static ProdigyBootstrapConfig::BootstrapPeer makeBootstrapPeer(const char *address, uint8_t cidr)
 {
   ProdigyBootstrapConfig::BootstrapPeer peer = {};
@@ -2291,6 +2526,31 @@ static int runPersistentUpdateBundleSnapshotMeasurement(TestSuite& suite, const 
                        loadedDigest.equals(expectedDigest);
   suite.expect(matches, "persistent_update_bundle_measurement_readback_matches_digest");
   store.close();
+
+  // On-disk footprint after ten saves and a clean close, and the cost of the
+  // next open: the first load replays and reads the last snapshot.
+  uint64_t apparentBytes = 0, allocatedBytes = 0, valueLogBytes = 0;
+  std::error_code walkError = {};
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(created, walkError))
+  {
+    struct stat st = {};
+    if (!entry.is_regular_file() || ::stat(entry.path().c_str(), &st) != 0) continue;
+    apparentBytes += uint64_t(st.st_size);
+    allocatedBytes += uint64_t(st.st_blocks) * 512;
+    if (entry.path().extension() == ".vlog") valueLogBytes += uint64_t(st.st_size);
+  }
+  const auto reopenStarted = std::chrono::steady_clock::now();
+  ProdigyPersistentStateStore reopened(dbPath);
+  ProdigyPersistentBrainSnapshot reloaded = {};
+  failure.clear();
+  const bool reloadedSnapshot = reopened.loadBrainSnapshot(reloaded, &failure);
+  const auto reopenFinished = std::chrono::steady_clock::now();
+  suite.expect(reloadedSnapshot, "persistent_update_bundle_measurement_reopen_loads_snapshot");
+  reopened.close();
+  std::fprintf(stderr, "persistent_update_bundle_store apparent_bytes=%llu allocated_bytes=%llu value_log_bytes=%llu reopen_load_us=%llu\n",
+               (unsigned long long)apparentBytes, (unsigned long long)allocatedBytes, (unsigned long long)valueLogBytes,
+               (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(reopenFinished - reopenStarted).count());
+  std::fflush(stderr);
   suite.expect(cleanupPersistentStateRoots(dbPath), "persistent_update_bundle_measurement_private_store_cleaned");
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
@@ -3189,6 +3449,17 @@ int main(void)
                 (unsigned long long)ProdigyBinaryVersion, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (std::getenv("PRODIGY_TEST_PERSISTENT_RECLAIM_RACE_PROOF") != nullptr)
+  {
+    return runPersistentReclaimRaceProof(suite);
+  }
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "inline-values") == 0)
+  {
+    testPersistentStateKeepsValuesInline(suite);
+    testPersistentStateConvertsSeparatingStore(suite);
+    std::printf("PERSISTENT_INLINE_VALUES failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (std::getenv("PRODIGY_TEST_PERSISTENT_UPDATE_BUNDLE_MEASUREMENT") != nullptr)
   {
     return runPersistentUpdateBundleSnapshotMeasurement(suite, std::getenv("PRODIGY_TEST_RUNTIME_BUNDLE"));
@@ -3213,6 +3484,8 @@ int main(void)
   testPersistentMapDirectionalSerialization(suite);
   testFailedDeploymentRecordCompatibilityAndRoundtrip(suite);
   testPersistentBrainSnapshotLargeMetricSampleRoundtrip(suite);
+  testPersistentStateKeepsValuesInline(suite);
+  testPersistentStateConvertsSeparatingStore(suite);
 
   char scratch[] = "/tmp/nametag-prodigy-persistent-state-XXXXXX";
   char *created = mkdtemp(scratch);

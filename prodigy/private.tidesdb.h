@@ -2,12 +2,15 @@
 
 #include <cerrno>
 #include <cstring>
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include <databases/embedded/tidesdb.h>
+#include <prodigy/tidesdb.inline.store.h>
 
 // Prodigy's TidesDB stores hold TLS private keys, provider credentials, and
 // bootstrap SSH keys. TidesDB itself creates its hierarchy with public modes,
@@ -203,10 +206,31 @@ static inline bool prodigyPreparePrivateStateDirectory(const String& path, Strin
 
 // TidesDB opens lazily on its first operation. Every entry point used by
 // Prodigy verifies the directory first, once per open path.
+//
+// Every family is declared up front and keeps its values inline, through the
+// owner all Prodigy TidesDB stores share (prodigy/tidesdb.inline.store.h): the
+// store is prepared before the Basics wrapper opens it, and an undeclared
+// family, which the wrapper would create with value separation on, is refused.
 class ProdigyPrivateTidesDB : public TidesDB {
 private:
 
   bool prepared = false;
+  std::vector<std::string> declaredFamilies; // sorted, unique
+
+  bool declared(const String& columnFamilyName, String *failure)
+  {
+    const std::string name(reinterpret_cast<const char *>(columnFamilyName.data()), columnFamilyName.size());
+    if (std::binary_search(declaredFamilies.begin(), declaredFamilies.end(), name))
+    {
+      return true;
+    }
+
+    if (failure)
+    {
+      failure->snprintf<"column family {} is not declared for the Prodigy private store"_ctv>(columnFamilyName);
+    }
+    return false;
+  }
 
   bool preparePrivateDirectory(String *failure)
   {
@@ -220,9 +244,17 @@ private:
       return false;
     }
 
-    // Opening creates TidesDB's WAL and manifest with the process umask.
-    // Restrict what open created too; the 0700 directory already keeps
-    // files created later by flushes away from other users.
+    const std::string storePath(reinterpret_cast<const char *>(path().data()), path().size());
+    ProdigyInlineTidesDBReport report = {};
+    if (ProdigyInlineTidesDBStore::prepare(storePath, declaredFamilies, false, report, failure, "Prodigy persistent state",
+                                           "; stop the Prodigy process using it and start it again to retry") == false)
+    {
+      return false;
+    }
+
+    // Preparing and opening create TidesDB's WAL and manifest with the
+    // process umask. Restrict what they created too; the 0700 directory
+    // already keeps files created later by flushes away from other users.
     if (TidesDB::open(failure) == false ||
         prodigyPreparePrivateStateDirectory(path(), failure) == false)
     {
@@ -235,7 +267,13 @@ private:
 
 public:
 
-  using TidesDB::TidesDB;
+  ProdigyPrivateTidesDB(const String& path, Durability requestedDurability, uint64_t requestedLogicalWriteFlushByteBudget,
+                        std::vector<std::string> families)
+      : TidesDB(path, requestedDurability, requestedLogicalWriteFlushByteBudget), declaredFamilies(std::move(families))
+  {
+    std::sort(declaredFamilies.begin(), declaredFamilies.end());
+    declaredFamilies.erase(std::unique(declaredFamilies.begin(), declaredFamilies.end()), declaredFamilies.end());
+  }
 
   void setPath(const String& path)
   {
@@ -264,21 +302,21 @@ public:
 
   bool write(const String& columnFamilyName, const String& key, const String& value, String *failure = nullptr)
   {
-    return preparePrivateDirectory(failure) && TidesDB::write(columnFamilyName, key, value, failure);
+    return declared(columnFamilyName, failure) && preparePrivateDirectory(failure) && TidesDB::write(columnFamilyName, key, value, failure);
   }
 
   bool read(const String& columnFamilyName, const String& key, String& value, String *failure = nullptr)
   {
-    return preparePrivateDirectory(failure) && TidesDB::read(columnFamilyName, key, value, failure);
+    return declared(columnFamilyName, failure) && preparePrivateDirectory(failure) && TidesDB::read(columnFamilyName, key, value, failure);
   }
 
   bool remove(const String& columnFamilyName, const String& key, String *failure = nullptr)
   {
-    return preparePrivateDirectory(failure) && TidesDB::remove(columnFamilyName, key, failure);
+    return declared(columnFamilyName, failure) && preparePrivateDirectory(failure) && TidesDB::remove(columnFamilyName, key, failure);
   }
 
   bool listValues(const String& columnFamilyName, Vector<String>& values, String *failure = nullptr)
   {
-    return preparePrivateDirectory(failure) && TidesDB::listValues(columnFamilyName, values, failure);
+    return declared(columnFamilyName, failure) && preparePrivateDirectory(failure) && TidesDB::listValues(columnFamilyName, values, failure);
   }
 };

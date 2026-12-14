@@ -4986,15 +4986,16 @@ private:
   constexpr static const char *legacyControllerBootstrapConsumptionWitnessKey =
       "legacy_controller_bootstrap_consumption_witness";
 
-  // Separated snapshot values contribute only references to TidesDB's memtable
-  // limit. Bound committed value bytes as well so frequent overwrites cannot
-  // keep obsolete value-log segments pinned indefinitely waiting for idle.
+  // Bound the value bytes committed between flushes so a large snapshot (an
+  // update bundle rides in one) reaches an sstable promptly instead of waiting
+  // for idle and being replayed from the write-ahead log on the next open.
   constexpr static uint64_t snapshotFlushBytes = 64ULL * 1024 * 1024;
   // Boot authority and its secrets must survive a machine crash. TidesDB's
   // inherited default does not synchronize writes, including SST publication.
   // Both stores are owner-only: public records still carry cluster authority.
-  ProdigyPrivateTidesDB db{""_ctv, TidesDB::Durability::full, snapshotFlushBytes};
-  ProdigyPrivateTidesDB secretsDb{""_ctv, TidesDB::Durability::full, snapshotFlushBytes};
+  // Both stores declare their families so every one keeps its values inline.
+  ProdigyPrivateTidesDB db{""_ctv, TidesDB::Durability::full, snapshotFlushBytes, {bootColumnFamily, brainColumnFamily}};
+  ProdigyPrivateTidesDB secretsDb{""_ctv, TidesDB::Durability::full, snapshotFlushBytes, {bootColumnFamily, brainColumnFamily}};
 
   bool loadStoredBootStateRecord(ProdigyPersistentStoredBootState& record, String *failure = nullptr)
   {
