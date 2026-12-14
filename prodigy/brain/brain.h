@@ -1926,6 +1926,9 @@ public:
     uint64_t acknowledgedGeneration = 0;
     String acknowledgedTransitionDigest;
     String deferredPromotionReconciliation;
+    // A cancellation record is a separate payload. Only the exact operation
+    // sent on this transport may clear its outstanding generation.
+    bytell_hash_map<uint64_t, String> cancellationReceipts;
     bool matchesPeer(const BrainView *peer) const
     {
       return peer != nullptr && uuid == peer->uuid && bootNs == peer->boottimens &&
@@ -10403,7 +10406,7 @@ public:
 
   // A disconnected Brain retains its seat. Only a verified transition ack
   // from its current registration can supply that seat's generation.
-  std::vector<uint64_t> authorityCommitVotes() const
+  std::vector<uint64_t> authorityCommitVotes(uint64_t cancellationGeneration = 0) const
   {
     ClusterTopology topology = {};
     const uint128_t local = selfBrainUUID();
@@ -10425,6 +10428,11 @@ public:
       auto tracking = masterAuthorityReplicationByPeer.find(peer);
       if (tracking == masterAuthorityReplicationByPeer.end() || !tracking->second.matchesPeer(peer) ||
           tracking->second.acknowledgedTransitionDigest.size() != 64) continue;
+      if (cancellationGeneration)
+      {
+        auto receipt = tracking->second.cancellationReceipts.find(cancellationGeneration);
+        if (receipt == tracking->second.cancellationReceipts.end() || !receipt->second.empty()) continue;
+      }
       const uint64_t generation = tracking->second.acknowledgedGeneration;
       if (generation <= masterAuthorityRuntimeState.generation) votes.back() = generation;
     }
@@ -46989,6 +46997,19 @@ public:
           {
             break;
           }
+          if (args != message->terminal()) break;
+          if (auto tracking = masterAuthorityReplicationByPeer.find(bv);
+              tracking != masterAuthorityReplicationByPeer.end() && tracking->second.matchesPeer(bv) &&
+              peerCanReceiveMasterAuthorityState(bv))
+          {
+            auto& receipts = tracking->second.cancellationReceipts;
+            auto pending = receipts.find(acknowledgement.durableGeneration);
+            if (pending != receipts.end() && pending->second.equals(acknowledgement.operationID))
+            {
+              pending->second.clear();
+              observeAuthorityCommits();
+            }
+          }
           PRODIGY_DEBUG_LOG(
               "prodigy operator-cancel ack operationID=%s generation=%llu peerPrivate4=%u\n",
               acknowledgement.operationID.c_str(),
@@ -49552,7 +49573,7 @@ public:
                         : CancelDeploymentResult::alreadyAccepted;
   }
 
-  void answerCancellationQueriesAwaitingPersistence(uint64_t deploymentID)
+  void answerCancellationQueriesAwaitingPersistence(uint64_t deploymentID, const String *indeterminate = nullptr)
   {
     // A continuation may already have started the next phase write; its
     // phase is not durable yet, so keep waiting for that write.
@@ -49568,7 +49589,13 @@ public:
           query.mothership->connectionIncarnation != query.incarnation ||
           !streamIsActive(query.mothership)) continue;
       CancelDeploymentResponse& response = query.response;
-      if (masterAuthorityEpoch != query.epoch)
+      if (indeterminate)
+      {
+        response.success = false;
+        response.result = CancelDeploymentResult::rejected;
+        response.failure.assign(*indeterminate);
+      }
+      else if (masterAuthorityEpoch != query.epoch)
       {
         response.success = false;
         response.result = CancelDeploymentResult::rejected;
@@ -49593,8 +49620,66 @@ public:
     }
   }
 
+  bool cancellationPayloadAcknowledged(uint64_t generation) const
+  {
+    const auto votes = authorityCommitVotes(generation);
+    if (votes.empty() || durableMasterAuthorityRuntimeStateGeneration < generation) return false;
+    const size_t required = authorityElectionRequired() ? votes.size() / 2 + 1 : votes.size();
+    return size_t(std::count_if(votes.begin(), votes.end(),
+        [generation](uint64_t vote) { return vote >= generation; })) >= required;
+  }
+
+  // Keep the local write and the matching peer phase under one deadline.
+  // A timeout cannot invoke the legacy rollback callback: a successor may
+  // still recover the record. Withdraw this epoch before any phase resumes.
+  void commitCancellationPhase(const FailedDeploymentRecord& candidate, PersistenceCompletion completion,
+                               std::function<void(const String&)> indeterminate)
+  {
+    const uint64_t id = candidate.deploymentID;
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = candidate.cancellationGeneration;
+    String operationID;
+    operationID.assign(candidate.operationID);
+    commitMasterAuthorityStateChangeAsync([this, id, epoch, generation](bool durable) {
+      if (!durable || masterAuthorityEpoch != epoch || !isActiveMaster()) return;
+      auto record = failedDeployments.find(id);
+      if (record == failedDeployments.end() || record->second.cancellationGeneration != generation) return;
+      String bytes;
+      BitseryEngine::serialize(bytes, record->second);
+      for (BrainView *peer : brains)
+      {
+        if (!peerCanReceiveMasterAuthorityState(peer)) continue;
+        authorityReplicationPeer(peer).cancellationReceipts[generation].assign(record->second.operationID);
+        Message::construct(peer->wBuffer, BrainTopic::replicateDeploymentCancellation, bytes);
+        Ring::queueSend(peer);
+      }
+    });
+    awaitAuthorityEffect(epoch, generation,
+        [this, id, epoch, generation, operationID = std::move(operationID), completion = std::move(completion),
+         indeterminate = std::move(indeterminate)](AuthorityCommitOutcome result, const String& failure) mutable {
+          for (auto& [_, peer] : masterAuthorityReplicationByPeer) peer.cancellationReceipts.erase(generation);
+          pendingCancellationPersistence.erase(id);
+          if (result == AuthorityCommitOutcome::indeterminate)
+          {
+            if (indeterminate) indeterminate(failure);
+            answerCancellationQueriesAwaitingPersistence(id, &failure);
+            if (masterAuthorityEpoch == epoch && weAreMaster)
+            {
+              if (masterAuthorityPersistencePending) authorityWriterFenced = true;
+              forfeitMasterStatus();
+            }
+            return;
+          }
+          auto record = failedDeployments.find(id);
+          if (record != failedDeployments.end() && record->second.cancellationGeneration == generation &&
+              record->second.operationID.equals(operationID) && completion) completion(true);
+          answerCancellationQueriesAwaitingPersistence(id);
+        }, [this, generation] { return cancellationPayloadAcknowledged(generation); });
+  }
+
   void persistAndReplicateOperatorCancellationAsync(FailedDeploymentRecord& record,
-                                                     PersistenceCompletion completion)
+                                                     PersistenceCompletion completion,
+                                                     std::function<void(const String&)> indeterminate = {})
   {
     const uint64_t id = record.deploymentID;
     if (masterAuthorityRuntimeState.generation == UINT64_MAX || pendingCancellationPersistence.contains(id))
@@ -49606,8 +49691,13 @@ public:
     const uint64_t previousAuthorityGeneration = masterAuthorityRuntimeState.generation;
     const uint64_t epoch = masterAuthorityEpoch;
     record.cancellationGeneration = previousAuthorityGeneration + 1;
-    const FailedDeploymentRecord candidate = record;
     pendingCancellationPersistence.insert(id);
+    if (boundedAuthorityEffects())
+    {
+      commitCancellationPhase(record, std::move(completion), std::move(indeterminate));
+      return;
+    }
+    const FailedDeploymentRecord candidate = record;
     commitMasterAuthorityStateChangeAsync([this, id, epoch, previousGeneration, previousAuthorityGeneration,
         candidate, completion = std::move(completion)](bool durable) mutable {
       pendingCancellationPersistence.erase(id);
@@ -50037,6 +50127,19 @@ public:
     queueBrainReplication(BrainTopic::replicateDeploymentCancellation, serialized);
   }
 
+  // Promotion proves the transition, not a separately replicated record
+  // inherited from a previous master. Re-qualify that phase before reuse.
+  bool requalifyCancellationAfterPromotion(FailedDeploymentRecord& record)
+  {
+    if (!boundedAuthorityEffects() ||
+        prodigyMasterAuthorityTerm(record.cancellationGeneration) == prodigyMasterAuthorityTerm(masterAuthorityRuntimeState.generation))
+      return false;
+    persistAndReplicateOperatorCancellationAsync(record, [this](bool durable) {
+      if (durable) armOperatorCancellationContinuation();
+    });
+    return true;
+  }
+
   void finishOperatorCancellationAfterContainers(uint64_t deploymentID)
   {
     if (pendingCancellationPersistence.contains(deploymentID)) return;
@@ -50046,6 +50149,7 @@ public:
       return;
     }
     FailedDeploymentRecord& record = failedIt->second;
+    if (requalifyCancellationAfterPromotion(record)) return;
     const bool alreadyCompleted = record.cancellationPhase == CancelDeploymentPhase::completed;
     const bool successorIntentWasDurable =
         uint8_t(record.cancellationPhase) >= uint8_t(CancelDeploymentPhase::successorStarted);
@@ -50191,19 +50295,25 @@ public:
       if (deploymentHasRoutableResourceLease(deploymentID)) return;
       const uint64_t successorID = record.successorDeploymentID;
       const uint64_t epoch = masterAuthorityEpoch;
-      pendingCancellationPersistence.insert(deploymentID);
-      commitMasterAuthorityStateChangeAsync([this, epoch, deploymentID, successorID](bool durable) {
-        pendingCancellationPersistence.erase(deploymentID);
-        [&]() {
-          if (!durable || masterAuthorityEpoch != epoch) return;
-          auto current = deployments.find(successorID);
-          if (current == deployments.end() || !current->second || deploymentHasRoutableResourceLease(deploymentID)) return;
-          if (current->second->state == DeploymentState::waitingToDeploy || current->second->state == DeploymentState::none)
-            current->second->deploy();
-          finishOperatorCancellationAfterContainers(deploymentID);
-        }();
-        answerCancellationQueriesAwaitingPersistence(deploymentID);
-      });
+      auto startSuccessor = [this, epoch, deploymentID, successorID](bool durable) {
+        if (!durable || masterAuthorityEpoch != epoch) return;
+        auto current = deployments.find(successorID);
+        if (current == deployments.end() || !current->second || deploymentHasRoutableResourceLease(deploymentID)) return;
+        if (current->second->state == DeploymentState::waitingToDeploy || current->second->state == DeploymentState::none)
+          current->second->deploy();
+        finishOperatorCancellationAfterContainers(deploymentID);
+      };
+      if (boundedAuthorityEffects())
+        persistAndReplicateOperatorCancellationAsync(record, std::move(startSuccessor));
+      else
+      {
+        pendingCancellationPersistence.insert(deploymentID);
+        commitMasterAuthorityStateChangeAsync([this, deploymentID, startSuccessor](bool durable) {
+          pendingCancellationPersistence.erase(deploymentID);
+          startSuccessor(durable);
+          answerCancellationQueriesAwaitingPersistence(deploymentID);
+        });
+      }
       return;
     }
     if (alreadyCompleted)
@@ -50307,6 +50417,7 @@ public:
         continue;
       }
       ApplicationDeployment *deployment = deploymentIt->second;
+      if (requalifyCancellationAfterPromotion(failedIt->second)) continue;
       if (failedIt->second.cancellationPhase == CancelDeploymentPhase::accepted)
       {
         (void)deployment->recoverAcceptedOperatorCancellationTransition();
@@ -55986,13 +56097,13 @@ public:
           {
             FailedDeploymentRecord& failed = failedIt->second;
             if (failed.hasOperatorCancellation == false || failed.operationID.equals(request.operationID) == false ||
-                failed.successorDeploymentID != successorID)
+                failed.successorDeploymentID != successorID || (boundedAuthorityEffects() && !failed.reason.equals(request.reason)))
             {
               reject("cancelDeployment conflicts with existing terminal record");
               break;
             }
             if (pendingCancellationPersistence.contains(cancelledID) == false &&
-                failed.cancellationPhase != CancelDeploymentPhase::completed)
+                !requalifyCancellationAfterPromotion(failed) && failed.cancellationPhase != CancelDeploymentPhase::completed)
             {
               recoverDeploymentsAfterNeuronState();
               resumeOperatorCancellations();
@@ -56116,6 +56227,17 @@ public:
           (void)inserted;
           const uint64_t epoch = masterAuthorityEpoch;
           const uint64_t incarnation = mothership->connectionIncarnation;
+          auto unresolved = [this, mothership, incarnation, reply = response](const String& failure) mutable {
+            if (!activeMotherships.contains(mothership) || mothership->connectionIncarnation != incarnation ||
+                !streamIsActive(mothership) || Ring::socketIsClosing(mothership)) return;
+            reply.success = false;
+            reply.result = CancelDeploymentResult::rejected;
+            reply.failure.assign(failure);
+            String bytes;
+            BitseryEngine::serialize(bytes, reply);
+            Message::construct(mothership->wBuffer, MothershipTopic::cancelDeployment, bytes);
+            (void)flushActiveMothershipSendBuffer(mothership, "cancel-deployment-indeterminate");
+          };
           persistAndReplicateOperatorCancellationAsync(failedIt->second,
               [this, mothership, epoch, incarnation, cancelledID, response = std::move(response)](bool durable) mutable {
                 if (masterAuthorityEpoch != epoch) return;
@@ -56156,7 +56278,7 @@ public:
                 BitseryEngine::serialize(serializedResponse, response);
                 Message::construct(mothership->wBuffer, MothershipTopic::cancelDeployment, serializedResponse);
                 (void)flushActiveMothershipSendBuffer(mothership, "cancel-deployment-durable");
-              });
+              }, std::move(unresolved));
           break;
         }
       // this is very dangerous so we might not even want this code to be active

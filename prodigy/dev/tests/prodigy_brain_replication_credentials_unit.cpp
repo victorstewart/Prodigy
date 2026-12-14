@@ -49738,8 +49738,99 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
+static void testCancellationCommitReceipts(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  ScopedSocketPair sockets;
+  if (!sockets.create(suite, "cancellation_commit_peer_socket")) return;
+  StreamingTestBrain brain;
+  NoopBrainIaaS iaas;
+  TestNeuron self;
+  Mothership stream;
+  auto *savedBrain = thisBrain;
+  auto *savedNeuron = thisNeuron;
+  thisNeuron = &self;
+  thisBrain = &brain;
+  brain.iaas = &iaas;
+  brain.nBrains = 2;
+  brain.hasCompletedInitialMasterElection = true;
+  brain.authorityCommitTimeoutMs = 30'000;
+  brain.holdRuntimePersistence = true;
+  constexpr uint16_t app = 36'301;
+  configureDeploymentVersionBrain(suite, brain, stream, self, 0x3631, app);
+  brain.activeMotherships.erase(&stream);
+  BrainView peer = {};
+  peer.uuid = 0x3632;
+  peer.boottimens = 3632;
+  peer.connected = peer.registrationFresh = peer.isFixedFile = true;
+  peer.fslot = sockets.adoptLeftIntoFixedFileSlot();
+  peer.existingMasterUUID = self.uuid;
+  peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+  brain.brains.insert(&peer);
+  ClusterMachine member = {};
+  member.uuid = peer.uuid;
+  member.isBrain = true;
+  brain.authoritativeTopology.machines.push_back(member);
+  const uint64_t id = (uint64_t(app) << 48) | 1;
+  auto& record = brain.failedDeployments[id];
+  record.applicationID = app;
+  record.deploymentID = id;
+  record.successorDeploymentID = id + 1;
+  record.hasOperatorCancellation = true;
+  record.operationID.assign("123e4567-e89b-42d3-a456-426614174021"_ctv);
+  record.cancellationPhase = CancelDeploymentPhase::accepted;
+  unsigned released = 0, expired = 0;
+  auto stage = [&] {
+    brain.persistAndReplicateOperatorCancellationAsync(record, [&](bool durable) { if (durable) ++released; },
+        [&](const String& failure) { if (!failure.empty()) ++expired; });
+    brain.finishRuntimePersistence(true);
+  };
+  auto transition = [&] {
+    ProdigyMasterAuthorityStateTransitionAck ack = {};
+    ack.generation = record.cancellationGeneration;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    String bytes;
+    suite.require(brain.serializeCurrentMasterAuthorityTransition(bytes, ack.transitionDigest),
+                  "cancellation_commit_transition_digest");
+    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+  };
+  auto phase = [&](const String& operation, uint64_t generation) {
+    DeploymentCancellationAcknowledgement ack = {};
+    ack.operationID.assign(operation);
+    ack.durableGeneration = generation;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    String bytes, frame;
+    BitseryEngine::serialize(bytes, ack);
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeDeploymentCancellation, bytes));
+  };
+  stage();
+  transition();
+  const uint64_t accepted = record.cancellationGeneration;
+  phase("123e4567-e89b-42d3-a456-426614174022"_ctv, accepted);
+  suite.expect(brain.committedAuthorityGeneration == accepted && !released && brain.pendingCancellationPersistence.contains(id),
+               "cancellation_transition_and_another_operation_cannot_release_phase");
+  phase(record.operationID, accepted);
+  phase(record.operationID, accepted);
+  suite.expect(released == 1 && brain.pendingCancellationPersistence.empty() && brain.authorityCommitWaiters.empty(),
+               "cancellation_matching_phase_releases_once");
+  record.cancellationPhase = CancelDeploymentPhase::containersTerminated;
+  stage();
+  phase(record.operationID, accepted);
+  transition();
+  brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+  suite.expect(released == 1 && expired == 1 && !brain.weAreMaster && brain.pendingCancellationPersistence.empty() &&
+                   record.cancellationGeneration > accepted && record.cancellationPhase == CancelDeploymentPhase::containersTerminated,
+               "cancellation_stale_phase_times_out_and_preserves_local_write_without_effect");
+  brain.brains.erase(&peer);
+  thisNeuron = savedNeuron;
+  thisBrain = savedBrain;
+}
+
 static void testBoundedAuthorityReplies(TestSuite& suite)
 {
+  testCancellationCommitReceipts(suite);
   ScopedFreshRing ring;
   StreamingTestBrain brain;
   NoopBrainIaaS iaas;
