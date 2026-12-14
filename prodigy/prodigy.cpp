@@ -1301,7 +1301,7 @@ public:
   }
 
   RuntimePersistenceResult applySnapshotReceipt(
-      const ProdigyPersistentStateWriter::Result& result,
+      ProdigyPersistentStateWriter::Result& result,
       ProdigyPersistentBrainSnapshot&& written, ProdigyPersistentBootState&& writtenBootState)
   {
     const auto outcome = result.snapshotCommitResult();
