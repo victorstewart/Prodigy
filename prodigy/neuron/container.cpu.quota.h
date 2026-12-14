@@ -267,13 +267,14 @@ struct ProdigyPinnedThread {
   uint16_t core = 0;
 };
 
-// Every thread in leafFD's cgroup.threads whose affinity is exactly one CPU.
-// A thread that exits while it is read is skipped; any other failure to read
-// a thread's affinity fails the whole read.
-inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThread>& pinned, std::string& failure)
+// The thread IDs listed in a cgroup's cgroup.threads. Every line must be one
+// decimal ID above 1 that fits a pid_t: the kernel lists only its own
+// members' host thread IDs, and neither 0 nor init (1) is ever one of a
+// container's, so anything else is refused rather than acted on.
+inline bool prodigyReadCgroupThreadIDsAt(int cgroupFD, std::vector<pid_t>& tids, std::string& failure)
 {
-  pinned.clear();
-  const int fd = openat(leafFD, "cgroup.threads", O_RDONLY | O_CLOEXEC);
+  tids.clear();
+  const int fd = openat(cgroupFD, "cgroup.threads", O_RDONLY | O_CLOEXEC);
   if (fd < 0)
   {
     failure = std::string("cannot open cgroup.threads: ") + std::strerror(errno);
@@ -297,11 +298,6 @@ inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThre
   size_t cursor = 0;
   while (cursor < text.size())
   {
-    if (text[cursor] == '\n' || text[cursor] == ' ')
-    {
-      cursor += 1;
-      continue;
-    }
     uint64_t tid = 0;
     const size_t start = cursor;
     while (cursor < text.size() && text[cursor] >= '0' && text[cursor] <= '9' && tid <= uint64_t(INT32_MAX))
@@ -309,15 +305,30 @@ inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThre
       tid = tid * 10 + uint64_t(text[cursor] - '0');
       cursor += 1;
     }
-    if (cursor == start || tid == 0 || tid > uint64_t(INT32_MAX) || (cursor < text.size() && text[cursor] != '\n'))
+    if (cursor == start || cursor >= text.size() || text[cursor] != '\n' || tid <= 1 || tid > uint64_t(INT32_MAX))
     {
       failure = "malformed cgroup.threads";
       return false;
     }
+    cursor += 1;
+    tids.push_back(pid_t(tid));
+  }
+  return true;
+}
 
+// Every thread in leafFD's cgroup.threads whose affinity is exactly one CPU.
+// A thread that exits while it is read is skipped; any other failure to read
+// a thread's affinity fails the whole read.
+inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThread>& pinned, std::string& failure)
+{
+  pinned.clear();
+  std::vector<pid_t> tids;
+  if (prodigyReadCgroupThreadIDsAt(leafFD, tids, failure) == false) return false;
+  for (pid_t tid : tids)
+  {
     cpu_set_t set;
     CPU_ZERO(&set);
-    if (sched_getaffinity(pid_t(tid), sizeof(set), &set) != 0)
+    if (sched_getaffinity(tid, sizeof(set), &set) != 0)
     {
       if (errno == ESRCH) continue;
       failure = "cannot read affinity of thread " + std::to_string(tid) + ": " + std::strerror(errno);
@@ -328,11 +339,34 @@ inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThre
     {
       if (CPU_ISSET(cpu, &set))
       {
-        pinned.push_back({pid_t(tid), uint16_t(cpu)});
+        pinned.push_back({tid, uint16_t(cpu)});
         break;
       }
     }
   }
+  return true;
+}
+
+// Keep only the pinned threads still listed in leafFD's cgroup.threads, so a
+// thread that exited (and whose ID the kernel may have reused outside the
+// container) is never re-pinned.
+inline bool prodigyKeepThreadsStillInCgroupAt(int leafFD, std::vector<ProdigyPinnedThread>& pinned, std::string& failure)
+{
+  std::vector<pid_t> tids;
+  if (prodigyReadCgroupThreadIDsAt(leafFD, tids, failure) == false) return false;
+  std::vector<ProdigyPinnedThread> kept;
+  for (const ProdigyPinnedThread& thread : pinned)
+  {
+    for (pid_t tid : tids)
+    {
+      if (tid == thread.tid)
+      {
+        kept.push_back(thread);
+        break;
+      }
+    }
+  }
+  pinned.swap(kept);
   return true;
 }
 
@@ -361,11 +395,12 @@ inline bool prodigyRepinThreads(const std::vector<ProdigyPinnedThread>& threads,
 }
 
 // Freeze a cgroup and wait, at most a second, for the kernel to report it
-// frozen. A cgroup that is already frozen is left to whoever froze it.
+// frozen; froze says the caller must thaw it. Nothing but a dedicated-core
+// move freezes a container's slice, so one found already frozen was left by a
+// Neuron that died during a move: this caller takes it over and thaws it too.
 inline bool prodigyFreezeCgroupAt(int cgroupFD, bool& froze, std::string& failure)
 {
   froze = false;
-  if (prodigyReadCgroupFileAt(cgroupFD, "cgroup.freeze") == "1") return true;
   if (prodigyWriteCgroupFileAt(cgroupFD, "cgroup.freeze", "1") == false)
   {
     failure = std::string("cannot freeze the container: ") + std::strerror(errno);
@@ -382,6 +417,19 @@ inline bool prodigyFreezeCgroupAt(int cgroupFD, bool& froze, std::string& failur
   froze = false;
   failure = "the container did not freeze within a second";
   return false;
+}
+
+// Thaw a cgroup if it is frozen. Returns nullptr on success; thawed says
+// whether it was frozen. A cgroup without cgroup.freeze (the root) is never
+// frozen.
+inline const char *prodigyThawCgroupAt(int cgroupFD, bool& thawed)
+{
+  thawed = false;
+  if (cgroupFD < 0) return "cannot open the container's cgroup";
+  if (prodigyReadCgroupFileAt(cgroupFD, "cgroup.freeze") != "1") return nullptr;
+  if (prodigyWriteCgroupFileAt(cgroupFD, "cgroup.freeze", "0") == false) return "cannot write cgroup.freeze=0";
+  thawed = true;
+  return nullptr;
 }
 
 // Move a dedicated container's cores from [from, from + count) to
@@ -424,15 +472,18 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
     return false;
   }
   std::vector<ProdigyPinnedThread> pinned;
-  const bool read = prodigyReadPinnedThreadsAt(leafFD, pinned, failure);
-  close(leafFD);
-  if (read == false) return false;
+  if (prodigyReadPinnedThreadsAt(leafFD, pinned, failure) == false)
+  {
+    close(leafFD);
+    return false;
+  }
   for (const ProdigyPinnedThread& thread : pinned)
   {
     if (thread.core < from || thread.core >= from + count)
     {
       failure = "thread " + std::to_string(thread.tid) + " is pinned to core " + std::to_string(thread.core) +
           " outside its cores " + prodigyCPURangeText(from, count);
+      close(leafFD);
       return false;
     }
   }
@@ -440,6 +491,7 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
   if (prodigyWriteCgroupFileAt(sliceFD, "cpuset.cpus", prodigyCPURangeText(to, count)) == false)
   {
     failure = std::string("cannot write cpuset.cpus: ") + std::strerror(errno);
+    close(leafFD);
     return false;
   }
   std::string partition;
@@ -447,10 +499,12 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
   {
     failure = "partition for " + prodigyCPURangeText(to, count) + " is " + partition;
   }
-  else if (prodigyRepinThreads(pinned, from, to, failure))
+  else if (prodigyKeepThreadsStillInCgroupAt(leafFD, pinned, failure) && prodigyRepinThreads(pinned, from, to, failure))
   {
+    close(leafFD);
     return true;
   }
+  close(leafFD);
 
   // Put the container back where it was.
   std::string restoreFailure;

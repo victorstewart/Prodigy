@@ -134,6 +134,37 @@ int main()
          "a valid partition that lost a core to a sibling is refused");
   put(dedicated / "cpuset.cpus.exclusive.effective", "3-5");
   expect(prodigyRequireDedicatedCoresAt(dedicatedFD, 3, 2, observed) != nullptr, "a partition holding other cores is refused");
+  // A dedicated-core move re-pins only thread IDs read strictly from the
+  // container's own cgroup.threads: one decimal ID above 1 per line.
+  auto threadIDs = [&](const char *text, std::vector<pid_t>& tids) {
+    std::ofstream(dedicated / "cgroup.threads", std::ios::trunc) << text;
+    const int threadsFD = open(dedicated.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    std::string threadFailure;
+    const bool parsed = prodigyReadCgroupThreadIDsAt(threadsFD, tids, threadFailure);
+    if (threadsFD >= 0) close(threadsFD);
+    return parsed;
+  };
+  std::vector<pid_t> tids;
+  expect(threadIDs("42\n2147483647\n2\n", tids) && tids == std::vector<pid_t>({42, 2147483647, 2}) && threadIDs("", tids) && tids.empty(),
+         "cgroup.threads lists parse");
+  for (const char *malformed : {"0\n", "1\n", "-5\n", "12a\n", "12", " 12\n", "12 \n", "\n", "2147483648\n", "99999999999999999999\n", "7\n\n"})
+  {
+    expect(!threadIDs(malformed, tids), "a cgroup.threads list with tid 0, 1, a sign, junk, no newline or an overflow is refused");
+  }
+  const int threadsFD = open(dedicated.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  std::vector<ProdigyPinnedThread> stillPinned = {{40, 3}, {41, 4}, {43, 3}};
+  std::ofstream(dedicated / "cgroup.threads", std::ios::trunc) << "43\n40\n";
+  expect(prodigyKeepThreadsStillInCgroupAt(threadsFD, stillPinned, failure) && stillPinned.size() == 2 && stillPinned[0].tid == 40 &&
+             stillPinned[1].tid == 43,
+         "a pinned thread no longer in the cgroup is not re-pinned");
+  if (threadsFD >= 0) close(threadsFD);
+
+  // A container left frozen by an interrupted move is thawed.
+  bool thawed = false;
+  put(dedicated / "cgroup.freeze", "1");
+  expect(prodigyThawCgroupAt(dedicatedFD, thawed) == nullptr && thawed && take(dedicated / "cgroup.freeze") == "0", "a frozen cgroup is thawed");
+  expect(prodigyThawCgroupAt(dedicatedFD, thawed) == nullptr && !thawed, "a thawed cgroup is left alone");
+  expect(prodigyThawCgroupAt(-1, thawed) != nullptr, "a missing cgroup is reported");
   if (dedicatedFD >= 0) close(dedicatedFD);
 
   if (fd >= 0) close(fd);

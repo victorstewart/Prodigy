@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
+#include <time.h>
 #include <vector>
 
 // The Neuron moves a dedicated container's cores while it runs: the defrag
@@ -117,7 +118,11 @@ struct ContainerProcess {
   int reply = -1;    // child -> parent
 };
 
-enum : char { askRange = 'r', startRace = 's', stopRace = 't', askRacer = 'q', quit = 'x' };
+enum : char { askRange = 'r', startRace = 's', stopRace = 't', askRacer = 'q', addMany = 'm', quit = 'x' };
+
+// Threads added for the freeze timing: each pinned to one index, half of
+// them spinning and half blocked.
+static constexpr unsigned manyThreads = 256;
 
 static ContainerProcess startContainer(const std::string& leaf, uint16_t first)
 {
@@ -186,6 +191,29 @@ static ContainerProcess startContainer(const std::string& leaf, uint16_t first)
         racer.join();
         const int answer[2] = {racerCPU.load(), racerFailed.load() ? 1 : 0};
         if (write(up[1], answer, sizeof(answer)) != sizeof(answer)) _exit(4);
+      }
+      else if (command == addMany)
+      {
+        ProdigyContainerCPURange range;
+        if (!prodigyContainerCurrentCPURange(range)) _exit(6);
+        std::atomic<unsigned> added = 0;
+        for (unsigned index = 0; index < manyThreads; ++index)
+        {
+          std::thread([core = range.lowCPU + int(index % width), spin = index % 2 == 0, &added] {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(core, &set);
+            if (sched_setaffinity(0, sizeof(set), &set) != 0) _exit(7);
+            added += 1;
+            volatile uint64_t count = 0;
+            if (spin)
+              for (;;) count = count + 1;
+            for (;;) pause();
+          }).detach();
+        }
+        while (added.load() < manyThreads) usleep(1000);
+        const char ok = 1;
+        if (write(up[1], &ok, 1) != 1) _exit(4);
       }
       else if (command == quit)
       {
@@ -414,9 +442,53 @@ int main()
          "after 100 moves the racing thread is pinned to index 1 of the final range (core " + std::to_string(raced[0]) +
              ", want " + std::to_string(current + 1) + ", helper failures " + std::to_string(raced[1]) + ")");
   checkPlacement(current, "after the race");
+
+  // How long a move holds a container with many threads frozen: the whole
+  // call bounds it, since the freeze is its first step and the thaw its last.
+  const char many = addMany;
+  char added = 0;
+  expect(write(container.request, &many, 1) == 1 && read(container.reply, &added, 1) == 1,
+         std::to_string(manyThreads) + " more pinned threads start, half of them spinning");
+  std::map<pid_t, int> manyIndex;
+  for (pid_t tid : threadsOf(leaf))
+  {
+    const std::vector<int> cpus = affinity(tid);
+    if (cpus.size() == 1) manyIndex[tid] = cpus[0] - current;
+  }
+  expect(manyIndex.size() >= manyThreads + width + 1, "every added thread is pinned (" + std::to_string(manyIndex.size()) + " pinned)");
+  std::vector<double> took;
+  for (int round = 0; round < 50; ++round)
+  {
+    std::string failure;
+    const uint16_t to = current == home ? uint16_t(home - 3) : home;
+    timespec before {}, after {};
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    const bool moved = PRODIGY_TEST_MOVE_DEDICATED_CORES(sliceFD, current, to, width, partitions, failure);
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    if (!moved)
+    {
+      expect(false, "many-thread round " + std::to_string(round) + " move: " + failure);
+      break;
+    }
+    took.push_back(double(after.tv_sec - before.tv_sec) * 1e3 + double(after.tv_nsec - before.tv_nsec) / 1e6);
+    current = to;
+  }
+  unsigned misplaced = 0;
+  for (const auto& [tid, index] : manyIndex)
+  {
+    const std::vector<int> cpus = affinity(tid);
+    if (cpus.size() != 1 || cpus[0] != current + index) ++misplaced;
+  }
+  expect(misplaced == 0, "after 50 many-thread moves every pinned thread is on its index (" + std::to_string(misplaced) + " misplaced)");
+  if (!took.empty())
+  {
+    std::sort(took.begin(), took.end());
+    std::printf("  frozen move with %zu threads: min %.3f ms, median %.3f ms, p90 %.3f ms, max %.3f ms over %zu moves\n",
+                threadsOf(leaf).size(), took.front(), took[took.size() / 2], took[took.size() * 9 / 10], took.back(), took.size());
+  }
   if (sliceFD >= 0) close(sliceFD);
 
-  if (container.pid > 0)
+  if (container.pid > 1)
   {
     const char bye = quit;
     (void)write(container.request, &bye, 1);
