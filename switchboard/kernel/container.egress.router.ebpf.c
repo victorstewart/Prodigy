@@ -5,7 +5,7 @@
 #include <switchboard/kernel/container.egress.policy.h>
 #include <switchboard/kernel/overlay.egress.device.h>
 #include <switchboard/kernel/packet.too.big.h>
-#include <switchboard/kernel/portal.routing.h>
+#include <switchboard/kernel/wormhole.local.h>
 
 __attribute__((__always_inline__)) static inline bool switchboardPrivateDirectLinkLocalRouteMatches(
     struct ethhdr *eth, void *end, struct ipv6hdr *outer)
@@ -375,14 +375,10 @@ int ct_egress(struct __sk_buff *skb)
         struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
         if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet))
         {
-          struct portal_definition portal = {};
-          if (switchboardPacketPortalDefinition(&pckt, false, &portal) == false ||
-              switchboardLearnPublicWormholeFlowIPv4(&pckt, &containerID, targetPort, &portal, SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT) == false ||
-              switchboardRewriteWormholeIPv4TargetSKB(skb, &pckt, targetPort) == false)
+          if (!switchboardLearnAndRewriteLocalWormholeIPv4(skb, &pckt, &containerID, targetPort, portalMeta->slot))
           {
             return NETKIT_DROP;
           }
-          skb->mark = SWITCHBOARD_WORMHOLE_SKB_MARK;
           return redirectContainerFragment(containerID.value[4], false) ? NETKIT_REDIRECT : NETKIT_DROP;
         }
 
@@ -469,14 +465,10 @@ int ct_egress(struct __sk_buff *skb)
       struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
       if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet))
       {
-        struct portal_definition portal = {};
-        if (switchboardPacketPortalDefinition(&pckt, true, &portal) == false ||
-            switchboardLearnPublicWormholeFlowIPv6(&pckt, &containerID, targetPort, &portal, SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT) == false ||
-            switchboardRewriteWormholeIPv6TargetSKB(skb, &pckt, &containerID, targetPort) == false)
+        if (!switchboardLearnAndRewriteLocalWormholeIPv6(skb, &pckt, &containerID, targetPort, portalMeta->slot))
         {
           return NETKIT_DROP;
         }
-        skb->mark = SWITCHBOARD_WORMHOLE_SKB_MARK;
         return redirectContainerFragment(containerID.value[4], false) ? NETKIT_REDIRECT : NETKIT_DROP;
       }
 

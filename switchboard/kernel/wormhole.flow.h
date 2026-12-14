@@ -34,7 +34,7 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowMat
 // A flow's recorded owner is live while it is still a target of the portal
 // slot that carries the flow: the wh_targets row {slot, owner container}
 // that Brain's wormhole opening writes and its closing removes. One hash
-// lookup in the selecting program's own wh_targets, no loop. Once the row
+// lookup in the shared wh_targets map, no loop. Once the row
 // is gone the owner is retired and can no longer hold the flow against the
 // slot's live target.
 __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwnerRetired(__u32 ownerSlot,

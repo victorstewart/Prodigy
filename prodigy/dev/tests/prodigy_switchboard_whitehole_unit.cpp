@@ -2888,6 +2888,26 @@ static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
   balancerProgram.close();
 }
 
+// Only remove a target pin that still names this fixture's own map.
+struct FixtureTargetPin
+{
+  String path = {};
+  uint32_t id = 0;
+
+  FixtureTargetPin(BPFProgram& program, uint32_t ifindex) : id(programMapID(program, "wh_targets"_ctv))
+  {
+    switchboardWormholeTargetPinPath(path, ifindex);
+  }
+
+  ~FixtureTargetPin()
+  {
+    const int fd = bpf_obj_get(path.c_str());
+    if (fd < 0) return;
+    if (id && switchboardKernelMapID(fd) == id) (void)unlink(path.c_str());
+    ::close(fd);
+  }
+};
+
 static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
 {
   const char *label = "switchboard_wormhole_shared_flow_ownership";
@@ -2917,6 +2937,7 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   uint32_t testIfindex = uint32_t(::getpid()) ^ 0x57484f4cu;
   String establishedPinPath = {};
   String pendingPinPath = {};
+  FixtureTargetPin targetPin(host, testIfindex);
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
   switchboardWormholePendingFlowPinPath(pendingPinPath, testIfindex);
   (void)unlink(establishedPinPath.c_str());
@@ -2950,6 +2971,8 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
     return;
   }
 
+  expectNamed(targetPin.id && programMapID(egress, "wh_targets"_ctv) == targetPin.id,
+              "host_and_hairpin_share_target_authority");
   uint32_t hostMapID = programMapID(host, "wh_flows"_ctv);
   uint32_t hostPendingMapID = programMapID(host, "wh_pending"_ctv);
   expectNamed(hostMapID != 0 && programMapID(ingress, "wh_flows"_ctv) == hostMapID && programMapID(egress, "wh_flows"_ctv) == hostMapID &&
@@ -2975,9 +2998,9 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
               "retained_ingress_preserves_consumed_authoritative_maps");
   expectNamed(switchboardProgramUsesPinnedWormholeFlowMaps(&retainedEgress, testIfindex),
               "retained_egress_preserves_consumed_authoritative_maps");
-  for (const char *name : {"wh_flows", "wh_pending"})
+  for (const char *name : {"wh_flows", "wh_pending", "wh_targets"})
   {
-    WormholeMapOverrideForTest missing {retainedIngress, name, -1};
+    WormholeMapOverrideForTest missing {retainedEgress, name, -1};
     expectNamed(!switchboardProgramUsesPinnedWormholeFlowMaps(&missing, testIfindex), name);
   }
   int foreignPendingFD = bpf_map_create(BPF_MAP_TYPE_LRU_HASH, nullptr, sizeof(switchboard_wormhole_flow_key),
@@ -2985,11 +3008,27 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(foreignPendingFD >= 0, "creates_independent_compatible_pending_map");
   if (foreignPendingFD >= 0)
   {
-    WormholeMapOverrideForTest foreign {retainedIngress, "wh_pending", foreignPendingFD};
+    WormholeMapOverrideForTest foreign {retainedEgress, "wh_pending", foreignPendingFD};
     expectNamed(switchboardProgramHasCompatibleWormholeFlowMaps(&foreign) &&
                     !switchboardProgramUsesPinnedWormholeFlowMaps(&foreign, testIfindex),
                 "retained_program_rejects_compatible_foreign_map_identity");
     ::close(foreignPendingFD);
+  }
+  bpf_map_create_opts targetOptions = {};
+  targetOptions.sz = sizeof(targetOptions);
+  targetOptions.map_flags = BPF_F_NO_PREALLOC;
+  int foreignTarget = bpf_map_create(BPF_MAP_TYPE_HASH, nullptr, sizeof(switchboard_wormhole_target_key),
+                                     sizeof(__u16), switchboardDevelopmentWhiteholeMapEntries, &targetOptions);
+  expectNamed(foreignTarget >= 0, "creates_independent_compatible_target_map");
+  if (foreignTarget >= 0)
+  {
+    WormholeMapOverrideForTest foreign {retainedEgress, "wh_targets", foreignTarget};
+    expectNamed(switchboardWormholeTargetMapCompatibleFD(foreignTarget) &&
+                    !switchboardProgramUsesPinnedWormholeFlowMaps(&foreign, testIfindex) &&
+                    !switchboardPinWormholeFlowMaps(&foreign, testIfindex) &&
+                    switchboardProgramUsesPinnedWormholeFlowMaps(&retainedEgress, testIfindex),
+                "foreign_target_cannot_displace_shared_pin");
+    ::close(foreignTarget);
   }
   bool establishedMapContract = false;
   bool pendingMapContract = false;
@@ -3685,8 +3724,7 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   // client. Exercise both directions through the two container egress roles:
   // client request first, then the selected container's public reply.
   expectNamed(updateProgramMapElement(egress, "ext_portals"_ctv, portal4, meta4) &&
-                  installSingleContainerPortalRing(egress, meta4.slot, selected) &&
-                  updateProgramMapElement(egress, "wh_targets"_ctv, target4, htons(8443)),
+                  installSingleContainerPortalRing(egress, meta4.slot, selected),
               "same_worker_ipv4_public_portal_installs_client_egress_route");
   egress.setArrayElement("ct_dev_map"_ctv, selected[4], containerIfindex);
   egress.setArrayElement("ct_dev_map"_ctv, replica2[4], replica2Ifindex);
@@ -3726,6 +3764,40 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, sameWorkerOwnerKey4, sameWorkerOwner4) &&
                   sameWorkerOwner4.disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC,
               "same_worker_ipv4_public_request_claims_shared_reply_owner");
+  {
+    switchboard_wormhole_flow observed = {};
+    auto request = [&] { return runNetkit(egress, sameWorkerRequest4, 0, packetOutput); };
+    auto owner = [&] { return lookupProgramMapElement(host, "wh_pending"_ctv, sameWorkerOwnerKey4, observed); };
+    expectNamed(installSingleContainerPortalRing(egress, meta4.slot, replica2) &&
+                    request() == NETKIT_REDIRECT && owner() &&
+                    std::memcmp(&observed, &sameWorkerOwner4, sizeof(observed)) == 0,
+                "hairpin_ring_move_keeps_live_owner");
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, target4) &&
+                    request() == NETKIT_REDIRECT && owner() &&
+                    std::memcmp(observed.container, replica2, sizeof(replica2)) == 0,
+                "hairpin_host_retirement_moves_pending_flow");
+    auto established = sameWorkerOwner4;
+    established.phase = SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
+    established.expiresAtNs = UINT64_MAX;
+    expectNamed(deleteProgramMapElement(host, "wh_pending"_ctv, sameWorkerOwnerKey4) &&
+                    updateProgramMapElement(host, "wh_flows"_ctv, sameWorkerOwnerKey4, established) &&
+                    request() == NETKIT_REDIRECT &&
+                    !lookupProgramMapElement(host, "wh_flows"_ctv, sameWorkerOwnerKey4, observed) &&
+                    owner() && std::memcmp(observed.container, replica2, sizeof(replica2)) == 0,
+                "hairpin_host_retirement_moves_established_flow");
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, target4Replica2) &&
+                    request() == NETKIT_DROP, "hairpin_missing_selected_target_drops");
+    auto aged = sameWorkerOwner4;
+    aged.expiresAtNs = 1;
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, target4Replica2, htons(8443)) &&
+                    updateProgramMapElement(host, "wh_pending"_ctv, sameWorkerOwnerKey4, aged) &&
+                    request() == NETKIT_DROP && owner() && observed.expiresAtNs == 1,
+                "hairpin_expired_owner_waits_for_collection");
+    expectNamed(updateProgramMapElement(host, "wh_targets"_ctv, target4, htons(8443)) &&
+                    installSingleContainerPortalRing(egress, meta4.slot, selected) &&
+                    updateProgramMapElement(host, "wh_pending"_ctv, sameWorkerOwnerKey4, sameWorkerOwner4),
+                "hairpin_restores_original_reply_owner");
+  }
   egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
   std::vector<uint8_t> sameWorkerReply4 = makeIPv4L4EthernetFrame(external4, client4, IPPROTO_UDP, 8443, 49'154);
   expectNamed(runNetkit(egress, sameWorkerReply4, 0, packetOutput) == NETKIT_REDIRECT,
@@ -3755,7 +3827,7 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(updateProgramMapElement(egress, "whiteholes"_ctv, clientWhitehole6, clientWhiteholeBinding) &&
                   updateProgramMapElement(egress, "ext_portals"_ctv, portal6, meta6) &&
                   installSingleContainerPortalRing(egress, meta6.slot, selected) &&
-                  updateProgramMapElement(egress, "wh_targets"_ctv, target6, htons(8443)),
+                  updateProgramMapElement(host, "wh_targets"_ctv, target6, htons(8443)),
               "same_worker_ipv6_installs_client_whitehole_binding");
   egress.setArrayElement("ct_net_policy"_ctv, 0, localClientPolicy);
   std::vector<uint8_t> sameWorkerRequest6 = makeIPv6L4EthernetFrame(client, external, IPPROTO_UDP, 49'154, 443);
@@ -4842,6 +4914,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
                          (hostedWhitehole ? 0x00001000u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
+  FixtureTargetPin targetPin(serverHost, testIfindex);
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
   switchboardWormholePendingFlowPinPath(pendingPinPath, testIfindex);
   (void)unlink(establishedPinPath.c_str());
@@ -5372,6 +5445,7 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
                          (clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? 0x00000200u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
+  FixtureTargetPin targetPin(serverHost, testIfindex);
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
   switchboardWormholePendingFlowPinPath(pendingPinPath, testIfindex);
   (void)unlink(establishedPinPath.c_str());

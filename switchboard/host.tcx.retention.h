@@ -75,35 +75,43 @@ static inline bool switchboardHostTCXValidBPFFSRoot(StringType auto&& bpffsRoot)
 static inline bool switchboardHostTCXReadPinnedMapIDs(StringType auto&& bpffsRoot,
                                                        uint32_t ifindex,
                                                        uint32_t& flowMapID,
-                                                       uint32_t& pendingMapID)
+                                                       uint32_t& pendingMapID,
+                                                       uint32_t& targetMapID)
 {
   flowMapID = 0;
   pendingMapID = 0;
+  targetMapID = 0;
   if (switchboardHostTCXValidBPFFSRoot(bpffsRoot) == false || ifindex == 0) return false;
 
   String flowPath = {};
   String pendingPath = {};
+  String targetPath = {};
+  switchboardWormholeTargetPinPathAt(targetPath, bpffsRoot, ifindex);
   switchboardHostTCXMapPinPath(flowPath, bpffsRoot, ifindex, false);
   switchboardHostTCXMapPinPath(pendingPath, bpffsRoot, ifindex, true);
   int flowFD = bpf_obj_get(flowPath.c_str());
   int pendingFD = bpf_obj_get(pendingPath.c_str());
-  const bool valid = switchboardWormholeEstablishedFlowMapCompatibleFD(flowFD) &&
+  int targetFD = bpf_obj_get(targetPath.c_str());
+  const bool valid = switchboardWormholeTargetMapCompatibleFD(targetFD) &&
+                     switchboardWormholeEstablishedFlowMapCompatibleFD(flowFD) &&
                      switchboardWormholePendingFlowMapCompatibleFD(pendingFD);
   if (valid)
   {
     flowMapID = switchboardKernelMapID(flowFD);
     pendingMapID = switchboardKernelMapID(pendingFD);
+    targetMapID = switchboardKernelMapID(targetFD);
   }
   if (flowFD >= 0) ::close(flowFD);
   if (pendingFD >= 0) ::close(pendingFD);
-  return valid && flowMapID != 0 && pendingMapID != 0;
+  if (targetFD >= 0) ::close(targetFD);
+  return valid && flowMapID != 0 && pendingMapID != 0 && targetMapID != 0;
 }
 
-static inline bool switchboardHostTCXProgramUsesMaps(int programFD, uint32_t flowMapID, uint32_t pendingMapID)
+static inline bool switchboardHostTCXProgramUsesMaps(int programFD, uint32_t flowMapID, uint32_t pendingMapID, uint32_t targetMapID)
 {
   struct bpf_prog_info info = {};
   __u32 infoBytes = sizeof(info);
-  if (programFD < 0 || flowMapID == 0 || pendingMapID == 0 ||
+  if (programFD < 0 || flowMapID == 0 || pendingMapID == 0 || targetMapID == 0 ||
       bpf_prog_get_info_by_fd(programFD, &info, &infoBytes) != 0 || info.nr_map_ids == 0)
   {
     return false;
@@ -116,12 +124,14 @@ static inline bool switchboardHostTCXProgramUsesMaps(int programFD, uint32_t flo
   if (bpf_prog_get_info_by_fd(programFD, &request, &infoBytes) != 0 || request.nr_map_ids != mapIDs.size()) return false;
   bool hasFlow = false;
   bool hasPending = false;
+  bool hasTarget = false;
   for (__u32 mapID : mapIDs)
   {
     hasFlow |= mapID == flowMapID;
     hasPending |= mapID == pendingMapID;
+    hasTarget |= mapID == targetMapID;
   }
-  return hasFlow && hasPending;
+  return hasFlow && hasPending && hasTarget;
 }
 
 static inline bool switchboardHostTCXIdentityFromFDs(int linkFD,
@@ -130,18 +140,19 @@ static inline bool switchboardHostTCXIdentityFromFDs(int linkFD,
                                                       SwitchboardHostTCXDirection direction,
                                                       uint32_t flowMapID,
                                                       uint32_t pendingMapID,
+                                                      uint32_t targetMapID,
                                                       SwitchboardHostTCXRetentionIdentity& identity)
 {
   struct bpf_link_info link = {};
   struct bpf_prog_info program = {};
   __u32 linkBytes = sizeof(link);
   __u32 programBytes = sizeof(program);
-  if (linkFD < 0 || programFD < 0 || flowMapID == 0 || pendingMapID == 0 ||
+  if (linkFD < 0 || programFD < 0 || flowMapID == 0 || pendingMapID == 0 || targetMapID == 0 ||
       bpf_obj_get_info_by_fd(linkFD, &link, &linkBytes) != 0 || bpf_prog_get_info_by_fd(programFD, &program, &programBytes) != 0 ||
       link.type != BPF_LINK_TYPE_TCX || link.id == 0 || link.prog_id == 0 || link.prog_id != program.id ||
       link.tcx.ifindex != ifindex || link.tcx.attach_type != switchboardHostTCXAttachType(direction) ||
       std::strncmp(reinterpret_cast<const char *>(program.name), switchboardHostTCXProgramName(direction), BPF_OBJ_NAME_LEN) != 0 ||
-      switchboardHostTCXProgramUsesMaps(programFD, flowMapID, pendingMapID) == false)
+      switchboardHostTCXProgramUsesMaps(programFD, flowMapID, pendingMapID, targetMapID) == false)
   {
     return false;
   }
@@ -186,7 +197,7 @@ static inline bool switchboardHostTCXOpenPinnedLink(StringType auto&& bpffsRoot,
 
 // Absence is a separately observable recovery state.  Do not mistake a
 // partially retained pair for absence: both directions, both retention pins,
-// and both authoritative flow-map pins must be absent.
+// and all authoritative flow and target pins must be absent.
 static inline bool switchboardHostTCXPairCleanlyAbsent(uint32_t ifindex, StringType auto&& bpffsRoot)
 {
   if (switchboardHostTCXValidBPFFSRoot(bpffsRoot) == false || ifindex == 0) return false;
@@ -200,19 +211,23 @@ static inline bool switchboardHostTCXPairCleanlyAbsent(uint32_t ifindex, StringT
   if (ingressPin >= 0) ::close(ingressPin);
   if (egressPin >= 0) ::close(egressPin);
   String flowPath = {}, pendingPath = {};
+  String targetPath = {};
+  switchboardWormholeTargetPinPathAt(targetPath, bpffsRoot, ifindex);
   switchboardHostTCXMapPinPath(flowPath, bpffsRoot, ifindex, false);
   switchboardHostTCXMapPinPath(pendingPath, bpffsRoot, ifindex, true);
   int flowFD = bpf_obj_get(flowPath.c_str()); const bool flowAbsent = flowFD < 0 && errno == ENOENT;
   if (flowFD >= 0) ::close(flowFD);
   int pendingFD = bpf_obj_get(pendingPath.c_str()); const bool pendingAbsent = pendingFD < 0 && errno == ENOENT;
   if (pendingFD >= 0) ::close(pendingFD);
+  int targetFD = bpf_obj_get(targetPath.c_str()); const bool targetAbsent = targetFD < 0 && errno == ENOENT;
+  if (targetFD >= 0) ::close(targetFD);
   auto attachPointEmpty = [&](enum bpf_attach_type attachType) {
     __u32 programID = 0;
     struct bpf_prog_query_opts query = {};
     query.sz = sizeof(query); query.prog_ids = &programID; query.prog_cnt = 1;
     return bpf_prog_query_opts(ifindex, attachType, &query) == 0 && query.prog_cnt == 0;
   };
-  return pinsAbsent && flowAbsent && pendingAbsent && attachPointEmpty(BPF_TCX_INGRESS) && attachPointEmpty(BPF_TCX_EGRESS);
+  return pinsAbsent && flowAbsent && pendingAbsent && targetAbsent && attachPointEmpty(BPF_TCX_INGRESS) && attachPointEmpty(BPF_TCX_EGRESS);
 }
 
 static inline bool switchboardHostTCXReadPinnedIdentity(StringType auto&& bpffsRoot,
@@ -224,13 +239,14 @@ static inline bool switchboardHostTCXReadPinnedIdentity(StringType auto&& bpffsR
   int programFD = -1;
   uint32_t flowMapID = 0;
   uint32_t pendingMapID = 0;
+  uint32_t targetMapID = 0;
   bool valid = switchboardHostTCXOpenPinnedLink(bpffsRoot, expected.interfaceIndex, expected.direction, linkFD, present) && present &&
-               switchboardHostTCXReadPinnedMapIDs(bpffsRoot, expected.interfaceIndex, flowMapID, pendingMapID);
+               switchboardHostTCXReadPinnedMapIDs(bpffsRoot, expected.interfaceIndex, flowMapID, pendingMapID, targetMapID);
   struct bpf_link_info link = {};
   __u32 linkBytes = sizeof(link);
   if (valid && bpf_obj_get_info_by_fd(linkFD, &link, &linkBytes) == 0) programFD = bpf_prog_get_fd_by_id(link.prog_id);
   valid = valid && programFD >= 0 && switchboardHostTCXIdentityFromFDs(linkFD, programFD, expected.interfaceIndex,
-                                                                         expected.direction, flowMapID, pendingMapID, observed) &&
+                                                                         expected.direction, flowMapID, pendingMapID, targetMapID, observed) &&
           switchboardHostTCXIdentityEquals(expected, observed);
   if (programFD >= 0) ::close(programFD);
   if (linkFD >= 0) ::close(linkFD);
@@ -249,12 +265,13 @@ static inline bool switchboardHostTCXReadAnyPinnedIdentity(StringType auto&& bpf
   int programFD = -1;
   uint32_t flowMapID = 0;
   uint32_t pendingMapID = 0;
-  bool valid = switchboardHostTCXReadPinnedMapIDs(bpffsRoot, ifindex, flowMapID, pendingMapID);
+  uint32_t targetMapID = 0;
+  bool valid = switchboardHostTCXReadPinnedMapIDs(bpffsRoot, ifindex, flowMapID, pendingMapID, targetMapID);
   struct bpf_link_info link = {};
   __u32 linkBytes = sizeof(link);
   if (valid && bpf_obj_get_info_by_fd(linkFD, &link, &linkBytes) == 0) programFD = bpf_prog_get_fd_by_id(link.prog_id);
   valid = valid && programFD >= 0 &&
-          switchboardHostTCXIdentityFromFDs(linkFD, programFD, ifindex, direction, flowMapID, pendingMapID, observed);
+          switchboardHostTCXIdentityFromFDs(linkFD, programFD, ifindex, direction, flowMapID, pendingMapID, targetMapID, observed);
   if (programFD >= 0) ::close(programFD);
   ::close(linkFD);
   return valid;
@@ -268,14 +285,15 @@ static inline bool switchboardHostTCXOpenCurrent(uint32_t ifindex,
 {
   uint32_t flowMapID = 0;
   uint32_t pendingMapID = 0;
+  uint32_t targetMapID = 0;
   BPFProgram::TCXIdentity borrowed = {};
-  if (switchboardHostTCXReadPinnedMapIDs(bpffsRoot, ifindex, flowMapID, pendingMapID) == false ||
+  if (switchboardHostTCXReadPinnedMapIDs(bpffsRoot, ifindex, flowMapID, pendingMapID, targetMapID) == false ||
       BPFProgram::openTCXIdentity(ifindex, switchboardHostTCXAttachType(direction), expectedProgramID, borrowed) == false)
   {
     return false;
   }
   const bool valid = switchboardHostTCXIdentityFromFDs(borrowed.linkFD, borrowed.programFD, ifindex, direction,
-                                                        flowMapID, pendingMapID, identity);
+                                                        flowMapID, pendingMapID, targetMapID, identity);
   BPFProgram::closeTCXIdentity(borrowed);
   return valid;
 }
