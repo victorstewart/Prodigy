@@ -1601,6 +1601,19 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityTransitionView& tran
   prodigySerializeAuthorityTransition(serializer, transition);
 }
 
+// Project the validated transition into a detached candidate. Legacy
+// internal builders leave the locally captured application IDs untouched.
+static inline void prodigyProjectMasterAuthorityCandidate(
+    auto& snapshot, const ProdigyMasterAuthorityStateTransition& candidate)
+{
+  auto& package = snapshot.masterAuthority;
+  package.runtimeState = candidate.runtimeState;
+  package.servingRuntimeStates = candidate.servingRuntimeStates;
+  if (candidate.version == 12)
+    prodigyInstallApplicationIDs(candidate.applicationIDs, package.reservedApplicationIDsByName,
+                                 package.reservedApplicationNamesByID, package.nextReservableApplicationID);
+}
+
 // An adopted machine's explicit peer or address list is operator authority.
 // Resource probing still supplies capacity, but must not turn an incidental
 // management/NAT interface into a second cluster identity.
@@ -14965,6 +14978,18 @@ public:
     PreparedMasterAuthorityRuntimeState runtime;
     Vector<BrainReplicatedContainerRuntimeState> servingRuntimeStates;
     bool configChanged = false;
+    ProdigyApplicationIDFrontier applicationIDs;
+    ProdigyApplicationIDFrontier previousApplicationIDs;
+
+    // A concurrent local addition can be a subset of the candidate and
+    // still invalidate the snapshot prepared for this generation.
+    bool applicationIDsUnchanged(const Brain& brain) const
+    {
+      if (!applicationIDs.cursor) return true;
+      ProdigyApplicationIDFrontier current;
+      return brain.authorityCommitTimeoutMs && brain.captureApplicationIDFrontier(current) &&
+             current.cursor == previousApplicationIDs.cursor && current.entries == previousApplicationIDs.entries;
+    }
   };
 
   bool prepareReplicatedMasterAuthorityTransition(
@@ -15005,6 +15030,18 @@ public:
     {
       return false;
     }
+
+    ProdigyApplicationIDFrontier previousApplicationIDs;
+    if (incoming.version == 12)
+    {
+      if (!authorityCommitTimeoutMs || !incoming.applicationIDs.cursor ||
+          !canInstallApplicationIDFrontier(incoming.applicationIDs) ||
+          !captureApplicationIDFrontier(previousApplicationIDs)) return false;
+      if (incoming.runtimeState.generation == masterAuthorityRuntimeState.generation &&
+          (incoming.applicationIDs.cursor != previousApplicationIDs.cursor ||
+           incoming.applicationIDs.entries != previousApplicationIDs.entries)) return false;
+    }
+    else if (incoming.applicationIDs.cursor || !incoming.applicationIDs.entries.empty()) return false;
 
     String currentConfig;
     String incomingConfig;
@@ -15108,12 +15145,15 @@ public:
     prepared.servingRuntimeStates = incoming.servingRuntimeStates;
     prepared.config = std::move(ownedIncoming);
     prepared.configChanged = configChanged;
+    prepared.applicationIDs = incoming.applicationIDs;
+    prepared.previousApplicationIDs = std::move(previousApplicationIDs);
     return true;
   }
 
   bool applyPreparedMasterAuthorityTransition(
       PreparedMasterAuthorityTransition prepared, bool persist, bool alreadyDurable = false)
   {
+    if (!prepared.applicationIDsUnchanged(*this)) return false;
     // Asynchronous ownership persistence belongs to the candidate commit.
     // This legacy claim remains solely on the synchronous compatibility path.
     if (!alreadyDurable)
@@ -15133,6 +15173,11 @@ public:
     const auto previousPlans = deploymentPlans;
     statefulServingRuntimeStates = std::move(prepared.servingRuntimeStates);
     brainConfig = std::move(prepared.config);
+    // Synchronous persistence captures the live package. Install the same
+    // frontier that an asynchronous writer includes in its detached snapshot.
+    if (prepared.applicationIDs.cursor)
+      prodigyInstallApplicationIDs(prepared.applicationIDs, reservedApplicationIDsByName,
+                                   reservedApplicationNamesByID, nextReservableApplicationID);
     // This transition carries the full config. Schema-only projection would
     // change its bytes after the durable receipt and invalidate its replay.
     if (applyPreparedMasterAuthorityRuntimeState(std::move(prepared.runtime), persist, alreadyDurable, false))
@@ -15147,6 +15192,9 @@ public:
     brainConfig = std::move(previousConfig);
     statefulServingRuntimeStates = std::move(previousServing);
     deploymentPlans = previousPlans;
+    if (prepared.applicationIDs.cursor)
+      prodigyInstallApplicationIDs(prepared.previousApplicationIDs, reservedApplicationIDsByName,
+                                   reservedApplicationNamesByID, nextReservableApplicationID);
     (void)configurePendingElasticAddressReleaseFence(masterAuthorityRuntimeState);
     return false;
   }
@@ -15374,6 +15422,11 @@ public:
     if (std::any_of(candidate.runtimeState.transportCredentialEnrollmentOperations.begin(),
           candidate.runtimeState.transportCredentialEnrollmentOperations.end(),
           [](const auto& operation) { return operation.protocolVersion >= 2; })) candidate.version = 9;
+    if (pending->prepared.applicationIDs.cursor)
+    {
+      candidate.version = 12;
+      candidate.applicationIDs = pending->prepared.applicationIDs;
+    }
     const std::weak_ptr<PendingReplicatedMasterAuthorityTransition> weakPending = pending;
     const UpdateSelfPersistenceAdmission ownershipAdmission =
         claimLocalClusterOwnershipAsync(candidate.brainConfig.clusterUUID,
@@ -15383,7 +15436,8 @@ public:
           auto pending = weakPending.lock();
           if (!pending || pendingReplicatedMasterAuthorityTransition != pending) return;
           BrainView *currentPeer = nullptr;
-          if (!owned || !pendingReplicatedMasterAuthorityTransitionIsCurrent(pending, currentPeer))
+          if (!owned || !pending->prepared.applicationIDsUnchanged(*this) ||
+              !pendingReplicatedMasterAuthorityTransitionIsCurrent(pending, currentPeer))
           {
             pendingReplicatedMasterAuthorityTransition.reset();
             resumeQueuedReplicatedMasterAuthorityTransitions();
