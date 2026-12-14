@@ -6646,6 +6646,10 @@ public:
     // Every later launch of this member, including an in-place restart,
     // must recover rather than start empty.
     container->plan.initialEmptyStoreAuthorized = false;
+    // A new shard group's member keeps its feeders from scheduled from now
+    // on; this plan is what a new master reads from this machine's inventory.
+    if (container->plan.isStateful)
+      prodigyStatefulSeedingSubscribesFromScheduled(container->plan.subscriptions, container->plan.statefulMeshRoles.seeding);
     // Only now may this machine's Switchboard route new public flows to it;
     // its egress bindings have been installed since launch.
     admitLocalIngress(container);

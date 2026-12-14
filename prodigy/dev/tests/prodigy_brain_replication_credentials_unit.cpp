@@ -48,6 +48,9 @@ public:
     {
       passed += 1;
       basics_log("PASS: %s\n", name);
+      // A gate proves each expected check ran by its name; silence is not a pass.
+      static const bool printPasses = std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr;
+      if (printPasses) dprintf(STDERR_FILENO, "PASS: %s\n", name);
     }
     else
     {
@@ -44138,10 +44141,42 @@ static void testNewShardGroupMemberSubscribesToFeedersFromHealth(TestSuite& suit
 
   serve(first);
   serve(third);
+  if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+    dprintf(STDERR_FILENO, "new_shard_group_after_health start=%u/%u/%u feeders=%u/%u/%u\n", unsigned(seedingStart(first)),
+            unsigned(seedingStart(second)), unsigned(seedingStart(third)), feeders(first), feeders(second), feeders(third));
   suite.expect(seedingStart(first) == ContainerState::scheduled && seedingStart(second) == ContainerState::scheduled &&
                    feeders(first) == 2 && feeders(second) == 2 && feeders(third) == 2 &&
                    disposition(first) == StatefulInitialStoreDisposition::mustRecover,
                "new_shard_group_member_after_health_has_both_feeders");
+
+  // A master takeover right after the first healthy report: the replicated
+  // container state carries the scheduled start, and a plan recorded healthy
+  // that still says healthy (replicated before the move, or a Neuron's own
+  // plan) is restored with the scheduled start too.
+  {
+    BrainReplicatedContainerRuntimeState state = {};
+    suite.require(brain.captureReplicatedContainerRuntimeState(second, state), "new_shard_group_member_state_captured");
+    auto stateStart = [&](const ContainerPlan& plan) -> ContainerState {
+      auto it = plan.subscriptions.find(roles.seeding);
+      return it == plan.subscriptions.end() ? ContainerState::none : it->second.startAt;
+    };
+    const bool replicatedScheduled = stateStart(state.plan) == ContainerState::scheduled;
+    ContainerView restored = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, state.plan);
+    state.plan.subscriptions.find(roles.seeding)->second.startAt = ContainerState::healthy;
+    ContainerView stale = {};
+    brain.applyContainerRuntimePlanToView(&stale, &machines[1], &deployment, state.plan);
+    state.plan.state = ContainerState::scheduled;
+    state.plan.runtimeReady = false;
+    ContainerView unserved = {};
+    brain.applyContainerRuntimePlanToView(&unserved, &machines[1], &deployment, state.plan);
+    brain.mesh = &mesh;
+    suite.expect(replicatedScheduled && seedingStart(&restored) == ContainerState::scheduled &&
+                     seedingStart(&stale) == ContainerState::scheduled && seedingStart(&unserved) == ContainerState::healthy,
+                 "new_shard_group_member_takeover_after_health_keeps_feeders_from_scheduled");
+  }
+
   first->state = ContainerState::crashedRestarting;
   first->runtimeReady = false;
   deployment.handleContainerStateChange(first, false);

@@ -525,6 +525,9 @@ public:
     {
       passed += 1;
       basics_log("PASS: %s\n", name);
+      // A gate proves each expected check ran by its name; silence is not a pass.
+      static const bool printPasses = std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr;
+      if (printPasses) dprintf(STDERR_FILENO, "PASS: %s\n", name);
     }
     else
     {

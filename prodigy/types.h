@@ -13809,6 +13809,17 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
   return StatefulInitialStoreDisposition::initialEmptyAuthorized;
 }
 
+// A member of a newly constructed shard group subscribes to its group's
+// seeding role from its first healthy report. Once it has served, that
+// subscription starts at scheduled, so every later launch has its feeders.
+static inline void prodigyStatefulSeedingSubscribesFromScheduled(bytell_hash_map<uint64_t, Subscription>& subscriptions,
+                                                                 uint64_t seeding)
+{
+  if (auto it = subscriptions.find(seeding); seeding != 0 && it != subscriptions.end() &&
+      it->second.startAt == ContainerState::healthy)
+    it->second.startAt = ContainerState::scheduled;
+}
+
 static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDispositionForPlan(
     const ContainerPlan& plan)
 {

@@ -14431,6 +14431,12 @@ public:
     container->initialEmptyStoreAuthorized = plan.initialEmptyStoreAuthorized &&
         plan.state != ContainerState::healthy && !plan.runtimeReady;
     container->subscriptions = plan.subscriptions;
+    // Likewise a new shard group's member recorded healthy or ready keeps its
+    // feeders from scheduled, even if the master that saw its first healthy
+    // report replicated the earlier start before it went away.
+    if (container->isStateful && (plan.state == ContainerState::healthy || plan.runtimeReady))
+      prodigyStatefulSeedingSubscribesFromScheduled(container->subscriptions,
+                                                    container->effectiveStatefulMeshRoles(deployment->plan).seeding);
     container->advertisements = plan.advertisements;
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
     container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
