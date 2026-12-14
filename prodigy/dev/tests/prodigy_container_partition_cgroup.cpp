@@ -131,8 +131,12 @@ static bool addedCpuset = false;
 
 static void cleanup()
 {
-  for (pid_t pid : pids) kill(pid, SIGKILL);
-  for (pid_t pid : pids) waitpid(pid, nullptr, 0);
+  // Only children this test forked: a failed fork leaves -1, and kill(-1)
+  // would signal every process the caller may reach.
+  for (pid_t pid : pids)
+    if (pid > 1) kill(pid, SIGKILL);
+  for (pid_t pid : pids)
+    if (pid > 1) waitpid(pid, nullptr, 0);
   pids.clear();
   for (const char *child : {"/A.slice/leaf", "/A.slice", "/B.slice/leaf", "/B.slice", "/C.slice/leaf", "/C.slice",
                             "/iso.slice/leaf", "/iso.slice", "/iso2.slice/leaf", "/iso2.slice", ""})
