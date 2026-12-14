@@ -151,8 +151,14 @@ static void createNonemptySegmentFixture(const char *path)
   {
     if (index > 0 && index % descriptorFixtureValuesPerSession == 0)
     {
-      // Flush before closing: a session closed with its writes still in the memtable can come back
-      // without them, which would leave fewer segments than the recovery check needs.
+      // Open fault in TidesDB 10.2.1, owned by lane P-T and not fixed here: a value-log
+      // reclaim race. engine_vlog_gc restates segment liveness from the installed sstables
+      // before vlog_reclaim reads the builders' floors, so a flush that installs and drops
+      // its floors in between has its segments unlinked (keys remain, values read TDB_ERR_IO).
+      // Each reopen zeroes segment live counts and queues that GC while the recovered WAL
+      // generation flushes. Flushing before close leaves no recovered generation, which
+      // avoids the race; without it the fixture can recover fewer than 1024 segments.
+      // Remove this flush once the fault is fixed.
       require(tidesdb_flush_memtable(db) == TDB_SUCCESS, "flush descriptor fixture session");
       require(tidesdb_close(db) == TDB_SUCCESS, "close descriptor fixture session");
       db = openDescriptorFixture(path);
