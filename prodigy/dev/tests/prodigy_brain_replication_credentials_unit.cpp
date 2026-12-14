@@ -53739,6 +53739,7 @@ int main(void)
         "async-bundle",
         "async-core",
         "async-persistence-callers",
+        "authority-majority",
         "async-recovery",
         "async-request",
         "async-retirement",
