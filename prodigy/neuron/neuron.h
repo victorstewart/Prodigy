@@ -1207,16 +1207,43 @@ protected:
     return false;
   }
 
+  // A state-upload cold restart that settled after its upload was applied.
+  // Retire a failed UUID before reporting it, as the upload path does, so a
+  // spin frame Brain queued earlier cannot create an untracked owner. The
+  // upload can no longer be rejected; a full fence closes the stream as
+  // killContainer does.
+  void finishRestoredContainerRestart(uint128_t containerUUID, bool restarted, String restartFailure)
+  {
+    if (!restarted && !retireContainerLaunch(containerUUID))
+    {
+      basics_log("neuron restored restart retirement fence full uuid=%llu\n", (unsigned long long)containerUUID);
+      if (brain != nullptr)
+      {
+        brain->commandsRejected = true;
+        queueCloseIfActive(brain);
+      }
+      return;
+    }
+    if (!restarted && restartFailure.size() == 0)
+    {
+      restartFailure.assign("container process missing during neuron restore"_ctv);
+    }
+    reportContainerFailed(containerUUID, 0, 0, restartFailure, restarted);
+  }
+
   // The process restart itself. Tests substitute it to exercise the failure
   // report without starting a real process.
-  virtual bool restartContainerProcess(Container *container, String *restartFailure)
+  virtual void restartContainerProcess(Container *container, ContainerManager::RestartCompletion done)
   {
-    return ContainerManager::restartContainer(container, restartFailure);
+    ContainerManager::restartContainer(container, std::move(done));
   }
 
   // Brain was told restarted=true when the process failed. A restart that
   // cannot start the process again tears the container down, so Brain must
   // hear a named terminal failure or it keeps the replica forever.
+  //
+  // The restart can await the artifact worker. False once it has failed;
+  // true while it runs or after it started the process.
   bool restartFailedContainerOrReport(Container *container)
   {
     if (container == nullptr)
@@ -1225,18 +1252,18 @@ protected:
     }
     // The failed restart can free the container: keep its identity first.
     const uint128_t containerUUID = container->plan.uuid;
-    String restartFailure = {};
-    if (restartContainerProcess(container, &restartFailure))
-    {
-      return true;
-    }
-    if (restartFailure.size() > 0)
-    {
-      basics_log("neuron container restart failed uuid=%llu reason=%s\n",
-                 (unsigned long long)containerUUID, restartFailure.c_str());
-      reportContainerFailed(containerUUID, Time::now<TimeResolution::ms>(), 0, restartFailure, false);
-    }
-    return false;
+    auto failed = std::make_shared<bool>(false);
+    restartContainerProcess(container, [this, containerUUID, failed](bool restarted, String restartFailure) {
+      if (restarted) return;
+      *failed = true;
+      if (restartFailure.size() > 0)
+      {
+        basics_log("neuron container restart failed uuid=%llu reason=%s\n",
+                   (unsigned long long)containerUUID, restartFailure.c_str());
+        reportContainerFailed(containerUUID, Time::now<TimeResolution::ms>(), 0, restartFailure, false);
+      }
+    });
+    return *failed == false;
   }
 
   virtual bool resumeFailedContainerRestart(Container *container)
@@ -9187,6 +9214,8 @@ public:
       return;
     }
 
+    if (deferFrameBehindRestart(topic, message, args, terminal)) return;
+
     switch (NeuronTopic(message->topic))
     {
       case NeuronTopic::transportCredentialLifecycle:
@@ -9636,17 +9665,10 @@ public:
               if (!container->artifactQuotaVerified)
                 std::fprintf(stderr, "restoreContainer retained rootfs simple quota unavailable uuid=%llu\n",
                              (unsigned long long)container->plan.uuid);
-              String storageHydrationFailure = {};
-              if (ContainerManager::hydrateObservedContainerStorageBackend(container, &storageHydrationFailure) == false)
-              {
-                // Keep the observed process under its normal lifecycle owner.
-                // The backend fields remain empty, so a later crash-backoff
-                // replacement safely refuses an unproven storage handoff.
-                std::fprintf(stderr,
-                             "restoreContainer retained storage backend unavailable uuid=%llu reason=%s\n",
-                             (unsigned long long)container->plan.uuid,
-                             storageHydrationFailure.c_str());
-              }
+              // Proving the retained storage waits on the member's dirty data,
+              // so it runs on the artifact worker. It holds the container's
+              // storage turn until done; the backend stays empty meanwhile.
+              ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
               container->pidfd = syscall(SYS_pidfd_open, container->pid, 0);
               container->nonChildPidfdLiveness = false;
               if (container->pidfd >= 0)
@@ -9756,7 +9778,27 @@ public:
                     close(container->cgroup);
                     container->cgroup = -1;
                   }
-                  restarted = ContainerManager::restartContainer(container, &restartFailure);
+                  // The cold restart awaits the artifact worker. An outcome
+                  // known before it suspends is handled below as before; a
+                  // later one is retired and reported when it settles.
+                  struct RestartOutcome {
+                    bool settled = false;
+                    bool restarted = false;
+                    bool restoring = true;
+                    String failure;
+                  };
+                  auto outcome = std::make_shared<RestartOutcome>();
+                  ContainerManager::restartContainer(container,
+                      [this, restoredUUID, outcome](bool started, String failure) {
+                        outcome->settled = true;
+                        outcome->restarted = started;
+                        outcome->failure = std::move(failure);
+                        if (!outcome->restoring) finishRestoredContainerRestart(restoredUUID, started, std::move(outcome->failure));
+                      });
+                  outcome->restoring = false;
+                  if (!outcome->settled) continue;
+                  restarted = outcome->restarted;
+                  restartFailure = std::move(outcome->failure);
                 }
                 else
                 {
@@ -11978,6 +12020,100 @@ public:
         }
       default:
         break;
+    }
+  }
+
+  // Brain lifecycle frames naming a container whose restart awaits the
+  // artifact worker. Today's restart ran to completion on Ring, so no frame
+  // could arrive mid-restart; these are handled in arrival order once it
+  // settles, exactly as if they had arrived then. A replaced Brain stream
+  // drops them: its successor replays authoritative state.
+  struct alignas(16) DeferredFrameBlock { uint8_t bytes[16]; };
+  struct DeferredContainerFrame {
+    std::vector<DeferredFrameBlock> blocks;
+    Message *message(void) { return reinterpret_cast<Message *>(blocks.data()); }
+  };
+  struct DeferredRestartFrames {
+    const void *brainStream = nullptr;
+    uint64_t brainGeneration = 0;
+    std::deque<DeferredContainerFrame> frames;
+  };
+  bytell_hash_map<uint128_t, DeferredRestartFrames> framesBehindRestart;
+
+  void deferFramesBehindRestart(uint128_t containerUUID) override
+  {
+    if (framesBehindRestart.find(containerUUID) != framesBehindRestart.end()) return;
+    DeferredRestartFrames& entry = framesBehindRestart[containerUUID];
+    entry.brainStream = brain;
+    entry.brainGeneration = brain ? brain->ioGeneration : 0;
+  }
+
+  bool containerRestartInFlight(uint128_t containerUUID) const override
+  {
+    return framesBehindRestart.find(containerUUID) != framesBehindRestart.end();
+  }
+
+  static bool frameNamesRestartableContainer(NeuronTopic topic)
+  {
+    switch (topic)
+    {
+      case NeuronTopic::killContainer:
+      case NeuronTopic::stopDrainedReplacement:
+      case NeuronTopic::updateContainerInPlace:
+      case NeuronTopic::adjustContainerResources:
+      case NeuronTopic::changeContainerLifetime:
+      case NeuronTopic::spinContainer:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // Each of these topics leads with the container (or predecessor) UUID,
+  // read exactly as its handler reads it.
+  bool deferFrameBehindRestart(NeuronTopic topic, Message *message, uint8_t *args, uint8_t *terminal)
+  {
+    if (framesBehindRestart.empty() || !frameNamesRestartableContainer(topic) ||
+        terminal - args < ptrdiff_t(sizeof(uint128_t)))
+      return false;
+    uint128_t containerUUID = 0;
+    uint8_t *cursor = args;
+    Message::extractArg<ArgumentNature::fixed>(cursor, containerUUID);
+    if (cursor > terminal) return false;
+    auto deferred = framesBehindRestart.find(containerUUID);
+    if (deferred == framesBehindRestart.end()) return false;
+    DeferredContainerFrame frame;
+    frame.blocks.resize((size_t(message->size) + sizeof(DeferredFrameBlock) - 1) / sizeof(DeferredFrameBlock));
+    memcpy(frame.blocks.data(), message, message->size);
+    deferred->second.frames.push_back(std::move(frame));
+    return true;
+  }
+
+  void replayFramesBehindRestart(uint128_t containerUUID) override
+  {
+    auto deferred = framesBehindRestart.find(containerUUID);
+    if (deferred == framesBehindRestart.end()) return;
+    DeferredRestartFrames pending = std::move(deferred->second);
+    framesBehindRestart.erase(deferred);
+    const uint64_t generation = brain ? brain->ioGeneration : 0;
+    while (!pending.frames.empty())
+    {
+      DeferredContainerFrame frame = std::move(pending.frames.front());
+      pending.frames.pop_front();
+      if (brain == nullptr || pending.brainStream != brain || pending.brainGeneration != generation) continue;
+      auto again = framesBehindRestart.find(containerUUID);
+      if (again != framesBehindRestart.end())
+      {
+        // A replayed frame began another restart: the rest wait for it.
+        again->second.frames.push_front(std::move(frame));
+        while (!pending.frames.empty())
+        {
+          again->second.frames.push_back(std::move(pending.frames.front()));
+          pending.frames.pop_front();
+        }
+        return;
+      }
+      neuronHandler(frame.message());
     }
   }
 

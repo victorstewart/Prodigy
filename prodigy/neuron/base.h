@@ -170,7 +170,8 @@ public:
   uint64_t beginPendingContainerLaunch(const ContainerPlan& plan)
   {
     if (plan.uuid == 0 || terminalContainerLaunchUUIDs.contains(plan.uuid) ||
-        containers.contains(plan.uuid) || pendingContainerLaunchPlans.contains(plan.uuid))
+        containers.contains(plan.uuid) || pendingContainerLaunchPlans.contains(plan.uuid) ||
+        containerRestartInFlight(plan.uuid))
     {
       return 0;
     }
@@ -318,6 +319,22 @@ public:
   }
 
   virtual void pushContainer(Container *container) = 0;
+  // A container restart awaiting the artifact worker defers Brain lifecycle
+  // frames for its UUID; the restart replays them when it settles.
+  virtual void deferFramesBehindRestart(uint128_t containerUUID)
+  {
+    (void)containerUUID;
+  }
+  virtual void replayFramesBehindRestart(uint128_t containerUUID)
+  {
+    (void)containerUUID;
+  }
+  // A restarting container owns its UUID even before it is republished.
+  virtual bool containerRestartInFlight(uint128_t containerUUID) const
+  {
+    (void)containerUUID;
+    return false;
+  }
   virtual void popContainer(Container *container) = 0;
   virtual void pendingContainerLaunchDrained(uint128_t) {}
   virtual bool ensureHostNetworkingReady(String *failureReport = nullptr) = 0;

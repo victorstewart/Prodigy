@@ -1413,11 +1413,10 @@ public:
 
   bool failRestartProcessForTest = false;
   String restartProcessFailureForTest = {};
-  bool restartContainerProcess(Container *container, String *restartFailure) override
+  void restartContainerProcess(Container *container, ContainerManager::RestartCompletion done) override
   {
-    if (!failRestartProcessForTest) return Neuron::restartContainerProcess(container, restartFailure);
-    if (restartFailure) restartFailure->assign(restartProcessFailureForTest);
-    return false;
+    if (!failRestartProcessForTest) return Neuron::restartContainerProcess(container, std::move(done));
+    done(false, restartProcessFailureForTest);
   }
 
   bool restartFailedContainerOrReportForTest(Container *container)
