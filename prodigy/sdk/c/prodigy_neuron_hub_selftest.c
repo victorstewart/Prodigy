@@ -1118,15 +1118,22 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   char fd_text[32];
   char *argv[] = {(char *)"prodigy_neuron_hub_selftest", NULL};
 
-  append_magic(&parameters, "PRDPAR01");
+  append_magic(&parameters, "PRDPAR02");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
   append_u16(&parameters, 3);
+  append_u8(&parameters, 0); /* isolated child cgroups */
+  append_i32(&parameters, -1); /* no background child */
   append_i32(&parameters, 9);
   append_i32(&parameters, 1);
   append_i32(&parameters, 3);
-  append_u32(&parameters, 0); /* advertises */
+  append_u8(&parameters, 7);
+  append_bytes(&parameters, (const uint8_t *)"Resizer", 7);
+  append_u8(&parameters, 0); /* no own roles */
+  append_u32(&parameters, 2); /* shard group */
+  append_u32(&parameters, 4); /* shard groups */
+  append_u32(&parameters, 0); /* own services */
   append_u32(&parameters, 0); /* subscription pairings */
   append_u32(&parameters, 0); /* advertisement pairings */
   append_ip_prefix(&parameters, private6, 64);
@@ -1134,6 +1141,8 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   append_u8(&parameters, 17);
   append_u32(&parameters, 0); /* flags */
   append_u8(&parameters, 0);  /* no credential bundle */
+  append_u64(&parameters, 0); /* deployment id */
+  append_u32(&parameters, 0); /* task attempt number */
   expect_true(pipe(bootstrap_pipe) == 0, "resize pipe failed");
   write_all(bootstrap_pipe[1], parameters.bytes, parameters.size);
   expect_true(close(bootstrap_pipe[1]) == 0, "close resize bootstrap pipe failed");
