@@ -23,7 +23,7 @@ Switch neuron control-topic payloads to packed `WIRE_V1` encoding in C++:
 4. `credentialsRefresh` complete
 5. `datacenterUniqueTag` already explicit as one byte
 6. `statistics` already explicit as packed metric pairs
-7. `resourceDeltaAck` already explicit as one byte
+7. `resourceDeltaAck` retired: answers travel on `resourceDelta` and the ready frame carries the resize adoption declaration
 
 Required Prodigy-private C++ touch points:
 

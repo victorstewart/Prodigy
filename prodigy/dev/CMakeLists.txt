@@ -2114,7 +2114,13 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
 
    add_test(
       NAME prodigy_dev_sdk_compatibility_matrix
-      COMMAND bash ${PRODIGY_ROOT}/prodigy/sdk/compatibility_matrix.sh ${CMAKE_BINARY_DIR}/sdk-compatibility-matrix
+      # The matrix configures the SDK on its own; it must fetch Depos from the
+      # same source and keep release DepoFiles where this configure does.
+      COMMAND ${CMAKE_COMMAND} -E env
+              "PRODIGY_DEPOS_GIT_URL=${PRODIGY_DEPOS_GIT_URL}"
+              "PRODIGY_DEPOS_GIT_BRANCH=${PRODIGY_DEPOS_GIT_BRANCH}"
+              "PRODIGY_RELEASE_DEPOFILE_CACHE_DIR=${PRODIGY_RELEASE_DEPOFILE_CACHE_DIR}"
+              bash ${PRODIGY_ROOT}/prodigy/sdk/compatibility_matrix.sh ${CMAKE_BINARY_DIR}/sdk-compatibility-matrix
    )
 
    add_test(

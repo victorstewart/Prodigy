@@ -4,7 +4,7 @@ Rust SDK for the Prodigy neuron/container control protocol and paired-service Ae
 
 - SDK version: `1.0.0`
 - Wire series: `WIRE_V1`
-- Wire protocol version: `2`
+- Wire protocol version: `3`
 
 The crate keeps transport ownership with the caller by default. Borrowed-fd integration is the primary model; blocking helpers remain optional convenience paths.
 
@@ -19,7 +19,7 @@ Core features:
 
 - `DefaultDispatch` for no-op callback handling
 - `NeuronHub::handle_bytes(...)` for decode-and-dispatch in one step
-- `NeuronHub::with_resource_delta_ack(...)` and `NeuronHub::with_credentials_refresh_ack()` for common control-plane ACK policy
+- `NeuronHub::declare_resize_adoption(timeout_seconds)` to answer resizes with `adopt_resource_delta`, `reject_resource_delta` or `defer_resource_delta`, and `NeuronHub::with_credentials_refresh_ack()` for the credentials ACK policy
 - `NeuronHub::queue_ready()` plus `NeuronHub::drain_outbound_bytes()` for ready/queued outbound writes without manual frame building
 - `aegis::AegisSession` for pairing hash, TFO bytes, and AEGIS-128L frame encode/decode
 - `opinionated::AegisStream` and `opinionated::PairingBook` for the higher-level paired-service flow

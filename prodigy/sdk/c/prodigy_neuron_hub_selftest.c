@@ -6,6 +6,7 @@
 #include "prodigy_neuron_hub.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -845,6 +846,444 @@ static void test_frame_size_limit(void)
   free(stream.bytes);
 }
 
+/* Reads one whole frame (header, payload and padding) from the peer side. */
+static void read_frame_bytes(int fd, test_buffer *frame)
+{
+  uint32_t frame_size = 0;
+  struct pollfd peer;
+
+  /* A frame the hub never sent fails here instead of blocking the test. */
+  peer.fd = fd;
+  peer.events = POLLIN;
+  peer.revents = 0;
+  expect_true(poll(&peer, 1, 2000) == 1, "expected frame from hub not sent");
+  frame->size = 0;
+  read_all(fd, frame->bytes, 8u);
+  frame_size = (uint32_t)frame->bytes[0] | ((uint32_t)frame->bytes[1] << 8) | ((uint32_t)frame->bytes[2] << 16) |
+               ((uint32_t)frame->bytes[3] << 24);
+  expect_true(frame_size >= 8u && frame_size <= sizeof(frame->bytes), "unexpected frame size from hub");
+  read_all(fd, frame->bytes + 8u, (size_t)frame_size - 8u);
+  frame->size = frame_size;
+}
+
+static void expect_frame_fixture(int fd, const char *fixture_name, const char *message)
+{
+  test_buffer frame = {{0}, 0};
+  size_t fixture_size = 0;
+  uint8_t *fixture = read_fixture_named(fixture_name, &fixture_size);
+
+  read_frame_bytes(fd, &frame);
+  expect_bytes_equal(frame.bytes, frame.size, fixture, fixture_size, message);
+  free(fixture);
+}
+
+/* The frame carrying a payload fixture, as the hub would send it. */
+static void expect_payload_frame(int fd, uint16_t topic, const char *fixture_name, const char *message)
+{
+  test_buffer expected = {{0}, 0};
+  test_buffer frame = {{0}, 0};
+  size_t fixture_size = 0;
+  uint8_t *fixture = read_fixture_named(fixture_name, &fixture_size);
+
+  append_frame(&expected, topic, fixture, fixture_size);
+  read_frame_bytes(fd, &frame);
+  expect_bytes_equal(frame.bytes, frame.size, expected.bytes, expected.size, message);
+  free(fixture);
+}
+
+static void expect_no_frame(int fd, const char *message)
+{
+  struct pollfd peer;
+  peer.fd = fd;
+  peer.events = POLLIN;
+  peer.revents = 0;
+  expect_true(poll(&peer, 1, 0) == 0, message);
+}
+
+static prodigy_result handle_resource_delta_fixture(
+    prodigy_neuron_hub *hub,
+    const char *fixture_name,
+    prodigy_message_frame *automatic_response)
+{
+  prodigy_message_frame frame;
+  size_t fixture_size = 0;
+  uint8_t *fixture = read_fixture_named(fixture_name, &fixture_size);
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  memset(&frame, 0, sizeof(frame));
+  frame.topic = PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA;
+  frame.payload.data = fixture;
+  frame.payload.size = fixture_size;
+  memset(automatic_response, 0, sizeof(*automatic_response));
+  result = prodigy_neuron_hub_handle_message_frame(hub, &frame, automatic_response);
+  free(fixture);
+  return result;
+}
+
+static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_fd)
+{
+  static const uint8_t private6[16] = {0xfdu};
+  test_buffer parameters = {{0}, 0};
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub_options options;
+  prodigy_neuron_hub *hub = NULL;
+  int bootstrap_pipe[2] = {-1, -1};
+  char fd_text[32];
+  char *argv[] = {(char *)"prodigy_neuron_hub_selftest", NULL};
+
+  append_magic(&parameters, "PRDPAR01");
+  append_sequence(&parameters, 0);
+  append_u32(&parameters, 1024);
+  append_u32(&parameters, 2048);
+  append_u16(&parameters, 3);
+  append_i32(&parameters, 9);
+  append_i32(&parameters, 1);
+  append_i32(&parameters, 3);
+  append_u32(&parameters, 0); /* advertises */
+  append_u32(&parameters, 0); /* subscription pairings */
+  append_u32(&parameters, 0); /* advertisement pairings */
+  append_ip_prefix(&parameters, private6, 64);
+  append_u8(&parameters, 0);
+  append_u8(&parameters, 17);
+  append_u32(&parameters, 0); /* flags */
+  append_u8(&parameters, 0);  /* no credential bundle */
+  expect_true(pipe(bootstrap_pipe) == 0, "resize pipe failed");
+  write_all(bootstrap_pipe[1], parameters.bytes, parameters.size);
+  expect_true(close(bootstrap_pipe[1]) == 0, "close resize bootstrap pipe failed");
+  snprintf(fd_text, sizeof(fd_text), "%d", bootstrap_pipe[0]);
+  expect_true(setenv("PRODIGY_PARAMS_FD", fd_text, 1) == 0, "resize setenv failed");
+
+  memset(&callbacks, 0, sizeof(callbacks));
+  memset(&options, 0, sizeof(options));
+  callbacks.resource_delta = resource_delta;
+  options.abi_version = PRODIGY_NEURON_HUB_ABI_VERSION;
+  options.argc = 1;
+  options.argv = argv;
+  options.neuron_fd_override = neuron_fd;
+  options.preserve_neuron_fd = 1;
+  hub = prodigy_neuron_hub_create(&callbacks, state, &options);
+  expect_true(hub != NULL, "resize hub creation failed");
+  expect_true(unsetenv("PRODIGY_PARAMS_FD") == 0, "resize unsetenv failed");
+  return hub;
+}
+
+static void expect_parameters(
+    const prodigy_neuron_hub *hub,
+    uint16_t logical_cores,
+    uint32_t memory_mb,
+    uint32_t storage_mb,
+    int32_t low_cpu,
+    int32_t high_cpu,
+    const char *message)
+{
+  const prodigy_container_parameters *parameters = prodigy_neuron_hub_parameters(hub);
+  expect_true(
+      parameters->logical_cores == logical_cores && parameters->memory_mb == memory_mb &&
+          parameters->storage_mb == storage_mb && parameters->low_cpu == low_cpu && parameters->high_cpu == high_cpu,
+      message);
+}
+
+static void test_resource_delta(void)
+{
+  static const char *const payload_fixtures[] = {
+      "payload.resource_delta.request_dedicated.bin",
+      "payload.resource_delta.request_shared.bin",
+      "payload.resource_delta.adopted.bin",
+      "payload.resource_delta.rejected_unspecified.bin",
+      "payload.resource_delta.rejected_relaunch_required.bin",
+      "payload.resource_delta.rejected_below_allocated.bin",
+      "payload.resource_delta.deferred.bin",
+  };
+  static const char *const frame_fixtures[] = {
+      "frame.resource_delta.request_dedicated.bin",
+      "frame.resource_delta.adopted.bin",
+      "frame.resource_delta.rejected_below_allocated.bin",
+      "frame.resource_delta.deferred.bin",
+  };
+  static const uint8_t not_now[] = {'n', 'o', 't', ' ', 'n', 'o', 'w'};
+  static const uint8_t caches[] = "caches sized at start";
+  static const uint8_t below[] = "storage below allocated";
+  static const uint8_t quiescing[] = "workers quiescing";
+  uint8_t long_reason[PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES + 1u];
+  prodigy_resource_delta delta;
+  prodigy_resource_delta request;
+  prodigy_resize_adoption_declaration declaration;
+  prodigy_message_frame parsed;
+  prodigy_message_frame automatic_response;
+  prodigy_bytes built = {0};
+  callback_state state;
+  prodigy_neuron_hub *hub = NULL;
+  uint8_t *fixture = NULL;
+  uint8_t *mutated = NULL;
+  size_t fixture_size = 0;
+  size_t index = 0;
+  int sockets[2] = {-1, -1};
+
+  expect_true(PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA == 8 && PRODIGY_CONTAINER_TOPIC_HEALTHY == 6, "unexpected resize topics");
+
+  /* Every payload fixture decodes and re-encodes to the same bytes. */
+  for (index = 0; index < sizeof(payload_fixtures) / sizeof(payload_fixtures[0]); ++index)
+  {
+    fixture = read_fixture_named(payload_fixtures[index], &fixture_size);
+    expect_true(
+        prodigy_decode_resource_delta_payload(fixture, fixture_size, &delta) == PRODIGY_RESULT_OK,
+        payload_fixtures[index]);
+    expect_true(prodigy_encode_resource_delta_payload(&delta, &built) == PRODIGY_RESULT_OK, payload_fixtures[index]);
+    expect_bytes_equal(built.data, built.size, fixture, fixture_size, payload_fixtures[index]);
+    prodigy_bytes_free(&built);
+    free(fixture);
+  }
+  for (index = 0; index < sizeof(frame_fixtures) / sizeof(frame_fixtures[0]); ++index)
+  {
+    fixture = read_fixture_named(frame_fixtures[index], &fixture_size);
+    memset(&parsed, 0, sizeof(parsed));
+    expect_true(prodigy_parse_message_frame(fixture, fixture_size, &parsed) == PRODIGY_RESULT_OK, frame_fixtures[index]);
+    expect_true(parsed.topic == PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, frame_fixtures[index]);
+    expect_true(
+        prodigy_decode_resource_delta_payload(parsed.payload.data, parsed.payload.size, &delta) == PRODIGY_RESULT_OK,
+        frame_fixtures[index]);
+    expect_true(prodigy_build_resource_delta_frame(&delta, &built) == PRODIGY_RESULT_OK, frame_fixtures[index]);
+    expect_bytes_equal(built.data, built.size, fixture, fixture_size, frame_fixtures[index]);
+    prodigy_bytes_free(&built);
+    prodigy_message_frame_free(&parsed);
+    free(fixture);
+  }
+
+  fixture = read_fixture_named("payload.resource_delta.request_dedicated.bin", &fixture_size);
+  expect_true(fixture_size == PRODIGY_RESOURCE_DELTA_FIXED_BYTES, "request fixture is not 37 bytes");
+  expect_true(prodigy_decode_resource_delta_payload(fixture, fixture_size, &request) == PRODIGY_RESULT_OK, "request decode");
+  expect_true(
+      request.phase == PRODIGY_RESOURCE_DELTA_PHASE_REQUEST && request.delta_id == 41u &&
+          request.cpu_mode == PRODIGY_RESOURCE_DELTA_CPU_MODE_DEDICATED && request.logical_cores == 6u &&
+          request.cpu_millis == 6000u && request.memory_mb == 2048u && request.storage_mb == 8192u &&
+          request.low_cpu == 2u && request.high_cpu == 7u && request.is_downscale == 0u &&
+          request.grace_seconds == 45u && request.reason_code == PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED &&
+          request.reason_length == 0u,
+      "unexpected dedicated request fields");
+
+  /* Malformed requests: old version, zero delta_id, a reason code on a
+   * request, a shared CPU range, an inverted dedicated range, a trailing
+   * byte, a missing byte. */
+  mutated = (uint8_t *)malloc(fixture_size + 1u);
+  expect_true(mutated != NULL, "malloc mutated request failed");
+  for (index = 0; index < 7u; ++index)
+  {
+    size_t size = fixture_size;
+    memcpy(mutated, fixture, fixture_size);
+    switch (index)
+    {
+      case 0: mutated[0] = 1u; break;
+      case 1: memset(mutated + 2, 0, 8u); break;
+      case 2: mutated[34] = 1u; break;
+      case 3: mutated[10] = 1u; break;
+      case 4: mutated[25] = 9u; break;
+      case 5: mutated[size] = 0u; size += 1u; break;
+      default: size -= 1u; break;
+    }
+    expect_true(
+        prodigy_decode_resource_delta_payload(mutated, size, &delta) == PRODIGY_RESULT_PROTOCOL,
+        "malformed resource delta accepted");
+  }
+  free(mutated);
+  free(fixture);
+  delta = request;
+  delta.phase = PRODIGY_RESOURCE_DELTA_PHASE_REJECTED;
+  delta.reason_length = PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES + 1u;
+  expect_true(prodigy_encode_resource_delta_payload(&delta, &built) == PRODIGY_RESULT_ARGUMENT, "oversized reason encoded");
+
+  fixture = read_fixture_named("payload.resource_delta.request_shared.bin", &fixture_size);
+  expect_true(prodigy_decode_resource_delta_payload(fixture, fixture_size, &delta) == PRODIGY_RESULT_OK, "shared decode");
+  expect_true(
+      delta.delta_id == 42u && delta.cpu_mode == PRODIGY_RESOURCE_DELTA_CPU_MODE_SHARED && delta.logical_cores == 2u &&
+          delta.cpu_millis == 1500u && delta.memory_mb == 1024u && delta.storage_mb == 4096u && delta.low_cpu == 0u &&
+          delta.high_cpu == 0u && delta.is_downscale == 1u && delta.grace_seconds == 30u,
+      "unexpected shared request fields");
+  free(fixture);
+
+  /* Declarations. */
+  fixture = read_fixture_named("payload.healthy.declared.bin", &fixture_size);
+  expect_true(
+      prodigy_decode_resize_adoption_declaration(fixture, fixture_size, &declaration) == PRODIGY_RESULT_OK &&
+          declaration.acknowledges_resize == 1u && declaration.adoption_timeout_seconds == 45u,
+      "declared declaration fixture");
+  expect_true(prodigy_encode_resize_adoption_declaration(&declaration, &built) == PRODIGY_RESULT_OK, "encode declared");
+  expect_bytes_equal(built.data, built.size, fixture, fixture_size, "declared declaration bytes");
+  prodigy_bytes_free(&built);
+  free(fixture);
+  fixture = read_fixture_named("payload.healthy.undeclared.bin", &fixture_size);
+  expect_true(
+      prodigy_decode_resize_adoption_declaration(fixture, fixture_size, &declaration) == PRODIGY_RESULT_OK &&
+          declaration.acknowledges_resize == 0u && declaration.adoption_timeout_seconds == 30u,
+      "undeclared declaration fixture");
+  free(fixture);
+  fixture = read_fixture_named("frame.healthy.declared.bin", &fixture_size);
+  declaration.acknowledges_resize = 1u;
+  declaration.adoption_timeout_seconds = 45u;
+  expect_true(prodigy_build_ready_frame(&declaration, &built) == PRODIGY_RESULT_OK, "build declared ready frame");
+  expect_bytes_equal(built.data, built.size, fixture, fixture_size, "declared ready frame bytes");
+  prodigy_bytes_free(&built);
+  free(fixture);
+  fixture = read_fixture_named("frame.healthy.undeclared.bin", &fixture_size);
+  expect_true(prodigy_build_ready_frame(NULL, &built) == PRODIGY_RESULT_OK, "build undeclared ready frame");
+  expect_bytes_equal(built.data, built.size, fixture, fixture_size, "undeclared ready frame bytes");
+  prodigy_bytes_free(&built);
+  free(fixture);
+  declaration.adoption_timeout_seconds = 601u;
+  expect_true(prodigy_build_ready_frame(&declaration, &built) == PRODIGY_RESULT_ARGUMENT, "601 s timeout accepted");
+
+  /* Topic 11 carried the retired resource delta ack and is rejected. */
+  {
+    test_buffer topic11 = {{0}, 0};
+    append_frame(&topic11, 11u, NULL, 0);
+    memset(&parsed, 0, sizeof(parsed));
+    expect_true(
+        prodigy_parse_message_frame(topic11.bytes, topic11.size, &parsed) == PRODIGY_RESULT_PROTOCOL,
+        "retired topic 11 accepted");
+  }
+
+  /* Declared hub: the handler answers; each answer goes out once and comes
+   * back after every ready frame and on a repeated request. */
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "resize socketpair failed");
+  memset(&state, 0, sizeof(state));
+  hub = create_resize_hub(&state, sockets[0]);
+  expect_true(prodigy_neuron_hub_declare_resize_adoption(hub, 0u) == PRODIGY_RESULT_ARGUMENT, "0 s timeout accepted");
+  expect_true(prodigy_neuron_hub_declare_resize_adoption(hub, 601u) == PRODIGY_RESULT_ARGUMENT, "601 s timeout accepted");
+  expect_true(prodigy_neuron_hub_declare_resize_adoption(hub, 45u) == PRODIGY_RESULT_OK, "declare resize adoption");
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "declared signal_ready");
+  expect_frame_fixture(sockets[1], "frame.healthy.declared.bin", "declared ready frame");
+  expect_no_frame(sockets[1], "ready frame without a pending answer sent more");
+  expect_true(prodigy_neuron_hub_pending_resource_delta(hub) == NULL, "pending resize before any request");
+  expect_true(
+      prodigy_neuron_hub_adopt_resource_delta(hub, 41u, 6u, 6000u, 2048u, 8192u) == PRODIGY_RESULT_ARGUMENT,
+      "answer without a pending request accepted");
+
+  expect_true(
+      handle_resource_delta_fixture(hub, "payload.resource_delta.request_dedicated.bin", &automatic_response) ==
+          PRODIGY_RESULT_OK,
+      "declared request rejected");
+  expect_true(automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE, "first request answered automatically");
+  expect_true(state.resource_delta_count == 1, "request not dispatched");
+  expect_true(memcmp(&state.last_resource_delta, &request, sizeof(request)) == 0, "dispatched request differs");
+  expect_parameters(hub, 3u, 1024u, 2048u, 1, 3, "declared request changed the parameters");
+  expect_true(prodigy_neuron_hub_pending_resource_delta(hub)->delta_id == 41u, "pending resize id");
+  expect_true(
+      prodigy_neuron_hub_adopt_resource_delta(hub, 40u, 6u, 6000u, 2048u, 8192u) == PRODIGY_RESULT_ARGUMENT,
+      "answer for another delta_id accepted");
+
+  expect_true(
+      prodigy_neuron_hub_reject_resource_delta(
+          hub, 41u, not_now, sizeof(not_now), PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED) == PRODIGY_RESULT_OK,
+      "reject unspecified");
+  expect_payload_frame(
+      sockets[1], PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, "payload.resource_delta.rejected_unspecified.bin", "rejected unspecified");
+  expect_true(
+      prodigy_neuron_hub_reject_resource_delta(
+          hub, 41u, caches, sizeof(caches) - 1u, PRODIGY_RESOURCE_DELTA_REASON_RELAUNCH_REQUIRED) == PRODIGY_RESULT_OK,
+      "reject relaunch required");
+  expect_payload_frame(
+      sockets[1],
+      PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA,
+      "payload.resource_delta.rejected_relaunch_required.bin",
+      "rejected relaunch required");
+  expect_true(
+      prodigy_neuron_hub_reject_resource_delta(
+          hub, 41u, below, sizeof(below) - 1u, PRODIGY_RESOURCE_DELTA_REASON_BELOW_ALLOCATED) == PRODIGY_RESULT_OK,
+      "reject below allocated");
+  expect_frame_fixture(sockets[1], "frame.resource_delta.rejected_below_allocated.bin", "rejected below allocated");
+  memset(long_reason, 'x', sizeof(long_reason));
+  expect_true(
+      prodigy_neuron_hub_reject_resource_delta(
+          hub, 41u, long_reason, sizeof(long_reason), PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED) == PRODIGY_RESULT_ARGUMENT,
+      "oversized reason accepted");
+  expect_true(
+      prodigy_neuron_hub_defer_resource_delta(
+          hub, 41u, quiescing, sizeof(quiescing) - 1u, PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED) == PRODIGY_RESULT_OK,
+      "defer");
+  expect_frame_fixture(sockets[1], "frame.resource_delta.deferred.bin", "deferred");
+  expect_parameters(hub, 3u, 1024u, 2048u, 1, 3, "non-adopted answers changed the parameters");
+  expect_true(prodigy_neuron_hub_adopt_resource_delta(hub, 41u, 5u, 5000u, 2048u, 8192u) == PRODIGY_RESULT_OK, "adopt");
+  expect_frame_fixture(sockets[1], "frame.resource_delta.adopted.bin", "adopted");
+  expect_parameters(hub, 5u, 2048u, 8192u, 2, 7, "adoption did not update the parameters");
+  expect_no_frame(sockets[1], "answers sent more than once");
+
+  /* A new connection: the ready frame, then the latest answer. */
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "second signal_ready");
+  expect_frame_fixture(sockets[1], "frame.healthy.declared.bin", "ready frame before the re-sent answer");
+  expect_frame_fixture(sockets[1], "frame.resource_delta.adopted.bin", "answer re-sent after ready");
+  expect_no_frame(sockets[1], "ready frames sent more");
+
+  /* The Neuron re-sends the pending request: same delta_id, same resize. */
+  expect_true(
+      handle_resource_delta_fixture(hub, "payload.resource_delta.request_dedicated.bin", &automatic_response) ==
+          PRODIGY_RESULT_OK,
+      "repeated request rejected");
+  expect_true(automatic_response.topic == PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, "repeated request not answered");
+  fixture = read_fixture_named("payload.resource_delta.adopted.bin", &fixture_size);
+  expect_bytes_equal(
+      automatic_response.payload.data, automatic_response.payload.size, fixture, fixture_size, "repeated request answer");
+  free(fixture);
+  prodigy_message_frame_free(&automatic_response);
+  expect_true(state.resource_delta_count == 1, "repeated request dispatched again");
+
+  /* A reply-phase frame from the Neuron is ignored. */
+  expect_true(
+      handle_resource_delta_fixture(hub, "payload.resource_delta.deferred.bin", &automatic_response) == PRODIGY_RESULT_OK &&
+          automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE && state.resource_delta_count == 1,
+      "reply-phase frame from the Neuron not ignored");
+
+  /* A new delta_id replaces the pending one and clears the old answer. */
+  expect_true(
+      handle_resource_delta_fixture(hub, "payload.resource_delta.request_shared.bin", &automatic_response) ==
+              PRODIGY_RESULT_OK &&
+          automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE,
+      "new request");
+  expect_true(state.resource_delta_count == 2 && state.last_resource_delta.delta_id == 42u, "new request not dispatched");
+  expect_true(
+      prodigy_neuron_hub_adopt_resource_delta(hub, 41u, 5u, 5000u, 2048u, 8192u) == PRODIGY_RESULT_ARGUMENT,
+      "answer for the replaced delta_id accepted");
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "third signal_ready");
+  expect_frame_fixture(sockets[1], "frame.healthy.declared.bin", "ready frame after a new request");
+  expect_no_frame(sockets[1], "old answer re-sent for a new request");
+  expect_true(prodigy_neuron_hub_adopt_resource_delta(hub, 42u, 2u, 1500u, 1024u, 4096u) == PRODIGY_RESULT_OK, "adopt shared");
+  {
+    test_buffer frame = {{0}, 0};
+    prodigy_resource_delta expected;
+    read_frame_bytes(sockets[1], &frame);
+    memset(&parsed, 0, sizeof(parsed));
+    expect_true(prodigy_parse_message_frame(frame.bytes, frame.size, &parsed) == PRODIGY_RESULT_OK, "parse shared answer");
+    expect_true(
+        prodigy_decode_resource_delta_payload(parsed.payload.data, parsed.payload.size, &delta) == PRODIGY_RESULT_OK,
+        "decode shared answer");
+    fixture = read_fixture_named("payload.resource_delta.request_shared.bin", &fixture_size);
+    expect_true(prodigy_decode_resource_delta_payload(fixture, fixture_size, &expected) == PRODIGY_RESULT_OK, "shared fixture");
+    expected.phase = PRODIGY_RESOURCE_DELTA_PHASE_ADOPTED;
+    expect_true(memcmp(&delta, &expected, sizeof(delta)) == 0, "shared answer does not echo the request");
+    free(fixture);
+    prodigy_message_frame_free(&parsed);
+  }
+  expect_parameters(hub, 2u, 1024u, 4096u, 2, 7, "shared adoption changed the CPU range");
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "close resize sockets failed");
+
+  /* Undeclared: the ready frame says so, the Neuron's step completes the
+   * resize and the parameters follow the request. */
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "undeclared socketpair failed");
+  memset(&state, 0, sizeof(state));
+  hub = create_resize_hub(&state, sockets[0]);
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "undeclared signal_ready");
+  expect_frame_fixture(sockets[1], "frame.healthy.undeclared.bin", "undeclared ready frame");
+  expect_true(
+      handle_resource_delta_fixture(hub, "payload.resource_delta.request_dedicated.bin", &automatic_response) ==
+              PRODIGY_RESULT_OK &&
+          automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE,
+      "undeclared request");
+  expect_true(state.resource_delta_count == 1, "undeclared request not dispatched");
+  expect_parameters(hub, 6u, 2048u, 8192u, 2, 7, "undeclared request did not update the parameters");
+  expect_no_frame(sockets[1], "undeclared request answered");
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "close undeclared sockets failed");
+}
+
 static void expect_single_holder_state(
     const prodigy_neuron_hub *hub,
     uint64_t service,
@@ -1100,7 +1539,6 @@ int main(void)
   uint8_t *fixture_ping = NULL;
   uint8_t *fixture_ready = NULL;
   uint8_t *fixture_statistics = NULL;
-  uint8_t *fixture_resource_delta_ack = NULL;
   uint8_t *fixture_credentials_refresh_ack = NULL;
   uint8_t *fixture_aegis_hash = NULL;
   uint8_t *fixture_aegis_tfo = NULL;
@@ -1110,7 +1548,6 @@ int main(void)
   size_t fixture_ping_size = 0;
   size_t fixture_ready_size = 0;
   size_t fixture_statistics_size = 0;
-  size_t fixture_resource_delta_ack_size = 0;
   size_t fixture_credentials_refresh_ack_size = 0;
   size_t fixture_aegis_hash_size = 0;
   size_t fixture_aegis_tfo_size = 0;
@@ -1134,7 +1571,6 @@ int main(void)
   prodigy_bytes ready_bytes;
   prodigy_bytes runtime_ready_bytes;
   prodigy_bytes statistics_bytes;
-  prodigy_bytes resource_delta_ack_bytes;
   prodigy_bytes credentials_refresh_ack_bytes;
   prodigy_bytes resumption_ack_frame_bytes;
   prodigy_frame_decoder decoder;
@@ -1160,7 +1596,6 @@ int main(void)
   memset(&ready_bytes, 0, sizeof(ready_bytes));
   memset(&runtime_ready_bytes, 0, sizeof(runtime_ready_bytes));
   memset(&statistics_bytes, 0, sizeof(statistics_bytes));
-  memset(&resource_delta_ack_bytes, 0, sizeof(resource_delta_ack_bytes));
   memset(&credentials_refresh_ack_bytes, 0, sizeof(credentials_refresh_ack_bytes));
   memset(&resumption_ack_frame_bytes, 0, sizeof(resumption_ack_frame_bytes));
   memset(&decoder, 0, sizeof(decoder));
@@ -1177,9 +1612,8 @@ int main(void)
   fixture_bundle = read_fixture_named("startup.credential_bundle.full.bin", &fixture_bundle_size);
   fixture_parameters = read_fixture_named("startup.container_parameters.full.bin", &fixture_parameters_size);
   fixture_ping = read_fixture_named("frame.ping.empty.bin", &fixture_ping_size);
-  fixture_ready = read_fixture_named("frame.healthy.empty.bin", &fixture_ready_size);
+  fixture_ready = read_fixture_named("frame.healthy.undeclared.bin", &fixture_ready_size);
   fixture_statistics = read_fixture_named("frame.statistics.demo.bin", &fixture_statistics_size);
-  fixture_resource_delta_ack = read_fixture_named("frame.resource_delta_ack.accepted.bin", &fixture_resource_delta_ack_size);
   fixture_credentials_refresh_ack = read_fixture_named("frame.credentials_refresh_ack.empty.bin", &fixture_credentials_refresh_ack_size);
   fixture_aegis_hash = read_fixture_named("aegis.hash.demo.bin", &fixture_aegis_hash_size);
   fixture_aegis_tfo = read_fixture_named("aegis.tfo.demo.bin", &fixture_aegis_tfo_size);
@@ -1436,7 +1870,7 @@ int main(void)
   prodigy_frame_decoder_free(&decoder);
   prodigy_bytes_free(&ping_bytes);
 
-  expect_true(prodigy_build_ready_frame(&ready_bytes) == PRODIGY_RESULT_OK, "build ready frame failed");
+  expect_true(prodigy_build_ready_frame(NULL, &ready_bytes) == PRODIGY_RESULT_OK, "build ready frame failed");
   expect_bytes_equal(
       ready_bytes.data,
       ready_bytes.size,
@@ -1447,7 +1881,9 @@ int main(void)
       prodigy_parse_message_frame(ready_bytes.data, ready_bytes.size, &built_frame) == PRODIGY_RESULT_OK,
       "parse ready frame failed");
   expect_true(built_frame.topic == PRODIGY_CONTAINER_TOPIC_HEALTHY, "unexpected ready frame topic");
-  expect_true(built_frame.payload.size == 0u, "ready frame should have empty payload");
+  expect_true(
+      built_frame.payload.size == PRODIGY_RESIZE_ADOPTION_DECLARATION_BYTES,
+      "ready frame should carry the resize adoption declaration");
   prodigy_message_frame_free(&built_frame);
   prodigy_bytes_free(&ready_bytes);
 
@@ -1497,29 +1933,6 @@ int main(void)
   prodigy_bytes_free(&statistics_bytes);
 
   expect_true(
-      prodigy_build_resource_delta_ack_frame(1u, &resource_delta_ack_bytes) == PRODIGY_RESULT_OK,
-      "build resource delta ack frame failed");
-  expect_bytes_equal(
-      resource_delta_ack_bytes.data,
-      resource_delta_ack_bytes.size,
-      fixture_resource_delta_ack,
-      fixture_resource_delta_ack_size,
-      "built resource delta ack frame fixture mismatch");
-  expect_true(
-      prodigy_parse_message_frame(
-          resource_delta_ack_bytes.data,
-          resource_delta_ack_bytes.size,
-          &built_frame) == PRODIGY_RESULT_OK,
-      "parse resource delta ack frame failed");
-  expect_true(
-      built_frame.topic == PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA_ACK,
-      "unexpected resource delta ack frame topic");
-  expect_true(built_frame.payload.size == 1u, "resource delta ack payload should be one byte");
-  expect_true(built_frame.payload.data[0] == 1u, "resource delta ack payload should accept");
-  prodigy_message_frame_free(&built_frame);
-  prodigy_bytes_free(&resource_delta_ack_bytes);
-
-  expect_true(
       prodigy_build_credentials_refresh_ack_frame(&credentials_refresh_ack_bytes) == PRODIGY_RESULT_OK,
       "build credentials refresh ack frame failed");
   expect_bytes_equal(
@@ -1557,21 +1970,17 @@ int main(void)
   expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "tag run_once failed");
   expect_true(prodigy_neuron_hub_parameters(hub)->datacenter_unique_tag == 44, "tag not updated");
 
-  frame.size = 0;
-  append_u16(&frame, 5);
-  append_u32(&frame, 1536);
-  append_u32(&frame, 4096);
-  append_u8(&frame, 1);
-  append_u32(&frame, 22);
   {
-    test_buffer delta_frame = {{0}, 0};
-    append_frame(&delta_frame, PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, frame.bytes, frame.size);
-    write_all(sockets[1], delta_frame.bytes, delta_frame.size);
+    size_t request_frame_size = 0;
+    uint8_t *request_frame = read_fixture_named("frame.resource_delta.request_dedicated.bin", &request_frame_size);
+    write_all(sockets[1], request_frame, request_frame_size);
+    free(request_frame);
   }
   expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "resource delta run_once failed");
   expect_true(state.resource_delta_count == 1, "resource delta callback missing");
-  expect_true(state.last_resource_delta.logical_cores == 5, "unexpected logical cores");
-  expect_true(state.last_resource_delta.is_downscale == 1, "unexpected downscale bit");
+  expect_true(state.last_resource_delta.logical_cores == 6, "unexpected logical cores");
+  expect_true(state.last_resource_delta.delta_id == 41u, "unexpected delta id");
+  expect_true(prodigy_neuron_hub_parameters(hub)->memory_mb == 2048u, "undeclared resize did not update memory");
 
   frame.size = 0;
   append_frame(&frame, PRODIGY_CONTAINER_TOPIC_MESSAGE, message_payload, sizeof(message_payload));
@@ -1596,16 +2005,13 @@ int main(void)
   expect_true(memcmp(state.last_credentials_refresh_magic, "PRDDEL01", 8u) == 0, "unexpected credential refresh payload magic");
 
   expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "signal_ready failed");
-  read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, 0, 0);
+  read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION, 1);
 
   expect_true(prodigy_neuron_hub_signal_runtime_ready(hub) == PRODIGY_RESULT_OK, "signal_runtime_ready failed");
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, 0, 0);
 
   expect_true(prodigy_neuron_hub_publish_statistic(hub, 1, 2) == PRODIGY_RESULT_OK, "publish_statistic failed");
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, 1, 1);
-
-  expect_true(prodigy_neuron_hub_acknowledge_resource_delta(hub, 1) == PRODIGY_RESULT_OK, "resource delta ack failed");
-  read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA_ACK, 1, 1);
 
   expect_true(prodigy_neuron_hub_acknowledge_credentials_refresh(hub) == PRODIGY_RESULT_OK, "credentials refresh ack failed");
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH, 0, 0);
@@ -1616,6 +2022,7 @@ int main(void)
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH, (uint8_t)'P', 1);
 
   test_stateful_member_retired(hub, &state, sockets[1]);
+  test_resource_delta();
 
   frame.size = 0;
   append_frame(&frame, PRODIGY_CONTAINER_TOPIC_STOP, NULL, 0);
@@ -1644,7 +2051,6 @@ int main(void)
   free(fixture_ping);
   free(fixture_ready);
   free(fixture_statistics);
-  free(fixture_resource_delta_ack);
   free(fixture_credentials_refresh_ack);
   free(fixture_aegis_hash);
   free(fixture_aegis_tfo);

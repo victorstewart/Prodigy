@@ -1,8 +1,8 @@
 {
    "manifestVersion": 1,
    "wireSeries": "WIRE_V1",
-   "wireProtocolVersion": 2,
-   "fixtureCorpusVersion": 3,
+   "wireProtocolVersion": 3,
+   "fixtureCorpusVersion": 4,
    "containerParametersMagic": "PRDPAR01",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -50,11 +50,20 @@
          "topic": "datacenterUniqueTag"
       },
       {
-         "description": "Empty healthy frame",
-         "file": "frame.healthy.empty.bin",
+         "description": "Ready frame declaring resize adoption with a 45 s timeout",
+         "file": "frame.healthy.declared.bin",
          "kind": "frame",
-         "name": "frame.healthy.empty",
-         "sha256": "95bd4340d3671fa5632c0639cf9d79e9cb76924fa6bd13dfd72f35e1aae819aa",
+         "name": "frame.healthy.declared",
+         "sha256": "0b96b8bb2f882cb5447fd2e56d44853a142c5c2d710f163fbddf567e0e4f2664",
+         "size": 16,
+         "topic": "healthy"
+      },
+      {
+         "description": "Ready frame declaring no resize adoption",
+         "file": "frame.healthy.undeclared.bin",
+         "kind": "frame",
+         "name": "frame.healthy.undeclared",
+         "sha256": "e95e06854f39448eb10f699b37a1a2168fe14bfaa3ec44b407fd70dc55544f7f",
          "size": 16,
          "topic": "healthy"
       },
@@ -77,21 +86,39 @@
          "topic": "ping"
       },
       {
-         "description": "Accepted resource delta ack frame",
-         "file": "frame.resource_delta_ack.accepted.bin",
+         "description": "Adopted resize answer frame",
+         "file": "frame.resource_delta.adopted.bin",
          "kind": "frame",
-         "name": "frame.resource_delta_ack.accepted",
-         "sha256": "e610e88baa88d90d645ccd3149f30b06a1334b0592cc0c9b4c24fc6c856e90f5",
-         "size": 16,
-         "topic": "resourceDeltaAck"
+         "name": "frame.resource_delta.adopted",
+         "sha256": "f6b7cdfa6e15589a341751dedc8adbc80ee72e745bf4aa6023db08d1512fba7f",
+         "size": 48,
+         "topic": "resourceDelta"
       },
       {
-         "description": "Resource delta frame",
-         "file": "frame.resource_delta.scale_up.bin",
+         "description": "Deferred resize answer frame",
+         "file": "frame.resource_delta.deferred.bin",
          "kind": "frame",
-         "name": "frame.resource_delta.scale_up",
-         "sha256": "6e2a20c664f56a7cccddf06b89a42965c72d0b2a22abdad8045f2f4f8c023af0",
-         "size": 32,
+         "name": "frame.resource_delta.deferred",
+         "sha256": "5b8dba2ba849eef7b1acae719d9be0d9a7aa40ef57b6d55554a338cbbce45803",
+         "size": 64,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Rejected resize answer frame: below allocated",
+         "file": "frame.resource_delta.rejected_below_allocated.bin",
+         "kind": "frame",
+         "name": "frame.resource_delta.rejected_below_allocated",
+         "sha256": "b53a508e09ed0a6339cd667a1876ccc0d583bd31f3efd1e4dcbde139c3fbd956",
+         "size": 80,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Dedicated-CPU resize request frame",
+         "file": "frame.resource_delta.request_dedicated.bin",
+         "kind": "frame",
+         "name": "frame.resource_delta.request_dedicated",
+         "sha256": "e9d6a324fc6dd6c8c2eb8f705ed33ac85356175906884d1eacc88572bc60ee51",
+         "size": 48,
          "topic": "resourceDelta"
       },
       {
@@ -176,21 +203,84 @@
          "topic": "datacenterUniqueTag"
       },
       {
-         "description": "Single-byte accepted ack payload",
-         "file": "payload.resource_delta_ack.accepted.bin",
+         "description": "Resize adoption declaration: acknowledges, 45 s timeout",
+         "file": "payload.healthy.declared.bin",
          "kind": "payload",
-         "name": "payload.resource_delta_ack.accepted",
-         "sha256": "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a",
-         "size": 1,
-         "topic": "resourceDeltaAck"
+         "name": "payload.healthy.declared",
+         "sha256": "d0256cf0604ac2a5ec9c8b4d4055353e771ec8ace9ca5954e2a62045d2fa195b",
+         "size": 4,
+         "topic": "healthy"
       },
       {
-         "description": "Packed resource delta payload",
-         "file": "payload.resource_delta.scale_up.bin",
+         "description": "Resize adoption declaration: does not acknowledge",
+         "file": "payload.healthy.undeclared.bin",
          "kind": "payload",
-         "name": "payload.resource_delta.scale_up",
-         "sha256": "b84e6a59adddc0278c200d65bcf8ea4aeb1d41ab56e8c8a47a288d9b01884d52",
-         "size": 15,
+         "name": "payload.healthy.undeclared",
+         "sha256": "ef1380d894f7522c5c725462e33df17f35c853cf1429bffc5a83ca562a33480c",
+         "size": 4,
+         "topic": "healthy"
+      },
+      {
+         "description": "Partial adoption of the dedicated request",
+         "file": "payload.resource_delta.adopted.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.adopted",
+         "sha256": "80312042b7523ac047f4550afe20102bc39559666927d92bf3ff51269a6ee53d",
+         "size": 37,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Deferral of the dedicated request",
+         "file": "payload.resource_delta.deferred.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.deferred",
+         "sha256": "ff43ad21e54521360cfab20f4162216badef4dc0830dd662ee06dfaa6452ff5d",
+         "size": 54,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Rejection of the dedicated request: below allocated",
+         "file": "payload.resource_delta.rejected_below_allocated.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.rejected_below_allocated",
+         "sha256": "3bb1bb79f6048f13467178801b6461ad5d585c585249786f451796f597bb0ba8",
+         "size": 60,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Rejection of the dedicated request: relaunch required",
+         "file": "payload.resource_delta.rejected_relaunch_required.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.rejected_relaunch_required",
+         "sha256": "b9f0b3e818df29c70607e740a82e454dd287a744f013b95a3f926760103245ab",
+         "size": 58,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Rejection of the dedicated request without a reason code",
+         "file": "payload.resource_delta.rejected_unspecified.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.rejected_unspecified",
+         "sha256": "a866acb73aabac8b009e974de10426dddc1e5a4c8811c90c7fcf3f5436179e1b",
+         "size": 44,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Dedicated-CPU resize request with its CPU range",
+         "file": "payload.resource_delta.request_dedicated.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.request_dedicated",
+         "sha256": "f9f0a41ec884ad3f3bccad458ce015cd47d61132e9a3b8b16e1c691c5e743e49",
+         "size": 37,
+         "topic": "resourceDelta"
+      },
+      {
+         "description": "Shared-CPU downscale request",
+         "file": "payload.resource_delta.request_shared.bin",
+         "kind": "payload",
+         "name": "payload.resource_delta.request_shared",
+         "sha256": "f36b69d011e5e75d9fc464685ac564d3d5daf2bb8aae33f6cc245c76cd9d4570",
+         "size": 37,
          "topic": "resourceDelta"
       },
       {

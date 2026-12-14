@@ -9,7 +9,7 @@ import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "1.0.0"
 export const WIRE_SERIES = "WIRE_V1"
-export const WIRE_PROTOCOL_VERSION = 2
+export const WIRE_PROTOCOL_VERSION = 3
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -131,13 +131,74 @@ export interface SubscriptionPairing
    activate: boolean
 }
 
+// One resize operation on ContainerTopic.ResourceDelta, both directions. The
+// Neuron sends phase Request with the target; the container answers with the
+// same deltaId and Adopted (what it now uses; it may answer more than once as
+// adoption progresses), Rejected, or Deferred (grant fine, adoption pending).
+export const ResourceDeltaPhase =
+{
+   Request: 0,
+   Adopted: 1,
+   Rejected: 2,
+   Deferred: 3
+} as const
+
+export type ResourceDeltaPhase = (typeof ResourceDeltaPhase)[keyof typeof ResourceDeltaPhase]
+
+export const ResourceDeltaCPUMode =
+{
+   Dedicated: 0,
+   Shared: 1
+} as const
+
+export type ResourceDeltaCPUMode = (typeof ResourceDeltaCPUMode)[keyof typeof ResourceDeltaCPUMode]
+
+// Why a store rejected or deferred: unspecified; RelaunchRequired (only a
+// relaunch at the new size can do this); BelowAllocated (the target is below
+// what the store has allocated).
+export const ResourceDeltaReasonCode =
+{
+   Unspecified: 0,
+   RelaunchRequired: 1,
+   BelowAllocated: 2
+} as const
+
+export type ResourceDeltaReasonCode = (typeof ResourceDeltaReasonCode)[keyof typeof ResourceDeltaReasonCode]
+
+export const RESOURCE_DELTA_VERSION = 2
+export const RESOURCE_DELTA_MAX_REASON_BYTES = 256
+
 export interface ResourceDelta
 {
+   phase: ResourceDeltaPhase
+   deltaId: bigint
+   cpuMode: ResourceDeltaCPUMode
+   // Dedicated: whole cores. Shared: the core hint only; cpuMillis is the grant.
    logicalCores: number
+   cpuMillis: number
    memoryMB: number
    storageMB: number
+   // Dedicated: the inclusive CPU range of the grant. Shared: 0, 0.
+   lowCPU: number
+   highCPU: number
    isDownscale: boolean
    graceSeconds: number
+   // Rejected and Deferred only; Unspecified otherwise.
+   reasonCode: ResourceDeltaReasonCode
+   reason: string
+}
+
+// Payload of every ready frame (ContainerTopic.Healthy): whether this
+// container answers resizes and, when it does, how long the Neuron waits for
+// an answer that is not Deferred.
+export const RESIZE_ADOPTION_DECLARATION_VERSION = 1
+export const RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS = 30
+export const RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS = 600
+
+export interface ResizeAdoptionDeclaration
+{
+   acknowledgesResize: boolean
+   adoptionTimeoutSeconds: number
 }
 
 // Another member of this container's stateful application is permanently
@@ -361,7 +422,7 @@ export const ContainerTopic =
    ResourceDelta: 8,
    DatacenterUniqueTag: 9,
    Statistics: 10,
-   ResourceDeltaAck: 11,
+   // 11 carried the retired resource delta ack; never reused.
    CredentialsRefresh: 12,
    WormholesRefresh: 13,
    RuntimeReady: 14,
@@ -395,7 +456,6 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.ResourceDelta:
       case ContainerTopic.DatacenterUniqueTag:
       case ContainerTopic.Statistics:
-      case ContainerTopic.ResourceDeltaAck:
       case ContainerTopic.CredentialsRefresh:
       case ContainerTopic.WormholesRefresh:
       case ContainerTopic.RuntimeReady:
@@ -984,9 +1044,54 @@ export function buildMessageFrame(topic: ContainerTopic, payload: Uint8Array = B
    return frame
 }
 
-export function buildReadyFrame(): Buffer
+export function encodeResizeAdoptionDeclaration(declaration: ResizeAdoptionDeclaration): Buffer
 {
-   return buildMessageFrame(ContainerTopic.Healthy)
+   if (declaration.acknowledgesResize &&
+      (!Number.isInteger(declaration.adoptionTimeoutSeconds) || declaration.adoptionTimeoutSeconds < 1 ||
+         declaration.adoptionTimeoutSeconds > RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS))
+   {
+      throw new RangeError("resize adoption timeout must be 1..600 seconds")
+   }
+
+   const writer = new Writer()
+   writer.u8(RESIZE_ADOPTION_DECLARATION_VERSION)
+   writer.boolean(declaration.acknowledgesResize)
+   writer.u16(declaration.acknowledgesResize ? declaration.adoptionTimeoutSeconds : RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS)
+   return writer.finish()
+}
+
+export function decodeResizeAdoptionDeclaration(payload: Uint8Array): ResizeAdoptionDeclaration
+{
+   const reader = new Reader(payload)
+   if (reader.u8() !== RESIZE_ADOPTION_DECLARATION_VERSION)
+   {
+      throw new ProtocolError("unsupported resize adoption declaration version")
+   }
+
+   const acknowledgesResize = reader.boolean()
+   const timeoutSeconds = reader.u16()
+   if (!reader.done())
+   {
+      throw new ProtocolError("resize adoption declaration has trailing bytes")
+   }
+   if (!acknowledgesResize)
+   {
+      return { acknowledgesResize, adoptionTimeoutSeconds: RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS }
+   }
+   if (timeoutSeconds < 1 || timeoutSeconds > RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS)
+   {
+      throw new ProtocolError("resize adoption timeout out of range")
+   }
+
+   return { acknowledgesResize, adoptionTimeoutSeconds: timeoutSeconds }
+}
+
+// The ready frame always carries the declaration; without one it declares
+// that this container does not answer resizes.
+export function buildReadyFrame(
+   declaration: ResizeAdoptionDeclaration = { acknowledgesResize: false, adoptionTimeoutSeconds: RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS }): Buffer
+{
+   return buildMessageFrame(ContainerTopic.Healthy, encodeResizeAdoptionDeclaration(declaration))
 }
 
 export function buildRuntimeReadyFrame(): Buffer
@@ -999,9 +1104,53 @@ export function buildStatisticsFrame(metrics: Iterable<MetricPair>): Buffer
    return buildMessageFrame(ContainerTopic.Statistics, encodeMetricPairs(metrics))
 }
 
-export function buildResourceDeltaAckFrame(accepted: boolean): Buffer
+function resourceDeltaReasoned(phase: ResourceDeltaPhase): boolean
 {
-   return buildMessageFrame(ContainerTopic.ResourceDeltaAck, Buffer.from([accepted ? 1 : 0]))
+   return phase === ResourceDeltaPhase.Rejected || phase === ResourceDeltaPhase.Deferred
+}
+
+function resourceDeltaCPURangeValid(delta: ResourceDelta): boolean
+{
+   return delta.cpuMode === ResourceDeltaCPUMode.Shared ? (delta.lowCPU | delta.highCPU) === 0 : delta.lowCPU <= delta.highCPU
+}
+
+export function encodeResourceDeltaPayload(delta: ResourceDelta): Buffer
+{
+   const reason = Buffer.from(delta.reason, "utf8")
+   const reasoned = resourceDeltaReasoned(delta.phase)
+   if (delta.phase < ResourceDeltaPhase.Request || delta.phase > ResourceDeltaPhase.Deferred ||
+      (delta.cpuMode !== ResourceDeltaCPUMode.Dedicated && delta.cpuMode !== ResourceDeltaCPUMode.Shared) ||
+      delta.deltaId <= 0n || delta.deltaId > 0xffffffffffffffffn ||
+      delta.reasonCode < ResourceDeltaReasonCode.Unspecified || delta.reasonCode > ResourceDeltaReasonCode.BelowAllocated ||
+      reason.length > RESOURCE_DELTA_MAX_REASON_BYTES ||
+      (!reasoned && (reason.length > 0 || delta.reasonCode !== ResourceDeltaReasonCode.Unspecified)) ||
+      !resourceDeltaCPURangeValid(delta))
+   {
+      throw new RangeError("invalid resource delta")
+   }
+
+   const writer = new Writer()
+   writer.u8(RESOURCE_DELTA_VERSION)
+   writer.u8(delta.phase)
+   writer.u64(delta.deltaId)
+   writer.u8(delta.cpuMode)
+   writer.u16(delta.logicalCores)
+   writer.u32(delta.cpuMillis)
+   writer.u32(delta.memoryMB)
+   writer.u32(delta.storageMB)
+   writer.u16(delta.lowCPU)
+   writer.u16(delta.highCPU)
+   writer.boolean(delta.isDownscale)
+   writer.u32(delta.graceSeconds)
+   writer.u8(delta.reasonCode)
+   writer.u16(reason.length)
+   writer.raw(reason)
+   return writer.finish()
+}
+
+export function buildResourceDeltaFrame(delta: ResourceDelta): Buffer
+{
+   return buildMessageFrame(ContainerTopic.ResourceDelta, encodeResourceDeltaPayload(delta))
 }
 
 export function buildCredentialsRefreshAckFrame(payload: Uint8Array = Buffer.alloc(0)): Buffer
@@ -1325,20 +1474,62 @@ function decodeSubscriptionPairingPayload(payload: Uint8Array): SubscriptionPair
    return pairing
 }
 
-function decodeResourceDeltaPayload(payload: Uint8Array): ResourceDelta
+export function decodeResourceDeltaPayload(payload: Uint8Array): ResourceDelta
 {
    const reader = new Reader(payload)
-   const delta: ResourceDelta = {
-      logicalCores: reader.u16(),
-      memoryMB: reader.u32(),
-      storageMB: reader.u32(),
-      isDownscale: reader.boolean(),
-      graceSeconds: reader.u32()
+   if (reader.u8() !== RESOURCE_DELTA_VERSION)
+   {
+      throw new ProtocolError("unsupported resource delta version")
    }
 
+   const phase = reader.u8()
+   const deltaId = reader.u64()
+   const cpuMode = reader.u8()
+   if (phase > ResourceDeltaPhase.Deferred || deltaId === 0n || cpuMode > ResourceDeltaCPUMode.Shared)
+   {
+      throw new ProtocolError("invalid resource delta")
+   }
+
+   const logicalCores = reader.u16()
+   const cpuMillis = reader.u32()
+   const memoryMB = reader.u32()
+   const storageMB = reader.u32()
+   const lowCPU = reader.u16()
+   const highCPU = reader.u16()
+   const isDownscale = reader.boolean()
+   const graceSeconds = reader.u32()
+   const reasonCode = reader.u8()
+   const reasonBytes = reader.u16()
+   if (reasonCode > ResourceDeltaReasonCode.BelowAllocated || reasonBytes > RESOURCE_DELTA_MAX_REASON_BYTES)
+   {
+      throw new ProtocolError("invalid resource delta reason")
+   }
+
+   const reason = reader.raw(reasonBytes)
    if (!reader.done())
    {
       throw new ProtocolError("resource delta has trailing bytes")
+   }
+
+   const delta: ResourceDelta = {
+      phase: phase as ResourceDeltaPhase,
+      deltaId,
+      cpuMode: cpuMode as ResourceDeltaCPUMode,
+      logicalCores,
+      cpuMillis,
+      memoryMB,
+      storageMB,
+      lowCPU,
+      highCPU,
+      isDownscale,
+      graceSeconds,
+      reasonCode: reasonCode as ResourceDeltaReasonCode,
+      reason: reason.toString("utf8")
+   }
+   if ((!resourceDeltaReasoned(delta.phase) && (reasonBytes > 0 || reasonCode !== ResourceDeltaReasonCode.Unspecified)) ||
+      !resourceDeltaCPURangeValid(delta))
+   {
+      throw new ProtocolError("invalid resource delta")
    }
 
    return delta
@@ -1420,6 +1611,10 @@ export class NeuronHubDispatch
    {
    }
 
+   // A resize request. A hub that called declareResizeAdoption answers it, now
+   // or later, with adoptResourceDelta, rejectResourceDelta or
+   // deferResourceDelta and the request's deltaId; otherwise the Neuron's own
+   // step has completed it and the hub's parameters already show the target.
    resourceDelta(_hub: NeuronHub, _delta: ResourceDelta): void
    {
    }
@@ -1469,6 +1664,14 @@ export class NeuronHub
    parameters: ContainerParameters
    // The latest single-holder notice per advertised service number.
    private readonly singleHolderStates = new Map<bigint, SingleHolderState>()
+   // Set by declareResizeAdoption; null declares that this container does not
+   // answer resizes.
+   private resizeAdoptionTimeoutSeconds: number | null = null
+   // The pending request and this container's latest answer to it. The answer
+   // is re-sent after every ready frame and on a repeated request, so an
+   // adoption finished while disconnected is still heard.
+   private pendingResourceDelta: ResourceDelta | null = null
+   private pendingResourceDeltaReply: Buffer | null = null
 
    constructor(
       dispatch: NeuronHubDispatch,
@@ -1552,9 +1755,42 @@ export class NeuronHub
       this.send(frame.topic, frame.payload)
    }
 
+   // Declare that this container answers resizes. Call before signalReady;
+   // the timeout (1..600 s) bounds how long the Neuron waits for an answer
+   // that is not Deferred.
+   declareResizeAdoption(timeoutSeconds: number = RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS): void
+   {
+      encodeResizeAdoptionDeclaration({ acknowledgesResize: true, adoptionTimeoutSeconds: timeoutSeconds })
+      this.resizeAdoptionTimeoutSeconds = timeoutSeconds
+   }
+
+   resizeAdoptionDeclaration(): ResizeAdoptionDeclaration
+   {
+      return this.resizeAdoptionTimeoutSeconds === null
+         ? { acknowledgesResize: false, adoptionTimeoutSeconds: RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS }
+         : { acknowledgesResize: true, adoptionTimeoutSeconds: this.resizeAdoptionTimeoutSeconds }
+   }
+
+   // The ready frame, then the latest answer to the pending resize.
+   readyFrames(): MessageFrame[]
+   {
+      const frames: MessageFrame[] = [{
+         topic: ContainerTopic.Healthy,
+         payload: encodeResizeAdoptionDeclaration(this.resizeAdoptionDeclaration())
+      }]
+      if (this.pendingResourceDeltaReply !== null)
+      {
+         frames.push({ topic: ContainerTopic.ResourceDelta, payload: Buffer.from(this.pendingResourceDeltaReply) })
+      }
+      return frames
+   }
+
    signalReady(): void
    {
-      this.sendEncoded(buildReadyFrame())
+      for (const frame of this.readyFrames())
+      {
+         this.sendFrame(frame)
+      }
    }
 
    signalRuntimeReady(): void
@@ -1572,9 +1808,72 @@ export class NeuronHub
       this.sendEncoded(buildStatisticsFrame(metrics))
    }
 
-   acknowledgeResourceDelta(accepted: boolean): void
+   pendingResourceDeltaRequest(): ResourceDelta | null
    {
-      this.sendEncoded(buildResourceDeltaAckFrame(accepted))
+      return this.pendingResourceDelta === null ? null : { ...this.pendingResourceDelta }
+   }
+
+   // Answer the pending request; the answer echoes the request's CPU mode,
+   // CPU range, isDownscale and graceSeconds. Adopted carries what the
+   // container now uses and may be sent more than once as adoption
+   // progresses; the latest wins.
+   private answerResourceDelta(deltaId: bigint, answer: Partial<ResourceDelta> & { phase: ResourceDeltaPhase }): void
+   {
+      const pending = this.pendingResourceDelta
+      if (pending === null || deltaId !== pending.deltaId)
+      {
+         throw new RangeError(`no pending resource delta ${deltaId}`)
+      }
+
+      const reply: ResourceDelta = {
+         ...pending,
+         reasonCode: ResourceDeltaReasonCode.Unspecified,
+         reason: "",
+         ...answer,
+         deltaId: pending.deltaId,
+         cpuMode: pending.cpuMode,
+         lowCPU: pending.lowCPU,
+         highCPU: pending.highCPU,
+         isDownscale: pending.isDownscale,
+         graceSeconds: pending.graceSeconds
+      }
+      const payload = encodeResourceDeltaPayload(reply)
+      if (reply.phase === ResourceDeltaPhase.Adopted)
+      {
+         this.applyResourceDelta(reply)
+      }
+      this.pendingResourceDeltaReply = payload
+      this.send(ContainerTopic.ResourceDelta, payload)
+   }
+
+   adoptResourceDelta(deltaId: bigint, logicalCores: number, cpuMillis: number, memoryMB: number, storageMB: number): void
+   {
+      this.answerResourceDelta(deltaId, { phase: ResourceDeltaPhase.Adopted, logicalCores, cpuMillis, memoryMB, storageMB })
+   }
+
+   // code says why in machine-readable form: RelaunchRequired when only a
+   // relaunch at the new size can do it, BelowAllocated when the target is
+   // below what the store has allocated.
+   rejectResourceDelta(deltaId: bigint, reason: string, code: ResourceDeltaReasonCode = ResourceDeltaReasonCode.Unspecified): void
+   {
+      this.answerResourceDelta(deltaId, { phase: ResourceDeltaPhase.Rejected, reasonCode: code, reason })
+   }
+
+   deferResourceDelta(deltaId: bigint, reason: string, code: ResourceDeltaReasonCode = ResourceDeltaReasonCode.Unspecified): void
+   {
+      this.answerResourceDelta(deltaId, { phase: ResourceDeltaPhase.Deferred, reasonCode: code, reason })
+   }
+
+   private applyResourceDelta(delta: ResourceDelta): void
+   {
+      this.parameters.logicalCores = delta.logicalCores
+      this.parameters.memoryMB = delta.memoryMB
+      this.parameters.storageMB = delta.storageMB
+      if (delta.cpuMode === ResourceDeltaCPUMode.Dedicated)
+      {
+         this.parameters.lowCPU = delta.lowCPU
+         this.parameters.highCPU = delta.highCPU
+      }
    }
 
    acknowledgeCredentialsRefresh(payload: Uint8Array = Buffer.alloc(0)): void
@@ -1620,7 +1919,6 @@ export class NeuronHub
          case ContainerTopic.Healthy:
          case ContainerTopic.RuntimeReady:
          case ContainerTopic.Statistics:
-         case ContainerTopic.ResourceDeltaAck:
          {
             break
          }
@@ -1641,7 +1939,29 @@ export class NeuronHub
          }
          case ContainerTopic.ResourceDelta:
          {
-            this.dispatch.resourceDelta(this, decodeResourceDeltaPayload(frame.payload))
+            const request = decodeResourceDeltaPayload(frame.payload)
+            if (request.phase !== ResourceDeltaPhase.Request)
+            {
+               break
+            }
+            // The Neuron re-sends a pending request on every connection. The
+            // same deltaId is the same resize: repeat the latest answer.
+            if (this.pendingResourceDelta !== null && request.deltaId === this.pendingResourceDelta.deltaId)
+            {
+               if (this.pendingResourceDeltaReply !== null)
+               {
+                  outbound.push({ topic: ContainerTopic.ResourceDelta, payload: Buffer.from(this.pendingResourceDeltaReply) })
+               }
+               break
+            }
+            this.pendingResourceDelta = request
+            this.pendingResourceDeltaReply = null
+            if (this.resizeAdoptionTimeoutSeconds === null)
+            {
+               // Undeclared: the Neuron's own step completed the resize.
+               this.applyResourceDelta(request)
+            }
+            this.dispatch.resourceDelta(this, { ...request })
             break
          }
          case ContainerTopic.DatacenterUniqueTag:
@@ -1872,10 +2192,6 @@ class NodeNeuronDispatch extends NeuronHubDispatch
 
    override resourceDelta(hub: NeuronHub, delta: ResourceDelta): void
    {
-      if (this.owner !== null && this.owner.autoAckResourceDelta !== null)
-      {
-         hub.acknowledgeResourceDelta(this.owner.autoAckResourceDelta)
-      }
       this.inner.resourceDelta(hub, delta)
    }
 
@@ -1916,7 +2232,6 @@ export class AsyncNeuron
    private readonly decoder = new FrameDecoder()
    private readonly socket: net.Socket
    shutdownRequested = false
-   autoAckResourceDelta: boolean | null = null
    autoAckCredentialsRefresh = false
 
    constructor(dispatch: NeuronHubDispatch, parameters: ContainerParameters, fd: number | null = null)
@@ -1949,9 +2264,10 @@ export class AsyncNeuron
       return AsyncNeuron.fromEnvOrArgv(dispatch, argv, env, fd)
    }
 
-   withResourceDeltaAck(accepted: boolean): this
+   // Declare resize adoption on the hub; see NeuronHub.declareResizeAdoption.
+   withResizeAdoption(timeoutSeconds: number = RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS): this
    {
-      this.autoAckResourceDelta = accepted
+      this.hub.declareResizeAdoption(timeoutSeconds)
       return this
    }
 
@@ -1963,7 +2279,7 @@ export class AsyncNeuron
 
    withAutoAcks(): this
    {
-      return this.withResourceDeltaAck(true).withCredentialsRefreshAck()
+      return this.withCredentialsRefreshAck()
    }
 
    attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle

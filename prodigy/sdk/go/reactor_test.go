@@ -58,6 +58,9 @@ func TestReactorReceivesAppAndNeuronEvents(t *testing.T) {
 	if frame.Topic != ContainerTopicHealthy {
 		t.Fatalf("expected healthy, got %v", frame.Topic)
 	}
+	if declaration, err := DecodeResizeAdoptionDeclaration(frame.Payload); err != nil || declaration.AcknowledgesResize {
+		t.Fatalf("ready frame declaration = %+v, %v", declaration, err)
+	}
 
 	stop := BuildMessageFrame(ContainerTopicStop, nil)
 	if _, err := syscall.Write(peer, stop); err != nil {

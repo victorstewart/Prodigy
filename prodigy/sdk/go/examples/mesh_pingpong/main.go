@@ -91,12 +91,9 @@ func (dispatch *meshDispatch) SubscriptionPairing(hub *neuronhub.NeuronHub, pair
 	})
 }
 
+// This example declares no resize adoption: the Neuron's own step has already
+// applied the grant.
 func (dispatch *meshDispatch) ResourceDelta(hub *neuronhub.NeuronHub, delta neuronhub.ResourceDelta) {
-	if err := hub.AcknowledgeResourceDelta(true); err != nil {
-		dispatch.sink.EmitError(err)
-		return
-	}
-
 	dispatch.publishStats(
 		hub,
 		metric(statDatacenterTag, uint64(hub.Parameters.DatacenterUniqueTag)),

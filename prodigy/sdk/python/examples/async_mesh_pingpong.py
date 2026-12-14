@@ -86,8 +86,9 @@ class MeshDispatch(DefaultDispatch):
 
    def resource_delta(self, hub: NeuronHub, delta: ResourceDelta) -> None:
       del delta
+      # This example declares no resize adoption: the Neuron's own step has
+      # already applied the grant.
       self.resource_delta_events += 1
-      hub.acknowledge_resource_delta(True)
       self.publish_stats(hub)
 
    def credentials_refresh(self, hub: NeuronHub, delta: CredentialDelta) -> None:

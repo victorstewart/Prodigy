@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 
 pub const SDK_VERSION: &str = "1.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V1";
-pub const WIRE_PROTOCOL_VERSION: u32 = 2;
+pub const WIRE_PROTOCOL_VERSION: u32 = 3;
 
 const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR01";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
@@ -486,31 +486,259 @@ impl SubscriptionPairing
    }
 }
 
+/// One resize operation on `ContainerTopic::ResourceDelta`, both directions.
+/// The Neuron sends `Request` with the target; the container answers with the
+/// same delta ID and `Adopted` (what it now uses; it may answer more than once
+/// as adoption progresses), `Rejected`, or `Deferred` (grant fine, adoption
+/// pending).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResourceDeltaPhase
+{
+   #[default]
+   Request = 0,
+   Adopted = 1,
+   Rejected = 2,
+   Deferred = 3,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResourceDeltaCpuMode
+{
+   #[default]
+   Dedicated = 0,
+   Shared = 1,
+}
+
+/// Why a store rejected or deferred: unspecified; `RelaunchRequired` (only a
+/// relaunch at the new size can do this); `BelowAllocated` (the target is
+/// below what the store has allocated).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResourceDeltaReasonCode
+{
+   #[default]
+   Unspecified = 0,
+   RelaunchRequired = 1,
+   BelowAllocated = 2,
+}
+
+pub const RESOURCE_DELTA_VERSION: u8 = 2;
+pub const RESOURCE_DELTA_MAX_REASON_BYTES: usize = 256;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResourceDelta
 {
+   pub phase: ResourceDeltaPhase,
+   pub delta_id: u64,
+   pub cpu_mode: ResourceDeltaCpuMode,
+   /// Dedicated: whole cores. Shared: the core hint only; `cpu_millis` is the grant.
    pub logical_cores: u16,
+   pub cpu_millis: u32,
    pub memory_mb: u32,
    pub storage_mb: u32,
+   /// Dedicated: the inclusive CPU range of the grant. Shared: 0, 0.
+   pub low_cpu: u16,
+   pub high_cpu: u16,
    pub is_downscale: bool,
    pub grace_seconds: u32,
+   /// Rejected and deferred only; `Unspecified` otherwise.
+   pub reason_code: ResourceDeltaReasonCode,
+   pub reason: String,
 }
 
 impl ResourceDelta
 {
-   fn decode_payload(bytes: &[u8]) -> io::Result<Self>
+   fn reasoned(&self) -> bool
+   {
+      matches!(self.phase, ResourceDeltaPhase::Rejected | ResourceDeltaPhase::Deferred)
+   }
+
+   fn cpu_range_valid(&self) -> bool
+   {
+      match self.cpu_mode
+      {
+         ResourceDeltaCpuMode::Shared => self.low_cpu == 0 && self.high_cpu == 0,
+         ResourceDeltaCpuMode::Dedicated => self.low_cpu <= self.high_cpu,
+      }
+   }
+
+   pub fn encode_payload(&self) -> io::Result<Vec<u8>>
+   {
+      if self.delta_id == 0
+         || self.reason.len() > RESOURCE_DELTA_MAX_REASON_BYTES
+         || (!self.reasoned() && (!self.reason.is_empty() || self.reason_code != ResourceDeltaReasonCode::Unspecified))
+         || !self.cpu_range_valid()
+      {
+         return Err(invalid_data("invalid resource delta"));
+      }
+
+      let mut writer = Writer::new();
+      writer.u8(RESOURCE_DELTA_VERSION);
+      writer.u8(self.phase as u8);
+      writer.u64(self.delta_id);
+      writer.u8(self.cpu_mode as u8);
+      writer.u16(self.logical_cores);
+      writer.u32(self.cpu_millis);
+      writer.u32(self.memory_mb);
+      writer.u32(self.storage_mb);
+      writer.u16(self.low_cpu);
+      writer.u16(self.high_cpu);
+      writer.boolean(self.is_downscale);
+      writer.u32(self.grace_seconds);
+      writer.u8(self.reason_code as u8);
+      writer.u16(self.reason.len() as u16);
+      writer.raw(self.reason.as_bytes());
+      Ok(writer.finish())
+   }
+
+   pub fn decode_payload(bytes: &[u8]) -> io::Result<Self>
    {
       let mut reader = Reader::new(bytes);
-      let delta = Self {
-         logical_cores: reader.u16()?,
-         memory_mb: reader.u32()?,
-         storage_mb: reader.u32()?,
-         is_downscale: reader.boolean()?,
-         grace_seconds: reader.u32()?,
-      };
+      if reader.u8()? != RESOURCE_DELTA_VERSION
+      {
+         return Err(invalid_data("unsupported resource delta version"));
+      }
 
+      let phase = match reader.u8()?
+      {
+         0 => ResourceDeltaPhase::Request,
+         1 => ResourceDeltaPhase::Adopted,
+         2 => ResourceDeltaPhase::Rejected,
+         3 => ResourceDeltaPhase::Deferred,
+         value => return Err(invalid_data(format!("invalid resource delta phase {value}"))),
+      };
+      let delta_id = reader.u64()?;
+      if delta_id == 0
+      {
+         return Err(invalid_data("resource delta id is zero"));
+      }
+      let cpu_mode = match reader.u8()?
+      {
+         0 => ResourceDeltaCpuMode::Dedicated,
+         1 => ResourceDeltaCpuMode::Shared,
+         value => return Err(invalid_data(format!("invalid resource delta cpu mode {value}"))),
+      };
+      let logical_cores = reader.u16()?;
+      let cpu_millis = reader.u32()?;
+      let memory_mb = reader.u32()?;
+      let storage_mb = reader.u32()?;
+      let low_cpu = reader.u16()?;
+      let high_cpu = reader.u16()?;
+      let is_downscale = reader.boolean()?;
+      let grace_seconds = reader.u32()?;
+      let reason_code = match reader.u8()?
+      {
+         0 => ResourceDeltaReasonCode::Unspecified,
+         1 => ResourceDeltaReasonCode::RelaunchRequired,
+         2 => ResourceDeltaReasonCode::BelowAllocated,
+         value => return Err(invalid_data(format!("invalid resource delta reason code {value}"))),
+      };
+      let reason_bytes = reader.u16()? as usize;
+      if reason_bytes > RESOURCE_DELTA_MAX_REASON_BYTES
+      {
+         return Err(invalid_data("resource delta reason too long"));
+      }
+      let reason = String::from_utf8(reader.raw(reason_bytes)?.to_vec())
+         .map_err(|_| invalid_data("invalid utf-8 resource delta reason"))?;
       reader.finish()?;
+
+      let delta = Self {
+         phase,
+         delta_id,
+         cpu_mode,
+         logical_cores,
+         cpu_millis,
+         memory_mb,
+         storage_mb,
+         low_cpu,
+         high_cpu,
+         is_downscale,
+         grace_seconds,
+         reason_code,
+         reason,
+      };
+      if (!delta.reasoned() && (reason_bytes > 0 || reason_code != ResourceDeltaReasonCode::Unspecified))
+         || !delta.cpu_range_valid()
+      {
+         return Err(invalid_data("invalid resource delta"));
+      }
+
       Ok(delta)
+   }
+}
+
+/// Payload of every ready frame (`ContainerTopic::Healthy`): whether this
+/// container answers resizes and, when it does, how long the Neuron waits for
+/// an answer that is not deferred.
+pub const RESIZE_ADOPTION_DECLARATION_VERSION: u8 = 1;
+pub const RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS: u16 = 30;
+pub const RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS: u16 = 600;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResizeAdoptionDeclaration
+{
+   pub acknowledges_resize: bool,
+   pub adoption_timeout_seconds: u16,
+}
+
+impl Default for ResizeAdoptionDeclaration
+{
+   fn default() -> Self
+   {
+      Self {
+         acknowledges_resize: false,
+         adoption_timeout_seconds: RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS,
+      }
+   }
+}
+
+fn resize_adoption_timeout_valid(timeout_seconds: u16) -> bool
+{
+   timeout_seconds >= 1 && timeout_seconds <= RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS
+}
+
+impl ResizeAdoptionDeclaration
+{
+   pub fn encode_payload(&self) -> io::Result<Vec<u8>>
+   {
+      if self.acknowledges_resize && !resize_adoption_timeout_valid(self.adoption_timeout_seconds)
+      {
+         return Err(invalid_data("resize adoption timeout must be 1..600 seconds"));
+      }
+
+      let mut writer = Writer::new();
+      writer.u8(RESIZE_ADOPTION_DECLARATION_VERSION);
+      writer.boolean(self.acknowledges_resize);
+      writer.u16(if self.acknowledges_resize { self.adoption_timeout_seconds } else { RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS });
+      Ok(writer.finish())
+   }
+
+   pub fn decode_payload(bytes: &[u8]) -> io::Result<Self>
+   {
+      let mut reader = Reader::new(bytes);
+      if reader.u8()? != RESIZE_ADOPTION_DECLARATION_VERSION
+      {
+         return Err(invalid_data("unsupported resize adoption declaration version"));
+      }
+
+      let acknowledges_resize = reader.boolean()?;
+      let timeout_seconds = reader.u16()?;
+      reader.finish()?;
+      if !acknowledges_resize
+      {
+         return Ok(Self::default());
+      }
+      if !resize_adoption_timeout_valid(timeout_seconds)
+      {
+         return Err(invalid_data("resize adoption timeout out of range"));
+      }
+
+      Ok(Self {
+         acknowledges_resize,
+         adoption_timeout_seconds: timeout_seconds,
+      })
    }
 }
 
@@ -880,7 +1108,8 @@ pub enum ContainerTopic
    ResourceDelta = 8,
    DatacenterUniqueTag = 9,
    Statistics = 10,
-   ResourceDeltaAck = 11,
+   // 11 carried the retired resource delta ack; never reused, and from_u16
+   // rejects it as unknown.
    CredentialsRefresh = 12,
    WormholesRefresh = 13,
    RuntimeReady = 14,
@@ -918,7 +1147,6 @@ impl ContainerTopic
          8 => Ok(Self::ResourceDelta),
          9 => Ok(Self::DatacenterUniqueTag),
          10 => Ok(Self::Statistics),
-         11 => Ok(Self::ResourceDeltaAck),
          12 => Ok(Self::CredentialsRefresh),
          13 => Ok(Self::WormholesRefresh),
          14 => Ok(Self::RuntimeReady),
@@ -1018,7 +1246,6 @@ pub struct DefaultDispatch;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ControlPolicy
 {
-   pub resource_delta_ack: Option<bool>,
    pub credentials_refresh_ack: bool,
 }
 
@@ -1038,6 +1265,11 @@ pub trait Dispatch: Sized
 
    fn subscription_pairing(&mut self, _hub: &mut NeuronHub<Self>, _pairing: SubscriptionPairing) {}
 
+   /// A resize request. A hub that called `declare_resize_adoption` answers
+   /// it, now or later, with `adopt_resource_delta`, `reject_resource_delta`
+   /// or `defer_resource_delta` and the request's delta ID; otherwise the
+   /// Neuron's own step has completed it and the hub's parameters already
+   /// show the target.
    fn resource_delta(&mut self, _hub: &mut NeuronHub<Self>, _delta: ResourceDelta) {}
 
    fn credentials_refresh(&mut self, _hub: &mut NeuronHub<Self>, _delta: CredentialDelta) {}
@@ -1092,6 +1324,14 @@ pub struct NeuronHub<D: Dispatch>
    shutdown_requested: bool,
    // The latest single-holder notice per advertised service number.
    single_holder_states: BTreeMap<u64, SingleHolderState>,
+   // Set by declare_resize_adoption; None declares that this container does
+   // not answer resizes.
+   resize_adoption_timeout_seconds: Option<u16>,
+   // The pending request and this container's latest answer to it. The
+   // answer is re-sent after every ready frame and on a repeated request, so
+   // an adoption finished while disconnected is still heard.
+   pending_resource_delta: Option<ResourceDelta>,
+   pending_resource_delta_reply: Option<Vec<u8>>,
    pub parameters: ContainerParameters,
 }
 
@@ -1111,6 +1351,9 @@ impl<D: Dispatch> NeuronHub<D> {
          queued_outbound: Vec::new(),
          shutdown_requested: false,
          single_holder_states: BTreeMap::new(),
+         resize_adoption_timeout_seconds: None,
+         pending_resource_delta: None,
+         pending_resource_delta_reply: None,
          parameters,
       })
    }
@@ -1132,6 +1375,9 @@ impl<D: Dispatch> NeuronHub<D> {
          queued_outbound: Vec::new(),
          shutdown_requested: false,
          single_holder_states: BTreeMap::new(),
+         resize_adoption_timeout_seconds: None,
+         pending_resource_delta: None,
+         pending_resource_delta_reply: None,
          parameters,
       })
    }
@@ -1209,9 +1455,164 @@ impl<D: Dispatch> NeuronHub<D> {
       Ok(outbound)
    }
 
+   /// Sends the ready frame, then the latest answer to the pending resize.
    pub fn signal_ready(&mut self) -> io::Result<()>
    {
-      self.send_empty(ContainerTopic::Healthy)
+      for frame in self.ready_frames()?
+      {
+         self.send_message_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   /// Declare that this container answers resizes. Call before signalling
+   /// ready; the timeout (1..600 s) bounds how long the Neuron waits for an
+   /// answer that is not deferred.
+   pub fn declare_resize_adoption(&mut self, timeout_seconds: u16) -> io::Result<()>
+   {
+      if !resize_adoption_timeout_valid(timeout_seconds)
+      {
+         return Err(invalid_data("resize adoption timeout must be 1..600 seconds"));
+      }
+      self.resize_adoption_timeout_seconds = Some(timeout_seconds);
+      Ok(())
+   }
+
+   pub fn with_resize_adoption(mut self, timeout_seconds: u16) -> io::Result<Self>
+   {
+      self.declare_resize_adoption(timeout_seconds)?;
+      Ok(self)
+   }
+
+   pub fn resize_adoption_declaration(&self) -> ResizeAdoptionDeclaration
+   {
+      match self.resize_adoption_timeout_seconds
+      {
+         Some(timeout_seconds) => ResizeAdoptionDeclaration {
+            acknowledges_resize: true,
+            adoption_timeout_seconds: timeout_seconds,
+         },
+         None => ResizeAdoptionDeclaration::default(),
+      }
+   }
+
+   /// The ready frame, then the latest answer to the pending resize.
+   pub fn ready_frames(&self) -> io::Result<Vec<MessageFrame>>
+   {
+      let mut frames = vec![MessageFrame {
+         topic: ContainerTopic::Healthy,
+         payload: self.resize_adoption_declaration().encode_payload()?,
+      }];
+      if let Some(reply) = &self.pending_resource_delta_reply
+      {
+         frames.push(MessageFrame {
+            topic: ContainerTopic::ResourceDelta,
+            payload: reply.clone(),
+         });
+      }
+      Ok(frames)
+   }
+
+   pub fn pending_resource_delta(&self) -> Option<&ResourceDelta>
+   {
+      self.pending_resource_delta.as_ref()
+   }
+
+   /// Answer the pending request; the answer echoes the request's CPU mode,
+   /// CPU range, downscale flag and grace seconds. Adopted carries what the
+   /// container now uses and may be sent more than once as adoption
+   /// progresses; the latest wins. With an owned transport the answer is
+   /// sent at once; otherwise it is queued for `drain_outbound`.
+   fn answer_resource_delta(&mut self, delta_id: u64, answer: impl FnOnce(&mut ResourceDelta)) -> io::Result<()>
+   {
+      let mut reply = match &self.pending_resource_delta
+      {
+         Some(pending) if pending.delta_id == delta_id => pending.clone(),
+         _ => return Err(invalid_data(format!("no pending resource delta {delta_id}"))),
+      };
+      reply.reason_code = ResourceDeltaReasonCode::Unspecified;
+      reply.reason.clear();
+      answer(&mut reply);
+      let payload = reply.encode_payload()?;
+      if reply.phase == ResourceDeltaPhase::Adopted
+      {
+         self.apply_resource_delta(&reply);
+      }
+      self.pending_resource_delta_reply = Some(payload.clone());
+      let frame = MessageFrame {
+         topic: ContainerTopic::ResourceDelta,
+         payload,
+      };
+      if self.stream.is_some()
+      {
+         self.send_message_frame(&frame)
+      }
+      else
+      {
+         self.queue_message_frame(frame);
+         Ok(())
+      }
+   }
+
+   pub fn adopt_resource_delta(
+      &mut self,
+      delta_id: u64,
+      logical_cores: u16,
+      cpu_millis: u32,
+      memory_mb: u32,
+      storage_mb: u32,
+   ) -> io::Result<()>
+   {
+      self.answer_resource_delta(delta_id, |reply| {
+         reply.phase = ResourceDeltaPhase::Adopted;
+         reply.logical_cores = logical_cores;
+         reply.cpu_millis = cpu_millis;
+         reply.memory_mb = memory_mb;
+         reply.storage_mb = storage_mb;
+      })
+   }
+
+   /// `code` says why in machine-readable form: `RelaunchRequired` when only
+   /// a relaunch at the new size can do it, `BelowAllocated` when the target
+   /// is below what the store has allocated.
+   pub fn reject_resource_delta(
+      &mut self,
+      delta_id: u64,
+      reason: &str,
+      code: ResourceDeltaReasonCode,
+   ) -> io::Result<()>
+   {
+      self.answer_resource_delta(delta_id, |reply| {
+         reply.phase = ResourceDeltaPhase::Rejected;
+         reply.reason_code = code;
+         reply.reason = reason.to_owned();
+      })
+   }
+
+   pub fn defer_resource_delta(
+      &mut self,
+      delta_id: u64,
+      reason: &str,
+      code: ResourceDeltaReasonCode,
+   ) -> io::Result<()>
+   {
+      self.answer_resource_delta(delta_id, |reply| {
+         reply.phase = ResourceDeltaPhase::Deferred;
+         reply.reason_code = code;
+         reply.reason = reason.to_owned();
+      })
+   }
+
+   fn apply_resource_delta(&mut self, delta: &ResourceDelta)
+   {
+      self.parameters.logical_cores = delta.logical_cores;
+      self.parameters.memory_mb = delta.memory_mb;
+      self.parameters.storage_mb = delta.storage_mb;
+      if delta.cpu_mode == ResourceDeltaCpuMode::Dedicated
+      {
+         self.parameters.low_cpu = i32::from(delta.low_cpu);
+         self.parameters.high_cpu = i32::from(delta.high_cpu);
+      }
    }
 
    pub fn signal_runtime_ready(&mut self) -> io::Result<()>
@@ -1222,12 +1623,6 @@ impl<D: Dispatch> NeuronHub<D> {
    pub fn with_control_policy(mut self, control_policy: ControlPolicy) -> Self
    {
       self.control_policy = control_policy;
-      self
-   }
-
-   pub fn with_resource_delta_ack(mut self, accepted: bool) -> Self
-   {
-      self.control_policy.resource_delta_ack = Some(accepted);
       self
    }
 
@@ -1252,11 +1647,6 @@ impl<D: Dispatch> NeuronHub<D> {
       self.send_frame(ContainerTopic::Statistics, &encode_metric_pairs(metrics))
    }
 
-   pub fn acknowledge_resource_delta(&mut self, accepted: bool) -> io::Result<()>
-   {
-      self.send_frame(ContainerTopic::ResourceDeltaAck, &[u8::from(accepted)])
-   }
-
    pub fn acknowledge_credentials_refresh(&mut self) -> io::Result<()>
    {
       self.send_empty(ContainerTopic::CredentialsRefresh)
@@ -1274,9 +1664,14 @@ impl<D: Dispatch> NeuronHub<D> {
       self.send_frame(ContainerTopic::StatefulMemberRetired, &payload)
    }
 
-   pub fn queue_ready(&mut self)
+   /// Queues the ready frame, then the latest answer to the pending resize.
+   pub fn queue_ready(&mut self) -> io::Result<()>
    {
-      self.queue_empty(ContainerTopic::Healthy);
+      for frame in self.ready_frames()?
+      {
+         self.queue_message_frame(frame);
+      }
+      Ok(())
    }
 
    pub fn queue_runtime_ready(&mut self)
@@ -1289,14 +1684,6 @@ impl<D: Dispatch> NeuronHub<D> {
       self.queue_message_frame(MessageFrame {
          topic: ContainerTopic::Statistics,
          payload: encode_metric_pairs(metrics),
-      });
-   }
-
-   pub fn queue_resource_delta_ack(&mut self, accepted: bool)
-   {
-      self.queue_message_frame(MessageFrame {
-         topic: ContainerTopic::ResourceDeltaAck,
-         payload: vec![u8::from(accepted)],
       });
    }
 
@@ -1357,8 +1744,7 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::Healthy
          | ContainerTopic::RuntimeReady
          | ContainerTopic::Statistics
-         | ContainerTopic::TaskResult
-         | ContainerTopic::ResourceDeltaAck => {}
+         | ContainerTopic::TaskResult => {}
          ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
          | ContainerTopic::NametagSourceBaselineReceipt
@@ -1381,11 +1767,33 @@ impl<D: Dispatch> NeuronHub<D> {
             });
          }
          ContainerTopic::ResourceDelta => {
-            let delta = ResourceDelta::decode_payload(&frame.payload)?;
-            self.with_dispatch(|dispatch, hub| dispatch.resource_delta(hub, delta));
-            if let Some(accepted) = self.control_policy.resource_delta_ack
+            let request = ResourceDelta::decode_payload(&frame.payload)?;
+            if request.phase == ResourceDeltaPhase::Request
             {
-               self.queue_resource_delta_ack(accepted);
+               // The Neuron re-sends a pending request on every connection.
+               // The same delta ID is the same resize: repeat the latest
+               // answer.
+               if self.pending_resource_delta.as_ref().map(|pending| pending.delta_id) == Some(request.delta_id)
+               {
+                  if let Some(reply) = self.pending_resource_delta_reply.clone()
+                  {
+                     self.queue_message_frame(MessageFrame {
+                        topic: ContainerTopic::ResourceDelta,
+                        payload: reply,
+                     });
+                  }
+               }
+               else
+               {
+                  self.pending_resource_delta = Some(request.clone());
+                  self.pending_resource_delta_reply = None;
+                  if self.resize_adoption_timeout_seconds.is_none()
+                  {
+                     // Undeclared: the Neuron's own step completed the resize.
+                     self.apply_resource_delta(&request);
+                  }
+                  self.with_dispatch(|dispatch, hub| dispatch.resource_delta(hub, request));
+               }
             }
          }
          ContainerTopic::DatacenterUniqueTag => {
@@ -1563,9 +1971,15 @@ pub fn build_message_frame(topic: ContainerTopic, payload: &[u8]) -> io::Result<
    Ok(frame)
 }
 
-pub fn build_ready_frame() -> io::Result<Vec<u8>>
+/// The ready frame always carries the resize adoption declaration.
+pub fn build_ready_frame(declaration: &ResizeAdoptionDeclaration) -> io::Result<Vec<u8>>
 {
-   build_message_frame(ContainerTopic::Healthy, &[])
+   build_message_frame(ContainerTopic::Healthy, &declaration.encode_payload()?)
+}
+
+pub fn build_resource_delta_frame(delta: &ResourceDelta) -> io::Result<Vec<u8>>
+{
+   build_message_frame(ContainerTopic::ResourceDelta, &delta.encode_payload()?)
 }
 
 pub fn build_runtime_ready_frame() -> io::Result<Vec<u8>>
@@ -1576,11 +1990,6 @@ pub fn build_runtime_ready_frame() -> io::Result<Vec<u8>>
 pub fn build_statistics_frame(metrics: &[MetricPair]) -> io::Result<Vec<u8>>
 {
    build_message_frame(ContainerTopic::Statistics, &encode_metric_pairs(metrics))
-}
-
-pub fn build_resource_delta_ack_frame(accepted: bool) -> io::Result<Vec<u8>>
-{
-   build_message_frame(ContainerTopic::ResourceDeltaAck, &[u8::from(accepted)])
 }
 
 pub fn build_credentials_refresh_ack_frame() -> io::Result<Vec<u8>>
@@ -1986,11 +2395,34 @@ mod tests {
       include_bytes!("../fixtures/startup.credential_delta.full.bin");
    const FIXTURE_CONTAINER_PARAMETERS: &[u8] =
       include_bytes!("../fixtures/startup.container_parameters.full.bin");
-   const FIXTURE_HEALTHY_FRAME: &[u8] = include_bytes!("../fixtures/frame.healthy.empty.bin");
+   const FIXTURE_HEALTHY_DECLARED_FRAME: &[u8] = include_bytes!("../fixtures/frame.healthy.declared.bin");
+   const FIXTURE_HEALTHY_UNDECLARED_FRAME: &[u8] = include_bytes!("../fixtures/frame.healthy.undeclared.bin");
+   const FIXTURE_HEALTHY_DECLARED_PAYLOAD: &[u8] = include_bytes!("../fixtures/payload.healthy.declared.bin");
+   const FIXTURE_HEALTHY_UNDECLARED_PAYLOAD: &[u8] = include_bytes!("../fixtures/payload.healthy.undeclared.bin");
    const FIXTURE_CREDENTIALS_REFRESH_ACK_FRAME: &[u8] =
       include_bytes!("../fixtures/frame.credentials_refresh_ack.empty.bin");
-   const FIXTURE_RESOURCE_DELTA_ACK_FRAME: &[u8] =
-      include_bytes!("../fixtures/frame.resource_delta_ack.accepted.bin");
+   const FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.request_dedicated.bin");
+   const FIXTURE_RESOURCE_DELTA_REQUEST_SHARED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.request_shared.bin");
+   const FIXTURE_RESOURCE_DELTA_ADOPTED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.adopted.bin");
+   const FIXTURE_RESOURCE_DELTA_REJECTED_UNSPECIFIED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.rejected_unspecified.bin");
+   const FIXTURE_RESOURCE_DELTA_REJECTED_RELAUNCH_REQUIRED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.rejected_relaunch_required.bin");
+   const FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.rejected_below_allocated.bin");
+   const FIXTURE_RESOURCE_DELTA_DEFERRED: &[u8] =
+      include_bytes!("../fixtures/payload.resource_delta.deferred.bin");
+   const FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.resource_delta.request_dedicated.bin");
+   const FIXTURE_RESOURCE_DELTA_ADOPTED_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.resource_delta.adopted.bin");
+   const FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.resource_delta.rejected_below_allocated.bin");
+   const FIXTURE_RESOURCE_DELTA_DEFERRED_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.resource_delta.deferred.bin");
    const FIXTURE_STATISTICS_FRAME: &[u8] = include_bytes!("../fixtures/frame.statistics.demo.bin");
    const FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD: &[u8] =
       include_bytes!("../fixtures/payload.stateful_member_retired.notice.bin");
@@ -2163,9 +2595,9 @@ mod tests {
    {
       fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
 
-      fn resource_delta(&mut self, hub: &mut NeuronHub<Self>, _delta: ResourceDelta)
+      fn resource_delta(&mut self, hub: &mut NeuronHub<Self>, delta: ResourceDelta)
       {
-         hub.queue_resource_delta_ack(true);
+         hub.adopt_resource_delta(delta.delta_id, 5, 5000, delta.memory_mb, delta.storage_mb).unwrap();
       }
    }
 
@@ -2663,11 +3095,11 @@ mod tests {
    #[test]
    fn fixture_frames_parse()
    {
-      let frame = read_frame(&mut Cursor::new(FIXTURE_RESOURCE_DELTA_ACK_FRAME))
+      let frame = read_frame(&mut Cursor::new(FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED_FRAME))
          .unwrap()
          .unwrap();
-      assert_eq!(frame.topic, ContainerTopic::ResourceDeltaAck);
-      assert_eq!(frame.payload, vec![1]);
+      assert_eq!(frame.topic, ContainerTopic::ResourceDelta);
+      assert_eq!(frame.payload, FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED);
 
       let frame = read_frame(&mut Cursor::new(FIXTURE_STATISTICS_FRAME))
          .unwrap()
@@ -2690,7 +3122,18 @@ mod tests {
          u64::from_le_bytes(frame.payload[24..32].try_into().unwrap()),
          4
       );
-      assert_eq!(build_ready_frame().unwrap(), FIXTURE_HEALTHY_FRAME);
+      assert_eq!(
+         build_ready_frame(&ResizeAdoptionDeclaration::default()).unwrap(),
+         FIXTURE_HEALTHY_UNDECLARED_FRAME
+      );
+      assert_eq!(
+         build_ready_frame(&ResizeAdoptionDeclaration {
+            acknowledges_resize: true,
+            adoption_timeout_seconds: 45,
+         })
+         .unwrap(),
+         FIXTURE_HEALTHY_DECLARED_FRAME
+      );
       assert_eq!(
          build_statistics_frame(&[
             MetricPair { key: 1, value: 2 },
@@ -2698,10 +3141,6 @@ mod tests {
          ])
          .unwrap(),
          FIXTURE_STATISTICS_FRAME
-      );
-      assert_eq!(
-         build_resource_delta_ack_frame(true).unwrap(),
-         FIXTURE_RESOURCE_DELTA_ACK_FRAME
       );
       assert_eq!(
          build_credentials_refresh_ack_frame().unwrap(),
@@ -2788,16 +3227,16 @@ mod tests {
    fn handle_bytes_drains_dispatch_queued_frames()
    {
       let parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
-      let mut hub = NeuronHub::new_borrowed_transport(parameters, QueueDispatch).unwrap();
+      let mut hub = NeuronHub::new_borrowed_transport(parameters, QueueDispatch)
+         .unwrap()
+         .with_resize_adoption(45)
+         .unwrap();
       let mut decoder = FrameDecoder::default();
-      let delta = build_message_frame(
-         ContainerTopic::ResourceDelta,
-         &[1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1, 4, 0, 0, 0],
-      )
-      .unwrap();
 
-      let outbound = hub.handle_bytes(&mut decoder, &delta).unwrap();
-      assert_eq!(outbound, vec![FIXTURE_RESOURCE_DELTA_ACK_FRAME.to_vec()]);
+      let outbound = hub
+         .handle_bytes(&mut decoder, FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED_FRAME)
+         .unwrap();
+      assert_eq!(outbound, vec![FIXTURE_RESOURCE_DELTA_ADOPTED_FRAME.to_vec()]);
    }
 
    #[test]
@@ -2806,17 +3245,14 @@ mod tests {
       let parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
       let mut hub = NeuronHub::new_borrowed_transport(parameters, DefaultDispatch)
          .unwrap()
-         .with_resource_delta_ack(true)
          .with_credentials_refresh_ack();
 
+      // No resize auto-ack: an undeclared hub sends nothing for a request.
       let resource_delta = MessageFrame {
          topic: ContainerTopic::ResourceDelta,
-         payload: vec![1, 0, 2, 0, 0, 0, 3, 0, 0, 0, 1, 4, 0, 0, 0],
+         payload: FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED.to_vec(),
       };
-      assert_eq!(
-         hub.handle_decoded_frame(&resource_delta).unwrap(),
-         vec![FIXTURE_RESOURCE_DELTA_ACK_FRAME.to_vec()],
-      );
+      assert!(hub.handle_decoded_frame(&resource_delta).unwrap().is_empty());
 
       let credentials_refresh = MessageFrame {
          topic: ContainerTopic::CredentialsRefresh,
@@ -2836,6 +3272,254 @@ mod tests {
          .unwrap()
          .is_empty());
       assert!(hub.shutdown_requested());
+   }
+
+   fn resource_delta_frame(payload: &[u8]) -> MessageFrame
+   {
+      MessageFrame {
+         topic: ContainerTopic::ResourceDelta,
+         payload: payload.to_vec(),
+      }
+   }
+
+   fn dedicated_request() -> ResourceDelta
+   {
+      ResourceDelta {
+         phase: ResourceDeltaPhase::Request,
+         delta_id: 41,
+         cpu_mode: ResourceDeltaCpuMode::Dedicated,
+         logical_cores: 6,
+         cpu_millis: 6000,
+         memory_mb: 2048,
+         storage_mb: 8192,
+         low_cpu: 2,
+         high_cpu: 7,
+         is_downscale: false,
+         grace_seconds: 45,
+         reason_code: ResourceDeltaReasonCode::Unspecified,
+         reason: String::new(),
+      }
+   }
+
+   #[derive(Clone, Default)]
+   struct ResizeDispatch
+   {
+      requests: Rc<RefCell<Vec<ResourceDelta>>>,
+   }
+
+   impl Dispatch for ResizeDispatch
+   {
+      fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+      fn resource_delta(&mut self, _hub: &mut NeuronHub<Self>, delta: ResourceDelta)
+      {
+         self.requests.borrow_mut().push(delta);
+      }
+   }
+
+   #[test]
+   fn fixture_resource_delta_codec()
+   {
+      assert_eq!(ContainerTopic::ResourceDelta as u16, 8);
+      assert_eq!(ContainerTopic::Healthy as u16, 6);
+      // Topic 11 carried the retired resource delta ack and stays rejected.
+      let mut topic11 = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
+      topic11[4..6].copy_from_slice(&11u16.to_le_bytes());
+      assert!(parse_message_frame(&topic11).is_err());
+      assert!(FrameDecoder::default().feed(&topic11).is_err());
+
+      let request = ResourceDelta::decode_payload(FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED).unwrap();
+      assert_eq!(request, dedicated_request());
+      assert_eq!(FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED.len(), 37);
+      let shared = ResourceDelta::decode_payload(FIXTURE_RESOURCE_DELTA_REQUEST_SHARED).unwrap();
+      assert_eq!(
+         (shared.delta_id, shared.cpu_mode, shared.logical_cores, shared.cpu_millis, shared.memory_mb),
+         (42, ResourceDeltaCpuMode::Shared, 2, 1500, 1024)
+      );
+      assert_eq!(
+         (shared.storage_mb, shared.low_cpu, shared.high_cpu, shared.is_downscale, shared.grace_seconds),
+         (4096, 0, 0, true, 30)
+      );
+      let adopted = ResourceDelta::decode_payload(FIXTURE_RESOURCE_DELTA_ADOPTED).unwrap();
+      assert_eq!(
+         adopted,
+         ResourceDelta {
+            phase: ResourceDeltaPhase::Adopted,
+            logical_cores: 5,
+            cpu_millis: 5000,
+            ..dedicated_request()
+         }
+      );
+      let below = ResourceDelta::decode_payload(FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED).unwrap();
+      assert_eq!(
+         below,
+         ResourceDelta {
+            phase: ResourceDeltaPhase::Rejected,
+            reason_code: ResourceDeltaReasonCode::BelowAllocated,
+            reason: "storage below allocated".to_owned(),
+            ..dedicated_request()
+         }
+      );
+      for fixture in [
+         FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED,
+         FIXTURE_RESOURCE_DELTA_REQUEST_SHARED,
+         FIXTURE_RESOURCE_DELTA_ADOPTED,
+         FIXTURE_RESOURCE_DELTA_REJECTED_UNSPECIFIED,
+         FIXTURE_RESOURCE_DELTA_REJECTED_RELAUNCH_REQUIRED,
+         FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED,
+         FIXTURE_RESOURCE_DELTA_DEFERRED,
+      ]
+      {
+         assert_eq!(ResourceDelta::decode_payload(fixture).unwrap().encode_payload().unwrap(), fixture);
+      }
+      for (frame, payload) in [
+         (FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED_FRAME, FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED),
+         (FIXTURE_RESOURCE_DELTA_ADOPTED_FRAME, FIXTURE_RESOURCE_DELTA_ADOPTED),
+         (FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED_FRAME, FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED),
+         (FIXTURE_RESOURCE_DELTA_DEFERRED_FRAME, FIXTURE_RESOURCE_DELTA_DEFERRED),
+      ]
+      {
+         let delta = ResourceDelta::decode_payload(payload).unwrap();
+         assert_eq!(build_resource_delta_frame(&delta).unwrap(), frame);
+      }
+      assert_eq!(
+         ResizeAdoptionDeclaration::decode_payload(FIXTURE_HEALTHY_DECLARED_PAYLOAD).unwrap(),
+         ResizeAdoptionDeclaration {
+            acknowledges_resize: true,
+            adoption_timeout_seconds: 45,
+         }
+      );
+      assert_eq!(
+         ResizeAdoptionDeclaration::decode_payload(FIXTURE_HEALTHY_UNDECLARED_PAYLOAD).unwrap(),
+         ResizeAdoptionDeclaration::default()
+      );
+
+      // Malformed requests: old version, zero delta ID, a reason code on a
+      // request, a shared CPU range, an inverted dedicated range, trailing
+      // and missing bytes.
+      let mutated = |mutate: &dyn Fn(&mut Vec<u8>)| {
+         let mut bytes = FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED.to_vec();
+         mutate(&mut bytes);
+         bytes
+      };
+      for bytes in [
+         mutated(&|bytes| bytes[0] = 1),
+         mutated(&|bytes| bytes[2..10].copy_from_slice(&0u64.to_le_bytes())),
+         mutated(&|bytes| bytes[34] = 1),
+         mutated(&|bytes| bytes[10] = 1),
+         mutated(&|bytes| bytes[25..27].copy_from_slice(&9u16.to_le_bytes())),
+         mutated(&|bytes| bytes.push(0)),
+         mutated(&|bytes| { bytes.pop(); }),
+      ]
+      {
+         assert!(ResourceDelta::decode_payload(&bytes).is_err());
+      }
+      let too_long = ResourceDelta {
+         phase: ResourceDeltaPhase::Rejected,
+         reason: "x".repeat(257),
+         ..dedicated_request()
+      };
+      assert!(too_long.encode_payload().is_err());
+   }
+
+   #[test]
+   fn resource_delta_adoption_answers_and_resends()
+   {
+      let startup = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
+      let dispatch = ResizeDispatch::default();
+      let requests = dispatch.requests.clone();
+      let mut hub = NeuronHub::new_borrowed_transport(startup.clone(), dispatch).unwrap();
+      assert!(hub.declare_resize_adoption(0).is_err());
+      assert!(hub.declare_resize_adoption(601).is_err());
+      hub.declare_resize_adoption(45).unwrap();
+      hub.queue_ready().unwrap();
+      assert_eq!(hub.drain_outbound_bytes().unwrap(), vec![FIXTURE_HEALTHY_DECLARED_FRAME.to_vec()]);
+      assert!(hub.adopt_resource_delta(41, 6, 6000, 2048, 8192).is_err());
+
+      assert!(hub
+         .handle_message_frame(&resource_delta_frame(FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED))
+         .unwrap()
+         .is_empty());
+      assert_eq!(*requests.borrow(), vec![dedicated_request()]);
+      assert_eq!(hub.parameters.memory_mb, startup.memory_mb);
+      assert!(hub.adopt_resource_delta(40, 6, 6000, 2048, 8192).is_err());
+
+      hub.reject_resource_delta(41, "not now", ResourceDeltaReasonCode::Unspecified).unwrap();
+      assert_eq!(hub.drain_outbound(), vec![resource_delta_frame(FIXTURE_RESOURCE_DELTA_REJECTED_UNSPECIFIED)]);
+      hub.reject_resource_delta(41, "caches sized at start", ResourceDeltaReasonCode::RelaunchRequired).unwrap();
+      assert_eq!(hub.drain_outbound(), vec![resource_delta_frame(FIXTURE_RESOURCE_DELTA_REJECTED_RELAUNCH_REQUIRED)]);
+      hub.reject_resource_delta(41, "storage below allocated", ResourceDeltaReasonCode::BelowAllocated).unwrap();
+      assert_eq!(hub.drain_outbound_bytes().unwrap(), vec![FIXTURE_RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED_FRAME.to_vec()]);
+      hub.defer_resource_delta(41, "workers quiescing", ResourceDeltaReasonCode::Unspecified).unwrap();
+      assert_eq!(hub.drain_outbound_bytes().unwrap(), vec![FIXTURE_RESOURCE_DELTA_DEFERRED_FRAME.to_vec()]);
+      hub.adopt_resource_delta(41, 5, 5000, 2048, 8192).unwrap();
+      assert_eq!(hub.drain_outbound_bytes().unwrap(), vec![FIXTURE_RESOURCE_DELTA_ADOPTED_FRAME.to_vec()]);
+      assert_eq!(
+         (hub.parameters.logical_cores, hub.parameters.memory_mb, hub.parameters.storage_mb, hub.parameters.low_cpu, hub.parameters.high_cpu),
+         (5, 2048, 8192, 2, 7)
+      );
+
+      // A new connection: the ready frame, then the latest answer.
+      hub.queue_ready().unwrap();
+      assert_eq!(
+         hub.drain_outbound_bytes().unwrap(),
+         vec![FIXTURE_HEALTHY_DECLARED_FRAME.to_vec(), FIXTURE_RESOURCE_DELTA_ADOPTED_FRAME.to_vec()]
+      );
+      // The Neuron re-sends the pending request: same delta ID, same resize.
+      assert_eq!(
+         hub.handle_decoded_frame(&resource_delta_frame(FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED)).unwrap(),
+         vec![FIXTURE_RESOURCE_DELTA_ADOPTED_FRAME.to_vec()]
+      );
+      assert_eq!(requests.borrow().len(), 1);
+      // A reply-phase frame from the Neuron is ignored.
+      assert!(hub
+         .handle_message_frame(&resource_delta_frame(FIXTURE_RESOURCE_DELTA_DEFERRED))
+         .unwrap()
+         .is_empty());
+
+      // A new delta ID replaces the pending one and clears the old answer.
+      assert!(hub
+         .handle_message_frame(&resource_delta_frame(FIXTURE_RESOURCE_DELTA_REQUEST_SHARED))
+         .unwrap()
+         .is_empty());
+      assert_eq!(requests.borrow().len(), 2);
+      assert!(hub.adopt_resource_delta(41, 5, 5000, 2048, 8192).is_err());
+      hub.queue_ready().unwrap();
+      assert_eq!(hub.drain_outbound_bytes().unwrap(), vec![FIXTURE_HEALTHY_DECLARED_FRAME.to_vec()]);
+      hub.adopt_resource_delta(42, 2, 1500, 1024, 4096).unwrap();
+      let answer = hub.drain_outbound();
+      assert_eq!(answer.len(), 1);
+      assert_eq!(
+         ResourceDelta::decode_payload(&answer[0].payload).unwrap(),
+         ResourceDelta {
+            phase: ResourceDeltaPhase::Adopted,
+            ..ResourceDelta::decode_payload(FIXTURE_RESOURCE_DELTA_REQUEST_SHARED).unwrap()
+         }
+      );
+      assert_eq!((hub.parameters.logical_cores, hub.parameters.low_cpu, hub.parameters.high_cpu), (2, 2, 7));
+
+      // Undeclared: the ready frame says so, the Neuron's step completes the
+      // resize and the parameters follow the request.
+      let undeclared_dispatch = ResizeDispatch::default();
+      let undeclared_requests = undeclared_dispatch.requests.clone();
+      let mut undeclared = NeuronHub::new_borrowed_transport(startup, undeclared_dispatch).unwrap();
+      undeclared.queue_ready().unwrap();
+      assert_eq!(undeclared.drain_outbound_bytes().unwrap(), vec![FIXTURE_HEALTHY_UNDECLARED_FRAME.to_vec()]);
+      assert!(undeclared
+         .handle_message_frame(&resource_delta_frame(FIXTURE_RESOURCE_DELTA_REQUEST_DEDICATED))
+         .unwrap()
+         .is_empty());
+      assert_eq!(undeclared_requests.borrow().len(), 1);
+      assert_eq!(
+         (
+            undeclared.parameters.logical_cores,
+            undeclared.parameters.memory_mb,
+            undeclared.parameters.storage_mb,
+            undeclared.parameters.low_cpu,
+            undeclared.parameters.high_cpu,
+         ),
+         (6, 2048, 8192, 2, 7)
+      );
    }
 
    // Every decoded collection with its minimum encoded element size. A

@@ -29,7 +29,6 @@ typedef struct prodigy_io_uring_neuron_source {
   prodigy_neuron_hub *hub;
   prodigy_frame_decoder decoder;
   int fd;
-  uint8_t auto_ack_resource_delta;
   uint8_t auto_ack_credentials_refresh;
   uint8_t read_buffer[4096];
 } prodigy_io_uring_neuron_source;
@@ -276,24 +275,13 @@ static prodigy_result prodigy_io_uring_queue_ready(
     size_t neuron_index)
 {
   prodigy_bytes frame;
+  prodigy_result result = PRODIGY_RESULT_OK;
   memset(&frame, 0, sizeof(frame));
-  if (prodigy_build_ready_frame(&frame) != PRODIGY_RESULT_OK)
+  /* The ready frame, then the latest answer to a pending resize. */
+  result = prodigy_neuron_hub_build_ready_frames(reactor->neurons[neuron_index].hub, &frame);
+  if (result != PRODIGY_RESULT_OK)
   {
-    return PRODIGY_RESULT_MEMORY;
-  }
-  return prodigy_io_uring_queue_send_bytes(reactor, reactor->neurons[neuron_index].fd, &frame);
-}
-
-static prodigy_result prodigy_io_uring_queue_resource_delta_ack(
-    prodigy_io_uring_reactor *reactor,
-    size_t neuron_index,
-    uint8_t accepted)
-{
-  prodigy_bytes frame;
-  memset(&frame, 0, sizeof(frame));
-  if (prodigy_build_resource_delta_ack_frame(accepted, &frame) != PRODIGY_RESULT_OK)
-  {
-    return PRODIGY_RESULT_MEMORY;
+    return result;
   }
   return prodigy_io_uring_queue_send_bytes(reactor, reactor->neurons[neuron_index].fd, &frame);
 }
@@ -361,15 +349,6 @@ static prodigy_result prodigy_io_uring_handle_frame(
   else
   {
     prodigy_message_frame_free(&automatic_response);
-  }
-
-  if (frame->topic == PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA && source->auto_ack_resource_delta)
-  {
-    result = prodigy_io_uring_queue_resource_delta_ack(reactor, neuron_index, 1u);
-    if (result != PRODIGY_RESULT_OK)
-    {
-      return result;
-    }
   }
 
   if (frame->topic == PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH &&
@@ -454,7 +433,6 @@ void prodigy_io_uring_reactor_destroy(prodigy_io_uring_reactor *reactor)
 prodigy_result prodigy_io_uring_reactor_attach_neuron(
     prodigy_io_uring_reactor *reactor,
     prodigy_neuron_hub *hub,
-    uint8_t auto_ack_resource_delta,
     uint8_t auto_ack_credentials_refresh,
     prodigy_io_uring_neuron_handle *handle)
 {
@@ -483,7 +461,6 @@ prodigy_result prodigy_io_uring_reactor_attach_neuron(
   memset(&source, 0, sizeof(source));
   source.hub = hub;
   source.fd = fd;
-  source.auto_ack_resource_delta = auto_ack_resource_delta;
   source.auto_ack_credentials_refresh = auto_ack_credentials_refresh;
   prodigy_frame_decoder_init(&source.decoder);
 
@@ -505,7 +482,7 @@ prodigy_result prodigy_io_uring_reactor_attach_neuron_with_auto_acks(
     prodigy_neuron_hub *hub,
     prodigy_io_uring_neuron_handle *handle)
 {
-  return prodigy_io_uring_reactor_attach_neuron(reactor, hub, 1u, 1u, handle);
+  return prodigy_io_uring_reactor_attach_neuron(reactor, hub, 1u, handle);
 }
 
 prodigy_result prodigy_io_uring_reactor_once_writable(

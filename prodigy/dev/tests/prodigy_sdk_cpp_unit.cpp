@@ -684,16 +684,15 @@ int main(void)
           subscriberTfoData.size() == sizeof(std::uint64_t),
       "opinionated aegis stream builds from startup subscription");
 
-  ProdigySDK::MessageFrame ackFrame;
-  ProdigySDK::Bytes ackBytes = readFixture("frame.resource_delta_ack.accepted.bin");
+  ProdigySDK::MessageFrame adoptedFrame;
+  ProdigySDK::Bytes adoptedBytes = readFixture("frame.resource_delta.adopted.bin");
   suite.expect(
-      ProdigySDK::parseMessageFrame(ackBytes, ackFrame) == ProdigySDK::Result::ok,
-      "parse resource delta ack frame");
+      ProdigySDK::parseMessageFrame(adoptedBytes, adoptedFrame) == ProdigySDK::Result::ok,
+      "parse adopted resource delta frame");
   suite.expect(
-      ackFrame.topic == ProdigySDK::ContainerTopic::resourceDeltaAck &&
-          ackFrame.payload.size() == 1 &&
-          ackFrame.payload[0] == 1,
-      "resource delta ack frame payload");
+      adoptedFrame.topic == ProdigySDK::ContainerTopic::resourceDelta &&
+          equalBytes(adoptedFrame.payload, readFixture("payload.resource_delta.adopted.bin")),
+      "adopted resource delta frame payload");
 
   std::vector<ProdigySDK::MetricPair> metrics;
   ProdigySDK::Bytes statisticsPayload = readFixture("payload.statistics.demo.bin");
@@ -709,11 +708,14 @@ int main(void)
   ProdigySDK::Bytes builtFrame;
   suite.expect(
       ProdigySDK::buildReadyFrame(builtFrame) == ProdigySDK::Result::ok &&
-          equalBytes(builtFrame, readFixture("frame.healthy.empty.bin")),
+          equalBytes(builtFrame, readFixture("frame.healthy.undeclared.bin")),
       "build ready frame");
   suite.expect(
-      ProdigySDK::buildRuntimeReadyFrame(builtFrame) == ProdigySDK::Result::ok &&
-          parseFixtureFrame("frame.healthy.empty.bin").payload.empty(),
+      ProdigySDK::buildReadyFrame(builtFrame, ProdigySDK::ResizeAdoptionDeclaration {true, 45}) == ProdigySDK::Result::ok &&
+          equalBytes(builtFrame, readFixture("frame.healthy.declared.bin")),
+      "build declared ready frame");
+  suite.expect(
+      ProdigySDK::buildRuntimeReadyFrame(builtFrame) == ProdigySDK::Result::ok,
       "build runtime ready frame");
   ProdigySDK::MessageFrame runtimeReadyFrame;
   suite.expect(
@@ -730,10 +732,6 @@ int main(void)
   }) == ProdigySDK::Result::ok &&
           equalBytes(builtFrame, readFixture("frame.statistics.demo.bin")),
       "build statistics frame");
-  suite.expect(
-      ProdigySDK::buildResourceDeltaAckFrame(builtFrame, true) == ProdigySDK::Result::ok &&
-          equalBytes(builtFrame, ackBytes),
-      "build resource delta ack frame");
   suite.expect(
       ProdigySDK::buildCredentialsRefreshAckFrame(builtFrame) == ProdigySDK::Result::ok &&
           equalBytes(builtFrame, readFixture("frame.credentials_refresh_ack.empty.bin")),
@@ -840,14 +838,22 @@ int main(void)
       "hub subscription pairing dispatch");
 
   suite.expect(
-      hub.handleFrame(parseFixtureFrame("frame.resource_delta.scale_up.bin"), automaticResponses) == ProdigySDK::Result::ok &&
+      hub.handleFrame(parseFixtureFrame("frame.resource_delta.request_dedicated.bin"), automaticResponses) == ProdigySDK::Result::ok &&
           dispatch.resourceDeltaCount == 1 &&
+          dispatch.lastResourceDelta.deltaID == 41 &&
           dispatch.lastResourceDelta.logicalCores == 6 &&
+          dispatch.lastResourceDelta.cpuMillis == 6000 &&
           dispatch.lastResourceDelta.memoryMB == 2048 &&
           dispatch.lastResourceDelta.storageMB == 8192 &&
+          dispatch.lastResourceDelta.lowCPU == 2 &&
+          dispatch.lastResourceDelta.highCPU == 7 &&
           dispatch.lastResourceDelta.isDownscale == false &&
-          dispatch.lastResourceDelta.graceSeconds == 45,
-      "hub resource delta dispatch");
+          dispatch.lastResourceDelta.graceSeconds == 45 &&
+          hub.parameters.logicalCores == 6 &&
+          hub.parameters.memoryMB == 2048 &&
+          hub.parameters.lowCPU == 2 &&
+          hub.parameters.highCPU == 7,
+      "hub resource delta dispatch applies the undeclared target");
 
   suite.expect(
       hub.handleFrame(parseFixtureFrame("frame.credentials_refresh.full.bin"), automaticResponses) == ProdigySDK::Result::ok &&
@@ -949,7 +955,7 @@ int main(void)
   ProdigySDK::Bytes outboundReadyFrame;
   suite.expect(
       hub.signalReady(outboundReadyFrame) == ProdigySDK::Result::ok &&
-          equalBytes(outboundReadyFrame, readFixture("frame.healthy.empty.bin")),
+          equalBytes(outboundReadyFrame, readFixture("frame.healthy.undeclared.bin")),
       "hub ready frame builder");
 
   ProdigySDK::Bytes outboundRuntimeReadyFrame;
@@ -994,11 +1000,21 @@ int main(void)
           equalBytes(outboundStatisticsFrame, readFixture("frame.statistics.demo.bin")),
       "hub statistics frame builder");
 
-  ProdigySDK::Bytes outboundAckFrame;
+  RecordingDispatch resizeDispatch;
+  ProdigySDK::NeuronHub resizeHub(&resizeDispatch, parameters);
+  std::vector<ProdigySDK::Bytes> resizeQueued;
+  std::vector<ProdigySDK::MessageFrame> resizeResponses;
   suite.expect(
-      hub.acknowledgeResourceDelta(outboundAckFrame, true) == ProdigySDK::Result::ok &&
-          equalBytes(outboundAckFrame, ackBytes),
-      "hub resource delta ack builder");
+      resizeHub.declareResizeAdoption(45) == ProdigySDK::Result::ok &&
+          resizeHub.handleFrame(parseFixtureFrame("frame.resource_delta.request_dedicated.bin"), resizeResponses) == ProdigySDK::Result::ok &&
+          resizeResponses.empty() &&
+          resizeHub.parameters.memoryMB == parameters.memoryMB &&
+          resizeHub.adoptResourceDelta(41, 5, 5000, 2048, 8192) == ProdigySDK::Result::ok &&
+          resizeHub.drainQueuedResponseBytes(resizeQueued) == ProdigySDK::Result::ok &&
+          resizeQueued.size() == 1 &&
+          equalBytes(resizeQueued[0], adoptedBytes) &&
+          resizeHub.parameters.logicalCores == 5,
+      "hub resource delta adoption answer");
 
   ProdigySDK::Bytes outboundCredentialAckFrame;
   suite.expect(
@@ -1035,7 +1051,7 @@ int main(void)
 
   writeAll(sockets[0], outboundReadyFrame);
   suite.expect(
-      equalBytes(readAll(sockets[1], outboundReadyFrame.size()), readFixture("frame.healthy.empty.bin")),
+      equalBytes(readAll(sockets[1], outboundReadyFrame.size()), readFixture("frame.healthy.undeclared.bin")),
       "external transport writes ready frame");
 
   ProdigySDK::Bytes pingResponseBytes;

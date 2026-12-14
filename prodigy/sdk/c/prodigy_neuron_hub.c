@@ -21,6 +21,16 @@ struct prodigy_neuron_hub {
   /* The latest single-holder notice per advertised service, parallel to
    * parameters.advertises (allocated on the first notice). */
   prodigy_single_holder_state *single_holder_states;
+  /* Set by prodigy_neuron_hub_declare_resize_adoption; 0 declares that this
+   * container does not answer resizes. */
+  uint16_t resize_adoption_timeout_seconds;
+  /* The pending request and this container's latest answer to it (a payload,
+   * empty until the first answer). The answer is re-sent after every ready
+   * frame and on a repeated request, so an adoption finished while
+   * disconnected is still heard. */
+  uint8_t pending_resource_delta_valid;
+  prodigy_resource_delta pending_resource_delta;
+  prodigy_bytes pending_resource_delta_reply;
   uint8_t preserve_fd;
   uint8_t stop_requested;
 };
@@ -1804,7 +1814,8 @@ static void prodigy_write_u16_le(uint8_t *buffer, uint16_t value)
 
 static int prodigy_valid_topic(uint16_t topic)
 {
-  return topic <= (uint16_t)PRODIGY_CONTAINER_TOPIC_RUNTIME_READY ||
+  /* 11 carried the retired resource delta ack. */
+  return (topic <= (uint16_t)PRODIGY_CONTAINER_TOPIC_RUNTIME_READY && topic != 11u) ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER;
 }
@@ -1954,9 +1965,260 @@ static prodigy_result prodigy_encode_metric_pairs(
   return PRODIGY_RESULT_OK;
 }
 
-prodigy_result prodigy_build_ready_frame(prodigy_bytes *frame)
+prodigy_result prodigy_encode_resize_adoption_declaration(
+    const prodigy_resize_adoption_declaration *declaration,
+    prodigy_bytes *payload)
 {
-  return prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_HEALTHY, NULL, 0, frame);
+  uint8_t *encoded = NULL;
+  uint8_t acknowledges = 0;
+
+  if (payload == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  payload->data = NULL;
+  payload->size = 0;
+
+  acknowledges = (declaration != NULL && declaration->acknowledges_resize != 0) ? 1u : 0u;
+  if (acknowledges &&
+      (declaration->acknowledges_resize != 1u ||
+       declaration->adoption_timeout_seconds == 0u ||
+       declaration->adoption_timeout_seconds > PRODIGY_RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  encoded = (uint8_t *)malloc(PRODIGY_RESIZE_ADOPTION_DECLARATION_BYTES);
+  if (encoded == NULL)
+  {
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  encoded[0] = (uint8_t)PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION;
+  encoded[1] = acknowledges;
+  prodigy_write_u16_le(
+      encoded + 2,
+      acknowledges ? declaration->adoption_timeout_seconds : (uint16_t)PRODIGY_RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS);
+  payload->data = encoded;
+  payload->size = PRODIGY_RESIZE_ADOPTION_DECLARATION_BYTES;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_decode_resize_adoption_declaration(
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_resize_adoption_declaration *declaration)
+{
+  prodigy_reader reader;
+  uint8_t version = 0;
+  uint8_t acknowledges = 0;
+  uint16_t timeout_seconds = 0;
+
+  if (declaration == NULL || (payload == NULL && payload_size != 0u))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  memset(declaration, 0, sizeof(*declaration));
+  prodigy_reader_init(&reader, payload, payload_size);
+  if (prodigy_read_u8(&reader, &version) != PRODIGY_RESULT_OK ||
+      version != PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION ||
+      prodigy_read_bool(&reader, &acknowledges) != PRODIGY_RESULT_OK ||
+      prodigy_read_u16(&reader, &timeout_seconds) != PRODIGY_RESULT_OK ||
+      prodigy_reader_remaining(&reader) != 0u)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  if (acknowledges == 0u)
+  {
+    declaration->adoption_timeout_seconds = (uint16_t)PRODIGY_RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS;
+    return PRODIGY_RESULT_OK;
+  }
+
+  if (timeout_seconds == 0u || timeout_seconds > PRODIGY_RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  declaration->acknowledges_resize = 1u;
+  declaration->adoption_timeout_seconds = timeout_seconds;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_build_ready_frame(
+    const prodigy_resize_adoption_declaration *declaration,
+    prodigy_bytes *frame)
+{
+  prodigy_bytes payload;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  memset(&payload, 0, sizeof(payload));
+  result = prodigy_encode_resize_adoption_declaration(declaration, &payload);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  result = prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_HEALTHY, payload.data, payload.size, frame);
+  prodigy_bytes_free(&payload);
+  return result;
+}
+
+static int prodigy_resource_delta_reasoned(prodigy_resource_delta_phase phase)
+{
+  return phase == PRODIGY_RESOURCE_DELTA_PHASE_REJECTED || phase == PRODIGY_RESOURCE_DELTA_PHASE_DEFERRED;
+}
+
+static int prodigy_resource_delta_cpu_range_valid(const prodigy_resource_delta *delta)
+{
+  return (delta->cpu_mode == PRODIGY_RESOURCE_DELTA_CPU_MODE_SHARED)
+             ? (delta->low_cpu == 0u && delta->high_cpu == 0u)
+             : (delta->low_cpu <= delta->high_cpu);
+}
+
+prodigy_result prodigy_encode_resource_delta_payload(
+    const prodigy_resource_delta *delta,
+    prodigy_bytes *payload)
+{
+  uint8_t *encoded = NULL;
+  size_t size = 0;
+  int reasoned = 0;
+
+  if (payload == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  payload->data = NULL;
+  payload->size = 0;
+
+  if (delta == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  reasoned = prodigy_resource_delta_reasoned(delta->phase);
+  if ((unsigned)delta->phase > (unsigned)PRODIGY_RESOURCE_DELTA_PHASE_DEFERRED ||
+      (unsigned)delta->cpu_mode > (unsigned)PRODIGY_RESOURCE_DELTA_CPU_MODE_SHARED ||
+      (unsigned)delta->reason_code > (unsigned)PRODIGY_RESOURCE_DELTA_REASON_BELOW_ALLOCATED ||
+      delta->delta_id == 0u ||
+      delta->is_downscale > 1u ||
+      delta->reason_length > PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES ||
+      (!reasoned && (delta->reason_length != 0u || delta->reason_code != PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED)) ||
+      !prodigy_resource_delta_cpu_range_valid(delta))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  size = PRODIGY_RESOURCE_DELTA_FIXED_BYTES + (size_t)delta->reason_length;
+  encoded = (uint8_t *)malloc(size);
+  if (encoded == NULL)
+  {
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  encoded[0] = (uint8_t)PRODIGY_RESOURCE_DELTA_VERSION;
+  encoded[1] = (uint8_t)delta->phase;
+  prodigy_write_u64_le(encoded + 2, delta->delta_id);
+  encoded[10] = (uint8_t)delta->cpu_mode;
+  prodigy_write_u16_le(encoded + 11, delta->logical_cores);
+  prodigy_write_u32_le(encoded + 13, delta->cpu_millis);
+  prodigy_write_u32_le(encoded + 17, delta->memory_mb);
+  prodigy_write_u32_le(encoded + 21, delta->storage_mb);
+  prodigy_write_u16_le(encoded + 25, delta->low_cpu);
+  prodigy_write_u16_le(encoded + 27, delta->high_cpu);
+  encoded[29] = delta->is_downscale;
+  prodigy_write_u32_le(encoded + 30, delta->grace_seconds);
+  encoded[34] = (uint8_t)delta->reason_code;
+  prodigy_write_u16_le(encoded + 35, delta->reason_length);
+  if (delta->reason_length != 0u)
+  {
+    memcpy(encoded + PRODIGY_RESOURCE_DELTA_FIXED_BYTES, delta->reason, delta->reason_length);
+  }
+
+  payload->data = encoded;
+  payload->size = size;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_decode_resource_delta_payload(
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_resource_delta *delta)
+{
+  prodigy_reader reader;
+  uint8_t version = 0;
+  uint8_t phase = 0;
+  uint8_t cpu_mode = 0;
+  uint8_t reason_code = 0;
+
+  if (delta == NULL || (payload == NULL && payload_size != 0u))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  memset(delta, 0, sizeof(*delta));
+  prodigy_reader_init(&reader, payload, payload_size);
+  if (prodigy_read_u8(&reader, &version) != PRODIGY_RESULT_OK ||
+      version != PRODIGY_RESOURCE_DELTA_VERSION ||
+      prodigy_read_u8(&reader, &phase) != PRODIGY_RESULT_OK ||
+      phase > (uint8_t)PRODIGY_RESOURCE_DELTA_PHASE_DEFERRED ||
+      prodigy_read_u64(&reader, &delta->delta_id) != PRODIGY_RESULT_OK ||
+      delta->delta_id == 0u ||
+      prodigy_read_u8(&reader, &cpu_mode) != PRODIGY_RESULT_OK ||
+      cpu_mode > (uint8_t)PRODIGY_RESOURCE_DELTA_CPU_MODE_SHARED ||
+      prodigy_read_u16(&reader, &delta->logical_cores) != PRODIGY_RESULT_OK ||
+      prodigy_read_u32(&reader, &delta->cpu_millis) != PRODIGY_RESULT_OK ||
+      prodigy_read_u32(&reader, &delta->memory_mb) != PRODIGY_RESULT_OK ||
+      prodigy_read_u32(&reader, &delta->storage_mb) != PRODIGY_RESULT_OK ||
+      prodigy_read_u16(&reader, &delta->low_cpu) != PRODIGY_RESULT_OK ||
+      prodigy_read_u16(&reader, &delta->high_cpu) != PRODIGY_RESULT_OK ||
+      prodigy_read_bool(&reader, &delta->is_downscale) != PRODIGY_RESULT_OK ||
+      prodigy_read_u32(&reader, &delta->grace_seconds) != PRODIGY_RESULT_OK ||
+      prodigy_read_u8(&reader, &reason_code) != PRODIGY_RESULT_OK ||
+      reason_code > (uint8_t)PRODIGY_RESOURCE_DELTA_REASON_BELOW_ALLOCATED ||
+      prodigy_read_u16(&reader, &delta->reason_length) != PRODIGY_RESULT_OK ||
+      delta->reason_length > PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES ||
+      prodigy_read_exact_bytes(&reader, delta->reason, delta->reason_length) != PRODIGY_RESULT_OK ||
+      prodigy_reader_remaining(&reader) != 0u)
+  {
+    memset(delta, 0, sizeof(*delta));
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  delta->phase = (prodigy_resource_delta_phase)phase;
+  delta->cpu_mode = (prodigy_resource_delta_cpu_mode)cpu_mode;
+  delta->reason_code = (prodigy_resource_delta_reason_code)reason_code;
+  if ((!prodigy_resource_delta_reasoned(delta->phase) &&
+       (delta->reason_length != 0u || delta->reason_code != PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED)) ||
+      !prodigy_resource_delta_cpu_range_valid(delta))
+  {
+    memset(delta, 0, sizeof(*delta));
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_build_resource_delta_frame(
+    const prodigy_resource_delta *delta,
+    prodigy_bytes *frame)
+{
+  prodigy_bytes payload;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  memset(&payload, 0, sizeof(payload));
+  result = prodigy_encode_resource_delta_payload(delta, &payload);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  result = prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, payload.data, payload.size, frame);
+  prodigy_bytes_free(&payload);
+  return result;
 }
 
 prodigy_result prodigy_build_runtime_ready_frame(prodigy_bytes *frame)
@@ -1986,14 +2248,6 @@ prodigy_result prodigy_build_statistics_frame(
       frame);
   prodigy_bytes_free(&payload);
   return result;
-}
-
-prodigy_result prodigy_build_resource_delta_ack_frame(
-    uint8_t accepted,
-    prodigy_bytes *frame)
-{
-  uint8_t payload = (accepted != 0) ? 1u : 0u;
-  return prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA_ACK, &payload, 1u, frame);
 }
 
 prodigy_result prodigy_build_credentials_refresh_ack_frame(prodigy_bytes *frame)
@@ -2350,6 +2604,40 @@ static prodigy_result prodigy_send_frame(
   return result;
 }
 
+static prodigy_result prodigy_bytes_copy(prodigy_bytes *output, const uint8_t *data, size_t size)
+{
+  output->data = NULL;
+  output->size = 0;
+  if (size == 0u)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+
+  output->data = (uint8_t *)malloc(size);
+  if (output->data == NULL)
+  {
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  memcpy(output->data, data, size);
+  output->size = size;
+  return PRODIGY_RESULT_OK;
+}
+
+/* Record a resize the container now runs at: an adopted answer, or an
+ * undeclared request the Neuron's own step completed. */
+static void prodigy_neuron_hub_apply_resource_delta(prodigy_neuron_hub *hub, const prodigy_resource_delta *delta)
+{
+  hub->parameters.logical_cores = delta->logical_cores;
+  hub->parameters.memory_mb = delta->memory_mb;
+  hub->parameters.storage_mb = delta->storage_mb;
+  if (delta->cpu_mode == PRODIGY_RESOURCE_DELTA_CPU_MODE_DEDICATED)
+  {
+    hub->parameters.low_cpu = (int32_t)delta->low_cpu;
+    hub->parameters.high_cpu = (int32_t)delta->high_cpu;
+  }
+}
+
 prodigy_result prodigy_neuron_hub_handle_message_frame(
     prodigy_neuron_hub *hub,
     const prodigy_message_frame *frame,
@@ -2508,40 +2796,45 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA:
       {
-        prodigy_resource_delta delta;
-        memset(&delta, 0, sizeof(delta));
-        result = prodigy_read_u16(&reader, &delta.logical_cores);
+        prodigy_resource_delta request;
+        result = prodigy_decode_resource_delta_payload(payload, payload_size, &request);
         if (result != PRODIGY_RESULT_OK)
         {
           return result;
         }
-        result = prodigy_read_u32(&reader, &delta.memory_mb);
-        if (result != PRODIGY_RESULT_OK)
+        if (request.phase != PRODIGY_RESOURCE_DELTA_PHASE_REQUEST)
         {
-          return result;
+          return PRODIGY_RESULT_OK;
         }
-        result = prodigy_read_u32(&reader, &delta.storage_mb);
-        if (result != PRODIGY_RESULT_OK)
+        /* The Neuron re-sends a pending request on every connection. The
+         * same delta_id is the same resize: repeat the latest answer. */
+        if (hub->pending_resource_delta_valid && request.delta_id == hub->pending_resource_delta.delta_id)
         {
-          return result;
+          if (automatic_response != NULL && hub->pending_resource_delta_reply.size != 0u)
+          {
+            result = prodigy_bytes_copy(
+                &automatic_response->payload,
+                hub->pending_resource_delta_reply.data,
+                hub->pending_resource_delta_reply.size);
+            if (result != PRODIGY_RESULT_OK)
+            {
+              return result;
+            }
+            automatic_response->topic = PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA;
+          }
+          return PRODIGY_RESULT_OK;
         }
-        result = prodigy_read_bool(&reader, &delta.is_downscale);
-        if (result != PRODIGY_RESULT_OK)
+        hub->pending_resource_delta = request;
+        hub->pending_resource_delta_valid = 1;
+        prodigy_bytes_free(&hub->pending_resource_delta_reply);
+        if (hub->resize_adoption_timeout_seconds == 0u)
         {
-          return result;
-        }
-        result = prodigy_read_u32(&reader, &delta.grace_seconds);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        if (prodigy_reader_remaining(&reader) != 0)
-        {
-          return PRODIGY_RESULT_PROTOCOL;
+          /* Undeclared: the Neuron's own step completed the resize. */
+          prodigy_neuron_hub_apply_resource_delta(hub, &request);
         }
         if (hub->callbacks.resource_delta != NULL)
         {
-          hub->callbacks.resource_delta(hub->context, hub, &delta);
+          hub->callbacks.resource_delta(hub->context, hub, &request);
         }
         return PRODIGY_RESULT_OK;
       }
@@ -2571,16 +2864,6 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
     case PRODIGY_CONTAINER_TOPIC_STATISTICS:
       {
         return ((payload_size & 15u) == 0u) ? PRODIGY_RESULT_OK : PRODIGY_RESULT_PROTOCOL;
-      }
-    case PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA_ACK:
-      {
-        uint8_t accepted = 0;
-        result = prodigy_read_bool(&reader, &accepted);
-        if (result != PRODIGY_RESULT_OK)
-        {
-          return result;
-        }
-        return (prodigy_reader_remaining(&reader) == 0) ? PRODIGY_RESULT_OK : PRODIGY_RESULT_PROTOCOL;
       }
     case PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH:
       {
@@ -2740,6 +3023,7 @@ void prodigy_neuron_hub_destroy(prodigy_neuron_hub *hub)
   hub->fd = -1;
   free(hub->single_holder_states);
   hub->single_holder_states = NULL;
+  prodigy_bytes_free(&hub->pending_resource_delta_reply);
   prodigy_container_parameters_free(&hub->parameters);
   free(hub);
 }
@@ -2878,6 +3162,86 @@ prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub)
   return PRODIGY_RESULT_OK;
 }
 
+prodigy_result prodigy_neuron_hub_declare_resize_adoption(
+    prodigy_neuron_hub *hub,
+    uint16_t timeout_seconds)
+{
+  if (hub == NULL || timeout_seconds == 0u || timeout_seconds > PRODIGY_RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  hub->resize_adoption_timeout_seconds = timeout_seconds;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_neuron_hub_build_ready_frames(
+    const prodigy_neuron_hub *hub,
+    prodigy_bytes *frames)
+{
+  prodigy_resize_adoption_declaration declaration;
+  prodigy_bytes ready;
+  prodigy_bytes reply;
+  uint8_t *combined = NULL;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (frames == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  frames->data = NULL;
+  frames->size = 0;
+  if (hub == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  memset(&declaration, 0, sizeof(declaration));
+  declaration.acknowledges_resize = (hub->resize_adoption_timeout_seconds != 0u) ? 1u : 0u;
+  declaration.adoption_timeout_seconds = hub->resize_adoption_timeout_seconds;
+  memset(&ready, 0, sizeof(ready));
+  memset(&reply, 0, sizeof(reply));
+  result = prodigy_build_ready_frame(&declaration, &ready);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  if (hub->pending_resource_delta_valid == 0 || hub->pending_resource_delta_reply.size == 0u)
+  {
+    *frames = ready;
+    return PRODIGY_RESULT_OK;
+  }
+
+  result = prodigy_build_message_frame(
+      PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA,
+      hub->pending_resource_delta_reply.data,
+      hub->pending_resource_delta_reply.size,
+      &reply);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    prodigy_bytes_free(&ready);
+    return result;
+  }
+
+  combined = (uint8_t *)malloc(ready.size + reply.size);
+  if (combined == NULL)
+  {
+    prodigy_bytes_free(&ready);
+    prodigy_bytes_free(&reply);
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  memcpy(combined, ready.data, ready.size);
+  memcpy(combined + ready.size, reply.data, reply.size);
+  frames->data = combined;
+  frames->size = ready.size + reply.size;
+  prodigy_bytes_free(&ready);
+  prodigy_bytes_free(&reply);
+  return PRODIGY_RESULT_OK;
+}
+
 prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub)
 {
   prodigy_bytes frame;
@@ -2889,7 +3253,7 @@ prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub)
   }
 
   memset(&frame, 0, sizeof(frame));
-  result = prodigy_build_ready_frame(&frame);
+  result = prodigy_neuron_hub_build_ready_frames(hub, &frame);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
@@ -2958,28 +3322,153 @@ prodigy_result prodigy_neuron_hub_publish_statistics(
   return result;
 }
 
-prodigy_result prodigy_neuron_hub_acknowledge_resource_delta(
-    prodigy_neuron_hub *hub,
-    uint8_t accepted)
+const prodigy_resource_delta *prodigy_neuron_hub_pending_resource_delta(
+    const prodigy_neuron_hub *hub)
 {
+  return (hub == NULL || hub->pending_resource_delta_valid == 0) ? NULL : &hub->pending_resource_delta;
+}
+
+static prodigy_result prodigy_neuron_hub_answer_resource_delta(
+    prodigy_neuron_hub *hub,
+    const prodigy_resource_delta *answer)
+{
+  prodigy_bytes payload;
   prodigy_bytes frame;
   prodigy_result result = PRODIGY_RESULT_OK;
 
-  if (hub == NULL)
-  {
-    return PRODIGY_RESULT_ARGUMENT;
-  }
-
+  memset(&payload, 0, sizeof(payload));
   memset(&frame, 0, sizeof(frame));
-  result = prodigy_build_resource_delta_ack_frame(accepted, &frame);
+  result = prodigy_encode_resource_delta_payload(answer, &payload);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
   }
 
+  result = prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, payload.data, payload.size, &frame);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    prodigy_bytes_free(&payload);
+    return result;
+  }
+
+  if (answer->phase == PRODIGY_RESOURCE_DELTA_PHASE_ADOPTED)
+  {
+    prodigy_neuron_hub_apply_resource_delta(hub, answer);
+  }
+  prodigy_bytes_free(&hub->pending_resource_delta_reply);
+  hub->pending_resource_delta_reply = payload;
   result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
+}
+
+/* The answer starts from the pending request, so it echoes its CPU mode, CPU
+ * range, is_downscale and grace_seconds and, unless adopted, its targets. */
+static prodigy_result prodigy_neuron_hub_begin_resource_delta_answer(
+    const prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    prodigy_resource_delta_phase phase,
+    prodigy_resource_delta *answer)
+{
+  if (hub == NULL || hub->pending_resource_delta_valid == 0 || delta_id != hub->pending_resource_delta.delta_id)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  *answer = hub->pending_resource_delta;
+  answer->phase = phase;
+  answer->reason_code = PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED;
+  answer->reason_length = 0;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_neuron_hub_adopt_resource_delta(
+    prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    uint16_t logical_cores,
+    uint32_t cpu_millis,
+    uint32_t memory_mb,
+    uint32_t storage_mb)
+{
+  prodigy_resource_delta answer;
+  prodigy_result result = prodigy_neuron_hub_begin_resource_delta_answer(
+      hub,
+      delta_id,
+      PRODIGY_RESOURCE_DELTA_PHASE_ADOPTED,
+      &answer);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  answer.logical_cores = logical_cores;
+  answer.cpu_millis = cpu_millis;
+  answer.memory_mb = memory_mb;
+  answer.storage_mb = storage_mb;
+  return prodigy_neuron_hub_answer_resource_delta(hub, &answer);
+}
+
+static prodigy_result prodigy_neuron_hub_reasoned_resource_delta_answer(
+    prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    prodigy_resource_delta_phase phase,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_resource_delta_reason_code code)
+{
+  prodigy_resource_delta answer;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if ((reason == NULL && reason_length != 0u) || reason_length > PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  result = prodigy_neuron_hub_begin_resource_delta_answer(hub, delta_id, phase, &answer);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  answer.reason_code = code;
+  answer.reason_length = (uint16_t)reason_length;
+  if (reason_length != 0u)
+  {
+    memcpy(answer.reason, reason, reason_length);
+  }
+  return prodigy_neuron_hub_answer_resource_delta(hub, &answer);
+}
+
+prodigy_result prodigy_neuron_hub_reject_resource_delta(
+    prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_resource_delta_reason_code code)
+{
+  return prodigy_neuron_hub_reasoned_resource_delta_answer(
+      hub,
+      delta_id,
+      PRODIGY_RESOURCE_DELTA_PHASE_REJECTED,
+      reason,
+      reason_length,
+      code);
+}
+
+prodigy_result prodigy_neuron_hub_defer_resource_delta(
+    prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_resource_delta_reason_code code)
+{
+  return prodigy_neuron_hub_reasoned_resource_delta_answer(
+      hub,
+      delta_id,
+      PRODIGY_RESOURCE_DELTA_PHASE_DEFERRED,
+      reason,
+      reason_length,
+      code);
 }
 
 prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh(

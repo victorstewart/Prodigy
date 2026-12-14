@@ -274,7 +274,7 @@ Topic values:
 - `8`: `resourceDelta`
 - `9`: `datacenterUniqueTag`
 - `10`: `statistics`
-- `11`: `resourceDeltaAck`
+- `11`: retired (it carried the old resource delta ack); never reused, and SDK parsing rejects it
 - `12`: `credentialsRefresh`
 - `37`: `statefulMemberRetired` (topics `30` through `36` are Prodigy-internal and SDK parsing rejects them)
 - `38`: `singleHolder` (Neuron -> container only)
@@ -306,26 +306,22 @@ Inbound semantics for the shared frame handler:
   - payload: packed `SubscriptionPairing`
   - handler behavior: decode and notify the subscription-pairing callback
 - `healthy`
-  - payload: empty
-  - meaning: normally outbound from container to neuron
+  - payload: `ResizeAdoptionDeclaration` (never empty)
+  - meaning: outbound from container to neuron; the SDK re-sends its latest answer to the pending resize right after it
   - handler behavior: no-op if observed on the inbound parser path
 - `message`
   - payload: opaque bytes
   - handler behavior: deliver exactly as bytes to the application callback
 - `resourceDelta`
-  - payload: packed `ResourceDelta`
-  - handler behavior: decode and notify the resource-delta callback
-  - ack behavior: either the application explicitly sends `resourceDeltaAck`, or the SDK may auto-queue one if configured to do so
+  - payload: packed `ResourceDelta`; one topic carries the request and every answer
+  - handler behavior: decode strictly; ignore a frame whose phase is not request; a request with the pending `delta_id` re-sends the latest answer (if any) as an automatic response without a callback; a new `delta_id` replaces the pending request and clears the stored answer, applies the target to the cached parameters when the hub has not declared resize adoption, then notifies the resource-delta callback
+  - answer behavior: a hub that declared resize adoption answers the pending request, now or later, with adopt, reject (with a reason code) or defer; an adopted answer updates the cached parameters; there is no automatic answer
 - `datacenterUniqueTag`
   - payload: exactly one byte
   - handler behavior: update cached `parameters.datacenter_unique_tag`
   - no application callback is required
 - `statistics`
   - payload: repeated packed metric pairs
-  - meaning: normally outbound from container to neuron
-  - handler behavior: no-op if observed on the inbound parser path
-- `resourceDeltaAck`
-  - payload: exactly one byte
   - meaning: normally outbound from container to neuron
   - handler behavior: no-op if observed on the inbound parser path
 - `credentialsRefresh`
@@ -378,7 +374,7 @@ Each SDK exposes the notice as a no-op-by-default event plus a getter by adverti
 
 Each SDK also exports a strict decoder for the 18-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
 
-The C SDK's callback table grew, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `7`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
+The C SDK's resource delta record and ready-frame helpers changed, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `8`; a binary built against an older header fails closed at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 
@@ -386,11 +382,33 @@ The C SDK's callback table grew, so `PRODIGY_NEURON_HUB_ABI_VERSION` is `7`; a b
 
 Field order:
 
-1. `logical_cores: u16`
-2. `memory_mb: u32`
-3. `storage_mb: u32`
-4. `is_downscale: bool`
-5. `grace_seconds: u32`
+1. `version: u8` (currently `2`)
+2. `phase: u8`: `0` request (Neuron -> container); `1` adopted, `2` rejected, `3` deferred (container -> Neuron)
+3. `delta_id: u64`: assigned by the Brain, non-zero, monotonic per container; every answer echoes it
+4. `cpu_mode: u8`: `0` dedicated, `1` shared
+5. `logical_cores: u16`: dedicated: whole cores; shared: the core hint only
+6. `cpu_millis: u32`: shared: the real grant; dedicated: cores * 1000
+7. `memory_mb: u32`
+8. `storage_mb: u32`
+9. `low_cpu: u16`, `high_cpu: u16`: dedicated: the inclusive CPU range of the grant; shared: `0`, `0`
+10. `is_downscale: bool`
+11. `grace_seconds: u32`
+12. `reason_code: u8`: `0` unspecified, `1` relaunchRequired (only a relaunch at the new size can do this), `2` belowAllocated (the target is below what the store has allocated); non-zero only on rejected and deferred
+13. `reason_length: u16`, then that many reason bytes (at most 256; rejected and deferred only)
+
+A request carries the target for every dimension (an unchanged dimension carries its current value). An adopted answer carries what the container now uses and may be sent more than once as adoption progresses; the latest wins. Rejected and deferred carry the request's values with a reason code and reason. Every answer echoes the request's `cpu_mode`, `low_cpu`, `high_cpu`, `is_downscale` and `grace_seconds`. Deferred means the grant is fine and an adopted answer will follow with the same `delta_id`.
+
+### `ResizeAdoptionDeclaration` (the `healthy` payload)
+
+Field order:
+
+1. `version: u8` (currently `1`)
+2. `acknowledges_resize: bool`
+3. `adoption_timeout_seconds: u16`: `1` through `600` when `acknowledges_resize` is true (default `30`); written as `30` and ignored otherwise
+
+Declaring is how a container registers its resize handler: C `prodigy_neuron_hub_declare_resize_adoption`, C++ `NeuronHub::declareResizeAdoption`, Rust `NeuronHub::declare_resize_adoption`, Go `NeuronHub.DeclareResizeAdoption`, Python `NeuronHub.declare_resize_adoption`, TypeScript `NeuronHub.declareResizeAdoption`. Declare before the first ready frame. Without a declaration the Neuron completes each resize on its own cgroup and storage step. With one, the Neuron waits for the answer: it applies a downscale only after `adopted`, reverts a rejected upscale, and does not time out while the latest answer is `deferred`.
+
+The answers are `adoptResourceDelta(delta_id, logical_cores, cpu_millis, memory_mb, storage_mb)`, `rejectResourceDelta(delta_id, reason, reason_code)` and `deferResourceDelta(delta_id, reason, reason_code)` (each language's own spelling). They refuse a `delta_id` that is not the pending one. The SDK keeps the latest answer for the pending `delta_id` and re-sends it after every ready frame and whenever the Neuron repeats the request, so answers are idempotent and an adoption finished while disconnected is still heard.
 
 ### `advertisementPairing`
 
@@ -427,12 +445,6 @@ Payload is repeated packed pairs until payload end:
 2. `metric_value: u64`
 
 Payload length must be a multiple of 16 bytes.
-
-### `resourceDeltaAck`
-
-Field order:
-
-1. `accepted: bool`
 
 ### `credentialsRefresh`
 
@@ -499,9 +511,9 @@ This is the intended order for a clean-room SDK implementation.
 4. Implement the outer control-frame decoder as an incremental parser over arbitrary byte chunks.
 5. Implement a transport-neutral frame handler with the topic semantics above.
 6. Expose outbound helpers for:
-   - `healthy`
+   - `healthy` with the resize adoption declaration, followed by the latest resize answer
    - `statistics`
-   - `resourceDeltaAck`
+   - `resourceDelta` answers: adopted, rejected and deferred
    - empty `credentialsRefresh` ack
    - `statefulMemberRetired` ack
 7. Seed local pairing state from startup pairings before processing live pairing updates.
@@ -513,7 +525,7 @@ This is the intended order for a clean-room SDK implementation.
    - borrowed transport integration
    - startup-seeded pairings
    - live pairing updates
-   - explicit or configured ack behavior
+   - explicit or configured ack behavior, and the undeclared resize path
    - ready signaling
 10. Only after the control contract is correct should you add the optional Aegis helper layer.
 
@@ -600,7 +612,7 @@ Those examples demonstrate the current intended model:
 
 - startup pairings are seeded into local state before live updates
 - pairings drive IPv6 mesh connect or listen decisions
-- `resourceDelta` and `credentialsRefresh` are explicitly acked
+- `credentialsRefresh` is explicitly acked; the examples declare no resize adoption, so the Neuron completes each resize itself
 - `healthy` is sent only after the container is ready
 
 Legacy compatibility note:

@@ -44,7 +44,6 @@ void prodigy_io_uring_reactor_destroy(prodigy_io_uring_reactor *reactor);
 prodigy_result prodigy_io_uring_reactor_attach_neuron(
     prodigy_io_uring_reactor *reactor,
     prodigy_neuron_hub *hub,
-    uint8_t auto_ack_resource_delta,
     uint8_t auto_ack_credentials_refresh,
     prodigy_io_uring_neuron_handle *handle);
 

@@ -8,6 +8,14 @@ import {
    buildMessageFrame,
    buildStatefulMemberRetiredAckPayload,
    ContainerTopic,
+   decodeResizeAdoptionDeclaration,
+   decodeResourceDeltaPayload,
+   encodeResizeAdoptionDeclaration,
+   encodeResourceDeltaPayload,
+   ResourceDeltaCPUMode,
+   ResourceDeltaPhase,
+   ResourceDeltaReasonCode,
+   type ResourceDelta,
    decodeContainerParameters,
    decodeCredentialBundle,
    decodeCredentialDelta,
@@ -355,16 +363,57 @@ function encodeContainerParameters(bundle: BundleFixture): Buffer
    return writer.finish()
 }
 
-function encodeResourceDeltaPayload(): Buffer
-{
-   const writer = new Writer()
-   writer.u16(6)
-   writer.u32(2048)
-   writer.u32(8192)
-   writer.boolean(false)
-   writer.u32(45)
-   return writer.finish()
+// The resize fixtures every SDK test shares. Each reply answers the dedicated
+// request (deltaId 41) and echoes its CPU mode, CPU range, isDownscale and
+// graceSeconds; rejected and deferred carry the request's target values.
+const RESOURCE_DELTA_REQUEST_DEDICATED: ResourceDelta = {
+   phase: ResourceDeltaPhase.Request,
+   deltaId: 41n,
+   cpuMode: ResourceDeltaCPUMode.Dedicated,
+   logicalCores: 6,
+   cpuMillis: 6000,
+   memoryMB: 2048,
+   storageMB: 8192,
+   lowCPU: 2,
+   highCPU: 7,
+   isDownscale: false,
+   graceSeconds: 45,
+   reasonCode: ResourceDeltaReasonCode.Unspecified,
+   reason: ""
 }
+
+const RESOURCE_DELTA_REQUEST_SHARED: ResourceDelta = {
+   phase: ResourceDeltaPhase.Request,
+   deltaId: 42n,
+   cpuMode: ResourceDeltaCPUMode.Shared,
+   logicalCores: 2,
+   cpuMillis: 1500,
+   memoryMB: 1024,
+   storageMB: 4096,
+   lowCPU: 0,
+   highCPU: 0,
+   isDownscale: true,
+   graceSeconds: 30,
+   reasonCode: ResourceDeltaReasonCode.Unspecified,
+   reason: ""
+}
+
+const RESOURCE_DELTA_ADOPTED: ResourceDelta = {
+   ...RESOURCE_DELTA_REQUEST_DEDICATED,
+   phase: ResourceDeltaPhase.Adopted,
+   logicalCores: 5,
+   cpuMillis: 5000
+}
+
+function resourceDeltaAnswer(phase: ResourceDeltaPhase, reasonCode: ResourceDeltaReasonCode, reason: string): ResourceDelta
+{
+   return { ...RESOURCE_DELTA_REQUEST_DEDICATED, phase, reasonCode, reason }
+}
+
+const RESOURCE_DELTA_REJECTED_UNSPECIFIED = resourceDeltaAnswer(ResourceDeltaPhase.Rejected, ResourceDeltaReasonCode.Unspecified, "not now")
+const RESOURCE_DELTA_REJECTED_RELAUNCH_REQUIRED = resourceDeltaAnswer(ResourceDeltaPhase.Rejected, ResourceDeltaReasonCode.RelaunchRequired, "caches sized at start")
+const RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED = resourceDeltaAnswer(ResourceDeltaPhase.Rejected, ResourceDeltaReasonCode.BelowAllocated, "storage below allocated")
+const RESOURCE_DELTA_DEFERRED = resourceDeltaAnswer(ResourceDeltaPhase.Deferred, ResourceDeltaReasonCode.Unspecified, "workers quiescing")
 
 function encodeAdvertisementPairingPayload(): Buffer
 {
@@ -532,12 +581,22 @@ function main(): void
    const credentialBundleBytes = encodeCredentialBundle(bundle)
    const credentialDeltaBytes = encodeCredentialDelta(delta)
    const containerParametersBytes = encodeContainerParameters(bundle)
-   const resourceDeltaPayload = encodeResourceDeltaPayload()
+   const resourceDeltaPayloads = [
+      { name: "request_dedicated", delta: RESOURCE_DELTA_REQUEST_DEDICATED, description: "Dedicated-CPU resize request with its CPU range" },
+      { name: "request_shared", delta: RESOURCE_DELTA_REQUEST_SHARED, description: "Shared-CPU downscale request" },
+      { name: "adopted", delta: RESOURCE_DELTA_ADOPTED, description: "Partial adoption of the dedicated request" },
+      { name: "rejected_unspecified", delta: RESOURCE_DELTA_REJECTED_UNSPECIFIED, description: "Rejection of the dedicated request without a reason code" },
+      { name: "rejected_relaunch_required", delta: RESOURCE_DELTA_REJECTED_RELAUNCH_REQUIRED, description: "Rejection of the dedicated request: relaunch required" },
+      { name: "rejected_below_allocated", delta: RESOURCE_DELTA_REJECTED_BELOW_ALLOCATED, description: "Rejection of the dedicated request: below allocated" },
+      { name: "deferred", delta: RESOURCE_DELTA_DEFERRED, description: "Deferral of the dedicated request" }
+   ].map((entry) => ({ ...entry, bytes: encodeResourceDeltaPayload(entry.delta) }))
+   const resourceDeltaPayload = (name: string): Buffer => resourceDeltaPayloads.find((entry) => entry.name === name)!.bytes
+   const declaredPayload = encodeResizeAdoptionDeclaration({ acknowledgesResize: true, adoptionTimeoutSeconds: 45 })
+   const undeclaredPayload = encodeResizeAdoptionDeclaration({ acknowledgesResize: false, adoptionTimeoutSeconds: 30 })
    const advertisementPairingPayload = encodeAdvertisementPairingPayload()
    const subscriptionPairingPayload = encodeSubscriptionPairingPayload()
    const datacenterUniqueTagPayload = Buffer.from([23])
    const statisticsPayload = encodeStatisticsPayload()
-   const resourceDeltaAckPayload = Buffer.from([1])
    const messagePayload = Buffer.from("hello-prodigy", "utf8")
    const statefulMemberRetirementPayload = encodeStatefulMemberRetirementPayload()
    const statefulMemberRetirement = decodeStatefulMemberRetirementPayload(statefulMemberRetirementPayload)
@@ -560,10 +619,17 @@ function main(): void
          topic: "stop"
       },
       {
-         bytes: buildMessageFrame(ContainerTopic.Healthy),
-         description: "Empty healthy frame",
+         bytes: buildMessageFrame(ContainerTopic.Healthy, declaredPayload),
+         description: "Ready frame declaring resize adoption with a 45 s timeout",
          kind: "frame" as const,
-         name: "frame.healthy.empty",
+         name: "frame.healthy.declared",
+         topic: "healthy"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.Healthy, undeclaredPayload),
+         description: "Ready frame declaring no resize adoption",
+         kind: "frame" as const,
+         name: "frame.healthy.undeclared",
          topic: "healthy"
       },
       {
@@ -574,10 +640,31 @@ function main(): void
          topic: "message"
       },
       {
-         bytes: buildMessageFrame(ContainerTopic.ResourceDelta, resourceDeltaPayload),
-         description: "Resource delta frame",
+         bytes: buildMessageFrame(ContainerTopic.ResourceDelta, resourceDeltaPayload("request_dedicated")),
+         description: "Dedicated-CPU resize request frame",
          kind: "frame" as const,
-         name: "frame.resource_delta.scale_up",
+         name: "frame.resource_delta.request_dedicated",
+         topic: "resourceDelta"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.ResourceDelta, resourceDeltaPayload("adopted")),
+         description: "Adopted resize answer frame",
+         kind: "frame" as const,
+         name: "frame.resource_delta.adopted",
+         topic: "resourceDelta"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.ResourceDelta, resourceDeltaPayload("rejected_below_allocated")),
+         description: "Rejected resize answer frame: below allocated",
+         kind: "frame" as const,
+         name: "frame.resource_delta.rejected_below_allocated",
+         topic: "resourceDelta"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.ResourceDelta, resourceDeltaPayload("deferred")),
+         description: "Deferred resize answer frame",
+         kind: "frame" as const,
+         name: "frame.resource_delta.deferred",
          topic: "resourceDelta"
       },
       {
@@ -607,13 +694,6 @@ function main(): void
          kind: "frame" as const,
          name: "frame.statistics.demo",
          topic: "statistics"
-      },
-      {
-         bytes: buildMessageFrame(ContainerTopic.ResourceDeltaAck, resourceDeltaAckPayload),
-         description: "Accepted resource delta ack frame",
-         kind: "frame" as const,
-         name: "frame.resource_delta_ack.accepted",
-         topic: "resourceDeltaAck"
       },
       {
          bytes: buildMessageFrame(ContainerTopic.CredentialsRefresh, credentialDeltaBytes),
@@ -655,12 +735,16 @@ function main(): void
    writeFixture(entries, "startup.container_parameters.full", "startup", "ContainerParameters fixture with embedded credential bundle", containerParametersBytes)
    writeFixture(entries, "startup.credential_bundle.full", "startup", "Standalone CredentialBundle fixture", credentialBundleBytes)
    writeFixture(entries, "startup.credential_delta.full", "startup", "Standalone CredentialDelta fixture", credentialDeltaBytes)
-   writeFixture(entries, "payload.resource_delta.scale_up", "payload", "Packed resource delta payload", resourceDeltaPayload, "resourceDelta")
+   for (const entry of resourceDeltaPayloads)
+   {
+      writeFixture(entries, `payload.resource_delta.${entry.name}`, "payload", entry.description, entry.bytes, "resourceDelta")
+   }
+   writeFixture(entries, "payload.healthy.declared", "payload", "Resize adoption declaration: acknowledges, 45 s timeout", declaredPayload, "healthy")
+   writeFixture(entries, "payload.healthy.undeclared", "payload", "Resize adoption declaration: does not acknowledge", undeclaredPayload, "healthy")
    writeFixture(entries, "payload.advertisement_pairing.activate", "payload", "Packed advertisement pairing payload", advertisementPairingPayload, "advertisementPairing")
    writeFixture(entries, "payload.subscription_pairing.activate", "payload", "Packed subscription pairing payload", subscriptionPairingPayload, "subscriptionPairing")
    writeFixture(entries, "payload.datacenter_unique_tag.23", "payload", "Single-byte datacenter tag payload", datacenterUniqueTagPayload, "datacenterUniqueTag")
    writeFixture(entries, "payload.statistics.demo", "payload", "Packed metric pairs payload", statisticsPayload, "statistics")
-   writeFixture(entries, "payload.resource_delta_ack.accepted", "payload", "Single-byte accepted ack payload", resourceDeltaAckPayload, "resourceDeltaAck")
    writeFixture(entries, "payload.stateful_member_retired.notice", "payload", "Packed stateful member retirement notice payload", statefulMemberRetirementPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.stateful_member_retired_ack.notice", "payload", "Packed stateful member retirement ack payload for the notice fixture", statefulMemberRetiredAckPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.single_holder.holder", "payload", "Packed single-holder notice payload: this member holds the role", singleHolderPayload, "singleHolder")
@@ -693,6 +777,17 @@ function main(): void
       { key: 1n, value: 2n },
       { key: 3n, value: 4n }
    ])
+
+   for (const entry of resourceDeltaPayloads)
+   {
+      const reasoned = entry.delta.phase === ResourceDeltaPhase.Rejected || entry.delta.phase === ResourceDeltaPhase.Deferred
+      assert.equal(entry.bytes.length, 37 + (reasoned ? Buffer.byteLength(entry.delta.reason, "utf8") : 0))
+      assert.deepEqual(decodeResourceDeltaPayload(entry.bytes), entry.delta)
+   }
+   assert.deepEqual(Array.from(declaredPayload), [1, 1, 45, 0])
+   assert.deepEqual(Array.from(undeclaredPayload), [1, 0, 30, 0])
+   assert.deepEqual(decodeResizeAdoptionDeclaration(declaredPayload), { acknowledgesResize: true, adoptionTimeoutSeconds: 45 })
+   assert.deepEqual(decodeResizeAdoptionDeclaration(undeclaredPayload), { acknowledgesResize: false, adoptionTimeoutSeconds: 30 })
 
    assert.equal(statefulMemberRetirementPayload.length, 87)
    assert.equal(statefulMemberRetiredAckPayload.length, 25)
