@@ -55898,22 +55898,60 @@ public:
           {
             response.failure.assign("deployment placement supports only a newer stateless constructive successor"_ctv); reply(); break;
           }
+          auto matches = [](const auto& policy, const auto& requested) {
+            return policy.operationID.equals(requested.operationID) && policy.applicationID == requested.applicationID &&
+                   policy.versionID == requested.versionID && policy.eligibleMachineUUIDs == requested.eligibleMachineUUIDs;
+          };
+          bool replay = false;
           for (const auto& existing : masterAuthorityRuntimeState.deploymentPlacementPolicies)
           {
             if (existing.operationID.equals(request.operationID))
             {
-              if (existing.applicationID == request.applicationID && existing.versionID == request.versionID &&
-                  existing.eligibleMachineUUIDs == request.eligibleMachineUUIDs)
-              { response.success = true; response.durableGeneration = masterAuthorityRuntimeState.generation; }
-              else response.failure.assign("deployment placement operationID collision"_ctv);
-              reply(); break;
+              replay = matches(existing, request);
+              if (!replay) response.failure.assign("deployment placement operationID collision"_ctv);
+              break;
             }
             if (existing.applicationID == request.applicationID && existing.versionID == request.versionID)
-            { response.failure.assign("deployment placement successor already owns a policy"_ctv); reply(); break; }
+            { response.failure.assign("deployment placement successor already owns a policy"_ctv); break; }
           }
-          if (response.success || response.failure.empty() == false) break;
-          if (deploymentPlans.contains(deploymentID) || deployments.contains(deploymentID))
+          if (!response.failure.empty()) { reply(); break; }
+          if (!replay && (deploymentPlans.contains(deploymentID) || deployments.contains(deploymentID)))
           { response.failure.assign("deployment placement successor version already exists"_ctv); reply(); break; }
+          if (boundedAuthorityEffects())
+          {
+            // An in-flight policy is visible to retries before its local write.
+            // Both requests must wait for a revision containing the policy.
+            if (!replay && masterAuthorityGenerationExhaustedInTerm())
+            { response.failure.assign("master authority generation is exhausted"_ctv); reply(); break; }
+            const uint64_t epoch = masterAuthorityEpoch;
+            const uint64_t generation = masterAuthorityRuntimeState.generation + (replay ? 0 : 1);
+            PendingAuthorityReply<CommitDeploymentPlacementPolicyResponse> pending{
+                mothership, mothership->connectionIncarnation, epoch, generation, std::move(response)};
+            if (!replay)
+            {
+              masterAuthorityRuntimeState.deploymentPlacementPolicies.push_back(request);
+              commitMasterAuthorityStateChangeAsync({});
+            }
+            awaitAuthorityEffect(epoch, generation,
+                [this, pending = std::move(pending)](AuthorityCommitOutcome outcome, const String& failure) mutable {
+                  auto& result = pending.response;
+                  result.success = outcome == AuthorityCommitOutcome::committed;
+                  if (result.success) result.durableGeneration = pending.requiredGeneration;
+                  else result.failure.assign(failure);
+                  sendAuthorityReply(pending, MothershipTopic::commitDeploymentPlacementPolicy, "placement-policy-commit");
+                }, [this, request, matches] {
+                  const auto& policies = masterAuthorityRuntimeState.deploymentPlacementPolicies;
+                  return std::any_of(policies.begin(), policies.end(), [&](const auto& policy) { return matches(policy, request); });
+                });
+            break;
+          }
+          if (replay)
+          {
+            response.success = true;
+            response.durableGeneration = masterAuthorityRuntimeState.generation;
+            reply();
+            break;
+          }
           const auto before = masterAuthorityRuntimeState;
           const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
           masterAuthorityRuntimeState.deploymentPlacementPolicies.push_back(request);
