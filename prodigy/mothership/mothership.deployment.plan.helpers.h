@@ -781,6 +781,18 @@ static inline bool mothershipValidateApplicationRuntimeRequirements(
     return false;
   }
 
+  if (prodigyApplicationBackgroundChildValid(config) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"{}.backgroundChildMemoryPercent must be 0, or between 1 and {itoa} giving at least {itoa} MB of memoryMB"_ctv>(
+          contextPrefix,
+          prodigyContainerRuntimeLimits.maxBackgroundChildMemoryPercent,
+          prodigyContainerRuntimeLimits.minBackgroundChildMemoryMB);
+    }
+    return false;
+  }
+
   return true;
 }
 
@@ -1275,6 +1287,32 @@ static inline bool mothershipParseApplicationIsolatedChildCgroups(
     return false;
   }
   config.isolatedChildCgroups = parsed;
+  if (failure)
+  {
+    failure->clear();
+  }
+  return true;
+}
+
+static inline bool mothershipParseApplicationBackgroundChildMemoryPercent(
+    const simdjson::dom::element& value,
+    ApplicationConfig& config,
+    const String& context,
+    String *failure = nullptr)
+{
+  uint32_t parsed = 0;
+  if (mothershipParseJSONUInt32(value, parsed, true) == false ||
+      parsed > prodigyContainerRuntimeLimits.maxBackgroundChildMemoryPercent)
+  {
+    if (failure)
+    {
+      failure->snprintf<"{}.backgroundChildMemoryPercent must be 0 or between 1 and {itoa}"_ctv>(
+          context,
+          prodigyContainerRuntimeLimits.maxBackgroundChildMemoryPercent);
+    }
+    return false;
+  }
+  config.backgroundChildMemoryPercent = parsed;
   if (failure)
   {
     failure->clear();

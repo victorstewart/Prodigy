@@ -2420,6 +2420,13 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    target_include_directories(prodigy_dedicated_core_move_cgroup PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_dedicated_core_move_cgroup COMMAND prodigy_dedicated_core_move_cgroup)
    set_tests_properties(prodigy_dedicated_core_move_cgroup PROPERTIES SKIP_RETURN_CODE 77)
+   # The background child cgroup on a real cgroup v2 hierarchy. Runs only inside
+   # a delegated scope (systemd-run --scope -p Delegate=yes) with
+   # PRODIGY_BACKGROUND_CHILD_CGROUP=1; skips otherwise.
+   add_executable(prodigy_background_child_cgroup tests/prodigy_background_child_cgroup.cpp)
+   target_include_directories(prodigy_background_child_cgroup PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_background_child_cgroup COMMAND prodigy_background_child_cgroup)
+   set_tests_properties(prodigy_background_child_cgroup PROPERTIES SKIP_RETURN_CODE 77)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(
@@ -3452,7 +3459,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    endforeach()
 endif()
 
-# Mothership, the retained-quorum observer and the CPU quota unit write scratch
+# Mothership, the retained-quorum observer and the CPU and memory units write scratch
 # under TMPDIR (tests/test_scratch.h). Point it at this build tree so parallel
 # runs never fill a small /tmp tmpfs. The unix-connect and daemon units bind
 # Unix sockets under their scratch and keep a short fixed /tmp root so each
@@ -3466,7 +3473,8 @@ foreach(prodigy_scratch_test IN LISTS prodigy_scratch_tests)
        NOT prodigy_scratch_test STREQUAL "prodigy_mothership_daemon_unit")
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
    elseif (prodigy_scratch_test STREQUAL "prodigy_retained_quorum_observer_unit" OR
-           prodigy_scratch_test STREQUAL "prodigy_container_cpu_quota_unit")
+           prodigy_scratch_test STREQUAL "prodigy_container_cpu_quota_unit" OR
+           prodigy_scratch_test STREQUAL "prodigy_container_memory_limit_unit")
       set_property(TEST ${prodigy_scratch_test} APPEND PROPERTY ENVIRONMENT "TMPDIR=${PRODIGY_TEST_SCRATCH_ROOT}")
    endif()
 endforeach()

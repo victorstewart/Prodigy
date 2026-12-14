@@ -7187,9 +7187,11 @@ static void testReplacementWaitLifetime(TestSuite& suite)
   suite.expect(fixture.create(), "replacement_drain_lifetime_fixture_created");
   if (fixture.path.empty()) return;
   const auto root = filesystemPathFromString(fixture.path);
+  // The fd is the predecessor's leaf; the drain judges the slice above it.
   const auto events = root / "cgroup.events";
+  std::filesystem::create_directories(root / "leaf");
   Container predecessor;
-  predecessor.cgroup = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  predecessor.cgroup = open((root / "leaf").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   suite.expect(predecessor.cgroup >= 0, "replacement_drain_lifetime_fixture_opened");
   if (predecessor.cgroup < 0) return;
 
@@ -15249,6 +15251,23 @@ int main(void)
                        &selectionFailure) &&
                        selectedPayload.equals(observedStoragePath) && renameLoopArtifacts == false,
                    "observed_direct_storage_hydration_admits_crash_backoff_selection");
+      // A predecessor with isolated or background children is selected the
+      // same way: the handoff kills its slice and waits for it to empty.
+      for (int children = 0; children < 2; children += 1)
+      {
+        Container withChildren = observed;
+        withChildren.plan.config.isolatedChildMemoryMB = children == 0 ? 64 : 0;
+        withChildren.plan.config.isolatedChildCgroups = children == 0 ? 1 : 0;
+        withChildren.plan.config.backgroundChildMemoryPercent = children == 1 ? 50 : 0;
+        selectedPayload.clear();
+        selectionFailure.clear();
+        suite.expect(ContainerManager::selectObservedCrashBackoffStorage(
+                         &withChildren, replacement, selectedPayload, selectedIdentity, renameLoopArtifacts,
+                         &selectionFailure) &&
+                         selectedPayload.equals(observedStoragePath) && renameLoopArtifacts == false,
+                     children == 0 ? "observed_direct_storage_with_isolated_children_admits_crash_backoff_selection"
+                                   : "observed_direct_storage_with_background_child_admits_crash_backoff_selection");
+      }
       ContainerManagerStorageTestAccess::removeDirectProvenance(&observed);
       std::filesystem::remove_all(observedStorage);
     }
@@ -15642,14 +15661,17 @@ int main(void)
                  pwrite(file, "m", 1, sparseSize / 2) == 1 && pwrite(file, "z", 1, sparseSize - 1) == 1 &&
                  fsync(file) == 0, "reflink_sparse_fixture_three_distant_values");
     close(file);
-    auto cgroup = root / "fixture-events";
+    // The predecessor's cgroup fd is its leaf; the handoff judges the whole
+    // slice above it, which also holds any isolated or background child.
+    auto cgroup = root / "fixture-slice";
+    std::filesystem::create_directories(cgroup / "leaf");
     suite.expect(writeFileFixture(cgroup / "cgroup.events", "populated 0\nfrozen 0\n"), "reflink_event_fixture_created");
     Container predecessor;
     predecessor.pid = 123;
     predecessor.infop.si_pid = 123;
     predecessor.killedOnPurpose = true;
     predecessor.plan.uuid = 11;
-    predecessor.cgroup = open(cgroup.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    predecessor.cgroup = open((cgroup / "leaf").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     ContainerPlan successor;
     successor.uuid = 12;
     successor.fragment = 23;
@@ -18562,6 +18584,7 @@ int main(void)
     plan.config.maxInternetLatencyMs = 20;
     plan.config.isolatedChildMemoryMB = 64;
     plan.config.isolatedChildCgroups = 4;
+    plan.config.backgroundChildMemoryPercent = 25;
     plan.stateful.clientPrefix = 101;
     plan.stateful.siblingPrefix = 102;
     plan.stateful.cousinPrefix = 103;
@@ -18610,6 +18633,8 @@ int main(void)
     suite.expect(roundtrip.config.isolatedChildCgroups == 4, "deployment_plan_roundtrip_preserves_isolated_child_cgroups");
     suite.expect(roundtrip.config.isolatedChildMemoryMB == 64,
                  "deployment_plan_roundtrip_preserves_isolated_child_memory");
+    suite.expect(roundtrip.config.backgroundChildMemoryPercent == 25,
+                 "deployment_plan_roundtrip_preserves_background_child_memory_percent");
     suite.expect(roundtrip.config.containerBlobSHA256.equals(plan.config.containerBlobSHA256), "deployment_plan_roundtrip_preserves_container_blob_sha256");
     suite.expect(roundtrip.config.containerBlobBytes == plan.config.containerBlobBytes, "deployment_plan_roundtrip_preserves_container_blob_bytes");
     suite.expect(roundtrip.stateful.writerMode == StatefulWriterMode::allMasters, "deployment_plan_roundtrip_preserves_all_masters");

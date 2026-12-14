@@ -245,6 +245,11 @@ static inline bool prodigyContainerInPlaceUpdateAdmissible(const ContainerPlan& 
   if (requested.config.isolatedChildMemoryMB != running.config.isolatedChildMemoryMB ||
       requested.config.isolatedChildCgroups != running.config.isolatedChildCgroups)
     return refuse("in-place update would change the container's isolated child cgroups");
+  // The background child's share may change in place (its limit is rewritten
+  // with the container's memory), but the cgroup itself exists from launch:
+  // adding or removing it needs a fresh container.
+  if ((requested.config.backgroundChildMemoryPercent == 0) != (running.config.backgroundChildMemoryPercent == 0))
+    return refuse("in-place update would add or remove the container's background child cgroup");
   if ((requested.config.storageMB == 0) != (running.config.storageMB == 0) ||
       requested.config.storageMB < running.config.storageMB)
     return refuse("in-place update would remove or shrink the member's storage");

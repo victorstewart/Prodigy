@@ -24,6 +24,14 @@ Scalers have no plan bounds. Mothership rejects `minValue` and `maxValue` on eve
 
 Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is removed, and Mothership rejects it as an unknown field. `config.isolatedChildMemoryMB` gives each isolated child cgroup its memory limit. `config.isolatedChildCgroups` is how many such children Neuron creates beside the main process. Set it between 1 and 64 when `isolatedChildMemoryMB` is positive, and leave it at 0 (or omit it) otherwise. Mothership and Brain admission reject any other combination.
 
+`config.backgroundChildMemoryPercent` gives the container one `background` cgroup beside the main process, for a single forked child that does work in the background, such as writing a copy of the process's state. It is 0 (the default: no such cgroup), or 1 to 50, and the resulting share of `memoryMB` must be at least 64 MB; Mothership and Brain admission reject anything else.
+- **Memory:** the child's `memory.max` is that share of `memoryMB`, its `memory.high` is seven eighths of that, and it has no swap. Both are rewritten whenever the container's memory changes in place. The share itself may change in place, but adding or removing the cgroup needs a new container.
+- **CPU and processes:** the child holds one process and runs on `cpu.idle`, so it uses only CPU the main process leaves unused inside the container's grant.
+- **Starting the child:** the container receives the cgroup as `backgroundChildCgroup` (-1 when absent) and starts the child into it with `CLONE_INTO_CGROUP`.
+- **OOM kills:** an OOM kill there stops only the child. Neuron logs it as "background child OOM-killed" and counts it.
+- **Metrics:** the child's working set and the container's peak usage while the child runs are separate metrics. Memory samples taken while the child is running stay out of memory scaling, unless it has run for longer than one 300-second scaler window.
+- **Crash-backoff handoff:** before storage passes to a successor, Neuron kills whatever remains anywhere in the predecessor's slice (the background child or isolated children) and waits for the slice to empty.
+
 ## Single holder per shard group
 
 `stateful.writerMode` decides who other applications are paired with. There is no other plan key for it.

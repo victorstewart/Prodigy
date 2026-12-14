@@ -1,5 +1,7 @@
 #include <prodigy/neuron/container.memory.limit.h>
+#include <prodigy/dev/tests/test_scratch.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -9,11 +11,11 @@
 
 int main()
 {
-  char directory[] = "/tmp/prodigy-memory-limit.XXXXXX";
-  if (mkdtemp(directory) == nullptr) return EXIT_FAILURE;
+  auto directory = prodigyTestScratchTemplate("prodigy-memory-limit.XXXXXX");
+  if (mkdtemp(directory.data()) == nullptr) return EXIT_FAILURE;
 
   const std::filesystem::path root(directory);
-  const int fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const int fd = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   auto set = [&](const char *name, const char *value) { std::ofstream(root / name) << value << '\n'; };
   auto get = [&](const char *name) {
     std::ifstream file(root / name);
@@ -84,6 +86,77 @@ int main()
   expect(failure != nullptr && std::string_view(failure) == "could not restore and verify the original container memory limits" &&
              get("memory.high") == "536870912" && get("memory.low") == "536870912",
          "failed hard-limit restoration still restores both soft controls and reports the remaining failure");
+
+  // The background child's limits are its share of the container: memory.max
+  // at the share, memory.high at seven eighths of it, both read back.
+  set("memory.high", "max");
+  set("memory.max", "max");
+  expect(prodigyApplyBackgroundChildMemoryLimitAt(fd, 128) == nullptr &&
+             get("memory.max") == "134217728" && get("memory.high") == "117440512",
+         "background child limits are the share and seven eighths of it");
+  expect(prodigyApplyBackgroundChildMemoryLimitAt(fd, 96) == nullptr &&
+             get("memory.max") == "100663296" && get("memory.high") == "88080384",
+         "background child limits are rewritten when the container's memory changes");
+  expect(prodigyApplyBackgroundChildMemoryLimitAt(-1, 96) != nullptr &&
+             prodigyApplyBackgroundChildMemoryLimitAt(fd, 0) != nullptr,
+         "background child limits fail closed without the cgroup or a share");
+  std::filesystem::remove(root / "memory.max");
+  expect(prodigyApplyBackgroundChildMemoryLimitAt(fd, 128) != nullptr,
+         "background child limits fail closed when memory.max cannot be read back");
+
+  uint64_t kills = 0;
+  expect(prodigyCgroupOOMKills("low 0\nhigh 3\nmax 2\noom 1\noom_kill 1\noom_group_kill 0", kills) && kills == 1,
+         "background child oom_kill count is read from memory.events, not oom_group_kill");
+
+  // The scaler's sample window, at the 5 s cadence. The steady container is at
+  // 40%; while the background child runs, copy-on-write growth reads 90%.
+  // Against an 80% growth threshold the decision is the window's peak.
+  constexpr uint64_t second = 1'000'000'000ULL;
+  struct Run {
+    uint64_t peak = 0;
+    uint32_t reports = 0;
+    uint32_t admittedPopulated = 0;
+  };
+  auto window = [&](uint64_t populatedFromS, uint64_t populatedForS, uint64_t spanS) {
+    Run run;
+    uint64_t since = 0;
+    bool reported = false;
+    for (uint64_t t = 5; t <= spanS; t += 5)
+    {
+      const bool populated = t >= populatedFromS && t < populatedFromS + populatedForS;
+      bool report = false;
+      const bool admitted = prodigyBackgroundChildAdmitsMemorySample(populated, t * second, since, reported, report);
+      run.reports += report ? 1 : 0;
+      if (admitted)
+      {
+        run.peak = std::max<uint64_t>(run.peak, populated ? 90 : 40);
+        run.admittedPopulated += populated ? 1 : 0;
+      }
+    }
+    return run;
+  };
+  const Run quiet = window(0, 0, 600);
+  const Run shortRun = window(100, 120, 600);
+  expect(quiet.peak == 40 && shortRun.peak == quiet.peak && shortRun.reports == 0 &&
+             shortRun.admittedPopulated == 0,
+         "a populated run shorter than one scaler window leaves the scaling decision unchanged");
+  const Run longRun = window(100, 400, 600);
+  expect(longRun.peak == 90 && longRun.reports == 1 && longRun.admittedPopulated == (400 - 300) / 5,
+         "past one scaler window sampling resumes and the report fires once");
+  const Run twoRuns = [&] {
+    Run run;
+    uint64_t since = 0;
+    bool reported = false;
+    for (uint64_t t = 5; t <= 1'200; t += 5)
+    {
+      const bool populated = (t >= 10 && t < 400) || (t >= 500 && t < 900);
+      bool report = false;
+      (void)prodigyBackgroundChildAdmitsMemorySample(populated, t * second, since, reported, report);
+      run.reports += report ? 1 : 0;
+    }
+    return run;
+  }();
+  expect(twoRuns.reports == 2, "each populated run past one window reports once");
 
   if (fd >= 0) close(fd);
   std::filesystem::remove_all(root);

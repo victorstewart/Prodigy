@@ -829,6 +829,41 @@ int main(void)
                    "isolated_child_cgroups_with_memory_is_admitted");
     }
 
+    // backgroundChildMemoryPercent is 0, or 1..50 leaving the child at least
+    // 64 MB of memoryMB.
+    auto background = [&](const char *percent, const char *memoryMB) {
+      std::string json = roleReferencePlan("BackgroundWorker", {});
+      replaceOnce(json, "\"memoryMB\": 256,", std::string("\"memoryMB\": ") + memoryMB +
+                  ",\n    \"backgroundChildMemoryPercent\": " + percent + ",");
+      return json;
+    };
+    auto backgroundAdmitted = [&](const char *percent, const char *memoryMB, uint32_t expected) {
+      DeploymentPlan plan = {};
+      String failure = {};
+      String admission = {};
+      return mothership.unitTestPrepareDeploymentPlan("local", background(percent, memoryMB).c_str(), plan, failure) &&
+          plan.config.backgroundChildMemoryPercent == expected && prodigyValidateDeploymentPlanAdmission(plan, admission);
+    };
+    suite.expect(backgroundAdmitted("0", "768", 0), "background_child_zero_is_admitted");
+    suite.expect(backgroundAdmitted("1", "6400", 1), "background_child_one_percent_at_the_floor_is_admitted");
+    suite.expect(backgroundAdmitted("9", "768", 9), "background_child_floor_is_admitted");
+    suite.expect(backgroundAdmitted("50", "768", 50), "background_child_fifty_percent_is_admitted");
+    suite.expect(rejects(background("51", "768")), "background_child_over_fifty_percent_is_rejected");
+    suite.expect(rejects(background("8", "768")), "background_child_below_floor_is_rejected");
+    suite.expect(rejects(background("1", "6399")), "background_child_one_percent_below_floor_is_rejected");
+    {
+      // Brain admission holds the same bound for a plan that bypassed Mothership.
+      DeploymentPlan plan = {};
+      String failure = {};
+      String admission = {};
+      suite.expect(mothership.unitTestPrepareDeploymentPlan("local", background("9", "768").c_str(), plan, failure),
+                   "background_child_brain_fixture_parsed");
+      plan.config.backgroundChildMemoryPercent = 8;
+      suite.expect(prodigyValidateDeploymentPlanAdmission(plan, admission) == false &&
+                       admission.size() > 0,
+                   "background_child_brain_admission_rejects_below_floor");
+    }
+
     // Every stateful application is durable: the memory-only flag is gone.
     for (const char *value : {"true", "false"})
     {

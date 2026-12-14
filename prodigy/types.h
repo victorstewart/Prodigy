@@ -2738,6 +2738,10 @@ public:
   uint32_t maxPids = 4096; // every container cgroup's pids.max; plans never set it
   uint32_t maxIsolatedChildMemoryMB = 1024;
   uint32_t maxIsolatedChildCgroups = 64;
+  // The background child gets this percentage of the container's memory, and
+  // never less than minBackgroundChildMemoryMB.
+  uint32_t maxBackgroundChildMemoryPercent = 50;
+  uint32_t minBackgroundChildMemoryMB = 64;
   uint64_t maxCompressedBlobBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
   uint64_t maxArtifactBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
   uint64_t maxLaunchMetadataBytes = 64ULL * 1024ULL;
@@ -4042,6 +4046,10 @@ public:
   // Exactly this many isolated child cgroups exist beside the main process:
   // between 1 and maxIsolatedChildCgroups with isolatedChildMemoryMB, else 0.
   uint32_t isolatedChildCgroups = 0;
+  // A container with this set gets one more child cgroup, `background`, beside
+  // its main process: pids.max 1, cpu.idle, and memory.max at this percentage
+  // of memoryMB, rescaled whenever the container's memory changes. 0 means none.
+  uint32_t backgroundChildMemoryPercent = 0;
   ApplicationCPUMode cpuMode = ApplicationCPUMode::isolated;
   uint32_t sharedCPUMillis = 0;
   uint32_t msTilHealthy = 0; // a started process reports healthy within this, or its Neuron reports it failing health
@@ -4071,6 +4079,20 @@ static inline bool prodigyApplicationIsolatedChildCgroupsValid(const Application
   if (config.isolatedChildMemoryMB == 0) return config.isolatedChildCgroups == 0;
   return config.isolatedChildCgroups >= 1 &&
          config.isolatedChildCgroups <= prodigyContainerRuntimeLimits.maxIsolatedChildCgroups;
+}
+
+// The background child's memory.max in MiB for a container of memoryMB.
+static inline uint32_t prodigyBackgroundChildMemoryMB(uint32_t memoryMB, uint32_t percent)
+{
+  return uint32_t((uint64_t(memoryMB) * percent) / 100);
+}
+
+static inline bool prodigyApplicationBackgroundChildValid(const ApplicationConfig& config)
+{
+  if (config.backgroundChildMemoryPercent == 0) return true;
+  return config.backgroundChildMemoryPercent <= prodigyContainerRuntimeLimits.maxBackgroundChildMemoryPercent &&
+         prodigyBackgroundChildMemoryMB(config.memoryMB, config.backgroundChildMemoryPercent) >=
+             prodigyContainerRuntimeLimits.minBackgroundChildMemoryMB;
 }
 
 static inline bool applicationUsesSharedCPUs(const ApplicationConfig& config)
@@ -4173,6 +4195,7 @@ static void serialize(S&& serializer, ApplicationConfig& config)
   serializer.value4b(config.nLogicalCores);
   serializer.value4b(config.isolatedChildMemoryMB);
   serializer.value4b(config.isolatedChildCgroups);
+  serializer.value4b(config.backgroundChildMemoryPercent);
   serializer.value1b(config.cpuMode);
   serializer.value4b(config.sharedCPUMillis);
   serializer.value4b(config.msTilHealthy);
@@ -12037,6 +12060,10 @@ public:
   constexpr static const char *runtimeContainerStorageUtilPctName = "runtime.container.storage_util_pct";
   constexpr static const char *runtimeIngressQueueWaitCompositeName = "runtime.ingress.queue_wait_us.composite";
   constexpr static const char *runtimeIngressHandlerCompositeName = "runtime.ingress.handler_us.composite";
+  // Reported for a container with a background child; never a scaling dimension.
+  constexpr static const char *runtimeContainerBackgroundChildMemoryBytesName = "runtime.container.background_child.memory_bytes";
+  constexpr static const char *runtimeContainerBackgroundPeakMemoryPctName = "runtime.container.background_child.peak_container_memory_pct";
+  constexpr static const char *runtimeContainerBackgroundChildOOMKillsName = "runtime.container.background_child.oom_kills";
   constexpr static const char *runtimeStatefulTopologyCutoverReadyName = "runtime.stateful.topology.cutover.ready";
   constexpr static const char *runtimeStatefulTopologyCutoverSourceEpochName = "runtime.stateful.topology.cutover.source_epoch";
   constexpr static const char *runtimeStatefulTopologyCutoverTargetEpochName = "runtime.stateful.topology.cutover.target_epoch";
@@ -12156,6 +12183,24 @@ public:
   static uint64_t runtimeContainerStorageUtilPctKey(void)
   {
     static const uint64_t key = keyForBuiltin(Builtin::runtimeContainerStorageUtilPct);
+    return key;
+  }
+
+  static uint64_t runtimeContainerBackgroundChildMemoryBytesKey(void)
+  {
+    static const uint64_t key = metricKeyForName(runtimeContainerBackgroundChildMemoryBytesName);
+    return key;
+  }
+
+  static uint64_t runtimeContainerBackgroundPeakMemoryPctKey(void)
+  {
+    static const uint64_t key = metricKeyForName(runtimeContainerBackgroundPeakMemoryPctName);
+    return key;
+  }
+
+  static uint64_t runtimeContainerBackgroundChildOOMKillsKey(void)
+  {
+    static const uint64_t key = metricKeyForName(runtimeContainerBackgroundChildOOMKillsName);
     return key;
   }
 

@@ -23201,6 +23201,17 @@ LOCAL_RUNTIME
       return false;
                 }
               }
+              else if (subkey.equal("backgroundChildMemoryPercent"_ctv))
+              {
+                String failure = {};
+                if (mothershipParseApplicationBackgroundChildMemoryPercent(
+                        subfield.value, plan.config, "config"_ctv, &failure) == false)
+                {
+                  basics_log("%s\n", failure.c_str());
+                  deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+                }
+              }
               else if (subkey.equal("nThreads"_ctv))
               {
                 basics_log("config.nThreads was removed because thread count is no longer an application-config knob\n");

@@ -270,12 +270,13 @@ foreach(_literal_test IN LISTS _literal_tests)
    endif()
 endforeach()
 
-# Mothership and CPU quota units get TMPDIR under the build tree, so their scratch never
+# Mothership, CPU quota and memory limit units get TMPDIR under the build tree, so their scratch never
 # fills /tmp. A mkdtemp template under a literal /tmp bypasses that; only a
 # short Unix socket directory, or the two units CMake keeps on /tmp for their
 # sockets (unix_connect, daemon), may use one.
 file(GLOB _tmpdir_tests "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_*_unit.cpp")
-list(APPEND _tmpdir_tests "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_container_cpu_quota_unit.cpp")
+list(APPEND _tmpdir_tests "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_container_cpu_quota_unit.cpp"
+                          "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_container_memory_limit_unit.cpp")
 foreach(_tmpdir_test IN LISTS _tmpdir_tests)
    if(_tmpdir_test MATCHES "prodigy_mothership_(unix_connect|daemon)_unit\\.cpp$")
       continue()

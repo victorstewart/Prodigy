@@ -829,6 +829,12 @@ protected:
     uint64_t storageRequestGeneration = 0;
     bool hasLastCpuUsage = false;
     bool hasLastCpuWait = false;
+    // The background child (see prodigyBackgroundChildAdmitsMemorySample).
+    uint64_t backgroundPopulatedSinceNs = 0;
+    uint64_t backgroundPeakWorkingSetBytes = 0; // the container's, while the child is populated
+    uint64_t backgroundOOMKillsSeen = 0;
+    bool backgroundOOMKillsPrimed = false;
+    bool backgroundPastWindowReported = false;
   };
 
   bytell_hash_map<uint128_t, ContainerMetricSampleState> metricSampleStateByContainer;
@@ -2062,6 +2068,13 @@ protected:
     return (container->neuronScalingDimensionsMask & collectableScalingDimensionsMask());
   }
 
+  // A background child is observed (its charge, its OOM kills) whether or
+  // not a scaler samples the container.
+  static bool containerNeedsMetricsTick(const Container *container)
+  {
+    return activeMetricsMask(container) != 0 || (container != nullptr && container->backgroundChildCgroup >= 0);
+  }
+
   static uint32_t normalizedMetricsCadenceMs(const Container *container)
   {
     uint32_t cadenceMs = (container ? container->neuronMetricsCadenceMs : 0);
@@ -2085,8 +2098,7 @@ protected:
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
-      uint64_t mask = activeMetricsMask(container);
-      if (mask == 0)
+      if (containerNeedsMetricsTick(container) == false)
       {
         continue;
       }
@@ -3202,6 +3214,33 @@ protected:
         workingSetBytes);
   }
 
+  static bool readBackgroundChildPopulated(const Container *container, bool& populated)
+  {
+    return container != nullptr && container->backgroundChildCgroup >= 0 &&
+        prodigyCgroupPopulatedAt(container->backgroundChildCgroup, populated);
+  }
+
+  static bool readBackgroundChildWorkingSetBytes(const Container *container, uint64_t& workingSetBytes)
+  {
+    return container != nullptr && container->backgroundChildCgroup >= 0 &&
+        prodigyCgroupWorkingSetBytesAt(container->backgroundChildCgroup, workingSetBytes);
+  }
+
+  static bool readBackgroundChildOOMKills(const Container *container, uint64_t& kills)
+  {
+    if (container == nullptr || container->backgroundChildCgroup < 0) return false;
+    const std::string events = prodigyReadCgroupTextAt(container->backgroundChildCgroup, "memory.events");
+    return events.empty() == false && prodigyCgroupOOMKills(events, kills);
+  }
+
+  static uint64_t memoryPctOfContainerLimit(const Container *container, uint64_t bytes)
+  {
+    const uint64_t limitBytes = uint64_t(container->plan.config.memoryMB) * 1024ULL * 1024ULL;
+    if (limitBytes == 0) return 0;
+    const uint64_t pct = (bytes * 100 + limitBytes / 2) / limitBytes;
+    return pct > 100 ? 100 : pct;
+  }
+
   static bool approximateDirectoryUsageBytes(const String& path, uint64_t& usageBytes,
                                              const std::atomic<bool> *stop = nullptr)
   {
@@ -3268,12 +3307,25 @@ protected:
     return true;
   }
 
+  // The background child's own charge is reported apart and is not the
+  // workload's memory need, so it is left out of the scaler's sample.
   static bool sampleContainerMemoryUtilPct(const Container *container, uint64_t& utilPct)
   {
     uint64_t workingSetBytes = 0;
     if (readContainerMemoryWorkingSetBytes(container, workingSetBytes) == false)
     {
       return false;
+    }
+    if (container->backgroundChildCgroup >= 0)
+    {
+      const int slice = openat(container->cgroup, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+      const bool sampled = slice >= 0 &&
+          prodigyContainerScalerWorkingSetBytesAt(slice, container->backgroundChildCgroup, workingSetBytes);
+      if (slice >= 0) close(slice);
+      if (sampled == false)
+      {
+        return false;
+      }
     }
 
     uint64_t memoryLimitBytes = uint64_t(container->plan.config.memoryMB) * 1024ULL * 1024ULL;
@@ -3473,7 +3525,7 @@ protected:
       (void)containerUUID;
 
       uint64_t mask = activeMetricsMask(container);
-      if (mask == 0)
+      if (containerNeedsMetricsTick(container) == false)
       {
         continue;
       }
@@ -3490,9 +3542,56 @@ protected:
         }
       }
 
-      uint64_t metricKeys[3] = {};
-      uint64_t metricValues[3] = {};
+      uint64_t metricKeys[6] = {};
+      uint64_t metricValues[6] = {};
       uint32_t metricCount = 0;
+
+      bool backgroundPopulated = false;
+      bool backgroundObserved = false;
+      if (container->backgroundChildCgroup >= 0)
+      {
+        backgroundObserved = readBackgroundChildPopulated(container, backgroundPopulated);
+        uint64_t childBytes = 0;
+        if (readBackgroundChildWorkingSetBytes(container, childBytes))
+        {
+          metricKeys[metricCount] = ProdigyMetrics::runtimeContainerBackgroundChildMemoryBytesKey();
+          metricValues[metricCount] = childBytes;
+          metricCount += 1;
+        }
+        uint64_t kills = 0;
+        if (readBackgroundChildOOMKills(container, kills))
+        {
+          // The kernel killed the background child alone; the main process
+          // keeps running and learns of it from its own wait.
+          if (sampleState.backgroundOOMKillsPrimed && kills > sampleState.backgroundOOMKillsSeen)
+          {
+            basics_log("neuron container %llu: background child OOM-killed (%llu)\n",
+                       (unsigned long long)container->plan.uuid,
+                       (unsigned long long)(kills - sampleState.backgroundOOMKillsSeen));
+          }
+          sampleState.backgroundOOMKillsSeen = kills;
+          sampleState.backgroundOOMKillsPrimed = true;
+          metricKeys[metricCount] = ProdigyMetrics::runtimeContainerBackgroundChildOOMKillsKey();
+          metricValues[metricCount] = kills;
+          metricCount += 1;
+        }
+        uint64_t containerWorkingSetBytes = 0;
+        if (backgroundObserved && backgroundPopulated &&
+            readContainerMemoryWorkingSetBytes(container, containerWorkingSetBytes))
+        {
+          // The peak the container reached while the child ran, as a share
+          // of its limit: reported apart, never in the scaler window.
+          sampleState.backgroundPeakWorkingSetBytes =
+              std::max(sampleState.backgroundPeakWorkingSetBytes, containerWorkingSetBytes);
+          metricKeys[metricCount] = ProdigyMetrics::runtimeContainerBackgroundPeakMemoryPctKey();
+          metricValues[metricCount] = memoryPctOfContainerLimit(container, sampleState.backgroundPeakWorkingSetBytes);
+          metricCount += 1;
+        }
+        else if (backgroundObserved && backgroundPopulated == false)
+        {
+          sampleState.backgroundPeakWorkingSetBytes = 0;
+        }
+      }
 
       if ((mask & ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu)) > 0)
       {
@@ -3510,9 +3609,22 @@ protected:
         uint64_t value = 0;
         if (sampleContainerMemoryUtilPct(container, value))
         {
-          metricKeys[metricCount] = ProdigyMetrics::runtimeContainerMemoryUtilPctKey();
-          metricValues[metricCount] = value;
-          metricCount += 1;
+          bool reportPastWindow = false;
+          const bool admitted = container->backgroundChildCgroup < 0 ||
+              (backgroundObserved && prodigyBackgroundChildAdmitsMemorySample(
+                  backgroundPopulated, sampleTimeNs, sampleState.backgroundPopulatedSinceNs,
+                  sampleState.backgroundPastWindowReported, reportPastWindow));
+          if (reportPastWindow)
+          {
+            basics_log("neuron container %llu: background child populated past one scaler window\n",
+                       (unsigned long long)container->plan.uuid);
+          }
+          if (admitted)
+          {
+            metricKeys[metricCount] = ProdigyMetrics::runtimeContainerMemoryUtilPctKey();
+            metricValues[metricCount] = value;
+            metricCount += 1;
+          }
         }
       }
 

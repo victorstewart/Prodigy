@@ -121,6 +121,11 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     failure.assign("invalid plan: isolatedChildCgroups must be between 1 and maxIsolatedChildCgroups with isolatedChildMemoryMB, else 0"_ctv);
     return false;
   }
+  if (prodigyApplicationBackgroundChildValid(plan.config) == false)
+  {
+    failure.assign("invalid plan: backgroundChildMemoryPercent must be 0, or between 1 and maxBackgroundChildMemoryPercent giving at least minBackgroundChildMemoryMB"_ctv);
+    return false;
+  }
   if (!plan.validVerticalScalerIncrements())
   {
     failure.assign("invalid plan: stateful vertical cpu increment cannot exceed 65535"_ctv);

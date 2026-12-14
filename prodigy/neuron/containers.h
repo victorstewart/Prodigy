@@ -1507,6 +1507,7 @@ public:
   uint16_t lcores[256] = {};
   int cgroup = -1;
   Vector<int> isolatedChildCgroups;
+  int backgroundChildCgroup = -1; // `background` beside the leaf when the plan asks for it
   uint32_t userID = 0;
   uint32_t executionHostID = 0;
   bool killedOnPurpose = false;
@@ -11226,6 +11227,12 @@ public:
         return false;
       }
     }
+    String background;
+    background.snprintf<"{}/background"_ctv>(path);
+    if (rmdir(background.c_str()) != 0 && errno != ENOENT)
+    {
+      return false;
+    }
     String leaf;
     leaf.snprintf<"{}/leaf"_ctv>(path);
     return (rmdir(leaf.c_str()) == 0 || errno == ENOENT) &&
@@ -11428,8 +11435,9 @@ public:
       }
       return false;
     };
+    const bool backgroundChild = container->plan.config.backgroundChildMemoryPercent != 0;
     String cgroupBound;
-    cgroupBound.assignItoa(1 + isolatedChildren);
+    cgroupBound.assignItoa(1 + isolatedChildren + (backgroundChild ? 1 : 0));
     if (requireCgroupSetting("cgroup.max.descendants"_ctv, cgroupBound) == false ||
         requireCgroupSetting("cgroup.max.depth"_ctv, "1"_ctv) == false)
     {
@@ -11559,7 +11567,7 @@ public:
       return -1;
     }
 
-    if (isolatedChildren > 0)
+    if (isolatedChildren > 0 || backgroundChild)
     {
       const String controllers = "+cpu +memory +pids"_ctv;
       if (fchownat(middirfd,
@@ -11574,7 +11582,10 @@ public:
         Filesystem::close(middirfd);
         return -1;
       }
+    }
 
+    if (isolatedChildren > 0)
+    {
       container->isolatedChildCgroups.reserve(isolatedChildren);
       String memoryHigh;
       memoryHigh.snprintf<"{itoa}M"_ctv>(
@@ -11614,6 +11625,32 @@ public:
         }
         container->isolatedChildCgroups.push_back(child);
       }
+    }
+
+    // An OOM kill in the background child spares the main process.
+    if (backgroundChild)
+    {
+      const int child = prodigyCreateBackgroundChildCgroupAt(
+          middirfd,
+          prodigyBackgroundChildMemoryMB(container->plan.config.memoryMB,
+                                         container->plan.config.backgroundChildMemoryPercent),
+          container->executionHostID);
+      if (child < 0)
+      {
+        if (failureReport)
+        {
+          failureReport->assign("required background child cgroup setting failed"_ctv);
+        }
+        for (int fd : container->isolatedChildCgroups)
+        {
+          Filesystem::close(fd);
+        }
+        container->isolatedChildCgroups.clear();
+        Filesystem::close(leafdirfd);
+        Filesystem::close(middirfd);
+        return -1;
+      }
+      container->backgroundChildCgroup = child;
     }
 
     // maybe the scheduler should read the cgroup's memory.stat to report on resource usage by containers.. instead of the applications doing it
@@ -11967,7 +12004,11 @@ public:
     return true;
   }
 
-  static bool applyContainerMemoryTarget(Container *container, uint32_t targetMemoryMB, String *failureReport = nullptr)
+  // The background child's limit is a share of the container's, so it moves
+  // with every container memory change; backgroundPercent names the share the
+  // caller is moving to (UINT32_MAX keeps the plan's).
+  static bool applyContainerMemoryTarget(Container *container, uint32_t targetMemoryMB, String *failureReport = nullptr,
+                                         uint32_t backgroundPercent = UINT32_MAX)
   {
     if (targetMemoryMB == 0)
     {
@@ -11988,7 +12029,9 @@ public:
       return false;
     }
 
-    const char *failure = prodigyApplyContainerMemoryLimitAt(sliceFD, targetMemoryMB);
+    if (backgroundPercent == UINT32_MAX) backgroundPercent = container->plan.config.backgroundChildMemoryPercent;
+    const char *failure = prodigyApplyContainerMemoryWithBackgroundChildAt(
+        sliceFD, container->backgroundChildCgroup, targetMemoryMB, backgroundPercent, container->plan.memoryMB());
     close(sliceFD);
     if (failure != nullptr && failureReport)
       failureReport->assign(reinterpret_cast<const uint8_t *>(failure), strlen(failure));
@@ -12163,6 +12206,29 @@ public:
     }
   };
 
+  // A predecessor's storage passes on only when no process remains anywhere
+  // in its slice: besides the main process's leaf, an isolated or background
+  // child could still hold the payload. The leaf fd's parent is the slice.
+  // Returns false when the state cannot be read.
+  static bool readPredecessorSlicePopulated(const Container *predecessor, bool& populated)
+  {
+    const int slice = openat(predecessor->cgroup, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (slice < 0) return false;
+    const bool read = prodigyCgroupPopulatedAt(slice, populated);
+    close(slice);
+    return read;
+  }
+
+  // The predecessor's main process has exited; whatever it left in the slice
+  // (a child in an isolated or the background cgroup) dies before a handoff.
+  static void killPredecessorSliceSurvivors(const Container *predecessor)
+  {
+    const int slice = openat(predecessor->cgroup, "..", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (slice < 0) return;
+    (void)prodigyKillCgroupTreeAt(slice);
+    close(slice);
+  }
+
   // The leader can have exited while a descendant is still releasing its
   // cgroup membership.  Keep the final empty-cgroup guard authoritative, but
   // give that membership a short Ring-driven drain window before rejecting a
@@ -12186,19 +12252,19 @@ public:
     uint64_t waitedUs = 0;
     for (;;)
     {
-      String events = {};
-      Filesystem::openReadAtClose(predecessor->cgroup, "cgroup.events"_ctv, events);
-      std::string_view observed(reinterpret_cast<const char *>(events.data()), events.size());
-      if (observed.find("populated 0\n") != std::string_view::npos)
-      {
-        drained = true;
-        co_return;
-      }
-      if (observed.find("populated 1\n") == std::string_view::npos)
+      bool populated = true;
+      if (readPredecessorSlicePopulated(predecessor, populated) == false)
       {
         if (failureReport) failureReport->assign("legacy storage handoff could not read predecessor cgroup state"_ctv);
         co_return;
       }
+      if (populated == false)
+      {
+        drained = true;
+        co_return;
+      }
+      // A process forked during one pass dies in the next.
+      killPredecessorSliceSurvivors(predecessor);
       if (waitedUs >= maximumWaitUs)
       {
         if (failureReport) failureReport->assign("legacy storage handoff predecessor cgroup did not drain before deadline"_ctv);
@@ -12309,7 +12375,7 @@ public:
     String successorName;
     successorName.assignItoa(successor.uuid);
     Vector<ProdigyContainerStorageDevicePlan> devices;
-    if (successor.config.storageMB == 0 || predecessor->plan.config.isolatedChildMemoryMB != 0 ||
+    if (successor.config.storageMB == 0 ||
         collectEligibleStorageDevicePlans(successorName, successor.config.storageMB, devices) == false || !devices.empty())
       return fail("observed crash-backoff direct storage requires the existing no-device backend");
     directPayload.assign(predecessor->storagePayloadPath);
@@ -12340,9 +12406,8 @@ public:
     {
       return fail("legacy storage handoff requires an observed lifecycle exit");
     }
-    String events;
-    Filesystem::openReadAtClose(predecessor->cgroup, "cgroup.events"_ctv, events);
-    if (std::string_view(reinterpret_cast<const char *>(events.data()), events.size()).find("populated 0\n") == std::string_view::npos)
+    bool populated = true;
+    if (readPredecessorSlicePopulated(predecessor, populated) == false || populated)
     {
       return fail("legacy storage handoff requires an empty predecessor cgroup");
     }
@@ -12366,9 +12431,8 @@ public:
       if (failureReport) failureReport->assign("legacy storage handoff requires an observed lifecycle exit"_ctv);
       co_return false;
     }
-    String events;
-    Filesystem::openReadAtClose(predecessor->cgroup, "cgroup.events"_ctv, events);
-    if (std::string_view(reinterpret_cast<const char *>(events.data()), events.size()).find("populated 0\n") == std::string_view::npos)
+    bool populated = true;
+    if (readPredecessorSlicePopulated(predecessor, populated) == false || populated)
     {
       if (failureReport) failureReport->assign("legacy storage handoff requires an empty predecessor cgroup"_ctv);
       co_return false;
@@ -12638,6 +12702,11 @@ public:
       }
     }
     container->isolatedChildCgroups.clear();
+    if (container->backgroundChildCgroup >= 0)
+    {
+      close(container->backgroundChildCgroup);
+      container->backgroundChildCgroup = -1;
+    }
     // destroy cgroup tree
     (void)removeContainerCgroupTree(container);
     cleanupContainerNeuronListener(container);
@@ -14804,6 +14873,27 @@ public:
     return true;
   }
 
+  static bool ensureBackgroundChildCgroupDescriptor(Container *container, String *failureReport)
+  {
+    const auto& config = container->plan.config;
+    if (prodigyApplicationBackgroundChildValid(config) == false)
+    {
+      if (failureReport) failureReport->assign("invalid background child cgroup bounds"_ctv);
+      return false;
+    }
+    if (config.backgroundChildMemoryPercent == 0) return container->backgroundChildCgroup < 0;
+    if (container->backgroundChildCgroup >= 0) return true;
+    const int fd = openat(container->cgroup, "../background", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+    {
+      if (failureReport) failureReport->snprintf<"failed to reopen the background child cgroup: {}"_ctv>(
+          String(strerror(errno)));
+      return false;
+    }
+    container->backgroundChildCgroup = fd;
+    return true;
+  }
+
   static void closeContainerStartupFailureChannel(Container *container)
   {
     if (container != nullptr && container->startupFailureFD >= 0)
@@ -14961,6 +15051,7 @@ public:
       return false;
     }
     if (!ensureIsolatedChildCgroupDescriptors(container, failureReport)) return false;
+    if (!ensureBackgroundChildCgroupDescriptor(container, failureReport)) return false;
     ensureSigchldIsWaitable();
 
     step = ContainerStartupStep::mkdir;
@@ -15450,6 +15541,16 @@ public:
         }
         execIsolatedChildCgroups.push_back(execFD);
       }
+      int32_t execBackgroundChildCgroup = -1;
+      if (container->backgroundChildCgroup >= 0)
+      {
+        int execFD = container->backgroundChildCgroup;
+        if (moveContainerExecDescriptorAboveMinimum(execFD, &execDescriptorFailure) == false)
+        {
+          failStartup(ContainerStartupStep::descriptors, EBADF, "move background child cgroup fd", &execDescriptorFailure);
+        }
+        execBackgroundChildCgroup = execFD;
+      }
       String listenerFDText = {};
       listenerFDText.assignItoa(uint64_t(execNeuronListenerFD));
       if (setenv("PRODIGY_NEURON_LISTENER_FD", listenerFDText.c_str(), 1) != 0)
@@ -15479,6 +15580,7 @@ public:
       parameters.storageMB = container->plan.config.storageMB;
       parameters.nLogicalCores = uint16_t(applicationSharedCPUCoreHint(container->plan.config));
       parameters.isolatedChildCgroups = execIsolatedChildCgroups;
+      parameters.backgroundChildCgroup = execBackgroundChildCgroup;
       parameters.cpuMode = container->plan.config.cpuMode;
       parameters.requestedCPUMillis = applicationRequestedCPUMillis(container->plan.config);
       if (container->plan.usesIsolatedCPUs())
@@ -15636,6 +15738,10 @@ public:
       containerOutputLogFDs[1] = -1;
 
       Vector<int32_t> execAdditionalPreservedFDs = execIsolatedChildCgroups;
+      if (execBackgroundChildCgroup >= 0)
+      {
+        execAdditionalPreservedFDs.push_back(execBackgroundChildCgroup);
+      }
       if (execNeuronListenerFD >= 0)
       {
         execAdditionalPreservedFDs.push_back(execNeuronListenerFD);
@@ -16225,7 +16331,7 @@ public:
               String successorName;
               successorName.assignItoa(plan.uuid);
               Vector<ProdigyContainerStorageDevicePlan> devices;
-              if (plan.config.storageMB == 0 || old->plan.config.isolatedChildMemoryMB != 0 ||
+              if (plan.config.storageMB == 0 ||
                   collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, devices) == false || !devices.empty())
               {
                 reportSpinContainerFailure(plan, "legacy storage handoff requires the existing no-device backend"_ctv);
@@ -16249,7 +16355,7 @@ public:
               String successorName;
               successorName.assignItoa(plan.uuid);
               Vector<ProdigyContainerStorageDevicePlan> devices;
-              if (plan.config.storageMB == 0 || old->plan.config.isolatedChildMemoryMB != 0 ||
+              if (plan.config.storageMB == 0 ||
                   collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, devices) == false || !devices.empty())
               {
                 reportSpinContainerFailure(plan, "direct storage handoff requires the existing no-device backend"_ctv);
@@ -16318,13 +16424,19 @@ public:
           }
         }
 
-        bool cgroupDrained = legacySource.size() == 0;
+        // An isolated or background child can outlive the main process and
+        // still hold the storage: its slice is killed and must empty before
+        // any storage passes on. A large child can take seconds to free.
+        const bool predecessorChildCgroups = old->plan.config.isolatedChildMemoryMB != 0 ||
+                                             old->plan.config.backgroundChildMemoryPercent != 0;
+        bool cgroupDrained = legacySource.size() == 0 && (hasStorage == false || predecessorChildCgroups == false);
         String cgroupDrainFailure = {};
         if (cgroupDrained == false)
         {
+          const uint64_t drainBoundUs = predecessorChildCgroups ? 10'000'000 : 1'000'000;
           ReplacementWaitStack *coro = new ReplacementWaitStack();
           if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                waitForPredecessorCgroupDrain(old, coro, cgroupDrained, &cgroupDrainFailure);
+                waitForPredecessorCgroupDrain(old, coro, cgroupDrained, &cgroupDrainFailure, drainBoundUs);
               }))
           {
             co_await coro->suspendAtIndex(suspendIndex);
@@ -17459,9 +17571,11 @@ public:
           report.assign(storage.growReport);
           return false;
         }
-        if (requested.memoryMB() != container->plan.memoryMB())
+        if (requested.memoryMB() != container->plan.memoryMB() ||
+            requested.config.backgroundChildMemoryPercent != container->plan.config.backgroundChildMemoryPercent)
         {
-          if (applyContainerMemoryTarget(container, requested.memoryMB(), &report) == false) return false;
+          if (applyContainerMemoryTarget(container, requested.memoryMB(), &report,
+                                         requested.config.backgroundChildMemoryPercent) == false) return false;
           memoryChanged = true;
         }
         previous = container->plan;
@@ -17515,7 +17629,8 @@ public:
 
       bool restorePlan(String& report)
       {
-        if (memoryChanged && applyContainerMemoryTarget(container, previous.memoryMB(), &report) == false) return false;
+        if (memoryChanged && applyContainerMemoryTarget(container, previous.memoryMB(), &report,
+                                                        previous.config.backgroundChildMemoryPercent) == false) return false;
         ContainerRegistry::retain(previous.config.deploymentID());
         ContainerRegistry::release(container->plan.config.deploymentID());
         // The restarted old binary is a new process too: its Brain re-keys
@@ -17675,7 +17790,7 @@ public:
   {
     int tree = -1;
     bool ownsTree = false;
-    if (container->plan.config.isolatedChildMemoryMB != 0)
+    if (container->plan.config.isolatedChildMemoryMB != 0 || container->plan.config.backgroundChildMemoryPercent != 0)
     {
       String path;
       prodigyContainerCgroupSlicePath(container->name, path);
@@ -18250,6 +18365,11 @@ public:
       }
     }
     container->isolatedChildCgroups.clear();
+    if (container->backgroundChildCgroup >= 0)
+    {
+      close(container->backgroundChildCgroup);
+      container->backgroundChildCgroup = -1;
+    }
 
     bool waitingForCloseEvent = false;
 

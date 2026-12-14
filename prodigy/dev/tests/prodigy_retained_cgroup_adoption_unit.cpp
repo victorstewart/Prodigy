@@ -322,10 +322,59 @@ static void testRetainedIsolatedChildDescriptors()
   std::filesystem::remove_all(root.c_str());
 }
 
+// After a Neuron state upload the background child's descriptor is reopened
+// beside the leaf, only when the plan has one and never through a symlink.
+static void testRetainedBackgroundChildDescriptor()
+{
+  String root = makeRoot("background");
+  const std::filesystem::path slice = std::filesystem::path(root.c_str()) / "56.slice";
+  const auto leaf = slice / "leaf";
+  std::filesystem::create_directories(leaf);
+  Container owner;
+  owner.cgroup = open(leaf.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+  assert(owner.cgroup >= 0);
+  owner.plan.config.memoryMB = 1'024;
+  owner.plan.config.backgroundChildMemoryPercent = 25;
+  String failure;
+  assert(!ContainerManager::ensureBackgroundChildCgroupDescriptor(&owner, &failure));
+  assert(owner.backgroundChildCgroup < 0 && failure.size() > 0);
+  std::filesystem::create_directory_symlink(leaf, slice / "background");
+  failure.clear();
+  assert(!ContainerManager::ensureBackgroundChildCgroupDescriptor(&owner, &failure));
+  assert(owner.backgroundChildCgroup < 0);
+  std::filesystem::remove(slice / "background");
+  std::filesystem::create_directory(slice / "background");
+  assert(ContainerManager::ensureBackgroundChildCgroupDescriptor(&owner, &failure));
+  const int recovered = owner.backgroundChildCgroup;
+  assert(recovered >= 0 && std::filesystem::equivalent("/proc/self/fd/" + std::to_string(recovered), slice / "background"));
+  assert(ContainerManager::ensureBackgroundChildCgroupDescriptor(&owner, &failure) && owner.backgroundChildCgroup == recovered);
+  close(recovered);
+  owner.backgroundChildCgroup = -1;
+
+  // Below the 64 MB floor the plan is invalid and nothing is opened.
+  Container invalid;
+  invalid.cgroup = owner.cgroup;
+  invalid.plan.config.memoryMB = 1'024;
+  invalid.plan.config.backgroundChildMemoryPercent = 6;
+  failure.clear();
+  assert(!ContainerManager::ensureBackgroundChildCgroupDescriptor(&invalid, &failure));
+  assert(invalid.backgroundChildCgroup < 0 && failure.size() > 0);
+  invalid.cgroup = -1;
+  Container none;
+  none.cgroup = owner.cgroup;
+  assert(ContainerManager::ensureBackgroundChildCgroupDescriptor(&none, &failure));
+  assert(none.backgroundChildCgroup < 0);
+  none.cgroup = -1;
+
+  close(owner.cgroup);
+  std::filesystem::remove_all(root.c_str());
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   testRetainedIsolatedChildDescriptors();
+  testRetainedBackgroundChildDescriptor();
   testThreeNeuronAuthenticatedPendingOwners();
   testRejectsUnprovenCgroupVariants();
   testAdoptionReappliesSharedCPUGrant();

@@ -382,6 +382,14 @@ static inline bool mothershipParsePricingPlanningApplicationConfigJSON(
         return false;
       }
     }
+    else if (key.equal("backgroundChildMemoryPercent"_ctv))
+    {
+      if (mothershipParseApplicationBackgroundChildMemoryPercent(
+              field.value, config, "applications[].config"_ctv, failure) == false)
+      {
+        return false;
+      }
+    }
     else if (key.equal("architecture"_ctv))
     {
       if (mothershipParseApplicationArchitectureField(field.value, config, "applications[].config"_ctv, failure) == false)
