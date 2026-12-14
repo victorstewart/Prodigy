@@ -496,6 +496,39 @@ static void testPersistentWriterDetachesViewBackedSchemaFields(TestSuite& suite)
   suite.expect(detachedMap && nested != snapshot.brainConfig.dnsCredential.metadata.end() &&
                    nested->second.equals("nested-secret"_ctv),
                "runtime_persistence_writer_detaches_nested_map_views");
+  ProdigyPersistentMasterAuthorityPackage captured;
+  String expectedPackage;
+  {
+    String borrowed;
+    borrowed.assign("first-decision"_ctv);
+    ProdigyServingRuntimeStates::States states(1);
+    states[0].plan.uuid = 17;
+    states[0].wormholeRuntimeFailure = String(const_cast<uint8_t *>(borrowed.data()),
+        borrowed.size(), Copy::no, borrowed.size());
+    ProdigyServingRuntimeStates published;
+    published = std::move(states);
+    captured.runtimeState.statefulServingAuthorities.emplace_back();
+    captured.servingRuntimeStates = published;
+    auto deepCopy = captured;
+    deepCopy.servingRuntimeStates = published.get();
+    BitseryEngine::serialize(expectedPackage, deepCopy);
+    suite.expect(ProdigyPersistentStateWriter::detach(captured) &&
+                     &published.get() == &captured.servingRuntimeStates.get() &&
+                     &published.get() != &deepCopy.servingRuntimeStates.get(),
+                 "serving_capture_shares_the_sealed_vector_through_writer_admission");
+    borrowed.assign("other-decision"_ctv);
+    auto replacement = published.get();
+    replacement[0].plan.uuid = 18;
+    published = std::move(replacement);
+    suite.expect(published[0].plan.uuid == 18 && captured.servingRuntimeStates[0].plan.uuid == 17,
+                 "serving_replacement_leaves_the_inflight_snapshot_unchanged");
+  }
+  String actualPackage;
+  BitseryEngine::serialize(actualPackage, captured);
+  suite.expect(captured.servingRuntimeStates[0].wormholeRuntimeFailure.ownsMemory() &&
+                   captured.servingRuntimeStates[0].wormholeRuntimeFailure.equals("first-decision"_ctv) &&
+                   expectedPackage.equals(actualPackage),
+               "serving_capture_outlives_borrowed_input_and_matches_the_deep_copy");
 
 }
 
@@ -2319,6 +2352,7 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
   authorityRoot.authorityGeneration = 1;
   std::memset(authorityRoot.root, 0x5a, sizeof(authorityRoot.root));
   bool servingValid = true;
+  Vector<BrainReplicatedContainerRuntimeState> servingStates;
   for (uint32_t index = 0; index < machineCount; ++index)
   {
     ProdigyTransportCredentialEnrollment enrollment = {};
@@ -2382,13 +2416,15 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
       entry.advertiseClient = member == 0;
       servingValid = servingValid && prodigyStatefulServingRuntimeDigest(state, entry.planSHA256);
       authority.members.push_back(std::move(entry));
-      brain.statefulServingRuntimeStates.push_back(std::move(state));
+      servingStates.push_back(std::move(state));
     }
     brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(std::move(authority));
   }
 
+  brain.statefulServingRuntimeStates = std::move(servingStates);
   constexpr uint32_t samples = 30;
   std::vector<int64_t> snapshotUs, buildUs, packageUs, plansUs, transitionUs;
+  std::vector<int64_t> copyUs, encodeUs, hashUs;
   uint64_t retained = 0, capturedContainers = 0, plans = 0, transitionBytes = 0;
   bool ok = true;
   for (uint32_t sample = 0; sample < samples; ++sample)
@@ -2408,6 +2444,7 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     {
       ProdigyPersistentMasterAuthorityPackage package = {};
       brain.capturePersistentMasterAuthorityPackage(package);
+      ok = ok && &package.servingRuntimeStates.get() == &brain.statefulServingRuntimeStates.get();
     }
     packageUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
     began = std::chrono::steady_clock::now();
@@ -2419,10 +2456,34 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     began = std::chrono::steady_clock::now();
     {
       String serialized = {}, digest = {};
-      ok = ok && brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+      const bool projected = brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
       transitionBytes = serialized.size();
+      transitionUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+
+      // Time the previous deep-copy, encode and hash steps on the same input.
+      // Validation remains in transitionUs, so the split is diagnostic only.
+      const auto copyAt = std::chrono::steady_clock::now();
+      ProdigyMasterAuthorityStateTransition reference;
+      reference.runtimeState = brain.masterAuthorityRuntimeState;
+      reference.servingRuntimeStates = brain.statefulServingRuntimeStates.get();
+      reference.version = brain.transportCredentialLifecycleOperationsPresent() ? 9 :
+          brain.internalTransportAEGISRequired() ? 5 : reference.runtimeState.statefulServingAuthorities.empty() ? 1 : 2;
+      reference.runtimeState.updateSelf = Brain::projectUpdateSelfRecoveryWitness(reference.runtimeState.updateSelf);
+      reference.runtimeState.updateSelfFollowerConcurrency = 0;
+      reference.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
+      reference.runtimeState.updateSelfFollowerReadyPeerKeys.clear();
+      Brain::ownBrainConfig(brain.brainConfig, reference.brainConfig);
+      const auto encodeAt = std::chrono::steady_clock::now();
+      String expected, expectedDigest;
+      BitseryEngine::serialize(expected, reference);
+      const auto hashAt = std::chrono::steady_clock::now();
+      const bool hashed = prodigyComputeSHA256Hex(expected, expectedDigest);
+      const auto finished = std::chrono::steady_clock::now();
+      copyUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(encodeAt - copyAt).count());
+      encodeUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(hashAt - encodeAt).count());
+      hashUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(finished - hashAt).count());
+      ok = ok && projected && hashed && serialized.equals(expected) && digest.equals(expectedDigest);
     }
-    transitionUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
   }
   // The whole Ring-side persist call (build, accounting, admission and
   // hand-off to the writer), one durable write at a time.
@@ -2454,6 +2515,9 @@ static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentC
     std::sort(values.begin(), values.end());
     return values[std::min<size_t>(values.size() - 1, (values.size() * rank + 99) / 100 - 1)];
   };
+  std::printf("TRANSITION_SPLIT stateful=%u samples=%u copyP95Us=%lld encodeP95Us=%lld hashP95Us=%lld\n",
+              statefulCount, samples, (long long)percentile(copyUs, 95),
+              (long long)percentile(encodeUs, 95), (long long)percentile(hashUs, 95));
   std::printf("SNAPSHOT_SCALE persistP50Us=%lld persistP95Us=%lld stateful=%u servingValid=%d enrollments=%u deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
               "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld buildP95Us=%lld authorityPackageP95Us=%lld deploymentPlansP95Us=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
               (long long)percentile(persistUs, 50), (long long)percentile(persistUs, 95), statefulCount, int(servingValid), machineCount, deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
@@ -4001,6 +4065,7 @@ int main(void)
         "ordinary-snapshot-backpressure",
         "reentrant-update-persistence",
         "reservation-profile-snapshot",
+        "snapshot-capture-scale",
         "stateupload-inventory-diagnostics",
         "topology-snapshot-overlap",
         "worker-carrier-rebind",

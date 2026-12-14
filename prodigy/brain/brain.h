@@ -1421,8 +1421,28 @@ public:
   // container (always empty); version four only signalled paired fences.
 };
 
-template <typename S>
-static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& transition)
+// Synchronous writer view. Neither reference escapes Bitsery's call.
+struct ProdigyMasterAuthorityTransitionView {
+  const ProdigyMasterAuthorityRuntimeState& runtimeState;
+  const Vector<BrainReplicatedContainerRuntimeState>& servingRuntimeStates;
+  uint8_t version = 1;
+  BrainConfig brainConfig = {};
+  ProdigyAuthorityRuntimeProjection projection = {};
+};
+
+static inline void prodigyClearServingElectionMaps(BrainReplicatedContainerRuntimeState& state)
+{
+  state.plan.subscriptions.clear();
+  state.plan.advertisements.clear();
+  state.plan.subscriptionPairings.clear();
+  state.plan.advertisementPairings.clear();
+  state.plan.config.capabilities.clear();
+  for (auto& credential : state.plan.credentialBundle.apiCredentials)
+    credential.metadata.clear();
+}
+
+template <typename S, typename Transition>
+static void prodigySerializeAuthorityTransition(S& serializer, Transition& transition)
 {
   using Serializer = std::remove_cvref_t<S>;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -1433,7 +1453,13 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
           [](const auto& operation) { return operation.protocolVersion >= 2; }) && transition.version < 9) return;
   }
   serializer.value1b(transition.version);
-  serializer.object(transition.runtimeState);
+  if constexpr (std::is_same_v<Transition, ProdigyMasterAuthorityTransitionView>)
+  {
+    static_assert(ProdigyPersistentSerializerIsWriter<Serializer>::value);
+    prodigySerializeMasterAuthorityRuntimeState(
+        serializer, transition.runtimeState, nullptr, nullptr, &transition.projection);
+  }
+  else serializer.object(transition.runtimeState);
   serializer.object(transition.brainConfig);
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     if (std::any_of(transition.runtimeState.transportCredentialEnrollmentOperations.begin(),
@@ -1441,7 +1467,19 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
           [](const auto& operation) { return operation.protocolVersion >= 2; }) && transition.version < 9)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
   if (transition.version >= 2)
-    serializer.container(transition.servingRuntimeStates, 4096);
+  {
+    if constexpr (std::is_same_v<Transition, ProdigyMasterAuthorityTransitionView>)
+    {
+      if (transition.projection.canonicalElectionFrontier)
+        serializer.container(transition.servingRuntimeStates, 4096, [](auto& nested, const auto& source) {
+          auto state = source;
+          prodigyClearServingElectionMaps(state);
+          nested.object(state);
+        });
+      else serializer.container(transition.servingRuntimeStates, 4096);
+    }
+    else serializer.container(transition.servingRuntimeStates, 4096);
+  }
   if (transition.version >= 3)
   {
     // Retired stateless-admission plan container: positional, always empty.
@@ -1462,6 +1500,18 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       if (retiredPairRootCount != 0) serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& transition)
+{
+  prodigySerializeAuthorityTransition(serializer, transition);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyMasterAuthorityTransitionView& transition)
+{
+  prodigySerializeAuthorityTransition(serializer, transition);
 }
 
 // An adopted machine's explicit peer or address list is operator authority.
@@ -2578,7 +2628,7 @@ public:
   uint64_t nextMintedClientTlsGeneration = 1;
   uint64_t nextTlsResumptionGeneration = 1;
   ProdigyMasterAuthorityRuntimeState masterAuthorityRuntimeState;
-  Vector<BrainReplicatedContainerRuntimeState> statefulServingRuntimeStates;
+  ProdigyServingRuntimeStates statefulServingRuntimeStates;
   bytell_hash_map<uint64_t, Vector<BrainReplicatedContainerRuntimeState>> pendingReplicatedContainerRuntimeStates;
 
   bool failedDeploymentRetentionWaitsForCanonicalRuntime(uint64_t deploymentID) const override
@@ -9970,7 +10020,7 @@ public:
   }
 
   static void appendCanonicalElectionFrontierMaps(
-      String& encoded, const ProdigyMasterAuthorityStateTransition& transition)
+      String& encoded, const auto& transition)
   {
     const auto numericLess = [](uint64_t lhs, uint64_t rhs) { return lhs < rhs; };
     const auto stringLess = [](const String& lhs, const String& rhs) {
@@ -10060,24 +10110,13 @@ public:
     transition.brainConfig.dnsCredential.metadata.clear();
     for (auto& authority : transition.runtimeState.statefulServingAuthorities)
       authority.targetConfig.capabilities.clear();
-    for (auto& state : transition.servingRuntimeStates)
-    {
-      state.plan.subscriptions.clear();
-      state.plan.advertisements.clear();
-      state.plan.subscriptionPairings.clear();
-      state.plan.advertisementPairings.clear();
-      state.plan.config.capabilities.clear();
-      for (auto& credential : state.plan.credentialBundle.apiCredentials)
-        credential.metadata.clear();
-    }
+    for (auto& state : transition.servingRuntimeStates) prodigyClearServingElectionMaps(state);
   }
 
   bool serializeCurrentMasterAuthorityTransition(
       String& serialized, String& digest, bool canonicalElectionFrontier = false) const
   {
-    ProdigyMasterAuthorityStateTransition transition;
-    transition.runtimeState = masterAuthorityRuntimeState;
-    transition.servingRuntimeStates = statefulServingRuntimeStates;
+    ProdigyMasterAuthorityTransitionView transition {masterAuthorityRuntimeState, statefulServingRuntimeStates.get()};
     if (!transition.runtimeState.statefulServingAuthorities.empty()) transition.version = 2;
     ProdigyContainerRetirementJournal retirementJournal = {};
     if (!decodeContainerRetirementJournal(transition.runtimeState, retirementJournal)) return false;
@@ -10098,11 +10137,9 @@ public:
     if (transportCredentialLifecycleOperationsPresent()) transition.version = 9;
     // Replication receipts bind the recovery witness. Elections compare only
     // cluster-wide authority: every Brain owns a different local coordinator.
-    transition.runtimeState.updateSelf = canonicalElectionFrontier ? ProdigyPersistentUpdateSelfState{} :
-        projectUpdateSelfRecoveryWitness(transition.runtimeState.updateSelf);
-    transition.runtimeState.updateSelfFollowerConcurrency = 0;
-    transition.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
-    transition.runtimeState.updateSelfFollowerReadyPeerKeys.clear();
+    transition.projection.canonicalElectionFrontier = canonicalElectionFrontier;
+    if (!canonicalElectionFrontier)
+      transition.projection.updateSelf = projectUpdateSelfRecoveryWitness(masterAuthorityRuntimeState.updateSelf);
     ownBrainConfig(brainConfig, transition.brainConfig);
     if (canonicalElectionFrontier)
     {
@@ -10110,8 +10147,10 @@ public:
       // frontier instead hashes a map-free transition backbone followed by
       // sorted map entries, so equivalent hash-table layouts cannot fence a
       // designated handoff.
-      ProdigyMasterAuthorityStateTransition canonicalMaps = transition;
-      clearElectionFrontierMaps(transition);
+      String canonicalMaps = {};
+      appendCanonicalElectionFrontierMaps(canonicalMaps, transition);
+      transition.brainConfig.configBySlug.clear();
+      transition.brainConfig.dnsCredential.metadata.clear();
       BitseryEngine::serialize(serialized, transition);
 #if PRODIGY_DEBUG
       // Diagnostic fingerprints use the very same map-free backbone as the
@@ -10144,7 +10183,8 @@ public:
       logFrontierRecords("transport-operations", transition.runtimeState.transportCredentialEnrollmentOperations);
 #endif
       serialized.append("prodigy/election-frontier/maps/v1"_ctv);
-      appendCanonicalElectionFrontierMaps(serialized, canonicalMaps);
+      serialized.append(canonicalMaps);
+      Vault::secureClearString(canonicalMaps);
       return prodigyComputeSHA256Hex(serialized, digest);
     }
     BitseryEngine::serialize(serialized, transition);
@@ -11535,9 +11575,11 @@ public:
     if (replacement == containers.end() || !replacement->second || receipt == statefulStoreReceiptCaches.end() ||
         !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
     authorities.erase(repair);
-    std::erase_if(statefulServingRuntimeStates, [&](const auto& state) {
+    auto nextServing = statefulServingRuntimeStates.get();
+    std::erase_if(nextServing, [&](const auto& state) {
       return state.plan.config.deploymentID() == deploymentID && state.plan.uuid == replacementUUID;
     });
+    statefulServingRuntimeStates = std::move(nextServing);
     // The predecessor's normal kill ACK is the physical-retirement boundary.
     // Only now may a retry stop fencing this exact stale incarnation.
     commitMasterAuthorityStateChangeAsync({});
@@ -12449,11 +12491,13 @@ public:
       if (la != ra) return ra;
       return la && lhs.replacementContainerUUID < rhs.replacementContainerUUID;
     });
-    std::erase_if(statefulServingRuntimeStates,
+    auto nextServing = statefulServingRuntimeStates.get();
+    std::erase_if(nextServing,
         [=](const auto& state) { return state.plan.config.deploymentID() == deploymentID && (!memberRepair || state.plan.uuid == memberUUID); });
-    for (auto& state : states) statefulServingRuntimeStates.push_back(std::move(state));
-    std::sort(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
+    for (auto& state : states) nextServing.push_back(std::move(state));
+    std::sort(nextServing.begin(), nextServing.end(),
         [](const auto& lhs, const auto& rhs) { return lhs.plan.uuid < rhs.plan.uuid; });
+    statefulServingRuntimeStates = std::move(nextServing);
     // This existing owner persists the exact package and replicates its digest.
     // No live declaration or retirement changes before its durable peer ACKs.
     commitMasterAuthorityStateChangeAsync({});

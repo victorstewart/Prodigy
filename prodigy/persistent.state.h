@@ -3981,7 +3981,8 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
     secrets.containerRuntimeStateSecrets.push_back(std::move(runtimeStateSecrets));
   }
 
-  for (BrainReplicatedContainerRuntimeState& runtimeState : publicSnapshot.masterAuthority.servingRuntimeStates)
+  auto servingStates = publicSnapshot.masterAuthority.servingRuntimeStates.get();
+  for (BrainReplicatedContainerRuntimeState& runtimeState : servingStates)
   {
     if (runtimeState.machineUUID == 0 || runtimeState.plan.uuid == 0 ||
         runtimeState.plan.config.applicationID == 0 || runtimeState.plan.config.deploymentID() == 0)
@@ -4002,6 +4003,7 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
     runtimeState.plan.shardGroup = runtimeStateSecrets.runtimeState.plan.shardGroup;
     secrets.servingRuntimeStateSecrets.push_back(std::move(runtimeStateSecrets));
   }
+  publicSnapshot.masterAuthority.servingRuntimeStates = std::move(servingStates);
 
   secrets.bootstrapSshPrivateKeyOpenSSH = publicSnapshot.brainConfig.bootstrapSshKeyPackage.privateKeyOpenSSH;
   secrets.bootstrapSshHostPrivateKeyOpenSSH = publicSnapshot.brainConfig.bootstrapSshHostKeyPackage.privateKeyOpenSSH;
@@ -4324,7 +4326,8 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     }
   }
 
-  for (BrainReplicatedContainerRuntimeState& descriptor : snapshot.masterAuthority.servingRuntimeStates)
+  auto servingStates = snapshot.masterAuthority.servingRuntimeStates.get();
+  for (BrainReplicatedContainerRuntimeState& descriptor : servingStates)
   {
     const ProdigyPersistentContainerRuntimeStateSecrets *matched = nullptr;
     for (const auto& runtimeStateSecrets : secrets.servingRuntimeStateSecrets)
@@ -4354,6 +4357,7 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     }
     descriptor = matched->runtimeState;
   }
+  snapshot.masterAuthority.servingRuntimeStates = std::move(servingStates);
 
   for (const auto& runtimeStateSecrets : secrets.servingRuntimeStateSecrets)
   {

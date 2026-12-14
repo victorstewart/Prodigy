@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <type_traits>
 #include <utility>
 
@@ -11799,13 +11800,24 @@ public:
 };
 
 class BrainReplicatedContainerRuntimeState;
+class ProdigyServingRuntimeStates;
 
-template <typename S>
+// Only the transition writer projects these local fields. The package and
+// decoder continue to use the actual coordinator state and its peer keys.
+struct ProdigyAuthorityRuntimeProjection {
+  ProdigyPersistentUpdateSelfState updateSelf;
+  uint8_t followerConcurrency = 0;
+  Vector<uint128_t> emptyPeerKeys;
+  bool canonicalElectionFrontier = false;
+};
+
+template <typename S, typename State>
 static void prodigySerializeMasterAuthorityRuntimeState(
     S&& serializer,
-    ProdigyMasterAuthorityRuntimeState& state,
+    State& state,
     Vector<BrainReplicatedContainerRuntimeState> *containerRuntimeStates,
-    Vector<BrainReplicatedContainerRuntimeState> *servingRuntimeStates);
+    ProdigyServingRuntimeStates *servingRuntimeStates,
+    ProdigyAuthorityRuntimeProjection *projection = nullptr);
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyMasterAuthorityRuntimeState& state)
@@ -12734,6 +12746,46 @@ static void serialize(S&& serializer, BrainReplicatedContainerRuntimeState& stat
   serializer.value1b(state.wormholeRuntimeFailureSuppressedReady);
 }
 
+// A serving decision can outlive its Ring callback and can be read by a
+// snapshot worker during the next decision. Detach borrowed String fields
+// once on publication. No mutable reference to a published plan escapes.
+class ProdigyServingRuntimeStates {
+public:
+  using States = Vector<BrainReplicatedContainerRuntimeState>;
+
+  const States& get() const
+  {
+    static const States emptyStates;
+    return sealed ? *sealed : emptyStates;
+  }
+  operator const States&() const { return get(); }
+  auto begin() const { return get().begin(); }
+  auto end() const { return get().end(); }
+  auto size() const { return get().size(); }
+  bool empty() const { return get().empty(); }
+  const auto& operator[](size_t i) const { return get()[i]; }
+
+  void clear() { sealed.reset(); }
+  ProdigyServingRuntimeStates& operator=(States next)
+  {
+    ProdigyOwningSchemaVisitor visitor;
+    visitor.container(next, 4096);
+    if (!visitor.ok()) throw std::bad_alloc();
+    sealed = next.empty() ? nullptr : std::make_shared<const States>(std::move(next));
+    return *this;
+  }
+
+  void push_back(BrainReplicatedContainerRuntimeState state)
+  {
+    auto next = get();
+    next.push_back(std::move(state));
+    *this = std::move(next);
+  }
+
+private:
+  std::shared_ptr<const States> sealed;
+};
+
 // Decode-time reason for an unsupported runtime-state record or retired
 // feature. The reader sets it before failing closed and the persistent loader
 // reports it to the operator.
@@ -12787,13 +12839,19 @@ constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredRetainedRe
 // Package-only version-five framing keeps its optional container view inside the
 // final runtime-state field, so legacy package records retain their exact outer
 // boundary before metric samples.
-template <typename S>
+template <typename S, typename State>
 static void prodigySerializeMasterAuthorityRuntimeState(
     S&& serializer,
-    ProdigyMasterAuthorityRuntimeState& state,
+    State& state,
     Vector<BrainReplicatedContainerRuntimeState> *containerRuntimeStates,
-    Vector<BrainReplicatedContainerRuntimeState> *servingRuntimeStates)
+    ProdigyServingRuntimeStates *servingRuntimeStates,
+    ProdigyAuthorityRuntimeProjection *projection)
 {
+  auto& updateSelf = projection ? projection->updateSelf : state.updateSelf;
+  auto& followerConcurrency = projection ? projection->followerConcurrency : state.updateSelfFollowerConcurrency;
+  auto& issuedPeers = projection ? projection->emptyPeerKeys : state.updateSelfFollowerTransitionIssuedPeerKeys;
+  auto& readyPeers = projection ? projection->emptyPeerKeys : state.updateSelfFollowerReadyPeerKeys;
+  const bool canonical = projection && projection->canonicalElectionFrontier;
   constexpr uint64_t versionMarker = UINT64_MAX;
   // Versions 6-8 are the P6 placement/serving/admission layouts. The
   // divergent concurrency layout must never reuse version 6; version 9
@@ -12972,7 +13030,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     hasApiCredentialExpiryNotices = state.apiCredentialExpiryNotices.empty() == false;
-    hasAllMachineRecoveryWitnesses = state.updateSelf.machineRecoveryWitnesses.empty() == false;
+    hasAllMachineRecoveryWitnesses = updateSelf.machineRecoveryWitnesses.empty() == false;
     hasDeploymentPlacementPolicies = state.deploymentPlacementPolicies.empty() == false;
     hasStatefulServingAuthorities = state.statefulServingAuthorities.empty() == false;
     // The two merged histories used incompatible v6 layouts. Placement-only
@@ -12987,12 +13045,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     // cumulative v30 layout, so only the v1-v7 minimal-version selection is
     // computed here. It stays byte-identical to the pre-v30 writer.
     const bool workerBundleTransitionPresent =
-        !state.updateSelf.workerBundleTransition.empty() || !state.updateSelf.bootstrapCheckpointSHA256.empty() ||
-        !state.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty();
+        !updateSelf.workerBundleTransition.empty() || !updateSelf.bootstrapCheckpointSHA256.empty() ||
+        !updateSelf.workerRetirementAuthorizedMachineUUIDs.empty();
     const bool statefulMemberRetirementTailPresent =
         !state.statefulMemberRetirements.empty() || state.nextStatefulMemberRetirementSequence != 1;
     const bool needsVersionEightTail =
-        state.updateSelfFollowerConcurrency != 0 ||
+        followerConcurrency != 0 ||
         !state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty() ||
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         workerBundleTransitionPresent;
@@ -13155,7 +13213,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   serializer.value8b(state.nextPendingAddMachinesOperationID);
   serializer.value8b(state.nextPendingElasticAddressOperationID);
   serializer.value8b(state.nextDNSIntentRevision);
-  serializer.object(state.tlsResumptionSnapshotsByWormhole);
+  if (canonical)
+  {
+    decltype(state.tlsResumptionSnapshotsByWormhole) empty;
+    serializer.object(empty);
+  }
+  else serializer.object(state.tlsResumptionSnapshotsByWormhole);
   serializer.object(state.pendingAddMachinesOperations);
   serializer.object(state.pendingAutonomousProvisioningOperations);
   serializer.object(state.pendingElasticAddressAssignments);
@@ -13181,7 +13244,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   serializer.object(state.routableResourceLeases);
   serializer.object(state.publicTlsCertificates);
   serializer.object(state.privateTlsVaultLifecycles);
-  serializer.object(state.taskExecutions);
+  if (canonical)
+  {
+    decltype(state.taskExecutions) empty;
+    serializer.object(empty);
+  }
+  else serializer.object(state.taskExecutions);
   // Retired Mothership tunnel-provider desired state. Writers emit the empty
   // ssh form; a reader rejects any tunnel-provider content.
   if (!prodigySerializeRetiredMothershipTunnelProviderDesiredState(serializer))
@@ -13190,14 +13258,14 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure;
     return;
   }
-  serializer.object(state.updateSelf);
+  serializer.object(updateSelf);
   if (hasAllMachineRecoveryWitnesses)
   {
-    serializer.object(state.updateSelf.machineRecoveryWitnesses);
+    serializer.object(updateSelf.machineRecoveryWitnesses);
   }
   else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    state.updateSelf.machineRecoveryWitnesses.clear();
+    updateSelf.machineRecoveryWitnesses.clear();
   }
   if (hasContainerRuntimeStates)
   {
@@ -13220,9 +13288,30 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   if (hasStatefulServingAuthorities)
   {
-    serializer.container(state.statefulServingAuthorities, 4096);
+    if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      if (canonical)
+        serializer.container(state.statefulServingAuthorities, 4096, [](auto& nested, const auto& source) {
+          auto authority = source;
+          authority.targetConfig.capabilities.clear();
+          nested.object(authority);
+        });
+      else serializer.container(state.statefulServingAuthorities, 4096);
+    }
+    else serializer.container(state.statefulServingAuthorities, 4096);
     if (servingRuntimeStates != nullptr)
-      serializer.container(*servingRuntimeStates, 4096);
+    {
+      if constexpr (requires { serializer.frozenServingStates(*servingRuntimeStates); })
+        serializer.frozenServingStates(*servingRuntimeStates);
+      else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+        serializer.container(servingRuntimeStates->get(), 4096);
+      else
+      {
+        ProdigyServingRuntimeStates::States decoded;
+        serializer.container(decoded, 4096);
+        *servingRuntimeStates = std::move(decoded);
+      }
+    }
   }
   else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
@@ -13233,13 +13322,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
                         prodigyMasterAuthorityRuntimeStateRetiredStatelessAdmissionFailure)) return;
   if (hasExplicitUpdateSelfFollowerConcurrency)
   {
-    serializer.value1b(state.updateSelfFollowerConcurrency);
-    serializer.object(state.updateSelfFollowerTransitionIssuedPeerKeys);
-    serializer.object(state.updateSelfFollowerReadyPeerKeys);
+    serializer.value1b(followerConcurrency);
+    serializer.object(issuedPeers);
+    serializer.object(readyPeers);
     if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
     {
-      if ((state.updateSelfFollowerConcurrency < ProdigyUpdateSelfMinimumConcurrency && !permitsZeroUpdateSelfFollowerConcurrency) ||
-          state.updateSelfFollowerConcurrency > ProdigyUpdateSelfMaximumConcurrency)
+      if ((followerConcurrency < ProdigyUpdateSelfMinimumConcurrency && !permitsZeroUpdateSelfFollowerConcurrency) ||
+          followerConcurrency > ProdigyUpdateSelfMaximumConcurrency)
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
       }
@@ -13247,9 +13336,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    state.updateSelfFollowerConcurrency = 0;
-    state.updateSelfFollowerTransitionIssuedPeerKeys.clear();
-    state.updateSelfFollowerReadyPeerKeys.clear();
+    followerConcurrency = 0;
+    issuedPeers.clear();
+    readyPeers.clear();
   }
   if (!retiredEmptySlot(hasRetiredClusterPairEnrollmentSlot,
                         prodigyMasterAuthorityRuntimeStateRetiredClusterPairEnrollmentFailure)) return;
@@ -13324,29 +13413,29 @@ static void prodigySerializeMasterAuthorityRuntimeState(
                         prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure)) return;
   if (hasWorkerBundleTransition)
   {
-    serializer.object(state.updateSelf.workerBundleTransition);
+    serializer.object(updateSelf.workerBundleTransition);
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    state.updateSelf.workerBundleTransition = {};
+    updateSelf.workerBundleTransition = {};
   }
   if (hasWorkerBundleCommitProof)
   {
-    serializer.text1b(state.updateSelf.bootstrapCheckpointSHA256, 64);
-    serializer.container(state.updateSelf.workerRetirementAuthorizedMachineUUIDs, 4096,
+    serializer.text1b(updateSelf.bootstrapCheckpointSHA256, 64);
+    serializer.container(updateSelf.workerRetirementAuthorizedMachineUUIDs, 4096,
         [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    state.updateSelf.bootstrapCheckpointSHA256.clear();
-    state.updateSelf.workerRetirementAuthorizedMachineUUIDs.clear();
+    updateSelf.bootstrapCheckpointSHA256.clear();
+    updateSelf.workerRetirementAuthorizedMachineUUIDs.clear();
   }
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     // v28/v29 carried these tails only for an admitted transition; the
     // cumulative v30 layout carries them empty when there is none.
     if ((hasWorkerBundleTransition && version < singleClusterVersion &&
-         state.updateSelf.workerBundleTransition.empty()) ||
-        !prodigyPersistentWorkerBundleTransitionValid(state.updateSelf, state.generation))
+         updateSelf.workerBundleTransition.empty()) ||
+        !prodigyPersistentWorkerBundleTransitionValid(updateSelf, state.generation))
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
   // v23/v24 appended application-database repair containers. Their writer
   // encodes an empty container as one zero byte. Accept only that canonical
@@ -13481,12 +13570,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     // Field by field: the public persisted snapshot carries this tail with
     // its two secrets zeroed (they live in the snapshot sidecar), so the
     // config codec's all-or-nothing check runs after the sidecar merge.
-    MothershipManagementEndpointConfig& endpoint = state.mothershipManagementEndpoint;
-    for (uint8_t& byte : endpoint.address) serializer.value1b(byte);
+    auto& endpoint = state.mothershipManagementEndpoint;
+    for (auto& byte : endpoint.address) serializer.value1b(byte);
     serializer.value2b(endpoint.port);
-    for (uint8_t& byte : endpoint.clusterStaticPrivateKey) serializer.value1b(byte);
-    for (uint8_t& byte : endpoint.mothershipStaticPublicKey) serializer.value1b(byte);
-    for (uint8_t& byte : endpoint.psk) serializer.value1b(byte);
+    for (auto& byte : endpoint.clusterStaticPrivateKey) serializer.value1b(byte);
+    for (auto& byte : endpoint.mothershipStaticPublicKey) serializer.value1b(byte);
+    for (auto& byte : endpoint.psk) serializer.value1b(byte);
     serializer.container(state.lateLaunchHealthGraces, prodigyLateLaunchHealthGraceMaximumRecords);
     serializer.value1b(state.servedDeploymentHistoryKnown);
     serializer.container(state.servedDeployments, prodigyServedDeploymentMaximumRecords,
@@ -14054,7 +14143,7 @@ public:
   // Immutable desired serving plans are separate from observed live plans:
   // preparing a cutover must not change cold-start observations before ACK.
   // Their full content uses this package's existing private snapshot owner.
-  Vector<BrainReplicatedContainerRuntimeState> servingRuntimeStates;
+  ProdigyServingRuntimeStates servingRuntimeStates;
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;
   bytell_hash_map<uint64_t, FailedDeploymentRecord> failedDeployments;
   ProdigyMasterAuthorityRuntimeState runtimeState;

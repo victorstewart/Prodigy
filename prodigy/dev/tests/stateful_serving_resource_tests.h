@@ -213,7 +213,7 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
   invalid.pendingRelocations.front().machineUUID = machines[1].uuid;
   suite.expect(!prodigyValidateStatefulServingAuthority(invalid, brain.statefulServingRuntimeStates, initial.revision),
                "sequential_move_rejects_destination_occupied_by_queued_shard");
-  auto states = brain.statefulServingRuntimeStates;
+  auto states = brain.statefulServingRuntimeStates.get();
   invalid = initial;
   for (auto& state : states)
     if (state.plan.uuid == second)
@@ -435,7 +435,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   // Replay a valid previous-format intent: the predecessor and both
   // survivors still have their original plans, with matching digests.
   auto& pending = saved.runtimeState.statefulServingAuthorities.front();
-  for (auto& state : saved.servingRuntimeStates)
+  auto legacyStates = saved.servingRuntimeStates.get();
+  for (auto& state : legacyStates)
   {
     if (state.plan.uuid == sourceUUID) continue;
     state.plan.config = deployment.plan.config;
@@ -445,6 +446,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
     if (!suite.require(member != pending.members.end() &&
         prodigyStatefulServingRuntimeDigest(state, member->planSHA256), "relocation_legacy_digest")) return;
   }
+  saved.servingRuntimeStates = std::move(legacyStates);
   const auto legacy = pending;
   String bytes;
   BitseryEngine::serialize(bytes, saved);
