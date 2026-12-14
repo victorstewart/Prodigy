@@ -13447,12 +13447,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   serializer.value8b(state.nextPendingAddMachinesOperationID);
   serializer.value8b(state.nextPendingElasticAddressOperationID);
   serializer.value8b(state.nextDNSIntentRevision);
-  if (canonical)
-  {
-    decltype(state.tlsResumptionSnapshotsByWormhole) empty;
-    serializer.object(empty);
-  }
-  else serializer.object(state.tlsResumptionSnapshotsByWormhole);
+  // Replication receipts bind the iteration order of the old owned envelope.
+  // Copying a Bytell table rehashes it. A borrowed table can therefore write
+  // the same entries in a different order. Elections append sorted maps later.
+  auto authorityMap = [&](auto& entries) {
+    if (canonical)
+    {
+      std::remove_cvref_t<decltype(entries)> empty;
+      serializer.object(empty);
+    }
+    else if (projection && entries.size() > 1)
+    {
+      auto owned = entries;
+      serializer.object(owned);
+    }
+    else serializer.object(entries);
+  };
+  authorityMap(state.tlsResumptionSnapshotsByWormhole);
   serializer.object(state.pendingAddMachinesOperations);
   serializer.object(state.pendingAutonomousProvisioningOperations);
   serializer.object(state.pendingElasticAddressAssignments);
@@ -13478,12 +13489,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   serializer.object(state.routableResourceLeases);
   serializer.object(state.publicTlsCertificates);
   serializer.object(state.privateTlsVaultLifecycles);
-  if (canonical)
-  {
-    decltype(state.taskExecutions) empty;
-    serializer.object(empty);
-  }
-  else serializer.object(state.taskExecutions);
+  authorityMap(state.taskExecutions);
   // Retired Mothership tunnel-provider desired state. Writers emit the empty
   // ssh form; a reader rejects any tunnel-provider content.
   if (!prodigySerializeRetiredMothershipTunnelProviderDesiredState(serializer))
@@ -13524,10 +13530,15 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      if (canonical)
-        serializer.container(state.statefulServingAuthorities, 4096, [](auto& nested, const auto& source) {
+      if (projection)
+        serializer.container(state.statefulServingAuthorities, 4096, [canonical](auto& nested, const auto& source) {
+          if (!canonical && source.targetConfig.capabilities.size() <= 1)
+          {
+            nested.object(source);
+            return;
+          }
           auto authority = source;
-          authority.targetConfig.capabilities.clear();
+          if (canonical) authority.targetConfig.capabilities.clear();
           nested.object(authority);
         });
       else serializer.container(state.statefulServingAuthorities, 4096);
