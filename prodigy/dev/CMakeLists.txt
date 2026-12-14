@@ -647,6 +647,17 @@ set(
    prodigy_g6_physical_probe_container
    prodigy_g6_byo_probe_container
 )
+# Every executable Prodigy runs as a container's application. Prodigy may run
+# it as root and as pid 1 of the container's PID namespace, which the test PID
+# namespace guard refuses, so these never carry the guard. A test that packages
+# a new workload adds it here; prodigy_container_workload_guard_contract.py
+# fails the configure otherwise.
+set(
+   PRODIGY_CONTAINER_WORKLOAD_TARGETS
+   prodigy_ready_container
+   ${PRODIGY_RUNTIME_CONTAINER_PROBE_TARGETS}
+)
+set_target_properties(${PRODIGY_CONTAINER_WORKLOAD_TARGETS} PROPERTIES PRODIGY_CONTAINER_WORKLOAD TRUE)
 add_executable(prodigy_gpu_device_mount_smoke ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_gpu_device_mount_smoke.cpp)
 add_executable(prodigy_shared_cpu_affinity_seccomp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_shared_cpu_affinity_seccomp_unit.cpp)
 add_executable(prodigy_metrics_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_metrics_unit.cpp)
@@ -3400,6 +3411,10 @@ if (PROJECT_ENABLE_TESTS)
          if (NOT type STREQUAL "EXECUTABLE")
             continue()
          endif()
+         get_target_property(container_workload ${target} PRODIGY_CONTAINER_WORKLOAD)
+         if (container_workload)
+            continue()
+         endif()
          get_target_property(sources ${target} SOURCES)
          if (target IN_LIST tests OR sources MATCHES "/prodigy/dev/tests/")
             list(APPEND found ${target})
@@ -3422,6 +3437,16 @@ if (PROJECT_ENABLE_TESTS)
    foreach(prodigy_test_executable IN LISTS prodigy_test_executables)
       target_sources(${prodigy_test_executable} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pid_namespace_guard.c)
    endforeach()
+   execute_process(
+      COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_workload_guard_contract.py"
+              "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests" ${prodigy_test_executables}
+      RESULT_VARIABLE prodigy_container_workload_guard_result
+      OUTPUT_VARIABLE prodigy_container_workload_guard_output
+      ERROR_VARIABLE prodigy_container_workload_guard_output
+   )
+   if (NOT prodigy_container_workload_guard_result EQUAL 0)
+      message(FATAL_ERROR "${prodigy_container_workload_guard_output}")
+   endif()
    list(LENGTH prodigy_test_executables prodigy_test_executable_count)
    message(STATUS "PID namespace guard linked into ${prodigy_test_executable_count} test executables")
 endif()
