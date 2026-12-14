@@ -1106,6 +1106,12 @@ public:
     return false;
   }
 
+  // Names why statefulTopologyRetirementActivationEnabled() is false.
+  virtual const char *statefulTopologyRetirementActivationBlocker(void) const
+  {
+    return "this Brain cannot activate a topology change";
+  }
+
   virtual bool statefulTopologyRetirementSettled(uint64_t deploymentID, uint64_t operationID) const
   {
     (void)deploymentID;

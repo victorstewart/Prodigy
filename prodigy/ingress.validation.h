@@ -1065,6 +1065,14 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         }
         return (cursor == terminal);
       }
+    case NeuronTopic::containerRecoveryProgress:
+      {
+        uint128_t containerUUID = 0;
+        int64_t lastAdvanceMs = 0;
+        ProdigyRecoveryProgress progress = {};
+        return ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID,
+                                                                   progress, lastAdvanceMs);
+      }
     case NeuronTopic::containerLaunched:
       {
         // containerUUID(16): the spun container's process started.
@@ -1726,6 +1734,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
   {
     case ContainerTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case ContainerTopic::recoveryProgress:
+      {
+        ProdigyRecoveryProgress progress = {};
+        return ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), progress);
+      }
     case ContainerTopic::statefulMemberRetired:
       {
         ProdigyStatefulMemberRetirementAck ack = {};

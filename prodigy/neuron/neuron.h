@@ -6657,6 +6657,20 @@ public:
                  unsigned(crashReport.size()),
                  (previewBytes > 0 ? preview.c_str() : "<empty>"));
 
+      if (container->recoveryStallRelaunchKillPending)
+      {
+        // This Neuron killed the process for its one in-place relaunch.
+        container->recoveryStallRelaunchKillPending = false;
+        if (restart)
+        {
+          crashReport = container->recoveryStallReport;
+          crashReport.append("; relaunched in place"_ctv);
+          container->recoveryStallRelaunchedAtMs = failureTimeMs;
+          container->recoveryStallRelaunchSignal = terminalSignal;
+          container->recoveryStallReport = crashReport;
+        }
+      }
+
       reportContainerFailed(containerUUID, failureTimeMs, terminalSignal, crashReport, restart);
 
       if (restart)
@@ -7028,6 +7042,13 @@ public:
       case ContainerTopic::pong:
         {
 
+          break;
+        }
+      case ContainerTopic::recoveryProgress:
+        {
+          ProdigyRecoveryProgress frame = {};
+          if (!ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), frame)) break;
+          noteContainerRecoveryProgress(container, frame, Time::now<TimeResolution::ms>());
           break;
         }
       case ContainerTopic::healthy:
@@ -8920,7 +8941,121 @@ protected:
       Message::appendValue(brain->wBuffer, serializedPlan);
     }
     Message::finish(brain->wBuffer, headerOffset);
+    replayRecoveryStateToBrain();
     if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  // After every state upload (a reconnect or a new master): the latest
+  // recovery frame of every container that has one, and the report of an
+  // in-place relaunch not yet followed by healthy, so a takeover loses
+  // neither.
+  void replayRecoveryStateToBrain(void)
+  {
+    if (brain == nullptr) return;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    for (const auto& [uuid, container] : containers)
+    {
+      if (container == nullptr || container->pendingDestroy) continue;
+      if (container->recoveryStallRelaunchedAtMs > 0 && container->recoveryStallReport.size() > 0)
+        Message::construct(brain->wBuffer, NeuronTopic::containerFailed, uuid, container->recoveryStallRelaunchedAtMs,
+                           container->recoveryStallRelaunchSignal, container->recoveryStallReport, true);
+      if (container->recoveryProgressReported || container->plan.recoveryHeld)
+        appendRecoveryProgressRelay(container, nowMs);
+    }
+  }
+
+  // The frame the Brain sees: the held frame while held, else the latest.
+  void appendRecoveryProgressRelay(Container *container, int64_t nowMs)
+  {
+    ProdigyRecoveryProgress frame = container->recoveryProgress;
+    if (container->plan.recoveryHeld)
+    {
+      frame = {};
+      frame.phase = RecoveryPhase::held;
+      frame.reason = container->plan.recoveryHeldReason;
+    }
+    String payload = {};
+    if (!ProdigyWire::serializeRecoveryProgressRelayPayload(payload, container->plan.uuid, frame, container->recoveryLastAdvanceMs))
+      return;
+    const uint32_t headerOffset = Message::appendHeader(brain->wBuffer, NeuronTopic::containerRecoveryProgress);
+    Message::appendAlignedBuffer<Alignment::one>(brain->wBuffer, payload.data(), payload.size());
+    Message::finish(brain->wBuffer, headerOffset);
+    container->recoveryRelayedAtMs = nowMs;
+    container->recoveryRelayPending = false;
+  }
+
+  void relayContainerRecoveryProgress(Container *container, int64_t nowMs)
+  {
+    if (brain == nullptr)
+    {
+      // Replayed with the next state upload.
+      container->recoveryRelayPending = false;
+      return;
+    }
+    appendRecoveryProgressRelay(container, nowMs);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  // ContainerTopic::recoveryProgress: record by the contract's rules, then
+  // relay a held frame or a phase's first frame now and anything else at
+  // most once per second, always the latest.
+  void noteContainerRecoveryProgress(Container *container, const ProdigyRecoveryProgress& frame, int64_t nowMs)
+  {
+    bool relayNow = false;
+    if (!container->acceptRecoveryProgress(frame, nowMs, relayNow)) return;
+    if (relayNow || nowMs - container->recoveryRelayedAtMs >= prodigyRecoveryProgressRelayIntervalMs)
+    {
+      container->cancelRecoveryRelay();
+      relayContainerRecoveryProgress(container, nowMs);
+      return;
+    }
+    container->recoveryRelayPending = true;
+    if (container->recoveryRelayTimer == nullptr)
+    {
+      TimeoutPacket *timer = new TimeoutPacket();
+      timer->identifier = container->plan.uuid;
+      timer->flags = uint64_t(NeuronTimeoutFlags::recoveryProgressRelay);
+      timer->originator = this;
+      timer->setTimeoutMs(uint64_t(std::max<int64_t>(container->recoveryRelayedAtMs + prodigyRecoveryProgressRelayIntervalMs - nowMs, 1)));
+      container->recoveryRelayTimer = timer;
+      Ring::queueTimeout(timer);
+    }
+  }
+
+  // At msTilHealthy, or at a re-armed stall bound: true when this path
+  // decided the container's fate and nothing is reported now. A held member
+  // is never judged. A member advancing within msRecoveryStall waits for the
+  // bound from its last advance. A stalled member is relaunched in place
+  // once (same container, UUID and volume); a second stall falls through to
+  // the ordinary health-deadline report with the stall named.
+  virtual bool judgeRecoveryAtHealthDeadline(Container *container, int64_t nowMs)
+  {
+    if (container->plan.recoveryHeld) return true;
+    if (!container->recoveryProgressReported) return false;
+    if (int64_t remaining = container->recoveryStallRemainingMs(nowMs); remaining > 0)
+    {
+      container->armHealthDeadlineIn(remaining);
+      return true;
+    }
+    const ProdigyRecoveryProgress& progress = container->recoveryProgress;
+    container->recoveryStallReport.snprintf<"recovery stalled in phase {} at {itoa} of {itoa} for {itoa} ms"_ctv>(
+        String(prodigyRecoveryPhaseName(progress.phase)), progress.value, progress.total,
+        uint64_t(nowMs - container->recoveryLastAdvanceMs));
+    std::fprintf(stderr, "neuron recovery stalled uuid=%llu %s relaunches=%u\n",
+                 (unsigned long long)container->plan.uuid, container->recoveryStallReport.c_str(),
+                 unsigned(container->recoveryStallRelaunches));
+    if (container->recoveryStallRelaunches > 0 || container->plan.restartOnFailure == false) return false;
+    container->recoveryStallRelaunches += 1;
+    container->recoveryStallRelaunchKillPending = true;
+    relaunchStalledContainerInPlace(container);
+    return true;
+  }
+
+  // The kill's exit takes the ordinary restart path (restartOnFailure, not
+  // killed on purpose), reported with the stall. Tests substitute it.
+  virtual void relaunchStalledContainerInPlace(Container *container)
+  {
+    ContainerManager::signalLiveContainerProcess(container, SIGKILL);
   }
 
   bool stateUploadRestoreCurrent(const StateUploadRestoreOperation& operation, uint128_t containerUUID) const
@@ -12162,19 +12297,32 @@ public:
           {
             Container *container = it->second;
             container->healthTimer = nullptr;
-            if (container->missedHealthDeadline())
+            if (container->missedHealthDeadline() && !judgeRecoveryAtHealthDeadline(container, Time::now<TimeResolution::ms>()))
             {
               // Reported through the ordinary failure path with the process
               // left running: Brain replaces it, rolls it back or holds it
               // out of service, and a kill comes from that decision.
               String report = {};
-              report.snprintf<"container did not report healthy within {itoa} ms of starting deployment {itoa}"_ctv>(
-                  uint64_t(container->plan.config.msTilHealthy), container->plan.config.deploymentID());
+              if (container->recoveryProgressReported && container->recoveryStallReport.size() > 0)
+                report = container->recoveryStallReport;
+              else
+                report.snprintf<"container did not report healthy within {itoa} ms of starting deployment {itoa}"_ctv>(
+                    uint64_t(container->plan.config.msTilHealthy), container->plan.config.deploymentID());
               std::fprintf(stderr, "neuron health deadline missed uuid=%llu %s\n",
                            (unsigned long long)container->plan.uuid, report.c_str());
               reportContainerFailed(container->plan.uuid, Time::now<TimeResolution::ms>(),
                                     prodigyContainerHealthDeadlineSignal, report, false);
             }
+          }
+          delete packet;
+          break;
+        }
+      case NeuronTimeoutFlags::recoveryProgressRelay:
+        {
+          if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->recoveryRelayTimer == packet)
+          {
+            it->second->recoveryRelayTimer = nullptr;
+            if (it->second->recoveryRelayPending) relayContainerRecoveryProgress(it->second, Time::now<TimeResolution::ms>());
           }
           delete packet;
           break;

@@ -1417,6 +1417,17 @@ public:
   using DeferredHardwareInventoryResult = Neuron::DeferredHardwareInventoryResult;
   using ContainerMetricSampleState = Neuron::ContainerMetricSampleState;
 
+  // The stall relaunch's kill is never sent from a test: the containers'
+  // pids are fake.
+  using Neuron::judgeRecoveryAtHealthDeadline;
+  using Neuron::replayRecoveryStateToBrain;
+  unsigned stalledRelaunches = 0;
+  void relaunchStalledContainerInPlace(Container *container) override
+  {
+    (void)container;
+    ++stalledRelaunches;
+  }
+
   bool observeRestartDispatch = false;
   unsigned restartDispatches = 0;
   bool resumeFailedContainerRestart(Container *container) override
@@ -30947,6 +30958,239 @@ static void testNeuronHealthDeadlineReportsAMissedStart(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// Recovery progress (contract-recovery-progress.md). The frame and its
+// relay round-trip and reject what the contract rejects. At msTilHealthy a
+// member advancing within msRecoveryStall is not reported; when it stalls
+// the Neuron relaunches it in place once, and a second stall is reported as
+// the health deadline naming the stall. A held member is never relaunched
+// or reported, whatever the clock says. Relays are coalesced to one per
+// second, held and a phase's first frame immediately, and a state upload
+// replays the latest frame and an unhealed relaunch's report.
+static void testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(TestSuite& suite)
+{
+  {
+    ProdigyRecoveryProgress progress = {};
+    progress.phase = RecoveryPhase::seeding;
+    progress.value = 7;
+    progress.total = 999;
+    String payload = {};
+    ProdigyRecoveryProgress decoded = {};
+    const bool roundTrip = ProdigyWire::serializeRecoveryProgressPayload(payload, progress) &&
+        payload.size() == 1 + 1 + 8 + 8 + 2 &&
+        ProdigyWire::deserializeRecoveryProgressPayload(payload.data(), payload.size(), decoded) && decoded == progress;
+    String relay = {};
+    uint128_t uuid = 0;
+    int64_t lastAdvanceMs = 0;
+    const bool relayRoundTrip = ProdigyWire::serializeRecoveryProgressRelayPayload(relay, 0x77, progress, 1234) &&
+        ProdigyWire::deserializeRecoveryProgressRelayPayload(relay.data(), relay.size(), uuid, decoded, lastAdvanceMs) &&
+        uuid == 0x77 && lastAdvanceMs == 1234 && decoded == progress &&
+        ProdigyIngressValidation::validateNeuronPayloadForBrain(uint16_t(NeuronTopic::containerRecoveryProgress),
+                                                                relay.data(), relay.data() + relay.size());
+    String reserved = payload;
+    reserved[1] = 5;
+    String heldWithoutReason = payload;
+    heldWithoutReason[1] = uint8_t(RecoveryPhase::held);
+    ProdigyRecoveryProgress held = {};
+    held.phase = RecoveryPhase::held;
+    held.reason.assign("journal corrupt; operator restore required"_ctv);
+    String heldPayload = {};
+    const bool heldOk = ProdigyWire::serializeRecoveryProgressPayload(heldPayload, held) &&
+        ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::recoveryProgress),
+                                                                    heldPayload.data(), heldPayload.data() + heldPayload.size());
+    suite.expect(roundTrip && relayRoundTrip && heldOk &&
+                     !ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::recoveryProgress),
+                                                                                  reserved.data(), reserved.data() + reserved.size()) &&
+                     !ProdigyIngressValidation::validateContainerPayloadForNeuron(uint16_t(ContainerTopic::recoveryProgress),
+                                                                                  heldWithoutReason.data(),
+                                                                                  heldWithoutReason.data() + heldWithoutReason.size()),
+                 "recovery_progress_frame_round_trips_and_ingress_rejects_reserved_phases_and_a_held_frame_without_reason");
+  }
+
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  auto makeContainer = [&](uint128_t uuid, uint32_t msTilHealthy, uint32_t msRecoveryStall) -> Container * {
+    Container *container = new Container();
+    container->plan = ContainerPlan{};
+    container->plan.uuid = uuid;
+    container->plan.config.applicationID = 62'015;
+    container->plan.config.versionID = 3;
+    container->plan.config.msTilHealthy = msTilHealthy;
+    container->plan.config.msRecoveryStall = msRecoveryStall;
+    container->plan.restartOnFailure = true;
+    container->plan.lifetime = ApplicationLifetime::base;
+    container->plan.state = ContainerState::scheduled;
+    container->pid = 0x7fffe000 + int(uuid & 0xff);
+    container->waitidPending = true;
+    neuron.containers.insert_or_assign(uuid, container);
+    return container;
+  };
+  struct Failure {
+    uint128_t uuid = 0;
+    int64_t atMs = 0;
+    bool restart = true;
+    String report;
+  };
+  struct Relay {
+    uint128_t uuid = 0;
+    ProdigyRecoveryProgress progress;
+  };
+  auto failures = [&]() {
+    Vector<Failure> found = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::containerFailed) return;
+      Failure failure = {};
+      int signal = 0;
+      uint8_t *args = frame->args;
+      Message::extractArg<ArgumentNature::fixed>(args, failure.uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, failure.atMs);
+      Message::extractArg<ArgumentNature::fixed>(args, signal);
+      String report = {};
+      Message::extractToStringView(args, report);
+      failure.report.assign(report);
+      Message::extractArg<ArgumentNature::fixed>(args, failure.restart);
+      found.push_back(failure);
+    });
+    return found;
+  };
+  auto relays = [&](uint128_t uuid) {
+    Vector<Relay> found = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::containerRecoveryProgress) return;
+      Relay relay = {};
+      int64_t lastAdvanceMs = 0;
+      if (ProdigyWire::deserializeRecoveryProgressRelayPayload(frame->args, uint64_t(frame->terminal() - frame->args),
+                                                              relay.uuid, relay.progress, lastAdvanceMs) &&
+          relay.uuid == uuid)
+        found.push_back(relay);
+    });
+    return found;
+  };
+  auto reportsFor = [&](uint128_t uuid) {
+    uint32_t count = 0;
+    for (const Failure& failure : failures()) count += failure.uuid == uuid;
+    return count;
+  };
+  auto runUntil = [&](int64_t ms) {
+    const int64_t start = Time::now<TimeResolution::ms>();
+    while (Time::now<TimeResolution::ms>() - start < ms) scopedRing.runFor(10);
+  };
+  auto send = [&](Container *container, RecoveryPhase phase, uint64_t value, uint64_t total, const char *reason = nullptr) {
+    ProdigyRecoveryProgress progress = {};
+    progress.phase = phase;
+    progress.value = value;
+    progress.total = total;
+    if (reason) progress.reason.assign(reason);
+    String payload = {};
+    (void)ProdigyWire::serializeRecoveryProgressPayload(payload, progress);
+    String frame = {};
+    const uint32_t headerOffset = Message::appendHeader(frame, ContainerTopic::recoveryProgress);
+    Message::appendAlignedBuffer<Alignment::one>(frame, payload.data(), payload.size());
+    Message::finish(frame, headerOffset);
+    neuron.containerHandler(container, reinterpret_cast<Message *>(frame.data()));
+  };
+
+  Container *advancing = makeContainer(uint128_t(0x5301), 40, 250);
+  Container *held = makeContainer(uint128_t(0x5302), 40, 250);
+  Container *chatty = makeContainer(uint128_t(0x5303), 0, 0);
+  advancing->armHealthDeadline();
+  held->armHealthDeadline();
+  chatty->armHealthDeadline();
+
+  send(advancing, RecoveryPhase::seeding, 1, 10);
+  send(held, RecoveryPhase::starting, 0, 0);
+  send(held, RecoveryPhase::held, 0, 0, "journal corrupt; operator restore required");
+  runUntil(120);
+  send(advancing, RecoveryPhase::seeding, 2, 10);
+  runUntil(120);
+  send(advancing, RecoveryPhase::seeding, 3, 10);
+  runUntil(150);
+  // Past msTilHealthy (40 ms) by far, but advancing within the 250 ms bound.
+  suite.expect(reportsFor(advancing->plan.uuid) == 0 && neuron.stalledRelaunches == 0 && advancing->healthTimer != nullptr,
+               "recovery_progress_advancing_within_the_stall_bound_is_not_reported_at_ms_til_healthy");
+
+  // No advance for the bound: one in-place relaunch, nothing reported yet.
+  runUntil(300);
+  suite.expect(neuron.stalledRelaunches == 1 && advancing->recoveryStallRelaunches == 1 &&
+                   advancing->recoveryStallRelaunchKillPending && reportsFor(advancing->plan.uuid) == 0 &&
+                   std::strstr(advancing->recoveryStallReport.c_str(), "recovery stalled in phase seeding at 3 of 10 for ") != nullptr,
+               "recovery_progress_stall_relaunches_the_member_in_place_once");
+
+  // The relaunched process starts over and stalls again: reported as the
+  // health deadline naming the stall, never relaunched twice.
+  advancing->recoveryStallRelaunchKillPending = false;
+  advancing->armHealthDeadline();
+  send(advancing, RecoveryPhase::seeding, 1, 10);
+  runUntil(450);
+  Failure second = {};
+  for (const Failure& failure : failures())
+    if (failure.uuid == advancing->plan.uuid) second = failure;
+  suite.expect(neuron.stalledRelaunches == 1 && reportsFor(advancing->plan.uuid) == 1 && second.restart == false &&
+                   std::strstr(second.report.c_str(), "recovery stalled in phase seeding at 1 of 10 for ") != nullptr,
+               "recovery_progress_second_stall_is_reported_as_the_health_deadline_naming_the_stall");
+
+  // Held: never relaunched or reported, whatever the clock says.
+  suite.expect(held->plan.recoveryHeld && held->healthTimer == nullptr && reportsFor(held->plan.uuid) == 0 &&
+                   neuron.stalledRelaunches == 1,
+               "recovery_progress_held_member_is_never_relaunched_or_reported_by_any_deadline");
+  // A held member whose bound is long past reaches the deadline path anyway
+  // (a racing timer): still nothing.
+  held->recoveryLastAdvanceMs = 1;
+  suite.expect(neuron.judgeRecoveryAtHealthDeadline(held, Time::now<TimeResolution::ms>()) && neuron.stalledRelaunches == 1,
+               "recovery_progress_held_member_is_never_judged_at_a_late_deadline");
+  Vector<Relay> heldRelays = relays(held->plan.uuid);
+  suite.expect(heldRelays.size() == 2 && heldRelays[1].progress.held() &&
+                   heldRelays[1].progress.reason == "journal corrupt; operator restore required"_ctv,
+               "recovery_progress_held_frame_is_relayed_immediately");
+
+  // Coalescing: a phase's first frame now, later advances at most once a
+  // second and always the latest; a heartbeat is not relayed.
+  send(chatty, RecoveryPhase::replaying, 1, 100);
+  send(chatty, RecoveryPhase::replaying, 2, 100);
+  send(chatty, RecoveryPhase::replaying, 3, 100);
+  const size_t immediate = relays(chatty->plan.uuid).size();
+  runUntil(1'150);
+  send(chatty, RecoveryPhase::replaying, 3, 100);
+  runUntil(100);
+  Vector<Relay> chattyRelays = relays(chatty->plan.uuid);
+  suite.expect(immediate == 1 && chattyRelays.size() == 2 && chattyRelays[1].progress.value == 3,
+               "recovery_progress_relay_is_coalesced_to_the_latest_frame_once_a_second");
+
+  // A state upload replays the latest frames and the unhealed relaunch.
+  advancing->recoveryStallRelaunchedAtMs = 4242;
+  advancing->recoveryStallReport.assign("recovery stalled in phase seeding at 3 of 10 for 260 ms; relaunched in place"_ctv);
+  const size_t relaysBefore = relays(chatty->plan.uuid).size() + relays(held->plan.uuid).size();
+  neuron.replayRecoveryStateToBrain();
+  bool replayedRelaunch = false;
+  for (const Failure& failure : failures())
+    replayedRelaunch = replayedRelaunch || (failure.uuid == advancing->plan.uuid && failure.atMs == 4242 && failure.restart);
+  suite.expect(replayedRelaunch && relays(chatty->plan.uuid).size() + relays(held->plan.uuid).size() == relaysBefore + 2,
+               "recovery_progress_state_upload_replays_the_latest_frame_and_the_relaunch_report");
+
+  // Healthy clears the hold and resets the relaunch budget.
+  String healthyFrame = {};
+  neuron.containerHandler(held, buildReadyMessage(healthyFrame));
+  advancing->noteHealthyReported();
+  suite.expect(!held->plan.recoveryHeld && advancing->recoveryStallRelaunches == 0,
+               "recovery_progress_healthy_clears_the_hold_and_the_relaunch_budget");
+
+  for (Container *container : {advancing, held, chatty})
+  {
+    container->cancelHealthDeadline();
+    container->cancelRecoveryRelay();
+    neuron.containers.erase(container->plan.uuid);
+    container->pid = -1;
+    container->waitidPending = false;
+    delete container;
+  }
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
 // killContainer signals a pid read from cgroup.procs only through a pidfd
 // opened first, and only while cgroup.procs read again after the open still
 // lists it. A listed process that is reaped and whose pid an unrelated host
@@ -36955,6 +37199,7 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     deployment.verticalResizeUnobservedMembers.insert(uuid);
   }
+  static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
 };
 
 // An uncovered stateful resize sends every member its grant in the same
@@ -44835,6 +45080,587 @@ static void testNewShardGroupMemberSubscribesToFeedersFromHealth(TestSuite& suit
   thisBrain = previousBrain;
 }
 
+// The cull at the end of shard growth is the prior groups' signal that the
+// copy is over. It must be final: no relaunch, restore or takeover may pair a
+// member that has served with a prior group's sharding or cousin role again,
+// and a takeover between the last healthy report and the cull must still cull.
+static void testShardGrowthCullIsFinalAcrossTakeover(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'093;
+  constexpr uint32_t memberCount = 4;
+  Rack rack = {};
+  rack.uuid = 0x621a00;
+  Machine machines[memberCount] = {};
+  for (uint32_t index = 0; index < memberCount; ++index)
+  {
+    machines[index].uuid = uint128_t(0x621a10 + index);
+    machines[index].private4 = 0x0a0001a0 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x13a0 + index;
+    machines[index].rack = &rack;
+    machines[index].neuron.machine = &machines[index];
+    rack.machines.insert(&machines[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 2;
+  deployment.deployingNewShardGroup = true;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const StatefulMeshRoles prior = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+
+  ContainerView *members[memberCount] = {};
+  auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
+    ContainerView *member = new ContainerView();
+    members[index] = member;
+    member->uuid = uint128_t(0x621a20 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::scheduled;
+    member->isStateful = true;
+    member->shardGroup = group;
+    member->fragment = 60 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index].fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, group, deployment.plan.config);
+    member->initialEmptyStoreAuthorized = prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, data);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(group, member);
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    deployment.declareContainerServices(member, true, data, true, {});
+    return member;
+  };
+  auto priorPairings = [&](ContainerView *member) -> uint32_t {
+    return member->subscribedTo.countEntriesFor(prior.sharding) + member->subscribedTo.countEntriesFor(prior.cousin);
+  };
+  auto holdsPrior = [&](const bytell_hash_map<uint64_t, Subscription>& subscriptions) -> bool {
+    return subscriptions.contains(prior.sharding) || subscriptions.contains(prior.cousin);
+  };
+  auto serve = [&](ContainerView *member) -> void {
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  };
+
+  ContainerView *source = construct(0, 0, DataStrategy::seeding);
+  serve(source);
+  ContainerView *recipients[3] = {construct(1, 1, DataStrategy::sharding), construct(2, 1, DataStrategy::sharding),
+                                  construct(3, 1, DataStrategy::sharding)};
+  for (ContainerView *recipient : recipients) serve(recipient);
+  bool pairedBeforeCull = true;
+  for (ContainerView *recipient : recipients) pairedBeforeCull = pairedBeforeCull && priorPairings(recipient) > 0;
+  suite.expect(pairedBeforeCull && holdsPrior(recipients[0]->subscriptions),
+               "shard_growth_recipients_pair_with_the_prior_group_before_the_cull");
+
+  // The plan a follower holds if the master dies between the last healthy
+  // report and the cull.
+  BrainReplicatedContainerRuntimeState beforeCull = {};
+  suite.require(brain.captureReplicatedContainerRuntimeState(recipients[0], beforeCull), "shard_growth_state_captured_before_cull");
+
+  // A new master restored from that plan has no growth flag; the restored
+  // newest-group member holding a prior group's subscription resumes it, and
+  // its cull reaches the prior group.
+  deployment.deployingNewShardGroup = false;
+  {
+    ContainerView restored = {};
+    brain.mesh = nullptr;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, beforeCull.plan);
+    brain.mesh = &mesh;
+  }
+  const bool resumed = deployment.deployingNewShardGroup;
+  deployment.cullShardingServices();
+  bool culled = !deployment.deployingNewShardGroup;
+  for (ContainerView *recipient : recipients)
+    culled = culled && priorPairings(recipient) == 0 && !holdsPrior(recipient->subscriptions);
+  suite.expect(resumed && culled, "shard_growth_takeover_between_health_and_cull_still_culls");
+
+  // A relaunch after the cull does not subscribe again. The Neuron reports
+  // the relaunched process scheduled, the state a prior group's sharding
+  // subscription starts at.
+  auto relaunch = [&](ContainerView *member) -> uint32_t {
+    member->state = ContainerState::crashedRestarting;
+    member->runtimeReady = false;
+    deployment.handleContainerStateChange(member, false);
+    member->state = ContainerState::scheduled;
+    deployment.handleContainerStateChange(member, false);
+    const uint32_t pairings = priorPairings(member);
+    serve(member);
+    return pairings + priorPairings(member);
+  };
+  suite.expect(beforeCull.plan.subscriptions.find(prior.sharding)->second.startAt == ContainerState::scheduled &&
+                   relaunch(recipients[0]) == 0,
+               "shard_growth_relaunch_after_cull_does_not_pair_with_the_prior_group");
+
+  // The follower path with a served member's plan that still carries the
+  // prior-group entries but no pairing to them (the cull ran): nothing is
+  // entered, nothing is kept, growth is not resumed.
+  {
+    ContainerPlan stale = beforeCull.plan;
+    stale.subscriptionPairings.clear();
+    stale.advertisementPairings.clear();
+    Mesh restoreMesh = {};
+    ContainerView restored = {};
+    brain.mesh = &restoreMesh;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, stale);
+    ContainerView priorMember = {};
+    priorMember.uuid = uint128_t(0x621a41);
+    priorMember.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[0].fragment, 91);
+    restoreMesh.advertise(prior.sharding, &priorMember, 7001, false);
+    restoreMesh.advertise(prior.cousin, &priorMember, 7002, false);
+    const uint32_t entered = priorPairings(&restored);
+    restoreMesh.stopAllAdvertisments(&priorMember);
+    restoreMesh.stopAllSubscriptions(&restored);
+    brain.mesh = &mesh;
+    suite.expect(entered == 0 && !holdsPrior(restored.subscriptions) && !deployment.deployingNewShardGroup,
+                 "shard_growth_restored_served_member_never_subscribes_to_the_prior_group");
+  }
+  deployment.deployingNewShardGroup = false;
+
+  // The Neuron upload path, driven through a real stateUpload. The Neuron's
+  // own plan keeps the prior-group entries after the cull.
+  for (uint32_t index = 1; index < memberCount; ++index) brain.neurons.insert(&machines[index].neuron);
+  auto upload = [&](ContainerView *member, ContainerPlan& plan) -> void {
+    plan.addresses.clear();
+    plan.addresses.emplace_back(member->meshAddress, uint8_t(128));
+    String frame = {};
+    uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = uint8_t(brain.brainConfig.datacenterFragment);
+    fragment.mpfx[0] = uint8_t(member->machine->fragment >> 16);
+    fragment.mpfx[1] = uint8_t(member->machine->fragment >> 8);
+    fragment.mpfx[2] = uint8_t(member->machine->fragment);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, plan);
+    Message::appendValue(frame, serializedPlan);
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(&member->machine->neuron, reinterpret_cast<Message *>(frame.data()));
+  };
+  auto neuronPlan = [&](ContainerView *member) -> ContainerPlan {
+    ContainerPlan plan = member->generatePlan(deployment.plan, deployment.nShardGroups);
+    plan.subscriptions.insert_or_assign(prior.sharding, beforeCull.plan.subscriptions.find(prior.sharding)->second);
+    plan.subscriptions.insert_or_assign(prior.cousin, beforeCull.plan.subscriptions.find(prior.cousin)->second);
+    return plan;
+  };
+  {
+    ContainerPlan stale = neuronPlan(recipients[1]);
+    upload(recipients[1], stale);
+    const bool tracked = brain.containers.contains(recipients[1]->uuid) && brain.containers[recipients[1]->uuid] == recipients[1];
+    const bool kept = holdsPrior(recipients[1]->subscriptions);
+    const bool resumed = deployment.deployingNewShardGroup;
+    const uint32_t uploaded = priorPairings(recipients[1]);
+    suite.expect(tracked && !kept && !resumed && uploaded == 0 && relaunch(recipients[1]) == 0,
+                 "neuron_upload_of_a_served_member_after_the_cull_never_pairs_with_the_prior_group");
+  }
+  {
+    // The same member's Neuron before the cull holds the prior pairings:
+    // growth was never culled, so it resumes.
+    ContainerPlan held = neuronPlan(recipients[1]);
+    for (const auto& [service, pairings] : beforeCull.plan.subscriptionPairings)
+    {
+      if (service != prior.sharding && service != prior.cousin) continue;
+      for (const SubscriptionPairing& pairing : pairings) held.subscriptionPairings.insert(service, pairing);
+    }
+    const bool hadPairing = held.subscriptionPairings.hasEntriesFor(prior.sharding) || held.subscriptionPairings.hasEntriesFor(prior.cousin);
+    upload(recipients[1], held);
+    suite.expect(hadPairing && deployment.deployingNewShardGroup, "neuron_upload_holding_a_prior_pairing_resumes_growth");
+    deployment.cullShardingServices();
+  }
+  {
+    // A recipient whose copy is not complete still pairs with the prior
+    // group when its Neuron uploads it, and growth resumes.
+    ContainerPlan unserved = neuronPlan(recipients[2]);
+    unserved.state = ContainerState::scheduled;
+    unserved.runtimeReady = false;
+    unserved.subscriptions.find(StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1).seeding)->second.startAt = ContainerState::healthy;
+    upload(recipients[2], unserved);
+    suite.expect(priorPairings(recipients[2]) > 0 && holdsPrior(recipients[2]->subscriptions) && deployment.deployingNewShardGroup,
+                 "neuron_upload_of_an_unserved_recipient_pairs_with_the_prior_group");
+    serve(recipients[2]);
+    deployment.cullShardingServices();
+  }
+  for (uint32_t index = 1; index < memberCount; ++index) brain.neurons.erase(&machines[index].neuron);
+
+  // Follower restore of the live plan: subscriptions only as active at the
+  // recorded state; a recipient restored before its first health report has
+  // no seeding pairing.
+  {
+    Mesh restoreMesh = {};
+    ContainerPlan early = beforeCull.plan;
+    early.state = ContainerState::scheduled;
+    early.runtimeReady = false;
+    const uint64_t seeding = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1).seeding;
+    early.subscriptions.find(seeding)->second.startAt = ContainerState::healthy;
+    early.subscriptionPairings.clear();
+    early.advertisementPairings.clear();
+    ContainerView restored = {};
+    brain.mesh = &restoreMesh;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, early);
+    ContainerView feeder = {};
+    feeder.uuid = uint128_t(0x621a40);
+    feeder.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[2].fragment, 90);
+    restoreMesh.advertise(seeding, &feeder, 7000, false);
+    const uint32_t earlyFeeders = restored.subscribedTo.countEntriesFor(seeding);
+    restoreMesh.stopAllAdvertisments(&feeder);
+    restoreMesh.stopAllSubscriptions(&restored);
+    brain.mesh = &mesh;
+    suite.expect(earlyFeeders == 0, "follower_restore_before_health_has_no_seeding_pairing");
+  }
+
+  for (ContainerView *member : members)
+  {
+    if (member == nullptr) continue;
+    mesh.stopAllSubscriptions(member);
+    mesh.stopAllAdvertisments(member);
+    member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    delete member;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  for (Machine& machine : machines)
+  {
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
+  brain.racks.erase(rack.uuid);
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
+// ContainerView::setSubscriptionStart is the one owner of a subscription's
+// start after it is declared: a start the member's state already reaches
+// subscribes now, exactly once; nothing else changes.
+static void testContainerViewSetSubscriptionStartOwnsStartChanges(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint64_t service = 0x620950000001ULL;
+  ContainerView advertiser = {};
+  advertiser.uuid = uint128_t(0x621c01);
+  advertiser.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, 0x13c0, 10);
+  ContainerView member = {};
+  member.uuid = uint128_t(0x621c02);
+  member.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, 0x13c1, 11);
+  member.state = ContainerState::scheduled;
+  member.subscriptions.emplace(service, Subscription(service, ContainerState::healthy, ContainerState::destroying, SubscriptionNature::all));
+  mesh.advertise(service, &advertiser, 7100, false);
+  auto pairings = [&]() -> uint32_t { return member.subscribedTo.countEntriesFor(service); };
+  auto start = [&]() -> ContainerState { return member.subscriptions.find(service)->second.startAt; };
+
+  member.setSubscriptionStart(service, ContainerState::healthy);
+  const bool sameStartIsNothing = start() == ContainerState::healthy && pairings() == 0;
+  member.setSubscriptionStart(service + 1, ContainerState::scheduled);
+  const bool undeclaredIsNothing = member.subscriptions.contains(service + 1) == false && member.subscriptions.size() == 1;
+  suite.expect(sameStartIsNothing && undeclaredIsNothing, "set_subscription_start_changes_nothing_for_the_same_start_or_an_undeclared_service");
+
+  member.setSubscriptionStart(service, ContainerState::scheduled);
+  suite.expect(start() == ContainerState::scheduled && pairings() == 1,
+               "set_subscription_start_subscribes_now_when_the_member_already_reached_the_new_start");
+
+  member.state = ContainerState::healthy;
+  member.reconcileMeshAgainstState(false);
+  member.setSubscriptionStart(service, ContainerState::healthy);
+  member.setSubscriptionStart(service, ContainerState::scheduled);
+  suite.expect(start() == ContainerState::scheduled && pairings() == 1,
+               "set_subscription_start_never_subscribes_an_active_subscription_twice");
+
+  mesh.stopAllSubscriptions(&member);
+  mesh.stopAllAdvertisments(&advertiser);
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
+// A newest-group member lost while the group grows: the group stays
+// unhealthy, so the cull is not armed and the lost member holds no prior
+// pairing; its replacement enters unserved with its seeding subscription,
+// growth completes and the cull runs once; the lost machine's stale upload
+// after the cull resumes nothing, pairs nothing and is not re-admitted. When
+// no member of the growing group is healthy at the loss, the replacement has
+// no source: its slot is held until the group's first healthy report.
+static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool servedAtLoss)
+{
+  std::string suffix = servedAtLoss ? "" : "_after_a_held_slot";
+  auto name = [&](const char *base) -> std::string { return std::string(base) + suffix; };
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'094;
+  constexpr uint32_t machineCount = 5; // one source, three recipients, one spare
+  Rack racks[machineCount] = {};
+  Machine machines[machineCount] = {};
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    racks[index].uuid = uint128_t(0x621b00 + index);
+    machines[index].uuid = uint128_t(0x621b10 + index);
+    machines[index].private4 = 0x0a0001b0 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x13b0 + index;
+    machines[index].rack = &racks[index];
+    machines[index].lifetime = MachineLifetime::reserved;
+    machines[index].neuron.machine = &machines[index];
+    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
+        machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
+    machines[index].memoryMB_available = 8'192;
+    machines[index].storageMB_available = 8'192;
+    seedPlacementInventory(machines[index], 4096, 4096);
+    racks[index].machines.insert(&machines[index]);
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  Machine& lostMachine = machines[3];
+  lostMachine.sshRestartAttempts = 2; // its SSH remediation has already failed
+  brain.neurons.insert(&lostMachine.neuron);
+  // Only the lost machine is under Neuron control in this fixture. The others
+  // are synthetic placement hosts, so the spare stays schedulable.
+  for (uint32_t index = 0; index < machineCount; ++index)
+    if (&machines[index] != &lostMachine) machines[index].neuron.machine = nullptr;
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 2;
+  deployment.deployingNewShardGroup = true;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const StatefulMeshRoles prior = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+  const StatefulMeshRoles newest = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1);
+
+  Vector<ContainerView *> originals = {};
+  auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
+    ContainerView *member = new ContainerView();
+    originals.push_back(member);
+    member->uuid = uint128_t(0x621b20 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::scheduled;
+    member->isStateful = true;
+    member->shardGroup = group;
+    member->fragment = 70 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index].fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, group, deployment.plan.config);
+    member->initialEmptyStoreAuthorized = prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, data);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(group, member);
+    deployment.racksByShardGroup[group].insert(&racks[index]);
+    deployment.countPerMachine[&machines[index]] = 1;
+    deployment.countPerRack[&racks[index]] = 1;
+    deployment.nTargetBase += 1;
+    deployment.nDeployedBase += 1;
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    prodigyDebitMachineScalarResources(&machines[index], deployment.plan.config, 1);
+    deployment.declareContainerServices(member, true, data, true, {});
+    return member;
+  };
+  auto priorPairings = [&](ContainerView *member) -> uint32_t {
+    return member->subscribedTo.countEntriesFor(prior.sharding) + member->subscribedTo.countEntriesFor(prior.cousin);
+  };
+  auto serve = [&](ContainerView *member) -> void {
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  };
+  auto cullArmed = [&]() -> bool { return ProdigyDeploymentTargetTestAccess::shardTimer(deployment).flags == uint64_t(DeploymentTimeoutFlags::shardGroupReady); };
+
+  ContainerView *source = construct(0, 0, DataStrategy::seeding);
+  serve(source);
+  ContainerView *recipients[3] = {construct(1, 1, DataStrategy::sharding), construct(2, 1, DataStrategy::sharding),
+                                  construct(3, 1, DataStrategy::sharding)};
+  if (servedAtLoss)
+  {
+    serve(recipients[0]);
+    serve(recipients[1]);
+  }
+  ContainerView *lost = recipients[2];
+  const uint128_t lostUUID = lost->uuid;
+  const bool copying = priorPairings(lost) > 0;
+  // What the lost machine's Neuron still holds: its pre-loss plan, with the
+  // prior-group subscriptions and pairings.
+  ContainerPlan stalePlan = lost->generatePlan(deployment.plan, deployment.nShardGroups);
+  stalePlan.addresses.clear();
+  stalePlan.addresses.emplace_back(lost->meshAddress, uint8_t(128));
+
+  brain.handleMachineStateChange(&lostMachine, MachineState::missing);
+  if (lostMachine.softWatchdog != nullptr) brain.dispatchTimeout(lostMachine.softWatchdog);
+  if (lostMachine.hardRebootWatchdog != nullptr) brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
+  auto findReplacement = [&]() -> ContainerView * {
+    for (ContainerView *candidate : deployment.containers)
+    {
+      if (candidate == nullptr || candidate->uuid == lostUUID) continue;
+      bool original = false;
+      for (ContainerView *member : originals) original = original || candidate == member;
+      if (!original) return candidate;
+    }
+    return nullptr;
+  };
+  for (uint32_t receipts = 0; receipts < 12 && findReplacement() == nullptr; ++receipts)
+  {
+    if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+    else brain.finishRuntimePersistence(true);
+  }
+  if (!servedAtLoss)
+  {
+    suite.expect(findReplacement() == nullptr && deployment.deployingNewShardGroup,
+                 "shard_growth_replacement_waits_while_no_member_of_the_growing_group_is_healthy");
+    serve(recipients[0]);
+    suite.expect(findReplacement() != nullptr,
+                 "shard_growth_held_replacement_is_placed_at_the_growing_groups_first_healthy_report");
+    serve(recipients[1]);
+  }
+  ContainerView *lostView = nullptr;
+  if (auto it = brain.containers.find(lostUUID); it != brain.containers.end()) lostView = it->second;
+  ContainerView *replacement = findReplacement();
+  if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+    dprintf(STDOUT_FILENO, "shard_growth_lost_member machine=%u lostView=%d lostPairings=%u copying=%d replacement=%d growing=%d newestHealthy=%d armed=%d replacementState=%u replacementGroup=%u onSpare=%d seeding=%d priorSharding=%d containers=%u\n",
+            unsigned(lostMachine.state), int(lostView != nullptr), lostView ? priorPairings(lostView) : 0u, int(copying),
+            int(replacement != nullptr), int(deployment.deployingNewShardGroup), int(deployment.newestShardGroupIsHealthy()),
+            int(cullArmed()), replacement ? unsigned(replacement->state) : 0u, replacement ? replacement->shardGroup : 0u,
+            int(replacement && replacement->machine == &machines[4]), int(replacement && replacement->subscriptions.contains(newest.seeding)),
+            int(replacement && replacement->subscriptions.contains(prior.sharding)), unsigned(deployment.containers.size()));
+  suite.expect(copying && deployment.deployingNewShardGroup && !deployment.newestShardGroupIsHealthy() && !cullArmed() &&
+                   (lostView == nullptr || priorPairings(lostView) == 0),
+               name("shard_growth_lost_member_keeps_the_cull_unarmed_and_holds_no_prior_pairing").c_str());
+
+  uint32_t replacements = 0;
+  for (ContainerView *candidate : deployment.containers)
+  {
+    bool original = false;
+    for (ContainerView *member : originals) original = original || candidate == member;
+    if (candidate != nullptr && !original) replacements += 1;
+  }
+  const bool unserved = replacement != nullptr && replacement->state == ContainerState::scheduled &&
+      replacement->shardGroup == 1 && replacement->machine != nullptr && replacement->machine != &lostMachine &&
+      replacement->machine != recipients[0]->machine && replacement->machine != recipients[1]->machine &&
+      replacement->subscriptions.contains(newest.seeding) &&
+      !replacement->subscriptions.contains(prior.sharding) && !replacement->subscriptions.contains(prior.cousin);
+  suite.expect(replacements == 1 && unserved, name("shard_growth_lost_member_replacement_enters_unserved_with_its_seeding_subscription").c_str());
+
+  uint32_t culls = 0;
+  if (replacement != nullptr)
+  {
+    serve(replacement);
+    const bool armedAtHealth = cullArmed() && deployment.newestShardGroupIsHealthy();
+    for (uint32_t fire = 0; fire < 2; ++fire)
+    {
+      const bool before = deployment.deployingNewShardGroup;
+      deployment.dispatchTimeout(&ProdigyDeploymentTargetTestAccess::shardTimer(deployment));
+      if (before && !deployment.deployingNewShardGroup) culls += 1;
+    }
+    bool culled = !deployment.deployingNewShardGroup;
+    for (ContainerView *member : deployment.containersByShardGroup[1]) culled = culled && priorPairings(member) == 0;
+    suite.expect(armedAtHealth && culled && culls == 1,
+                 name("shard_growth_lost_member_replacement_completes_growth_and_the_cull_runs_once").c_str());
+  }
+
+  // The lost machine comes back. It was decommissioned, so it registers
+  // again as a machine and its Neuron uploads the stale plan.
+  lostMachine.state = MachineState::healthy;
+  lostMachine.neuron.machine = &lostMachine;
+  racks[3].machines.insert(&lostMachine);
+  brain.machines.insert(&lostMachine);
+  brain.machinesByUUID.insert_or_assign(lostMachine.uuid, &lostMachine);
+  brain.neurons.insert(&lostMachine.neuron);
+  {
+    String frame = {};
+    uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = uint8_t(brain.brainConfig.datacenterFragment);
+    fragment.mpfx[0] = uint8_t(lostMachine.fragment >> 16);
+    fragment.mpfx[1] = uint8_t(lostMachine.fragment >> 8);
+    fragment.mpfx[2] = uint8_t(lostMachine.fragment);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, stalePlan);
+    Message::appendValue(frame, serializedPlan);
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(&lostMachine.neuron, reinterpret_cast<Message *>(frame.data()));
+  }
+  ContainerView *returned = nullptr;
+  if (auto it = brain.containers.find(lostUUID); it != brain.containers.end()) returned = it->second;
+  bool readmitted = returned != nullptr && deployment.containers.contains(returned);
+  uint32_t returnedPairings = returned != nullptr ? priorPairings(returned) : 0;
+  if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+    dprintf(STDOUT_FILENO, "shard_growth_lost_member_return returned=%d readmitted=%d pairings=%u growing=%d\n",
+            int(returned != nullptr), int(readmitted), returnedPairings, int(deployment.deployingNewShardGroup));
+  suite.expect(!readmitted && returnedPairings == 0 && !deployment.deployingNewShardGroup,
+               name("shard_growth_lost_member_stale_upload_after_the_cull_is_not_readmitted").c_str());
+
+  brain.cancelMachineSoftWatchdog(&lostMachine);
+  brain.cancelMachineHardRebootWatchdog(&lostMachine);
+  Vector<ContainerView *> remaining = {};
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  if (returned != nullptr && !deployment.containers.contains(returned)) remaining.push_back(returned);
+  for (ContainerView *container : remaining)
+  {
+    if (container == nullptr) continue;
+    mesh.stopAllSubscriptions(container);
+    mesh.stopAllAdvertisments(container);
+    if (container->machine != nullptr) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    delete container;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  brain.neurons.erase(&lostMachine.neuron);
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    brain.machinesByUUID.erase(machines[index].uuid);
+    brain.machines.erase(&machines[index]);
+    brain.racks.erase(racks[index].uuid);
+  }
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
 static ClusterMachine makeCreatedBrainClusterMachineForTest(uint128_t uuid, const String& cloudID, const String& privateAddress, const String& publicAddress)
 {
   ClusterMachine machine = {};
@@ -51692,6 +52518,17 @@ int main(void)
     std::printf("HOT_PREPARATION_OWNER_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "shard-growth-restore") == 0)
+  {
+    TestSuite suite = {};
+    testShardGrowthCullIsFinalAcrossTakeover(suite);
+    testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
+    testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
+    testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
+    if (std::getenv("PRODIGY_TEST_RECOVERY_PROGRESS")) testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
+    dprintf(STDOUT_FILENO, "shard_growth_restore passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-pending-pairing-route-order") == 0)
   {
     TestSuite suite = {};
@@ -53146,6 +53983,11 @@ int main(void)
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
   testNewShardGroupMemberSubscribesToFeedersFromHealth(suite);
+  testShardGrowthCullIsFinalAcrossTakeover(suite);
+  testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
+  testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
+  testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
+  testNeuronRecoveryProgressBoundsTheStallNotTheRecovery(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);

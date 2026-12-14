@@ -513,8 +513,12 @@ enum class NeuronTopic : uint16_t {
   // Brain -> Neuron only: containerUUID(16) then the encoded
   // StatefulShardGroups (prodigy/stateful.shard.groups.h), relayed unchanged
   // to that container. No reply.
-  statefulShardGroups = 87
+  statefulShardGroups = 87,
   // 88 carried the retired qualification final-log stop. Never reuse it.
+  // Neuron -> Brain only: containerUUID(16), the container's
+  // ContainerTopic::recoveryProgress payload unchanged, then lastAdvanceMs
+  // (i64, 0 = none yet). prodigy/wire.h. No reply.
+  containerRecoveryProgress = 89
 };
 
 enum class ContainerTopic : uint16_t {
@@ -579,7 +583,12 @@ enum class ContainerTopic : uint16_t {
   singleHolder = 38,
   // Neuron -> Container only: the encoded StatefulShardGroups, the current
   // shard-group count of the member's deployment. No reply.
-  statefulShardGroups = 39
+  statefulShardGroups = 39,
+  // Container -> Neuron only: ProdigyRecoveryProgress { version=1 u8,
+  // phase u8, value u64, total u64, reasonLength u16, reason }. A health
+  // deadline then bounds a lack of progress, not the recovery's total time.
+  // Phase held (200) reports "held, needs an operator". No reply.
+  recoveryProgress = 40
 };
 
 enum class PulseTopic : uint16_t {

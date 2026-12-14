@@ -2306,7 +2306,15 @@ static void testInplacePairingOrder(TestSuite& suite)
   }
 }
 
+static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachines, const ApplicationDeployment& deployment,
+                                       uint32_t shardGroup = 0);
+
 struct ProdigyDeploymentTargetTestAccess {
+  static bool green(const ApplicationDeployment& deployment, const ContainerView *container)
+  {
+    return deployment.statefulWorkerTopologyUpgradeOperationID != 0 &&
+        deployment.containerUsesStatefulWorkerTopologyUpgradeTarget(container);
+  }
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
@@ -2327,6 +2335,10 @@ struct ProdigyDeploymentTargetTestAccess {
   static const Vector<ScalerState>& lastScalerStates(const ApplicationDeployment& deployment)
   {
     return deployment.lastScalerStates;
+  }
+  static void clearScalerStates(ApplicationDeployment& deployment)
+  {
+    deployment.lastScalerStates.clear();
   }
   static ContainerView *constructFixed(ApplicationDeployment& deployment, Machine *machine, uint128_t uuid)
   {
@@ -3559,8 +3571,9 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   thisBrain = &brain;
   brain.servingRecoveryReady = false;
   brain.servingLaunchAdmission = BrainBase::StatefulServingLaunchAdmission::pending;
-  // Blues on M0..M2, the admitted green on M3, and one free machine for each
-  // missing green: no machine ever holds two members of the group.
+  // Blues on M0..M2, the admitted green on M3, and M4, M5 free for the two
+  // missing greens. With M5 too small, the second green goes beside a single
+  // blue rather than waiting; never two of a colour on a machine.
   Rack racks[6]; Machine machines[6]; ScopedSocketPair sockets[6];
   for (uint32_t i = 0; i < 6; ++i)
   {
@@ -3630,9 +3643,14 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   const auto spareMemory = machines[4].memoryMB_available;
   machines[5].memoryMB_available = operation.targetMemoryMB - 1;
   deployment.startStatefulWorkerTopologyUpgradeTargets();
-  suite.expect(deployment.containers.size() == 4 && deployment.toSchedule.empty() &&
-                   machines[3].memoryMB_available == retainedMemory && machines[4].memoryMB_available == spareMemory &&
-                   deployment.waitingOnContainers.contains(&retained[3]) && !brain.servingLaunchCalls,
+  // Both missing greens are charged together: M4 and beside a blue.
+  uint32_t besideBlue = 0;
+  for (const auto *container : deployment.containers)
+    if (container->machine != &machines[4] && container->machine != &machines[3] &&
+        ProdigyDeploymentTargetTestAccess::green(deployment, container)) ++besideBlue;
+  suite.expect(deployment.containers.size() == 6 && besideBlue == 1 && machines[3].memoryMB_available == retainedMemory &&
+                   machines[4].memoryMB_available < spareMemory && shardGroupColoursSeparated(machines, 6, deployment) &&
+                   deployment.waitingOnContainers.contains(&retained[3]),
                "partial_green_one_of_two_missing_slots_never_charges_a_subset");
   machines[5].memoryMB_available = spareMemory;
   deployment.startStatefulWorkerTopologyUpgradeTargets();
@@ -3644,13 +3662,7 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
       ++targets;
       unsent += deployment.hasUnsentStatefulServingLaunch(container->uuid, container->machine->uuid);
     }
-  bool separated = true;
-  for (uint32_t i = 0; i < 6; ++i)
-  {
-    uint32_t members = 0;
-    for (const auto *container : deployment.containers) members += container->machine == &machines[i] ? 1 : 0;
-    separated = separated && members == 1;
-  }
+  const bool separated = shardGroupColoursSeparated(machines, 6, deployment);
   suite.expect(targets == 3 && unsent == 2 && deployment.containers.size() == 6 && separated &&
                    retained[3].state == ContainerState::scheduled,
                "partial_green_refills_missing_siblings_while_admitted_target_awaits_health");
@@ -4476,6 +4488,328 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// Four 8-core machines, one shard group of three 3-core members, a step to
+// 4 cores that needs a new cohort: every declined arming names its reason,
+// and the report keeps the reason with its age.
+static void testTopologyArmDeclineReasons(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack racks[4] = {};
+  Machine hosts[4] = {};
+  for (uint32_t i = 0; i < 4; ++i)
+  {
+    racks[i].uuid = 0x1970b000 + i;
+    auto& host = hosts[i];
+    host.uuid = 0x1970b100 + i;
+    // The three blue members share a rack, already past the green rack cap,
+    // so no green member may join any of them.
+    host.rack = &racks[i < 3 ? 0 : i];
+    host.state = MachineState::healthy;
+    host.lifetime = MachineLifetime::owned;
+    host.nLogicalCores_available = i < 3 ? 5 : 8;
+    host.memoryMB_available = 16'384;
+    host.storageMB_available = 16'384;
+    host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    seedPlacementInventory(host, 4096, 4096);
+    host.rack->machines.insert(&host);
+    brain.racks.insert_or_assign(racks[i].uuid, &racks[i]);
+    brain.machines.insert(&host);
+  }
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.nLogicalCores = 3;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.nShardGroups = 1;
+  ContainerView blues[3] = {};
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    auto& member = blues[i];
+    member.uuid = 0x1970b200 + i;
+    member.machine = &hosts[i];
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.isStateful = true;
+    member.shardGroup = 0;
+    member.state = ContainerState::healthy;
+    deployment.containers.insert(&member);
+    deployment.containersByShardGroup.insert(0, &member);
+  }
+  auto target = deployment.plan.config;
+  target.nLogicalCores = 4;
+  using Fit = ApplicationDeployment::TopologyFit;
+  auto text = [](const String& value) {
+    return std::string_view(reinterpret_cast<const char *>(value.data()), value.size());
+  };
+
+  // This Brain cannot activate a topology change: the reason says so.
+  String reason = {};
+  suite.expect(deployment.tryArmStatefulTopology(target, &reason) == Fit::pending &&
+                   reason == "pending: this Brain cannot activate a topology change"_ctv,
+               "topology_arm_declined_names_the_activation_blocker");
+
+  // Placement alone: a machine hosting a live member of the group is not
+  // eligible, so only the fourth machine is, for three members.
+  Vector<ApplicationDeployment::StatefulPlacement> selected;
+  const Vector<uint32_t> oneGroup = {0, 0, 0};
+  reason.clear();
+  suite.expect(deployment.selectTopologyPlacements(target, oneGroup, selected, &reason) == Fit::shortfall &&
+                   text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 3 members; 3 host a live member of the group (0 could take one beside a single blue member)") &&
+                   text(reason).ends_with("4 of 4 schedulable machines have room for a member at the target size"),
+               "topology_shortfall_names_the_group_and_the_machines_holding_its_members");
+
+  // The report: the current reason with its age on every evaluation, one
+  // operator message per distinct reason.
+  const uint32_t messagesBefore = brain.progressCount;
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  deployment.reportStatefulTopologyArmDeclined(reason, 4, 1'000'000);
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  deployment.reportStatefulTopologyArmDeclined(reason, 4, 1'120'000);
+  const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
+  const bool aged = states.size() == 1 && text(states[0].name).starts_with("stateful.topologyArmDeclined: shortfall: ") &&
+      states[0].value == 120.0;
+  String other = {};
+  other.assign("pending: a vertical resize is waiting for members to report"_ctv);
+  deployment.reportStatefulTopologyArmDeclined(other, 4, 1'240'000);
+  suite.expect(aged && brain.progressCount == messagesBefore + 2 &&
+                   text(brain.lastProgressMessage).starts_with("a worker topology upgrade to 4 cores is required but not armed (240s so far): pending: "),
+               "topology_arm_decline_reports_its_reason_and_age_once_per_reason");
+  deployment.clearStatefulTopologyArmDeclined();
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  deployment.reportStatefulTopologyArmDeclined(other, 4, 2'000'000);
+  suite.expect(ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment).back().value == 0.0 &&
+                   brain.progressCount == messagesBefore + 3,
+               "topology_arm_decline_age_restarts_after_arming");
+  thisBrain = savedBrain;
+}
+
+// Green placement (coordinator ruling, 14 Dec): a green member may share a
+// machine with a blue member of its group only when no free machine is
+// left; never two green or two blue of one group on a machine; the rack cap
+// is unchanged and a co-located green counts toward it.
+static void testGreenBesideBluePlacement(TestSuite& suite)
+{
+  using Fit = ApplicationDeployment::TopologyFit;
+  struct Host { uint32_t rack; uint32_t blues; };
+  auto run = [&](const Vector<Host>& layout, uint32_t greens, Vector<uint32_t>& placedOn, uint32_t& besideBlue, String& reason) -> Fit {
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack racks[6] = {};
+    Machine hosts[6] = {};
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.nLogicalCores = 1;
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.nShardGroups = 1;
+    for (uint32_t i = 0; i < 6; ++i) racks[i].uuid = 0x1975b000 + i;
+    Vector<ContainerView *> blues = {};
+    for (uint32_t i = 0; i < layout.size(); ++i)
+    {
+      auto& host = hosts[i];
+      host.uuid = 0x1975b100 + i;
+      host.rack = &racks[layout[i].rack];
+      host.state = MachineState::healthy;
+      host.lifetime = MachineLifetime::owned;
+      host.nLogicalCores_available = 8; // room for several members
+      host.memoryMB_available = 16'384;
+      host.storageMB_available = 16'384;
+      host.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      seedPlacementInventory(host, 4096, 4096);
+      host.rack->machines.insert(&host);
+      brain.racks.insert_or_assign(host.rack->uuid, host.rack);
+      brain.machines.insert(&host);
+      for (uint32_t b = 0; b < layout[i].blues; ++b)
+      {
+        ContainerView *member = new ContainerView();
+        member->uuid = 0x1975b200 + i * 8 + b;
+        member->machine = &host;
+        member->deploymentID = deployment.plan.config.deploymentID();
+        member->applicationID = deployment.plan.config.applicationID;
+        member->isStateful = true;
+        member->shardGroup = 0;
+        member->state = ContainerState::healthy;
+        deployment.containers.insert(member);
+        deployment.containersByShardGroup.insert(0, member);
+        host.upsertContainerIndexEntry(member->deploymentID, member);
+        blues.push_back(member);
+      }
+    }
+    auto target = deployment.plan.config;
+    target.nLogicalCores = 2;
+    Vector<uint32_t> groups = {};
+    for (uint32_t g = 0; g < greens; ++g) groups.push_back(0);
+    Vector<ApplicationDeployment::StatefulPlacement> selected;
+    reason.clear();
+    const Fit fit = deployment.selectTopologyPlacements(target, groups, selected, &reason);
+    placedOn.clear();
+    besideBlue = 0;
+    for (const auto& placement : selected)
+      for (uint32_t i = 0; i < layout.size(); ++i)
+        if (placement.machine == &hosts[i])
+        {
+          placedOn.push_back(i);
+          if (layout[i].blues) ++besideBlue;
+        }
+    for (ContainerView *member : blues)
+    {
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      delete member;
+    }
+    deployment.containers.clear();
+    deployment.containersByShardGroup.clear();
+    thisBrain = savedBrain;
+    return fit;
+  };
+  auto text = [](const String& value) {
+    return std::string_view(reinterpret_cast<const char *>(value.data()), value.size());
+  };
+  Vector<uint32_t> placedOn = {};
+  uint32_t besideBlue = 0;
+  String reason = {};
+
+  // (1) A free machine takes the green member; no blue machine is used.
+  Fit fit = run({{0, 1}, {1, 1}, {2, 1}, {3, 0}}, 1, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::ready && placedOn.size() == 1 && placedOn[0] == 3 && besideBlue == 0,
+               "green_member_goes_to_a_free_machine_before_any_blue_machine");
+
+  // (2) No free machine: each green member goes beside exactly one blue.
+  fit = run({{0, 1}, {1, 1}, {2, 1}}, 3, placedOn, besideBlue, reason);
+  bool distinct = placedOn.size() == 3 && placedOn[0] != placedOn[1] && placedOn[1] != placedOn[2] && placedOn[0] != placedOn[2];
+  suite.expect(fit == Fit::ready && distinct && besideBlue == 3,
+               "green_member_shares_a_machine_with_one_blue_member_when_no_machine_is_free");
+
+  // (3) Never two green or two blue of one group on a machine: a machine
+  // holding two blue members takes no green, and a machine with room for
+  // several greens takes one. The rest waits, and the reason says why.
+  fit = run({{0, 2}, {1, 1}}, 3, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::shortfall && text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 3 members; 2 host a live member of the group (1 could take one beside a single blue member)"),
+               "green_placement_never_doubles_a_group_on_a_machine_and_names_the_shortfall");
+
+  // (4) The rack cap holds in the fallback: two blue members fill their
+  // rack's green-time cap, so neither machine there takes a green; a blue
+  // alone on its rack may.
+  fit = run({{0, 1}, {0, 1}, {1, 1}}, 2, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::shortfall && text(reason).starts_with("shortfall: shard group 0 has 1 eligible machines for 2 members; 3 host a live member of the group (1 could take one beside a single blue member)"),
+               "green_beside_blue_respects_the_rack_cap");
+  // A staged green counts toward its rack's cap whether it shares a machine
+  // or not: with the free machine's green on rack 1 beside rack 1's blue,
+  // rack 1's blue machine takes no green.
+  fit = run({{0, 1}, {1, 1}, {1, 0}}, 3, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::shortfall && text(reason).starts_with("shortfall: shard group 0 cannot place 1 members within its rack cap"),
+               "a_staged_green_counts_toward_its_racks_cap_in_the_fallback");
+
+  // (5) The fallback is per placement: once a free machine exists, the next
+  // green member uses it.
+  fit = run({{0, 1}, {1, 1}, {2, 1}, {3, 0}}, 2, placedOn, besideBlue, reason);
+  suite.expect(fit == Fit::ready && placedOn.size() == 2 && besideBlue == 1 &&
+                   (placedOn[0] == 3 || placedOn[1] == 3),
+               "green_placement_uses_a_free_machine_whenever_one_exists");
+}
+
+// Recovery progress at the Brain (contract-recovery-progress.md). A launch
+// that advances is judged by its stall bound; a held member is never judged,
+// killed or replaced, its hold is replicated, and every operation it blocks
+// waits and names it. A stalled member that is its group's last data holder
+// is held, not replaced. A replayed relaunch report is recorded once.
+static void testRecoveryProgressAtTheBrain(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack racks[3] = {};
+  Machine hosts[3] = {};
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.nLogicalCores = 1;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.nShardGroups = 1;
+  ContainerView members[3] = {};
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    racks[i].uuid = 0x1980b000 + i;
+    hosts[i].uuid = 0x1980b100 + i;
+    hosts[i].rack = &racks[i];
+    hosts[i].state = MachineState::healthy;
+    auto& member = members[i];
+    member.uuid = 0x1980b200 + i;
+    member.machine = &hosts[i];
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.isStateful = true;
+    member.shardGroup = 0;
+    member.state = ContainerState::scheduled;
+    deployment.containers.insert(&member);
+    deployment.containersByShardGroup.insert(0, &member);
+    brain.containers.insert_or_assign(member.uuid, &member);
+  }
+  ContainerView& a = members[0];
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+
+  ProdigyRecoveryProgress frame = {};
+  frame.phase = RecoveryPhase::seeding;
+  frame.value = 1;
+  frame.total = 10;
+  const uint32_t messagesBefore = brain.progressCount;
+  deployment.noteRecoveryProgress(&a, frame, nowMs);
+  suite.expect(a.recoveryProgressReported && deployment.recoveryAdjustedDueMs(a.uuid, nowMs + 10) == nowMs + 120'000 &&
+                   deployment.recoveryAdjustedDueMs(members[1].uuid, nowMs + 10) == nowMs + 10 &&
+                   brain.progressCount == messagesBefore + 1,
+               "brain_recovery_progress_moves_the_launch_deadline_to_the_stall_bound_from_the_last_advance");
+
+  ProdigyRecoveryProgress held = {};
+  held.phase = RecoveryPhase::held;
+  held.reason.assign("journal corrupt; operator restore required"_ctv);
+  deployment.noteRecoveryProgress(&a, held, nowMs);
+  ContainerPlan replicated = a.generatePlan(deployment.plan);
+  String serialized = {};
+  ContainerPlan restored = {};
+  const bool roundTrip = BitseryEngine::serialize(serialized, replicated) && BitseryEngine::deserializeSafe(serialized, restored);
+  suite.expect(a.recoveryHeld && deployment.recoveryAdjustedDueMs(a.uuid, nowMs) == INT64_MAX && roundTrip &&
+                   restored.recoveryHeld && restored.recoveryHeldReason == held.reason && restored.recoveryHeldSinceMs == a.recoveryHeldSinceMs,
+               "brain_held_member_is_never_judged_and_its_hold_is_replicated");
+
+  const uint32_t blocksBefore = brain.progressCount;
+  const bool blocked = deployment.heldMemberBlocks(std::string_view("topology arming")) &&
+      deployment.heldMemberBlocks(std::string_view("topology arming"));
+  auto text = [](const String& value) {
+    return std::string_view(reinterpret_cast<const char *>(value.data()), value.size());
+  };
+  suite.expect(blocked && brain.progressCount == blocksBefore + 1 &&
+                   text(brain.lastProgressMessage).starts_with("topology arming waits: held member ") &&
+                   text(brain.lastProgressMessage).ends_with(": journal corrupt; operator restore required"),
+               "brain_held_member_blocks_an_operation_and_names_itself_once");
+
+  String deadline = {};
+  deadline.assign("container did not report healthy within 30000 ms of starting deployment 1"_ctv);
+  deployment.containerFailed(&a, nowMs, prodigyContainerHealthDeadlineSignal, deadline, false);
+  suite.expect(deployment.containers.contains(&a) && a.state == ContainerState::scheduled && deployment.toSchedule.empty() &&
+                   a.nCrashes == 0,
+               "brain_held_member_is_never_killed_or_replaced_by_a_health_deadline");
+
+  frame.value = 2;
+  deployment.noteRecoveryProgress(&a, frame, nowMs);
+  suite.expect(!a.recoveryHeld && !deployment.heldMemberBlocks(std::string_view("topology arming")),
+               "brain_a_later_progress_frame_clears_the_hold");
+
+  // No healthy sibling: the stalled member may hold its group's only data.
+  String stalled = {};
+  stalled.assign("recovery stalled in phase seeding at 2 of 10 for 120004 ms"_ctv);
+  deployment.containerFailed(&a, nowMs, prodigyContainerHealthDeadlineSignal, stalled, false);
+  suite.expect(a.recoveryHeld && deployment.containers.contains(&a) && deployment.toSchedule.empty() &&
+                   text(a.recoveryHeldReason).starts_with("stalled and is its group's last data holder"),
+               "brain_stalled_last_data_holder_is_held_not_replaced");
+
+  thisBrain = savedBrain;
+}
+
 static void testContestedTopologyPlacement(TestSuite& suite)
 {
   TestBrain brain;
@@ -4548,12 +4882,16 @@ static void testContestedTopologyPlacement(TestSuite& suite)
                "topology_reassigns_shared_host_without_moving_a_live_member");
   selected.clear();
   ordered[6]->hardware.inventoryComplete = false;
-  suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::pending && selected.empty(),
+  String reason = {};
+  suite.expect(deployment.selectTopologyPlacements(target, groups, selected, &reason) == Fit::pending && selected.empty() &&
+                   reason == "pending: the machines' placement inventory is incomplete"_ctv,
                "topology_missing_inventory_cannot_establish_a_shortfall");
   ordered[6]->hardware.inventoryComplete = true;
   ordered[6]->nLogicalCores_available = 1;
-  suite.expect(deployment.selectTopologyPlacements(target, groups, selected) == Fit::shortfall &&
-                   deployment.containers.size() == 6 && deployment.toSchedule.empty(),
+  reason.clear();
+  suite.expect(deployment.selectTopologyPlacements(target, groups, selected, &reason) == Fit::shortfall &&
+                   deployment.containers.size() == 6 && deployment.toSchedule.empty() &&
+                   std::string_view(reinterpret_cast<const char *>(reason.data()), reason.size()).starts_with("shortfall: "),
                "topology_no_alternate_assignment_does_not_charge_a_subset");
 
   // Members 1 and 4 are in different groups on separate full hosts.
@@ -5826,6 +6164,169 @@ static bool statefulGrowthInvariantHolds(const TestBrain& brain, const Applicati
 // one that is still above grows exactly one group. nTargetBase follows
 // nShardGroups on every path: repeated held fires, a stateful surge scaler, a
 // direction flip while held, the last member turning healthy and the handoff.
+// Victor's rule (14 Dec): a stateful store's cores may go down, only in place
+// and never below the plan's submitted request; its memory and storage never
+// go down. The floor is durable on the plan, so a promoted master, which
+// first sees the store already grown, scales down to the same place. The
+// stateless path uses the same floor.
+static void testCPUDecreaseStopsAtTheDurableFloor(TestSuite& suite)
+{
+  {
+    DeploymentPlan plan = {};
+    plan.config.nLogicalCores = 4;
+    plan.config.memoryMB = 512;
+    plan.config.storageMB = 256;
+    plan.verticalFloor.record(plan.config);
+    plan.config.nLogicalCores = 6;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, plan);
+    DeploymentPlan replicated = {};
+    const bool decoded = BitseryEngine::deserializeSafe(serialized, replicated);
+    suite.expect(decoded && replicated.verticalFloor.nLogicalCores == 4 && replicated.verticalFloor.memoryMB == 512 &&
+                     replicated.verticalFloor.storageMB == 256 && replicated.config.nLogicalCores == 6,
+                 "deployment_plan_carries_its_vertical_floor_through_replication");
+  }
+
+  enum class Kind : uint32_t { statefulInPlace, statefulConstructiveOnly, stateless };
+  for (const Kind kind : {Kind::statefulInPlace, Kind::statefulConstructiveOnly, Kind::stateless})
+  {
+    const bool stateful = kind != Kind::stateless;
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack rack;
+    rack.uuid = 0x19740000 + uint32_t(kind) * 0x1000;
+    Machine machine;
+    ScopedSocketPair sockets;
+    const bool ready = sockets.create(suite, "cpu_decrease_floor_socket") &&
+        seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000b01, "cpu-decrease-floor"_ctv, sockets);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+
+    // Submitted at four shared cores; an earlier master grew it to six.
+    // This master is promoted and starts from the replicated plan.
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, stateful);
+    deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
+    deployment.plan.config.sharedCPUMillis = 1'500;
+    applicationApplyCPUCoreTarget(deployment.plan.config, 4);
+    deployment.plan.verticalFloor.record(deployment.plan.config);
+    applicationApplyCPUCoreTarget(deployment.plan.config, 6);
+    deployment.plan.moveConstructively = kind == Kind::statefulConstructiveOnly;
+    deployment.plan.stateful.allowUpdateInPlace = kind == Kind::statefulInPlace;
+    deployment.state = DeploymentState::running;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    const uint32_t memoryBefore = deployment.plan.config.memoryMB;
+    const uint32_t storageBefore = deployment.plan.config.storageMB;
+
+    ContainerView *members[2] = {};
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *member = new ContainerView();
+      member->uuid = rack.uuid + 0x200 + index;
+      member->isStateful = stateful;
+      member->deploymentID = deployment.plan.config.deploymentID();
+      member->applicationID = deployment.plan.config.applicationID;
+      member->machine = &machine;
+      member->lifetime = ApplicationLifetime::base;
+      member->state = ContainerState::healthy;
+      member->runtime_nLogicalCores = 6;
+      member->runtime_memoryMB = deployment.plan.config.totalMemoryMB();
+      member->runtime_storageMB = deployment.plan.config.totalStorageMB();
+      deployment.containers.insert(member);
+      brain.containers.insert_or_assign(member->uuid, member);
+      machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
+      members[index] = member;
+    }
+    machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
+    machine.isolatedLogicalCoresCommitted = 0;
+    machine.sharedCPUMillisCommitted = 0;
+    prodigyAdjustMachineCPUCommitment(&machine, deployment.plan.config, 2);
+
+    const VerticalScaler cpuDown = sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1);
+    deployment.plan.verticalScalers.push_back(cpuDown);
+    if (stateful)
+    {
+      // Admission refuses this rule; one carried by an older plan never acts.
+      VerticalScaler memoryDown = sharedCPUScaler(Scaler::Direction::downscale, 1.0, 64);
+      memoryDown.resource = ScalingDimension::memory;
+      deployment.plan.verticalScalers.push_back(memoryDown);
+    }
+    const int64_t intervalMs = int64_t(cpuDown.minEvaluationIntervalSeconds) * 1000;
+    int64_t at = Time::now<TimeResolution::ms>() + intervalMs + 1;
+    Vector<uint32_t> cores = {};
+    bool everyStepInPlaceDown = true;
+    uint32_t commandsSent = 0;
+    for (uint32_t round = 0; round < 4; ++round)
+    {
+      brain.metrics.record(deployment.plan.config.deploymentID(), members[0]->uuid,
+                           ProdigyMetrics::runtimeContainerCpuUtilPctKey(), at - 1, .25);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, at);
+      for (const SharedCPUResourceCommand& command : sharedCPUResourceCommands(machine))
+      {
+        ++commandsSent;
+        everyStepInPlaceDown &= command.isDownscale && command.cores == deployment.plan.config.nLogicalCores;
+      }
+      machine.neuron.wBuffer.clear();
+      cores.push_back(deployment.plan.config.nLogicalCores);
+      for (ContainerView *member : members)
+        deployment.observeVerticalResize(member, applicationSharedCPUCoreHint(deployment.plan.config),
+                                         deployment.plan.config.totalMemoryMB(), deployment.plan.config.totalStorageMB(), at);
+      at += intervalMs + 1;
+    }
+    const bool reachedFloor = cores.size() == 4 && cores[0] == 5 && cores[1] == 4 && cores[2] == 4 && cores[3] == 4;
+    if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+      dprintf(STDERR_FILENO, "cpu_decrease_floor kind=%u cores=%u,%u,%u,%u commands=%u\n", uint32_t(kind),
+              cores.size() > 0 ? cores[0] : 0, cores.size() > 1 ? cores[1] : 0, cores.size() > 2 ? cores[2] : 0,
+              cores.size() > 3 ? cores[3] : 0, commandsSent);
+    bool reported = false;
+    for (const ScalerState& state : ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment))
+      reported = reported || stringContains(state.name, "stateful.cpuDecreaseRefused");
+
+    switch (kind)
+    {
+      case Kind::statefulInPlace:
+        {
+          suite.expect(ready && reachedFloor && commandsSent == 4 && everyStepInPlaceDown &&
+                           deployment.plan.config.memoryMB == memoryBefore && deployment.plan.config.storageMB == storageBefore,
+                       "stateful_cpu_goes_down_in_place_to_the_durable_floor_and_not_below_after_a_takeover");
+          suite.expect(!deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending() &&
+                           deployment.containers.size() == 2,
+                       "stateful_cpu_decrease_in_place_builds_no_cohort");
+          break;
+        }
+      case Kind::statefulConstructiveOnly:
+        {
+          suite.expect(ready && cores.size() == 4 && cores[3] == 6 && commandsSent == 0 && reported &&
+                           !deployment.statefulWorkerTopologyUpgradePending && !deployment.statefulDeferredScaleIntentPending() &&
+                           brain.memberRelocation(deployment.plan.config.deploymentID()) == nullptr &&
+                           deployment.toSchedule.empty() && deployment.containers.size() == 2 &&
+                           deployment.plan.config.memoryMB == memoryBefore,
+                       "stateful_cpu_decrease_never_schedules_a_constructive_move");
+          break;
+        }
+      case Kind::stateless:
+        {
+          suite.expect(ready && reachedFloor && commandsSent == 4 && everyStepInPlaceDown,
+                       "stateless_cpu_goes_down_to_the_durable_floor_after_a_takeover");
+          break;
+        }
+    }
+
+    for (ContainerView *member : members)
+    {
+      deployment.containers.erase(member);
+      machine.removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.machines.erase(&machine);
+    brain.racks.erase(rack.uuid);
+    thisBrain = savedBrain;
+  }
+}
+
 static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
 {
     ScopedFreshRing ring;
@@ -13192,6 +13693,23 @@ static bool shardGroupMachinesSeparated(const Machine *machines, uint32_t nMachi
   return true;
 }
 
+// The green-beside-blue rule (coordinator ruling, 14 Dec): never two green
+// or two blue members of one group on a machine.
+static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachines, const ApplicationDeployment& deployment,
+                                       uint32_t shardGroup)
+{
+  for (uint32_t index = 0; index < nMachines; ++index)
+  {
+    uint32_t green = 0, blue = 0;
+    for (const ContainerView *container : deployment.containers)
+      if (container && container->machine == &machines[index] && container->shardGroup == shardGroup &&
+          container->state != ContainerState::destroyed)
+        (ProdigyDeploymentTargetTestAccess::green(deployment, container) ? green : blue) += 1;
+    if (green > 1 || blue > 1) return false;
+  }
+  return true;
+}
+
 static void testShardGroupSeparationHelperCountsEveryLiveMember(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -13446,7 +13964,9 @@ static void testShardGroupSeparationLossDuringRollingUpdate(TestSuite& suite)
 }
 
 // Gap 5: worker-topology green bootstrap admits two members per rack. Blues
-// hold M0..M2. A single spare M3 cannot fund the complete green group.
+// hold M0..M2 and a single spare M3 is free. The green group is charged
+// whole or not at all: M3 takes one green and, with no other free machine,
+// the rest go beside single blues; never two of a colour on a machine.
 static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
 {
   {
@@ -13500,8 +14020,16 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
 
     brain.servingRecoveryReady = true;
     deployment.startStatefulWorkerTopologyUpgradeTargets();
-    suite.expect(ready && locked && deployment.containers.size() == 3 && deployment.toSchedule.empty() &&
-                     machines[3].memoryMB_available == 8192 && shardGroupMachinesSeparated(machines, 4, {&deployment}),
+    uint32_t greens = 0, onSpare = 0;
+    for (const ContainerView *container : deployment.containers)
+      if (ProdigyDeploymentTargetTestAccess::green(deployment, container))
+      {
+        ++greens;
+        onSpare += container->machine == &machines[3];
+      }
+    const bool whole = (deployment.containers.size() == 3 && deployment.toSchedule.empty() && machines[3].memoryMB_available == 8192) ||
+        (greens == 3 && onSpare == 1);
+    suite.expect(ready && locked && whole && shardGroupColoursSeparated(machines, 4, deployment),
                  "shard_separation_green_bootstrap_never_charges_an_incomplete_cohort");
     deployment.toSchedule.clear();
     brain.deployments.clear();
@@ -13912,6 +14440,9 @@ int main(void)
     testConcurrentStatefulBudgetHolds(suite);
     testStatefulVerticalGrowthRule(suite);
     testContestedTopologyPlacement(suite);
+    testTopologyArmDeclineReasons(suite);
+    testGreenBesideBluePlacement(suite);
+    testRecoveryProgressAtTheBrain(suite);
     if (selector != nullptr)
     {
       testPartialGreenRecoveryScheduling(suite);
@@ -14174,6 +14705,7 @@ int main(void)
     testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
     testMixedCPUModesStepOnOneMachine(suite);
     testDedicatedPlacementNeverOvercommitsSharedPool(suite);
+    testCPUDecreaseStopsAtTheDurableFloor(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
@@ -19497,6 +20029,7 @@ int main(void)
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
   testDedicatedPlacementNeverOvercommitsSharedPool(suite);
   testMixedCPUModesStepOnOneMachine(suite);
+  testCPUDecreaseStopsAtTheDurableFloor(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {
     ScopedFreshRing ring;

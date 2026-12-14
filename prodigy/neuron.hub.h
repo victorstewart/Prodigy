@@ -811,6 +811,34 @@ public:
         queuePackedFrame(ContainerTopic::nametagSourceBaseline, encoded);
   }
 
+  // ContainerTopic::recoveryProgress: a forward-only recovery value. While it
+  // advances, the health deadline bounds a lack of progress, not the total
+  // recovery time. Send the first frame as soon as the phase and total are
+  // known, on each advance, and repeat the current value at most every 5 s.
+  bool reportRecoveryProgress(RecoveryPhase phase, uint64_t value, uint64_t total)
+  {
+    if (phase == RecoveryPhase::held) return false;
+    ProdigyRecoveryProgress progress = {};
+    progress.phase = phase;
+    progress.value = value;
+    progress.total = total;
+    String payload = {};
+    return ProdigyWire::serializeRecoveryProgressPayload(payload, progress) &&
+        queuePackedFrame(ContainerTopic::recoveryProgress, payload);
+  }
+
+  // Held, needs an operator (at most 128 bytes of reason). Valid in any
+  // state; a later progress frame before healthy, or healthy, clears it.
+  bool reportRecoveryHeld(const String& reason)
+  {
+    ProdigyRecoveryProgress progress = {};
+    progress.phase = RecoveryPhase::held;
+    progress.reason = reason;
+    String payload = {};
+    return ProdigyWire::serializeRecoveryProgressPayload(payload, progress) &&
+        queuePackedFrame(ContainerTopic::recoveryProgress, payload);
+  }
+
   bool acknowledgeStatefulMemberRetirement(const ProdigyStatefulMemberRetirementNotice& notice)
   {
     ProdigyStatefulMemberRetirementAck ack = {};

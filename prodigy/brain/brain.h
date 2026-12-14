@@ -12704,6 +12704,14 @@ public:
            statefulServingPeersCapable();
   }
 
+  const char *statefulTopologyRetirementActivationBlocker(void) const override
+  {
+    if (pendingMothershipUpdateArtifact != nullptr) return "a Mothership update artifact is pending";
+    if (updateSelfState != UpdateSelfState::idle) return "a Brain self-update is in progress";
+    if (!statefulServingPeersCapable()) return "a Brain peer has not acknowledged the stateful serving capability";
+    return "";
+  }
+
   bool containerRetirementPeerCapabilityCurrent(BrainView *peer) const
   {
     return peer != nullptr && !peer->quarantined && peer->registrationFresh && peerSocketActive(peer) &&
@@ -14870,6 +14878,9 @@ public:
     container->lifetime = plan.lifetime;
     container->state = plan.state;
     container->runtimeReady = plan.runtimeReady;
+    container->recoveryHeld = plan.recoveryHeld;
+    container->recoveryHeldReason = plan.recoveryHeldReason;
+    container->recoveryHeldSinceMs = plan.recoveryHeldSinceMs;
     if (container->runtimeReady == false)
     {
       container->clearStatefulTopologyCutoverBarrier();
@@ -14906,10 +14917,16 @@ public:
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
     container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
 
+    deployment->restoreShardGrowthSubscriptions(container, plan, plan.state, plan.runtimeReady);
+
     if (mesh != nullptr)
     {
+      // As on the Neuron upload path: only subscriptions active at the
+      // recorded state, and none for an excluded reseed predecessor.
+      const bool reseedPredecessor = container->isStateful && statefulReseedPredecessorExcluded(container);
       for (const auto& [service, subscription] : container->subscriptions)
       {
+        if (reseedPredecessor || !serviceBlueprintActiveAtContainerState(subscription, plan.state)) continue;
         mesh->logSubscription(container,
                               subscription.service,
                               subscription.nature,
@@ -29031,6 +29048,9 @@ public:
         PRODIGY_DEBUG_FLUSH();
         const bool recoveringDeployment = deployment->plan.config.type != ApplicationType::task &&
                                           deployment->state == DeploymentState::none;
+        // A healthy report ends any recovery and clears a hold.
+        container->recoveryProgressReported = false;
+        deployment->clearRecoveryHeld(container);
         deployment->containerIsHealthy(container);
         (void)advanceTlsResumptionLifecycleForDeployment(deployment->plan, Time::now<TimeResolution::ms>(), false);
         replicateContainerRuntimeStateToFollowers(container);
@@ -53825,6 +53845,9 @@ public:
             rejectInvalidPlan(planFailure);
             return;
           }
+          // The submitted request is the floor vertical scaling never goes
+          // below. It is replicated with the plan, so every master uses it.
+          deployment->plan.verticalFloor.record(deployment->plan.config);
 
           // A deployment ID is the durable identity of its plan, container
           // image, storage ownership, and replication state.  Tasks retain
@@ -56147,6 +56170,10 @@ public:
             container->applicationID = plan.config.applicationID;
             container->lifetime = plan.lifetime;
             container->state = uploadedState;
+            // The Neuron's record of a hold is authoritative for its member.
+            container->recoveryHeld = plan.recoveryHeld;
+            container->recoveryHeldReason = plan.recoveryHeldReason;
+            container->recoveryHeldSinceMs = plan.recoveryHeldSinceMs;
             const bool unresolvedWormholeRuntime =
                 container->wormholeRuntimePendingMachines.empty() == false ||
                 container->wormholeRuntimeFailedMachines.empty() == false;
@@ -56193,6 +56220,7 @@ public:
             container->holdPlanPairings(plan);
             noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
             const bool reseedPredecessor = statefulReseedPredecessorExcluded(container);
+            deploymentIt->second->restoreShardGrowthSubscriptions(container, plan, uploadedState, container->runtimeReady);
             if (previousState == ContainerState::healthy &&
                 uploadedState == ContainerState::healthy &&
                 previousPairingAddress != container->pairingAddress())
@@ -56624,6 +56652,29 @@ public:
           uint128_t containerUUID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
           noteContainerLaunchSettled(containerUUID, neuron);
+          break;
+        }
+      case NeuronTopic::containerRecoveryProgress:
+        {
+          // containerUUID(16) RecoveryProgress lastAdvanceMs(8): only the
+          // machine that owns the member can report its recovery.
+          uint128_t containerUUID = 0;
+          int64_t lastAdvanceMs = 0;
+          ProdigyRecoveryProgress frame = {};
+          if (!ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID, frame, lastAdvanceMs))
+            break;
+          if (containerRuntimeStateRetired(masterAuthorityRuntimeState, containerUUID)) break;
+          auto it = containers.find(containerUUID);
+          if (it == containers.end() || it->second == nullptr) break;
+          ContainerView *container = it->second;
+          if (!container->machine || !neuron || neuron->machine != container->machine || neuron != &container->machine->neuron)
+          {
+            basics_log("brain rejected recovery progress from a different machine uuid=%llu\n", (unsigned long long)containerUUID);
+            break;
+          }
+          auto deploymentIt = deployments.find(container->deploymentID);
+          if (deploymentIt == deployments.end() || deploymentIt->second == nullptr) break;
+          deploymentIt->second->noteRecoveryProgress(container, frame, lastAdvanceMs);
           break;
         }
       case NeuronTopic::containerRuntimeReady:

@@ -23107,6 +23107,27 @@ LOCAL_RUNTIME
 
                 plan.config.msTilHealthy = uint32_t(value);
               }
+              else if (subkey.equal("msRecoveryStall"_ctv)) // 0 = 120 s; else 10 s .. 1 hour, above the 5 s progress heartbeat
+              {
+                if (subfield.value.type() != simdjson::dom::element_type::INT64)
+                {
+                  basics_log("config.msRecoveryStall requires a number\n");
+                  deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+                }
+
+                int64_t value = 0;
+                (void)subfield.value.get(value);
+
+                if (value != 0 && (value < 10'000 || value > 3'600'000))
+                {
+                  basics_log("config.msRecoveryStall value invalid\n");
+                  deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+                }
+
+                plan.config.msRecoveryStall = uint32_t(value);
+              }
               else if (subkey.equal("sTilHealthcheck"_ctv)) // seconds, 1..60000 (about 16.7 hours)
               {
                 if (subfield.value.type() != simdjson::dom::element_type::INT64)

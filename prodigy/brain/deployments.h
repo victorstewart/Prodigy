@@ -3575,6 +3575,8 @@ private:
       }
     }
 
+    if (containersAreDead) holdGrowthReplacementsWithoutASource(containersToRedeploy);
+
     for (ContainerView *container : containersToRedeploy)
     {
       countPerMachine[container->machine] -= 1;
@@ -3961,6 +3963,50 @@ private:
         it = containersToRedeploy.erase(it);
       }
     }
+  }
+
+  // A replacement into the newest shard group while it grows seeds from that
+  // group's healthy members. With none healthy it has no source: its slot is
+  // held, and respun at the group's first healthy report.
+  Vector<ContainerView *> heldGrowthReplacements;
+
+  bool newestShardGroupHasHealthyMember(void)
+  {
+    if (!nShardGroups) return false;
+    bool healthy = false;
+    containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
+      healthy = healthy || (member != nullptr && !member->processLost && member->state == ContainerState::healthy);
+    });
+    return healthy;
+  }
+
+  void holdGrowthReplacementsWithoutASource(Vector<ContainerView *>& containersToRedeploy)
+  {
+    if (!plan.isStateful || !deployingNewShardGroup || nShardGroups < 2 || newestShardGroupHasHealthyMember()) return;
+    for (auto it = containersToRedeploy.begin(); it != containersToRedeploy.end();)
+    {
+      ContainerView *container = *it;
+      if (container == nullptr || container->shardGroup != nShardGroups - 1)
+      {
+        ++it;
+        continue;
+      }
+      if (std::find(heldGrowthReplacements.begin(), heldGrowthReplacements.end(), container) == heldGrowthReplacements.end())
+        heldGrowthReplacements.push_back(container);
+      basics_log("spinStateful holdGrowthReplacement deploymentID=%llu uuid=%llu shardGroup=%u: no member of the growing group is healthy\n",
+                 (unsigned long long)plan.config.deploymentID(), (unsigned long long)container->uuid, unsigned(container->shardGroup));
+      it = containersToRedeploy.erase(it);
+    }
+  }
+
+  void releaseHeldGrowthReplacements(void)
+  {
+    if (heldGrowthReplacements.empty() || !newestShardGroupHasHealthyMember()) return;
+    Vector<ContainerView *> release = {};
+    for (ContainerView *container : heldGrowthReplacements)
+      if (containers.contains(container)) release.push_back(container);
+    heldGrowthReplacements.clear();
+    if (!release.empty()) respinContainers(std::move(release), true);
   }
 
   void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups)
@@ -5032,12 +5078,21 @@ public:
   // Count complete green members, never just the delta from blue. The same
   // machine can serve other groups, but its free slots and pools are shared.
   TopologyFit selectTopologyPlacements(const ApplicationConfig& target, const Vector<uint32_t>& groups,
-                                       Vector<StatefulPlacement>& selected)
+                                       Vector<StatefulPlacement>& selected, String *reason = nullptr)
   {
-    if (!thisBrain || !thisBrain->statefulServingRecoveryReady() ||
-        thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
-        thisBrain->memberRelocation(plan.config.deploymentID()) ||
-        !completePlacementInventory()) return TopologyFit::pending;
+    auto pending = [&](std::string_view why) {
+      if (reason)
+      {
+        String text = {};
+        text.assign(why);
+        reason->snprintf<"pending: {}"_ctv>(text);
+      }
+      return TopologyFit::pending;
+    };
+    if (!thisBrain || !thisBrain->statefulServingRecoveryReady()) return pending("stateful serving recovery is not ready");
+    if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return pending("the deployment's launches are fenced");
+    if (thisBrain->memberRelocation(plan.config.deploymentID())) return pending("a member relocation is in flight");
+    if (!completePlacementInventory()) return pending("the machines' placement inventory is incomplete");
 
     Vector<PlacementHost> hosts;
     bytell_hash_set<Machine *> visited;
@@ -5050,14 +5105,52 @@ public:
       available.clearValue();
       if (ticket || !machine || machine->lifetime == MachineLifetime::spot ||
           !thisBrain->machines.contains(machine) || !currentPlacementInventory(machine)) continue;
-      if (!visited.insert(machine).second) return TopologyFit::pending;
+      if (!visited.insert(machine).second) return pending("the machine scan revisited a machine");
       const uint32_t slots = nFitOnMachine(this, machine, nShardGroups, noResourceDelta, &target, false, false);
       if (!slots) continue;
       hosts.push_back({machine, slots, 0});
     }
-    if (available.blocked()) return TopologyFit::pending;
+    if (available.blocked()) return pending("the machine scan is blocked");
 
-    return matchStatefulPlacements(hosts, groups, selected, true);
+    const TopologyFit fit = matchStatefulPlacements(hosts, groups, selected, true, 0, 0, reason);
+    if (fit == TopologyFit::shortfall && reason)
+    {
+      String detail = {};
+      detail.snprintf<"{}; {itoa} of {itoa} schedulable machines have room for a member at the target size"_ctv>(
+          *reason, uint64_t(hosts.size()), uint64_t(visited.size()));
+      reason->assign(detail);
+    }
+    return fit;
+  }
+
+  // A green member may share a machine with a blue member of its group only
+  // when the machine holds exactly that one member, and it is blue: never two
+  // green or two blue of one group on a machine.
+  bool machineHoldsExactlyOneBlueOfShardGroup(Machine *machine, uint32_t shardGroup)
+  {
+    if (machine == nullptr) return false;
+    const uint16_t applicationID = plan.config.applicationID;
+    bytell_hash_set<const ContainerView *> members;
+    auto take = [&](const ContainerView *container, bool checkMachine) {
+      if (container != nullptr && container->shardGroup == shardGroup && container->state != ContainerState::destroyed &&
+          (!checkMachine || container->machine == machine)) members.insert(container);
+    };
+    for (const auto& [deploymentID, indexed] : machine->containersByDeploymentID)
+      if (uint16_t(deploymentID >> 48) == applicationID)
+        for (const ContainerView *container : indexed) take(container, false);
+    auto takeVersion = [&](const ApplicationDeployment *version) {
+      if (version == nullptr || version->plan.config.applicationID != applicationID) return;
+      for (const ContainerView *container : version->containers) take(container, true);
+    };
+    for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous) takeVersion(version);
+    for (const ApplicationDeployment *version = next; version != nullptr; version = version->next) takeVersion(version);
+    if (thisBrain != nullptr)
+      for (const auto& [deploymentID, version] : thisBrain->deployments)
+        if (uint16_t(deploymentID >> 48) == applicationID) takeVersion(version);
+    if (members.size() != 1) return false;
+    // Before an upgrade is armed every member is blue.
+    return statefulWorkerTopologyUpgradeOperationID == 0 ||
+        !containerUsesStatefulWorkerTopologyUpgradeTarget(*members.begin());
   }
 
   ContainerView *memberOnMachineForGroup(Machine *machine, uint32_t group)
@@ -5071,7 +5164,8 @@ public:
 
   TopologyFit matchStatefulPlacements(Vector<PlacementHost>& hosts, const Vector<uint32_t>& groups,
                                        Vector<StatefulPlacement>& result, bool greenBootstrap,
-                                       uint32_t freshMachines = 0, uint32_t membersPerMachine = 0)
+                                       uint32_t freshMachines = 0, uint32_t membersPerMachine = 0,
+                                       String *reason = nullptr)
   {
     using Host = PlacementHost;
     struct Assignment { Host *host; uint32_t group; };
@@ -5099,6 +5193,8 @@ public:
     }
     for (auto& need : needs)
     {
+      uint32_t hostingLiveMember = 0, atRackCap = 0;
+      Vector<Host *> besideBlue = {};
       for (auto& host : hosts)
       {
         if (!host.retained.empty())
@@ -5107,22 +5203,57 @@ public:
           if (!freshMachines && std::binary_search(host.retained.begin(), host.retained.end(), need.group))
             --need.count;
         }
-        else if (machineHostsLiveShardGroupMember(host.machine, need.group) ||
-            replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
-                maxReplicasPerRackForShardGroup(need.group, greenBootstrap)) continue;
+        else if (machineHostsLiveShardGroupMember(host.machine, need.group))
+        {
+          ++hostingLiveMember;
+          if (greenBootstrap && machineHoldsExactlyOneBlueOfShardGroup(host.machine, need.group) &&
+              replicaCountForShardGroupOnRack(need.group, host.machine->rack) <
+                  maxReplicasPerRackForShardGroup(need.group, greenBootstrap))
+            besideBlue.push_back(&host);
+          continue;
+        }
+        else if (replicaCountForShardGroupOnRack(need.group, host.machine->rack) >=
+                 maxReplicasPerRackForShardGroup(need.group, greenBootstrap))
+        {
+          ++atRackCap;
+          continue;
+        }
         need.choices.push_back(&host);
         ++host.eligibleGroups;
       }
+      // A green member goes beside a blue one only for the members the free
+      // machines cannot take. Free machines come first in the choice order,
+      // so each placement prefers one; the rack cap still applies below.
+      uint32_t sharing = 0;
+      if (need.choices.size() < need.count)
+        for (Host *host : besideBlue)
+        {
+          need.choices.push_back(host);
+          ++host->eligibleGroups;
+          ++sharing;
+        }
       // In a sizing probe, fresh machines have distinct racks and a
       // common shape. First satisfy every group that cannot fit on them
       // alone. No fresh slot is returned as a physical placement.
       need.residual = std::min(need.count, freshMachines);
       need.count -= need.residual;
-      if (need.choices.size() < need.count) return TopologyFit::shortfall;
+      if (need.choices.size() < need.count)
+      {
+        if (reason)
+          reason->snprintf<"shortfall: shard group {itoa} has {itoa} eligible machines for {itoa} members; {itoa} host a live member of the group ({itoa} could take one beside a single blue member) and {itoa} are at the group's rack cap"_ctv>(
+              need.group, uint64_t(need.choices.size()), need.count, hostingLiveMember, sharing, atRackCap);
+        return TopologyFit::shortfall;
+      }
     }
     uint64_t capacity = selected.size();
     for (auto& host : hosts) capacity += std::min(host.slots, host.eligibleGroups);
-    if (capacity + freshSlots < groups.size()) return TopologyFit::shortfall;
+    if (capacity + freshSlots < groups.size())
+    {
+      if (reason)
+        reason->snprintf<"shortfall: the eligible machines have {itoa} slots for {itoa} members"_ctv>(
+            uint64_t(capacity + freshSlots), uint64_t(groups.size()));
+      return TopologyFit::shortfall;
+    }
 
     // Keep the scheduler's order for groups with equal slack.
     std::stable_sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
@@ -5145,7 +5276,12 @@ public:
         --host->slots;
         if (!--need.count) break;
       }
-      if (need.count && !contested) return TopologyFit::shortfall;
+      if (need.count && !contested)
+      {
+        if (reason)
+          reason->snprintf<"shortfall: shard group {itoa} cannot place {itoa} members within its rack cap"_ctv>(need.group, need.count);
+        return TopologyFit::shortfall;
+      }
     }
     if (selected.size() == groups.size()) return complete();
 
@@ -5208,7 +5344,12 @@ public:
     };
     for (const Need& need : needs)
       for (uint32_t i = 0; i < need.count; ++i)
-        if (!augment(need.group)) return TopologyFit::shortfall;
+        if (!augment(need.group))
+        {
+          if (reason)
+            reason->snprintf<"shortfall: no reassignment frees a slot for shard group {itoa}"_ctv>(need.group);
+          return TopologyFit::shortfall;
+        }
     if (!freshMachines) return complete();
 
     // Reduce the total deficit without decreasing any group's matched
@@ -5223,18 +5364,40 @@ public:
     return selected.size() + freshSlots >= groups.size() ? TopologyFit::ready : TopologyFit::shortfall;
   }
 
-  TopologyFit tryArmStatefulTopology(const ApplicationConfig& target)
+  TopologyFit tryArmStatefulTopology(const ApplicationConfig& target, String *reason = nullptr)
   {
-    if (!thisBrain || !thisBrain->statefulTopologyRetirementActivationEnabled() ||
-        !thisBrain->statefulServingRecoveryReady() || !nShardGroups || nShardGroups > maxStatefulShardGroups ||
-        statefulScaleIntentOwnedBySuccessor() ||
-        !statefulShardGroupGrowthReady() || !verticalResizeUnobservedMembers.empty())
+    auto pending = [&](std::string_view why) {
+      if (reason)
+      {
+        String text = {};
+        text.assign(why);
+        reason->snprintf<"pending: {}"_ctv>(text);
+      }
       return TopologyFit::pending;
+    };
+    if (!thisBrain) return pending("no Brain");
+    if (!thisBrain->statefulTopologyRetirementActivationEnabled())
+      return pending(thisBrain->statefulTopologyRetirementActivationBlocker());
+    if (!thisBrain->statefulServingRecoveryReady()) return pending("stateful serving recovery is not ready");
+    if (!nShardGroups || nShardGroups > maxStatefulShardGroups) return pending("the shard group count is unknown or out of range");
+    if (statefulScaleIntentOwnedBySuccessor()) return pending("a successor deployment owns the scale intent");
+    String growth = {};
+    if (!statefulShardGroupGrowthReady(&growth)) return pending(std::string_view(reinterpret_cast<const char *>(growth.data()), growth.size()));
+    if (!verticalResizeUnobservedMembers.empty()) return pending("a vertical resize is waiting for members to report");
+    if (const ContainerView *held = recoveryHeldMember())
+    {
+      (void)heldMemberBlocks(std::string_view("topology arming"));
+      String uuid = {};
+      uuid.assignItoh(held->uuid);
+      String why = {};
+      why.snprintf<"held member {}: {}"_ctv>(uuid, held->recoveryHeldReason);
+      return pending(std::string_view(reinterpret_cast<const char *>(why.data()), why.size()));
+    }
     Vector<uint32_t> groups;
     for (uint32_t group = 0; group < nShardGroups; ++group)
       for (uint32_t i = 0; i < statefulShardGroupReplicaCount; ++i) groups.push_back(group);
     Vector<StatefulPlacement> selected;
-    const auto fit = selectTopologyPlacements(target, groups, selected);
+    const auto fit = selectTopologyPlacements(target, groups, selected, reason);
     if (fit == TopologyFit::ready)
       armStatefulWorkerTopologyUpgrade(prodigyStatefulWorkerCountForLogicalCores(plan.config.nLogicalCores),
           prodigyStatefulWorkerCountForLogicalCores(target.nLogicalCores), uint16_t(target.nLogicalCores),
@@ -6581,9 +6744,35 @@ public:
     }
   }
 
-  uint32_t statefulVerticalTarget(ScalingDimension resource, uint32_t current,
-                                  uint32_t growth, uint32_t deferred) const
+  // The base is the plan's recorded floor, never the config a master first
+  // happened to see: after a takeover the store may have grown, and the
+  // adjustment then starts from what it holds.
+  void initializeVerticalResourceBase(void)
   {
+    if (verticalResourceBaseInitialized) return;
+    const VerticalScalingFloor& floor = plan.verticalFloor;
+    const bool recorded = floor.recorded();
+    verticalResourceBase_nLogicalCores = recorded ? std::min(floor.nLogicalCores, plan.config.nLogicalCores) : plan.config.nLogicalCores;
+    verticalResourceBase_memoryMB = recorded ? std::min(floor.memoryMB, plan.config.memoryMB) : plan.config.memoryMB;
+    verticalResourceBase_storageMB = recorded ? std::min(floor.storageMB, plan.config.storageMB) : plan.config.storageMB;
+    verticalAdjustment_nLogicalCores = int32_t(int64_t(plan.config.nLogicalCores) - verticalResourceBase_nLogicalCores);
+    verticalAdjustment_memoryMB = int32_t(int64_t(plan.config.memoryMB) - verticalResourceBase_memoryMB);
+    verticalAdjustment_storageMB = int32_t(int64_t(plan.config.storageMB) - verticalResourceBase_storageMB);
+    verticalResourceBaseInitialized = true;
+  }
+
+  // A stateful store never gives back memory or storage (Victor, 14 Dec);
+  // its cores may go down, to the plan's floor and never below it.
+  uint32_t statefulVerticalTarget(ScalingDimension resource, uint32_t current,
+                                  int64_t delta, uint32_t deferred) const
+  {
+    if (delta < 0)
+    {
+      if (resource != ScalingDimension::cpu) return current;
+      const uint32_t floor = std::min(current, std::max<uint32_t>(1, verticalResourceBase_nLogicalCores));
+      return uint32_t(std::max<int64_t>(int64_t(current) + delta, floor));
+    }
+    const uint64_t growth = uint64_t(delta);
     if (!growth && deferred <= current) return current;
     const uint32_t maximum = statefulVerticalCeiling(resource);
     const uint32_t ceiling = maximum ? maximum : UINT32_MAX;
@@ -6762,6 +6951,7 @@ public:
 
   bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
   {
+    if (heldMemberBlocks(std::string_view("shard growth"))) return false;
     ShardPlacements selected = {};
     bool ignored = false;
     if (!selectNextStatefulShardGroup(selected, shortfall ? *shortfall : ignored)) return false;
@@ -7086,6 +7276,8 @@ private:
     {
       return;
     }
+    // Constructive retirement never retires a held member; it waits.
+    if (heldMemberBlocks(std::string_view("constructive retirement"))) return;
 
     // This call may start an asynchronous durable-authority admission.  It
     // deliberately queues no destruction until that owner re-enters here.
@@ -7242,13 +7434,10 @@ private:
         it = container->subscriptions.emplace(service, Subscription(service, startAt, stopAt, nature)).first;
       }
 
-      if (startAt == ContainerState::scheduled)
-      {
-        if (container->state == ContainerState::scheduled || container->state == ContainerState::healthy)
-        {
-          if (publish) thisBrain->mesh->subscribe(service, container, it->second.nature, false);
-        }
-      }
+      // An added or re-declared subscription active at the member's state
+      // subscribes now; equality with a later state change would miss it.
+      if (publish && serviceBlueprintActiveAtContainerState(it->second, container->state))
+        thisBrain->mesh->subscribe(service, container, it->second.nature, false);
     };
 
     auto eraseSubscription = [&](uint64_t service) -> void {
@@ -8193,12 +8382,7 @@ private:
         }
         else if (scaler.direction == Scaler::Direction::downscale && value <= scaler.threshold)
         {
-          // Safety invariant: stateful deployments are never allowed to autoscale down.
-          if (plan.isStateful)
-          {
-            continue;
-          }
-
+          // scalerActs admits a stateful downscale rule only for CPU.
           consumer(scaler, false);
         }
       }
@@ -8274,20 +8458,23 @@ private:
         case ScalingDimension::runtimeIngressQueueWaitComposite:
         case ScalingDimension::runtimeIngressHandlerComposite: return;
       }
-      fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
-      // Stateful rules only grow. Keep a full unsigned request until the
-      // ceiling is applied, even if several metrics fire together.
-      if (plan.isStateful) *delta = std::min<int64_t>(UINT32_MAX, *delta + scaler.increment);
-      else *delta = int32_t(scaleUp ? *delta + scaler.increment : *delta - scaler.increment);
+      // A stateful upscale keeps a full unsigned request until the ceiling
+      // is applied, even if several metrics fire together. Only an upscale
+      // presses on the ceiling.
+      if (plan.isStateful)
+      {
+        if (scaleUp) fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
+        *delta = std::clamp<int64_t>(*delta + (scaleUp ? int64_t(scaler.increment) : -int64_t(scaler.increment)),
+                                     -int64_t(UINT32_MAX), UINT32_MAX);
+      }
+      else
+      {
+        fired |= ProdigyMetrics::maskForScalingDimension(scaler.resource);
+        *delta = int32_t(scaleUp ? *delta + scaler.increment : *delta - scaler.increment);
+      }
     });
 
-    if (verticalResourceBaseInitialized == false)
-    {
-      verticalResourceBase_nLogicalCores = plan.config.nLogicalCores;
-      verticalResourceBase_memoryMB = plan.config.memoryMB;
-      verticalResourceBase_storageMB = plan.config.storageMB;
-      verticalResourceBaseInitialized = true;
-    }
+    initializeVerticalResourceBase();
 
     if (plan.isStateful)
     {
@@ -8296,7 +8483,7 @@ private:
         statefulShardGrowthHeldSinceMs = 0;
         withdrawLowDemand(MachineCapacityDemand::Purpose::resize);
         withdrawLowDemand(MachineCapacityDemand::Purpose::shard);
-        co_return;
+        if (cpuDiff >= 0) co_return;
       }
       growStatefulStore(fired, cpuDiff, memoryDiff, storageDiff, queryTimeMs);
       co_return;
@@ -8346,7 +8533,14 @@ private:
   {
     if (scaler.minEvaluationIntervalSeconds == 0) return false;
     if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
-    else return true;
+    else return !statefulRuleWouldLowerMemoryOrStorage(scaler);
+  }
+
+  // Plan admission refuses such a rule; one carried by an older replicated
+  // plan never acts.
+  bool statefulRuleWouldLowerMemoryOrStorage(const VerticalScaler& scaler) const
+  {
+    return plan.isStateful && scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu;
   }
 
   bool inertScalersReported = false;
@@ -8359,7 +8553,9 @@ private:
     auto report = [&](const auto& scaler, const char *kind) {
       if (scalerActs(scaler)) return;
       const char *reason = scaler.minEvaluationIntervalSeconds == 0 ? "it has no minEvaluationIntervalSeconds"
-          : "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape";
+          : !plan.isStateful || std::is_same_v<std::decay_t<decltype(scaler)>, HorizontalScaler>
+          ? "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape"
+          : "a stateful deployment never lowers memory or storage";
       basics_log("autoscale rule disabled deploymentID=%llu %sScalers name=%.*s: %s\n",
                  (unsigned long long)plan.config.deploymentID(), kind, int(scaler.name.size()),
                  reinterpret_cast<const char *>(scaler.name.data()), reason);
@@ -8375,6 +8571,7 @@ private:
   // a larger authorized shape is a request, never a ceiling.
   void growStatefulStore(uint64_t fired, int64_t cpuDiff, int64_t memoryDiff, int64_t storageDiff, int64_t nowMs)
   {
+    if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
       if (ProdigyMetrics::maskHasScalingDimension(fired, resource) && statefulVerticalAtCeiling(resource))
       {
@@ -8385,12 +8582,12 @@ private:
 
     const auto& live = plan.config;
     const bool retry = cpuDiff > 0 && statefulDeferredScaleIntentPending();
-    const uint32_t nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, uint32_t(cpuDiff),
+    const uint32_t nextCores = statefulVerticalTarget(ScalingDimension::cpu, live.nLogicalCores, cpuDiff,
                                                       retry ? deferredStatefulTargetLogicalCores : 0);
     const bool retain = retry && nextCores > live.nLogicalCores;
-    const uint32_t nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, uint32_t(memoryDiff),
+    const uint32_t nextMemoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, memoryDiff,
                                                          retain ? deferredStatefulTargetMemoryMB : 0);
-    const uint32_t nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, uint32_t(storageDiff),
+    const uint32_t nextStorageMB = statefulVerticalTarget(ScalingDimension::storage, live.storageMB, storageDiff,
                                                           retain ? deferredStatefulTargetStorageMB : 0);
     if (nextCores == live.nLogicalCores && nextMemoryMB == live.memoryMB && nextStorageMB == live.storageMB) return;
     if (!statefulVerticalTargetFitsCounters(nextCores, nextMemoryMB, nextStorageMB)) return;
@@ -8400,17 +8597,37 @@ private:
     nextConfig.memoryMB = nextMemoryMB;
     nextConfig.storageMB = nextStorageMB;
 
-    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores, plan.stateful.allowUpdateInPlace))
+    if (nextCores < live.nLogicalCores && !plan.stateful.allowUpdateInPlace)
+    {
+      // Cores go down only in place. No cohort is built and no member is
+      // relaunched merely to give cores back; memory and storage still step.
+      reportStatefulCPUDecreaseRefused(nowMs);
+      applicationApplyCPUCoreTarget(nextConfig, live.nLogicalCores);
+      if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
+    }
+    else if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores, plan.stateful.allowUpdateInPlace))
     {
       if (plan.moveConstructively)
       {
         // The plan forbids changing a running member: a new cohort with the
         // larger grant is built beside the old one.
-        if (!thisBrain->statefulTopologyRetirementActivationEnabled() || tryArmStatefulTopology(nextConfig) == TopologyFit::shortfall)
+        String reason = {};
+        TopologyFit fit = TopologyFit::pending;
+        const bool enabled = thisBrain->statefulTopologyRetirementActivationEnabled();
+        if (!enabled)
+        {
+          String blocker = {};
+          blocker.assign(std::string_view(thisBrain->statefulTopologyRetirementActivationBlocker()));
+          reason.snprintf<"pending: {}"_ctv>(blocker);
+        }
+        else fit = tryArmStatefulTopology(nextConfig, &reason);
+        if (!enabled || fit == TopologyFit::shortfall)
           requestDeferredStatefulTopologyTarget(uint16_t(nextCores), nextMemoryMB, nextStorageMB);
-        autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u\n",
+        if (fit == TopologyFit::ready) clearStatefulTopologyArmDeclined();
+        else reportStatefulTopologyArmDeclined(reason, nextCores, nowMs);
+        autoscaleTrace("autoscale topologyUpgradeRequired deploymentID=%llu cores=%u->%u pending=%u reason=%s\n",
                        (unsigned long long)live.deploymentID(), unsigned(live.nLogicalCores), unsigned(nextCores),
-                       unsigned(statefulWorkerTopologyUpgradePending));
+                       unsigned(statefulWorkerTopologyUpgradePending), fit == TopologyFit::ready ? "armed" : reason.c_str());
         return;
       }
       // Neither in place nor constructive: the plan leaves no way to give the
@@ -8452,6 +8669,18 @@ private:
   }
 
   bool statefulCPUStepRefusalReported = false;
+  bool statefulCPUDecreaseRefusalReported = false;
+
+  void reportStatefulCPUDecreaseRefused(int64_t nowMs)
+  {
+    String name;
+    name.assign("stateful.cpuDecreaseRefused"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (statefulCPUDecreaseRefusalReported) return;
+    statefulCPUDecreaseRefusalReported = true;
+    thisBrain->pushSpinApplicationProgressToMothership(this,
+        "a CPU rule asked for fewer cores, but the plan does not allow in-place updates; a stateful store gives cores back only in place, so cores stay as they are"_ctv);
+  }
 
   void reportStatefulCPUStepRefused(int64_t nowMs)
   {
@@ -8998,9 +9227,10 @@ public:
         ContainerView *victim = nullptr;
         for (ContainerView *container : containers)
         {
+          // A held member is never the one a scale-in retires.
           if (container == nullptr || container->lifetime != lifetime || container->machine == nullptr ||
               container->state != ContainerState::healthy || container->plannedWork != nullptr ||
-              recoveredStatelessContainerHostIsLive(container) == false)
+              container->recoveryHeld || recoveredStatelessContainerHostIsLive(container) == false)
           {
             continue;
           }
@@ -11378,7 +11608,8 @@ public:
   DeploymentPlan plan;
 
   // Vertical autoscale is an in-place resource modifier over a stable deployment identity.
-  // Keep signed deltas relative to the initial requested floor so we can scale back down safely.
+  // Keep signed deltas relative to the plan's durable floor (its submitted
+  // request) so every master scales back down to the same place.
   bool verticalResourceBaseInitialized = false;
   uint32_t verticalResourceBase_nLogicalCores = 0;
   uint32_t verticalResourceBase_memoryMB = 0;
@@ -11489,6 +11720,83 @@ public:
   // 3) on containers to be created or destroyed in order to continue making scheduling progress
   // 4) on other deployments to complete compactions for us
 
+  void armShardGroupReadyWhenNewestHealthy(void)
+  {
+    if (!plan.isStateful || !deployingNewShardGroup || !nShardGroups || !newestShardGroupIsHealthy()) return;
+    // Removing these subscriptions authorizes data deletion. Give clients
+    // a full grace period after the new group's last healthy transition.
+    // Ring supersedes the old ticket if a recovering target restarts it.
+    shardTimer.setTimeoutSeconds(15);
+    shardTimer.dispatcher = this;
+    shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    Ring::queueTimeout(&shardTimer);
+  }
+
+  // A member of group N subscribes to the sharding and cousin roles of every
+  // prior group until the cull.
+  bool statefulPriorGroupService(const ContainerView *container, uint64_t service) const
+  {
+    if (container == nullptr || !container->isStateful || service == 0) return false;
+    for (uint32_t group = 0; group < container->shardGroup; ++group)
+    {
+      const StatefulMeshRoles roles = statefulMeshRolesForShardGroup(group);
+      if (service == roles.sharding || service == roles.cousin) return true;
+    }
+    return false;
+  }
+
+  // A member has served once it reported healthy. A growth recipient reports
+  // healthy only when its copy is complete, and from that report on its own
+  // seeding subscription starts at scheduled, in the Brain's plan and in the
+  // Neuron's. A member launched by older code without that subscription has
+  // served if it is restored healthy or ready.
+  bool statefulMemberServed(const ContainerView *container, ContainerState restoredState, bool restoredReady) const
+  {
+    const uint64_t seeding = container->effectiveStatefulMeshRoles(plan).seeding;
+    if (auto it = container->subscriptions.find(seeding); seeding != 0 && it != container->subscriptions.end())
+      return it->second.startAt == ContainerState::scheduled;
+    return restoredState == ContainerState::healthy || restoredReady;
+  }
+
+  // Restores a member's shard-growth state from a recorded plan: the
+  // follower's replicated plan or the Neuron's upload. A served member keeps
+  // no prior group's sharding or cousin subscription: its copy is complete,
+  // and a relaunch must not subscribe again and undo the cull that told the
+  // prior groups the copy is over. The Neuron's plan still carries those
+  // entries after the cull, so they are dropped here, before the caller
+  // enters the plan into the mesh. Pairings the member still holds are
+  // restored by the caller, so a cull the previous master never ran still
+  // reaches the prior groups. Growth was never culled, and is resumed, when
+  // a newest-group member that has not served holds such a subscription or
+  // any member of that group still holds such a pairing.
+  void restoreShardGrowthSubscriptions(ContainerView *container, const ContainerPlan& recorded,
+                                       ContainerState restoredState, bool restoredReady)
+  {
+    if (!plan.isStateful || container == nullptr || !container->isStateful) return;
+    const bool served = statefulMemberServed(container, restoredState, restoredReady);
+    Vector<uint64_t> prior = {};
+    for (const auto& [service, subscription] : container->subscriptions)
+    {
+      (void)subscription;
+      if (statefulPriorGroupService(container, service)) prior.push_back(service);
+    }
+    bool paired = false;
+    for (const auto& [service, pairings] : recorded.subscriptionPairings.map)
+    {
+      if (!pairings.empty() && statefulPriorGroupService(container, service)) paired = true;
+    }
+    if (served)
+    {
+      for (uint64_t service : prior) container->subscriptions.erase(service);
+    }
+    if (nShardGroups < 2 || container->shardGroup != nShardGroups - 1) return;
+    if ((prior.empty() == false && !served) || paired)
+    {
+      deployingNewShardGroup = true;
+      armShardGroupReadyWhenNewestHealthy();
+    }
+  }
+
   void cullShardingServices(void)
   {
     // The authority may report completion repeatedly. Only the transition
@@ -11506,7 +11814,11 @@ public:
         // cull sharding service pairings (this is the signal to delete the sharded data!!!!!!)
         thisBrain->mesh->stopSubscription(roles.sharding, container, SubscriptionNature::all, true);
         thisBrain->mesh->stopSubscription(roles.cousin, container, SubscriptionNature::all, true);
+        // The withdrawal is final: no relaunch or restore may subscribe again.
+        container->subscriptions.erase(roles.sharding);
+        container->subscriptions.erase(roles.cousin);
       }
+      thisBrain->replicateContainerRuntimeStateToFollowers(container);
     }
 
     dispatchDeferredStatefulScaleIntent();
@@ -11566,6 +11878,44 @@ public:
       return false;
     }
     return true;
+  }
+
+  // A required worker topology upgrade that is not armed is reported on every
+  // evaluation with its current reason and how long arming has been declined,
+  // so a permanent pending or shortfall shows as a stall with an age. The
+  // operator gets one progress message per distinct reason.
+  String statefulTopologyArmDeclinedReason = {};
+  int64_t statefulTopologyArmDeclinedSinceMs = 0;
+  int64_t statefulTopologyArmDeclinedAtMs = 0;
+  static constexpr int64_t statefulTopologyArmDeclinedRunGapMs = 600'000;
+
+  void reportStatefulTopologyArmDeclined(const String& reason, uint32_t targetCores, int64_t nowMs)
+  {
+    // A decline after a long quiet gap starts a new run: the upgrade was not
+    // required in between.
+    if (statefulTopologyArmDeclinedSinceMs == 0 || nowMs - statefulTopologyArmDeclinedAtMs > statefulTopologyArmDeclinedRunGapMs)
+    {
+      statefulTopologyArmDeclinedSinceMs = nowMs;
+      statefulTopologyArmDeclinedReason.clear();
+    }
+    statefulTopologyArmDeclinedAtMs = nowMs;
+    const int64_t declinedSeconds = (nowMs - statefulTopologyArmDeclinedSinceMs) / 1000;
+    String name;
+    name.snprintf<"stateful.topologyArmDeclined: {}"_ctv>(reason);
+    lastScalerStates.emplace_back(name, double(declinedSeconds), nowMs);
+    if (statefulTopologyArmDeclinedReason == reason) return;
+    statefulTopologyArmDeclinedReason.assign(reason);
+    String message;
+    message.snprintf<"a worker topology upgrade to {itoa} cores is required but not armed ({itoa}s so far): {}"_ctv>(
+        targetCores, uint64_t(declinedSeconds), reason);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  void clearStatefulTopologyArmDeclined(void)
+  {
+    statefulTopologyArmDeclinedReason.clear();
+    statefulTopologyArmDeclinedSinceMs = 0;
+    statefulTopologyArmDeclinedAtMs = 0;
   }
 
   // Report a fired grow step that growth is not ready to admit. Nothing is
@@ -12055,68 +12405,75 @@ public:
 
     if (containersToRedeploy.size() > 0)
     {
-      class DrainStack final : public CoroutineStack
-      {
-        uint32_t consumers = 0;
-        bool finished = false;
-
-      public:
-
-        void co_consume(void) override
-        {
-          consumers += 1;
-          CoroutineStack::co_consume();
-          consumers -= 1;
-          if (finished && consumers == 0)
-          {
-            delete this;
-          }
-        }
-
-        void finish(void)
-        {
-          finished = true;
-          if (consumers == 0)
-          {
-            delete this;
-          }
-        }
-      };
-      DrainStack *coro = new DrainStack();
-
-      bool setCanaryClockAfter = false;
-
-      if (nTargetCanary < nDeployedCanary)
-      {
-        Ring::queueCancelTimeout(&canaryTimer); // if there are other canaries they get an extended lease
-        setCanaryClockAfter = true;
-      }
-
-      if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-            if (plan.isStateful)
-            {
-              spinStateful(coro, containersToRedeploy, failed);
-            }
-            else
-            {
-              spinStateless(coro, containersToRedeploy, failed);
-            }
-          }))
-      {
-        nSuspended += 1;
-        co_await coro->suspendAtIndex(suspendIndex);
-        nSuspended -= 1;
-      }
-
-      if (setCanaryClockAfter)
-      {
-        setCanaryTimeout();
-      }
-
-      coro->finish();
-
-      schedule(nullptr);
+      respinContainers(std::move(containersToRedeploy), failed);
     }
+  }
+
+  // Respin drained or dead members on their own coroutine stack, then
+  // continue scheduling.
+  void respinContainers(Vector<ContainerView *> containersToRedeploy, bool failed)
+  {
+    class DrainStack final : public CoroutineStack
+    {
+      uint32_t consumers = 0;
+      bool finished = false;
+
+    public:
+
+      void co_consume(void) override
+      {
+        consumers += 1;
+        CoroutineStack::co_consume();
+        consumers -= 1;
+        if (finished && consumers == 0)
+        {
+          delete this;
+        }
+      }
+
+      void finish(void)
+      {
+        finished = true;
+        if (consumers == 0)
+        {
+          delete this;
+        }
+      }
+    };
+    DrainStack *coro = new DrainStack();
+
+    bool setCanaryClockAfter = false;
+
+    if (nTargetCanary < nDeployedCanary)
+    {
+      Ring::queueCancelTimeout(&canaryTimer); // if there are other canaries they get an extended lease
+      setCanaryClockAfter = true;
+    }
+
+    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+          if (plan.isStateful)
+          {
+            spinStateful(coro, containersToRedeploy, failed);
+          }
+          else
+          {
+            spinStateless(coro, containersToRedeploy, failed);
+          }
+        }))
+    {
+      nSuspended += 1;
+      co_await coro->suspendAtIndex(suspendIndex);
+      nSuspended -= 1;
+    }
+
+    if (setCanaryClockAfter)
+    {
+      setCanaryTimeout();
+    }
+
+    coro->finish();
+
+    schedule(nullptr);
   }
 
   void handleContainerStateChange(ContainerView *container, bool notifyContainer)
@@ -12264,7 +12621,12 @@ public:
     // scheduled, so every relaunch keeps its feeders, as every other
     // member's does.
     if (container->isStateful)
-      prodigyStatefulSeedingSubscribesFromScheduled(container->subscriptions, container->effectiveStatefulMeshRoles(plan).seeding);
+    {
+      const uint64_t seeding = container->effectiveStatefulMeshRoles(plan).seeding;
+      if (auto it = container->subscriptions.find(seeding); seeding != 0 && it != container->subscriptions.end() &&
+          it->second.startAt == ContainerState::healthy)
+        container->setSubscriptionStart(seeding, ContainerState::scheduled);
+    }
     clearEquivalentHealthyWaiters(container);
     container->replayActivePairingsToSelf();
     container->replayActivePairingsToPeers();
@@ -12316,16 +12678,10 @@ public:
     {
       thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
     }
-    if (plan.isStateful && deployingNewShardGroup && nShardGroups &&
-        container->shardGroup == nShardGroups - 1 && newestShardGroupIsHealthy())
+    if (container->shardGroup == nShardGroups - 1)
     {
-      // Removing these subscriptions authorizes data deletion. Give clients
-      // a full grace period after the new group's last healthy transition.
-      // Ring supersedes the old ticket if a recovering target restarts it.
-      shardTimer.setTimeoutSeconds(15);
-      shardTimer.dispatcher = this;
-      shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
-      Ring::queueTimeout(&shardTimer);
+      armShardGroupReadyWhenNewestHealthy();
+      releaseHeldGrowthReplacements();
     }
     if ((resolvedGrace || resolvedPromotionWait) && state == DeploymentState::none &&
         !thisBrain->deploymentLifecycleRecoveryPending())
@@ -12827,6 +13183,14 @@ public:
 
   void containerFailed(ContainerView *container, int64_t approxTimeMs, int signal, const String& report, bool restarted)
   {
+    // A Neuron replays an in-place relaunch's report after every state
+    // upload until the member is healthy; one already recorded is not a new
+    // failure.
+    if (container != nullptr && restarted)
+      for (const FailureReport& recorded : failureReports)
+        if (recorded.containerUUID == container->uuid && recorded.approxTimeMs == approxTimeMs && recorded.restarted &&
+            recorded.signal == signal)
+          return;
     // Brain can still hear a Neuron report for a process whose predecessor
     // plan has already been retired. The app-head fallback must never debit
     // a healthy successor for that unowned process.
@@ -12894,6 +13258,36 @@ public:
     // by name, with its process killed and nothing relaunched.  A canary is
     // judged at the deadline.  Any other member is held out of service, not
     // replaced: a slow restart never becomes a replacement loop.
+    // One operator message per stalled recovery (the relaunch in place and
+    // the stall after it each say so).
+    static constexpr std::string_view stalledPrefix = std::string_view("recovery stalled");
+    if (report.size() >= stalledPrefix.size() && std::memcmp(report.data(), stalledPrefix.data(), stalledPrefix.size()) == 0)
+    {
+      String uuid = {};
+      uuid.assignItoh(container->uuid);
+      String message = {};
+      message.snprintf<"member {}: {}"_ctv>(uuid, report);
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+
+    // A held member is never killed, relaunched or replaced by a deadline
+    // or a stall, and a stalled last data holder of its group is held for an
+    // operator: both stay out of service with their process left running.
+    if (signal == prodigyContainerHealthDeadlineSignal &&
+        (container->recoveryHeld || stalledLastDataHolder(container, report)))
+    {
+      if (!container->recoveryHeld)
+      {
+        String reason = {};
+        reason.snprintf<"stalled and is its group's last data holder; held for an operator: {}"_ctv>(report);
+        if (reason.size() > prodigyRecoveryProgressReasonMaxBytes) reason.resize(prodigyRecoveryProgressReasonMaxBytes);
+        setRecoveryHeld(container, reason, Time::now<TimeResolution::ms>());
+      }
+      if (eraseLateLaunchHealthGrace(container->uuid)) thisBrain->noteLateLaunchHealthGraceChanged();
+      promotionAwaitedLaunches.erase(container->uuid);
+      return;
+    }
+
     if (signal == prodigyContainerHealthDeadlineSignal)
     {
       for (ApplicationDeployment *owner = this; owner != nullptr; owner = owner->next)
@@ -15085,6 +15479,159 @@ public:
     return state == DeploymentState::none || state == DeploymentState::deploying || state == DeploymentState::canaries;
   }
 
+  // Recovery progress and held members (contract-recovery-progress.md).
+  // A launch that reports progress is judged by its stall bound, not by
+  // the total time it takes; a held member is never judged at all.
+  bool deployWaitingOnHeldMember = false;
+  bytell_hash_set<uint128_t> heldMemberBlockReported;
+
+  static ContainerView *firstRecoveryHeldMember(const bytell_hash_set<ContainerView *>& members)
+  {
+    for (ContainerView *member : members)
+      if (member != nullptr && member->recoveryHeld && member->state != ContainerState::destroyed) return member;
+    return nullptr;
+  }
+
+  ContainerView *recoveryHeldMember(void) const
+  {
+    if (ContainerView *held = firstRecoveryHeldMember(containers)) return held;
+    return previous != nullptr ? firstRecoveryHeldMember(previous->containers) : nullptr;
+  }
+
+  // An operation a held member blocks (an in-place update, a constructive
+  // retirement, topology arming, shard growth, a vertical step) waits and
+  // reports "held member <uuid>: <reason>" once per member.
+  bool heldMemberBlocks(std::string_view operation)
+  {
+    ContainerView *held = recoveryHeldMember();
+    if (held == nullptr)
+    {
+      heldMemberBlockReported.clear();
+      return false;
+    }
+    if (!heldMemberBlockReported.contains(held->uuid) && thisBrain != nullptr)
+    {
+      heldMemberBlockReported.insert(held->uuid);
+      String uuid = {};
+      uuid.assignItoh(held->uuid);
+      String what = {};
+      what.assign(operation);
+      String message = {};
+      message.snprintf<"{} waits: held member {}: {}"_ctv>(what, uuid, held->recoveryHeldReason);
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+    return true;
+  }
+
+  // The deadline a launch is judged at: never for a held member; for one
+  // still advancing, the stall bound from its last advance.
+  int64_t recoveryAdjustedDueMs(uint128_t uuid, int64_t dueAtMs) const
+  {
+    if (thisBrain == nullptr) return dueAtMs;
+    auto found = thisBrain->containers.find(uuid);
+    if (found == thisBrain->containers.end() || found->second == nullptr) return dueAtMs;
+    const ContainerView *member = found->second;
+    if (member->recoveryHeld) return INT64_MAX;
+    if (!member->recoveryProgressReported) return dueAtMs;
+    return std::max(dueAtMs, member->recoveryLastAdvanceMs + prodigyRecoveryStallMs(plan.config));
+  }
+
+  void setRecoveryHeld(ContainerView *container, const String& reason, int64_t nowMs)
+  {
+    if (container->recoveryHeld && container->recoveryHeldReason == reason) return;
+    if (!container->recoveryHeld) container->recoveryHeldSinceMs = nowMs;
+    container->recoveryHeld = true;
+    container->recoveryHeldReason = reason;
+    if (thisBrain == nullptr) return;
+    thisBrain->replicateContainerRuntimeStateToFollowers(container);
+    String uuid = {};
+    uuid.assignItoh(container->uuid);
+    String message = {};
+    message.snprintf<"member {} is held: {}; operator action required"_ctv>(uuid, reason);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  void clearRecoveryHeld(ContainerView *container)
+  {
+    if (!container->recoveryHeld) return;
+    container->recoveryHeld = false;
+    container->recoveryHeldReason.clear();
+    container->recoveryHeldSinceMs = 0;
+    heldMemberBlockReported.erase(container->uuid);
+    if (thisBrain == nullptr) return;
+    thisBrain->replicateContainerRuntimeStateToFollowers(container);
+    String uuid = {};
+    uuid.assignItoh(container->uuid);
+    String message = {};
+    message.snprintf<"member {} is no longer held"_ctv>(uuid);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    armLateLaunchHealthDeadline();
+    if (statefulWorkerTopologyUpgradePending) resumeStatefulTopologyRetirement();
+    // A rollout that waited on this member resumes.
+    for (ApplicationDeployment *version = this; version != nullptr; version = version->next)
+    {
+      if (version->deployWaitingOnHeldMember && version->recoveryHeldMember() == nullptr)
+      {
+        version->deployWaitingOnHeldMember = false;
+        version->deploy();
+        break;
+      }
+    }
+  }
+
+  // NeuronTopic::containerRecoveryProgress. Not durable except held; the
+  // Neuron replays its latest frame to a new master.
+  void noteRecoveryProgress(ContainerView *container, const ProdigyRecoveryProgress& frame, int64_t lastAdvanceMs)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    if (frame.held())
+    {
+      setRecoveryHeld(container, frame.reason, nowMs);
+      return;
+    }
+    clearRecoveryHeld(container);
+    const ProdigyRecoveryProgress previousFrame = container->recoveryProgress;
+    const bool hadFrame = container->recoveryProgressReported;
+    container->recoveryProgress = frame;
+    container->recoveryProgressReported = true;
+    container->recoveryLastAdvanceMs = lastAdvanceMs > 0 ? lastAdvanceMs : nowMs;
+    // One message per phase change and per 10% step of a known total.
+    const auto decile = [](const ProdigyRecoveryProgress& progress) -> uint64_t {
+      return progress.total ? std::min<uint64_t>(progress.value, progress.total) * 10 / progress.total : 0;
+    };
+    if (thisBrain != nullptr &&
+        (!hadFrame || previousFrame.phase != frame.phase || (frame.total && decile(frame) != decile(previousFrame))))
+    {
+      String uuid = {};
+      uuid.assignItoh(container->uuid);
+      String message = {};
+      if (frame.total)
+        message.snprintf<"member {} recovering: {} {itoa} of {itoa} ({itoa}%)"_ctv>(
+            uuid, String(prodigyRecoveryPhaseName(frame.phase)), frame.value, frame.total,
+            std::min<uint64_t>(frame.value, frame.total) * 100 / frame.total);
+      else
+        message.snprintf<"member {} recovering: {} {itoa}"_ctv>(uuid, String(prodigyRecoveryPhaseName(frame.phase)), frame.value);
+      thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    }
+    armLateLaunchHealthDeadline();
+  }
+
+  // A stalled stateful member with no healthy sibling in its group may be
+  // the last holder of its group's acknowledged data: an empty replacement
+  // could recover nothing from anyone. It is held for an operator instead.
+  bool stalledLastDataHolder(const ContainerView *container, const String& report)
+  {
+    static constexpr std::string_view stalled = std::string_view("recovery stalled");
+    if (!plan.isStateful || container == nullptr || !container->isStateful || report.size() < stalled.size() ||
+        std::memcmp(report.data(), stalled.data(), stalled.size()) != 0) return false;
+    bool healthySibling = false;
+    containersByShardGroup.forEntries(container->shardGroup, [&](ContainerView *member) {
+      healthySibling = healthySibling || (member != nullptr && member != container && !member->processLost &&
+                                          member->state == ContainerState::healthy);
+    });
+    return !healthySibling;
+  }
+
   // A repeated Neuron report cannot extend an existing grace period.
   bool holdLateAwaitedLaunch(ContainerView *container)
   {
@@ -15131,8 +15678,9 @@ public:
     if (Ring::getRingFD() <= 0 || !thisBrain->canControlNeurons()) return;
     int64_t soonest = INT64_MAX;
     for (const auto& grace : thisBrain->lateLaunchHealthGraces)
-      if (grace.deploymentID == plan.config.deploymentID()) soonest = std::min(soonest, grace.dueAtMs);
-    for (const auto& [uuid, dueAtMs] : promotionAwaitedLaunches) soonest = std::min(soonest, dueAtMs);
+      if (grace.deploymentID == plan.config.deploymentID())
+        soonest = std::min(soonest, recoveryAdjustedDueMs(grace.containerUUID, grace.dueAtMs));
+    for (const auto& [uuid, dueAtMs] : promotionAwaitedLaunches) soonest = std::min(soonest, recoveryAdjustedDueMs(uuid, dueAtMs));
     if (soonest == INT64_MAX)
     {
       cancelLateLaunchHealthDeadline();
@@ -15273,7 +15821,7 @@ public:
         pruned = true;
         continue;
       }
-      if (nowMs >= it->dueAtMs) overdue.push_back(it->containerUUID);
+      if (nowMs >= recoveryAdjustedDueMs(it->containerUUID, it->dueAtMs)) overdue.push_back(it->containerUUID);
       ++it;
     }
     if (pruned) thisBrain->noteLateLaunchHealthGraceChanged();
@@ -15290,7 +15838,7 @@ public:
         it = promotionAwaitedLaunches.erase(it);
         continue;
       }
-      if (nowMs >= it->second) promotionOverdue.push_back(it->first);
+      if (nowMs >= recoveryAdjustedDueMs(it->first, it->second)) promotionOverdue.push_back(it->first);
       ++it;
     }
     for (uint128_t uuid : promotionOverdue)
@@ -17330,6 +17878,14 @@ public:
   void deploy(void)
   {
     if (thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) co_return;
+    // A version change updates members in place or retires them
+    // constructively; neither touches a held member. The rollout waits and
+    // resumes when the member is no longer held.
+    if (plan.isStateful && previous != nullptr && heldMemberBlocks(std::string_view("the stateful version change")))
+    {
+      deployWaitingOnHeldMember = true;
+      co_return;
+    }
     if (plan.isStateful)
     {
       prodigyLogDeployHeapSnapshot(
@@ -17858,6 +18414,44 @@ public:
     return true;
   }
 
+  // Per recovering member: phase, value of total (with a percent when the
+  // total is known), the time since its last advance and its current
+  // deadline. Per held member: the reason, since when, and that an operator
+  // must act. Carried in the report's hold text, within its 4096 bytes.
+  void reportMemberRecovery(DeploymentStatusReport& report)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    for (const ContainerView *member : containers)
+    {
+      if (member == nullptr) continue;
+      String line = {};
+      String uuid = {};
+      uuid.assignItoh(member->uuid);
+      if (member->recoveryHeld)
+        line.snprintf<"member {} held since {itoa} ms ago: {}; operator action required"_ctv>(
+            uuid, uint64_t(std::max<int64_t>(nowMs - member->recoveryHeldSinceMs, 0)), member->recoveryHeldReason);
+      else if (member->recoveryProgressReported && member->state != ContainerState::healthy)
+      {
+        const ProdigyRecoveryProgress& progress = member->recoveryProgress;
+        const int64_t sinceMs = std::max<int64_t>(nowMs - member->recoveryLastAdvanceMs, 0);
+        const int64_t deadlineMs = member->recoveryLastAdvanceMs + prodigyRecoveryStallMs(plan.config) - nowMs;
+        if (progress.total)
+          line.snprintf<"member {} recovering: {} {itoa} of {itoa} ({itoa}%), last advance {itoa} ms ago, deadline in {itoa} ms"_ctv>(
+              uuid, String(prodigyRecoveryPhaseName(progress.phase)), progress.value, progress.total,
+              std::min<uint64_t>(progress.value, progress.total) * 100 / progress.total, uint64_t(sinceMs),
+              uint64_t(std::max<int64_t>(deadlineMs, 0)));
+        else
+          line.snprintf<"member {} recovering: {} {itoa}, last advance {itoa} ms ago, deadline in {itoa} ms"_ctv>(
+              uuid, String(prodigyRecoveryPhaseName(progress.phase)), progress.value, uint64_t(sinceMs),
+              uint64_t(std::max<int64_t>(deadlineMs, 0)));
+      }
+      else continue;
+      if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(line);
+    }
+  }
+
   DeploymentStatusReport generateReport(void)
   {
     DeploymentStatusReport report {};
@@ -17918,6 +18512,7 @@ public:
       appendDemands(false);
     }
     reportRecoveryPendingInventory(report);
+    reportMemberRecovery(report);
 
     if (failureReports.size() <= maxFailureReports)
     {
