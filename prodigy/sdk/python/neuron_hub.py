@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import errno
 import ipaddress
 import os
 import socket
 import struct
 import sys
+import threading
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, auto
 from typing import Any, Awaitable, Iterable
@@ -1138,6 +1140,81 @@ def encode_single_holder_notice(notice: SingleHolderNotice) -> bytes:
       notice.generation,
       1 if notice.is_holder else 0,
    )
+
+
+@dataclass(frozen=True)
+class ContainerCPURange:
+   """A dedicated-CPU container's cores as the kernel holds them now.
+
+   ContainerParameters.low_cpu and high_cpu are only the cores the container
+   launched on: the Neuron may move them while it runs (a defrag shifts them,
+   an in-place step extends them) and re-pins every pinned thread to the same
+   index.
+   """
+
+   low_cpu: int
+   high_cpu: int
+
+
+# cpu_set_t: 1024 bits.
+_CPU_SET_SIZE = 1024
+
+
+def current_container_cpu_range() -> ContainerCPURange:
+   """The container's current cores, one contiguous range (Linux only).
+
+   Containers do not mount cgroupfs: a short-lived thread asks for every CPU
+   and the kernel clamps the request to the container's cpuset. A shared-CPU
+   container may not set its affinity, so it reads the shared cores it already
+   has. Raises ValueError if the cores are not one contiguous range.
+   """
+   granted: list[set[int]] = []
+   failure: list[BaseException] = []
+
+   def probe() -> None:
+      try:
+         try:
+            # pid 0 is the calling thread.
+            os.sched_setaffinity(0, range(_CPU_SET_SIZE))
+         except OSError:
+            pass
+         granted.append(set(os.sched_getaffinity(0)))
+      except BaseException as error:  # reported on the caller's thread
+         failure.append(error)
+
+   thread = threading.Thread(target=probe, name="prodigy-cpu-range-probe")
+   thread.start()
+   thread.join()
+   if failure:
+      raise failure[0]
+   cpus = sorted(granted[0])
+   if not cpus or cpus[-1] - cpus[0] + 1 != len(cpus):
+      raise ValueError("the container's cores are not one contiguous range")
+   return ContainerCPURange(low_cpu=cpus[0], high_cpu=cpus[-1])
+
+
+def pin_this_thread_to_container_cpu_index(index: int) -> int:
+   """Pin the calling thread to the index-th core of the container's current range.
+
+   The range is read again after pinning: if the Neuron moved the cores in
+   between, the thread is pinned again on the new range. Returns the core.
+   A move after this returns is the Neuron's to follow.
+   """
+   for _ in range(16):
+      before = current_container_cpu_range()
+      if index < 0 or index > before.high_cpu - before.low_cpu:
+         raise IndexError("the index is past the container's last core")
+      cpu = before.low_cpu + index
+      try:
+         os.sched_setaffinity(0, {cpu})
+      except OSError as error:
+         # EINVAL: the core left the container between the read and the pin.
+         if error.errno == errno.EINVAL:
+            continue
+         raise
+      if current_container_cpu_range() == before:
+         return cpu
+   raise BlockingIOError(errno.EAGAIN, "the container's cores kept moving")
 
 
 class NeuronHubDispatch(abc.ABC):
