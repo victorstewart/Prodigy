@@ -54195,6 +54195,7 @@ int main(void)
         "async-core",
         "async-persistence-callers",
         "authority-majority",
+        "authority-replies",
         "async-recovery",
         "async-request",
         "async-retirement",
@@ -54640,10 +54641,11 @@ int main(void)
     testDeploymentIdentityReceipt(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "authority-majority") == 0)
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only &&
+      (strcmp(only, "authority-majority") == 0 || strcmp(only, "authority-replies") == 0))
   {
     TestSuite suite;
-    testAuthorityMajorityCommit(suite);
+    if (strcmp(only, "authority-majority") == 0) testAuthorityMajorityCommit(suite);
     testBoundedAuthorityReplies(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
