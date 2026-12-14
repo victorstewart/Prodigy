@@ -198,12 +198,19 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   if (localMemberBootstrap)
     addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::none);
   // Every other member, whatever it was built from, pairs with each healthy
-  // member of its own group as a feeder for its whole life, so a member that
-  // restarts empty or quarantined can refill itself. The store decides when
-  // to pull; a lone member simply has no feeders. A group of N members holds
-  // N(N-1) seeding pairings, as many as its sibling pairings.
+  // member of its own group as a feeder, so a member that restarts empty or
+  // quarantined can refill itself. The store decides when to pull; a lone
+  // member simply has no feeders. A group of N members holds N(N-1) seeding
+  // pairings, as many as its sibling pairings. A member of a newly
+  // constructed shard group subscribes from its first healthy report: until
+  // then its siblings are as empty as it is, and the database fills it
+  // through the prior groups' sharding pairings. The Brain moves that
+  // subscription to scheduled at the first healthy report, so every later
+  // launch has its feeders.
   else
-    addSubscription(context.roles.seeding, ContainerState::scheduled, ContainerState::destroying);
+    addSubscription(context.roles.seeding,
+                    context.dataStrategy == DataStrategy::sharding ? ContainerState::healthy : ContainerState::scheduled,
+                    ContainerState::destroying);
   switch (context.dataStrategy) {
     case DataStrategy::genesis:
     case DataStrategy::none:

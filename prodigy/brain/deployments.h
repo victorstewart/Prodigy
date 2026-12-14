@@ -12190,6 +12190,16 @@ public:
     // From its first healthy report on, every launch of this member must
     // recover rather than start empty.
     container->initialEmptyStoreAuthorized = false;
+    // A member of a new shard group subscribed to its group's seeding role
+    // only from health; from now on it keeps its feeders through every
+    // relaunch, as every other member does.
+    if (container->isStateful)
+    {
+      const uint64_t seeding = container->effectiveStatefulMeshRoles(plan).seeding;
+      if (auto it = container->subscriptions.find(seeding); seeding != 0 && it != container->subscriptions.end() &&
+          it->second.startAt == ContainerState::healthy)
+        it->second.startAt = ContainerState::scheduled;
+    }
     const bool resolvedGrace = eraseLateLaunchHealthGrace(container->uuid);
     if (resolvedGrace) thisBrain->noteLateLaunchHealthGraceChanged();
     const bool resolvedPromotionWait = promotionAwaitedLaunches.erase(container->uuid) > 0;
