@@ -2697,10 +2697,6 @@ public:
     return true;
   }
 
-  // Blocking form, kept only for ContainerManager::startContainer's legacy
-  // synchronous callers; the Ring paths await the asynchronous form below.
-  bool waitForHostNetkitUdevInitialization(String *failureReport = nullptr);
-
   // systemd-udevd applies per-interface sysctls asynchronously on netdev
   // creation; the source-validation values are written only after it has
   // initialized the host peer. Hosts without udev retain the direct policy
@@ -3059,10 +3055,8 @@ public:
   // resumption nothing of this container is touched if it was destroyed
   // meanwhile, and the setup fails if `current` says the start is no longer
   // wanted; either way the caller's failure path tears down what was built.
-  // blockingLegacy (ContainerManager::startContainer's synchronous callers
-  // only) waits for udev inline instead and never suspends.
   ProdigyHostTask<bool> setupNetworkAsync(CoroutineStack *coro, String *failureReport = nullptr,
-      std::function<bool()> current = {}, bool blockingLegacy = false)
+      std::function<bool()> current = {})
   {
     int hostnetnsfd = Filesystem::openFileAt(-1, "/proc/self/ns/net"_ctv, O_RDONLY);
     if (hostnetnsfd < 0)
@@ -3170,31 +3164,23 @@ public:
     host.bringUp();
     peer.bringUp();
 
-    bool udevInitialized = false;
-    if (blockingLegacy)
+    const std::weak_ptr<uint8_t> lifetime = storageLifetime;
+    bool udevInitialized = co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport);
+    if (lifetime.expired())
     {
-      udevInitialized = waitForHostNetkitUdevInitialization(failureReport);
+      // Destroyed while udev ran: its destroy path owns the netkit pair.
+      ::close(peernetnsfd);
+      ::close(hostnetnsfd);
+      co_return false;
     }
-    else
+    if (udevInitialized && current && current() == false)
     {
-      const std::weak_ptr<uint8_t> lifetime = storageLifetime;
-      udevInitialized = co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport);
-      if (lifetime.expired())
+      if (failureReport)
       {
-        // Destroyed while udev ran: its destroy path owns the netkit pair.
-        ::close(peernetnsfd);
-        ::close(hostnetnsfd);
-        co_return false;
+        failureReport->snprintf<"container {itoa} start was superseded during network setup"_ctv>(plan.uuid);
       }
-      if (udevInitialized && current && current() == false)
-      {
-        if (failureReport)
-        {
-          failureReport->snprintf<"container {itoa} start was superseded during network setup"_ctv>(plan.uuid);
-        }
-        udevInitialized = false;
-        errno = ECANCELED;
-      }
+      udevInitialized = false;
+      errno = ECANCELED;
     }
     if (udevInitialized == false || applyHostNetkitIPv4SourceValidationValues(failureReport) == false)
     {
@@ -4006,7 +3992,6 @@ private:
 class ContainerManager {
 private:
 
-  friend bool Container::waitForHostNetkitUdevInitialization(String *failureReport);
   // Neuron owns retained-process admission and calls the private launch and
   // restore helpers directly.
   friend class Neuron;
@@ -15014,14 +14999,14 @@ public:
   // before touching it: a start abandoned because the container was destroyed
   // meanwhile reports ECANCELED and leaves it alone.
   static ProdigyHostTask<bool> startContainerAsync(Container *container, bool isRestart = false, String *failureReport = nullptr,
-                                                   std::function<bool()> current = {}, bool blockingLegacy = false)
+                                                   std::function<bool()> current = {})
   {
     ContainerStartupStep step = ContainerStartupStep::admission;
     String localFailure = {};
     String *failure = failureReport ? failureReport : &localFailure;
     const std::weak_ptr<uint8_t> lifetime = container ? container->storageLifetime : std::weak_ptr<uint8_t> {};
     errno = 0;
-    if (co_await startContainerProcessAsync(container, isRestart, failure, step, std::move(current), blockingLegacy))
+    if (co_await startContainerProcessAsync(container, isRestart, failure, step, std::move(current)))
     {
       co_return true;
     }
@@ -15036,28 +15021,6 @@ public:
     }
     nameContainerStartupFailure(failure, step, stepErrno);
     co_return false;
-  }
-
-  // Synchronous entry for the callers not yet converted to
-  // startContainerAsync (restartContainer and the in-place update's process
-  // start). It runs the same steps but waits for the startup handshake and
-  // udev inline, as before, so it never suspends.
-  static bool startContainer(Container *container, bool isRestart = false, String *failureReport = nullptr)
-  {
-    bool settled = false;
-    bool started = false;
-    auto drive = [&]() -> void {
-      started = co_await startContainerAsync(container, isRestart, failureReport, {}, true);
-      settled = true;
-    };
-    drive();
-    if (settled == false)
-    {
-      basics_log("error: synchronous container start suspended uuid=%llu\n",
-                 (unsigned long long)(container ? container->plan.uuid : 0));
-      std::abort();
-    }
-    return started;
   }
 
   // A child cloned for a start that then failed: kill it and hand it to the
@@ -15075,22 +15038,24 @@ public:
     errno = stepErrno;
   }
 
-  // Waits for a startup descriptor to become readable: on the Ring, or inline
-  // for the legacy synchronous start (which never suspends).
-  static ProdigyHostCompletion<ProdigyRingReadableWait::Outcome> awaitStartupReadable(int fd, uint64_t timeoutMs, bool blockingLegacy)
+  // The container was deleted while its start was suspended: close the
+  // descriptors the start still owns (never the container's own, which its
+  // destroy path closes), hand the child to the reaper, errno = ECANCELED.
+  static void abandonStartOfDeletedContainer(pid_t childPid, std::initializer_list<int> startOwnedFDs)
   {
-    if (blockingLegacy == false)
+    for (int fd : startOwnedFDs)
     {
-      return ProdigyRingReadableWait::await(fd, timeoutMs);
+      if (fd >= 0) close(fd);
     }
-    return ProdigyHostCompletion<ProdigyRingReadableWait::Outcome>([fd, timeoutMs](std::function<void(ProdigyRingReadableWait::Outcome)> done) {
-      pollfd ready = {.fd = fd, .events = POLLIN, .revents = 0};
-      int polled = 0;
-      do polled = poll(&ready, 1, int(timeoutMs));
-      while (polled < 0 && errno == EINTR);
-      done(polled > 0 ? ProdigyRingReadableWait::Outcome::readable
-                      : (polled == 0 ? ProdigyRingReadableWait::Outcome::timedOut : ProdigyRingReadableWait::Outcome::failed));
-    });
+    int unownedPidfd = -1;
+    errno = ECANCELED;
+    abandonStartupChild(childPid, unownedPidfd);
+  }
+
+  // Waits on the Ring for a startup descriptor to become readable.
+  static ProdigyHostCompletion<ProdigyRingReadableWait::Outcome> awaitStartupReadable(int fd, uint64_t timeoutMs)
+  {
+    return ProdigyRingReadableWait::await(fd, timeoutMs);
   }
 
   // Starts the container's process. It suspends at most three times, each on
@@ -15111,7 +15076,7 @@ public:
   // A child of any failed start is killed and reaped on the Ring without
   // waiting for it here (abandonStartupChild).
   static ProdigyHostTask<bool> startContainerProcessAsync(Container *container, bool isRestart, String *failureReport, ContainerStartupStep& step,
-                                                          std::function<bool()> current = {}, bool blockingLegacy = false)
+                                                          std::function<bool()> current = {})
   {
     step = ContainerStartupStep::admission;
     if (container == nullptr)
@@ -15282,6 +15247,9 @@ public:
       co_return false;
     }
     container->startupFailureFD = startupFailureChannel[0];
+    // The start owns this end until it succeeds. If the container is deleted
+    // while the start is suspended, nothing else closes it.
+    const int startupFailureReadFD = startupFailureChannel[0];
 
     int startupSync[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, startupSync) != 0)
@@ -15933,17 +15901,13 @@ public:
       // forever. Wait for the byte on a Ring poll bounded by a Ring timer,
       // then take the failure path below, which reports and kills the child.
       const ProdigyRingReadableWait::Outcome groupsReady =
-          co_await awaitStartupReadable(startupSync[1], uint64_t(containerStartupHandshakeTimeoutMs), blockingLegacy);
+          co_await awaitStartupReadable(startupSync[1], uint64_t(containerStartupHandshakeTimeoutMs));
       if (lifetime.expired())
       {
         // Destroyed while waiting: the destroy path owns the container's
         // pidfd and neuron listener; the pair halves are still the start's.
         neuronListenerCleanup.released = true;
-        close(startupSync[1]);
-        if (socs[0] >= 0) close(socs[0]);
-        int unownedPidfd = -1;
-        errno = ECANCELED;
-        abandonStartupChild(childPid, unownedPidfd);
+        abandonStartOfDeletedContainer(childPid, {startupSync[1], socs[0], startupFailureReadFD});
         co_return false;
       }
       bool handshakeCompleted = false;
@@ -15996,15 +15960,11 @@ public:
           // up to 200 ms on the Ring.
           if (container->pidfd > 0)
           {
-            (void)co_await awaitStartupReadable(container->pidfd, 200, blockingLegacy);
+            (void)co_await awaitStartupReadable(container->pidfd, 200);
             if (lifetime.expired())
             {
               neuronListenerCleanup.released = true;
-              close(startupSync[1]);
-              if (socs[0] >= 0) close(socs[0]);
-              int unownedPidfd = -1;
-              errno = ECANCELED;
-              abandonStartupChild(childPid, unownedPidfd);
+              abandonStartOfDeletedContainer(childPid, {startupSync[1], socs[0], startupFailureReadFD});
               co_return false;
             }
           }
@@ -16083,17 +16043,13 @@ public:
           ~NetworkWaitStack() { stack->finish(); }
         } networkWait;
         const bool networkReady = co_await container->setupNetworkAsync(networkWait.stack, failureReport,
-            [&]() -> bool { return stillWanted(); }, blockingLegacy);
+            [&]() -> bool { return stillWanted(); });
         if (lifetime.expired())
         {
           // Destroyed during the udev wait: its destroy path owns the
           // container's pidfd, neuron listener, unix pair half and network.
           neuronListenerCleanup.released = true;
-          if (idmappedRootTreeFD >= 0) close(idmappedRootTreeFD);
-          close(startupSync[1]);
-          int unownedPidfd = -1;
-          errno = ECANCELED;
-          abandonStartupChild(childPid, unownedPidfd);
+          abandonStartOfDeletedContainer(childPid, {idmappedRootTreeFD, startupSync[1], startupFailureReadFD});
           co_return false;
         }
         if (networkReady == false)
@@ -16713,7 +16669,14 @@ public:
     }
 
     String failureReport;
-    if (startContainer(container, false, &failureReport) == false)
+    auto launchCurrent = [uuid = plan.uuid, launchAdmissionGeneration]() -> bool {
+      return thisNeuron == nullptr || thisNeuron->pendingContainerLaunchIsCurrent(uuid, launchAdmissionGeneration);
+    };
+    const std::weak_ptr<uint8_t> startLifetime = container->storageLifetime;
+    const bool started = co_await startContainerAsync(container, false, &failureReport, launchCurrent);
+    // Deleted while the start was suspended (Neuron teardown): nothing left to touch.
+    if (startLifetime.expired()) co_return;
+    if (started == false)
     {
       if (failureReport.size() == 0)
       {
@@ -16723,7 +16686,11 @@ public:
       {
         thisNeuron->closeWhiteholesForLocalContainer(container->plan.fragment);
       }
+      // A destroy that arrived during the start owns the container's teardown.
+      if (container->pendingDestroy) co_return;
       cleanupContainerAfterFailedCreate(container);
+      // A superseded launch is withdrawn silently, as after createContainer.
+      if (launchCurrent() == false) co_return;
       reportSpinContainerFailure(plan, failureReport);
       co_return;
     }
@@ -17739,7 +17706,16 @@ public:
         return true;
       }
 
-      bool startProcess(String& report)
+      // Set once the member was destroyed or retired while its process start
+      // was suspended; nothing here touches it afterwards.
+      bool gone = false;
+
+      bool abandoned(void) const
+      {
+        return gone;
+      }
+
+      ProdigyHostTask<bool> startProcess(String& report)
       {
         container->plan.prepareForRestartSchedule();
         if (container->pidfd > 0)
@@ -17752,19 +17728,33 @@ public:
         if (container->cleanupNetwork() == false)
         {
           report.assign("container network cleanup failed before restart"_ctv);
-          return false;
+          co_return false;
         }
         if (storage.verified == false)
         {
           report.assign(storage.verifyReport);
-          return false;
+          co_return false;
         }
-        if (startContainer(container, true, &report) == false)
+        const uint128_t uuid = container->plan.uuid;
+        Container *const self = container;
+        auto current = [uuid, self]() -> bool {
+          if (thisNeuron == nullptr) return true;
+          auto it = thisNeuron->containers.find(uuid);
+          return it != thisNeuron->containers.end() && it->second == self && self->killedOnPurpose == false;
+        };
+        const std::weak_ptr<uint8_t> lifetime = container->storageLifetime;
+        const bool started = co_await startContainerAsync(container, true, &report, current);
+        if (lifetime.expired() || current() == false || container->pendingDestroy)
+        {
+          gone = true;
+          co_return false;
+        }
+        if (started == false)
         {
           if (report.size() == 0) report.assign("startContainer failed"_ctv);
-          return false;
+          co_return false;
         }
-        return true;
+        co_return true;
       }
 
       bool restorePlan(String& report)
@@ -17799,8 +17789,12 @@ public:
     } steps {container, std::move(plan), metricPolicy, livePath, stagingPath, {}, 0, 0, false, {}, prepared};
     steps.receipt = receipt;
 
-    const ContainerInPlaceUpdateResult result = prodigyCompleteContainerInPlaceUpdate(steps);
+    const std::weak_ptr<uint8_t> updateLifetime = container->storageLifetime;
+    const ContainerInPlaceUpdateResult result = co_await prodigyCompleteContainerInPlaceUpdate(steps);
+    if (updateLifetime.expired()) co_return;
     container->inPlaceUpdateInProgress = false;
+    // Destroyed or retired while the process started: its lifecycle owns it.
+    if (steps.abandoned()) co_return;
     if (steps.runningDeploymentID)
       requestContainerInPlaceRetirement(uuid, journal, steps.runningDeploymentID);
     if (result == ContainerInPlaceUpdateResult::failed)
@@ -18224,7 +18218,15 @@ public:
       if (!turn.alive()) co_return;
     }
     turn.release();
-    if (!storageReady || startContainer(container, true, &failureReport) == false)
+    bool started = false;
+    if (storageReady)
+    {
+      const std::weak_ptr<uint8_t> startLifetime = container->storageLifetime;
+      started = co_await startContainerAsync(container, true, &failureReport);
+      // Deleted while the start was suspended (Neuron teardown).
+      if (startLifetime.expired()) co_return;
+    }
+    if (!started)
     {
       if (failureReport.size() == 0)
       {
@@ -18241,6 +18243,12 @@ public:
                    failureReport.c_str());
       if (coldRestart) restartFailure.snprintf<"cold restart failed: {}"_ctv>(failureReport);
       else restartFailure.snprintf<"warm restart failed: {}"_ctv>(failureReport);
+      if (container->pendingDestroy)
+      {
+        // A destroy that arrived during the start owns the teardown.
+        settle(false, std::move(restartFailure), done);
+        co_return;
+      }
       if (coldRestart)
       {
         cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);
@@ -18568,26 +18576,3 @@ public:
   }
 };
 
-inline bool Container::waitForHostNetkitUdevInitialization(String *failureReport)
-{
-  // systemd-udevd applies per-interface sysctls asynchronously on netdev
-  // creation. Hosts without udev retain the direct policy path.
-  if (access("/run/udev/control", F_OK) != 0)
-  {
-    return true;
-  }
-
-  String devicePath = {};
-  devicePath.assign("/sys/class/net/"_ctv);
-  devicePath.append(netdevs.host.name);
-  std::vector<char *> argv = {
-      const_cast<char *>("udevadm"),
-      const_cast<char *>("wait"),
-      const_cast<char *>("--initialized=yes"),
-      const_cast<char *>("--timeout=5"),
-      const_cast<char *>(devicePath.c_str()),
-      nullptr,
-  };
-  return ContainerManager::runExternalCommand(
-      "netkit_udev_initialization", "udevadm", argv, nullptr, failureReport);
-}

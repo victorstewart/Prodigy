@@ -744,9 +744,16 @@ int main(int argc, char **argv)
 
   Container missingCgroup = {};
   String missingCgroupFailure = {};
+  // Admission fails before the start's first suspension, so it settles here.
+  bool missingCgroupSettled = false;
+  bool missingCgroupStarted = true;
+  auto startMissingCgroup = [&]() -> void {
+    missingCgroupStarted = co_await ContainerManager::startContainerAsync(&missingCgroup, false, &missingCgroupFailure);
+    missingCgroupSettled = true;
+  };
+  startMissingCgroup();
   suite.expect(
-      ContainerManager::startContainer(
-          &missingCgroup, false, &missingCgroupFailure) == false &&
+      missingCgroupSettled && missingCgroupStarted == false &&
           missingCgroupFailure == "startup failed before exec: cgroup container cgroup is unavailable (errno 9 EBADF)"_ctv,
       "container_start_rejects_missing_mandatory_cgroup");
 

@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <prodigy/types.h>
+#include <prodigy/host.async.task.h>
 
 enum class ContainerInPlaceUpdateResult : uint8_t {
   applied = 0,
@@ -314,42 +315,59 @@ static inline void prodigyPrepareInPlaceStartPlan(ContainerPlan& plan, bool keye
 // Steps must provide:
 //   bool exchangeArtifact(String& report)   atomic exchange of the staged and live artifacts
 //   bool adoptPlan(String& report)          adopt the requested plan and resource targets
-//   bool startProcess(String& report)       start the app in the same container
+//   ProdigyHostTask<bool> startProcess(String& report)
+//                                           start the app in the same container
+//   bool abandoned()                        true once the member was destroyed or retired
+//                                           while a start was suspended
 //   bool restorePlan(String& report)        restore the previous plan and resource targets
 //   void retireArtifact()                   delete the artifact that is no longer live
 //   void reportReceipt(ContainerInPlaceUpdateResult, const String&)
-// The receipt is reported before control returns to the event loop, so it
-// precedes every health report from the started process.
+// A start suspends on the event loop (startup handshake, udev), but the
+// container's control socket is read only once the start has succeeded, and
+// the receipt follows without another suspension, so it still precedes every
+// health report from the started process. An abandoned update stops with
+// `stopping` and reports nothing: the member's own lifecycle owns the outcome.
 template <typename Steps>
-static ContainerInPlaceUpdateResult prodigyCompleteContainerInPlaceUpdate(Steps& steps)
+static ProdigyHostTask<ContainerInPlaceUpdateResult> prodigyRestartPreviousInPlace(Steps& steps, const String& report,
+                                                                                   bool artifactExchanged, bool planAdopted)
+{
+  String rollbackReport = {};
+  bool restored = true;
+  if (planAdopted) restored = steps.restorePlan(rollbackReport);
+  if (restored && artifactExchanged) restored = steps.exchangeArtifact(rollbackReport);
+  bool started = false;
+  if (restored)
+  {
+    started = co_await steps.startProcess(rollbackReport);
+    if (steps.abandoned()) co_return ContainerInPlaceUpdateResult::stopping;
+  }
+  if (started)
+  {
+    // The staged (now non-live) artifact is the requested one.
+    steps.retireArtifact();
+    steps.reportReceipt(ContainerInPlaceUpdateResult::rolledBack, report);
+    co_return ContainerInPlaceUpdateResult::rolledBack;
+  }
+  String combined = report;
+  if (rollbackReport.size() > 0)
+  {
+    combined.append("; rollback: "_ctv);
+    combined.append(rollbackReport);
+  }
+  steps.reportReceipt(ContainerInPlaceUpdateResult::failed, combined);
+  co_return ContainerInPlaceUpdateResult::failed;
+}
+
+template <typename Steps>
+static ProdigyHostTask<ContainerInPlaceUpdateResult> prodigyCompleteContainerInPlaceUpdate(Steps& steps)
 {
   String report = {};
-  String rollbackReport = {};
-  auto restartPrevious = [&](bool artifactExchanged, bool planAdopted) -> ContainerInPlaceUpdateResult {
-    bool restored = true;
-    if (planAdopted) restored = steps.restorePlan(rollbackReport);
-    if (restored && artifactExchanged) restored = steps.exchangeArtifact(rollbackReport);
-    if (restored && steps.startProcess(rollbackReport))
-    {
-      // The staged (now non-live) artifact is the requested one.
-      steps.retireArtifact();
-      steps.reportReceipt(ContainerInPlaceUpdateResult::rolledBack, report);
-      return ContainerInPlaceUpdateResult::rolledBack;
-    }
-    String combined = report;
-    if (rollbackReport.size() > 0)
-    {
-      combined.append("; rollback: "_ctv);
-      combined.append(rollbackReport);
-    }
-    steps.reportReceipt(ContainerInPlaceUpdateResult::failed, combined);
-    return ContainerInPlaceUpdateResult::failed;
-  };
-
-  if (steps.exchangeArtifact(report) == false) return restartPrevious(false, false);
-  if (steps.adoptPlan(report) == false) return restartPrevious(true, false);
-  if (steps.startProcess(report) == false) return restartPrevious(true, true);
+  if (steps.exchangeArtifact(report) == false) co_return co_await prodigyRestartPreviousInPlace(steps, report, false, false);
+  if (steps.adoptPlan(report) == false) co_return co_await prodigyRestartPreviousInPlace(steps, report, true, false);
+  const bool started = co_await steps.startProcess(report);
+  if (steps.abandoned()) co_return ContainerInPlaceUpdateResult::stopping;
+  if (started == false) co_return co_await prodigyRestartPreviousInPlace(steps, report, true, true);
   steps.retireArtifact();
   steps.reportReceipt(ContainerInPlaceUpdateResult::applied, report);
-  return ContainerInPlaceUpdateResult::applied;
+  co_return ContainerInPlaceUpdateResult::applied;
 }

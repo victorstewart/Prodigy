@@ -1856,9 +1856,7 @@ static double millisecondsSince(std::chrono::steady_clock::time_point began)
 // N9: a cloned child that never writes its startup handshake byte must not
 // hold the Neuron's Ring. The start waits for the byte on a Ring poll bounded
 // by a Ring timer, so the Ring keeps serving (here its 5 ms tick, standing in
-// for another container) and the start fails when the timer fires. The
-// legacy inline wait (the base behavior, kept only for synchronous callers)
-// is measured on the same descriptor for comparison.
+// for another container) and the start fails when the timer fires.
 static void testStartupHandshakeWaitsOnTheRing(TestSuite& suite)
 {
   ArtifactRing ring = {};
@@ -1868,7 +1866,7 @@ static void testStartupHandshakeWaitsOnTheRing(TestSuite& suite)
   bool settled = false;
   ProdigyRingReadableWait::Outcome outcome = ProdigyRingReadableWait::Outcome::readable;
   auto waitFor = [&](uint64_t timeoutMs) -> void {
-    outcome = co_await ContainerManager::awaitStartupReadable(pair[1], timeoutMs, false);
+    outcome = co_await ContainerManager::awaitStartupReadable(pair[1], timeoutMs);
     settled = true;
   };
   auto began = std::chrono::steady_clock::now();
@@ -1893,16 +1891,6 @@ static void testStartupHandshakeWaitsOnTheRing(TestSuite& suite)
                    recv(pair[1], &received, 1, MSG_DONTWAIT) == 1 && received == 1,
                "startup_handshake_byte_resumes_the_start_at_once");
 
-  settled = false;
-  auto legacy = [&]() -> void {
-    outcome = co_await ContainerManager::awaitStartupReadable(pair[1], 300, true);
-    settled = true;
-  };
-  began = std::chrono::steady_clock::now();
-  legacy();
-  std::fprintf(stderr, "STARTUP_HANDSHAKE silent-writer legacy-inline callMs=%.1f (the Ring is held for the whole wait)\n",
-               millisecondsSince(began));
-  suite.expect(settled && outcome == ProdigyRingReadableWait::Outcome::timedOut, "startup_handshake_legacy_wait_still_times_out");
   close(pair[0]);
   close(pair[1]);
 }
@@ -1938,7 +1926,7 @@ static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
   auto began = std::chrono::steady_clock::now();
   (void)prodigySignalProcess(legacyChild, SIGKILL);
   (void)waitpid(legacyChild, nullptr, 0);
-  std::fprintf(stderr, "FAILED_START_CHILD legacy kill+waitpid callMs=%.2f\n", millisecondsSince(began));
+  std::fprintf(stderr, "FAILED_START_CHILD base-mechanism kill+waitpid callMs=%.2f\n", millisecondsSince(began));
 
   const pid_t child = forkSlowDyingChild();
   if (!suite.require(child > 1, "failed_start_child_started")) return;
@@ -1957,9 +1945,44 @@ static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
                "failed_start_child_is_reaped_on_the_ring");
 }
 
+// A container deleted while its start is suspended: the start closes every
+// descriptor it still owns, the startup failure channel's read end included,
+// and hands its child to the reaper. All three suspension points take this
+// path (see startContainerProcessAsync).
+static void testDeletedContainerStartClosesItsDescriptors(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  int sync[2] = {-1, -1};
+  int failureChannel[2] = {-1, -1};
+  int neuronPair[2] = {-1, -1};
+  if (!suite.require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync) == 0 &&
+                         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, failureChannel) == 0 &&
+                         socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, neuronPair) == 0,
+                     "deleted_start_descriptors_created")) return;
+  const pid_t child = fork();
+  if (child == 0)
+  {
+    for (;;) pause();
+  }
+  if (!suite.require(child > 1, "deleted_start_child_started")) return;
+  ContainerManager::abandonStartOfDeletedContainer(child, {sync[1], neuronPair[0], failureChannel[0]});
+  const int abandonErrno = errno;
+  auto closed = [](int fd) { return fcntl(fd, F_GETFD) == -1 && errno == EBADF; };
+  suite.expect(closed(sync[1]) && closed(neuronPair[0]) && closed(failureChannel[0]) && abandonErrno == ECANCELED,
+               "deleted_container_start_closes_its_startup_failure_channel_and_pair_halves");
+  runRingUntil(ring, [&] { return ProdigyKilledChildReaper::live() == 0; }, 5000);
+  siginfo_t info = {};
+  suite.expect(!ring.timedOut && ::waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG) == -1 && errno == ECHILD,
+               "deleted_container_start_child_is_reaped_on_the_ring");
+  close(sync[0]);
+  close(failureChannel[1]);
+  close(neuronPair[1]);
+}
+
 // N12: the host netkit peer's udev wait (udevadm wait --timeout=5) runs on
 // the command owner and the Ring keeps serving. The synchronous helper the
-// base used (runExternalCommand) is measured on the same command.
+// base start used (runExternalCommand, still the owner of other commands) is
+// measured on the same command for comparison.
 static void testNetkitUdevWaitRunsOnTheRing(TestSuite& suite)
 {
   ArtifactRing ring = {};
@@ -1967,7 +1990,7 @@ static void testNetkitUdevWaitRunsOnTheRing(TestSuite& suite)
   auto began = std::chrono::steady_clock::now();
   String legacyFailure = {};
   const bool legacy = ContainerManager::runExternalCommand("netkit_udev_initialization", "sh", argv, nullptr, &legacyFailure);
-  std::fprintf(stderr, "NETKIT_UDEV legacy runExternalCommand ok=%d callMs=%.1f\n", int(legacy), millisecondsSince(began));
+  std::fprintf(stderr, "NETKIT_UDEV base-mechanism runExternalCommand ok=%d callMs=%.1f\n", int(legacy), millisecondsSince(began));
 
   CoroutineStack stack = {};
   bool settled = false;
@@ -2677,6 +2700,7 @@ int main()
     TestSuite suite = {};
     testStartupHandshakeWaitsOnTheRing(suite);
     testFailedStartChildIsReapedOnTheRing(suite);
+    testDeletedContainerStartClosesItsDescriptors(suite);
     testNetkitUdevWaitRunsOnTheRing(suite);
     testLateCgroupTreeRemovalAndStartupSweep(suite);
     std::fprintf(stderr, "CONTAINER_START_RING passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -2780,6 +2804,7 @@ int main()
   testCgroupTreeRemovalRetriesOnTheRing(suite);
   testStartupHandshakeWaitsOnTheRing(suite);
   testFailedStartChildIsReapedOnTheRing(suite);
+  testDeletedContainerStartClosesItsDescriptors(suite);
   testNetkitUdevWaitRunsOnTheRing(suite);
   testLateCgroupTreeRemovalAndStartupSweep(suite);
   String fixture = {};
