@@ -19961,6 +19961,28 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     suite.expect(brain.masterAuthorityRuntimeState.publicTlsCertificates[0].lastSuccessMs == 0 && brain.masterAuthorityRuntimeState.publicTlsCertificates[0].lastFailure.size() > 0, "public_tls_scheduler_requires_import_hook");
     suite.expect(brain.masterAuthorityRuntimeState.publicTlsCertificates[0].failureCount == 1, "public_tls_scheduler_records_failure_count");
     suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 0, "public_tls_scheduler_backoff_blocks_same_tick_retry");
+
+    // A job with no process (pid -1) must never reach waitpid(-1, ...): that
+    // reaps whichever other child has exited, and while one still runs it
+    // returns 0, after which the timeout would signal pid -1.
+    const pid_t bystander = ::fork();
+    if (bystander == 0) ::_exit(0);
+    bool bystanderExited = false;
+    for (uint32_t attempt = 0; bystander > 0 && attempt < 2000 && bystanderExited == false; attempt += 1)
+    {
+      std::ifstream stat("/proc/" + std::to_string(bystander) + "/stat");
+      std::string text((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+      const size_t close = text.rfind(')');
+      bystanderExited = close != std::string::npos && close + 2 < text.size() && text[close + 2] == 'Z';
+      if (bystanderExited == false) usleep(1000);
+    }
+    suite.expect(bystanderExited, "public_tls_pidless_job_fixture_has_an_exited_child");
+    brain.publicTlsCertbotJobs.insert_or_assign("pidless-certbot-job"_ctv, PublicTlsCertbotJob {});
+    (void)brain.reapPublicTlsCertbotProcesses(Time::now<TimeResolution::ms>());
+    int bystanderStatus = 0;
+    suite.expect(brain.publicTlsCertbotJobs.empty(), "public_tls_reap_drops_a_job_with_no_process");
+    suite.expect(bystander > 0 && ::waitpid(bystander, &bystanderStatus, WNOHANG) == bystander,
+                 "public_tls_reap_of_a_job_with_no_process_leaves_other_children_alone");
   }
 
   {

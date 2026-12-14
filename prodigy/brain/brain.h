@@ -1,3 +1,4 @@
+#include <prodigy/child.process.signal.h>
 #include <limits.h>
 #include <algorithm>
 #include <cerrno>
@@ -5928,13 +5929,13 @@ public:
       return;
     }
     pid_t pid = jobIt->second.pid;
-    if (pid > 0)
+    if (pid > 1)
     {
       int status = 0;
-      kill(pid, SIGTERM);
+      prodigySignalProcess(pid, SIGTERM);
       if (waitpid(pid, &status, WNOHANG) == 0)
       {
-        kill(pid, SIGKILL);
+        prodigySignalProcess(pid, SIGKILL);
         (void)waitpid(pid, &status, 0);
       }
     }
@@ -17910,9 +17911,13 @@ public:
       const String certificateKey = it->first;
       PublicTlsCertbotJob job = it->second;
       int status = 0;
-      pid_t result = waitpid(job.pid, &status, WNOHANG);
-      int waitErrno = result < 0 ? errno : 0;
+      // A job without a spawned child (pid -1) must never reach waitpid:
+      // waitpid(-1, WNOHANG) returns 0 while any other child runs, and the
+      // timeout below would then signal pid -1.
+      pid_t result = job.pid > 1 ? waitpid(job.pid, &status, WNOHANG) : -1;
+      int waitErrno = result < 0 ? (job.pid > 1 ? errno : ECHILD) : 0;
       String failure = {};
+      if (job.pid <= 1) failure.assign("certbot job has no process"_ctv);
       if (result == 0)
       {
         if (job.startedAtMs <= 0 || nowMs - job.startedAtMs < publicTlsCertbotTimeoutMs)
@@ -17920,7 +17925,7 @@ public:
           ++it;
           continue;
         }
-        kill(job.pid, SIGKILL);
+        prodigySignalProcess(job.pid, SIGKILL);
         result = waitpid(job.pid, &status, 0);
         waitErrno = result < 0 ? errno : 0;
         failure.assign("certbot process timed out"_ctv);
@@ -17983,10 +17988,10 @@ public:
     if (publicTlsACMEAccountContactJob.pid > 0)
     {
       int status = 0;
-      kill(publicTlsACMEAccountContactJob.pid, SIGTERM);
+      prodigySignalProcess(publicTlsACMEAccountContactJob.pid, SIGTERM);
       if (waitpid(publicTlsACMEAccountContactJob.pid, &status, WNOHANG) == 0)
       {
-        kill(publicTlsACMEAccountContactJob.pid, SIGKILL);
+        prodigySignalProcess(publicTlsACMEAccountContactJob.pid, SIGKILL);
         (void)waitpid(publicTlsACMEAccountContactJob.pid, &status, 0);
       }
     }
@@ -18031,7 +18036,7 @@ public:
   bool advancePublicTlsACMEAccountContact(int64_t nowMs, const ProdigyCertbotPaths& paths)
   {
     PublicTlsACMEAccountContactJob& job = publicTlsACMEAccountContactJob;
-    if (job.pid > 0)
+    if (job.pid > 1)
     {
       int status = 0;
       pid_t result = waitpid(job.pid, &status, WNOHANG);
@@ -18042,7 +18047,7 @@ public:
         {
           return true;
         }
-        kill(job.pid, SIGKILL);
+        prodigySignalProcess(job.pid, SIGKILL);
         result = waitpid(job.pid, &status, 0);
         failure.assign("certbot update_account timed out"_ctv);
       }
