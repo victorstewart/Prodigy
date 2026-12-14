@@ -480,6 +480,184 @@ function testSingleHolder(startup: sdk.ContainerParameters): void
    fs.closeSync(fd)
 }
 
+// Every frame the hub wrote to its transport (a temporary file).
+function writtenFrames(path: string): sdk.MessageFrame[]
+{
+   const frames = new sdk.FrameDecoder().feed(fs.readFileSync(path))
+   fs.truncateSync(path, 0)
+   return frames
+}
+
+function resourceDeltaFrame(name: string): sdk.MessageFrame
+{
+   return { topic: sdk.ContainerTopic.ResourceDelta, payload: fixtureBytes(`payload.resource_delta.${name}.bin`) }
+}
+
+// Every resize and ready fixture, by file name.
+const RESIZE_FIXTURES = [
+   "payload.resource_delta.request_dedicated.bin",
+   "payload.resource_delta.request_shared.bin",
+   "payload.resource_delta.adopted.bin",
+   "payload.resource_delta.rejected_unspecified.bin",
+   "payload.resource_delta.rejected_relaunch_required.bin",
+   "payload.resource_delta.rejected_below_allocated.bin",
+   "payload.resource_delta.deferred.bin",
+   "frame.resource_delta.request_dedicated.bin",
+   "frame.resource_delta.adopted.bin",
+   "frame.resource_delta.rejected_below_allocated.bin",
+   "frame.resource_delta.deferred.bin",
+   "payload.healthy.declared.bin",
+   "payload.healthy.undeclared.bin",
+   "frame.healthy.declared.bin",
+   "frame.healthy.undeclared.bin"
+]
+
+function testResourceDelta(startup: sdk.ContainerParameters): void
+{
+   assert.equal(sdk.ContainerTopic.ResourceDelta, 8)
+   assert.equal(sdk.ContainerTopic.Healthy, 6)
+   // Topic 11 carried the retired resource delta ack and stays rejected.
+   const topic11 = Buffer.from(sdk.buildMessageFrame(sdk.ContainerTopic.Ping))
+   topic11.writeUInt16LE(11, 4)
+   assert.throws(() => sdk.parseMessageFrame(topic11), sdk.ProtocolError)
+
+   const request = sdk.decodeResourceDeltaPayload(fixtureBytes("payload.resource_delta.request_dedicated.bin"))
+   assert.deepEqual(request, {
+      phase: sdk.ResourceDeltaPhase.Request, deltaId: 41n, cpuMode: sdk.ResourceDeltaCPUMode.Dedicated,
+      logicalCores: 6, cpuMillis: 6000, memoryMB: 2048, storageMB: 8192, lowCPU: 2, highCPU: 7,
+      isDownscale: false, graceSeconds: 45, reasonCode: sdk.ResourceDeltaReasonCode.Unspecified, reason: ""
+   })
+   assert.equal(fixtureBytes("payload.resource_delta.request_dedicated.bin").length, 37)
+   const shared = sdk.decodeResourceDeltaPayload(fixtureBytes("payload.resource_delta.request_shared.bin"))
+   assert.deepEqual([shared.deltaId, shared.cpuMode, shared.logicalCores, shared.cpuMillis, shared.memoryMB, shared.storageMB, shared.lowCPU, shared.highCPU, shared.isDownscale, shared.graceSeconds],
+      [42n, sdk.ResourceDeltaCPUMode.Shared, 2, 1500, 1024, 4096, 0, 0, true, 30])
+   for (const name of ["request_dedicated", "request_shared", "adopted", "rejected_unspecified", "rejected_relaunch_required", "rejected_below_allocated", "deferred"])
+   {
+      const bytes = fixtureBytes(`payload.resource_delta.${name}.bin`)
+      assert.deepEqual(sdk.encodeResourceDeltaPayload(sdk.decodeResourceDeltaPayload(bytes)), bytes, name)
+   }
+   for (const name of RESIZE_FIXTURES)
+   {
+      const bytes = fixtureBytes(name)
+      if (name.startsWith("frame."))
+      {
+         const frame = sdk.parseMessageFrame(bytes)
+         const payload = name.includes(".healthy.")
+            ? sdk.encodeResizeAdoptionDeclaration(sdk.decodeResizeAdoptionDeclaration(frame.payload))
+            : sdk.encodeResourceDeltaPayload(sdk.decodeResourceDeltaPayload(frame.payload))
+         assert.deepEqual(sdk.buildMessageFrame(frame.topic, payload), bytes, name)
+      }
+   }
+   assert.deepEqual(sdk.decodeResizeAdoptionDeclaration(fixtureBytes("payload.healthy.declared.bin")), { acknowledgesResize: true, adoptionTimeoutSeconds: 45 })
+   assert.deepEqual(sdk.decodeResizeAdoptionDeclaration(fixtureBytes("payload.healthy.undeclared.bin")), { acknowledgesResize: false, adoptionTimeoutSeconds: 30 })
+
+   // Malformed requests: old version, zero deltaId, a reason on a request, a
+   // shared CPU range, an inverted dedicated range, trailing bytes.
+   const requestBytes = fixtureBytes("payload.resource_delta.request_dedicated.bin")
+   const mutated = (mutate: (bytes: Buffer) => void): Buffer => {
+      const bytes = Buffer.from(requestBytes)
+      mutate(bytes)
+      return bytes
+   }
+   for (const bytes of [
+      mutated((bytes) => { bytes[0] = 1 }),
+      mutated((bytes) => { bytes.writeBigUInt64LE(0n, 2) }),
+      mutated((bytes) => { bytes[34] = 1 }),
+      mutated((bytes) => { bytes[10] = 1 }),
+      mutated((bytes) => { bytes.writeUInt16LE(9, 25) }),
+      Buffer.concat([requestBytes, Buffer.from([0])]),
+      requestBytes.subarray(0, 36)
+   ])
+   {
+      assert.throws(() => sdk.decodeResourceDeltaPayload(bytes), sdk.ProtocolError)
+   }
+   assert.throws(() => sdk.encodeResourceDeltaPayload({ ...request, reason: "x".repeat(257), phase: sdk.ResourceDeltaPhase.Rejected }), RangeError)
+
+   class Dispatch extends sdk.NeuronHubDispatch
+   {
+      requests: sdk.ResourceDelta[] = []
+
+      override resourceDelta(_hub: sdk.NeuronHub, delta: sdk.ResourceDelta): void
+      {
+         this.requests.push(delta)
+      }
+   }
+
+   const transportPath = path.join(os.tmpdir(), `prodigy-sdk-resize-${process.pid}.bin`)
+   const transport = fs.openSync(transportPath, "a+")
+   try
+   {
+      // Declared: the handler answers; each answer goes out once and comes
+      // back after every ready frame and on a repeated request.
+      const dispatch = new Dispatch()
+      const parameters = { ...startup }
+      const hub = sdk.NeuronHub.borrowedTransport(dispatch, parameters, transport)
+      assert.throws(() => hub.declareResizeAdoption(0), RangeError)
+      assert.throws(() => hub.declareResizeAdoption(601), RangeError)
+      hub.declareResizeAdoption(45)
+      hub.signalReady()
+      assert.deepEqual(writtenFrames(transportPath), [{ topic: sdk.ContainerTopic.Healthy, payload: fixtureBytes("payload.healthy.declared.bin") }])
+      assert.throws(() => hub.adoptResourceDelta(41n, 6, 6000, 2048, 8192), RangeError)
+
+      assert.deepEqual(hub.handleFrame(resourceDeltaFrame("request_dedicated")), [])
+      assert.deepEqual(dispatch.requests, [request])
+      assert.equal(parameters.memoryMB, startup.memoryMB)
+      assert.throws(() => hub.adoptResourceDelta(40n, 6, 6000, 2048, 8192), RangeError)
+      const answers: Array<[string, () => void]> = [
+         ["rejected_unspecified", () => hub.rejectResourceDelta(41n, "not now")],
+         ["rejected_relaunch_required", () => hub.rejectResourceDelta(41n, "caches sized at start", sdk.ResourceDeltaReasonCode.RelaunchRequired)],
+         ["rejected_below_allocated", () => hub.rejectResourceDelta(41n, "storage below allocated", sdk.ResourceDeltaReasonCode.BelowAllocated)],
+         ["deferred", () => hub.deferResourceDelta(41n, "workers quiescing")],
+         ["adopted", () => hub.adoptResourceDelta(41n, 5, 5000, 2048, 8192)]
+      ]
+      for (const [name, answer] of answers)
+      {
+         answer()
+         assert.deepEqual(writtenFrames(transportPath), [resourceDeltaFrame(name)], name)
+      }
+      assert.deepEqual([parameters.logicalCores, parameters.memoryMB, parameters.storageMB, parameters.lowCPU, parameters.highCPU], [5, 2048, 8192, 2, 7])
+
+      // A new connection: the ready frame, then the latest answer.
+      hub.signalReady()
+      assert.deepEqual(writtenFrames(transportPath), [
+         { topic: sdk.ContainerTopic.Healthy, payload: fixtureBytes("payload.healthy.declared.bin") },
+         resourceDeltaFrame("adopted")
+      ])
+      // The Neuron re-sends the pending request: same deltaId, same resize.
+      assert.deepEqual(hub.handleFrame(resourceDeltaFrame("request_dedicated")), [resourceDeltaFrame("adopted")])
+      assert.equal(dispatch.requests.length, 1)
+      // A reply-phase frame from the Neuron is ignored.
+      assert.deepEqual(hub.handleFrame(resourceDeltaFrame("deferred")), [])
+
+      // A new deltaId replaces the pending one and clears the old answer.
+      assert.deepEqual(hub.handleFrame(resourceDeltaFrame("request_shared")), [])
+      assert.equal(dispatch.requests.length, 2)
+      assert.throws(() => hub.adoptResourceDelta(41n, 5, 5000, 2048, 8192), RangeError)
+      hub.signalReady()
+      assert.deepEqual(writtenFrames(transportPath), [{ topic: sdk.ContainerTopic.Healthy, payload: fixtureBytes("payload.healthy.declared.bin") }])
+      hub.adoptResourceDelta(42n, 2, 1500, 1024, 4096)
+      const sharedAnswer = sdk.decodeResourceDeltaPayload(writtenFrames(transportPath)[0]!.payload)
+      assert.deepEqual(sharedAnswer, { ...shared, phase: sdk.ResourceDeltaPhase.Adopted })
+      assert.deepEqual([parameters.logicalCores, parameters.lowCPU, parameters.highCPU], [2, 2, 7])
+
+      // Undeclared: the ready frame says so, the Neuron's step completes the
+      // resize and the parameters follow the request.
+      const undeclaredDispatch = new Dispatch()
+      const undeclaredParameters = { ...startup }
+      const undeclared = sdk.NeuronHub.borrowedTransport(undeclaredDispatch, undeclaredParameters, transport)
+      undeclared.signalReady()
+      assert.deepEqual(writtenFrames(transportPath), [{ topic: sdk.ContainerTopic.Healthy, payload: fixtureBytes("payload.healthy.undeclared.bin") }])
+      assert.deepEqual(undeclared.handleFrame(resourceDeltaFrame("request_dedicated")), [])
+      assert.equal(undeclaredDispatch.requests.length, 1)
+      assert.deepEqual([undeclaredParameters.logicalCores, undeclaredParameters.memoryMB, undeclaredParameters.storageMB, undeclaredParameters.lowCPU, undeclaredParameters.highCPU], [6, 2048, 8192, 2, 7])
+   }
+   finally
+   {
+      fs.closeSync(transport)
+      fs.rmSync(transportPath, { force: true })
+   }
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -513,26 +691,26 @@ async function main(): Promise<void>
    assert.equal(currentParameters.memoryMB, 1024)
    assert.equal(currentParameters.justCrashed, false)
 
-   const frame = fixtureBytes("frame.resource_delta_ack.accepted.bin")
+   const frame = fixtureBytes("frame.resource_delta.request_dedicated.bin")
    assert.equal(frame.readUInt32LE(0), frame.length)
-   assert.equal(frame.readUInt16LE(4), sdk.ContainerTopic.ResourceDeltaAck)
+   assert.equal(frame.readUInt16LE(4), sdk.ContainerTopic.ResourceDelta)
    assert.equal(frame[7], 8)
-   assert.equal(frame[6], frame.length - 8 - 1)
+   assert.equal(frame[6], frame.length - 8 - 37)
 
    const parsed = sdk.parseMessageFrame(frame)
-   assert.equal(parsed.topic, sdk.ContainerTopic.ResourceDeltaAck)
-   assert.equal(parsed.payload[0], 1)
+   assert.equal(parsed.topic, sdk.ContainerTopic.ResourceDelta)
+   assert.deepEqual(parsed.payload, fixtureBytes("payload.resource_delta.request_dedicated.bin"))
 
    assert.deepEqual(sdk.decodeMetricPairs(fixtureBytes("payload.statistics.demo.bin")), [
       { key: 1n, value: 2n },
       { key: 3n, value: 4n },
    ])
-   assert.deepEqual(sdk.buildReadyFrame(), fixtureBytes("frame.healthy.empty.bin"))
+   assert.deepEqual(sdk.buildReadyFrame(), fixtureBytes("frame.healthy.undeclared.bin"))
+   assert.deepEqual(sdk.buildReadyFrame({ acknowledgesResize: true, adoptionTimeoutSeconds: 45 }), fixtureBytes("frame.healthy.declared.bin"))
    const runtimeReady = sdk.parseMessageFrame(sdk.buildRuntimeReadyFrame())
    assert.equal(runtimeReady.topic, sdk.ContainerTopic.RuntimeReady)
    assert.equal(runtimeReady.payload.length, 0)
    assert.deepEqual(sdk.buildStatisticsFrame([{ key: 1n, value: 2n }, { key: 3n, value: 4n }]), fixtureBytes("frame.statistics.demo.bin"))
-   assert.deepEqual(sdk.buildResourceDeltaAckFrame(true), fixtureBytes("frame.resource_delta_ack.accepted.bin"))
    assert.deepEqual(sdk.buildCredentialsRefreshAckFrame(), fixtureBytes("frame.credentials_refresh_ack.empty.bin"))
    const credentialAck = sdk.parseMessageFrame(sdk.buildCredentialsRefreshAckFrame(Buffer.from("PRDCAC01payload")))
    assert.equal(credentialAck.topic, sdk.ContainerTopic.CredentialsRefresh)
@@ -547,6 +725,7 @@ async function main(): Promise<void>
    testFrameSizeLimit(parameters)
    testStatefulMemberRetired(parameters)
    testSingleHolder(parameters)
+   testResourceDelta(parameters)
    class Dispatch extends sdk.NeuronHubDispatch
    {
       wormholesPayloads: Buffer[] = []

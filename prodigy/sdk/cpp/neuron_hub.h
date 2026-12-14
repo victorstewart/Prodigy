@@ -17,7 +17,7 @@
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "1.0.0";
 constexpr inline char WireSeries[] = "WIRE_V1";
-constexpr inline std::uint32_t WireProtocolVersion = 2;
+constexpr inline std::uint32_t WireProtocolVersion = 3;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -215,12 +215,68 @@ struct SubscriptionPairing {
   bool activate = false;
 };
 
+// One resize operation on ContainerTopic::resourceDelta, both directions. The
+// Neuron sends phase request with the target; the container answers with the
+// same deltaID and adopted (what it now uses; it may answer more than once as
+// adoption progresses), rejected, or deferred (grant fine, adoption pending).
+enum class ResourceDeltaPhase : std::uint8_t {
+  request = 0,
+  adopted = 1,
+  rejected = 2,
+  deferred = 3,
+};
+
+enum class ResourceDeltaCPUMode : std::uint8_t {
+  dedicated = 0,
+  shared = 1,
+};
+
+// Why a store rejected or deferred: unspecified; relaunchRequired (only a
+// relaunch at the new size can do this); belowAllocated (the target is below
+// what the store has allocated).
+enum class ResourceDeltaReasonCode : std::uint8_t {
+  unspecified = 0,
+  relaunchRequired = 1,
+  belowAllocated = 2,
+};
+
 struct ResourceDelta {
+  static constexpr std::uint8_t version = 2;
+  static constexpr std::size_t maxReasonBytes = 256;
+
+  ResourceDeltaPhase phase = ResourceDeltaPhase::request;
+  std::uint64_t deltaID = 0;
+  ResourceDeltaCPUMode cpuMode = ResourceDeltaCPUMode::dedicated;
+  // Dedicated: whole cores. Shared: the core hint only; cpuMillis is the grant.
   std::uint16_t logicalCores = 0;
+  std::uint32_t cpuMillis = 0;
   std::uint32_t memoryMB = 0;
   std::uint32_t storageMB = 0;
+  // Dedicated: the inclusive CPU range of the grant. Shared: 0, 0.
+  std::uint16_t lowCPU = 0;
+  std::uint16_t highCPU = 0;
   bool isDownscale = false;
   std::uint32_t graceSeconds = 0;
+  // Rejected and deferred only; unspecified otherwise.
+  ResourceDeltaReasonCode reasonCode = ResourceDeltaReasonCode::unspecified;
+  std::string reason;
+
+  bool operator==(const ResourceDelta&) const = default;
+};
+
+// Payload of every ready frame (ContainerTopic::healthy): whether this
+// container answers resizes and, when it does, how long the Neuron waits for
+// an answer that is not deferred. With acknowledgesResize false the timeout is
+// ignored and reads as the default.
+struct ResizeAdoptionDeclaration {
+  static constexpr std::uint8_t version = 1;
+  static constexpr std::uint16_t defaultTimeoutSeconds = 30;
+  static constexpr std::uint16_t maxTimeoutSeconds = 600;
+
+  bool acknowledgesResize = false;
+  std::uint16_t adoptionTimeoutSeconds = defaultTimeoutSeconds;
+
+  bool operator==(const ResizeAdoptionDeclaration&) const = default;
 };
 
 struct MetricPair {
@@ -244,7 +300,6 @@ struct StatefulMemberRetirement {
 };
 
 struct ControlPolicy {
-  std::optional<bool> resourceDeltaAck;
   bool credentialsRefreshAck = false;
 };
 
@@ -280,7 +335,8 @@ enum class ContainerTopic : std::uint16_t {
   resourceDelta = 8,
   datacenterUniqueTag = 9,
   statistics = 10,
-  resourceDeltaAck = 11,
+  // 11 carried the retired resource delta ack; never reused, ingress rejects it.
+  reserved11 = 11,
   credentialsRefresh = 12,
   wormholesRefresh = 13,
   runtimeReady = 14,
@@ -412,6 +468,10 @@ public:
     (void)pairing;
   }
 
+  // A resize request. A hub that called declareResizeAdoption answers it, now
+  // or later, with adoptResourceDelta, rejectResourceDelta or
+  // deferResourceDelta and the request's deltaID; otherwise the Neuron's own
+  // step has completed it and hub.parameters already shows the target.
   virtual void resourceDelta(NeuronHub& hub, const ResourceDelta& delta)
   {
     (void)hub;
@@ -1163,14 +1223,52 @@ static inline bool decodeSubscriptionPairingPayload(Reader& reader, Subscription
          reader.done();
 }
 
+static inline bool resourceDeltaReasoned(ResourceDeltaPhase phase)
+{
+  return phase == ResourceDeltaPhase::rejected || phase == ResourceDeltaPhase::deferred;
+}
+
+static inline bool resourceDeltaCPURangeValid(const ResourceDelta& delta)
+{
+  return delta.cpuMode == ResourceDeltaCPUMode::shared ? (delta.lowCPU | delta.highCPU) == 0 : delta.lowCPU <= delta.highCPU;
+}
+
 static inline bool decodeResourceDeltaPayload(Reader& reader, ResourceDelta& delta)
 {
-  return reader.u16(delta.logicalCores) &&
-         reader.u32(delta.memoryMB) &&
-         reader.u32(delta.storageMB) &&
-         reader.boolean(delta.isDownscale) &&
-         reader.u32(delta.graceSeconds) &&
-         reader.done();
+  std::uint8_t version = 0, phase = 0, cpuMode = 0, reasonCode = 0;
+  std::uint16_t reasonBytes = 0;
+  const std::uint8_t *reason = nullptr;
+  if (reader.u8(version) == false || version != ResourceDelta::version ||
+      reader.u8(phase) == false || phase > static_cast<std::uint8_t>(ResourceDeltaPhase::deferred) ||
+      reader.u64(delta.deltaID) == false || delta.deltaID == 0 ||
+      reader.u8(cpuMode) == false || cpuMode > static_cast<std::uint8_t>(ResourceDeltaCPUMode::shared) ||
+      reader.u16(delta.logicalCores) == false ||
+      reader.u32(delta.cpuMillis) == false ||
+      reader.u32(delta.memoryMB) == false ||
+      reader.u32(delta.storageMB) == false ||
+      reader.u16(delta.lowCPU) == false ||
+      reader.u16(delta.highCPU) == false ||
+      reader.boolean(delta.isDownscale) == false ||
+      reader.u32(delta.graceSeconds) == false ||
+      reader.u8(reasonCode) == false || reasonCode > static_cast<std::uint8_t>(ResourceDeltaReasonCode::belowAllocated) ||
+      reader.u16(reasonBytes) == false || reasonBytes > ResourceDelta::maxReasonBytes ||
+      reader.raw(reasonBytes, reason) == false ||
+      reader.done() == false)
+  {
+    return false;
+  }
+
+  delta.phase = static_cast<ResourceDeltaPhase>(phase);
+  delta.cpuMode = static_cast<ResourceDeltaCPUMode>(cpuMode);
+  delta.reasonCode = static_cast<ResourceDeltaReasonCode>(reasonCode);
+  if ((resourceDeltaReasoned(delta.phase) == false && (reasonBytes > 0 || reasonCode != 0)) ||
+      resourceDeltaCPURangeValid(delta) == false)
+  {
+    return false;
+  }
+
+  delta.reason.assign(reinterpret_cast<const char *>(reason), reasonBytes);
+  return true;
 }
 
 constexpr static std::uint8_t statefulMemberRetirementVersion = 1;
@@ -1591,6 +1689,81 @@ inline Result decodeResourceDeltaPayload(const Bytes& payload, ResourceDelta& de
   return decodeResourceDeltaPayload(payload.data(), payload.size(), delta);
 }
 
+inline Result buildResourceDeltaPayload(Bytes& output, const ResourceDelta& delta)
+{
+  const bool reasoned = Detail::resourceDeltaReasoned(delta.phase);
+  if (static_cast<std::uint8_t>(delta.phase) > static_cast<std::uint8_t>(ResourceDeltaPhase::deferred) ||
+      static_cast<std::uint8_t>(delta.cpuMode) > static_cast<std::uint8_t>(ResourceDeltaCPUMode::shared) ||
+      static_cast<std::uint8_t>(delta.reasonCode) > static_cast<std::uint8_t>(ResourceDeltaReasonCode::belowAllocated) ||
+      delta.deltaID == 0 || delta.reason.size() > ResourceDelta::maxReasonBytes ||
+      (reasoned == false && (delta.reason.empty() == false || delta.reasonCode != ResourceDeltaReasonCode::unspecified)) ||
+      Detail::resourceDeltaCPURangeValid(delta) == false)
+  {
+    return Result::argument;
+  }
+
+  output.clear();
+  Detail::appendU8(output, ResourceDelta::version);
+  Detail::appendU8(output, static_cast<std::uint8_t>(delta.phase));
+  Detail::appendU64LE(output, delta.deltaID);
+  Detail::appendU8(output, static_cast<std::uint8_t>(delta.cpuMode));
+  Detail::appendU16LE(output, delta.logicalCores);
+  Detail::appendU32LE(output, delta.cpuMillis);
+  Detail::appendU32LE(output, delta.memoryMB);
+  Detail::appendU32LE(output, delta.storageMB);
+  Detail::appendU16LE(output, delta.lowCPU);
+  Detail::appendU16LE(output, delta.highCPU);
+  Detail::appendBool(output, delta.isDownscale);
+  Detail::appendU32LE(output, delta.graceSeconds);
+  Detail::appendU8(output, static_cast<std::uint8_t>(delta.reasonCode));
+  Detail::appendU16LE(output, static_cast<std::uint16_t>(delta.reason.size()));
+  output.insert(output.end(), delta.reason.begin(), delta.reason.end());
+  return Result::ok;
+}
+
+inline Result buildResizeAdoptionDeclarationPayload(Bytes& output, const ResizeAdoptionDeclaration& declaration)
+{
+  if (declaration.acknowledgesResize &&
+      (declaration.adoptionTimeoutSeconds == 0 || declaration.adoptionTimeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds))
+  {
+    return Result::argument;
+  }
+
+  output.clear();
+  Detail::appendU8(output, ResizeAdoptionDeclaration::version);
+  Detail::appendBool(output, declaration.acknowledgesResize);
+  Detail::appendU16LE(output, declaration.acknowledgesResize ? declaration.adoptionTimeoutSeconds : ResizeAdoptionDeclaration::defaultTimeoutSeconds);
+  return Result::ok;
+}
+
+inline Result decodeResizeAdoptionDeclarationPayload(const std::uint8_t *payload, std::size_t payloadSize, ResizeAdoptionDeclaration& declaration)
+{
+  if (payload == nullptr && payloadSize > 0)
+  {
+    return Result::argument;
+  }
+
+  Detail::Reader reader(payload, payloadSize);
+  std::uint8_t version = 0;
+  bool acknowledgesResize = false;
+  std::uint16_t timeoutSeconds = 0;
+  if (reader.u8(version) == false || version != ResizeAdoptionDeclaration::version ||
+      reader.boolean(acknowledgesResize) == false || reader.u16(timeoutSeconds) == false || reader.done() == false ||
+      (acknowledgesResize && (timeoutSeconds == 0 || timeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds)))
+  {
+    return Result::protocol;
+  }
+
+  declaration.acknowledgesResize = acknowledgesResize;
+  declaration.adoptionTimeoutSeconds = acknowledgesResize ? timeoutSeconds : ResizeAdoptionDeclaration::defaultTimeoutSeconds;
+  return Result::ok;
+}
+
+inline Result decodeResizeAdoptionDeclarationPayload(const Bytes& payload, ResizeAdoptionDeclaration& declaration)
+{
+  return decodeResizeAdoptionDeclarationPayload(payload.data(), payload.size(), declaration);
+}
+
 inline Result decodeTlsResumptionApplyAckPayload(const std::uint8_t *payload, std::size_t payloadSize, TlsResumptionApplyAck& result)
 {
   if (payload == nullptr && payloadSize > 0)
@@ -1676,9 +1849,30 @@ inline Result buildMessageFrame(Bytes& output, ContainerTopic topic, const Bytes
   return buildMessageFrame(output, topic, payload.data(), payload.size());
 }
 
-inline Result buildReadyFrame(Bytes& output)
+// The ready frame always carries the declaration; the default declares that
+// this container does not answer resizes.
+inline Result buildReadyFrame(Bytes& output, const ResizeAdoptionDeclaration& declaration = {})
 {
-  return buildMessageFrame(output, ContainerTopic::healthy, nullptr, 0);
+  Bytes payload;
+  Result result = buildResizeAdoptionDeclarationPayload(payload, declaration);
+  if (result != Result::ok)
+  {
+    return result;
+  }
+
+  return buildMessageFrame(output, ContainerTopic::healthy, payload);
+}
+
+inline Result buildResourceDeltaFrame(Bytes& output, const ResourceDelta& delta)
+{
+  Bytes payload;
+  Result result = buildResourceDeltaPayload(payload, delta);
+  if (result != Result::ok)
+  {
+    return result;
+  }
+
+  return buildMessageFrame(output, ContainerTopic::resourceDelta, payload);
 }
 
 inline Result buildRuntimeReadyFrame(Bytes& output)
@@ -1707,12 +1901,6 @@ Result buildStatisticsFrame(Bytes& output, const MetricPairs& metrics)
   }
 
   return buildMessageFrame(output, ContainerTopic::statistics, payload);
-}
-
-inline Result buildResourceDeltaAckFrame(Bytes& output, bool accepted)
-{
-  const std::uint8_t value = accepted ? 1 : 0;
-  return buildMessageFrame(output, ContainerTopic::resourceDeltaAck, &value, 1);
 }
 
 inline Result buildCredentialsRefreshAckFrame(Bytes& output)
@@ -1924,6 +2112,58 @@ private:
   std::vector<MessageFrame> queuedResponses;
   // The latest single-holder notice per advertised service number.
   std::map<std::uint64_t, SingleHolderState> singleHolderStates;
+  ResizeAdoptionDeclaration resizeAdoption;
+  // The pending request and this container's latest answer to it. The answer
+  // is re-sent after every ready frame and on a repeated request, so an
+  // adoption finished while disconnected is still heard.
+  std::optional<ResourceDelta> pendingResourceDelta;
+  Bytes pendingResourceDeltaReply;
+
+  void applyResourceDelta(const ResourceDelta& delta)
+  {
+    parameters.logicalCores = delta.logicalCores;
+    parameters.memoryMB = delta.memoryMB;
+    parameters.storageMB = delta.storageMB;
+    if (delta.cpuMode == ResourceDeltaCPUMode::dedicated)
+    {
+      parameters.lowCPU = delta.lowCPU;
+      parameters.highCPU = delta.highCPU;
+    }
+  }
+
+  // Answer the pending request; the answer echoes the request's CPU mode, CPU
+  // range, isDownscale and graceSeconds. adopted carries what the container
+  // now uses and may be queued more than once as adoption progresses; the
+  // latest wins.
+  Result queueResourceDeltaAnswer(ResourceDelta answer)
+  {
+    if (pendingResourceDelta.has_value() == false || answer.deltaID != pendingResourceDelta->deltaID ||
+        answer.phase == ResourceDeltaPhase::request)
+    {
+      return Result::argument;
+    }
+
+    answer.cpuMode = pendingResourceDelta->cpuMode;
+    answer.lowCPU = pendingResourceDelta->lowCPU;
+    answer.highCPU = pendingResourceDelta->highCPU;
+    answer.isDownscale = pendingResourceDelta->isDownscale;
+    answer.graceSeconds = pendingResourceDelta->graceSeconds;
+    Bytes payload;
+    Result result = buildResourceDeltaPayload(payload, answer);
+    if (result != Result::ok)
+    {
+      return result;
+    }
+
+    if (answer.phase == ResourceDeltaPhase::adopted)
+    {
+      applyResourceDelta(answer);
+    }
+
+    pendingResourceDeltaReply = payload;
+    queuedResponses.push_back(MessageFrame {ContainerTopic::resourceDelta, std::move(payload)});
+    return Result::ok;
+  }
 
 public:
 
@@ -1952,11 +2192,86 @@ public:
     return *this;
   }
 
-  NeuronHub& withAutoAcks(bool acceptResourceDelta = true)
+  NeuronHub& withAutoAcks(void)
   {
-    controlPolicy.resourceDeltaAck = acceptResourceDelta;
     controlPolicy.credentialsRefreshAck = true;
     return *this;
+  }
+
+  // Declare that this container answers resizes. Call before the first ready
+  // frame; the timeout (1..600 s) bounds how long the Neuron waits for an
+  // answer that is not deferred.
+  Result declareResizeAdoption(std::uint16_t timeoutSeconds = ResizeAdoptionDeclaration::defaultTimeoutSeconds)
+  {
+    if (timeoutSeconds == 0 || timeoutSeconds > ResizeAdoptionDeclaration::maxTimeoutSeconds)
+    {
+      return Result::argument;
+    }
+
+    resizeAdoption = ResizeAdoptionDeclaration {true, timeoutSeconds};
+    return Result::ok;
+  }
+
+  const ResizeAdoptionDeclaration& resizeAdoptionDeclaration(void) const
+  {
+    return resizeAdoption;
+  }
+
+  const std::optional<ResourceDelta>& pendingResourceDeltaRequest(void) const
+  {
+    return pendingResourceDelta;
+  }
+
+  Result adoptResourceDelta(std::uint64_t deltaID, std::uint16_t logicalCores, std::uint32_t cpuMillis, std::uint32_t memoryMB, std::uint32_t storageMB)
+  {
+    if (pendingResourceDelta.has_value() == false)
+    {
+      return Result::argument;
+    }
+
+    ResourceDelta answer = *pendingResourceDelta;
+    answer.phase = ResourceDeltaPhase::adopted;
+    answer.deltaID = deltaID;
+    answer.logicalCores = logicalCores;
+    answer.cpuMillis = cpuMillis;
+    answer.memoryMB = memoryMB;
+    answer.storageMB = storageMB;
+    answer.reasonCode = ResourceDeltaReasonCode::unspecified;
+    answer.reason.clear();
+    return queueResourceDeltaAnswer(std::move(answer));
+  }
+
+  // code says why in machine-readable form: relaunchRequired when only a
+  // relaunch at the new size can do it, belowAllocated when the target is
+  // below what the store has allocated.
+  Result rejectResourceDelta(std::uint64_t deltaID, std::string reason, ResourceDeltaReasonCode code = ResourceDeltaReasonCode::unspecified)
+  {
+    if (pendingResourceDelta.has_value() == false)
+    {
+      return Result::argument;
+    }
+
+    ResourceDelta answer = *pendingResourceDelta;
+    answer.phase = ResourceDeltaPhase::rejected;
+    answer.deltaID = deltaID;
+    answer.reasonCode = code;
+    answer.reason = std::move(reason);
+    return queueResourceDeltaAnswer(std::move(answer));
+  }
+
+  Result deferResourceDelta(std::uint64_t deltaID, std::string reason, ResourceDeltaReasonCode code = ResourceDeltaReasonCode::unspecified)
+  {
+    if (pendingResourceDelta.has_value() == false)
+    {
+      return Result::argument;
+    }
+
+    ResourceDelta answer = *pendingResourceDelta;
+    answer.phase = ResourceDeltaPhase::deferred;
+    answer.deltaID = deltaID;
+    answer.reasonCode = code;
+    answer.reason = std::move(reason);
+    return queueResourceDeltaAnswer(std::move(answer));
   }
 
   bool shutdownRequested(void) const
@@ -1974,9 +2289,23 @@ public:
     applyCredentialDelta(*parameters.credentialBundle, delta);
   }
 
+  // The ready frame, then the latest answer to the pending resize, as one
+  // byte sequence.
   Result signalReady(Bytes& output) const
   {
-    return buildReadyFrame(output);
+    Result result = buildReadyFrame(output, resizeAdoption);
+    if (result != Result::ok || pendingResourceDeltaReply.empty())
+    {
+      return result;
+    }
+
+    Bytes reply;
+    result = buildMessageFrame(reply, ContainerTopic::resourceDelta, pendingResourceDeltaReply);
+    if (result == Result::ok)
+    {
+      output.insert(output.end(), reply.begin(), reply.end());
+    }
+    return result;
   }
 
   Result signalRuntimeReady(Bytes& output) const
@@ -1997,11 +2326,6 @@ public:
     return buildStatisticsFrame(output, metrics);
   }
 
-  Result acknowledgeResourceDelta(Bytes& output, bool accepted) const
-  {
-    return buildResourceDeltaAckFrame(output, accepted);
-  }
-
   Result acknowledgeCredentialsRefresh(Bytes& output) const
   {
     return buildCredentialsRefreshAckFrame(output);
@@ -2017,9 +2341,16 @@ public:
     return buildCredentialsRefreshAckFrame(output, result);
   }
 
+  // Queues the ready frame, then the latest answer to the pending resize.
   void queueReady(void)
   {
-    queuedResponses.push_back(MessageFrame {ContainerTopic::healthy, {}});
+    Bytes declaration;
+    (void)buildResizeAdoptionDeclarationPayload(declaration, resizeAdoption);
+    queuedResponses.push_back(MessageFrame {ContainerTopic::healthy, std::move(declaration)});
+    if (pendingResourceDeltaReply.empty() == false)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::resourceDelta, pendingResourceDeltaReply});
+    }
   }
 
   void queueRuntimeReady(void)
@@ -2051,14 +2382,6 @@ public:
     queuedResponses.push_back(MessageFrame {
         ContainerTopic::statistics,
         std::move(payload),
-    });
-  }
-
-  void queueResourceDeltaAck(bool accepted)
-  {
-    queuedResponses.push_back(MessageFrame {
-        ContainerTopic::resourceDeltaAck,
-        Bytes {static_cast<std::uint8_t>(accepted ? 1u : 0u)},
     });
   }
 
@@ -2144,7 +2467,6 @@ public:
       case ContainerTopic::runtimeReady:
       case ContainerTopic::statistics:
       case ContainerTopic::taskResult:
-      case ContainerTopic::resourceDeltaAck:
       case ContainerTopic::statefulStoreReceipt:
       case ContainerTopic::statefulStoreSeedAuthority:
       case ContainerTopic::statefulStoreProofRecovery:
@@ -2197,21 +2519,41 @@ public:
         }
       case ContainerTopic::resourceDelta:
         {
-          ResourceDelta delta;
-          Result result = decodeResourceDeltaPayload(frame.payload, delta);
+          ResourceDelta request;
+          Result result = decodeResourceDeltaPayload(frame.payload, request);
           if (result != Result::ok)
           {
             return result;
           }
 
-          if (dispatch != nullptr)
+          if (request.phase != ResourceDeltaPhase::request)
           {
-            dispatch->resourceDelta(*this, delta);
+            return Result::ok;
           }
 
-          if (controlPolicy.resourceDeltaAck.has_value())
+          // The Neuron re-sends a pending request on every connection. The
+          // same deltaID is the same resize: repeat the latest answer.
+          if (pendingResourceDelta.has_value() && request.deltaID == pendingResourceDelta->deltaID)
           {
-            queueResourceDeltaAck(*controlPolicy.resourceDeltaAck);
+            if (pendingResourceDeltaReply.empty() == false)
+            {
+              automaticResponses.push_back(MessageFrame {ContainerTopic::resourceDelta, pendingResourceDeltaReply});
+            }
+
+            return Result::ok;
+          }
+
+          pendingResourceDelta = request;
+          pendingResourceDeltaReply.clear();
+          if (resizeAdoption.acknowledgesResize == false)
+          {
+            // Undeclared: the Neuron's own step completed the resize.
+            applyResourceDelta(request);
+          }
+
+          if (dispatch != nullptr)
+          {
+            dispatch->resourceDelta(*this, request);
           }
 
           return Result::ok;
@@ -2309,6 +2651,7 @@ public:
 
           return Result::ok;
         }
+      case ContainerTopic::reserved11:
       case ContainerTopic::reserved16:
       case ContainerTopic::reserved17:
       case ContainerTopic::reserved18:

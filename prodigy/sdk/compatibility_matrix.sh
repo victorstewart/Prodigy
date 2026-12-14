@@ -348,8 +348,31 @@ sdk = pathlib.Path(sys.argv[1])
 manifest = json.loads((sdk / "fixtures" / "manifest.json").read_text(encoding="utf-8"))
 fixtures = {entry["file"]: entry for entry in manifest["fixtures"]}
 
-# topic name -> (number, per-SDK topic definition pattern)
+# topic name -> (number, per-SDK topic definition pattern). Go numbers its
+# low topics with iota, so its test's own assertion of the number stands in.
 topics = {
+   "healthy": (
+      6,
+      {
+         "c": (sdk / "c" / "prodigy_neuron_hub.h", r"PRODIGY_CONTAINER_TOPIC_HEALTHY\s*=\s*([0-9]+)"),
+         "cpp": (sdk / "cpp" / "neuron_hub.h", r"^\s*healthy\s*=\s*([0-9]+),"),
+         "rust": (sdk / "rust" / "neuron_hub.rs", r"^\s*Healthy\s*=\s*([0-9]+),"),
+         "go": (sdk / "go" / "neuron_hub_test.go", r"ContainerTopicHealthy != ([0-9]+)"),
+         "python": (sdk / "python" / "neuron_hub.py", r"^\s*HEALTHY = ([0-9]+)$"),
+         "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*Healthy: ([0-9]+),$"),
+      },
+   ),
+   "resourceDelta": (
+      8,
+      {
+         "c": (sdk / "c" / "prodigy_neuron_hub.h", r"PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA\s*=\s*([0-9]+)"),
+         "cpp": (sdk / "cpp" / "neuron_hub.h", r"^\s*resourceDelta\s*=\s*([0-9]+),"),
+         "rust": (sdk / "rust" / "neuron_hub.rs", r"^\s*ResourceDelta\s*=\s*([0-9]+),"),
+         "go": (sdk / "go" / "neuron_hub_test.go", r"ContainerTopicResourceDelta != ([0-9]+)"),
+         "python": (sdk / "python" / "neuron_hub.py", r"^\s*RESOURCE_DELTA = ([0-9]+)$"),
+         "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*ResourceDelta: ([0-9]+),$"),
+      },
+   ),
    "singleHolder": (
       38,
       {
@@ -365,7 +388,7 @@ topics = {
 
 tests = {
    "c": [sdk / "c" / "prodigy_neuron_hub_selftest.c"],
-   "cpp": [sdk / "cpp" / "tests" / "single_holder.cpp"],
+   "cpp": [sdk / "cpp" / "tests" / "single_holder.cpp", sdk / "cpp" / "tests" / "resource_delta.cpp"],
    "rust": [sdk / "rust" / "neuron_hub.rs"],
    "go": [sdk / "go" / "neuron_hub_test.go"],
    "python": [sdk / "python" / "tests" / "test_neuron_hub.py"],

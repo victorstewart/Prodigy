@@ -16,8 +16,8 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "1.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V1"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 2u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 7u
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 3u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 8u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -59,7 +59,8 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA = 8,
   PRODIGY_CONTAINER_TOPIC_DATACENTER_UNIQUE_TAG = 9,
   PRODIGY_CONTAINER_TOPIC_STATISTICS = 10,
-  PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA_ACK = 11,
+  /* 11 carried the retired resource delta ack; never reused, and parsing
+   * rejects it. */
   PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH = 12,
   PRODIGY_CONTAINER_TOPIC_WORMHOLES_REFRESH = 13,
   PRODIGY_CONTAINER_TOPIC_RUNTIME_READY = 14,
@@ -148,13 +149,71 @@ typedef struct prodigy_aegis_session {
   prodigy_service_role role;
 } prodigy_aegis_session;
 
+#define PRODIGY_RESOURCE_DELTA_VERSION 2u
+#define PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES 256u
+/* A request (or an answer without a reason) is exactly this long. */
+#define PRODIGY_RESOURCE_DELTA_FIXED_BYTES 37u
+
+/* One resize operation on PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA, both
+ * directions. The Neuron sends phase REQUEST with the target; the container
+ * answers with the same delta_id and ADOPTED (what it now uses; it may answer
+ * more than once as adoption progresses), REJECTED, or DEFERRED (grant fine,
+ * adoption pending). */
+typedef enum prodigy_resource_delta_phase {
+  PRODIGY_RESOURCE_DELTA_PHASE_REQUEST = 0,
+  PRODIGY_RESOURCE_DELTA_PHASE_ADOPTED = 1,
+  PRODIGY_RESOURCE_DELTA_PHASE_REJECTED = 2,
+  PRODIGY_RESOURCE_DELTA_PHASE_DEFERRED = 3
+} prodigy_resource_delta_phase;
+
+typedef enum prodigy_resource_delta_cpu_mode {
+  PRODIGY_RESOURCE_DELTA_CPU_MODE_DEDICATED = 0,
+  PRODIGY_RESOURCE_DELTA_CPU_MODE_SHARED = 1
+} prodigy_resource_delta_cpu_mode;
+
+/* Why a store rejected or deferred: unspecified; RELAUNCH_REQUIRED (only a
+ * relaunch at the new size can do this); BELOW_ALLOCATED (the target is below
+ * what the store has allocated). */
+typedef enum prodigy_resource_delta_reason_code {
+  PRODIGY_RESOURCE_DELTA_REASON_UNSPECIFIED = 0,
+  PRODIGY_RESOURCE_DELTA_REASON_RELAUNCH_REQUIRED = 1,
+  PRODIGY_RESOURCE_DELTA_REASON_BELOW_ALLOCATED = 2
+} prodigy_resource_delta_reason_code;
+
 typedef struct prodigy_resource_delta {
+  prodigy_resource_delta_phase phase;
+  uint64_t delta_id;
+  prodigy_resource_delta_cpu_mode cpu_mode;
+  /* Dedicated: whole cores. Shared: the core hint only; cpu_millis is the
+   * grant. */
   uint16_t logical_cores;
+  uint32_t cpu_millis;
   uint32_t memory_mb;
   uint32_t storage_mb;
+  /* Dedicated: the inclusive CPU range of the grant. Shared: 0, 0. */
+  uint16_t low_cpu;
+  uint16_t high_cpu;
   uint8_t is_downscale;
   uint32_t grace_seconds;
+  /* REJECTED and DEFERRED only; UNSPECIFIED and empty otherwise. */
+  prodigy_resource_delta_reason_code reason_code;
+  uint16_t reason_length;
+  uint8_t reason[PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES];
 } prodigy_resource_delta;
+
+#define PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION 1u
+#define PRODIGY_RESIZE_ADOPTION_DECLARATION_BYTES 4u
+#define PRODIGY_RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS 30u
+#define PRODIGY_RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS 600u
+
+/* Payload of every ready frame (PRODIGY_CONTAINER_TOPIC_HEALTHY): whether this
+ * container answers resizes and, when it does, how long the Neuron waits for
+ * an answer that is not DEFERRED (1..600 s). With acknowledges_resize 0 the
+ * timeout is ignored and encodes as the default. */
+typedef struct prodigy_resize_adoption_declaration {
+  uint8_t acknowledges_resize;
+  uint16_t adoption_timeout_seconds;
+} prodigy_resize_adoption_declaration;
 
 /* Another member of this container's stateful application is permanently
  * retired: its identity never returns. Restarts, in-place updates and transient
@@ -279,6 +338,12 @@ typedef struct prodigy_neuron_hub_callbacks {
       void *context,
       prodigy_neuron_hub *hub,
       const prodigy_subscription_pairing *pairing);
+  /* A resize request. A hub that called
+   * prodigy_neuron_hub_declare_resize_adoption answers it, now or later, with
+   * prodigy_neuron_hub_adopt_resource_delta, _reject_ or _defer_ and the
+   * request's delta_id; otherwise the Neuron's own step has completed it and
+   * the hub's parameters already show the target. A repeated request for the
+   * pending delta_id is not delivered again. */
   void (*resource_delta)(
       void *context,
       prodigy_neuron_hub *hub,
@@ -402,7 +467,11 @@ prodigy_result prodigy_build_message_frame(
     size_t payload_size,
     prodigy_bytes *frame);
 
-prodigy_result prodigy_build_ready_frame(prodigy_bytes *frame);
+/* The ready frame always carries the declaration; NULL declares that this
+ * container does not answer resizes. */
+prodigy_result prodigy_build_ready_frame(
+    const prodigy_resize_adoption_declaration *declaration,
+    prodigy_bytes *frame);
 prodigy_result prodigy_build_runtime_ready_frame(prodigy_bytes *frame);
 
 prodigy_result prodigy_build_statistics_frame(
@@ -410,8 +479,36 @@ prodigy_result prodigy_build_statistics_frame(
     size_t metric_count,
     prodigy_bytes *frame);
 
-prodigy_result prodigy_build_resource_delta_ack_frame(
-    uint8_t accepted,
+prodigy_result prodigy_encode_resize_adoption_declaration(
+    const prodigy_resize_adoption_declaration *declaration,
+    prodigy_bytes *payload);
+
+/* Strict: version 1, acknowledges_resize 0 or 1, and when 1 a timeout of
+ * 1..600; otherwise PRODIGY_RESULT_PROTOCOL. */
+prodigy_result prodigy_decode_resize_adoption_declaration(
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_resize_adoption_declaration *declaration);
+
+/* Encodes version(1) phase(1) deltaID(8) cpuMode(1) cores(2) cpuMillis(4)
+ * memoryMB(4) storageMB(4) lowCPU(2) highCPU(2) isDownscale(1) grace(4)
+ * reasonCode(1) reasonLength(2) reason. PRODIGY_RESULT_ARGUMENT for a zero
+ * delta_id, an out-of-range enum, a reason over 256 bytes, a reason or code
+ * outside REJECTED and DEFERRED, a non-zero shared CPU range or an inverted
+ * dedicated one. */
+prodigy_result prodigy_encode_resource_delta_payload(
+    const prodigy_resource_delta *delta,
+    prodigy_bytes *payload);
+
+/* The same checks as the encoder; any violation, an unknown version or
+ * trailing bytes is PRODIGY_RESULT_PROTOCOL. */
+prodigy_result prodigy_decode_resource_delta_payload(
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_resource_delta *delta);
+
+prodigy_result prodigy_build_resource_delta_frame(
+    const prodigy_resource_delta *delta,
     prodigy_bytes *frame);
 
 prodigy_result prodigy_build_credentials_refresh_ack_frame(prodigy_bytes *frame);
@@ -489,6 +586,20 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
 prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub);
 prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub);
 
+/* Declare that this container answers resizes. Call before signalling ready;
+ * the timeout (1..600 s) bounds how long the Neuron waits for an answer that
+ * is not DEFERRED. */
+prodigy_result prodigy_neuron_hub_declare_resize_adoption(
+    prodigy_neuron_hub *hub,
+    uint16_t timeout_seconds);
+
+/* The ready frame carrying this hub's declaration, followed by its latest
+ * answer to the pending resize when there is one. Send these bytes on every
+ * new Neuron connection; prodigy_neuron_hub_signal_ready does. */
+prodigy_result prodigy_neuron_hub_build_ready_frames(
+    const prodigy_neuron_hub *hub,
+    prodigy_bytes *frames);
+
 prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub);
 prodigy_result prodigy_neuron_hub_signal_runtime_ready(prodigy_neuron_hub *hub);
 
@@ -502,9 +613,41 @@ prodigy_result prodigy_neuron_hub_publish_statistics(
     const prodigy_metric_pair *metrics,
     size_t metric_count);
 
-prodigy_result prodigy_neuron_hub_acknowledge_resource_delta(
+/* The pending resize request, or NULL before the first one. */
+const prodigy_resource_delta *prodigy_neuron_hub_pending_resource_delta(
+    const prodigy_neuron_hub *hub);
+
+/* Answer the pending request. Each answer needs the pending delta_id
+ * (otherwise PRODIGY_RESULT_ARGUMENT) and echoes the request's CPU mode, CPU
+ * range, is_downscale and grace_seconds; rejected and deferred carry the
+ * request's target values. The hub keeps the latest answer and re-sends it
+ * after every ready frame and on a repeated request. ADOPTED carries what the
+ * container now uses, may be sent more than once as adoption progresses (the
+ * latest wins) and updates the hub's parameters. */
+prodigy_result prodigy_neuron_hub_adopt_resource_delta(
     prodigy_neuron_hub *hub,
-    uint8_t accepted);
+    uint64_t delta_id,
+    uint16_t logical_cores,
+    uint32_t cpu_millis,
+    uint32_t memory_mb,
+    uint32_t storage_mb);
+
+/* code says why in machine-readable form: RELAUNCH_REQUIRED when only a
+ * relaunch at the new size can do it, BELOW_ALLOCATED when the target is below
+ * what the store has allocated. */
+prodigy_result prodigy_neuron_hub_reject_resource_delta(
+    prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_resource_delta_reason_code code);
+
+prodigy_result prodigy_neuron_hub_defer_resource_delta(
+    prodigy_neuron_hub *hub,
+    uint64_t delta_id,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_resource_delta_reason_code code);
 
 prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh(
     prodigy_neuron_hub *hub);

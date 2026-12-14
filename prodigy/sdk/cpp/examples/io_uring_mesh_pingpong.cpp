@@ -307,7 +307,6 @@ public:
   void resourceDelta(NeuronHub& hub, const ResourceDelta& delta) override
   {
     state.noteResourceDelta(hub, delta);
-    hub.queueResourceDeltaAck(true);
   }
 
   void credentialsRefresh(NeuronHub& hub, const CredentialDelta& delta) override

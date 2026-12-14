@@ -10,7 +10,7 @@ import os
 import socket
 import struct
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, auto
 from typing import Any, Awaitable, Iterable
 
@@ -19,7 +19,7 @@ from pyaegis import Aegis128L
 
 SDK_VERSION = "1.0.0"
 WIRE_SERIES = "WIRE_V1"
-WIRE_PROTOCOL_VERSION = 2
+WIRE_PROTOCOL_VERSION = 3
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -101,13 +101,72 @@ class SubscriptionPairing:
       return ipaddress.IPv6Address(self.address.bytes)
 
 
+class ResourceDeltaPhase(IntEnum):
+   """One resize operation on ContainerTopic.RESOURCE_DELTA, both directions.
+
+   The Neuron sends REQUEST with the target; the container answers with the
+   same delta_id and ADOPTED (what it now uses; it may answer more than once
+   as adoption progresses), REJECTED, or DEFERRED (grant fine, adoption
+   pending).
+   """
+
+   REQUEST = 0
+   ADOPTED = 1
+   REJECTED = 2
+   DEFERRED = 3
+
+
+class ResourceDeltaCPUMode(IntEnum):
+   DEDICATED = 0
+   SHARED = 1
+
+
+class ResourceDeltaReasonCode(IntEnum):
+   """Why a store rejected or deferred: UNSPECIFIED; RELAUNCH_REQUIRED (only a
+   relaunch at the new size can do this); BELOW_ALLOCATED (the target is below
+   what the store has allocated)."""
+
+   UNSPECIFIED = 0
+   RELAUNCH_REQUIRED = 1
+   BELOW_ALLOCATED = 2
+
+
+RESOURCE_DELTA_VERSION = 2
+RESOURCE_DELTA_MAX_REASON_BYTES = 256
+
+
 @dataclass(frozen=True)
 class ResourceDelta:
+   phase: ResourceDeltaPhase
+   delta_id: int
+   cpu_mode: ResourceDeltaCPUMode
+   # Dedicated: whole cores. Shared: the core hint only; cpu_millis is the grant.
    logical_cores: int
+   cpu_millis: int
    memory_mb: int
    storage_mb: int
+   # Dedicated: the inclusive CPU range of the grant. Shared: 0, 0.
+   low_cpu: int
+   high_cpu: int
    is_downscale: bool
    grace_seconds: int
+   # REJECTED and DEFERRED only; UNSPECIFIED otherwise.
+   reason_code: ResourceDeltaReasonCode = ResourceDeltaReasonCode.UNSPECIFIED
+   reason: str = ""
+
+
+# Payload of every ready frame (ContainerTopic.HEALTHY): whether this container
+# answers resizes and, when it does, how long the Neuron waits for an answer
+# that is not DEFERRED.
+RESIZE_ADOPTION_DECLARATION_VERSION = 1
+RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS = 30
+RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS = 600
+
+
+@dataclass(frozen=True)
+class ResizeAdoptionDeclaration:
+   acknowledges_resize: bool = False
+   adoption_timeout_seconds: int = RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -322,7 +381,7 @@ class ContainerTopic(IntEnum):
    RESOURCE_DELTA = 8
    DATACENTER_UNIQUE_TAG = 9
    STATISTICS = 10
-   RESOURCE_DELTA_ACK = 11
+   # 11 carried the retired resource delta ack; never reused, parsing rejects it.
    CREDENTIALS_REFRESH = 12
    WORMHOLES_REFRESH = 13
    RUNTIME_READY = 14
@@ -705,8 +764,40 @@ def build_message_frame(topic: ContainerTopic, payload: bytes = b"") -> bytes:
    return _build_frame(topic, payload)
 
 
-def build_ready_frame() -> bytes:
-   return build_message_frame(ContainerTopic.HEALTHY)
+def encode_resize_adoption_declaration(declaration: ResizeAdoptionDeclaration) -> bytes:
+   if declaration.acknowledges_resize and not (
+      isinstance(declaration.adoption_timeout_seconds, int)
+      and 1 <= declaration.adoption_timeout_seconds <= RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS
+   ):
+      raise ValueError("resize adoption timeout must be 1..600 seconds")
+   writer = _Writer()
+   writer.u8(RESIZE_ADOPTION_DECLARATION_VERSION)
+   writer.boolean(declaration.acknowledges_resize)
+   writer.u16(
+      declaration.adoption_timeout_seconds if declaration.acknowledges_resize else RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS
+   )
+   return writer.finish()
+
+
+def decode_resize_adoption_declaration(payload: bytes) -> ResizeAdoptionDeclaration:
+   reader = _Reader(payload)
+   if reader.u8() != RESIZE_ADOPTION_DECLARATION_VERSION:
+      raise ProtocolError("unsupported resize adoption declaration version")
+   acknowledges_resize = reader.boolean()
+   timeout_seconds = reader.u16()
+   if not reader.done():
+      raise ProtocolError("resize adoption declaration has trailing bytes")
+   if not acknowledges_resize:
+      return ResizeAdoptionDeclaration()
+   if timeout_seconds < 1 or timeout_seconds > RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS:
+      raise ProtocolError("resize adoption timeout out of range")
+   return ResizeAdoptionDeclaration(True, timeout_seconds)
+
+
+def build_ready_frame(declaration: ResizeAdoptionDeclaration = ResizeAdoptionDeclaration()) -> bytes:
+   """The ready frame always carries the declaration; the default declares
+   that this container does not answer resizes."""
+   return build_message_frame(ContainerTopic.HEALTHY, encode_resize_adoption_declaration(declaration))
 
 
 def build_runtime_ready_frame() -> bytes:
@@ -717,8 +808,99 @@ def build_statistics_frame(metrics: Iterable[MetricPair]) -> bytes:
    return build_message_frame(ContainerTopic.STATISTICS, _encode_metric_pairs(metrics))
 
 
-def build_resource_delta_ack_frame(accepted: bool) -> bytes:
-   return build_message_frame(ContainerTopic.RESOURCE_DELTA_ACK, struct.pack("<B", 1 if accepted else 0))
+def _resource_delta_reasoned(phase: int) -> bool:
+   return phase in (ResourceDeltaPhase.REJECTED, ResourceDeltaPhase.DEFERRED)
+
+
+def _resource_delta_cpu_range_valid(cpu_mode: int, low_cpu: int, high_cpu: int) -> bool:
+   if cpu_mode == ResourceDeltaCPUMode.SHARED:
+      return low_cpu == 0 and high_cpu == 0
+   return low_cpu <= high_cpu
+
+
+def encode_resource_delta_payload(delta: ResourceDelta) -> bytes:
+   reason = delta.reason.encode("utf-8")
+   reasoned = _resource_delta_reasoned(delta.phase)
+   if (
+      delta.phase not in tuple(ResourceDeltaPhase)
+      or delta.cpu_mode not in tuple(ResourceDeltaCPUMode)
+      or delta.reason_code not in tuple(ResourceDeltaReasonCode)
+      or not 0 < delta.delta_id <= 0xFFFFFFFFFFFFFFFF
+      or len(reason) > RESOURCE_DELTA_MAX_REASON_BYTES
+      or (not reasoned and (reason or delta.reason_code != ResourceDeltaReasonCode.UNSPECIFIED))
+      or not _resource_delta_cpu_range_valid(delta.cpu_mode, delta.low_cpu, delta.high_cpu)
+   ):
+      raise ValueError("invalid resource delta")
+   writer = _Writer()
+   writer.u8(RESOURCE_DELTA_VERSION)
+   writer.u8(int(delta.phase))
+   writer.u64(delta.delta_id)
+   writer.u8(int(delta.cpu_mode))
+   writer.u16(delta.logical_cores)
+   writer.u32(delta.cpu_millis)
+   writer.u32(delta.memory_mb)
+   writer.u32(delta.storage_mb)
+   writer.u16(delta.low_cpu)
+   writer.u16(delta.high_cpu)
+   writer.boolean(delta.is_downscale)
+   writer.u32(delta.grace_seconds)
+   writer.u8(int(delta.reason_code))
+   writer.u16(len(reason))
+   writer.raw(reason)
+   return writer.finish()
+
+
+def decode_resource_delta_payload(payload: bytes) -> ResourceDelta:
+   reader = _Reader(payload)
+   if reader.u8() != RESOURCE_DELTA_VERSION:
+      raise ProtocolError("unsupported resource delta version")
+   phase = reader.u8()
+   delta_id = reader.u64()
+   cpu_mode = reader.u8()
+   if phase > ResourceDeltaPhase.DEFERRED or delta_id == 0 or cpu_mode > ResourceDeltaCPUMode.SHARED:
+      raise ProtocolError("invalid resource delta")
+   logical_cores = reader.u16()
+   cpu_millis = reader.u32()
+   memory_mb = reader.u32()
+   storage_mb = reader.u32()
+   low_cpu = reader.u16()
+   high_cpu = reader.u16()
+   is_downscale = reader.boolean()
+   grace_seconds = reader.u32()
+   reason_code = reader.u8()
+   reason_bytes = reader.u16()
+   if reason_code > ResourceDeltaReasonCode.BELOW_ALLOCATED or reason_bytes > RESOURCE_DELTA_MAX_REASON_BYTES:
+      raise ProtocolError("invalid resource delta reason")
+   reason = reader.raw(reason_bytes)
+   if not reader.done():
+      raise ProtocolError("resource delta has trailing bytes")
+   if (not _resource_delta_reasoned(phase) and (reason_bytes or reason_code)) or not _resource_delta_cpu_range_valid(
+      cpu_mode, low_cpu, high_cpu
+   ):
+      raise ProtocolError("invalid resource delta")
+   try:
+      reason_text = reason.decode("utf-8")
+   except UnicodeDecodeError as exc:
+      raise ProtocolError("resource delta reason is not UTF-8") from exc
+   return ResourceDelta(
+      phase=ResourceDeltaPhase(phase),
+      delta_id=delta_id,
+      cpu_mode=ResourceDeltaCPUMode(cpu_mode),
+      logical_cores=logical_cores,
+      cpu_millis=cpu_millis,
+      memory_mb=memory_mb,
+      storage_mb=storage_mb,
+      low_cpu=low_cpu,
+      high_cpu=high_cpu,
+      is_downscale=is_downscale,
+      grace_seconds=grace_seconds,
+      reason_code=ResourceDeltaReasonCode(reason_code),
+      reason=reason_text,
+   )
+
+
+def build_resource_delta_frame(delta: ResourceDelta) -> bytes:
+   return build_message_frame(ContainerTopic.RESOURCE_DELTA, encode_resource_delta_payload(delta))
 
 
 def build_credentials_refresh_ack_frame(payload: bytes = b"") -> bytes:
@@ -973,6 +1155,11 @@ class NeuronHubDispatch(abc.ABC):
       del hub, pairing
 
    def resource_delta(self, hub: "NeuronHub", delta: ResourceDelta) -> None:
+      """A resize request. A hub that called declare_resize_adoption answers it,
+      now or later, with adopt_resource_delta, reject_resource_delta or
+      defer_resource_delta and the request's delta_id; otherwise the Neuron's
+      own step has completed it and the hub's parameters already show the
+      target."""
       del hub, delta
 
    def credentials_refresh(self, hub: "NeuronHub", delta: CredentialDelta) -> None:
@@ -1024,6 +1211,14 @@ class NeuronHub:
       self._owns_transport = owns_transport
       # The latest single-holder notice per advertised service number.
       self._single_holder_states: dict[int, SingleHolderState] = {}
+      # Set by declare_resize_adoption; None declares that this container does
+      # not answer resizes.
+      self._resize_adoption_timeout_seconds: int | None = None
+      # The pending request and this container's latest answer to it. The
+      # answer is re-sent after every ready frame and on a repeated request, so
+      # an adoption finished while disconnected is still heard.
+      self._pending_resource_delta: ResourceDelta | None = None
+      self._pending_resource_delta_reply: bytes | None = None
       if self.fd < 0:
          raise ValueError("invalid neuron fd")
 
@@ -1094,8 +1289,30 @@ class NeuronHub:
    def send_frame(self, frame: MessageFrame) -> None:
       self._send(frame.topic, frame.payload)
 
+   def declare_resize_adoption(self, timeout_seconds: int = RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS) -> None:
+      """Declare that this container answers resizes. Call before signal_ready;
+      the timeout (1..600 s) bounds how long the Neuron waits for an answer
+      that is not DEFERRED."""
+      encode_resize_adoption_declaration(ResizeAdoptionDeclaration(True, timeout_seconds))
+      self._resize_adoption_timeout_seconds = timeout_seconds
+
+   def resize_adoption_declaration(self) -> ResizeAdoptionDeclaration:
+      if self._resize_adoption_timeout_seconds is None:
+         return ResizeAdoptionDeclaration()
+      return ResizeAdoptionDeclaration(True, self._resize_adoption_timeout_seconds)
+
+   def ready_frames(self) -> list[MessageFrame]:
+      """The ready frame, then the latest answer to the pending resize."""
+      frames = [
+         MessageFrame(ContainerTopic.HEALTHY, encode_resize_adoption_declaration(self.resize_adoption_declaration()))
+      ]
+      if self._pending_resource_delta_reply is not None:
+         frames.append(MessageFrame(ContainerTopic.RESOURCE_DELTA, self._pending_resource_delta_reply))
+      return frames
+
    def signal_ready(self) -> None:
-      self._send(ContainerTopic.HEALTHY)
+      for frame in self.ready_frames():
+         self.send_frame(frame)
 
    def signal_runtime_ready(self) -> None:
       self._send(ContainerTopic.RUNTIME_READY)
@@ -1106,8 +1323,70 @@ class NeuronHub:
    def publish_statistics(self, metrics: Iterable[MetricPair]) -> None:
       self._send(ContainerTopic.STATISTICS, _encode_metric_pairs(metrics))
 
-   def acknowledge_resource_delta(self, accepted: bool) -> None:
-      self._send(ContainerTopic.RESOURCE_DELTA_ACK, struct.pack("<B", 1 if accepted else 0))
+   def pending_resource_delta(self) -> ResourceDelta | None:
+      return self._pending_resource_delta
+
+   def _answer_resource_delta(self, delta_id: int, phase: ResourceDeltaPhase, **values: Any) -> None:
+      """Answer the pending request; the answer echoes the request's CPU mode,
+      CPU range, is_downscale and grace_seconds. ADOPTED carries what the
+      container now uses and may be sent more than once as adoption
+      progresses; the latest wins."""
+      pending = self._pending_resource_delta
+      if pending is None or delta_id != pending.delta_id:
+         raise ValueError(f"no pending resource delta {delta_id}")
+      reply = replace(
+         pending,
+         **{"phase": phase, "reason_code": ResourceDeltaReasonCode.UNSPECIFIED, "reason": "", **values},
+      )
+      payload = encode_resource_delta_payload(reply)
+      if phase == ResourceDeltaPhase.ADOPTED:
+         self._apply_resource_delta(reply)
+      self._pending_resource_delta_reply = payload
+      self._send(ContainerTopic.RESOURCE_DELTA, payload)
+
+   def adopt_resource_delta(
+      self,
+      delta_id: int,
+      logical_cores: int,
+      cpu_millis: int,
+      memory_mb: int,
+      storage_mb: int,
+   ) -> None:
+      self._answer_resource_delta(
+         delta_id,
+         ResourceDeltaPhase.ADOPTED,
+         logical_cores=logical_cores,
+         cpu_millis=cpu_millis,
+         memory_mb=memory_mb,
+         storage_mb=storage_mb,
+      )
+
+   def reject_resource_delta(
+      self,
+      delta_id: int,
+      reason: str,
+      code: ResourceDeltaReasonCode = ResourceDeltaReasonCode.UNSPECIFIED,
+   ) -> None:
+      """code says why in machine-readable form: RELAUNCH_REQUIRED when only a
+      relaunch at the new size can do it, BELOW_ALLOCATED when the target is
+      below what the store has allocated."""
+      self._answer_resource_delta(delta_id, ResourceDeltaPhase.REJECTED, reason_code=code, reason=reason)
+
+   def defer_resource_delta(
+      self,
+      delta_id: int,
+      reason: str,
+      code: ResourceDeltaReasonCode = ResourceDeltaReasonCode.UNSPECIFIED,
+   ) -> None:
+      self._answer_resource_delta(delta_id, ResourceDeltaPhase.DEFERRED, reason_code=code, reason=reason)
+
+   def _apply_resource_delta(self, delta: ResourceDelta) -> None:
+      self.parameters.logical_cores = delta.logical_cores
+      self.parameters.memory_mb = delta.memory_mb
+      self.parameters.storage_mb = delta.storage_mb
+      if delta.cpu_mode == ResourceDeltaCPUMode.DEDICATED:
+         self.parameters.low_cpu = delta.low_cpu
+         self.parameters.high_cpu = delta.high_cpu
 
    def acknowledge_credentials_refresh(self, payload: bytes = b"") -> None:
       self._send(ContainerTopic.CREDENTIALS_REFRESH, payload)
@@ -1163,17 +1442,21 @@ class NeuronHub:
             raise ProtocolError("subscription pairing has trailing bytes")
          self.dispatch.subscription_pairing(self, pairing)
       elif topic == ContainerTopic.RESOURCE_DELTA:
-         reader = _Reader(payload)
-         delta = ResourceDelta(
-            logical_cores=reader.u16(),
-            memory_mb=reader.u32(),
-            storage_mb=reader.u32(),
-            is_downscale=reader.boolean(),
-            grace_seconds=reader.u32(),
-         )
-         if not reader.done():
-            raise ProtocolError("resource delta has trailing bytes")
-         self.dispatch.resource_delta(self, delta)
+         request = decode_resource_delta_payload(payload)
+         if request.phase != ResourceDeltaPhase.REQUEST:
+            pass
+         elif self._pending_resource_delta is not None and request.delta_id == self._pending_resource_delta.delta_id:
+            # The Neuron re-sends a pending request on every connection. The
+            # same delta_id is the same resize: repeat the latest answer.
+            if self._pending_resource_delta_reply is not None:
+               outbound.append(MessageFrame(ContainerTopic.RESOURCE_DELTA, self._pending_resource_delta_reply))
+         else:
+            self._pending_resource_delta = request
+            self._pending_resource_delta_reply = None
+            if self._resize_adoption_timeout_seconds is None:
+               # Undeclared: the Neuron's own step completed the resize.
+               self._apply_resource_delta(request)
+            self.dispatch.resource_delta(self, request)
       elif topic == ContainerTopic.DATACENTER_UNIQUE_TAG:
          reader = _Reader(payload)
          self.parameters.datacenter_unique_tag = reader.u8()
@@ -1203,7 +1486,7 @@ class NeuronHub:
             is_holder=notice.is_holder,
          )
          self.dispatch.single_holder(self, notice.service, notice.generation, notice.is_holder)
-      elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS, ContainerTopic.RESOURCE_DELTA_ACK):
+      elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS):
          pass
       else:
          raise ProtocolError(f"unsupported inbound topic {int(topic)}")
@@ -1299,8 +1582,6 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
       self._inner.subscription_pairing(hub, pairing)
 
    def resource_delta(self, hub: NeuronHub, delta: ResourceDelta) -> None:
-      if self.owner is not None and self.owner._auto_ack_resource_delta is not None:
-         hub.acknowledge_resource_delta(self.owner._auto_ack_resource_delta)
       self._inner.resource_delta(hub, delta)
 
    def credentials_refresh(self, hub: NeuronHub, delta: CredentialDelta) -> None:
@@ -1330,7 +1611,6 @@ class AsyncioNeuron:
       self._socket.setblocking(False)
       self._decoder = FrameDecoder()
       self._shutdown_requested = False
-      self._auto_ack_resource_delta: bool | None = None
       self._auto_ack_credentials_refresh = False
 
    @classmethod
@@ -1343,8 +1623,9 @@ class AsyncioNeuron:
    ) -> "AsyncioNeuron":
       return cls(dispatch, load_container_parameters_from_env_or_argv(argv=argv, env=env), fd=fd)
 
-   def with_resource_delta_ack(self, accepted: bool) -> "AsyncioNeuron":
-      self._auto_ack_resource_delta = accepted
+   def with_resize_adoption(self, timeout_seconds: int = RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS) -> "AsyncioNeuron":
+      """Declare resize adoption on the hub; see NeuronHub.declare_resize_adoption."""
+      self.hub.declare_resize_adoption(timeout_seconds)
       return self
 
    def with_credentials_refresh_ack(self) -> "AsyncioNeuron":
@@ -1352,7 +1633,7 @@ class AsyncioNeuron:
       return self
 
    def with_auto_acks(self) -> "AsyncioNeuron":
-      return self.with_resource_delta_ack(True).with_credentials_refresh_ack()
+      return self.with_credentials_refresh_ack()
 
    def parameters(self) -> ContainerParameters:
       return self.hub.parameters

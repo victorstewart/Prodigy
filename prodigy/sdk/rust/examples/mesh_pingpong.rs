@@ -117,7 +117,8 @@ impl Dispatch for MeshDispatch
 
    fn resource_delta(&mut self, hub: &mut NeuronHub<Self>, delta: ResourceDelta)
    {
-      hub.queue_resource_delta_ack(true);
+      // This example declares no resize adoption: the Neuron's own step has
+      // already applied the grant.
       queue_stats(
          hub,
          &[

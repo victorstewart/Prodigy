@@ -186,10 +186,11 @@ impl<D: Dispatch> TokioNeuron<D>
       self
    }
 
-   pub fn with_resource_delta_ack(mut self, accepted: bool) -> Self
+   /// Declare resize adoption on the hub; see `NeuronHub::declare_resize_adoption`.
+   pub fn with_resize_adoption(mut self, timeout_seconds: u16) -> io::Result<Self>
    {
-      self.hub = self.hub.with_resource_delta_ack(accepted);
-      self
+      self.hub.declare_resize_adoption(timeout_seconds)?;
+      Ok(self)
    }
 
    pub fn with_credentials_refresh_ack(mut self) -> Self
@@ -200,7 +201,7 @@ impl<D: Dispatch> TokioNeuron<D>
 
    pub fn with_auto_acks(self) -> Self
    {
-      self.with_resource_delta_ack(true).with_credentials_refresh_ack()
+      self.with_credentials_refresh_ack()
    }
 
    pub fn parameters(&self) -> &ContainerParameters
@@ -252,7 +253,7 @@ where
                {
                   Some(Command::Ready) =>
                   {
-                     self.hub.queue_ready();
+                     self.hub.queue_ready()?;
                      self.flush_outbound().await?;
                   }
                   Some(Command::RuntimeReady) =>
@@ -367,7 +368,7 @@ mod tests
    use std::os::fd::IntoRawFd;
    use std::os::unix::net::UnixStream as StdUnixStream;
 
-   use crate::{build_message_frame, build_ready_frame, build_runtime_ready_frame, DefaultDispatch};
+   use crate::{build_message_frame, build_ready_frame, build_runtime_ready_frame, DefaultDispatch, ResizeAdoptionDeclaration};
 
    use super::*;
 
@@ -403,7 +404,7 @@ mod tests
          event => panic!("unexpected reactor event: {event:?}"),
       }
 
-      let ready = build_ready_frame().unwrap();
+      let ready = build_ready_frame(&ResizeAdoptionDeclaration::default()).unwrap();
       let mut bytes = vec![0u8; ready.len()];
       neuron_stream.read_exact(&mut bytes).await.unwrap();
       assert_eq!(bytes, ready);

@@ -45,6 +45,7 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
   - callback: `subscriptionPairing`
 - `resourceDelta`
   - callback: `resourceDelta`
+  - note: only for a request with a new `delta_id`; a repeated request re-sends the latest answer instead, and an answer-phase frame is ignored
 - `credentialsRefresh`
   - callback: `credentialsRefresh`
   - note: only when payload is non-empty
@@ -62,7 +63,6 @@ No callback is required for:
 - `pong`
 - `healthy`
 - `statistics`
-- `resourceDeltaAck`
 - `datacenterUniqueTag`
 - empty inbound `credentialsRefresh` ack frames
 - typed inbound `credentialsRefresh` credential/resumption ACK frames
@@ -79,8 +79,12 @@ The shared frame handler should behave like this:
   - no-op
 - `statistics`
   - no-op
-- `resourceDeltaAck`
-  - no-op
+- `resourceDelta`
+  - request with the pending `delta_id`: return the latest answer, if any; no callback
+  - request with a new `delta_id`: store it, clear the old answer, apply the target to the cached parameters if undeclared, then notify the callback
+  - answer phases: no-op
+- topic `11`
+  - retired; reject
 - `datacenterUniqueTag`
   - update cached `parameters.datacenter_unique_tag`
 - `singleHolder`
@@ -94,8 +98,8 @@ The shared frame handler should behave like this:
 Ack behavior is policy-driven:
 
 - `resourceDelta`
-  - application may explicitly send `resourceDeltaAck`
-  - or the SDK may auto-queue one if configured
+  - an application that declared resize adoption answers with adopt, reject or defer and the request's `delta_id`; there is no automatic answer
+  - an undeclared application sends nothing; the Neuron's own step completes the resize
 - `credentialsRefresh`
   - application may explicitly send an empty `credentialsRefresh` ack
   - empty ACK marks non-resumption credential updates, including public/private `TlsIdentity` generations, as successfully applied by that container for master-brain freshness tracking
@@ -107,14 +111,16 @@ Ack behavior is policy-driven:
 
 Every SDK should provide helpers for:
 
+- `declareResizeAdoption(timeoutSeconds)`
+  - registers the resize handler; the ready frame then declares `acknowledgesResize = 1` with that timeout
 - `signalReady`
-  - sends `healthy`
+  - sends `healthy` with the resize adoption declaration, then the latest answer to the pending resize
 - `publishStatistic`
   - sends one metric pair inside `statistics`
 - `publishStatistics`
   - sends many metric pairs inside `statistics`
-- `acknowledgeResourceDelta`
-  - sends `resourceDeltaAck`
+- `adoptResourceDelta`, `rejectResourceDelta`, `deferResourceDelta`
+  - send a `resourceDelta` answer for the pending `delta_id` and keep it for re-sending
 - `acknowledgeCredentialsRefresh`
   - sends an empty `credentialsRefresh` frame
 

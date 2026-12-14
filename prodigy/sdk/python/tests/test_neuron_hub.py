@@ -108,22 +108,23 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
 
 
 def test_frame_helpers(params: prodigy.ContainerParameters) -> None:
-   frame = fixture_bytes("frame.resource_delta_ack.accepted.bin")
+   frame = fixture_bytes("frame.resource_delta.request_dedicated.bin")
    size, topic, padding, header_size = prodigy._FRAME_HEADER.unpack(frame[:prodigy._FRAME_HEADER.size])
    assert size == len(frame)
-   assert topic == int(prodigy.ContainerTopic.RESOURCE_DELTA_ACK)
+   assert topic == int(prodigy.ContainerTopic.RESOURCE_DELTA)
    assert header_size == prodigy._FRAME_HEADER.size
-   assert padding == len(frame) - prodigy._FRAME_HEADER.size - 1
+   assert padding == len(frame) - prodigy._FRAME_HEADER.size - 37
+   assert prodigy.parse_message_frame(frame).payload == fixture_bytes("payload.resource_delta.request_dedicated.bin")
    assert prodigy._decode_metric_pairs(fixture_bytes("payload.statistics.demo.bin")) == [
       prodigy.MetricPair(1, 2),
       prodigy.MetricPair(3, 4),
    ]
-   assert prodigy.build_ready_frame() == fixture_bytes("frame.healthy.empty.bin")
+   assert prodigy.build_ready_frame() == fixture_bytes("frame.healthy.undeclared.bin")
+   assert prodigy.build_ready_frame(prodigy.ResizeAdoptionDeclaration(True, 45)) == fixture_bytes("frame.healthy.declared.bin")
    runtime_ready = prodigy.parse_message_frame(prodigy.build_runtime_ready_frame())
    assert runtime_ready.topic == prodigy.ContainerTopic.RUNTIME_READY
    assert runtime_ready.payload == b""
    assert prodigy.build_statistics_frame([prodigy.MetricPair(1, 2), prodigy.MetricPair(3, 4)]) == fixture_bytes("frame.statistics.demo.bin")
-   assert prodigy.build_resource_delta_ack_frame(True) == fixture_bytes("frame.resource_delta_ack.accepted.bin")
    assert prodigy.build_credentials_refresh_ack_frame() == fixture_bytes("frame.credentials_refresh_ack.empty.bin")
    credential_ack = prodigy.parse_message_frame(prodigy.build_credentials_refresh_ack_frame(b"PRDCAC01payload"))
    assert credential_ack.topic == prodigy.ContainerTopic.CREDENTIALS_REFRESH
@@ -557,6 +558,234 @@ async def test_reactor(params: prodigy.ContainerParameters) -> None:
       neuron_b.close()
 
 
+def resource_delta_frame(name: str) -> prodigy.MessageFrame:
+   return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
+
+
+def written_frames(read_end: socket.socket) -> list[prodigy.MessageFrame]:
+   """Every frame the hub wrote to its transport so far."""
+   data = b""
+   while True:
+      try:
+         chunk = read_end.recv(65536)
+      except BlockingIOError:
+         break
+      if not chunk:
+         break
+      data += chunk
+   return prodigy.FrameDecoder().feed(data)
+
+
+def test_resource_delta(startup: prodigy.ContainerParameters) -> None:
+   assert prodigy.ContainerTopic.RESOURCE_DELTA == 8
+   assert prodigy.ContainerTopic.HEALTHY == 6
+   # Topic 11 carried the retired resource delta ack and stays rejected.
+   topic11 = bytearray(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+   struct.pack_into("<H", topic11, 4, 11)
+   try:
+      prodigy.parse_message_frame(bytes(topic11))
+      raise AssertionError("topic 11 parsed")
+   except prodigy.ProtocolError:
+      pass
+
+   request = prodigy.decode_resource_delta_payload(fixture_bytes("payload.resource_delta.request_dedicated.bin"))
+   assert request == prodigy.ResourceDelta(
+      phase=prodigy.ResourceDeltaPhase.REQUEST,
+      delta_id=41,
+      cpu_mode=prodigy.ResourceDeltaCPUMode.DEDICATED,
+      logical_cores=6,
+      cpu_millis=6000,
+      memory_mb=2048,
+      storage_mb=8192,
+      low_cpu=2,
+      high_cpu=7,
+      is_downscale=False,
+      grace_seconds=45,
+   )
+   assert len(fixture_bytes("payload.resource_delta.request_dedicated.bin")) == 37
+   shared = prodigy.decode_resource_delta_payload(fixture_bytes("payload.resource_delta.request_shared.bin"))
+   assert (
+      shared.delta_id,
+      shared.cpu_mode,
+      shared.logical_cores,
+      shared.cpu_millis,
+      shared.memory_mb,
+      shared.storage_mb,
+      shared.low_cpu,
+      shared.high_cpu,
+      shared.is_downscale,
+      shared.grace_seconds,
+   ) == (42, prodigy.ResourceDeltaCPUMode.SHARED, 2, 1500, 1024, 4096, 0, 0, True, 30)
+   for name in [
+      "payload.resource_delta.request_dedicated.bin",
+      "payload.resource_delta.request_shared.bin",
+      "payload.resource_delta.adopted.bin",
+      "payload.resource_delta.rejected_unspecified.bin",
+      "payload.resource_delta.rejected_relaunch_required.bin",
+      "payload.resource_delta.rejected_below_allocated.bin",
+      "payload.resource_delta.deferred.bin",
+   ]:
+      data = fixture_bytes(name)
+      assert prodigy.encode_resource_delta_payload(prodigy.decode_resource_delta_payload(data)) == data, name
+   for frame_name, payload_name in [
+      ("frame.resource_delta.request_dedicated.bin", "payload.resource_delta.request_dedicated.bin"),
+      ("frame.resource_delta.adopted.bin", "payload.resource_delta.adopted.bin"),
+      ("frame.resource_delta.rejected_below_allocated.bin", "payload.resource_delta.rejected_below_allocated.bin"),
+      ("frame.resource_delta.deferred.bin", "payload.resource_delta.deferred.bin"),
+   ]:
+      parsed = prodigy.parse_message_frame(fixture_bytes(frame_name))
+      assert parsed == prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(payload_name)), frame_name
+      assert prodigy.build_resource_delta_frame(prodigy.decode_resource_delta_payload(fixture_bytes(payload_name))) == fixture_bytes(frame_name), frame_name
+   assert prodigy.decode_resize_adoption_declaration(fixture_bytes("payload.healthy.declared.bin")) == prodigy.ResizeAdoptionDeclaration(True, 45)
+   assert prodigy.decode_resize_adoption_declaration(fixture_bytes("payload.healthy.undeclared.bin")) == prodigy.ResizeAdoptionDeclaration()
+   assert prodigy.encode_resize_adoption_declaration(prodigy.ResizeAdoptionDeclaration(True, 45)) == fixture_bytes("payload.healthy.declared.bin")
+   assert prodigy.encode_resize_adoption_declaration(prodigy.ResizeAdoptionDeclaration()) == fixture_bytes("payload.healthy.undeclared.bin")
+
+   # Malformed requests: old version, zero delta_id, a reason code on a
+   # request, a shared CPU range, an inverted dedicated range, trailing bytes,
+   # truncation.
+   request_bytes = fixture_bytes("payload.resource_delta.request_dedicated.bin")
+
+   def mutated(offset: int, value: bytes) -> bytes:
+      data = bytearray(request_bytes)
+      data[offset:offset + len(value)] = value
+      return bytes(data)
+
+   for data in [
+      mutated(0, b"\x01"),
+      mutated(2, bytes(8)),
+      mutated(34, b"\x01"),
+      mutated(10, b"\x01"),
+      mutated(25, struct.pack("<H", 9)),
+      request_bytes + b"\x00",
+      request_bytes[:36],
+   ]:
+      try:
+         prodigy.decode_resource_delta_payload(data)
+         raise AssertionError(f"accepted malformed resource delta {data.hex()}")
+      except prodigy.ProtocolError:
+         pass
+   try:
+      prodigy.encode_resource_delta_payload(
+         dataclasses.replace(request, phase=prodigy.ResourceDeltaPhase.REJECTED, reason="x" * 257)
+      )
+      raise AssertionError("accepted an oversized reason")
+   except ValueError:
+      pass
+
+   class Dispatch(prodigy.NeuronHubDispatch):
+      def __init__(self) -> None:
+         self.requests: list[prodigy.ResourceDelta] = []
+
+      def begin_shutdown(self, hub: prodigy.NeuronHub) -> None:
+         del hub
+
+      def resource_delta(self, hub: prodigy.NeuronHub, delta: prodigy.ResourceDelta) -> None:
+         del hub
+         self.requests.append(delta)
+
+   declared_frame = prodigy.MessageFrame(prodigy.ContainerTopic.HEALTHY, fixture_bytes("payload.healthy.declared.bin"))
+   undeclared_frame = prodigy.MessageFrame(prodigy.ContainerTopic.HEALTHY, fixture_bytes("payload.healthy.undeclared.bin"))
+   hub_end, read_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+   read_end.setblocking(False)
+   try:
+      # Declared: the handler answers; each answer goes out once and comes
+      # back after every ready frame and on a repeated request.
+      dispatch = Dispatch()
+      parameters = dataclasses.replace(startup)
+      hub = prodigy.NeuronHub.borrowed_transport(dispatch, parameters, fd=hub_end.fileno())
+      for bad_timeout in (0, 601):
+         try:
+            hub.declare_resize_adoption(bad_timeout)
+            raise AssertionError(f"accepted timeout {bad_timeout}")
+         except ValueError:
+            pass
+      hub.declare_resize_adoption(45)
+      hub.signal_ready()
+      assert written_frames(read_end) == [declared_frame]
+      try:
+         hub.adopt_resource_delta(41, 6, 6000, 2048, 8192)
+         raise AssertionError("answered without a pending request")
+      except ValueError:
+         pass
+
+      assert hub.handle_frame(resource_delta_frame("request_dedicated")) == []
+      assert dispatch.requests == [request]
+      assert parameters.memory_mb == startup.memory_mb
+      try:
+         hub.adopt_resource_delta(40, 6, 6000, 2048, 8192)
+         raise AssertionError("answered another delta_id")
+      except ValueError:
+         pass
+      answers = [
+         ("rejected_unspecified", lambda: hub.reject_resource_delta(41, "not now")),
+         (
+            "rejected_relaunch_required",
+            lambda: hub.reject_resource_delta(41, "caches sized at start", prodigy.ResourceDeltaReasonCode.RELAUNCH_REQUIRED),
+         ),
+         (
+            "rejected_below_allocated",
+            lambda: hub.reject_resource_delta(41, "storage below allocated", prodigy.ResourceDeltaReasonCode.BELOW_ALLOCATED),
+         ),
+         ("deferred", lambda: hub.defer_resource_delta(41, "workers quiescing")),
+         ("adopted", lambda: hub.adopt_resource_delta(41, 5, 5000, 2048, 8192)),
+      ]
+      for name, answer in answers:
+         answer()
+         assert written_frames(read_end) == [resource_delta_frame(name)], name
+      assert (parameters.logical_cores, parameters.memory_mb, parameters.storage_mb, parameters.low_cpu, parameters.high_cpu) == (
+         5,
+         2048,
+         8192,
+         2,
+         7,
+      )
+
+      # A new connection: the ready frame, then the latest answer.
+      hub.signal_ready()
+      assert written_frames(read_end) == [declared_frame, resource_delta_frame("adopted")]
+      # The Neuron re-sends the pending request: same delta_id, same resize.
+      assert hub.handle_frame(resource_delta_frame("request_dedicated")) == [resource_delta_frame("adopted")]
+      assert len(dispatch.requests) == 1
+      # A reply-phase frame from the Neuron is ignored.
+      assert hub.handle_frame(resource_delta_frame("deferred")) == []
+
+      # A new delta_id replaces the pending one and clears the old answer.
+      assert hub.handle_frame(resource_delta_frame("request_shared")) == []
+      assert len(dispatch.requests) == 2
+      try:
+         hub.adopt_resource_delta(41, 5, 5000, 2048, 8192)
+         raise AssertionError("answered a replaced delta_id")
+      except ValueError:
+         pass
+      hub.signal_ready()
+      assert written_frames(read_end) == [declared_frame]
+      hub.adopt_resource_delta(42, 2, 1500, 1024, 4096)
+      shared_answer = prodigy.decode_resource_delta_payload(written_frames(read_end)[0].payload)
+      assert shared_answer == dataclasses.replace(shared, phase=prodigy.ResourceDeltaPhase.ADOPTED)
+      assert (parameters.logical_cores, parameters.low_cpu, parameters.high_cpu) == (2, 2, 7)
+
+      # Undeclared: the ready frame says so, the Neuron's step completes the
+      # resize and the parameters follow the request.
+      undeclared_dispatch = Dispatch()
+      undeclared_parameters = dataclasses.replace(startup)
+      undeclared = prodigy.NeuronHub.borrowed_transport(undeclared_dispatch, undeclared_parameters, fd=hub_end.fileno())
+      undeclared.signal_ready()
+      assert written_frames(read_end) == [undeclared_frame]
+      assert undeclared.handle_frame(resource_delta_frame("request_dedicated")) == []
+      assert len(undeclared_dispatch.requests) == 1
+      assert (
+         undeclared_parameters.logical_cores,
+         undeclared_parameters.memory_mb,
+         undeclared_parameters.storage_mb,
+         undeclared_parameters.low_cpu,
+         undeclared_parameters.high_cpu,
+      ) == (6, 2048, 8192, 2, 7)
+   finally:
+      hub_end.close()
+      read_end.close()
+
+
 def main() -> None:
    params = test_fixture_decoders()
    test_frame_helpers(params)
@@ -564,6 +793,7 @@ def main() -> None:
    test_collection_limits()
    test_frame_size_limit()
    test_stateful_member_retired(params)
+   test_resource_delta(params)
    test_aegis_vectors()
    asyncio.run(test_reactor(params))
    print("python prodigy-sdk tests passed")

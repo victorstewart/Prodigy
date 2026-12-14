@@ -252,15 +252,27 @@ graceful-drain capability and receipt, is reserved; both directions reject it.
 
 #### `resourceDelta`
 
+The same payload in both directions: the Neuron's request (phase `0`) and the container's answers (phases `1` to `3`).
+
 Payload:
 
-1. `logical_cores: u16`
-2. `memory_mb: u32`
-3. `storage_mb: u32`
-4. `is_downscale: bool`
-5. `grace_seconds: u32`
+1. `version: u8` (currently `2`)
+2. `phase: u8`: `0` request (Neuron -> container); `1` adopted, `2` rejected, `3` deferred (container -> Neuron)
+3. `delta_id: u64`: assigned by the Brain, non-zero, monotonic per container; every answer echoes it
+4. `cpu_mode: u8`: `0` dedicated, `1` shared
+5. `logical_cores: u16`: dedicated: whole cores; shared: the core hint only
+6. `cpu_millis: u32`: shared: the real grant; dedicated: cores * 1000
+7. `memory_mb: u32`
+8. `storage_mb: u32`
+9. `low_cpu: u16`, `high_cpu: u16`: dedicated: the inclusive CPU range of the grant; shared: `0`, `0`
+10. `is_downscale: bool`
+11. `grace_seconds: u32`
+12. `reason_code: u8`: `0` unspecified, `1` relaunchRequired (only a relaunch at the new size can do this), `2` belowAllocated (the target is below what the store has allocated); non-zero only on rejected and deferred
+13. `reason_length: u16`, then that many reason bytes (at most 256; rejected and deferred only)
 
-Packed payload length: 15 bytes
+Packed payload length: 37 bytes plus the reason bytes. A request and an adopted answer carry no reason.
+
+A request carries the target for every dimension (an unchanged dimension carries its current value). An adopted answer carries what the container now uses and may be sent more than once as adoption progresses; the latest wins. Rejected and deferred carry the request's values with a reason code and reason. Every answer echoes the request's `cpu_mode`, `low_cpu`, `high_cpu`, `is_downscale` and `grace_seconds`. Deferred means the grant is fine and an adopted answer will follow with the same `delta_id`.
 
 #### `advertisementPairing`
 
@@ -359,7 +371,17 @@ Payload: empty
 
 #### `healthy`
 
-Payload: empty
+Payload: `ResizeAdoptionDeclaration`, never empty:
+
+1. `version: u8` (currently `1`)
+2. `acknowledges_resize: bool`
+3. `adoption_timeout_seconds: u16`: `1` through `600` when `acknowledges_resize` is true (default `30`); written as `30` and ignored otherwise
+
+Packed payload length: 4 bytes. Every ready frame carries it, on every Neuron connection. Right after the ready frame the SDK re-sends its latest `resourceDelta` answer for the pending `delta_id`, if it has one.
+
+#### `resourceDelta` (answers)
+
+See `resourceDelta` above: adopted, rejected and deferred share the request's payload and topic. Topic `11`, which carried the retired one-byte resource delta ack, is reserved and rejected in both directions.
 
 #### `statistics`
 
@@ -369,14 +391,6 @@ Payload: repeated packed pairs until payload end:
 2. `metric_value: u64`
 
 Payload length must be a multiple of 16 bytes.
-
-#### `resourceDeltaAck`
-
-Payload:
-
-1. `accepted: bool`
-
-Packed payload length: 1 byte
 
 #### `credentialsRefresh`
 
@@ -407,7 +421,9 @@ These checks should be enforced even in high-performance implementations.
   encode) must be rejected before buffering or allocating
 - `datacenterUniqueTag` payload length must be exactly 1 byte
 - `singleHolder` payload length must be exactly 18 bytes, with `version == 1`, `is_holder` of `0` or `1`, and a nonzero `service` and `generation`
-- `resourceDeltaAck` payload length must be exactly 1 byte
+- `resourceDelta` payloads must have `version == 2`, a phase of at most `3`, a non-zero `delta_id`, a `cpu_mode` of `0` or `1`, a `reason_code` of at most `2`, at most 256 reason bytes, no reason code or reason outside rejected and deferred, `low_cpu == high_cpu == 0` when shared and `low_cpu <= high_cpu` when dedicated, and no trailing bytes
+- `healthy` payloads must be exactly 4 bytes with `version == 1`, `acknowledges_resize` of `0` or `1`, and a timeout of `1` through `600` when it is `1`
+- topic `11` is rejected
 - `statefulMemberRetired` notices must be exactly 87 bytes with `version == 1`, `sequence` neither `0`
   nor `2^64 - 1`, non-zero `application_id`, `deployment_id >> 48 == application_id`, non-zero
   `container_uuid`, `replacement_container_uuid != container_uuid`, and a zero

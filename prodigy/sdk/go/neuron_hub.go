@@ -17,7 +17,7 @@ import (
 const (
 	SDKVersion          = "1.0.0"
 	WireSeries          = "WIRE_V1"
-	WireProtocolVersion = uint32(2)
+	WireProtocolVersion = uint32(3)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -145,13 +145,75 @@ type SubscriptionPairing struct {
 	Activate      bool
 }
 
+// ResourceDeltaPhase orders one resize operation on ContainerTopicResourceDelta,
+// both directions. The Neuron sends a request with the target; the container
+// answers with the same DeltaID and adopted (what it now uses; it may answer
+// more than once as adoption progresses), rejected, or deferred (grant fine,
+// adoption pending).
+type ResourceDeltaPhase uint8
+
+const (
+	ResourceDeltaPhaseRequest ResourceDeltaPhase = iota
+	ResourceDeltaPhaseAdopted
+	ResourceDeltaPhaseRejected
+	ResourceDeltaPhaseDeferred
+)
+
+type ResourceDeltaCPUMode uint8
+
+const (
+	ResourceDeltaCPUModeDedicated ResourceDeltaCPUMode = iota
+	ResourceDeltaCPUModeShared
+)
+
+// ResourceDeltaReasonCode says why a store rejected or deferred: unspecified;
+// relaunch required (only a relaunch at the new size can do this); below
+// allocated (the target is below what the store has allocated).
+type ResourceDeltaReasonCode uint8
+
+const (
+	ResourceDeltaReasonUnspecified ResourceDeltaReasonCode = iota
+	ResourceDeltaReasonRelaunchRequired
+	ResourceDeltaReasonBelowAllocated
+)
+
+const (
+	ResourceDeltaVersion        = 2
+	ResourceDeltaMaxReasonBytes = 256
+)
+
 type ResourceDelta struct {
+	Phase   ResourceDeltaPhase
+	DeltaID uint64
+	CPUMode ResourceDeltaCPUMode
+	// Dedicated: whole cores. Shared: the core hint only; CPUMillis is the grant.
 	LogicalCores uint16
+	CPUMillis    uint32
 	MemoryMB     uint32
 	StorageMB    uint32
+	// Dedicated: the inclusive CPU range of the grant. Shared: 0, 0.
+	LowCPU       uint16
+	HighCPU      uint16
 	IsDownscale  bool
 	GraceSeconds uint32
+	// Rejected and deferred only; unspecified otherwise.
+	ReasonCode ResourceDeltaReasonCode
+	Reason     string
 }
+
+// ResizeAdoptionDeclaration is the payload of every ready frame
+// (ContainerTopicHealthy): whether this container answers resizes and, when
+// it does, how long the Neuron waits for an answer that is not deferred.
+type ResizeAdoptionDeclaration struct {
+	AcknowledgesResize     bool
+	AdoptionTimeoutSeconds uint16
+}
+
+const (
+	ResizeAdoptionDeclarationVersion    = 1
+	ResizeAdoptionDefaultTimeoutSeconds = 30
+	ResizeAdoptionMaxTimeoutSeconds     = 600
+)
 
 // StatefulMemberRetirement reports that another member of this container's
 // stateful application is permanently retired: its identity never returns.
@@ -215,7 +277,7 @@ const (
 	ContainerTopicResourceDelta
 	ContainerTopicDatacenterUniqueTag
 	ContainerTopicStatistics
-	ContainerTopicResourceDeltaAck
+	_ // 11 carried the retired resource delta ack; never reused, rejected by HandleFrame.
 	ContainerTopicCredentialsRefresh
 	ContainerTopicWormholesRefresh
 	ContainerTopicRuntimeReady
@@ -299,6 +361,11 @@ type Dispatch interface {
 	BeginShutdown(hub *NeuronHub)
 	AdvertisementPairing(hub *NeuronHub, pairing AdvertisementPairing)
 	SubscriptionPairing(hub *NeuronHub, pairing SubscriptionPairing)
+	// ResourceDelta delivers a resize request. A hub that called
+	// DeclareResizeAdoption answers it, now or later, with AdoptResourceDelta,
+	// RejectResourceDelta or DeferResourceDelta and the request's DeltaID;
+	// otherwise the Neuron's own step has completed it and hub.Parameters
+	// already show the target.
 	ResourceDelta(hub *NeuronHub, delta ResourceDelta)
 	CredentialsRefresh(hub *NeuronHub, delta CredentialDelta)
 	WormholesRefresh(hub *NeuronHub, payload []byte)
@@ -335,10 +402,17 @@ type NeuronHub struct {
 	file                      *os.File
 	Dispatch                  Dispatch
 	Parameters                ContainerParameters
-	autoResourceDeltaAck      *bool
 	autoCredentialsRefreshAck bool
 	shutdownRequested         bool
 	singleHolderStates        map[uint64]SingleHolderState
+	// Set by DeclareResizeAdoption; zero declares that this container does
+	// not answer resizes.
+	resizeAdoptionTimeoutSeconds uint16
+	// The pending request and this container's latest answer to it. The
+	// answer is re-sent after every ready frame and on a repeated request, so
+	// an adoption finished while disconnected is still heard.
+	pendingResourceDelta      *ResourceDelta
+	pendingResourceDeltaReply []byte
 }
 
 // SingleHolderState returns the status of one of this member's advertised
@@ -440,12 +514,14 @@ func (pairing AdvertisementPairing) PeerAddr() (netip.Addr, error) {
 	return pairing.Address.IPv6Addr()
 }
 
-func (hub *NeuronHub) WithResourceDeltaAck(accepted bool) *NeuronHub {
+// WithResizeAdoption declares resize adoption; see DeclareResizeAdoption. An
+// out-of-range timeout leaves the hub undeclared.
+func (hub *NeuronHub) WithResizeAdoption(timeoutSeconds uint16) *NeuronHub {
 	if hub == nil {
 		return nil
 	}
 
-	hub.autoResourceDeltaAck = &accepted
+	_ = hub.DeclareResizeAdoption(timeoutSeconds)
 	return hub
 }
 
@@ -463,7 +539,7 @@ func (hub *NeuronHub) WithAutoAcks() *NeuronHub {
 		return nil
 	}
 
-	return hub.WithResourceDeltaAck(true).WithCredentialsRefreshAck()
+	return hub.WithCredentialsRefreshAck()
 }
 
 func (hub *NeuronHub) ShutdownRequested() bool {
@@ -551,21 +627,32 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		hub.Dispatch.MessageFromProdigy(hub, cloneBytes(frame.Payload))
 		return outbound, nil
 	case ContainerTopicResourceDelta:
-		delta, err := decodeResourceDeltaPayload(frame.Payload)
+		request, err := DecodeResourceDeltaPayload(frame.Payload)
 		if err != nil {
 			return nil, err
 		}
-		hub.Dispatch.ResourceDelta(hub, delta)
-		if hub.autoResourceDeltaAck != nil {
-			value := byte(0)
-			if *hub.autoResourceDeltaAck {
-				value = 1
-			}
-			outbound = append(outbound, MessageFrame{
-				Topic:   ContainerTopicResourceDeltaAck,
-				Payload: []byte{value},
-			})
+		if request.Phase != ResourceDeltaPhaseRequest {
+			return outbound, nil
 		}
+		// The Neuron re-sends a pending request on every connection. The same
+		// DeltaID is the same resize: repeat the latest answer.
+		if hub.pendingResourceDelta != nil && request.DeltaID == hub.pendingResourceDelta.DeltaID {
+			if hub.pendingResourceDeltaReply != nil {
+				outbound = append(outbound, MessageFrame{
+					Topic:   ContainerTopicResourceDelta,
+					Payload: cloneBytes(hub.pendingResourceDeltaReply),
+				})
+			}
+			return outbound, nil
+		}
+		pending := request
+		hub.pendingResourceDelta = &pending
+		hub.pendingResourceDeltaReply = nil
+		if hub.resizeAdoptionTimeoutSeconds == 0 {
+			// Undeclared: the Neuron's own step completed the resize.
+			hub.applyResourceDelta(request)
+		}
+		hub.Dispatch.ResourceDelta(hub, request)
 		return outbound, nil
 	case ContainerTopicDatacenterUniqueTag:
 		if len(frame.Payload) != 1 {
@@ -574,8 +661,6 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		hub.Parameters.DatacenterUniqueTag = frame.Payload[0]
 		return outbound, nil
 	case ContainerTopicStatistics:
-		return outbound, nil
-	case ContainerTopicResourceDeltaAck:
 		return outbound, nil
 	case ContainerTopicCredentialsRefresh:
 		if len(frame.Payload) == 0 {
@@ -630,8 +715,49 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 	}
 }
 
+// DeclareResizeAdoption declares that this container answers resizes. Call it
+// before SignalReady; the timeout (1..600 s) bounds how long the Neuron waits
+// for an answer that is not deferred.
+func (hub *NeuronHub) DeclareResizeAdoption(timeoutSeconds uint16) error {
+	if timeoutSeconds == 0 || timeoutSeconds > ResizeAdoptionMaxTimeoutSeconds {
+		return fmt.Errorf("prodigy: resize adoption timeout %d outside 1..%d seconds", timeoutSeconds, ResizeAdoptionMaxTimeoutSeconds)
+	}
+	hub.resizeAdoptionTimeoutSeconds = timeoutSeconds
+	return nil
+}
+
+func (hub *NeuronHub) ResizeAdoptionDeclaration() ResizeAdoptionDeclaration {
+	if hub.resizeAdoptionTimeoutSeconds == 0 {
+		return ResizeAdoptionDeclaration{AcknowledgesResize: false, AdoptionTimeoutSeconds: ResizeAdoptionDefaultTimeoutSeconds}
+	}
+	return ResizeAdoptionDeclaration{AcknowledgesResize: true, AdoptionTimeoutSeconds: hub.resizeAdoptionTimeoutSeconds}
+}
+
+// ReadyFrames returns the ready frame, then the latest answer to the pending
+// resize.
+func (hub *NeuronHub) ReadyFrames() ([]MessageFrame, error) {
+	declaration, err := EncodeResizeAdoptionDeclaration(hub.ResizeAdoptionDeclaration())
+	if err != nil {
+		return nil, err
+	}
+	frames := []MessageFrame{{Topic: ContainerTopicHealthy, Payload: declaration}}
+	if hub.pendingResourceDeltaReply != nil {
+		frames = append(frames, MessageFrame{Topic: ContainerTopicResourceDelta, Payload: cloneBytes(hub.pendingResourceDeltaReply)})
+	}
+	return frames, nil
+}
+
 func (hub *NeuronHub) SignalReady() error {
-	return hub.sendEmpty(ContainerTopicHealthy)
+	frames, err := hub.ReadyFrames()
+	if err != nil {
+		return err
+	}
+	for _, frame := range frames {
+		if err := hub.sendFrame(frame.Topic, frame.Payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (hub *NeuronHub) SignalRuntimeReady() error {
@@ -654,16 +780,88 @@ func (hub *NeuronHub) Statistics(metrics []MetricPair) error {
 	return hub.PublishStatistics(metrics)
 }
 
-func (hub *NeuronHub) AcknowledgeResourceDelta(accepted bool) error {
-	value := byte(0)
-	if accepted {
-		value = 1
+// PendingResourceDelta returns the pending resize request, if any.
+func (hub *NeuronHub) PendingResourceDelta() (ResourceDelta, bool) {
+	if hub.pendingResourceDelta == nil {
+		return ResourceDelta{}, false
 	}
-	return hub.sendFrame(ContainerTopicResourceDeltaAck, []byte{value})
+	return *hub.pendingResourceDelta, true
 }
 
-func (hub *NeuronHub) ResourceDeltaAck(accepted bool) error {
-	return hub.AcknowledgeResourceDelta(accepted)
+// answerResourceDelta answers the pending request; the answer echoes the
+// request's CPU mode, CPU range, IsDownscale and GraceSeconds. Adopted carries
+// what the container now uses and may be sent more than once as adoption
+// progresses; the latest wins.
+func (hub *NeuronHub) answerResourceDelta(deltaID uint64, answer ResourceDelta) error {
+	pending := hub.pendingResourceDelta
+	if pending == nil || deltaID != pending.DeltaID {
+		return fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
+	}
+	answer.DeltaID = pending.DeltaID
+	answer.CPUMode = pending.CPUMode
+	answer.LowCPU = pending.LowCPU
+	answer.HighCPU = pending.HighCPU
+	answer.IsDownscale = pending.IsDownscale
+	answer.GraceSeconds = pending.GraceSeconds
+	payload, err := EncodeResourceDeltaPayload(answer)
+	if err != nil {
+		return err
+	}
+	if answer.Phase == ResourceDeltaPhaseAdopted {
+		hub.applyResourceDelta(answer)
+	}
+	hub.pendingResourceDeltaReply = payload
+	return hub.sendFrame(ContainerTopicResourceDelta, payload)
+}
+
+func (hub *NeuronHub) AdoptResourceDelta(deltaID uint64, logicalCores uint16, cpuMillis, memoryMB, storageMB uint32) error {
+	if hub.pendingResourceDelta == nil {
+		return fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
+	}
+	answer := *hub.pendingResourceDelta
+	answer.Phase = ResourceDeltaPhaseAdopted
+	answer.LogicalCores = logicalCores
+	answer.CPUMillis = cpuMillis
+	answer.MemoryMB = memoryMB
+	answer.StorageMB = storageMB
+	answer.ReasonCode = ResourceDeltaReasonUnspecified
+	answer.Reason = ""
+	return hub.answerResourceDelta(deltaID, answer)
+}
+
+// RejectResourceDelta rejects the pending request. code says why in
+// machine-readable form: relaunch required when only a relaunch at the new
+// size can do it, below allocated when the target is below what the store has
+// allocated.
+func (hub *NeuronHub) RejectResourceDelta(deltaID uint64, reason string, code ResourceDeltaReasonCode) error {
+	return hub.reasonedResourceDeltaAnswer(deltaID, ResourceDeltaPhaseRejected, reason, code)
+}
+
+// DeferResourceDelta answers that the grant is fine and adoption is pending;
+// AdoptResourceDelta follows later with the same DeltaID.
+func (hub *NeuronHub) DeferResourceDelta(deltaID uint64, reason string, code ResourceDeltaReasonCode) error {
+	return hub.reasonedResourceDeltaAnswer(deltaID, ResourceDeltaPhaseDeferred, reason, code)
+}
+
+func (hub *NeuronHub) reasonedResourceDeltaAnswer(deltaID uint64, phase ResourceDeltaPhase, reason string, code ResourceDeltaReasonCode) error {
+	if hub.pendingResourceDelta == nil {
+		return fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
+	}
+	answer := *hub.pendingResourceDelta
+	answer.Phase = phase
+	answer.ReasonCode = code
+	answer.Reason = reason
+	return hub.answerResourceDelta(deltaID, answer)
+}
+
+func (hub *NeuronHub) applyResourceDelta(delta ResourceDelta) {
+	hub.Parameters.LogicalCores = delta.LogicalCores
+	hub.Parameters.MemoryMB = delta.MemoryMB
+	hub.Parameters.StorageMB = delta.StorageMB
+	if delta.CPUMode == ResourceDeltaCPUModeDedicated {
+		hub.Parameters.LowCPU = int32(delta.LowCPU)
+		hub.Parameters.HighCPU = int32(delta.HighCPU)
+	}
 }
 
 func (hub *NeuronHub) AcknowledgeCredentialsRefresh() error {
@@ -903,11 +1101,75 @@ func DecodeCredentialDelta(data []byte) (CredentialDelta, error) {
 	return delta, nil
 }
 
-func decodeResourceDeltaPayload(payload []byte) (ResourceDelta, error) {
+func resourceDeltaReasoned(phase ResourceDeltaPhase) bool {
+	return phase == ResourceDeltaPhaseRejected || phase == ResourceDeltaPhaseDeferred
+}
+
+func resourceDeltaCPURangeValid(delta ResourceDelta) bool {
+	if delta.CPUMode == ResourceDeltaCPUModeShared {
+		return delta.LowCPU == 0 && delta.HighCPU == 0
+	}
+	return delta.LowCPU <= delta.HighCPU
+}
+
+func EncodeResourceDeltaPayload(delta ResourceDelta) ([]byte, error) {
+	reasoned := resourceDeltaReasoned(delta.Phase)
+	if delta.Phase > ResourceDeltaPhaseDeferred || delta.CPUMode > ResourceDeltaCPUModeShared || delta.DeltaID == 0 ||
+		delta.ReasonCode > ResourceDeltaReasonBelowAllocated || len(delta.Reason) > ResourceDeltaMaxReasonBytes ||
+		(!reasoned && (len(delta.Reason) > 0 || delta.ReasonCode != ResourceDeltaReasonUnspecified)) ||
+		!resourceDeltaCPURangeValid(delta) {
+		return nil, errors.New("prodigy: invalid resource delta")
+	}
+
+	output := make([]byte, 0, 37+len(delta.Reason))
+	output = append(output, ResourceDeltaVersion, byte(delta.Phase))
+	output = binary.LittleEndian.AppendUint64(output, delta.DeltaID)
+	output = append(output, byte(delta.CPUMode))
+	output = binary.LittleEndian.AppendUint16(output, delta.LogicalCores)
+	output = binary.LittleEndian.AppendUint32(output, delta.CPUMillis)
+	output = binary.LittleEndian.AppendUint32(output, delta.MemoryMB)
+	output = binary.LittleEndian.AppendUint32(output, delta.StorageMB)
+	output = binary.LittleEndian.AppendUint16(output, delta.LowCPU)
+	output = binary.LittleEndian.AppendUint16(output, delta.HighCPU)
+	output = append(output, boolByte(delta.IsDownscale))
+	output = binary.LittleEndian.AppendUint32(output, delta.GraceSeconds)
+	output = append(output, byte(delta.ReasonCode))
+	output = binary.LittleEndian.AppendUint16(output, uint16(len(delta.Reason)))
+	output = append(output, delta.Reason...)
+	return output, nil
+}
+
+func DecodeResourceDeltaPayload(payload []byte) (ResourceDelta, error) {
 	decoder := newDecoder(payload)
 	var delta ResourceDelta
-	var err error
+	invalid := errors.New("prodigy: invalid resource delta")
+	version, err := decoder.u8()
+	if err != nil {
+		return ResourceDelta{}, err
+	}
+	if version != ResourceDeltaVersion {
+		return ResourceDelta{}, fmt.Errorf("prodigy: unsupported resource delta version %d", version)
+	}
+	phase, err := decoder.u8()
+	if err != nil {
+		return ResourceDelta{}, err
+	}
+	if delta.DeltaID, err = decoder.u64(); err != nil {
+		return ResourceDelta{}, err
+	}
+	cpuMode, err := decoder.u8()
+	if err != nil {
+		return ResourceDelta{}, err
+	}
+	if phase > uint8(ResourceDeltaPhaseDeferred) || delta.DeltaID == 0 || cpuMode > uint8(ResourceDeltaCPUModeShared) {
+		return ResourceDelta{}, invalid
+	}
+	delta.Phase = ResourceDeltaPhase(phase)
+	delta.CPUMode = ResourceDeltaCPUMode(cpuMode)
 	if delta.LogicalCores, err = decoder.u16(); err != nil {
+		return ResourceDelta{}, err
+	}
+	if delta.CPUMillis, err = decoder.u32(); err != nil {
 		return ResourceDelta{}, err
 	}
 	if delta.MemoryMB, err = decoder.u32(); err != nil {
@@ -916,16 +1178,90 @@ func decodeResourceDeltaPayload(payload []byte) (ResourceDelta, error) {
 	if delta.StorageMB, err = decoder.u32(); err != nil {
 		return ResourceDelta{}, err
 	}
+	if delta.LowCPU, err = decoder.u16(); err != nil {
+		return ResourceDelta{}, err
+	}
+	if delta.HighCPU, err = decoder.u16(); err != nil {
+		return ResourceDelta{}, err
+	}
 	if delta.IsDownscale, err = decoder.boolean(); err != nil {
 		return ResourceDelta{}, err
 	}
 	if delta.GraceSeconds, err = decoder.u32(); err != nil {
 		return ResourceDelta{}, err
 	}
+	reasonCode, err := decoder.u8()
+	if err != nil {
+		return ResourceDelta{}, err
+	}
+	reasonBytes, err := decoder.u16()
+	if err != nil {
+		return ResourceDelta{}, err
+	}
+	if reasonCode > uint8(ResourceDeltaReasonBelowAllocated) || reasonBytes > ResourceDeltaMaxReasonBytes {
+		return ResourceDelta{}, invalid
+	}
+	delta.ReasonCode = ResourceDeltaReasonCode(reasonCode)
+	reason, err := decoder.bytes(int(reasonBytes))
+	if err != nil {
+		return ResourceDelta{}, err
+	}
+	delta.Reason = string(reason)
 	if !decoder.done() {
 		return ResourceDelta{}, errors.New("prodigy: trailing bytes in resource delta")
 	}
+	if (!resourceDeltaReasoned(delta.Phase) && (reasonBytes > 0 || reasonCode != 0)) || !resourceDeltaCPURangeValid(delta) {
+		return ResourceDelta{}, invalid
+	}
 	return delta, nil
+}
+
+func EncodeResizeAdoptionDeclaration(declaration ResizeAdoptionDeclaration) ([]byte, error) {
+	timeout := uint16(ResizeAdoptionDefaultTimeoutSeconds)
+	if declaration.AcknowledgesResize {
+		if declaration.AdoptionTimeoutSeconds == 0 || declaration.AdoptionTimeoutSeconds > ResizeAdoptionMaxTimeoutSeconds {
+			return nil, fmt.Errorf("prodigy: resize adoption timeout %d outside 1..%d seconds", declaration.AdoptionTimeoutSeconds, ResizeAdoptionMaxTimeoutSeconds)
+		}
+		timeout = declaration.AdoptionTimeoutSeconds
+	}
+	output := []byte{ResizeAdoptionDeclarationVersion, boolByte(declaration.AcknowledgesResize)}
+	return binary.LittleEndian.AppendUint16(output, timeout), nil
+}
+
+func DecodeResizeAdoptionDeclaration(payload []byte) (ResizeAdoptionDeclaration, error) {
+	decoder := newDecoder(payload)
+	version, err := decoder.u8()
+	if err != nil {
+		return ResizeAdoptionDeclaration{}, err
+	}
+	if version != ResizeAdoptionDeclarationVersion {
+		return ResizeAdoptionDeclaration{}, fmt.Errorf("prodigy: unsupported resize adoption declaration version %d", version)
+	}
+	acknowledges, err := decoder.boolean()
+	if err != nil {
+		return ResizeAdoptionDeclaration{}, err
+	}
+	timeout, err := decoder.u16()
+	if err != nil {
+		return ResizeAdoptionDeclaration{}, err
+	}
+	if !decoder.done() {
+		return ResizeAdoptionDeclaration{}, errors.New("prodigy: trailing bytes in resize adoption declaration")
+	}
+	if !acknowledges {
+		return ResizeAdoptionDeclaration{AcknowledgesResize: false, AdoptionTimeoutSeconds: ResizeAdoptionDefaultTimeoutSeconds}, nil
+	}
+	if timeout == 0 || timeout > ResizeAdoptionMaxTimeoutSeconds {
+		return ResizeAdoptionDeclaration{}, fmt.Errorf("prodigy: resize adoption timeout %d out of range", timeout)
+	}
+	return ResizeAdoptionDeclaration{AcknowledgesResize: true, AdoptionTimeoutSeconds: timeout}, nil
+}
+
+func boolByte(value bool) byte {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 const (
@@ -1147,8 +1483,14 @@ func BuildMessageFrame(topic ContainerTopic, payload []byte) []byte {
 	return frame
 }
 
-func BuildReadyFrame() []byte {
-	return BuildMessageFrame(ContainerTopicHealthy, nil)
+// BuildReadyFrame builds a ready frame carrying the declaration. A container
+// that does not answer resizes passes the zero declaration.
+func BuildReadyFrame(declaration ResizeAdoptionDeclaration) ([]byte, error) {
+	payload, err := EncodeResizeAdoptionDeclaration(declaration)
+	if err != nil {
+		return nil, err
+	}
+	return BuildMessageFrame(ContainerTopicHealthy, payload), nil
 }
 
 func BuildRuntimeReadyFrame() []byte {
@@ -1159,12 +1501,12 @@ func BuildStatisticsFrame(metrics []MetricPair) []byte {
 	return BuildMessageFrame(ContainerTopicStatistics, encodeMetricPairs(metrics))
 }
 
-func BuildResourceDeltaAckFrame(accepted bool) []byte {
-	value := byte(0)
-	if accepted {
-		value = 1
+func BuildResourceDeltaFrame(delta ResourceDelta) ([]byte, error) {
+	payload, err := EncodeResourceDeltaPayload(delta)
+	if err != nil {
+		return nil, err
 	}
-	return BuildMessageFrame(ContainerTopicResourceDeltaAck, []byte{value})
+	return BuildMessageFrame(ContainerTopicResourceDelta, payload), nil
 }
 
 func BuildCredentialsRefreshAckFrame() []byte {

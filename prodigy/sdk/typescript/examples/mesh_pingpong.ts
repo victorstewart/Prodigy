@@ -104,8 +104,9 @@ class PairingDispatch extends DefaultDispatch
 
    override resourceDelta(hub: NeuronHub, _delta: ResourceDelta): void
    {
+      // This example declares no resize adoption: the Neuron's own step has
+      // already applied the grant.
       this.resourceDeltaEvents += 1
-      hub.acknowledgeResourceDelta(true)
       this.publishStats(hub)
    }
 

@@ -113,26 +113,20 @@ static prodigy_result mesh_pingpong_note_pairing(mesh_pingpong_state *state)
   return mesh_pingpong_publish_stat(state, stat_pairing_activity, state->pairing_events);
 }
 
+/* This example declares no resize adoption: the Neuron's own step has already
+ * applied the grant, so the request is only counted. */
 static prodigy_result mesh_pingpong_note_resource_delta(mesh_pingpong_state *state)
 {
-  prodigy_result result = PRODIGY_RESULT_OK;
-
   if (state == NULL || state->hub == NULL)
   {
     return PRODIGY_RESULT_ARGUMENT;
   }
 
   state->resource_delta_events += 1u;
-  result = mesh_pingpong_publish_stat(
+  return mesh_pingpong_publish_stat(
       state,
       stat_resource_activity,
       state->resource_delta_events);
-  if (result != PRODIGY_RESULT_OK)
-  {
-    return result;
-  }
-
-  return prodigy_neuron_hub_acknowledge_resource_delta(state->hub, 1u);
 }
 
 static prodigy_result mesh_pingpong_note_credentials_refresh(mesh_pingpong_state *state)
@@ -737,7 +731,6 @@ static int run(int argc, char **argv)
   result = prodigy_io_uring_reactor_attach_neuron(
       state.reactor,
       state.hub,
-      0u,
       0u,
       &state.neuron);
   if (result != PRODIGY_RESULT_OK)
