@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fcntl.h> /* Definition of O_* and S_* constants */
+#include <deque>
 #include <grp.h>
 #include <services/debug.h>
 #include <linux/sched.h> /* Definition of struct clone_args */
@@ -1323,6 +1324,23 @@ public:
   Container()
       : SocketBase(AF_UNIX, SOCK_STREAM, 0, false), WaitableProcess {}
   {}
+
+  // Storage steps run on the artifact worker, one per container at a time.
+  // The token expires with the container, so a step resumed on Ring after the
+  // container is destroyed never touches it, and every queued step wakes.
+  std::shared_ptr<uint8_t> storageLifetime = std::make_shared<uint8_t>(0);
+  bool storageTurnHeld = false;
+  // Destroyed while a storage step held the turn: deleted when it is idle.
+  bool deleteWhenStorageIdle = false;
+  std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> storageTurnWaiters;
+
+  ~Container()
+  {
+    storageLifetime.reset();
+    auto waiters = std::move(storageTurnWaiters);
+    for (auto& [waiting, wake] : waiters)
+      if (*waiting) wake(false);
+  }
 
   class StorageLoopDevice {
   public:
@@ -7108,7 +7126,8 @@ public:
   // Btrfs (7.3) reports dirty pages as delalloc with no physical address,
   // whether they sit inside a preallocated extent or over a hole, so such a
   // range is written back alone (sync_file_range) and mapped again until its
-  // ordered extent reports an address, for at most about a second. The map is
+  // ordered extent reports an address; all such waits of one call share a
+  // 500 ms budget, beyond the write back itself. The map is
   // never read with FIEMAP_FLAG_SYNC, which would flush the whole file of a
   // live volume. Shared, encoded or still-uncertain extents are refused.
   static bool measureStorageBacking(int fd, uint64_t targetBytes, uint64_t& backed, String *failureReport,
@@ -7124,8 +7143,8 @@ public:
     auto *map = reinterpret_cast<struct fiemap *>(buffer);
     uint64_t covered = 0;
     uint64_t flushedAt = UINT64_MAX;
-    constexpr uint32_t maxSettleWaits = 1000;
-    uint32_t settleWaits = 0;
+    constexpr int64_t settleBudgetMs = 500;
+    int64_t settleDeadlineMs = 0;
     // A refused map names the rule and every extent it was judged on.
     auto refuse = [&](const char *rule, const char *reason) {
 #if PRODIGY_DEBUG
@@ -7162,49 +7181,60 @@ public:
       if (ioctl(fd, FS_IOC_FIEMAP, map) != 0 || map->fm_mapped_extents > batch)
         return fail("storage backing has an unavailable extent map");
       if (!map->fm_mapped_extents) break;
+      const uint64_t mappedFrom = covered;
+      bool remap = false;
       for (uint32_t index = 0; index < map->fm_mapped_extents && covered < targetBytes; ++index)
       {
         const auto& extent = map->fm_extents[index];
         constexpr uint32_t reserved = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_UNWRITTEN;
         constexpr uint32_t pending = FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
         const uint32_t flags = extent.fe_flags & ~reserved;
-        if (flags == pending && !extent.fe_physical && extent.fe_logical >= covered && extent.fe_length &&
-            extent.fe_length <= UINT64_MAX - extent.fe_logical)
+        // FIEMAP returns the extent overlapping fm_start, so a map read from
+        // inside the file can begin earlier: Btrfs merges a written-back range
+        // into the extent before it, or reports the extent ending exactly at
+        // fm_start. Only that first extent may start before covered; only its
+        // part from covered counts, and one ending by covered counts nothing.
+        if (!extent.fe_length || extent.fe_length > UINT64_MAX - extent.fe_logical ||
+            (extent.fe_logical < covered && index))
+          return refuse("range", "storage backing has ambiguous or non-exclusive physical extents");
+        if (extent.fe_logical + extent.fe_length <= covered) continue;
+        const uint64_t from = std::max(covered, uint64_t(extent.fe_logical));
+        if (from >= targetBytes) return true;
+        const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
+        if (flags == pending && !extent.fe_physical)
         {
           // Btrfs records a written range's address only when its ordered
           // extent finishes, which can follow the end of page writeback. A
-          // range still pending after its write back is waited for, bounded,
-          // and counted only once the map reports where it lives.
-          if (flushedAt == extent.fe_logical)
+          // range still pending after its write back is waited for and
+          // counted only once the map reports where it lives. The waits of
+          // one call share a single deadline, since callers include Ring.
+          if (flushedAt == from)
           {
-            if (++settleWaits > maxSettleWaits)
+            const int64_t now = Time::now<TimeResolution::ms>();
+            if (!settleDeadlineMs) settleDeadlineMs = now + settleBudgetMs;
+            if (now >= settleDeadlineMs)
               return refuse("unsettled", "storage backing has a delayed range that did not settle after write back");
             struct timespec pause = {0, 1'000'000};
             (void)nanosleep(&pause, nullptr);
           }
-          else
-          {
-            flushedAt = extent.fe_logical;
-            settleWaits = 0;
-          }
+          flushedAt = from;
           // Write back only this delayed range (again, if a writer dirtied
           // it meanwhile), then map from it again.
-          const uint64_t end = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
-          if (sync_file_range(fd, off_t(extent.fe_logical), off_t(end - extent.fe_logical),
+          if (sync_file_range(fd, off_t(from), off_t(end - from),
                               SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER))
             return fail("storage backing could not write back a delayed range");
-          covered = extent.fe_logical;
+          covered = from;
+          remap = true;
           break;
         }
-        if ((flags && flags != pending) ||
-            !extent.fe_physical || extent.fe_logical < covered || !extent.fe_length ||
-            extent.fe_length > UINT64_MAX - extent.fe_logical)
-          return refuse((flags && flags != pending) ? "flags" : !extent.fe_physical ? "no-physical" : "range",
+        if ((flags && flags != pending) || !extent.fe_physical)
+          return refuse(flags && flags != pending ? "flags" : "no-physical",
                         "storage backing has ambiguous or non-exclusive physical extents");
-        if (extent.fe_logical >= targetBytes) return true;
-        covered = std::min(targetBytes, uint64_t(extent.fe_logical + extent.fe_length));
-        backed += covered - extent.fe_logical;
+        covered = end;
+        backed += covered - from;
       }
+      // Nothing past covered was mapped: the rest of the prefix is a hole.
+      if (!remap && covered == mappedFrom) break;
     }
     return true;
   }
@@ -9851,6 +9881,40 @@ public:
   // complete backend so a later crash-backoff handoff has the same ownership
   // evidence as a locally created Container. It may only backfill root-owned
   // provenance; it never changes the payload, mount, quota, or root name.
+  // Adoption proves a running member's storage on the artifact worker. The
+  // container holds its storage turn from the start, with its backend empty,
+  // so every later storage step queues behind this one and a handoff before
+  // it finishes refuses unproven storage, exactly as after a failed proof.
+  static void hydrateObservedContainerStorageBackendAsync(Container *container)
+  {
+    if (container == nullptr || container->plan.config.storageMB == 0) co_return;
+    StorageTurn turn(container);
+    if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    // The worker proves a private copy carrying only the name and plan it
+    // reads; the result is published to the container on Ring.
+    auto copy = std::make_shared<Container>();
+    copy->name = container->name;
+    copy->plan = container->plan;
+    const uint128_t uuid = container->plan.uuid;
+    String failure;
+    const bool hydrated = co_await runStorageStepOnWorker(
+        [copy](String *stepFailure) { return hydrateObservedContainerStorageBackend(copy.get(), stepFailure); }, &failure);
+    if (!turn.alive()) co_return;
+    if (!hydrated)
+    {
+      // Keep the observed process under its normal lifecycle owner. The
+      // backend fields remain empty, so a later crash-backoff replacement
+      // safely refuses an unproven storage handoff.
+      std::fprintf(stderr, "restoreContainer retained storage backend unavailable uuid=%llu reason=%s\n",
+                   (unsigned long long)uuid, failure.c_str());
+      co_return;
+    }
+    container->storageRootPath = std::move(copy->storageRootPath);
+    container->storagePayloadPath = std::move(copy->storagePayloadPath);
+    container->storageUsesLoopFilesystem = copy->storageUsesLoopFilesystem;
+    container->storageLoopDevices = std::move(copy->storageLoopDevices);
+  }
+
   static bool hydrateObservedContainerStorageBackend(Container *container, String *failureReport = nullptr)
   {
     auto fail = [&](const char *message) {
@@ -10211,6 +10275,16 @@ public:
            verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport);
   }
 
+  // The warm proof re-reads the grant's extent map and waits on the member's
+  // dirty data, so it runs on the artifact worker. The caller holds the
+  // container's storage turn; Ring does not change the fields it reads.
+  static ProdigyHostTask<bool> verifyWarmRestartStorageOnWorker(Container *container, String *failureReport)
+  {
+    if (container == nullptr || container->plan.config.storageMB == 0) co_return true;
+    co_return co_await runStorageStepOnWorker(
+        [container](String *stepFailure) { return verifyWarmRestartStorage(container, stepFailure); }, failureReport);
+  }
+
   // Reserve a successor's physical storage before the current process loses
   // service. Do not publish a larger grant or raise its quota until activation.
   static bool reserveReplacementStorage(Container *owner, const ContainerPlan& successor, String *failureReport)
@@ -10377,7 +10451,78 @@ public:
     return failure == nullptr || fail(failure);
   }
 
+  // A private copy of what storage steps read, for a step on the artifact
+  // worker while Ring keeps owning the container itself.
+  static std::shared_ptr<Container> storageSnapshot(const Container *container)
+  {
+    auto snapshot = std::make_shared<Container>();
+    snapshot->name = container->name;
+    snapshot->plan = container->plan;
+    snapshot->userID = container->userID;
+    snapshot->executionHostID = container->executionHostID;
+    snapshot->storageRootPath = container->storageRootPath;
+    snapshot->storagePayloadPath = container->storagePayloadPath;
+    snapshot->storageUsesLoopFilesystem = container->storageUsesLoopFilesystem;
+    snapshot->storageLoopDevices = container->storageLoopDevices;
+    snapshot->deleteStorageOnCleanUp = container->deleteStorageOnCleanUp;
+    // The quiescence proof reads the process identity and the cgroup it
+    // left. The descriptor stays owned by the container.
+    snapshot->pid = container->pid;
+    snapshot->waitidPending = container->waitidPending;
+    snapshot->infop = container->infop;
+    snapshot->cgroup = container->cgroup;
+    return snapshot;
+  }
+
+  // Destruction keeps the object until its storage turn is idle, so a step
+  // that holds the turn, and a teardown queued behind it, still find it.
+  static void deleteContainerWhenStorageIdle(Container *container)
+  {
+    if (container == nullptr) return;
+    if (container->storageTurnHeld)
+    {
+      container->deleteWhenStorageIdle = true;
+      return;
+    }
+    delete container;
+  }
+
+  // Unmounting, deleting the grant's subvolume or backing files and erasing
+  // its tree grow with the member's data, so they run on the artifact worker
+  // after every earlier storage step of this container, on a snapshot taken
+  // when the turn is granted. Whoever reuses the storage next (a successor's
+  // handoff) waits for this container's turn to be idle first. Without a
+  // worker (Neuron teardown, unit fixtures) the teardown runs inline.
   static void teardownContainerStorage(Container *container)
+  {
+    if (container == nullptr || container->plan.config.storageMB == 0) co_return;
+    const bool deleteStorage = container->deleteStorageOnCleanUp;
+    StorageTurn turn(container);
+    if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    auto snapshot = storageSnapshot(container);
+    snapshot->deleteStorageOnCleanUp = deleteStorage;
+    if (container->storageUsesLoopFilesystem) container->storageLoopDevices.clear();
+    String failure;
+    if (thisNeuron == nullptr || thisNeuron->containerArtifactIO() == nullptr)
+    {
+      teardownContainerStorageNow(snapshot.get());
+      co_return;
+    }
+    auto ran = std::make_shared<std::atomic<bool>>(false);
+    if (!co_await runStorageStepOnWorker(
+            [snapshot, ran](String *) {
+              ran->store(true);
+              teardownContainerStorageNow(snapshot.get());
+              return true;
+            }, &failure) && !ran->load())
+    {
+      // The worker refused or stopped before running it: finish here
+      // rather than leave the grant mounted.
+      teardownContainerStorageNow(snapshot.get());
+    }
+  }
+
+  static void teardownContainerStorageNow(Container *container)
   {
     if (container == nullptr || container->plan.config.storageMB == 0)
     {
@@ -12027,6 +12172,49 @@ public:
         sourcePath, sourceIdentity, stagedPayload, failureReport, handoffRoot);
   }
 
+  // The same handoff with the copy on the artifact worker: its reflink,
+  // metadata walk and fsyncs grow with the predecessor's tree. The exit and
+  // cgroup proofs stay on Ring; the worker sees only values.
+  static ProdigyHostTask<bool> stageQuiescedLegacyStorageOnWorker(
+      Container *predecessor, const ContainerPlan& successor, const String& sourcePath,
+      const struct stat& sourceIdentity, String& stagedPayload, String *failureReport)
+  {
+    if (predecessor == nullptr || predecessor->waitidPending ||
+        predecessor->infop.si_pid != predecessor->pid ||
+        predecessor->infop.si_pid <= 0 || predecessor->killedOnPurpose == false ||
+        predecessor->cgroup < 0)
+    {
+      if (failureReport) failureReport->assign("legacy storage handoff requires an observed lifecycle exit"_ctv);
+      co_return false;
+    }
+    String events;
+    Filesystem::openReadAtClose(predecessor->cgroup, "cgroup.events"_ctv, events);
+    if (std::string_view(reinterpret_cast<const char *>(events.data()), events.size()).find("populated 0\n") == std::string_view::npos)
+    {
+      if (failureReport) failureReport->assign("legacy storage handoff requires an empty predecessor cgroup"_ctv);
+      co_return false;
+    }
+    struct Copy {
+      uint128_t uuid;
+      pid_t pid;
+      int code;
+      int status;
+      ContainerPlan successor;
+      String source;
+      struct stat identity;
+      String staged;
+    };
+    auto copy = std::make_shared<Copy>(Copy {predecessor->plan.uuid, predecessor->pid,
+        predecessor->infop.si_code, predecessor->infop.si_status, successor, sourcePath, sourceIdentity, {}});
+    const bool staged = co_await runStorageStepOnWorker(
+        [copy](String *stepFailure) {
+          return stageQuiescedStorageCopy(copy->uuid, copy->pid, copy->code, copy->status, copy->successor,
+                                          copy->source, copy->identity, copy->staged, stepFailure);
+        }, failureReport);
+    if (staged) stagedPayload = std::move(copy->staged);
+    co_return staged;
+  }
+
   // Both a freshly observed exit and a sealed retained handoff use this one
   // reflink/ownership/durability owner. Callers must prove quiescence first.
   static bool stageQuiescedStorageCopy(
@@ -12299,7 +12487,7 @@ public:
     }
     else
     {
-      delete container;
+      deleteContainerWhenStorageIdle(container);
     }
   }
 
@@ -12504,6 +12692,10 @@ public:
     if (!openContainerQuotaRoot(pool, filesystem) || filesystem != containerQuotaFilesystem)
       return ProdigyStorageOwnership::fail(failure, "image receive requires /containers on Btrfs with simple quotas");
     store = openat(pool, "store", O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    // Within the Neuron, the store lock is taken only on the one FIFO
+    // artifact worker (here, destroyJournalLessInPlaceStage and
+    // retireContainerInPlaceArtifact), so those never contend and a busy
+    // lock means another process. A caller off that worker is the bug.
     if (store < 0 || flock(store, LOCK_EX | LOCK_NB))
       return ProdigyStorageOwnership::fail(failure, "receive workspace unavailable or in use");
     String key;
@@ -12792,6 +12984,83 @@ public:
     materializationPathCleanup.completed = true;
 
     return true;
+  }
+
+  // A container's turn to run storage steps. Held by at most one operation;
+  // the next waiter receives it on release, in arrival order. The guard
+  // releases even when its coroutine frame is destroyed mid-step, and a
+  // waiter whose frame is gone is skipped, so a turn can never stick.
+  class StorageTurn final
+  {
+  public:
+
+    explicit StorageTurn(Container *owner)
+        : container(owner), lifetime(owner ? owner->storageLifetime : nullptr)
+    {}
+    StorageTurn(const StorageTurn&) = delete;
+    StorageTurn& operator=(const StorageTurn&) = delete;
+    ~StorageTurn() { release(); }
+
+    // True while the container this turn belongs to still exists.
+    bool alive(void) const { return held && !lifetime.expired(); }
+
+    void release(void)
+    {
+      if (!held) return;
+      held = false;
+      if (lifetime.expired()) return;
+      while (!container->storageTurnWaiters.empty())
+      {
+        auto [waiting, wake] = std::move(container->storageTurnWaiters.front());
+        container->storageTurnWaiters.pop_front();
+        if (*waiting)
+        {
+          // The turn passes directly; storageTurnHeld stays set.
+          wake(true);
+          return;
+        }
+      }
+      container->storageTurnHeld = false;
+      if (container->deleteWhenStorageIdle) delete container;
+    }
+
+  private:
+
+    friend class ContainerManager;
+    Container *container = nullptr;
+    std::weak_ptr<uint8_t> lifetime;
+    bool held = false;
+  };
+
+  // Takes the turn now if it is free; used where the caller must hold it
+  // before anything else can queue, as adoption does.
+  static bool tryAcquireStorageTurn(StorageTurn& turn)
+  {
+    if (turn.lifetime.expired() || turn.container->storageTurnHeld) return false;
+    turn.container->storageTurnHeld = true;
+    turn.held = true;
+    return true;
+  }
+
+  // Waits for the container's storage turn. False if the container is
+  // destroyed first; the caller then must not touch it.
+  static ProdigyHostTask<bool> acquireStorageTurn(StorageTurn& turn)
+  {
+    if (tryAcquireStorageTurn(turn)) co_return true;
+    if (turn.lifetime.expired()) co_return false;
+    auto waiting = std::make_shared<bool>(true);
+    struct Abandon {
+      std::shared_ptr<bool> waiting;
+      ~Abandon() { *waiting = false; }
+    } abandon {waiting};
+    Container *container = turn.container;
+    const bool granted = co_await ProdigyHostCompletion<bool>([container, waiting](auto wake) {
+      container->storageTurnWaiters.emplace_back(waiting, std::move(wake));
+    });
+    *waiting = false;
+    if (!granted || turn.lifetime.expired()) co_return false;
+    turn.held = true;
+    co_return true;
   }
 
   // One filesystem step (fallocate/fsync of a grant, a subvolume delete, a
@@ -14076,7 +14345,7 @@ public:
       {
         thisNeuron->quarantinedContainerNetworks.erase(retained);
         container->networkQuarantineRetained = false;
-        delete container;
+        deleteContainerWhenStorageIdle(container);
       }
     }
     queueQuarantinedContainerNetworkRetry();
@@ -15736,11 +16005,32 @@ public:
             }
           }
         }
-        if ((old->storageUsesLoopFilesystem && !pinRetainedStorage(old->storageLoopDevices, retained, &replacementFailure)) ||
-            !reserveReplacementStorage(old, plan, &replacementFailure))
+        if (old->storageUsesLoopFilesystem && !pinRetainedStorage(old->storageLoopDevices, retained, &replacementFailure))
         {
           reportSpinContainerFailure(plan, replacementFailure);
           co_return;
+        }
+        // Verifying and growing the grant waits on the member's dirty data,
+        // so it runs on the artifact worker. Ring keeps serving meanwhile and
+        // may retire the predecessor: find it again before relying on it.
+        if (!co_await reserveReplacementStorageAsync(old, plan, &replacementFailure))
+        {
+          reportSpinContainerFailure(plan, replacementFailure);
+          co_return;
+        }
+        if (thisNeuron != nullptr &&
+            thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
+          co_return;
+        {
+          auto again = thisNeuron->containers.find(replaceContainerUUID);
+          String changed;
+          if (again == thisNeuron->containers.end() || again->second != old ||
+              (livePredecessor ? !replacementPredecessorReady(old, plan, &changed)
+                               : !crashBackoffReplacementPredecessorReady(old, plan, &changed)))
+          {
+            reportSpinContainerFailure(plan, "replacement predecessor changed while its storage was reserved"_ctv);
+            co_return;
+          }
         }
         old->deleteStorageOnCleanUp = false;
         if (crashBackoffPredecessor)
@@ -15793,9 +16083,18 @@ public:
 
         String handoffFailure;
         bool staged = cgroupDrained && (retained.files.empty() ||
-                      verifyRetainedStorage(old->storageLoopDevices, retained, &handoffFailure)) &&
-                      (legacySource.size() == 0 ||
-                      stageQuiescedLegacyStorage(old, plan, legacySource, legacyIdentity, stagedLegacyPayload, &handoffFailure));
+                      verifyRetainedStorage(old->storageLoopDevices, retained, &handoffFailure));
+        if (staged && legacySource.size() > 0)
+        {
+          std::weak_ptr<uint8_t> predecessorLifetime = old->storageLifetime;
+          staged = co_await stageQuiescedLegacyStorageOnWorker(old, plan, legacySource, legacyIdentity,
+                                                               stagedLegacyPayload, &handoffFailure);
+          if (predecessorLifetime.expired())
+          {
+            reportSpinContainerFailure(plan, "replacement predecessor retired during its storage handoff"_ctv);
+            co_return;
+          }
+        }
         if (cgroupDrained == false)
         {
           handoffFailure.assign(cgroupDrainFailure.size() > 0 ? cgroupDrainFailure :
@@ -15809,7 +16108,11 @@ public:
         // waitid now leaves retirement to this owner, after the quiesced capture.
         // Legacy rootfs-local data remains retained even when capture fails.
         old->pendingKillAckToBrain = true;
+        StorageTurn predecessorStorage(old);
         destroyContainer(old);
+        // The predecessor's storage teardown runs on the artifact worker.
+        // Its grant must be unmounted before the successor takes it over.
+        if (co_await acquireStorageTurn(predecessorStorage)) predecessorStorage.release();
         if (!staged)
         {
           reportSpinContainerFailure(plan, handoffFailure);
@@ -16820,6 +17123,43 @@ public:
       coro->finish();
     }
 
+    // The grant grows and is proven on the artifact worker, in this quiescent
+    // window, holding the container's storage turn; the steps below consume
+    // the results in their usual order. Neither binary runs and the plan is
+    // not yet adopted; a kill meanwhile is handled by the check below, as one
+    // during the stop is. In-place updates never shrink storage or change its
+    // owner, so the new binary and a rollback start against the same grant
+    // and share one proof.
+    StorageTurn storageTurn(container);
+    if (!co_await acquireStorageTurn(storageTurn)) co_return;
+    struct PreparedStorage {
+      bool growNeeded = false;
+      bool grown = true;
+      String growReport;
+      bool verified = true;
+      String verifyReport;
+    } prepared;
+    prepared.growNeeded = plan.config.storageMB > container->plan.config.storageMB;
+    if (prepared.growNeeded)
+    {
+      const uint32_t target = plan.config.storageMB;
+      prepared.grown = co_await runStorageStepOnWorker(
+          [container, target](String *stepFailure) { return resizeContainerStorage(container, target, stepFailure); },
+          &prepared.growReport);
+      if (!storageTurn.alive()) co_return;
+    }
+    if (container->plan.config.storageMB > 0)
+    {
+      auto proof = storageSnapshot(container);
+      // startProcess proves storage after forgetting the old process.
+      proof->pid = -1;
+      if (prepared.grown) proof->plan.config.storageMB = std::max(proof->plan.config.storageMB, plan.config.storageMB);
+      prepared.verified = co_await runStorageStepOnWorker(
+          [proof](String *stepFailure) { return verifyWarmRestartStorage(proof.get(), stepFailure); },
+          &prepared.verifyReport);
+      if (!storageTurn.alive()) co_return;
+    }
+
     if (container->pendingDestroy || container->pendingKillAckToBrain || thisNeuron->isContainerLaunchRetired(uuid))
     {
       // Nothing has been exchanged. A lifecycle kill still owns the live
@@ -16834,6 +17174,7 @@ public:
       }
       co_return;
     }
+    storageTurn.release();
     container->reset();
     container->killedOnPurpose = false;
 
@@ -16854,11 +17195,13 @@ public:
         return exchangeContainerArtifactRoots(stagingPath, livePath, report);
       }
 
+      const PreparedStorage& storage;
+
       bool adoptPlan(String& report)
       {
-        if (requested.config.storageMB > container->plan.config.storageMB &&
-            resizeContainerStorage(container, requested.config.storageMB, &report) == false)
+        if (storage.growNeeded && storage.grown == false)
         {
+          report.assign(storage.growReport);
           return false;
         }
         if (requested.memoryMB() != container->plan.memoryMB())
@@ -16902,7 +17245,11 @@ public:
           report.assign("container network cleanup failed before restart"_ctv);
           return false;
         }
-        if (verifyWarmRestartStorage(container, &report) == false) return false;
+        if (storage.verified == false)
+        {
+          report.assign(storage.verifyReport);
+          return false;
+        }
         if (startContainer(container, true, &report) == false)
         {
           if (report.size() == 0) report.assign("startContainer failed"_ctv);
@@ -16940,7 +17287,7 @@ public:
       {
         receipt(result, report);
       }
-    } steps {container, std::move(plan), metricPolicy, livePath, stagingPath};
+    } steps {container, std::move(plan), metricPolicy, livePath, stagingPath, {}, 0, 0, false, {}, prepared};
     steps.receipt = receipt;
 
     const ContainerInPlaceUpdateResult result = prodigyCompleteContainerInPlaceUpdate(steps);
@@ -17095,8 +17442,13 @@ public:
     if (ownsTree) Filesystem::close(tree);
   }
 
-  static bool prepareColdRestartContainer(Container *container, bool *isolatedCoresAllocated,
-                                          String *failureReport = nullptr)
+  // The cgroup and core steps are fixed-size and stay on Ring. Storage
+  // preparation (mkfs, fallocate and fsync of the grant, the ownership walk),
+  // the image digest and the artifact receive grow with the grant or image
+  // and run on the artifact worker. The caller holds the storage turn and
+  // checks the container is alive and current after this returns.
+  static ProdigyHostTask<bool> prepareColdRestartContainer(Container *container, bool *isolatedCoresAllocated,
+                                                           String *failureReport = nullptr)
   {
     if (isolatedCoresAllocated)
     {
@@ -17108,7 +17460,7 @@ public:
       {
         failureReport->assign("cold restart container is unavailable"_ctv);
       }
-      return false;
+      co_return false;
     }
 
     // A machine reboot leaves the artifact and stateful storage on disk but
@@ -17118,7 +17470,7 @@ public:
 
     if (ensureRootCgroupReady(failureReport) == false)
     {
-      return false;
+      co_return false;
     }
 
     if (container->plan.usesIsolatedCPUs() && allocateCores(container) == false)
@@ -17127,7 +17479,7 @@ public:
       {
         failureReport->assign("insufficient isolated cores for cold restart"_ctv);
       }
-      return false;
+      co_return false;
     }
     if (container->plan.usesIsolatedCPUs() && isolatedCoresAllocated)
     {
@@ -17142,17 +17494,19 @@ public:
       {
         failureReport->assign(cgroupFailure.size() > 0 ? cgroupFailure : "cold restart cgroup creation failed"_ctv);
       }
-      return false;
+      co_return false;
     }
 
     String storageFailure = {};
-    if (prepareGrantedContainerStorage(container, &storageFailure, true) == false)
+    if (co_await runStorageStepOnWorker(
+            [container](String *stepFailure) { return prepareGrantedContainerStorage(container, stepFailure, true); },
+            &storageFailure) == false)
     {
       if (failureReport)
       {
         failureReport->assign(storageFailure.size() > 0 ? storageFailure : "retained storage preparation failed"_ctv);
       }
-      return false;
+      co_return false;
     }
 
     String artifactRootPath = {};
@@ -17166,7 +17520,7 @@ public:
         {
           failureReport->assign("retained artifact root is not a directory"_ctv);
         }
-        return false;
+        co_return false;
       }
       String artifactFailure = {};
       if (validateContainerArtifactShape(artifactRootPath, &artifactFailure) == false)
@@ -17175,12 +17529,12 @@ public:
         {
           failureReport->assign(artifactFailure);
         }
-        return false;
+        co_return false;
       }
       container->artifactRootPath.assign(artifactRootPath);
       container->rootfsPath.assign(artifactRootPath);
       container->rootfsPath.append("/rootfs"_ctv);
-      return true;
+      co_return true;
     }
     if (errno != ENOENT)
     {
@@ -17188,7 +17542,7 @@ public:
       {
         failureReport->snprintf<"failed to inspect retained artifact root: {}"_ctv>(String(strerror(errno)));
       }
-      return false;
+      co_return false;
     }
 
     if (container->plan.config.storageMB == 0 || container->storageRootPath.size() == 0 ||
@@ -17198,23 +17552,26 @@ public:
       {
         failureReport->assign("retained artifact materialization requires an existing storage backend"_ctv);
       }
-      return false;
+      co_return false;
     }
 
     const uint64_t deploymentID = container->plan.config.deploymentID();
     const String compressedContainerPath = ContainerStore::pathForContainerImage(deploymentID);
     String blobFailure = {};
-    if (verifyCompressedContainerBlob(
+    std::weak_ptr<uint8_t> lifetime = container->storageLifetime;
+    auto current = [lifetime, container]() -> bool { return !lifetime.expired() && !container->pendingDestroy; };
+    if (co_await verifyCompressedContainerBlobWhileCurrentAsync(
             compressedContainerPath,
             container->plan.config.containerBlobSHA256,
             container->plan.config.containerBlobBytes,
+            current, "container retired during cold restart image verification"_ctv,
             &blobFailure) == false)
     {
       if (failureReport)
       {
         failureReport->assign(blobFailure.size() > 0 ? blobFailure : "retained container image verification failed"_ctv);
       }
-      return false;
+      co_return false;
     }
 
     int payloadFD = -1;
@@ -17231,27 +17588,42 @@ public:
       {
         failureReport->assign(contractFailure.size() > 0 ? contractFailure : "retained container image contract verification failed"_ctv);
       }
-      return false;
+      co_return false;
     }
 
-    if (materializeContainerArtifact(container, compressedContainerPath, failureReport) == false)
+    String materializeFailure = {};
+    if (co_await materializeContainerArtifactWhileCurrentAsync(
+            container, compressedContainerPath, current,
+            "container retired during cold restart artifact preparation"_ctv, &materializeFailure) == false)
     {
-      return false;
+      if (failureReport) failureReport->assign(materializeFailure);
+      co_return false;
     }
-    return true;
+    co_return true;
   }
 
   enum class DestroyCause : uint8_t { lifecycle, processFailure };
 
-  // On failure `restartFailure` names why the process could not be started
-  // again; the caller reports that to Brain. It stays empty only when no
-  // restart was attempted (no container, or a Hot handoff owns the source).
-  static bool restartContainer(Container *container, String *restartFailure = nullptr)
+  // `done` receives whether the process runs again and, on failure, why it
+  // could not be started; the caller reports that to Brain. The failure stays
+  // empty only when no restart was attempted (no container). A failure found
+  // before any worker step completes `done` before this returns.
+  //
+  // Cold preparation and the warm storage proof run on the artifact worker.
+  // Meanwhile Neuron defers Brain lifecycle frames for its UUID until `done`
+  // has run, and its storage turn keeps every other storage step queued. If
+  // the container is destroyed meanwhile (only Neuron teardown can do that),
+  // `done` is not called.
+  using RestartCompletion = std::function<void(bool restarted, String failure)>;
+
+  static void restartContainer(Container *container, RestartCompletion done)
   {
     if (container == nullptr)
     {
-      return false;
+      done(false, String {});
+      co_return;
     }
+    String restartFailure = {};
     // Keep the active pairing snapshot in the restart payload. The old
     // process is gone, but the replacement needs those pairings to rejoin the
     // mesh and reach runtime readiness before it can signal healthy again.
@@ -17272,10 +17644,7 @@ public:
 
     if (container->cleanupNetwork() == false)
     {
-      if (restartFailure)
-      {
-        restartFailure->assign("restart could not clean up the previous process network"_ctv);
-      }
+      restartFailure.assign("restart could not clean up the previous process network"_ctv);
       if (coldRestart)
       {
         container->deleteStorageOnCleanUp = false;
@@ -17285,32 +17654,52 @@ public:
       {
         destroyContainer(container, DestroyCause::processFailure);
       }
-      return false;
+      done(false, std::move(restartFailure));
+      co_return;
     }
 
     String failureReport;
     if (coldRestart && container->removeVerifiedResidualColdRestartNetkit(&failureReport) == false)
     {
-      if (restartFailure)
-      {
-        restartFailure->snprintf<"cold restart could not remove the residual netkit: {}"_ctv>(failureReport);
-      }
+      restartFailure.snprintf<"cold restart could not remove the residual netkit: {}"_ctv>(failureReport);
       container->deleteStorageOnCleanUp = false;
       cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);
-      return false;
+      done(false, std::move(restartFailure));
+      co_return;
     }
-    if (coldRestart && prepareColdRestartContainer(container, &coldRestartCoresAllocated, &failureReport) == false)
+
+    const uint128_t uuid = container->plan.uuid;
+    StorageTurn turn(container);
+    if (thisNeuron != nullptr) thisNeuron->deferFramesBehindRestart(uuid);
+    // Hands Neuron the frames deferred behind this restart once `done` has
+    // reported its outcome; they then see the container as the restart left it.
+    struct ReplayDeferred {
+      uint128_t uuid;
+      ~ReplayDeferred() { if (thisNeuron != nullptr) thisNeuron->replayFramesBehindRestart(uuid); }
+    };
+    auto settle = [](bool restarted, String failure, RestartCompletion& completion) {
+      completion(restarted, std::move(failure));
+    };
+    ReplayDeferred replay {uuid};
+    if (!co_await acquireStorageTurn(turn)) co_return;
+
+    bool prepared = true;
+    if (coldRestart)
+    {
+      prepared = co_await prepareColdRestartContainer(container, &coldRestartCoresAllocated, &failureReport);
+      if (!turn.alive()) co_return;
+    }
+    if (!prepared)
     {
       std::fprintf(stderr,
                    "restartContainer cold preparation failed uuid=%llu reason=%s\n",
-                   (unsigned long long)container->plan.uuid,
+                   (unsigned long long)uuid,
                    failureReport.c_str());
-      if (restartFailure)
-      {
-        restartFailure->snprintf<"cold restart preparation failed: {}"_ctv>(failureReport);
-      }
+      restartFailure.snprintf<"cold restart preparation failed: {}"_ctv>(failureReport);
+      turn.release();
       cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);
-      return false;
+      settle(false, std::move(restartFailure), done);
+      co_return;
     }
     if (thisNeuron != nullptr && container->plan.whiteholes.empty() == false)
     {
@@ -17318,7 +17707,13 @@ public:
     }
 
     // Cold restarts re-prove storage through prepareContainerStorage.
-    const bool storageReady = coldRestart || verifyWarmRestartStorage(container, &failureReport);
+    bool storageReady = true;
+    if (!coldRestart)
+    {
+      storageReady = co_await verifyWarmRestartStorageOnWorker(container, &failureReport);
+      if (!turn.alive()) co_return;
+    }
+    turn.release();
     if (!storageReady || startContainer(container, true, &failureReport) == false)
     {
       if (failureReport.size() == 0)
@@ -17332,13 +17727,10 @@ public:
       std::fprintf(stderr,
                    "restartContainer %s start failed uuid=%llu reason=%s\n",
                    coldRestart ? "cold" : "warm",
-                   (unsigned long long)container->plan.uuid,
+                   (unsigned long long)uuid,
                    failureReport.c_str());
-      if (restartFailure)
-      {
-        if (coldRestart) restartFailure->snprintf<"cold restart failed: {}"_ctv>(failureReport);
-        else restartFailure->snprintf<"warm restart failed: {}"_ctv>(failureReport);
-      }
+      if (coldRestart) restartFailure.snprintf<"cold restart failed: {}"_ctv>(failureReport);
+      else restartFailure.snprintf<"warm restart failed: {}"_ctv>(failureReport);
       if (coldRestart)
       {
         cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);
@@ -17347,21 +17739,17 @@ public:
       {
         destroyContainer(container, DestroyCause::processFailure);
       }
-      return false;
+      settle(false, std::move(restartFailure), done);
+      co_return;
     }
-    else
+    if (coldRestart)
     {
-      if (coldRestart)
-      {
-        // Subsequent ordinary lifecycle teardown owns the recovered backend.
-        container->deleteStorageOnCleanUp = true;
-      }
-      container->failedArtifactsPreserved = false;
-      container->failedArtifactsObservedAtMs = 0;
-      return true;
+      // Subsequent ordinary lifecycle teardown owns the recovered backend.
+      container->deleteStorageOnCleanUp = true;
     }
-
-    return false;
+    container->failedArtifactsPreserved = false;
+    container->failedArtifactsObservedAtMs = 0;
+    settle(true, String {}, done);
   }
 
   static void finalizeContainerDestroy(Container *container)
@@ -17387,7 +17775,7 @@ public:
     }
     else
     {
-      delete container;
+      deleteContainerWhenStorageIdle(container);
     }
   }
 

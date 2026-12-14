@@ -14341,8 +14341,13 @@ int main(void)
     container->storagePayloadPath.assign(storage.c_str());
     container->cgroup = -1;
     ContainerRegistry::retain(container->plan.config.deploymentID());
-    const bool restarted = ContainerManager::restartContainer(container);
-    suite.expect(restarted == false,
+    bool restarted = true;
+    bool settled = false;
+    ContainerManager::restartContainer(container, [&](bool started, String) {
+      settled = true;
+      restarted = started;
+    });
+    suite.expect(settled && restarted == false,
                  "cold_restart_missing_cgroup_failure_reports_no_live_restart_owner");
     suite.expect(std::filesystem::exists(artifact / "rootfs" / "keep") &&
                      std::filesystem::exists(sentinel),

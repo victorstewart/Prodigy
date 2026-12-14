@@ -15,6 +15,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -1685,6 +1686,223 @@ static void seedImageContainer(Container& container, uint128_t uuid, const char 
   container.userID = 4242;
 }
 
+// Measures how long each Ring-side storage step blocks its calling thread on
+// a real loop-mounted grant while a member writes continuously into it. Opt-in
+// (PRODIGY_TEST_STORAGE_STALL_MB=1024,8192 and PRODIGY_TEST_STORAGE_STALL_MOUNT,
+// a non-CoW directory off /containers): it allocates whole grants.
+// A restart that awaits the artifact worker defers Brain lifecycle frames for
+// its UUID; they run in arrival order once it settles, as if they had arrived
+// then. Before, the restart ran to completion on Ring and none could arrive.
+static void testFramesDeferredBehindRestart(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  neuron.replaceBrainWithoutClosing();
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const uint128_t restarting = uint128_t(0xDEF0001), other = uint128_t(0xDEF0002);
+  auto sendKillFrame = [&](uint128_t uuid) {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::killContainer, uuid);
+    neuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  };
+  neuron.deferFramesBehindRestart(restarting);
+  ContainerPlan plan = {};
+  plan.uuid = restarting;
+  suite.expect(neuron.beginPendingContainerLaunch(plan) == 0,
+               "restart_in_flight_owns_its_uuid_against_a_second_launch");
+  sendKillFrame(restarting);
+  sendKillFrame(other);
+  suite.expect(neuron.killAcknowledgements == 1 && neuron.lastKillAcknowledgement == other,
+               "restart_defers_a_kill_for_its_container_and_serves_another_meanwhile");
+  sendKillFrame(restarting);
+  neuron.replayFramesBehindRestart(restarting);
+  suite.expect(neuron.killAcknowledgements == 3 && neuron.lastKillAcknowledgement == restarting &&
+                   !neuron.containerRestartInFlight(restarting),
+               "restart_settled_replays_its_deferred_frames_in_order");
+  neuron.deferFramesBehindRestart(restarting);
+  sendKillFrame(restarting);
+  neuron.replaceBrainWithoutClosing();
+  neuron.replayFramesBehindRestart(restarting);
+  suite.expect(neuron.killAcknowledgements == 3, "restart_drops_frames_deferred_from_a_replaced_brain_stream");
+  thisNeuron = previousNeuron;
+}
+
+// Ticks every 5 ms while `done` is false and records the longest gap
+// between ticks: how long the Ring went without serving anything.
+static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool()>& done)
+{
+  double worstGapMs = 0;
+  auto last = std::chrono::steady_clock::now();
+  runRingUntil(ring, [&] {
+    const auto now = std::chrono::steady_clock::now();
+    worstGapMs = std::max(worstGapMs, std::chrono::duration<double, std::milli>(now - last).count());
+    last = now;
+    return done();
+  });
+  return worstGapMs;
+}
+
+class StorageStepTask final {
+public:
+  bool completed = false;
+  bool result = false;
+
+  void start(std::function<ProdigyHostTask<bool>()> make)
+  {
+    result = co_await make();
+    completed = true;
+  }
+};
+
+static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
+{
+  const char *sizes = std::getenv("PRODIGY_TEST_STORAGE_STALL_MB");
+  const char *mount = std::getenv("PRODIGY_TEST_STORAGE_STALL_MOUNT");
+  if (!sizes || !mount || !sizes[0] || !mount[0]) return;
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mount, 1);
+  auto elapsedMs = [](auto started) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+  };
+  uint128_t uuid = 0x5d5701;
+  for (const char *cursor = sizes; *cursor;)
+  {
+    const uint32_t sizeMB = uint32_t(std::strtoul(cursor, const_cast<char **>(&cursor), 10));
+    if (*cursor == ',') ++cursor;
+    if (!sizeMB) break;
+    Container live = {};
+    live.plan.uuid = uuid++;
+    live.plan.config.applicationID = 62'991;
+    live.plan.config.versionID = 1;
+    live.plan.config.storageMB = sizeMB;
+    live.name.assignItoa(live.plan.uuid);
+    String failure;
+    auto started = std::chrono::steady_clock::now();
+    const bool prepared = ContainerManager::prepareGrantedContainerStorage(&live, &failure);
+    std::fprintf(stderr, "STORAGE_STALL sizeMB=%u step=launch-prepare ms=%.1f ok=%d failure=%s\n", sizeMB, elapsedMs(started), prepared,
+                 failure.c_str());
+    suite.expect(prepared, "storage_stall_grant_prepared");
+    if (!prepared) continue;
+
+    // A member writing as fast as it can, without fsync: one stream rewrites
+    // a large file, one scatters small writes over another.
+    std::atomic<bool> stop = false;
+    std::atomic<uint64_t> written = 0;
+    const uint64_t streamBytes = std::min<uint64_t>(uint64_t(sizeMB) << 18, 2ull << 30);
+    const uint64_t scatterBytes = uint64_t(sizeMB) << 17;
+    auto writer = [&](const char *leaf, uint64_t bytes, size_t chunk, bool scatter) {
+      String path;
+      path.snprintf<"{}/{}"_ctv>(live.storagePayloadPath, String(leaf));
+      const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      std::vector<char> block(chunk, 'w');
+      uint64_t state = 0x9e3779b97f4a7c15ull, offset = 0;
+      while (fd >= 0 && !stop.load(std::memory_order_relaxed))
+      {
+        if (scatter)
+        {
+          state ^= state << 13;
+          state ^= state >> 7;
+          state ^= state << 17;
+          offset = (state % (bytes / chunk)) * chunk;
+        }
+        if (::pwrite(fd, block.data(), chunk, off_t(offset)) != ssize_t(chunk)) break;
+        written.fetch_add(chunk, std::memory_order_relaxed);
+        if (!scatter) offset = (offset + chunk) % bytes;
+      }
+      if (fd >= 0) ::close(fd);
+    };
+    std::thread stream(writer, "stream", streamBytes, size_t(1) << 20, false);
+    std::thread scatter(writer, "scatter", scatterBytes, size_t(4096), true);
+    struct timespec warm = {3, 0};
+    (void)::nanosleep(&warm, nullptr);
+
+    auto step = [&](const char *name, int repeats, const std::function<bool(String&)>& run) {
+      double worst = 0;
+      bool allOK = true;
+      String lastFailure;
+      for (int repeat = 0; repeat < repeats; ++repeat)
+      {
+        String stepFailure;
+        const auto began = std::chrono::steady_clock::now();
+        const bool ok = run(stepFailure);
+        worst = std::max(worst, elapsedMs(began));
+        allOK &= ok;
+        if (!ok) lastFailure = stepFailure;
+        struct timespec gap = {0, 500'000'000};
+        (void)::nanosleep(&gap, nullptr);
+      }
+      std::fprintf(stderr, "STORAGE_STALL sizeMB=%u step=%s repeats=%d worstMs=%.1f ok=%d writtenMB=%llu failure=%s\n", sizeMB, name,
+                   repeats, worst, allOK, (unsigned long long)(written.load() >> 20), lastFailure.c_str());
+      // A healthy grant under a busy member is accepted by every step.
+      suite.expect(allOK, "storage_stall_busy_grant_accepted_by_every_step");
+    };
+    step("adoption-hydrate", 5, [&](String& stepFailure) {
+      Container observed = {};
+      observed.plan = live.plan;
+      observed.name = live.name;
+      return ContainerManager::hydrateObservedContainerStorageBackend(&observed, &stepFailure);
+    });
+    step("warm-restart-verify", 5, [&](String& stepFailure) { return ContainerManager::verifyWarmRestartStorage(&live, &stepFailure); });
+    // spinContainer's replacement reserve blocks in this verification, and
+    // in a resize when the successor grows.
+    step("spin-replacement-verify", 5, [&](String& stepFailure) {
+      return ContainerManager::verifyMountedStorage(live.storageRootPath, live.storageLoopDevices, &stepFailure);
+    });
+    step("resize-grow", 2, [&](String& stepFailure) {
+      const uint32_t target = live.plan.config.storageMB + 1024;
+      const bool grown = ContainerManager::resizeContainerStorage(&live, target, &stepFailure);
+      if (grown) live.plan.config.storageMB = target;
+      return grown;
+    });
+    // The same callers as Neuron runs them now: each returns to Ring at
+    // once and the step completes on the artifact worker while Ring keeps
+    // serving its 5 ms tick. callMs is how long the caller held Ring.
+    auto onRing = [&](const char *name, const std::function<void()>& begin, const std::function<bool()>& done,
+                      const std::function<bool()>& accepted) {
+      const auto began = std::chrono::steady_clock::now();
+      begin();
+      const double callMs = elapsedMs(began);
+      ring.timedOut = false;
+      const double gapMs = runRingMeasuringGaps(ring, done);
+      const double totalMs = elapsedMs(began);
+      const bool ok = !ring.timedOut && accepted();
+      std::fprintf(stderr, "STORAGE_STALL sizeMB=%u step=%s callMs=%.1f worstRingGapMs=%.1f totalMs=%.1f ok=%d\n", sizeMB, name,
+                   callMs, gapMs, totalMs, ok);
+      suite.expect(ok, "storage_stall_async_step_accepts_a_busy_grant");
+      suite.expect(callMs < 10 && gapMs < 50, "storage_stall_async_step_keeps_ring_serving");
+    };
+    auto observed = std::make_unique<Container>();
+    observed->plan = live.plan;
+    observed->name = live.name;
+    onRing("adoption-hydrate-async", [&] { ContainerManager::hydrateObservedContainerStorageBackendAsync(observed.get()); },
+           [&] { return !observed->storageTurnHeld; }, [&] { return observed->storageRootPath.size() > 0; });
+    StorageStepTask verify;
+    onRing("warm-restart-verify-async",
+           [&] { verify.start([&] { return ContainerManager::verifyWarmRestartStorageOnWorker(&live, nullptr); }); },
+           [&] { return verify.completed; }, [&] { return verify.result; });
+    StorageStepTask grow;
+    const uint32_t grownMB = live.plan.config.storageMB + 1024;
+    onRing("inplace-grow-async",
+           [&] {
+             grow.start([&] {
+               return ContainerManager::runStorageStepOnWorker(
+                   [&](String *stepFailure) { return ContainerManager::resizeContainerStorage(&live, grownMB, stepFailure); }, nullptr);
+             });
+           },
+           [&] { return grow.completed; }, [&] { return grow.result; });
+    if (grow.result) live.plan.config.storageMB = grownMB;
+    stop = true;
+    stream.join();
+    scatter.join();
+    String payloadPath = live.storagePayloadPath;
+    onRing("teardown-async", [&] { ContainerManager::teardownContainerStorage(&live); },
+           [&] { return !live.storageTurnHeld; },
+           [&] { struct stat gone = {}; return ::lstat(payloadPath.c_str(), &gone) != 0 && errno == ENOENT; });
+  }
+  ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+  ::unsetenv("PRODIGY_DEV_MODE");
+}
+
 static void testBtrfsImageInstall(TestSuite& suite)
 {
   struct statfs fs = {};
@@ -1867,7 +2085,15 @@ static void testBtrfsImageInstall(TestSuite& suite)
   auto runWorker = [&](const std::function<bool()>& done) {
     ring.timedOut = false;
     runRingUntil(ring, done);
-    const bool finished = !ring.timedOut && done();
+    // The observed effect (a destroyed stage) lands before the worker job
+    // that made it has synced and dropped the store lock. The product takes
+    // that lock only on this one FIFO worker; the test stages on its own
+    // thread, so it first waits for a later no-op job to complete.
+    auto drained = std::make_shared<bool>(false);
+    ProdigyArtifactIO *io = neuron.containerArtifactIO();
+    if (io && io->submitFinal(0, [] {}, [drained] { *drained = true; }, [drained](std::exception_ptr) { *drained = true; }))
+      runRingUntil(ring, [&] { return *drained; });
+    const bool finished = !ring.timedOut && *drained && done();
     if (!finished) std::fprintf(stderr, "btrfs-inplace worker timedOut=%d retirements=%zu\n", int(ring.timedOut),
                                 size_t(ContainerManager::inPlaceRetirements.size()));
     return finished;
@@ -1993,6 +2219,71 @@ static void testBtrfsImageInstall(TestSuite& suite)
   suite.expect(fiemapCounted == fiemapRounds, "btrfs_storage_fiemap_counts_dirty_pages_in_fallocated_space");
   suite.expect(fiemapBeyond == fiemapRounds, "btrfs_storage_fiemap_never_flushes_outside_the_measured_prefix");
   suite.expect(fiemapHole == fiemapRounds, "btrfs_storage_fiemap_still_refuses_a_hole_under_dirty_pages");
+
+  // A busy member keeps writing through its mounted loop while the Neuron
+  // adopts it. The loop writes its backing through the page cache, so every
+  // first write into the fallocated grant reads as a delayed range until
+  // written back. Adoption opens the backing read-only, as verifyMountedStorage
+  // does, and must accept the healthy file every time, in bounded time.
+  {
+    constexpr uint64_t size = 128ull << 20;
+    constexpr int busyRounds = 32;
+    constexpr int64_t boundMs = 3'000;
+    const char *busyPath = "/containers/fiemap-busy";
+    const int writer = ::open(busyPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int flags = 0;
+    const bool prepared = writer >= 0 && !::ioctl(writer, FS_IOC_GETFLAGS, &flags) &&
+        (flags |= FS_NOCOW_FL, !::ioctl(writer, FS_IOC_SETFLAGS, &flags)) && !::fallocate(writer, 0, 0, size) && !::fsync(writer);
+    std::atomic<bool> stop = false;
+    std::atomic<uint64_t> writes = 0;
+    auto sequential = [&] {
+      std::vector<char> block(64 << 10, 's');
+      for (uint64_t offset = 0; !stop.load(std::memory_order_relaxed); offset = (offset + block.size()) % size)
+        if (::pwrite(writer, block.data(), block.size(), off_t(offset)) == ssize_t(block.size())) writes.fetch_add(1, std::memory_order_relaxed);
+    };
+    auto scattered = [&] {
+      std::vector<char> block(4096, 'r');
+      for (uint64_t state = 0x9e3779b97f4a7c15ull; !stop.load(std::memory_order_relaxed);)
+      {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        if (::pwrite(writer, block.data(), block.size(), off_t((state % (size / block.size())) * block.size())) == ssize_t(block.size()))
+          writes.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+    int accepted = 0;
+    int64_t worstMs = 0;
+    String busyFailure;
+    if (prepared)
+    {
+      std::thread first(sequential), second(scattered);
+      for (int round = 0; round < busyRounds; ++round)
+      {
+        const int adopter = ::open(busyPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        uint64_t backed = 0;
+        String failure;
+        const auto started = std::chrono::steady_clock::now();
+        const bool measured = adopter >= 0 && ContainerManager::measureStorageBacking(adopter, size, backed, &failure);
+        const int64_t elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        if (adopter >= 0) ::close(adopter);
+        worstMs = std::max(worstMs, elapsedMs);
+        if (measured && backed == size) ++accepted;
+        else if (busyFailure.size() == 0) busyFailure.snprintf<"round {itoa} backed {itoa}: {}"_ctv>(round, backed, failure);
+      }
+      stop = true;
+      first.join();
+      second.join();
+    }
+    if (writer >= 0) ::close(writer);
+    ::unlink(busyPath);
+    std::fprintf(stderr, "btrfs-install fiemap busy prepared=%d rounds=%d accepted=%d writes=%llu worstMs=%lld failure=%s\n",
+                 prepared, busyRounds, accepted, (unsigned long long)writes.load(), (long long)worstMs, busyFailure.c_str());
+    suite.expect(prepared && accepted == busyRounds, "btrfs_storage_fiemap_accepts_a_busy_backing");
+    suite.expect(prepared && worstMs < boundMs, "btrfs_storage_fiemap_measures_a_busy_backing_in_bounded_time");
+  }
+
+  measureStorageRingStalls(suite, ring);
 
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
@@ -2125,6 +2416,7 @@ int main()
   }
   TestSuite suite = {};
   testBoundedStorageCommands(suite);
+  testFramesDeferredBehindRestart(suite);
   {
     NeuronContainerBootstrap bootstrap = {};
     auto& plan = bootstrap.plan;
