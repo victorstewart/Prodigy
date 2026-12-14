@@ -2951,12 +2951,22 @@ static void mothershipAppendSSHSessionLastError(LIBSSH2_SESSION *session, String
     return;
   }
 
+  // libssh2_session_last_error returns the last error code, 0 only when there
+  // is none, so the message is present exactly when the code is nonzero.
   char *errmsg = nullptr;
   int len = 0;
-  if (libssh2_session_last_error(session, &errmsg, &len, 0) == 0 && errmsg != nullptr && len > 0)
+  const int code = libssh2_session_last_error(session, &errmsg, &len, 0);
+  if (code == 0)
+  {
+    failure.append("no libssh2 error recorded"_ctv);
+    return;
+  }
+  if (errmsg != nullptr && len > 0)
   {
     failure.append(reinterpret_cast<const uint8_t *>(errmsg), uint64_t(len));
   }
+  if (code < 0) failure.snprintf_add<" (libssh2 error -{itoa})"_ctv>(uint64_t(-int64_t(code)));
+  else failure.snprintf_add<" (libssh2 error {itoa})"_ctv>(uint64_t(code));
 }
 
 static bool mothershipWaitForSSHSessionIO(LIBSSH2_SESSION *session, int fd, int timeoutMs)
