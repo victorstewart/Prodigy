@@ -17980,7 +17980,7 @@ public:
   // once cgroup.kill has been written to a cgroup every process later cloned
   // into it is SIGKILLed at birth. An in-place update restarts its member in
   // the same cgroup after the stop deadline kills the old process, so signal
-  // each process in the tree instead, pass after pass, until none remains.
+  // each process in the tree instead.
   //
   // A pid read from cgroup.procs can be reaped and reused by an unrelated
   // host process before it is signalled, so the signal goes through a pidfd
@@ -18093,14 +18093,11 @@ public:
       tree = container->cgroup;
     }
     if (tree < 0) return;
-    // cgroup.kill kills every process in the tree, including any forked
-    // while it runs, without this thread waiting for them to exit. Destroy
-    // then removes the emptied tree. Where cgroup.kill is unavailable, one
-    // signal pass is sent; destroy's reap kills whatever remains.
-    if (prodigyCgroupWriteComplete(Filesystem::openWriteAtClose(tree, "cgroup.kill"_ctv, "1"_ctv), 1) == false)
-    {
-      (void)signalContainerCgroupTreeProcesses(tree, SIGKILL);
-    }
+    // Both callers already signalled the PID namespace's init, whose exit
+    // also terminates descendants forked during this pass. Do not wait on
+    // Ring or poison a tree an in-place restart will reuse. Only destroy
+    // may use cgroup.kill when it retires the tree.
+    (void)signalContainerCgroupTreeProcesses(tree, SIGKILL);
     if (ownsTree) Filesystem::close(tree);
   }
 
