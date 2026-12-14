@@ -11617,9 +11617,13 @@ public:
           !brainConfig.configBySlug.contains(container->machine->slug) || container->plannedWork ||
           container->lifetime != ApplicationLifetime::base || container->state != ContainerState::healthy ||
           !container->runtimeReady || !prodigyMachineReadyForScheduling(container->machine) ||
-          !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container) ||
-          container->runtime_nLogicalCores != applicationSharedCPUCoreHint(config) ||
-          container->runtime_memoryMB != config.totalMemoryMB() || container->runtime_storageMB != config.totalStorageMB())
+          !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container))
+        return false;
+      // Every member serves at the plan's grant, except a source whose
+      // in-place step its Neuron refused: the move gives it that grant.
+      if ((container->runtime_nLogicalCores != applicationSharedCPUCoreHint(config) ||
+           container->runtime_memoryMB != config.totalMemoryMB() || container->runtime_storageMB != config.totalStorageMB()) &&
+          !(container == source && pending.empty() && deployment->currentStatefulResizeRefusal(source->uuid) != nullptr))
         return false;
       BrainReplicatedContainerRuntimeState state;
       if (!captureReplicatedContainerRuntimeState(container, state)) return false;
@@ -14566,7 +14570,16 @@ public:
     container->shardGroup = plan.shardGroup;
     container->explicitStatefulMeshRoles = plan.statefulMeshRoles;
     container->explicitStatefulTopology = plan.statefulTopology;
+    // A member recorded healthy or ready has served; it never starts empty.
+    container->initialEmptyStoreAuthorized = plan.initialEmptyStoreAuthorized &&
+        plan.state != ContainerState::healthy && !plan.runtimeReady;
     container->subscriptions = plan.subscriptions;
+    // Likewise a new shard group's member recorded healthy or ready keeps its
+    // feeders from scheduled, even if the master that saw its first healthy
+    // report replicated the earlier start before it went away.
+    if (container->isStateful && (plan.state == ContainerState::healthy || plan.runtimeReady))
+      prodigyStatefulSeedingSubscribesFromScheduled(container->subscriptions,
+                                                    container->effectiveStatefulMeshRoles(deployment->plan).seeding);
     container->advertisements = plan.advertisements;
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
     container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
@@ -25244,12 +25257,14 @@ public:
         }
 
         ApplicationConfig reserved = deploymentIt->second->plan.config;
+        bool authorityReserved = false;
         if (steadyAuthority != nullptr &&
             ((steadyAuthority->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
               steadyAuthority->replacementContainerUUID == container->uuid && steadyAuthority->relocationMachineUUID == machine->uuid) ||
              std::any_of(steadyAuthority->members.begin(), steadyAuthority->members.end(),
              [&](const auto& member) { return member.containerUUID == container->uuid && member.machineUUID == machine->uuid; })))
         {
+          authorityReserved = true;
           if (steadyAuthority->relocationSourceUUID != container->uuid && !steadyAuthority->pendingRelocation(container->uuid))
             reserved = steadyAuthority->targetConfig;
           // Reserve an upscale before its durable ACK, and retain a downscale's
@@ -25262,6 +25277,11 @@ public:
               ? container->runtime_storageMB - reserved.filesystemMB : 0;
           reserved.storageMB = std::max(reserved.storageMB, observedStorage);
         }
+        // An uncovered in-place step the member's Neuron refused was returned
+        // to its machine: charge the grant its cgroup still has, also while
+        // the member moves to a machine where the grant fits.
+        if (!authorityReserved || steadyAuthority->relocationSourceUUID == container->uuid)
+          (void)deploymentIt->second->refusedResizeReservation(container, reserved);
         prodigyDebitMachineScalarResources(machine, reserved, 1);
 
         // A queued in-place update still owns the successor's scalar debit.

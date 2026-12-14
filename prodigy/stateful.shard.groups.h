@@ -36,3 +36,33 @@ static inline bool prodigyStatefulShardGroupsValid(const StatefulShardGroups& f)
   return f.version == prodigyStatefulShardGroupsVersion && f.deploymentID && f.groups &&
       f.groups <= maxStatefulShardGroups && f.shardGroup < f.groups;
 }
+
+// The member-facing form, which the Neuron builds from the frame above
+// after matching its deploymentID to the recipient. The Neuron sends it only
+// to that member, so it carries no application or deployment number.
+struct StatefulShardGroupsNotice {
+  uint8_t version = 2;
+  // The recipient member's own group.
+  uint32_t shardGroup = 0;
+  uint32_t groups = 0;
+
+  bool operator==(const StatefulShardGroupsNotice&) const = default;
+};
+
+inline constexpr uint8_t prodigyStatefulShardGroupsNoticeVersion = 2;
+// version(1) shardGroup(4) groups(4)
+inline constexpr uint32_t prodigyStatefulShardGroupsNoticeWireBytes = 9;
+
+template <typename S>
+static void serialize(S&& s, StatefulShardGroupsNotice& f)
+{
+  s.value1b(f.version);
+  s.value4b(f.shardGroup);
+  s.value4b(f.groups);
+}
+
+static inline bool prodigyStatefulShardGroupsNoticeValid(const StatefulShardGroupsNotice& f)
+{
+  return f.version == prodigyStatefulShardGroupsNoticeVersion && f.groups &&
+      f.groups <= maxStatefulShardGroups && f.shardGroup < f.groups;
+}

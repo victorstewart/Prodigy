@@ -139,7 +139,11 @@ static inline bool prodigyRetainedRecoveryGeneratedStatefulRoles(
   context.roles = roles;
   context.topology = topology;
   context.advertiseClient = advertiseClient;
-  context.dataStrategy = seedingData ? DataStrategy::seeding : DataStrategy::genesis;
+  // Every member declares its group's seeding subscription whatever it was
+  // built from; a retained member has served, so its plan keeps the default
+  // mustRecover disposition.
+  (void)seedingData;
+  context.dataStrategy = DataStrategy::seeding;
   context.nShardGroups = deployment.isStateful ? topology.shardGroup + 1 : 0;
   ProdigyContainerServiceDefinitions definitions = {};
   if (prodigyBuildContainerServiceDefinitions(deployment, context, definitions) == false)

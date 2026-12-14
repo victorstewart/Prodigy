@@ -10,10 +10,12 @@ public:
   ApplicationLifetime lifetime;
   ContainerState state = ContainerState::none;
 
-  uint128_t uuid;
-  Machine *machine;
-  uint64_t deploymentID;
-  int64_t createdAtMs;
+  uint128_t uuid = 0;
+  // Unplaced until scheduling binds a machine; code that walks a deployment's
+  // containers tests it, so it must never hold stack garbage.
+  Machine *machine = nullptr;
+  uint64_t deploymentID = 0;
+  int64_t createdAtMs = 0;
   uint32_t taskAttemptNumber = 0;
   Vector<IPPrefix> addresses;
   Vector<Wormhole> wormholes;
@@ -143,6 +145,9 @@ public:
   uint32_t shardGroup = 0; // only for stateful
   StatefulMeshRoles explicitStatefulMeshRoles = {};
   StatefulTopology explicitStatefulTopology = {};
+  // ContainerPlan::initialEmptyStoreAuthorized: set at a genesis
+  // construction, cleared at the first healthy report and never set again.
+  bool initialEmptyStoreAuthorized = false;
 
   // Runtime resource assignments tracked on the brain
   uint16_t runtime_nLogicalCores = 0;
@@ -826,6 +831,7 @@ public:
     plan.assignedGPUDevices = assignedGPUDevices;
 
     plan.isStateful = isStateful;
+    plan.initialEmptyStoreAuthorized = isStateful && initialEmptyStoreAuthorized;
     if (plan.isStateful)
     {
       plan.statefulMeshRoles = effectiveStatefulMeshRoles(dplan);

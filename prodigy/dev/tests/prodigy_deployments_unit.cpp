@@ -525,6 +525,9 @@ public:
     {
       passed += 1;
       basics_log("PASS: %s\n", name);
+      // A gate proves each expected check ran by its name; silence is not a pass.
+      static const bool printPasses = std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr;
+      if (printPasses) dprintf(STDERR_FILENO, "PASS: %s\n", name);
     }
     else
     {
@@ -5361,14 +5364,14 @@ static bool sameStatefulTopology(const StatefulTopology& a, const StatefulTopolo
 
 static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
 {
-  // Variants 3 to 5 have Hot's shape, four shared cores; the plan decides
+  // Variants 3 to 5 are a four-shared-core store; the plan decides
   // how a core step lands: 3 moves constructively with in-place updates
   // forbidden, 4 allows in-place updates, 5 allows neither.
   for (const int variant : {0, 1, 2, 3, 4, 5})
   {
     const bool exhausted = (variant == 1);
     const bool stateful = (variant >= 2);
-    const bool hotShape = (variant >= 3);
+    const bool fourCoreStore = (variant >= 3);
     const bool greenCohort = (variant == 3);
     const bool liveInPlace = (variant == 4);
     const bool refused = (variant == 5);
@@ -5388,7 +5391,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
     seedCommonPlan(deployment, stateful);
     deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
     deployment.plan.config.sharedCPUMillis = 1'500;
-    if (hotShape) applicationApplyCPUCoreTarget(deployment.plan.config, 4);
+    if (fourCoreStore) applicationApplyCPUCoreTarget(deployment.plan.config, 4);
     deployment.plan.moveConstructively = greenCohort;
     deployment.plan.stateful.allowUpdateInPlace = (variant == 2 || liveInPlace);
     deployment.state = DeploymentState::running;
@@ -5410,9 +5413,9 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
       members[index] = member;
     }
-    // Two Hot-shaped members and two steps of one core each need a larger
+    // Two four-core members and two steps of one core each need a larger
     // machine than the eight-core default.
-    if (hotShape)
+    if (fourCoreStore)
       machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
     machine.isolatedLogicalCoresCommitted = 0;
     machine.sharedCPUMillisCommitted = 0;
@@ -5467,7 +5470,7 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
       stepped &= launched.configured() && sameStatefulTopology(members[0]->explicitStatefulTopology, launched) &&
           sameStatefulTopology(members[1]->explicitStatefulTopology, launched);
       suite.expect(ready && stepped && deployment.containers.size() == 2,
-                   "shared_cpu_stateful_hot_shape_steps_four_to_five_to_six_cores_in_place");
+                   "shared_cpu_stateful_four_core_store_steps_to_five_and_six_cores_in_place");
 
       // A replacement launches with the grown grant and joins the cohort's
       // epoch; its worker count is its own.
@@ -6857,12 +6860,14 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
         startup.nShardGroups = groups;
         startup.statefulMeshRoles = context.roles;
         startup.statefulTopology = context.topology;
+        // The Brain authorizes an empty start only for a genesis construction.
+        startup.initialEmptyStoreAuthorized = context.dataStrategy == DataStrategy::genesis;
         for (const auto& subscription : definitions.subscriptions)
           startup.subscriptions.emplace(subscription.service, subscription);
         Vector<uint64_t> startupFlags = {};
         prodigyBuildContainerStartupFlags(startup, startupFlags);
         const bool localMember = prodigyStatefulTopologyIsLocalMemberSeedBootstrap(context.topology);
-        const auto expectedDisposition = (!localMember && (expected == 0 || expectedNature == SubscriptionNature::none))
+        const auto expectedDisposition = (!localMember && startup.initialEmptyStoreAuthorized)
             ? StatefulInitialStoreDisposition::initialEmptyAuthorized
             : StatefulInitialStoreDisposition::mustRecover;
         const auto sibling = subscriptions.find(context.roles.sibling);
@@ -6888,6 +6893,12 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
                            StatefulInitialStoreDisposition::mustRecover,
                        "startup_flags_partial_stateful_roles_fail_closed");
           startup.statefulMeshRoles = context.roles;
+          // The same member after its first healthy report.
+          startup.initialEmptyStoreAuthorized = false;
+          prodigyBuildContainerStartupFlags(startup, startupFlags);
+          suite.expect(prodigyStatefulInitialStoreDispositionFromStartupFlags(startupFlags) ==
+                           StatefulInitialStoreDisposition::mustRecover,
+                       "startup_flags_genesis_member_that_has_served_must_recover");
         }
         if (expected == 1 && expectedNature == SubscriptionNature::none) {
           ExactSeedMeshNode advertiser, subscriber;
@@ -6906,10 +6917,16 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
       verify(1, SubscriptionNature::none);
       context.dataStrategy = DataStrategy::seeding;
       verify(1, SubscriptionNature::none);
+      // Every other member subscribes to its group's seeding role, whatever
+      // it was built from.
       context.topology.servingMode = StatefulTopologyServingMode::serve;
       context.dataStrategy = DataStrategy::genesis;
-      verify(0, SubscriptionNature::none);
+      verify(1, SubscriptionNature::all);
+      context.dataStrategy = DataStrategy::none;
+      verify(1, SubscriptionNature::all);
       context.dataStrategy = DataStrategy::changelog;
+      verify(1, SubscriptionNature::all);
+      context.dataStrategy = DataStrategy::seeding;
       verify(1, SubscriptionNature::all);
     }
     if (groups == 3) {
@@ -6996,8 +7013,8 @@ static void testBridgeGreenSeedSubscription(TestSuite& suite)
     verify(1, SubscriptionNature::all,
            "historical_bridge_green_target_preserves_ordinary_seeding_subscription");
     context.dataStrategy = DataStrategy::genesis;
-    verify(0, SubscriptionNature::none,
-           "historical_bridge_genesis_preserves_absent_seed_subscription");
+    verify(1, SubscriptionNature::all,
+           "historical_bridge_genesis_member_still_subscribes_to_its_group_seeding");
   }
 }
 

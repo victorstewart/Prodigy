@@ -1735,6 +1735,44 @@ static void testStatefulMemberRetirementWire(TestSuite& suite)
                "member_retirement_ack_only_flows_container_to_neuron");
 }
 
+// The Brain names the deployment to the Neuron; the member hears only its
+// group and the count.
+static void testStatefulShardGroupsWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  StatefulShardGroups relay = {};
+  relay.deploymentID = (uint64_t(0x1234) << 48) | 3;
+  relay.shardGroup = 1;
+  relay.groups = 2;
+  String relayed;
+  BitseryEngine::serialize(relayed, relay);
+  StatefulShardGroupsNotice notice = {};
+  notice.shardGroup = 1;
+  notice.groups = 2;
+  String member;
+  BitseryEngine::serialize(member, notice);
+  suite.expect(relayed.size() == prodigyStatefulShardGroupsWireBytes &&
+                   member.size() == prodigyStatefulShardGroupsNoticeWireBytes && member.size() == 9 &&
+                   uint8_t(member.data()[0]) == 2,
+               "shard_groups_member_notice_is_version_two_and_carries_no_deployment");
+
+  String frame;
+  Message::construct(frame, NeuronTopic::statefulShardGroups, uint128_t(5), relayed);
+  auto *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "shard_groups_brain_to_neuron_names_the_deployment");
+  frame.clear();
+  Message::construct(frame, ContainerTopic::statefulShardGroups, member);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "shard_groups_member_notice_accepted_by_the_hub");
+  frame.clear();
+  Message::construct(frame, ContainerTopic::statefulShardGroups, relayed);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "shard_groups_hub_rejects_a_frame_carrying_a_deployment");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
@@ -1747,6 +1785,7 @@ int main(int argc, char **argv)
                            "statefulStoreSeedPairingPreflight") == 0,
                "mothership_names_stateful_seed_pairing_preflight");
   testStatefulMemberRetirementWire(suite);
+  testStatefulShardGroupsWire(suite);
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
   testContainerLaunchedWire(suite);

@@ -174,6 +174,13 @@ static void expectValidStateful(void)
   assert(bootstrap.plan.isStateful && bootstrap.plan.nShardGroups == 1 && bootstrap.plan.shardGroup == 0);
   assert(bootstrap.plan.advertisements.size() == 3);
   assert(bootstrap.plan.statefulMeshRoles.cousin == 0 && bootstrap.plan.statefulMeshRoles.sharding == 0);
+  // A retained member has served: it keeps its seeding feeders and its
+  // relaunch must recover, never start empty.
+  assert(bootstrap.plan.subscriptions.contains(bootstrap.plan.statefulMeshRoles.seeding));
+  assert(!bootstrap.plan.initialEmptyStoreAuthorized);
+  Vector<uint64_t> flags = {};
+  prodigyBuildContainerStartupFlags(bootstrap.plan, flags);
+  assert(prodigyStatefulInitialStoreDispositionFromStartupFlags(flags) == StatefulInitialStoreDisposition::mustRecover);
 }
 
 static void expectDormantBridgeRecovery()

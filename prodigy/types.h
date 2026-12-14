@@ -4130,8 +4130,8 @@ static inline uint32_t prodigyStatefulWorkerCountForLogicalCores(uint32_t nLogic
   return (nLogicalCores - 2);
 }
 
-// A stateful member adopts a larger core grant live: Hot and Cold add a
-// worker in the running process, Pulse and Radar widen their GraphBLAS pool.
+// A stateful member adopts a larger core grant live: the store decides in
+// its running process what the extra cores do (more workers, a wider pool).
 // Prodigy delivers cores; the database owns its worker count. So a plan that
 // allows in-place updates steps every core change in place, dedicated or
 // shared. Only a plan that forbids it needs a new cohort.
@@ -12026,6 +12026,13 @@ public:
   bool hasCredentialBundle = false;
   CredentialBundle credentialBundle;
 
+  // How this member was created, not what its topology is: true only for a
+  // member constructed from nothing (genesis) that has never reported
+  // healthy. The first healthy report clears it for good, so a member that
+  // has served and comes back empty must recover from its seeding peers
+  // instead of serving an empty store as a writer.
+  bool initialEmptyStoreAuthorized = false;
+
   template <typename T>
   static bool extractFixedArgBounded(uint8_t *& cursor, uint8_t *terminal, T& value)
   {
@@ -12306,6 +12313,7 @@ static void serialize(S&& serializer, ContainerPlan& plan)
   // which no longer decode.
   serializer.value1b(plan.hasCredentialBundle);
   serializer.object(plan.credentialBundle);
+  serializer.value1b(plan.initialEmptyStoreAuthorized);
 }
 
 class NeuronContainerMetricPolicy {
@@ -13848,6 +13856,17 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
   return StatefulInitialStoreDisposition::initialEmptyAuthorized;
 }
 
+// A member of a newly constructed shard group subscribes to its group's
+// seeding role from its first healthy report. Once it has served, that
+// subscription starts at scheduled, so every later launch has its feeders.
+static inline void prodigyStatefulSeedingSubscribesFromScheduled(bytell_hash_map<uint64_t, Subscription>& subscriptions,
+                                                                 uint64_t seeding)
+{
+  if (auto it = subscriptions.find(seeding); seeding != 0 && it != subscriptions.end() &&
+      it->second.startAt == ContainerState::healthy)
+    it->second.startAt = ContainerState::scheduled;
+}
+
 static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDispositionForPlan(
     const ContainerPlan& plan)
 {
@@ -13863,6 +13882,11 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     return StatefulInitialStoreDisposition::mustRecover;
   }
 
+  // Every member subscribes to its own group's seeding role, so the
+  // subscriptions no longer say how the member was created; the plan's
+  // construction fact does.
+  if (!plan.initialEmptyStoreAuthorized) return StatefulInitialStoreDisposition::mustRecover;
+
   bool siblingDeclared = false;
   for (const auto& [service, subscription] : plan.subscriptions)
   {
@@ -13873,13 +13897,12 @@ static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDisposi
     {
       siblingDeclared = true;
     }
-    else if (role == StatefulMeshRole::seeding)
+    else if (role == StatefulMeshRole::seeding && service == plan.statefulMeshRoles.seeding &&
+             subscription.startAt == ContainerState::scheduled && subscription.stopAt == ContainerState::destroying &&
+             (subscription.nature == SubscriptionNature::all ||
+              (subscription.nature == SubscriptionNature::none &&
+               prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))))
     {
-      if (subscription.nature != SubscriptionNature::none ||
-          !prodigyStatefulTopologyIsAllMastersSeedBootstrap(plan.statefulTopology))
-      {
-        return StatefulInitialStoreDisposition::mustRecover;
-      }
     }
     else
     {

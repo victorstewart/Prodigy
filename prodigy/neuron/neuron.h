@@ -6693,6 +6693,13 @@ public:
     if (container->plan.state != ContainerState::healthy)
       prodigyTraceContainerStage("neuron-healthy", container->plan.config.deploymentID(), container->plan.uuid);
     container->plan.state = ContainerState::healthy;
+    // Every later launch of this member, including an in-place restart,
+    // must recover rather than start empty.
+    container->plan.initialEmptyStoreAuthorized = false;
+    // A new shard group's member keeps its feeders from scheduled from now
+    // on; this plan is what a new master reads from this machine's inventory.
+    if (container->plan.isStateful)
+      prodigyStatefulSeedingSubscribesFromScheduled(container->plan.subscriptions, container->plan.statefulMeshRoles.seeding);
     // Only now may this machine's Switchboard route new public flows to it;
     // its egress bindings have been installed since launch.
     admitLocalIngress(container);
@@ -9299,7 +9306,13 @@ public:
           // A restart of this member boots with the current count.
           local->plan.nShardGroups = frame.groups;
           if (local->pendingDestroy || !streamIsActive(local)) break;
-          Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, encoded);
+          // The member learns only its own group and the count.
+          StatefulShardGroupsNotice notice;
+          notice.shardGroup = frame.shardGroup;
+          notice.groups = frame.groups;
+          String member;
+          BitseryEngine::serialize(member, notice);
+          Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, member);
           Ring::queueSend(local);
           break;
         }

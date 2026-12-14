@@ -384,6 +384,12 @@ static void assertSingleHolderCohortSnapshotRecovery()
     NeuronContainerBootstrap bootstrap;
     assert(BitseryEngine::deserializeSafe(witness.containerBootstraps[0], bootstrap));
     if (bootstrap.plan.statefulMeshRoles.client == roles.client && bootstrap.plan.advertisements.contains(roles.client)) ++clientMembers;
+    // These live members were launched as genesis members by older code:
+    // they advertise seeding but hold no seeding subscription or pairing.
+    // Recovery accepts them, gives each its group's seeding subscription,
+    // and never lets one start empty again.
+    assert(bootstrap.plan.subscriptions.contains(roles.seeding) && !bootstrap.plan.initialEmptyStoreAuthorized);
+    assert(prodigyStatefulInitialStoreDispositionForPlan(bootstrap.plan) == StatefulInitialStoreDisposition::mustRecover);
   }
   assert(clientMembers == 3);
   auto clientless = machines;
