@@ -50,6 +50,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -535,24 +536,59 @@ inline bool fail(String *failure, const std::string& message)
 
 // ---- the daemon's store table ----------------------------------------------
 
-// Every control store the daemon has open, behind one mutex: each operation
-// is a short critical section, and a section owner (one client connection or
-// one daemon thread) excludes every other caller until it ends its section or
-// disconnects.
+// Every control store the daemon has open. One mutex covers only bookkeeping
+// (the store map and the section owner) and is never held across store I/O.
+// A section owner (one client connection or one daemon thread) excludes every
+// other caller until it ends its section or disconnects.
 //
-// The stores themselves are touched only by one store thread.  The Basics
-// TidesDB wrapper caches column families in a hash map seeded per thread, so a
-// handle used from several threads loses (and can loop on) its own entries;
-// connection threads therefore hand each store operation to that thread.
+// Each store is touched only by its own store thread.  The Basics TidesDB
+// wrapper caches column families in a hash map seeded per thread, so a handle
+// used from several threads loses (and can loop on) its own entries;
+// connection threads therefore hand each store operation to that store's
+// thread, in a first-in first-out queue.  A long operation on one store (an
+// open that rewrites it, a repair, the wait for a predecessor daemon's flock)
+// holds only that store's thread.
+//
+// Every request has one deadline, now plus the section wait, covering its wait
+// for the section, its place in the queue and its own operation's start.  A
+// request whose operation has not started by then is cancelled: the store
+// thread decides "started" and the caller decides "cancelled" under the same
+// queue lock, so a caller told that the store was held past the section wait
+// never has its operation run later.  Once started, the caller waits for its
+// own operation to finish (its references live on the caller's stack).
+//
+// Ordering: an operation is queued while the bookkeeping mutex is held after
+// its section check, so every operation admitted before a section begins is
+// queued, on every store, ahead of all of that section's operations.  Each
+// store executes its queue in order and a reply is sent only after the
+// operation completed, so each store stays linearizable and, because
+// linearizability composes across objects, so does the set of stores.  No
+// caller depends on two concurrent requests to different stores completing in
+// submission order: a client issues one request at a time and waits for it.
 class StoreTable {
 private:
+
+  struct Task {
+    std::function<void()> work;
+    bool started = false;
+    bool cancelled = false;
+    bool done = false;
+  };
 
   struct Entry {
     MothershipStoreIdentity identity;
     std::unique_ptr<MothershipInlineTidesDB> db;
+    // Touched only by this store's thread.
     bool ready = false;
     uint64_t device = 0;
     uint64_t inode = 0;
+
+    std::mutex queueMutex;
+    std::condition_variable queueReady;
+    std::condition_variable taskDone;
+    std::deque<std::shared_ptr<Task>> queue;
+    bool stopping = false;
+    std::thread worker;
   };
 
   std::mutex mutex;
@@ -563,58 +599,74 @@ private:
   std::map<std::string, std::unique_ptr<Entry>> stores;
   int64_t sectionWait = 60'000;
 
-  // The store thread.
-  std::mutex workMutex;
-  std::condition_variable workReady;
-  std::condition_variable workDone;
-  const std::function<void()> *work = nullptr;
-  uint64_t finishedWork = 0;
-  bool stopWorker = false;
-  std::thread worker;
+  using Clock = std::chrono::steady_clock;
 
-  void workerLoop(void)
+  static void workerLoop(Entry *entry)
   {
-    std::unique_lock<std::mutex> lock(workMutex);
+    std::unique_lock<std::mutex> lock(entry->queueMutex);
     for (;;)
     {
-      workReady.wait(lock, [&] { return work != nullptr || stopWorker; });
-      if (work == nullptr) return;
-      const std::function<void()> *current = work;
+      entry->queueReady.wait(lock, [&] { return !entry->queue.empty() || entry->stopping; });
+      if (entry->queue.empty()) return;
+      std::shared_ptr<Task> task = std::move(entry->queue.front());
+      entry->queue.pop_front();
+      if (task->cancelled) continue;
+      task->started = true;
       lock.unlock();
-      (*current)();
+      task->work();
       lock.lock();
-      work = nullptr;
-      ++finishedWork;
-      workDone.notify_all();
+      task->done = true;
+      entry->taskDone.notify_all();
     }
   }
 
-  // Runs task on the store thread and waits for it.  Callers hold `mutex`, so
-  // at most one task is ever pending.
-  void onStoreThread(const std::function<void()>& task)
+  static std::shared_ptr<Task> enqueue(Entry& entry, std::function<void()> work)
   {
-    std::unique_lock<std::mutex> lock(workMutex);
-    if (stopWorker) return;
-    work = &task;
-    const uint64_t ticket = finishedWork + 1;
-    workReady.notify_one();
-    workDone.wait(lock, [&] { return finishedWork >= ticket; });
+    auto task = std::make_shared<Task>();
+    task->work = std::move(work);
+    std::lock_guard<std::mutex> lock(entry.queueMutex);
+    entry.queue.push_back(task);
+    entry.queueReady.notify_one();
+    return task;
   }
 
-  bool waitTurn(std::unique_lock<std::mutex>& lock, uint64_t who, String *failure)
+  static std::string heldPastSectionWait(void)
   {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sectionWait);
+    return MothershipInlineTidesDBStore::openFailure(TDB_ERR_LOCKED) +
+           ": another Mothership command held the registry past the section wait";
+  }
+
+  // Waits for the caller's own task. Not started by the deadline: cancelled
+  // and reported as held past the section wait. Started: waits for it.
+  static bool await(Entry& entry, const std::shared_ptr<Task>& task, Clock::time_point deadline, String *failure)
+  {
+    std::unique_lock<std::mutex> lock(entry.queueMutex);
+    if (!entry.taskDone.wait_until(lock, deadline, [&] { return task->done || task->cancelled; }))
+    {
+      if (!task->started)
+      {
+        task->cancelled = true;
+        return fail(failure, heldPastSectionWait());
+      }
+      entry.taskDone.wait(lock, [&] { return task->done; });
+    }
+    if (!task->done) return fail(failure, "Mothership daemon is shutting down");
+    return true;
+  }
+
+  bool waitTurn(std::unique_lock<std::mutex>& lock, uint64_t who, Clock::time_point deadline, String *failure)
+  {
     while (!closed && owner != 0 && owner != who)
     {
       if (turn.wait_until(lock, deadline) == std::cv_status::timeout && owner != 0 && owner != who)
-        return fail(failure, MothershipInlineTidesDBStore::openFailure(TDB_ERR_LOCKED) +
-                                 ": another Mothership command held the registry past the section wait");
+        return fail(failure, heldPastSectionWait());
     }
     if (closed) return fail(failure, "Mothership daemon is shutting down");
     return true;
   }
 
-  Entry *open(const MothershipStoreIdentity& store, String *failure)
+  // Under `mutex`: the entry for a store, created (with its thread) on first use.
+  Entry *entryFor(const MothershipStoreIdentity& store, String *failure)
   {
     if (store.path.empty() || store.path[0] != '/') { fail(failure, "Mothership store path must be absolute"); return nullptr; }
     auto found = stores.find(store.path);
@@ -626,6 +678,8 @@ private:
       path.assign(store.path.data(), store.path.size());
       entry->db = std::make_unique<MothershipInlineTidesDB>(path, TidesDB::Durability(store.durability), store.families,
                                                             MothershipInlineTidesDB::Role::owner);
+      Entry *raw = entry.get();
+      entry->worker = std::thread([raw] { workerLoop(raw); });
       found = stores.emplace(store.path, std::move(entry)).first;
     }
     Entry *entry = found->second.get();
@@ -634,36 +688,57 @@ private:
       fail(failure, "Mothership store " + store.path + " is already open with a different declaration");
       return nullptr;
     }
-    if (!entry->ready)
-    {
-      if (!entry->db->prepare(failure, false, nullptr, mothershipInlineTidesDBOwnerHandoffWaitMs)) return nullptr;
-      struct stat st = {};
-      if (::stat(store.path.c_str(), &st) != 0) { fail(failure, "Mothership store vanished: " + store.path); return nullptr; }
-      entry->device = uint64_t(st.st_dev);
-      entry->inode = uint64_t(st.st_ino);
-      entry->ready = true;
-    }
     return entry;
   }
 
-  bool repairOnStoreThread(const MothershipStoreIdentity& store, bool forceRewrite, MothershipInlineTidesDBReport& report, String *failure)
+  // On the store's thread.
+  static bool openOnStoreThread(Entry& entry, String *failure)
   {
-    Entry *entry = open(store, failure);
-    if (!entry) return false;
-    entry->db->close();
-    entry->ready = false;
-    if (!entry->db->prepare(failure, forceRewrite, &report, mothershipInlineTidesDBOwnerHandoffWaitMs)) return false;
+    if (entry.ready) return true;
+    if (!entry.db->prepare(failure, false, nullptr, mothershipInlineTidesDBOwnerHandoffWaitMs)) return false;
     struct stat st = {};
-    if (::stat(store.path.c_str(), &st) != 0) return fail(failure, "Mothership store vanished: " + store.path);
-    entry->device = uint64_t(st.st_dev);
-    entry->inode = uint64_t(st.st_ino);
-    entry->ready = true;
+    if (::stat(entry.identity.path.c_str(), &st) != 0) return fail(failure, "Mothership store vanished: " + entry.identity.path);
+    entry.device = uint64_t(st.st_dev);
+    entry.inode = uint64_t(st.st_ino);
+    entry.ready = true;
     return true;
+  }
+
+  // On the store's thread.
+  static bool repairOnStoreThread(Entry& entry, bool forceRewrite, MothershipInlineTidesDBReport& report, String *failure)
+  {
+    if (!openOnStoreThread(entry, failure)) return false;
+    entry.db->close();
+    entry.ready = false;
+    if (!entry.db->prepare(failure, forceRewrite, &report, mothershipInlineTidesDBOwnerHandoffWaitMs)) return false;
+    struct stat st = {};
+    if (::stat(entry.identity.path.c_str(), &st) != 0) return fail(failure, "Mothership store vanished: " + entry.identity.path);
+    entry.device = uint64_t(st.st_dev);
+    entry.inode = uint64_t(st.st_ino);
+    entry.ready = true;
+    return true;
+  }
+
+  // Admits one request (section check and queueing under `mutex`), then
+  // waits for it without holding `mutex`.
+  bool submit(uint64_t who, const MothershipStoreIdentity& store, String *failure, const std::function<void(Entry&)>& work)
+  {
+    const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(sectionWait);
+    Entry *entry = nullptr;
+    std::shared_ptr<Task> task;
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      if (!waitTurn(lock, who, deadline, failure)) return false;
+      entry = entryFor(store, failure);
+      if (!entry) return false;
+      task = enqueue(*entry, [entry, &work] { work(*entry); });
+    }
+    return await(*entry, task, deadline, failure);
   }
 
 public:
 
-  StoreTable() : worker([this] { workerLoop(); }) {}
+  StoreTable() = default;
 
   ~StoreTable() { closeAll(); }
 
@@ -674,42 +749,37 @@ public:
 
   bool attach(uint64_t who, const MothershipStoreIdentity& store, uint64_t& device, uint64_t& inode, String *failure)
   {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (!waitTurn(lock, who, failure)) return false;
-    Entry *entry = nullptr;
-    onStoreThread([&] { entry = open(store, failure); });
-    if (!entry) return false;
-    device = entry->device;
-    inode = entry->inode;
-    return true;
+    bool ok = false;
+    if (!submit(who, store, failure, [&](Entry& entry) {
+          ok = openOnStoreThread(entry, failure);
+          device = entry.device;
+          inode = entry.inode;
+        }))
+      return false;
+    return ok;
   }
 
   bool repair(uint64_t who, const MothershipStoreIdentity& store, bool forceRewrite, MothershipInlineTidesDBReport& report, String *failure)
   {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (!waitTurn(lock, who, failure)) return false;
     bool repaired = false;
-    onStoreThread([&] { repaired = repairOnStoreThread(store, forceRewrite, report, failure); });
+    if (!submit(who, store, failure, [&](Entry& entry) { repaired = repairOnStoreThread(entry, forceRewrite, report, failure); }))
+      return false;
     return repaired;
   }
 
   template <typename Operation>
   bool run(uint64_t who, const MothershipStoreIdentity& store, String *failure, Operation&& operation)
   {
-    std::unique_lock<std::mutex> lock(mutex);
-    if (!waitTurn(lock, who, failure)) return false;
     bool ok = false;
-    onStoreThread([&] {
-      Entry *entry = open(store, failure);
-      ok = entry && operation(*entry->db);
-    });
+    if (!submit(who, store, failure, [&](Entry& entry) { ok = openOnStoreThread(entry, failure) && operation(*entry.db); }))
+      return false;
     return ok;
   }
 
   bool beginSection(uint64_t who, String *failure)
   {
     std::unique_lock<std::mutex> lock(mutex);
-    if (!waitTurn(lock, who, failure)) return false;
+    if (!waitTurn(lock, who, Clock::now() + std::chrono::milliseconds(sectionWait), failure)) return false;
     owner = who;
     ++depth;
     return true;
@@ -736,23 +806,51 @@ public:
     turn.notify_all();
   }
 
+  // Refuses new requests and cancels every queued one that has not started,
+  // so callers waiting for a section or a queue slot return at once. An
+  // operation already running completes.
+  void beginClose(void)
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    closed = true;
+    turn.notify_all();
+    for (auto& [path, entry] : stores)
+    {
+      std::lock_guard<std::mutex> queueLock(entry->queueMutex);
+      for (auto& task : entry->queue) task->cancelled = true;
+      entry->queue.clear();
+      entry->taskDone.notify_all();
+    }
+  }
+
+  // Closes every store on its own thread and joins the threads. A store
+  // operation already running is waited for: a rewrite either completes or
+  // has not yet exchanged the rewritten tree for the live one, which it does
+  // with one atomic rename (MothershipInlineTidesDBStore::rewrite's exchange),
+  // so the store is never left half rewritten.
   void closeAll(void)
   {
+    beginClose();
+    std::vector<Entry *> entries;
     {
       std::lock_guard<std::mutex> lock(mutex);
-      closed = true;
-      onStoreThread([&] {
-        for (auto& [path, entry] : stores) entry->db->close();
-        stores.clear();
-      });
-      turn.notify_all();
+      for (auto& [path, entry] : stores) entries.push_back(entry.get());
     }
+    for (Entry *entry : entries)
     {
-      std::lock_guard<std::mutex> lock(workMutex);
-      stopWorker = true;
-      workReady.notify_all();
+      {
+        std::lock_guard<std::mutex> queueLock(entry->queueMutex);
+        if (!entry->stopping)
+        {
+          auto task = std::make_shared<Task>();
+          task->work = [entry] { entry->db->close(); };
+          entry->queue.push_back(task);
+          entry->stopping = true;
+          entry->queueReady.notify_all();
+        }
+      }
+      if (entry->worker.joinable()) entry->worker.join();
     }
-    if (worker.joinable()) worker.join();
   }
 };
 
@@ -813,11 +911,13 @@ public:
 
 struct Hooks {
   // Opens the default control stores once at start (through the installed
-  // local backend), so preparation and any store rewrite run then.
+  // local backend), so preparation and any store rewrite run then.  Runs on
+  // its own thread: the daemon accepts commands meanwhile, and a command for
+  // a store being prepared queues behind that preparation.
   std::function<void(const std::string& stateDirectory)> warm;
   // True while the registry records something the daemon must outlive (a test
   // cluster whose provider is still running).  Called only when otherwise
-  // idle.
+  // idle, on its own thread; the daemon stays up until it answers.
   std::function<bool(const std::string& stateDirectory)> ownsLiveResources;
 };
 
@@ -864,6 +964,18 @@ private:
   int64_t terminateDeadlineMs = 0;
   int64_t nextResourceCheckMs = 0;
   bool ownsResources = false;
+
+  // The store hooks run off the event thread: warm must not delay the first
+  // accept, and the idle-time resource check must not hold the poll loop
+  // behind a store that is being rewritten or repaired.
+  std::thread warmThread;
+  std::thread resourceThread;
+  std::atomic<bool> resourceCheckFinished{false};
+  std::atomic<bool> resourceCheckAnswer{true};
+  bool resourceCheckRunning = false;
+  bool resourceCheckOverdueLogged = false;
+  int64_t resourceCheckStartedMs = 0;
+  static constexpr int64_t resourceCheckDeadlineMs = 2'000;
 
   void log(const std::string& line)
   {
@@ -1052,12 +1164,19 @@ private:
   {
     std::string request;
     bool admitted = false;
+    // A peer must say hello within the start wait; an admitted session then
+    // has no receive bound (it may sit between store operations).
+    const int64_t helloWaitMs = startWaitMs();
+    struct timeval helloBound = {time_t(helloWaitMs / 1000), suseconds_t((helloWaitMs % 1000) * 1000)};
+    (void)::setsockopt(connection->fd, SOL_SOCKET, SO_RCVTIMEO, &helloBound, sizeof(helloBound));
     while (receiveFrame(connection->fd, request))
     {
       if (!admitted)
       {
         if (!hello(*connection, request)) break;
         admitted = connection->session;
+        struct timeval unbounded = {0, 0};
+        (void)::setsockopt(connection->fd, SOL_SOCKET, SO_RCVTIMEO, &unbounded, sizeof(unbounded));
         continue;
       }
       if (!dispatch(*connection, request)) break;
@@ -1124,6 +1243,42 @@ private:
         (void)::kill(connection->pid, SIGINT);
   }
 
+  // Runs hooks.ownsLiveResources on its own thread and never waits for it.
+  // Until an answer arrives the daemon counts as owning resources (it stays
+  // up), which is the safe side; an answer later than resourceCheckDeadlineMs
+  // is logged once per occurrence so an operator can see why it stays up.
+  bool checkLiveResources(int64_t now)
+  {
+    if (!resourceCheckRunning)
+    {
+      resourceCheckRunning = true;
+      resourceCheckOverdueLogged = false;
+      resourceCheckStartedMs = now;
+      resourceCheckFinished.store(false);
+      resourceThread = std::thread([this] {
+        resourceCheckAnswer.store(hooks.ownsLiveResources(paths.state));
+        resourceCheckFinished.store(true);
+      });
+      nextResourceCheckMs = now;
+      return true;
+    }
+    if (resourceCheckFinished.load())
+    {
+      resourceThread.join();
+      resourceCheckRunning = false;
+      nextResourceCheckMs = now + 5'000;
+      return resourceCheckAnswer.load();
+    }
+    if (!resourceCheckOverdueLogged && now - resourceCheckStartedMs >= resourceCheckDeadlineMs)
+    {
+      resourceCheckOverdueLogged = true;
+      log("error: live-resource check did not answer within " + std::to_string(resourceCheckDeadlineMs) +
+          " ms; staying up until it does");
+    }
+    nextResourceCheckMs = now;
+    return true;
+  }
+
   int shutdown(const std::string& reason)
   {
     {
@@ -1147,9 +1302,14 @@ private:
       for (auto& connection : connections)
         if (connection->fd >= 0) ::shutdown(connection->fd, SHUT_RDWR);
     }
+    // Callers waiting for a section or for a queued store operation return
+    // now; an operation already running on a store's thread completes.
+    stores.beginClose();
     for (auto& connection : connections)
       if (connection->thread.joinable()) connection->thread.join();
     connections.clear();
+    if (warmThread.joinable()) warmThread.join();
+    if (resourceThread.joinable()) resourceThread.join();
     // Release the lock first so the next daemon can start; it waits a bounded
     // time for these stores to close.
     ::close(lockFD);
@@ -1202,7 +1362,7 @@ public:
       }
     }
     log("start pid=" + std::to_string(::getpid()) + " sha256=" + digest + " state=" + paths.state);
-    if (hooks.warm) hooks.warm(paths.state);
+    if (hooks.warm) warmThread = std::thread([this] { hooks.warm(paths.state); });
     (void)stateStillPresent();
     lastActivityMs = nowMs();
 
@@ -1245,11 +1405,7 @@ public:
       if (!stateStillPresent()) return shutdown("state directory removed");
       if (!socketStillOurs()) return shutdown("socket removed");
       if (now - idleSince < idleMs()) continue;
-      if (hooks.ownsLiveResources && now >= nextResourceCheckMs)
-      {
-        ownsResources = hooks.ownsLiveResources(paths.state);
-        nextResourceCheckMs = now + 5'000;
-      }
+      if (hooks.ownsLiveResources && now >= nextResourceCheckMs) ownsResources = checkLiveResources(now);
       if (!ownsResources) return shutdown("idle");
     }
   }

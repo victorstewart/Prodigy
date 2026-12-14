@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -305,6 +306,30 @@ int clientChurn(const std::string& state, const char *rounds)
     }
   }
   return 0;
+}
+
+// One write to (or read of) a key in a one-family store of its own, so a case
+// can hold that store's open behind its format lock.  Exit 0 written (or
+// present), 2 refused as held past the section wait, 3 absent, 1 otherwise.
+int clientStoreWrite(const std::string& store, const char *key)
+{
+  MothershipDaemon::installClient();
+  MothershipInlineTidesDB db(text(store), TidesDB::Durability::inherit, {"values"});
+  String failure;
+  if (db.write("values"_ctv, text(key), "written"_ctv, &failure)) return 0;
+  std::fprintf(stderr, "client-store-write %s: %s\n", key, failure.c_str());
+  return std::strstr(failure.c_str(), "past the section wait") != nullptr ? 2 : 1;
+}
+
+int clientStoreRead(const std::string& store, const char *key)
+{
+  MothershipDaemon::installClient();
+  MothershipInlineTidesDB db(text(store), TidesDB::Durability::inherit, {"values"});
+  String failure, value;
+  if (db.read("values"_ctv, text(key), value, &failure)) return value == "written"_ctv ? 0 : 1;
+  if (failure == "record not found"_ctv) return 3;
+  std::fprintf(stderr, "client-store-read %s: %s\n", key, failure.c_str());
+  return 1;
 }
 
 // A long command: it keeps its daemon connection (outside any section) for
@@ -668,6 +693,84 @@ void testVersionMismatchDrains(TestSuite& suite, const std::string& base)
   c.stop();
 }
 
+// Holds a store's format lock the way a predecessor daemon still closing it
+// would, so the daemon's open of that store waits (up to its 30 s handoff
+// bound) on that store's thread.
+struct StoreFormatLock {
+  int fd = -1;
+  explicit StoreFormatLock(const std::string& store)
+  {
+    fd = ::open((store + ".store-format.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); fd = -1; }
+  }
+  void release(void) { if (fd >= 0) { ::close(fd); fd = -1; } }
+  ~StoreFormatLock() { release(); }
+};
+
+// While one store's open is held (a rewrite, a repair or a predecessor's lock
+// handoff), a command on another store is served at once.
+void testStoreIsolation(TestSuite& suite, const std::string& base)
+{
+  Case c(base, "store-isolation");
+  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the isolation-test daemon");
+  const std::string slow = c.state + "/slow";
+  StoreFormatLock held(slow);
+  suite.expect(held.fd >= 0, "the slow store's format lock is held");
+  const pid_t blocked = spawn({"client-store-write", slow, "first"});
+  ::usleep(300'000);
+  const int64_t started = nowMs();
+  const int status = waitStatusFor(spawn({"client-read", c.state}), 6'000);
+  const int64_t took = nowMs() - started;
+  const bool stillBlocked = alive(blocked);
+  std::printf("store-isolation: other-store read took %lld ms, slow store still opening=%d\n", (long long)took, int(stillBlocked));
+  suite.expect(exitedZero(status) && took < 1'500 && stillBlocked,
+               "a command on another store completes while one store's open is held");
+  held.release();
+  suite.expect(exitedZero(waitStatusFor(blocked, 35'000)), "the held store's command completes once its open does");
+  c.stop();
+}
+
+// A queued command whose deadline passes before its operation starts is told
+// the store was held past the section wait, and its operation never runs; one
+// that started completes.  The release of the held open is swept across the
+// queued command's deadline so both outcomes, and the boundary, occur.
+void testCancelledOperationNeverRuns(TestSuite& suite, const std::string& base)
+{
+  Case c(base, "cancel-race");
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "1", 1);
+  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the cancel-race daemon");
+  const int64_t offsets[] = {600, 850, 950, 1'000, 1'050, 1'100, 1'200, 1'600};
+  uint32_t refused = 0, written = 0, consistent = 0, rounds = 0;
+  for (int64_t offset : offsets)
+  {
+    const std::string store = c.state + "/race" + std::to_string(rounds);
+    StoreFormatLock held(store);
+    if (held.fd < 0) break;
+    const pid_t head = spawn({"client-store-write", store, "head"});
+    ::usleep(200'000);
+    const pid_t queued = spawn({"client-store-write", store, "queued"});
+    ::usleep(useconds_t(offset * 1000));
+    held.release();
+    const int headStatus = waitStatusFor(head, 35'000);
+    const int queuedStatus = waitStatusFor(queued, 35'000);
+    const int present = waitStatusFor(spawn({"client-store-read", store, "queued"}), 10'000);
+    const bool queuedWrote = WIFEXITED(queuedStatus) && WEXITSTATUS(queuedStatus) == 0;
+    const bool queuedRefused = WIFEXITED(queuedStatus) && WEXITSTATUS(queuedStatus) == 2;
+    const bool keyPresent = WIFEXITED(present) && WEXITSTATUS(present) == 0;
+    const bool keyAbsent = WIFEXITED(present) && WEXITSTATUS(present) == 3;
+    std::printf("cancel-race: release at %lld ms: head=%d queued=%s key=%s\n", (long long)offset, int(exitedZero(headStatus)),
+                queuedWrote ? "written" : (queuedRefused ? "refused" : "other"), keyPresent ? "present" : (keyAbsent ? "absent" : "unknown"));
+    if (exitedZero(headStatus) && ((queuedWrote && keyPresent) || (queuedRefused && keyAbsent))) ++consistent;
+    refused += queuedRefused ? 1 : 0;
+    written += queuedWrote ? 1 : 0;
+    ++rounds;
+  }
+  suite.expect(rounds == 8 && consistent == rounds, "every refused queued write left no record and every accepted one is stored");
+  suite.expect(refused > 0 && written > 0, "the sweep produced both refused and completed queued writes");
+  c.stop();
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "60", 1);
+}
+
 // A daemon that holds the lock and whose socket takes connections but never
 // answers (stuck, or still warming its stores): a command must give up after
 // its start wait instead of waiting in its hello forever.
@@ -851,6 +954,8 @@ int main(int argc, char **argv)
   if (argc == 4 && std::strcmp(argv[1], "client-create-test-cluster") == 0) return clientCreateTestCluster(argv[2], argv[3]);
   if (argc == 4 && std::strcmp(argv[1], "client-remove-cluster") == 0) return clientRemoveCluster(argv[2], argv[3]);
   if (argc == 3 && std::strcmp(argv[1], "client-refresh-race") == 0) return clientRefreshRace(argv[2]);
+  if (argc == 4 && std::strcmp(argv[1], "client-store-write") == 0) return clientStoreWrite(argv[2], argv[3]);
+  if (argc == 4 && std::strcmp(argv[1], "client-store-read") == 0) return clientStoreRead(argv[2], argv[3]);
 
   (void)tidesdb_raise_open_file_limit(16'384);
   // Fixed short root, not TMPDIR: each case's daemon socket lives at
@@ -881,6 +986,8 @@ int main(int argc, char **argv)
   run("cloexec", testStoreDescriptorsCloseOnExec);
   run("permissions", testPermissions);
   run("silent-daemon", testSilentDaemon);
+  run("store-isolation", testStoreIsolation);
+  run("cancel-race", testCancelledOperationNeverRuns);
   run("version", testVersionMismatchDrains);
   run("terminate", testTerminateCancelsCommands);
   run("shutdown-race", testShutdownRace);
