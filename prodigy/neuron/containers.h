@@ -4740,7 +4740,7 @@ private:
       return false;
     }
 
-    MachineCpuArchitecture localArchitecture = nametagCurrentBuildMachineArchitecture();
+    MachineCpuArchitecture localArchitecture = prodigyCurrentBuildMachineArchitecture();
     if (localArchitecture != MachineCpuArchitecture::unknown && localArchitecture != container->executeArchitecture)
     {
       if (failureReport)

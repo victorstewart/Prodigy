@@ -1657,7 +1657,7 @@ static int runClusterReportUnit(const char *created)
 
   if (executableOnPath("mkfs.btrfs"))
   {
-    MachineCpuArchitecture currentArchitecture = nametagCurrentBuildMachineArchitecture();
+    MachineCpuArchitecture currentArchitecture = prodigyCurrentBuildMachineArchitecture();
     suite.expect(
         prodigyMachineCpuArchitectureSupportedTarget(currentArchitecture),
         "deploy_smoke_current_architecture_supported");
@@ -2074,7 +2074,7 @@ static int runClusterReportUnit(const char *created)
 
   String upgradeBundle = PRODIGY_TEST_BINARY_DIR;
   upgradeBundle.append('/');
-  upgradeBundle.append(prodigyBundleFilename(nametagCurrentBuildMachineArchitecture()));
+  upgradeBundle.append(prodigyBundleFilename(prodigyCurrentBuildMachineArchitecture()));
   // Concurrency selection cannot bypass P6's durable operation admission.
   // The real built bundle is structurally approved, but no operation record was
   // authorized for this cluster. No update frame may be dispatched.

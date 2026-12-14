@@ -811,7 +811,7 @@ int main(void)
   suite.expect(stringContains(secondOutput, "name=restart-test"), "second_output_contains_test_name");
   suite.expect(stringContains(secondOutput, testUUIDHex.c_str()), "second_output_contains_test_uuid");
 
-  MachineCpuArchitecture currentArchitecture = nametagCurrentBuildMachineArchitecture();
+  MachineCpuArchitecture currentArchitecture = prodigyCurrentBuildMachineArchitecture();
   String bundleSourcePath = PRODIGY_TEST_BINARY_DIR;
   if (bundleSourcePath.size() > 0 && bundleSourcePath[bundleSourcePath.size() - 1] != '/')
   {

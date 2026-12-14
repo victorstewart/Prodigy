@@ -8565,7 +8565,7 @@ public:
     if (operation.workerExecClusterUUID == 0) return true;
     ProdigyApprovedUpgradeBundle approved;
     String failure;
-    const String architecture(machineCpuArchitectureName(nametagCurrentBuildMachineArchitecture()));
+    const String architecture(machineCpuArchitectureName(prodigyCurrentBuildMachineArchitecture()));
     if (prodigyApproveBundleUpgradeContract(operation.prepared.stageBundlePath, approved, &failure) &&
         approved.bundleSHA256 == operation.actualDigest &&
         prodigyValidateSameClusterUpgradeTarget(

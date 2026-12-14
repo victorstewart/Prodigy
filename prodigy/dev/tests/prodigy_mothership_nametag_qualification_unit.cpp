@@ -370,7 +370,7 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
     cluster.name.assign("reseed-handoff-test"_ctv);
     cluster.clusterUUID = recovery.stale.targetClusterUUID;
     cluster.deploymentMode = MothershipClusterDeploymentMode::test;
-    cluster.architecture = nametagCurrentBuildMachineArchitecture();
+    cluster.architecture = prodigyCurrentBuildMachineArchitecture();
     cluster.test.specified = true;
     mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, cluster.test.workspaceRoot);
     cluster.test.machineCount = 1;

@@ -52078,7 +52078,7 @@ public:
                           return;
                         }
                         if (!pending->admitted) return;
-                        String architecture(machineCpuArchitectureName(nametagCurrentBuildMachineArchitecture()));
+                        String architecture(machineCpuArchitectureName(prodigyCurrentBuildMachineArchitecture()));
                         if (!prodigyValidateSameClusterUpgradeTarget(approved, architecture,
                             pending->admittedClusterUUID, &pending->failure)) return;
                         if (approved.contract.requiredFreeBytes == 0 ||

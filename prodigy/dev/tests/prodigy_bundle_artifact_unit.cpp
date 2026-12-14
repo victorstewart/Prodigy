@@ -128,7 +128,7 @@ static bool resolverPlanHasExpectedIdentity(const String& path)
       document["apiCredentials"]["applicationID"].error() != simdjson::NO_SUCH_FIELD ||
       jsonTextEquals(document["config"]["type"], "ApplicationType::stateless") == false ||
       jsonTextEquals(document["config"]["architecture"],
-                     machineCpuArchitectureName(nametagCurrentBuildMachineArchitecture())) == false ||
+                     machineCpuArchitectureName(prodigyCurrentBuildMachineArchitecture())) == false ||
       document["advertisements"].get(advertisements) != simdjson::SUCCESS)
   {
     return false;
@@ -407,7 +407,7 @@ int main(int argc, char *argv[])
   bundlePath.append(prodigyBundleFilename());
   String bundleSHA256Path = {};
   prodigyResolveBundleSHA256Path(bundlePath, bundleSHA256Path);
-  MachineCpuArchitecture currentArchitecture = nametagCurrentBuildMachineArchitecture();
+  MachineCpuArchitecture currentArchitecture = prodigyCurrentBuildMachineArchitecture();
 
   char tempDirectoryTemplate[] = "/tmp/prodigy-bundle-artifact-unit-XXXXXX";
   char *tempDirectoryRaw = ::mkdtemp(tempDirectoryTemplate);

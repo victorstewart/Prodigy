@@ -675,7 +675,7 @@ int main(void)
   local.lastRefreshFailure = "connection refused"_ctv;
 
   MothershipProdigyCluster storedLocal = local;
-  storedLocal.architecture = nametagCurrentBuildMachineArchitecture();
+  storedLocal.architecture = prodigyCurrentBuildMachineArchitecture();
 
   MothershipProdigyCluster localAdopted = {};
   localAdopted.name = "local-homelab"_ctv;
@@ -751,7 +751,7 @@ int main(void)
   assignFixtureBootstrapSSHKeyPackage(localAdopted);
 
   MothershipProdigyCluster storedLocalAdopted = localAdopted;
-  storedLocalAdopted.architecture = nametagCurrentBuildMachineArchitecture();
+  storedLocalAdopted.architecture = prodigyCurrentBuildMachineArchitecture();
   storedLocalAdopted.bootstrapSshUser = defaultMothershipClusterSSHUser();
   storedLocalAdopted.remoteProdigyPath = defaultMothershipRemoteProdigyPath();
   storedLocalAdopted.machines[0].ssh.port = 22;
@@ -1050,7 +1050,7 @@ int main(void)
   testLocal.desiredEnvironment = ProdigyEnvironmentKind::dev;
 
   MothershipProdigyCluster storedTestLocal = testLocal;
-  storedTestLocal.architecture = nametagCurrentBuildMachineArchitecture();
+  storedTestLocal.architecture = prodigyCurrentBuildMachineArchitecture();
   storedTestLocal.includeLocalMachine = false;
   mothershipResolveTestClusterControlRecord(storedTestLocal.controls, storedTestLocal);
 

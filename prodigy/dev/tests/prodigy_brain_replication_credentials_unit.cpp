@@ -3760,7 +3760,7 @@ static void seedStatefulDeployRequestPlan(DeploymentPlan& plan, uint16_t applica
   plan.canaryCount = 0;
   plan.isStateful = true;
   plan.config.type = ApplicationType::stateful;
-  plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   plan.stateful.allowUpdateInPlace = true;
   plan.stateful.neverShard = false;
   plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
@@ -6399,7 +6399,7 @@ static void testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTic
     machine.lifetime = MachineLifetime::owned;
     machine.isBrain = true;
     machine.hardware.inventoryComplete = true;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.hardware.cpu.logicalCores = 8;
     machine.hardware.memory.totalMB = 8192;
     machine.ownedLogicalCores = 8;
@@ -6561,7 +6561,7 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
   brain.masterAuthorityRuntimeStateDurable = true;
   brain.durableMasterAuthorityRuntimeStateGeneration = state.generation;
   brain.brainConfig.clusterUUID = 0x62004003;
-  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
   brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
   brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
   auto& seed = brain.authoritativeTopology.machines.emplace_back();
@@ -6922,7 +6922,7 @@ struct ProvisioningTicketFixture {
     brain.providerConfiguredForElection = true;
     provider.inventoryBinding = {1, true};
     brain.brainConfig.clusterUUID = 0x62004001;
-    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
     brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
     auto& seed = brain.authoritativeTopology.machines.emplace_back();
@@ -19106,7 +19106,7 @@ static void testSuspendableAddMachinesStreamsCreatedBootstrapDuringSpin(TestSuit
     provider.inventoryBinding = {1, true};
     owner.providerConfiguredForElection = true;
     owner.brainConfig.requiredBrainCount = 1;
-    owner.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    owner.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     owner.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
     owner.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
     auto& schema = owner.masterAuthorityRuntimeState.machineSchemas.emplace_back();
@@ -23692,7 +23692,7 @@ static void testDNSBindingTopicsReserveAddressAndApplyProvider(TestSuite& suite)
   DeploymentPlan boundPlan = {};
   boundPlan.config.applicationID = set.applicationID;
   boundPlan.config.versionID = 1;
-  boundPlan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  boundPlan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   boundPlan.config.filesystemMB = 64;
   boundPlan.config.storageMB = 64;
   boundPlan.config.memoryMB = 128;
@@ -33365,7 +33365,7 @@ static void testContainerLaunchWaitsForDurableRuntimeInventory(TestSuite& suite)
     machine.fragment = 0x1239 + scenario;
     machine.rack = &rack;
     machine.state = MachineState::healthy;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.hardware.cpu.logicalCores = 4;
     machine.hardware.memory.totalMB = 8192;
     machine.nLogicalCores_available = 4;
@@ -34080,7 +34080,7 @@ static void testPersistedInventoryAbsentOwnerRace(TestSuite& suite)
     machine.lifetime = MachineLifetime::owned;
     machine.state = index == 2 ? MachineState::deploying : MachineState::healthy;
     machine.hardware.inventoryComplete = index != 2;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores =
         machine.nLogicalCores_available = 8;
     machine.hardware.memory.totalMB = machine.ownedMemoryMB = machine.totalMemoryMB =
@@ -36375,7 +36375,7 @@ static void testClaimResumeKeepsShardGroupMembersApart(TestSuite& suite)
   machine.runtimeReady = true;
   machine.rack = &rack;
   machine.rackUUID = rack.uuid;
-  machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
   machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
   machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
   machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
@@ -36459,7 +36459,7 @@ static int machineHealthyRebalanceMovesPlannedMember(bool liveMemberOnTarget)
     machine.runtimeReady = true;
     machine.rack = &rack;
     machine.rackUUID = rack.uuid;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
     machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
     machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
@@ -36561,7 +36561,7 @@ static void testMachineHealthySkipsReservedStatefulDonor(TestSuite& suite)
     machine.runtimeReady = true;
     machine.rack = &rack;
     machine.rackUUID = rack.uuid;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
     machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
     machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
@@ -37801,7 +37801,7 @@ static void testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples
       machine.neuron.fslot = 66 + int(index);
       machine.neuron.connected = true;
       machine.runtimeReady = true;
-      machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+      machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
       seedPlacementInventory(machine, 2048, 2048);
       // At the ceiling every machine offers one core: the grant already fills it.
       machine.ownedLogicalCores = machine.totalLogicalCores = atCeiling ? 1 : 8;
@@ -37864,7 +37864,7 @@ static void testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(TestS
     machine.neuron.fslot = 60 + int(index);
     machine.neuron.connected = true;
     machine.runtimeReady = true;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     seedPlacementInventory(machine, 2048, 2048);
     machine.ownedMemoryMB = fixture.deployment.plan.config.totalMemoryMB();
   }
@@ -37923,7 +37923,7 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
     machine.state = state;
     machine.lifetime = lifetime;
     machine.isBrain = false;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = cores;
     machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
     machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 8192;
@@ -37949,7 +37949,7 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
 
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'201, 1);
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.stateless.nBase = 1;
   deployment.plan.stateless.maxPerMachineRatio = 1.0f;
   deployment.plan.stateless.maxPerRackRatio = 1.0f;
@@ -38124,7 +38124,7 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
   auto *previousNeuron = thisNeuron;
   thisNeuron = &self;
   brain.nBrains = 1;
-  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
   brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
   brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
   auto& seed = brain.authoritativeTopology.machines.emplace_back();
@@ -38158,7 +38158,7 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
   durable.state = MachineState::healthy;
   durable.lifetime = MachineLifetime::owned;
   durable.hardware.inventoryComplete = true;
-  durable.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  durable.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
   durable.hardware.cpu.logicalCores = 1;
   durable.hardware.memory.totalMB = 8192;
   durable.ownedLogicalCores = durable.totalLogicalCores = durable.nLogicalCores_available = 1;
@@ -38178,7 +38178,7 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
 
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'202, 1);
-  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
   deployment.plan.stateless.nBase = 1;
   deployment.plan.stateless.maxPerMachineRatio = 1.0f;
   deployment.plan.stateless.maxPerRackRatio = 1.0f;
@@ -44737,7 +44737,7 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
     machines[index].fragment = 0x1250 + index;
     machines[index].rack = &racks[index];
     machines[index].lifetime = MachineLifetime::reserved;
-    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
         machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
     machines[index].memoryMB_available = 8'192;
@@ -45683,7 +45683,7 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool s
     machines[index].rack = &racks[index];
     machines[index].lifetime = MachineLifetime::reserved;
     machines[index].neuron.machine = &machines[index];
-    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
     machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
         machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
     machines[index].memoryMB_available = 8'192;

@@ -2777,7 +2777,7 @@ private:
 
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::local || mothershipClusterUsesVirtualDatacenter(cluster))
     {
-      MachineCpuArchitecture localArchitecture = nametagCurrentBuildMachineArchitecture();
+      MachineCpuArchitecture localArchitecture = prodigyCurrentBuildMachineArchitecture();
       if (cluster.architecture == MachineCpuArchitecture::unknown)
       {
         cluster.architecture = localArchitecture;

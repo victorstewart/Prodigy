@@ -6995,7 +6995,7 @@ static bool bootstrapLocalProdigy(
     failure->clear();
   }
 
-  MachineCpuArchitecture sourceArchitecture = nametagCurrentBuildMachineArchitecture();
+  MachineCpuArchitecture sourceArchitecture = prodigyCurrentBuildMachineArchitecture();
   if (prodigyMachineCpuArchitectureSupportedTarget(sourceArchitecture) == false)
   {
     if (failure)
@@ -10394,7 +10394,7 @@ private:
 
     if (std::strcmp(arg, "local") == 0)
     {
-      architecture = nametagCurrentBuildMachineArchitecture();
+      architecture = prodigyCurrentBuildMachineArchitecture();
       if (prodigyMachineCpuArchitectureSupportedTarget(architecture) == false)
       {
         if (failure)
@@ -30457,7 +30457,7 @@ LOCAL_RUNTIME
     inputPath.assign(argv[0]);
     String failure, bundlePath;
     if (inputPath.empty() || !prodigyFileReadable(inputPath) ||
-        !prodigyResolveBundleArtifactInput(inputPath, nametagCurrentBuildMachineArchitecture(), bundlePath, &failure))
+        !prodigyResolveBundleArtifactInput(inputPath, prodigyCurrentBuildMachineArchitecture(), bundlePath, &failure))
     {
       basics_log("inspectUpgradeBundle success=0 failure=%s\n", failure.size() ? failure.c_str() : "bundle input is invalid");
       exit(EXIT_FAILURE);

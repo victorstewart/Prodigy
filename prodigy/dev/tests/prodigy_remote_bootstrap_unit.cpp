@@ -1134,7 +1134,7 @@ int main(void)
   request.remoteProdigyPath.assign("/opt/prodigy-root"_ctv);
   request.controlSocketPath.assign("/run/prodigy/control.sock"_ctv);
   request.clusterUUID = 0x44014401;
-  request.architecture = nametagCurrentBuildMachineArchitecture();
+  request.architecture = prodigyCurrentBuildMachineArchitecture();
 
   ClusterMachine target = {};
   target.source = ClusterMachineSource::created;
@@ -1446,7 +1446,7 @@ int main(void)
       expectStringEqual(suite, colocatedResolvedBundlePath, colocatedInstalledBundlePath, "plan_local_bundle_path_colocated_generic_bundle");
 
       AddMachines crossArchitectureRequest = fallbackRequest;
-      switch (nametagCurrentBuildMachineArchitecture())
+      switch (prodigyCurrentBuildMachineArchitecture())
       {
         case MachineCpuArchitecture::x86_64:
           {
