@@ -1265,7 +1265,7 @@ pub enum ContainerTopic
    // reused; from_u16 rejects them as unknown.
    StatefulStoreReceipt = 22,
    StatefulStoreSeedAuthority = 23,
-   NametagSourceBaseline = 26,
+   StatefulStoreSourceBaseline = 26,
    StatefulStoreSourceCut = 27,
    StatefulStoreProofRecovery = 28,
    // 29-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
@@ -1299,7 +1299,7 @@ impl ContainerTopic
          15 => Ok(Self::TaskResult),
          22 => Ok(Self::StatefulStoreReceipt),
          23 => Ok(Self::StatefulStoreSeedAuthority),
-         26 => Ok(Self::NametagSourceBaseline),
+         26 => Ok(Self::StatefulStoreSourceBaseline),
          27 => Ok(Self::StatefulStoreSourceCut),
          28 => Ok(Self::StatefulStoreProofRecovery),
          37 => Ok(Self::StatefulMemberRetired),
@@ -1904,7 +1904,7 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::TaskResult => {}
          ContainerTopic::StatefulStoreReceipt
          | ContainerTopic::StatefulStoreSeedAuthority
-         | ContainerTopic::NametagSourceBaseline
+         | ContainerTopic::StatefulStoreSourceBaseline
          | ContainerTopic::StatefulStoreSourceCut
          | ContainerTopic::StatefulStoreProofRecovery => {}
          ContainerTopic::Stop => {

@@ -58,6 +58,12 @@ class SdkTopicTableContract(unittest.TestCase):
         self.assertGreater(len(self.cpp), 20)
         self.assertGreater(len(self.rust), 15)
 
+    def test_stateful_store_wire_slots(self):
+        # Cross-language agreement alone would miss a coordinated renumbering.
+        self.assertEqual(self.cpp[26], "statefulStoreSourceBaseline")
+        self.assertEqual(self.cpp[27], "statefulStoreSourceCut")
+        self.assertEqual(self.cpp[28], "statefulStoreProofRecovery")
+
     def test_every_rust_topic_names_the_cpp_topic(self):
         mismatches = [f"{value}: rust {name} cpp {self.cpp.get(value)}"
                       for value, name in sorted(self.rust.items())
