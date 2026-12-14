@@ -277,6 +277,34 @@ static std::string shellQuote(const std::string& value)
   return quoted + "'";
 }
 
+// Wraps a shell command line that runs a generated removal or cleanup script.
+// The script's literal host paths are rewritten into the fixture, but a path
+// it builds at run time is not. So the command runs in a private mount
+// namespace where every mount except the fixture root is remounted read-only,
+// and the namespace refuses to start the command unless the host paths the
+// scripts name (/, /containers, /run, /var/lib, /etc, /tmp) are read-only
+// there. A missed rewrite then fails with EROFS instead of changing the host.
+static std::string removalSandboxCommand(const std::string& writableRoot, const std::string& commandLine)
+{
+  static const char *prelude = R"SH(set -eu
+writable=$1
+mount --bind "$writable" "$writable"
+findmnt -rn -o TARGET | while IFS= read -r target; do
+  case "$target" in "$writable"|"$writable"/*) continue;; esac
+  mount -o remount,bind,ro "$target" 2>/dev/null || :
+done
+for host_path in / /containers /run /var/lib /etc /tmp; do
+  [ -e "$host_path" ] || continue
+  if [ -w "$host_path" ]; then echo "removal sandbox: $host_path is still writable" >&2; exit 125; fi
+done
+[ -w "$writable" ] || { echo 'removal sandbox: fixture root is not writable' >&2; exit 125; }
+exec /bin/sh -c "$2"
+)SH";
+  const std::string user = ::geteuid() == 0 ? "" : " --user --map-root-user";
+  return "unshare --mount --propagation private" + user + " -- /bin/sh -c " + shellQuote(prelude) +
+         " prodigy-removal-sandbox " + shellQuote(writableRoot) + " " + shellQuote(commandLine);
+}
+
 static void replaceAll(std::string& value, const std::string& from, const std::string& to)
 {
   size_t offset = 0;
@@ -417,7 +445,7 @@ esac
   if (std::string(scenario) == "nativeabsentruntime") ::rmdir(run.c_str());
   // A missing mock must fail closed rather than invoke a real host command.
   std::string invoke = "PATH=" + shellQuote(fake) + " MOCK_ROOT=" + shellQuote(root) + " MOCK_RUN=" + shellQuote(run) + " MOCK_CONTAINERS=" + shellQuote(containers) + " MOCK_CGROUP=" + shellQuote(cgroups) + " MOCK_PROC=" + shellQuote(proc) + " MOCK_SCENARIO=" + shellQuote(scenario) + " /bin/sh -c " + shellQuote(command);
-  bool success = ::system(invoke.c_str()) == 0;
+  bool success = ::system(removalSandboxCommand(root, invoke).c_str()) == 0;
   std::ifstream log(root + "/log"); std::string lines((std::istreambuf_iterator<char>(log)), {});
   const size_t stop = lines.find("stop");
   const size_t kill = lines.find("kill");
@@ -479,7 +507,7 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   replaceAll(command, "/var/lib/prodigy-retained", retained);
   replaceAll(command, "/var/lib/prodigy", state);
   replaceAll(command, "/etc/systemd/system/prodigy.service.d", dropins);
-  auto invoke = [&]() { return ::system(("PATH=" + shellQuote(fake) + ":/usr/bin:/bin MIGRATION_TEST_ROOT=" + shellQuote(root) + " /bin/sh -c " + shellQuote(command)).c_str()) == 0; };
+  auto invoke = [&]() { return ::system(removalSandboxCommand(root, "PATH=" + shellQuote(fake) + ":/usr/bin:/bin MIGRATION_TEST_ROOT=" + shellQuote(root) + " /bin/sh -c " + shellQuote(command)).c_str()) == 0; };
   bool first = invoke();
   bool okay = false;
   if (std::string(scenario) == "normal" || localAuthorityFence)
@@ -523,7 +551,7 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
     String cleanup = {}; mothershipAppendRemoteRuntimeRecoveryCleanupCommand(uint128_t(0x1234), cleanup);
     std::string command(cleanup.c_str()); replaceAll(command, "/var/lib/prodigy-retained", retained); replaceAll(command, "/var/lib/prodigy", state); replaceAll(command, "/etc/systemd/system/prodigy.service.d", dropins);
     const std::string archived = retained + "/0x1234/runtime-recovery/" + operation;
-    const bool okay = ::system(("PATH=" + shellQuote(fake) + ":/usr/bin:/bin RECOVERY_TEST_ROOT=" + shellQuote(root) + " /bin/sh -c " + shellQuote(command)).c_str()) == 0 && ::access((archived + "/request.upload").c_str(), F_OK) == 0;
+    const bool okay = ::system(removalSandboxCommand(root, "PATH=" + shellQuote(fake) + ":/usr/bin:/bin RECOVERY_TEST_ROOT=" + shellQuote(root) + " /bin/sh -c " + shellQuote(command)).c_str()) == 0 && ::access((archived + "/request.upload").c_str(), F_OK) == 0;
     (void)::system(("/bin/rm -rf " + shellQuote(root)).c_str()); return okay;
   }
   FILE *pipe = ::popen(("sha256sum " + shellQuote(operationRoot + "/request.bin")).c_str(), "r");
@@ -539,7 +567,7 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
   replaceAll(command, "/var/lib/prodigy-retained", retained);
   replaceAll(command, "/var/lib/prodigy", state);
   replaceAll(command, "/etc/systemd/system/prodigy.service.d", dropins);
-  auto invoke = [&]() { return ::system(("PATH=" + shellQuote(fake) + ":/usr/bin:/bin RECOVERY_TEST_ROOT=" + shellQuote(root) + " /bin/sh -c " + shellQuote(command)).c_str()) == 0; };
+  auto invoke = [&]() { return ::system(removalSandboxCommand(root, "PATH=" + shellQuote(fake) + ":/usr/bin:/bin RECOVERY_TEST_ROOT=" + shellQuote(root) + " /bin/sh -c " + shellQuote(command)).c_str()) == 0; };
   const std::string archived = retained + "/0x1234/runtime-recovery/" + operation;
   const std::string archivedDropin = archived + "/startup-fence-" + prefix + ".conf.removed";
   const bool collision = std::string(rejection) == "collision";
@@ -561,6 +589,34 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
 int main(void)
 {
   TestSuite suite;
+
+  {
+    // The removal sandbox keeps everything outside the fixture root intact
+    // when a script names a host path the rewrite missed. The canary sits
+    // beside the fixture, outside its writable root. The real /containers,
+    // when the host has one, is the path form the removal scripts use.
+    std::string rootPath = prodigyTestScratchTemplate("prodigy-removal-sandbox-XXXXXX");
+    const bool created = ::mkdtemp(rootPath.data()) != nullptr;
+    const std::string canary = rootPath + "-canary";
+    const bool canaryCreated = created && ::mkdir(canary.c_str(), 0700) == 0;
+    struct stat before = {}, after = {};
+    const bool hostContainers = ::lstat("/containers", &before) == 0;
+    const bool fixtureWritable = canaryCreated &&
+        ::system(removalSandboxCommand(rootPath, ": > " + shellQuote(rootPath + "/written")).c_str()) == 0 &&
+        ::access((rootPath + "/written").c_str(), F_OK) == 0;
+    const bool canaryRefused = canaryCreated &&
+        ::system(removalSandboxCommand(rootPath, "rmdir " + shellQuote(canary) + " 2>/dev/null").c_str()) != 0;
+    const bool containersRefused =
+        ::system(removalSandboxCommand(rootPath, "rmdir /containers 2>/dev/null").c_str()) != 0;
+    const bool containersSurvive = hostContainers == false ||
+        (::lstat("/containers", &after) == 0 && after.st_ino == before.st_ino && after.st_dev == before.st_dev);
+    suite.expect(fixtureWritable && canaryRefused && ::access(canary.c_str(), F_OK) == 0 &&
+                     containersRefused && containersSurvive,
+                 "removal_sandbox_keeps_paths_outside_the_fixture_root");
+    ::rmdir(canary.c_str());
+    std::error_code ignored;
+    std::filesystem::remove_all(rootPath, ignored);
+  }
 
   {
     MothershipOfflineDNSCleanupInventory first = {};
@@ -894,7 +950,7 @@ int main(void)
     std::string script(cleanup.c_str());
     replaceAll(script, "/containers", containers.string());
     replaceAll(script, "/etc/systemd/system/prodigy.service.d", dropins.string());
-    const auto run = [&]() { return ::system(("/bin/sh -c " + shellQuote(script)).c_str()) == 0; };
+    const auto run = [&]() { return ::system(removalSandboxCommand(fixture.string(), "/bin/sh -c " + shellQuote(script)).c_str()) == 0; };
     suite.expect(run() && !std::filesystem::exists(containers / "storage") &&
                  !std::filesystem::exists(dropins) && std::filesystem::exists(containers / "store" / "keep"),
                  "uninstall_preserves_nonempty_container_storage");
