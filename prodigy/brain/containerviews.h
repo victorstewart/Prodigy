@@ -383,7 +383,8 @@ public:
       holdPairing(heldAdvertisementPairings, pairing);
   }
 
-  void deliverSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, bool activate, bool replayRuntime)
+  void deliverSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port,
+                                  uint16_t advertiserApplicationID, bool activate, bool replayRuntime)
   {
     if (suppressStartupPairingNotifications)
     {
@@ -412,10 +413,11 @@ public:
       return;
     }
 
-    // The advertiser member is its service's own group, and the service's
-    // application is the advertiser's.
+    // The advertiser member is its service's own group. The peer is named
+    // from the advertiser's own application, never from the service number,
+    // which a plan does not choose.
     SubscriptionPairing pairing(secret, address, service, port, prodigyPairingServiceShardGroup(service),
-                                pairingPeerName(uint16_t(service >> 48)));
+                                pairingPeerName(advertiserApplicationID));
     if (held != nullptr && (held->secret != secret || held->port != port))
     {
       if (sendPairing(NeuronTopic::subscriptionPairing, held->secret, address, service, held->port, held->peerShardGroup,
@@ -443,14 +445,12 @@ public:
 
   void subscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID, bool activate) override
   {
-    (void)applicationID;
-    deliverSubscriptionPairing(secret, address, service, port, activate, false);
+    deliverSubscriptionPairing(secret, address, service, port, applicationID, activate, false);
   }
 
   void replaySubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port, uint16_t applicationID) override
   {
-    (void)applicationID;
-    deliverSubscriptionPairing(secret, address, service, port, true, true);
+    deliverSubscriptionPairing(secret, address, service, port, applicationID, true, true);
   }
 
   uint32_t pairingShardGroup(void) const override
@@ -851,7 +851,7 @@ public:
 
         plan.subscriptionPairings.emplace(service, thisBrain->mesh->pairingSecretFor(advertiser, this, service), advertiser->pairingAddress(), service,
                                           advertisementIt->second.port, prodigyPairingServiceShardGroup(service),
-                                          pairingPeerName(uint16_t(service >> 48)));
+                                          pairingPeerName(advertiser->applicationID));
       }
     }
 

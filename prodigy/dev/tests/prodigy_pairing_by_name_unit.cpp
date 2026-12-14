@@ -227,6 +227,82 @@ static void testBrainNamesBothHalves(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// The subscriber's peer is named from the advertiser's own application, never
+// from the service number: were a plan to advertise another application's
+// role (admission refuses it), its subscribers would still be told who serves.
+static void testSubscriberNamesTheAdvertisersApplication(TestSuite& suite)
+{
+  PairingBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t inventoryID = 0x2BD1;
+  constexpr uint16_t rogueID = 0x2BD2;
+  constexpr uint16_t gatewayID = 0x2BD3;
+  brain.reservedApplicationNamesByID.insert_or_assign(inventoryID, "Inventory"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(rogueID, "Rogue"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(gatewayID, "Gateway"_ctv);
+  constexpr uint64_t inventoryClients = (uint64_t(inventoryID) << 48) | (uint64_t(1) << 40) | 1;
+
+  Machine advertiserMachine;
+  Machine subscriberMachine;
+  armControl(advertiserMachine);
+  armControl(subscriberMachine);
+
+  ContainerView advertiser = {};
+  advertiser.uuid = uint128_t(0x9821);
+  advertiser.meshAddress = advertiser.uuid;
+  advertiser.machine = &advertiserMachine;
+  advertiser.applicationID = rogueID;
+  advertiser.deploymentID = (uint64_t(rogueID) << 48) | 1;
+  advertiser.lifetime = ApplicationLifetime::base;
+  advertiser.state = ContainerState::healthy;
+  advertiser.runtimeReady = true;
+  advertiser.isStateful = true;
+  advertiser.shardGroup = 0;
+
+  ContainerView subscriber = {};
+  subscriber.uuid = uint128_t(0x9822);
+  subscriber.meshAddress = subscriber.uuid;
+  subscriber.machine = &subscriberMachine;
+  subscriber.applicationID = gatewayID;
+  subscriber.deploymentID = (uint64_t(gatewayID) << 48) | 1;
+  subscriber.lifetime = ApplicationLifetime::base;
+  subscriber.state = ContainerState::healthy;
+  subscriber.runtimeReady = true;
+
+  advertiser.advertisements.emplace(inventoryClients,
+      Advertisement(inventoryClients, ContainerState::scheduled, ContainerState::destroying, 3310));
+  subscriber.subscriptions.emplace(inventoryClients,
+      Subscription(inventoryClients, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->advertise(inventoryClients, &advertiser, 3310, false);
+  brain.mesh->subscribe(inventoryClients, &subscriber, SubscriptionNature::all, true);
+
+  Vector<ProdigyWire::NeuronPairingControl> controls =
+      pairingControls(subscriberMachine, NeuronTopic::subscriptionPairing, subscriber.uuid);
+  suite.expect(controls.size() == 1 && controls[0].activate && controls[0].peerApplicationName.equals("Rogue"_ctv),
+               "brain_subscriber_is_told_the_advertisers_application_not_the_services");
+
+  ContainerPlan plan = {};
+  subscriber.populateActivePairings(plan);
+  uint32_t startupPairings = 0;
+  bool startupNamed = true;
+  for (const auto& [service, pairings] : plan.subscriptionPairings.map)
+  {
+    for (const SubscriptionPairing& pairing : pairings)
+    {
+      startupPairings += 1;
+      startupNamed = startupNamed && pairing.peerApplicationName.equals("Rogue"_ctv);
+    }
+  }
+  startupNamed = startupNamed && startupPairings == 1;
+  suite.expect(startupNamed, "startup_subscription_names_the_advertisers_application");
+
+  brain.mesh->stopAllSubscriptions(&subscriber);
+  brain.mesh->stopAllAdvertisments(&advertiser);
+  thisBrain = savedBrain;
+}
+
 // A name never starts with a digit, so a deployment selector never reads one
 // as a numeric deployment ID.
 static void testApplicationNameRule(TestSuite& suite)
@@ -244,6 +320,7 @@ int main(void)
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   testBrainNamesBothHalves(suite);
+  testSubscriberNamesTheAdvertisersApplication(suite);
   testApplicationNameRule(suite);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

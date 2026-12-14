@@ -34,6 +34,7 @@
 #include <services/prodigy.h>
 
 #include <prodigy/bootstrap.config.h>
+#include <prodigy/deployment.plan.admission.h>
 #include <prodigy/additional.ingress.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/bundle.upgrade.h>
@@ -22682,6 +22683,12 @@ LOCAL_RUNTIME
       if (replaced == false) advertisements.push_back(advertisement);
     }
     plan.advertisements = std::move(advertisements);
+    // ${service:B/role} may be subscribed to, never advertised, by plan A.
+    if (prodigyValidatePlanAdvertisesOwnApplication(plan, failure) == false)
+    {
+      basics_log("%s\n", failure.c_str());
+      return false;
+    }
     return true;
   }
 

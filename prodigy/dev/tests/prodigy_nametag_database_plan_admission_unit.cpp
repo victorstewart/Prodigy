@@ -327,6 +327,30 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
   }
 
   {
+    // Plan A may subscribe to B's role but never advertise it: B's
+    // subscribers would be paired with A's containers.
+    auto advertising = [&](const char *reference) {
+      std::string json = roleReferencePlan("RoleClient", {});
+      replaceOnce(json, "\"advertisements\": [],",
+                  std::string("\"advertisements\": [{\"service\": \"") + reference +
+                      "\", \"startAt\": \"ContainerState::scheduled\", \"stopAt\": \"ContainerState::destroying\", \"port\": 7000}],");
+      DeploymentPlan plan = {};
+      String failure = {};
+      return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+    };
+    suite.expect(advertising("${service:RoleClient/clients}") && !advertising("${service:RoleStore/clients}"),
+                 "deploy_refuses_a_plan_advertising_another_applications_role");
+    DeploymentPlan foreign = {};
+    foreign.config.applicationID = 40'003;
+    foreign.advertisements.emplace_back().service = MeshServices::generateStatefulService(40'001, 1);
+    String failure = {};
+    const bool ownRefused = !prodigyValidatePlanAdvertisesOwnApplication(foreign, failure);
+    foreign.advertisements[0].service = MeshServices::generateStatefulService(40'003, 1);
+    suite.expect(ownRefused && prodigyValidatePlanAdvertisesOwnApplication(foreign, failure),
+                 "brain_admission_refuses_an_advertisement_of_another_application");
+  }
+
+  {
     auto refused = [&](std::initializer_list<const char *> references) {
       DeploymentPlan plan = {};
       String failure = {};

@@ -62,6 +62,23 @@ static inline bool prodigyValidateApplicationContainerPrivileges(const Deploymen
   return false;
 }
 
+// A plan advertises only its own application's roles. A subscriber of
+// another application's role would otherwise be paired with this plan's
+// containers, so Mothership and Brain both refuse such a plan.
+static inline bool prodigyValidatePlanAdvertisesOwnApplication(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  for (const Advertisement& advertisement : plan.advertisements)
+  {
+    if (uint16_t(advertisement.service >> 48) != plan.config.applicationID)
+    {
+      failure.assign("invalid plan: an advertisement must name a role of the plan's own application"_ctv);
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
@@ -85,6 +102,7 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
       return false;
     }
   }
+  if (prodigyValidatePlanAdvertisesOwnApplication(plan, failure) == false) return false;
   for (const Subscription& subscription : plan.subscriptions)
   {
     if (prodigyPairingServiceRole(subscription.service) == 0)

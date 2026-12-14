@@ -15807,12 +15807,11 @@ public:
   }
 
   // Every application, Nametag's included, takes the same generic admission:
-  // its deployment plan is the source of truth for its own shape.
+  // its deployment plan is the source of truth for its own shape, and it
+  // advertises only its own application's roles.
   bool validateDeploymentApplicationIdentity(const DeploymentPlan& plan, String& failure) const
   {
-    (void)plan;
-    failure.clear();
-    return true;
+    return prodigyValidatePlanAdvertisesOwnApplication(plan, failure);
   }
 
   // The plan-only part of spinApplication admission (deployment.plan.admission.h).
