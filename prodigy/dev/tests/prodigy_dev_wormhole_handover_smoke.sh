@@ -118,7 +118,6 @@ cleanup()
 
    if [[ "${archive_workspace}" -eq 1 && -d "${workspace_root}" ]]
    then
-      rm -rf "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
       cp -a "${workspace_root}" "${tmpdir}/workspace-archive" >/dev/null 2>&1 || true
    fi
 
