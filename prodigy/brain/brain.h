@@ -9156,6 +9156,13 @@ public:
         for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
         co_return;
       }
+      if (!dispatch->authorityFailure.empty())
+      {
+        for (Machine *snapshot : createdSnapshots) prodigyDestroyMachineSnapshot(snapshot);
+        holdIndeterminatePurchase(*dispatch);
+        finish(false);
+        co_return;
+      }
       if (weAreMaster && !admission.replay && call.purchaseUnsent())
       {
         // Even when a refused save or a changed demand left the journal
@@ -9798,6 +9805,7 @@ public:
     decltype(brainConfig.machineReservedResources) reserves;
     ProvisioningWakeup admission;
     uint32_t requiredBrains;
+    String authorityFailure = {};
   };
 
   // The fence is this dispatch's own authority: the epoch, the provider
@@ -9807,7 +9815,7 @@ public:
   bool currentPurchase(const PurchaseDispatch& d)
   {
     const uint64_t id = d.operation.operationID;
-    if (!isActiveMaster() || !d.epoch || d.epoch != masterAuthorityEpoch ||
+    if (!d.authorityFailure.empty() || !isActiveMaster() || !d.epoch || d.epoch != masterAuthorityEpoch ||
         !activeAddMachinesOperations.contains(id) || !d.binding.cloud || !d.binding.generation ||
         d.provider != iaas || d.binding != purchaseBinding() ||
         brainConfig.clusterUUID != d.operation.request.clusterUUID ||
@@ -9861,6 +9869,41 @@ public:
     }
   }
 
+  // One deadline covers the local write and every peer. Never install a
+  // second waiter from the write callback after that deadline has passed.
+  void awaitBoundedPurchase(const std::shared_ptr<PurchaseDispatch>& dispatch,
+                            BrainIaaSProvisioningCall::PurchaseReceipt complete)
+  {
+    const std::weak_ptr<PurchaseDispatch> weak = dispatch;
+    awaitAuthorityEffect(dispatch->epoch, dispatch->generation,
+        [weak, complete = std::move(complete)](AuthorityCommitOutcome outcome, const String& failure) {
+          const auto d = weak.lock();
+          if (d && outcome == AuthorityCommitOutcome::indeterminate)
+          {
+            d->authorityFailure = failure;
+            d->authorityFailure.append(". Review the recorded purchase with resolveMachinePurchase"_ctv);
+          }
+          complete(d && d->authorityFailure.empty() && outcome == AuthorityCommitOutcome::committed);
+        },
+        [this, weak] {
+          const auto d = weak.lock();
+          return d && currentPurchase(*d);
+        }, true);
+  }
+
+  void holdIndeterminatePurchase(const PurchaseDispatch& d)
+  {
+    // The writer may still be waiting. Enqueue the hold without waiting
+    // again. Readback still needs a durable snapshot and all peer receipts.
+    const auto id = d.operation.operationID;
+    const auto *operation = findPendingAddMachinesOperation(id);
+    const auto *intent = findPendingAddMachinesProvisioningIntent(id);
+    if (!d.authorityFailure.empty() && weAreMaster && masterAuthorityEpoch == d.epoch &&
+        activeAddMachinesOperations.contains(id) && operation && *operation == d.operation &&
+        intent && *intent == d.intent)
+      updatePendingAddMachinesOperationFailure(id, d.authorityFailure);
+  }
+
   std::shared_ptr<PurchaseDispatch> bindPurchaseDispatch(
       BrainIaaSProvisioningCall& call, CoroutineStack& stack,
       const CreateMachinesInstruction& instruction, const MachineConfig& config,
@@ -9908,6 +9951,7 @@ public:
             // are already durable in every revision since they were staged.
             if (staged != d->intent) { complete(false); return; }
             d->generation = masterAuthorityRuntimeState.generation;
+            if (boundedAuthorityEffects()) return awaitBoundedPurchase(d, std::move(complete));
             purchaseWaiters.emplace(id, PurchaseWait{std::weak_ptr<PurchaseDispatch>(d), std::move(complete)});
             flushPurchaseWaiters();
             return;
@@ -9924,6 +9968,12 @@ public:
           // This commit writes the next revision; set it before a synchronous
           // completion can consult it.
           d->generation = masterAuthorityRuntimeState.generation + 1;
+          if (boundedAuthorityEffects())
+          {
+            commitMasterAuthorityStateChangeAsync({});
+            if (lifetime.expired()) { complete(false); return; }
+            return awaitBoundedPurchase(d, std::move(complete));
+          }
           commitMasterAuthorityStateChangeAsync(
               [this, lifetime, id, weak = std::weak_ptr<PurchaseDispatch>(d),
                complete = std::move(complete)](bool durable) mutable {
@@ -48430,6 +48480,7 @@ public:
       const auto managedBinding = managedWork.createdMachines.empty()
           ? BrainIaaS::MachineInventoryBinding{} : purchaseBinding();
       bool unsettledProvisioning = false;
+      std::shared_ptr<PurchaseDispatch> indeterminatePurchase;
       Vector<ClusterMachine> machinesToBootstrap;
       Vector<ClusterMachine> startedMachines;
       Vector<ClusterMachine> streamedBootstrapQueuedMachines;
@@ -49327,10 +49378,15 @@ public:
             // bought: no permit was consumed, or the provider settled a
             // definitive rejection. The operator sees this failure now, so the
             // reservation is released instead of held.
-            unsettledProvisioning = instructionIndex != 0 || membersBeforeCall != targetTopology.machines.size() ||
+            // A timed-out authority receipt retains even the first attempt.
+            if (!dispatch->authorityFailure.empty()) indeterminatePurchase = dispatch;
+            unsettledProvisioning = indeterminatePurchase || instructionIndex != 0 ||
+                membersBeforeCall != targetTopology.machines.size() ||
                 !issued || !issued->confirmedCloudIDs.empty() ||
                 !(call.purchaseUnsent() || (call.settled() && !providerError.empty() && createdSnapshots.empty()));
-            if (!unsettledProvisioning && providerError.empty() && response.failure.empty())
+            if (indeterminatePurchase)
+              response.failure = indeterminatePurchase->authorityFailure;
+            else if (!unsettledProvisioning && providerError.empty() && response.failure.empty())
               response.failure.assign("machine purchase was not sent"_ctv);
             else if (!providerError.empty())
               response.failure = providerError;
@@ -49800,10 +49856,15 @@ public:
             pendingAddMachinesTransportCohortIsLive(pendingAddMachinesOperationID)))
         {
           cleanupProvisionedSnapshots(false);
-          updatePendingAddMachinesOperationFailure(pendingAddMachinesOperationID, response.failure, false, false);
-          (void)co_await ProdigyHostCompletion<bool>([this](auto completion) {
-            commitMasterAuthorityStateChangeAsync(std::move(completion));
-          });
+          if (indeterminatePurchase)
+            holdIndeterminatePurchase(*indeterminatePurchase);
+          else
+          {
+            updatePendingAddMachinesOperationFailure(pendingAddMachinesOperationID, response.failure, false, false);
+            (void)co_await ProdigyHostCompletion<bool>([this](auto completion) {
+              commitMasterAuthorityStateChangeAsync(std::move(completion));
+            });
+          }
           if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
         }
         else
