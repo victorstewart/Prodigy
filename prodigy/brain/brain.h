@@ -14067,6 +14067,13 @@ public:
     if (incoming.runtimeState.generation == masterAuthorityRuntimeState.generation &&
         (comparableIncoming != comparableCurrent || configChanged))
     {
+      // After a takeover a returning master's own revisions carry a lower
+      // term, so an equal generation should be the same revision. Reaching
+      // this means two masters opened one term, a bug, or corrupt state. The
+      // master proceeds on a majority and keeps offering newer revisions.
+      basics_log("replicateMasterAuthorityState reject reason=equal-generation-divergent-content term=%llu generation=%llu configChanged=%d\n",
+                 (unsigned long long)prodigyMasterAuthorityTerm(incoming.runtimeState.generation),
+                 (unsigned long long)incoming.runtimeState.generation, int(configChanged));
       return false;
     }
     for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
@@ -30295,6 +30302,31 @@ public:
     reconcileMothershipManagementEndpoint();
   }
 
+  // A takeover opens a term above every term this Brain can observe: its own
+  // durable revision and each peer's authenticated election frontier. A
+  // revision that only a crashed master made durable carries a lower term, so
+  // that master accepts the successor's revisions when it returns instead of
+  // refusing an equal generation with different content. The first election
+  // of a new cluster, with no revision yet, stays in term zero.
+  uint64_t nextMasterAuthorityTerm()
+  {
+    uint64_t observed = masterAuthorityRuntimeState.generation;
+    if (observed == 0) return 0;
+    for (BrainView *peer : brains)
+      if (peer != nullptr && authorityElectionRequestCurrent(peer))
+        observed = std::max(observed, peer->authorityElectionGeneration);
+    return prodigyMasterAuthorityTerm(observed) + 1;
+  }
+
+  // The promotion commit below advances the generation by one, to the first
+  // revision of the opened term. The term becomes durable with that commit;
+  // deployment recovery waits for the durable snapshot before it acts.
+  void openMasterAuthorityTerm(uint64_t term)
+  {
+    if (term == 0) return;
+    masterAuthorityRuntimeState.generation = (term << prodigyMasterAuthorityTermShift) - 1;
+  }
+
   bool selfElectAsMaster(const char *reason = "unspecified", bool replaceLiveMothershipListener = false)
   {
     basics_log("selfElectAsMaster begin weAreMaster=%d reason=%s\n", int(weAreMaster), reason);
@@ -30330,6 +30362,13 @@ public:
       if (!resolveAuthorityElectionFrontier(eligible, false) || !eligible) return false;
     }
 
+    const uint64_t openedTerm = nextMasterAuthorityTerm();
+    if (openedTerm >= prodigyMasterAuthorityTermLimit)
+    {
+      basics_log("selfElectAsMaster rejected reason=master-authority-term-exhausted request=%s\n", reason);
+      return false;
+    }
+
     advanceMasterAuthorityEpoch();
 
     // Promotion must flip master ownership before listener arm so any immediate
@@ -30351,6 +30390,7 @@ public:
     pendingDesignatedMasterPeerKey = 0;
     masterQuorumDegraded = false;
     hasCompletedInitialMasterElection = true;
+    openMasterAuthorityTerm(openedTerm);
     noteMasterAuthorityRuntimeStateChanged();
     // The unix control socket is armed above: the endpoint can now serve.
     reconcileMothershipManagementEndpoint();

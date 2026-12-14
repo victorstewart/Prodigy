@@ -20974,6 +20974,73 @@ static void testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(TestSu
   brain.activeMotherships.erase(&mothership);
 }
 
+// A master made revisions 14 to 16 durable on its own disk, then crashed
+// before any peer acknowledged them. The successor was elected from revision
+// 15. When the crashed master returns as a follower it must take the
+// successor's revisions and drop its own, not refuse an equal generation with
+// different content: that refusal withheld the acknowledgement container
+// retirement waits for and stalled deployment recovery for good.
+static void testTakeoverTermSupersedesCrashedMasterRevisions(TestSuite& suite)
+{
+  ProdigyMasterAuthorityStateTransition successorTransition;
+  uint64_t successorGeneration = 0;
+  {
+    ScopedRing scopedRing = {};
+    TestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    TestNeuron self = {};
+    self.uuid = 0x7301000;
+    NeuronBase *savedNeuron = thisNeuron;
+    BrainBase *savedBrain = thisBrain;
+    thisNeuron = &self;
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+    char socketPath[108] = {};
+    std::snprintf(socketPath, sizeof(socketPath), "/tmp/prodigy-takeover-term-%d.sock", int(getpid()));
+    const char *oldSocketPath = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+    const bool hadSocketPath = oldSocketPath != nullptr;
+    std::string savedSocketPath = oldSocketPath ? oldSocketPath : "";
+    ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath, 1);
+
+    brain.masterAuthorityRuntimeState.generation = 15;
+    brain.masterAuthorityRuntimeState.nextDNSIntentRevision = 1500;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 15;
+    suite.require(brain.selfElectAsMasterForTest("takeover-term"), "takeover_term_successor_promotes");
+    successorGeneration = brain.masterAuthorityRuntimeState.generation;
+    successorTransition.runtimeState = brain.masterAuthorityRuntimeState;
+    successorTransition.brainConfig = brain.brainConfig;
+    brain.forfeitMasterStatus();
+
+    thisBrain = savedBrain;
+    thisNeuron = savedNeuron;
+    ::unlink(socketPath);
+    if (hadSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
+    else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  }
+  // Term one starts at 2^40: every revision of it orders after term zero's.
+  suite.expect(successorGeneration == (uint64_t(1) << 40),
+               "takeover_term_successor_opens_the_next_term");
+
+  TestBrain returning = {};
+  returning.brainConfig = successorTransition.brainConfig;
+  returning.masterAuthorityRuntimeState.generation = 16;
+  returning.masterAuthorityRuntimeState.nextDNSIntentRevision = 1600;
+  returning.masterAuthorityRuntimeStateDurable = true;
+  returning.durableMasterAuthorityRuntimeStateGeneration = 16;
+  suite.expect(returning.applyReplicatedMasterAuthorityTransition(successorTransition, true) &&
+                   returning.masterAuthorityRuntimeState.generation == successorGeneration &&
+                   returning.masterAuthorityRuntimeState.nextDNSIntentRevision == 1500 &&
+                   returning.lastPersistedMasterAuthorityState.nextDNSIntentRevision == 1500,
+               "takeover_term_returning_master_takes_successor_content");
+
+  ProdigyMasterAuthorityStateTransition sameTermStale = successorTransition;
+  sameTermStale.runtimeState.generation = 16;
+  suite.expect(returning.applyReplicatedMasterAuthorityTransition(sameTermStale, true) == false &&
+                   returning.masterAuthorityRuntimeState.generation == successorGeneration,
+               "takeover_term_returning_master_refuses_older_term");
+}
+
 static void testElasticSnapshotPersistenceRetriesSameGeneration(TestSuite& suite)
 {
   TestBrain brain;
@@ -51894,6 +51961,7 @@ int main(void)
   {
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
+    testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testPersistedInventoryRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -52735,6 +52803,7 @@ int main(void)
     testDeploymentReportCountsAppliedWormholeRoutes(suite);
     testRegisterRoutablePrefixRequiresActiveMothershipForFleetBGP(suite);
     testElasticSnapshotPersistenceRetriesSameGeneration(suite);
+    testTakeoverTermSupersedesCrashedMasterRevisions(suite);
     testCombinedMasterAuthorityAuthorizationAndAckBinding(suite);
     testOrdinaryUpgradeAuthorityAdmission(suite);
     testDurableAuthorityReplayAcknowledgesReconnectedMasterPeer(suite);
