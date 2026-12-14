@@ -5,6 +5,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static inline int prodigyTestPrivateNamespace(ino_t user, ino_t mount)
+{
+  // The initial mount inode differs between kernels. Fail closed
+  // throughout the observed range, including 4026531832 and 4026531841.
+  const ino_t lastInitial = 4026531841ULL;
+  return user && mount && (user > lastInitial || mount > lastInitial);
+}
+
 // The caller supplies the path it obtained from /proc/self/cgroup, or the
 // hierarchy root for a partition test. A delegation never covers the latter.
 static inline int prodigyTestCgroupAllowed(int privateNamespace, int cgroup2, int hierarchyRoot,

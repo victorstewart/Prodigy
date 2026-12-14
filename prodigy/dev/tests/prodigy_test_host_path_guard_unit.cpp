@@ -10,6 +10,12 @@ int main()
     failures += !ok;
   };
 
+  expect(!prodigyTestPrivateNamespace(0, 4026532980ULL), "missing user namespace");
+  expect(!prodigyTestPrivateNamespace(4026531837ULL, 4026531832ULL), "initial mount on guest kernel");
+  expect(!prodigyTestPrivateNamespace(4026531837ULL, 4026531841ULL), "older initial mount");
+  expect(prodigyTestPrivateNamespace(4026531837ULL, 4026532980ULL), "private mount");
+  expect(prodigyTestPrivateNamespace(4026532981ULL, 4026531832ULL), "private user");
+
   expect(!prodigyTestCgroupAllowed(false, true, true, false, true), "initial namespaces");
   expect(!prodigyTestCgroupAllowed(true, false, false, true, false), "wrong filesystem");
   expect(!prodigyTestCgroupAllowed(true, true, false, false, false), "scope name alone");

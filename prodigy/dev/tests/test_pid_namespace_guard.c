@@ -50,7 +50,7 @@ void prodigyTestRequireCgroupBoundary(const char *path)
    struct stat user, mount;
    const int privateNamespace = stat("/proc/self/ns/user", &user) == 0 &&
                                 stat("/proc/self/ns/mnt", &mount) == 0 &&
-                                (user.st_ino != 4026531837ULL || mount.st_ino != 4026531841ULL);
+                                prodigyTestPrivateNamespace(user.st_ino, mount.st_ino);
    struct statfs fs;
    const int cgroup2 = statfs(path, &fs) == 0 && fs.f_type == CGROUP2_SUPER_MAGIC;
    const int hierarchyRoot = strcmp(path, "/sys/fs/cgroup") == 0;
