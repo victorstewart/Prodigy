@@ -8403,15 +8403,36 @@ public:
   // stops only the Prodigy that bootstrap started: a later start (another
   // bootstrap, perhaps by a Brain that took over as master) changes the
   // unit's InvocationID and makes this stop a no-op. Otherwise it stops
-  // whatever Prodigy runs.
-  static String remoteBootstrapStopCommand(const String& machineKey)
+  // whatever Prodigy runs, so the caller gates it with
+  // remoteBootstrapStopStillWanted.
+  static String remoteBootstrapStopCommand(const String& machineKey, bool& instanceKnown)
   {
     String stop = "systemctl stop prodigy"_ctv;
     String instance = {};
-    if (ProdigyRemoteBootstrapInstances::take(machineKey, instance) == false) return stop;
+    instanceKnown = ProdigyRemoteBootstrapInstances::take(machineKey, instance);
+    if (instanceKnown == false) return stop;
     String command = {};
     prodigyBuildInstanceConditionalStopCommand(prodigyRemoteBootstrapInstanceQuery, instance, stop, command);
     return command;
+  }
+
+  // The gate for a stop that cannot name the instance it was decided for,
+  // asked right before its command is sent: this Brain is still the master
+  // of the epoch that decided it, and still has no live Neuron on the
+  // machine, so nothing it knows to be serving runs there.
+  bool remoteBootstrapStopStillWanted(const ClusterMachine& clusterMachine, uint64_t epoch) const
+  {
+    if (weAreMaster == false || masterAuthorityEpoch != epoch) return false;
+    uint32_t resolvedPrivate4 = 0;
+    (void)resolveClusterMachinePrivate4(clusterMachine, resolvedPrivate4);
+    IPAddress peerAddress = {};
+    String peerAddressText = {};
+    const bool havePeerAddress = resolveClusterMachinePeerAddress(clusterMachine, peerAddress, peerAddressText);
+    Vector<ClusterMachinePeerAddress> peerAddresses;
+    resolveClusterMachinePeerAddresses(clusterMachine, peerAddresses);
+    const Machine *machine = findMachineByIdentity(clusterMachine.uuid, resolvedPrivate4, &peerAddresses,
+        havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr);
+    return machine == nullptr || neuronControlStreamActive(machine) == false;
   }
 
   virtual bool canSuspendRemoteBootstrap(void) const
@@ -8626,7 +8647,17 @@ public:
     plan.ssh.privateKeyPath = clusterMachine.ssh.privateKeyPath;
     plan.ssh.hostPublicKeyOpenSSH = clusterMachine.ssh.hostPublicKeyOpenSSH;
     const String machineKey = remoteBootstrapMachineKey(clusterMachine);
-    plan.stopCommand = remoteBootstrapStopCommand(machineKey);
+    bool instanceKnown = false;
+    plan.stopCommand = remoteBootstrapStopCommand(machineKey, instanceKnown);
+    std::function<bool()> stillWanted = {};
+    if (instanceKnown == false)
+    {
+      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+      const uint64_t epoch = masterAuthorityEpoch;
+      stillWanted = [this, lifetime, epoch, clusterMachine]() {
+        return lifetime.expired() == false && remoteBootstrapStopStillWanted(clusterMachine, epoch);
+      };
+    }
 
     bool useBootstrapSshKeyPackage = prodigyBootstrapSSHKeyPackageConfigured(brainConfig.bootstrapSshKeyPackage) && (plan.ssh.privateKeyPath.size() == 0 || plan.ssh.privateKeyPath.equals(brainConfig.bootstrapSshPrivateKeyPath) || ::access(plan.ssh.privateKeyPath.c_str(), R_OK) != 0);
     if (useBootstrapSshKeyPackage == false && plan.ssh.privateKeyPath.size() == 0)
@@ -8645,7 +8676,7 @@ public:
         plan.bootstrapSshKeyPackage = brainConfig.bootstrapSshKeyPackage;
       }
       plan.connectRetryBudgetMs = 10'000;
-      (void)ProdigyRemoteBootstrapStopper::start(machineKey, plan);
+      (void)ProdigyRemoteBootstrapStopper::start(machineKey, plan, {}, std::move(stillWanted));
       return;
     }
 
@@ -8690,7 +8721,7 @@ public:
       return;
     }
 
-    (void)prodigyRunBlockingSSHCommand(session, fd, plan.stopCommand, nullptr);
+    if (!stillWanted || stillWanted()) (void)prodigyRunBlockingSSHCommand(session, fd, plan.stopCommand, nullptr);
     libssh2_session_free(session);
     ::close(fd);
   }

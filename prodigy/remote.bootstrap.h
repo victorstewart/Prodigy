@@ -3217,10 +3217,10 @@ public:
     bool socketInstalled = false;
     bool closeCounted = false;
     // Connect, authenticate and run only onlyCommand, unless
-    // commandCancelled is set by then; its stdout lands in commandOutput.
+    // commandWanted says no once connected; its stdout lands in commandOutput.
     bool commandOnly = false;
     String onlyCommand = {};
-    std::shared_ptr<bool> commandCancelled = {};
+    std::function<bool()> commandWanted = {};
     int commandTimeoutMs = 120'000;
     String commandOutput = {};
     String failure = {};
@@ -3430,9 +3430,9 @@ public:
       prodigyLogRemoteBootstrapStep("ok", "connect", prepared.plan, nullptr);
       if (commandOnly)
       {
-        if (commandCancelled && *commandCancelled)
+        if (commandWanted && commandWanted() == false)
         {
-          complete(false, "command cancelled before it was sent"_ctv, true);
+          complete(false, "command no longer wanted when it was due to be sent"_ctv, true);
           co_return;
         }
         phase = Phase::running;
@@ -3572,20 +3572,20 @@ public:
 
   // Connects with preparedPlan's SSH settings and runs only command.
   void startCommandOnly(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, const String& command,
-                        std::shared_ptr<bool> cancelled = {}, int commandTimeoutMs = 120'000)
+                        std::function<bool()> wanted = {}, int commandTimeoutMs = 120'000)
   {
-    startTask(preparedPlan, true, command, std::move(cancelled), commandTimeoutMs);
+    startTask(preparedPlan, true, command, std::move(wanted), commandTimeoutMs);
   }
 
   void startTask(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, bool commandOnly, const String& command,
-                 std::shared_ptr<bool> cancelled, int commandTimeoutMs)
+                 std::function<bool()> wanted, int commandTimeoutMs)
   {
     Task *task = new Task();
     task->coordinator = this;
     task->prepared = preparedPlan;
     task->commandOnly = commandOnly;
     task->onlyCommand = command;
-    task->commandCancelled = std::move(cancelled);
+    task->commandWanted = std::move(wanted);
     if (commandTimeoutMs > 0) task->commandTimeoutMs = commandTimeoutMs;
     task->index = uint32_t(tasks.size());
     tasks.push_back(task);
@@ -3828,10 +3828,10 @@ private:
     live() -= 1;
   }
 
-  void run(const ProdigyPreparedRemoteBootstrapPlan& prepared, const String& command, std::shared_ptr<bool> cancelled,
+  void run(const ProdigyPreparedRemoteBootstrapPlan& prepared, const String& command, std::function<bool()> wanted,
            int commandTimeoutMs)
   {
-    coordinator.startCommandOnly(prepared, command, std::move(cancelled), commandTimeoutMs);
+    coordinator.startCommandOnly(prepared, command, std::move(wanted), commandTimeoutMs);
     while (coordinator.pendingTasks > 0 || coordinator.openSockets > 0)
     {
       co_await coordinator.suspend();
@@ -3869,16 +3869,16 @@ public:
     return count;
   }
 
-  // cancelled, when set before the command is sent, makes it a failure
-  // that never reaches the machine.
+  // wanted is asked once the session is authenticated, right before the
+  // command is sent; false makes it a failure that never reaches the machine.
   static void start(const ProdigyRemoteBootstrapPlan& plan, const String& command, Completion done,
-                    std::shared_ptr<bool> cancelled = {}, int commandTimeoutMs = 120'000)
+                    std::function<bool()> wanted = {}, int commandTimeoutMs = 120'000)
   {
     ProdigyRemoteSSHCommand *runner = new ProdigyRemoteSSHCommand();
     runner->done = std::move(done);
     ProdigyPreparedRemoteBootstrapPlan prepared = {};
     prepared.plan = plan;
-    runner->run(prepared, command, std::move(cancelled), commandTimeoutMs);
+    runner->run(prepared, command, std::move(wanted), commandTimeoutMs);
   }
 };
 
@@ -3913,11 +3913,16 @@ public:
   }
 
   // False if a stop of this machine is already in flight (it is not repeated).
+  // A stop whose command cannot name the instance it was decided for passes
+  // stillWanted: it is asked right before the command is sent.
   static bool start(const String& machineKey, const ProdigyRemoteBootstrapPlan& plan,
-                    std::function<void(bool, const String&)> done = {})
+                    std::function<void(bool, const String&)> done = {}, std::function<bool()> stillWanted = {})
   {
     if (inFlight().contains(machineKey)) return false;
     std::shared_ptr<bool> cancelled = inFlight()[machineKey].cancelled;
+    std::function<bool()> wanted = [cancelled, stillWanted = std::move(stillWanted)]() {
+      return *cancelled == false && (!stillWanted || stillWanted());
+    };
     ProdigyRemoteSSHCommand::start(plan, plan.stopCommand,
         [machineKey, done = std::move(done)](bool ok, const String&, const String& failure) {
           std::vector<std::function<void()>> waiters = {};
@@ -3929,7 +3934,7 @@ public:
           if (done) done(ok, failure);
           for (auto& ready : waiters) ready();
         },
-        cancelled);
+        std::move(wanted));
     return true;
   }
 

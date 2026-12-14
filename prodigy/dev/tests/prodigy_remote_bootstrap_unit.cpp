@@ -872,7 +872,7 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     runRing([&] { return ready && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
     std::fprintf(stderr, "REMOTE_STOP cancelled ok=%d ran=%d failure=%s\n", int(stopped), int(exists(marker)), stopFailure.c_str());
     suite.expect(!guardHit && ready && !readyInline && settledBeforeReady && !stopped && !exists(marker) &&
-                     std::strstr(stopFailure.c_str(), "cancelled") != nullptr,
+                     std::strstr(stopFailure.c_str(), "no longer wanted") != nullptr,
                  "remote_bootstrap_stop_is_cancelled_by_a_later_bootstrap_of_the_machine");
   }
 
@@ -945,6 +945,31 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     std::fprintf(stderr, "REMOTE_STOP instance skipped=%d matched=%d\n", int(skipped), int(exists(stopRan)));
     suite.expect(skipped, "remote_bootstrap_stop_skips_a_prodigy_started_after_the_decision");
     suite.expect(!guardHit && settled && stopped && exists(stopRan), "remote_bootstrap_stop_stops_the_instance_it_was_decided_for");
+  }
+
+  // A stop that cannot name an instance asks stillWanted right before its
+  // command is sent (the Brain: still the same master, machine still not
+  // registered). A no there sends nothing.
+  {
+    const String gatedRan = markerPath("gated-stop-ran");
+    plan.stopCommand.snprintf<"touch {}"_ctv>(gatedRan);
+    uint32_t asked = 0;
+    settled = stopped = false;
+    stopFailure.clear();
+    ProdigyRemoteBootstrapStopper::start(machine, plan,
+        [&](bool ok, const String& failure) { settled = true; stopped = ok; stopFailure.assign(failure); },
+        [&] { asked += 1; return false; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    const bool withheld = !guardHit && settled && !stopped && !exists(gatedRan) && asked == 1;
+    settled = stopped = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan,
+        [&](bool ok, const String&) { settled = true; stopped = ok; },
+        [&] { asked += 1; return true; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    std::fprintf(stderr, "REMOTE_STOP gated withheld=%d sent=%d asked=%u\n", int(withheld), int(exists(gatedRan)), asked);
+    suite.expect(withheld, "remote_bootstrap_stop_without_an_instance_is_withheld_when_no_longer_wanted");
+    suite.expect(!guardHit && settled && stopped && exists(gatedRan) && asked == 2,
+                 "remote_bootstrap_stop_without_an_instance_runs_when_still_wanted");
   }
 
   // B3: an adopted machine's resource probe. The blocking probe holds the
