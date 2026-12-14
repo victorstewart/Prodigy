@@ -279,7 +279,7 @@ then
 fi
 
 # The routable-upload server also serves TCP on the same routable address,
-# as App6 does for HTTPS beside QUIC; it echoes every byte.
+# as an HTTPS service beside QUIC would; it echoes every byte.
 container_tcp_port=18444
 tcp_wormhole=""
 if [[ -n "${routable_upload}" ]]

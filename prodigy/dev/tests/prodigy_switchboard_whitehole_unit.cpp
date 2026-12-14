@@ -4176,7 +4176,7 @@ static NetkitSegmentCapture sendUDPSegmentsThroughContainerNetkit(BPFProgram& pr
   return captured;
 }
 
-// The live probe and App6 both send QUIC with a UDP_SEGMENT cmsg. The
+// The live probe and the server both send QUIC with a UDP_SEGMENT cmsg. The
 // container netkit's single-segment GSO budget makes the kernel cut each train
 // into datagrams before ct_egress runs, and each datagram keeps its QUIC bytes
 // in page fragments rather than the linear head. Both legs must leave as one
@@ -4206,7 +4206,7 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
     return;
   }
 
-  // App6's UDP portal becomes a QUIC portal: client egress now selects the
+  // The server's UDP portal becomes a QUIC portal: client egress now selects the
   // server by decrypting the connection ID each datagram carries.
   const uint8_t key[16] = {
       0x31, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97, 0xa8,
@@ -4267,7 +4267,7 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
            reinterpret_cast<const uint8_t *>(udp + 1) + segmentBytes <= end;
   };
 
-  // Request leg: the probe's train to App6's routable address.
+  // Request leg: the probe's train to the server's routable address.
   NetkitSegmentCapture request = sendUDPSegmentsThroughContainerNetkit(
       clientEgress, clientAddress, clientPort, routable, 443, segmentBytes, train(true),
       [&](const uint8_t *l3, size_t bytes) -> bool {
@@ -4286,7 +4286,7 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
   expectNamed(request.matched == segmentCount && request.frames == segmentCount,
               "segment_train_request_leaves_every_datagram_encapsulated_to_server");
 
-  // Reply leg: App6's train back over the flow the exchanges established.
+  // Reply leg: the server's train back over the flow the exchanges established.
   NetkitSegmentCapture reply = sendUDPSegmentsThroughContainerNetkit(
       serverEgress, serverAddress, 8443, clientAddress, clientPort, segmentBytes, train(false),
       [&](const uint8_t *l3, size_t bytes) -> bool {
@@ -4515,8 +4515,8 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
     return;
   }
 
-  // Two machines in datacenter 0x01. App6 is container 0x4e on m1; the probe
-  // is container 0x22 on m4, which also owns App6's routable prefix.
+  // Two machines in datacenter 0x01. The server is container 0x4e on m1; the probe
+  // is container 0x22 on m4, which also owns the server's routable prefix.
   const uint8_t server[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
   const uint8_t client[5] = {0x01, 0x52, 0xdf, 0x39, 0x22};
   local_container_subnet6 serverSubnet = {};
@@ -4643,7 +4643,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
                 "installs_client_owned_hosted_ingress_route");
   }
 
-  // App6's portal: routable [2602:...::1]:443 selects the server's 8443.
+  // The server's portal: routable [2602:...::1]:443 selects the server's 8443.
   portal_definition portal = {};
   std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
   portal.port = htons(443);
@@ -4743,7 +4743,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
       return name;
     };
 
-    // m4: the probe sends to App6's routable address.
+    // m4: the probe sends to the server's routable address.
     std::vector<uint8_t> request = makeIPv6L4EthernetFrame(clientSource, routable, proto, clientPort, 443);
     if (proto == IPPROTO_TCP)
     {
@@ -4764,7 +4764,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
                   step("request_bypasses_prefix_owner_hosted_ingress"));
     }
 
-    // m1: host ingress selects App6 and rewrites the destination.
+    // m1: host ingress selects the server and rewrites the destination.
     expectNamed(run(serverHost, clientOutput, 0, serverHostOutput, &mark) == TC_ACT_REDIRECT &&
                     mark == SWITCHBOARD_WORMHOLE_SKB_MARK,
                 step("server_host_redirects_request_to_server"));
@@ -4781,7 +4781,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
     expectNamed(run(serverIngress, serverHostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, delivered, nullptr) == NETKIT_PASS,
                 step("server_ingress_admits_request"));
 
-    // m1: App6 replies from its container address and listening port.
+    // m1: the server replies from its container address and listening port.
     std::vector<uint8_t> reply = makeIPv6L4EthernetFrame(serverAddress, clientSource, proto, 8443, clientPort, replyPayload);
     if (proto == IPPROTO_TCP)
     {

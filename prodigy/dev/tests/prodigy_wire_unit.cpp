@@ -2246,7 +2246,7 @@ int main(int argc, char **argv)
           !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
     }
     suite.expect(mothershipRejected && neuronRejected && containerRejected,
-                 "retired_nametag_qualification_topics_rejected");
+                 "retired_three_site_qualification_topics_rejected");
 
     // Seed authority version 5 carried the qualification seed-fault tail. A
     // persisted or delivered v5 authority must fail closed on decode.

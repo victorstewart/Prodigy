@@ -8,7 +8,7 @@
 #include <prodigy/stateful.shard.groups.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
-// recovery and the Nametag source baseline) relayed over control streams.
+// recovery and the source baseline) relayed over control streams.
 constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 
 #pragma once
