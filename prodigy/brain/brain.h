@@ -1402,6 +1402,47 @@ public:
   String contactDigest;
 };
 
+// One ordered representation covers both reservation indexes in replication
+// and election digests. A zero cursor denotes an absent (pre-v12) frontier.
+struct ProdigyApplicationIDFrontier {
+  uint16_t cursor = 0;
+  Vector<std::pair<uint16_t, String>> entries;
+};
+
+template <typename ValidName = decltype(&prodigyApplicationNameValid)>
+static inline bool prodigyApplicationIDFrontierValid(
+    const ProdigyApplicationIDFrontier& frontier, ValidName validName = prodigyApplicationNameValid)
+{
+  if (!frontier.cursor || frontier.entries.size() > UINT16_MAX) return false;
+  uint16_t previous = 0;
+  bytell_hash_set<String> names;
+  for (const auto& [id, name] : frontier.entries)
+  {
+    // Explicit reservation of the final ID cannot advance the cursor past
+    // it. Earlier free IDs remain available until allocation reaches the end.
+    if (id <= previous || (id != UINT16_MAX && id >= frontier.cursor) ||
+        !validName(name) || !names.insert(name).second) return false;
+    previous = id;
+  }
+  return true;
+}
+
+// Only install a validated frontier. Neither index may borrow the frame.
+static inline void prodigyInstallApplicationIDs(const ProdigyApplicationIDFrontier& f,
+    bytell_hash_map<String, uint16_t>& byName, bytell_hash_map<uint16_t, String>& byID, uint16_t& cursor)
+{
+  byName.clear();
+  byID.clear();
+  for (const auto& [id, name] : f.entries)
+  {
+    String owned;
+    owned.assign(name);
+    byName.emplace(owned, id);
+    byID.emplace(id, std::move(owned));
+  }
+  cursor = f.cursor;
+}
+
 class ProdigyMasterAuthorityStateTransition
 {
 public:
@@ -1411,7 +1452,7 @@ public:
   // COUSIN routes and MASQUE gateway authorities). Writers never select them
   // for that reason any more; a peer may still send them, and the runtime
   // state decoder rejects every non-empty retired record.
-  constexpr static uint8_t currentVersion = 11;
+  constexpr static uint8_t currentVersion = 12;
 
   uint8_t version = 1;
   bool supportedVersion() const { return version >= 1 && version <= currentVersion; }
@@ -1420,6 +1461,7 @@ public:
   Vector<BrainReplicatedContainerRuntimeState> servingRuntimeStates;
   // Versions three and later reserve the retired stateless-admission plan
   // container (always empty); version four only signalled paired fences.
+  ProdigyApplicationIDFrontier applicationIDs = {};
 };
 
 // Synchronous writer view. Neither reference escapes Bitsery's call.
@@ -1429,6 +1471,7 @@ struct ProdigyMasterAuthorityTransitionView {
   uint8_t version = 1;
   BrainConfig brainConfig = {};
   ProdigyAuthorityRuntimeProjection projection = {};
+  ProdigyApplicationIDFrontier applicationIDs = {};
 };
 
 static inline void prodigyClearServingElectionMaps(BrainReplicatedContainerRuntimeState& state)
@@ -1448,6 +1491,12 @@ static void prodigySerializeAuthorityTransition(S& serializer, Transition& trans
   using Serializer = std::remove_cvref_t<S>;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
+    if (transition.applicationIDs.cursor)
+    {
+      if (!prodigyApplicationIDFrontierValid(transition.applicationIDs)) return;
+      transition.version = 12;
+    }
+    else if (transition.version >= 12 || !transition.applicationIDs.entries.empty()) return;
     if (prodigyMachineFragmentAssignmentsValid(transition.runtimeState.machineFragmentAssignments) == false) return;
     if (std::any_of(transition.runtimeState.transportCredentialEnrollmentOperations.begin(),
           transition.runtimeState.transportCredentialEnrollmentOperations.end(),
@@ -1511,6 +1560,32 @@ static void prodigySerializeAuthorityTransition(S& serializer, Transition& trans
     serializer.value1b(retiredPairRootCount);
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       if (retiredPairRootCount != 0) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+  if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    transition.applicationIDs = {};
+  if (transition.version >= 12)
+  {
+    auto& frontier = transition.applicationIDs;
+    serializer.value2b(frontier.cursor);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (!frontier.cursor)
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    serializer.container(frontier.entries, UINT16_MAX, [](auto& nested, auto& entry) {
+      nested.value2b(entry.first);
+      if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
+        nested.text1b(entry.second, ProdigySDK::MaxApplicationNameBytes);
+      else
+      {
+        String name;
+        nested.text1b(name, ProdigySDK::MaxApplicationNameBytes);
+        entry.second.assign(name);
+      }
+    });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (!prodigyApplicationIDFrontierValid(frontier)) serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
 }
 
@@ -2667,6 +2742,45 @@ public:
   bool isValidReservedApplicationName(const String& applicationName) const
   {
     return prodigyApplicationNameValid(applicationName);
+  }
+
+  bool canInstallApplicationIDFrontier(const ProdigyApplicationIDFrontier& incoming) const
+  {
+    if (incoming.cursor < nextReservableApplicationID ||
+        reservedApplicationIDsByName.size() != reservedApplicationNamesByID.size() ||
+        !prodigyApplicationIDFrontierValid(incoming, [this](const String& name) {
+          return isValidReservedApplicationName(name);
+        })) return false;
+    size_t retained = 0;
+    for (const auto& [id, name] : incoming.entries)
+    {
+      auto byID = reservedApplicationNamesByID.find(id);
+      if (byID == reservedApplicationNamesByID.end()) continue;
+      auto byName = reservedApplicationIDsByName.find(name);
+      if (!byID->second.equals(name) || byName == reservedApplicationIDsByName.end() ||
+          byName->second != id) return false;
+      ++retained;
+    }
+    return retained == reservedApplicationNamesByID.size();
+  }
+
+  bool captureApplicationIDFrontier(ProdigyApplicationIDFrontier& out) const
+  {
+    out = {};
+    ProdigyApplicationIDFrontier captured;
+    captured.cursor = nextReservableApplicationID;
+    captured.entries.reserve(reservedApplicationNamesByID.size());
+    for (const auto& [id, name] : reservedApplicationNamesByID)
+    {
+      auto& entry = captured.entries.emplace_back();
+      entry.first = id;
+      entry.second.assign(name);
+    }
+    std::sort(captured.entries.begin(), captured.entries.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (!canInstallApplicationIDFrontier(captured)) return false;
+    out = std::move(captured);
+    return true;
   }
 
   bool isValidReservedServiceName(const String& serviceName) const
@@ -10318,6 +10432,7 @@ public:
           transition.servingRuntimeStates, transition.runtimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(transition.runtimeState)) return false;
     if (transportCredentialLifecycleOperationsPresent()) transition.version = 9;
+    if (authorityCommitTimeoutMs && !captureApplicationIDFrontier(transition.applicationIDs)) return false;
     // Replication receipts bind the recovery witness. Elections compare only
     // cluster-wide authority: every Brain owns a different local coordinator.
     transition.projection.canonicalElectionFrontier = canonicalElectionFrontier;
