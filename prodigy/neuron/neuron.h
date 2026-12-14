@@ -2201,9 +2201,24 @@ protected:
     }
   }
 
-  static DeferredHardwareInventoryResult collectDeferredHardwareInventoryResult(void)
+  // Kernel-wide tunables such as transparent hugepages belong to the daemon's
+  // Neuron only when it runs directly on its machine. A fake machine in a test
+  // cluster runs the same daemon in its own cgroup namespace on a shared kernel.
+  bool ownsMachineKernel(void) const
+  {
+    return ownsMachineRootCgroup() && prodigyProcessInInitialKernelNamespaces();
+  }
+
+  static DeferredHardwareInventoryResult collectDeferredHardwareInventoryResult(bool machineKernelOwned)
   {
     DeferredHardwareInventoryResult result = {};
+    // Configure before measuring, so the report describes the machine as it
+    // will run containers. Each retry reapplies the same idempotent policy.
+    MachineToolCapture transparentHugepages = {};
+    if (prodigyConfigureTransparentHugepages(machineKernelOwned, String(prodigyTransparentHugepageSysfsRoot), transparentHugepages) == false)
+    {
+      basics_log("error: neuron could not disable transparent hugepages: %s\n", transparentHugepages.failure.c_str());
+    }
     ProdigyMachineHardwareCollectorOptions hardwareCollectorOptions = {};
     // This already runs on the deferred inventory worker.  Route discovery is
     // required for family-specific egress placement, while benchmarks remain
@@ -2212,6 +2227,7 @@ protected:
     hardwareCollectorOptions.collectOptionalBenchmarks = false;
     hardwareCollectorOptions.verifyQuotaRoot = ContainerManager::containerQuotaRootSample;
     prodigyCollectMachineHardwareProfile(result.hardware, hardwareCollectorOptions);
+    result.hardware.memory.captures.push_back(std::move(transparentHugepages));
     serializeMachineHardwareProfileForBrainTransport(result.hardware, result.serializedHardwareProfile);
     return result;
   }
@@ -2558,11 +2574,12 @@ protected:
     PRODIGY_DEBUG_LOG( "neuron deferred hardware begin wakeFD=%d\n", deferredHardwareInventoryWake.fd);
     PRODIGY_DEBUG_FLUSH();
 
-    std::thread([this]() mutable {
+    const bool ownsKernel = ownsMachineKernel();
+    std::thread([this, ownsKernel]() mutable {
       DeferredHardwareInventoryResult result = {};
       try
       {
-        result = collectDeferredHardwareInventoryResult();
+        result = collectDeferredHardwareInventoryResult(ownsKernel);
       } catch (const std::exception& ex)
       {
         basics_log("Neuron deferred hardware inventory threw exception=%s\n", ex.what());

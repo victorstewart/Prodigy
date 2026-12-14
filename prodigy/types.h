@@ -8216,7 +8216,14 @@ static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHa
 {
   hardware.captures.clear();
   hardware.cpu.captures.clear();
-  hardware.memory.captures.clear();
+  // The transparent hugepage result is the machine's configuration, not a raw
+  // tool dump: a few short lines that every report keeps.
+  Vector<MachineToolCapture> transparentHugepages = {};
+  for (const MachineToolCapture& capture : hardware.memory.captures)
+  {
+    if (capture.tool.equal("transparent_hugepage"_ctv)) transparentHugepages.push_back(capture);
+  }
+  hardware.memory.captures = std::move(transparentHugepages);
 
   for (MachineDiskHardwareProfile& disk : hardware.disks)
   {
