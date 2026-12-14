@@ -450,8 +450,8 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     replica.whiteholes.emplace_back();
     assert(prodigyDeploymentStoreKind(replica) == DeploymentIdentityStoreKind::graph);
     assert(prodigyGraphDeploymentPlanCanonical(replica, true) && prodigyGraphDeploymentPlan(replica));
+    // Without a client prefix the replica was told no clients service.
     auto parameters = parametersFor(replica);
-    parameters.advertisesOnPorts.erase(0);
     parameters.statefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
     Whitehole egress = replica.whiteholes[0]; egress.hasAddress = true;
     egress.address = IPAddress("2001:db8::9", true); egress.sourcePort = 12011; egress.bindingNonce = 93;
@@ -485,8 +485,8 @@ static void expectGraphRulesFollowThePlanNotTheApplicationID()
     assert(prodigyDeploymentStoreKind(plan) == DeploymentIdentityStoreKind::kv && !prodigyGraphDeploymentPlan(plan));
     auto parameters = parametersFor(plan);
     const auto roles = StatefulMeshRoles::forShardGroup(plan.stateful, app, 0);
-    parameters.statefulMeshRoles = roles; parameters.statefulMeshRoles.topologyBridge = 0;
-    parameters.advertisesOnPorts[roles.cousin] = 12004; parameters.advertisesOnPorts[roles.sharding] = 12005;
+    parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::cousins) | roleBit(ProdigySDK::ServiceRole::sharding);
+    addOwnService(parameters, roles.cousin, 12004); addOwnService(parameters, roles.sharding, 12005);
     NeuronContainerBootstrap bootstrap; String failure;
     const bool recovered = prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
         observedCreatedAtMs, bootstrap, &failure);
