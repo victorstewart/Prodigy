@@ -13,12 +13,14 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <limits.h>
+#include <memory>
 #include <poll.h>
 #include <openssl/rand.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include <networking/includes.h>
 #include <services/bitsery.h>
@@ -3112,8 +3114,10 @@ public:
     bool success = false;
     bool socketInstalled = false;
     bool closeCounted = false;
-    // Connect, authenticate and run only prepared.plan.stopCommand.
+    // Connect, authenticate and run only prepared.plan.stopCommand, unless
+    // stopCancelled is set by then.
     bool stopOnly = false;
+    std::shared_ptr<bool> stopCancelled = {};
     String failure = {};
     String activeStep = {};
 
@@ -3320,6 +3324,11 @@ public:
       prodigyLogRemoteBootstrapStep("ok", "connect", prepared.plan, nullptr);
       if (stopOnly)
       {
+        if (stopCancelled && *stopCancelled)
+        {
+          complete(false, "stop cancelled: the machine is being bootstrapped again"_ctv, true);
+          co_return;
+        }
         phase = Phase::running;
         suspendIndex = nextSuspendIndex();
         runCommandStep("stop", prepared.plan.stopCommand);
@@ -3411,12 +3420,14 @@ public:
     awaitCompletion();
   }
 
-  void startPreparedPlan(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, bool stopOnly = false)
+  void startPreparedPlan(const ProdigyPreparedRemoteBootstrapPlan& preparedPlan, bool stopOnly = false,
+                         std::shared_ptr<bool> stopCancelled = {})
   {
     Task *task = new Task();
     task->coordinator = this;
     task->prepared = preparedPlan;
     task->stopOnly = stopOnly;
+    task->stopCancelled = std::move(stopCancelled);
     task->index = uint32_t(tasks.size());
     tasks.push_back(task);
     pendingTasks += 1;
@@ -3627,10 +3638,21 @@ public:
 // plan's connect budget, the 120 s authentication deadline and the 120 s
 // command timeout. The stopper frees itself one Ring timer after its last
 // socket closed, so no Ring handler still runs on its task.
+//
+// A stop is issued for one bootstrap attempt and identifies it by the
+// machine (machineKey) alone, so it must never reach a Prodigy that a later
+// bootstrap of the same machine started. Any bootstrap of a machine first
+// calls beforeBootstrap: a stop that has not yet sent its command is
+// cancelled, and the bootstrap starts only after the stop settled, so a stop
+// command already sent finishes before the new install runs. At most one
+// stop per machine is in flight.
 class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
   ProdigyRemoteBootstrapCoordinator coordinator = {};
   TimeoutPacket retire = {};
+  String machineKey = {};
+  std::shared_ptr<bool> cancelled = std::make_shared<bool>(false);
   std::function<void(bool, const String&)> done = {};
+  std::vector<std::function<void()>> settledWaiters = {};
   bool ok = false;
   String failure = {};
 
@@ -3644,9 +3666,21 @@ class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
     live() -= 1;
   }
 
+  static bytell_hash_map<String, ProdigyRemoteBootstrapStopper *>& inFlight(void)
+  {
+    static bytell_hash_map<String, ProdigyRemoteBootstrapStopper *> stoppers;
+    return stoppers;
+  }
+
+  static ProdigyRemoteBootstrapStopper *find(const String& machineKey)
+  {
+    auto it = inFlight().find(machineKey);
+    return it == inFlight().end() ? nullptr : it->second;
+  }
+
   void run(const ProdigyPreparedRemoteBootstrapPlan& prepared)
   {
-    coordinator.startPreparedPlan(prepared, true);
+    coordinator.startPreparedPlan(prepared, true, cancelled);
     while (coordinator.pendingTasks > 0 || coordinator.openSockets > 0)
     {
       co_await coordinator.suspend();
@@ -3667,11 +3701,14 @@ class ProdigyRemoteBootstrapStopper final : public TimeoutDispatcher {
   void dispatchTimeout(TimeoutPacket *packet) override
   {
     if (packet != &retire) return;
+    if (find(machineKey) == this) inFlight().erase(machineKey);
     std::function<void(bool, const String&)> notify = std::move(done);
+    std::vector<std::function<void()>> waiters = std::move(settledWaiters);
     const bool stopped = ok;
     String stopFailure = std::move(failure);
     delete this;
     if (notify) notify(stopped, stopFailure);
+    for (auto& ready : waiters) ready();
   }
 
 public:
@@ -3682,13 +3719,43 @@ public:
     return count;
   }
 
-  static void start(const ProdigyRemoteBootstrapPlan& plan, std::function<void(bool, const String&)> done = {})
+  // False if a stop of this machine is already in flight (it is not repeated).
+  static bool start(const String& machineKey, const ProdigyRemoteBootstrapPlan& plan,
+                    std::function<void(bool, const String&)> done = {})
   {
+    if (find(machineKey) != nullptr) return false;
     ProdigyRemoteBootstrapStopper *stopper = new ProdigyRemoteBootstrapStopper();
+    stopper->machineKey = machineKey;
     stopper->done = std::move(done);
+    inFlight().insert_or_assign(machineKey, stopper);
     ProdigyPreparedRemoteBootstrapPlan prepared = {};
     prepared.plan = plan;
     stopper->run(prepared);
+    return true;
+  }
+
+  // Before bootstrapping machineKey: cancels a stop not yet sent and calls
+  // ready once no stop of the machine is in flight (inline if none is).
+  static void beforeBootstrap(const String& machineKey, std::function<void()> ready)
+  {
+    ProdigyRemoteBootstrapStopper *stopper = find(machineKey);
+    if (stopper == nullptr)
+    {
+      ready();
+      return;
+    }
+    *stopper->cancelled = true;
+    stopper->settledWaiters.push_back(std::move(ready));
+  }
+
+  // For a bootstrap that cannot wait: cancels a stop not yet sent and says
+  // whether one is still in flight.
+  static bool cancelBeforeBlockingBootstrap(const String& machineKey)
+  {
+    ProdigyRemoteBootstrapStopper *stopper = find(machineKey);
+    if (stopper == nullptr) return false;
+    *stopper->cancelled = true;
+    return true;
   }
 };
 

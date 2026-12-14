@@ -767,33 +767,15 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
   Ring::shuttingDown = false;
   if (Ring::getRingFD() <= 0) Ring::createRing(128, 128, 8192, 2048, -1, -1, 0);
 
-  ProdigyRemoteBootstrapPlan plan = {};
-  plan.ssh.address.assign("127.0.0.1"_ctv);
-  plan.ssh.port = sshd.port;
-  plan.ssh.user.assign("root"_ctv);
-  plan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
-  plan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
-  plan.stopCommand.assign("sleep 1"_ctv);
-  plan.connectRetryBudgetMs = 5'000;
-
-  bool settled = false;
-  bool stopped = false;
-  String stopFailure = {};
-  const auto began = Clock::now();
-  ProdigyRemoteBootstrapStopper::start(plan, [&](bool ok, const String& failure) {
-    settled = true;
-    stopped = ok;
-    stopFailure.assign(failure);
-  });
-  const double callMs = msSince(began);
-
+  // Runs the Ring until done() or a 30 s guard; returns the worst gap
+  // between 5 ms ticks.
   class Tick final : public TimeoutDispatcher {
   public:
     TimeoutPacket packet = {};
     Clock::time_point began = {};
     Clock::time_point last = {};
     double worstGapMs = 0;
-    bool *settled = nullptr;
+    std::function<bool()> done = {};
     bool guardHit = false;
     void arm(void)
     {
@@ -807,23 +789,121 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
       const auto now = Clock::now();
       worstGapMs = std::max(worstGapMs, std::chrono::duration<double, std::milli>(now - last).count());
       last = now;
-      if (*settled && ProdigyRemoteBootstrapStopper::live() == 0) { Ring::exit = true; return; }
+      if (done()) { Ring::exit = true; return; }
       if (now - began > std::chrono::seconds(30)) { guardHit = true; Ring::exit = true; return; }
       arm();
     }
-  } tick;
-  tick.began = began;
-  tick.last = Clock::now();
-  tick.settled = &settled;
-  tick.arm();
-  Ring::start();
-  Ring::exit = false;
+  };
+  auto runRing = [&](std::function<bool()> done, bool *guardHit = nullptr) -> double {
+    Tick tick;
+    tick.began = Clock::now();
+    tick.last = tick.began;
+    tick.done = std::move(done);
+    tick.arm();
+    Ring::exit = false;
+    Ring::start();
+    Ring::exit = false;
+    if (guardHit) *guardHit = tick.guardHit;
+    return tick.worstGapMs;
+  };
+  auto markerPath = [&](const char *name) {
+    String path = {};
+    path.snprintf<"{}/{}"_ctv>(sshd.root, String(name));
+    return path;
+  };
+  auto exists = [](const String& path) {
+    String text = {};
+    text.assign(path);
+    return ::access(text.c_str(), F_OK) == 0;
+  };
+
+  ProdigyRemoteBootstrapPlan plan = {};
+  plan.ssh.address.assign("127.0.0.1"_ctv);
+  plan.ssh.port = sshd.port;
+  plan.ssh.user.assign("root"_ctv);
+  plan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+  plan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+  plan.stopCommand.assign("sleep 1"_ctv);
+  plan.connectRetryBudgetMs = 5'000;
+  const String machine = "127.0.0.1:test"_ctv;
+
+  bool settled = false;
+  bool stopped = false;
+  String stopFailure = {};
+  auto began = Clock::now();
+  ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String& failure) {
+    settled = true;
+    stopped = ok;
+    stopFailure.assign(failure);
+  });
+  const double callMs = msSince(began);
+  bool guardHit = false;
+  const double worstGapMs = runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
   const double totalMs = msSince(began);
   std::fprintf(stderr, "REMOTE_STOP ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f failure=%s\n",
-               int(stopped), callMs, tick.worstGapMs, totalMs, stopFailure.c_str());
-  suite.expect(settled && stopped && !tick.guardHit && totalMs >= 900 && ProdigyRemoteBootstrapStopper::live() == 0,
+               int(stopped), callMs, worstGapMs, totalMs, stopFailure.c_str());
+  suite.expect(settled && stopped && !guardHit && totalMs >= 900 && ProdigyRemoteBootstrapStopper::live() == 0,
                "remote_bootstrap_stop_completes_on_the_ring");
-  suite.expect(callMs < 5 && tick.worstGapMs < 50, "remote_bootstrap_stop_keeps_the_ring_serving");
+  suite.expect(callMs < 5 && worstGapMs < 50, "remote_bootstrap_stop_keeps_the_ring_serving");
+
+  // A bootstrap of the same machine before the stop sent its command cancels
+  // it: the stop never runs, and the bootstrap starts after it settled.
+  {
+    const String marker = markerPath("cancelled-stop-ran");
+    plan.stopCommand.snprintf<"touch {}"_ctv>(marker);
+    settled = stopped = false;
+    stopFailure.clear();
+    bool ready = false;
+    bool settledBeforeReady = false;
+    suite.expect(ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String& failure) {
+                   settled = true;
+                   stopped = ok;
+                   stopFailure.assign(failure);
+                 }) &&
+                     ProdigyRemoteBootstrapStopper::start(machine, plan) == false,
+                 "remote_bootstrap_stop_runs_once_per_machine");
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(machine, [&] {
+      ready = true;
+      settledBeforeReady = settled;
+    });
+    const bool readyInline = ready;
+    runRing([&] { return ready && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    std::fprintf(stderr, "REMOTE_STOP cancelled ok=%d ran=%d failure=%s\n", int(stopped), int(exists(marker)), stopFailure.c_str());
+    suite.expect(!guardHit && ready && !readyInline && settledBeforeReady && !stopped && !exists(marker) &&
+                     std::strstr(stopFailure.c_str(), "cancelled") != nullptr,
+                 "remote_bootstrap_stop_is_cancelled_by_a_later_bootstrap_of_the_machine");
+  }
+
+  // A stop whose command is already running finishes before the bootstrap
+  // of the same machine may start.
+  {
+    const String began1 = markerPath("stop-began");
+    const String ended1 = markerPath("stop-ended");
+    plan.stopCommand.snprintf<"touch {}; sleep 1; touch {}"_ctv>(began1, ended1);
+    settled = stopped = false;
+    bool ready = false;
+    bool endedBeforeReady = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String&) {
+      settled = true;
+      stopped = ok;
+    });
+    runRing([&] { return exists(began1); }, &guardHit);
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(machine, [&] {
+      ready = true;
+      endedBeforeReady = exists(ended1);
+    });
+    runRing([&] { return ready && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    suite.expect(!guardHit && ready && endedBeforeReady && settled && stopped,
+                 "remote_bootstrap_waits_for_a_stop_already_running_on_the_machine");
+  }
+
+  // No stop in flight: the bootstrap proceeds at once.
+  {
+    bool ready = false;
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(machine, [&] { ready = true; });
+    suite.expect(ready && !ProdigyRemoteBootstrapStopper::cancelBeforeBlockingBootstrap(machine),
+                 "remote_bootstrap_without_a_stop_in_flight_starts_inline");
+  }
 
   Ring::shutdownForExec();
   Ring::interfacer = nullptr;

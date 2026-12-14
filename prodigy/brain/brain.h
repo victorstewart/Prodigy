@@ -8386,6 +8386,19 @@ public:
     return mergePendingAddMachinesTopology(operation, nullptr, mergedTopology, failure);
   }
 
+  // Names the machine a bootstrap or a bootstrap stop reaches: the SSH
+  // address stopClusterMachineBootstrap resolves, and the port. Both sides
+  // derive it from the ClusterMachine, so a stop and a later bootstrap of the
+  // same machine always agree.
+  static String remoteBootstrapMachineKey(const ClusterMachine& clusterMachine)
+  {
+    String key = {};
+    String address = {};
+    if (prodigyResolveClusterMachineSSHAddress(clusterMachine, address) == false) return key;
+    key.snprintf<"{}:{itoa}"_ctv>(address, uint64_t(clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22));
+    return key;
+  }
+
   virtual bool canSuspendRemoteBootstrap(void) const
   {
     return RingDispatcher::dispatcher != nullptr && Ring::getRingFD() > 0;
@@ -8435,7 +8448,15 @@ public:
       { failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv); return false; }
     }
 
-    coordinator.startPreparedPlan(prepared);
+    // A stop of an earlier attempt on this machine must not reach the
+    // Prodigy this bootstrap starts: cancel it if unsent, and start only
+    // once it settled. The held count keeps the coordinator's waiters waiting.
+    coordinator.pendingTasks += 1;
+    ProdigyRemoteBootstrapCoordinator *owner = &coordinator;
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(remoteBootstrapMachineKey(clusterMachine), [owner, prepared]() {
+      owner->pendingTasks -= 1;
+      owner->startPreparedPlan(prepared);
+    });
     return true;
   }
 
@@ -8492,6 +8513,13 @@ public:
       { failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv); return false; }
     }
 
+    if (ProdigyRemoteBootstrapStopper::cancelBeforeBlockingBootstrap(remoteBootstrapMachineKey(clusterMachine)))
+    {
+      // Its stop command may already be running; this path cannot wait for it.
+      failure.assign("a stop of an earlier bootstrap attempt on this machine is still in flight"_ctv);
+      return failBootstrap();
+    }
+
     Vector<ProdigyPreparedRemoteBootstrapPlan> preparedPlans = {};
     preparedPlans.push_back(std::move(prepared));
     if (prodigyExecutePreparedRemoteBootstrapPlans(preparedPlans, nullptr, &failure) == false)
@@ -8533,7 +8561,7 @@ public:
         plan.bootstrapSshKeyPackage = brainConfig.bootstrapSshKeyPackage;
       }
       plan.connectRetryBudgetMs = 10'000;
-      ProdigyRemoteBootstrapStopper::start(plan);
+      (void)ProdigyRemoteBootstrapStopper::start(remoteBootstrapMachineKey(clusterMachine), plan);
       return;
     }
 
