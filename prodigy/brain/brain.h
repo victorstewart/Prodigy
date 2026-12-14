@@ -52,6 +52,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/acme.certbot.h>
+#include <prodigy/command.capture.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/cluster.bootstrap.h>
 #include <prodigy/cluster.machine.helpers.h>
@@ -5921,6 +5922,30 @@ public:
     job.lockFD = -1;
   }
 
+  // Killed Certbot children not yet reaped. Each still holds the Certbot
+  // directories (and a certonly its lock), so neither certonly nor
+  // update_account starts while one remains. Shared with each reaper so a
+  // late reap after this Brain is gone touches only the counter.
+  std::shared_ptr<uint32_t> publicTlsCertbotChildrenReaping = std::make_shared<uint32_t>(0);
+
+  void handOffKilledPublicTlsCertbotChild(pid_t pid, int& lockFD, const char *what)
+  {
+    std::shared_ptr<uint32_t> reaping = publicTlsCertbotChildrenReaping;
+    const int heldLock = lockFD;
+    lockFD = -1;
+    *reaping += 1;
+    if (ProdigyKilledChildReaper::killAndReap(pid, what, [reaping, heldLock]() mutable {
+          int lock = heldLock;
+          prodigyReleaseCertbotLockFD(lock);
+          *reaping -= 1;
+        }) == false)
+    {
+      int lock = heldLock;
+      prodigyReleaseCertbotLockFD(lock);
+      *reaping -= 1;
+    }
+  }
+
   void cancelPublicTlsCertbotProcess(const String& key)
   {
     auto jobIt = publicTlsCertbotJobs.find(key);
@@ -5935,8 +5960,9 @@ public:
       prodigySignalProcess(pid, SIGTERM);
       if (waitpid(pid, &status, WNOHANG) == 0)
       {
-        prodigySignalProcess(pid, SIGKILL);
-        (void)waitpid(pid, &status, 0);
+        // Reaped on the Ring when it exits; this thread does not wait. The
+        // job's lock and the Certbot directories stay held until then.
+        handOffKilledPublicTlsCertbotChild(pid, jobIt->second.lockFD, "certbot");
       }
     }
     releasePublicTlsCertbotLock(jobIt->second);
@@ -17925,9 +17951,11 @@ public:
           ++it;
           continue;
         }
-        prodigySignalProcess(job.pid, SIGKILL);
-        result = waitpid(job.pid, &status, 0);
-        waitErrno = result < 0 ? errno : 0;
+        // The timed-out child is reaped on the Ring when it exits; the job
+        // ends now with the timeout as its failure.
+        handOffKilledPublicTlsCertbotChild(job.pid, job.lockFD, "certbot");
+        result = job.pid;
+        waitErrno = 0;
         failure.assign("certbot process timed out"_ctv);
       }
 
@@ -17991,8 +18019,8 @@ public:
       prodigySignalProcess(publicTlsACMEAccountContactJob.pid, SIGTERM);
       if (waitpid(publicTlsACMEAccountContactJob.pid, &status, WNOHANG) == 0)
       {
-        prodigySignalProcess(publicTlsACMEAccountContactJob.pid, SIGKILL);
-        (void)waitpid(publicTlsACMEAccountContactJob.pid, &status, 0);
+        int noLock = -1;
+        handOffKilledPublicTlsCertbotChild(publicTlsACMEAccountContactJob.pid, noLock, "certbot update_account");
       }
     }
     publicTlsACMEAccountContactJob = {};
@@ -18047,8 +18075,9 @@ public:
         {
           return true;
         }
-        prodigySignalProcess(job.pid, SIGKILL);
-        result = waitpid(job.pid, &status, 0);
+        int noLock = -1;
+        handOffKilledPublicTlsCertbotChild(job.pid, noLock, "certbot update_account");
+        result = job.pid;
         failure.assign("certbot update_account timed out"_ctv);
       }
       if (failure.size() == 0 && result < 0)
@@ -18073,7 +18102,8 @@ public:
     }
 
     if (brainConfig.acme.accountEmail.size() == 0 || brainConfig.acme.termsAgreed == false || brainConfig.clusterUUID == 0 ||
-        nowMs < publicTlsACMEAccountContactNextAttemptMs || publicTlsCertbotJobs.empty() == false)
+        nowMs < publicTlsACMEAccountContactNextAttemptMs || publicTlsCertbotJobs.empty() == false ||
+        *publicTlsCertbotChildrenReaping != 0)
     {
       return false;
     }
@@ -18145,7 +18175,8 @@ public:
   {
     uint32_t started = 0;
     (void)reapPublicTlsCertbotProcesses(nowMs);
-    const bool accountContactUpdateRunning = advancePublicTlsACMEAccountContact(nowMs, paths);
+    const bool accountContactUpdateRunning =
+        advancePublicTlsACMEAccountContact(nowMs, paths) || *publicTlsCertbotChildrenReaping != 0;
     for (PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
     {
       if (certificate.releasePending)

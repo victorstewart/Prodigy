@@ -29,6 +29,7 @@
 #include <vector>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <net/if.h>
@@ -19983,6 +19984,47 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     suite.expect(brain.publicTlsCertbotJobs.empty(), "public_tls_reap_drops_a_job_with_no_process");
     suite.expect(bystander > 0 && ::waitpid(bystander, &bystanderStatus, WNOHANG) == bystander,
                  "public_tls_reap_of_a_job_with_no_process_leaves_other_children_alone");
+
+    // A timed-out certbot is killed and handed to the Ring to reap: the Brain
+    // does not wait for it, and the job's lock stays held until the child is
+    // reaped, so no other certbot runs on the same directories meanwhile.
+    {
+      ScopedAsyncMothershipRing ring = {};
+      const std::filesystem::path lockPath = certbotTemp.path / "hung-certbot.lock";
+      const int heldLock = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      suite.expect(heldLock >= 0 && ::flock(heldLock, LOCK_EX | LOCK_NB) == 0, "public_tls_hung_certbot_fixture_lock_held");
+      const pid_t hung = ::fork();
+      if (hung == 0)
+      {
+        for (;;) ::pause();
+      }
+      PublicTlsCertbotJob job = {};
+      job.pid = hung;
+      job.startedAtMs = 1;
+      job.lockFD = heldLock;
+      brain.publicTlsCertbotJobs.insert_or_assign("hung-certbot-job"_ctv, job);
+      (void)brain.reapPublicTlsCertbotProcesses(Time::now<TimeResolution::ms>());
+      suite.expect(brain.publicTlsCertbotJobs.empty(), "public_tls_timed_out_certbot_job_ends");
+      auto unreaped = [&] {
+        siginfo_t info = {};
+        return hung > 1 && ::waitid(P_PID, id_t(hung), &info, WEXITED | WNOHANG | WNOWAIT) == 0;
+      };
+      auto lockFree = [&] {
+        const int probe = ::open(lockPath.c_str(), O_RDWR | O_CLOEXEC);
+        const bool free = probe >= 0 && ::flock(probe, LOCK_EX | LOCK_NB) == 0;
+        if (probe >= 0) ::close(probe);
+        return free;
+      };
+      suite.expect(unreaped(), "public_tls_timed_out_certbot_is_not_reaped_on_the_calling_thread");
+      suite.expect(lockFree() == false, "public_tls_timed_out_certbot_keeps_its_lock_until_reaped");
+      suite.expect(ring.runUntil([&] { return unreaped() == false && lockFree(); }, 5'000),
+                   "public_tls_timed_out_certbot_is_reaped_on_the_ring_and_its_lock_released");
+      if (unreaped() && hung > 1)
+      {
+        (void)::kill(hung, SIGKILL);
+        (void)::waitpid(hung, nullptr, 0);
+      }
+    }
   }
 
   {

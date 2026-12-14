@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <fcntl.h>
 #include <signal.h>
 #include <poll.h>
@@ -545,3 +547,120 @@ inline void ProdigyCommandCapture::State::ownerCompleted(void)
 {
    owner->completed();
 }
+
+// Kills a child this process started and reaps it on the Ring, without
+// waiting on the calling thread. The caller hands the child over and forgets
+// it: the Ring's waitid reaps it whenever the kernel delivers its exit, then
+// runs `reaped` (which must not outlive anything it captures by reference). A
+// child still unreaped after overdueMs (uninterruptible sleep) is logged once
+// as an error and still reaped when it exits. Ring-thread only.
+class ProdigyKilledChildReaper final : public RingMultiplexer,
+                                       public TimeoutDispatcher,
+                                       public WaitableProcess
+{
+public:
+
+   constexpr static uint64_t overdueMs = 5'000;
+
+   // Returns false (and signals nothing) for a pid at or below 1.
+   static bool killAndReap(pid_t pid, const char *what, std::function<void()> reaped = {})
+   {
+      if (pid <= 1)
+      {
+         return false;
+      }
+      (void)prodigySignalProcess(pid, SIGKILL);
+      (new ProdigyKilledChildReaper(pid, what, std::move(reaped)))->start();
+      return true;
+   }
+
+   // Live reapers, for tests and shutdown diagnostics.
+   static uint32_t& live(void)
+   {
+      static uint32_t count = 0;
+      return count;
+   }
+
+private:
+
+   pid_t pid;
+   const char *what;
+   std::function<void()> reaped;
+   TimeoutPacket overdue = {};
+   bool waitPending = false;
+   bool overduePending = false;
+   bool overdueCancellationRequested = false;
+
+   ProdigyKilledChildReaper(pid_t killedPid, const char *description, std::function<void()> onReaped)
+       : pid(killedPid),
+         what(description),
+         reaped(std::move(onReaped))
+   {
+      live() += 1;
+   }
+
+   ~ProdigyKilledChildReaper()
+   {
+      RingDispatcher::eraseMultiplexee(this);
+      live() -= 1;
+   }
+
+   void start(void)
+   {
+      RingDispatcher::installMultiplexee(this, this);
+      waitPending = true;
+      Ring::queueWaitid(this, P_PID, id_t(pid));
+      overdue.dispatcher = this;
+      overdue.setTimeoutMs(overdueMs);
+      overduePending = true;
+      Ring::queueTimeout(&overdue);
+   }
+
+   void destroyIfDone(void)
+   {
+      if (!waitPending && !overduePending)
+      {
+         delete this;
+      }
+   }
+
+   void waitidResultHandler(void *waiter, int result) override
+   {
+      if (waiter != this || !waitPending)
+      {
+         return;
+      }
+      waitPending = false;
+      if (result < 0)
+      {
+         basics_log("error: killed %s pid=%d could not be reaped: %s\n", what, int(pid), strerror(-result));
+      }
+      if (reaped)
+      {
+         auto notify = std::move(reaped);
+         reaped = {};
+         notify();
+      }
+      if (overduePending && !overdueCancellationRequested)
+      {
+         overdueCancellationRequested = true;
+         Ring::queueCancelTimeout(&overdue);
+      }
+      destroyIfDone();
+   }
+
+   void dispatchTimeout(TimeoutPacket *packet) override
+   {
+      if (packet != &overdue || !overduePending)
+      {
+         return;
+      }
+      overduePending = false;
+      if (!overdueCancellationRequested && waitPending)
+      {
+         basics_log("error: killed %s pid=%d not reaped within %llu ms; reaping it when it exits\n",
+                    what, int(pid), (unsigned long long)overdueMs);
+      }
+      destroyIfDone();
+   }
+};

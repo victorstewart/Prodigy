@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 class TestSuite
@@ -283,6 +284,57 @@ int main(void)
                             ProdigyCommandCapture::Clock::now() + std::chrono::seconds(2),
                             &failure) && output == "after-cancel"_ctv,
                 "command_capture_ring_remains_usable_after_cancellation_cleanup");
+
+   // A killed child handed to the reaper is reaped by the Ring's waitid, the
+   // callback runs, and the reaper frees itself once its overdue timer is
+   // cancelled. Nothing at or below pid 1 is signalled.
+   {
+      const pid_t child = ::fork();
+      if (child == 0)
+      {
+         for (;;) ::pause();
+      }
+      bool reaped = false;
+      class Stop final : public TimeoutDispatcher
+      {
+      public:
+
+         TimeoutPacket timer;
+         uint32_t ticks = 0;
+         bool *reaped = nullptr;
+
+         void dispatchTimeout(TimeoutPacket *packet) override
+         {
+            if (packet != &timer) return;
+            ticks += 1;
+            if ((*reaped && ProdigyKilledChildReaper::live() == 0) || ticks > 300)
+            {
+               Ring::exit = true;
+               return;
+            }
+            timer.clear();
+            timer.setTimeoutMs(10);
+            Ring::queueTimeout(&timer);
+         }
+      } stop;
+      stop.reaped = &reaped;
+      stop.timer.dispatcher = &stop;
+      stop.timer.setTimeoutMs(10);
+      suite.expect(child > 1 && ProdigyKilledChildReaper::killAndReap(child, "test child", [&] { reaped = true; }),
+                   "killed_child_reaper_accepts_a_child");
+      Ring::exit = false;
+      Ring::queueTimeout(&stop.timer);
+      Ring::start();
+      Ring::exit = false;
+      siginfo_t info = {};
+      suite.expect(reaped && ProdigyKilledChildReaper::live() == 0 &&
+                       ::waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG) == -1 && errno == ECHILD,
+                   "killed_child_reaper_reaps_on_the_ring_and_frees_itself");
+      suite.expect(ProdigyKilledChildReaper::killAndReap(1, "init", {}) == false &&
+                       ProdigyKilledChildReaper::killAndReap(0, "group", {}) == false &&
+                       ProdigyKilledChildReaper::live() == 0,
+                   "killed_child_reaper_refuses_pid_zero_and_one");
+   }
 
    return suite.failed == 0 ? 0 : 1;
 }
