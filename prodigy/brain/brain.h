@@ -10713,9 +10713,9 @@ public:
       return reject("stateful preparation requires settled current replicated authority");
     auto *deployment = deployed->second;
     const auto& plan = deployment->plan;
-    if ((plan.config.applicationID != 3 && plan.config.applicationID != 4) || !plan.isStateful ||
+    if (prodigyDeploymentStoreKind(plan) != DeploymentIdentityStoreKind::kv ||
         (plan.stateful.writerMode == StatefulWriterMode::allMasters) || shardGroup >= deployment->nShardGroups)
-      return reject("stateful preparation requires one selected Hot/Cold writer shard");
+      return reject("stateful preparation requires one selected kv-store writer shard");
     report.selectedShardGroup = shardGroup; report.nShardGroups = deployment->nShardGroups;
     BitseryEngine::serialize(report.normalizedDeploymentPlan, plan);
     uint32_t clients = 0;
@@ -10893,6 +10893,7 @@ public:
         reason = "member-updating-in-place";
       else if (updatingInPlace && quarantineReport == false) reason = "member-updating-in-place";
       else if (deployment->plan.config.applicationID != report.applicationID) reason = "application-mismatch";
+      else if (prodigyDeploymentStoreKind(deployment->plan) != report.storeKind) reason = "store-kind-mismatch";
       else if (target->shardGroup != report.shardGroup) reason = "shard-group-mismatch";
       else if (deployment->nShardGroups != report.nShardGroups) reason = "shard-count-mismatch";
       // The predecessor released the member to the successor's view when it
@@ -11264,7 +11265,8 @@ public:
     auto deployed = deployments.find(request.targetDeploymentID);
     if (deployed == deployments.end() || !deployed->second) return;
     auto *owner = deployed->second;
-    if (!owner->plan.isStateful || owner->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+    if (prodigyDeploymentStoreKind(owner->plan) != DeploymentIdentityStoreKind::kv ||
+        owner->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         owner->plan.useHostNetworkNamespace || owner->nShardGroups != request.nShardGroups || owner->next || owner->previous) return;
     ProdigyAllMastersSeedBootstrap binding;
     binding.targetClusterUUID = request.targetClusterUUID;
@@ -11324,7 +11326,7 @@ public:
         !statefulServingResourceObservationSupported(container->machine) ||
         container->deploymentID != cut.sourceDeploymentID || container->state != ContainerState::healthy ||
         !container->runtimeReady || statefulReseedRequired(container) || statefulReseedPredecessorExcluded(container) || !owner->plan.isStateful ||
-        owner->plan.config.applicationID != cut.applicationID || cut.applicationID < 2 || cut.applicationID > 5 ||
+        owner->plan.config.applicationID != cut.applicationID || prodigyDeploymentStoreKind(owner->plan) != cut.storeKind ||
         owner->nShardGroups != cut.nShardGroups || container->shardGroup != cut.shardGroup ||
         std::find(owner->containers.begin(), owner->containers.end(), container) == owner->containers.end()) return false;
     BrainReplicatedContainerRuntimeState state;
@@ -39016,16 +39018,13 @@ public:
     // Local topology handoff seed receipts belonged to the retired native
     // sibling replay; nothing consumes them.
     if (receipt.protocolVersion == ProdigyStatefulStoreReceipt::localHandoffSeedVersion) return;
-    const uint16_t applicationID = container->second->applicationID;
-    const DeploymentIdentityStoreKind expected =
-        (applicationID == MeshRegistry::Hot::applicationID || applicationID == MeshRegistry::Cold::applicationID)
-            ? DeploymentIdentityStoreKind::kv
-            : ((applicationID == MeshRegistry::Pulse::applicationID || applicationID == MeshRegistry::Radar::applicationID)
-                ? DeploymentIdentityStoreKind::graph : DeploymentIdentityStoreKind::unknown);
+    // Store receipts come from kv and graph stores; the plan declares which.
     const auto deployment = deployments.find(receipt.deploymentID);
-    if (expected == DeploymentIdentityStoreKind::unknown || receipt.storeKind != expected ||
+    if (deployment == deployments.end() || deployment->second == nullptr) return;
+    const DeploymentIdentityStoreKind expected = prodigyDeploymentStoreKind(deployment->second->plan);
+    if ((expected != DeploymentIdentityStoreKind::kv && expected != DeploymentIdentityStoreKind::graph) ||
+        receipt.storeKind != expected ||
         receipt.shardGroup != container->second->shardGroup || receipt.nShardGroups == 0 ||
-        deployment == deployments.end() || deployment->second == nullptr ||
         receipt.nShardGroups != deployment->second->nShardGroups) return;
     auto found = std::find_if(statefulStoreReceiptCaches.begin(), statefulStoreReceiptCaches.end(), [&](const auto& value) {
       return value.receipt.localContainerUUID == receipt.localContainerUUID;
@@ -49367,10 +49366,9 @@ public:
           !prodigyIsSHA256HexDigest(deployment->plan.config.containerBlobSHA256)) return false;
       if (deployment->plan.isStateful)
       {
-        // The runtime rollover keeps these application owners and their
-        // storage.
-        const auto app = deployment->plan.config.applicationID;
-        if ((app != 3 && app != 4) || deployment->plan.stateful.neverShard ||
+        // The runtime rollover keeps a shardable kv store's owners and
+        // their storage.
+        if (prodigyDeploymentStoreKind(deployment->plan) != DeploymentIdentityStoreKind::kv ||
             deployment->statefulWorkerTopologyUpgradePending ||
             std::any_of(package->runtimeState.statefulServingAuthorities.begin(),
                         package->runtimeState.statefulServingAuthorities.end(), [&](const auto& authority) {
@@ -51245,7 +51243,7 @@ public:
                 // only after all three current Neuron identities converge.
                 if (observedPlan->isStateful && (observedPlan->stateful.writerMode == StatefulWriterMode::allMasters))
                   (void)observeAllMastersDeploymentIdentityCohort(deploymentID, report);
-                else if (requestedVersion >= 7 && observedPlan->config.applicationID == MeshRegistry::Hot::applicationID &&
+                else if (requestedVersion >= 7 && prodigyDeploymentStoreKind(*observedPlan) == DeploymentIdentityStoreKind::kv &&
                          liveDeployment->nShardGroups == 1)
                   (void)observeStatefulPreparationCohort(deploymentID, 0, report);
 
@@ -51261,11 +51259,7 @@ public:
                   BrainReplicatedContainerRuntimeState runtime = {};
                   if (!captureReplicatedContainerRuntimeState(container, runtime)) { complete = false; continue; }
                   DeploymentIdentityStatefulMember member = {};
-                  member.storeKind = observedPlan->config.applicationID == MeshRegistry::Hot::applicationID ||
-                          observedPlan->config.applicationID == MeshRegistry::Cold::applicationID
-                      ? DeploymentIdentityStoreKind::kv
-                      : (observedPlan->config.applicationID == MeshRegistry::Truth::applicationID
-                          ? DeploymentIdentityStoreKind::truth : DeploymentIdentityStoreKind::graph);
+                  member.storeKind = prodigyDeploymentStoreKind(*observedPlan);
                   member.shardGroup = container->shardGroup;
                   member.replicaUUID = member.containerUUID = container->uuid;
                   member.clusterUUID = brainConfig.clusterUUID;

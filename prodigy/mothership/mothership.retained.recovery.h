@@ -325,10 +325,10 @@ static inline bool mothershipPrepareRetainedRecoverySnapshot(
 {
   if (failure) failure->clear();
   for (const auto& state : snapshot.masterAuthority.containerRuntimeStates) {
-    const uint16_t app = state.plan.config.applicationID;
-    if (app != 2 && app != 5) continue;
+    // A graph store is what its approved plan declares, not an application ID.
     auto approved = approvedPlans.find(state.plan.config.deploymentID());
-    if (approved == approvedPlans.end() || state.plan.shardGroup != 0 ||
+    if (approved == approvedPlans.end() || !prodigyGraphDeploymentPlan(approved->second)) continue;
+    if (state.plan.shardGroup != 0 ||
         !prodigyGraphTopologyCanonical(approved->second, state.plan.statefulTopology, state.plan.nShardGroups)) {
       if (failure) failure->assign("retained graph runtime is outside its group-zero authority"_ctv);
       return false;

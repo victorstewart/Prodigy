@@ -6235,7 +6235,9 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreReseed& v
 static inline bool prodigyStatefulStoreReseedValid(const ProdigyStatefulStoreReseed& value,
                                                    bool fromLocalContainer = false) {
   return (value.protocolVersion == value.version || value.checksBootstrap() || value.stagesMember() || value.retiresMember()) &&
-      (value.applicationID == 3 || value.applicationID == 4) &&
+      // Only a kv store reseeds one member.  The Brain checks the kind against
+      // the target deployment's plan; the application ID proves nothing.
+      value.applicationID != 0 &&
       value.storeKind == DeploymentIdentityStoreKind::kv && value.targetDeploymentID != 0 &&
       uint16_t(value.targetDeploymentID >> 48) == value.applicationID && value.targetContainerUUID != 0 &&
       value.shardGroup < value.nShardGroups && (value.response || (!value.required && !value.staged)) &&
@@ -6289,8 +6291,9 @@ template <typename S> static void serialize(S&& s, ProdigyStatefulStoreSourceCut
   s.text1b(v.failure, 1024);
 }
 static inline bool prodigyStatefulStoreSourceCutValid(const ProdigyStatefulStoreSourceCut& v) {
-  const bool kind = ((v.applicationID == 2 || v.applicationID == 5) && v.storeKind == DeploymentIdentityStoreKind::graph) ||
-      ((v.applicationID == 3 || v.applicationID == 4) && v.storeKind == DeploymentIdentityStoreKind::kv);
+  // The Brain checks the kind against the source deployment's plan.
+  const bool kind = v.applicationID != 0 &&
+      (v.storeKind == DeploymentIdentityStoreKind::graph || v.storeKind == DeploymentIdentityStoreKind::kv);
   if (((v.protocolVersion != v.version && v.protocolVersion != v.manifestVersion) || !kind) || v.operationUUID == 0 || v.requestUUID == 0 ||
       v.sourceClusterUUID == 0 || v.sourceContainerUUID == 0 || v.sourceDeploymentID == 0 ||
       uint16_t(v.sourceDeploymentID >> 48) != v.applicationID || v.nShardGroups == 0 || v.shardGroup >= v.nShardGroups ||
@@ -13269,6 +13272,23 @@ public:
   bool hasApiCredentialPolicy = false;
   DeploymentApiCredentialPolicy apiCredentialPolicy;
 };
+
+// The store protocol a stateful deployment speaks follows from what its plan
+// declares, never from the application ID Mothership happened to assign it:
+//   kv:    a store that may shard (neverShard unset);
+//   graph: a one-group store whose members all write, or the older
+//          retained-source profile with one writer and one egress whitehole;
+//   truth: a one-group single writer with no egress, which owns its own
+//          global writer election.
+static inline DeploymentIdentityStoreKind prodigyDeploymentStoreKind(const DeploymentPlan& plan)
+{
+  if (!plan.isStateful) return DeploymentIdentityStoreKind::unknown;
+  if (!plan.stateful.neverShard) return DeploymentIdentityStoreKind::kv;
+  if (plan.stateful.writerMode == StatefulWriterMode::allMasters || plan.whiteholes.size() == 1)
+    return DeploymentIdentityStoreKind::graph;
+  if (plan.whiteholes.empty()) return DeploymentIdentityStoreKind::truth;
+  return DeploymentIdentityStoreKind::unknown;
+}
 
 template <typename S>
 static void serialize(S&& serializer, DeploymentPlan& plan)

@@ -21574,7 +21574,7 @@ LOCAL_RUNTIME
     exit(EXIT_FAILURE);
   }
 
-  // Captures one exact native Hot store boundary for diagnosis.  This is not a
+  // Captures one exact native kv store boundary for diagnosis.  This is not a
   // deployment, recovery, or seed-authority operation: Brain remains the sole
   // owner that decides whether the named live member is a healthy incarnation,
   // and a known cut must be released before reporting success. The existing
@@ -21590,10 +21590,10 @@ LOCAL_RUNTIME
         prodigyParseCanonicalHex128(String(argv[2]), containerUUID) && containerUUID != 0 &&
         prodigyParseCanonicalHex128(String(argv[3]), operationUUID) && operationUUID != 0 &&
         mothershipParseUnsignedArgument(argv[4], UINT32_MAX, shardGroup) &&
-        mothershipParseUnsignedArgument(argv[5], UINT32_MAX, shardCount) && shardCount == 3 && shardGroup < shardCount;
+        mothershipParseUnsignedArgument(argv[5], UINT32_MAX, shardCount) && shardGroup < shardCount;
     if (!valid)
     {
-      failure.assign("usage: observeStatefulStoreSourceCut CLUSTER HOT_DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID SHARD_GROUP SHARD_COUNT (Hot requires SHARD_COUNT=3)"_ctv);
+      failure.assign("usage: observeStatefulStoreSourceCut CLUSTER KV_DEPLOYMENT_ID CONTAINER_UUID OPERATION_UUID SHARD_GROUP SHARD_COUNT"_ctv);
     }
     if (valid)
     {
@@ -21601,13 +21601,9 @@ LOCAL_RUNTIME
       valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure) && cluster.clusterUUID != 0;
     }
     // The source-cut validator owns the complete live-incarnation proof. Keep
-    // this CLI narrow: it observes Hot only and cannot be repurposed for a
-    // generic arbitrary-store snapshot request.
-    if (valid && uint16_t(deploymentID >> 48) != MeshRegistry::Hot::applicationID)
-    {
-      valid = false;
-      failure.assign("source deployment is not Hot"_ctv);
-    }
+    // this CLI narrow: it asks for a kv-store cut only, and Brain refuses it
+    // unless the named deployment's plan declares a kv store with this shard
+    // count.
 
     ProdigyStatefulStoreSourceCut request = {};
     ProdigyStatefulStoreSourceCut proof = {};
@@ -21619,7 +21615,7 @@ LOCAL_RUNTIME
       request.sourceClusterUUID = cluster.clusterUUID;
       request.sourceDeploymentID = deploymentID;
       request.sourceContainerUUID = containerUUID;
-      request.applicationID = MeshRegistry::Hot::applicationID;
+      request.applicationID = ApplicationConfig::extractApplicationID(deploymentID);
       request.storeKind = DeploymentIdentityStoreKind::kv;
       request.shardGroup = uint32_t(shardGroup);
       request.nShardGroups = uint32_t(shardCount);
@@ -33337,7 +33333,7 @@ int main(int argc, char *argv[])
     message.append("restoreTestClusterLegacyControllerSource [name|clusterUUID] [source operation UUID] [source bundle SHA256] [successor bundle SHA256] [--status]\n");
     message.append("\tvalidates or reports a retained, test-only v6 legacy bootstrap source restore; a lifecycle transaction fails closed until its durable restore journal is admitted\n");
     message.append("\treplaces an idle sole test Brain through the retained provider and reconciles its exact worker cohort to the approved bundle\n");
-    message.append("observeStatefulStoreSourceCut [cluster] [Hot deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
+    message.append("observeStatefulStoreSourceCut [cluster] [kv deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
     message.append("\tcaptures, checks, and releases one exact healthy Hot native source-cut proof\n");
     message.append("reseedStatefulStore [serialized MothershipStatefulReseedIntent path]\n");
     message.append("\tverifies a history-gap report, seeds a held replacement from one exact local member, and checks native serving readiness\n");
