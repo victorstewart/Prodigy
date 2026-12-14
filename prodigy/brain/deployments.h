@@ -11598,31 +11598,42 @@ public:
     return restoredState == ContainerState::healthy || restoredReady;
   }
 
-  // What a restored subscription may put in the mesh. A served member never
-  // subscribes to a prior group's sharding or cousin role again: its copy is
-  // complete, and a new pairing would undo the cull that told the prior
-  // groups the copy is over. Pairings it still holds are restored, so a cull
-  // the previous master never ran still reaches the prior groups.
-  bool restoredSubscriptionEntersMesh(const ContainerView *container, const Subscription& subscription,
-                                      ContainerState restoredState, bool restoredReady) const
+  // Restores a member's shard-growth state from a recorded plan: the
+  // follower's replicated plan or the Neuron's upload. A served member keeps
+  // no prior group's sharding or cousin subscription: its copy is complete,
+  // and a relaunch must not subscribe again and undo the cull that told the
+  // prior groups the copy is over. The Neuron's plan still carries those
+  // entries after the cull, so they are dropped here, before the caller
+  // enters the plan into the mesh. Pairings the member still holds are
+  // restored by the caller, so a cull the previous master never ran still
+  // reaches the prior groups. Growth was never culled, and is resumed, when
+  // a newest-group member that has not served holds such a subscription or
+  // any member of that group still holds such a pairing.
+  void restoreShardGrowthSubscriptions(ContainerView *container, const ContainerPlan& recorded,
+                                       ContainerState restoredState, bool restoredReady)
   {
-    if (!serviceBlueprintActiveAtContainerState(subscription, restoredState)) return false;
-    return !(statefulPriorGroupService(container, subscription.service) &&
-             statefulMemberServed(container, restoredState, restoredReady));
-  }
-
-  // A restored member of the newest group that still holds a prior group's
-  // subscription means that group's growth was never culled: resume it.
-  void noteRestoredShardGrowth(const ContainerView *container)
-  {
-    if (!plan.isStateful || nShardGroups < 2 || container == nullptr || container->shardGroup != nShardGroups - 1) return;
+    if (!plan.isStateful || container == nullptr || !container->isStateful) return;
+    const bool served = statefulMemberServed(container, restoredState, restoredReady);
+    Vector<uint64_t> prior = {};
     for (const auto& [service, subscription] : container->subscriptions)
     {
       (void)subscription;
-      if (!statefulPriorGroupService(container, service)) continue;
+      if (statefulPriorGroupService(container, service)) prior.push_back(service);
+    }
+    bool paired = false;
+    for (const auto& [service, pairings] : recorded.subscriptionPairings.map)
+    {
+      if (!pairings.empty() && statefulPriorGroupService(container, service)) paired = true;
+    }
+    if (served)
+    {
+      for (uint64_t service : prior) container->subscriptions.erase(service);
+    }
+    if (nShardGroups < 2 || container->shardGroup != nShardGroups - 1) return;
+    if ((prior.empty() == false && !served) || paired)
+    {
       deployingNewShardGroup = true;
       armShardGroupReadyWhenNewestHealthy();
-      return;
     }
   }
 

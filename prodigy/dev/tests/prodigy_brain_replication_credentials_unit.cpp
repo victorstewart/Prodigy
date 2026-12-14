@@ -36927,6 +36927,7 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     deployment.verticalResizeUnobservedMembers.insert(uuid);
   }
+  static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
 };
 
 // An uncovered stateful resize sends every member its grant in the same
@@ -44718,39 +44719,112 @@ static void testShardGrowthCullIsFinalAcrossTakeover(TestSuite& suite)
     culled = culled && priorPairings(recipient) == 0 && !holdsPrior(recipient->subscriptions);
   suite.expect(resumed && culled, "shard_growth_takeover_between_health_and_cull_still_culls");
 
-  // A relaunch after the cull does not subscribe again.
-  recipients[0]->state = ContainerState::crashedRestarting;
-  recipients[0]->runtimeReady = false;
-  deployment.handleContainerStateChange(recipients[0], false);
-  serve(recipients[0]);
-  suite.expect(priorPairings(recipients[0]) == 0, "shard_growth_relaunch_after_cull_does_not_pair_with_the_prior_group");
+  // A relaunch after the cull does not subscribe again. The Neuron reports
+  // the relaunched process scheduled, the state a prior group's sharding
+  // subscription starts at.
+  auto relaunch = [&](ContainerView *member) -> uint32_t {
+    member->state = ContainerState::crashedRestarting;
+    member->runtimeReady = false;
+    deployment.handleContainerStateChange(member, false);
+    member->state = ContainerState::scheduled;
+    deployment.handleContainerStateChange(member, false);
+    const uint32_t pairings = priorPairings(member);
+    serve(member);
+    return pairings + priorPairings(member);
+  };
+  suite.expect(beforeCull.plan.subscriptions.find(prior.sharding)->second.startAt == ContainerState::scheduled &&
+                   relaunch(recipients[0]) == 0,
+               "shard_growth_relaunch_after_cull_does_not_pair_with_the_prior_group");
 
-  // Either restore path with the pre-cull plan: a member that has served
-  // never enters the mesh for a prior group's role; one that has not served
-  // still does.
+  // The follower path with a served member's plan that still carries the
+  // prior-group entries but no pairing to them (the cull ran): nothing is
+  // entered, nothing is kept, growth is not resumed.
   {
-    auto subscription = [&](uint64_t service) -> const Subscription& { return beforeCull.plan.subscriptions.find(service)->second; };
+    ContainerPlan stale = beforeCull.plan;
+    stale.subscriptionPairings.clear();
+    stale.advertisementPairings.clear();
+    Mesh restoreMesh = {};
     ContainerView restored = {};
-    brain.mesh = nullptr;
-    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, beforeCull.plan);
+    brain.mesh = &restoreMesh;
+    brain.applyContainerRuntimePlanToView(&restored, &machines[1], &deployment, stale);
+    ContainerView priorMember = {};
+    priorMember.uuid = uint128_t(0x621a41);
+    priorMember.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[0].fragment, 91);
+    restoreMesh.advertise(prior.sharding, &priorMember, 7001, false);
+    restoreMesh.advertise(prior.cousin, &priorMember, 7002, false);
+    const uint32_t entered = priorPairings(&restored);
+    restoreMesh.stopAllAdvertisments(&priorMember);
+    restoreMesh.stopAllSubscriptions(&restored);
     brain.mesh = &mesh;
-    const bool servedHealthy = !deployment.restoredSubscriptionEntersMesh(&restored, subscription(prior.sharding), ContainerState::healthy, true) &&
-        !deployment.restoredSubscriptionEntersMesh(&restored, subscription(prior.cousin), ContainerState::healthy, true);
-    const bool servedRelaunching = !deployment.restoredSubscriptionEntersMesh(&restored, subscription(prior.sharding), ContainerState::scheduled, false);
-
-    ContainerPlan unservedPlan = beforeCull.plan;
-    unservedPlan.state = ContainerState::scheduled;
-    unservedPlan.runtimeReady = false;
-    unservedPlan.subscriptions.find(StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1).seeding)->second.startAt = ContainerState::healthy;
-    ContainerView unserved = {};
-    brain.mesh = nullptr;
-    brain.applyContainerRuntimePlanToView(&unserved, &machines[1], &deployment, unservedPlan);
-    brain.mesh = &mesh;
-    const bool unservedEnters = deployment.restoredSubscriptionEntersMesh(&unserved, subscription(prior.sharding), ContainerState::scheduled, false);
-    suite.expect(servedHealthy && servedRelaunching && unservedEnters,
+    suite.expect(entered == 0 && !holdsPrior(restored.subscriptions) && !deployment.deployingNewShardGroup,
                  "shard_growth_restored_served_member_never_subscribes_to_the_prior_group");
   }
   deployment.deployingNewShardGroup = false;
+
+  // The Neuron upload path, driven through a real stateUpload. The Neuron's
+  // own plan keeps the prior-group entries after the cull.
+  for (uint32_t index = 1; index < memberCount; ++index) brain.neurons.insert(&machines[index].neuron);
+  auto upload = [&](ContainerView *member, ContainerPlan& plan) -> void {
+    plan.addresses.clear();
+    plan.addresses.emplace_back(member->meshAddress, uint8_t(128));
+    String frame = {};
+    uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = uint8_t(brain.brainConfig.datacenterFragment);
+    fragment.mpfx[0] = uint8_t(member->machine->fragment >> 16);
+    fragment.mpfx[1] = uint8_t(member->machine->fragment >> 8);
+    fragment.mpfx[2] = uint8_t(member->machine->fragment);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, plan);
+    Message::appendValue(frame, serializedPlan);
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(&member->machine->neuron, reinterpret_cast<Message *>(frame.data()));
+  };
+  auto neuronPlan = [&](ContainerView *member) -> ContainerPlan {
+    ContainerPlan plan = member->generatePlan(deployment.plan, deployment.nShardGroups);
+    plan.subscriptions.insert_or_assign(prior.sharding, beforeCull.plan.subscriptions.find(prior.sharding)->second);
+    plan.subscriptions.insert_or_assign(prior.cousin, beforeCull.plan.subscriptions.find(prior.cousin)->second);
+    return plan;
+  };
+  {
+    ContainerPlan stale = neuronPlan(recipients[1]);
+    upload(recipients[1], stale);
+    const bool tracked = brain.containers.contains(recipients[1]->uuid) && brain.containers[recipients[1]->uuid] == recipients[1];
+    const bool kept = holdsPrior(recipients[1]->subscriptions);
+    const bool resumed = deployment.deployingNewShardGroup;
+    const uint32_t uploaded = priorPairings(recipients[1]);
+    suite.expect(tracked && !kept && !resumed && uploaded == 0 && relaunch(recipients[1]) == 0,
+                 "neuron_upload_of_a_served_member_after_the_cull_never_pairs_with_the_prior_group");
+  }
+  {
+    // The same member's Neuron before the cull holds the prior pairings:
+    // growth was never culled, so it resumes.
+    ContainerPlan held = neuronPlan(recipients[1]);
+    for (const auto& [service, pairings] : beforeCull.plan.subscriptionPairings)
+    {
+      if (service != prior.sharding && service != prior.cousin) continue;
+      for (const SubscriptionPairing& pairing : pairings) held.subscriptionPairings.insert(service, pairing);
+    }
+    const bool hadPairing = held.subscriptionPairings.hasEntriesFor(prior.sharding) || held.subscriptionPairings.hasEntriesFor(prior.cousin);
+    upload(recipients[1], held);
+    suite.expect(hadPairing && deployment.deployingNewShardGroup, "neuron_upload_holding_a_prior_pairing_resumes_growth");
+    deployment.cullShardingServices();
+  }
+  {
+    // A recipient whose copy is not complete still pairs with the prior
+    // group when its Neuron uploads it, and growth resumes.
+    ContainerPlan unserved = neuronPlan(recipients[2]);
+    unserved.state = ContainerState::scheduled;
+    unserved.runtimeReady = false;
+    unserved.subscriptions.find(StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1).seeding)->second.startAt = ContainerState::healthy;
+    upload(recipients[2], unserved);
+    suite.expect(priorPairings(recipients[2]) > 0 && holdsPrior(recipients[2]->subscriptions) && deployment.deployingNewShardGroup,
+                 "neuron_upload_of_an_unserved_recipient_pairs_with_the_prior_group");
+    serve(recipients[2]);
+    deployment.cullShardingServices();
+  }
+  for (uint32_t index = 1; index < memberCount; ++index) brain.neurons.erase(&machines[index].neuron);
 
   // Follower restore of the live plan: subscriptions only as active at the
   // recorded state; a recipient restored before its first health report has
@@ -44799,6 +44873,285 @@ static void testShardGrowthCullIsFinalAcrossTakeover(TestSuite& suite)
     brain.machines.erase(&machine);
   }
   brain.racks.erase(rack.uuid);
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
+// ContainerView::setSubscriptionStart is the one owner of a subscription's
+// start after it is declared: a start the member's state already reaches
+// subscribes now, exactly once; nothing else changes.
+static void testContainerViewSetSubscriptionStartOwnsStartChanges(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint64_t service = 0x620950000001ULL;
+  ContainerView advertiser = {};
+  advertiser.uuid = uint128_t(0x621c01);
+  advertiser.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, 0x13c0, 10);
+  ContainerView member = {};
+  member.uuid = uint128_t(0x621c02);
+  member.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, 0x13c1, 11);
+  member.state = ContainerState::scheduled;
+  member.subscriptions.emplace(service, Subscription(service, ContainerState::healthy, ContainerState::destroying, SubscriptionNature::all));
+  mesh.advertise(service, &advertiser, 7100, false);
+  auto pairings = [&]() -> uint32_t { return member.subscribedTo.countEntriesFor(service); };
+  auto start = [&]() -> ContainerState { return member.subscriptions.find(service)->second.startAt; };
+
+  member.setSubscriptionStart(service, ContainerState::healthy);
+  const bool sameStartIsNothing = start() == ContainerState::healthy && pairings() == 0;
+  member.setSubscriptionStart(service + 1, ContainerState::scheduled);
+  const bool undeclaredIsNothing = member.subscriptions.contains(service + 1) == false && member.subscriptions.size() == 1;
+  suite.expect(sameStartIsNothing && undeclaredIsNothing, "set_subscription_start_changes_nothing_for_the_same_start_or_an_undeclared_service");
+
+  member.setSubscriptionStart(service, ContainerState::scheduled);
+  suite.expect(start() == ContainerState::scheduled && pairings() == 1,
+               "set_subscription_start_subscribes_now_when_the_member_already_reached_the_new_start");
+
+  member.state = ContainerState::healthy;
+  member.reconcileMeshAgainstState(false);
+  member.setSubscriptionStart(service, ContainerState::healthy);
+  member.setSubscriptionStart(service, ContainerState::scheduled);
+  suite.expect(start() == ContainerState::scheduled && pairings() == 1,
+               "set_subscription_start_never_subscribes_an_active_subscription_twice");
+
+  mesh.stopAllSubscriptions(&member);
+  mesh.stopAllAdvertisments(&advertiser);
+  brain.mesh = nullptr;
+  thisBrain = previousBrain;
+}
+
+// A newest-group member lost while the group grows: the group stays
+// unhealthy, so the cull is not armed and the lost member holds no prior
+// pairing; its replacement enters unserved with its seeding subscription,
+// growth completes and the cull runs once; the lost machine's stale upload
+// after the cull resumes nothing, pairs nothing and is not re-admitted.
+static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  constexpr uint16_t applicationID = 62'094;
+  constexpr uint32_t machineCount = 5; // one source, three recipients, one spare
+  Rack racks[machineCount] = {};
+  Machine machines[machineCount] = {};
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    racks[index].uuid = uint128_t(0x621b00 + index);
+    machines[index].uuid = uint128_t(0x621b10 + index);
+    machines[index].private4 = 0x0a0001b0 + index;
+    machines[index].state = MachineState::healthy;
+    machines[index].runtimeReady = true;
+    machines[index].fragment = 0x13b0 + index;
+    machines[index].rack = &racks[index];
+    machines[index].lifetime = MachineLifetime::reserved;
+    machines[index].neuron.machine = &machines[index];
+    machines[index].hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machines[index].hardware.cpu.logicalCores = machines[index].ownedLogicalCores =
+        machines[index].totalLogicalCores = machines[index].nLogicalCores_available = 8;
+    machines[index].memoryMB_available = 8'192;
+    machines[index].storageMB_available = 8'192;
+    seedPlacementInventory(machines[index], 4096, 4096);
+    racks[index].machines.insert(&machines[index]);
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    brain.machines.insert(&machines[index]);
+    brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
+  }
+  Machine& lostMachine = machines[3];
+  Machine& spareMachine = machines[4];
+  lostMachine.sshRestartAttempts = 2; // its SSH remediation has already failed
+  brain.neurons.insert(&lostMachine.neuron);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = false;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 2;
+  deployment.deployingNewShardGroup = true;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const StatefulMeshRoles prior = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
+  const StatefulMeshRoles newest = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 1);
+
+  Vector<ContainerView *> originals = {};
+  auto construct = [&](uint32_t index, uint32_t group, DataStrategy data) -> ContainerView * {
+    ContainerView *member = new ContainerView();
+    originals.push_back(member);
+    member->uuid = uint128_t(0x621b20 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = applicationID;
+    member->machine = &machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::scheduled;
+    member->isStateful = true;
+    member->shardGroup = group;
+    member->fragment = 70 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index].fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, group, deployment.plan.config);
+    member->initialEmptyStoreAuthorized = prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp::construct, data);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(group, member);
+    deployment.racksByShardGroup[group].insert(&racks[index]);
+    deployment.countPerMachine[&machines[index]] = 1;
+    deployment.countPerRack[&racks[index]] = 1;
+    deployment.nTargetBase += 1;
+    deployment.nDeployedBase += 1;
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+    prodigyDebitMachineScalarResources(&machines[index], deployment.plan.config, 1);
+    deployment.declareContainerServices(member, true, data, true, {});
+    return member;
+  };
+  auto priorPairings = [&](ContainerView *member) -> uint32_t {
+    return member->subscribedTo.countEntriesFor(prior.sharding) + member->subscribedTo.countEntriesFor(prior.cousin);
+  };
+  auto serve = [&](ContainerView *member) -> void {
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  };
+  auto cullArmed = [&]() -> bool { return ProdigyDeploymentTargetTestAccess::shardTimer(deployment).flags == uint64_t(DeploymentTimeoutFlags::shardGroupReady); };
+
+  ContainerView *source = construct(0, 0, DataStrategy::seeding);
+  serve(source);
+  ContainerView *recipients[3] = {construct(1, 1, DataStrategy::sharding), construct(2, 1, DataStrategy::sharding),
+                                  construct(3, 1, DataStrategy::sharding)};
+  serve(recipients[0]);
+  serve(recipients[1]);
+  ContainerView *lost = recipients[2];
+  const uint128_t lostUUID = lost->uuid;
+  const bool copying = priorPairings(lost) > 0;
+  // What the lost machine's Neuron still holds: its pre-loss plan, with the
+  // prior-group subscriptions and pairings.
+  ContainerPlan stalePlan = lost->generatePlan(deployment.plan, deployment.nShardGroups);
+  stalePlan.addresses.clear();
+  stalePlan.addresses.emplace_back(lost->meshAddress, uint8_t(128));
+
+  brain.handleMachineStateChange(&lostMachine, MachineState::missing);
+  if (lostMachine.softWatchdog != nullptr) brain.dispatchTimeout(lostMachine.softWatchdog);
+  if (lostMachine.hardRebootWatchdog != nullptr) brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
+  auto findReplacement = [&]() -> ContainerView * {
+    for (ContainerView *candidate : deployment.containers)
+    {
+      if (candidate == nullptr || candidate->uuid == lostUUID) continue;
+      bool original = false;
+      for (ContainerView *member : originals) original = original || candidate == member;
+      if (!original) return candidate;
+    }
+    return nullptr;
+  };
+  for (uint32_t receipts = 0; receipts < 12 && findReplacement() == nullptr; ++receipts)
+  {
+    if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+    else brain.finishRuntimePersistence(true);
+  }
+  ContainerView *lostView = nullptr;
+  if (auto it = brain.containers.find(lostUUID); it != brain.containers.end()) lostView = it->second;
+  ContainerView *replacement = findReplacement();
+  if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+    dprintf(STDERR_FILENO, "shard_growth_lost_member machine=%u lostView=%d replacement=%d growing=%d armed=%d\n",
+            unsigned(lostMachine.state), int(lostView != nullptr), int(replacement != nullptr),
+            int(deployment.deployingNewShardGroup), int(cullArmed()));
+  suite.expect(copying && deployment.deployingNewShardGroup && !deployment.newestShardGroupIsHealthy() && !cullArmed() &&
+                   (lostView == nullptr || priorPairings(lostView) == 0),
+               "shard_growth_lost_member_keeps_the_cull_unarmed_and_holds_no_prior_pairing");
+
+  uint32_t replacements = 0;
+  for (ContainerView *candidate : deployment.containers)
+  {
+    bool original = false;
+    for (ContainerView *member : originals) original = original || candidate == member;
+    if (candidate != nullptr && !original) replacements += 1;
+  }
+  const bool unserved = replacement != nullptr && replacement->state == ContainerState::scheduled &&
+      replacement->shardGroup == 1 && replacement->machine == &spareMachine &&
+      replacement->subscriptions.contains(newest.seeding) &&
+      !replacement->subscriptions.contains(prior.sharding) && !replacement->subscriptions.contains(prior.cousin);
+  suite.expect(replacements == 1 && unserved, "shard_growth_lost_member_replacement_enters_unserved_with_its_seeding_subscription");
+
+  uint32_t culls = 0;
+  if (replacement != nullptr)
+  {
+    serve(replacement);
+    const bool armedAtHealth = cullArmed() && deployment.newestShardGroupIsHealthy();
+    for (uint32_t fire = 0; fire < 2; ++fire)
+    {
+      const bool before = deployment.deployingNewShardGroup;
+      deployment.dispatchTimeout(&ProdigyDeploymentTargetTestAccess::shardTimer(deployment));
+      if (before && !deployment.deployingNewShardGroup) culls += 1;
+    }
+    bool culled = !deployment.deployingNewShardGroup;
+    for (ContainerView *member : deployment.containersByShardGroup[1]) culled = culled && priorPairings(member) == 0;
+    suite.expect(armedAtHealth && culled && culls == 1,
+                 "shard_growth_lost_member_replacement_completes_growth_and_the_cull_runs_once");
+  }
+
+  // The lost machine comes back and its Neuron uploads the stale plan.
+  {
+    String frame = {};
+    uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = uint8_t(brain.brainConfig.datacenterFragment);
+    fragment.mpfx[0] = uint8_t(lostMachine.fragment >> 16);
+    fragment.mpfx[1] = uint8_t(lostMachine.fragment >> 8);
+    fragment.mpfx[2] = uint8_t(lostMachine.fragment);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, stalePlan);
+    Message::appendValue(frame, serializedPlan);
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(&lostMachine.neuron, reinterpret_cast<Message *>(frame.data()));
+  }
+  ContainerView *returned = nullptr;
+  if (auto it = brain.containers.find(lostUUID); it != brain.containers.end()) returned = it->second;
+  bool readmitted = returned != nullptr && deployment.containers.contains(returned);
+  uint32_t returnedPairings = returned != nullptr ? priorPairings(returned) : 0;
+  if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
+    dprintf(STDERR_FILENO, "shard_growth_lost_member_return returned=%d readmitted=%d pairings=%u growing=%d\n",
+            int(returned != nullptr), int(readmitted), returnedPairings, int(deployment.deployingNewShardGroup));
+  suite.expect(!readmitted && returnedPairings == 0 && !deployment.deployingNewShardGroup,
+               "shard_growth_lost_member_stale_upload_after_the_cull_is_not_readmitted");
+
+  brain.cancelMachineSoftWatchdog(&lostMachine);
+  brain.cancelMachineHardRebootWatchdog(&lostMachine);
+  Vector<ContainerView *> remaining = {};
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  if (returned != nullptr && !deployment.containers.contains(returned)) remaining.push_back(returned);
+  for (ContainerView *container : remaining)
+  {
+    if (container == nullptr) continue;
+    mesh.stopAllSubscriptions(container);
+    mesh.stopAllAdvertisments(container);
+    if (container->machine != nullptr) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    delete container;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.deploymentsByApp.erase(applicationID);
+  brain.neurons.erase(&lostMachine.neuron);
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    brain.machinesByUUID.erase(machines[index].uuid);
+    brain.machines.erase(&machines[index]);
+    brain.racks.erase(racks[index].uuid);
+  }
   brain.mesh = nullptr;
   thisBrain = previousBrain;
 }
@@ -53113,6 +53466,8 @@ int main(void)
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
   testNewShardGroupMemberSubscribesToFeedersFromHealth(suite);
   testShardGrowthCullIsFinalAcrossTakeover(suite);
+  testShardGrowthLostMemberLeavesTheCullFinal(suite);
+  testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);

@@ -14904,18 +14904,16 @@ public:
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
     container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
 
-    deployment->noteRestoredShardGrowth(container);
+    deployment->restoreShardGrowthSubscriptions(container, plan, plan.state, plan.runtimeReady);
 
     if (mesh != nullptr)
     {
       // As on the Neuron upload path: only subscriptions active at the
-      // recorded state, none for an excluded reseed predecessor, and never a
-      // prior group's sharding or cousin role for a member that has served.
+      // recorded state, and none for an excluded reseed predecessor.
       const bool reseedPredecessor = container->isStateful && statefulReseedPredecessorExcluded(container);
       for (const auto& [service, subscription] : container->subscriptions)
       {
-        if (reseedPredecessor ||
-            !deployment->restoredSubscriptionEntersMesh(container, subscription, plan.state, plan.runtimeReady)) continue;
+        if (reseedPredecessor || !serviceBlueprintActiveAtContainerState(subscription, plan.state)) continue;
         mesh->logSubscription(container,
                               subscription.service,
                               subscription.nature,
@@ -56174,6 +56172,7 @@ public:
             container->holdPlanPairings(plan);
             noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
             const bool reseedPredecessor = statefulReseedPredecessorExcluded(container);
+            deploymentIt->second->restoreShardGrowthSubscriptions(container, plan, uploadedState, container->runtimeReady);
             if (previousState == ContainerState::healthy &&
                 uploadedState == ContainerState::healthy &&
                 previousPairingAddress != container->pairingAddress())
@@ -56203,10 +56202,9 @@ public:
             }
             else if (!reseedPredecessor)
             {
-              deployment->noteRestoredShardGrowth(container);
               for (const auto& [service, subscription] : container->subscriptions)
               {
-                if (deployment->restoredSubscriptionEntersMesh(container, subscription, uploadedState, container->runtimeReady))
+                if (serviceBlueprintActiveAtContainerState(subscription, uploadedState))
                 {
                   mesh->logSubscription(container,
                                         subscription.service,
