@@ -189,6 +189,16 @@ static inline void switchboardWormholePendingFlowPinPath(String& path, uint32_t 
   path.snprintf<"/sys/fs/bpf/prodigy_wormhole_pending_flows_{itoa}"_ctv>(ifindex);
 }
 
+static inline void switchboardWormholeTargetPinPathAt(String& path, StringType auto&& root, uint32_t ifindex)
+{
+  path.snprintf<"{}/prodigy_wormhole_targets_{itoa}"_ctv>(root, ifindex);
+}
+
+static inline void switchboardWormholeTargetPinPath(String& path, uint32_t ifindex)
+{
+  switchboardWormholeTargetPinPathAt(path, "/sys/fs/bpf"_ctv, ifindex);
+}
+
 static inline uint32_t switchboardKernelMapID(int fd)
 {
   struct bpf_map_info info = {};
@@ -320,6 +330,17 @@ static inline bool switchboardWormholePendingFlowMapCompatibleFD(int fd)
          info.key_size == sizeof(switchboard_wormhole_flow_key) &&
          info.value_size == sizeof(switchboard_wormhole_flow) &&
          info.max_entries == WORMHOLE_PENDING_FLOW_MAX_ENTRIES;
+}
+
+static inline bool switchboardWormholeTargetMapCompatibleFD(int fd)
+{
+  struct bpf_map_info info = {};
+  __u32 bytes = sizeof(info);
+  return fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &bytes) == 0 &&
+         info.type == BPF_MAP_TYPE_HASH && info.key_size == sizeof(switchboard_wormhole_target_key) &&
+         info.value_size == sizeof(__u16) &&
+         ((info.max_entries == MAX_PORTALS * 256 && info.map_flags == 0) ||
+          (info.max_entries == switchboardDevelopmentWhiteholeMapEntries && info.map_flags == BPF_F_NO_PREALLOC));
 }
 
 static inline bool switchboardPinnedWormholeFlowMapsCompatible(uint32_t ifindex)
@@ -564,7 +585,8 @@ static inline bool switchboardAliasPinnedProgramMap(uint32_t sourceIfindex, uint
   return matched;
 }
 
-static inline bool switchboardReusePinnedProgramMap(struct bpf_object *obj, uint32_t ifindex, const char *mapName, void (*pinPath)(String&, uint32_t), Vector<int>& inner_map_fds)
+static inline bool switchboardReusePinnedProgramMap(struct bpf_object *obj, uint32_t ifindex, const char *mapName, void (*pinPath)(String&, uint32_t), Vector<int>& inner_map_fds,
+                                                    bool (*compatible)(int) = nullptr)
 {
   if (obj == nullptr || ifindex == 0)
   {
@@ -593,7 +615,7 @@ static inline bool switchboardReusePinnedProgramMap(struct bpf_object *obj, uint
     return false;
   }
 
-  if (bpf_map__reuse_fd(map, pinnedMapFD) != 0)
+  if ((compatible && !compatible(pinnedMapFD)) || bpf_map__reuse_fd(map, pinnedMapFD) != 0)
   {
     basics_log("Switchboard %s map reuse failed ifidx=%u fd=%d errno=%d\n",
                mapName,
@@ -635,22 +657,29 @@ static inline bool switchboardProgramUsesPinnedMap(Program *program,
 }
 
 template <typename Program>
-static inline bool switchboardPinWhiteholeReplyFlowMap(Program *program, uint32_t ifindex)
+static inline bool switchboardPinSharedMap(Program *program, uint32_t ifindex,
+                                            const char *name, void (*pinPath)(String&, uint32_t))
 {
   if (program == nullptr || ifindex == 0) return false;
   String path = {};
-  switchboardWhiteholeReplyFlowPinPath(path, ifindex);
+  pinPath(path, ifindex);
   int existingFD = bpf_obj_get(path.c_str());
   if (existingFD >= 0) {
     ::close(existingFD);
-    return switchboardProgramUsesPinnedMap(program, ifindex, "white_replies", switchboardWhiteholeReplyFlowPinPath);
+    return switchboardProgramUsesPinnedMap(program, ifindex, name, pinPath);
   }
   if (errno != ENOENT) return false;
   bool pinned = false;
-  program->openMap("white_replies"_ctv, [&](int mapFD) -> void {
+  program->openMap(String(name), [&](int mapFD) -> void {
     if (mapFD >= 0) pinned = bpf_obj_pin(mapFD, path.c_str()) == 0;
   });
   return pinned;
+}
+
+template <typename Program>
+static inline bool switchboardPinWhiteholeReplyFlowMap(Program *program, uint32_t ifindex)
+{
+  return switchboardPinSharedMap(program, ifindex, "white_replies", switchboardWhiteholeReplyFlowPinPath);
 }
 
 template <typename Program>
@@ -663,10 +692,26 @@ static inline bool switchboardReusePinnedWhiteholeReplyFlowMap(struct bpf_object
 {
   return switchboardReusePinnedProgramMap(obj, ifindex, "white_replies", switchboardWhiteholeReplyFlowPinPath, inner_map_fds);
 }
+
+template <typename Program>
+static inline bool switchboardProgramUsesPinnedWormholeTargets(Program *program, uint32_t ifindex)
+{
+  // Reopening ct_ingress exposes only the maps the kernel retained. It
+  // classifies private flows but never selects a public portal.
+  if (!program || !ifindex) return false;
+  if constexpr (requires { program->prog; })
+  {
+    const char *name = program->prog ? bpf_program__name(program->prog) : nullptr;
+    if (name && std::strcmp(name, "ct_ingress") == 0) return true;
+  }
+  return switchboardProgramUsesPinnedMap(program, ifindex, "wh_targets", switchboardWormholeTargetPinPath);
+}
+
 template <typename Program>
 static inline bool switchboardProgramUsesPinnedWormholeFlowMaps(Program *program, uint32_t ifindex)
 {
   return switchboardProgramHasCompatibleWormholeFlowMaps(program) &&
+         switchboardProgramUsesPinnedWormholeTargets(program, ifindex) &&
          switchboardProgramUsesPinnedMap(program, ifindex, "wh_flows", switchboardWormholeFlowPinPath) &&
          switchboardProgramUsesPinnedMap(program, ifindex, "wh_pending", switchboardWormholePendingFlowPinPath);
 }
@@ -674,14 +719,19 @@ static inline bool switchboardProgramUsesPinnedWormholeFlowMaps(Program *program
 template <typename Program>
 static inline bool switchboardPinWormholeFlowMaps(Program *program, uint32_t ifindex)
 {
-  return switchboardProgramHasCompatibleWormholeFlowMaps(program) &&
+  if (!switchboardProgramHasCompatibleWormholeFlowMaps(program)) return false;
+  bool compatible = false;
+  program->openMap("wh_targets"_ctv, [&](int fd) { compatible = switchboardWormholeTargetMapCompatibleFD(fd); });
+  return compatible &&
+         switchboardPinSharedMap(program, ifindex, "wh_targets", switchboardWormholeTargetPinPath) &&
          switchboardPinProgramMap(program, ifindex, "wh_flows", switchboardWormholeFlowPinPath) &&
          switchboardPinProgramMap(program, ifindex, "wh_pending", switchboardWormholePendingFlowPinPath);
 }
 
 static inline bool switchboardAliasPinnedWormholeFlowMaps(uint32_t sourceIfindex, uint32_t destinationIfindex)
 {
-  return switchboardAliasPinnedProgramMap(sourceIfindex, destinationIfindex, switchboardWormholeFlowPinPath) &&
+  return switchboardAliasPinnedProgramMap(sourceIfindex, destinationIfindex, switchboardWormholeTargetPinPath) &&
+         switchboardAliasPinnedProgramMap(sourceIfindex, destinationIfindex, switchboardWormholeFlowPinPath) &&
          switchboardAliasPinnedProgramMap(sourceIfindex, destinationIfindex, switchboardWormholePendingFlowPinPath);
 }
 
@@ -691,6 +741,8 @@ static inline bool switchboardReusePinnedWormholeFlowMaps(struct bpf_object *obj
   {
     return false;
   }
-  return switchboardReusePinnedProgramMap(obj, ifindex, "wh_flows", switchboardWormholeFlowPinPath, inner_map_fds) &&
+  return switchboardReusePinnedProgramMap(obj, ifindex, "wh_targets", switchboardWormholeTargetPinPath, inner_map_fds,
+                                           switchboardWormholeTargetMapCompatibleFD) &&
+         switchboardReusePinnedProgramMap(obj, ifindex, "wh_flows", switchboardWormholeFlowPinPath, inner_map_fds) &&
          switchboardReusePinnedProgramMap(obj, ifindex, "wh_pending", switchboardWormholePendingFlowPinPath, inner_map_fds);
 }

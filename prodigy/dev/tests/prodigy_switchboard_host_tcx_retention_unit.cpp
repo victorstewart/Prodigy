@@ -700,6 +700,12 @@ static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
   BPFProgram::closeTCXIdentity(ingress);
   BPFProgram::closeTCXIdentity(egress);
   suite.expect(released, "host_tcx_retention_crash_graceful_release_removes_last_exact_links");
+  if (released && adopted)
+  {
+    String targetPin = {};
+    switchboardWormholeTargetPinPath(targetPin, receipt.ifindex);
+    suite.expect(::unlink(targetPin.c_str()) == 0, "host_tcx_retention_removes_crash_fixture_target_pin");
+  }
   return received && reaped && adopted && created == false && released;
 }
 
@@ -954,6 +960,12 @@ int main(int argc, char **argv)
                switchboardHostTCXReadRetainedPair(pair.peer, "/sys/fs/bpf"_ctv, overlayRetained, overlayRetentionPresent) &&
                overlayRetentionPresent == false,
                "host_tcx_retention_runtime_owner_does_not_create_overlay_retention_pins");
+  if (overlayOpened && switchboardProgramUsesPinnedWormholeTargets(&overlayEgress, pair.peer.ifidx))
+  {
+    String targetPin = {};
+    switchboardWormholeTargetPinPath(targetPin, pair.peer.ifidx);
+    suite.expect(::unlink(targetPin.c_str()) == 0, "host_tcx_retention_removes_overlay_target_alias");
+  }
   overlayEgress.close();
   overlayIngress.close();
   }
@@ -1038,7 +1050,10 @@ int main(int argc, char **argv)
                "host_tcx_retention_constructs_map_only_partial_absence_state");
   suite.expect(!switchboardHostTCXPairCleanlyAbsent(pair.host.ifidx, "/sys/fs/bpf"_ctv),
                "host_tcx_retention_rejects_map_only_state_as_absent");
+  String targetPin = {};
+  switchboardWormholeTargetPinPath(targetPin, pair.host.ifidx);
   suite.expect(::unlink(flowPin.c_str()) == 0 && ::unlink(pendingPin.c_str()) == 0 &&
+               ::unlink(targetPin.c_str()) == 0 &&
                switchboardHostTCXPairCleanlyAbsent(pair.host.ifidx, "/sys/fs/bpf"_ctv),
                "host_tcx_retention_accepts_only_complete_interface_bound_absence");
   if (flowFD >= 0) ::close(flowFD);

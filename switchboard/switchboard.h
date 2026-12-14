@@ -4268,8 +4268,15 @@ public:
           (row.protocol == IPPROTO_TCP && !container->wormholeFlowMapsShared())) return false;
     }
     else if (container || row.containerUUID) return false;
-    if (!switchboardHostTCXReadPinnedMapIDs("/sys/fs/bpf"_ctv, eth.ifidx, ids[0], ids[1])) return false;
-    return ids[0] && ids[1] && readRetainedBoundaryMapIDs(row, wormhole, container, local) &&
+    uint32_t targets = 0;
+    if (!switchboardHostTCXReadPinnedMapIDs("/sys/fs/bpf"_ctv, eth.ifidx, ids[0], ids[1], targets)) return false;
+    auto sharesTargets = [targets](BPFProgram *program) {
+      bool shared = false;
+      if (program) program->openMap("wh_targets"_ctv, [&](int fd) { shared = switchboardKernelMapID(fd) == targets; });
+      return shared;
+    };
+    return sharesTargets(host_ingress) && (!local || sharesTargets(container->peer_program)) &&
+        readRetainedBoundaryMapIDs(row, wormhole, container, local) &&
         (!wormhole.isQuic || readRetainedQuicCidMaps(row, wormhole));
   }
 
