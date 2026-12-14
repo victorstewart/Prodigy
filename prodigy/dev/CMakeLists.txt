@@ -3485,6 +3485,8 @@ endforeach()
 # CTest checks that before it starts any test, and every test executable checks
 # it again when run directly.
 if (PROJECT_ENABLE_TESTS)
+   add_executable(prodigy_test_host_path_guard_unit tests/prodigy_test_host_path_guard_unit.cpp)
+   add_test(NAME prodigy_test_host_path_guard_unit COMMAND prodigy_test_host_path_guard_unit)
    add_test(
       NAME prodigy_test_signal_contract
       COMMAND python3 -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_signal_contract.py ${PRODIGY_ROOT}

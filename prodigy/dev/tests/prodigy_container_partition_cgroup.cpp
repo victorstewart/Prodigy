@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_host_path_guard.h>
 #include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/dev/tests/test_signal.h>
 
@@ -153,6 +154,7 @@ int main()
     std::puts("SKIP: set PRODIGY_CONTAINER_PARTITION_CGROUP=1 on a sacrificial host under its cluster lock");
     return skipped;
   }
+  prodigyTestRequireCgroupBoundary(root.c_str());
   if (access(base.c_str(), F_OK) == 0)
   {
     std::fprintf(stderr, "FAIL: %s already exists\n", base.c_str());

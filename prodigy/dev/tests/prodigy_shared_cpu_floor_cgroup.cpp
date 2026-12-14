@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_host_path_guard.h>
 #include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/dev/tests/test_signal.h>
 
@@ -123,6 +124,7 @@ int main()
     return EXIT_FAILURE;
   }
   const std::string scope = "/sys/fs/cgroup" + relative;
+  prodigyTestRequireCgroupBoundary(scope.c_str());
   const std::string controllers = readFile(scope + "/cgroup.controllers");
   if (controllers.find("cpu ") == std::string::npos && controllers.find("cpu\n") == std::string::npos)
   {

@@ -1,3 +1,4 @@
+#include <prodigy/dev/tests/test_host_path_guard.h>
 #include <prodigy/container.cpu.range.h>
 #include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/dev/tests/test_signal.h>
@@ -268,6 +269,7 @@ int main()
     return EXIT_FAILURE;
   }
   const std::string base = partitions ? std::string("/sys/fs/cgroup") : "/sys/fs/cgroup" + relative;
+  prodigyTestRequireCgroupBoundary(base.c_str());
   const std::string savedSubtree = readFile(base + "/cgroup.subtree_control");
   const std::vector<int> available = parseCPUs(readFile(base + "/cpuset.cpus.effective"));
   // Six contiguous CPUs: the container starts on the top two and moves left

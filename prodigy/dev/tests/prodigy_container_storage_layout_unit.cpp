@@ -12,7 +12,7 @@
 #include <fstream>
 #include <thread>
 #include <linux/capability.h>
-#include <linux/loop.h>
+#include <prodigy/dev/tests/test_btrfs_fixture.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -117,27 +117,15 @@ static bool ownershipSnapshot(const String& source, const String& target, String
 static bool testSimpleQuotaBoot(TestSuite& suite, const std::filesystem::path& mount)
 {
   using namespace ProdigyBtrfs;
-  struct stat image = {};
-  if (mount.filename() != "mount" || lstat((mount.parent_path() / "fixture.btrfs").c_str(), &image) ||
-      !S_ISREG(image.st_mode) || image.st_nlink != 1 || !std::filesystem::is_empty(mount)) return false;
-  const int fd = open(mount.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-  if (fd < 0) return false;
-  struct btrfs_ioctl_dev_info_args device = {};
-  device.devid = 1;
-  const int loop = ioctl(fd, BTRFS_IOC_DEV_INFO, &device) == 0
-                       ? open(reinterpret_cast<const char *>(device.path), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-                       : -1;
-  struct loop_info64 backing = {};
-  const bool owned = loop >= 0 && ioctl(loop, LOOP_GET_STATUS64, &backing) == 0 &&
-                     backing.lo_device == image.st_dev && backing.lo_inode == image.st_ino;
-  if (loop >= 0) close(loop);
+  const int fd = prodigyTestOpenBtrfsFixture(mount);
+  const bool owned = fd >= 0;
   suite.expect(owned, "boot fixture loop matches private image");
   const bool disabled = owned && readQuotaMode(fd) == QuotaMode::disabled;
   suite.expect(disabled, "fresh Btrfs starts with quotas disabled");
   const bool active = disabled && ensureSimpleQuotaMode(fd) && readQuotaMode(fd) == QuotaMode::simple;
   suite.expect(active, "installer activates simple quotas");
   const bool repeated = active && ensureSimpleQuotaMode(fd) && readQuotaMode(fd) == QuotaMode::simple;
-  close(fd);
+  if (owned) close(fd);
   return repeated;
 }
 
