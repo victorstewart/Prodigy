@@ -607,6 +607,7 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
       recoveryAwaitingRetirementAuthorityAckEpoch == masterAuthorityEpoch;
   if (recoveryAwaitingReceipts && containerRetirementAuthorityAcknowledged())
     recoverDeploymentsAfterNeuronState();
+  observeAuthorityCommits();
 }
 
 inline void Brain::sendMasterAuthorityTransitionAcknowledgement(
