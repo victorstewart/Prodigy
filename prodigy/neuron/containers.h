@@ -15146,7 +15146,7 @@ public:
       if (ContainerStoreRoot::containersEntry(container->name, container->artifactRootPath, "container start") == false)
       {
         if (failureReport) failureReport->assign("container name is not a valid store entry"_ctv);
-        return false;
+        co_return false;
       }
     }
 
@@ -18605,4 +18605,3 @@ public:
                plan.config);
   }
 };
-

@@ -12471,9 +12471,8 @@ void ContainerManagerStorageTestAccess::destroyDuringRestart(TestSuite& suite)
   const auto root = filesystemPathFromString(temporary.path);
   std::filesystem::create_directories(root / "cgroup");
   std::filesystem::create_directories(root / "storage");
-  String& cgroupRoot = prodigyContainerCgroupRootOverrideStorage();
-  const String savedCgroupRoot = cgroupRoot;
-  cgroupRoot.assign((root / "cgroup").c_str());
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String((root / "cgroup").c_str()));
   NeuronBase *savedNeuron = thisNeuron;
   const bool savedAutoDestroy = ContainerStore::autoDestroy;
   ContainerStore::autoDestroy = false;
@@ -12552,7 +12551,7 @@ void ContainerManagerStorageTestAccess::destroyDuringRestart(TestSuite& suite)
 
   thisNeuron = savedNeuron;
   ContainerStore::autoDestroy = savedAutoDestroy;
-  cgroupRoot = savedCgroupRoot;
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
 }
 
 template <class Manager>

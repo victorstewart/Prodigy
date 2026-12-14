@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <services/filesystem.h>
+#include <prodigy/container.store.root.h>
 
 // System container kinds. Value 1 was the retired Mothership tunnel provider
 // and value 2 the retired cross-cluster MASQUE gateway. Both stay reserved
@@ -63,26 +64,10 @@ static inline bool prodigyParseDecimal128(std::string_view text, uint128_t& valu
   return true;
 }
 
-// Unit tests point container cgroup slices below their own private tree so a
-// run never touches the host's cgroup hierarchy. Production never sets it.
-static inline String& prodigyContainerCgroupRootOverrideStorage(void)
-{
-  static String root = {};
-  return root;
-}
-
 static inline void prodigyContainerCgroupSlicePath(const String& containerName, String& path)
 {
-  const String& overrideRoot = prodigyContainerCgroupRootOverrideStorage();
-  if (overrideRoot.size() > 0)
-  {
-    path.assign(overrideRoot);
-    path.append("/"_ctv);
-  }
-  else
-  {
-    path.assign("/sys/fs/cgroup/containers.slice/"_ctv);
-  }
+  path.assign(ContainerStoreRoot::cgroupRoot());
+  path.append("/"_ctv);
   path.append(containerName);
   path.append(".slice"_ctv);
 }
@@ -95,16 +80,7 @@ static inline bool prodigyContainerCgroupSliceUUID(std::string_view name, unsign
   if (!name.ends_with(suffix) || name.size() == suffix.size() || name.size() - suffix.size() > 39) return false;
   name.remove_suffix(suffix.size());
   if (name.size() > 1 && name[0] == '0') return false;
-  unsigned __int128 value = 0;
-  for (char digit : name)
-  {
-    if (digit < '0' || digit > '9') return false;
-    const unsigned __int128 next = value * 10 + unsigned(digit - '0');
-    if (next / 10 != value) return false;
-    value = next;
-  }
-  uuid = value;
-  return value != 0;
+  return prodigyParseDecimal128(name, uuid) && uuid != 0;
 }
 
 // Removes a cgroup directory and its descendant cgroups, deepest first, with

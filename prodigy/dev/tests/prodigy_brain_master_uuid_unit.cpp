@@ -5,6 +5,7 @@
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 #include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_signal.h>
 
 #include <cstdio>
 #include <cstring>
@@ -5013,7 +5014,7 @@ int main(void)
     }
     if (waited == 0 && prober > 1)
     {
-      (void)kill(prober, SIGKILL);
+      (void)prodigyTestKill(prober, SIGKILL);
       (void)waitpid(prober, &status, 0);
     }
     suite.expect(waited == prober && WIFEXITED(status) && WEXITSTATUS(status) == 0,

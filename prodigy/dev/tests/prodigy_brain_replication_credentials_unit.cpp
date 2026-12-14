@@ -20021,7 +20021,7 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
                    "public_tls_timed_out_certbot_is_reaped_on_the_ring_and_its_lock_released");
       if (unreaped() && hung > 1)
       {
-        (void)::kill(hung, SIGKILL);
+        (void)prodigyTestKill(hung, SIGKILL);
         (void)::waitpid(hung, nullptr, 0);
       }
     }

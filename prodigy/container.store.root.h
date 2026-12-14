@@ -37,6 +37,19 @@ public:
   // container's runtime directory (prodigy/containers/<uuid>, with its
   // neuron.soc) and the ingress admission records (prodigy/ingress-admission).
   static constexpr auto productionRuntimeParent = "/run"_ctv;
+  static constexpr auto productionCgroupRoot = "/sys/fs/cgroup/containers.slice"_ctv;
+
+  static const String& cgroupRoot(void)
+  {
+    return processCgroupRoot;
+  }
+
+  static void setCgroupRoot(const String& root)
+  {
+    String next = owned(root);
+    requireAbsolute(next);
+    processCgroupRoot.assign(next);
+  }
 
   static const String& containers(void)
   {
@@ -199,6 +212,7 @@ public:
   {
     set(String(productionContainers), String(productionApp), String(productionSystem));
     setRuntimeParent(String(productionRuntimeParent));
+    setCgroupRoot(String(productionCgroupRoot));
   }
 
 private:
@@ -268,4 +282,5 @@ private:
   static inline String processApp = owned(String(productionApp));
   static inline String processSystem = owned(String(productionSystem));
   static inline String processRuntimeParent = owned(String(productionRuntimeParent));
+  static inline String processCgroupRoot = owned(String(productionCgroupRoot));
 };

@@ -1924,7 +1924,7 @@ static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
   const pid_t legacyChild = forkSlowDyingChild();
   if (!suite.require(legacyChild > 1, "failed_start_legacy_child_started")) return;
   auto began = std::chrono::steady_clock::now();
-  (void)prodigySignalProcess(legacyChild, SIGKILL);
+  (void)prodigyTestKill(legacyChild, SIGKILL);
   (void)waitpid(legacyChild, nullptr, 0);
   std::fprintf(stderr, "FAILED_START_CHILD base-mechanism kill+waitpid callMs=%.2f\n", millisecondsSince(began));
 
@@ -2022,7 +2022,8 @@ static void testLateCgroupTreeRemovalAndStartupSweep(TestSuite& suite)
   std::filesystem::create_directories(root);
   String rootText = {};
   rootText.assign(root.c_str());
-  prodigyContainerCgroupRootOverrideStorage().assign(rootText);
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(rootText);
 
   // reapContainerCgroupTree on a populated tree returns at once (N11).
   Container dying = {};
@@ -2061,7 +2062,7 @@ static void testLateCgroupTreeRemovalAndStartupSweep(TestSuite& suite)
                    std::filesystem::exists(root / "044.slice"),
                "startup_cgroup_sweep_removes_only_unpopulated_unowned_container_cgroups");
 
-  prodigyContainerCgroupRootOverrideStorage().clear();
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
   std::filesystem::remove_all(root);
 }
 

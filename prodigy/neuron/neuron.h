@@ -8828,7 +8828,7 @@ public:
   // can exercise the production scanner against an isolated filesystem tree.
   virtual String containerCgroupInventoryRoot(void) const
   {
-    return "/sys/fs/cgroup/containers.slice"_ctv;
+    return ContainerStoreRoot::cgroupRoot();
   }
 
   bool containerCgroupOwned(uint128_t containerUUID) const override
@@ -8845,7 +8845,7 @@ public:
     // Only the daemon's Neuron owns the machine's containers.slice; a fixture
     // touches only the private root it supplies.
     const String root = containerCgroupInventoryRoot();
-    if (inheritedWorkerExecSnapshot || (!ownsMachineRootCgroup() && root == "/sys/fs/cgroup/containers.slice"_ctv)) return;
+    if (inheritedWorkerExecSnapshot || (!ownsMachineRootCgroup() && root == ContainerStoreRoot::productionCgroupRoot)) return;
     (void)prodigyRemoveUnownedEmptyContainerCgroups(root, [this](uint128_t uuid) {
       return containerCgroupOwned(uuid);
     });
