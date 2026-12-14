@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "1.0.0";
@@ -321,6 +327,17 @@ struct ContainerParameters {
   std::uint8_t datacenterUniqueTag = 0;
   std::vector<std::uint64_t> flags;
   std::optional<CredentialBundle> credentialBundle;
+};
+
+// A dedicated-CPU container's cores as the kernel holds them now
+// (NeuronHub::currentCPURange). ContainerParameters' lowCPU and highCPU are
+// only the cores the container launched on: the Neuron may move them while it
+// runs and re-pins every pinned thread to the same index.
+struct ContainerCPURange {
+  std::int32_t lowCPU = -1;
+  std::int32_t highCPU = -1;
+
+  bool operator==(const ContainerCPURange& other) const = default;
 };
 
 enum class ContainerTopic : std::uint16_t {
@@ -2168,6 +2185,91 @@ private:
 public:
 
   ContainerParameters parameters;
+
+  // The container's current cores, one contiguous range. Containers do not
+  // mount cgroupfs: a short-lived thread asks for every CPU and the kernel
+  // clamps the request to the container's cpuset. A shared-CPU container may
+  // not set its affinity, so it reads the shared cores it already has. Linux
+  // only; false with errno set otherwise.
+  static bool currentCPURange(ContainerCPURange& range)
+  {
+    range = {};
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    pthread_t probe;
+    auto probeMain = [](void *argument) -> void * {
+      cpu_set_t *granted = static_cast<cpu_set_t *>(argument);
+      cpu_set_t every;
+      CPU_ZERO(&every);
+      for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) CPU_SET(cpu, &every);
+      (void)sched_setaffinity(0, sizeof(every), &every);
+      CPU_ZERO(granted);
+      if (sched_getaffinity(0, sizeof(*granted), granted) != 0) CPU_ZERO(granted);
+      return nullptr;
+    };
+    if (pthread_create(&probe, nullptr, probeMain, &set) != 0 || pthread_join(probe, nullptr) != 0) return false;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+    {
+      if (CPU_ISSET(cpu, &set) == 0) continue;
+      if (range.lowCPU < 0) range.lowCPU = cpu;
+      else if (cpu != range.highCPU + 1)
+      {
+        range = {};
+        return false;
+      }
+      range.highCPU = cpu;
+    }
+    return range.lowCPU >= 0;
+#else
+    errno = ENOSYS;
+    return false;
+#endif
+  }
+
+  // Pin the calling thread to the index-th core of the container's current
+  // range, then read the range again: if the Neuron moved the cores in
+  // between, pin again on the new range. A move after this returns is the
+  // Neuron's to follow. errno is ERANGE for an index past the last core and
+  // EAGAIN if the cores kept moving.
+  static bool pinThisThreadToCPUIndex(unsigned index, int *pinnedCPU = nullptr)
+  {
+#if defined(__linux__)
+    for (int attempt = 0; attempt < 16; ++attempt)
+    {
+      ContainerCPURange before, after;
+      if (currentCPURange(before) == false) return false;
+      const int cpu = before.lowCPU + int(index);
+      if (index > unsigned(before.highCPU - before.lowCPU))
+      {
+        errno = ERANGE;
+        return false;
+      }
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      CPU_SET(cpu, &set);
+      if (sched_setaffinity(0, sizeof(set), &set) != 0)
+      {
+        // EINVAL: the core left the container between the read and the pin.
+        if (errno == EINVAL) continue;
+        return false;
+      }
+      if (currentCPURange(after) == false) return false;
+      if (after == before)
+      {
+        if (pinnedCPU) *pinnedCPU = cpu;
+        return true;
+      }
+    }
+    errno = EAGAIN;
+    return false;
+#else
+    (void)index;
+    (void)pinnedCPU;
+    errno = ENOSYS;
+    return false;
+#endif
+  }
 
   // Status of one of this member's advertised services.  Before the first
   // notice it is unknown (and not the holder).

@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
+import threading
 
 import neuron_hub as prodigy
 
@@ -786,6 +788,38 @@ def test_resource_delta(startup: prodigy.ContainerParameters) -> None:
       read_end.close()
 
 
+def test_container_cpu_range() -> None:
+   # On its own thread, so the main thread keeps its affinity.
+   if not sys.platform.startswith("linux"):
+      return
+   failures: list[BaseException] = []
+
+   def check() -> None:
+      try:
+         try:
+            cpu_range = prodigy.current_container_cpu_range()
+         except ValueError:
+            return  # this host's cpuset is not one contiguous range
+         assert 0 <= cpu_range.low_cpu <= cpu_range.high_cpu
+         last = cpu_range.high_cpu - cpu_range.low_cpu
+         assert prodigy.pin_this_thread_to_container_cpu_index(last) == cpu_range.high_cpu
+         assert os.sched_getaffinity(0) == {cpu_range.high_cpu}
+         assert prodigy.current_container_cpu_range() == cpu_range
+         try:
+            prodigy.pin_this_thread_to_container_cpu_index(last + 1)
+            raise AssertionError("an index past the range was not refused")
+         except IndexError:
+            pass
+      except BaseException as error:
+         failures.append(error)
+
+   thread = threading.Thread(target=check)
+   thread.start()
+   thread.join()
+   if failures:
+      raise failures[0]
+
+
 def main() -> None:
    params = test_fixture_decoders()
    test_frame_helpers(params)
@@ -795,6 +829,7 @@ def main() -> None:
    test_stateful_member_retired(params)
    test_resource_delta(params)
    test_aegis_vectors()
+   test_container_cpu_range()
    asyncio.run(test_reactor(params))
    print("python prodigy-sdk tests passed")
 

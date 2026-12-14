@@ -663,6 +663,26 @@ prodigy_result prodigy_neuron_hub_acknowledge_stateful_member_retired(
     prodigy_neuron_hub *hub,
     const prodigy_stateful_member_retirement *retirement);
 
+/* A dedicated-CPU container's cores as the kernel holds them now. The Neuron
+ * may move a container's cores while it runs (a defrag shifts them, an
+ * in-place step extends them) and re-pins every pinned thread to the same
+ * index, so low_cpu/high_cpu in prodigy_container_parameters are only the
+ * cores the container launched on. Containers do not mount cgroupfs: a
+ * short-lived thread asks for every CPU and the kernel clamps the request to
+ * the container's cpuset. Returns PRODIGY_RESULT_PROTOCOL if the cores are
+ * not one contiguous range (a shared-CPU container may not set its affinity,
+ * so it reads the shared cores it already has) and PRODIGY_RESULT_IO with
+ * errno set on a failed system call, or ENOSYS off Linux. */
+prodigy_result prodigy_container_current_cpu_range(int32_t *low_cpu, int32_t *high_cpu);
+
+/* Pins the calling thread to the index-th core of the container's current
+ * range and reads the range again; if the Neuron moved the cores in between,
+ * pins again on the new range. pinned_cpu (optional) receives the core.
+ * Returns PRODIGY_RESULT_ARGUMENT if index is past the last core and
+ * PRODIGY_RESULT_AGAIN if the cores kept moving. A move after this returns is
+ * the Neuron's to follow. */
+prodigy_result prodigy_pin_this_thread_to_container_cpu_index(uint32_t index, int32_t *pinned_cpu);
+
 #ifdef __cplusplus
 }
 #endif

@@ -132,9 +132,12 @@ static bool addedCpuset = false;
 
 static void cleanup()
 {
-  // A failed fork() leaves -1 here; prodigyTestKill refuses pids at or below 1.
+  // Only children this test forked: a failed fork leaves -1, and kill(-1)
+  // would signal every process the caller may reach. prodigyTestKill refuses
+  // pids at or below 1.
   for (pid_t pid : pids) (void)prodigyTestKill(pid, SIGKILL);
-  for (pid_t pid : pids) if (pid > 0) waitpid(pid, nullptr, 0);
+  for (pid_t pid : pids)
+    if (pid > 1) waitpid(pid, nullptr, 0);
   pids.clear();
   for (const char *child : {"/A.slice/leaf", "/A.slice", "/B.slice/leaf", "/B.slice", "/C.slice/leaf", "/C.slice",
                             "/iso.slice/leaf", "/iso.slice", "/iso2.slice/leaf", "/iso2.slice", ""})
@@ -280,6 +283,12 @@ int main()
   const std::vector<int> cEffective = parseCPUs(readFile(base + "/C.slice/cpuset.cpus.effective"));
   expect(!cEffective.empty() && std::find(cEffective.begin(), cEffective.end(), isolated2[0]) == cEffective.end(),
          "a new shared slice leaves the new isolated core");
+
+  // When the isolated container leaves, its core returns to the shared slices.
+  const bool left = rmdir((base + "/iso2.slice/leaf").c_str()) == 0 && rmdir((base + "/iso2.slice").c_str()) == 0;
+  const std::vector<int> cReturned = parseCPUs(readFile(base + "/C.slice/cpuset.cpus.effective"));
+  expect(left && std::find(cReturned.begin(), cReturned.end(), isolated2[0]) != cReturned.end(),
+         "the core returns to the shared slices when the isolated container leaves");
 
   cleanup();
   expect(access(base.c_str(), F_OK) != 0, "every test cgroup is removed");

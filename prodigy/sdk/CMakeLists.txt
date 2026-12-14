@@ -187,6 +187,20 @@ if (PRODIGY_SDK_ENABLE_TESTS)
       NAME prodigy_sdk_release_depos_check
       COMMAND bash "${CMAKE_CURRENT_LIST_DIR}/tools/depos_release_check.test.sh"
    )
+
+   add_executable(
+      prodigy_sdk_cpp_container_cpu_range
+      cpp/tests/container_cpu_range.cpp
+   )
+   target_link_libraries(
+      prodigy_sdk_cpp_container_cpu_range
+      PRIVATE
+         Prodigy::SdkCpp
+   )
+   add_test(
+      NAME prodigy_sdk_cpp_container_cpu_range
+      COMMAND prodigy_sdk_cpp_container_cpu_range
+   )
 endif()
 
 if (TARGET basics::basics)

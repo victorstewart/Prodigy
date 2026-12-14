@@ -9924,6 +9924,28 @@ public:
               continue;
             }
 
+            if (processPresent)
+            {
+              // Nothing leaves a running container frozen on purpose: only a
+              // dedicated-core move freezes its slice, and it thaws before it
+              // returns. A slice or leaf found frozen here was left by a
+              // Neuron that died during that move, so thaw it before the
+              // container is adopted.
+              path.snprintf<"{}/{}.slice"_ctv>(cgroupRoot, container->name);
+              const int sliceFD = Filesystem::openDirectoryAt(-1, path);
+              for (int fd : {sliceFD, container->cgroup})
+              {
+                bool thawed = false;
+                if (const char *thawFailure = prodigyThawCgroupAt(fd, thawed); thawFailure != nullptr)
+                  std::fprintf(stderr, "restoreContainer cannot thaw container uuid=%llu reason=%s\n",
+                               (unsigned long long)container->plan.uuid, thawFailure);
+                else if (thawed)
+                  std::fprintf(stderr, "restoreContainer thawed a container left frozen uuid=%llu\n",
+                               (unsigned long long)container->plan.uuid);
+              }
+              if (sliceFD >= 0) ::close(sliceFD);
+            }
+
             memset(container->lcores, 0, sizeof(container->lcores));
             // A launch that never reached Neuron has no cpuset to recover.
             // Let the existing missing-process failure path resolve its UUID.

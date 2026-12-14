@@ -235,6 +235,35 @@ static void testAdoptionReappliesSharedCPUGrant()
   std::filesystem::remove_all(root.c_str());
 }
 
+// A Neuron that dies while it moves a dedicated container's cores leaves the
+// container's slice frozen. The next Neuron thaws it when it adopts the
+// container, so a container is never left frozen.
+static void testAdoptionThawsAContainerLeftFrozen()
+{
+  const pid_t self = getpid();
+  String root = makeRoot("frozen");
+  ContainerPlan plan = retainedPlan(0x771401, 6);
+  writeRetainedCgroup(std::filesystem::path(root.c_str()), plan.uuid, self);
+  const auto slice = std::filesystem::path(root.c_str()) / (std::to_string(uint64_t(plan.uuid)) + ".slice");
+  std::ofstream(slice / "cgroup.freeze") << "1\n";
+  std::ofstream(slice / "leaf" / "cgroup.freeze") << "1\n";
+  auto read = [&](const std::filesystem::path& path) {
+    std::ifstream file(path);
+    std::string value;
+    std::getline(file, value);
+    return value;
+  };
+
+  RetainedCgroupNeuron neuron = {};
+  neuron.seed(root, 1, 0x150001);
+  neuron.restoreSucceeds = true;
+  neuron.receiveBootstrap(plan);
+  assert(neuron.publishedExact(plan.uuid, self));
+  assert(read(slice / "cgroup.freeze") == "0");
+  assert(read(slice / "leaf" / "cgroup.freeze") == "0");
+  std::filesystem::remove_all(root.c_str());
+}
+
 static void testRetainedIsolatedChildDescriptors()
 {
   String root = makeRoot("children");
@@ -300,5 +329,6 @@ int main()
   testThreeNeuronAuthenticatedPendingOwners();
   testRejectsUnprovenCgroupVariants();
   testAdoptionReappliesSharedCPUGrant();
+  testAdoptionThawsAContainerLeftFrozen();
   return 0;
 }

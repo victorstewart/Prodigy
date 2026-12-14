@@ -10,6 +10,7 @@
 #include <prodigy/container.root.files.h>
 #include <prodigy/ingress.validation.h>
 #include <prodigy/statistics.h>
+#include <prodigy/container.cpu.range.h>
 #include <limits>
 
 #pragma once
@@ -332,7 +333,21 @@ private:
 public:
 
   UnixStream neuron;
+  // parameters.lowCPU and highCPU are the cores the container launched on.
+  // The Neuron may move a dedicated container's cores while it runs; read
+  // the current cores with currentCPURange and pin a new thread with
+  // pinThisThreadToCPUIndex, never from these launch values.
   ContainerParameters parameters;
+
+  static bool currentCPURange(ProdigyContainerCPURange& range)
+  {
+    return prodigyContainerCurrentCPURange(range);
+  }
+
+  static bool pinThisThreadToCPUIndex(unsigned index, int *pinnedCPU = nullptr)
+  {
+    return prodigyPinThisThreadToContainerCPUIndex(index, pinnedCPU);
+  }
   Statistics statistics;
   ProdigyResumptionRegistry tlsResumptionRegistry;
   // The latest single-holder notice per advertised service.
