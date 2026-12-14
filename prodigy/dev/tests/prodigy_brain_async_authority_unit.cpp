@@ -883,6 +883,84 @@ static int runBoundedAuthorityEffects()
       suite.expect(brain.placementPolicyReadyForAdmission(later) && accepted == 2 && unresolved == 1 &&
                        brain.pendingPlacementPolicyGenerations.empty(), "placement_late_commit_allows_retry_without_second_reply");
     }
+
+    TaskExecutionRecord task = {};
+    task.executionID = (uint64_t(125) << 48) | 7;
+    task.applicationID = 125;
+    task.versionID = 7;
+    task.fingerprint.assign("task-stage-identity"_ctv);
+    task.acceptedAtMs = task.updatedAtMs = 123;
+    task.state = TaskExecutionState::accepted;
+    unsigned resumed = 0;
+    auto stage = [&](bool create) {
+      auto owner = std::make_shared<Brain::PendingMothershipSpinArtifact>();
+      owner->deploymentID = task.executionID;
+      owner->authorityEpoch = brain.masterAuthorityEpoch;
+      owner->requestFrame.assign("original-frame"_ctv);
+      brain.pendingMothershipSpinArtifacts.insert_or_assign(task.executionID, owner);
+      brain.awaitTaskStage(owner, task, create, [&] { ++resumed; });
+      return owner;
+    };
+    auto pending = stage(true);
+    suite.expect(!resumed && brain.deploymentAdmissionPending(task.executionID) &&
+                     brain.authorityCommitWaiters.size() == 1 && brain.taskStageMatches(*pending),
+                 "task_stage_owned_before_local_receipt");
+    expire();
+    suite.expect(!resumed && pending->requestFrame.empty() && brain.authorityCommitWaiters.empty() &&
+                     brain.deploymentAdmissionPending(task.executionID) && !brain.canRetryTaskStage(*pending) &&
+                     brain.pendingMothershipSpinArtifacts.contains(task.executionID) &&
+                     brain.pendingMothershipSpinArtifacts.find(task.executionID)->second == pending,
+                 "task_stage_missing_completion_keeps_owner_after_deadline");
+    brain.finishWrite();
+    suite.expect(!resumed && brain.canRetryTaskStage(*pending) == (voters == 1),
+                 "task_stage_late_receipt_never_resumes_original");
+    auto savedExecution = brain.masterAuthorityRuntimeState.taskExecutions.find(task.executionID);
+    if (savedExecution == brain.masterAuthorityRuntimeState.taskExecutions.end())
+    {
+      suite.expect(false, "task_stage_missing_acceptance");
+      continue;
+    }
+    auto& savedTask = savedExecution->second;
+    ++savedTask.acceptedAtMs;
+    suite.expect(!brain.taskStageMatches(*pending) && !brain.canRetryTaskStage(*pending),
+                 "task_stage_retry_requires_same_acceptance");
+    savedTask.acceptedAtMs = task.acceptedAtMs;
+    savedTask.fingerprint.assign("replacement"_ctv);
+    suite.expect(!brain.taskStageMatches(*pending, true), "task_stage_replacement_blocks_final_admission");
+    savedTask.fingerprint = task.fingerprint;
+    ++savedTask.attemptsStarted;
+    suite.expect(!brain.taskReadyForAdmission(task.executionID, savedTask) && !brain.taskStageMatches(*pending, true),
+                 "task_stage_attempt_cannot_be_readmitted");
+    --savedTask.attemptsStarted;
+    if (voters == 1)
+    {
+      const auto writes = brain.writes;
+      pending = stage(false);
+      brain.observeAuthorityCommits();
+      suite.expect(resumed == 1 && brain.writes == writes && pending->taskAdmissionDurable &&
+                       brain.deploymentAdmissionPending(task.executionID) && !brain.canRetryTaskStage(*pending),
+                   "task_stage_exact_retry_resumes_once_and_still_needs_plan_commit");
+    }
+
+    ++task.executionID;
+    ++task.versionID;
+    pending = stage(true);
+    auto negative = std::move(brain.write);
+    if (negative) negative(false);
+    suite.expect(!pending->taskAdmissionDurable && brain.taskStageMatches(*pending) &&
+                     brain.authorityCommitWaiters.size() == 1, "task_stage_negative_local_receipt_never_rolls_back");
+    expire();
+    suite.expect(resumed == (voters == 1) && !brain.canRetryTaskStage(*pending) &&
+                     brain.taskStageMatches(*pending) && brain.deploymentAdmissionPending(task.executionID),
+                 "task_stage_negative_receipt_deadline_keeps_identity");
+    ++task.executionID;
+    ++task.versionID;
+    pending = stage(true);
+    brain.advanceMasterAuthorityEpoch();
+    brain.finishWrite();
+    suite.expect(resumed == (voters == 1) && pending->requestFrame.empty() && !brain.canRetryTaskStage(*pending) &&
+                     brain.deploymentAdmissionPending(task.executionID) && brain.authorityCommitWaiters.empty(),
+                 "task_stage_epoch_loss_fences_late_local_completion");
   }
   thisNeuron = saved;
   return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -2521,6 +2521,9 @@ public:
     ContainerStore::PreparedAppArtifact prepared = {};
     Phase phase = Phase::preparing;
     bool taskAdmissionDurable = false;
+    uint64_t taskAdmissionGeneration = 0;
+    int64_t taskAcceptedAtMs = 0;
+    String taskFingerprint;
   };
 
   bytell_hash_map<uint64_t, std::shared_ptr<PendingMothershipSpinArtifact>> pendingMothershipSpinArtifacts;
@@ -13425,7 +13428,8 @@ public:
     if (!authorityCommitTimeoutMs) return false;
     auto pending = pendingMothershipSpinArtifacts.find(deploymentID);
     return pending != pendingMothershipSpinArtifacts.end() && pending->second &&
-           pending->second->phase == PendingMothershipSpinArtifact::Phase::awaitingCommit;
+           (pending->second->phase == PendingMothershipSpinArtifact::Phase::awaitingCommit ||
+            pending->second->taskAdmissionGeneration != 0);
   }
 
   // A retirement journal that cannot be decoded blocks every scheduler,
@@ -19627,6 +19631,69 @@ public:
     }
   }
 
+  // A committed acceptance can outlive its submitting stream before any
+  // plan is installed. Only that unstarted execution may resume admission.
+  bool taskReadyForAdmission(uint64_t id, const TaskExecutionRecord& record, bool installed = false) const
+  {
+    return record.executionID == id && record.state == TaskExecutionState::accepted &&
+           !record.currentAttemptNumber && !record.attemptsStarted &&
+           (installed || (!deployments.contains(id) && !deploymentPlans.contains(id)));
+  }
+
+  bool taskStageMatches(const PendingMothershipSpinArtifact& pending, bool installed = false) const
+  {
+    const auto& executions = masterAuthorityRuntimeState.taskExecutions;
+    auto it = executions.find(pending.deploymentID);
+    return it != executions.end() && taskReadyForAdmission(pending.deploymentID, it->second, installed) &&
+           it->second.acceptedAtMs == pending.taskAcceptedAtMs && it->second.fingerprint == pending.taskFingerprint;
+  }
+
+  bool canRetryTaskStage(const PendingMothershipSpinArtifact& pending)
+  {
+    const uint64_t generation = pending.taskAdmissionGeneration;
+    return pending.phase == PendingMothershipSpinArtifact::Phase::persistingTask && !pending.stream &&
+           generation && isActiveMaster() && committedAuthorityGeneration >= generation &&
+           (nBrains == 1 || authorityElectionRequired() ||
+            masterAuthorityGenerationAcknowledgedByTopologyPeers(generation, true)) && taskStageMatches(pending);
+  }
+
+  void awaitTaskStage(const std::shared_ptr<PendingMothershipSpinArtifact>& pending,
+                      const TaskExecutionRecord& record, bool create, std::function<void()> resume)
+  {
+    const uint64_t id = pending->deploymentID;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + (create ? 1 : 0);
+    pending->phase = PendingMothershipSpinArtifact::Phase::persistingTask;
+    pending->taskAdmissionGeneration = generation;
+    pending->taskAcceptedAtMs = record.acceptedAtMs;
+    pending->taskFingerprint = record.fingerprint;
+    if (create)
+    {
+      masterAuthorityRuntimeState.taskExecutions.insert_or_assign(id, record);
+      // No local callback can reject the task. Even a negative result can
+      // follow a stored snapshot. The authority waiter owns the deadline.
+      commitMasterAuthorityStateChangeAsync({});
+    }
+    awaitAuthorityEffect(pending->authorityEpoch, generation,
+        [this, pending, id, resume = std::move(resume)](AuthorityCommitOutcome result, const String&) {
+          auto owner = pendingMothershipSpinArtifacts.find(id);
+          if (owner == pendingMothershipSpinArtifacts.end() || owner->second != pending) return;
+          if (result == AuthorityCommitOutcome::committed)
+          {
+            pending->phase = PendingMothershipSpinArtifact::Phase::published;
+            pending->taskAdmissionDurable = true;
+            resume();
+            return;
+          }
+          // Keep the fingerprint and launch fence, but no large frame or
+          // stale stream. A late write may prove a retry, never resume this one.
+          auto *stream = pending->stream;
+          pending->stream = nullptr;
+          pending->requestFrame = String{};
+          if (stream && activeMotherships.contains(stream) && stream->connectionIncarnation == pending->streamIncarnation)
+            queueCloseIfActive(stream, "task-stage-indeterminate");
+        }, [this, pending] { return taskStageMatches(*pending); });
+  }
+
   void attachExistingTask(std::shared_ptr<PendingMothershipSpinArtifact> pending,
                           TaskExecutionRecord& existing)
   {
@@ -19764,6 +19831,7 @@ public:
         }, [this, deployment, pending, id] {
           auto live = deployments.find(id);
           return live != deployments.end() && live->second == deployment &&
+                 (!pending->taskAdmissionGeneration || taskStageMatches(*pending, true)) &&
                  deployment->plan.config.containerBlobBytes == pending->expectedBytes &&
                  deployment->plan.config.containerBlobSHA256.equals(pending->expectedDigest) &&
                  deploymentReplicationAcknowledgedByAuthoritativePeers(deployment);
@@ -55252,6 +55320,13 @@ public:
           // A second response on its stream would settle the wrong request.
           auto owner = pendingMothershipSpinArtifacts.find(deployment->plan.config.deploymentID());
           if (owner != pendingMothershipSpinArtifacts.end() && owner->second &&
+              deployment->plan.config.type == ApplicationType::task && canRetryTaskStage(*owner->second))
+          {
+            // Fresh artifact validation and the immutable fingerprint check
+            // still precede admission. Never reuse the old stream's bytes.
+            pendingMothershipSpinArtifacts.erase(owner);
+          }
+          else if (owner != pendingMothershipSpinArtifacts.end() && owner->second &&
               (owner->second->phase == PendingMothershipSpinArtifact::Phase::persistingTask ||
                owner->second->phase == PendingMothershipSpinArtifact::Phase::attachingTask ||
                owner->second->phase == PendingMothershipSpinArtifact::Phase::awaitingCommit))
@@ -55731,8 +55806,15 @@ public:
               noteMasterAuthorityRuntimeStateChanged();
               existingTaskIt = masterAuthorityRuntimeState.taskExecutions.end();
             }
+            if (pending->taskAdmissionGeneration && !taskStageMatches(*pending))
+            {
+              queueCloseIfActive(mothership, "task-stage-changed");
+              pendingMothershipSpinArtifacts.erase(executionID);
+              delete deployment;
+              return;
+            }
             if (existingTaskIt != masterAuthorityRuntimeState.taskExecutions.end() &&
-                pending->taskAdmissionDurable == false)
+                (!pending->taskAdmissionDurable || pending->taskAdmissionGeneration))
             {
               TaskExecutionRecord& existing = existingTaskIt->second;
               if (existing.fingerprint != taskFingerprint)
@@ -55741,9 +55823,18 @@ public:
                 return;
               }
 
-              attachExistingTask(pending, existing);
-              delete deployment;
-              return;
+              if (!boundedAuthorityEffects() || !taskReadyForAdmission(executionID, existing))
+              {
+                attachExistingTask(pending, existing);
+                delete deployment;
+                return;
+              }
+              if (!pending->taskAdmissionGeneration)
+              {
+                pending->taskAdmissionGeneration = masterAuthorityRuntimeState.generation;
+                pending->taskAcceptedAtMs = existing.acceptedAtMs;
+                pending->taskFingerprint = existing.fingerprint;
+              }
             }
 
             deployment->plan = std::move(fingerprintPlan);
@@ -55826,9 +55917,6 @@ public:
           deployment->plan.config.containerBlobBytes = trustedContainerBlobBytes;
           if (deployment->plan.config.type == ApplicationType::task && !pending->taskAdmissionDurable)
           {
-            const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
-            const bool previousDurable = masterAuthorityRuntimeStateDurable;
-            const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
             TaskExecutionRecord record = {};
             record.executionID = deployment->plan.config.deploymentID();
             record.applicationID = deployment->plan.config.applicationID;
@@ -55838,6 +55926,30 @@ public:
             record.fingerprint = taskFingerprint;
             record.acceptedAtMs = Time::now<TimeResolution::ms>();
             record.updatedAtMs = record.acceptedAtMs;
+            if (boundedAuthorityEffects())
+            {
+              auto prior = masterAuthorityRuntimeState.taskExecutions.find(deploymentID);
+              const bool create = prior == masterAuthorityRuntimeState.taskExecutions.end();
+              if (create && masterAuthorityGenerationExhaustedInTerm())
+              {
+                rejectInvalidPlan("master authority generation is exhausted"_ctv);
+                return;
+              }
+              awaitTaskStage(pending, create ? record : prior->second, create, [this, pending, deploymentID] {
+                if (!pendingMothershipSpinArtifactIsCurrent(pending))
+                {
+                  pendingMothershipSpinArtifacts.erase(deploymentID);
+                  return;
+                }
+                mothershipHandler(pending->stream, reinterpret_cast<Message *>(pending->requestFrame.data()));
+                (void)flushActiveMothershipSendBuffer(pending->stream, "task-admission-committed");
+              });
+              delete deployment;
+              return;
+            }
+            const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
+            const bool previousDurable = masterAuthorityRuntimeStateDurable;
+            const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
             masterAuthorityRuntimeState.taskExecutions.insert_or_assign(record.executionID, record);
             const uint64_t authorityEpoch = masterAuthorityEpoch;
             const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
