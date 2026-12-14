@@ -982,7 +982,7 @@ private:
   // written. An existing registry keeps them as inert orphan families.
   // Holds the same-cluster stateful reseed records. Retired remote reseed
   // stage, initial-seed journal and all-masters keys inside it are inert.
-  constexpr static auto nametagAllMastersColumnFamily = "nametag_all_masters"_ctv;
+  constexpr static auto statefulReseedColumnFamily = "nametag_all_masters"_ctv;
   constexpr static auto localVMBoundariesColumnFamily = "local_vm_boundaries"_ctv;
   constexpr static auto localVMFaultsColumnFamily = "local_vm_faults"_ctv;
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
@@ -3638,7 +3638,7 @@ public:
         remoteRuntimeRecoveryHandoffsColumnFamily,
         publicIPv6FleetPoolColumnFamily,
         delegatedPublicIPv6OriginsColumnFamily,
-        nametagAllMastersColumnFamily,
+        statefulReseedColumnFamily,
         localVMBoundariesColumnFamily,
         localVMFaultsColumnFamily,
         localAuthorityRecoveryCohortsColumnFamily,
@@ -5115,7 +5115,7 @@ public:
     record = {}; found = false;
     String key = statefulReseedRecordKey(target), encoded, readFailure;
     if (!target) return false;
-    if (!db.read(nametagAllMastersColumnFamily, key, encoded, &readFailure)) {
+    if (!db.read(statefulReseedColumnFamily, key, encoded, &readFailure)) {
       if (readFailure == "record not found"_ctv) return true;
       if (failure) *failure = readFailure;
       return false;
@@ -5184,7 +5184,7 @@ public:
       }
     }
     String key = statefulReseedRecordKey(target), encoded;
-    return BitseryEngine::serialize(encoded, proposed) && db.write(nametagAllMastersColumnFamily, key, encoded, failure);
+    return BitseryEngine::serialize(encoded, proposed) && db.write(statefulReseedColumnFamily, key, encoded, failure);
   }
 
   bool statefulReseedStageAuthorized(const MothershipStatefulReseedStageRecord& record, String *failure) {
@@ -5200,7 +5200,7 @@ public:
     record = {}; found = false;
     String key = statefulReseedStageKey(target), encoded, readFailure;
     if (!target) return false;
-    if (!db.read(nametagAllMastersColumnFamily, key, encoded, &readFailure)) {
+    if (!db.read(statefulReseedColumnFamily, key, encoded, &readFailure)) {
       if (readFailure == "record not found"_ctv) return true;
       if (failure) *failure = readFailure;
       return false;
@@ -5252,7 +5252,7 @@ public:
     }
     String key = statefulReseedStageKey(target), encoded;
     return statefulReseedStageAuthorized(proposed, failure) && BitseryEngine::serialize(encoded, proposed) &&
-        db.write(nametagAllMastersColumnFamily, key, encoded, failure);
+        db.write(statefulReseedColumnFamily, key, encoded, failure);
   }
 
 private:

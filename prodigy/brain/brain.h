@@ -55188,13 +55188,13 @@ public:
             Message::construct(mothership->wBuffer, MothershipTopic::statefulStoreSeedPairingPreflight, reply);
           break;
         }
-      case MothershipTopic::applyNametagAllMastersSeedAuthority:
+      case MothershipTopic::applyStatefulStoreSeedAuthority:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
           ProdigyStatefulStoreSeedAuthority authority = {};
           const bool applied = args == message->terminal() && BitseryEngine::deserializeSafe(encoded, authority) &&
               applyStatefulStoreSeedAuthority(authority);
-          Message::construct(mothership->wBuffer, MothershipTopic::applyNametagAllMastersSeedAuthority, uint8_t(applied));
+          Message::construct(mothership->wBuffer, MothershipTopic::applyStatefulStoreSeedAuthority, uint8_t(applied));
           break;
         }
       case MothershipTopic::requestTransportCredentialLifecycle:

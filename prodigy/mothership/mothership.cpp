@@ -21307,9 +21307,9 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       if (!registry.persistStatefulReseed(record, &failure)) return false;
     }
-    Message::construct(socket.wBuffer, MothershipTopic::applyNametagAllMastersSeedAuthority, encoded);
+    Message::construct(socket.wBuffer, MothershipTopic::applyStatefulStoreSeedAuthority, encoded);
     if (!socket.send()) return false;
-    auto* response = socket.recvExpectedTopic(MothershipTopic::applyNametagAllMastersSeedAuthority);
+    auto* response = socket.recvExpectedTopic(MothershipTopic::applyStatefulStoreSeedAuthority);
     if (!response || response->terminal() - response->args != 1 || *response->args != 1) {
       failure.assign("replacement did not accept the exact verified seed authority"_ctv);
       return false;

@@ -2711,6 +2711,7 @@ int main(int argc, char **argv)
   }
 
   {
+    static_assert(uint16_t(MothershipTopic::applyStatefulStoreSeedAuthority) == 62);
     // The retired three-site qualification left; its positional Mothership,
     // Neuron and container topics stay reserved and every payload is rejected.
     static_assert(uint16_t(MothershipTopic::reserved63) == 63);

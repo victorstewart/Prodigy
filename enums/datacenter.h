@@ -110,7 +110,7 @@ enum class MothershipTopic : uint16_t {
   reserved60,
   reserved61,
   // Delivers the verified stateful-store seed authority of a local reseed.
-  applyNametagAllMastersSeedAuthority,
+  applyStatefulStoreSeedAuthority,
   // 63 carried the retired three-site qualification matrix. The slot
   // stays reserved (never reuse or renumber); Brain ingress rejects it.
   reserved63,
@@ -307,7 +307,7 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserved60";
     case MothershipTopic::reserved61:
       return "reserved61";
-    case MothershipTopic::applyNametagAllMastersSeedAuthority:
+    case MothershipTopic::applyStatefulStoreSeedAuthority:
       return "applyNametagAllMastersSeedAuthority";
     case MothershipTopic::reserved63:
       return "reserved63";
