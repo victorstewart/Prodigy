@@ -2423,7 +2423,7 @@ int main(void)
 
     DistributableExternalSubnet hostedIngress = {};
     hostedIngress.uuid = uint128_t(0x9901);
-    hostedIngress.name.assign("nametag"_ctv);
+    hostedIngress.name.assign("primary-ingress"_ctv);
     hostedIngress.machineUUID = remote.uuid;
     hostedIngress.ingressScope = RoutableIngressScope::singleMachine;
     hostedIngress.usage = ExternalSubnetUsage::wormholes;

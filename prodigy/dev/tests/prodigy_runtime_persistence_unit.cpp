@@ -20,7 +20,7 @@ struct RuntimePersistenceUnitGlobalStateRoot {
   {
     std::error_code error;
     std::filesystem::create_directories(".run", error);
-    char pattern[] = ".run/nametag-prodigy-global-state-XXXXXX";
+    char pattern[] = ".run/prodigy-global-state-XXXXXX";
     if (::mkdtemp(pattern) == nullptr)
     {
       std::perror("runtime persistence unit global state root");

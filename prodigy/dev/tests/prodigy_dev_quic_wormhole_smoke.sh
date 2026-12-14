@@ -50,7 +50,7 @@ if [[ -n "${routable_upload}" ]]
 then
    "${SCRIPT_DIR}/prodigy_dev_test_cluster.sh" --check-boundary
    machine_count=3
-   # The jumbo private overlay Nametag QA uses: a client container's packets
+   # A jumbo private overlay: a client container's packets
    # to a routable address must leave room for the wormhole envelope on it.
    machine_shape=', "interContainerMTU": 9000'
 fi

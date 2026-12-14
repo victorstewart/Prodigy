@@ -607,7 +607,7 @@ static void testStopAllInvalidatesBootingPairingHalves(TestSuite& suite)
 }
 
 
-// Any sharded stateful client prefix: the rule is generic, not Nametag's.
+// Any sharded stateful client prefix: the rule is generic.
 static const uint64_t shardedClientPrefix = MeshServices::generateStatefulService(41, 1);
 
 static void initGroupAdvertiser(TestMeshNode& node, uint16_t applicationID, uint128_t meshAddress, uint32_t group)

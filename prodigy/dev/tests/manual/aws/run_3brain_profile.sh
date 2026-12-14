@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 RUN_STAMP="${RUN_STAMP:-$(date -u +%Y%m%d-%H%M%S)}"
 RUN_NAME="${RUN_NAME:-aws-3brain-runtime-${RUN_STAMP}}"
-WORK_ROOT="${NAMETAG_WORK_ROOT:-${ROOT_DIR}/.run}"
+WORK_ROOT="${PRODIGY_WORK_ROOT:-${ROOT_DIR}/.run}"
 RUN_DIR="${RUN_DIR:-${WORK_ROOT}/mothership-live-${RUN_NAME}}"
 MOTHERSHIP_BIN="${MOTHERSHIP_BIN:-${ROOT_DIR}/.run/build/preflight-aws-runtime-20260323/mothership-x86_64/mothership}"
 AWS_REGION="${AWS_REGION:-us-east-1}"

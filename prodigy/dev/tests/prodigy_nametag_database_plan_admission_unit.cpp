@@ -23,7 +23,7 @@
 #endif
 
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
-#define main nametag_mothership_main_disabled
+#define main mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #undef main

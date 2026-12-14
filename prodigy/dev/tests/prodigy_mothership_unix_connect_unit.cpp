@@ -25,7 +25,7 @@
 #endif
 
 #define PRODIGY_MOTHERSHIP_TEST_ACCESS 1
-#define main nametag_mothership_main_disabled
+#define main mothership_main_disabled
 #include <prodigy/mothership/mothership.cpp>
 #undef main
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -723,7 +723,7 @@ static bool createUnixListener(ScopedUnixListener& listener, String& failure)
   std::snprintf(
       pathBuffer,
       sizeof(pathBuffer),
-      "/tmp/nametag-mship-%d-%llu.sock",
+      "/tmp/prodigy-mship-%d-%llu.sock",
       int(::getpid()),
       (unsigned long long)unixListenerCounter.fetch_add(1, std::memory_order_relaxed));
   listener.path.assign(pathBuffer);

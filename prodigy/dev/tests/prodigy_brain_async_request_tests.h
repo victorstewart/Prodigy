@@ -209,9 +209,9 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
                    "deploy_reserve_if_missing_keeps_mesh_registry_application_ids");
     }
 
-    // A harness-style reservation with a requested ID (Nametag's battery
-    // reserves Hot 3 ... renderer 17 this way) resolves to that ID and is not
-    // reserved again.
+    // A harness-style reservation with a requested ID (an application's
+    // deploy tooling may reserve its fixed IDs this way) resolves to that ID
+    // and is not reserved again.
     reserveApplication(brain, mothership, "DeployPreReservedRenderer"_ctv, 54'017);
     brain.finishRuntimePersistence(true);
     ApplicationIDReserveResponse preReserved = {};

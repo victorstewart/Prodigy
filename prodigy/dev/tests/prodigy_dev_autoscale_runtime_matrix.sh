@@ -78,8 +78,8 @@ cleanup()
 trap cleanup EXIT
 
 metric_name="pingpong.requests"
-# A harness-only application.  Production MeshRegistry IDs carry their own
-# admission contracts (App6 is Nametag), which these fixtures do not model.
+# A harness-only application, so the fixture never takes an ID another
+# application already reserved.
 application_id="$(prodigy_dev_harness_application_id)"
 application_name="$(prodigy_dev_harness_application_name "${application_id}")"
 ping_port=19090

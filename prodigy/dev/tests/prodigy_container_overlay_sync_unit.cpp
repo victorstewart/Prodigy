@@ -2927,7 +2927,7 @@ static void testPrivateSessionExactFlowLease(TestSuite& suite)
 
 static void testAdoptedHostIngressOverlaySync(TestSuite& suite)
 {
-  const char *parentNet = std::getenv("NAMETAG_PACKET_PARENT_NETNS");
+  const char *parentNet = std::getenv("PRODIGY_PACKET_PARENT_NETNS");
   char currentNet[128] = {};
   const ssize_t currentNetLength = ::readlink("/proc/self/ns/net", currentNet, sizeof(currentNet) - 1);
   struct stat currentMount = {}, initMount = {}, currentNetStat = {}, initNetStat = {};
@@ -3075,7 +3075,7 @@ static int runOverlaySyncUnit(void)
   }
 
   testContainerRouterBPFPathsResolveAlongsideExecutable(suite);
-  if (std::getenv("NAMETAG_PACKET_PARENT_NETNS") != nullptr)
+  if (std::getenv("PRODIGY_PACKET_PARENT_NETNS") != nullptr)
     testAdoptedHostIngressOverlaySync(suite);
   testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntries(suite);
   testContainerPeerRuntimeSyncPopulatesAndClearsWormholeEgressBindings(suite);

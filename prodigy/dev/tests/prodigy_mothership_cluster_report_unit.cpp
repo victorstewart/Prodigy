@@ -475,7 +475,7 @@ static bool createUnixListener(ScopedUnixListener& listener, String& failure)
   std::snprintf(
       pathBuffer,
       sizeof(pathBuffer),
-      "/tmp/nametag-mship-cluster-report-%d-%u.sock",
+      "/tmp/prodigy-mship-cluster-report-%d-%u.sock",
       int(::getpid()),
       unsigned(Time::now<TimeResolution::ms>() & 0xffffffffu));
   listener.path.assign(pathBuffer);
@@ -2196,7 +2196,7 @@ static bool processNamesPathUnder(const std::string& root)
 
 int main(void)
 {
-  std::string scratchPath = prodigyTestScratchTemplate("nametag-mothership-cluster-report-XXXXXX"); char *scratch = scratchPath.data();
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-cluster-report-XXXXXX"); char *scratch = scratchPath.data();
   char *created = ::mkdtemp(scratch);
   if (created == nullptr)
   {

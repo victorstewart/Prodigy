@@ -18492,8 +18492,8 @@ int main(void)
     plan.tlsIssuancePolicy.enablePerContainerLeafs = true;
     plan.tlsIssuancePolicy.leafValidityDays = 15;
     plan.tlsIssuancePolicy.identityNames.push_back("inbound_server_tls"_ctv);
-    plan.tlsIssuancePolicy.dnsSans.push_back("nametag.social"_ctv);
-    plan.tlsIssuancePolicy.dnsSans.push_back("dev.nametag.social"_ctv);
+    plan.tlsIssuancePolicy.dnsSans.push_back("example.com"_ctv);
+    plan.tlsIssuancePolicy.dnsSans.push_back("dev.example.com"_ctv);
     plan.tlsIssuancePolicy.ipSans.push_back(IPAddress("10.0.0.18", false));
     plan.tlsIssuancePolicy.ipSans.push_back(IPAddress("fd7a:115c:a1e0::18", true));
     Whitehole whitehole = {};
@@ -18533,7 +18533,7 @@ int main(void)
     suite.expect(roundtrip.hasTlsIssuancePolicy, "deployment_plan_roundtrip_preserves_tls_policy_flag");
     suite.expect(roundtrip.tlsIssuancePolicy.identityNames.size() == 1, "deployment_plan_roundtrip_preserves_tls_identity_count");
     suite.expect(roundtrip.tlsIssuancePolicy.dnsSans.size() == 2, "deployment_plan_roundtrip_preserves_tls_dns_san_count");
-    suite.expect(roundtrip.tlsIssuancePolicy.dnsSans[0].equal("nametag.social"_ctv), "deployment_plan_roundtrip_preserves_tls_dns_san");
+    suite.expect(roundtrip.tlsIssuancePolicy.dnsSans[0].equal("example.com"_ctv), "deployment_plan_roundtrip_preserves_tls_dns_san");
     suite.expect(roundtrip.tlsIssuancePolicy.ipSans.size() == 2, "deployment_plan_roundtrip_preserves_tls_ip_san_count");
     suite.expect(roundtrip.tlsIssuancePolicy.ipSans[0].equals(IPAddress("10.0.0.18", false)), "deployment_plan_roundtrip_preserves_tls_ipv4_san");
     suite.expect(roundtrip.tlsIssuancePolicy.ipSans[1].equals(IPAddress("fd7a:115c:a1e0::18", true)), "deployment_plan_roundtrip_preserves_tls_ipv6_san");
@@ -22082,7 +22082,7 @@ int main(void)
   {
     DeploymentPlan plan {};
     String json = {};
-    json.assign("{\"tls\":{\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"nametag.social\",\"dev.nametag.social\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
+    json.assign("{\"tls\":{\"enablePerContainerLeafs\":true,\"leafValidityDays\":15,\"identityNames\":[\"inbound_server_tls\"],\"dnsSans\":[\"example.com\",\"dev.example.com\"],\"ipSans\":[\"10.0.0.18\",\"fd7a:115c:a1e0::18\"]}}"_ctv);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;

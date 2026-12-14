@@ -555,7 +555,7 @@ static void testReplacementTCPRetirementDesiredContract(TestSuite& suite)
 }
 
 // Every application drains the same way: the decision reads only the
-// container's shape. 62'714 is an arbitrary non-Nametag application.
+// container's shape. 62'714 is an arbitrary application.
 static constexpr uint16_t replacementTCPDrainApplicationID = 62'714;
 
 static void testReplacementTCPDrainAppliesToEveryApplication(TestSuite& suite)
@@ -570,7 +570,7 @@ static void testReplacementTCPDrainAppliesToEveryApplication(TestSuite& suite)
   source.applicationID = replacementTCPDrainApplicationID;
   source.wormholes = owner.plan.wormholes;
   suite.expect(ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
-               "tcp_drain_applies_to_a_non_nametag_stateless_replacement");
+               "tcp_drain_applies_to_an_arbitrary_stateless_replacement");
   for (uint16_t applicationID : {uint16_t(6), uint16_t(7), uint16_t(41'001)})
   {
     source.applicationID = applicationID;

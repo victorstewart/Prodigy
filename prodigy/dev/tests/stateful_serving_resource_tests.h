@@ -679,7 +679,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
 
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
 // authority helpers in prodigy_brain_replication_credentials_unit.cpp.
-// Any stateful application, Nametag's databases included, grows vertically
+// Every stateful application grows vertically
 // through the same in-place path; the plan alone owns the scaler.
 // A reserved move whose destination leaves the fleet before cutover aborts
 // durably: the original members return at the source epoch and the deployed

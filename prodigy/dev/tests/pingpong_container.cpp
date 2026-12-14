@@ -589,7 +589,7 @@ private:
         "GET / HTTP/1.1\r\n"
         "Host: www.google.com\r\n"
         "Connection: close\r\n"
-        "User-Agent: nametag-prodigy-dev-egress-probe\r\n"
+        "User-Agent: prodigy-dev-egress-probe\r\n"
         "Accept: text/html\r\n"
         "\r\n";
 
@@ -725,7 +725,7 @@ private:
         "GET / HTTP/1.1\r\n"
         "Host: www.google.com\r\n"
         "Connection: close\r\n"
-        "User-Agent: nametag-prodigy-dev-egress-probe\r\n"
+        "User-Agent: prodigy-dev-egress-probe\r\n"
         "Accept: text/html\r\n"
         "\r\n";
 

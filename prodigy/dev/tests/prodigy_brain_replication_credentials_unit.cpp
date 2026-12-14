@@ -8200,8 +8200,8 @@ static void testCredentialBundleBuildAndApply(TestSuite& suite)
   deploymentPlan.tlsIssuancePolicy.enablePerContainerLeafs = true;
   deploymentPlan.tlsIssuancePolicy.leafValidityDays = 15;
   deploymentPlan.tlsIssuancePolicy.identityNames.push_back("inbound_server_tls"_ctv);
-  deploymentPlan.tlsIssuancePolicy.dnsSans.push_back("nametag.social"_ctv);
-  deploymentPlan.tlsIssuancePolicy.dnsSans.push_back("dev.nametag.social"_ctv);
+  deploymentPlan.tlsIssuancePolicy.dnsSans.push_back("example.com"_ctv);
+  deploymentPlan.tlsIssuancePolicy.dnsSans.push_back("dev.example.com"_ctv);
   deploymentPlan.tlsIssuancePolicy.ipSans.push_back(IPAddress("10.0.0.18", false));
   deploymentPlan.tlsIssuancePolicy.ipSans.push_back(IPAddress("fd7a:115c:a1e0::18", true));
   deploymentPlan.hasApiCredentialPolicy = true;
@@ -8274,7 +8274,7 @@ static void testCredentialBundleBuildAndApply(TestSuite& suite)
   suite.expect(bundle.tlsIdentities[0].chainPem.size() > 0, "bundle_build_tls_identity_chain");
   suite.expect(bundle.tlsIdentities[0].dnsSans.size() == 2, "bundle_build_tls_identity_dns_sans");
   suite.expect(bundle.tlsIdentities[0].ipSans.size() == 2, "bundle_build_tls_identity_ip_sans");
-  suite.expect(certificateHasDnsSan(bundle.tlsIdentities[0].certPem, "nametag.social"_ctv), "bundle_build_tls_cert_dns_san");
+  suite.expect(certificateHasDnsSan(bundle.tlsIdentities[0].certPem, "example.com"_ctv), "bundle_build_tls_cert_dns_san");
   suite.expect(certificateHasIpSan(bundle.tlsIdentities[0].certPem, IPAddress("10.0.0.18", false)), "bundle_build_tls_cert_ipv4_san");
   suite.expect(certificateHasIpSan(bundle.tlsIdentities[0].certPem, IPAddress("fd7a:115c:a1e0::18", true)), "bundle_build_tls_cert_ipv6_san");
 
@@ -13556,7 +13556,7 @@ static void testRegisteredRoutablePrefixRefreshReplaysToNeuronsFollowersAndConta
 
   DistributableExternalSubnet registered = {};
   registered.uuid = wormhole.routablePrefixUUID;
-  registered.name = "nametag-test-address"_ctv;
+  registered.name = "test-address"_ctv;
   registered.machineUUID = machine.uuid;
   registered.ingressScope = RoutableIngressScope::singleMachine;
   registered.usage = ExternalSubnetUsage::wormholes;
@@ -30129,7 +30129,7 @@ static void testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(TestSuite
 // being withdrawn behind a successor drains the same way: once routers stop
 // admitting new flows, Neuron sends the ordinary stop and kills the container
 // if it has not exited within prodigyStatelessStopTimeoutSeconds. 62'714 is an
-// arbitrary non-Nametag application.
+// arbitrary application.
 static constexpr uint16_t drainTestApplicationID = 62'714;
 
 static Container *makeDrainedReplacementContainerForTest(TestNeuron& neuron, uint128_t uuid, uint64_t successorID, pid_t pid)
@@ -30241,7 +30241,7 @@ static void testNeuronDrainStopsEveryStatelessApplicationWithinBound(TestSuite& 
   const DrainFramesForTest frames = drainFramesForTest(container);
 
   suite.expect(frames.stops == 1 && frames.retiredDrainFrames == 0,
-               "neuron_drain_sends_one_ordinary_stop_to_a_non_nametag_application");
+               "neuron_drain_sends_one_ordinary_stop_to_an_arbitrary_application");
   suite.expect(container->replacementTCPStopIssued && container->killedOnPurpose,
                "neuron_drain_marks_the_stop_issued");
   suite.expect(firstKillSwitch != nullptr && container->killSwitch == firstKillSwitch &&

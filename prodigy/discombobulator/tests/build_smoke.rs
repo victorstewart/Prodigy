@@ -4522,7 +4522,7 @@ EXECUTE [\"{}\", \"/app/main.py\"]
   "version": "0.1.0",
   "type": "module",
   "dependencies": {{
-    "@nametag/prodigy-neuron-hub": "file:./{}"
+    "@victorstewart/prodigy-sdk": "file:./{}"
   }}
 }}"#,
             packed_sdk.file_name().unwrap().to_string_lossy()
@@ -4544,7 +4544,7 @@ EXECUTE [\"{}\", \"/app/main.py\"]
         r#"
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { FrameDecoder } from '@nametag/prodigy-neuron-hub';
+import { FrameDecoder } from '@victorstewart/prodigy-sdk';
 
 const config = JSON.parse(fs.readFileSync('/app/config/config.json', 'utf8'));
 const asset = fs.readFileSync('/app/data/message.txt', 'utf8').trim();
@@ -4663,7 +4663,7 @@ EXECUTE [\"{}\", \"/app/dist/main.js\"]
     let typescript_mount = MountedBlob::receive(&typescript_blob);
     assert!(typescript_mount
         .artifact_root()
-        .join("rootfs/app/node_modules/@nametag/prodigy-neuron-hub/package.json")
+        .join("rootfs/app/node_modules/@victorstewart/prodigy-sdk/package.json")
         .exists());
     let typescript_output = launch_app_artifact(&typescript_mount);
     assert_eq!(

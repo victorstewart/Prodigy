@@ -2056,7 +2056,7 @@ int main(int argc, char **argv)
 
   {
     // The local topology handoff left. Neuron topic 78 stays reserved and
-    // container topic 35 keeps its name while Nametag still names it; ingress
+    // container topic 35 keeps its name while an SDK still names it; ingress
     // rejects every payload on both.
     static_assert(uint16_t(NeuronTopic::reserved78) == 78);
     static_assert(uint16_t(ContainerTopic::statefulLocalTopologyHandoff) == 35);
@@ -2195,7 +2195,7 @@ int main(int argc, char **argv)
   }
 
   {
-    // The three-site Nametag qualification left; its positional Mothership,
+    // The retired three-site qualification left; its positional Mothership,
     // Neuron and container topics stay reserved and every payload is rejected.
     static_assert(uint16_t(MothershipTopic::reserved63) == 63);
     static_assert(uint16_t(MothershipTopic::nametagSourceBaseline) == 64);
