@@ -29709,7 +29709,9 @@ public:
       return false;
     }
 
-    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    // Non-blocking: a live listener with a full backlog answers EAGAIN at once
+    // (counted as live below) instead of parking this Ring in connect().
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0)
     {
       // Fail safe: if we cannot probe, do not tear down a path that may belong

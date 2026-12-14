@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 class TestSuite {
@@ -4962,6 +4963,63 @@ int main(void)
 
     suite.expect(prodigyEnsureSigchldDefaultWaitable(), "sigchld_policy_repairs_no_child_wait");
     suite.expect(testSigchldIsDefaultWaitable(), "sigchld_policy_no_child_wait_becomes_default_waitable");
+  }
+
+  // The listener-liveness probe runs on the Brain's Ring when it rearms the
+  // Mothership socket. A live listener whose backlog is full must be reported
+  // live at once instead of holding the Ring in connect().
+  {
+    char directory[] = "/tmp/prodigy-listener-probe-XXXXXX";
+    suite.expect(mkdtemp(directory) != nullptr, "listener_probe_fixture_directory_created");
+    String socketPath = {};
+    socketPath.assign(directory);
+    socketPath.append("/mothership.sock"_ctv);
+    const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", socketPath.c_str());
+    suite.expect(listener >= 0 && bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+                     listen(listener, 0) == 0,
+                 "listener_probe_fixture_listening");
+    Vector<int> fillers = {};
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+      const int filler = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (filler < 0) break;
+      if (connect(filler, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+      {
+        close(filler);
+        break;
+      }
+      fillers.push_back(filler);
+    }
+
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    const pid_t prober = fork();
+    if (prober == 0)
+    {
+      // A blocking probe would park here; the parent bounds the wait.
+      _exit(brain.mothershipUnixSocketPathHasLiveListener(socketPath) ? 0 : 1);
+    }
+    int status = 0;
+    pid_t waited = 0;
+    for (int tick = 0; tick < 300 && waited == 0; ++tick)
+    {
+      waited = waitpid(prober, &status, WNOHANG);
+      if (waited == 0) usleep(10'000);
+    }
+    if (waited == 0 && prober > 1)
+    {
+      (void)kill(prober, SIGKILL);
+      (void)waitpid(prober, &status, 0);
+    }
+    suite.expect(waited == prober && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "listener_probe_reports_a_full_backlog_live_without_blocking");
+    for (int filler : fillers) close(filler);
+    close(listener);
+    unlink(socketPath.c_str());
+    rmdir(directory);
   }
 
   {
