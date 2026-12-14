@@ -1380,6 +1380,9 @@ public:
   int startupFailureFD = -1;
   uint64_t switchboardRuntimeIncarnation = 0;
   uint16_t lcores[256] = {};
+  // True while lcores names a span this container holds in the Neuron's core
+  // table; only then may it be released, and only once.
+  bool isolatedCoresHeld = false;
   int cgroup = -1;
   Vector<int> isolatedChildCgroups;
   uint32_t userID = 0;
@@ -11881,8 +11884,28 @@ public:
     {
       thisNeuron->lcores[container->lcores[index]] = requestedCores;
     }
+    container->isolatedCoresHeld = true;
 
     return true;
+  }
+
+  // Returns the span the container holds to the Neuron's core table. A
+  // container that holds none (a cold restart before allocation, or one
+  // already released) leaves the table alone: its lcores may be stale or
+  // zero and name another container's cores.
+  static void releaseIsolatedCores(Container *container)
+  {
+    if (container == nullptr || container->isolatedCoresHeld == false) return;
+    container->isolatedCoresHeld = false;
+    if (thisNeuron == nullptr || container->plan.usesIsolatedCPUs() == false) return;
+    for (uint16_t index = 0; index < container->plan.logicalCores() && index < 256; index++)
+    {
+      uint16_t lcore = container->lcores[index];
+      if (lcore < thisNeuron->lcoreCount && lcore < 256)
+      {
+        thisNeuron->lcores[lcore] = 0;
+      }
+    }
   }
 
   static bool openContainerSliceFD(const Container *container, int& sliceFD, String *pathOut = nullptr)
@@ -12678,17 +12701,7 @@ public:
     }
     container->resourceDeltaMode = Container::ResourceDeltaMode::none;
 
-    if (releaseAllocatedCores && thisNeuron != nullptr && container->plan.usesIsolatedCPUs())
-    {
-      for (uint16_t index = 0; index < container->plan.logicalCores(); index++)
-      {
-        uint16_t lcore = container->lcores[index];
-        if (lcore < thisNeuron->lcoreCount && lcore < 256)
-        {
-          thisNeuron->lcores[lcore] = 0;
-        }
-      }
-    }
+    if (releaseAllocatedCores) releaseIsolatedCores(container);
 
     if (container->netdevs.areActive() || container->deviceMapReserved)
     {
@@ -18186,12 +18199,29 @@ public:
     };
     ReplayDeferred replay {uuid};
     if (!co_await acquireStorageTurn(turn)) co_return;
+    // A destroy that arrived while this restart waited released the
+    // container's cores, cgroup and network, and its storage teardown waits
+    // for this turn. Preparing now would take them again behind its back.
+    if (container->pendingDestroy)
+    {
+      turn.release();
+      settle(false, "container destroyed before its restart began"_ctv, done);
+      co_return;
+    }
 
     bool prepared = true;
     if (coldRestart)
     {
       prepared = co_await prepareColdRestartContainer(container, &coldRestartCoresAllocated, &failureReport);
       if (!turn.alive()) co_return;
+      if (container->pendingDestroy)
+      {
+        // Destroyed during the storage step: it released what preparation
+        // took (cores, cgroup) exactly once; nothing else may.
+        turn.release();
+        settle(false, "container destroyed during its cold restart"_ctv, done);
+        co_return;
+      }
     }
     if (!prepared)
     {
@@ -18216,6 +18246,12 @@ public:
     {
       storageReady = co_await verifyWarmRestartStorageOnWorker(container, &failureReport);
       if (!turn.alive()) co_return;
+      if (container->pendingDestroy)
+      {
+        turn.release();
+        settle(false, "container destroyed during its warm restart"_ctv, done);
+        co_return;
+      }
     }
     turn.release();
     bool started = false;
@@ -18541,13 +18577,7 @@ public:
 
     container->destroyCloseCompleted = (waitingForCloseEvent == false);
 
-    if (container->plan.usesIsolatedCPUs())
-    {
-      for (uint16_t index = 0; index < container->plan.logicalCores(); index++)
-      {
-        thisNeuron->lcores[container->lcores[index]] = 0;
-      }
-    }
+    releaseIsolatedCores(container);
 
     cleanupContainerNeuronListener(container);
 

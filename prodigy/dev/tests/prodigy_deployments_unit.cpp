@@ -74,6 +74,8 @@ public:
   template <class Manager = ContainerManager>
   static void retention(TestSuite& suite);
 
+  static void destroyDuringRestart(TestSuite& suite);
+
   template <class Manager = ContainerManager>
   static bool admit(Container *container, String *failureReport, bool retained = false)
   {
@@ -12455,6 +12457,104 @@ static void leavePrivateContainersStorageSandbox()
   privateContainersStorageSandbox.clear();
 }
 
+// A destroy can win while a restart is still under way. The destroy then
+// releases the container's isolated cores, cgroup and network once; the
+// restart must neither release them again nor take them back.
+void ContainerManagerStorageTestAccess::destroyDuringRestart(TestSuite& suite)
+{
+  TemporaryDirectory temporary;
+  if (!temporary.create(ContainerStoreTestRoot::path().c_str()))
+  {
+    suite.expect(false, "destroy_during_restart_directory");
+    return;
+  }
+  const auto root = filesystemPathFromString(temporary.path);
+  std::filesystem::create_directories(root / "cgroup");
+  std::filesystem::create_directories(root / "storage");
+  String& cgroupRoot = prodigyContainerCgroupRootOverrideStorage();
+  const String savedCgroupRoot = cgroupRoot;
+  cgroupRoot.assign((root / "cgroup").c_str());
+  NeuronBase *savedNeuron = thisNeuron;
+  const bool savedAutoDestroy = ContainerStore::autoDestroy;
+  ContainerStore::autoDestroy = false;
+  TestNeuron neuron = {};
+  neuron.lcoreCount = 8;
+  thisNeuron = &neuron;
+
+  auto makeContainer = [&](uint64_t uuid, const char *name) {
+    Container *container = new Container();
+    container->plan.uuid = uint128_t(uuid);
+    container->plan.config.applicationID = 78;
+    container->plan.config.versionID = 1;
+    container->plan.config.type = ApplicationType::stateful;
+    container->plan.config.storageMB = 64;
+    container->plan.config.cpuMode = ApplicationCPUMode::isolated;
+    container->plan.config.nLogicalCores = 2;
+    container->plan.useHostNetworkNamespace = true;
+    container->name.assign(name);
+    container->storageRootPath.assign((root / "storage").c_str());
+    container->storagePayloadPath.assign((root / "storage").c_str());
+    container->deleteStorageOnCleanUp = false;
+    container->cgroup = -1;
+    ContainerRegistry::retain(container->plan.config.deploymentID());
+    return container;
+  };
+
+  // A held span is released by the destroy, once.
+  {
+    Container *held = makeContainer(0xD501, "pg2-destroy-held");
+    held->lcores[0] = 4;
+    held->lcores[1] = 5;
+    held->isolatedCoresHeld = true;
+    neuron.lcores[4] = neuron.lcores[5] = 2;
+    const std::weak_ptr<uint8_t> lifetime = held->storageLifetime;
+    ContainerManager::destroyContainer(held, ContainerManager::DestroyCause::processFailure);
+    suite.expect(lifetime.expired() && neuron.lcores[4] == 0 && neuron.lcores[5] == 0,
+                 "destroy_releases_held_isolated_cores");
+  }
+
+  // A cold restart that has not allocated yet names no cores: its lcores are
+  // stale here (another container now holds 2 and 3) and must stay so.
+  neuron.lcores[2] = neuron.lcores[3] = 2;
+  Container *cold = makeContainer(0xD502, "pg2-destroy-cold");
+  cold->lcores[0] = 2;
+  cold->lcores[1] = 3;
+  const std::weak_ptr<uint8_t> lifetime = cold->storageLifetime;
+
+  // Another storage step holds the turn, so the restart waits for it.
+  auto blocker = std::make_unique<ContainerManager::StorageTurn>(cold);
+  suite.expect(ContainerManager::tryAcquireStorageTurn(*blocker), "destroy_during_restart_turn_held");
+  bool settled = false;
+  bool restarted = true;
+  String reason = {};
+  ContainerManager::restartContainer(cold, [&](bool started, String failure) {
+    settled = true;
+    restarted = started;
+    reason = std::move(failure);
+  });
+  suite.expect(!settled, "destroy_during_restart_restart_waits_for_the_turn");
+
+  ContainerManager::destroyContainer(cold, ContainerManager::DestroyCause::processFailure);
+  suite.expect(neuron.lcores[2] == 2 && neuron.lcores[3] == 2,
+               "destroy_of_an_unallocated_cold_restart_leaves_other_cores");
+
+  // The turn passes to the restart, which must see the destroy and stop.
+  blocker.reset();
+  std::fprintf(stderr, "DESTROY_DURING_RESTART settled=%d restarted=%d expired=%d reason=%s\n",
+               int(settled), int(restarted), int(lifetime.expired()), reason.c_str());
+  suite.expect(settled && !restarted && std::strstr(reason.c_str(), "destroyed") != nullptr,
+               "restart_after_destroy_does_not_prepare");
+  suite.expect(neuron.lcores[2] == 2 && neuron.lcores[3] == 2 && neuron.lcores[4] == 0 && neuron.lcores[5] == 0 &&
+                   neuron.lcores[6] == 0 && neuron.lcores[7] == 0,
+               "restart_after_destroy_takes_no_cores");
+  suite.expect(std::filesystem::is_empty(root / "cgroup"), "restart_after_destroy_creates_no_cgroup");
+  suite.expect(lifetime.expired(), "restart_after_destroy_container_deleted_once");
+
+  thisNeuron = savedNeuron;
+  ContainerStore::autoDestroy = savedAutoDestroy;
+  cgroupRoot = savedCgroupRoot;
+}
+
 template <class Manager>
 void ContainerManagerStorageTestAccess::retention(TestSuite& suite)
 {
@@ -14475,6 +14575,12 @@ int main(void)
     dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (selector != nullptr && std::strcmp(selector, "destroy-during-restart") == 0)
+  {
+    ContainerManagerStorageTestAccess::destroyDuringRestart(suite);
+    dprintf(STDOUT_FILENO, "destroy_during_restart passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector != nullptr && std::strcmp(selector, "storage-backing") == 0)
   {
     testStorageBacking(suite);
@@ -15263,6 +15369,7 @@ int main(void)
   }
 
   testReplacementWaitLifetime(suite);
+  ContainerManagerStorageTestAccess::destroyDuringRestart(suite);
   testFreshStatefulFloor(suite);
   testProtectedCousinServiceDefinitions(suite);
 

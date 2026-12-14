@@ -10022,6 +10022,7 @@ public:
                 malformedStateUpload = true;
                 break;
               }
+              container->isolatedCoresHeld = true;
             }
 
             if (processPresent && container->plan.usesSharedCPUs())
