@@ -1,6 +1,8 @@
 #include <string_view>
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/remote.bootstrap.h>
+#include <prodigy/brain.reachability.h>
+#include <prodigy/command.capture.h>
 #include <prodigy/mothership/mothership.ssh.h>
 #include <services/debug.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
@@ -735,6 +737,371 @@ static bool sshdFixtureDiesWithOwner(String& failure)
   return false;
 }
 
+// B2: stopping Prodigy on a machine whose bootstrap failed must not hold the
+// Brain's Ring. The legacy blocking session (kept for callers without a Ring)
+// is measured first; ProdigyRemoteBootstrapStopper then runs the same stop on
+// a Ring whose 5 ms tick stands in for the Brain's other work.
+static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedSSHD& sshd)
+{
+  using Clock = std::chrono::steady_clock;
+  auto msSince = [](Clock::time_point began) -> double {
+    return std::chrono::duration<double, std::milli>(Clock::now() - began).count();
+  };
+
+  {
+    LIBSSH2_SESSION *session = nullptr;
+    int fd = -1;
+    String failure = {};
+    const auto began = Clock::now();
+    const bool ok = prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, "root"_ctv,
+                                                     prodigyTestClientSSHPrivateKeyPath(), session, fd, &failure) &&
+                    prodigyRunBlockingSSHCommand(session, fd, "sleep 1"_ctv, &failure);
+    std::fprintf(stderr, "REMOTE_STOP legacy blocking ok=%d callMs=%.1f (the calling Ring is held for the whole stop)\n", int(ok), msSince(began));
+    if (session) libssh2_session_free(session);
+    if (fd >= 0) ::close(fd);
+  }
+
+  RingDispatcher dispatcher;
+  RingDispatcher::dispatcher = &dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  if (Ring::getRingFD() <= 0) Ring::createRing(128, 128, 8192, 2048, -1, -1, 0);
+
+  // Runs the Ring until done() or a 30 s guard; returns the worst gap
+  // between 5 ms ticks.
+  class Tick final : public TimeoutDispatcher {
+  public:
+    TimeoutPacket packet = {};
+    Clock::time_point began = {};
+    Clock::time_point last = {};
+    double worstGapMs = 0;
+    std::function<bool()> done = {};
+    bool guardHit = false;
+    void arm(void)
+    {
+      packet.clear();
+      packet.dispatcher = this;
+      packet.setTimeoutMs(5);
+      Ring::queueTimeout(&packet);
+    }
+    void dispatchTimeout(TimeoutPacket *) override
+    {
+      const auto now = Clock::now();
+      worstGapMs = std::max(worstGapMs, std::chrono::duration<double, std::milli>(now - last).count());
+      last = now;
+      if (done()) { Ring::exit = true; return; }
+      if (now - began > std::chrono::seconds(30)) { guardHit = true; Ring::exit = true; return; }
+      arm();
+    }
+  };
+  auto runRing = [&](std::function<bool()> done, bool *guardHit = nullptr) -> double {
+    Tick tick;
+    tick.began = Clock::now();
+    tick.last = tick.began;
+    tick.done = std::move(done);
+    tick.arm();
+    Ring::exit = false;
+    Ring::start();
+    Ring::exit = false;
+    if (guardHit) *guardHit = tick.guardHit;
+    return tick.worstGapMs;
+  };
+  auto markerPath = [&](const char *name) {
+    String path = {};
+    path.snprintf<"{}/{}"_ctv>(sshd.root, String(name));
+    return path;
+  };
+  auto exists = [](const String& path) {
+    String text = {};
+    text.assign(path);
+    return ::access(text.c_str(), F_OK) == 0;
+  };
+
+  ProdigyRemoteBootstrapPlan plan = {};
+  plan.ssh.address.assign("127.0.0.1"_ctv);
+  plan.ssh.port = sshd.port;
+  plan.ssh.user.assign("root"_ctv);
+  plan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+  plan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+  plan.stopCommand.assign("sleep 1"_ctv);
+  plan.connectRetryBudgetMs = 5'000;
+  const String machine = "127.0.0.1:test"_ctv;
+
+  bool settled = false;
+  bool stopped = false;
+  String stopFailure = {};
+  auto began = Clock::now();
+  ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String& failure) {
+    settled = true;
+    stopped = ok;
+    stopFailure.assign(failure);
+  });
+  const double callMs = msSince(began);
+  bool guardHit = false;
+  const double worstGapMs = runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+  const double totalMs = msSince(began);
+  std::fprintf(stderr, "REMOTE_STOP ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f failure=%s\n",
+               int(stopped), callMs, worstGapMs, totalMs, stopFailure.c_str());
+  suite.expect(settled && stopped && !guardHit && totalMs >= 900 && ProdigyRemoteBootstrapStopper::live() == 0,
+               "remote_bootstrap_stop_completes_on_the_ring");
+  suite.expect(callMs < 5 && worstGapMs < 50, "remote_bootstrap_stop_keeps_the_ring_serving");
+
+  // A bootstrap of the same machine before the stop sent its command cancels
+  // it: the stop never runs, and the bootstrap starts after it settled.
+  {
+    const String marker = markerPath("cancelled-stop-ran");
+    plan.stopCommand.snprintf<"touch {}"_ctv>(marker);
+    settled = stopped = false;
+    stopFailure.clear();
+    bool ready = false;
+    bool settledBeforeReady = false;
+    suite.expect(ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String& failure) {
+                   settled = true;
+                   stopped = ok;
+                   stopFailure.assign(failure);
+                 }) &&
+                     ProdigyRemoteBootstrapStopper::start(machine, plan) == false,
+                 "remote_bootstrap_stop_runs_once_per_machine");
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(machine, [&] {
+      ready = true;
+      settledBeforeReady = settled;
+    });
+    const bool readyInline = ready;
+    runRing([&] { return ready && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    std::fprintf(stderr, "REMOTE_STOP cancelled ok=%d ran=%d failure=%s\n", int(stopped), int(exists(marker)), stopFailure.c_str());
+    suite.expect(!guardHit && ready && !readyInline && settledBeforeReady && !stopped && !exists(marker) &&
+                     std::strstr(stopFailure.c_str(), "no longer wanted") != nullptr,
+                 "remote_bootstrap_stop_is_cancelled_by_a_later_bootstrap_of_the_machine");
+  }
+
+  // A stop whose command is already running finishes before the bootstrap
+  // of the same machine may start.
+  {
+    const String began1 = markerPath("stop-began");
+    const String ended1 = markerPath("stop-ended");
+    plan.stopCommand.snprintf<"touch {}; sleep 1; touch {}"_ctv>(began1, ended1);
+    settled = stopped = false;
+    bool ready = false;
+    bool endedBeforeReady = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String&) {
+      settled = true;
+      stopped = ok;
+    });
+    runRing([&] { return exists(began1); }, &guardHit);
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(machine, [&] {
+      ready = true;
+      endedBeforeReady = exists(ended1);
+    });
+    runRing([&] { return ready && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    suite.expect(!guardHit && ready && endedBeforeReady && settled && stopped,
+                 "remote_bootstrap_waits_for_a_stop_already_running_on_the_machine");
+  }
+
+  // A stop is limited to the Prodigy instance it was decided for: when the
+  // instance changes between the decision and the stop's execution (another
+  // bootstrap, perhaps by a new master, restarted the unit), it does nothing.
+  {
+    String instance = {};
+    suite.expect(prodigyParseRemoteBootstrapInstance("installed\nprodigy-instance=0f3a9c\n"_ctv, instance) &&
+                     instance.equals("0f3a9c"_ctv) &&
+                     !prodigyParseRemoteBootstrapInstance("prodigy-instance=\n"_ctv, instance) &&
+                     !prodigyParseRemoteBootstrapInstance("prodigy-instance=a b\n"_ctv, instance) &&
+                     !prodigyParseRemoteBootstrapInstance("no instance\n"_ctv, instance),
+                 "remote_bootstrap_install_reports_its_prodigy_instance");
+    ProdigyRemoteBootstrapInstances::record(machine, "instance-a"_ctv);
+    suite.expect(ProdigyRemoteBootstrapInstances::take(machine, instance) && instance.equals("instance-a"_ctv) &&
+                     !ProdigyRemoteBootstrapInstances::take(machine, instance),
+                 "remote_bootstrap_stop_takes_the_instance_its_bootstrap_started");
+
+    const String instanceFile = markerPath("instance");
+    const String stopRan = markerPath("conditional-stop-ran");
+    auto writeInstance = [&](const char *value) {
+      String path = {};
+      path.assign(instanceFile);
+      FILE *file = std::fopen(path.c_str(), "w");
+      if (file) { std::fputs(value, file); std::fclose(file); }
+    };
+    String query = {};
+    query.snprintf<"cat {}"_ctv>(instanceFile);
+    String stop = {};
+    stop.snprintf<"touch {}"_ctv>(stopRan);
+
+    // Decided while instance-a runs; instance-b is running when it executes.
+    writeInstance("instance-a");
+    prodigyBuildInstanceConditionalStopCommand(query, "instance-a"_ctv, stop, plan.stopCommand);
+    writeInstance("instance-b");
+    settled = stopped = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String&) { settled = true; stopped = ok; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    const bool skipped = !guardHit && settled && stopped && !exists(stopRan);
+
+    // The instance it was decided for is still running: it stops it.
+    prodigyBuildInstanceConditionalStopCommand(query, "instance-b"_ctv, stop, plan.stopCommand);
+    settled = stopped = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan, [&](bool ok, const String&) { settled = true; stopped = ok; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    std::fprintf(stderr, "REMOTE_STOP instance skipped=%d matched=%d\n", int(skipped), int(exists(stopRan)));
+    suite.expect(skipped, "remote_bootstrap_stop_skips_a_prodigy_started_after_the_decision");
+    suite.expect(!guardHit && settled && stopped && exists(stopRan), "remote_bootstrap_stop_stops_the_instance_it_was_decided_for");
+  }
+
+  // A stop that cannot name an instance asks stillWanted right before its
+  // command is sent (the Brain: still the same master, machine still not
+  // registered). A no there sends nothing.
+  {
+    const String gatedRan = markerPath("gated-stop-ran");
+    plan.stopCommand.snprintf<"touch {}"_ctv>(gatedRan);
+    uint32_t asked = 0;
+    settled = stopped = false;
+    stopFailure.clear();
+    ProdigyRemoteBootstrapStopper::start(machine, plan,
+        [&](bool ok, const String& failure) { settled = true; stopped = ok; stopFailure.assign(failure); },
+        [&] { asked += 1; return false; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    const bool withheld = !guardHit && settled && !stopped && !exists(gatedRan) && asked == 1;
+    settled = stopped = false;
+    ProdigyRemoteBootstrapStopper::start(machine, plan,
+        [&](bool ok, const String&) { settled = true; stopped = ok; },
+        [&] { asked += 1; return true; });
+    runRing([&] { return settled && ProdigyRemoteBootstrapStopper::live() == 0; }, &guardHit);
+    std::fprintf(stderr, "REMOTE_STOP gated withheld=%d sent=%d asked=%u\n", int(withheld), int(exists(gatedRan)), asked);
+    suite.expect(withheld, "remote_bootstrap_stop_without_an_instance_is_withheld_when_no_longer_wanted");
+    suite.expect(!guardHit && settled && stopped && exists(gatedRan) && asked == 2,
+                 "remote_bootstrap_stop_without_an_instance_runs_when_still_wanted");
+  }
+
+  // B3: an adopted machine's resource probe. The blocking probe holds the
+  // calling thread for the SSH setup and command; the Ring probe does not.
+  {
+    ClusterMachine adopted = {};
+    adopted.ssh.address.assign("127.0.0.1"_ctv);
+    adopted.ssh.port = sshd.port;
+    adopted.ssh.user.assign("root"_ctv);
+    adopted.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+    adopted.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+
+    ProdigyRemoteMachineResources blockingResources = {};
+    String blockingFailure = {};
+    auto blockingBegan = Clock::now();
+    const bool blockingOk = prodigyProbeRemoteMachineResources(adopted, blockingResources, &blockingFailure);
+    const double blockingMs = msSince(blockingBegan);
+
+    ProdigyRemoteBootstrapPlan probePlan = {};
+    String probeFailure = {};
+    const bool planned = prodigyRemoteMachineResourceProbePlan(adopted, probePlan, &probeFailure);
+    probePlan.connectRetryBudgetMs = 5'000;
+    bool probeSettled = false;
+    bool probeOk = false;
+    String probeOutput = {};
+    String probeCommand = {};
+    prodigyRenderRemoteMachineResourceProbeCommand(probeCommand);
+    auto probeBegan = Clock::now();
+    ProdigyRemoteSSHCommand::start(probePlan, probeCommand, [&](bool ok, const String& output, const String& failure) {
+      probeSettled = true;
+      probeOk = ok;
+      probeOutput.assign(output);
+      probeFailure.assign(failure);
+    });
+    const double probeCallMs = msSince(probeBegan);
+    const double probeGapMs = runRing([&] { return probeSettled && ProdigyRemoteSSHCommand::live() == 0; }, &guardHit);
+    const double probeTotalMs = msSince(probeBegan);
+    ProdigyRemoteMachineResources ringResources = {};
+    const bool parsed = probeOk && prodigyParseRemoteMachineResources(probeOutput, ringResources, &probeFailure);
+    std::fprintf(stderr, "REMOTE_PROBE blocking ok=%d callMs=%.1f (the calling Ring is held throughout) | ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f cores=%u memoryMB=%u failure=%s %s\n",
+                 int(blockingOk), blockingMs, int(parsed), probeCallMs, probeGapMs, probeTotalMs,
+                 unsigned(ringResources.totalLogicalCores), unsigned(ringResources.totalMemoryMB),
+                 blockingFailure.c_str(), probeFailure.c_str());
+    suite.expect(planned && !guardHit && parsed && ringResources.totalLogicalCores == blockingResources.totalLogicalCores &&
+                     ringResources.totalMemoryMB == blockingResources.totalMemoryMB,
+                 "adopted_machine_probe_completes_on_the_ring");
+    suite.expect(probeCallMs < 5 && probeGapMs < 50, "adopted_machine_probe_keeps_the_ring_serving");
+  }
+
+  // B4: a candidate brain's reachability probes. The blocking probes hold
+  // the calling thread on popen(ping) and on each SSH session; the Ring
+  // probes run the same command through ProdigyCommandCapture and
+  // ProdigyRemoteSSHCommand.
+  {
+    String pingCommand = {};
+    prodigyBuildReachabilityProbeCommand("127.0.0.1"_ctv, false, pingCommand);
+    ClusterMachine sourceBrain = {};
+    sourceBrain.ssh.address.assign("127.0.0.1"_ctv);
+    sourceBrain.ssh.port = sshd.port;
+    sourceBrain.ssh.user.assign("root"_ctv);
+    sourceBrain.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+    sourceBrain.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+
+    BrainReachabilityProbeResult blockingLocal = {};
+    String blockingFailure = {};
+    auto began = Clock::now();
+    const bool blockingLocalOk = prodigyProbeReachabilityLocally("127.0.0.1"_ctv, blockingLocal, &blockingFailure);
+    const double blockingLocalMs = msSince(began);
+    BrainReachabilityProbeResult blockingRemote = {};
+    began = Clock::now();
+    const bool blockingRemoteOk = prodigyProbeReachabilityOverSSH(sourceBrain, "127.0.0.1"_ctv, blockingRemote, &blockingFailure);
+    const double blockingRemoteMs = msSince(began);
+
+    bool localSettled = false;
+    ProdigyCommandOutcome local = {};
+    began = Clock::now();
+    ProdigyCommandCapture::start(pingCommand, ProdigyCommandCapture::Clock::now() + std::chrono::seconds(10),
+        [&](bool ok, const String& output, const String& failure) {
+          localSettled = true;
+          local = ProdigyCommandOutcome {ok, output, failure};
+        });
+    const double localCallMs = msSince(began);
+    const double localGapMs = runRing([&] { return localSettled; }, &guardHit);
+    BrainReachabilityProbeResult localResult = {};
+    const bool localOk = !guardHit && local.ok && prodigyReachabilityProbeResultFromOutput(local.output, localResult) && localResult.reachable;
+
+    ProdigyRemoteBootstrapPlan pingPlan = {};
+    pingPlan.ssh.address.assign("127.0.0.1"_ctv);
+    pingPlan.ssh.port = sshd.port;
+    pingPlan.ssh.user.assign("root"_ctv);
+    pingPlan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
+    pingPlan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
+    pingPlan.connectRetryBudgetMs = 5'000;
+    bool remoteSettled = false;
+    ProdigyCommandOutcome remote = {};
+    began = Clock::now();
+    ProdigyRemoteSSHCommand::start(pingPlan, pingCommand,
+        [&](bool ok, const String& output, const String& failure) {
+          remoteSettled = true;
+          remote = ProdigyCommandOutcome {ok, output, failure};
+        },
+        {}, 8000);
+    const double remoteCallMs = msSince(began);
+    const double remoteGapMs = runRing([&] { return remoteSettled && ProdigyRemoteSSHCommand::live() == 0; }, &guardHit);
+    BrainReachabilityProbeResult remoteResult = {};
+    const bool remoteOk = !guardHit && remote.ok && prodigyReachabilityProbeResultFromOutput(remote.output, remoteResult) && remoteResult.reachable;
+
+    std::fprintf(stderr, "REACHABILITY blocking local ok=%d callMs=%.1f remote ok=%d callMs=%.1f (the calling Ring is held throughout) | ring local ok=%d callMs=%.2f worstRingGapMs=%.1f remote ok=%d callMs=%.2f worstRingGapMs=%.1f failure=%s %s %s\n",
+                 int(blockingLocalOk && blockingLocal.reachable), blockingLocalMs, int(blockingRemoteOk && blockingRemote.reachable), blockingRemoteMs,
+                 int(localOk), localCallMs, localGapMs, int(remoteOk), remoteCallMs, remoteGapMs,
+                 blockingFailure.c_str(), local.failure.c_str(), remote.failure.c_str());
+    suite.expect(localOk && remoteOk, "candidate_brain_reachability_probes_complete_on_the_ring");
+    suite.expect(localCallMs < 5 && remoteCallMs < 5 && localGapMs < 50 && remoteGapMs < 50,
+                 "candidate_brain_reachability_probes_keep_the_ring_serving");
+  }
+
+  // No stop in flight: the bootstrap proceeds at once.
+  {
+    bool ready = false;
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(machine, [&] { ready = true; });
+    suite.expect(ready && !ProdigyRemoteBootstrapStopper::cancelBeforeBlockingBootstrap(machine),
+                 "remote_bootstrap_without_a_stop_in_flight_starts_inline");
+  }
+
+  Ring::shutdownForExec();
+  Ring::interfacer = nullptr;
+  Ring::lifecycler = nullptr;
+  RingDispatcher::dispatcher = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -921,6 +1288,7 @@ int main(void)
 
   ScopedSSHD sshd = {};
   suite.expect(sshd.ready(), "blocking_ssh_fixture_ready");
+  if (sshd.ready()) testRemoteBootstrapStopRunsOnTheRing(suite, sshd);
   if (sshd.ready() == false && sshd.failure.size() > 0)
   {
     basics_log("DETAIL: blocking_ssh_fixture_failure='%s'\n", sshd.failure.c_str());
@@ -1329,7 +1697,13 @@ int main(void)
   suite.expect(plan.connectRetryBudgetMs == uint64_t(Time::minsToMs(10)), "plan_created_machine_retry_budget");
 
   ProdigyPreparedRemoteBootstrapPlan prepared = {};
+  const auto prepareBegan = std::chrono::steady_clock::now();
   suite.expect(prodigyPrepareRemoteBootstrapPlan(target, plan, prepared, &failure), "prepare_remote_bootstrap_payload");
+  // B5/B6: this is the time a Brain's Ring spent per machine before the
+  // preparation moved to the artifact worker.
+  std::fprintf(stderr, "REMOTE_PREPARE bundleBytes=%llu payloadBytes=%llu callMs=%.1f\n",
+               (unsigned long long)prepared.bundleBytes, (unsigned long long)prepared.stagePayloadBytes,
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepareBegan).count());
   suite.expect(failure.size() == 0, "prepare_remote_bootstrap_payload_clears_failure");
   suite.expect(prodigyFileReadable(prepared.localStagePayloadPath), "prepared_stage_payload_exists");
   suite.expect(prepared.stagePayloadBytes > prepared.bundleBytes, "prepared_stage_payload_has_wrapper_bytes");
@@ -1763,6 +2137,8 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "apt-get install -y --no-install-recommends zstd"), "plan_install_command_zstd_install_fallback");
   suite.expect(stringContains(singleSeedPlan.installCommand, "pacman -Syu --noconfirm --needed zstd btrfs-progs"), "plan_install_command_arch_zstd_btrfs_install_fallback");
   suite.expect(shellSyntaxValid(singleSeedPlan.installCommand), "plan_install_command_shell_syntax_valid");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "printf 'prodigy-instance=%s\\n' \"$(systemctl show -p InvocationID --value prodigy)\""),
+               "plan_install_command_reports_the_started_instance");
   suite.expect(stringContains(singleSeedPlan.installCommand, "btrfs-progs"), "plan_install_command_btrfs_install_fallback");
   suite.expect(stringContains(singleSeedPlan.installCommand, "btrfs-progs kmod"), "plan_install_command_kmod_install_fallback");
   suite.expect(!stringContains(singleSeedPlan.installCommand, "truncate -s") &&

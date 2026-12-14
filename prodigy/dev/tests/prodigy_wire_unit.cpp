@@ -1,5 +1,6 @@
 #include <prodigy/ingress.validation.h>
 #include <prodigy/wire.h>
+#include <prodigy/version.h>
 #include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/container.inplace.root.h>
@@ -1096,13 +1097,18 @@ struct InPlaceFakeSteps {
     return adoptOK;
   }
 
-  bool startProcess(String& report)
+  ProdigyHostTask<bool> startProcess(String& report)
   {
     const bool ok = startOK[std::min<uint32_t>(starts, 1)];
     starts += 1;
     note(ok ? "start" : "start-failed");
     if (!ok) report.assign("start failed"_ctv);
-    return ok;
+    co_return ok;
+  }
+
+  bool abandoned(void) const
+  {
+    return false;
   }
 
   bool restorePlan(String& report)
@@ -1136,6 +1142,19 @@ struct InPlaceFakeSteps {
     return true;
   }
 };
+
+// The fake steps never suspend, so the update settles before this returns.
+static ContainerInPlaceUpdateResult completeInPlaceUpdateInline(InPlaceFakeSteps& steps)
+{
+  ContainerInPlaceUpdateResult result = ContainerInPlaceUpdateResult::stopping;
+  bool settled = false;
+  auto drive = [&]() -> void {
+    result = co_await prodigyCompleteContainerInPlaceUpdate(steps);
+    settled = true;
+  };
+  drive();
+  return settled ? result : ContainerInPlaceUpdateResult::stopping;
+}
 
 // Brain asks a same-version Neuron to confirm a spun container's start;
 // the Neuron answers with the same one-UUID frame. Both directions reject a
@@ -1425,7 +1444,7 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
 
   {
     InPlaceFakeSteps steps;
-    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::applied &&
+    suite.expect(completeInPlaceUpdateInline(steps) == ContainerInPlaceUpdateResult::applied &&
                      steps.sequence({"exchange", "adopt", "start", "retire", "receipt"}) &&
                      steps.exchanged && steps.receipts == 1,
                  "inplace_update_swaps_the_artifact_then_starts_the_new_binary_and_reports_once");
@@ -1433,7 +1452,7 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
   {
     InPlaceFakeSteps steps;
     steps.startOK[0] = false;
-    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::rolledBack &&
+    suite.expect(completeInPlaceUpdateInline(steps) == ContainerInPlaceUpdateResult::rolledBack &&
                      steps.sequence({"exchange", "adopt", "start-failed", "restore", "exchange", "start", "retire", "receipt"}) &&
                      !steps.exchanged && steps.reported == ContainerInPlaceUpdateResult::rolledBack,
                  "inplace_update_new_binary_start_failure_restarts_the_old_binary_in_the_same_container");
@@ -1441,7 +1460,7 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
   {
     InPlaceFakeSteps steps;
     steps.adoptOK = false;
-    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::rolledBack &&
+    suite.expect(completeInPlaceUpdateInline(steps) == ContainerInPlaceUpdateResult::rolledBack &&
                      steps.sequence({"exchange", "adopt-failed", "exchange", "start", "retire", "receipt"}) &&
                      !steps.exchanged,
                  "inplace_update_adopt_failure_restores_the_old_artifact_without_restoring_an_unadopted_plan");
@@ -1449,7 +1468,7 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
   {
     InPlaceFakeSteps steps;
     steps.exchangeOK[0] = false;
-    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::rolledBack &&
+    suite.expect(completeInPlaceUpdateInline(steps) == ContainerInPlaceUpdateResult::rolledBack &&
                      steps.sequence({"exchange-failed", "start", "retire", "receipt"}) && !steps.exchanged,
                  "inplace_update_exchange_failure_restarts_the_untouched_old_binary");
   }
@@ -1457,7 +1476,7 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
     InPlaceFakeSteps steps;
     steps.startOK[0] = false;
     steps.startOK[1] = false;
-    suite.expect(prodigyCompleteContainerInPlaceUpdate(steps) == ContainerInPlaceUpdateResult::failed &&
+    suite.expect(completeInPlaceUpdateInline(steps) == ContainerInPlaceUpdateResult::failed &&
                      steps.sequence({"exchange", "adopt", "start-failed", "restore", "exchange", "start-failed", "receipt"}) &&
                      steps.reported == ContainerInPlaceUpdateResult::failed && steps.receipts == 1,
                  "inplace_update_reports_failed_only_when_neither_binary_starts");
@@ -3694,6 +3713,25 @@ int main(int argc, char **argv)
             "neuron_registration_rejects_unrecognized_extra_tail");
       }
     }
+
+    // binaryVersion is followed by the processInstance the Neuron runs as.
+    frame.clear();
+    Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
+        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0), uint64_t(ProdigyBinaryVersion),
+        "pid:4242:987654"_ctv);
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+        "neuron_registration_accepts_process_instance_after_binary_version");
+    frame.clear();
+    Message::construct(frame, NeuronTopic::registration, int64_t(101), "kernel"_ctv, "os"_ctv, "version"_ctv,
+        true, "0123456789abcdef"_ctv, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0), uint64_t(ProdigyBinaryVersion));
+    message = reinterpret_cast<Message *>(frame.data());
+    suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+        "neuron_registration_requires_process_instance_after_binary_version");
+    suite.expect(prodigyProcessInstanceValid("4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a"_ctv) && prodigyProcessInstanceValid("pid:1:2"_ctv) &&
+        !prodigyProcessInstanceValid(String()) && !prodigyProcessInstanceValid("a b"_ctv) &&
+        !prodigyProcessInstanceValid("0123456789012345678901234567890123456789012345678901234567890123456789"_ctv),
+        "process_instance_shape");
 
     // Retired cross-cluster topics keep their numbers as reserved slots and
     // every ingress direction rejects them, with or without a payload.

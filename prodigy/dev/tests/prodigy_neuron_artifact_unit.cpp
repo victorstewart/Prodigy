@@ -19,6 +19,7 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -555,6 +556,7 @@ public:
   }
 
   bool artifactFinished(void) const { return artifactFinishes > 0; }
+  void runFailedContainerArtifactGCForTest(void) { cleanupExpiredFailedContainerArtifacts(); }
 
   bool quiesceArtifactIOForTest()
   {
@@ -786,7 +788,12 @@ static bool loadFixture(String& blob)
   return blob.size() > headerText.size() && prodigyValidateDiscombobulatorBlobHeaderText(header, &failure);
 }
 
-static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
+// The deadline is a hang guard, not a latency budget: each caller asserts its
+// property once done() holds. On a loaded shared host one hashed, synced and
+// published artifact can take seconds.
+static constexpr uint64_t artifactRingHangGuardMs = 60'000;
+
+static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done, uint64_t guardMs = artifactRingHangGuardMs)
 {
   Ring::exit = false;
   TimeoutPacket tick = {};
@@ -807,7 +814,7 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done)
   tickDispatcher.done = done;
   tick.setTimeoutMs(5);
   Ring::queueTimeout(&tick);
-  ring.arm(1500);
+  ring.arm(guardMs);
   Ring::start();
   Ring::exit = false;
 }
@@ -950,6 +957,87 @@ static void testContainerMaterializationYieldsRingAndFencesRetirement(TestSuite&
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(ring.timedOut == false, "container_materialization_test_quiesces_artifact_worker_before_ring_shutdown");
   thisNeuron = savedNeuron;
+}
+
+// The 3-hour failed-container GC walks and removes the whole retention tree.
+// It runs as an artifact-worker job, so the Neuron's Ring returns at once
+// even while the worker is busy, and one pass runs at a time.
+static void testFailedContainerArtifactGCRunsOnWorker(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const bool started = store.root.size() != 0 && neuron.startForArtifactTest(store.root);
+  suite.expect(started, "failed_artifact_gc_test_starts_artifact_worker");
+  if (!started)
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+  const std::filesystem::path retention = std::filesystem::absolute(std::filesystem::path(store.root.c_str()) / "failed-containers");
+  const std::filesystem::path expired = retention / "77" / "15947919734958006185" / "1000";
+  std::filesystem::create_directories(expired);
+  std::ofstream(expired / "crashreport.txt") << "crash=segv\n";
+  const struct timespec old[2] = {{.tv_sec = 1'000, .tv_nsec = 0}, {.tv_sec = 1'000, .tv_nsec = 0}};
+  suite.expect(::utimensat(AT_FDCWD, expired.c_str(), old, 0) == 0, "failed_artifact_gc_test_ages_bundle");
+  prodigySetFailedContainerArtifactRootOverride(String(retention.c_str()));
+
+  std::atomic<bool> entered {false};
+  std::atomic<bool> release {false};
+  ProdigyArtifactIO *io = neuron.containerArtifactIO();
+  suite.expect(io != nullptr && io->submit(
+                   0,
+                   [&] {
+                     entered.store(true);
+                     const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                     while (!release.load() && std::chrono::steady_clock::now() < cap) usleep(1'000);
+                   },
+                   [] {},
+                   [](std::exception_ptr) {}) &&
+                   waitForArtifactWorker(entered),
+               "failed_artifact_gc_test_blocks_worker");
+  neuron.runFailedContainerArtifactGCForTest();
+  suite.expect(std::filesystem::exists(expired), "failed_artifact_gc_does_not_walk_the_tree_on_the_ring");
+  neuron.runFailedContainerArtifactGCForTest();
+  release.store(true);
+  runRingUntil(ring, [&] { return !std::filesystem::exists(retention / "77"); });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(retention / "77"), "failed_artifact_gc_removes_expired_bundle_on_worker");
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(ring.timedOut == false, "failed_artifact_gc_test_quiesces_artifact_worker");
+  prodigySetFailedContainerArtifactRootOverride(String());
+  thisNeuron = savedNeuron;
+}
+
+// Destroying a container whose killed processes have not all exited yet
+// must not hold the Neuron's Ring: the cgroup tree is removed by a Ring timer
+// once it empties.
+static void testCgroupTreeRemovalRetriesOnTheRing(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  const std::filesystem::path slice = std::filesystem::absolute(std::filesystem::path(store.root.c_str()) / "fake.slice");
+  std::filesystem::create_directories(slice / "leaf");
+  std::filesystem::create_directories(slice / "background");
+  std::filesystem::create_directories(slice / "isolated.0");
+  std::ofstream(slice / "leaf" / "still-populated") << "1";
+  String path = {};
+  path.assign(slice.c_str());
+
+  const auto started = std::chrono::steady_clock::now();
+  ContainerCgroupTreeRemoval::start(path, 1, uint128_t(0xc6));
+  const auto tookUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count();
+  suite.expect(tookUs < 5'000 && ContainerCgroupTreeRemoval::live() == 1 && std::filesystem::exists(slice / "leaf"),
+               "cgroup_tree_removal_returns_at_once_while_the_tree_is_populated");
+  std::filesystem::remove(slice / "leaf" / "still-populated");
+  runRingUntil(ring, [&] { return ContainerCgroupTreeRemoval::live() == 0; });
+  suite.expect(ring.timedOut == false && std::filesystem::exists(slice) == false,
+               "cgroup_tree_removal_removes_the_tree_once_it_empties");
+
+  std::filesystem::remove_all(slice);
 }
 
 static void testContainerArtifactVerificationYieldsAndFencesLaunch(TestSuite& suite)
@@ -1748,7 +1836,7 @@ static void testFramesDeferredBehindRestart(TestSuite& suite)
 
 // Ticks every 5 ms while `done` is false and records the longest gap
 // between ticks: how long the Ring went without serving anything.
-static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool()>& done)
+static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool()>& done, uint64_t guardMs = 1500)
 {
   double worstGapMs = 0;
   auto last = std::chrono::steady_clock::now();
@@ -1757,8 +1845,226 @@ static double runRingMeasuringGaps(ArtifactRing& ring, const std::function<bool(
     worstGapMs = std::max(worstGapMs, std::chrono::duration<double, std::milli>(now - last).count());
     last = now;
     return done();
-  });
+  }, guardMs);
   return worstGapMs;
+}
+
+static double millisecondsSince(std::chrono::steady_clock::time_point began)
+{
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+}
+
+// N9: a cloned child that never writes its startup handshake byte must not
+// hold the Neuron's Ring. The start waits for the byte on a Ring poll bounded
+// by a Ring timer, so the Ring keeps serving (here its 5 ms tick, standing in
+// for another container) and the start fails when the timer fires.
+static void testStartupHandshakeWaitsOnTheRing(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  int pair[2] = {-1, -1};
+  if (!suite.require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0, "startup_handshake_socketpair")) return;
+
+  bool settled = false;
+  ProdigyRingReadableWait::Outcome outcome = ProdigyRingReadableWait::Outcome::readable;
+  auto waitFor = [&](uint64_t timeoutMs) -> void {
+    outcome = co_await ContainerManager::awaitStartupReadable(pair[1], timeoutMs);
+    settled = true;
+  };
+  auto began = std::chrono::steady_clock::now();
+  waitFor(300);
+  const double callMs = millisecondsSince(began);
+  const double gapMs = runRingMeasuringGaps(ring, [&] { return settled && ProdigyRingReadableWait::live() == 0; }, 5000);
+  const double totalMs = millisecondsSince(began);
+  std::fprintf(stderr, "STARTUP_HANDSHAKE silent-writer ring callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f outcome=%d\n",
+               callMs, gapMs, totalMs, int(outcome));
+  suite.expect(settled && outcome == ProdigyRingReadableWait::Outcome::timedOut && totalMs >= 250 && !ring.timedOut,
+               "startup_handshake_silent_writer_fails_at_the_ring_timer");
+  suite.expect(callMs < 5 && gapMs < 50, "startup_handshake_silent_writer_keeps_the_ring_serving");
+
+  settled = false;
+  began = std::chrono::steady_clock::now();
+  waitFor(5000);
+  const uint8_t byte = 1;
+  suite.expect(write(pair[0], &byte, 1) == 1, "startup_handshake_writer_writes");
+  runRingUntil(ring, [&] { return settled && ProdigyRingReadableWait::live() == 0; }, 5000);
+  uint8_t received = 0;
+  suite.expect(settled && outcome == ProdigyRingReadableWait::Outcome::readable && millisecondsSince(began) < 1000 &&
+                   recv(pair[1], &received, 1, MSG_DONTWAIT) == 1 && received == 1,
+               "startup_handshake_byte_resumes_the_start_at_once");
+
+  close(pair[0]);
+  close(pair[1]);
+}
+
+// N10: a start that fails after clone hands its child to the Ring's reaper
+// and does not wait for it on the caller's thread. The child here dies slowly
+// (it has touched 512 MiB, which the kernel must free on exit).
+static pid_t forkSlowDyingChild(void)
+{
+  int ready[2] = {-1, -1};
+  if (pipe2(ready, O_CLOEXEC) != 0) return -1;
+  const pid_t child = fork();
+  if (child == 0)
+  {
+    const size_t bytes = size_t(512) << 20;
+    char *memory = static_cast<char *>(std::malloc(bytes));
+    if (memory) for (size_t offset = 0; offset < bytes; offset += 4096) memory[offset] = 1;
+    (void)!write(ready[1], "r", 1);
+    for (;;) pause();
+  }
+  close(ready[1]);
+  char byte = 0;
+  const bool started = child > 1 && read(ready[0], &byte, 1) == 1;
+  close(ready[0]);
+  return started ? child : -1;
+}
+
+static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  const pid_t legacyChild = forkSlowDyingChild();
+  if (!suite.require(legacyChild > 1, "failed_start_legacy_child_started")) return;
+  auto began = std::chrono::steady_clock::now();
+  (void)prodigyTestKill(legacyChild, SIGKILL);
+  (void)waitpid(legacyChild, nullptr, 0);
+  std::fprintf(stderr, "FAILED_START_CHILD base-mechanism kill+waitpid callMs=%.2f\n", millisecondsSince(began));
+
+  const pid_t child = forkSlowDyingChild();
+  if (!suite.require(child > 1, "failed_start_child_started")) return;
+  int pidfd = int(syscall(SYS_pidfd_open, child, 0));
+  began = std::chrono::steady_clock::now();
+  errno = ETIMEDOUT;
+  ContainerManager::abandonStartupChild(child, pidfd);
+  const double callMs = millisecondsSince(began);
+  const int preservedErrno = errno;
+  std::fprintf(stderr, "FAILED_START_CHILD ring handoff callMs=%.3f\n", callMs);
+  suite.expect(callMs < 5 && pidfd == -1 && preservedErrno == ETIMEDOUT && ProdigyKilledChildReaper::live() == 1,
+               "failed_start_hands_its_child_to_the_reaper_without_waiting");
+  runRingUntil(ring, [&] { return ProdigyKilledChildReaper::live() == 0; }, 5000);
+  siginfo_t info = {};
+  suite.expect(!ring.timedOut && ::waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG) == -1 && errno == ECHILD,
+               "failed_start_child_is_reaped_on_the_ring");
+}
+
+// A container deleted while its start is suspended: the start closes every
+// descriptor it still owns, the startup failure channel's read end included,
+// and hands its child to the reaper. All three suspension points take this
+// path (see startContainerProcessAsync).
+static void testDeletedContainerStartClosesItsDescriptors(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  int sync[2] = {-1, -1};
+  int failureChannel[2] = {-1, -1};
+  int neuronPair[2] = {-1, -1};
+  if (!suite.require(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync) == 0 &&
+                         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, failureChannel) == 0 &&
+                         socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, neuronPair) == 0,
+                     "deleted_start_descriptors_created")) return;
+  const pid_t child = fork();
+  if (child == 0)
+  {
+    for (;;) pause();
+  }
+  if (!suite.require(child > 1, "deleted_start_child_started")) return;
+  ContainerManager::abandonStartOfDeletedContainer(child, {sync[1], neuronPair[0], failureChannel[0]});
+  const int abandonErrno = errno;
+  auto closed = [](int fd) { return fcntl(fd, F_GETFD) == -1 && errno == EBADF; };
+  suite.expect(closed(sync[1]) && closed(neuronPair[0]) && closed(failureChannel[0]) && abandonErrno == ECANCELED,
+               "deleted_container_start_closes_its_startup_failure_channel_and_pair_halves");
+  runRingUntil(ring, [&] { return ProdigyKilledChildReaper::live() == 0; }, 5000);
+  siginfo_t info = {};
+  suite.expect(!ring.timedOut && ::waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG) == -1 && errno == ECHILD,
+               "deleted_container_start_child_is_reaped_on_the_ring");
+  close(sync[0]);
+  close(failureChannel[1]);
+  close(neuronPair[1]);
+}
+
+// N12: the host netkit peer's udev wait (udevadm wait --timeout=5) runs on
+// the command owner and the Ring keeps serving. The synchronous helper the
+// base start used (runExternalCommand, still the owner of other commands) is
+// measured on the same command for comparison.
+static void testNetkitUdevWaitRunsOnTheRing(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  std::vector<char *> argv = {const_cast<char *>("sh"), const_cast<char *>("-c"), const_cast<char *>("sleep 1"), nullptr};
+  auto began = std::chrono::steady_clock::now();
+  String legacyFailure = {};
+  const bool legacy = ContainerManager::runExternalCommand("netkit_udev_initialization", "sh", argv, nullptr, &legacyFailure);
+  std::fprintf(stderr, "NETKIT_UDEV base-mechanism runExternalCommand ok=%d callMs=%.1f\n", int(legacy), millisecondsSince(began));
+
+  CoroutineStack stack = {};
+  bool settled = false;
+  bool waited = false;
+  String failure = {};
+  auto wait = [&]() -> void {
+    waited = co_await Container::runNetkitUdevWait(&stack, "sleep 1"_ctv, &failure);
+    settled = true;
+  };
+  began = std::chrono::steady_clock::now();
+  wait();
+  const double callMs = millisecondsSince(began);
+  const double gapMs = runRingMeasuringGaps(ring, [&] { return settled; }, 5000);
+  const double totalMs = millisecondsSince(began);
+  std::fprintf(stderr, "NETKIT_UDEV ring ok=%d callMs=%.2f worstRingGapMs=%.1f totalMs=%.1f\n", int(waited), callMs, gapMs, totalMs);
+  suite.expect(settled && waited && totalMs >= 900 && !ring.timedOut, "netkit_udev_wait_completes_on_the_ring");
+  suite.expect(callMs < 10 && gapMs < 50, "netkit_udev_wait_keeps_the_ring_serving");
+}
+
+// N11 leak: a killed container's cgroup tree that empties only after the
+// one-second removal window is still removed, by a late retry, unless its
+// UUID is owned again; and the Neuron's start-up sweep removes every
+// unpopulated, unowned container cgroup and nothing else.
+static void testLateCgroupTreeRemovalAndStartupSweep(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  const std::filesystem::path root = std::filesystem::absolute(std::filesystem::path(store.root.c_str()) / "containers.slice");
+  std::filesystem::create_directories(root);
+  String rootText = {};
+  rootText.assign(root.c_str());
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(rootText);
+
+  // reapContainerCgroupTree on a populated tree returns at once (N11).
+  Container dying = {};
+  dying.plan.uuid = uint128_t(31);
+  dying.name.assignItoa(dying.plan.uuid);
+  std::filesystem::create_directories(root / "31.slice" / "leaf");
+  std::ofstream(root / "31.slice" / "leaf" / "still-populated") << "1";
+  auto began = std::chrono::steady_clock::now();
+  const bool removedNow = ContainerManager::reapContainerCgroupTree(&dying);
+  const double reapMs = millisecondsSince(began);
+  std::fprintf(stderr, "CGROUP_TREE reap populated callMs=%.2f\n", reapMs);
+  suite.expect(removedNow == false && reapMs < 5 && ContainerCgroupTreeRemoval::live() == 1,
+               "cgroup_tree_reap_returns_at_once_while_populated");
+  // Still populated through the whole one-second window.
+  runRingUntil(ring, [&] { return false; }, 1300);
+  suite.expect(ContainerCgroupTreeRemoval::live() == 1 && std::filesystem::exists(root / "31.slice"),
+               "cgroup_tree_removal_keeps_retrying_after_the_one_second_window");
+  std::filesystem::remove(root / "31.slice" / "leaf" / "still-populated");
+  std::filesystem::remove(root / "31.slice" / "cgroup.kill");
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return ContainerCgroupTreeRemoval::live() == 0; }, 8000);
+  suite.expect(!ring.timedOut && !std::filesystem::exists(root / "31.slice"),
+               "cgroup_tree_that_empties_late_is_removed_without_a_restart");
+
+  // Start-up sweep: empty unowned removed; populated, owned and foreign kept.
+  std::filesystem::create_directories(root / "41.slice" / "leaf");
+  std::filesystem::create_directories(root / "41.slice" / "isolated.0" / "nested");
+  std::filesystem::create_directories(root / "42.slice" / "leaf");
+  std::ofstream(root / "42.slice" / "leaf" / "still-populated") << "1";
+  std::filesystem::create_directories(root / "43.slice" / "leaf");
+  std::filesystem::create_directories(root / "system.slice");
+  std::filesystem::create_directories(root / "044.slice");
+  const uint32_t removed = prodigyRemoveUnownedEmptyContainerCgroups(rootText, [](uint128_t uuid) { return uuid == uint128_t(43); });
+  suite.expect(removed == 1 && !std::filesystem::exists(root / "41.slice") && std::filesystem::exists(root / "42.slice" / "leaf") &&
+                   std::filesystem::exists(root / "43.slice" / "leaf") && std::filesystem::exists(root / "system.slice") &&
+                   std::filesystem::exists(root / "044.slice"),
+               "startup_cgroup_sweep_removes_only_unpopulated_unowned_container_cgroups");
+
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+  std::filesystem::remove_all(root);
 }
 
 class StorageStepTask final {
@@ -2391,6 +2697,17 @@ int main()
         "storage-telemetry",
         "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "container-start-ring") == 0)
+  {
+    TestSuite suite = {};
+    testStartupHandshakeWaitsOnTheRing(suite);
+    testFailedStartChildIsReapedOnTheRing(suite);
+    testDeletedContainerStartClosesItsDescriptors(suite);
+    testNetkitUdevWaitRunsOnTheRing(suite);
+    testLateCgroupTreeRemovalAndStartupSweep(suite);
+    std::fprintf(stderr, "CONTAINER_START_RING passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *mode = std::getenv(workerExecFixtureMode)) return verifyWorkerExecSuccessor(mode);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "worker-exec-carrier") == 0)
   {
@@ -2485,6 +2802,13 @@ int main()
     ContainerManager::heldInPlaceRecoveries.clear();
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
+  testFailedContainerArtifactGCRunsOnWorker(suite);
+  testCgroupTreeRemovalRetriesOnTheRing(suite);
+  testStartupHandshakeWaitsOnTheRing(suite);
+  testFailedStartChildIsReapedOnTheRing(suite);
+  testDeletedContainerStartClosesItsDescriptors(suite);
+  testNetkitUdevWaitRunsOnTheRing(suite);
+  testLateCgroupTreeRemovalAndStartupSweep(suite);
   String fixture = {};
   bool hasArtifactFixture = false;
   ScopedArtifactStore store = {};

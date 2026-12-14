@@ -943,9 +943,11 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
             (retiredCousinPurposeVersion != 0 && retiredCousinPurposeVersion != 2 && retiredCousinPurposeVersion != 3))
           return false;
         if (cursor == terminal) return true;
-        // binaryVersion(8): the Neuron's ProdigyBinaryVersion.
+        // binaryVersion(8): the Neuron's ProdigyBinaryVersion, then the
+        // processInstance{4} it runs as (see Machine::prodigyInstance).
         uint64_t binaryVersion = 0;
-        return extractFixed(cursor, terminal, binaryVersion) && binaryVersion != 0 && cursor == terminal;
+        return extractFixed(cursor, terminal, binaryVersion) && binaryVersion != 0 &&
+            consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
       }
     case NeuronTopic::transportCredentialPeersAck:
     case NeuronTopic::transportCredentialLifecycleAck:

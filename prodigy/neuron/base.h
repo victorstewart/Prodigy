@@ -134,6 +134,7 @@ public:
   String osID;
   String osVersionID;
   int64_t bootTimeMs = 0;
+  String processInstance = {};
 
   uint8_t datacenterUniqueTag(void)
   {
@@ -342,6 +343,13 @@ public:
   {
     (void)containerUUID;
     return false;
+  }
+  // A containers.slice child named for this UUID belongs to a live record,
+  // a launch or a restart; an unowned, unpopulated one is garbage.
+  virtual bool containerCgroupOwned(uint128_t containerUUID) const
+  {
+    return containers.contains(containerUUID) || pendingContainerLaunchPlans.contains(containerUUID) ||
+           containerRestartInFlight(containerUUID);
   }
   virtual void popContainer(Container *container) = 0;
   virtual void pendingContainerLaunchDrained(uint128_t) {}

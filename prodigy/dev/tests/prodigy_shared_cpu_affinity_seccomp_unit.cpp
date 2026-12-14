@@ -724,15 +724,6 @@ int main(int argc, char **argv)
           prodigyCgroupWriteComplete(3, 4) == false &&
           prodigyCgroupWriteComplete(-1, 4) == false,
       "cgroup_setting_requires_complete_successful_write");
-  suite.expect(
-      prodigyCgroupEventsFrozen(String("populated 1\nfrozen 1\n"_ctv)) &&
-          prodigyCgroupEventsFrozen(String("populated 1\nfrozen 0\n"_ctv)) == false &&
-          prodigyCgroupEventsFrozen(String("notfrozen 1\n"_ctv)) == false,
-      "cgroup_freeze_completion_requires_exact_kernel_event");
-  suite.expect(
-      ContainerManager::freezeRunningContainer(-1) == false &&
-          ContainerManager::unfreezeRunningContainer(-1) == false,
-      "cgroup_freeze_operations_reject_invalid_descriptor");
 
   ContainerPlan missingRootPlan = {};
   Container *missingRootContainer = nullptr;
@@ -753,9 +744,16 @@ int main(int argc, char **argv)
 
   Container missingCgroup = {};
   String missingCgroupFailure = {};
+  // Admission fails before the start's first suspension, so it settles here.
+  bool missingCgroupSettled = false;
+  bool missingCgroupStarted = true;
+  auto startMissingCgroup = [&]() -> void {
+    missingCgroupStarted = co_await ContainerManager::startContainerAsync(&missingCgroup, false, &missingCgroupFailure);
+    missingCgroupSettled = true;
+  };
+  startMissingCgroup();
   suite.expect(
-      ContainerManager::startContainer(
-          &missingCgroup, false, &missingCgroupFailure) == false &&
+      missingCgroupSettled && missingCgroupStarted == false &&
           missingCgroupFailure == "startup failed before exec: cgroup container cgroup is unavailable (errno 9 EBADF)"_ctv,
       "container_start_rejects_missing_mandatory_cgroup");
 

@@ -648,6 +648,59 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
   admitted.nonce = report.observationNonce;
 
   suite.expect(brain.ensureArtifactIO(), "mothership_update_artifact_admitted_starts_shared_worker");
+
+  // B8: the admitted bundle's digest is checked on the artifact worker, not
+  // by hashing the whole bundle on this Ring. A 64 MiB target whose bytes do
+  // not match the admitted digest is accepted for work at once and refused
+  // by the worker.
+  {
+    String wrongTarget = {};
+    wrongTarget.reserve(64ull << 20);
+    for (uint64_t index = 0; index < (64ull << 20); ++index) wrongTarget.append(uint8_t('x' + (index & 7)));
+    String serializedWrong = {}, wrongFrame = {};
+    BitseryEngine::serialize(serializedWrong, admitted);
+    Message::construct(wrongFrame, MothershipTopic::updateProdigyAdmitted, serializedWrong, wrongTarget);
+    mothership.wBuffer.clear();
+    const auto began = std::chrono::steady_clock::now();
+    brain.mothershipHandler(&mothership, reinterpret_cast<Message *>(wrongFrame.data()));
+    const double callMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    const bool deferred = brain.pendingMothershipUpdateArtifact != nullptr && mothership.wBuffer.empty();
+    // The refusal is flushed to the stream, so read it from the peer.
+    String reply = {};
+    ring.sampleAction = [&] {
+      uint8_t bytes[4096] = {};
+      for (;;)
+      {
+        ssize_t received = ::recv(sockets.remote, bytes, sizeof(bytes), MSG_DONTWAIT);
+        if (received <= 0) break;
+        reply.append(bytes, uint64_t(received));
+      }
+    };
+    ring.doneWhen = [&] { return brain.pendingMothershipUpdateArtifact == nullptr && reply.size() >= sizeof(Message); };
+    ring.arm(ring.sample, 5);
+    Ring::start();
+    Ring::exit = false;
+    ring.doneWhen = {};
+    ring.sampleAction = {};
+    String failure = {};
+    if (reply.size() >= sizeof(Message))
+    {
+      Message *frame = reinterpret_cast<Message *>(reply.data());
+      String serializedResponse = {};
+      uint8_t *args = frame->args;
+      Message::extractToStringView(args, serializedResponse);
+      MothershipResponse wrongResponse = {};
+      if (BitseryEngine::deserializeSafe(serializedResponse, wrongResponse)) failure.assign(wrongResponse.failure);
+    }
+    std::fprintf(stderr, "ADMITTED_DIGEST bundleBytes=%llu handlerCallMs=%.1f deferredToWorker=%d failure=%s\n",
+                 (unsigned long long)wrongTarget.size(), callMs, int(deferred), failure.c_str());
+    suite.expect(deferred && std::strstr(failure.c_str(), "digest differs") != nullptr,
+                 "mothership_update_artifact_admitted_digest_is_checked_on_the_worker");
+    mothership.wBuffer.clear();
+    ring.samples = 0;
+    ring.samplesWhileBlocked = 0;
+  }
+
   std::atomic<bool> blockerFinished = false;
   suite.expect(brain.artifactIO != nullptr && brain.artifactIO->submit(
                    1,

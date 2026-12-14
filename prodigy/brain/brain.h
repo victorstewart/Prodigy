@@ -1,3 +1,4 @@
+#include <prodigy/child.process.signal.h>
 #include <limits.h>
 #include <algorithm>
 #include <cerrno>
@@ -51,6 +52,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/acme.certbot.h>
+#include <prodigy/command.capture.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/cluster.bootstrap.h>
 #include <prodigy/cluster.machine.helpers.h>
@@ -1419,8 +1421,28 @@ public:
   // container (always empty); version four only signalled paired fences.
 };
 
-template <typename S>
-static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& transition)
+// Synchronous writer view. Neither reference escapes Bitsery's call.
+struct ProdigyMasterAuthorityTransitionView {
+  const ProdigyMasterAuthorityRuntimeState& runtimeState;
+  const Vector<BrainReplicatedContainerRuntimeState>& servingRuntimeStates;
+  uint8_t version = 1;
+  BrainConfig brainConfig = {};
+  ProdigyAuthorityRuntimeProjection projection = {};
+};
+
+static inline void prodigyClearServingElectionMaps(BrainReplicatedContainerRuntimeState& state)
+{
+  state.plan.subscriptions.clear();
+  state.plan.advertisements.clear();
+  state.plan.subscriptionPairings.clear();
+  state.plan.advertisementPairings.clear();
+  state.plan.config.capabilities.clear();
+  for (auto& credential : state.plan.credentialBundle.apiCredentials)
+    credential.metadata.clear();
+}
+
+template <typename S, typename Transition>
+static void prodigySerializeAuthorityTransition(S& serializer, Transition& transition)
 {
   using Serializer = std::remove_cvref_t<S>;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -1431,7 +1453,13 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
           [](const auto& operation) { return operation.protocolVersion >= 2; }) && transition.version < 9) return;
   }
   serializer.value1b(transition.version);
-  serializer.object(transition.runtimeState);
+  if constexpr (std::is_same_v<Transition, ProdigyMasterAuthorityTransitionView>)
+  {
+    static_assert(ProdigyPersistentSerializerIsWriter<Serializer>::value);
+    prodigySerializeMasterAuthorityRuntimeState(
+        serializer, transition.runtimeState, nullptr, nullptr, &transition.projection);
+  }
+  else serializer.object(transition.runtimeState);
   serializer.object(transition.brainConfig);
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     if (std::any_of(transition.runtimeState.transportCredentialEnrollmentOperations.begin(),
@@ -1439,7 +1467,19 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
           [](const auto& operation) { return operation.protocolVersion >= 2; }) && transition.version < 9)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
   if (transition.version >= 2)
-    serializer.container(transition.servingRuntimeStates, 4096);
+  {
+    if constexpr (std::is_same_v<Transition, ProdigyMasterAuthorityTransitionView>)
+    {
+      if (transition.projection.canonicalElectionFrontier)
+        serializer.container(transition.servingRuntimeStates, 4096, [](auto& nested, const auto& source) {
+          auto state = source;
+          prodigyClearServingElectionMaps(state);
+          nested.object(state);
+        });
+      else serializer.container(transition.servingRuntimeStates, 4096);
+    }
+    else serializer.container(transition.servingRuntimeStates, 4096);
+  }
   if (transition.version >= 3)
   {
     // Retired stateless-admission plan container: positional, always empty.
@@ -1460,6 +1500,18 @@ static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& tra
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       if (retiredPairRootCount != 0) serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyMasterAuthorityStateTransition& transition)
+{
+  prodigySerializeAuthorityTransition(serializer, transition);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyMasterAuthorityTransitionView& transition)
+{
+  prodigySerializeAuthorityTransition(serializer, transition);
 }
 
 // An adopted machine's explicit peer or address list is operator authority.
@@ -1499,7 +1551,7 @@ static inline void prodigyAssignMachineBundleReportDigests(
     if (strcmp(updateStage, "idle") != 0 && prodigyFileReadable(stagedBundlePath))
     {
       String digestFailure = {};
-      (void)prodigyComputeFileSHA256Hex(
+      (void)prodigyComputeFileSHA256HexCached(
           stagedBundlePath, report.stagedBundleSHA256, &digestFailure);
     }
     return;
@@ -2574,7 +2626,7 @@ public:
   uint64_t nextMintedClientTlsGeneration = 1;
   uint64_t nextTlsResumptionGeneration = 1;
   ProdigyMasterAuthorityRuntimeState masterAuthorityRuntimeState;
-  Vector<BrainReplicatedContainerRuntimeState> statefulServingRuntimeStates;
+  ProdigyServingRuntimeStates statefulServingRuntimeStates;
   bytell_hash_map<uint64_t, Vector<BrainReplicatedContainerRuntimeState>> pendingReplicatedContainerRuntimeStates;
 
   bool failedDeploymentRetentionWaitsForCanonicalRuntime(uint64_t deploymentID) const override
@@ -5918,6 +5970,60 @@ public:
     job.lockFD = -1;
   }
 
+  // Killed Certbot children not yet reaped. Each still holds the Certbot
+  // directories (and a certonly its lock), so neither certonly nor
+  // update_account starts while one remains. Shared with each reaper so a
+  // late reap after this Brain is gone touches only the counter.
+  std::shared_ptr<uint32_t> publicTlsCertbotChildrenReaping = std::make_shared<uint32_t>(0);
+
+  int64_t publicTlsCertbotReapingHeldSinceMs = 0;
+  int64_t publicTlsCertbotReapingNextLogMs = 0;
+
+  // A killed Certbot child that the kernel never lets exit holds every
+  // renewal. Say so at error level once a minute for as long as it lasts; a
+  // Brain restart starts with no held children (the stuck child keeps only
+  // its own certificate's lock, which certonly already reports as busy).
+  void notePublicTlsRenewalHeldByUnreapedCertbot(int64_t nowMs)
+  {
+    const uint32_t reaping = *publicTlsCertbotChildrenReaping;
+    if (reaping == 0)
+    {
+      publicTlsCertbotReapingHeldSinceMs = 0;
+      publicTlsCertbotReapingNextLogMs = 0;
+      return;
+    }
+    if (publicTlsCertbotReapingHeldSinceMs == 0)
+    {
+      publicTlsCertbotReapingHeldSinceMs = nowMs;
+      return;
+    }
+    const int64_t heldMs = nowMs - publicTlsCertbotReapingHeldSinceMs;
+    if (heldMs >= int64_t(ProdigyKilledChildReaper::overdueMs) && nowMs >= publicTlsCertbotReapingNextLogMs)
+    {
+      basics_log("error: public TLS certificate renewal held for %lld ms: %u killed certbot child(ren) not yet reaped\n",
+                 (long long)heldMs, unsigned(reaping));
+      publicTlsCertbotReapingNextLogMs = nowMs + 60'000;
+    }
+  }
+
+  void handOffKilledPublicTlsCertbotChild(pid_t pid, int& lockFD, const char *what)
+  {
+    std::shared_ptr<uint32_t> reaping = publicTlsCertbotChildrenReaping;
+    const int heldLock = lockFD;
+    lockFD = -1;
+    *reaping += 1;
+    if (ProdigyKilledChildReaper::killAndReap(pid, what, [reaping, heldLock]() mutable {
+          int lock = heldLock;
+          prodigyReleaseCertbotLockFD(lock);
+          *reaping -= 1;
+        }) == false)
+    {
+      int lock = heldLock;
+      prodigyReleaseCertbotLockFD(lock);
+      *reaping -= 1;
+    }
+  }
+
   void cancelPublicTlsCertbotProcess(const String& key)
   {
     auto jobIt = publicTlsCertbotJobs.find(key);
@@ -5926,14 +6032,15 @@ public:
       return;
     }
     pid_t pid = jobIt->second.pid;
-    if (pid > 0)
+    if (pid > 1)
     {
       int status = 0;
-      kill(pid, SIGTERM);
+      prodigySignalProcess(pid, SIGTERM);
       if (waitpid(pid, &status, WNOHANG) == 0)
       {
-        kill(pid, SIGKILL);
-        (void)waitpid(pid, &status, 0);
+        // Reaped on the Ring when it exits; this thread does not wait. The
+        // job's lock and the Certbot directories stay held until then.
+        handOffKilledPublicTlsCertbotChild(pid, jobIt->second.lockFD, "certbot");
       }
     }
     releasePublicTlsCertbotLock(jobIt->second);
@@ -8327,6 +8434,77 @@ public:
     return mergePendingAddMachinesTopology(operation, nullptr, mergedTopology, failure);
   }
 
+  // Names the machine a bootstrap or a bootstrap stop reaches: the SSH
+  // address stopClusterMachineBootstrap resolves, and the port. Both sides
+  // derive it from the ClusterMachine, so a stop and a later bootstrap of the
+  // same machine always agree.
+  static String remoteBootstrapMachineKey(const ClusterMachine& clusterMachine)
+  {
+    String key = {};
+    String address = {};
+    if (prodigyResolveClusterMachineSSHAddress(clusterMachine, address) == false) return key;
+    key.snprintf<"{}:{itoa}"_ctv>(address, uint64_t(clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22));
+    return key;
+  }
+
+  // The stop for machineKey. With a known instance (the one the machine's
+  // Neuron registered with this Brain, else the one a bootstrap from this
+  // process started) it stops only that Prodigy: a later start (another
+  // bootstrap, perhaps by a Brain that took over as master) changes the
+  // unit's InvocationID and makes this stop a no-op. Without one it stops
+  // whatever Prodigy runs, so the caller gates it with
+  // remoteBootstrapStopStillWanted.
+  static String remoteBootstrapStopCommand(const String& machineKey, const String& registeredInstance, bool& instanceKnown)
+  {
+    String stop = "systemctl stop prodigy"_ctv;
+    String instance = {};
+    const bool recorded = ProdigyRemoteBootstrapInstances::take(machineKey, instance);
+    // What the machine's Neuron last registered with this Brain is newer
+    // than what a bootstrap from this process saw.
+    if (registeredInstance.size() > 0) instance = registeredInstance;
+    instanceKnown = recorded || registeredInstance.size() > 0;
+    if (instanceKnown == false) return stop;
+    if (instance.size() >= 4 && memcmp(instance.data(), "pid:", 4) == 0)
+    {
+      // Not a systemd unit, so systemctl cannot stop it.
+      return "echo 'prodigy runs outside systemd; stop skipped'"_ctv;
+    }
+    String command = {};
+    prodigyBuildInstanceConditionalStopCommand(prodigyRemoteBootstrapInstanceQuery, instance, stop, command);
+    return command;
+  }
+
+  // The instance the machine's Neuron registered with this Brain from, if any.
+  String registeredProdigyInstance(const ClusterMachine& clusterMachine) const
+  {
+    const Machine *machine = findMachineForStop(clusterMachine);
+    return machine ? machine->prodigyInstance : String();
+  }
+
+  const Machine *findMachineForStop(const ClusterMachine& clusterMachine) const
+  {
+    uint32_t resolvedPrivate4 = 0;
+    (void)resolveClusterMachinePrivate4(clusterMachine, resolvedPrivate4);
+    IPAddress peerAddress = {};
+    String peerAddressText = {};
+    const bool havePeerAddress = resolveClusterMachinePeerAddress(clusterMachine, peerAddress, peerAddressText);
+    Vector<ClusterMachinePeerAddress> peerAddresses;
+    resolveClusterMachinePeerAddresses(clusterMachine, peerAddresses);
+    return findMachineByIdentity(clusterMachine.uuid, resolvedPrivate4, &peerAddresses,
+        havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr);
+  }
+
+  // The gate for a stop that cannot name the instance it was decided for,
+  // asked right before its command is sent: this Brain is still the master
+  // of the epoch that decided it, and still has no live Neuron on the
+  // machine, so nothing it knows to be serving runs there.
+  bool remoteBootstrapStopStillWanted(const ClusterMachine& clusterMachine, uint64_t epoch) const
+  {
+    if (weAreMaster == false || masterAuthorityEpoch != epoch) return false;
+    const Machine *machine = findMachineForStop(clusterMachine);
+    return machine == nullptr || neuronControlStreamActive(machine) == false;
+  }
+
   virtual bool canSuspendRemoteBootstrap(void) const
   {
     return RingDispatcher::dispatcher != nullptr && Ring::getRingFD() > 0;
@@ -8362,21 +8540,96 @@ public:
       plan.ssh.address = internalSSHAddress;
     }
 
-    ProdigyPreparedRemoteBootstrapPlan prepared = {};
-    if (prodigyPrepareRemoteBootstrapPlan(clusterMachine, plan, prepared, &bundleApprovalCache, &failure) == false)
+    // Preparing the payload copies the bundle with tar and hashes it (B5,
+    // B6); that runs on the artifact worker, not on this Ring. Its result,
+    // the authority check and the start come back here. The coordinator's
+    // waiters are held until the bootstrap becomes a Task or fails as one.
+    struct Preparation {
+      ClusterMachine clusterMachine;
+      ProdigyRemoteBootstrapPlan plan;
+      ProdigyPreparedRemoteBootstrapPlan prepared = {};
+      String failure = {};
+      bool ready = false;
+    };
+    auto preparation = std::make_shared<Preparation>(Preparation {clusterMachine, std::move(plan)});
+    ProdigyRemoteBootstrapCoordinator *owner = &coordinator;
+    const std::weak_ptr<uint8_t> coordinatorLifetime = coordinator.lifetime;
+    const std::weak_ptr<uint8_t> brainLifetime = persistenceLifetime;
+    ProdigyRemoteBootstrapBundleApprovalCache *cache = &bundleApprovalCache;
+    const bool hasProjection = projectionPtr != nullptr;
+    const uint64_t projectedGeneration = projection.committedAuthorityGeneration;
+
+    auto finish = [this, preparation, owner, coordinatorLifetime, brainLifetime, epoch, operationID, hasProjection, projectedGeneration]() {
+      if (brainLifetime.expired() || coordinatorLifetime.expired())
+      {
+        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+        return;
+      }
+      String label = {};
+      preparation->clusterMachine.renderIdentityLabel(label);
+      auto fail = [&](const String& reason) {
+        String failure = {};
+        failure.snprintf<"failed to bootstrap machine '{}': {}"_ctv>(label, reason);
+        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+        owner->recordFailedBeforeStart(preparation->clusterMachine, failure);
+        owner->releasePending();
+      };
+      if (preparation->ready == false)
+      {
+        fail(preparation->failure.size() > 0 ? preparation->failure : "bootstrap preparation failed"_ctv);
+        return;
+      }
+      if (hasProjection)
+      {
+        ProdigyInitialTransportCredentialProjection current = {};
+        if (masterAuthorityEpoch != epoch || !buildAddMachinesTransportProjection(operationID, preparation->clusterMachine, current) ||
+            current.committedAuthorityGeneration != projectedGeneration)
+        {
+          fail("addMachines transport authority changed during bootstrap preparation"_ctv);
+          return;
+        }
+      }
+      ProdigyPreparedRemoteBootstrapPlan prepared = std::move(preparation->prepared);
+      prepared.instanceKey = remoteBootstrapMachineKey(preparation->clusterMachine);
+      // A stop of an earlier attempt on this machine must not reach the
+      // Prodigy this bootstrap starts: cancel it if unsent, and start only
+      // once it settled.
+      ProdigyRemoteBootstrapStopper::beforeBootstrap(prepared.instanceKey, [owner, coordinatorLifetime, prepared]() mutable {
+        if (coordinatorLifetime.expired())
+        {
+          prodigyCleanupPreparedRemoteBootstrapPayload(prepared);
+          return;
+        }
+        owner->startPreparedPlan(prepared);
+        owner->releasePending();
+      });
+    };
+
+    coordinator.holdPending();
+    if (artifactIO == nullptr)
     {
+      // No worker (unit fixtures): prepare here.
+      preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
+          preparation->prepared, cache, &preparation->failure);
+      finish();
+      return true;
+    }
+    if (artifactIO->submitFinal(0,
+            [preparation, cache] {
+              preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
+                  preparation->prepared, cache, &preparation->failure);
+            },
+            finish,
+            [preparation, finish](std::exception_ptr) {
+              preparation->ready = false;
+              preparation->failure.assign("bootstrap preparation threw"_ctv);
+              finish();
+            }) == false)
+    {
+      coordinator.releasePending();
+      failure.assign("could not queue bootstrap preparation on the artifact worker"_ctv);
       return false;
     }
-
-    if (projectionPtr != nullptr)
-    {
-      ProdigyInitialTransportCredentialProjection current = {};
-      if (masterAuthorityEpoch != epoch || !buildAddMachinesTransportProjection(operationID, clusterMachine, current) ||
-          current.committedAuthorityGeneration != projection.committedAuthorityGeneration)
-      { failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv); return false; }
-    }
-
-    coordinator.startPreparedPlan(prepared);
     return true;
   }
 
@@ -8424,6 +8677,7 @@ public:
     {
       return failBootstrap();
     }
+    prepared.instanceKey = remoteBootstrapMachineKey(clusterMachine);
 
     if (projectionPtr != nullptr)
     {
@@ -8431,6 +8685,13 @@ public:
       if (masterAuthorityEpoch != epoch || !buildAddMachinesTransportProjection(operationID, clusterMachine, current) ||
           current.committedAuthorityGeneration != projection.committedAuthorityGeneration)
       { failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv); return false; }
+    }
+
+    if (ProdigyRemoteBootstrapStopper::cancelBeforeBlockingBootstrap(remoteBootstrapMachineKey(clusterMachine)))
+    {
+      // Its stop command may already be running; this path cannot wait for it.
+      failure.assign("a stop of an earlier bootstrap attempt on this machine is still in flight"_ctv);
+      return failBootstrap();
     }
 
     Vector<ProdigyPreparedRemoteBootstrapPlan> preparedPlans = {};
@@ -8455,11 +8716,37 @@ public:
     plan.ssh.user = clusterMachine.ssh.user;
     plan.ssh.privateKeyPath = clusterMachine.ssh.privateKeyPath;
     plan.ssh.hostPublicKeyOpenSSH = clusterMachine.ssh.hostPublicKeyOpenSSH;
-    plan.stopCommand.assign("systemctl stop prodigy"_ctv);
+    const String machineKey = remoteBootstrapMachineKey(clusterMachine);
+    bool instanceKnown = false;
+    plan.stopCommand = remoteBootstrapStopCommand(machineKey, registeredProdigyInstance(clusterMachine), instanceKnown);
+    std::function<bool()> stillWanted = {};
+    if (instanceKnown == false)
+    {
+      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+      const uint64_t epoch = masterAuthorityEpoch;
+      stillWanted = [this, lifetime, epoch, clusterMachine]() {
+        return lifetime.expired() == false && remoteBootstrapStopStillWanted(clusterMachine, epoch);
+      };
+    }
 
     bool useBootstrapSshKeyPackage = prodigyBootstrapSSHKeyPackageConfigured(brainConfig.bootstrapSshKeyPackage) && (plan.ssh.privateKeyPath.size() == 0 || plan.ssh.privateKeyPath.equals(brainConfig.bootstrapSshPrivateKeyPath) || ::access(plan.ssh.privateKeyPath.c_str(), R_OK) != 0);
     if (useBootstrapSshKeyPackage == false && plan.ssh.privateKeyPath.size() == 0)
     {
+      return;
+    }
+
+    if (canSuspendRemoteBootstrap())
+    {
+      // On a Brain's Ring the connect, authentication and stop run as Ring
+      // events; the blocking session below would hold the Ring for up to
+      // the 10 s setup plus the 120 s command timeout per machine.
+      if (useBootstrapSshKeyPackage)
+      {
+        plan.ssh.privateKeyPath.clear();
+        plan.bootstrapSshKeyPackage = brainConfig.bootstrapSshKeyPackage;
+      }
+      plan.connectRetryBudgetMs = 10'000;
+      (void)ProdigyRemoteBootstrapStopper::start(machineKey, plan, {}, std::move(stillWanted));
       return;
     }
 
@@ -8504,7 +8791,7 @@ public:
       return;
     }
 
-    (void)prodigyRunBlockingSSHCommand(session, fd, plan.stopCommand, nullptr);
+    if (!stillWanted || stillWanted()) (void)prodigyRunBlockingSSHCommand(session, fd, plan.stopCommand, nullptr);
     libssh2_session_free(session);
     ::close(fd);
   }
@@ -9731,7 +10018,7 @@ public:
   }
 
   static void appendCanonicalElectionFrontierMaps(
-      String& encoded, const ProdigyMasterAuthorityStateTransition& transition)
+      String& encoded, const auto& transition)
   {
     const auto numericLess = [](uint64_t lhs, uint64_t rhs) { return lhs < rhs; };
     const auto stringLess = [](const String& lhs, const String& rhs) {
@@ -9821,24 +10108,13 @@ public:
     transition.brainConfig.dnsCredential.metadata.clear();
     for (auto& authority : transition.runtimeState.statefulServingAuthorities)
       authority.targetConfig.capabilities.clear();
-    for (auto& state : transition.servingRuntimeStates)
-    {
-      state.plan.subscriptions.clear();
-      state.plan.advertisements.clear();
-      state.plan.subscriptionPairings.clear();
-      state.plan.advertisementPairings.clear();
-      state.plan.config.capabilities.clear();
-      for (auto& credential : state.plan.credentialBundle.apiCredentials)
-        credential.metadata.clear();
-    }
+    for (auto& state : transition.servingRuntimeStates) prodigyClearServingElectionMaps(state);
   }
 
   bool serializeCurrentMasterAuthorityTransition(
       String& serialized, String& digest, bool canonicalElectionFrontier = false) const
   {
-    ProdigyMasterAuthorityStateTransition transition;
-    transition.runtimeState = masterAuthorityRuntimeState;
-    transition.servingRuntimeStates = statefulServingRuntimeStates;
+    ProdigyMasterAuthorityTransitionView transition {masterAuthorityRuntimeState, statefulServingRuntimeStates.get()};
     if (!transition.runtimeState.statefulServingAuthorities.empty()) transition.version = 2;
     ProdigyContainerRetirementJournal retirementJournal = {};
     if (!decodeContainerRetirementJournal(transition.runtimeState, retirementJournal)) return false;
@@ -9859,11 +10135,9 @@ public:
     if (transportCredentialLifecycleOperationsPresent()) transition.version = 9;
     // Replication receipts bind the recovery witness. Elections compare only
     // cluster-wide authority: every Brain owns a different local coordinator.
-    transition.runtimeState.updateSelf = canonicalElectionFrontier ? ProdigyPersistentUpdateSelfState{} :
-        projectUpdateSelfRecoveryWitness(transition.runtimeState.updateSelf);
-    transition.runtimeState.updateSelfFollowerConcurrency = 0;
-    transition.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
-    transition.runtimeState.updateSelfFollowerReadyPeerKeys.clear();
+    transition.projection.canonicalElectionFrontier = canonicalElectionFrontier;
+    if (!canonicalElectionFrontier)
+      transition.projection.updateSelf = projectUpdateSelfRecoveryWitness(masterAuthorityRuntimeState.updateSelf);
     ownBrainConfig(brainConfig, transition.brainConfig);
     if (canonicalElectionFrontier)
     {
@@ -9871,8 +10145,10 @@ public:
       // frontier instead hashes a map-free transition backbone followed by
       // sorted map entries, so equivalent hash-table layouts cannot fence a
       // designated handoff.
-      ProdigyMasterAuthorityStateTransition canonicalMaps = transition;
-      clearElectionFrontierMaps(transition);
+      String canonicalMaps = {};
+      appendCanonicalElectionFrontierMaps(canonicalMaps, transition);
+      transition.brainConfig.configBySlug.clear();
+      transition.brainConfig.dnsCredential.metadata.clear();
       BitseryEngine::serialize(serialized, transition);
 #if PRODIGY_DEBUG
       // Diagnostic fingerprints use the very same map-free backbone as the
@@ -9905,7 +10181,8 @@ public:
       logFrontierRecords("transport-operations", transition.runtimeState.transportCredentialEnrollmentOperations);
 #endif
       serialized.append("prodigy/election-frontier/maps/v1"_ctv);
-      appendCanonicalElectionFrontierMaps(serialized, canonicalMaps);
+      serialized.append(canonicalMaps);
+      Vault::secureClearString(canonicalMaps);
       return prodigyComputeSHA256Hex(serialized, digest);
     }
     BitseryEngine::serialize(serialized, transition);
@@ -11296,9 +11573,11 @@ public:
     if (replacement == containers.end() || !replacement->second || receipt == statefulStoreReceiptCaches.end() ||
         !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
     authorities.erase(repair);
-    std::erase_if(statefulServingRuntimeStates, [&](const auto& state) {
+    auto nextServing = statefulServingRuntimeStates.get();
+    std::erase_if(nextServing, [&](const auto& state) {
       return state.plan.config.deploymentID() == deploymentID && state.plan.uuid == replacementUUID;
     });
+    statefulServingRuntimeStates = std::move(nextServing);
     // The predecessor's normal kill ACK is the physical-retirement boundary.
     // Only now may a retry stop fencing this exact stale incarnation.
     commitMasterAuthorityStateChangeAsync({});
@@ -12210,11 +12489,13 @@ public:
       if (la != ra) return ra;
       return la && lhs.replacementContainerUUID < rhs.replacementContainerUUID;
     });
-    std::erase_if(statefulServingRuntimeStates,
+    auto nextServing = statefulServingRuntimeStates.get();
+    std::erase_if(nextServing,
         [=](const auto& state) { return state.plan.config.deploymentID() == deploymentID && (!memberRepair || state.plan.uuid == memberUUID); });
-    for (auto& state : states) statefulServingRuntimeStates.push_back(std::move(state));
-    std::sort(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
+    for (auto& state : states) nextServing.push_back(std::move(state));
+    std::sort(nextServing.begin(), nextServing.end(),
         [](const auto& lhs, const auto& rhs) { return lhs.plan.uuid < rhs.plan.uuid; });
+    statefulServingRuntimeStates = std::move(nextServing);
     // This existing owner persists the exact package and replicates its digest.
     // No live declaration or retirement changes before its durable peer ACKs.
     commitMasterAuthorityStateChangeAsync({});
@@ -18022,9 +18303,13 @@ public:
       const String certificateKey = it->first;
       PublicTlsCertbotJob job = it->second;
       int status = 0;
-      pid_t result = waitpid(job.pid, &status, WNOHANG);
-      int waitErrno = result < 0 ? errno : 0;
+      // A job without a spawned child (pid -1) must never reach waitpid:
+      // waitpid(-1, WNOHANG) returns 0 while any other child runs, and the
+      // timeout below would then signal pid -1.
+      pid_t result = job.pid > 1 ? waitpid(job.pid, &status, WNOHANG) : -1;
+      int waitErrno = result < 0 ? (job.pid > 1 ? errno : ECHILD) : 0;
       String failure = {};
+      if (job.pid <= 1) failure.assign("certbot job has no process"_ctv);
       if (result == 0)
       {
         if (job.startedAtMs <= 0 || nowMs - job.startedAtMs < publicTlsCertbotTimeoutMs)
@@ -18032,9 +18317,11 @@ public:
           ++it;
           continue;
         }
-        kill(job.pid, SIGKILL);
-        result = waitpid(job.pid, &status, 0);
-        waitErrno = result < 0 ? errno : 0;
+        // The timed-out child is reaped on the Ring when it exits; the job
+        // ends now with the timeout as its failure.
+        handOffKilledPublicTlsCertbotChild(job.pid, job.lockFD, "certbot");
+        result = job.pid;
+        waitErrno = 0;
         failure.assign("certbot process timed out"_ctv);
       }
 
@@ -18095,11 +18382,11 @@ public:
     if (publicTlsACMEAccountContactJob.pid > 0)
     {
       int status = 0;
-      kill(publicTlsACMEAccountContactJob.pid, SIGTERM);
+      prodigySignalProcess(publicTlsACMEAccountContactJob.pid, SIGTERM);
       if (waitpid(publicTlsACMEAccountContactJob.pid, &status, WNOHANG) == 0)
       {
-        kill(publicTlsACMEAccountContactJob.pid, SIGKILL);
-        (void)waitpid(publicTlsACMEAccountContactJob.pid, &status, 0);
+        int noLock = -1;
+        handOffKilledPublicTlsCertbotChild(publicTlsACMEAccountContactJob.pid, noLock, "certbot update_account");
       }
     }
     publicTlsACMEAccountContactJob = {};
@@ -18143,7 +18430,7 @@ public:
   bool advancePublicTlsACMEAccountContact(int64_t nowMs, const ProdigyCertbotPaths& paths)
   {
     PublicTlsACMEAccountContactJob& job = publicTlsACMEAccountContactJob;
-    if (job.pid > 0)
+    if (job.pid > 1)
     {
       int status = 0;
       pid_t result = waitpid(job.pid, &status, WNOHANG);
@@ -18154,8 +18441,9 @@ public:
         {
           return true;
         }
-        kill(job.pid, SIGKILL);
-        result = waitpid(job.pid, &status, 0);
+        int noLock = -1;
+        handOffKilledPublicTlsCertbotChild(job.pid, noLock, "certbot update_account");
+        result = job.pid;
         failure.assign("certbot update_account timed out"_ctv);
       }
       if (failure.size() == 0 && result < 0)
@@ -18180,7 +18468,8 @@ public:
     }
 
     if (brainConfig.acme.accountEmail.size() == 0 || brainConfig.acme.termsAgreed == false || brainConfig.clusterUUID == 0 ||
-        nowMs < publicTlsACMEAccountContactNextAttemptMs || publicTlsCertbotJobs.empty() == false)
+        nowMs < publicTlsACMEAccountContactNextAttemptMs || publicTlsCertbotJobs.empty() == false ||
+        *publicTlsCertbotChildrenReaping != 0)
     {
       return false;
     }
@@ -18252,7 +18541,9 @@ public:
   {
     uint32_t started = 0;
     (void)reapPublicTlsCertbotProcesses(nowMs);
-    const bool accountContactUpdateRunning = advancePublicTlsACMEAccountContact(nowMs, paths);
+    const bool accountContactUpdateRunning =
+        advancePublicTlsACMEAccountContact(nowMs, paths) || *publicTlsCertbotChildrenReaping != 0;
+    notePublicTlsRenewalHeldByUnreapedCertbot(nowMs);
     for (PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
     {
       if (certificate.releasePending)
@@ -28571,6 +28862,29 @@ public:
 
   virtual bool normalizeAdoptedClusterMachine(const ClusterMachine& requested, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, ClusterMachine& normalized, String& failure) const
   {
+    if (prepareAdoptedClusterMachine(requested, defaultSSHUser, defaultSSHPrivateKeyPath, normalized, failure) == false)
+    {
+      return false;
+    }
+
+    ProdigyRemoteMachineResources probedResources = {};
+    String probeFailure;
+    if (prodigyProbeRemoteMachineResources(normalized, probedResources, &probeFailure) == false)
+    {
+      String label = {};
+      normalized.renderIdentityLabel(label);
+      failure.snprintf<"failed to probe adopted machine '{}': {}"_ctv>(label, probeFailure);
+      return false;
+    }
+    return finishAdoptedClusterMachine(normalized, probedResources, failure);
+  }
+
+  // An adopted machine's resources come from an SSH probe of the machine.
+  // On a Brain's Ring that probe runs as Ring events (B3); elsewhere
+  // normalizeAdoptedClusterMachine runs it blocking. These two halves are
+  // shared by both: normalization up to the probe, and after it.
+  bool prepareAdoptedClusterMachine(const ClusterMachine& requested, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, ClusterMachine& normalized, String& failure) const
+  {
     normalized = requested;
     normalized.source = ClusterMachineSource::adopted;
     if (normalized.backing == ClusterMachineBacking::cloud)
@@ -28674,13 +28988,13 @@ public:
                  normalized.ssh.user.c_str());
     PRODIGY_DEBUG_FLUSH();
 
-    ProdigyRemoteMachineResources probedResources = {};
-    String probeFailure;
-    if (prodigyProbeRemoteMachineResources(normalized, probedResources, &probeFailure) == false)
-    {
-      failure.snprintf<"failed to probe adopted machine '{}': {}"_ctv>(label, probeFailure);
-      return false;
-    }
+    return true;
+  }
+
+  bool finishAdoptedClusterMachine(ClusterMachine& normalized, const ProdigyRemoteMachineResources& probedResources, String& failure) const
+  {
+    String label = {};
+    normalized.renderIdentityLabel(label);
     PRODIGY_DEBUG_LOG( "prodigy mothership adopted-probe-ok machine=%.*s logicalCores=%u memoryMB=%u storageMB=%u peerAddresses=%u\n",
                  int(label.size()),
                  label.c_str(),
@@ -28944,10 +29258,13 @@ public:
     return true;
   }
 
-  bool probeCandidateBrainReachability(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response) const
+  // The existing brains a candidate brain's address must be reachable from;
+  // false (with response.failure) when the candidate has no probe address.
+  bool candidateBrainReachabilitySources(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response, Vector<ClusterMachine>& sourceBrains) const
   {
     response.reachabilityProbeAddress.clear();
     response.reachabilityResults.clear();
+    sourceBrains.clear();
 
     if (candidate.isBrain == false)
     {
@@ -28961,13 +29278,24 @@ public:
       return false;
     }
 
-    Vector<ClusterMachine> sourceBrains;
     for (const ClusterMachine& machine : currentTopology.machines)
     {
       if (machine.isBrain)
       {
         sourceBrains.push_back(machine);
       }
+    }
+    return true;
+  }
+
+  // Blocks the calling thread on each ping and SSH session; a Brain's Ring
+  // uses probeCandidateBrainReachabilityOnRing.
+  bool probeCandidateBrainReachability(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response) const
+  {
+    Vector<ClusterMachine> sourceBrains;
+    if (candidateBrainReachabilitySources(currentTopology, candidate, response, sourceBrains) == false)
+    {
+      return false;
     }
 
     if (sourceBrains.empty())
@@ -28988,6 +29316,81 @@ public:
         },
         response.reachabilityResults,
         response.failure);
+  }
+
+  // The same probes as Ring events: the local ping through
+  // ProdigyCommandCapture, each other brain's ping through
+  // ProdigyRemoteSSHCommand, one brain after another as before.
+  ProdigyHostTask<bool> probeCandidateBrainReachabilityOnRing(const ClusterTopology& currentTopology, const ClusterMachine& candidate, AddMachines& response) const
+  {
+    Vector<ClusterMachine> sourceBrains;
+    if (candidateBrainReachabilitySources(currentTopology, candidate, response, sourceBrains) == false)
+    {
+      co_return false;
+    }
+
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    const String targetAddress = response.reachabilityProbeAddress;
+    bool allReachable = true;
+    for (const ClusterMachine& sourceBrain : sourceBrains)
+    {
+      BrainReachabilityProbeResult result = {};
+      prodigyRenderBrainReachabilityLabel(sourceBrain, result.brainLabel);
+      String probeFailure = {};
+      IPAddress resolvedAddress = {};
+      bool probed = ClusterMachine::parseIPAddressLiteral(targetAddress, resolvedAddress);
+      if (probed == false)
+      {
+        probeFailure.assign("target address must be a literal ipv4 or ipv6 address"_ctv);
+      }
+      else
+      {
+        String command = {};
+        prodigyBuildReachabilityProbeCommand(targetAddress, resolvedAddress.is6, command);
+        ProdigyCommandOutcome outcome = {};
+        if (clusterMachineMatchesThisBrain(sourceBrain))
+        {
+          outcome = co_await ProdigyHostCompletion<ProdigyCommandOutcome>([command](auto done) {
+            ProdigyCommandCapture::start(command, ProdigyCommandCapture::Clock::now() + std::chrono::seconds(10),
+                [done](bool ok, const String& output, const String& failure) { done(ProdigyCommandOutcome {ok, output, failure}); });
+          });
+        }
+        else
+        {
+          ProdigyRemoteBootstrapPlan plan = {};
+          if (prodigyResolveClusterMachineSSHAddress(sourceBrain, plan.ssh.address) == false)
+          {
+            outcome.failure.assign("source brain has no ssh address"_ctv);
+          }
+          else if (sourceBrain.ssh.hostPublicKeyOpenSSH.size() == 0)
+          {
+            outcome.failure.assign("source brain has no ssh.hostPublicKeyOpenSSH"_ctv);
+          }
+          else
+          {
+            plan.ssh.port = sourceBrain.ssh.port > 0 ? sourceBrain.ssh.port : 22;
+            plan.ssh.user = sourceBrain.ssh.user;
+            plan.ssh.privateKeyPath = sourceBrain.ssh.privateKeyPath;
+            plan.ssh.hostPublicKeyOpenSSH = sourceBrain.ssh.hostPublicKeyOpenSSH;
+            plan.connectRetryBudgetMs = 10'000;
+            outcome = co_await ProdigyHostCompletion<ProdigyCommandOutcome>([plan, command](auto done) {
+              ProdigyRemoteSSHCommand::start(plan, command,
+                  [done](bool ok, const String& output, const String& failure) { done(ProdigyCommandOutcome {ok, output, failure}); },
+                  {}, 8000);
+            });
+          }
+        }
+        if (lifetime.expired()) co_return false;
+        probeFailure = outcome.failure;
+        probed = outcome.ok && prodigyReachabilityProbeResultFromOutput(outcome.output, result, &probeFailure);
+      }
+      if (prodigyRecordReachabilityProbe(std::move(result), probed, probeFailure, response.reachabilityResults) == false)
+      {
+        allReachable = false;
+      }
+    }
+
+    co_return sourceBrains.empty() || prodigyFinishReachabilityProbes(allReachable, response.failure);
   }
 
   bool restoreMachinesFromClusterTopology(const ClusterTopology& topology)
@@ -29821,7 +30224,9 @@ public:
       return false;
     }
 
-    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    // Non-blocking: a live listener with a full backlog answers EAGAIN at once
+    // (counted as live below) instead of parking this Ring in connect().
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0)
     {
       // Fail safe: if we cannot probe, do not tear down a path that may belong
@@ -47762,9 +48167,49 @@ public:
         PRODIGY_DEBUG_FLUSH();
 
         ClusterMachine normalizedMachine = {};
-        if (normalizeAdoptedClusterMachine(requestedMachine, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, normalizedMachine, response.failure) == false)
+        if (bootstrapCanSuspend == false)
         {
-          break;
+          if (normalizeAdoptedClusterMachine(requestedMachine, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, normalizedMachine, response.failure) == false)
+          {
+            break;
+          }
+        }
+        else
+        {
+          // The probe's connect, authentication and command run as Ring
+          // events instead of holding this Ring for up to 130 s per machine.
+          if (prepareAdoptedClusterMachine(requestedMachine, request.bootstrapSshUser, request.bootstrapSshPrivateKeyPath, normalizedMachine, response.failure) == false)
+          {
+            break;
+          }
+          ProdigyRemoteMachineResources probedResources = {};
+          String probeFailure = {};
+          ProdigyRemoteBootstrapPlan probePlan = {};
+          bool probed = prodigyRemoteMachineResourceProbePlan(normalizedMachine, probePlan, &probeFailure);
+          if (probed)
+          {
+            ProdigyCommandOutcome outcome = co_await ProdigyHostCompletion<ProdigyCommandOutcome>([probePlan](auto done) {
+              String command = {};
+              prodigyRenderRemoteMachineResourceProbeCommand(command);
+              ProdigyRemoteSSHCommand::start(probePlan, command, [done](bool ok, const String& output, const String& failure) {
+                done(ProdigyCommandOutcome {ok, output, failure});
+              });
+            });
+            if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
+            probeFailure = outcome.failure;
+            probed = outcome.ok && prodigyParseRemoteMachineResources(outcome.output, probedResources, &probeFailure);
+          }
+          if (probed == false)
+          {
+            String label = {};
+            normalizedMachine.renderIdentityLabel(label);
+            response.failure.snprintf<"failed to probe adopted machine '{}': {}"_ctv>(label, probeFailure);
+            break;
+          }
+          if (finishAdoptedClusterMachine(normalizedMachine, probedResources, response.failure) == false)
+          {
+            break;
+          }
         }
         String normalizedLabel = {};
         normalizedMachine.renderIdentityLabel(normalizedLabel);
@@ -47786,7 +48231,11 @@ public:
           break;
         }
 
-        if (probeCandidateBrainReachability(currentTopology, normalizedMachine, response) == false)
+        const bool reachable = bootstrapCanSuspend
+            ? co_await probeCandidateBrainReachabilityOnRing(currentTopology, normalizedMachine, response)
+            : probeCandidateBrainReachability(currentTopology, normalizedMachine, response);
+        if (bootstrapCanSuspend && (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch)) co_return;
+        if (reachable == false)
         {
           break;
         }
@@ -52228,7 +52677,8 @@ public:
           if (!admittedUpdateConcurrencySupported(request))
           { reject("brain concurrency requires every Brain to be connected and version 24 or newer"); break; }
           if (!admittedUpdateObservationIsCurrent(request)) { reject("admitted update authority observation is stale"); break; }
-          String digest = {}, failure = {}; if (!prodigyComputeSHA256Hex(targetBundle,digest,&failure) || digest != request.targetBundleSHA256) { reject("admitted update target bundle digest differs"); break; }
+          // The artifact worker hashes the bundle and rejects a digest other
+          // than request.targetBundleSHA256 (B8); this Ring does not.
           String frame = {}; Message::construct(frame,MothershipTopic::updateProdigy,targetBundle);
           admittedUpdateContractForDispatch = request.targetContractSHA256;
           admittedUpdateRequestForDispatch = request;
@@ -52291,7 +52741,10 @@ public:
             pending->admittedTargetContractSHA256 = admittedUpdateContractForDispatch;
             pending->hasExplicitFollowerConcurrency = admittedUpdateRequestForDispatch.version >= 2;
             pending->requestedFollowerConcurrency = admittedUpdateRequestForDispatch.brainConcurrency;
-            String ownedBundle(newBundle.data(), newBundle.size(), Copy::yes, newBundle.size());
+            // The worker reads the bundle out of requestFrame, which pending
+            // keeps, instead of a third bundle-sized copy.
+            const uint64_t bundleOffset = uint64_t(newBundle.data() - reinterpret_cast<uint8_t *>(message));
+            const uint64_t bundleBytes = newBundle.size();
             pendingMothershipUpdateArtifact = pending;
             if (pending->admitted && !capturePendingAdmittedUpdateCohort(*pending))
             {
@@ -52299,14 +52752,20 @@ public:
               sendFailure("admitted update cohort is no longer current"_ctv);
               break;
             }
-            if (pending->requestFrame.size() > UINT64_MAX - ownedBundle.size() || ensureArtifactIO() == false ||
+            if (ensureArtifactIO() == false ||
                 artifactIO->submit(
-                    pending->requestFrame.size() + ownedBundle.size(),
-                    [pending, ownedBundle = std::move(ownedBundle)]() mutable {
+                    pending->requestFrame.size(),
+                    [pending, bundleOffset, bundleBytes]() mutable {
+                      String ownedBundle = pending->requestFrame.substr(bundleOffset, bundleBytes, Copy::no);
                       String digestFailure = {};
                       if (prodigyComputeSHA256Hex(ownedBundle, pending->digest, &digestFailure) == false)
                       {
                         pending->failure.assign(digestFailure);
+                        return;
+                      }
+                      if (pending->admitted && pending->digest != pending->admittedRequest.targetBundleSHA256)
+                      {
+                        pending->failure.assign("admitted update target bundle digest differs"_ctv);
                         return;
                       }
                       if (prodigyPrepareBundleArtifact(
@@ -55923,6 +56382,13 @@ public:
           if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, retiredCousinPurposeVersion);
           uint64_t reportedBinaryVersion = 0;
           if (args < message->terminal()) Message::extractArg<ArgumentNature::fixed>(args, reportedBinaryVersion);
+          machine->prodigyInstance.clear();
+          if (args < message->terminal())
+          {
+            String processInstance = {};
+            Message::extractToStringView(args, processInstance);
+            if (prodigyProcessInstanceValid(processInstance)) machine->prodigyInstance.assign(processInstance);
+          }
           neuron->reportedBinaryVersion = reportedBinaryVersion;
           neuron->reportedBinaryVersionIOGeneration = neuron->ioGeneration;
           resumeInPlaceRolloutsHeldForNeuronVersions();

@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
+#include <functional>
 #include <fcntl.h>
 #include <signal.h>
 #include <poll.h>
@@ -539,9 +541,318 @@ public:
       }
       co_return operation.take(output, failure);
    }
+
+   using Completion = std::function<void(bool ok, const String& output, const String& failure)>;
+
+   // For a caller without a CoroutineStack of its own: runs command as run()
+   // does, on a stack that retires itself once its last consumer returned,
+   // and hands the result to done on the Ring.
+   static void start(String command, Clock::time_point deadline, Completion done)
+   {
+      RetiringStack *stack = new RetiringStack();
+      struct Retire {
+         RetiringStack *stack;
+         ~Retire() { stack->finish(); }
+      } retire {stack};
+      String output = {};
+      String failure = {};
+      const bool ok = co_await run(stack, command, output, deadline, &failure);
+      done(ok, output, failure);
+   }
+
+private:
+
+   // The awaiting coroutine finishes while co_consume is still inspecting
+   // this stack; it is deleted after the outermost consumer returns.
+   class RetiringStack final : public CoroutineStack
+   {
+      uint32_t consumers = 0;
+      bool finished = false;
+
+   public:
+
+      void co_consume(void) override
+      {
+         ++consumers;
+         CoroutineStack::co_consume();
+         --consumers;
+         if (finished && consumers == 0) delete this;
+      }
+
+      void finish(void)
+      {
+         finished = true;
+         if (consumers == 0) delete this;
+      }
+   };
 };
 
 inline void ProdigyCommandCapture::State::ownerCompleted(void)
 {
    owner->completed();
 }
+
+// Kills a child this process started and reaps it on the Ring, without
+// waiting on the calling thread. The caller hands the child over and forgets
+// it: the Ring's waitid reaps it whenever the kernel delivers its exit, then
+// runs `reaped` (which must not outlive anything it captures by reference). A
+// child still unreaped after overdueMs (uninterruptible sleep) is logged once
+// as an error and still reaped when it exits. Ring-thread only.
+class ProdigyKilledChildReaper final : public RingMultiplexer,
+                                       public TimeoutDispatcher,
+                                       public WaitableProcess
+{
+public:
+
+   constexpr static uint64_t overdueMs = 5'000;
+
+   // Returns false (and signals nothing) for a pid at or below 1.
+   static bool killAndReap(pid_t pid, const char *what, std::function<void()> reaped = {})
+   {
+      if (pid <= 1)
+      {
+         return false;
+      }
+      (void)prodigySignalProcess(pid, SIGKILL);
+      (new ProdigyKilledChildReaper(pid, what, std::move(reaped)))->start();
+      return true;
+   }
+
+   // Live reapers, for tests and shutdown diagnostics.
+   static uint32_t& live(void)
+   {
+      static uint32_t count = 0;
+      return count;
+   }
+
+private:
+
+   pid_t pid;
+   const char *what;
+   std::function<void()> reaped;
+   TimeoutPacket overdue = {};
+   bool waitPending = false;
+   bool overduePending = false;
+   bool overdueCancellationRequested = false;
+
+   ProdigyKilledChildReaper(pid_t killedPid, const char *description, std::function<void()> onReaped)
+       : pid(killedPid),
+         what(description),
+         reaped(std::move(onReaped))
+   {
+      live() += 1;
+   }
+
+   ~ProdigyKilledChildReaper()
+   {
+      RingDispatcher::eraseMultiplexee(this);
+      live() -= 1;
+   }
+
+   void start(void)
+   {
+      RingDispatcher::installMultiplexee(this, this);
+      waitPending = true;
+      Ring::queueWaitid(this, P_PID, id_t(pid));
+      overdue.dispatcher = this;
+      overdue.setTimeoutMs(overdueMs);
+      overduePending = true;
+      Ring::queueTimeout(&overdue);
+   }
+
+   void destroyIfDone(void)
+   {
+      if (!waitPending && !overduePending)
+      {
+         delete this;
+      }
+   }
+
+   void waitidResultHandler(void *waiter, int result) override
+   {
+      if (waiter != this || !waitPending)
+      {
+         return;
+      }
+      waitPending = false;
+      if (result < 0)
+      {
+         basics_log("error: killed %s pid=%d could not be reaped: %s\n", what, int(pid), strerror(-result));
+      }
+      if (reaped)
+      {
+         auto notify = std::move(reaped);
+         reaped = {};
+         notify();
+      }
+      if (overduePending && !overdueCancellationRequested)
+      {
+         overdueCancellationRequested = true;
+         Ring::queueCancelTimeout(&overdue);
+      }
+      destroyIfDone();
+   }
+
+   void dispatchTimeout(TimeoutPacket *packet) override
+   {
+      if (packet != &overdue || !overduePending)
+      {
+         return;
+      }
+      overduePending = false;
+      if (!overdueCancellationRequested && waitPending)
+      {
+         basics_log("error: killed %s pid=%d not reaped within %llu ms; reaping it when it exits\n",
+                    what, int(pid), (unsigned long long)overdueMs);
+      }
+      destroyIfDone();
+   }
+};
+
+// Waits on the Ring for a descriptor to become readable (or hang up), or for
+// a Ring timer to expire, whichever comes first. It completes only once both
+// the poll and the timer have retired, so the caller may close the descriptor
+// as soon as it resumes. The descriptor is only polled, never read: the
+// caller reads it without blocking. Ring-thread only.
+class ProdigyRingReadableWait final : public RingMultiplexer,
+                                      public TimeoutDispatcher
+{
+public:
+
+   enum class Outcome : uint8_t
+   {
+      readable,
+      timedOut,
+      failed
+   };
+
+   static void start(int fd, uint64_t timeoutMs, std::function<void(Outcome)> done)
+   {
+      (new ProdigyRingReadableWait(std::move(done)))->begin(fd, timeoutMs);
+   }
+
+   // The awaitable form; a coroutine destroyed while waiting leaves the wait
+   // to retire on its own.
+   static ProdigyHostCompletion<Outcome> await(int fd, uint64_t timeoutMs)
+   {
+      return ProdigyHostCompletion<Outcome>([fd, timeoutMs](std::function<void(Outcome)> done) {
+         start(fd, timeoutMs, std::move(done));
+      });
+   }
+
+   // Live waits, for tests and shutdown diagnostics.
+   static uint32_t& live(void)
+   {
+      static uint32_t count = 0;
+      return count;
+   }
+
+private:
+
+   std::function<void(Outcome)> done;
+   Ring::RawPollTicket poll = Ring::invalidRawPollTicket;
+   TimeoutPacket timer = {};
+   Outcome outcome = Outcome::failed;
+   bool settled = false;
+   bool timerPending = false;
+   bool timerCancellationRequested = false;
+   bool installed = false;
+
+   explicit ProdigyRingReadableWait(std::function<void(Outcome)> onDone)
+       : done(std::move(onDone))
+   {
+      live() += 1;
+   }
+
+   ~ProdigyRingReadableWait()
+   {
+      if (installed)
+      {
+         RingDispatcher::eraseMultiplexee(this);
+      }
+      live() -= 1;
+   }
+
+   void begin(int fd, uint64_t timeoutMs)
+   {
+      if (fd < 0 || Ring::getRingFD() <= 0)
+      {
+         settle(Outcome::failed);
+         finishIfRetired();
+         return;
+      }
+      RingDispatcher::installMultiplexee(this, this);
+      installed = true;
+      poll = Ring::queueRawFDPoll(this, 1, fd, POLLIN | POLLHUP | POLLERR);
+      if (poll == Ring::invalidRawPollTicket)
+      {
+         settle(Outcome::failed);
+         finishIfRetired();
+         return;
+      }
+      timer.dispatcher = this;
+      timer.setTimeoutMs(std::max<uint64_t>(1, timeoutMs));
+      timerPending = true;
+      Ring::queueTimeout(&timer);
+   }
+
+   void settle(Outcome observed)
+   {
+      if (!settled)
+      {
+         settled = true;
+         outcome = observed;
+      }
+   }
+
+   void finishIfRetired(void)
+   {
+      if (poll != Ring::invalidRawPollTicket || timerPending)
+      {
+         return;
+      }
+      auto notify = std::move(done);
+      const Outcome observed = outcome;
+      delete this;
+      if (notify)
+      {
+         notify(observed);
+      }
+   }
+
+   void rawFDPollHandler(void *pollOwner, uint64_t generation, uint64_t ticket, int result) override
+   {
+      if (pollOwner != this || generation != 1 || ticket != poll)
+      {
+         return;
+      }
+      poll = Ring::invalidRawPollTicket;
+      settle(result < 0 ? Outcome::failed : Outcome::readable);
+      if (timerPending && !timerCancellationRequested)
+      {
+         timerCancellationRequested = true;
+         Ring::queueCancelTimeout(&timer);
+      }
+      finishIfRetired();
+   }
+
+   void dispatchTimeout(TimeoutPacket *packet) override
+   {
+      if (packet != &timer || !timerPending)
+      {
+         return;
+      }
+      timerPending = false;
+      if (!timerCancellationRequested)
+      {
+         settle(Outcome::timedOut);
+         // The poll's own completion (-ECANCELED, or readiness that won the
+         // race) is its sole terminal event and retires it.
+         if (poll != Ring::invalidRawPollTicket)
+         {
+            (void)Ring::cancelRawFDPoll(poll);
+         }
+      }
+      finishIfRetired();
+   }
+};

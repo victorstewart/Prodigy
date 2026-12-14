@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/openat2.h>
@@ -10,9 +13,12 @@
 #include <string>
 #include <string_view>
 #include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include <services/filesystem.h>
+#include <prodigy/container.store.root.h>
 
 // System container kinds. Value 1 was the retired Mothership tunnel provider
 // and value 2 the retired cross-cluster MASQUE gateway. Both stay reserved
@@ -60,9 +66,82 @@ static inline bool prodigyParseDecimal128(std::string_view text, uint128_t& valu
 
 static inline void prodigyContainerCgroupSlicePath(const String& containerName, String& path)
 {
-  path.assign("/sys/fs/cgroup/containers.slice/"_ctv);
+  path.assign(ContainerStoreRoot::cgroupRoot());
+  path.append("/"_ctv);
   path.append(containerName);
   path.append(".slice"_ctv);
+}
+
+// The container UUID a containers.slice child is named for ("<decimal
+// uuid>.slice"); false for any other name.
+static inline bool prodigyContainerCgroupSliceUUID(std::string_view name, unsigned __int128& uuid)
+{
+  constexpr std::string_view suffix = ".slice";
+  if (!name.ends_with(suffix) || name.size() == suffix.size() || name.size() - suffix.size() > 39) return false;
+  name.remove_suffix(suffix.size());
+  if (name.size() > 1 && name[0] == '0') return false;
+  return prodigyParseDecimal128(name, uuid) && uuid != 0;
+}
+
+// Removes a cgroup directory and its descendant cgroups, deepest first, with
+// rmdir only: the kernel refuses (EBUSY) to remove a populated cgroup, so a
+// populated tree stays, and nothing but directories is ever unlinked. Links
+// are never followed. True once the directory is gone.
+static inline bool prodigyRemoveEmptyCgroupTree(String path, uint32_t depth = 0)
+{
+  if (depth > 8) return false;
+  const int directory = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (directory < 0) return errno == ENOENT;
+  std::vector<String> children;
+  if (DIR *entries = ::fdopendir(directory))
+  {
+    while (struct dirent *entry = ::readdir(entries))
+    {
+      if (entry->d_type != DT_DIR || std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) continue;
+      String child = {};
+      child.snprintf<"{}/{}"_ctv>(path, String(entry->d_name));
+      children.push_back(std::move(child));
+    }
+    ::closedir(entries);
+  }
+  else
+  {
+    ::close(directory);
+    return false;
+  }
+  for (String& child : children) (void)prodigyRemoveEmptyCgroupTree(child, depth + 1);
+  return ::rmdir(path.c_str()) == 0 || errno == ENOENT;
+}
+
+// Removes every unpopulated containers.slice child named for a container that
+// `owned` says has no live record, launch, restart or restore. A populated
+// child stays (see prodigyRemoveEmptyCgroupTree), and so does any child that
+// is not named "<uuid>.slice". Returns how many were removed.
+template <typename Owned>
+static uint32_t prodigyRemoveUnownedEmptyContainerCgroups(String root, Owned&& owned)
+{
+  uint32_t removed = 0;
+  DIR *entries = ::opendir(root.c_str());
+  if (entries == nullptr) return 0;
+  std::vector<String> candidates;
+  while (struct dirent *entry = ::readdir(entries))
+  {
+    unsigned __int128 uuid = 0;
+    if (entry->d_type != DT_DIR || !prodigyContainerCgroupSliceUUID(entry->d_name, uuid) || owned(uuid)) continue;
+    String child = {};
+    child.snprintf<"{}/{}"_ctv>(root, String(entry->d_name));
+    candidates.push_back(std::move(child));
+  }
+  ::closedir(entries);
+  for (String& candidate : candidates)
+  {
+    if (prodigyRemoveEmptyCgroupTree(candidate))
+    {
+      std::fprintf(stderr, "neuron removed unowned empty container cgroup %s\n", candidate.c_str());
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 static inline void prodigyContainerCgroupProcLeafSuffix(const String& containerName, String& path)
@@ -148,6 +227,43 @@ static inline String prodigyContainerErrnoString(int err)
 }
 
 constexpr static uint32_t prodigyDiscombobulatorAppContractVersion = 1;
+
+// Report files a container can write (crashreport.txt, bootstage.txt) are
+// read by the Neuron on its Ring when the container exits. The container
+// controls them, so the read never follows a link, never opens a FIFO or
+// device (O_NONBLOCK, regular files only) and takes at most maxBytes. Returns
+// the bytes read; an unreadable or non-regular file reads as empty.
+constexpr static uint64_t prodigyContainerReportFileMaximumBytes = 64 * 1024;
+
+static inline void prodigyReadContainerReportFile(const String& path, String& output,
+    uint64_t maxBytes = prodigyContainerReportFileMaximumBytes)
+{
+  output.clear();
+  String pathText = {};
+  pathText.assign(path);
+  const int fd = ::open(pathText.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0) return;
+  struct stat status = {};
+  if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode))
+  {
+    ::close(fd);
+    return;
+  }
+  const uint64_t want = std::min<uint64_t>(maxBytes, uint64_t(status.st_size));
+  if (want > 0)
+  {
+    output.reserve(want);
+    uint8_t buffer[4096];
+    while (output.size() < want)
+    {
+      const ssize_t got = ::read(fd, buffer, size_t(std::min<uint64_t>(sizeof(buffer), want - output.size())));
+      if (got < 0 && errno == EINTR) continue;
+      if (got <= 0) break;
+      output.append(buffer, uint64_t(got));
+    }
+  }
+  ::close(fd);
+}
 
 static inline String prodigyDiscombobulatorBlobHeaderText(void)
 {

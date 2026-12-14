@@ -122,6 +122,11 @@ public:
     return true;
   }
 
+  // Called on the Brain's Ring. A connection thread can be blocked writing to
+  // or connecting to the control socket that only this Ring drains, so every
+  // fd a connection thread can block on is registered in liveFDs (or refused
+  // once stopping is set) and shut down here; the wait below then only covers
+  // threads that are already unwinding.
   void stop(void)
   {
     if (acceptThread.joinable())
@@ -230,6 +235,22 @@ private:
     drained.notify_all();
   }
 
+  // Register an fd stop() must be able to wake. Refused once stop() has
+  // begun, so no fd can be added after its shutdown pass.
+  bool trackLiveFD(int fd)
+  {
+    std::lock_guard<std::mutex> guard(stateLock);
+    if (stopping.load()) return false;
+    liveFDs.insert(fd);
+    return true;
+  }
+
+  void untrackLiveFD(int fd)
+  {
+    std::lock_guard<std::mutex> guard(stateLock);
+    liveFDs.erase(fd);
+  }
+
   bool relayPeerAllowed(const sockaddr_in6& peer)
   {
     std::array<uint8_t, 16> key = {};
@@ -296,10 +317,7 @@ private:
     if (targetLength == 0) { counters.relayRefused.fetch_add(1); return; }
     const int upstream = prodigyManagementConnectTCP(reinterpret_cast<sockaddr *>(&target), targetLength, deadlineMs);
     if (upstream < 0) { counters.relayRefused.fetch_add(1); return; }
-    {
-      std::lock_guard<std::mutex> guard(stateLock);
-      liveFDs.insert(upstream);
-    }
+    if (!trackLiveFD(upstream)) { ::close(upstream); return; }
     std::array<uint8_t, 4 + prodigyManagementHelloBytes> forwarded = {};
     std::memcpy(forwarded.data(), prodigyManagementRelayMagic, 4);
     std::memcpy(forwarded.data() + 4, hello, prodigyManagementHelloBytes);
@@ -308,10 +326,7 @@ private:
       counters.relayed.fetch_add(1);
       splice(fd, upstream);
     }
-    {
-      std::lock_guard<std::mutex> guard(stateLock);
-      liveFDs.erase(upstream);
-    }
+    untrackLiveFD(upstream);
     ::close(upstream);
   }
 
@@ -344,9 +359,13 @@ private:
       std::lock_guard<std::mutex> guard(stateLock);
       std::memcpy(address.sun_path, config.controlSocketPath.data(), config.controlSocketPath.size());
     }
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    // Non-blocking: a full listen backlog on the Brain's control socket
+    // (its Ring is busy or stopping this runtime) fails with EAGAIN at once
+    // instead of parking this thread where stop() cannot wake it.
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     if (::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) { ::close(fd); return -1; }
+    if (!trackLiveFD(fd)) { ::close(fd); return -1; }
     return fd;
   }
 
@@ -393,6 +412,7 @@ private:
       return;
     }
     pumpAuthenticated(fd, control, session);
+    untrackLiveFD(control);
     ::close(control);
   }
 

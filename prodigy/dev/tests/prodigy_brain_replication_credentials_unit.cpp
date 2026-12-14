@@ -29,6 +29,7 @@
 #include <vector>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <net/if.h>
@@ -20053,6 +20054,69 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     suite.expect(brain.masterAuthorityRuntimeState.publicTlsCertificates[0].lastSuccessMs == 0 && brain.masterAuthorityRuntimeState.publicTlsCertificates[0].lastFailure.size() > 0, "public_tls_scheduler_requires_import_hook");
     suite.expect(brain.masterAuthorityRuntimeState.publicTlsCertificates[0].failureCount == 1, "public_tls_scheduler_records_failure_count");
     suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 0, "public_tls_scheduler_backoff_blocks_same_tick_retry");
+
+    // A job with no process (pid -1) must never reach waitpid(-1, ...): that
+    // reaps whichever other child has exited, and while one still runs it
+    // returns 0, after which the timeout would signal pid -1.
+    const pid_t bystander = ::fork();
+    if (bystander == 0) ::_exit(0);
+    bool bystanderExited = false;
+    for (uint32_t attempt = 0; bystander > 0 && attempt < 2000 && bystanderExited == false; attempt += 1)
+    {
+      std::ifstream stat("/proc/" + std::to_string(bystander) + "/stat");
+      std::string text((std::istreambuf_iterator<char>(stat)), std::istreambuf_iterator<char>());
+      const size_t close = text.rfind(')');
+      bystanderExited = close != std::string::npos && close + 2 < text.size() && text[close + 2] == 'Z';
+      if (bystanderExited == false) usleep(1000);
+    }
+    suite.expect(bystanderExited, "public_tls_pidless_job_fixture_has_an_exited_child");
+    brain.publicTlsCertbotJobs.insert_or_assign("pidless-certbot-job"_ctv, PublicTlsCertbotJob {});
+    (void)brain.reapPublicTlsCertbotProcesses(Time::now<TimeResolution::ms>());
+    int bystanderStatus = 0;
+    suite.expect(brain.publicTlsCertbotJobs.empty(), "public_tls_reap_drops_a_job_with_no_process");
+    suite.expect(bystander > 0 && ::waitpid(bystander, &bystanderStatus, WNOHANG) == bystander,
+                 "public_tls_reap_of_a_job_with_no_process_leaves_other_children_alone");
+
+    // A timed-out certbot is killed and handed to the Ring to reap: the Brain
+    // does not wait for it, and the job's lock stays held until the child is
+    // reaped, so no other certbot runs on the same directories meanwhile.
+    {
+      ScopedAsyncMothershipRing ring = {};
+      const std::filesystem::path lockPath = certbotTemp.path / "hung-certbot.lock";
+      const int heldLock = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      suite.expect(heldLock >= 0 && ::flock(heldLock, LOCK_EX | LOCK_NB) == 0, "public_tls_hung_certbot_fixture_lock_held");
+      const pid_t hung = ::fork();
+      if (hung == 0)
+      {
+        for (;;) ::pause();
+      }
+      PublicTlsCertbotJob job = {};
+      job.pid = hung;
+      job.startedAtMs = 1;
+      job.lockFD = heldLock;
+      brain.publicTlsCertbotJobs.insert_or_assign("hung-certbot-job"_ctv, job);
+      (void)brain.reapPublicTlsCertbotProcesses(Time::now<TimeResolution::ms>());
+      suite.expect(brain.publicTlsCertbotJobs.empty(), "public_tls_timed_out_certbot_job_ends");
+      auto unreaped = [&] {
+        siginfo_t info = {};
+        return hung > 1 && ::waitid(P_PID, id_t(hung), &info, WEXITED | WNOHANG | WNOWAIT) == 0;
+      };
+      auto lockFree = [&] {
+        const int probe = ::open(lockPath.c_str(), O_RDWR | O_CLOEXEC);
+        const bool free = probe >= 0 && ::flock(probe, LOCK_EX | LOCK_NB) == 0;
+        if (probe >= 0) ::close(probe);
+        return free;
+      };
+      suite.expect(unreaped(), "public_tls_timed_out_certbot_is_not_reaped_on_the_calling_thread");
+      suite.expect(lockFree() == false, "public_tls_timed_out_certbot_keeps_its_lock_until_reaped");
+      suite.expect(ring.runUntil([&] { return unreaped() == false && lockFree(); }, 5'000),
+                   "public_tls_timed_out_certbot_is_reaped_on_the_ring_and_its_lock_released");
+      if (unreaped() && hung > 1)
+      {
+        (void)prodigyTestKill(hung, SIGKILL);
+        (void)::waitpid(hung, nullptr, 0);
+      }
+    }
   }
 
   {
@@ -50414,6 +50478,37 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     right.statefulServingRuntimeStates = makeServingStates(false);
     left.masterAuthorityRuntimeState.statefulServingAuthorities = {makeServingAuthority(left.statefulServingRuntimeStates)};
     right.masterAuthorityRuntimeState.statefulServingAuthorities = {makeServingAuthority(right.statefulServingRuntimeStates)};
+    // Compare the projection with the owned envelope used before it, including
+    // the election-only sorted map suffix and coordinator fields excluded on wire.
+    left.masterAuthorityRuntimeState.updateSelfFollowerConcurrency = 3;
+    left.masterAuthorityRuntimeState.updateSelfFollowerReadyPeerKeys.push_back(0xAA);
+    left.masterAuthorityRuntimeState.updateSelfFollowerTransitionIssuedPeerKeys.push_back(0xBB);
+    for (bool election : {false, true})
+    {
+      ProdigyMasterAuthorityStateTransition reference;
+      reference.version = left.transportCredentialLifecycleOperationsPresent() ? 9 :
+          left.internalTransportAEGISRequired() ? 5 : 2;
+      reference.runtimeState = left.masterAuthorityRuntimeState;
+      reference.servingRuntimeStates = left.statefulServingRuntimeStates.get();
+      Brain::ownBrainConfig(left.brainConfig, reference.brainConfig);
+      reference.runtimeState.updateSelf = election ? ProdigyPersistentUpdateSelfState{} :
+          Brain::projectUpdateSelfRecoveryWitness(reference.runtimeState.updateSelf);
+      reference.runtimeState.updateSelfFollowerConcurrency = 0;
+      reference.runtimeState.updateSelfFollowerReadyPeerKeys.clear();
+      reference.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
+      String expected, expectedDigest, encoded, digest;
+      if (election) expected = canonicalElectionEncoding(reference);
+      else BitseryEngine::serialize(expected, reference);
+      suite.expect(left.serializeCurrentMasterAuthorityTransition(encoded, digest, election) &&
+                       prodigyComputeSHA256Hex(expected, expectedDigest) &&
+                       encoded.equals(expected) && digest.equals(expectedDigest),
+                   election ? "authority_election_projection_matches_owned_envelope" :
+                              "authority_replication_projection_matches_owned_envelope");
+    }
+    suite.expect(left.masterAuthorityRuntimeState.updateSelfFollowerConcurrency == 3 &&
+                     left.masterAuthorityRuntimeState.updateSelfFollowerReadyPeerKeys.size() == 1 &&
+                     left.masterAuthorityRuntimeState.updateSelfFollowerTransitionIssuedPeerKeys.size() == 1,
+                 "authority_projection_preserves_local_coordinator");
     uint64_t leftNestedGeneration = 0, rightNestedGeneration = 0;
     String leftNestedFrontier = {}, rightNestedFrontier = {};
     suite.require(left.localAuthorityElectionFrontier(leftNestedGeneration, leftNestedFrontier) &&
@@ -50422,40 +50517,55 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(leftNestedGeneration == rightNestedGeneration && leftNestedFrontier.equals(rightNestedFrontier),
                  "authority_election_frontier_production_path_canonicalizes_nested_hashes");
 
-    right.statefulServingRuntimeStates = makeServingStates(false);
-    right.statefulServingRuntimeStates[0].plan.subscriptions.erase(11);
+    {
+      auto changed = makeServingStates(false);
+      changed[0].plan.subscriptions.erase(11);
+      right.statefulServingRuntimeStates = std::move(changed);
+    }
     right.masterAuthorityRuntimeState.statefulServingAuthorities[0] = makeServingAuthority(right.statefulServingRuntimeStates);
     suite.require(right.localAuthorityElectionFrontier(rightNestedGeneration, rightNestedFrontier),
                   "authority_election_frontier_production_path_serializes_subscription_change");
     suite.expect(!leftNestedFrontier.equals(rightNestedFrontier),
                  "authority_election_frontier_production_path_binds_subscription_change");
 
-    right.statefulServingRuntimeStates = makeServingStates(false);
-    right.statefulServingRuntimeStates[0].plan.advertisements.erase(101);
+    {
+      auto changed = makeServingStates(false);
+      changed[0].plan.advertisements.erase(101);
+      right.statefulServingRuntimeStates = std::move(changed);
+    }
     right.masterAuthorityRuntimeState.statefulServingAuthorities[0] = makeServingAuthority(right.statefulServingRuntimeStates);
     suite.require(right.localAuthorityElectionFrontier(rightNestedGeneration, rightNestedFrontier),
                   "authority_election_frontier_production_path_serializes_advertisement_change");
     suite.expect(!leftNestedFrontier.equals(rightNestedFrontier),
                  "authority_election_frontier_production_path_binds_advertisement_change");
 
-    right.statefulServingRuntimeStates = makeServingStates(false);
-    right.statefulServingRuntimeStates[0].plan.subscriptionPairings.entriesFor(11).clear();
+    {
+      auto changed = makeServingStates(false);
+      changed[0].plan.subscriptionPairings.entriesFor(11).clear();
+      right.statefulServingRuntimeStates = std::move(changed);
+    }
     right.masterAuthorityRuntimeState.statefulServingAuthorities[0] = makeServingAuthority(right.statefulServingRuntimeStates);
     suite.require(right.localAuthorityElectionFrontier(rightNestedGeneration, rightNestedFrontier),
                   "authority_election_frontier_production_path_serializes_subscription_pairing_change");
     suite.expect(!leftNestedFrontier.equals(rightNestedFrontier),
                  "authority_election_frontier_production_path_binds_subscription_pairing_change");
 
-    right.statefulServingRuntimeStates = makeServingStates(false);
-    right.statefulServingRuntimeStates[0].plan.advertisementPairings.entriesFor(11).clear();
+    {
+      auto changed = makeServingStates(false);
+      changed[0].plan.advertisementPairings.entriesFor(11).clear();
+      right.statefulServingRuntimeStates = std::move(changed);
+    }
     right.masterAuthorityRuntimeState.statefulServingAuthorities[0] = makeServingAuthority(right.statefulServingRuntimeStates);
     suite.require(right.localAuthorityElectionFrontier(rightNestedGeneration, rightNestedFrontier),
                   "authority_election_frontier_production_path_serializes_advertisement_pairing_change");
     suite.expect(!leftNestedFrontier.equals(rightNestedFrontier),
                  "authority_election_frontier_production_path_binds_advertisement_pairing_change");
 
-    right.statefulServingRuntimeStates = makeServingStates(false);
-    right.statefulServingRuntimeStates[0].plan.credentialBundle.apiCredentials[0].metadata.insert_or_assign("first"_ctv, "changed"_ctv);
+    {
+      auto changed = makeServingStates(false);
+      changed[0].plan.credentialBundle.apiCredentials[0].metadata.insert_or_assign("first"_ctv, "changed"_ctv);
+      right.statefulServingRuntimeStates = std::move(changed);
+    }
     right.masterAuthorityRuntimeState.statefulServingAuthorities[0] = makeServingAuthority(right.statefulServingRuntimeStates);
     suite.require(right.localAuthorityElectionFrontier(rightNestedGeneration, rightNestedFrontier),
                   "authority_election_frontier_production_path_serializes_nested_metadata_change");

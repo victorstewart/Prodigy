@@ -94,14 +94,14 @@ string(FIND "${_container_egress}" "if (localSubnetContainsDaddr(daddr6))" _loca
 string(FIND "${_containers}" "host.addDirectRoute(address, 128, AF_INET6);" _local_route_install)
 string(FIND "${_all}" "writeProcSysctlValue(\"/proc/sys/net/ipv4/conf/all/rp_filter\", \"0\")" _per_interface_ipv4_source_validation)
 string(FIND "${_all}" "writeProcSysctlValue(\"/proc/sys/net/ipv4/ip_forward\", \"1\")" _public_ingress_forwarding)
-string(FIND "${_containers}" "bool applyHostNetkitIPv4SourceValidationPolicy" _container_ipv4_source_validation_owner)
+string(FIND "${_containers}" "bool applyHostNetkitIPv4SourceValidationValues" _container_ipv4_source_validation_owner)
 string(FIND "${_containers}" "{\"rp_filter\", \"0\", '0'}" _container_ipv4_rpf_policy)
 string(FIND "${_containers}" "{\"accept_local\", \"1\", '1'}" _container_ipv4_accept_local_policy)
-string(FIND "${_containers}" "bool waitForHostNetkitUdevInitialization" _container_udev_wait_owner)
-string(FIND "${_containers}" "\"--initialized=yes\"" _container_udev_wait_initialized)
-string(FIND "${_containers}" "\"--timeout=5\"" _container_udev_wait_timeout)
-string(FIND "${_containers}" "if (waitForHostNetkitUdevInitialization(failureReport) == false)" _container_udev_wait_applied)
-string(FIND "${_containers}" "host.bringUp();\n    peer.bringUp();\n\n    if (applyHostNetkitIPv4SourceValidationPolicy(failureReport) == false)" _container_ipv4_source_validation_setup)
+string(FIND "${_containers}" "ProdigyHostTask<bool> waitForHostNetkitUdevInitializationAsync(" _container_udev_wait_owner)
+string(FIND "${_containers}" "udevadm wait --initialized=yes --timeout=5" _container_udev_wait_initialized)
+string(FIND "${_containers}" "--timeout=5 /sys/class/net/{}" _container_udev_wait_timeout)
+string(FIND "${_containers}" "udevInitialized = co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport);" _container_udev_wait_applied)
+string(FIND "${_containers}" "host.bringUp();\n    peer.bringUp();\n\n    const std::weak_ptr<uint8_t> lifetime = storageLifetime;\n    bool udevInitialized = co_await" _container_ipv4_source_validation_setup)
 string(FIND "${_all}" "writeProcSysctlValue(\"/proc/sys/net/ipv6/conf/all/forwarding\", \"1\")" _local_route_forwarding)
 string(REGEX MATCHALL "primary_program->setArrayElement\\(\"lc_subnet\"_ctv, 0, thisNeuron->lcsubnet6\\);" _primary_subnet_sync "${_containers}")
 list(LENGTH _primary_subnet_sync _primary_subnet_sync_count)
@@ -121,7 +121,7 @@ endif()
 # from initial setup so an obsolete synchronous spelling cannot hide a missing
 # acknowledgement, source-validation step, or readiness barrier.
 string(FIND "${_containers}" "ProdigyHostTask<bool> restoreNetworkAsync(" _restore_start)
-string(FIND "${_containers}" "  bool setupNetwork(" _restore_end)
+string(FIND "${_containers}" "  ProdigyHostTask<bool> setupNetworkAsync(" _restore_end)
 if(_restore_start EQUAL -1 OR _restore_end LESS_EQUAL _restore_start)
    message(FATAL_ERROR "retained network restoration must have one asynchronous owner")
 endif()
@@ -140,12 +140,31 @@ foreach(_required IN ITEMS
    endif()
 endforeach()
 string(FIND "${_restore}" "const int configured = co_await" _restore_configured)
-string(FIND "${_restore}" "udevadm wait --initialized=yes --timeout=5" _restore_udev)
+string(FIND "${_restore}" "co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport)" _restore_udev)
 string(FIND "${_restore}" "applyHostNetkitIPv4SourceValidationValues(failureReport)" _restore_policy)
 string(FIND "${_restore}" "co_return finishNetworkRestore(failureReport);" _restore_publish)
 if(_restore_configured EQUAL -1 OR _restore_udev LESS_EQUAL _restore_configured OR
    _restore_policy LESS_EQUAL _restore_udev OR _restore_publish LESS_EQUAL _restore_policy)
    message(FATAL_ERROR "retained network restoration must await netlink and udev, apply IPv4 source validation, then publish readiness")
+endif()
+
+# Initial setup waits for udev on the Ring (it can take up to 5 s), never on
+# the event thread: the Ring path awaits the shared command owner, checks the
+# container still exists, then applies IPv4 source validation.
+string(FIND "${_containers}" "  ProdigyHostTask<bool> setupNetworkAsync(" _setup_start)
+string(FIND "${_containers}" "  bool removeVerifiedResidualColdRestartNetkit(" _setup_end)
+if(_setup_start EQUAL -1 OR _setup_end LESS_EQUAL _setup_start)
+   message(FATAL_ERROR "initial container network setup must have one asynchronous owner")
+endif()
+math(EXPR _setup_length "${_setup_end} - ${_setup_start}")
+string(SUBSTRING "${_containers}" ${_setup_start} ${_setup_length} _setup)
+string(FIND "${_setup}" "udevInitialized = co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport);" _setup_udev)
+string(FIND "${_setup}" "if (lifetime.expired())" _setup_lifetime)
+string(FIND "${_setup}" "applyHostNetkitIPv4SourceValidationValues(failureReport)" _setup_policy)
+string(FIND "${_containers}" "co_await container->setupNetworkAsync(" _start_awaits_setup)
+if(_setup_udev EQUAL -1 OR _setup_lifetime LESS_EQUAL _setup_udev OR _setup_policy LESS_EQUAL _setup_lifetime OR
+   _start_awaits_setup EQUAL -1)
+   message(FATAL_ERROR "initial container network setup must await udev on the Ring, recheck the container, then apply IPv4 source validation")
 endif()
 
 # A stale preattached netkit program can be discovered by attach type before

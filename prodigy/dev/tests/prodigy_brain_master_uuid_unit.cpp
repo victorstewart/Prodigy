@@ -5,6 +5,7 @@
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
 #include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/test_signal.h>
 
 #include <cstdio>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 class TestSuite {
@@ -132,6 +134,7 @@ public:
   uint32_t mothershipCloseCallbacks = 0;
   uint32_t machineRetirementFenceFailuresRemaining = 0;
   uint32_t machineRetirementFenceCreateCalls = 0;
+  uint32_t updateSelfPersistenceAdmissionCalls = 0;
   bool overrideRetirementTopology = false;
   bool failRetirementTopologyPersist = false;
   uint32_t retirementTopologyPersistCalls = 0;
@@ -709,6 +712,7 @@ public:
 
   UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission(void) override
   {
+    ++updateSelfPersistenceAdmissionCalls;
     if (rejectUpdateSelfPersistenceAdmission)
     {
       return UpdateSelfPersistenceAdmission::rejected;
@@ -4966,6 +4970,63 @@ int main(void)
     suite.expect(testSigchldIsDefaultWaitable(), "sigchld_policy_no_child_wait_becomes_default_waitable");
   }
 
+  // The listener-liveness probe runs on the Brain's Ring when it rearms the
+  // Mothership socket. A live listener whose backlog is full must be reported
+  // live at once instead of holding the Ring in connect().
+  {
+    char directory[] = "/tmp/prodigy-listener-probe-XXXXXX";
+    suite.expect(mkdtemp(directory) != nullptr, "listener_probe_fixture_directory_created");
+    String socketPath = {};
+    socketPath.assign(directory);
+    socketPath.append("/mothership.sock"_ctv);
+    const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", socketPath.c_str());
+    suite.expect(listener >= 0 && bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+                     listen(listener, 0) == 0,
+                 "listener_probe_fixture_listening");
+    Vector<int> fillers = {};
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+      const int filler = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (filler < 0) break;
+      if (connect(filler, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+      {
+        close(filler);
+        break;
+      }
+      fillers.push_back(filler);
+    }
+
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    const pid_t prober = fork();
+    if (prober == 0)
+    {
+      // A blocking probe would park here; the parent bounds the wait.
+      _exit(brain.mothershipUnixSocketPathHasLiveListener(socketPath) ? 0 : 1);
+    }
+    int status = 0;
+    pid_t waited = 0;
+    for (int tick = 0; tick < 300 && waited == 0; ++tick)
+    {
+      waited = waitpid(prober, &status, WNOHANG);
+      if (waited == 0) usleep(10'000);
+    }
+    if (waited == 0 && prober > 1)
+    {
+      (void)prodigyTestKill(prober, SIGKILL);
+      (void)waitpid(prober, &status, 0);
+    }
+    suite.expect(waited == prober && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "listener_probe_reports_a_full_backlog_live_without_blocking");
+    for (int filler : fillers) close(filler);
+    close(listener);
+    unlink(socketPath.c_str());
+    rmdir(directory);
+  }
+
   {
     TestBrain brain = {};
     brain.iaas = new NoopBrainIaaS();
@@ -6404,6 +6465,111 @@ int main(void)
       ::close(peerFD);
       machine.neuron.fd = -1;
     }
+  }
+
+  // Each admission answer builds a full persistent snapshot (B10, up to
+  // about 9.5 ms at the 4096-container cap). A retry pass over deferred peer
+  // reconciliations stays at one such answer because every peer that does
+  // not represent the current master is dropped before admission is asked.
+  {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.weAreMaster = false;
+    brain.noMasterYet = false;
+    BrainView peers[5] = {};
+    for (uint32_t index = 0; index < 5; ++index)
+    {
+      BrainView& peer = peers[index];
+      peer.uuid = uint128_t(0xB1000 + index);
+      peer.boottimens = 100 + index;
+      peer.connected = true;
+      peer.isFixedFile = true;
+      peer.fslot = int(40 + index);
+      peer.isMasterBrain = (index == 2);
+      brain.brains.insert(&peer);
+      Brain::DeferredPeerArtifactReconciliation deferred = {};
+      deferred.peerUUID = peer.uuid;
+      deferred.peerBootTime = peer.boottimens;
+      deferred.peerGeneration = peer.ioGeneration;
+      deferred.peerSlot = peer.fslot;
+      deferred.requestPending = true;
+      brain.deferredPeerArtifactReconciliations.insert_or_assign(peer.uuid, std::move(deferred));
+    }
+    brain.retryDeferredPeerArtifactReconciliations();
+    suite.expect(brain.updateSelfPersistenceAdmissionCalls == 1 && brain.deferredPeerArtifactReconciliations.size() == 1 &&
+                     brain.deferredPeerArtifactReconciliations.contains(peers[2].uuid),
+                 "deferred_peer_reconciliation_pass_asks_admission_once_for_the_master_only");
+    for (BrainView& peer : peers)
+    {
+      peer.fslot = -1;
+      brain.brains.erase(&peer);
+    }
+    brain.deferredPeerArtifactReconciliations.clear();
+  }
+
+  // A bootstrap stop is limited to the Prodigy the machine's Neuron
+  // registered from; a stop without a known instance is sent only while this
+  // Brain is still master in the deciding epoch and has no live Neuron on it.
+  {
+    ScopedRing scopedRing = {};
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.ignited = true;
+    brain.masterAuthorityEpoch = 7;
+
+    Machine machine = {};
+    machine.uuid = uint128_t(0x902177);
+    machine.private4 = IPAddress("10.128.15.217", false).v4;
+    machine.state = MachineState::deploying;
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&machine.neuron);
+    ClusterMachine target = {};
+    target.uuid = machine.uuid;
+
+    int peerFD = -1;
+    if (installNeuronSocket(brain, machine, peerFD))
+    {
+      String buffer = {};
+      Message *message = buildNeuronMessage(buffer, NeuronTopic::registration, int64_t(1'700'000'000'005),
+          "linux-6.10.1"_ctv, "arch"_ctv, "rolling"_ctv, false, "0123456789abcdef"_ctv,
+          uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0), uint64_t(ProdigyBinaryVersion),
+          "4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a"_ctv);
+      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+                   "neuron_registration_with_process_instance_valid_for_brain");
+      brain.testNeuronHandler(&machine.neuron, message);
+      suite.expect(machine.prodigyInstance.equals("4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a"_ctv),
+                   "brain_records_the_registered_prodigy_instance");
+      bool known = false;
+      const String stop = Brain::remoteBootstrapStopCommand("unit:22"_ctv, brain.registeredProdigyInstance(target), known);
+      suite.expect(known && std::strstr(String(stop).c_str(), "'4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a'") != nullptr &&
+                       std::strstr(String(stop).c_str(), "InvocationID") != nullptr,
+                   "bootstrap_stop_is_conditional_on_the_registered_instance");
+      suite.expect(brain.remoteBootstrapStopStillWanted(target, 7) == false,
+                   "bootstrap_stop_gate_says_no_while_the_neuron_stream_is_live");
+      Ring::uninstallFromFixedFileSlot(&machine.neuron);
+      ::close(peerFD);
+      machine.neuron.fd = -1;
+    }
+    else
+    {
+      suite.expect(false, "bootstrap_stop_gate_fixture_installs_neuron_socket");
+    }
+    machine.neuron.connected = false;
+    suite.expect(brain.remoteBootstrapStopStillWanted(target, 7), "bootstrap_stop_gate_says_yes_without_a_live_neuron_in_the_same_epoch");
+    suite.expect(brain.remoteBootstrapStopStillWanted(target, 6) == false, "bootstrap_stop_gate_says_no_after_the_master_epoch_changed");
+    brain.weAreMaster = false;
+    suite.expect(brain.remoteBootstrapStopStillWanted(target, 7) == false, "bootstrap_stop_gate_says_no_once_not_master");
+    bool known = true;
+    const String blind = Brain::remoteBootstrapStopCommand("unit-unknown:22"_ctv, String(), known);
+    suite.expect(known == false && blind.equals("systemctl stop prodigy"_ctv), "bootstrap_stop_without_an_instance_is_left_to_the_gate");
+    brain.neurons.erase(&machine.neuron);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
   }
 
   {

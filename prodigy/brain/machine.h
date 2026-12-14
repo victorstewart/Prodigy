@@ -403,6 +403,10 @@ public:
   // Wall-clock ms at which the machine's current Neuron started, from its
   // registration. Reports derive uptime from this alone.
   int64_t neuronBootTimeMs = 0;
+  // The Prodigy instance the Neuron last registered from: its systemd
+  // unit's InvocationID, or pid:<pid>:<start time> outside systemd. A stop
+  // decided for this machine is limited to it.
+  String prodigyInstance = {};
   bool osUpdateCommandIssued = false;
   uint32_t hardRebootAttempts = 0;
   int64_t lastHardRebootMs = 0;

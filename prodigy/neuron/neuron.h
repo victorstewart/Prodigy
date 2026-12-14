@@ -778,6 +778,7 @@ protected:
   WormholeFlowGC *wormholeFlowGC = nullptr;
   TimeoutPacket failedContainerArtifactGCTick;
   bool failedContainerArtifactGCTickQueued = false;
+  bool failedContainerArtifactGCInFlight = false;
   MachineHardwareProfile hardwareProfile;
   String serializedHardwareProfile;
   struct DeferredHardwareInventoryWake : public SocketBase {
@@ -2172,18 +2173,64 @@ protected:
     armFailedContainerArtifactGCTick();
   }
 
+  // The walk and removals grow with the retention tree, so they run on the
+  // artifact worker. One pass at a time: a tick that finds one still running
+  // leaves it to finish, and a pass the worker cannot take now is retried on
+  // the next tick. Without a worker the pass runs here, as before.
   void cleanupExpiredFailedContainerArtifacts(void)
   {
+    if (failedContainerArtifactGCInFlight)
+    {
+      return;
+    }
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    if (artifactIO)
+    {
+      auto failure = std::make_shared<String>();
+      auto cleaned = std::make_shared<bool>(true);
+      failedContainerArtifactGCInFlight = artifactIO->submitFinal(
+          0,
+          [nowMs, failure, cleaned] {
+            *cleaned = ContainerManager::cleanupExpiredFailedContainerArtifacts(nowMs, failure.get());
+          },
+          [this, failure, cleaned] {
+            failedContainerArtifactGCInFlight = false;
+            if (*cleaned == false && failure->size() > 0)
+            {
+              basics_log("neuron failed-container artifact gc failed reason=%s\n", failure->c_str());
+            }
+          },
+          [this](std::exception_ptr) {
+            failedContainerArtifactGCInFlight = false;
+            basics_log("neuron failed-container artifact gc failed reason=worker job failed\n");
+          });
+      return;
+    }
     String failure = {};
-    if (ContainerManager::cleanupExpiredFailedContainerArtifacts(Time::now<TimeResolution::ms>(), &failure) == false && failure.size() > 0)
+    if (ContainerManager::cleanupExpiredFailedContainerArtifacts(nowMs, &failure) == false && failure.size() > 0)
     {
       basics_log("neuron failed-container artifact gc failed reason=%s\n", failure.c_str());
     }
   }
 
-  static DeferredHardwareInventoryResult collectDeferredHardwareInventoryResult(void)
+  // Kernel-wide tunables such as transparent hugepages belong to the daemon's
+  // Neuron only when it runs directly on its machine. A fake machine in a test
+  // cluster runs the same daemon in its own cgroup namespace on a shared kernel.
+  bool ownsMachineKernel(void) const
+  {
+    return ownsMachineRootCgroup() && prodigyProcessInInitialKernelNamespaces();
+  }
+
+  static DeferredHardwareInventoryResult collectDeferredHardwareInventoryResult(bool machineKernelOwned)
   {
     DeferredHardwareInventoryResult result = {};
+    // Configure before measuring, so the report describes the machine as it
+    // will run containers. Each retry reapplies the same idempotent policy.
+    MachineToolCapture transparentHugepages = {};
+    if (prodigyConfigureTransparentHugepages(machineKernelOwned, String(prodigyTransparentHugepageSysfsRoot), transparentHugepages) == false)
+    {
+      basics_log("error: neuron could not disable transparent hugepages: %s\n", transparentHugepages.failure.c_str());
+    }
     ProdigyMachineHardwareCollectorOptions hardwareCollectorOptions = {};
     // This already runs on the deferred inventory worker.  Route discovery is
     // required for family-specific egress placement, while benchmarks remain
@@ -2192,6 +2239,7 @@ protected:
     hardwareCollectorOptions.collectOptionalBenchmarks = false;
     hardwareCollectorOptions.verifyQuotaRoot = ContainerManager::containerQuotaRootSample;
     prodigyCollectMachineHardwareProfile(result.hardware, hardwareCollectorOptions);
+    result.hardware.memory.captures.push_back(std::move(transparentHugepages));
     serializeMachineHardwareProfileForBrainTransport(result.hardware, result.serializedHardwareProfile);
     return result;
   }
@@ -2538,11 +2586,12 @@ protected:
     PRODIGY_DEBUG_LOG( "neuron deferred hardware begin wakeFD=%d\n", deferredHardwareInventoryWake.fd);
     PRODIGY_DEBUG_FLUSH();
 
-    std::thread([this]() mutable {
+    const bool ownsKernel = ownsMachineKernel();
+    std::thread([this, ownsKernel]() mutable {
       DeferredHardwareInventoryResult result = {};
       try
       {
-        result = collectDeferredHardwareInventoryResult();
+        result = collectDeferredHardwareInventoryResult(ownsKernel);
       } catch (const std::exception& ex)
       {
         basics_log("Neuron deferred hardware inventory threw exception=%s\n", ex.what());
@@ -2660,15 +2709,17 @@ protected:
     // ProdigyBinaryVersion(8). The Brain reads the slots positionally, so the
     // retired bytes stay zero.  Brain holds work that needs every Neuron at its
     // own version (in-place stateful rollouts) on this value.
+    // processInstance follows, so a Brain can limit a stop of this machine
+    // to the Prodigy that registered.
     if (controlTransportCredentials.enabled)
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), reportedDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0),
-                         uint64_t(ProdigyBinaryVersion));
+                         uint64_t(ProdigyBinaryVersion), processInstance);
 
     else
       Message::construct(outbound, NeuronTopic::registration, bootTimeMs, kernel, osID, osVersionID,
                          haveFragments(), installedBundleDigest, uint8_t(1), uint8_t(0), uint8_t(0), uint8_t(1), uint8_t(0),
-                         uint64_t(ProdigyBinaryVersion));
+                         uint64_t(ProdigyBinaryVersion), processInstance);
   }
 
   void queueAttestedInitialBrainControlFrames(NeuronBrainControlStream *stream)
@@ -5975,6 +6026,45 @@ public:
     return Time::now<TimeResolution::ms>();
   }
 
+  // Which Prodigy this is: systemd's INVOCATION_ID for the unit's current
+  // start, or pid:<pid>:<start time in clock ticks> outside systemd.
+  static String currentProcessInstance(void)
+  {
+    String instance = {};
+    if (const char *invocation = std::getenv("INVOCATION_ID"); invocation != nullptr)
+    {
+      instance.assign(invocation);
+      if (prodigyProcessInstanceValid(instance)) return instance;
+    }
+    uint64_t startTime = 0;
+    String stat = {};
+    Filesystem::openReadAtClose(-1, "/proc/self/stat"_ctv, stat);
+    std::string_view view(reinterpret_cast<const char *>(stat.data()), stat.size());
+    // starttime is field 22; fields 3 onward follow the ") " that closes the
+    // command name, so it is the 20th token after it.
+    if (size_t close = view.rfind(')'); close != std::string_view::npos)
+    {
+      view.remove_prefix(close + 1);
+      uint32_t token = 0;
+      size_t at = 0;
+      while (at < view.size())
+      {
+        while (at < view.size() && view[at] == ' ') at += 1;
+        const size_t begin = at;
+        while (at < view.size() && view[at] != ' ' && view[at] != '\n') at += 1;
+        if (at == begin) break;
+        if (++token == 20)
+        {
+          for (size_t index = begin; index < at && view[index] >= '0' && view[index] <= '9'; ++index)
+            startTime = startTime * 10 + uint64_t(view[index] - '0');
+          break;
+        }
+      }
+    }
+    instance.snprintf<"pid:{itoa}:{itoa}"_ctv>(uint64_t(::getpid()), startTime);
+    return instance;
+  }
+
   static void resetSignalForOSUpdateChild(int signal)
   {
     struct sigaction action = {};
@@ -6247,6 +6337,7 @@ public:
     if (!ContainerManager::bootContainerStorage())
       std::fprintf(stderr, "Neuron container admission unavailable: /containers requires Btrfs with simple quotas, set by the installer\n");
     bootTimeMs = registrationBootTimeMs();
+    processInstance = currentProcessInstance();
 
     private4.is6 = false;
 
@@ -6314,6 +6405,7 @@ public:
     RingDispatcher::installMultiplexee(&deferredHardwareInventoryWake, this);
     armDeferredHardwareInventoryWakePoll();
     queueBrainAccept();
+    removeUnownedEmptyContainerCgroups();
     cleanupExpiredFailedContainerArtifacts();
     ensureFailedContainerArtifactGCTickQueued();
     prodigyLoadInternetBenchmarkPolicyFromEnvironment(internetBenchmarkSchedule.policy);
@@ -6673,7 +6765,7 @@ public:
         String path;
         (void)ContainerStoreRoot::containersEntry(containerName, path, "crash report", "/crashreport.txt");
 
-        Filesystem::openReadAtClose(-1, path, crashReport);
+        prodigyReadContainerReportFile(path, crashReport);
         Filesystem::eraseFile(path);
 
         if (crashReport.size() == 0)
@@ -6682,7 +6774,7 @@ public:
           (void)ContainerStoreRoot::containersEntry(containerName, stagePath, "boot stage", "/bootstage.txt");
 
           String bootStage;
-          Filesystem::openReadAtClose(-1, stagePath, bootStage);
+          prodigyReadContainerReportFile(stagePath, bootStage);
           Filesystem::eraseFile(stagePath);
 
           if (bootStage.size() > 0)
@@ -6717,7 +6809,7 @@ public:
       {
         String path;
         (void)ContainerStoreRoot::containersEntry(containerName, path, "crash report", "/crashreport.txt");
-        Filesystem::openReadAtClose(-1, path, crashReport);
+        prodigyReadContainerReportFile(path, crashReport);
         if (crashReport.size() > 0)
         {
           Filesystem::eraseFile(path);
@@ -6726,7 +6818,7 @@ public:
         {
           path.assign(container->rootfsPath);
           path.append("/crashreport.txt"_ctv);
-          Filesystem::openReadAtClose(-1, path, crashReport);
+          prodigyReadContainerReportFile(path, crashReport);
           if (crashReport.size() > 0)
           {
             Filesystem::eraseFile(path);
@@ -8875,7 +8967,27 @@ public:
   // can exercise the production scanner against an isolated filesystem tree.
   virtual String containerCgroupInventoryRoot(void) const
   {
-    return "/sys/fs/cgroup/containers.slice"_ctv;
+    return ContainerStoreRoot::cgroupRoot();
+  }
+
+  bool containerCgroupOwned(uint128_t containerUUID) const override
+  {
+    return NeuronBase::containerCgroupOwned(containerUUID) || pendingStateUploadRestores.contains(containerUUID);
+  }
+
+  // Removes unpopulated container cgroups nothing owns: trees whose removal
+  // gave up while the kernel was still finishing their processes, left by an
+  // earlier Neuron. A successor inheriting a worker-exec snapshot adopts its
+  // predecessor's containers and leaves this to their own destroy paths.
+  void removeUnownedEmptyContainerCgroups(void)
+  {
+    // Only the daemon's Neuron owns the machine's containers.slice; a fixture
+    // touches only the private root it supplies.
+    const String root = containerCgroupInventoryRoot();
+    if (inheritedWorkerExecSnapshot || (!ownsMachineRootCgroup() && root == ContainerStoreRoot::productionCgroupRoot)) return;
+    (void)prodigyRemoveUnownedEmptyContainerCgroups(root, [this](uint128_t uuid) {
+      return containerCgroupOwned(uuid);
+    });
   }
 
   bool liveContainerInventoryProcessOwned(const std::string& name, pid_t pid) const
@@ -10126,6 +10238,7 @@ public:
                 malformedStateUpload = true;
                 break;
               }
+              container->isolatedCoresHeld = true;
             }
 
             if (processPresent && container->plan.usesSharedCPUs())

@@ -7,7 +7,11 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
+#include <filesystem>
 #include <initializer_list>
+#include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <utility>
 
@@ -354,6 +358,157 @@ static MachineHardwareProfile internetBenchmarkTestHardware(void)
   return hardware;
 }
 
+// A plain-file copy of /sys/kernel/mm/transparent_hugepage in the state a
+// stock kernel boots with: anonymous THP always, one mTHP size inheriting and
+// one forced on, which a top-level never alone would leave enabled.
+class TransparentHugepageFixture {
+public:
+  std::string root;
+
+  bool create(void)
+  {
+    const char *base = std::getenv("TMPDIR");
+    std::string pattern = std::string(base && base[0] ? base : "/tmp") + "/prodigy-thp-XXXXXX";
+    if (::mkdtemp(pattern.data()) == nullptr) return false;
+    root = pattern;
+    std::error_code error;
+    std::filesystem::create_directory(root + "/hugepages-64kB", error);
+    std::filesystem::create_directory(root + "/hugepages-2048kB", error);
+    return write("enabled", "[always] madvise never\n") &&
+           write("defrag", "always defer defer+madvise [madvise] never\n") &&
+           write("shmem_enabled", "always within_size advise [never] deny force\n") &&
+           write("hugepages-64kB/enabled", "always [inherit] madvise never\n") &&
+           write("hugepages-64kB/shmem_enabled", "always inherit within_size advise [never]\n") &&
+           write("hugepages-2048kB/enabled", "[always] inherit madvise never\n");
+  }
+
+  bool write(const char *name, const char *text)
+  {
+    FILE *file = std::fopen((root + "/" + name).c_str(), "w");
+    if (file == nullptr) return false;
+    const bool ok = std::fputs(text, file) >= 0;
+    return std::fclose(file) == 0 && ok;
+  }
+
+  std::string read(const char *name) const
+  {
+    std::string text;
+    if (FILE *file = std::fopen((root + "/" + name).c_str(), "r"))
+    {
+      char buffer[256] = {};
+      const size_t got = std::fread(buffer, 1, sizeof(buffer), file);
+      text.assign(buffer, got);
+      std::fclose(file);
+    }
+    return text;
+  }
+
+  String path(void) const
+  {
+    String value = {};
+    value.assign(root.c_str());
+    return value;
+  }
+
+  ~TransparentHugepageFixture()
+  {
+    std::error_code error;
+    if (root.empty() == false) std::filesystem::remove_all(root, error);
+  }
+};
+
+static void testTransparentHugepagePolicy(TestSuite& suite)
+{
+  // As root this binary runs only in a private PID namespace (the linked test
+  // guard), so the Neuron's ownership test must refuse it before any knob.
+  if (::geteuid() == 0)
+  {
+    suite.expect(prodigyProcessInInitialKernelNamespaces() == false,
+                 "transparent_hugepage_owner_refused_outside_initial_namespaces");
+  }
+
+  {
+    TransparentHugepageFixture fixture;
+    suite.expect(fixture.create(), "transparent_hugepage_owned_fixture_created");
+    MachineToolCapture capture = {};
+    const bool ok = prodigyConfigureTransparentHugepages(true, fixture.path(), capture);
+    suite.expect(ok && capture.attempted && capture.succeeded && capture.failure.size() == 0,
+                 "transparent_hugepage_owned_machine_disables_and_verifies");
+    suite.expect(fixture.read("enabled") == "never" && fixture.read("defrag") == "never" &&
+                 fixture.read("hugepages-64kB/enabled") == "never" && fixture.read("hugepages-2048kB/enabled") == "never",
+                 "transparent_hugepage_owned_machine_writes_never_to_every_enabled_knob");
+    // A knob that already reads never is verified, not rewritten.
+    suite.expect(fixture.read("shmem_enabled") == "always within_size advise [never] deny force\n" &&
+                 fixture.read("hugepages-64kB/shmem_enabled") == "always inherit within_size advise [never]\n",
+                 "transparent_hugepage_owned_machine_leaves_never_knobs_untouched");
+    suite.expect(stringContains(capture.output, "enabled=never\ndefrag=never\nshmem_enabled=never\n") &&
+                 stringContains(capture.output, "hugepages-2048kB/enabled=never\n"),
+                 "transparent_hugepage_owned_machine_reports_each_knob");
+
+    // The result survives the strip that removes raw tool dumps from the
+    // Brain transport and the cluster report, and prints in the report.
+    MachineHardwareProfile hardware = {};
+    MachineToolCapture dmidecode = {};
+    dmidecode.tool.assign("dmidecode"_ctv);
+    hardware.memory.captures.push_back(dmidecode);
+    hardware.memory.captures.push_back(capture);
+    prodigyStripMachineHardwareCapturesForBrainTransport(hardware);
+    suite.expect(hardware.memory.captures.size() == 1 && hardware.memory.captures[0].tool == "transparent_hugepage"_ctv,
+                 "transparent_hugepage_result_survives_report_strip");
+    String report = {};
+    prodigyStringifyMachineToolCaptures(hardware.memory.captures, report, 1);
+    std::fprintf(stderr, "transparent hugepage report:\n%s", report.c_str());
+    suite.expect(stringContains(report, "tool=transparent_hugepage phase=disable attempted=1 succeeded=1 exitCode=0"),
+                 "transparent_hugepage_report_line");
+  }
+
+  {
+    TransparentHugepageFixture fixture;
+    suite.expect(fixture.create(), "transparent_hugepage_unowned_fixture_created");
+    MachineToolCapture capture = {};
+    const bool ok = prodigyConfigureTransparentHugepages(false, fixture.path(), capture);
+    suite.expect(ok && capture.attempted == false && stringContains(capture.output, "skipped"),
+                 "transparent_hugepage_unowned_machine_reports_skip");
+    suite.expect(fixture.read("enabled") == "[always] madvise never\n" &&
+                 fixture.read("defrag") == "always defer defer+madvise [madvise] never\n" &&
+                 fixture.read("hugepages-2048kB/enabled") == "[always] inherit madvise never\n",
+                 "transparent_hugepage_unowned_machine_writes_nothing");
+  }
+
+  {
+    // RLIMIT_FSIZE binds root too, so every knob write fails with EFBIG.
+    TransparentHugepageFixture fixture;
+    suite.expect(fixture.create(), "transparent_hugepage_failure_fixture_created");
+    struct rlimit previous = {};
+    ::getrlimit(RLIMIT_FSIZE, &previous);
+    struct rlimit zero = previous;
+    zero.rlim_cur = 0;
+    auto previousHandler = std::signal(SIGXFSZ, SIG_IGN);
+    const bool limited = ::setrlimit(RLIMIT_FSIZE, &zero) == 0;
+    MachineToolCapture capture = {};
+    const bool ok = prodigyConfigureTransparentHugepages(true, fixture.path(), capture);
+    ::setrlimit(RLIMIT_FSIZE, &previous);
+    std::signal(SIGXFSZ, previousHandler);
+    suite.expect(limited && ok == false && capture.attempted && capture.succeeded == false && capture.exitCode == 1 &&
+                 stringContains(capture.failure, "enabled write failed") && stringContains(capture.failure, "was always"),
+                 "transparent_hugepage_write_failure_is_reported");
+    String report = {};
+    Vector<MachineToolCapture> captures = {};
+    captures.push_back(capture);
+    prodigyStringifyMachineToolCaptures(captures, report, 1);
+    std::fprintf(stderr, "transparent hugepage failure report:\n%s", report.c_str());
+  }
+
+  {
+    MachineToolCapture capture = {};
+    String absent = {};
+    absent.assign("/nonexistent/prodigy-thp-absent"_ctv);
+    suite.expect(prodigyConfigureTransparentHugepages(true, absent, capture) && capture.succeeded &&
+                 stringContains(capture.output, "no transparent hugepage support"),
+                 "transparent_hugepage_kernel_without_thp_is_already_disabled");
+  }
+}
+
 static void testInternetBenchmarkMachineRecord(TestSuite& suite)
 {
   MachineHardwareProfile unmeasured = internetBenchmarkTestHardware();
@@ -423,6 +578,7 @@ int main(void)
   testInternetBenchmarkSchedule(suite);
   testInternetBenchmarkMeasurement(suite);
   testInternetBenchmarkMachineRecord(suite);
+  testTransparentHugepagePolicy(suite);
 
   {
     String output = {};

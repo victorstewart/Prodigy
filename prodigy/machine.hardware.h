@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <functional>
 #include <future>
@@ -4834,6 +4835,210 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
       start = end + 1;
     }
   }
+}
+
+// Transparent hugepages are a kernel-wide policy, not a namespaced one: a fake
+// machine in a test cluster, or any namespace-confined run, shares its host's
+// kernel. Only a process in the initial cgroup, user and PID namespaces runs
+// directly on the machine whose kernel it would configure. These are the
+// kernel's fixed initial-namespace inode numbers (include/linux/proc_ns.h).
+static inline bool prodigyProcessInInitialKernelNamespaces(void)
+{
+  struct Expected {
+    const char *path;
+    ino_t inode;
+  };
+  constexpr Expected expected[] = {
+      {"/proc/self/ns/cgroup", ino_t(0xEFFFFFFBu)},
+      {"/proc/self/ns/user", ino_t(0xEFFFFFFDu)},
+      {"/proc/self/ns/pid", ino_t(0xEFFFFFFCu)},
+  };
+  for (const Expected& namespaceIdentity : expected)
+  {
+    struct stat metadata = {};
+    if (::stat(namespaceIdentity.path, &metadata) != 0 || metadata.st_ino != namespaceIdentity.inode) return false;
+  }
+  return true;
+}
+
+constexpr static char prodigyTransparentHugepageSysfsRoot[] = "/sys/kernel/mm/transparent_hugepage";
+
+// A THP sysfs knob reads back as every choice with the active one bracketed,
+// for example "always madvise [never]". A file holding one bare word reads as
+// that word, which is how a plain-file copy of the directory reads.
+static inline bool prodigyTransparentHugepageActiveChoice(const String& text, String& choice)
+{
+  choice.clear();
+  String trimmed = {};
+  trimmed.assign(text);
+  prodigyTrimString(trimmed);
+  bool bracketed = false;
+  bool whitespace = false;
+  for (uint64_t i = 0; i < trimmed.size(); ++i)
+  {
+    bracketed = bracketed || trimmed[i] == '[' || trimmed[i] == ']';
+    whitespace = whitespace || std::isspace(unsigned(trimmed[i]));
+  }
+  if (bracketed == false)
+  {
+    if (whitespace || trimmed.size() == 0) return false;
+    choice.assign(trimmed);
+    return true;
+  }
+  for (uint64_t i = 0; i < text.size(); ++i)
+  {
+    if (text[i] != '[') continue;
+    for (uint64_t end = i + 1; end < text.size(); ++end)
+    {
+      if (text[end] == ']')
+      {
+        if (end == i + 1 || choice.size() > 0) return false;
+        choice.assign(text.substr(i + 1, end - i - 1, Copy::yes));
+        i = end;
+        break;
+      }
+    }
+  }
+  return choice.size() > 0;
+}
+
+static inline bool prodigyReadTransparentHugepageKnob(const String& path, String& choice, int& error)
+{
+  choice.clear();
+  error = 0;
+  String ownedPath = {};
+  ownedPath.assign(path);
+  const int fd = ::open(ownedPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+  {
+    error = errno;
+    return false;
+  }
+  char buffer[256] = {};
+  const ssize_t got = ::read(fd, buffer, sizeof(buffer) - 1);
+  error = got < 0 ? errno : 0;
+  ::close(fd);
+  if (got <= 0)
+  {
+    if (error == 0) error = EIO;
+    return false;
+  }
+  String text = {};
+  text.assign(buffer, uint64_t(got));
+  if (prodigyTransparentHugepageActiveChoice(text, choice) == false)
+  {
+    error = EPROTO;
+    return false;
+  }
+  return true;
+}
+
+// Writes "never" to one knob unless it already reads never, then verifies by
+// reading it back. Appends "<name>=<active choice>" to the capture output.
+static inline bool prodigyDisableTransparentHugepageKnob(const String& root, const String& name, bool required,
+                                                         MachineToolCapture& capture)
+{
+  String path = {};
+  path.snprintf<"{}/{}"_ctv>(root, name);
+  String choice = {};
+  int error = 0;
+  if (prodigyReadTransparentHugepageKnob(path, choice, error) == false)
+  {
+    if (error == ENOENT && required == false) return true;
+    capture.failure.snprintf_add<"{} unreadable: {}; "_ctv>(name, String(strerror(error)));
+    return false;
+  }
+  if (choice.equal("never"_ctv) == false)
+  {
+    String ownedPath = {};
+    ownedPath.assign(path);
+    const int fd = ::open(ownedPath.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
+    const ssize_t wrote = fd < 0 ? -1 : ::write(fd, "never", 5);
+    error = wrote == 5 ? 0 : (wrote < 0 ? errno : EIO);
+    if (fd >= 0) ::close(fd);
+    if (error != 0)
+    {
+      capture.failure.snprintf_add<"{} write failed: {}; was {}; "_ctv>(name, String(strerror(error)), choice);
+      capture.output.snprintf_add<"{}={}\n"_ctv>(name, choice);
+      return false;
+    }
+    if (prodigyReadTransparentHugepageKnob(path, choice, error) == false)
+    {
+      capture.failure.snprintf_add<"{} unreadable after write: {}; "_ctv>(name, String(strerror(error)));
+      return false;
+    }
+  }
+  capture.output.snprintf_add<"{}={}\n"_ctv>(name, choice);
+  if (choice.equal("never"_ctv)) return true;
+  capture.failure.snprintf_add<"{} reads {} after writing never; "_ctv>(name, choice);
+  return false;
+}
+
+// Disables transparent hugepages on the machine whose kernel this process
+// owns: anonymous THP (enabled), synchronous compaction for it (defrag), THP
+// for tmpfs and shared memory (shmem_enabled), and every per-size mTHP
+// override, which otherwise keeps a size enabled under a top-level never.
+// khugepaged is left running: with every policy at never no mapping is
+// eligible, so it has nothing to collapse. Returns true only when every knob
+// reads back never, or when this kernel has no THP support at all.
+static inline bool prodigyConfigureTransparentHugepages(bool ownsMachineKernel, const String& root, MachineToolCapture& capture)
+{
+  capture = {};
+  capture.tool.assign("transparent_hugepage"_ctv);
+  capture.phase.assign("disable"_ctv);
+  capture.command.assign("write never to enabled, defrag, shmem_enabled and hugepages-*/{enabled,shmem_enabled}"_ctv);
+  if (ownsMachineKernel == false)
+  {
+    capture.output.assign("skipped: this process does not own its machine's kernel, which may be shared"_ctv);
+    return true;
+  }
+
+  capture.attempted = true;
+  String ownedRoot = {};
+  ownedRoot.assign(root);
+  DIR *directory = ::opendir(ownedRoot.c_str());
+  if (directory == nullptr)
+  {
+    const int error = errno;
+    if (error == ENOENT)
+    {
+      capture.output.assign("this kernel has no transparent hugepage support"_ctv);
+      capture.succeeded = true;
+      return true;
+    }
+    capture.failure.snprintf<"{} unreadable: {}"_ctv>(root, String(strerror(error)));
+    capture.exitCode = 1;
+    return false;
+  }
+
+  bool ok = prodigyDisableTransparentHugepageKnob(root, "enabled"_ctv, true, capture);
+  ok = prodigyDisableTransparentHugepageKnob(root, "defrag"_ctv, true, capture) && ok;
+  ok = prodigyDisableTransparentHugepageKnob(root, "shmem_enabled"_ctv, false, capture) && ok;
+
+  Vector<String> sizes = {};
+  while (const struct dirent *entry = ::readdir(directory))
+  {
+    if (std::strncmp(entry->d_name, "hugepages-", 10) != 0) continue;
+    String size = {};
+    size.assign(entry->d_name);
+    sizes.push_back(std::move(size));
+  }
+  ::closedir(directory);
+  std::sort(sizes.begin(), sizes.end(), [](const String& a, const String& b) {
+    return std::lexicographical_compare(a.data(), a.data() + a.size(), b.data(), b.data() + b.size());
+  });
+  for (const String& size : sizes)
+  {
+    String knob = {};
+    knob.snprintf<"{}/enabled"_ctv>(size);
+    ok = prodigyDisableTransparentHugepageKnob(root, knob, true, capture) && ok;
+    knob.snprintf<"{}/shmem_enabled"_ctv>(size);
+    ok = prodigyDisableTransparentHugepageKnob(root, knob, false, capture) && ok;
+  }
+
+  capture.succeeded = ok;
+  capture.exitCode = ok ? 0 : 1;
+  return ok;
 }
 
 static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& hardware, const ProdigyMachineHardwareCollectorOptions& options = {})

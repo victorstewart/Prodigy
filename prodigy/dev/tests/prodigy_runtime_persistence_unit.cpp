@@ -496,6 +496,39 @@ static void testPersistentWriterDetachesViewBackedSchemaFields(TestSuite& suite)
   suite.expect(detachedMap && nested != snapshot.brainConfig.dnsCredential.metadata.end() &&
                    nested->second.equals("nested-secret"_ctv),
                "runtime_persistence_writer_detaches_nested_map_views");
+  ProdigyPersistentMasterAuthorityPackage captured;
+  String expectedPackage;
+  {
+    String borrowed;
+    borrowed.assign("first-decision"_ctv);
+    ProdigyServingRuntimeStates::States states(1);
+    states[0].plan.uuid = 17;
+    states[0].wormholeRuntimeFailure = String(const_cast<uint8_t *>(borrowed.data()),
+        borrowed.size(), Copy::no, borrowed.size());
+    ProdigyServingRuntimeStates published;
+    published = std::move(states);
+    captured.runtimeState.statefulServingAuthorities.emplace_back();
+    captured.servingRuntimeStates = published;
+    auto deepCopy = captured;
+    deepCopy.servingRuntimeStates = published.get();
+    BitseryEngine::serialize(expectedPackage, deepCopy);
+    suite.expect(ProdigyPersistentStateWriter::detach(captured) &&
+                     &published.get() == &captured.servingRuntimeStates.get() &&
+                     &published.get() != &deepCopy.servingRuntimeStates.get(),
+                 "serving_capture_shares_the_sealed_vector_through_writer_admission");
+    borrowed.assign("other-decision"_ctv);
+    auto replacement = published.get();
+    replacement[0].plan.uuid = 18;
+    published = std::move(replacement);
+    suite.expect(published[0].plan.uuid == 18 && captured.servingRuntimeStates[0].plan.uuid == 17,
+                 "serving_replacement_leaves_the_inflight_snapshot_unchanged");
+  }
+  String actualPackage;
+  BitseryEngine::serialize(actualPackage, captured);
+  suite.expect(captured.servingRuntimeStates[0].wormholeRuntimeFailure.ownsMemory() &&
+                   captured.servingRuntimeStates[0].wormholeRuntimeFailure.equals("first-decision"_ctv) &&
+                   expectedPackage.equals(actualPackage),
+               "serving_capture_outlives_borrowed_input_and_matches_the_deep_copy");
 
 }
 
@@ -2253,6 +2286,268 @@ static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
   havePersistedBrainSnapshot = false;
 }
 
+// B9-B11 measurement: what one persistent snapshot (B9), one admission
+// answer (B10, the same work) and one authority transition digest (B11) cost
+// on the Ring at a given cluster size. It asserts only that the state was
+// captured; the timings are evidence, printed for the report.
+static void measureSnapshotCaptureAtScale(TestSuite& suite, uint32_t deploymentCount, uint32_t machineCount, uint32_t containerCount,
+                                          uint32_t statefulCount = 0)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  if (!io) { suite.expect(false, "snapshot_scale_worker_starts"); return; }
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
+  ProdigyHostControlNetwork network;
+  auto brainOwner = std::make_unique<ProdigyBrain>(network, writer);
+  ProdigyBrain& brain = *brainOwner;
+  brain.weAreMaster = true;
+  brain.brainConfig.clusterUUID = 0xB9B11;
+  std::vector<std::unique_ptr<Machine>> machines;
+  std::vector<std::unique_ptr<ApplicationDeployment>> deployments;
+  std::vector<std::unique_ptr<ContainerView>> containers;
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    auto machine = std::make_unique<Machine>();
+    machine->uuid = uint128_t(0xB9000000ULL + index);
+    machine->private4 = 0x0A000000u + index;
+    machine->state = MachineState::healthy;
+    machine->runtimeReady = true;
+    brain.machines.insert(machine.get());
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine.get());
+    machines.push_back(std::move(machine));
+  }
+  for (uint32_t index = 0; index < deploymentCount; ++index)
+  {
+    auto deployment = std::make_unique<ApplicationDeployment>();
+    deployment->plan.config.applicationID = uint16_t(0x100 + index);
+    deployment->plan.config.versionID = 0x3003;
+    deployment->plan.config.nLogicalCores = 1;
+    deployment->plan.config.memoryMB = 256;
+    deployment->plan.config.storageMB = 512;
+    brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment.get());
+    deployments.push_back(std::move(deployment));
+  }
+  for (uint32_t index = 0; index < containerCount; ++index)
+  {
+    auto container = std::make_unique<ContainerView>();
+    container->uuid = uint128_t(0xC0000000ULL + index);
+    container->machine = machines[index % machineCount].get();
+    container->deploymentID = deployments[index % deploymentCount]->plan.config.deploymentID();
+    container->state = ContainerState::healthy;
+    container->fragment = 1 + (index % 200);
+    container->machine->upsertContainerIndexEntry(container->deploymentID, container.get());
+    brain.containers.insert_or_assign(container->uuid, container.get());
+    containers.push_back(std::move(container));
+  }
+
+  // Authority state a real cluster carries (B11): one transport enrollment
+  // and fragment per machine, and statefulCount three-member serving
+  // authorities, each member with its full runtime descriptor.
+  brain.masterAuthorityRuntimeState.generation = 1;
+  auto& authorityRoot = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+  authorityRoot.authorityEpoch = 1;
+  authorityRoot.keyEpoch = 1;
+  authorityRoot.authorityGeneration = 1;
+  std::memset(authorityRoot.root, 0x5a, sizeof(authorityRoot.root));
+  bool servingValid = true;
+  Vector<BrainReplicatedContainerRuntimeState> servingStates;
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    ProdigyTransportCredentialEnrollment enrollment = {};
+    enrollment.operationUUID = uint128_t(0xE0000000ULL + index);
+    enrollment.nodeUUID = machines[index]->uuid;
+    enrollment.clusterUUID = brain.brainConfig.clusterUUID;
+    enrollment.authorityEpoch = 1;
+    enrollment.keyEpoch = 1;
+    enrollment.authorityGeneration = 1;
+    enrollment.state = ProdigyTransportCredentialEnrollmentState::active;
+    brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrollment);
+    ProdigyMachineFragmentAssignment fragment = {};
+    fragment.machineUUID = machines[index]->uuid;
+    fragment.fragment = 1 + index;
+    brain.masterAuthorityRuntimeState.machineFragmentAssignments.push_back(fragment);
+  }
+  for (uint32_t authorityIndex = 0; authorityIndex < statefulCount && servingValid; ++authorityIndex)
+  {
+    BrainReplicatedContainerRuntimeState base = {};
+    servingValid = brain.captureReplicatedContainerRuntimeState(containers[authorityIndex].get(), base);
+    base.plan.config.applicationID = uint16_t(0x4000 + authorityIndex);
+    base.plan.config.type = ApplicationType::stateful;
+    base.plan.isStateful = true;
+    base.plan.shardGroup = 0;
+    base.plan.statefulMeshRoles.client = 0x700001;
+    base.plan.statefulTopology.shardGroup = 0;
+    base.plan.statefulTopology.topologyEpoch = 23;
+    base.plan.statefulTopology.sourceEpoch = 23;
+    base.plan.statefulTopology.targetEpoch = 23;
+    base.plan.statefulTopology.servingMode = StatefulTopologyServingMode::serve;
+    for (uint64_t service = 1; service <= 16; ++service)
+    {
+      SubscriptionPairing pairing = {};
+      pairing.secret = service + 0x1000;
+      pairing.address = service + 0x2000;
+      pairing.service = service + 0x3000;
+      pairing.port = uint16_t(4000 + service);
+      base.plan.subscriptionPairings.insert(service, pairing);
+    }
+    ProdigyStatefulServingAuthority authority = {};
+    authority.deploymentID = base.plan.config.deploymentID();
+    authority.applicationID = base.plan.config.applicationID;
+    authority.operationID = 0x901239 + authorityIndex;
+    authority.revision = brain.masterAuthorityRuntimeState.generation;
+    authority.phase = StatefulWorkerTopologyUpgradePhase::none;
+    authority.sourceEpoch = 23;
+    authority.targetEpoch = 23;
+    authority.targetConfig = base.plan.config;
+    for (uint32_t member = 0; member < 3; ++member)
+    {
+      BrainReplicatedContainerRuntimeState state = base;
+      state.machineUUID = machines[(authorityIndex + member) % machineCount]->uuid;
+      state.plan.uuid = uint128_t(0xD0000000ULL) + authorityIndex * 4 + member;
+      if (member == 0)
+        state.plan.advertisements.emplace(state.plan.statefulMeshRoles.client,
+            Advertisement(state.plan.statefulMeshRoles.client, ContainerState::healthy, ContainerState::destroying, 1));
+      ProdigyStatefulServingAuthorityMember entry = {};
+      entry.containerUUID = state.plan.uuid;
+      entry.machineUUID = state.machineUUID;
+      entry.shardGroup = 0;
+      entry.advertiseClient = member == 0;
+      servingValid = servingValid && prodigyStatefulServingRuntimeDigest(state, entry.planSHA256);
+      authority.members.push_back(std::move(entry));
+      servingStates.push_back(std::move(state));
+    }
+    brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(std::move(authority));
+  }
+
+  brain.statefulServingRuntimeStates = std::move(servingStates);
+  constexpr uint32_t samples = 30;
+  std::vector<int64_t> snapshotUs, buildUs, packageUs, plansUs, transitionUs;
+  std::vector<int64_t> copyUs, encodeUs, hashUs;
+  uint64_t retained = 0, capturedContainers = 0, plans = 0, transitionBytes = 0;
+  bool ok = true;
+  for (uint32_t sample = 0; sample < samples; ++sample)
+  {
+    auto began = std::chrono::steady_clock::now();
+    {
+      auto snapshot = brain.buildPersistentBrainSnapshot();
+      prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
+      buildUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+      capturedContainers = snapshot.masterAuthority.containerRuntimeStates.size();
+      plans = snapshot.masterAuthority.deploymentPlans.size();
+      ok = ok && ProdigyPersistentStateWriter::detach(snapshot);
+      retained = ProdigyPersistentStateWriter::retainedBytesFor(snapshot);
+    }
+    snapshotUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    began = std::chrono::steady_clock::now();
+    {
+      ProdigyPersistentMasterAuthorityPackage package = {};
+      brain.capturePersistentMasterAuthorityPackage(package);
+      ok = ok && &package.servingRuntimeStates.get() == &brain.statefulServingRuntimeStates.get();
+    }
+    packageUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    began = std::chrono::steady_clock::now();
+    {
+      bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans = {};
+      brain.captureAuthoritativeDeploymentPlans(deploymentPlans);
+    }
+    plansUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    began = std::chrono::steady_clock::now();
+    {
+      String serialized = {}, digest = {};
+      const bool projected = brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+      transitionBytes = serialized.size();
+      transitionUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+
+      // Time the previous deep-copy, encode and hash steps on the same input.
+      // Validation remains in transitionUs, so the split is diagnostic only.
+      const auto copyAt = std::chrono::steady_clock::now();
+      ProdigyMasterAuthorityStateTransition reference;
+      reference.runtimeState = brain.masterAuthorityRuntimeState;
+      reference.servingRuntimeStates = brain.statefulServingRuntimeStates.get();
+      reference.version = brain.transportCredentialLifecycleOperationsPresent() ? 9 :
+          brain.internalTransportAEGISRequired() ? 5 : reference.runtimeState.statefulServingAuthorities.empty() ? 1 : 2;
+      reference.runtimeState.updateSelf = Brain::projectUpdateSelfRecoveryWitness(reference.runtimeState.updateSelf);
+      reference.runtimeState.updateSelfFollowerConcurrency = 0;
+      reference.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
+      reference.runtimeState.updateSelfFollowerReadyPeerKeys.clear();
+      Brain::ownBrainConfig(brain.brainConfig, reference.brainConfig);
+      const auto encodeAt = std::chrono::steady_clock::now();
+      String expected, expectedDigest;
+      BitseryEngine::serialize(expected, reference);
+      const auto hashAt = std::chrono::steady_clock::now();
+      const bool hashed = prodigyComputeSHA256Hex(expected, expectedDigest);
+      const auto finished = std::chrono::steady_clock::now();
+      copyUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(encodeAt - copyAt).count());
+      encodeUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(hashAt - encodeAt).count());
+      hashUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(finished - hashAt).count());
+      ok = ok && projected && hashed && serialized.equals(expected) && digest.equals(expectedDigest);
+    }
+  }
+  // The whole Ring-side persist call (build, accounting, admission and
+  // hand-off to the writer), one durable write at a time.
+  std::vector<int64_t> persistUs;
+  uint32_t durableWrites = 0;
+  bool inFlight = false, persistOK = true;
+  ring.tickAction = [&] {
+    if (!inFlight)
+    {
+      if (persistUs.size() == 10) { Ring::exit = true; return; }
+      inFlight = true;
+      const auto began = std::chrono::steady_clock::now();
+      brain.persistLocalRuntimeStateAsync([&](bool durable) {
+        persistOK = persistOK && durable;
+        ++durableWrites;
+        inFlight = false;
+      });
+      persistUs.push_back(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+    }
+    ring.armTick(1);
+  };
+  ring.armTick(1);
+  ring.armDeadline(120'000);
+  Ring::start();
+  Ring::exit = false;
+  ring.tickAction = {};
+  ok = ok && persistOK && durableWrites == 10 && !ring.timedOut;
+  auto percentile = [](std::vector<int64_t> values, uint32_t rank) {
+    std::sort(values.begin(), values.end());
+    return values[std::min<size_t>(values.size() - 1, (values.size() * rank + 99) / 100 - 1)];
+  };
+  std::printf("TRANSITION_SPLIT stateful=%u samples=%u copyP95Us=%lld encodeP95Us=%lld hashP95Us=%lld\n",
+              statefulCount, samples, (long long)percentile(copyUs, 95),
+              (long long)percentile(encodeUs, 95), (long long)percentile(hashUs, 95));
+  std::printf("SNAPSHOT_SCALE persistP50Us=%lld persistP95Us=%lld stateful=%u servingValid=%d enrollments=%u deployments=%u machines=%u containers=%u capturedContainers=%llu plans=%llu retainedBytes=%llu "
+              "snapshotP50Us=%lld snapshotP95Us=%lld snapshotMaxUs=%lld buildP95Us=%lld authorityPackageP95Us=%lld deploymentPlansP95Us=%lld transitionBytes=%llu transitionP50Us=%lld transitionP95Us=%lld transitionMaxUs=%lld\n",
+              (long long)percentile(persistUs, 50), (long long)percentile(persistUs, 95), statefulCount, int(servingValid), machineCount, deploymentCount, machineCount, containerCount, (unsigned long long)capturedContainers, (unsigned long long)plans,
+              (unsigned long long)retained, (long long)percentile(snapshotUs, 50), (long long)percentile(snapshotUs, 95),
+              (long long)percentile(snapshotUs, 100), (long long)percentile(buildUs, 95), (long long)percentile(packageUs, 95), (long long)percentile(plansUs, 95), (unsigned long long)transitionBytes, (long long)percentile(transitionUs, 50),
+              (long long)percentile(transitionUs, 95), (long long)percentile(transitionUs, 100));
+  std::fflush(stdout);
+  suite.expect(ok && servingValid && plans == deploymentCount && capturedContainers == containerCount,
+               "snapshot_scale_captures_every_deployment_and_container");
+  for (auto& container : containers)
+  {
+    container->machine->removeContainerIndexEntry(container->deploymentID, container.get());
+    brain.containers.erase(container->uuid);
+  }
+  brain.deployments.clear();
+  for (auto& machine : machines)
+  {
+    brain.machinesByUUID.erase(machine->uuid);
+    brain.machines.erase(machine.get());
+  }
+  brainOwner.reset();
+  writer.reset(); io->stop(); ring.drainStoppedIO(); io.reset();
+  (void)network.shutdown();
+  store.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
 static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -3775,6 +4070,7 @@ int main(void)
         "ordinary-snapshot-backpressure",
         "reentrant-update-persistence",
         "reservation-profile-snapshot",
+        "snapshot-capture-scale",
         "stateupload-inventory-diagnostics",
         "topology-snapshot-overlap",
         "worker-carrier-rebind",
@@ -3816,6 +4112,16 @@ int main(void)
       std::strcmp(only, "machine-fragment-registry") == 0)
   {
     testPersistentMachineFragmentRegistry(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "snapshot-capture-scale") == 0)
+  {
+    measureSnapshotCaptureAtScale(suite, 20, 10, 200);
+    measureSnapshotCaptureAtScale(suite, 200, 100, 2000);
+    measureSnapshotCaptureAtScale(suite, 400, 200, 4000);
+    measureSnapshotCaptureAtScale(suite, 400, 200, 4000, 50);
+    measureSnapshotCaptureAtScale(suite, 400, 200, 4000, 200);
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&

@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -786,6 +787,95 @@ static inline bool prodigyComputeFileSHA256Hex(const String& path, String& diges
   return prodigyComputeFileSHA256Hex(path, digest, nullptr, failure);
 }
 
+// SHA-256 of a file that is only ever replaced by rename (installed and
+// staged bundles), remembered by the file's identity: device, inode, size,
+// and modification and change times to the nanosecond. Any write or
+// replacement changes the identity, so a later call re-hashes. A digest is
+// remembered only if the identity did not change while it was computed.
+// Shared by the Ring and the artifact worker, which warms it, so a cluster
+// report does not hash a release-sized bundle on the Ring every time.
+struct ProdigyFileDigestIdentity
+{
+  dev_t device = 0;
+  ino_t inode = 0;
+  off_t size = 0;
+  timespec modified = {};
+  timespec changed = {};
+
+  bool operator==(const ProdigyFileDigestIdentity& other) const
+  {
+    return device == other.device && inode == other.inode && size == other.size &&
+           modified.tv_sec == other.modified.tv_sec && modified.tv_nsec == other.modified.tv_nsec &&
+           changed.tv_sec == other.changed.tv_sec && changed.tv_nsec == other.changed.tv_nsec;
+  }
+};
+
+static inline bool prodigyReadFileDigestIdentity(const String& path, ProdigyFileDigestIdentity& identity)
+{
+  String pathText = {};
+  pathText.assign(path);
+  struct stat status = {};
+  if (::stat(pathText.c_str(), &status) != 0 || !S_ISREG(status.st_mode)) return false;
+  identity.device = status.st_dev;
+  identity.inode = status.st_ino;
+  identity.size = status.st_size;
+  identity.modified = status.st_mtim;
+  identity.changed = status.st_ctim;
+  return true;
+}
+
+static inline bool prodigyComputeFileSHA256HexCached(const String& path, String& digest, String *failure = nullptr)
+{
+  struct Entry
+  {
+    String path;
+    ProdigyFileDigestIdentity identity;
+    String digest;
+  };
+  static std::mutex lock;
+  static Vector<Entry> entries;
+  constexpr uint32_t maximumEntries = 8;
+
+  ProdigyFileDigestIdentity before = {};
+  const bool identified = prodigyReadFileDigestIdentity(path, before);
+  if (identified)
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    for (const Entry& entry : entries)
+    {
+      if (entry.path == path && entry.identity == before)
+      {
+        digest.assign(entry.digest);
+        if (failure) failure->clear();
+        return true;
+      }
+    }
+  }
+
+  if (!prodigyComputeFileSHA256Hex(path, digest, nullptr, failure)) return false;
+
+  ProdigyFileDigestIdentity after = {};
+  if (identified && prodigyReadFileDigestIdentity(path, after) && after == before)
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    for (uint32_t index = 0; index < entries.size(); ++index)
+    {
+      if (entries[index].path == path)
+      {
+        entries.erase(entries.begin() + index);
+        break;
+      }
+    }
+    if (entries.size() >= maximumEntries) entries.erase(entries.begin());
+    Entry entry = {};
+    entry.path.assign(path);
+    entry.identity = before;
+    entry.digest.assign(digest);
+    entries.push_back(std::move(entry));
+  }
+  return true;
+}
+
 static inline bool prodigyFileMatchesExpectedSHA256HexAndSize(
     const String& path,
     const String& expectedDigest,
@@ -1086,7 +1176,7 @@ static inline bool prodigyResolveInstalledBundleDigestForExecutable(const String
   String root, path, failure;
   prodigyDirname(executable, root);
   prodigyResolveInstalledBundlePathForRoot(root, path);
-  return prodigyComputeFileSHA256Hex(path, digest, &failure);
+  return prodigyComputeFileSHA256HexCached(path, digest, &failure);
 }
 
 static inline void prodigyResolveBundlePathForExecutable(const String& localExecutablePath, MachineCpuArchitecture architecture, String& bundlePath)

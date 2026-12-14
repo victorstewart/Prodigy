@@ -32,108 +32,7 @@ public:
   };
   using Completion = std::function<void(Result&&)>;
 
-  // Replays the persistent Bitsery schema without producing I/O.  Unlike a
-  // normal String copy, borrowed text fields become heap-owned before a Request
-  // can outlive the Ring callback that supplied it. Already-owned storage moves
-  // with the Request and needs no second copy. This deliberately follows
-  // the serialization schema rather than maintaining a second field list.
-  class OwningSchemaVisitor {
-    bool valid = true;
-    struct Adapter {
-      bool isCompletedSuccessfully() const { return true; }
-      bitsery::ReaderError error() const { return bitsery::ReaderError::NoError; }
-      void error(bitsery::ReaderError) {}
-    } adapterValue;
-
-    void own(String& value)
-    {
-      if (!valid || value.size() == 0 || value.ownsMemory()) return;
-      String copied(const_cast<uint8_t *>(value.data()), value.size(), Copy::yes, value.size());
-      if (copied.size() != value.size()) { valid = false; return; }
-      value = std::move(copied);
-    }
-
-    template <typename T>
-    void visit(T& value)
-    {
-      if constexpr (std::is_same_v<std::remove_cvref_t<T>, String>) own(value);
-      else if constexpr (requires { serialize(*this, value); }) serialize(*this, value);
-    }
-
-  public:
-    static constexpr bool isProdigyPersistentWriter = true;
-    bool ok() const { return valid; }
-    Adapter& adapter() { return adapterValue; }
-    const Adapter& adapter() const { return adapterValue; }
-    template <typename T> void value1b(T&) {}
-    template <typename T> void value2b(T&) {}
-    template <typename T> void value4b(T&) {}
-    template <typename T> void value8b(T&) {}
-    template <typename T> void value16b(T&) {}
-    template <typename T> void text1b(T& value, uint64_t) { own(value); }
-    template <typename T> void text2b(T& value, uint64_t) { own(value); }
-    template <typename T> void text4b(T& value, uint64_t) { own(value); }
-    template <typename T> void object(T& value) { visit(value); }
-    void frozenMetricSamples(Vector<ProdigyMetricSample>&,
-                             const std::shared_ptr<const MetricsStore::Snapshot>&) {}
-    template <typename T> void detachPersistentValue(T& value) { visit(value); }
-    template <typename Map> void detachPersistentMap(Map& values)
-    {
-      Map detached = {};
-      detached.reserve(values.size());
-      for (const auto& item : values)
-      {
-        auto key = item.first;
-        auto value = item.second;
-        visit(key);
-        visit(value);
-        detached.insert_or_assign(std::move(key), std::move(value));
-      }
-      values = std::move(detached);
-    }
-    template <typename T> void container(T& values, uint64_t)
-    {
-      for (auto& value : values) visit(value);
-    }
-    template <typename T> void container1b(T& values, uint64_t) { container(values, 0); }
-    template <typename T> void container2b(T& values, uint64_t) { container(values, 0); }
-    template <typename T> void container4b(T& values, uint64_t) { container(values, 0); }
-    template <typename T> void container8b(T& values, uint64_t) { container(values, 0); }
-    template <typename T> void container16b(T& values, uint64_t) { container(values, 0); }
-    template <typename T, typename Fn>
-    void container(T& values, uint64_t, Fn&& entry)
-    {
-      for (auto& value : values) entry(*this, value);
-    }
-    template <typename Map, typename Extension, typename Fn>
-    void ext(Map& values, Extension, Fn&& entry)
-    {
-      if constexpr (requires (typename Map::value_type item) { item.first; item.second; })
-      {
-        // Map keys are intentionally exposed as const. Rebuild the map with
-        // detached mutable copies instead of casting away that invariant.
-        Map detached = values;
-        detached.clear();
-        for (const auto& item : values)
-        {
-          std::remove_cvref_t<decltype(item.first)> key = item.first;
-          std::remove_cvref_t<decltype(item.second)> value = item.second;
-          entry(*this, key, value);
-          detached.insert_or_assign(std::move(key), std::move(value));
-        }
-        values = std::move(detached);
-      }
-      else
-      {
-        for (auto& item : values)
-        {
-          if constexpr (requires { entry(*this, item); }) entry(*this, item);
-        }
-      }
-    }
-    template <typename T, typename Extension>
-    void ext(T&, Extension) {}
-  };
+  using OwningSchemaVisitor = ProdigyOwningSchemaVisitor;
 
   // This mirrors the schema traversal used for ownership capture, but charges
   // detached heap graph overhead rather than writing bytes. In particular,
@@ -182,6 +81,16 @@ public:
     template <typename T> void text2b(T& value, uint64_t) { visit(value); }
     template <typename T> void text4b(T& value, uint64_t) { visit(value); }
     template <typename T> void object(T& value) { add(sizeof(value)); visit(value); }
+    void frozenServingStates(const ProdigyServingRuntimeStates& states)
+    {
+      add(sizeof(states.get()) + uint64_t(states.size()) * allocationOverhead);
+      for (const auto& state : states)
+      {
+        // The schema visitor uses mutable callbacks. Keep them off shared data.
+        auto record = state;
+        visit(record);
+      }
+    }
     void frozenMetricSamples(Vector<ProdigyMetricSample>& samples,
                              const std::shared_ptr<const MetricsStore::Snapshot>& capture)
     {
@@ -480,6 +389,29 @@ public:
     if (!detach(request->snapshot) || !detach(request->bootState)) return false;
     request->writeSnapshot = true;
     request->completion = std::move(completion);
+    return submit(std::move(request), retainedBytes);
+  }
+
+  // As submitSnapshot, but the records travel into the request by move
+  // and come back to the Ring completion, so a caller that keeps them after
+  // a durable write does not hold a second detached copy.
+  using RecordsCompletion =
+      std::function<void(Result&&, ProdigyPersistentBrainSnapshot&&, ProdigyPersistentBootState&&)>;
+  bool submitSnapshotReturningRecords(ProdigyPersistentBrainSnapshot snapshot, ProdigyPersistentBootState bootState,
+                                      uint64_t retainedBytes, RecordsCompletion completion)
+  {
+    if (!completion) return false;
+    auto request = std::make_shared<Request>();
+    request->result.sequence = nextSequence++;
+    request->snapshot = std::move(snapshot);
+    request->bootState = std::move(bootState);
+    if (!detach(request->snapshot) || !detach(request->bootState)) return false;
+    request->writeSnapshot = true;
+    // The request outlives its completion call, as in the local mutation.
+    Request *const published = request.get();
+    request->completion = [published, completion = std::move(completion)](Result&& result) mutable {
+      completion(std::move(result), std::move(published->snapshot), std::move(published->bootState));
+    };
     return submit(std::move(request), retainedBytes);
   }
 

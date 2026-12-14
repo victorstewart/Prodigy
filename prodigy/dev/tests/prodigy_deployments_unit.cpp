@@ -14,6 +14,7 @@
 #include <prodigy/dev/tests/test_selector.h>
 
 #include <chrono>
+#include <fstream>
 #include <optional>
 #include <cstdlib>
 #include <linux/btrfs.h>
@@ -72,6 +73,8 @@ public:
 
   template <class Manager = ContainerManager>
   static void retention(TestSuite& suite);
+
+  static void destroyDuringRestart(TestSuite& suite);
 
   template <class Manager = ContainerManager>
   static bool admit(Container *container, String *failureReport, bool retained = false)
@@ -12532,6 +12535,103 @@ static void leavePrivateContainersStorageSandbox()
   privateContainersStorageSandbox.clear();
 }
 
+// A destroy can win while a restart is still under way. The destroy then
+// releases the container's isolated cores, cgroup and network once; the
+// restart must neither release them again nor take them back.
+void ContainerManagerStorageTestAccess::destroyDuringRestart(TestSuite& suite)
+{
+  TemporaryDirectory temporary;
+  if (!temporary.create(ContainerStoreTestRoot::path().c_str()))
+  {
+    suite.expect(false, "destroy_during_restart_directory");
+    return;
+  }
+  const auto root = filesystemPathFromString(temporary.path);
+  std::filesystem::create_directories(root / "cgroup");
+  std::filesystem::create_directories(root / "storage");
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String((root / "cgroup").c_str()));
+  NeuronBase *savedNeuron = thisNeuron;
+  const bool savedAutoDestroy = ContainerStore::autoDestroy;
+  ContainerStore::autoDestroy = false;
+  TestNeuron neuron = {};
+  neuron.lcoreCount = 8;
+  thisNeuron = &neuron;
+
+  auto makeContainer = [&](uint64_t uuid, const char *name) {
+    Container *container = new Container();
+    container->plan.uuid = uint128_t(uuid);
+    container->plan.config.applicationID = 78;
+    container->plan.config.versionID = 1;
+    container->plan.config.type = ApplicationType::stateful;
+    container->plan.config.storageMB = 64;
+    container->plan.config.cpuMode = ApplicationCPUMode::isolated;
+    container->plan.config.nLogicalCores = 2;
+    container->plan.useHostNetworkNamespace = true;
+    container->name.assign(name);
+    container->storageRootPath.assign((root / "storage").c_str());
+    container->storagePayloadPath.assign((root / "storage").c_str());
+    container->deleteStorageOnCleanUp = false;
+    container->cgroup = -1;
+    ContainerRegistry::retain(container->plan.config.deploymentID());
+    return container;
+  };
+
+  // A held span is released by the destroy, once.
+  {
+    Container *held = makeContainer(0xD501, "pg2-destroy-held");
+    held->lcores[0] = 4;
+    held->lcores[1] = 5;
+    held->isolatedCoresHeld = true;
+    neuron.lcores[4] = neuron.lcores[5] = 2;
+    const std::weak_ptr<uint8_t> lifetime = held->storageLifetime;
+    ContainerManager::destroyContainer(held, ContainerManager::DestroyCause::processFailure);
+    suite.expect(lifetime.expired() && neuron.lcores[4] == 0 && neuron.lcores[5] == 0,
+                 "destroy_releases_held_isolated_cores");
+  }
+
+  // A cold restart that has not allocated yet names no cores: its lcores are
+  // stale here (another container now holds 2 and 3) and must stay so.
+  neuron.lcores[2] = neuron.lcores[3] = 2;
+  Container *cold = makeContainer(0xD502, "pg2-destroy-cold");
+  cold->lcores[0] = 2;
+  cold->lcores[1] = 3;
+  const std::weak_ptr<uint8_t> lifetime = cold->storageLifetime;
+
+  // Another storage step holds the turn, so the restart waits for it.
+  auto blocker = std::make_unique<ContainerManager::StorageTurn>(cold);
+  suite.expect(ContainerManager::tryAcquireStorageTurn(*blocker), "destroy_during_restart_turn_held");
+  bool settled = false;
+  bool restarted = true;
+  String reason = {};
+  ContainerManager::restartContainer(cold, [&](bool started, String failure) {
+    settled = true;
+    restarted = started;
+    reason = std::move(failure);
+  });
+  suite.expect(!settled, "destroy_during_restart_restart_waits_for_the_turn");
+
+  ContainerManager::destroyContainer(cold, ContainerManager::DestroyCause::processFailure);
+  suite.expect(neuron.lcores[2] == 2 && neuron.lcores[3] == 2,
+               "destroy_of_an_unallocated_cold_restart_leaves_other_cores");
+
+  // The turn passes to the restart, which must see the destroy and stop.
+  blocker.reset();
+  std::fprintf(stderr, "DESTROY_DURING_RESTART settled=%d restarted=%d expired=%d reason=%s\n",
+               int(settled), int(restarted), int(lifetime.expired()), reason.c_str());
+  suite.expect(settled && !restarted && std::strstr(reason.c_str(), "destroyed") != nullptr,
+               "restart_after_destroy_does_not_prepare");
+  suite.expect(neuron.lcores[2] == 2 && neuron.lcores[3] == 2 && neuron.lcores[4] == 0 && neuron.lcores[5] == 0 &&
+                   neuron.lcores[6] == 0 && neuron.lcores[7] == 0,
+               "restart_after_destroy_takes_no_cores");
+  suite.expect(std::filesystem::is_empty(root / "cgroup"), "restart_after_destroy_creates_no_cgroup");
+  suite.expect(lifetime.expired(), "restart_after_destroy_container_deleted_once");
+
+  thisNeuron = savedNeuron;
+  ContainerStore::autoDestroy = savedAutoDestroy;
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+}
+
 template <class Manager>
 void ContainerManagerStorageTestAccess::retention(TestSuite& suite)
 {
@@ -14560,6 +14660,12 @@ int main(void)
     dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (selector != nullptr && std::strcmp(selector, "destroy-during-restart") == 0)
+  {
+    ContainerManagerStorageTestAccess::destroyDuringRestart(suite);
+    dprintf(STDOUT_FILENO, "destroy_during_restart passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector != nullptr && std::strcmp(selector, "storage-backing") == 0)
   {
     testStorageBacking(suite);
@@ -15366,6 +15472,7 @@ int main(void)
   }
 
   testReplacementWaitLifetime(suite);
+  ContainerManagerStorageTestAccess::destroyDuringRestart(suite);
   testFreshStatefulFloor(suite);
   testProtectedCousinServiceDefinitions(suite);
 
@@ -18089,6 +18196,73 @@ int main(void)
               logs.entries[0].standardOutput.equal("stdout-line\n"_ctv) &&
               logs.entries[0].standardError.equal("stderr-line\n"_ctv),
           "failed_container_retention_logs_are_retrievable");
+    }
+  }
+
+  // waitidHandler retains a failed container's files on the Neuron's Ring. A
+  // container's log can be as large as its storage, so each retained file
+  // keeps only its last failedContainerArtifactMaximumBytes and the copy time
+  // stays bounded whatever the log size; a link is not followed.
+  {
+    TemporaryDirectory artifactRoot;
+    TemporaryDirectory retentionRoot;
+    suite.expect(artifactRoot.create() && retentionRoot.create(), "failed_container_retention_bound_fixture_created");
+    if (artifactRoot.path.size() > 0 && retentionRoot.path.size() > 0)
+    {
+      std::filesystem::path artifactRootPath = filesystemPathFromString(artifactRoot.path);
+      std::filesystem::path rootfsPath = artifactRootPath / "rootfs";
+      suite.expect(createDirectoryFixture(rootfsPath / "logs"), "failed_container_retention_bound_logs_dir_created");
+      constexpr uint64_t logBytes = 256ull << 20;
+      {
+        std::ofstream log(rootfsPath / "logs" / "stdout.log", std::ios::binary);
+        std::string block(1 << 20, 'o');
+        for (uint64_t written = block.size(); written < logBytes; written += block.size()) log << block;
+        block.assign(1 << 20, 't');
+        log << block;
+      }
+      suite.expect(writeFileFixture(rootfsPath / "crashreport.txt", "crash=segv\n"), "failed_container_retention_bound_crashreport_written");
+
+      Container container = {};
+      container.plan.uuid = uint128_t(0x7124);
+      container.plan.config.applicationID = 78;
+      container.name.assign("15947919734958006184"_ctv);
+      container.pid = 4243;
+      container.artifactRootPath.assign(artifactRoot.path);
+      container.rootfsPath.assign(stringFromFilesystemPath(rootfsPath));
+      siginfo_t info = {};
+      info.si_code = CLD_DUMPED;
+      info.si_status = SIGSEGV;
+      info.si_pid = container.pid;
+
+      String retainedBundlePath = {};
+      String failure = {};
+      const auto started = std::chrono::steady_clock::now();
+      bool preserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+          retentionRoot.path, &container, info, Time::now<TimeResolution::ms>(), SIGSEGV, &retainedBundlePath, &failure);
+      const long long tookMs = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+      std::printf("failed-container retention of a %llu MiB log took %lld ms\n", (unsigned long long)(logBytes >> 20), tookMs);
+      suite.expect(preserved && failure.size() == 0, "failed_container_retention_bound_preserves_bundle");
+      std::filesystem::path kept = filesystemPathFromString(retainedBundlePath) / "logs" / "stdout.log";
+      std::error_code sizeError = {};
+      suite.expect(std::filesystem::file_size(kept, sizeError) == ContainerManager::failedContainerArtifactMaximumBytes,
+                   "failed_container_retention_bound_keeps_only_the_log_tail");
+      {
+        std::ifstream tail(kept, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(tail)), std::istreambuf_iterator<char>());
+        suite.expect(bytes.size() == ContainerManager::failedContainerArtifactMaximumBytes && bytes.size() > 0 &&
+                         bytes.back() == 't' && bytes.front() == 'o',
+                     "failed_container_retention_bound_tail_is_the_newest_output");
+      }
+      suite.expect(std::filesystem::file_size(filesystemPathFromString(retainedBundlePath) / "crashreport.txt", sizeError) == 11,
+                   "failed_container_retention_bound_small_file_is_whole");
+
+      std::filesystem::remove(rootfsPath / "crashreport.txt");
+      suite.expect(writeFileFixture(artifactRootPath / "host-file", "host-only"), "failed_container_retention_bound_link_target_written");
+      std::filesystem::create_symlink(artifactRootPath / "host-file", rootfsPath / "crashreport.txt");
+      failure.clear();
+      suite.expect(ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+                       retentionRoot.path, &container, info, Time::now<TimeResolution::ms>() + 1, SIGSEGV, &retainedBundlePath, &failure) == false,
+                   "failed_container_retention_bound_refuses_a_linked_report");
     }
   }
 

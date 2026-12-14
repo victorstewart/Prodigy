@@ -1,3 +1,4 @@
+#include <chrono>
 #include <filesystem>
 #include <string_view>
 #include <prodigy/bundle.artifact.h>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -183,6 +185,84 @@ static bool commandOutput(const String& command, String& output)
   }
 
   return pclose(pipe) == 0;
+}
+
+static bool writeFilledFile(const String& path, uint64_t bytes, uint8_t fill)
+{
+  String pathText = {};
+  pathText.assign(path);
+  const int fd = ::open(pathText.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  static uint8_t block[1 << 20];
+  std::memset(block, fill, sizeof(block));
+  bool ok = true;
+  for (uint64_t written = 0; ok && written < bytes; written += sizeof(block))
+    ok = ::write(fd, block, sizeof(block)) == ssize_t(sizeof(block));
+  ok = ::close(fd) == 0 && ok;
+  return ok;
+}
+
+static int64_t elapsedMicroseconds(std::chrono::steady_clock::time_point start)
+{
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+// The installed-bundle digest a cluster report carries is computed on the
+// Ring for every pullClusterReport. Only the first report after an install
+// may hash the file; a repeat must not read it again, and any replacement or
+// in-place write must produce the new digest.
+static void testInstalledBundleDigestReuse(TestSuite& suite, const String& tempDirectory)
+{
+  String root = {};
+  root.assign(tempDirectory);
+  root.append("/digest-reuse"_ctv);
+  String rootText = {};
+  rootText.assign(root);
+  suite.expect(::mkdir(rootText.c_str(), 0700) == 0, "digest_reuse_root");
+  String executable = {}, bundle = {}, replacement = {};
+  executable.assign(root);
+  executable.append("/prodigy"_ctv);
+  prodigyResolveInstalledBundlePathForRoot(root, bundle);
+  replacement.assign(root);
+  replacement.append("/replacement"_ctv);
+  constexpr uint64_t bundleBytes = 256ull << 20;
+  suite.expect(writeFilledFile(bundle, bundleBytes, 'a'), "digest_reuse_bundle_written");
+
+  String expected = {}, first = {}, second = {}, failure = {};
+  suite.expect(prodigyComputeFileSHA256Hex(bundle, expected, &failure), "digest_reuse_reference_digest");
+  auto start = std::chrono::steady_clock::now();
+  suite.expect(prodigyResolveInstalledBundleDigestForExecutable(executable, first) && first == expected, "digest_reuse_first_report_digest");
+  const int64_t firstMicros = elapsedMicroseconds(start);
+  start = std::chrono::steady_clock::now();
+  suite.expect(prodigyResolveInstalledBundleDigestForExecutable(executable, second) && second == expected, "digest_reuse_repeat_report_digest");
+  const int64_t repeatMicros = elapsedMicroseconds(start);
+  std::fprintf(stderr, "installed bundle digest: first=%lldus repeat=%lldus bytes=%llu\n",
+               (long long)firstMicros, (long long)repeatMicros, (unsigned long long)bundleBytes);
+  suite.expect(repeatMicros < 5'000 && repeatMicros * 10 < firstMicros, "digest_reuse_repeat_report_does_not_rehash");
+
+  // Replacement by rename, as an install publishes a bundle.
+  suite.expect(writeFilledFile(replacement, bundleBytes, 'b'), "digest_reuse_replacement_written");
+  String replacementDigest = {}, afterRename = {};
+  suite.expect(prodigyComputeFileSHA256Hex(replacement, replacementDigest, &failure), "digest_reuse_replacement_reference");
+  String replacementText = {}, bundleText = {};
+  replacementText.assign(replacement);
+  bundleText.assign(bundle);
+  suite.expect(::rename(replacementText.c_str(), bundleText.c_str()) == 0, "digest_reuse_replacement_renamed");
+  suite.expect(prodigyResolveInstalledBundleDigestForExecutable(executable, afterRename) && afterRename == replacementDigest &&
+               afterRename != expected,
+               "digest_reuse_replaced_bundle_rehashed");
+
+  // An in-place write of the same size.
+  const int fd = ::open(bundleText.c_str(), O_WRONLY | O_CLOEXEC);
+  const uint8_t changed = 'c';
+  suite.expect(fd >= 0 && ::pwrite(fd, &changed, 1, 4096) == 1 && ::close(fd) == 0, "digest_reuse_in_place_write");
+  String inPlaceExpected = {}, afterWrite = {};
+  suite.expect(prodigyComputeFileSHA256Hex(bundle, inPlaceExpected, &failure), "digest_reuse_in_place_reference");
+  suite.expect(prodigyResolveInstalledBundleDigestForExecutable(executable, afterWrite) && afterWrite == inPlaceExpected &&
+               afterWrite != replacementDigest,
+               "digest_reuse_in_place_write_rehashed");
+  (void)::unlink(bundleText.c_str());
+  (void)::rmdir(rootText.c_str());
 }
 
 static void testProtectedBundleInstall(TestSuite& suite, const String& bundlePath,
@@ -419,6 +499,7 @@ int main(int argc, char *argv[])
 
   String tempDirectory = {};
   tempDirectory.assign(tempDirectoryRaw);
+  testInstalledBundleDigestReuse(suite, tempDirectory);
   String failure = {};
   String resolvedBundlePath = {};
   suite.expect(prodigyResolveBuiltBundleArtifact(prodigyBinaryPath, resolvedBundlePath, &failure), "resolve_built_bundle_artifact");
