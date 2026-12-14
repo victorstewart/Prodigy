@@ -828,9 +828,11 @@ protected:
 
     uint64_t lastSampleNs = 0;
     uint64_t lastCpuUsageUs = 0;
+    uint64_t lastCpuWaitUs = 0;
     uint64_t lastStorageRequestNs = 0;
     uint64_t storageRequestGeneration = 0;
     bool hasLastCpuUsage = false;
+    bool hasLastCpuWait = false;
   };
 
   bytell_hash_map<uint128_t, ContainerMetricSampleState> metricSampleStateByContainer;
@@ -3134,6 +3136,21 @@ protected:
     return extractCpuUsageUsec(cpuStat, usageUsec);
   }
 
+  // Wall time in which at least one of the container's threads was runnable
+  // but not running: the "some" total of the slice's cpu.pressure.
+  static bool readContainerCpuWaitUsec(const Container *container, uint64_t& waitUsec)
+  {
+    if (container == nullptr || container->cgroup < 0)
+    {
+      return false;
+    }
+
+    String pressure;
+    Filesystem::openReadAtClose(container->cgroup, "../cpu.pressure"_ctv, pressure);
+    return pressure.size() > 0 &&
+        prodigyParseCpuPressureSomeTotalUsec(std::string(reinterpret_cast<const char *>(pressure.data()), pressure.size()), waitUsec);
+  }
+
   // Memory utilisation is the working set, not the raw charge: memory.current
   // includes inactive page cache the kernel reclaims before it would deny an
   // allocation, so a cache-heavy container would otherwise read as full and
@@ -3187,6 +3204,22 @@ protected:
     uint64_t deltaUsageUsec = usageUsec - sampleState.lastCpuUsageUs;
     sampleState.lastCpuUsageUs = usageUsec;
 
+    // Time a thread waited for a CPU counts as demand (see
+    // prodigyContainerCpuDemandPct). Without cpu.pressure (PSI disabled) or
+    // on its first reading, the sample is usage alone.
+    uint64_t deltaWaitUsec = 0;
+    uint64_t waitUsec = 0;
+    if (readContainerCpuWaitUsec(container, waitUsec))
+    {
+      if (sampleState.hasLastCpuWait && waitUsec >= sampleState.lastCpuWaitUs) deltaWaitUsec = waitUsec - sampleState.lastCpuWaitUs;
+      sampleState.lastCpuWaitUs = waitUsec;
+      sampleState.hasLastCpuWait = true;
+    }
+    else
+    {
+      sampleState.hasLastCpuWait = false;
+    }
+
     if (elapsedNs == 0)
     {
       return false;
@@ -3208,17 +3241,7 @@ protected:
       cpuBudgetCores = 1.0;
     }
 
-    double util = (double(deltaUsageUsec) * 100.0) / (elapsedUsec * cpuBudgetCores);
-    if (util < 0.0)
-    {
-      util = 0.0;
-    }
-    else if (util > 100.0)
-    {
-      util = 100.0;
-    }
-
-    utilPct = uint64_t(util + 0.5);
+    utilPct = prodigyContainerCpuDemandPct(deltaUsageUsec, deltaWaitUsec, elapsedUsec, cpuBudgetCores);
     return true;
   }
 

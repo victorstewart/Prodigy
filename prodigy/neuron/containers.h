@@ -75,7 +75,7 @@
 #include <switchboard/container.tcp.flow.route.h>
 #include <switchboard/container.link.ingress.retention.h>
 
-#define nReservedCores 2
+#define nReservedCores prodigyNeuronReservedLogicalCores
 constexpr static int containerStartupFailureExitCode = 125;
 constexpr static int containerExecInheritedFDMinimum = 64;
 constexpr static auto containerNeuronListenerFDEnvironment = "PRODIGY_NEURON_LISTENER_FD"_ctv;
@@ -135,7 +135,7 @@ static inline bool prodigyClearInheritedContainerEnvironment(void)
 
 static inline uint16_t prodigyContainerReservedCoreCount(uint32_t lcoreCount)
 {
-  return (lcoreCount > nReservedCores) ? uint16_t(nReservedCores) : uint16_t(0);
+  return uint16_t(prodigyNeuronReservedLogicalCoreCount(lcoreCount));
 }
 
 struct ProdigyLinuxCPUList {
@@ -10688,23 +10688,34 @@ public:
       availableCPUs.maxPlusOne = uint16_t(cpu + 1);
     }
 
-    // Remove OS-reserved cores from the containers slice.
+    // Remove OS-reserved cores from the containers slice, then make it a root
+    // partition: host tasks stay off its cores and the scheduler balances
+    // shared containers across them. An "isolated" partition would leave them
+    // unbalanced and invalidate every isolated container's own partition; see
+    // prodigyArrangeContainerCPUPartitions.
     String cpusRange;
+    std::string partitionFailure, childPartitionFailures;
     if (prodigyFormatLinuxCPUList(availableCPUs, cpusRange) == false ||
         requireCgroupSetting(containersFD, "cpuset.cpus"_ctv, cpusRange) == false ||
         (prodigyTestClusterOvercommitsCPUs() == false &&
-         requireCgroupSetting(
-             containersFD,
-             "cpuset.cpus.partition"_ctv,
-             "isolated"_ctv) == false))
+         prodigyArrangeContainerCPUPartitions(containersFD, partitionFailure, childPartitionFailures) == false))
     {
       if (failureReport && failureReport->size() == 0)
       {
-        failureReport->assign("no CPUs remain after reserving host cores"_ctv);
+        if (partitionFailure.empty()) failureReport->assign("no CPUs remain after reserving host cores"_ctv);
+        else failureReport->assign(String(partitionFailure.c_str()));
       }
       close(containersFD);
       close(rootFD);
       return false;
+    }
+    if (childPartitionFailures.empty() == false)
+    {
+      // A retained isolated container whose partition the kernel will not
+      // validate shares its cores. Keep the Neuron up so the Brain can see
+      // and replace it, and say so.
+      std::fprintf(stderr, "seed_root_cgroupv2_subtree_controllers container cpuset partitions invalid: %s\n",
+                   childPartitionFailures.c_str());
     }
 
     thisNeuron->lcoreCount = effectiveCPUs.maxPlusOne;
@@ -11038,26 +11049,19 @@ public:
       return -1;
     }
 
-    if (container->plan.usesSharedCPUs())
+    // A shared-CPU slice leaves cpuset.cpus empty and inherits the
+    // containers.slice cores no isolated partition holds. Listing the whole
+    // container set here would make the kernel invalidate any isolated
+    // container's partition the next time it revalidates it ("Cpu list in
+    // cpuset.cpus not exclusive").
+    if (container->plan.usesSharedCPUs() == false)
     {
-      if (prodigyFormatLinuxCPUList(containerCPUSet, path) == false)
+      path.snprintf<"{itoa}-{itoa}"_ctv>(container->lcores[0], container->lcores[container->plan.logicalCores() - 1]);
+      if (requireCgroupSetting("cpuset.cpus"_ctv, path) == false)
       {
-        if (failureReport)
-        {
-          failureReport->assign("container CPU set is unavailable"_ctv);
-        }
         Filesystem::close(middirfd);
         return -1;
       }
-    }
-    else
-    {
-      path.snprintf<"{itoa}-{itoa}"_ctv>(container->lcores[0], container->lcores[container->plan.logicalCores() - 1]);
-    }
-    if (requireCgroupSetting("cpuset.cpus"_ctv, path) == false)
-    {
-      Filesystem::close(middirfd);
-      return -1;
     }
 
     if (container->plan.usesSharedCPUs())
@@ -11099,8 +11103,16 @@ public:
 
     if (container->plan.usesIsolatedCPUs() && prodigyTestClusterOvercommitsCPUs() == false)
     {
-      if (requireCgroupSetting("cpuset.cpus.partition"_ctv, "root"_ctv) == false)
+      // The kernel accepts the write even when it cannot honour it; only the
+      // read-back says whether the cores are really exclusive.
+      std::string partition;
+      if (const char *partitionFailure = prodigyRequireRootPartitionAt(middirfd, partition))
       {
+        if (failureReport)
+        {
+          failureReport->snprintf<"required container cgroup setting cpuset.cpus.partition=root failed: {} ({})"_ctv>(
+              String(partitionFailure), String(partition.c_str()));
+        }
         Filesystem::close(middirfd);
         return -1;
       }
@@ -11354,6 +11366,42 @@ public:
             workingString.snprintf<"{itoa}-{itoa}"_ctv>(owner->lcores[0], owner->lcores[ownerCores - 1]);
             Filesystem::openWriteAtClose(slicefd, "cpuset.cpus"_ctv, workingString);
 
+            // The kernel accepts a range it cannot honour and reports the
+            // partition invalid instead. Leave the owner where it was, with
+            // its partition revalidated, and stop compacting past it; the
+            // allocation below then fails closed if no span is left.
+            std::string partition;
+            if (prodigyTestClusterOvercommitsCPUs() == false &&
+                prodigyRequireRootPartitionAt(slicefd, partition) != nullptr)
+            {
+              for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
+              {
+                thisNeuron->lcores[uint16_t(holeIndex + subIndex)] = 0;
+              }
+              for (uint16_t subIndex = 0; subIndex < ownerCores; subIndex++)
+              {
+                owner->lcores[subIndex] = uint16_t(index + subIndex);
+                thisNeuron->lcores[uint16_t(index + subIndex)] = ownerCores;
+              }
+              String previous;
+              previous.snprintf<"{itoa}-{itoa}"_ctv>(index, uint16_t(index + ownerCores - 1));
+              Filesystem::openWriteAtClose(slicefd, "cpuset.cpus"_ctv, previous);
+              std::string restored;
+              const char *restoreFailure = prodigyRequireRootPartitionAt(slicefd, restored);
+              std::fprintf(stderr,
+                           "allocateCores defrag left container %s on %s: partition for %s was %s%s%s\n",
+                           owner->name.c_str(), previous.c_str(), workingString.c_str(), partition.c_str(),
+                           restoreFailure ? "; restored partition is " : "", restoreFailure ? restored.c_str() : "");
+              std::fflush(stderr);
+              if (slicefd >= 0)
+              {
+                close(slicefd);
+              }
+              holeIndex = uint16_t(index + ownerCores);
+              index = uint16_t(index + ownerCores);
+              continue;
+            }
+
             // if any pinned threads, shift them by nShift
             int leaffd = Filesystem::openDirectoryAt(slicefd, "leaf"_ctv);
             Filesystem::openReadAtClose(leaffd, "cgroup.threads"_ctv, workingString);
@@ -11476,9 +11524,10 @@ public:
     if (applicationUsesSharedCPUs(container->plan.config))
     {
       // A shared container is not pinned, so a core step only moves its
-      // slice's cpu.max quota; it keeps running on the whole container CPU
-      // set. The quota comes from the same core-to-millicore rule the brain
-      // charged against the machine's shared pool.
+      // slice's cpu.max quota and cpu.weight; it keeps running on the
+      // container cores no dedicated container holds. The quota comes from
+      // the same core-to-millicore rule the brain charged against the
+      // machine's shared pool.
       int sliceFD = -1;
       if (openContainerSliceFD(container, sliceFD) == false)
       {
@@ -11537,12 +11586,42 @@ public:
     String cpuset;
     cpuset.snprintf<"{itoa}-{itoa}"_ctv>(lowCore, uint16_t(lowCore + targetCores - 1));
     const bool written = Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, cpuset) == int(cpuset.size());
-    close(sliceFD);
     if (written == false)
     {
+      close(sliceFD);
       if (failureReport) failureReport->assign("failed to set container CPU affinity"_ctv);
       return false;
     }
+
+    // The kernel takes the new cores out of the shared containers' CPUs at
+    // this write. It accepts a range it cannot honour (for example one that
+    // would leave a shared container with no CPU) and reports the partition
+    // invalid instead; then put the previous range back so the container
+    // keeps the grant it had, and refuse the step.
+    if (prodigyTestClusterOvercommitsCPUs() == false)
+    {
+      std::string partition;
+      if (prodigyRequireRootPartitionAt(sliceFD, partition) != nullptr)
+      {
+        String previous;
+        previous.snprintf<"{itoa}-{itoa}"_ctv>(lowCore, uint16_t(lowCore + currentCores - 1));
+        Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, previous);
+        std::string restored;
+        const char *restoreFailure = prodigyRequireRootPartitionAt(sliceFD, restored);
+        close(sliceFD);
+        if (restoreFailure != nullptr)
+        {
+          std::fprintf(stderr, "prodigy neuron container %s cpuset partition invalid after restoring %s: %s\n",
+                       container->name.c_str(), previous.c_str(), restored.c_str());
+        }
+        if (failureReport)
+        {
+          failureReport->snprintf<"container CPU partition {} is invalid: {}"_ctv>(cpuset, String(partition.c_str()));
+        }
+        return false;
+      }
+    }
+    close(sliceFD);
 
     if (targetCores > currentCores)
     {

@@ -169,13 +169,30 @@ int main()
   std::printf("pool cpuset.cpus.effective=%s", readFile(pool + "/cpuset.cpus.effective").c_str());
 
   using Clock = std::chrono::steady_clock;
+  // The Neuron's cpu_util_pct over each window, from the same parser and
+  // formula: usage alone (the old metric) and usage plus waiting.
+  auto waitTotal = [&](const std::string& slice) {
+    uint64_t total = 0;
+    return prodigyParseCpuPressureSomeTotalUsec(readFile(slice + "/cpu.pressure"), total) ? total : 0;
+  };
+  uint64_t aUsagePct = 0, bUsagePct = 0, aDemandPct = 0, bDemandPct = 0;
   auto measure = [&](double seconds, double& aCores, double& bCores) {
     const uint64_t a0 = statField(a, "usage_usec"), b0 = statField(b, "usage_usec");
+    const uint64_t aw0 = waitTotal(a), bw0 = waitTotal(b);
     const auto t0 = Clock::now();
     std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
     const double wallUS = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
-    aCores = double(statField(a, "usage_usec") - a0) / wallUS;
-    bCores = double(statField(b, "usage_usec") - b0) / wallUS;
+    const uint64_t aUsed = statField(a, "usage_usec") - a0, bUsed = statField(b, "usage_usec") - b0;
+    const uint64_t aWaited = waitTotal(a) - aw0, bWaited = waitTotal(b) - bw0;
+    aCores = double(aUsed) / wallUS;
+    bCores = double(bUsed) / wallUS;
+    aUsagePct = prodigyContainerCpuDemandPct(aUsed, 0, wallUS, 3.0);
+    bUsagePct = prodigyContainerCpuDemandPct(bUsed, 0, wallUS, 1.0);
+    aDemandPct = prodigyContainerCpuDemandPct(aUsed, aWaited, wallUS, 3.0);
+    bDemandPct = prodigyContainerCpuDemandPct(bUsed, bWaited, wallUS, 1.0);
+    std::printf("  cpu_util_pct usage-only a=%llu b=%llu, with waiting a=%llu b=%llu (waited a=%.0f%% b=%.0f%% of wall)\n",
+                (unsigned long long)aUsagePct, (unsigned long long)bUsagePct, (unsigned long long)aDemandPct,
+                (unsigned long long)bDemandPct, 100.0 * double(aWaited) / wallUS, 100.0 * double(bWaited) / wallUS);
   };
 
   // Contention: eight spinners each, far more than the pool's two CPUs can
@@ -196,6 +213,8 @@ int main()
   expect(bCores > 0 && aCores / bCores > 2.6 && aCores / bCores < 3.4, "shares follow the 3:1 requests");
   expect(aCores >= 1.5 * 0.95, "3000 millicores gets at least request / 2 = 1.5 cores");
   expect(bCores >= 0.5 * 0.95, "1000 millicores gets at least request / 2 = 0.5 cores");
+  expect(aUsagePct < 80 && bUsagePct < 80, "held to their floors, usage alone reads both slices below an 80% rule");
+  expect(aDemandPct >= 95 && bDemandPct >= 95, "counting the waiting, both starved slices read saturated");
   stop(aPids);
 
   // Alone: the 1000-millicore slice reaches its ceiling and stops there.
@@ -206,7 +225,17 @@ int main()
   std::printf("alone: b=%.3f cores throttled periods=%llu\n", bCores, (unsigned long long)throttled);
   expect(bCores >= 0.95 && bCores <= 1.03, "alone, 1000 millicores reaches its 1-core ceiling");
   expect(throttled >= 40, "the ceiling is enforced every 100 ms period");
+  expect(bUsagePct >= 95 && bDemandPct >= 95, "at its ceiling the slice reads saturated either way");
   stop(bPids);
+
+  // Quiet: one thread in the 3000-millicore slice never waits, so the metric
+  // is its usage alone, about a third of its grant, exactly as before.
+  aPids = spinIn(a + "/leaf", 1);
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  measure(4.0, aCores, bCores);
+  expect(aUsagePct >= 30 && aUsagePct <= 36 && aDemandPct <= aUsagePct + 1,
+         "a slice that never waits reads its usage alone");
+  stop(aPids);
 
   close(aFD);
   close(bFD);
