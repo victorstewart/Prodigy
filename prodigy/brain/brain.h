@@ -25362,6 +25362,7 @@ public:
   void resumeMachineClaimsIfSchedulingReady(Machine *machine)
   {
     if (!machine || machine->state != MachineState::healthy || !machine->runtimeReady) return;
+    placePendingReplacements();
     if (machine->claims.empty())
     {
       if (machine->hasCurrentStorageInventory()) retryManagedDeploymentSupply();
@@ -31489,6 +31490,19 @@ public:
     if (!statefulScaleTargetSettled(live)) return;
     const uint32_t upper = statefulShardGroupReplicaCount * (move ? deployment->nShardGroups : 1u);
     (void)requestManagedSupply(*deployment, target, ApplicationLifetime::base, upper, minimumMachines, true);
+  }
+
+  // Dead stateful members whose host cannot return and that no machine could
+  // take wait as slots on their deployment. A machine that becomes ready for
+  // scheduling offers them a home.
+  void placePendingReplacements()
+  {
+    if (!isActiveMaster()) return;
+    Vector<uint64_t> waiting;
+    for (const auto& [id, owner] : deployments)
+      if (owner && !owner->pendingReplacementGroups.empty()) waiting.push_back(id);
+    for (uint64_t id : waiting)
+      if (const auto it = deployments.find(id); it != deployments.end() && it->second) it->second->placePendingReplacements();
   }
 
   void retryManagedDeploymentSupply()

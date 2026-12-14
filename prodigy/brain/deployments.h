@@ -3607,7 +3607,8 @@ private:
   }
 
   // spinContainerForGroups is ONLY when we're adding new shard groups... as of now.. thus DataStrategy::sharding
-  void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups, Vector<ContainerView *>& containersToRedeploy, bool containersAreDead)
+  void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups, Vector<ContainerView *>& containersToRedeploy, bool containersAreDead,
+                    bool groupsAreReplacements = false)
   {
     for (auto it = containersToRedeploy.begin(); it != containersToRedeploy.end();)
     {
@@ -3882,7 +3883,7 @@ private:
                 Vector<AssignedGPUDevice> assignedGPUDevices = {};
                 bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, nullptr, schedulingConfig, assignedGPUMemoryMBs, assignedGPUDevices);
                 assert(assignedGPUs && "stateful scheduling must reserve GPUs");
-                toSchedule.push_back(planStatefulConstruction(machine, shardGroup, statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? statefulWorkerTopologyUpgradeTargetEpoch : 0, topologyUpgradeConstructionDataStrategy(shardGroup), std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
+                toSchedule.push_back(planStatefulConstruction(machine, shardGroup, statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) ? statefulWorkerTopologyUpgradeTargetEpoch : 0, groupsAreReplacements ? DataStrategy::seeding : topologyUpgradeConstructionDataStrategy(shardGroup), std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
 
                 it = spinContainerForGroups.erase(it);
               }
@@ -3957,7 +3958,7 @@ private:
             Vector<AssignedGPUDevice> assignedGPUDevices = {};
             bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, ticket, nullptr, schedulingConfig, assignedGPUMemoryMBs, assignedGPUDevices);
             assert(assignedGPUs && "claimed stateful shard placement must consume reserved GPUs");
-            toSchedule.push_back(planStatefulConstruction(machine, shardGroup, topologyEpoch, topologyUpgradeConstructionDataStrategy(shardGroup), std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
+            toSchedule.push_back(planStatefulConstruction(machine, shardGroup, topologyEpoch, groupsAreReplacements ? DataStrategy::seeding : topologyUpgradeConstructionDataStrategy(shardGroup), std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices)));
           }
           else // containersToRedeploy
           {
@@ -4010,7 +4011,75 @@ private:
         it = containersToRedeploy.erase(it);
       }
     }
+
+    // A dead member that no machine took, on a host that cannot take it back
+    // (retired, removed or failed), would otherwise stay scheduled there and
+    // never start. Release its view; its group's slot waits for the next
+    // machine that becomes ready for scheduling. A member whose host may still
+    // return keeps waiting on that host (8f089f86f).
+    if (containersAreDead)
+    {
+      for (ContainerView *container : containersToRedeploy)
+      {
+        if (container == nullptr || containers.contains(container) == false || canRecoverOnOriginalHost(container)) continue;
+        basics_log("spinStateful replacement pending deploymentID=%llu uuid=%llu shardGroup=%u: no schedulable machine and its host cannot return\n",
+                   (unsigned long long)plan.config.deploymentID(), (unsigned long long)container->uuid, unsigned(container->shardGroup));
+        pendingReplacementGroups.push_back(container->shardGroup);
+        container->plannedWork = nullptr;
+        destructContainer(container);
+        containerDestroyed(container);
+      }
+    }
+    if (groupsAreReplacements)
+      for (uint32_t shardGroup : spinContainerForGroups) pendingReplacementGroups.push_back(shardGroup);
   }
+
+public:
+
+  // Shard-group slots of dead members that no machine could take. Each is
+  // placed, seeding from its group, when a machine becomes ready.
+  Vector<uint32_t> pendingReplacementGroups;
+
+  // Set while recovery plans the members a group lacks; see
+  // recordUnplacedReplacements.
+  bool recordUnplacedReplacementSlots = false;
+
+  // A group short of its replica target that keeps a live member lost that
+  // member's replacement: its unplaced slots wait as pending replacements.
+  void recordUnplacedReplacements(const Vector<uint32_t>& unplaced, const Vector<uint32_t>& placedFromClaims)
+  {
+    Vector<uint32_t> remaining = unplaced;
+    for (uint32_t shardGroup : placedFromClaims)
+      if (auto it = std::find(remaining.begin(), remaining.end(), shardGroup); it != remaining.end()) remaining.erase(it);
+    pendingReplacementGroups.clear();
+    for (uint32_t shardGroup : remaining)
+      if (containersByShardGroup[shardGroup].size() > 0) pendingReplacementGroups.push_back(shardGroup);
+    if (!pendingReplacementGroups.empty())
+      basics_log("recovered pending replacements deploymentID=%llu slots=%u: no ready machine can take them\n",
+                 (unsigned long long)plan.config.deploymentID(), unsigned(pendingReplacementGroups.size()));
+  }
+
+  void placePendingReplacements(void)
+  {
+    if (pendingReplacementGroups.empty() || !plan.isStateful || thisBrain == nullptr ||
+        thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) co_return;
+    Vector<uint32_t> groups = std::move(pendingReplacementGroups);
+    pendingReplacementGroups.clear();
+    basics_log("placePendingReplacements deploymentID=%llu slots=%u: a machine became ready\n",
+               (unsigned long long)plan.config.deploymentID(), unsigned(groups.size()));
+    CoroutineStack *coro = new CoroutineStack();
+    Vector<ContainerView *> none = {};
+    if (uint32_t index = coro->nextSuspendIndex(); coro->didSuspend([&] { spinStateful(coro, groups, none, false, true); }))
+    {
+      ++nSuspended;
+      co_await coro->suspendAtIndex(index);
+      --nSuspended;
+    }
+    delete coro;
+    if (!toSchedule.empty()) schedule(nullptr);
+  }
+
+private:
 
   // A replacement into the newest shard group while it grows seeds from that
   // group's healthy members. With none healthy it has no source: its slot is
@@ -10074,7 +10143,13 @@ public:
         stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
 
+      // A new master does not inherit the old master's pending replacement
+      // slots. It derives them again here, from the plan's replica target and
+      // the members the Neurons report, so a slot no machine can take still
+      // waits for the next machine that becomes ready.
+      recordUnplacedReplacementSlots = plan.isStateful;
       architect(nullptr, false, recoveredPendingStatelessPlan, recoveredPendingStatelessPlan);
+      recordUnplacedReplacementSlots = false;
 
       if (toSchedule.size() > 0)
       {
@@ -17085,6 +17160,7 @@ public:
         if (onlyMeasure == false)
         {
           noteShardGroupSeparationHold(shardsForCreation, placedFromClaims, refusedBySeparation);
+          if (recordUnplacedReplacementSlots) recordUnplacedReplacements(shardsForCreation, placedFromClaims);
         }
       }
       else
