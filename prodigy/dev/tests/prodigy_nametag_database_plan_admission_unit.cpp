@@ -364,6 +364,12 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
       String failure = {};
       return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
     };
+    brainIdentity.reserved.erase("RoleForeign"_ctv);
+    const uint32_t requestsBefore = brainIdentity.reserveRequests;
+    const bool foreignRefused = !advertising("${service:RoleForeign/clients}");
+    suite.expect(foreignRefused && brainIdentity.reserved.find("RoleForeign"_ctv) == brainIdentity.reserved.end() &&
+                     brainIdentity.reserveRequests == requestsBefore + 1,
+                 "deploy_refuses_advertising_another_applications_role_before_reserving_it");
     suite.expect(advertising("${service:RoleClient/clients}") && !advertising("${service:RoleStore/clients}"),
                  "deploy_refuses_a_plan_advertising_another_applications_role");
     DeploymentPlan foreign = {};

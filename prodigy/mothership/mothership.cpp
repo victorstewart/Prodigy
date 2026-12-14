@@ -22621,9 +22621,24 @@ LOCAL_RUNTIME
 
   // Reserves each referenced application that is missing, so deploy order does
   // not matter, and replaces every placeholder with its role service.
-  bool resolveDeferredServiceReferences(DeploymentPlan& plan, Vector<MothershipDeferredServiceReference>& deferred, String& failure)
+  bool resolveDeferredServiceReferences(DeploymentPlan& plan, const String& planName,
+                                        Vector<MothershipDeferredServiceReference>& deferred, String& failure)
   {
     failure.clear();
+    // ${service:B/role} may be subscribed to, never advertised, by plan A.
+    // Refuse before anything is reserved.
+    for (const MothershipDeferredServiceReference& declared : deferred)
+    {
+      bool advertised = false;
+      for (const Advertisement& advertisement : plan.advertisements)
+        advertised = advertised || advertisement.service == declared.placeholder;
+      if (advertised && declared.applicationName.equals(planName) == false)
+      {
+        failure.snprintf<"invalid plan: {} advertises {}, a role of another application"_ctv>(planName, declared.reference);
+        std::fprintf(stderr, "%s\n", failure.c_str());
+        return false;
+      }
+    }
     for (MothershipDeferredServiceReference& declared : deferred)
     {
       ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(declared.applicationName);
@@ -22683,10 +22698,10 @@ LOCAL_RUNTIME
       if (replaced == false) advertisements.push_back(advertisement);
     }
     plan.advertisements = std::move(advertisements);
-    // ${service:B/role} may be subscribed to, never advertised, by plan A.
+    // A compiled service name may also name another application's role.
     if (prodigyValidatePlanAdvertisesOwnApplication(plan, failure) == false)
     {
-      basics_log("%s\n", failure.c_str());
+      std::fprintf(stderr, "%s\n", failure.c_str());
       return false;
     }
     return true;
@@ -25517,7 +25532,7 @@ LOCAL_RUNTIME
       return false;
     }
 
-    if (resolveDeferredServiceReferences(plan, deferredServiceReferences, deploymentFailure) == false)
+    if (resolveDeferredServiceReferences(plan, applicationName, deferredServiceReferences, deploymentFailure) == false)
     {
       if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
       return false;
