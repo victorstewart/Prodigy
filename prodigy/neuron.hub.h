@@ -695,6 +695,11 @@ public:
       parameters.nLogicalCores = answer.nLogicalCores;
       parameters.memoryMB = answer.memoryMB;
       parameters.storageMB = answer.storageMB;
+      if (answer.cpuMode == ProdigyWire::ResourceDeltaCPUMode::dedicated)
+      {
+        parameters.lowCPU = answer.lowCPU;
+        parameters.highCPU = answer.highCPU;
+      }
     }
     pendingResourceDeltaReply = payload;
     return queuePackedFrame(ContainerTopic::resourceDelta, payload);
@@ -709,24 +714,32 @@ public:
     answer.cpuMillis = cpuMillis;
     answer.memoryMB = memoryMB;
     answer.storageMB = storageMB;
+    answer.reasonCode = ProdigyWire::ResourceDeltaReasonCode::unspecified;
     answer.reason.clear();
     return answerResourceDelta(std::move(answer));
   }
 
-  bool rejectResourceDelta(uint64_t deltaID, const String& reason)
+  // code says why in machine-readable form: relaunchRequired when only a
+  // relaunch at the new size can do it, belowAllocated when the target is
+  // below what the store has allocated.
+  bool rejectResourceDelta(uint64_t deltaID, const String& reason,
+                           ProdigyWire::ResourceDeltaReasonCode code = ProdigyWire::ResourceDeltaReasonCode::unspecified)
   {
     ProdigyWire::ResourceDelta answer = pendingResourceDelta;
     answer.phase = ProdigyWire::ResourceDeltaPhase::rejected;
     answer.deltaID = deltaID;
+    answer.reasonCode = code;
     answer.reason.assign(reason);
     return answerResourceDelta(std::move(answer));
   }
 
-  bool deferResourceDelta(uint64_t deltaID, const String& reason)
+  bool deferResourceDelta(uint64_t deltaID, const String& reason,
+                          ProdigyWire::ResourceDeltaReasonCode code = ProdigyWire::ResourceDeltaReasonCode::unspecified)
   {
     ProdigyWire::ResourceDelta answer = pendingResourceDelta;
     answer.phase = ProdigyWire::ResourceDeltaPhase::deferred;
     answer.deltaID = deltaID;
+    answer.reasonCode = code;
     answer.reason.assign(reason);
     return answerResourceDelta(std::move(answer));
   }
@@ -870,6 +883,11 @@ public:
             parameters.nLogicalCores = request.nLogicalCores;
             parameters.memoryMB = request.memoryMB;
             parameters.storageMB = request.storageMB;
+            if (request.cpuMode == ProdigyWire::ResourceDeltaCPUMode::dedicated)
+            {
+              parameters.lowCPU = request.lowCPU;
+              parameters.highCPU = request.highCPU;
+            }
           }
           break;
         }

@@ -812,7 +812,7 @@ constexpr inline uint32_t containerResourceObservationReasonMaxBytes = 256;
 
 static bool extractContainerResourceObservation(uint8_t *& cursor, uint8_t *terminal,
     uint128_t& uuid, uint16_t& cores, uint32_t& memoryMB, uint32_t& storageMB, uint8_t& applied,
-    uint64_t *deltaID = nullptr, uint8_t *outcome = nullptr, String *reason = nullptr)
+    uint64_t *deltaID = nullptr, uint8_t *outcome = nullptr, String *reason = nullptr, uint8_t *reasonCode = nullptr)
 {
   uint8_t version = 0;
   if (!(extractFixed(cursor, terminal, version) && (version == 1 || version == containerResourceObservationResizeAdoptionVersion) &&
@@ -822,17 +822,19 @@ static bool extractContainerResourceObservation(uint8_t *& cursor, uint8_t *term
         extractFixed(cursor, terminal, storageMB) &&
         extractFixed(cursor, terminal, applied) && applied <= 1)) return false;
   uint64_t id = 0;
-  uint8_t result = 0;
+  uint8_t result = 0, code = 0;
   String text = {};
   if (version == containerResourceObservationResizeAdoptionVersion &&
       !(extractFixed(cursor, terminal, id) && id != 0 &&
         extractFixed(cursor, terminal, result) && result <= containerResourceObservationOutcomeMax &&
+        extractFixed(cursor, terminal, code) && code <= uint8_t(ProdigyWire::ResourceDeltaReasonCode::belowAllocated) &&
         extractVariableStringView(cursor, terminal, text) && text.size() <= containerResourceObservationReasonMaxBytes))
     return false;
   if (cursor != terminal) return false;
   if (deltaID) *deltaID = id;
   if (outcome) *outcome = result;
   if (reason) reason->assign(text);
+  if (reasonCode) *reasonCode = code;
   return true;
 }
 

@@ -17972,6 +17972,7 @@ public:
         adoption.deferredSinceMs = record->deferredSinceMs;
         if (record->deferredSinceMs > 0)
           adoption.deferredAgeSeconds = std::max<int64_t>(0, (Time::now<TimeResolution::ms>() - record->deferredSinceMs) / 1000);
+        adoption.reasonCode = record->reasonCode;
         adoption.reason.assign(record->reason);
         report.storeAdoptions.push_back(std::move(adoption));
       }

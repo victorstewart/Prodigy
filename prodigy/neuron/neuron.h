@@ -6870,7 +6870,8 @@ public:
       case ProdigyResizeAdoptionQueue::Admission::start:
         {
           performContainerResizeAction(container,
-              container->resize.current.begin(request, currentResizeGrant(container), container->resizeDeclaration));
+              container->resize.current.begin(request, currentResizeGrant(container), container->resizeDeclaration,
+                                             container->resizeDeclarationSeen));
           break;
         }
       case ProdigyResizeAdoptionQueue::Admission::coalesced:
@@ -6945,7 +6946,8 @@ public:
       const ProdigyResizeGrant target = resize.target();
       const uint128_t uuid = container->plan.uuid;
       const uint64_t deltaID = resize.request.deltaID;
-      ContainerManager::applyContainerResizeGrant(container, target.cores, target.memoryMB, target.storageMB,
+      ContainerManager::applyContainerResizeGrant(container, target.cores, target.memoryMB,
+          std::max(target.storageMB, container->plan.config.storageMB),
           [this, uuid, deltaID](bool ok, const String& failure) {
             auto it = containers.find(uuid);
             if (it == containers.end() || !it->second->resize.active ||
@@ -6965,7 +6967,8 @@ public:
       ProdigyResizeAdoptionQueue::Queued next = {};
       if (container->resize.finish(action, next))
         performContainerResizeAction(container,
-            container->resize.current.begin(next.request, currentResizeGrant(container), container->resizeDeclaration));
+            container->resize.current.begin(next.request, currentResizeGrant(container), container->resizeDeclaration,
+                                             container->resizeDeclarationSeen));
     }
   }
 
@@ -6988,7 +6991,7 @@ public:
       Message::construct(brain->wBuffer, NeuronTopic::adjustContainerResources,
           ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion,
           container->plan.uuid, held.cores, held.memoryMB, held.storageMB, uint8_t(action.granted),
-          deltaID, uint8_t(action.outcome), reason);
+          deltaID, uint8_t(action.outcome), uint8_t(action.reasonCode), reason);
     }
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
@@ -7031,8 +7034,10 @@ public:
         {
           // Validated above: empty, or the resize adoption declaration.
           (void)ProdigyWire::deserializeResizeAdoptionDeclaration(args, uint64_t(terminal - args), container->resizeDeclaration);
+          container->resizeDeclarationSeen = true;
           // A pending resize is asked again, with its deltaID, after the
-          // ready frame of every new container connection.
+          // ready frame of every new container connection; one that waited
+          // for the first ready frame starts now.
           if (container->resize.active)
             performContainerResizeAction(container, container->resize.current.containerReady(container->resizeDeclaration));
           container->noteHealthyReported();
@@ -10376,8 +10381,17 @@ public:
             request.nLogicalCores = targetCores;
             request.cpuMillis = uint32_t(applicationRequestedCPUMillis(target));
             request.memoryMB = targetMemoryMB;
-            // Storage never shrinks in place.
-            request.storageMB = std::max(targetStorageMB, container->plan.config.storageMB);
+            // The request states the real target of every dimension; the
+            // Neuron's own step never shrinks a storage partition.
+            request.storageMB = targetStorageMB;
+            if (request.cpuMode == ProdigyWire::ResourceDeltaCPUMode::dedicated && container->plan.config.nLogicalCores > 0)
+            {
+              // A dedicated range always grows or shrinks from its low core
+              // (applyContainerCPUCoreTarget), so the target range is known
+              // before the container is asked.
+              request.lowCPU = container->lcores[0];
+              request.highCPU = uint16_t(container->lcores[0] + targetCores - 1);
+            }
             request.isDownscale = isDownscale;
             request.graceSeconds = graceSeconds;
             admitContainerResize(container, request, observationVersion);

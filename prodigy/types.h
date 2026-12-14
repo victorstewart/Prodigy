@@ -5923,6 +5923,8 @@ enum class ProdigyResizeOutcome : uint8_t {
 };
 
 constexpr static uint8_t prodigyResizeOutcomeMax = uint8_t(ProdigyResizeOutcome::failed);
+// ProdigyWire::ResourceDeltaReasonCode::belowAllocated, the largest reason code.
+constexpr static uint8_t prodigyResizeReasonCodeMax = 2;
 
 class DeploymentStatusReport {
 public:
@@ -6020,7 +6022,19 @@ public:
     // its age in seconds when the report was made.
     int64_t deferredSinceMs = 0;
     int64_t deferredAgeSeconds = 0;
+    // ProdigyWire::ResourceDeltaReasonCode of a rejection or deferral.
+    uint8_t reasonCode = 0;
     String reason;
+
+    static const char *reasonCodeName(uint8_t value)
+    {
+      switch (value)
+      {
+        case 1: return "relaunchRequired";
+        case 2: return "belowAllocated";
+        default: return "unspecified";
+      }
+    }
 
     static const char *outcomeName(uint8_t value)
     {
@@ -6041,6 +6055,8 @@ public:
       string.appendTabs(nTabs);
       String name = {};
       name.assign(outcomeName(outcome));
+      String code = {};
+      code.assign(reasonCodeName(reasonCode));
       switch (ProdigyResizeOutcome(outcome))
       {
         case ProdigyResizeOutcome::adopted:
@@ -6058,14 +6074,14 @@ public:
               since[0] = '\0';
             String sinceText = {};
             sinceText.assign(since);
-            string.snprintf_tab_add<"storeAdoption=deferred reason=\"{}\" since={} ageSeconds={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
-                nTabs, reason, sinceText, deferredAgeSeconds, deltaID, uuid);
+            string.snprintf_tab_add<"storeAdoption=deferred reason=\"{}\" code={} since={} ageSeconds={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
+                nTabs, reason, code, sinceText, deferredAgeSeconds, deltaID, uuid);
             break;
           }
         case ProdigyResizeOutcome::rejected:
           {
-            string.snprintf_tab_add<"storeAdoption=rejected reason=\"{}\" failures={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
-                nTabs, reason, failures, deltaID, uuid);
+            string.snprintf_tab_add<"storeAdoption=rejected reason=\"{}\" code={} failures={itoa} deltaID={itoa} uuid={itoa}\n"_ctv>(
+                nTabs, reason, code, failures, deltaID, uuid);
             break;
           }
         default:
@@ -6090,6 +6106,7 @@ public:
     serializer.value4b(adoption.storageMB);
     serializer.value8b(adoption.deferredSinceMs);
     serializer.value8b(adoption.deferredAgeSeconds);
+    serializer.value1b(adoption.reasonCode);
     serializer.text1b(adoption.reason, 256);
   }
 
@@ -11046,6 +11063,8 @@ public:
   uint32_t adoptedStorageMB = 0;
   // Wall-clock UTC ms of this deltaID's first deferral; 0 if never deferred.
   int64_t deferredSinceMs = 0;
+  // ProdigyWire::ResourceDeltaReasonCode of the latest rejection or deferral.
+  uint8_t reasonCode = 0;
   String reason;
 
   // Sent and not finished: the member is still being resized.
@@ -11061,7 +11080,7 @@ public:
         isDownscale == other.isDownscale && answered == other.answered && outcome == other.outcome &&
         failures == other.failures && adoptedCores == other.adoptedCores && adoptedMemoryMB == other.adoptedMemoryMB &&
         adoptedStorageMB == other.adoptedStorageMB && deferredSinceMs == other.deferredSinceMs &&
-        reason.equals(other.reason);
+        reasonCode == other.reasonCode && reason.equals(other.reason);
   }
   bool operator!=(const ProdigyResizeAdoptionRecord& other) const { return !(*this == other); }
 };
@@ -11083,6 +11102,7 @@ static void serialize(S&& serializer, ProdigyResizeAdoptionRecord& record)
   serializer.value4b(record.adoptedMemoryMB);
   serializer.value4b(record.adoptedStorageMB);
   serializer.value8b(record.deferredSinceMs);
+  serializer.value1b(record.reasonCode);
   serializer.text1b(record.reason, prodigyResizeAdoptionReasonMaxBytes);
 }
 
@@ -11094,7 +11114,8 @@ static bool prodigyResizeAdoptionRecordsValid(const Vector<ProdigyResizeAdoption
   {
     const auto& record = records[index];
     if (record.containerUUID == 0 || record.deltaID == 0 || record.deltaID >= nextDeltaID ||
-        record.outcome > prodigyResizeOutcomeMax || record.reason.size() > prodigyResizeAdoptionReasonMaxBytes ||
+        record.outcome > prodigyResizeOutcomeMax || record.reasonCode > prodigyResizeReasonCodeMax ||
+        record.reason.size() > prodigyResizeAdoptionReasonMaxBytes ||
         (index > 0 && !(records[index - 1].containerUUID < record.containerUUID)))
       return false;
   }

@@ -68,6 +68,13 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
       request.cpuMillis = uint32_t(cores) * 1000;
       request.memoryMB = memoryMB;
       request.storageMB = storageMB;
+      // A dedicated grant states its CPU range; a shared one has none.
+      request.cpuMode = lowCPU >= 0 ? ProdigyWire::ResourceDeltaCPUMode::dedicated : ProdigyWire::ResourceDeltaCPUMode::shared;
+      if (lowCPU >= 0)
+      {
+        request.lowCPU = uint16_t(lowCPU);
+        request.highCPU = uint16_t(lowCPU + cores - 1);
+      }
       request.isDownscale = isDownscale;
       request.graceSeconds = graceSeconds;
       delivered = ProdigyWire::serializeResourceDelta(payload, request) &&
@@ -102,13 +109,14 @@ static bool deliverResourceDeltaToContainerHub(uint16_t cores, uint32_t memoryMB
 // The Neuron's version-2 reply to a resize adoption request.
 static bool sendResizeAdoptionReply(StreamingTestBrain& brain, Machine& machine, uint128_t uuid, uint16_t cores,
                                     uint32_t memoryMB, uint32_t storageMB, bool granted, uint64_t deltaID,
-                                    ProdigyResizeOutcome outcome, const String& reason)
+                                    ProdigyResizeOutcome outcome, const String& reason,
+                                    ProdigyWire::ResourceDeltaReasonCode code = ProdigyWire::ResourceDeltaReasonCode::unspecified)
 {
   // Exactly the frame the Neuron constructs (replyContainerResize).
   String reply = {};
   Message::construct(reply, NeuronTopic::adjustContainerResources,
                      ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion, uuid, cores, memoryMB,
-                     storageMB, uint8_t(granted), deltaID, uint8_t(outcome), reason);
+                     storageMB, uint8_t(granted), deltaID, uint8_t(outcome), uint8_t(code), reason);
   Message *message = reinterpret_cast<Message *>(reply.data());
   const bool valid = ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal());
   if (valid) brain.neuronHandler(&machine.neuron, message);
@@ -1723,23 +1731,48 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
                      !ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, containers[1].uuid) &&
                      deployment.nShardGroups == groupsBefore,
                  "resize_adoption_second_rejection_marks_resize_refused_without_horizontal_growth");
+
+    // A rejection that names why (relaunchRequired) is never retried: the
+    // same delta cannot succeed. It is recorded and reported with its code.
+    clearNeuronBuffers();
+    const bool dispatched = brain.dispatchResizeGrant(&containers[2], 9, memoryMB, storageMB, false, 0);
+    durableResizeRequests(brain);
+    const auto *third = brain.resizeAdoptionRecordView(containers[2].uuid);
+    const uint64_t thirdID = third ? third->deltaID : 0;
+    const bool asked = dispatched && third != nullptr && third->outstanding() &&
+        countFrames(NeuronTopic::adjustContainerResources) == 1;
+    clearNeuronBuffers();
+    reason.assign("caches sized at start"_ctv);
+    (void)sendResizeAdoptionReply(brain, machines[2], containers[2].uuid, 8, memoryMB, storageMB, false, thirdID,
+                                  ProdigyResizeOutcome::rejected, reason, ProdigyWire::ResourceDeltaReasonCode::relaunchRequired);
+    durableResizeRequests(brain);
+    third = brain.resizeAdoptionRecordView(containers[2].uuid);
+    String relaunchPrinted = {};
+    deployment.generateReport().stringify(relaunchPrinted, 0);
+    suite.expect(asked && third != nullptr && third->deltaID == thirdID && !third->outstanding() &&
+                     third->reasonCode == uint8_t(ProdigyWire::ResourceDeltaReasonCode::relaunchRequired) &&
+                     countFrames(NeuronTopic::adjustContainerResources) == 0 &&
+                     deployment.nShardGroups == groupsBefore &&
+                     std::string_view(reinterpret_cast<const char *>(relaunchPrinted.data()), relaunchPrinted.size())
+                         .find("code=relaunchRequired") != std::string_view::npos,
+                 "resize_adoption_coded_rejection_is_not_retried_and_reports_its_code");
   }
 
   // The container hub installs the delivered core count on an accepted
-  // delta. It does not compute a CPU range from the count: the cpuset can be
-  // compacted later without telling the container, so the range is read
-  // from the kernel. No worker count crosses the frame.
+  // delta, and a dedicated grant's CPU range exactly as the frame states it:
+  // the store never infers the range from its old lowCPU. A shared grant
+  // carries no range. No worker count crosses the frame.
   bool isolatedAck = false, sharedAck = false;
   uint32_t ignoredMemoryMB = 0;
   int isolatedHighCPU = 0, sharedHighCPU = 0;
   uint16_t isolatedCores = 0, sharedCores = 0;
   suite.expect(deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, isolatedAck, ignoredMemoryMB, 8,
                                                   &isolatedHighCPU, &isolatedCores) &&
-                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 8 &&
+                   isolatedAck && isolatedCores == 5 && isolatedHighCPU == 12 &&
                    deliverResourceDeltaToContainerHub(5, 512, 1024, false, 0, sharedAck, ignoredMemoryMB, -1,
                                                       &sharedHighCPU, &sharedCores) &&
                    sharedAck && sharedCores == 5 && sharedHighCPU == -1,
-               "resource_delta_hub_installs_the_cores_and_leaves_the_cpu_range_to_the_kernel");
+               "resource_delta_hub_installs_the_cores_and_the_stated_dedicated_cpu_range");
 
   for (uint32_t i = 0; i < 3; ++i)
   {

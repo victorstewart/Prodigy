@@ -1479,6 +1479,8 @@ public:
   // Resize adoption, declared in the container's latest ready frame. An
   // empty ready frame declares none.
   ProdigyWire::ResizeAdoptionDeclaration resizeDeclaration = {};
+  // False until this container's first ready frame.
+  bool resizeDeclarationSeen = false;
   // The resize in flight (its adoption timer is resourceDeltaTimer) and the
   // newest one queued behind it. Not persisted: after a Neuron restart the
   // Brain sends the pending resize again with the same deltaID.

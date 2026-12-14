@@ -18,6 +18,8 @@
 // - Deferred: the timer does not run while the latest answer is deferred; a
 //   later adopted answer that does not yet meet the target restarts it.
 // - Only the pending deltaID is answered; other ids are ignored.
+// - Before the container's first ready frame its declaration is unknown: the
+//   request waits for that frame, and the timer starts there, not at send.
 
 struct ProdigyResizeGrant {
   uint16_t cores = 0;
@@ -48,10 +50,11 @@ public:
     bool finished = false;     // this resize is over
     ProdigyResizeOutcome outcome = ProdigyResizeOutcome::notDeclared;
     bool granted = false;      // the cgroup holds the target after this action
+    ProdigyWire::ResourceDeltaReasonCode reasonCode = ProdigyWire::ResourceDeltaReasonCode::unspecified;
     String reason;
   };
 
-  enum class Stage : uint8_t { applying, asking, finished };
+  enum class Stage : uint8_t { awaitingReady, applying, asking, finished };
 
   ProdigyWire::ResourceDelta request = {};
   ProdigyResizeGrant previous = {};
@@ -85,13 +88,28 @@ public:
            values.storageMB >= goal.storageMB;
   }
 
+  // declarationKnown: the container has sent a ready frame, so declaration
+  // is its own. Otherwise the resize waits for containerReady().
   Action begin(const ProdigyWire::ResourceDelta& delta, const ProdigyResizeGrant& current,
-               const ProdigyWire::ResizeAdoptionDeclaration& declaration)
+               const ProdigyWire::ResizeAdoptionDeclaration& declaration, bool declarationKnown = true)
   {
     request = delta;
     request.phase = ProdigyWire::ResourceDeltaPhase::request;
+    request.reasonCode = ProdigyWire::ResourceDeltaReasonCode::unspecified;
     request.reason.clear();
     previous = current;
+    timerRunning = deferred = granted = answered = false;
+    adopted = {};
+    if (!declarationKnown)
+    {
+      stage = Stage::awaitingReady;
+      return {};
+    }
+    return start(declaration);
+  }
+
+  Action start(const ProdigyWire::ResizeAdoptionDeclaration& declaration)
+  {
     declared = declaration.acknowledgesResize;
     timeoutSeconds = declaration.adoptionTimeoutSeconds;
     timerRunning = deferred = granted = answered = false;
@@ -158,6 +176,7 @@ public:
       action.reply = true;
       action.granted = granted;
       action.outcome = ProdigyResizeOutcome::deferred;
+      action.reasonCode = reply.reasonCode;
       action.reason.assign(reply.reason);
       return action;
     }
@@ -170,6 +189,7 @@ public:
       granted = false;
       action.reply = action.finished = true;
       action.outcome = ProdigyResizeOutcome::rejected;
+      action.reasonCode = reply.reasonCode;
       action.reason.assign(reply.reason);
       stage = Stage::finished;
       return action;
@@ -222,6 +242,8 @@ public:
   // declares adoption completes on the Neuron's own step.
   Action containerReady(const ProdigyWire::ResizeAdoptionDeclaration& declaration)
   {
+    // The first ready frame: the request starts now, under that declaration.
+    if (stage == Stage::awaitingReady) return start(declaration);
     Action action = {};
     if (stage != Stage::asking) return action;
     if (declaration.acknowledgesResize)

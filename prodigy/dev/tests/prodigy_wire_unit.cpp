@@ -1775,6 +1775,58 @@ static void testStatefulShardGroupsWire(TestSuite& suite)
 }
 
 // The Neuron's resize adoption decisions (prodigy/neuron/resize.adoption.h).
+static void testResizeAdoptionWaitsForTheReadyFrame(TestSuite& suite)
+{
+  ProdigyWire::ResizeAdoptionDeclaration declared = {};
+  declared.acknowledgesResize = true;
+  declared.adoptionTimeoutSeconds = 9;
+  const ProdigyResizeGrant previous = {2, 2000, 1024, 4096};
+  ProdigyWire::ResourceDelta delta = {};
+  delta.deltaID = 31;
+  delta.nLogicalCores = 4;
+  delta.cpuMillis = 4000;
+  delta.memoryMB = 2048;
+  delta.storageMB = 4096;
+  {
+    // Sent before the first ready frame: nothing happens, and no timer runs,
+    // until that frame declares adoption.
+    ProdigyResizeAdoption resize;
+    auto action = resize.begin(delta, previous, {}, false);
+    const bool waits = !action.apply && !action.send && !action.armTimer && !action.reply &&
+        resize.stage == ProdigyResizeAdoption::Stage::awaitingReady;
+    action = resize.containerReady(declared);
+    const bool applies = action.apply && !action.armTimer;
+    action = resize.applied(true);
+    suite.expect(waits && applies && action.send && action.armTimer && resize.timeoutSeconds == 9,
+                 "resize_adoption_timer_starts_at_the_ready_frame_not_at_send");
+  }
+  {
+    // A first ready frame that does not declare adoption: the Neuron's own
+    // step, reported notDeclared.
+    ProdigyResizeAdoption resize;
+    (void)resize.begin(delta, previous, {}, false);
+    auto action = resize.containerReady({});
+    const bool applies = action.apply && !action.armTimer;
+    action = resize.applied(true);
+    suite.expect(applies && action.reply && action.finished && action.granted &&
+                     action.outcome == ProdigyResizeOutcome::notDeclared,
+                 "resize_adoption_undeclared_first_ready_frame_completes_not_declared");
+  }
+  {
+    // A rejection's code reaches the Brain's reply.
+    ProdigyResizeAdoption resize;
+    (void)resize.begin(delta, previous, declared);
+    (void)resize.applied(true);
+    ProdigyWire::ResourceDelta reply = delta;
+    reply.phase = ProdigyWire::ResourceDeltaPhase::rejected;
+    reply.reasonCode = ProdigyWire::ResourceDeltaReasonCode::relaunchRequired;
+    const auto action = resize.answer(reply);
+    suite.expect(action.reply && action.outcome == ProdigyResizeOutcome::rejected && action.revert &&
+                     action.reasonCode == ProdigyWire::ResourceDeltaReasonCode::relaunchRequired,
+                 "resize_adoption_rejection_carries_its_reason_code");
+  }
+}
+
 static void testResizeAdoptionDecisions(TestSuite& suite)
 {
   using Phase = ProdigyWire::ResourceDeltaPhase;
@@ -1963,6 +2015,7 @@ int main(int argc, char **argv)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   testResizeAdoptionDecisions(suite);
+  testResizeAdoptionWaitsForTheReadyFrame(suite);
   suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),
                            "statefulStoreSeedPairingPreflight") == 0,
                "mothership_names_stateful_seed_pairing_preflight");
@@ -2856,7 +2909,7 @@ int main(int argc, char **argv)
     request.graceSeconds = 30;
     String encoded;
     ProdigyWire::ResourceDelta decoded = {};
-    suite.expect(ProdigyWire::serializeResourceDelta(encoded, request) && encoded.size() == 32 &&
+    suite.expect(ProdigyWire::serializeResourceDelta(encoded, request) && encoded.size() == 37 &&
                      ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded) && decoded == request,
                  "resource_delta_v2_request_roundtrip_wire");
 
@@ -2877,6 +2930,43 @@ int main(int argc, char **argv)
     invalid = request;
     invalid.deltaID = 0;
     suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_requires_delta_id");
+
+    // A dedicated grant states its CPU range; a shared one carries none.
+    ProdigyWire::ResourceDelta dedicated = request;
+    dedicated.cpuMode = ProdigyWire::ResourceDeltaCPUMode::dedicated;
+    dedicated.nLogicalCores = 4;
+    dedicated.cpuMillis = 4000;
+    dedicated.lowCPU = 12;
+    dedicated.highCPU = 15;
+    suite.expect(ProdigyWire::serializeResourceDelta(encoded, dedicated) &&
+                     ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded) && decoded == dedicated &&
+                     decoded.lowCPU == 12 && decoded.highCPU == 15,
+                 "resource_delta_v2_dedicated_cpu_range_roundtrip_wire");
+    invalid = dedicated;
+    invalid.lowCPU = 16;
+    suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_refuses_inverted_cpu_range");
+    invalid = request;
+    invalid.highCPU = 3;
+    suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_shared_carries_no_cpu_range");
+
+    // A rejection names why in machine-readable form; only rejected and
+    // deferred carry a code.
+    ProdigyWire::ResourceDelta relaunch = request;
+    relaunch.phase = ProdigyWire::ResourceDeltaPhase::rejected;
+    relaunch.reasonCode = ProdigyWire::ResourceDeltaReasonCode::relaunchRequired;
+    relaunch.reason.assign("caches sized at start"_ctv);
+    suite.expect(ProdigyWire::serializeResourceDelta(encoded, relaunch) &&
+                     ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded) && decoded == relaunch &&
+                     decoded.reasonCode == ProdigyWire::ResourceDeltaReasonCode::relaunchRequired,
+                 "resource_delta_v2_rejection_reason_code_roundtrip_wire");
+    invalid = request;
+    invalid.reasonCode = ProdigyWire::ResourceDeltaReasonCode::belowAllocated;
+    suite.expect(!ProdigyWire::serializeResourceDelta(encoded, invalid), "resource_delta_v2_reason_code_only_on_rejected_or_deferred");
+    (void)ProdigyWire::serializeResourceDelta(encoded, relaunch);
+    // The reason code sits right before the u16 reason length.
+    encoded.data()[encoded.size() - relaunch.reason.size() - 3] = 3;
+    suite.expect(!ProdigyWire::deserializeResourceDelta(encoded.data(), encoded.size(), decoded),
+                 "resource_delta_v2_refuses_unknown_reason_code");
 
     // The retired v1 payload and a truncated or padded v2 payload are refused.
     // v1 was cores(u16) memoryMB(u32) storageMB(u32) isDownscale(u8) graceSeconds(u32).

@@ -11806,8 +11806,8 @@ public:
   // second refusal (rejected or timed out) of the target, and retry when it
   // is the first: the target is sent again under a new deltaID.
   bool recordResizeAdoptionReply(ContainerView *container, uint64_t deltaID, ProdigyResizeOutcome outcome,
-                                 uint16_t cores, uint32_t memoryMB, uint32_t storageMB, const String& reason,
-                                 bool& refused, bool& retry)
+                                 uint16_t cores, uint32_t memoryMB, uint32_t storageMB, uint8_t reasonCode,
+                                 const String& reason, bool& refused, bool& retry)
   {
     refused = retry = false;
     ProdigyResizeAdoptionRecord *record = resizeAdoptionRecord(container->uuid);
@@ -11826,6 +11826,7 @@ public:
     }
     record->answered = true;
     record->outcome = uint8_t(outcome);
+    record->reasonCode = reasonCode;
     record->reason.assign(reason.substr(0, std::min<uint64_t>(reason.size(), prodigyResizeAdoptionReasonMaxBytes), Copy::yes));
     if (outcome == ProdigyResizeOutcome::adopted)
     {
@@ -11836,7 +11837,9 @@ public:
     if (outcome == ProdigyResizeOutcome::rejected || outcome == ProdigyResizeOutcome::timedOut)
     {
       if (record->failures < UINT8_MAX) record->failures += 1;
-      refused = record->failures >= 2;
+      // A rejection that names why (relaunchRequired, belowAllocated) is
+      // never retried: the same delta cannot succeed.
+      refused = record->failures >= 2 || reasonCode != 0;
       retry = !refused;
     }
     noteMasterAuthorityRuntimeStateChanged();
@@ -56743,10 +56746,10 @@ public:
           uint16_t cores = 0;
           uint32_t memoryMB = 0, storageMB = 0;
           uint64_t deltaID = 0;
-          uint8_t outcome = 0;
+          uint8_t outcome = 0, reasonCode = 0;
           String reason = {};
           if (!ProdigyIngressValidation::extractContainerResourceObservation(
-              args, terminal, uuid, cores, memoryMB, storageMB, applied, &deltaID, &outcome, &reason)) break;
+              args, terminal, uuid, cores, memoryMB, storageMB, applied, &deltaID, &outcome, &reason, &reasonCode)) break;
           auto live = containers.find(uuid);
           if (live == containers.end() || live->second == nullptr || live->second->machine != neuron->machine) break;
           ContainerView *container = live->second;
@@ -56759,7 +56762,7 @@ public:
             // deployment horizontally.
             bool refused = false, retry = false;
             const ProdigyResizeOutcome result = ProdigyResizeOutcome(outcome);
-            if (!recordResizeAdoptionReply(container, deltaID, result, cores, memoryMB, storageMB, reason, refused, retry) ||
+            if (!recordResizeAdoptionReply(container, deltaID, result, cores, memoryMB, storageMB, reasonCode, reason, refused, retry) ||
                 result == ProdigyResizeOutcome::deferred) break;
             if (retry)
             {
