@@ -71,12 +71,22 @@ public:
     // Proven ours and locked: whatever is inside was left by a killed run.
     std::error_code error = {};
     for (const auto& entry : std::filesystem::directory_iterator(root_, error))
+    {
+      if (entry.path().filename() == marker) continue;
       std::filesystem::remove_all(entry.path(), error);
+      if (error) break;
+    }
+    if (error)
+    {
+      std::fprintf(stderr, "FAIL: cannot reclaim %s: %s\n", root_.c_str(), error.message().c_str());
+      std::exit(EXIT_FAILURE);
+    }
     if (root_.size() >= handlerRootSize)
     {
       std::fprintf(stderr, "FAIL: scratch path too long for the signal cleanup: %s\n", root_.c_str());
       std::exit(EXIT_FAILURE);
     }
+    owner = ::getpid();
     std::memcpy(handlerRoot(), root_.c_str(), root_.size() + 1);
     struct sigaction action = {};
     action.sa_handler = &ProdigyTestOwnedScratch::onSignal;
@@ -93,7 +103,8 @@ public:
   static bool claim(const std::string& root, int& fd, std::string& failure)
   {
     fd = -1;
-    if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST)
+    const bool created = ::mkdir(root.c_str(), 0700) == 0;
+    if (!created && errno != EEXIST)
     {
       failure = "cannot create " + root + ": " + std::strerror(errno);
       return false;
@@ -128,12 +139,24 @@ public:
       failure = root + " is held by another live instance";
       return false;
     }
+    // Ownership of a predictable path alone does not prove that a previous
+    // run created it. Only mark new roots, and retain the marker across sweeps.
+    struct stat stamp = {};
+    if ((created && ::mkdirat(opened, marker, 0700) != 0) ||
+        ::fstatat(opened, marker, &stamp, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISDIR(stamp.st_mode) || stamp.st_uid != ::geteuid())
+    {
+      ::close(opened);
+      failure = root + " has no owned scratch marker; refusing to delete it";
+      return false;
+    }
     fd = opened;
     return true;
   }
 
   ~ProdigyTestOwnedScratch()
   {
+    if (::getpid() != owner) return;
     struct sigaction action = {};
     action.sa_handler = SIG_DFL;
     for (int signal : {SIGTERM, SIGINT, SIGHUP}) ::sigaction(signal, &action, nullptr);
@@ -159,6 +182,8 @@ public:
   }
 
 private:
+  static constexpr const char *marker = ".prodigy-owned-scratch";
+  static inline volatile sig_atomic_t owner = 0;
   static constexpr size_t handlerRootSize = 4096;
 
   static char *handlerRoot()
@@ -170,7 +195,7 @@ private:
   static void onSignal(int signal)
   {
     const char *root = handlerRoot();
-    if (root[0] != '\0')
+    if (::getpid() == owner && root[0] != '\0')
     {
       const pid_t child = ::fork();
       if (child == 0)

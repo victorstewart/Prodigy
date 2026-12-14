@@ -89,6 +89,64 @@ int main(void)
     if (second >= 0) ::close(second);
   }
 
+  // A private directory owned by the same uid is not necessarily this unit's.
+  {
+    const std::string root = base + "/unrelated.scratch";
+    ::mkdir(root.c_str(), 0700);
+    std::ofstream(root + "/canary") << "keep\n";
+    int fd = -1;
+    std::string failure;
+    expect(!ProdigyTestOwnedScratch::claim(root, fd, failure) && fd < 0, "unrelated_owned_directory_refused");
+    if (fd >= 0) ::close(fd);
+    expect(canaryIntact(root), "unrelated_contents_untouched");
+  }
+
+  std::fflush(stdout);
+  // The file-limits test forks a writer while its parent owns the fixtures.
+  // A signal to the writer must not trigger the parent's cleanup.
+  if (::setenv("TMPDIR", base.c_str(), 1) != 0) return EXIT_FAILURE;
+  {
+    const ProdigyTestOwnedScratch scratch("parent");
+    const auto fixture = scratch.directory("vlog");
+    std::ofstream(fixture + "/canary") << "keep\n";
+    const pid_t writer = ::fork();
+    if (writer == 0)
+    {
+      ::raise(SIGTERM);
+      ::_exit(1);
+    }
+    int status = 0;
+    expect(writer > 1 && ::waitpid(writer, &status, 0) == writer && WIFSIGNALED(status) &&
+           WTERMSIG(status) == SIGTERM, "writer_terminated");
+    expect(canaryIntact(fixture), "writer_keeps_parent_fixture");
+  }
+  expect(!std::filesystem::exists(base + "/parent.scratch"), "parent_cleans_up");
+
+  // Simulate an abrupt owner exit without destructors, then check that the
+  // next owner reclaims the abandoned files and cleans up on termination.
+  const pid_t interrupted = ::fork();
+  if (interrupted == 0)
+  {
+    const ProdigyTestOwnedScratch scratch("interrupted");
+    std::ofstream(base + "/interrupted.scratch/stale") << "stale";
+    ::_exit(0);
+  }
+  int status = 0;
+  expect(interrupted > 1 && ::waitpid(interrupted, &status, 0) == interrupted && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0 && std::filesystem::exists(base + "/interrupted.scratch/stale"), "owner_left_stale_files");
+  const pid_t successor = ::fork();
+  if (successor == 0)
+  {
+    const ProdigyTestOwnedScratch scratch("interrupted");
+    if (std::filesystem::exists(base + "/interrupted.scratch/stale")) ::_exit(1);
+    (void)scratch.directory("vlog");
+    ::raise(SIGTERM);
+    ::_exit(1);
+  }
+  expect(successor > 1 && ::waitpid(successor, &status, 0) == successor && WIFSIGNALED(status) &&
+         WTERMSIG(status) == SIGTERM && !std::filesystem::exists(base + "/interrupted.scratch"),
+         "owner_reclaims_and_removes_on_signal");
+
   std::error_code error = {};
   ::chmod((base + "/open.scratch").c_str(), 0700);
   std::filesystem::remove_all(base, error);
