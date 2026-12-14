@@ -3575,6 +3575,8 @@ private:
       }
     }
 
+    if (containersAreDead) holdGrowthReplacementsWithoutASource(containersToRedeploy);
+
     for (ContainerView *container : containersToRedeploy)
     {
       countPerMachine[container->machine] -= 1;
@@ -3961,6 +3963,50 @@ private:
         it = containersToRedeploy.erase(it);
       }
     }
+  }
+
+  // A replacement into the newest shard group while it grows seeds from that
+  // group's healthy members. With none healthy it has no source: its slot is
+  // held, and respun at the group's first healthy report.
+  Vector<ContainerView *> heldGrowthReplacements;
+
+  bool newestShardGroupHasHealthyMember(void)
+  {
+    if (!nShardGroups) return false;
+    bool healthy = false;
+    containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
+      healthy = healthy || (member != nullptr && !member->processLost && member->state == ContainerState::healthy);
+    });
+    return healthy;
+  }
+
+  void holdGrowthReplacementsWithoutASource(Vector<ContainerView *>& containersToRedeploy)
+  {
+    if (!plan.isStateful || !deployingNewShardGroup || nShardGroups < 2 || newestShardGroupHasHealthyMember()) return;
+    for (auto it = containersToRedeploy.begin(); it != containersToRedeploy.end();)
+    {
+      ContainerView *container = *it;
+      if (container == nullptr || container->shardGroup != nShardGroups - 1)
+      {
+        ++it;
+        continue;
+      }
+      if (std::find(heldGrowthReplacements.begin(), heldGrowthReplacements.end(), container) == heldGrowthReplacements.end())
+        heldGrowthReplacements.push_back(container);
+      basics_log("spinStateful holdGrowthReplacement deploymentID=%llu uuid=%llu shardGroup=%u: no member of the growing group is healthy\n",
+                 (unsigned long long)plan.config.deploymentID(), (unsigned long long)container->uuid, unsigned(container->shardGroup));
+      it = containersToRedeploy.erase(it);
+    }
+  }
+
+  void releaseHeldGrowthReplacements(void)
+  {
+    if (heldGrowthReplacements.empty() || !newestShardGroupHasHealthyMember()) return;
+    Vector<ContainerView *> release = {};
+    for (ContainerView *container : heldGrowthReplacements)
+      if (containers.contains(container)) release.push_back(container);
+    heldGrowthReplacements.clear();
+    if (!release.empty()) respinContainers(std::move(release), true);
   }
 
   void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups)
@@ -12299,68 +12345,75 @@ public:
 
     if (containersToRedeploy.size() > 0)
     {
-      class DrainStack final : public CoroutineStack
-      {
-        uint32_t consumers = 0;
-        bool finished = false;
-
-      public:
-
-        void co_consume(void) override
-        {
-          consumers += 1;
-          CoroutineStack::co_consume();
-          consumers -= 1;
-          if (finished && consumers == 0)
-          {
-            delete this;
-          }
-        }
-
-        void finish(void)
-        {
-          finished = true;
-          if (consumers == 0)
-          {
-            delete this;
-          }
-        }
-      };
-      DrainStack *coro = new DrainStack();
-
-      bool setCanaryClockAfter = false;
-
-      if (nTargetCanary < nDeployedCanary)
-      {
-        Ring::queueCancelTimeout(&canaryTimer); // if there are other canaries they get an extended lease
-        setCanaryClockAfter = true;
-      }
-
-      if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-            if (plan.isStateful)
-            {
-              spinStateful(coro, containersToRedeploy, failed);
-            }
-            else
-            {
-              spinStateless(coro, containersToRedeploy, failed);
-            }
-          }))
-      {
-        nSuspended += 1;
-        co_await coro->suspendAtIndex(suspendIndex);
-        nSuspended -= 1;
-      }
-
-      if (setCanaryClockAfter)
-      {
-        setCanaryTimeout();
-      }
-
-      coro->finish();
-
-      schedule(nullptr);
+      respinContainers(std::move(containersToRedeploy), failed);
     }
+  }
+
+  // Respin drained or dead members on their own coroutine stack, then
+  // continue scheduling.
+  void respinContainers(Vector<ContainerView *> containersToRedeploy, bool failed)
+  {
+    class DrainStack final : public CoroutineStack
+    {
+      uint32_t consumers = 0;
+      bool finished = false;
+
+    public:
+
+      void co_consume(void) override
+      {
+        consumers += 1;
+        CoroutineStack::co_consume();
+        consumers -= 1;
+        if (finished && consumers == 0)
+        {
+          delete this;
+        }
+      }
+
+      void finish(void)
+      {
+        finished = true;
+        if (consumers == 0)
+        {
+          delete this;
+        }
+      }
+    };
+    DrainStack *coro = new DrainStack();
+
+    bool setCanaryClockAfter = false;
+
+    if (nTargetCanary < nDeployedCanary)
+    {
+      Ring::queueCancelTimeout(&canaryTimer); // if there are other canaries they get an extended lease
+      setCanaryClockAfter = true;
+    }
+
+    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+          if (plan.isStateful)
+          {
+            spinStateful(coro, containersToRedeploy, failed);
+          }
+          else
+          {
+            spinStateless(coro, containersToRedeploy, failed);
+          }
+        }))
+    {
+      nSuspended += 1;
+      co_await coro->suspendAtIndex(suspendIndex);
+      nSuspended -= 1;
+    }
+
+    if (setCanaryClockAfter)
+    {
+      setCanaryTimeout();
+    }
+
+    coro->finish();
+
+    schedule(nullptr);
   }
 
   void handleContainerStateChange(ContainerView *container, bool notifyContainer)
@@ -12565,7 +12618,11 @@ public:
     {
       thisBrain->sendNeuronOpenSwitchboardWormholes(container, plan.wormholes);
     }
-    if (container->shardGroup == nShardGroups - 1) armShardGroupReadyWhenNewestHealthy();
+    if (container->shardGroup == nShardGroups - 1)
+    {
+      armShardGroupReadyWhenNewestHealthy();
+      releaseHeldGrowthReplacements();
+    }
     if ((resolvedGrace || resolvedPromotionWait) && state == DeploymentState::none &&
         !thisBrain->deploymentLifecycleRecoveryPending())
     {

@@ -44930,9 +44930,13 @@ static void testContainerViewSetSubscriptionStartOwnsStartChanges(TestSuite& sui
 // unhealthy, so the cull is not armed and the lost member holds no prior
 // pairing; its replacement enters unserved with its seeding subscription,
 // growth completes and the cull runs once; the lost machine's stale upload
-// after the cull resumes nothing, pairs nothing and is not re-admitted.
-static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
+// after the cull resumes nothing, pairs nothing and is not re-admitted. When
+// no member of the growing group is healthy at the loss, the replacement has
+// no source: its slot is held until the group's first healthy report.
+static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite, bool servedAtLoss)
 {
+  std::string suffix = servedAtLoss ? "" : "_after_a_held_slot";
+  auto name = [&](const char *base) -> std::string { return std::string(base) + suffix; };
   ScopedRing ring = {};
   TestBrain brain = {};
   NoopBrainIaaS iaas = {};
@@ -44971,9 +44975,12 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
     brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
   }
   Machine& lostMachine = machines[3];
-  Machine& spareMachine = machines[4];
   lostMachine.sshRestartAttempts = 2; // its SSH remediation has already failed
   brain.neurons.insert(&lostMachine.neuron);
+  // Only the lost machine is under Neuron control in this fixture. The others
+  // are synthetic placement hosts, so the spare stays schedulable.
+  for (uint32_t index = 0; index < machineCount; ++index)
+    if (&machines[index] != &lostMachine) machines[index].neuron.machine = nullptr;
 
   ApplicationDeployment deployment = {};
   seedStatefulDeployRequestPlan(deployment.plan, applicationID);
@@ -45029,8 +45036,11 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
   serve(source);
   ContainerView *recipients[3] = {construct(1, 1, DataStrategy::sharding), construct(2, 1, DataStrategy::sharding),
                                   construct(3, 1, DataStrategy::sharding)};
-  serve(recipients[0]);
-  serve(recipients[1]);
+  if (servedAtLoss)
+  {
+    serve(recipients[0]);
+    serve(recipients[1]);
+  }
   ContainerView *lost = recipients[2];
   const uint128_t lostUUID = lost->uuid;
   const bool copying = priorPairings(lost) > 0;
@@ -45058,16 +45068,28 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
     if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
     else brain.finishRuntimePersistence(true);
   }
+  if (!servedAtLoss)
+  {
+    suite.expect(findReplacement() == nullptr && deployment.deployingNewShardGroup,
+                 "shard_growth_replacement_waits_while_no_member_of_the_growing_group_is_healthy");
+    serve(recipients[0]);
+    suite.expect(findReplacement() != nullptr,
+                 "shard_growth_held_replacement_is_placed_at_the_growing_groups_first_healthy_report");
+    serve(recipients[1]);
+  }
   ContainerView *lostView = nullptr;
   if (auto it = brain.containers.find(lostUUID); it != brain.containers.end()) lostView = it->second;
   ContainerView *replacement = findReplacement();
   if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
-    dprintf(STDERR_FILENO, "shard_growth_lost_member machine=%u lostView=%d replacement=%d growing=%d armed=%d\n",
-            unsigned(lostMachine.state), int(lostView != nullptr), int(replacement != nullptr),
-            int(deployment.deployingNewShardGroup), int(cullArmed()));
+    dprintf(STDOUT_FILENO, "shard_growth_lost_member machine=%u lostView=%d lostPairings=%u copying=%d replacement=%d growing=%d newestHealthy=%d armed=%d replacementState=%u replacementGroup=%u onSpare=%d seeding=%d priorSharding=%d containers=%u\n",
+            unsigned(lostMachine.state), int(lostView != nullptr), lostView ? priorPairings(lostView) : 0u, int(copying),
+            int(replacement != nullptr), int(deployment.deployingNewShardGroup), int(deployment.newestShardGroupIsHealthy()),
+            int(cullArmed()), replacement ? unsigned(replacement->state) : 0u, replacement ? replacement->shardGroup : 0u,
+            int(replacement && replacement->machine == &machines[4]), int(replacement && replacement->subscriptions.contains(newest.seeding)),
+            int(replacement && replacement->subscriptions.contains(prior.sharding)), unsigned(deployment.containers.size()));
   suite.expect(copying && deployment.deployingNewShardGroup && !deployment.newestShardGroupIsHealthy() && !cullArmed() &&
                    (lostView == nullptr || priorPairings(lostView) == 0),
-               "shard_growth_lost_member_keeps_the_cull_unarmed_and_holds_no_prior_pairing");
+               name("shard_growth_lost_member_keeps_the_cull_unarmed_and_holds_no_prior_pairing").c_str());
 
   uint32_t replacements = 0;
   for (ContainerView *candidate : deployment.containers)
@@ -45077,10 +45099,11 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
     if (candidate != nullptr && !original) replacements += 1;
   }
   const bool unserved = replacement != nullptr && replacement->state == ContainerState::scheduled &&
-      replacement->shardGroup == 1 && replacement->machine == &spareMachine &&
+      replacement->shardGroup == 1 && replacement->machine != nullptr && replacement->machine != &lostMachine &&
+      replacement->machine != recipients[0]->machine && replacement->machine != recipients[1]->machine &&
       replacement->subscriptions.contains(newest.seeding) &&
       !replacement->subscriptions.contains(prior.sharding) && !replacement->subscriptions.contains(prior.cousin);
-  suite.expect(replacements == 1 && unserved, "shard_growth_lost_member_replacement_enters_unserved_with_its_seeding_subscription");
+  suite.expect(replacements == 1 && unserved, name("shard_growth_lost_member_replacement_enters_unserved_with_its_seeding_subscription").c_str());
 
   uint32_t culls = 0;
   if (replacement != nullptr)
@@ -45096,10 +45119,17 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
     bool culled = !deployment.deployingNewShardGroup;
     for (ContainerView *member : deployment.containersByShardGroup[1]) culled = culled && priorPairings(member) == 0;
     suite.expect(armedAtHealth && culled && culls == 1,
-                 "shard_growth_lost_member_replacement_completes_growth_and_the_cull_runs_once");
+                 name("shard_growth_lost_member_replacement_completes_growth_and_the_cull_runs_once").c_str());
   }
 
-  // The lost machine comes back and its Neuron uploads the stale plan.
+  // The lost machine comes back. It was decommissioned, so it registers
+  // again as a machine and its Neuron uploads the stale plan.
+  lostMachine.state = MachineState::healthy;
+  lostMachine.neuron.machine = &lostMachine;
+  racks[3].machines.insert(&lostMachine);
+  brain.machines.insert(&lostMachine);
+  brain.machinesByUUID.insert_or_assign(lostMachine.uuid, &lostMachine);
+  brain.neurons.insert(&lostMachine.neuron);
   {
     String frame = {};
     uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
@@ -45120,10 +45150,10 @@ static void testShardGrowthLostMemberLeavesTheCullFinal(TestSuite& suite)
   bool readmitted = returned != nullptr && deployment.containers.contains(returned);
   uint32_t returnedPairings = returned != nullptr ? priorPairings(returned) : 0;
   if (std::getenv("PRODIGY_TEST_PRINT_PASS") != nullptr)
-    dprintf(STDERR_FILENO, "shard_growth_lost_member_return returned=%d readmitted=%d pairings=%u growing=%d\n",
+    dprintf(STDOUT_FILENO, "shard_growth_lost_member_return returned=%d readmitted=%d pairings=%u growing=%d\n",
             int(returned != nullptr), int(readmitted), returnedPairings, int(deployment.deployingNewShardGroup));
   suite.expect(!readmitted && returnedPairings == 0 && !deployment.deployingNewShardGroup,
-               "shard_growth_lost_member_stale_upload_after_the_cull_is_not_readmitted");
+               name("shard_growth_lost_member_stale_upload_after_the_cull_is_not_readmitted").c_str());
 
   brain.cancelMachineSoftWatchdog(&lostMachine);
   brain.cancelMachineHardRebootWatchdog(&lostMachine);
@@ -52013,6 +52043,16 @@ int main(void)
     std::printf("HOT_PREPARATION_OWNER_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "shard-growth-restore") == 0)
+  {
+    TestSuite suite = {};
+    testShardGrowthCullIsFinalAcrossTakeover(suite);
+    testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
+    testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
+    testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
+    dprintf(STDOUT_FILENO, "shard_growth_restore passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed ? EXIT_FAILURE : EXIT_SUCCESS;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "neuron-pending-pairing-route-order") == 0)
   {
     TestSuite suite = {};
@@ -53466,7 +53506,8 @@ int main(void)
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
   testNewShardGroupMemberSubscribesToFeedersFromHealth(suite);
   testShardGrowthCullIsFinalAcrossTakeover(suite);
-  testShardGrowthLostMemberLeavesTheCullFinal(suite);
+  testShardGrowthLostMemberLeavesTheCullFinal(suite, true);
+  testShardGrowthLostMemberLeavesTheCullFinal(suite, false);
   testContainerViewSetSubscriptionStartOwnsStartChanges(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
