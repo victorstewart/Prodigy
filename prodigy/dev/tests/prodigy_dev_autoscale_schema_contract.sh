@@ -254,8 +254,8 @@ write_stateful_vertical_downscale_plan()
   },
   "verticalScalers": [
     {
-      "name": "stateful.load",
-      "resource": "ScalingDimension::cpu",
+      "name": "stateful.memory",
+      "resource": "ScalingDimension::memory",
       "increment": 1,
       "percentile": 95,
       "lookbackSeconds": 30,
@@ -426,7 +426,7 @@ run_case "reject_stateful_horizontal_downscale" "${plan_stateful_h_down}" "state
 
 plan_stateful_v_down="${tmpdir}/plan.stateful_v_down.json"
 write_stateful_vertical_downscale_plan "${plan_stateful_v_down}"
-run_case "reject_stateful_vertical_downscale" "${plan_stateful_v_down}" "stateful deployments cannot set verticalScalers.direction=downscale"
+run_case "reject_stateful_vertical_downscale" "${plan_stateful_v_down}" "stateful deployments cannot lower memory or storage with verticalScalers.direction=downscale"
 
 plan_reject_config_version_integer="${tmpdir}/plan.reject_config_version_integer.json"
 mutate_plan "${plan_accept_90}" "${plan_reject_config_version_integer}" "config-version-integer"

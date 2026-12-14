@@ -270,8 +270,10 @@ for resource, high in [('cpu', 65535), ('memory', 4294967295), ('storage', 42949
     rule = dict(vertical_scaler, resource='ScalingDimension::' + resource)
     vertical_case(resource + '-base', [rule, rule])
     vertical_case(resource + '-largest', [dict(rule, increment=high)])
+    # CPU may go down in place; memory and storage never shrink in place.
     vertical_case(resource + '-down', [dict(rule, direction='downscale')],
-                  'stateful deployments cannot set verticalScalers.direction=downscale')
+                  'no file exists at containerPath provided' if resource == 'cpu' else
+                  'stateful deployments cannot lower memory or storage with verticalScalers.direction=downscale')
     vertical_case(resource + '-maximum', [dict(rule, maxValue=high)],
                   'verticalScalers.maxValue is removed: scalers have no plan bounds')
 vertical_case('cpu-step-too-large', [dict(vertical_scaler, increment=65536)], invalid_limit)
