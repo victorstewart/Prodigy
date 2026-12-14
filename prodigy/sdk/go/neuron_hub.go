@@ -159,9 +159,10 @@ func (role ServiceRole) Bit() uint8 {
 	return 1 << uint8(role)
 }
 
-// ApplicationNameValid reports whether name is 1-96 bytes of [A-Za-z0-9_.-].
+// ApplicationNameValid reports whether name is 1-96 bytes of [A-Za-z0-9_.-]
+// that do not start with a digit.
 func ApplicationNameValid(name []byte) bool {
-	if len(name) == 0 || len(name) > MaxApplicationNameBytes {
+	if len(name) == 0 || len(name) > MaxApplicationNameBytes || (name[0] >= '0' && name[0] <= '9') {
 		return false
 	}
 	for _, c := range name {

@@ -913,7 +913,7 @@ int prodigy_application_name_valid(const uint8_t *name, size_t size)
 {
   size_t index = 0;
 
-  if (name == NULL || size == 0u || size > PRODIGY_MAX_APPLICATION_NAME_BYTES)
+  if (name == NULL || size == 0u || size > PRODIGY_MAX_APPLICATION_NAME_BYTES || (name[0] >= '0' && name[0] <= '9'))
   {
     return 0;
   }

@@ -605,7 +605,7 @@ prodigy_result prodigy_decode_single_holder_notice(
 /* Nonzero when `role` is one of the five roles. */
 int prodigy_service_role_valid(uint32_t role);
 
-/* Nonzero when `name` is 1-96 bytes of [A-Za-z0-9_.-]. */
+/* Nonzero when `name` is 1-96 bytes of [A-Za-z0-9_.-] not starting with a digit. */
 int prodigy_application_name_valid(const uint8_t *name, size_t size);
 
 /* Strict pairing body decode (topics 4 and 5): version 1, activate 0 or 1, a

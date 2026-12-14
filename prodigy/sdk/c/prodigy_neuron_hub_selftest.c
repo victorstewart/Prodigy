@@ -897,6 +897,13 @@ static void oversized_frame_header(uint8_t header[8])
   header[7] = 8u;
 }
 
+static void test_application_name_rule(void)
+{
+  expect_true(prodigy_application_name_valid((const uint8_t *)"Inventory", 9u) != 0, "letter-first name rejected");
+  expect_true(prodigy_application_name_valid((const uint8_t *)"9lives", 6u) == 0, "digit-first name accepted");
+  expect_true(prodigy_application_name_valid((const uint8_t *)"12345", 5u) == 0, "numeric name accepted");
+}
+
 static void test_frame_size_limit(void)
 {
   static const uint8_t hello[5] = {'h', 'e', 'l', 'l', 'o'};
@@ -2171,6 +2178,7 @@ int main(void)
   prodigy_bytes_free(&decrypted_plaintext);
 
   test_collection_limits();
+  test_application_name_rule();
   test_frame_size_limit();
   test_single_holder();
 

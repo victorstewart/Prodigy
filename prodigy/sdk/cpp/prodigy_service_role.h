@@ -28,7 +28,8 @@ constexpr bool serviceRoleValid(std::uint8_t role)
   return role >= std::uint8_t(ServiceRole::clients) && role <= std::uint8_t(ServiceRole::sharding);
 }
 
-// Application names are 1-96 bytes of [A-Za-z0-9_.-].
+// Application names are 1-96 bytes of [A-Za-z0-9_.-] that do not start with
+// a digit, so a name never reads as a numeric deployment ID.
 constexpr bool applicationNameByteValid(std::uint8_t c)
 {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
@@ -37,7 +38,7 @@ constexpr bool applicationNameByteValid(std::uint8_t c)
 
 constexpr bool applicationNameValid(const std::uint8_t *name, std::size_t size)
 {
-  if (size == 0 || size > MaxApplicationNameBytes) return false;
+  if (size == 0 || size > MaxApplicationNameBytes || (name[0] >= '0' && name[0] <= '9')) return false;
   for (std::size_t index = 0; index < size; ++index)
   {
     if (!applicationNameByteValid(name[index])) return false;

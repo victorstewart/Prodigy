@@ -469,11 +469,13 @@ impl ServiceRole
 pub const NO_SHARD_GROUP: u32 = 0xFFFF_FFFF;
 pub const MAX_APPLICATION_NAME_BYTES: usize = 96;
 
-/// Application names are 1-96 bytes of `[A-Za-z0-9_.-]`.
+/// Application names are 1-96 bytes of `[A-Za-z0-9_.-]` that do not start
+/// with a digit.
 pub fn application_name_valid(name: &[u8]) -> bool
 {
    !name.is_empty()
       && name.len() <= MAX_APPLICATION_NAME_BYTES
+      && !name[0].is_ascii_digit()
       && name
          .iter()
          .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-' || *byte == b'.')
@@ -2669,6 +2671,8 @@ mod tests {
       assert!(!application_name_valid(&[b'x'; 97]));
       assert!(!application_name_valid(b"in ventory"));
       assert!(!application_name_valid(b"in/ventory"));
+      assert!(!application_name_valid(b"9lives"));
+      assert!(!application_name_valid(b"12345"));
       assert!(!application_name_valid(&[b'a', 0x80]));
    }
 

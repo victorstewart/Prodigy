@@ -150,6 +150,11 @@ def test_fixture_decoders() -> prodigy.ContainerParameters:
    return params
 
 
+def test_application_name_rule() -> None:
+   assert prodigy.application_name_valid("Inventory") and prodigy.application_name_valid("a9")
+   assert not prodigy.application_name_valid("9lives") and not prodigy.application_name_valid(b"12345")
+
+
 def test_container_parameters_rejections() -> None:
    startup = fixture_bytes("startup.container_parameters.full.bin")
    decode = prodigy.decode_container_parameters
@@ -984,6 +989,7 @@ def test_resource_delta(startup: prodigy.ContainerParameters) -> None:
 
 def main() -> None:
    params = test_fixture_decoders()
+   test_application_name_rule()
    test_container_parameters_rejections()
    test_pairings(params)
    test_frame_helpers(params)

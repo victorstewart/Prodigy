@@ -33,7 +33,7 @@ All scalar fields are little-endian.
 - `string`: `bytes`, UTF-8 by convention
 - `array<T>`: `u32 count` followed by `count` encoded elements
 - `map<string,string>`: `u32 count` followed by repeated `string key, string value`
-- `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`; an application name
+- `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`, the first not a digit; an application name
 
 The wire format never uses host alignment, native `bool`, native `int`, or compiler padding as protocol semantics.
 
@@ -328,7 +328,7 @@ Decode is strict. A reader rejects the whole frame, with no event, when:
 - `activate > 1`
 - `role` is `0` or above `5`
 - `reserved != 0`
-- the name length is `0` or above `96`, or a name byte is outside `[A-Za-z0-9_.-]`
+- the name length is `0` or above `96`, a name byte is outside `[A-Za-z0-9_.-]`, or the name starts with a digit
 
 `pairing_token` is Prodigy's internal service number. It exists only for the transition and will
 be removed in a later frame version. Applications must not read it; SDKs keep it only to feed the
@@ -468,7 +468,7 @@ These checks should be enforced even in high-performance implementations.
 - `datacenterUniqueTag` payload length must be exactly 1 byte
 - `advertisementPairing` and `subscriptionPairing` payloads must be exactly 55 + n bytes with
   `version == 1`, `activate` of `0` or `1`, a `role` of `1`-`5`, `reserved == 0`, and a name of
-  1-96 bytes of `[A-Za-z0-9_.-]`; startup pairing tails follow the same rules
+  1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit; startup pairing tails follow the same rules
 - `ContainerParameters` must start with `PRDPAR02`, carry at most 64 isolated child cgroup FDs of at
   least 3, a valid `application_name`, `own_roles` with bits 0, 6 and 7 clear, own service roles of
   `1`-`5`, and end exactly after `task_attempt_number`

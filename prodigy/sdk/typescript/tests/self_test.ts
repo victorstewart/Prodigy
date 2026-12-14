@@ -969,6 +969,9 @@ async function main(): Promise<void>
    const iterator = reactor[Symbol.asyncIterator]()
    assert.deepEqual((await iterator.next()).value, { neuron: sdk.NeuronEvent.Shutdown })
 
+   assert.ok(sdk.applicationNameValid("Inventory") && sdk.applicationNameValid("a9"))
+   assert.ok(!sdk.applicationNameValid("9lives") && !sdk.applicationNameValid("12345"))
+
    console.log("typescript prodigy-sdk tests passed")
 }
 

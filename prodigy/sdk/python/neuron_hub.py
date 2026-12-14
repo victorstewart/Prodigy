@@ -92,12 +92,12 @@ def service_role_valid(role: int) -> bool:
 
 
 def application_name_valid(name: str | bytes) -> bool:
-   """Application names are 1-96 bytes of [A-Za-z0-9_.-]."""
+   """Application names are 1-96 bytes of [A-Za-z0-9_.-] that do not start with a digit."""
    if isinstance(name, str):
       if not name.isascii():
          return False
       name = name.encode("ascii")
-   return 0 < len(name) <= MAX_APPLICATION_NAME_BYTES and all(byte in _APPLICATION_NAME_BYTES for byte in name)
+   return 0 < len(name) <= MAX_APPLICATION_NAME_BYTES and not (0x30 <= name[0] <= 0x39) and all(byte in _APPLICATION_NAME_BYTES for byte in name)
 
 
 @dataclass(frozen=True)

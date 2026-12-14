@@ -227,10 +227,23 @@ static void testBrainNamesBothHalves(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A name never starts with a digit, so a deployment selector never reads one
+// as a numeric deployment ID.
+static void testApplicationNameRule(TestSuite& suite)
+{
+  suite.expect(prodigyApplicationNameValid("Inventory"_ctv) && prodigyApplicationNameValid("a9"_ctv) &&
+                   prodigyApplicationNameValid("_9"_ctv),
+               "application_name_accepts_a_letter_or_symbol_first");
+  suite.expect(!prodigyApplicationNameValid("9lives"_ctv) && !prodigyApplicationNameValid("12345"_ctv) &&
+                   !ProdigySDK::applicationNameValid(reinterpret_cast<const uint8_t *>("0"), 1),
+               "application_name_rejects_a_leading_digit");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   testBrainNamesBothHalves(suite);
+  testApplicationNameRule(suite);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

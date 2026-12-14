@@ -78,7 +78,7 @@ All scalar fields are little-endian.
 - `string`: `bytes`, UTF-8 by convention
 - `array<T>`: `u32 count` followed by `count` encoded elements
 - `map<string,string>`: `u32 count` followed by repeated `string key, string value`
-- `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`; an application name
+- `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`, the first not a digit; an application name
 
 The protocol never uses host alignment, native `bool`, compiler padding, or object layout as wire semantics.
 
@@ -440,7 +440,7 @@ Field order (55 + n bytes, at most 151):
 10. `pairing_token: u64`, transitional and opaque
 11. `peer_application_name: name`
 
-Readers reject the frame for a wrong length, trailing bytes, `version != 1`, `activate > 1`, `reserved != 0`, a role outside `1`-`5`, a name length of `0` or above `96`, or a name byte outside `[A-Za-z0-9_.-]`.
+Readers reject the frame for a wrong length, trailing bytes, `version != 1`, `activate > 1`, `reserved != 0`, a role outside `1`-`5`, a name length of `0` or above `96`, a name byte outside `[A-Za-z0-9_.-]`, or a name starting with a digit.
 
 Meaning in each direction:
 
@@ -552,7 +552,7 @@ Field order, exactly 16 bytes:
 This is the intended order for a clean-room SDK implementation.
 
 1. Implement the primitive readers and writers from [`WIRE.md`](./WIRE.md).
-2. Implement the `ServiceRole` enum (`clients = 1` through `sharding = 5`), `NoShardGroup = 0xFFFFFFFF`, and the application-name check (1-96 bytes of `[A-Za-z0-9_.-]`).
+2. Implement the `ServiceRole` enum (`clients = 1` through `sharding = 5`), `NoShardGroup = 0xFFFFFFFF`, and the application-name check (1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit).
 3. Implement the strict pairing-body decoder and its tail form, producing one pairing record for both directions.
 4. Implement `PRDPAR02` `ContainerParameters` and `CredentialBundle` decoding, reusing the pairing tail decoder for both startup pairing arrays. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
 5. Implement startup loading with the exact precedence:

@@ -127,7 +127,8 @@ export function serviceRoleValid(role: number): role is ServiceRole
    return Number.isInteger(role) && role >= ServiceRole.Clients && role <= ServiceRole.Sharding
 }
 
-// Application names are 1-96 bytes of [A-Za-z0-9_.-].
+// Application names are 1-96 bytes of [A-Za-z0-9_.-] that do not start with a
+// digit.
 export function applicationNameValid(name: string | Uint8Array): boolean
 {
    const bytes = typeof name === "string" ? Buffer.from(name, "latin1") : name
@@ -135,7 +136,7 @@ export function applicationNameValid(name: string | Uint8Array): boolean
    {
       return false
    }
-   if (bytes.length === 0 || bytes.length > MAX_APPLICATION_NAME_BYTES)
+   if (bytes.length === 0 || bytes.length > MAX_APPLICATION_NAME_BYTES || (bytes[0] >= 0x30 && bytes[0] <= 0x39))
    {
       return false
    }

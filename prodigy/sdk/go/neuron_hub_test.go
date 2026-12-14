@@ -226,7 +226,7 @@ func TestServiceRoleValuesMatchTheCppEnum(t *testing.T) {
 			t.Fatalf("name %q rejected", name)
 		}
 	}
-	for _, name := range []string{"", strings.Repeat("x", 97), "in ventory", "in/ventory", "a\x80"} {
+	for _, name := range []string{"", strings.Repeat("x", 97), "in ventory", "in/ventory", "a\x80", "9lives", "12345"} {
 		if ApplicationNameValid([]byte(name)) {
 			t.Fatalf("name %q accepted", name)
 		}

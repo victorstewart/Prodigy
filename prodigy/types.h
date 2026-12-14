@@ -4724,21 +4724,11 @@ static inline uint64_t prodigyRuntimeStatefulServicePrefix(uint16_t applicationI
 // them from the application ID with the canonical MeshStatefulRole numbering
 // and Brain admits only that derivation; the fields stay in the durable plan
 // because the wire and persisted formats carry them.
-// A reserved application name: 1-96 characters of [A-Za-z0-9_.-].  Brain's
-// reservation and a deployment plan's top-level "name" share this rule.
+// A reserved application name follows ProdigySDK::applicationNameValid.
+// Brain's reservation and a deployment plan's top-level "name" share it.
 static inline bool prodigyApplicationNameValid(const String& applicationName)
 {
-  const uint64_t n = applicationName.size();
-  if (n == 0 || n > 96) return false;
-  const char *chars = reinterpret_cast<const char *>(applicationName.data());
-  for (uint64_t i = 0; i < n; ++i)
-  {
-    const char c = chars[i];
-    const bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-    const bool digit = c >= '0' && c <= '9';
-    if (!alpha && !digit && c != '_' && c != '-' && c != '.') return false;
-  }
-  return true;
+  return ProdigySDK::applicationNameValid(applicationName.data(), size_t(applicationName.size()));
 }
 
 static inline void prodigyDeriveStatefulServicePrefixes(StatefulDeploymentPlan& plan, uint16_t applicationID)
@@ -14439,7 +14429,7 @@ public:
 };
 
 // Every reader of either startup form applies this: an own name of 1-96
-// bytes of [A-Za-z0-9_.-], role bits 1-5 only, own services and peers on one
+// bytes of [A-Za-z0-9_.-] not starting with a digit, role bits 1-5 only, own services and peers on one
 // of the five roles, and every peer named.
 static inline bool prodigyContainerParametersIdentityValid(const ContainerParameters& parameters)
 {
