@@ -255,9 +255,12 @@ private:
     // Preparing and opening create TidesDB's WAL and manifest with the
     // process umask. Restrict what they created too; the 0700 directory
     // already keeps files created later by flushes away from other users.
-    if (TidesDB::open(failure) == false ||
-        prodigyPreparePrivateStateDirectory(path(), failure) == false)
+    if (!TidesDB::open(failure)) return false;
+    if (!prodigyPreparePrivateStateDirectory(path(), failure))
     {
+      // A retry must be able to run inline preparation without competing
+      // with a handle we never admitted.
+      TidesDB::close();
       return false;
     }
 
@@ -292,7 +295,7 @@ public:
 
   bool open(String *failure = nullptr)
   {
-    return preparePrivateDirectory(failure) && TidesDB::open(failure);
+    return preparePrivateDirectory(failure);
   }
 
   bool flushMemtable(String *failure = nullptr)

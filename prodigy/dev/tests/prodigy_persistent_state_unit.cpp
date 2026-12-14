@@ -746,7 +746,22 @@ static void testPersistentStateKeepsValuesInline(TestSuite& suite)
   String failure = {};
   {
     ProdigyPersistentStateStore store(dbPath);
+    // A new file gets its permissions tightened on the next open. It must
+    // stay untouched across successive commits on this same live handle.
+    suite.expect(store.saveBrainSnapshot(persistentInlineTestSnapshot(6, 1024), &failure),
+                 "persistent_inline_opens_first_snapshot");
+    const std::string probe = persistentStoreText(dbPath) + "/open-probe";
+    FILE *file = std::fopen(probe.c_str(), "w");
+    suite.expect(file && std::fclose(file) == 0 && ::chmod(probe.c_str(), 0644) == 0, "persistent_inline_open_probe_created");
+    struct stat mode = {};
     suite.expect(store.saveBrainSnapshot(snapshot, &failure), "persistent_inline_saves_large_snapshot");
+    suite.expect(::stat(probe.c_str(), &mode) == 0 && (mode.st_mode & 0777) == 0644,
+                 "persistent_inline_reuses_open_store_across_commits");
+    store.close();
+    ProdigyPersistentBrainSnapshot reopened = {};
+    suite.expect(store.loadBrainSnapshot(reopened, &failure) && persistentInlineSnapshotMatches(snapshot, reopened) &&
+                     ::stat(probe.c_str(), &mode) == 0 && (mode.st_mode & 0777) == 0600,
+                 "persistent_inline_rechecks_permissions_after_explicit_close");
     store.close();
   }
 
