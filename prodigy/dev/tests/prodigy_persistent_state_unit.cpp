@@ -2697,21 +2697,21 @@ static void testPersistentStateCrashDurability(TestSuite& suite,
 
   ::close(ready[1]);
   ::close(release[0]);
-  pollfd readyPoll = {};
-  readyPoll.fd = ready[0];
-  readyPoll.events = POLLIN;
-  // The child answers 'R' or 'F', or exits and closes the pipe, so this
-  // waits for its outcome however slowly a loaded host saves; the bound only
-  // keeps a wedged child from hanging the suite.
-  int polled = 0;
+  // The child answers 'R' or 'F', or exits and closes the pipe. Keep one
+  // hang guard across interruptions while a loaded host finishes the saves.
+  const int64_t deadlineMs = prodigyManagementSteadyMs() + 300'000;
+  char outcome = 0;
+  ssize_t received = 0;
   do
   {
-    polled = ::poll(&readyPoll, 1, 300'000);
-  } while (polled < 0 && errno == EINTR);
-  const bool readyBeforeDeadline = polled == 1 && (readyPoll.revents & (POLLIN | POLLHUP)) != 0;
-  if (polled == 0) std::fprintf(stderr, "durability child gave no outcome within 300 s\n");
-  char outcome = 0;
-  const bool saved = readyBeforeDeadline && ::read(ready[0], &outcome, 1) == 1 && outcome == 'R';
+    if (!prodigyManagementWait(ready[0], POLLIN, deadlineMs))
+    {
+      std::fprintf(stderr, "durability child outcome wait failed: %s\n", std::strerror(errno));
+      break;
+    }
+    received = ::read(ready[0], &outcome, 1);
+  } while (received < 0 && errno == EINTR);
+  const bool saved = received == 1 && outcome == 'R';
   suite.expect(saved, "persistent_state_durability_child_saved_public_and_secret_records");
   suite.expect(saved && persistentStateChildHasODSYNCWAL(child, dbPath),
                "persistent_state_durability_public_wal_uses_odsync");
