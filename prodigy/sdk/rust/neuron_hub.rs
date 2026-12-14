@@ -2271,9 +2271,8 @@ fn decode_vec<T>(
 ) -> io::Result<Vec<T>>
 {
    let count = reader.collection_count(min_element_bytes)?;
-   // Startup bytes may be a pre-cgroup legacy projection. The current-wire
-   // probe must never turn a misaligned u32 into an attacker-controlled
-   // allocation before an item has actually decoded.
+   // Grow only as items decode: a hostile count must never become an
+   // allocation before its bytes are proven present.
    let mut items = Vec::new();
    for _ in 0..count
    {
