@@ -1134,6 +1134,53 @@ public:
   bool statefulServingRecoveryReady() const override { return false; }
 };
 
+// Contract 4(b): the Brain lists each subscription that no live deployment of
+// the subscribed application advertises: an application with no deployment, a
+// role its deployments do not advertise, an unreserved application by ID. One
+// a predecessor still advertises is paired, not listed.
+static void testUnpairedSubscriptionsReport(TestSuite& suite)
+{
+  BrainBase *saved = thisBrain;
+  AuthorityBrain brain;
+  thisBrain = &brain;
+  constexpr uint16_t gatewayID = 0x2C01, storeID = 0x2C02, idleID = 0x2C03, unknownID = 0x2C04;
+  brain.reservedApplicationNamesByID.insert_or_assign(gatewayID, "Gateway"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(storeID, "Store"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(idleID, "Idle"_ctv);
+  const uint64_t storeClients = MeshServices::generateStatefulService(storeID, 1);
+  const uint64_t storeSiblings = MeshServices::generateStatefulService(storeID, 2);
+  const uint64_t idleClients = MeshServices::generateStatefulService(idleID, 1);
+  const uint64_t unknownClients = MeshServices::generateStatefulService(unknownID, 1);
+
+  ApplicationDeployment store = {}, storePrevious = {}, gateway = {};
+  seedCommonPlan(store, false);
+  store.plan.config.applicationID = storeID;
+  seedCommonPlan(storePrevious, false);
+  storePrevious.plan.config.applicationID = storeID;
+  storePrevious.plan.advertisements.emplace_back(storeClients, ContainerState::scheduled, ContainerState::destroying, 4000);
+  store.previous = &storePrevious;
+  seedCommonPlan(gateway, false);
+  gateway.plan.config.applicationID = gatewayID;
+  for (uint64_t service : {storeClients, storeSiblings, idleClients, unknownClients})
+    gateway.plan.subscriptions.emplace_back(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
+  brain.deploymentsByApp.insert_or_assign(storeID, &store);
+  brain.deploymentsByApp.insert_or_assign(gatewayID, &gateway);
+
+  const Vector<UnpairedSubscription> unpaired = brain.unpairedSubscriptionsOf(gateway.plan);
+  auto listed = [&](const char *name, uint8_t role) {
+    for (const UnpairedSubscription& entry : unpaired)
+      if (entry.applicationName.equals(String(name)) && entry.role == role) return true;
+    return false;
+  };
+  suite.expect(unpaired.size() == 3 && !listed("Store", 1) && listed("Store", 2) && listed("Idle", 1) &&
+                   listed("unreserved-11268", 1),
+               "brain_lists_each_subscription_no_live_deployment_advertises");
+
+  brain.deploymentsByApp.erase(storeID);
+  brain.deploymentsByApp.erase(gatewayID);
+  thisBrain = saved;
+}
+
 // A profile refresh may run while another sibling is being updated. The
 // indexed predecessor and its queued successor still own distinct debits.
 static void testQueuedInPlaceReservation(TestSuite& suite)
@@ -14488,7 +14535,8 @@ int main(void)
   }
   if (selector != nullptr && std::strcmp(selector, "queued-inplace-reservation") == 0)
   {
-    testQueuedInPlaceReservation(suite);
+    testUnpairedSubscriptionsReport(suite);
+  testQueuedInPlaceReservation(suite);
     dprintf(STDOUT_FILENO, "queued_inplace_reservation passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }

@@ -5928,6 +5928,60 @@ enum class ProdigyResizeOutcome : uint8_t {
 constexpr static uint8_t prodigyResizeOutcomeMax = uint8_t(ProdigyResizeOutcome::failed);
 // ProdigyWire::ResourceDeltaReasonCode::belowAllocated, the largest reason code.
 constexpr static uint8_t prodigyResizeReasonCodeMax = 2;
+// A subscription of a live deployment's plan that no live deployment of the
+// subscribed application advertises, so it cannot pair: the application has
+// no deployment, or none advertises that role or group.  A reserved name that
+// never deploys (a typo) stays visible here.
+class UnpairedSubscription {
+public:
+
+  String applicationName;
+  uint8_t role = 0; // ProdigySDK::ServiceRole
+  uint32_t shardGroup = ProdigySDK::NoShardGroup;
+
+  bool operator==(const UnpairedSubscription&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, UnpairedSubscription& subscription)
+{
+  serializer.text1b(subscription.applicationName, ProdigySDK::MaxApplicationNameBytes);
+  serializer.value1b(subscription.role);
+  serializer.value4b(subscription.shardGroup);
+}
+
+static inline const char *prodigyServiceRoleName(uint8_t role)
+{
+  switch (role)
+  {
+    case uint8_t(ProdigySDK::ServiceRole::clients): return "clients";
+    case uint8_t(ProdigySDK::ServiceRole::siblings): return "siblings";
+    case uint8_t(ProdigySDK::ServiceRole::cousins): return "cousins";
+    case uint8_t(ProdigySDK::ServiceRole::seeding): return "seeding";
+    case uint8_t(ProdigySDK::ServiceRole::sharding): return "sharding";
+    default: return "invalid";
+  }
+}
+
+static inline void prodigyStringifyUnpairedSubscriptions(String& string, uint8_t nTabs,
+                                                         const Vector<UnpairedSubscription>& unpairedSubscriptions)
+{
+  for (const UnpairedSubscription& unpaired : unpairedSubscriptions)
+  {
+    String role = {};
+    role.assign(prodigyServiceRoleName(unpaired.role));
+    if (unpaired.shardGroup == ProdigySDK::NoShardGroup)
+    {
+      string.snprintf_tab_add<"unpairedSubscription: {} {} (no deployment advertises it)\n"_ctv>(
+          nTabs, unpaired.applicationName, role);
+    }
+    else
+    {
+      string.snprintf_tab_add<"unpairedSubscription: {} {} shardGroup={itoa} (no deployment advertises it)\n"_ctv>(
+          nTabs, unpaired.applicationName, role, unpaired.shardGroup);
+    }
+  }
+}
 
 class DeploymentStatusReport {
 public:
@@ -5939,6 +5993,8 @@ public:
 
   DeploymentState state = DeploymentState::none;
   int64_t stateSinceMs;
+  // This deployment's subscriptions that nothing advertises (contract 4(b)).
+  Vector<UnpairedSubscription> unpairedSubscriptions;
 
   bool isStateful;
   uint32_t nShardGroups;
@@ -6131,6 +6187,7 @@ public:
     string.appendTabs(nTabs);
     string.snprintf_tab_add<"versionID: {itoa}\n"_ctv>(nTabs, versionID);
     string.snprintf_tab_add<"deploymentID: {itoa}\n"_ctv>(nTabs, deploymentID);
+    prodigyStringifyUnpairedSubscriptions(string, nTabs, unpairedSubscriptions);
 
     string.appendTabs(nTabs);
     string.append("state: "_ctv);
@@ -6270,6 +6327,7 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
 
   serializer.value1b(report.state);
   serializer.value8b(report.stateSinceMs);
+  serializer.object(report.unpairedSubscriptions);
 
   serializer.value1b(report.isStateful);
   serializer.value4b(report.nShardGroups);
@@ -6306,40 +6364,6 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
       [](auto& nested, DeploymentStatusReport::StoreAdoption& adoption) { DeploymentStatusReport::serialize(nested, adoption); });
 }
 
-// A subscription of an application's current plan whose application has no
-// deployment to advertise it yet, so it is not paired.  A reserved name that
-// never deploys (a typo) stays visible here.
-class UnpairedSubscription {
-public:
-
-  String applicationName;
-  uint8_t role = 0; // ProdigySDK::ServiceRole
-  uint32_t shardGroup = ProdigySDK::NoShardGroup;
-
-  bool operator==(const UnpairedSubscription&) const = default;
-};
-
-template <typename S>
-static void serialize(S&& serializer, UnpairedSubscription& subscription)
-{
-  serializer.text1b(subscription.applicationName, ProdigySDK::MaxApplicationNameBytes);
-  serializer.value1b(subscription.role);
-  serializer.value4b(subscription.shardGroup);
-}
-
-static inline const char *prodigyServiceRoleName(uint8_t role)
-{
-  switch (role)
-  {
-    case uint8_t(ProdigySDK::ServiceRole::clients): return "clients";
-    case uint8_t(ProdigySDK::ServiceRole::siblings): return "siblings";
-    case uint8_t(ProdigySDK::ServiceRole::cousins): return "cousins";
-    case uint8_t(ProdigySDK::ServiceRole::seeding): return "seeding";
-    case uint8_t(ProdigySDK::ServiceRole::sharding): return "sharding";
-    default: return "invalid";
-  }
-}
-
 class ApplicationStatusReport {
 public:
 
@@ -6370,21 +6394,7 @@ public:
       string.append("\n");
     }
 
-    for (const UnpairedSubscription& unpaired : unpairedSubscriptions)
-    {
-      String role = {};
-      role.assign(prodigyServiceRoleName(unpaired.role));
-      if (unpaired.shardGroup == ProdigySDK::NoShardGroup)
-      {
-        string.snprintf_tab_add<"unpairedSubscription: {} {} (application has no deployment)\n"_ctv>(
-            nTabs + 1, unpaired.applicationName, role);
-      }
-      else
-      {
-        string.snprintf_tab_add<"unpairedSubscription: {} {} shardGroup={itoa} (application has no deployment)\n"_ctv>(
-            nTabs + 1, unpaired.applicationName, role, unpaired.shardGroup);
-      }
-    }
+    prodigyStringifyUnpairedSubscriptions(string, nTabs + 1, unpairedSubscriptions);
   }
 };
 

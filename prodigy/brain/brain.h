@@ -15814,6 +15814,59 @@ public:
     return prodigyValidatePlanAdvertisesOwnApplication(plan, failure);
   }
 
+  // Whether a live deployment's plan advertises the role a subscription
+  // names: an explicit advertisement of that application and role, or a
+  // stateful plan's derived prefix for it.
+  static bool planAdvertisesSubscription(const DeploymentPlan& plan, uint64_t service)
+  {
+    for (const Advertisement& advertisement : plan.advertisements)
+    {
+      if ((advertisement.service >> 40) == (service >> 40)) return true;
+    }
+    if (plan.isStateful == false || plan.config.applicationID != uint16_t(service >> 48)) return false;
+    switch (prodigyPairingServiceRole(service))
+    {
+      case uint8_t(ProdigySDK::ServiceRole::clients): return plan.stateful.clientPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::siblings): return plan.stateful.siblingPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::cousins): return plan.stateful.cousinPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::seeding): return plan.stateful.seedingPrefix != 0;
+      case uint8_t(ProdigySDK::ServiceRole::sharding): return plan.stateful.shardingPrefix != 0;
+      default: return false;
+    }
+  }
+
+  // Contract 4(b): each subscription of the plan that no live deployment of
+  // the subscribed application advertises, named so a typo or a missing role
+  // stays visible. An unreserved application is named by its ID.
+  Vector<UnpairedSubscription> unpairedSubscriptionsOf(const DeploymentPlan& plan) const
+  {
+    Vector<UnpairedSubscription> unpairedSubscriptions = {};
+    for (const Subscription& subscription : plan.subscriptions)
+    {
+      const uint16_t subscribedApplicationID = uint16_t(subscription.service >> 48);
+      bool advertised = false;
+      if (auto it = deploymentsByApp.find(subscribedApplicationID); it != deploymentsByApp.end())
+      {
+        for (const ApplicationDeployment *deployment = it->second; deployment != nullptr && advertised == false;
+             deployment = deployment->previous)
+        {
+          advertised = planAdvertisesSubscription(deployment->plan, subscription.service);
+        }
+      }
+      if (advertised) continue;
+      UnpairedSubscription unpaired = {};
+      unpaired.applicationName = pairingApplicationName(subscribedApplicationID);
+      if (unpaired.applicationName.empty())
+      {
+        unpaired.applicationName.snprintf<"unreserved-{itoa}"_ctv>(uint64_t(subscribedApplicationID));
+      }
+      unpaired.role = prodigyPairingServiceRole(subscription.service);
+      unpaired.shardGroup = prodigyPairingServiceShardGroup(subscription.service);
+      unpairedSubscriptions.push_back(std::move(unpaired));
+    }
+    return unpairedSubscriptions;
+  }
+
   // The plan-only part of spinApplication admission (deployment.plan.admission.h).
   // Cluster-state checks (reservation, deployment ID, retained recovery) follow it.
   bool validateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure) const
@@ -51581,22 +51634,18 @@ public:
             {
               ApplicationDeployment *workingDeployment = it->second;
 
-              // A subscription of the current plan to an application with no
-              // deployment yet cannot pair; name it so a typo stays visible.
-              for (const Subscription& subscription : workingDeployment->plan.subscriptions)
-              {
-                const uint16_t subscribedApplicationID = uint16_t(subscription.service >> 48);
-                if (deploymentsByApp.contains(subscribedApplicationID)) continue;
-                UnpairedSubscription unpaired = {};
-                unpaired.applicationName = pairingApplicationName(subscribedApplicationID);
-                unpaired.role = prodigyPairingServiceRole(subscription.service);
-                unpaired.shardGroup = prodigyPairingServiceShardGroup(subscription.service);
-                report.unpairedSubscriptions.push_back(std::move(unpaired));
-              }
-
               do
               {
                 DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
+                deploymentReport.unpairedSubscriptions = unpairedSubscriptionsOf(workingDeployment->plan);
+                for (const UnpairedSubscription& unpaired : deploymentReport.unpairedSubscriptions)
+                {
+                  if (std::find(report.unpairedSubscriptions.begin(), report.unpairedSubscriptions.end(), unpaired) ==
+                      report.unpairedSubscriptions.end())
+                  {
+                    report.unpairedSubscriptions.push_back(unpaired);
+                  }
+                }
                 summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
                 summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
                 report.deploymentReports.push_back(std::move(deploymentReport));
