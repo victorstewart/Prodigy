@@ -543,6 +543,21 @@ public:
     return thisBrain != nullptr && thisBrain->singleHolderPairingGated(this, subscriber);
   }
 
+  bool permitsSubscriptionPairing(const MeshNode *advertiser, uint64_t service) const override
+  {
+    // Only the relocating standby takes its initial seed from a single
+    // incarnation. Its sibling stream still pairs with the entire group.
+    if (!explicitStatefulTopology.conditionalSlotRevision || explicitStatefulTopology.conditionalSlot ||
+        !service || service != explicitStatefulMeshRoles.seeding) return true;
+    if (!thisBrain) return false;
+    const auto *move = thisBrain->memberRelocation(deploymentID);
+    if (!move || move->replacementContainerUUID != uuid) return true;
+    auto source = thisBrain->containers.find(move->relocationSourceUUID);
+    return source != thisBrain->containers.end() && source->second && source->second == advertiser &&
+        source->second->uuid == move->relocationSourceUUID && source->second->deploymentID == deploymentID &&
+        source->second->shardGroup == shardGroup;
+  }
+
   bool excludesPairingWith(const MeshNode *peer) const override
   {
     if (peer != nullptr && singleHolderStreamDemoted)

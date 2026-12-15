@@ -3,6 +3,7 @@
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/types.h>
 #include <array>
+#include <cstring>
 
 // Reuse the production codec for every ordinary field. Detach only unordered
 // collections and frame their sorted entries separately, so a private payload
@@ -129,8 +130,36 @@ static inline bool prodigyConditionalRelocationStandby(
       standby.conditionalSlotRevision == source.conditionalSlotRevision;
 }
 
+// Match the opaque IPv6 representation used by ContainerView::pairingAddress.
+// Only the sealed container address is authoritative for a handoff.
+static inline uint128_t prodigyConditionalPlanAddress(const ContainerPlan& plan)
+{
+  if (plan.addresses.empty()) return 0;
+  const auto& address = plan.addresses.front();
+  if (!address.network.is6 || address.cidr != 128) return 0;
+  uint128_t value = 0;
+  std::memcpy(&value, address.network.v6, sizeof(value));
+  return value;
+}
+
+static inline bool prodigyConditionalSeedMatches(const ContainerPlan& source, const ContainerPlan& standby)
+{
+  const auto service = standby.statefulMeshRoles.seeding;
+  const auto from = prodigyConditionalPlanAddress(source), to = prodigyConditionalPlanAddress(standby);
+  if (!from || !to || from == to || !service || service != source.statefulMeshRoles.seeding ||
+      source.shardGroup != standby.shardGroup || source.config.deploymentID() != standby.config.deploymentID()) return false;
+  auto listener = source.advertisements.find(service);
+  auto donors = standby.subscriptionPairings.map.find(service);
+  if (listener == source.advertisements.end() || listener->second.startAt != ContainerState::healthy ||
+      listener->second.port < 1024 || donors == standby.subscriptionPairings.map.end() || donors->second.size() != 1)
+    return false;
+  const auto& donor = donors->second.front();
+  return donor.secret && donor.service == service && donor.address == from &&
+      donor.port == listener->second.port && donor.peerShardGroup == source.shardGroup;
+}
+
 // Followers may skip acknowledged phases but cannot replace the operation
-// tuple or the proof returned by the old member. Both records are validated
+// tuple, the standby base or the predecessor proof. Both records are validated
 // against their respective sealed plans separately.
 static inline bool prodigyConditionalHandoffTransitionValid(
     const ProdigyStatefulServingAuthority& previous, const ProdigyStatefulServingAuthority& next)
@@ -356,12 +385,14 @@ static inline bool prodigyValidateStatefulServingAuthority(
         return false;
       if (confirmed && plan.uuid == receipt.predecessorUUID &&
           (state.machineUUID != receipt.predecessorMachineUUID || plan.shardGroup != receipt.shardGroup ||
+           prodigyConditionalPlanAddress(plan) != receipt.predecessorAddress ||
            position.conditionalSlot != receipt.slot || position.conditionalSlotRevision != receipt.oldRevision)) return false;
       if (confirmed && plan.uuid == receipt.successorUUID)
       {
         // The steady decision seals the assignment after retirement. The
         // application still needs its separately confirmed activation.
         if (!member->advertiseClient || state.machineUUID != receipt.successorMachineUUID ||
+            prodigyConditionalPlanAddress(plan) != receipt.successorAddress ||
             plan.shardGroup != receipt.shardGroup || position.conditionalSlot != (relocating ? 0 : receipt.slot) ||
             position.conditionalSlotRevision != (relocating ? receipt.standbyRevision : receipt.newRevision)) return false;
       }
@@ -426,6 +457,7 @@ static inline bool prodigyValidateStatefulServingAuthority(
             subscription->second.nature != SubscriptionNature::all ||
             subscription->second.startAt != ContainerState::scheduled ||
             donors == plan.subscriptionPairings.map.end() || donors->second.empty()) return false;
+        if (positional && !prodigyConditionalSeedMatches(*predecessorPlan, plan)) return false;
       }
       continue;
     }

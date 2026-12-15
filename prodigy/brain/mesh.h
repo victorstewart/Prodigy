@@ -674,7 +674,8 @@ private:
   void createPairing(MeshNode *advertiser, MeshNode *subscriber, uint64_t service, bool notifyAdvertiser, bool notifySubscriber)
   {
     if (advertiser == subscriber || advertiser->advertisementGated(service) ||
-        pairingExcludedByReplacementWaiter(advertiser, subscriber))
+        pairingExcludedByReplacementWaiter(advertiser, subscriber) ||
+        !subscriber->permitsSubscriptionPairing(advertiser, service))
     {
       return;
     }
@@ -1066,7 +1067,8 @@ public:
       else // two halves, good to go
       {
         const uint64_t group = pairing.conflicting ? 0 : anyShardGroupForPairing(pairing.subscriber, pairing.service);
-        if (pairing.conflicting || (group && anyGroups[pairing.subscriber][group].secret != secret)) {
+        if (pairing.conflicting || !pairing.subscriber->permitsSubscriptionPairing(pairing.advertiser, pairing.service) ||
+            (group && anyGroups[pairing.subscriber][group].secret != secret)) {
           pairing.advertiser->advertisementPairingFor(pairing.subscriber, secret, pairing.subscriberAddress,
               pairing.advertisementService, false);
           pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.subscriptionService,
