@@ -25586,8 +25586,12 @@ static void testApplicationReservationInitializersAndAllocators(TestSuite& suite
   suite.expect(brain.resolveReservedApplicationID("Hot"_ctv, reservedApplicationID), "reservation_initializer_restores_hot_application");
   suite.expect(reservedApplicationID == MeshRegistry::Hot::applicationID, "reservation_initializer_restores_hot_application_id");
   suite.expect(brain.resolveReservedApplicationID("EphemeralApp"_ctv, reservedApplicationID) == false, "reservation_initializer_clears_ephemeral_application");
-  suite.expect(brain.takeNextReservableApplicationID() == 11, "reservation_initializer_next_application_id_starts_after_builtin_max");
-  suite.expect(brain.takeNextReservableApplicationID() == 12, "reservation_initializer_next_application_id_advances");
+  // The optional source probe reserves an ID without publishing a mesh name.
+  constexpr uint16_t first = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == 11 ? 12 : 11;
+  constexpr uint16_t second = MeshRegistry::sourceBaselineProbeDeclared && MeshRegistry::sourceBaselineProbeID == first + 1 ?
+      first + 2 : first + 1;
+  suite.expect(brain.takeNextReservableApplicationID() == first, "reservation_initializer_next_application_id_starts_after_builtin_max");
+  suite.expect(brain.takeNextReservableApplicationID() == second, "reservation_initializer_next_application_id_advances");
 
   reserveFailure.clear();
   suite.expect(brain.reserveApplicationIDMapping("FreshStatefulApp"_ctv, 61'000, &reserveFailure), "reservation_initializer_seed_fresh_stateful_application");

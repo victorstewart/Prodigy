@@ -449,18 +449,18 @@ static void testBrainBoundsUnconfirmedContainerLaunch(TestSuite& suite)
   task->state = ContainerState::scheduled;
   brain.containers.insert_or_assign(task->uuid, task);
 
-  // An older Neuron cannot confirm a start: it is never asked or judged.
-  machine.neuron.reportedBinaryVersion = ProdigyBinaryVersion - 1;
+  // An ordinary launch needs the UUID confirmation protocol introduced in version 70.
+  machine.neuron.reportedBinaryVersion = ProdigyContainerLaunchConfirmationMinimumVersion - 1;
   brain.requestContainerLaunchConfirmation(task);
   suite.expect(task->launchConfirmationDeadlineMs == 0 && framesOf(NeuronTopic::containerLaunched, task->uuid) == 0,
-               "launch_deadline_skips_neuron_behind_brain_version");
-  machine.neuron.reportedBinaryVersion = ProdigyBinaryVersion;
+               "launch_deadline_skips_neuron_without_confirmation_protocol");
+  machine.neuron.reportedBinaryVersion = ProdigyContainerLaunchConfirmationMinimumVersion;
 
-  // A same-version Neuron is asked, and its confirmation settles the bound.
+  // The earliest compatible Neuron can still confirm ordinary starts.
   brain.requestContainerLaunchConfirmation(task);
   suite.expect(task->launchConfirmationDeadlineMs > 0 && task->launchConfirmationIOGeneration == 9 &&
                    framesOf(NeuronTopic::containerLaunched, task->uuid) == 1,
-               "launch_deadline_asks_same_version_neuron_to_confirm");
+               "launch_deadline_asks_first_compatible_neuron_to_confirm");
   String frame = {};
   brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::containerLaunched, task->uuid));
   suite.expect(task->launchConfirmationDeadlineMs == 0, "launch_deadline_cleared_by_neuron_confirmation");
