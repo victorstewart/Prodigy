@@ -1364,8 +1364,7 @@ static bool serializeContainerParameters(String& output, const ContainerParamete
       parameters.subscriptionPairings.size() > maxWireCollectionElements ||
       parameters.advertisementPairings.size() > maxWireCollectionElements ||
       parameters.flags.size() > std::numeric_limits<uint32_t>::max() ||
-      parameters.isolatedChildCgroups.size() > 64 ||
-      prodigyBackgroundChildCgroupValid(parameters.backgroundChildCgroup) == false ||
+      !prodigyContainerChildCgroupsValid(parameters) ||
       prodigyContainerParametersIdentityValid(parameters) == false)
   {
     return false;
@@ -1588,7 +1587,7 @@ static bool serializeFullContainerParameters(String& output, const ContainerPara
       parameters.ownServices.size() > prodigyContainerPairingsMax ||
       parameters.subscriptionPairings.size() > prodigyContainerPairingsMax ||
       parameters.advertisementPairings.size() > prodigyContainerPairingsMax ||
-      prodigyBackgroundChildCgroupValid(parameters.backgroundChildCgroup) == false ||
+      !prodigyContainerChildCgroupsValid(parameters) ||
       prodigyContainerParametersIdentityValid(parameters) == false)
   {
     return false;

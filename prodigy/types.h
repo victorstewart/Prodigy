@@ -15204,6 +15204,17 @@ public:
   ProdigyStatefulStoreSeedAuthority statefulStoreSeedAuthority = {.protocolVersion = 0};
 };
 
+// Only the optional background descriptor has an absent (-1) encoding.
+// Each entry in the isolated list names an actual inherited descriptor.
+static inline bool prodigyContainerChildCgroupsValid(const ContainerParameters& parameters)
+{
+  if (parameters.isolatedChildCgroups.size() > prodigyContainerRuntimeLimits.maxIsolatedChildCgroups ||
+      !prodigyBackgroundChildCgroupValid(parameters.backgroundChildCgroup)) return false;
+  for (int32_t fd : parameters.isolatedChildCgroups)
+    if (fd < 3) return false;
+  return true;
+}
+
 // Every reader of either startup form applies this: an own name of 1-96
 // bytes of [A-Za-z0-9_.-] not starting with a digit, role bits 1-5 only, own services and peers on one
 // of the five roles, and every peer named.
@@ -15328,7 +15339,7 @@ static void prodigySerializeContainerParameterFields(S&& serializer, ContainerPa
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value &&
                   requires { serializer.adapter().error(bitsery::ReaderError::InvalidData); })
     {
-      if (prodigyBackgroundChildCgroupValid(params.backgroundChildCgroup) == false)
+      if (!prodigyContainerChildCgroupsValid(params))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
