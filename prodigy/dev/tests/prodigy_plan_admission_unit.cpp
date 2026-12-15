@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -20,7 +19,6 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #undef main
 #include <prodigy/deployment.plan.admission.h>
-#include <prodigy/retained.container.recovery.h>
 
 class TestSuite {
 public:
@@ -530,9 +528,9 @@ static void testRetiredServiceReservationTopic(TestSuite& suite)
 }
 
 #ifdef PRODIGY_PLAN_ADMISSION_TEST_SOURCE
+#include <fstream>
+#include <prodigy/retained.container.recovery.h>
 #include PRODIGY_PLAN_ADMISSION_TEST_SOURCE
-#else
-static constexpr const char *productPlanAdmissionListenerCheck = "plan_admission_local_control_socket_listens";
 #endif
 
 int main(void)
@@ -540,8 +538,8 @@ int main(void)
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
-  // "local" plan preparation resolves a live control socket but never dials
-  // it; a bound listener satisfies that without any Prodigy.
+  // The generic role plans resolve "local" by checking the socket path.
+  // Their Brain requests use the in-memory callbacks below.
   char directory[] = "/tmp/prodigy-plan-XXXXXX";
   if (::mkdtemp(directory) == nullptr) return EXIT_FAILURE;
   std::string socketPath = std::string(directory) + "/control.sock";
@@ -549,10 +547,14 @@ int main(void)
   address.sun_family = AF_UNIX;
   std::strncpy(address.sun_path, socketPath.c_str(), sizeof(address.sun_path) - 1);
   const int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  const bool listening = listener >= 0 &&
-      ::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
-      ::listen(listener, 1) == 0;
+  const bool bound = listener >= 0 &&
+      ::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0;
+#ifdef PRODIGY_PLAN_ADMISSION_TEST_SOURCE
+  const bool listening = bound && ::listen(listener, 1) == 0;
   suite.expect(listening, productPlanAdmissionListenerCheck);
+#else
+  suite.expect(bound, "plan_admission_local_control_socket_bound");
+#endif
   ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath.c_str(), 1);
 
   Mothership mothership = {};
