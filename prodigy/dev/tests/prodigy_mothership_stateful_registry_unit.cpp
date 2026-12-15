@@ -122,6 +122,15 @@ static void plansTakeGenericAdmission()
 
 static void testBaselineReports()
 {
+  namespace policy = MothershipBaselinePolicy;
+  using Kind = DeploymentIdentityStoreKind;
+  using Writer = policy::Writer;
+  static_assert(!policy::Store{Kind::kv, 0, Writer::allMasters}.matches(policy::declaredGroups, Writer::allMasters));
+  static_assert(!policy::Store{Kind::kv, 1, Writer::allMasters}.matches(policy::declaredGroups, Writer::allMasters));
+  static_assert(!policy::Store{Kind::graph, 2, Writer::allMasters}.matches(1, Writer::allMasters));
+  static_assert(!policy::Store{Kind::truth, 1, Writer::allMasters}.matches(1, Writer::singleWriter));
+  static_assert(!policy::Store{Kind::graph, 1, Writer::singleWriter}.matches(1, Writer::allMasters));
+
   MothershipProdigyCluster cluster = {};
   cluster.name.assign("source"_ctv);
   cluster.clusterUUID = 0x100;

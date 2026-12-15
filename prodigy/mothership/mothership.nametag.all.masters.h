@@ -20,11 +20,20 @@ public:
 
 namespace MothershipBaselinePolicy {
   enum class Writer { allMasters, singleWriter };
-  inline constexpr uint32_t declaredGroups = 0;
+  // The command supplies its group count. An explicit zero is never a request
+  // to inherit the count.
+  inline constexpr auto declaredGroups = std::nullopt;
   struct Store {
     DeploymentIdentityStoreKind kind;
-    uint32_t groups;
+    std::optional<uint32_t> groups;
     Writer writer;
+
+    constexpr bool matches(std::optional<uint32_t> requiredGroups, Writer requiredWriter) const
+    {
+      return groups == requiredGroups && writer == requiredWriter &&
+          kind != DeploymentIdentityStoreKind::unknown &&
+          (kind != DeploymentIdentityStoreKind::truth || writer == Writer::singleWriter);
+    }
   };
 
   // The typed rows below are referenced by their required command fields.
@@ -50,6 +59,14 @@ namespace MothershipBaselinePolicy {
 #undef PRODIGY_BASELINE_SITE
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
+
+  // The two command versions share three single-group receipt slots and
+  // two variable-group slots. Only the elected writer supplies a single
+  // serving advertisement. A preset cannot change that protocol.
+  static_assert(brains > 0);
+  static_assert(pulse.matches(1, Writer::allMasters) && radar.matches(1, Writer::allMasters));
+  static_assert(hot.matches(declaredGroups, Writer::allMasters) && cold.matches(declaredGroups, Writer::allMasters));
+  static_assert(truth.matches(1, Writer::singleWriter));
 }
 
 // A name alone cannot establish cluster identity or placement.
@@ -154,7 +171,7 @@ static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const Mo
   const ProdigySourceBaselineApplications apps = {};
   auto ready = [&](const DeploymentIdentityReport& report, uint64_t deploymentID,
                    std::optional<uint16_t> applicationID, policy::Store rule) {
-    const auto groups = rule.groups == policy::declaredGroups ? hotColdGroups : rule.groups;
+    const auto groups = rule.groups.value_or(hotColdGroups);
     if (rule.writer == policy::Writer::singleWriter)
       return groups == 1 &&
           mothershipSingleWriterContainerObserved(report, site.clusterUUID, deploymentID, applicationID, rule.kind) != 0;
