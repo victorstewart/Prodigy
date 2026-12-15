@@ -10891,7 +10891,7 @@ public:
     forfeitMasterStatus();
   }
 
-  bool boundedAuthorityEffects() const
+  bool boundedAuthorityEffects() const override
   {
     // The first configure establishes the cluster. Subsequent commands can
     // require topology evidence, including all peers under legacy elections.
@@ -11626,7 +11626,8 @@ public:
 
   bool statefulServingPeersCapable(bool requiresDormantBridgeSlotNormalization = false,
                                     bool requiresMemberRelocation = false,
-                                    bool requiresSequentialRelocation = false) const
+                                    bool requiresSequentialRelocation = false,
+                                    bool requiresInitialCohort = false) const
   {
     if (!statefulTopologyRetirementPeersCapable()) return false;
     ClusterTopology topology = {};
@@ -11637,6 +11638,7 @@ public:
       BrainView *peer = brainPeerForTopologyMember(member);
       if (!containerRetirementPeerCapabilityCurrent(peer) ||
           !peer->statefulServingAuthorityCapabilityAcknowledged ||
+          (requiresInitialCohort && !peer->initialServingCohortV1Acknowledged) ||
           ((requiresMemberRelocation || requiresSequentialRelocation) && !peer->memberRelocationCapabilityAcknowledged) ||
           (requiresSequentialRelocation && !peer->sequentialRelocationCapabilityAcknowledged) ||
           (requiresDormantBridgeSlotNormalization && !peer->dormantBridgeSlotNormalizationCapabilityAcknowledged))
@@ -12917,7 +12919,7 @@ public:
       return false;
     for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (previous.deploymentID == config.deploymentID() &&
-          (previous.phase != StatefulWorkerTopologyUpgradePhase::none ||
+          (previous.initialCohortV1 || previous.phase != StatefulWorkerTopologyUpgradePhase::none ||
            !prodigyStatefulServingApplicationConfigEqual(previous.targetConfig, config))) return false;
 
     ProdigyStatefulServingAuthority move = {};
@@ -13058,7 +13060,7 @@ public:
     if (!weAreMaster || masterAuthorityRuntimeState.generation >= UINT64_MAX - 1 ||
         owner == deployments.end() || owner->second != deployment)
       return StatefulServingResourceAdjustmentAdmission::rejected;
-    if (current->phase != StatefulWorkerTopologyUpgradePhase::none ||
+    if (current->initialCohortV1 || current->phase != StatefulWorkerTopologyUpgradePhase::none ||
         deployment->statefulWorkerTopologyUpgradePending)
       return StatefulServingResourceAdjustmentAdmission::rejected;
     ApplicationConfig permitted = current->targetConfig;
@@ -13191,6 +13193,10 @@ public:
     if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision)) return false;
     auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
     const uint64_t deploymentID = authority.deploymentID;
+    // A transient launch cannot replace or be folded into a serving,
+    // relocation or repair scope, even by another local proposal.
+    for (const auto& previous : authorities)
+      if (previous.deploymentID == deploymentID && (previous.initialCohortV1 || authority.initialCohortV1)) return false;
     const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
     const auto memberUUID = authority.replacementContainerUUID;
     const uint32_t shardGroup = memberRepair ? authority.allMastersSeedBootstrap.shardGroup : 0;
@@ -13225,6 +13231,140 @@ public:
     return false;
   }
 
+  bool stageInitialServingCohort(ApplicationDeployment *deployment, uint64_t operation,
+                                 const Vector<const ContainerPlan *>& plans) override
+  {
+    if (!boundedAuthorityEffects() || !isActiveMaster() || !operation || plans.size() != 3 ||
+        !deployment || deployment->previous || deployment->statefulWorkerTopologyUpgradePending ||
+        !deployment->plan.isStateful || deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        deployment->nShardGroups != 1 || deployment->containers.size() != 3 || !statefulServingRecoveryReady() ||
+        masterAuthorityGenerationExhaustedInTerm() || !statefulServingPeersCapable(false, false, false, true)) return false;
+    ProdigyStatefulServingAuthority cohort = {};
+    cohort.initialCohortV1 = true;
+    cohort.allMasters = true;
+    cohort.targetConfig = deployment->plan.config;
+    cohort.applicationID = cohort.targetConfig.applicationID;
+    cohort.deploymentID = cohort.targetConfig.deploymentID();
+    if (statefulServingDecisionExists(cohort.deploymentID) || deploymentMayHaveServed(cohort.deploymentID)) return false;
+    cohort.operationID = operation;
+    cohort.revision = masterAuthorityRuntimeState.generation + 1;
+    Vector<BrainReplicatedContainerRuntimeState> states;
+    for (const auto *plan : plans)
+    {
+      if (!plan) return false;
+      auto current = containers.find(plan->uuid);
+      if (current == containers.end() || !current->second || current->second->state != ContainerState::scheduled ||
+          !deployment->containers.contains(current->second) || !neuronConfirmsContainerLaunches(current->second->machine)) return false;
+      BrainReplicatedContainerRuntimeState state = {};
+      if (!captureReplicatedContainerRuntimeState(current->second, state)) return false;
+      state.plan = *plan;
+      if (states.empty()) cohort.sourceEpoch = cohort.targetEpoch = plan->statefulTopology.topologyEpoch;
+      ProdigyStatefulServingAuthorityMember member = {};
+      member.containerUUID = plan->uuid;
+      member.machineUUID = state.machineUUID;
+      member.shardGroup = plan->shardGroup;
+      member.advertiseClient = true;
+      if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
+      cohort.members.push_back(std::move(member));
+      states.push_back(std::move(state));
+    }
+    sortServingMembers(cohort);
+    (void)commitStatefulServingDecision(std::move(cohort), std::move(states));
+    return statefulServingDecisionExists(deployment->plan.config.deploymentID());
+  }
+
+  bool initialServingCohortConfirmed() const
+  {
+    uint32_t acknowledged = 0, required = 0;
+    return boundedAuthorityEffects() && isActiveMaster() && !authorityWriterFenced() &&
+        recoveryAuthoritySnapshotDurable() && highestWrittenMasterAuthorityGenerationEpoch == masterAuthorityEpoch &&
+        highestWrittenMasterAuthorityGeneration == masterAuthorityRuntimeState.generation &&
+        statefulServingRecoveryReady() && statefulServingPeersCapable(false, false, false, true) &&
+        containerRetirementAuthorityAcknowledged(&acknowledged, &required) && acknowledged == required;
+  }
+
+  bool initialServingLaunchReady(ApplicationDeployment *deployment, uint64_t operation, const ContainerPlan& plan,
+                                 uint128_t machineUUID) const override
+  {
+    if (!deployment || deployment->statefulWorkerTopologyUpgradePending || deployment->previous ||
+        deployment->nShardGroups != 1 || deployment->containers.size() != 3 ||
+        deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        !prodigyStatefulServingApplicationConfigEqual(deployment->plan.config, plan.config)) return false;
+    auto live = containers.find(plan.uuid);
+    if (live == containers.end() || !live->second || !live->second->machine ||
+        live->second->machine->uuid != machineUUID || !neuronConfirmsContainerLaunches(live->second->machine)) return false;
+    for (const auto& cohort : masterAuthorityRuntimeState.statefulServingAuthorities)
+    {
+      if (!cohort.initialCohortV1 || cohort.operationID != operation || cohort.deploymentID != plan.config.deploymentID()) continue;
+      // Losing a sibling's scheduled owner also invalidates an in-flight
+      // release. An earlier sibling may already have reported healthy.
+      for (const auto& member : cohort.members)
+      {
+        auto sibling = containers.find(member.containerUUID);
+        if (sibling == containers.end() || !sibling->second || !deployment->containers.contains(sibling->second) ||
+            !sibling->second->machine || sibling->second->machine->uuid != member.machineUUID ||
+            sibling->second->deploymentID != cohort.deploymentID || sibling->second->shardGroup != member.shardGroup ||
+            (sibling->second->state != ContainerState::scheduled && sibling->second->state != ContainerState::healthy)) return false;
+      }
+      return prodigyInitialServingLaunchMatches(cohort, statefulServingRuntimeStates.get(), plan, machineUUID) &&
+             initialServingCohortConfirmed();
+    }
+    return false;
+  }
+
+  // Only a positive start reply may retire a launch. The shared deadline
+  // cancellation also runs for errors and therefore cannot be the receipt.
+  void acknowledgeInitialServingLaunch(uint128_t uuid, const NeuronView *neuron)
+  {
+    if (!neuron || !boundedAuthorityEffects() || !isActiveMaster()) return;
+    auto current = containers.find(uuid);
+    if (current == containers.end() || !current->second) return;
+    auto *container = current->second;
+    auto *machine = container->machine;
+    if (!machine || &machine->neuron != neuron || machine != neuron->machine ||
+        !neuronConfirmsContainerLaunches(machine) || container->launchConfirmationIOGeneration != neuron->ioGeneration) return;
+    auto owner = deployments.find(container->deploymentID);
+    if (owner == deployments.end() || !owner->second || owner->second->initialDispatchEpoch != masterAuthorityEpoch ||
+        owner->second->ownsDeferredDurableContainerSpin(machine, uuid)) return;
+    for (auto& cohort : masterAuthorityRuntimeState.statefulServingAuthorities)
+    {
+      if (!cohort.initialCohortV1 || cohort.deploymentID != container->deploymentID ||
+          cohort.operationID != owner->second->initialDispatchOperation) continue;
+      if (masterAuthorityGenerationExhaustedInTerm() ||
+          !prodigyRecordInitialLaunchAck(cohort, uuid, machine->uuid, masterAuthorityRuntimeState.generation + 1)) return;
+      commitMasterAuthorityStateChangeAsync({});
+      return;
+    }
+  }
+
+  bool resumeInitialServingCohort(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& selected)
+  {
+    if (!initialServingCohortConfirmed()) return false;
+    if (selected.initialLaunchAcks != 7)
+    {
+      deployment->resumeDurableContainerSpinsAfterServingAuthority();
+      return false;
+    }
+    // All voters have sealed the very same terminal mask and member digests.
+    // Remove only this operation and its exact three private payloads.
+    if (masterAuthorityGenerationExhaustedInTerm()) return false;
+    auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
+    auto current = std::find(authorities.begin(), authorities.end(), selected);
+    if (current == authorities.end() || !prodigyInitialCohortSuccessor(*current, nullptr)) return false;
+    auto states = statefulServingRuntimeStates.get();
+    std::erase_if(states, [&](const auto& state) {
+      return prodigyStatefulServingAuthorityCoversLaunch(*current, state.plan.config.deploymentID(), state.plan.shardGroup, state.plan.uuid);
+    });
+    authorities.erase(current);
+    statefulServingRuntimeStates = std::move(states);
+    const uint64_t deploymentID = deployment->plan.config.deploymentID();
+    commitMasterAuthorityStateChangeAsync({});
+    auto owner = deployments.find(deploymentID);
+    if (owner != deployments.end() && owner->second == deployment)
+      deployment->resumeDurableContainerSpinsAfterServingAuthority();
+    return true;
+  }
+
   StatefulServingLaunchAdmission prepareStatefulServingLaunch(
       ApplicationDeployment *deployment, ContainerView *container,
       const ContainerPlan& launchPlan, uint128_t machineUUID) override
@@ -13233,11 +13373,14 @@ public:
       return StatefulServingLaunchAdmission::rejected;
     auto current = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
         masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
+          // An unresolved initial cohort cannot admit a different assignment.
+          if (value.initialCohortV1) return value.deploymentID == launchPlan.config.deploymentID();
           return prodigyStatefulServingAuthorityCoversLaunch(value, launchPlan.config.deploymentID(), launchPlan.shardGroup, launchPlan.uuid);
         });
     if (current == masterAuthorityRuntimeState.statefulServingAuthorities.end())
       return launchPlan.statefulTopology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap
           ? StatefulServingLaunchAdmission::rejected : StatefulServingLaunchAdmission::ready;
+    if (current->initialCohortV1) return StatefulServingLaunchAdmission::pending;
     if (current->phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
       const auto& binding = current->allMastersSeedBootstrap;
       if (!weAreMaster || !container->machine ||
@@ -13632,6 +13775,7 @@ public:
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (authority.deploymentID == deployment->plan.config.deploymentID())
       {
+        if (authority.initialCohortV1) return resumeInitialServingCohort(deployment, authority);
         if (prodigyMemberRelocationPhase(authority.phase))
           return restoreStatefulServingDecisionScope(deployment, authority);
         restored &= restoreStatefulServingDecisionScope(deployment, authority);
@@ -14130,13 +14274,18 @@ public:
     (void)reconcileContainerRetirements();
     Vector<uint64_t> owners;
     for (const auto& [id, deployment] : deployments)
-      if (deployment != nullptr && (deployment->statefulWorkerTopologyUpgradePending || statefulServingDecisionExists(id))) owners.push_back(id);
+      if (deployment != nullptr && (deployment->statefulWorkerTopologyUpgradePending || statefulServingDecisionExists(id) ||
+          (boundedAuthorityEffects() && deployment->hasInitialServingBatch()))) owners.push_back(id);
     for (uint64_t id : owners)
     {
       if (containerRetirementAuthorityAcknowledged()) applyPendingReplicatedContainerRuntimeStates(id);
       auto owner = deployments.find(id);
       if (statefulServingRecoveryReady() && owner != deployments.end() && owner->second != nullptr)
-        owner->second->resumeStatefulTopologyRetirement();
+      {
+        if (boundedAuthorityEffects() && owner->second->hasInitialServingBatch() && !statefulServingDecisionExists(id))
+          owner->second->stageInitialServingBatch();
+        else owner->second->resumeStatefulTopologyRetirement();
+      }
     }
     // The last delayed authority ACK can materialize the last inventory record
     // on this heartbeat, with no further Neuron event to wake recovery. Rejoin
@@ -15077,6 +15226,8 @@ public:
     ProdigyContainerRetirementJournal incomingRetirements = {};
     const bool incomingRetirementsValid = decodeContainerRetirementJournal(incoming.runtimeState, incomingRetirements);
     if (!incoming.supportedVersion() || !incomingRetirementsValid ||
+        (!authorityCommitTimeoutMs && std::any_of(incoming.runtimeState.statefulServingAuthorities.begin(),
+          incoming.runtimeState.statefulServingAuthorities.end(), [](const auto& item) { return item.initialCohortV1; })) ||
         ((!incoming.runtimeState.transportCredentialEnrollments.empty() ||
           !incoming.runtimeState.transportCredentialEnrollmentOperations.empty() ||
           incoming.runtimeState.transportCredentialAuthorityRoot.authorityEpoch != 0) && incoming.version < 5) ||
@@ -15159,7 +15310,14 @@ public:
           incoming.runtimeState.statefulServingAuthorities.end(), [&](const auto& authority) {
             return prodigyStatefulServingAuthoritySameScope(authority, previous);
           });
-      if (next == incoming.runtimeState.statefulServingAuthorities.end() || next->revision < previous.revision ||
+      if (previous.initialCohortV1)
+      {
+        if (!prodigyInitialCohortSuccessor(previous,
+              next == incoming.runtimeState.statefulServingAuthorities.end() ? nullptr : &*next)) return false;
+        continue;
+      }
+      if (next == incoming.runtimeState.statefulServingAuthorities.end() || next->initialCohortV1 ||
+          next->revision < previous.revision ||
           (next->revision == previous.revision && *next != previous)) return false;
       if (prodigyMemberRelocationPhase(previous.phase))
       {
@@ -15632,6 +15790,7 @@ public:
             (containerRetirementPeerCapabilityCurrent(peer) && peer->memberSeedBootstrapCapabilityAcknowledged)) &&
            std::all_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [&](const auto& authority) {
+                if (authority.initialCohortV1) return peer->initialServingCohortV1Acknowledged;
                 return !prodigyMemberRelocationPhase(authority.phase) ||
                        (containerRetirementPeerCapabilityCurrent(peer) && peer->memberRelocationCapabilityAcknowledged &&
                         (authority.pendingRelocations.empty() || peer->sequentialRelocationCapabilityAcknowledged));
@@ -33222,7 +33381,7 @@ public:
   {
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
       if (authority.deploymentID == live.deploymentID() &&
-          (authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
+          (authority.initialCohortV1 || authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
            !prodigyStatefulServingApplicationConfigEqual(authority.targetConfig, live))) return false;
     return true;
   }
@@ -46143,14 +46302,15 @@ public:
 
   // Capabilities this Brain advertises to, and acknowledges from, a peer.
   // Retired bits (ProdigyRetiredBrainCapabilityBits) are never included.
-  static uint64_t prodigyBrainSupportedCapabilities(const BrainView *bv)
+  uint64_t prodigyBrainSupportedCapabilities(const BrainView *bv) const
   {
-    static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
+    static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) | ProdigyInitialServingCohortV1Capability |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
-    return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
+    const auto enabled = authorityCommitTimeoutMs ? aegisCapabilities : aegisCapabilities & ~ProdigyInitialServingCohortV1Capability;
+    return baseCapabilities | (bv->transportAEGISEnabled() ? enabled : 0);
   }
 
   void appendReservedApplicationServices(BrainView *peer) const
@@ -46882,6 +47042,7 @@ public:
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
+          bv->initialServingCohortV1Acknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -47629,6 +47790,7 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, capabilities);
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
+          bv->initialServingCohortV1Acknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -47645,6 +47807,9 @@ public:
                 bv->transportAEGISEnabled() && (capabilities & ProdigyDormantBridgeSlotNormalizationCapability) != 0;
             bv->memberRelocationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
+            bv->initialServingCohortV1Acknowledged =
+                bv->transportAEGISEnabled() && bv->statefulServingAuthorityCapabilityAcknowledged &&
+                (capabilities & ProdigyInitialServingCohortV1Capability) != 0;
             bv->sequentialRelocationCapabilityAcknowledged =
                 bv->memberRelocationCapabilityAcknowledged && (capabilities & ProdigySequentialRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
@@ -59054,6 +59219,7 @@ public:
           // and asked about has started on that Neuron.
           uint128_t containerUUID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          acknowledgeInitialServingLaunch(containerUUID, neuron);
           noteContainerLaunchSettled(containerUUID, neuron);
           break;
         }

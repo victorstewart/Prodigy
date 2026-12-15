@@ -5012,6 +5012,7 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrap& v)
 static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 21;
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
 static constexpr uint64_t ProdigyMemberRelocationCapability = uint64_t(1) << 27;
+static constexpr uint64_t ProdigyInitialServingCohortV1Capability = uint64_t(1) << 32;
 static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) << 30;
 // The peer decodes the v38 authority slot, which carries the management
 // endpoint and late-launch holds together.
@@ -5298,6 +5299,10 @@ public:
   uint128_t relocationSourceUUID = 0;
   uint128_t relocationMachineUUID = 0;
   Vector<ProdigyMemberRelocationReservation> pendingRelocations;
+  // Temporary permission for a fresh triple. Bits follow the sealed, sorted
+  // member order and may only advance for that exact operation.
+  bool initialCohortV1 = false;
+  uint8_t initialLaunchAcks = 0;
 
   bool pendingRelocation(uint128_t uuid) const
   {
@@ -5307,7 +5312,8 @@ public:
 
   bool operator==(const ProdigyStatefulServingAuthority& other) const
   {
-    if (deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
+    if (initialCohortV1 != other.initialCohortV1 || initialLaunchAcks != other.initialLaunchAcks ||
+        deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
         revision != other.revision || phase != other.phase || sourceEpoch != other.sourceEpoch || targetEpoch != other.targetEpoch ||
         allMasters != other.allMasters || pendingRelocations != other.pendingRelocations ||
         !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
@@ -5355,12 +5361,23 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   serializer.value8b(authority.operationID); serializer.value8b(authority.revision);
   // Keep the original phase and layout byte-for-byte for an empty queue.
   constexpr uint8_t queued = 0x80;
-  uint8_t phase = uint8_t(authority.phase) | (authority.pendingRelocations.empty() ? 0 : queued);
+  // Older validators reject this phase byte. Emit only after every voter
+  // negotiated the V1 purpose. Ordinary serving decisions keep their bytes.
+  constexpr uint8_t initialV1 = 0x40;
+  uint8_t phase = uint8_t(authority.phase) | (authority.pendingRelocations.empty() ? 0 : queued) |
+                  (authority.initialCohortV1 ? initialV1 : 0);
   serializer.value1b(phase);
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
   {
     authority.pendingRelocations.clear();
-    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~queued);
+    authority.initialCohortV1 = (phase & initialV1) != 0;
+    authority.initialLaunchAcks = 0;
+    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~(queued | initialV1));
+    if (authority.initialCohortV1 && phase != initialV1)
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
     if ((phase & queued) && !prodigyMemberRelocationPhase(authority.phase))
     {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -5369,6 +5386,7 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   }
   serializer.value4b(authority.sourceEpoch); serializer.value4b(authority.targetEpoch); serializer.object(authority.targetConfig);
   serializer.value1b(authority.allMasters); serializer.container(authority.members, 4096);
+  if (authority.initialCohortV1) serializer.value1b(authority.initialLaunchAcks);
   // The retired cross-cluster data-authority (3) and remote all-masters seed
   // bootstrap (4, 5) phases carried tails this build cannot interpret, so
   // such an authority fails closed.
@@ -5441,6 +5459,11 @@ static inline bool prodigyStatefulServingAuthorityMatchesShard(
 static inline bool prodigyStatefulServingAuthorityCoversLaunch(
     const ProdigyStatefulServingAuthority& authority, uint64_t deployment, uint32_t shard, uint128_t uuid)
 {
+  if (authority.initialCohortV1)
+    return authority.deploymentID == deployment &&
+        std::any_of(authority.members.begin(), authority.members.end(), [&](const auto& member) {
+          return member.shardGroup == shard && member.containerUUID == uuid;
+        });
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)
     return authority.deploymentID == deployment && authority.allMastersSeedBootstrap.shardGroup == shard &&
         authority.replacementContainerUUID == uuid;
