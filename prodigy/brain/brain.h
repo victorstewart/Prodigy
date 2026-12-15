@@ -11631,7 +11631,8 @@ public:
   bool statefulServingPeersCapable(bool requiresDormantBridgeSlotNormalization = false,
                                     bool requiresMemberRelocation = false,
                                     bool requiresSequentialRelocation = false,
-                                    bool requiresInitialCohort = false) const
+                                    bool requiresInitialCohort = false,
+                                    bool requiresConditionalSlots = false) const
   {
     if (!statefulTopologyRetirementPeersCapable()) return false;
     ClusterTopology topology = {};
@@ -11643,6 +11644,7 @@ public:
       if (!containerRetirementPeerCapabilityCurrent(peer) ||
           !peer->statefulServingAuthorityCapabilityAcknowledged ||
           (requiresInitialCohort && !peer->initialServingCohortV1Acknowledged) ||
+          (requiresConditionalSlots && !peer->conditionalSlotsAcknowledged) ||
           ((requiresMemberRelocation || requiresSequentialRelocation) && !peer->memberRelocationCapabilityAcknowledged) ||
           (requiresSequentialRelocation && !peer->sequentialRelocationCapabilityAcknowledged) ||
           (requiresDormantBridgeSlotNormalization && !peer->dormantBridgeSlotNormalizationCapabilityAcknowledged))
@@ -13191,6 +13193,18 @@ public:
     return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
+  bool conditionalSlotVotersReady() const
+  {
+    return initialServingCohortConfirmed() && statefulServingPeersCapable(false, false, false, true, true) &&
+           !confirmedApplicationIDVoters().empty();
+  }
+
+  uint64_t conditionalStandbyRevision(uint16_t applicationID) override
+  {
+    const auto *reservation = deploymentVersionReservation(applicationID);
+    return reservation && reservation->initialConditionalDeploymentID ? masterAuthorityRuntimeState.generation : 0;
+  }
+
   bool commitStatefulServingDecision(ProdigyStatefulServingAuthority authority,
                                      Vector<BrainReplicatedContainerRuntimeState> states)
   {
@@ -13213,6 +13227,24 @@ public:
     }
     auto existing = std::find_if(authorities.begin(), authorities.end(),
         [&](const auto& value) { return prodigyStatefulServingAuthoritySameScope(value, authority); });
+    if (authority.initialCohortV1)
+    {
+      auto *reservation = deploymentVersionReservation(authority.applicationID);
+      const bool positional = states.front().plan.statefulTopology.hasConditionalSlotExtension();
+      if (positional != conditionalSlotApplications.contains(authority.applicationID) ||
+          positional != bool(reservation && reservation->conditionalGenesisEligible)) return false;
+      if (positional)
+      {
+        auto owner = deployments.find(deploymentID);
+        if (owner == deployments.end() || !owner->second || !conditionalSlotVotersReady() ||
+            reservation->initialConditionalDeploymentID || reservation->initialConditionalOperationID ||
+            authority.revision != masterAuthorityRuntimeState.generation + 1 ||
+            !owner->second->stageInitialConditionalSlots(authority.operationID, states)) return false;
+        // The witness survives cohort retirement and later version reservations.
+        reservation->initialConditionalDeploymentID = deploymentID;
+        reservation->initialConditionalOperationID = authority.operationID;
+      }
+    }
     if (existing == authorities.end()) authorities.push_back(std::move(authority));
     else *existing = std::move(authority);
     std::sort(authorities.begin(), authorities.end(), [](const auto& lhs, const auto& rhs) {
@@ -13262,16 +13294,38 @@ public:
       BrainReplicatedContainerRuntimeState state = {};
       if (!captureReplicatedContainerRuntimeState(current->second, state)) return false;
       state.plan = *plan;
+      if (state.plan.statefulTopology.hasConditionalSlotExtension() ||
+          current->second->explicitStatefulTopology.hasConditionalSlotExtension()) return false;
       if (states.empty()) cohort.sourceEpoch = cohort.targetEpoch = plan->statefulTopology.topologyEpoch;
       ProdigyStatefulServingAuthorityMember member = {};
       member.containerUUID = plan->uuid;
       member.machineUUID = state.machineUUID;
       member.shardGroup = plan->shardGroup;
       member.advertiseClient = true;
-      if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
       cohort.members.push_back(std::move(member));
       states.push_back(std::move(state));
     }
+    if (conditionalSlotApplications.contains(cohort.applicationID))
+    {
+      const auto *reservation = deploymentVersionReservation(cohort.applicationID);
+      // Admission records the submitted resource floor after digest validation.
+      // Undo only that derived metadata when rechecking the sealed release.
+      DeploymentPlan release = deployment->plan;
+      const auto& floor = release.verticalFloor;
+      if (floor.nLogicalCores != release.config.nLogicalCores || floor.memoryMB != release.config.memoryMB ||
+          floor.storageMB != release.config.storageMB) return false;
+      release.verticalFloor = {};
+      String digest;
+      if (!reservation || !reservation->conditionalGenesisEligible || reservation->initialConditionalDeploymentID ||
+          reservation->highWaterVersionID != 1 || cohort.targetConfig.versionID != 1 ||
+          knownDeploymentVersionHighWater(cohort.applicationID) != 1 ||
+          !reservation->artifactSHA256.equals(cohort.targetConfig.containerBlobSHA256) ||
+          !mothershipDeploymentPlanReleaseSHA256(release, digest) || !reservation->planSHA256.equals(digest) ||
+          !prodigyAssignInitialConditionalSlots({&states[0].plan, &states[1].plan, &states[2].plan}, cohort.revision))
+        return false;
+    }
+    for (unsigned index = 0; index < states.size(); ++index)
+      if (!prodigyStatefulServingRuntimeDigest(states[index], cohort.members[index].planSHA256)) return false;
     sortServingMembers(cohort);
     (void)commitStatefulServingDecision(std::move(cohort), std::move(states));
     return statefulServingDecisionExists(deployment->plan.config.deploymentID());
@@ -13309,6 +13363,16 @@ public:
             !sibling->second->machine || sibling->second->machine->uuid != member.machineUUID ||
             sibling->second->deploymentID != cohort.deploymentID || sibling->second->shardGroup != member.shardGroup ||
             (sibling->second->state != ContainerState::scheduled && sibling->second->state != ContainerState::healthy)) return false;
+      }
+      if (plan.statefulTopology.hasConditionalSlotExtension() != conditionalSlotApplications.contains(cohort.applicationID))
+        return false;
+      if (plan.statefulTopology.hasConditionalSlotExtension())
+      {
+        const auto& reservations = masterAuthorityRuntimeState.deploymentVersionReservations;
+        if (!conditionalSlotVotersReady() || !std::any_of(reservations.begin(), reservations.end(), [&](const auto& entry) {
+              return entry.applicationID == cohort.applicationID && entry.conditionalGenesisEligible &&
+                     entry.initialConditionalDeploymentID == cohort.deploymentID && entry.initialConditionalOperationID == operation;
+            })) return false;
       }
       return prodigyInitialServingLaunchMatches(cohort, statefulServingRuntimeStates.get(), plan, machineUUID) &&
              initialServingCohortConfirmed();
@@ -13375,6 +13439,18 @@ public:
   {
     if (deployment == nullptr || container == nullptr || launchPlan.uuid == 0 || machineUUID == 0)
       return StatefulServingLaunchAdmission::rejected;
+    const auto *reservation = deploymentVersionReservation(launchPlan.config.applicationID);
+    const bool positional = launchPlan.statefulTopology.hasConditionalSlotExtension();
+    if (positional || conditionalSlotApplications.contains(launchPlan.config.applicationID) ||
+        (reservation && reservation->conditionalGenesisEligible))
+    {
+      if (!positional || !launchPlan.statefulTopology.conditionalSlotValid() ||
+          !reservation || !reservation->initialConditionalDeploymentID ||
+          !conditionalSlotApplications.contains(launchPlan.config.applicationID) ||
+          deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+          !boundedAuthorityEffects() || !statefulServingPeersCapable(false, false, false, true, true))
+        return StatefulServingLaunchAdmission::rejected;
+    }
     auto current = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
         masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& value) {
           // An unresolved initial cohort cannot admit a different assignment.
@@ -15245,6 +15321,9 @@ public:
         incoming.runtimeState.pendingElasticAddressReleases.empty() == false;
     ProdigyContainerRetirementJournal incomingRetirements = {};
     const bool incomingRetirementsValid = decodeContainerRetirementJournal(incoming.runtimeState, incomingRetirements);
+    for (const auto& reservation : incoming.runtimeState.deploymentVersionReservations)
+      if (reservation.conditionalGenesisEligible &&
+          (!authorityCommitTimeoutMs || !conditionalSlotApplications.contains(reservation.applicationID))) return false;
     if (!incoming.supportedVersion() || !incomingRetirementsValid ||
         (!authorityCommitTimeoutMs && std::any_of(incoming.runtimeState.statefulServingAuthorities.begin(),
           incoming.runtimeState.statefulServingAuthorities.end(), [](const auto& item) { return item.initialCohortV1; })) ||
@@ -15632,6 +15711,9 @@ public:
     // mismatched version without an ACK prevents synchronous fallback. Local
     // transition builders still project their existing reservation indexes.
     if ((incoming.version == 12) != (authorityCommitTimeoutMs != 0)) return true;
+    if (prodigyHasConditionalGenesisReservations(incoming.runtimeState.deploymentVersionReservations) &&
+        (!authorityCommitTimeoutMs || !peer || !peer->conditionalSlotsAcknowledged ||
+         !containerRetirementPeerCapabilityCurrent(peer))) return true;
     if (!usesAsyncMasterAuthorityPersistence()) return false;
     // Serialize conflicting authority snapshots, while the handler continues
     // to accept heartbeats and other independent traffic. Full admission stays
@@ -15800,6 +15882,8 @@ public:
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
+           (!prodigyHasConditionalGenesisReservations(masterAuthorityRuntimeState.deploymentVersionReservations) ||
+            (containerRetirementPeerCapabilityCurrent(peer) && peer->conditionalSlotsAcknowledged)) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
            ((masterAuthorityRuntimeState.lateLaunchHealthGraces.empty() && masterAuthorityRuntimeState.mothershipManagementEndpoint.empty() &&
@@ -17335,6 +17419,23 @@ public:
     {
       ProdigyDeploymentVersionReservation record = {};
       record.applicationID = request.applicationID;
+      if (conditionalSlotApplications.contains(request.applicationID))
+      {
+        if (known || !servedDeploymentHistoryKnown || !conditionalSlotVotersReady() ||
+            std::any_of(servedDeploymentIDs.begin(), servedDeploymentIDs.end(), [&](uint64_t deploymentID) {
+              return ApplicationConfig::extractApplicationID(deploymentID) == request.applicationID;
+            }) || std::any_of(containers.begin(), containers.end(), [&](const auto& item) {
+              return item.second && item.second->applicationID == request.applicationID;
+            }) || std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+                masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& authority) {
+                  return authority.applicationID == request.applicationID;
+                }))
+        {
+          failure.assign("conditional store requires a new reservation and confirmed compatible voters"_ctv);
+          return false;
+        }
+        record.conditionalGenesisEligible = true;
+      }
       auto at = std::lower_bound(reservations.begin(), reservations.end(), request.applicationID,
           [](const ProdigyDeploymentVersionReservation& existing, uint16_t id) { return existing.applicationID < id; });
       reservation = &*reservations.insert(at, std::move(record));
@@ -46330,7 +46431,9 @@ public:
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     const auto enabled = authorityCommitTimeoutMs ? aegisCapabilities : aegisCapabilities & ~ProdigyInitialServingCohortV1Capability;
-    return baseCapabilities | (bv->transportAEGISEnabled() ? enabled : 0);
+    static_assert((ProdigyConditionalSlotCapability & (aegisCapabilities | baseCapabilities | ProdigyRetiredBrainCapabilityBits)) == 0);
+    const uint64_t slots = authorityCommitTimeoutMs && !conditionalSlotApplications.empty() ? ProdigyConditionalSlotCapability : 0;
+    return baseCapabilities | (bv->transportAEGISEnabled() ? (enabled | slots) : 0);
   }
 
   void appendReservedApplicationServices(BrainView *peer) const
@@ -47063,6 +47166,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->initialServingCohortV1Acknowledged = false;
+          bv->conditionalSlotsAcknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -47811,6 +47915,7 @@ public:
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->memberRelocationCapabilityAcknowledged = false;
           bv->initialServingCohortV1Acknowledged = false;
+          bv->conditionalSlotsAcknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -47830,6 +47935,8 @@ public:
             bv->initialServingCohortV1Acknowledged =
                 bv->transportAEGISEnabled() && bv->statefulServingAuthorityCapabilityAcknowledged &&
                 (capabilities & ProdigyInitialServingCohortV1Capability) != 0;
+            bv->conditionalSlotsAcknowledged = bv->initialServingCohortV1Acknowledged &&
+                (capabilities & ProdigyConditionalSlotCapability) != 0;
             bv->sequentialRelocationCapabilityAcknowledged =
                 bv->memberRelocationCapabilityAcknowledged && (capabilities & ProdigySequentialRelocationCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
@@ -56279,6 +56386,24 @@ public:
             rejectInvalidPlan(planFailure);
             return;
           }
+          const auto *slotReservation = deploymentVersionReservation(applicationID);
+          if (conditionalSlotApplications.contains(applicationID) ||
+              (slotReservation && slotReservation->conditionalGenesisEligible))
+          {
+            const auto& submitted = deployment->plan;
+            String digest;
+            if (!conditionalSlotApplications.contains(applicationID) || !slotReservation ||
+                !slotReservation->conditionalGenesisEligible || !submitted.isStateful ||
+                submitted.stateful.writerMode != StatefulWriterMode::allMasters || !conditionalSlotVotersReady() ||
+                (!slotReservation->initialConditionalDeploymentID &&
+                 (submitted.config.versionID != 1 || slotReservation->highWaterVersionID != 1 ||
+                  submitted.verticalFloor.recorded() ||
+                  !mothershipDeploymentPlanReleaseSHA256(submitted, digest) || !slotReservation->planSHA256.equals(digest))))
+            {
+              rejectInvalidPlan("invalid plan: conditional store reservation or voter proof unavailable"_ctv);
+              return;
+            }
+          }
           // The submitted request is the floor vertical scaling never goes
           // below. It is replicated with the plan, so every master uses it.
           deployment->plan.verticalFloor.record(deployment->plan.config);
@@ -56651,6 +56776,13 @@ public:
           String trustedContainerBlobSHA256 = {};
           trustedContainerBlobSHA256.assign(pending->expectedDigest);
           uint64_t trustedContainerBlobBytes = pending->expectedBytes;
+          if (slotReservation && slotReservation->conditionalGenesisEligible &&
+              !slotReservation->initialConditionalDeploymentID &&
+              !slotReservation->artifactSHA256.equals(trustedContainerBlobSHA256))
+          {
+            rejectInvalidPlan("invalid plan: conditional store artifact differs from reservation"_ctv);
+            return;
+          }
 
           String taskFingerprint = {};
           if (deployment->plan.config.type == ApplicationType::task)

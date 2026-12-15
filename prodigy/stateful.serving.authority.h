@@ -2,6 +2,7 @@
 
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/types.h>
+#include <array>
 
 // Reuse the production codec for every ordinary field. Detach only unordered
 // collections and frame their sorted entries separately, so a private payload
@@ -82,6 +83,38 @@ static inline bool prodigyStatefulSourceCutIncarnationDigest(
   state.plan.advertisementPairings.clear();
   state.plan.subscriptionPairings.clear();
   return prodigyStatefulServingRuntimeDigest(state, digest);
+}
+
+// Only a new store's first, complete launch may number members. The caller
+// binds this operation to the unused version reservation in the same commit.
+// Replays use the sealed plans, never a fresh ordering of the surviving set.
+static inline bool prodigyAssignInitialConditionalSlots(
+    std::array<ContainerPlan *, 3> plans, uint64_t revision)
+{
+  if (!revision) return false;
+  for (const auto *plan : plans)
+    if (!plan || !plan->uuid || !plan->isStateful || !plan->initialEmptyStoreAuthorized ||
+        plan->state != ContainerState::scheduled || plan->shardGroup || plan->nShardGroups != 1 ||
+        plan->config.deploymentID() != plans.front()->config.deploymentID() ||
+        plan->statefulTopology.hasConditionalSlotExtension()) return false;
+  std::sort(plans.begin(), plans.end(), [](const auto *a, const auto *b) { return a->uuid < b->uuid; });
+  if (plans[0]->uuid == plans[1]->uuid || plans[1]->uuid == plans[2]->uuid) return false;
+  for (uint8_t index = 0; index < plans.size(); ++index)
+  {
+    auto& topology = plans[index]->statefulTopology;
+    topology.conditionalSlot = index + 1;
+    topology.conditionalSlotRevision = revision;
+  }
+  return true;
+}
+
+// Keep a member's position through a topology refresh. A distinct occupant
+// starts on standby, including a fourth member staged beside its predecessor.
+static inline void prodigyPreserveConditionalSlot(
+    StatefulTopology& target, const StatefulTopology& previous, bool sameOccupant)
+{
+  target.conditionalSlot = sameOccupant ? previous.conditionalSlot : 0;
+  target.conditionalSlotRevision = previous.conditionalSlotRevision;
 }
 
 static inline bool prodigyValidateStatefulServingAuthority(
@@ -215,6 +248,8 @@ static inline bool prodigyValidateStatefulServingAuthority(
   for (const auto& move : authority.pendingRelocations)
     if (!memberUUIDs.contains(move.sourceUUID)) return false;
 
+  const bool positional = payload.front().plan.statefulTopology.hasConditionalSlotExtension();
+  uint8_t occupiedSlots = 0;
   for (const BrainReplicatedContainerRuntimeState& state : payload)
   {
     const ContainerPlan& plan = state.plan;
@@ -226,6 +261,26 @@ static inline bool prodigyValidateStatefulServingAuthority(
     });
     if (member == authority.members.end() || member->machineUUID != state.machineUUID ||
         member->shardGroup != plan.shardGroup) return false;
+    const auto& position = plan.statefulTopology;
+    if (position.hasConditionalSlotExtension() != positional) return false;
+    if (positional)
+    {
+      if (!authority.allMasters || plan.shardGroup || plan.nShardGroups != 1 ||
+          !position.conditionalSlotValid() || position.conditionalSlotRevision > authority.revision)
+        return false;
+      // Only genesis uses canonical UUID order. Later revisions can leave
+      // vacancies, but an additional staging member cannot claim one.
+      if (authority.initialCohortV1 &&
+          (position.conditionalSlot != 1 + (member - authority.members.begin()) ||
+           position.conditionalSlotRevision != payload.front().plan.statefulTopology.conditionalSlotRevision))
+        return false;
+      if (position.conditionalSlot)
+      {
+        const auto bit = uint8_t(1u << (position.conditionalSlot - 1));
+        if ((occupiedSlots & bit) || plan.uuid == authority.replacementContainerUUID) return false;
+        occupiedSlots |= bit;
+      }
+    }
     String digest = {};
     if (!prodigyStatefulServingRuntimeDigest(state, digest) || digest.equals(member->planSHA256) == false) return false;
     const bool advertised = plan.statefulMeshRoles.client != 0 &&
