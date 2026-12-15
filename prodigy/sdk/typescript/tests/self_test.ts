@@ -41,7 +41,7 @@ function encodeCurrentDemoContainerParameters(): Buffer
    }
 
    // A stateless member with no isolated cgroups, services or pairings.
-   parts.push(Buffer.from("PRDPAR02", "ascii"))
+   parts.push(Buffer.from("PRDPAR03", "ascii"))
    parts.push(Buffer.from(Array.from({ length: 16 }, (_value, index) => index)))
    pushU32(1024)
    pushU32(2048)
@@ -161,7 +161,7 @@ function encodeLimitContainerParameters(target: string, count: number, elements 
 {
    const minimum = new Map(limitParamsCollections)
    const collection = (name: string): void => limitCollection(parts, name, minimum.get(name)!, target, count, elements)
-   const parts: Buffer[] = [Buffer.from("PRDPAR02", "ascii"), Buffer.alloc(16)]
+   const parts: Buffer[] = [Buffer.from("PRDPAR03", "ascii"), Buffer.alloc(16)]
    const scalars = Buffer.alloc(27)
    scalars.writeUInt32LE(1, 0)
    scalars.writeUInt32LE(1, 4)
@@ -794,9 +794,14 @@ function testResourceDelta(startup: sdk.ContainerParameters): void
 function testContainerParametersRejections(): void
 {
    const startup = fixtureBytes("startup.container_parameters.full.bin")
-   const legacy = Buffer.from(startup)
-   legacy.write("PRDPAR01", 0, "ascii")
-   assert.throws(() => sdk.decodeContainerParameters(legacy), sdk.ProtocolError, "PRDPAR01")
+   assert.equal(sdk.WIRE_SERIES, "WIRE_V2")
+   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 5)
+   for (const magic of ["PRDPAR01", "PRDPAR02", "PRDPBF03"])
+   {
+      const unsupported = Buffer.from(startup)
+      unsupported.write(magic, 0, "ascii")
+      assert.throws(() => sdk.decodeContainerParameters(unsupported), sdk.ProtocolError, magic)
+   }
    assert.throws(() => sdk.decodeContainerParameters(startup.subarray(0, startup.length - 4)), sdk.ProtocolError, "missing task attempt")
    assert.throws(() => sdk.decodeContainerParameters(Buffer.concat([startup, Buffer.from([0])])), sdk.ProtocolError, "trailing byte")
 

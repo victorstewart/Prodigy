@@ -23,7 +23,7 @@ def fixture_bytes(name: str) -> bytes:
 def encode_demo_current_container_parameters() -> bytes:
    """A stateless member with no isolated cgroups, services or pairings."""
    writer = prodigy._Writer()
-   writer.raw(b"PRDPAR02")
+   writer.raw(b"PRDPAR03")
    writer.raw(bytes(range(16)))
    writer.u32(1024)
    writer.u32(2048)
@@ -161,7 +161,9 @@ def test_application_name_rule() -> None:
 def test_container_parameters_rejections() -> None:
    startup = fixture_bytes("startup.container_parameters.full.bin")
    decode = prodigy.decode_container_parameters
-   _expect_protocol_error(decode, b"PRDPAR01" + startup[8:], "PRDPAR01")
+   assert prodigy.WIRE_SERIES == "WIRE_V2" and prodigy.WIRE_PROTOCOL_VERSION == 5
+   for magic in (b"PRDPAR01", b"PRDPAR02", b"PRDPBF03"):
+      _expect_protocol_error(decode, magic + startup[8:], magic.decode("ascii"))
    _expect_protocol_error(decode, startup[:-4], "missing task attempt")
    _expect_protocol_error(decode, startup + b"\x00", "trailing byte")
 
@@ -415,7 +417,7 @@ def encode_limit_container_parameters(target: str, count: int, elements: bool = 
    minimum = dict(LIMIT_PARAMS_COLLECTIONS)
    # A zero isolated cgroup count, no background child, application name "A",
    # own roles 0.
-   out = bytearray(b"PRDPAR02" + bytes(16) + struct.pack("<IIHBiiii", 1, 1, 1, 0, -1, 3, 0, 0))
+   out = bytearray(b"PRDPAR03" + bytes(16) + struct.pack("<IIHBiiii", 1, 1, 1, 0, -1, 3, 0, 0))
    out += b"\x01A\x00" + struct.pack("<II", prodigy.NO_SHARD_GROUP, 0)
    for name in ("own_services", "subscription_pairings", "advertisement_pairings"):
       _limit_collection(out, name, minimum[name], target, count, elements)

@@ -8,8 +8,8 @@ import process from "node:process"
 import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "1.0.0"
-export const WIRE_SERIES = "WIRE_V1"
-export const WIRE_PROTOCOL_VERSION = 4
+export const WIRE_SERIES = "WIRE_V2"
+export const WIRE_PROTOCOL_VERSION = 5
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -18,7 +18,7 @@ export const AEGIS_NONCE_BYTES = 16
 export const AEGIS_PAIRING_HASH_SEED = 0x4d595df4d0f33173n
 export const AEGIS_TAG_BYTES = 16
 
-const CONTAINER_PARAMETERS_MAGIC = Buffer.from("PRDPAR02", "ascii")
+const CONTAINER_PARAMETERS_MAGIC = Buffer.from("PRDPAR03", "ascii")
 const CREDENTIAL_BUNDLE_MAGIC = Buffer.from("PRDBUN01", "ascii")
 const CREDENTIAL_DELTA_MAGIC = Buffer.from("PRDDEL01", "ascii")
 const FRAME_HEADER_SIZE = 8
