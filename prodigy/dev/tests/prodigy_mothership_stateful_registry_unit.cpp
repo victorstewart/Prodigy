@@ -134,38 +134,38 @@ static void testBaselineReports()
   MothershipProdigyCluster cluster = {};
   cluster.name.assign("source"_ctv);
   cluster.clusterUUID = 0x100;
-  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
-  cluster.provider = MothershipClusterProvider::vultr;
-  cluster.providerScope.assign("ewr"_ctv);
-  cluster.nBrains = 3;
-  cluster.topology.machines.resize(3);
+  cluster.deploymentMode = policy::deploymentMode;
+  cluster.provider = policy::provider;
+  cluster.providerScope.assign(policy::scope);
+  cluster.nBrains = policy::brains;
+  cluster.topology.machines.resize(policy::brains);
   const String expected = cluster.name;
   auto matches = [&] { return mothershipNametagAllMastersPreparedSiteMatches(expected, cluster); };
   assert(matches());
   cluster.providerScope.assign("other"_ctv);
   assert(!matches());
-  cluster.providerScope.assign("ewr"_ctv);
+  cluster.providerScope.assign(policy::scope);
   cluster.provider = MothershipClusterProvider::unknown;
   assert(!matches());
-  cluster.provider = MothershipClusterProvider::vultr;
+  cluster.provider = policy::provider;
   cluster.topology.machines.pop_back();
   assert(!matches());
 
   // A source baseline accepts whatever plans the stores were deployed from.
-  MothershipNametagAllMastersSite site = {};
+  policy::Site site = {};
   site.clusterUUID = 0x100;
   DeploymentIdentityReport reports[4];
-  const uint16_t apps[4] = {MeshRegistry::Pulse::applicationID, MeshRegistry::Hot::applicationID,
-      MeshRegistry::Cold::applicationID, MeshRegistry::Radar::applicationID};
+  const ProdigySourceBaselineApplications apps = {};
+  const uint16_t ids[] = {apps.pulse.value(), apps.hot.value(), apps.cold.value(), apps.radar.value()};
   for (uint32_t index = 0; index < 4; ++index) {
     DeploymentPlan plan = {};
     plan.isStateful = true;
     plan.config.type = ApplicationType::stateful;
     plan.config.versionID = 1;
-    plan.config.applicationID = apps[index];
+    plan.config.applicationID = ids[index];
     plan.config.nLogicalCores = 1;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
-    const bool graph = index == 0 || index == 3;
+    const bool graph = policy::roles[index].kind == Kind::graph;
     plan.stateful.neverShard = graph;
     setStatefulRoles(plan);
     VerticalScaler resize = {};
@@ -175,7 +175,7 @@ static void testBaselineReports()
     plan.verticalScalers.push_back(resize);
     reports[index] = planReport(plan, 1);
     for (auto& member : reports[index].statefulRuntimeCohort)
-      member.storeKind = graph ? DeploymentIdentityStoreKind::graph : DeploymentIdentityStoreKind::kv;
+      member.storeKind = policy::roles[index].kind;
   }
   site.pulseDeploymentID = reports[0].deploymentID;
   site.hotDeploymentID = reports[1].deploymentID;
@@ -186,6 +186,17 @@ static void testBaselineReports()
         site, reports[0], reports[1], reports[2], reports[3], writer, 1);
   };
   assert(ready(nullptr));
+  policy::Reports observed = {&reports[0], &reports[1], &reports[2], &reports[3], nullptr};
+  assert(policy::ready(site, observed, 1));
+  for (size_t i = 0; i < std::size(reports); ++i) {
+    const auto& role = policy::roles[i];
+    assert(site.*role.deployment == reports[i].deploymentID && apps.*role.application == ids[i]);
+    observed[i] = nullptr;
+    assert(!policy::ready(site, observed, 1));
+    observed[i] = &reports[(i + 1) % std::size(reports)];
+    assert(!policy::ready(site, observed, 1));
+    observed[i] = &reports[i];
+  }
   const auto original = reports[3].canonicalPlanSHA256;
   reports[3].canonicalPlanSHA256 = digest('0');
   assert(!ready(nullptr));
@@ -194,14 +205,14 @@ static void testBaselineReports()
   DeploymentPlan plan = {};
   plan.isStateful = plan.stateful.neverShard = true;
   plan.config.type = ApplicationType::stateful;
-  plan.config.applicationID = ProdigySourceBaselineApplications{}.truth.value();
+  plan.config.applicationID = apps.truth.value();
   plan.config.versionID = 1;
   plan.config.nLogicalCores = 1;
   plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   setStatefulRoles(plan);
   auto writer = planReport(plan, 1);
   for (auto& member : writer.statefulRuntimeCohort) {
-    member.storeKind = DeploymentIdentityStoreKind::truth;
+    member.storeKind = policy::truth.kind;
     member.allMasters = member.clientServing = false;
   }
   auto& members = writer.statefulRuntimeCohort;
@@ -210,10 +221,15 @@ static void testBaselineReports()
   site.truthDeploymentID = writer.deploymentID;
   assert(!ready(nullptr) && ready(&writer));
   assert(mothershipSingleWriterContainerObserved(writer, site.clusterUUID, site.truthDeploymentID,
-      writer.applicationID, DeploymentIdentityStoreKind::truth) == members[1].containerUUID);
-  reports[0].statefulRuntimeCohort[0].storeKind = DeploymentIdentityStoreKind::kv;
+      writer.applicationID, policy::truth.kind) == members[1].containerUUID);
+  observed.back() = &writer;
+  assert(policy::ready(site, observed, 1));
+  writer.canonicalPlanSHA256.clear();
+  assert(!policy::ready(site, observed, 1));
+  assert(prodigyComputeSHA256Hex(writer.normalizedDeploymentPlan, writer.canonicalPlanSHA256));
+  reports[0].statefulRuntimeCohort[0].storeKind = policy::pulse.kind == Kind::kv ? Kind::graph : Kind::kv;
   assert(!ready(&writer));
-  reports[0].statefulRuntimeCohort[0].storeKind = DeploymentIdentityStoreKind::graph;
+  reports[0].statefulRuntimeCohort[0].storeKind = policy::pulse.kind;
   members[1].clientServing = false;
   assert(!ready(&writer));
   members[0].clientServing = members[1].clientServing = true;
@@ -629,17 +645,18 @@ static void testSourceBaseline()
   // Source population is deliberately outside the row matrix.  It admits an
   // empty-but-ready EWR cohort, then persists only the authenticated App11
   // readback under its immutable operation tuple.
-  auto emptySource = allMastersReceipt(0x100, (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 1,
-      MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv);
+  const auto sourceApp = ProdigySourceBaselineApplications{}.hot.value();
+  auto emptySource = allMastersReceipt(0x100, (uint64_t(sourceApp) << 48) | 1,
+      sourceApp, 3, MothershipBaselinePolicy::hot.kind);
   emptySource.version = 4;
   for (auto& member : emptySource.statefulRuntimeCohort) {
     member.sourceContentWatermarkSHA256.clear(); member.sourceCatchupWatermarkSHA256.clear();
   }
   assert(mothershipNametagAllMastersDeploymentReadyForSeedSelection(emptySource, 0x100,
-      emptySource.deploymentID, MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv));
+      emptySource.deploymentID, sourceApp, 3, MothershipBaselinePolicy::hot.kind));
   auto notReady = emptySource; notReady.statefulRuntimeCohort.pop_back();
   assert(!mothershipNametagAllMastersDeploymentReadyForSeedSelection(notReady, 0x100,
-      emptySource.deploymentID, MeshRegistry::Hot::applicationID, 3, DeploymentIdentityStoreKind::kv));
+      emptySource.deploymentID, sourceApp, 3, MothershipBaselinePolicy::hot.kind));
   ProdigyStatefulStoreSourceBaselineCommand baseline = {};
   baseline.operationUUID = 0xba51; baseline.ewrClusterUUID = 0x100;
   baseline.probeDeploymentID = (uint64_t(11) << 48) | 1;

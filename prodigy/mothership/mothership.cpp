@@ -33169,16 +33169,21 @@ private:
     // App11 readback remains an application proof and cannot be substituted
     // for the later native source receipt owner.
     if (valid && !found) {
-      DeploymentIdentityReport pulse = {}, hot = {}, cold = {}, radar = {}, truth = {};
-      MothershipNametagAllMastersSite sourceSite = {};
+      namespace policy = MothershipBaselinePolicy;
+      policy::Site sourceSite = {};
       sourceSite.clusterUUID = command.ewrClusterUUID;
       sourceSite.pulseDeploymentID = command.pulseDeploymentID;
       sourceSite.hotDeploymentID = command.hotDeploymentID;
       sourceSite.coldDeploymentID = command.coldDeploymentID;
       sourceSite.radarDeploymentID = command.radarDeploymentID;
       sourceSite.truthDeploymentID = command.truthDeploymentID;
-      valid = readDeploymentIdentity(ewr, command.pulseDeploymentID, pulse, failure) && readDeploymentIdentity(ewr, command.hotDeploymentID, hot, failure) && readDeploymentIdentity(ewr, command.coldDeploymentID, cold, failure) && readDeploymentIdentity(ewr, command.radarDeploymentID, radar, failure) && readDeploymentIdentity(ewr, command.truthDeploymentID, truth, failure) &&
-          mothershipNametagAllMastersSiteReadyForSeedSelection(sourceSite, pulse, hot, cold, radar, &truth, command.hotColdShardGroups());
+      DeploymentIdentityReport storage[std::size(policy::roles)] = {};
+      policy::Reports reports = {};
+      for (size_t i = 0; valid && i < reports.size(); ++i) {
+        valid = readDeploymentIdentity(ewr, sourceSite.*policy::roles[i].deployment, storage[i], failure);
+        reports[i] = &storage[i];
+      }
+      if (valid) valid = policy::ready(sourceSite, reports, command.hotColdShardGroups());
       if (!valid && failure.empty()) failure.assign("source baseline requires ready EWR Hot/Cold/graph cohorts and the exact Truth writer"_ctv);
     }
     MothershipNametagSourceBaselineExchange request = {}; request.command = command;
