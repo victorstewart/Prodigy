@@ -14,6 +14,7 @@ static bool enrollmentThreeStores(const std::filesystem::path& root)
     member.isBrain = true;
     member.uuid = i;
   }
+  ProdigyApplicationIDFrontier thirdHistory;
   std::array<Frame, 3> votes = {};
   for (auto phase : {Phase::collecting, Phase::prepared, Phase::active})
   {
@@ -57,7 +58,25 @@ static bool enrollmentThreeStores(const std::filesystem::path& root)
       ProdigyPersistentBootState cachedBoot = {};
       if (prodigyCommitBrainSnapshot(store, std::move(snapshot), std::move(boot), cache, cachedBoot, cached, failure) !=
           ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted || !cached) return false;
-      store.close();
+      if (phase == Phase::active && i == 2)
+      {
+        // Voter three supplied the maximum cursor but lacked voter two's ID.
+        // Retry its actual collecting history under the current active marker.
+        auto stale = cache;
+        auto& prior = stale.masterAuthority;
+        ++prior.runtimeState.generation;
+        prodigyInstallApplicationIDs(thirdHistory, prior.reservedApplicationIDsByName,
+            prior.reservedApplicationNamesByID, prior.nextReservableApplicationID);
+        auto refused = [&](ProdigyPersistentStateStore& writer) {
+          String reason;
+          return !writer.saveBrainSnapshot(stale, &reason) && !reason.empty();
+        };
+        if (!refused(store)) return false;
+        store.close();
+        ProdigyPersistentStateStore fresh{String(path.c_str())};
+        if (!refused(fresh)) return false;
+      }
+      else store.close();
       ProdigyPersistentBrainSnapshot recovered = {};
       ProdigyPersistentBootState recoveredBoot = {};
       if (!store.loadBrainSnapshot(recovered) || !store.loadBootState(recoveredBoot) ||
@@ -66,12 +85,21 @@ static bool enrollmentThreeStores(const std::filesystem::path& root)
               recovered.topology, recovered.brainConfig.clusterUUID, i + 1, 0, true) ||
           recovered.authorityEnrollment != cache.authorityEnrollment) return false;
 
+      if (phase == Phase::active && i == 2)
+      {
+        ProdigyApplicationIDFrontier saved;
+        if (!prodigyCaptureApplicationIDFrontier(recovered.masterAuthority, saved) ||
+            saved.cursor != votes[i].frontier.cursor || saved.entries != votes[i].frontier.entries ||
+            recovered.masterAuthority.runtimeState.generation != cache.masterAuthority.runtimeState.generation)
+          return false;
+      }
       Frame reply{1, 100 + i, recovered.authorityEnrollment, {}};
       if (reply.carriesHistory() && !prodigyCaptureApplicationIDFrontier(recovered.masterAuthority, reply.frontier))
         return false;
       String wire;
       if (!BitseryEngine::serialize(wire, reply) || !BitseryEngine::deserializeSafe(wire, replies[i])) return false;
     }
+    if (phase == Phase::collecting) thirdHistory = replies[2].frontier;
     votes = std::move(replies);
   }
   return votes[0].marker.phase == Phase::active && votes[0].marker.digest.equals(votes[1].marker.digest) &&
@@ -225,7 +253,40 @@ static void testAuthorityEnrollmentStore(Suite& suite)
       staged.applicationIDs.entries.emplace_back(staged.applicationIDs.cursor, String("secondApp"_ctv));
       ++staged.applicationIDs.cursor;
       prodigyProjectMasterAuthorityCandidate(snapshot, staged);
-      publish(active, "enrollment_store_reopens_newer_assignment_with_original_activation_digest");
+      if (publish(active, "enrollment_store_reopens_newer_assignment_with_original_activation_digest"))
+      {
+        // Each candidate is internally consistent. Only comparison with the
+        // previous durable frontier can reject it. Keep staged as the oracle
+        // for both indexes, the generation and the cursor after reopening.
+        auto refuseHistory = [&](ProdigyApplicationIDFrontier candidate, const char *name) {
+          auto attempted = snapshot;
+          auto& package = attempted.masterAuthority;
+          ++package.runtimeState.generation;
+          prodigyInstallApplicationIDs(candidate, package.reservedApplicationIDsByName,
+                                       package.reservedApplicationNamesByID, package.nextReservableApplicationID);
+          String failure;
+          const bool rejected = prodigyApplicationIDFrontierValid(candidate) &&
+                                !store.saveBrainSnapshot(attempted, &failure) && !failure.empty();
+          suite.expect(rejected && reopen(active), name);
+        };
+        auto dropped = staged.applicationIDs;
+        dropped.entries.pop_back();
+        refuseHistory(std::move(dropped), "enrollment_store_preserves_newer_assignment_after_drop_attempt");
+        auto renamed = staged.applicationIDs;
+        renamed.entries.back().second = "renamedApp"_ctv;
+        refuseHistory(std::move(renamed), "enrollment_store_preserves_newer_assignment_after_rename_attempt");
+
+        ++staged.runtimeState.generation;
+        staged.applicationIDs.entries.emplace_back(staged.applicationIDs.cursor, String("thirdApp"_ctv));
+        staged.applicationIDs.cursor += 2; // Leave room for a structurally valid cursor rewind.
+        prodigyProjectMasterAuthorityCandidate(snapshot, staged);
+        if (publish(active, "enrollment_store_accepts_second_extension_after_refusals"))
+        {
+          auto rewind = staged.applicationIDs;
+          --rewind.cursor;
+          refuseHistory(std::move(rewind), "enrollment_store_preserves_advanced_cursor_after_rewind_attempt");
+        }
+      }
     }
     store.close();
     suite.expect(!fs::exists(root / "state.secrets", error) && !error, "enrollment_store_no_secret_sidecar");

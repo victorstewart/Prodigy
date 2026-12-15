@@ -1,5 +1,8 @@
 #pragma once
 
+#include <map>
+#include <set>
+
 // One ordered representation covers both reservation indexes in replication
 // and election digests. A zero cursor denotes an absent (pre-v12) frontier.
 struct ProdigyApplicationIDFrontier {

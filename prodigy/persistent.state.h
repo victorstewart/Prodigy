@@ -16,6 +16,7 @@
 #include <prodigy/runtime.environment.h>
 #include <prodigy/transport.tls.h>
 #include <prodigy/types.h>
+#include <prodigy/brain/authority.enrollment.h>
 #include <prodigy/container.retirement.h>
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/metric.checkpoint.h>
@@ -5066,9 +5067,39 @@ private:
     return true;
   }
 
-  // This store's serialized writer owns the last published marker. Decode
-  // the prior public record once after open, never on every metric flush.
-  std::optional<ProdigyAuthorityEnrollment> cachedEnrollment;
+  // The activation digest stays fixed while assignments grow. Keep the
+  // committed IDs with the marker, decoding the prior record once per open.
+  struct StoredEnrollment {
+    ProdigyAuthorityEnrollment marker;
+    ProdigyApplicationIDFrontier ids;
+    uint64_t generation = 0;
+
+    bool capture(const ProdigyPersistentBrainSnapshot& snapshot)
+    {
+      marker = snapshot.authorityEnrollment;
+      if (marker.phase == ProdigyAuthorityEnrollment::Phase::inactive) return true;
+      generation = snapshot.masterAuthority.runtimeState.generation;
+      return prodigyCaptureApplicationIDFrontier(snapshot.masterAuthority, ids) &&
+             prodigyEnrollmentHistoryValid(marker, ids, generation);
+    }
+
+    // Most saves advance metrics or unrelated authority state. Verify both
+    // indexes against the last committed IDs without copying and sorting them.
+    bool retainsIDs(const ProdigyPersistentMasterAuthorityPackage& next) const
+    {
+      if (next.runtimeState.generation < generation || next.nextReservableApplicationID < ids.cursor ||
+          next.reservedApplicationNamesByID.size() != next.reservedApplicationIDsByName.size()) return false;
+      for (const auto& [id, name] : ids.entries)
+      {
+        const auto forward = next.reservedApplicationNamesByID.find(id);
+        const auto reverse = next.reservedApplicationIDsByName.find(name);
+        if (forward == next.reservedApplicationNamesByID.end() || !forward->second.equals(name) ||
+            reverse == next.reservedApplicationIDsByName.end() || reverse->second != id) return false;
+      }
+      return true;
+    }
+  };
+  std::optional<StoredEnrollment> cachedEnrollment;
 
   static bool enrollmentPreserved(const ProdigyAuthorityEnrollment& previous,
                                   const ProdigyAuthorityEnrollment& next)
@@ -5629,9 +5660,15 @@ public:
           if (failure) failure->assign("invalid prior persistent brain snapshot"_ctv);
           return false;
         }
-        cachedEnrollment = std::move(prior.state.authorityEnrollment);
+        StoredEnrollment saved;
+        if (!saved.capture(prior.state))
+        {
+          if (failure) failure->assign("invalid stored authority enrollment history"_ctv);
+          return false;
+        }
+        cachedEnrollment = std::move(saved);
       }
-      if (!enrollmentPreserved(*cachedEnrollment, snapshot.authorityEnrollment))
+      if (!enrollmentPreserved(cachedEnrollment->marker, snapshot.authorityEnrollment))
       {
         if (failure) failure->assign("authority enrollment would regress or change identity"_ctv);
         return false;
@@ -5640,6 +5677,29 @@ public:
     else if (loadFailure.size() && loadFailure != "record not found"_ctv)
     {
       if (failure) *failure = loadFailure;
+      return false;
+    }
+
+    const auto& authority = snapshot.masterAuthority;
+    const auto& marker = snapshot.authorityEnrollment;
+    bool reuseIDs = false;
+    if (exists && cachedEnrollment->marker.phase != ProdigyAuthorityEnrollment::Phase::inactive)
+    {
+      const auto& prior = *cachedEnrollment;
+      const bool sameShape = prior.ids.cursor == authority.nextReservableApplicationID &&
+                             prior.ids.entries.size() == authority.reservedApplicationNamesByID.size();
+      if (!prior.retainsIDs(authority) || (!sameShape && prior.generation == authority.runtimeState.generation))
+      {
+        if (failure) failure->assign("authority application IDs or generation would regress"_ctv);
+        return false;
+      }
+      reuseIDs = sameShape && marker == prior.marker && marker.phase == ProdigyAuthorityEnrollment::Phase::active &&
+                 prodigyMasterAuthorityTerm(authority.runtimeState.generation) < prodigyMasterAuthorityTermLimit;
+    }
+    StoredEnrollment proposed;
+    if (!reuseIDs && !proposed.capture(snapshot))
+    {
+      if (failure) failure->assign("invalid authority enrollment history"_ctv);
       return false;
     }
 
@@ -5715,7 +5775,8 @@ public:
     {
       metricCursors = std::move(next);
       cachedCheckpoint = ref;
-      cachedEnrollment = snapshot.authorityEnrollment;
+      if (reuseIDs) cachedEnrollment->generation = authority.runtimeState.generation;
+      else cachedEnrollment = std::move(proposed);
       if (failure) failure->clear();
     }
     Vault::secureClearString(serialized);
