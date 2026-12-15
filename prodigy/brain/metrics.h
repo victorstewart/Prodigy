@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -641,6 +642,20 @@ public:
     if (copied != count) out.resize(copied);
   }
 
+  // Align independent metric rings on original measurement time. The monotone
+  // index only narrows the search when an older measurement arrived late.
+  template <typename Handler>
+  void forEachMeasuredSample(int64_t cutoffMs, int64_t nowMs, Handler&& handler) const
+  {
+    for (uint64_t index = lowerBoundTimestamp(cutoffMs); index < tailIndex; ++index)
+    {
+      const Block& block = *blocks[blockSlot(index)];
+      const size_t slot = index & (samplesPerBlock - 1);
+      const int64_t ms = block.sampleTimes.empty() ? block.timestamps[slot] : block.sampleTimes[slot];
+      if (ms >= cutoffMs && ms <= nowMs) handler(ms, block.values[slot]);
+    }
+  }
+
   template <typename Handler>
   void forEachSample(Handler&& handler) const
   {
@@ -791,6 +806,112 @@ public:
         ++depIt;
       }
     }
+  }
+
+  struct StorageMember {
+    uint128_t uuid;
+    uint32_t group;
+  };
+
+  struct StoragePressure {
+    bool hasFresh = false;
+    bool complete = false;
+    bool allGroups = false;
+    double weightedPct = 0;
+    double fullestPct = 0;
+  };
+
+  // Serving membership belongs to the deployment. A stale or missing replica
+  // cannot dilute a full sibling or establish that demand has subsided.
+  StoragePressure storagePressure(uint64_t dep, const Vector<StorageMember>& members, uint32_t nGroups,
+                                  int64_t queryTimeMs, int64_t lookbackMs, int64_t freshnessMs,
+                                  double percentile) const
+  {
+    StoragePressure result;
+    auto deployment = series.find(dep);
+    if (deployment == series.end() || !nGroups || nGroups > maxStatefulShardGroups ||
+        queryTimeMs <= 0 || lookbackMs <= 0 || freshnessMs <= 0 || !(percentile > 0 && percentile <= 100))
+      return result;
+
+    struct Group {
+      uint128_t uuid = 0;
+      double pressure = 0;
+      double usable = 0;
+    };
+    struct Sample {
+      float bytes[3] = {};
+      uint8_t seen = 0;
+    };
+    const uint64_t keys[] = {ProdigyMetrics::kvStorageAllocatedBytesKey(), ProdigyMetrics::kvStorageGrantBytesKey(),
+                             ProdigyMetrics::kvStorageWriteReserveBytesKey()};
+    const int64_t cutoff = queryTimeMs - lookbackMs;
+    const int64_t fresh = queryTimeMs - std::min(lookbackMs, freshnessMs);
+    std::vector<Group> groups(nGroups);
+    bytell_hash_map<int64_t, Sample> measurements;
+    Vector<float> utilization;
+    size_t included = 0;
+    for (const auto& member : members)
+    {
+      if (!member.uuid || member.group >= nGroups) continue;
+      auto container = deployment->second.find(member.uuid);
+      if (container == deployment->second.end()) continue;
+
+      // A partial report must never borrow a grant or reserve from another
+      // timestamp. Collapse exact repeats and discard conflicting duplicates.
+      measurements.clear();
+      for (unsigned field = 0; field < 3; ++field)
+      {
+        auto ring = container->second.find(keys[field]);
+        if (ring == container->second.end()) break;
+        ring->second.forEachMeasuredSample(cutoff, queryTimeMs, [&](int64_t ms, float bytes) {
+          auto& sample = measurements[ms];
+          const uint8_t bit = uint8_t(1u << field);
+          if (!std::isfinite(bytes) || bytes < 0 || ((sample.seen & bit) && sample.bytes[field] != bytes))
+            sample.seen = 0xff;
+          sample.seen |= bit;
+          sample.bytes[field] = bytes;
+        });
+      }
+
+      utilization.clear();
+      int64_t latest = 0;
+      double latestUsable = 0;
+      bool exhausted = false;
+      for (const auto& [ms, sample] : measurements)
+      {
+        if (sample.seen != 7 || ms <= 0) continue;
+        const double allocated = sample.bytes[0];
+        const double usable = std::max(0.0, double(sample.bytes[1]) - sample.bytes[2]);
+        utilization.push_back(allocated >= usable ? 100.0f : float(100.0 * allocated / usable));
+        if (ms > latest)
+        {
+          latest = ms;
+          latestUsable = usable;
+          exhausted = allocated >= usable;
+        }
+      }
+      if (!latest || latest < fresh) continue;
+      ++included;
+      const double pressure = metricsPercentileSelect(utilization, percentile / 100.0);
+      // Do not wait for sustained pressure once this member has no writable headroom.
+      result.fullestPct = std::max(result.fullestPct, exhausted ? 100.0 : pressure);
+      auto& group = groups[member.group];
+      if (!group.uuid || pressure > group.pressure || (pressure == group.pressure && member.uuid < group.uuid))
+        group = {member.uuid, pressure, latestUsable};
+    }
+
+    result.hasFresh = included != 0;
+    double weighted = 0, totalUsable = 0;
+    for (const Group& group : groups)
+    {
+      if (!group.uuid) return result;
+      weighted += group.pressure * group.usable;
+      totalUsable += group.usable;
+    }
+    result.allGroups = true;
+    result.complete = included == members.size();
+    result.weightedPct = totalUsable > 0 ? weighted / totalUsable : 100.0;
+    return result;
   }
 
   // Scalers use the original measurement time in [nowMs - lookbackMs, nowMs].
