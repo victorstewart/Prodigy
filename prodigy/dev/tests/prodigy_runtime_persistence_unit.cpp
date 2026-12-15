@@ -3245,6 +3245,7 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
                  "legacy_candidate_preserves_application_id_reservations_and_cursor");
   }
 
+  auto ordinary = package;
   candidate.version = 12;
   candidate.runtimeState.generation = 12;
   candidate.applicationIDs.cursor = 140;
@@ -3255,6 +3256,31 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
                    package.reservedApplicationIDsByName.size() == 2 && package.reservedApplicationNamesByID.size() == 2 &&
                    hasReservation(31, "Inventory"_ctv) && hasReservation(91, "Archive"_ctv),
                "v12_candidate_projects_both_application_id_indexes_and_exact_cursor");
+
+  using Admission = BrainBase::UpdateSelfPersistenceAdmission;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, nullptr, true) == Admission::backpressured &&
+                   ProdigyBrain::applicationIDSnapshotAdmission(package, &ordinary, false) == Admission::admitted,
+               "v12_candidate_excludes_competing_ordinary_projection");
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "v12_cached_candidate_refuses_stale_ordinary_projection");
+  ordinary = package;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::admitted,
+               "v12_ordinary_projection_resumes_after_reconciliation");
+  --ordinary.runtimeState.generation;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "v12_cached_candidate_retains_generation");
+  ordinary.runtimeState.generation += 2;
+  --ordinary.nextReservableApplicationID;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "v12_newer_snapshot_cannot_rewind_cursor");
+  ++ordinary.nextReservableApplicationID;
+  ordinary.reservedApplicationNamesByID.erase(91);
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "v12_newer_snapshot_retains_reverse_index");
+  ordinary.reservedApplicationNamesByID.insert_or_assign(91, "Archive"_ctv);
+  ordinary.reservedApplicationIDsByName.insert_or_assign("Archive"_ctv, 92);
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "v12_newer_snapshot_retains_forward_index");
 
   candidate.runtimeState.generation = 13;
   candidate.applicationIDs.cursor = UINT16_MAX;
