@@ -2986,6 +2986,71 @@ static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
                "stateless_autoscale_v32_rejects_unordered_samples");
 }
 
+// A later release retains the first conditional assignment after its
+// temporary triple has retired. Each budget operation still names its own
+// result, even when UUID order is the reverse of commit order.
+static void testCombinedAuthorityTails(TestSuite& suite)
+{
+  ProdigyMasterAuthorityRuntimeState state = {};
+  state.generation = 50;
+  state.updateSelfFollowerConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  auto& reservation = state.deploymentVersionReservations.emplace_back();
+  reservation.applicationID = 0x36a2;
+  reservation.highWaterVersionID = 2;
+  for (unsigned i = 0; i < 64; ++i)
+  {
+    reservation.artifactSHA256.append('a');
+    reservation.planSHA256.append('b');
+  }
+  reservation.conditionalGenesisEligible = true;
+  reservation.initialConditionalDeploymentID = (uint64_t(reservation.applicationID) << 48) | 1;
+  reservation.initialConditionalOperationID = 91;
+
+  auto& resize = state.resizeAdoptions.emplace_back();
+  resize.containerUUID = 0x41a1;
+  resize.deploymentID = (uint64_t(reservation.applicationID) << 48) | reservation.highWaterVersionID;
+  resize.deltaID = 7;
+  resize.cores = 5;
+  resize.memoryMB = 2048;
+  resize.storageMB = 4096;
+  state.nextResizeDeltaID = 8;
+
+  auto& schema = state.machineSchemas.emplace_back();
+  schema.schema.assign("small"_ctv);
+  schema.budget = 10;
+  DeltaMachineBudget first = {}, second = {};
+  first.schema.assign(schema.schema);
+  first.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
+  first.delta = 3;
+  second.schema.assign(schema.schema);
+  second.operationID.assign("123e4567-e89b-42d3-a456-426614174001"_ctv);
+  second.delta = -2;
+  auto apply = [&](const DeltaMachineBudget& change) {
+    uint32_t budget = 0;
+    return prodigyDeltaManagedMachineBudget(state.machineSchemas, change.schema, change.delta, &budget) &&
+        prodigyInsertMachineBudgetReceipt(state.machineBudgetReceipts, change, budget, ++state.generation);
+  };
+  String bytes = {};
+  ProdigyMasterAuthorityRuntimeState decoded = {};
+  const bool roundTrip = apply(first) && apply(second) && BitseryEngine::serialize(bytes, state) &&
+      masterAuthorityRecordVersion(bytes) == 47 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == state;
+  suite.expect(roundTrip && decoded.nextResizeDeltaID == 8 && decoded.resizeAdoptions.size() == 1 &&
+                   decoded.resizeAdoptions.front() == resize && decoded.statefulServingAuthorities.empty() &&
+                   decoded.deploymentVersionReservations.size() == 1 &&
+                   decoded.deploymentVersionReservations.front().initialConditionalOperationID == 91 &&
+                   decoded.deploymentVersionReservations.front().initialConditionalDeploymentID == ((uint64_t(0x36a2) << 48) | 1) &&
+                   prodigyInitialConditionalCohortsValid(decoded, {}),
+               "authority_v47_keeps_v45_resize_and_retired_initial_assignment");
+  const auto *prior = prodigyFindMachineBudgetReceipt(decoded.machineBudgetReceipts, first.operationID);
+  const auto *latest = prodigyFindMachineBudgetReceipt(decoded.machineBudgetReceipts, second.operationID);
+  suite.expect(roundTrip && decoded.generation == 52 && decoded.machineSchemas.size() == 1 &&
+                   decoded.machineSchemas.front().budget == 11 &&
+                   decoded.machineBudgetReceipts.size() == 2 && latest == &decoded.machineBudgetReceipts.front() &&
+                   prior && prodigyMachineBudgetReceiptMatches(*prior, first) && prior->budget == 13 && prior->generation == 51 &&
+                   prodigyMachineBudgetReceiptMatches(*latest, second) && latest->budget == 11 && latest->generation == 52,
+               "authority_v47_keeps_both_v46_budget_results_in_uuid_order");
+}
+
 // The deployment version high-water marks are the v36 tail. v36 is cumulative
 // through v35: the v34 bytes, the v35 single-holder records (one zero count
 // byte when there are none), then the reservations. A writer emits v36 only
@@ -3573,6 +3638,7 @@ static void testSnapshotReceipts(TestSuite& suite)
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
+        "authority-tails",
         "deployment-version",
         "durability",
         "inline-values",
@@ -3582,6 +3648,11 @@ int main(void)
         "stateless-autoscale",
         "worker-transition-binding"}) == false) return 2;
   TestSuite suite;
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "authority-tails") == 0)
+  {
+    testCombinedAuthorityTails(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "snapshot-receipts") == 0)
   {
     testSnapshotReceipts(suite);
@@ -3649,6 +3720,7 @@ int main(void)
   testWorkerBundleTransitionPersistentBinding(suite);
   testMasterAuthorityRuntimeStateRecoveryCodec(suite);
   testStatelessAutoscaleRuntimeStateCodec(suite);
+  testCombinedAuthorityTails(suite);
   testDeploymentVersionReservationRuntimeStateCodec(suite);
   testManagementEndpointRuntimeStateCodec(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
