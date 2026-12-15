@@ -1073,14 +1073,20 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
 // projection can contain its own coordinator fields and is not the receipt.
 static bool applicationIDMappingConverges(unsigned voters)
 {
-  auto configure = [voters](EffectProbeBrain& brain) {
+  // Each voter starts with the selected mesh's reservations, including DNS.
+  // Exercise an explicit ID above that range and the next automatic allocation.
+  EffectProbeBrain leader;
+  ProdigyApplicationIDFrontier initial;
+  if (!leader.captureApplicationIDFrontier(initial) || initial.cursor > UINT16_MAX - 3) return false;
+  const uint16_t firstID = initial.cursor + 1;
+  const uint16_t secondID = firstID + 1;
+  auto configure = [voters, firstID](EffectProbeBrain& brain) {
     brain.nBrains = voters;
     brain.authorityCommitTimeoutMs = 100;
     brain.hasCompletedInitialMasterElection = true;
     brain.brainConfig.clusterUUID = 0xB001;
-    brain.conditionalSlotApplications.insert(41);
+    brain.conditionalSlotApplications.insert(firstID);
   };
-  EffectProbeBrain leader;
   configure(leader);
   ClusterTopology topology = {};
   if (!leader.loadAuthoritativeClusterTopology(topology)) return false;
@@ -1089,7 +1095,7 @@ static bool applicationIDMappingConverges(unsigned voters)
 
   auto& state = leader.masterAuthorityRuntimeState;
   state.generation = 1;
-  auto confirm = [&](uint16_t cursor, size_t count) {
+  auto confirm = [&](uint16_t cursor, size_t added) {
     String bytes, digest;
     if (!leader.serializeCurrentMasterAuthorityTransition(bytes, digest)) return false;
     const auto approved = Brain::applicationIDVoters(topology, leader.selfBrainUUID(), voters, bytes, digest,
@@ -1113,14 +1119,14 @@ static bool applicationIDMappingConverges(unsigned voters)
                                        follower.reservedApplicationNamesByID, follower.nextReservableApplicationID);
           ProdigyApplicationIDFrontier installed;
           return follower.captureApplicationIDFrontier(installed) && installed.cursor == cursor &&
-                 installed.entries.size() == count && installed.entries == incoming.applicationIDs.entries;
+                 installed.entries.size() == initial.entries.size() + added && installed.entries == incoming.applicationIDs.entries;
         });
     return approved.size() == voters;
   };
-  if (!confirm(1, 0)) return false;
+  if (!confirm(initial.cursor, 0)) return false;
   const String first("firstApp"_ctv), second("secondApp"_ctv);
   ++state.generation;
-  if (!leader.reserveApplicationIDMapping(first, 41) || !confirm(42, 1)) return false;
+  if (!leader.reserveApplicationIDMapping(first, firstID) || !confirm(secondID, 1)) return false;
   // Keep the first assignment through v46 and then v47 inside v12.
   ++state.generation;
   DeltaMachineBudget request = {};
@@ -1128,22 +1134,22 @@ static bool applicationIDMappingConverges(unsigned voters)
   request.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
   request.delta = 3;
   if (!prodigyInsertMachineBudgetReceipt(state.machineBudgetReceipts, request, 13, state.generation) ||
-      !confirm(42, 1)) return false;
+      !confirm(secondID, 1)) return false;
   ++state.generation;
   auto& reservation = state.deploymentVersionReservations.emplace_back();
-  reservation.applicationID = 41;
+  reservation.applicationID = firstID;
   reservation.highWaterVersionID = 1;
   reservation.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   reservation.planSHA256.assign(reservation.artifactSHA256);
   reservation.conditionalGenesisEligible = true;
-  if (!leader.reserveApplicationIDMapping(second, leader.takeNextReservableApplicationID()) || !confirm(43, 2)) return false;
+  if (!leader.reserveApplicationIDMapping(second, leader.takeNextReservableApplicationID()) || !confirm(secondID + 1, 2)) return false;
   ++state.generation;
-  if (!leader.reserveApplicationIDMapping(first, 41) || !confirm(43, 2)) return false;
+  if (!leader.reserveApplicationIDMapping(first, firstID) || !confirm(secondID + 1, 2)) return false;
   for (unsigned i = 0; i < voters - 1; ++i)
   {
     uint16_t a = 0, b = 0;
-    if (!followers[i].resolveReservedApplicationID(first, a) || a != 41 ||
-        !followers[i].resolveReservedApplicationID(second, b) || b != 42) return false;
+    if (!followers[i].resolveReservedApplicationID(first, a) || a != firstID ||
+        !followers[i].resolveReservedApplicationID(second, b) || b != secondID) return false;
   }
   return true;
 }
