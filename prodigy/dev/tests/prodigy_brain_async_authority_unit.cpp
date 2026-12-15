@@ -986,13 +986,18 @@ static void testApplicationIDUnionPreflight(Suite& suite)
   alternate.entries[0].first = 41;
   suite.expect(!preflight(), "application_id_union_rejects_id_collision");
   alternate.entries[0].first = 42;
-  alternate.entries[0].second.assign(first);
-  suite.expect(!preflight(), "application_id_union_rejects_name_collision");
-  alternate.entries[0].second.assign(second);
+  // Copies of _ctv names are read-only views. Rebind instead of writing into them.
+  alternate.entries[0].second = first;
+  suite.expect(prodigyApplicationIDFrontierValid(alternate) && !preflight(),
+               "application_id_union_rejects_name_collision");
+  alternate.entries[0].second = second;
   alternate.cursor = 42;
   suite.expect(!preflight(), "application_id_union_rejects_invalid_input_even_if_max_cursor_covers_it");
   alternate.entries[0].first = UINT16_MAX;
-  suite.expect(preflight().has_value(), "application_id_union_explicit_final_id_with_space");
+  const auto withFinalID = preflight();
+  suite.expect(withFinalID && withFinalID->cursor == 70 && withFinalID->entries.size() == 2 &&
+               withFinalID->entries.back().first == UINT16_MAX && withFinalID->entries.back().second.equals(second),
+               "application_id_union_explicit_final_id_with_space");
   histories[0].second.cursor = UINT16_MAX;
   suite.expect(!preflight(), "application_id_union_exhausted_only_after_merge");
   alternate.entries.clear();
