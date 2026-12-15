@@ -468,6 +468,38 @@
       },
       {
          "decoder": "containerParameters",
+         "file": "malformed/startup.background_child_cgroup_minus_2.bin",
+         "name": "startup.background_child_cgroup_minus_2",
+         "reason": "background child descriptor is below -1",
+         "sha256": "f84c0d96da8d5dc6a0dea4fce0925f9eff029f2701483c9c49414db691c85033",
+         "size": 852
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.isolated_child_cgroup_2.bin",
+         "name": "startup.isolated_child_cgroup_2",
+         "reason": "isolated child descriptor is below 3",
+         "sha256": "0bd24c6cb21810a884c7ca181b656afad15d1e031c14e212485d6b27adcea3dc",
+         "size": 852
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.isolated_child_cgroup_minus_1.bin",
+         "name": "startup.isolated_child_cgroup_minus_1",
+         "reason": "isolated child descriptor cannot use the background sentinel",
+         "sha256": "883cc26cb8f05f1868946e6a0d36d460cc87c559bc56a40a6b73cafc083c449b",
+         "size": 852
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.isolated_child_cgroups_65.bin",
+         "name": "startup.isolated_child_cgroups_65",
+         "reason": "65 complete isolated child descriptors exceed the limit of 64",
+         "sha256": "005ec6d9c596219f17569b53d8575b2726f493f07b416c2ad22e179bc22e55fd",
+         "size": 1108
+      },
+      {
+         "decoder": "containerParameters",
          "file": "malformed/startup.magic_prdpar01.bin",
          "name": "startup.magic_prdpar01",
          "reason": "retired PRDPAR01 magic",
