@@ -41,7 +41,11 @@ __attribute__((__always_inline__)) static inline bool switchboardRewriteWormhole
          bpf_skb_store_bytes(skb, layout->sourceAddressOffset, binding->addr6, sizeof(binding->addr6), rewriteFlags) == 0;
 }
 
-__attribute__((__always_inline__)) static inline int switchboardRewriteWormholeSourceIPv6SKB(struct __sk_buff *skb)
+#ifndef SWITCHBOARD_REPLY_REWRITE
+#define SWITCHBOARD_REPLY_REWRITE __attribute__((__always_inline__)) inline
+#endif
+
+static SWITCHBOARD_REPLY_REWRITE int switchboardRewriteWormholeSourceIPv6SKB(struct __sk_buff *skb)
 {
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
@@ -112,7 +116,7 @@ __attribute__((__always_inline__)) static inline int switchboardRewriteWormholeS
   return SWITCHBOARD_WORMHOLE_REPLY_DROP;
 }
 
-__attribute__((__always_inline__)) static inline int switchboardRewriteWormholeSourceIPv4SKB(struct __sk_buff *skb)
+static SWITCHBOARD_REPLY_REWRITE int switchboardRewriteWormholeSourceIPv4SKB(struct __sk_buff *skb)
 {
   void *data = (void *)(long)skb->data;
   void *data_end = (void *)(long)skb->data_end;
@@ -219,6 +223,8 @@ __attribute__((__always_inline__)) static inline int switchboardRewriteWormholeS
 
   return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
 }
+
+#undef SWITCHBOARD_REPLY_REWRITE
 
 __attribute__((__always_inline__)) static inline int switchboardMaybeLearnWhiteholeIPv4(struct ethhdr *eth, void *data_end)
 {

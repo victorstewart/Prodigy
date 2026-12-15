@@ -1,6 +1,9 @@
 #include <ebpf/kernel/includes.h>
 #include <ebpf/kernel/containersubnet.h>
 
+// The hairpin owner lookup needs the stack space used by reply rewriting.
+// Separate these frames here. Host egress has a different stack budget.
+#define SWITCHBOARD_REPLY_REWRITE __attribute__((noinline))
 #include <switchboard/kernel/egress.routing.h>
 #include <switchboard/kernel/container.egress.policy.h>
 #include <switchboard/kernel/overlay.egress.device.h>
