@@ -13259,6 +13259,34 @@ static void serialize(S&& serializer, BrainReplicatedContainerRuntimeState& stat
   serializer.value1b(state.wormholeRuntimeFailureSuppressedReady);
 }
 
+// Validate the paired assignment while its temporary serving proof exists.
+// A retired cohort leaves the binding on the reservation indefinitely.
+static inline bool prodigyInitialConditionalCohortsValid(
+    const ProdigyMasterAuthorityRuntimeState& state, const Vector<BrainReplicatedContainerRuntimeState>& payload)
+{
+  const auto& reservations = state.deploymentVersionReservations;
+  for (const auto& cohort : state.statefulServingAuthorities)
+  {
+    if (!cohort.initialCohortV1) continue;
+    auto found = std::lower_bound(reservations.begin(), reservations.end(), cohort.applicationID,
+        [](const auto& row, uint16_t id) { return row.applicationID < id; });
+    const bool conditional = found != reservations.end() && found->applicationID == cohort.applicationID &&
+                             found->conditionalGenesisEligible;
+    if (conditional && (!found->initialConditionalOperationID ||
+        found->initialConditionalOperationID != cohort.operationID ||
+        found->initialConditionalDeploymentID != cohort.deploymentID)) return false;
+    unsigned count = 0;
+    for (const auto& member : payload)
+    {
+      if (member.plan.config.deploymentID() != cohort.deploymentID) continue;
+      if (member.plan.statefulTopology.hasConditionalSlotExtension() != conditional) return false;
+      ++count;
+    }
+    if (count != 3) return false;
+  }
+  return true;
+}
+
 // A serving decision can outlive its Ring callback and can be read by a
 // snapshot worker during the next decision. Detach borrowed String fields
 // once on publication. No mutable reference to a published plan escapes.

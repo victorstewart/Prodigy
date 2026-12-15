@@ -3176,6 +3176,38 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, reused) && reused == v36State && encode(reused).equals(v36Bytes),
                "conditional_legacy_decode_clears_reused_witness");
 
+  // Validate only the join between reservations and serving payloads here.
+  // The serving validator separately owns topology and member digests.
+  auto paired = advanced;
+  auto& initial = paired.statefulServingAuthorities.emplace_back();
+  initial.initialCohortV1 = true;
+  initial.applicationID = second.applicationID;
+  initial.deploymentID = bound.initialConditionalDeploymentID;
+  initial.operationID = bound.initialConditionalOperationID;
+  Vector<BrainReplicatedContainerRuntimeState> members;
+  for (uint8_t slot = 1; slot <= 3; ++slot)
+  {
+    auto& plan = members.emplace_back().plan;
+    plan.config.applicationID = second.applicationID;
+    plan.config.versionID = 1;
+    plan.statefulTopology.conditionalSlot = slot;
+    plan.statefulTopology.conditionalSlotRevision = 11;
+  }
+  suite.expect(prodigyInitialConditionalCohortsValid(paired, members), "conditional_exact_initial_cohort_witness");
+  ++initial.operationID;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_different_operation");
+  --initial.operationID;
+  paired.deploymentVersionReservations = unbound.deploymentVersionReservations;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_unbound_initial_cohort");
+  paired.deploymentVersionReservations = v36State.deploymentVersionReservations;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_legacy_slot_retrofit");
+  for (auto& member : members) member.plan.statefulTopology = {};
+  suite.expect(prodigyInitialConditionalCohortsValid(paired, members), "conditional_ordinary_cohort_unchanged");
+  paired.deploymentVersionReservations = advanced.deploymentVersionReservations;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members) &&
+                   prodigyInitialConditionalCohortsValid(advanced, {}),
+               "conditional_no_slot_downgrade_and_witness_outlives_temporary_authority");
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

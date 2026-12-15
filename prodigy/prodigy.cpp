@@ -1341,6 +1341,8 @@ public:
     // Worker commits are FIFO, but live indexes change only on the Ring
     // receipt. A later detached snapshot must not carry the old projection.
     if (competing) return UpdateSelfPersistenceAdmission::backpressured;
+    if (!prodigyInitialConditionalCohortsValid(next.runtimeState, next.servingRuntimeStates))
+      return UpdateSelfPersistenceAdmission::rejected;
     if (!durable) return UpdateSelfPersistenceAdmission::admitted;
 
     // A confirmed candidate can lose its peer or epoch before live apply.
