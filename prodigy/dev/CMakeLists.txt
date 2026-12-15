@@ -77,6 +77,32 @@ if (NOT "${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
       message(FATAL_ERROR "Missing mesh preset manifest: ${PRODIGY_MESH_PRESET_MANIFEST}")
    endif()
 endif()
+# The preset owner may supply one extension to the shared admission driver.
+# Keep discovery out of the cache so switching presets also switches tests.
+set(PRODIGY_PLAN_ADMISSION_TEST_SOURCE "" CACHE FILEPATH
+    "Optional product plan admission C++ extension. Its filename stem names the target and test.")
+set(PRODIGY_PLAN_ADMISSION_TARGET prodigy_plan_admission_unit)
+if (NOT "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" STREQUAL "")
+   get_filename_component(PRODIGY_PLAN_ADMISSION_TEST_SOURCE "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" ABSOLUTE)
+elseif (NOT "${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
+   get_filename_component(_preset_dir "${PRODIGY_MESH_PRESET_MANIFEST}" DIRECTORY)
+   file(GLOB _admission_sources CONFIGURE_DEPENDS LIST_DIRECTORIES false
+        "${_preset_dir}/plan_admission/*_plan_admission_unit.cpp")
+   if (EXISTS "${_preset_dir}/plan_admission")
+      list(LENGTH _admission_sources _admission_count)
+      if (NOT _admission_count EQUAL 1)
+         message(FATAL_ERROR "Expected one *_plan_admission_unit.cpp in ${_preset_dir}/plan_admission")
+      endif()
+      list(GET _admission_sources 0 PRODIGY_PLAN_ADMISSION_TEST_SOURCE)
+   endif()
+endif()
+if (NOT "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" STREQUAL "")
+   if (NOT EXISTS "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" OR IS_DIRECTORY "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}")
+      message(FATAL_ERROR "Missing plan admission test source: ${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}")
+   endif()
+   get_filename_component(PRODIGY_PLAN_ADMISSION_TARGET "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" NAME_WLE)
+   get_filename_component(_admission_dir "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" DIRECTORY)
+endif()
 option(PRODIGY_ENABLE_DEBUG_LOGGING "Compile diagnostic logging and eBPF tracing into Prodigy production targets" OFF)
 set(
    PRODIGY_UPGRADE_RELEASE_POLICY
@@ -791,10 +817,15 @@ add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/
 add_executable(prodigy_mothership_provider_capture_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_capture_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 target_include_directories(prodigy_mothership_provider_capture_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_include_directories(prodigy_mothership_pricing_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
-add_executable(prodigy_nametag_database_plan_admission_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_nametag_database_plan_admission_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
-target_include_directories(prodigy_nametag_database_plan_admission_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
-target_compile_definitions(prodigy_nametag_database_plan_admission_unit PRIVATE
-   PRODIGY_NAMETAG_DATABASE_PLAN_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/nametag_database_plans")
+add_executable(${PRODIGY_PLAN_ADMISSION_TARGET}
+   ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_plan_admission_unit.cpp
+   ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
+target_include_directories(${PRODIGY_PLAN_ADMISSION_TARGET} PRIVATE "${CMAKE_BINARY_DIR}/generated")
+if (NOT "${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}" STREQUAL "")
+   target_compile_definitions(${PRODIGY_PLAN_ADMISSION_TARGET} PRIVATE
+      PRODIGY_PLAN_ADMISSION_TEST_SOURCE="${PRODIGY_PLAN_ADMISSION_TEST_SOURCE}"
+      PRODIGY_PLAN_ADMISSION_FIXTURES="${_admission_dir}/fixtures")
+endif()
 target_include_directories(prodigy_mothership_unix_connect_unit PRIVATE "${CMAKE_BINARY_DIR}/generated")
 add_executable(prodigy_mothership_virtual_datacenter_unit
    ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_virtual_datacenter_unit.cpp)
@@ -803,7 +834,7 @@ add_executable(prodigy_mothership_provider_credential_registry_unit ${CMAKE_CURR
 add_executable(prodigy_mothership_provider_machine_destroy_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_provider_machine_destroy_unit.cpp)
 
 set(PRODIGY_ALL_BUILD_TARGETS
-   prodigy_nametag_database_plan_admission_unit
+   ${PRODIGY_PLAN_ADMISSION_TARGET}
    prodigy
    mothership
    prodigy_dns_resolver
@@ -1056,7 +1087,7 @@ set(PRODIGY_CARES_TARGETS
    prodigy_mothership_pricing_unit
    prodigy_mothership_unix_connect_unit
    prodigy_mothership_provider_capture_unit
-   prodigy_nametag_database_plan_admission_unit
+   ${PRODIGY_PLAN_ADMISSION_TARGET}
 )
 foreach(prodigy_target IN LISTS PRODIGY_CARES_TARGETS)
    depos_link(${prodigy_target} PRIVATE cares::cares)
@@ -1206,7 +1237,7 @@ target_compile_options(prodigy_brain_machine_lifecycle_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_elastic_address_operations_unit PUBLIC -O2)
 target_compile_options(prodigy_command_capture_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_pricing_unit PUBLIC -O0 -fno-lto)
-target_compile_options(prodigy_nametag_database_plan_admission_unit PRIVATE -O0 -fno-lto)
+target_compile_options(${PRODIGY_PLAN_ADMISSION_TARGET} PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_mothership_provider_capture_unit PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_provider_rack_unit PUBLIC -O0 -fno-lto)
 target_compile_options(prodigy_provider_elastic_address_unit PUBLIC -O0 -fno-lto)
@@ -1259,7 +1290,7 @@ endif()
 
 target_link_options(prodigy_gcp_provider_unit PRIVATE -fno-lto)
 target_link_options(prodigy_mothership_pricing_unit PRIVATE -fno-lto)
-target_link_options(prodigy_nametag_database_plan_admission_unit PRIVATE -fno-lto)
+target_link_options(${PRODIGY_PLAN_ADMISSION_TARGET} PRIVATE -fno-lto)
 target_link_options(prodigy_mothership_provider_capture_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_rack_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_elastic_address_unit PRIVATE -fno-lto)
@@ -2943,11 +2974,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_pricing_unit
    )
 
-   add_test(
-      NAME prodigy_nametag_database_plan_admission_unit
-      COMMAND ${CMAKE_BINARY_DIR}/prodigy_nametag_database_plan_admission_unit
-   )
-   set_tests_properties(prodigy_nametag_database_plan_admission_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME ${PRODIGY_PLAN_ADMISSION_TARGET} COMMAND ${PRODIGY_PLAN_ADMISSION_TARGET})
+   set_tests_properties(${PRODIGY_PLAN_ADMISSION_TARGET} PROPERTIES TIMEOUT 60)
 
    add_test(
       NAME prodigy_provider_rack_unit
