@@ -1334,9 +1334,56 @@ public:
     };
   }
 
-  UpdateSelfPersistenceAdmission submitPersistentBrainSnapshotCandidate(
-      ProdigyPersistentBrainSnapshot snapshot, RuntimePersistenceCompletion completion)
+  static UpdateSelfPersistenceAdmission applicationIDSnapshotAdmission(
+      const ProdigyPersistentMasterAuthorityPackage& next,
+      const ProdigyPersistentMasterAuthorityPackage *durable, bool competing)
   {
+    // Worker commits are FIFO, but live indexes change only on the Ring
+    // receipt. A later detached snapshot must not carry the old projection.
+    if (competing) return UpdateSelfPersistenceAdmission::backpressured;
+    if (!durable) return UpdateSelfPersistenceAdmission::admitted;
+
+    // A confirmed candidate can lose its peer or epoch before live apply.
+    // Keep the cached receipt as the floor until a projection reconciles it.
+    if (next.runtimeState.generation < durable->runtimeState.generation ||
+        next.nextReservableApplicationID < durable->nextReservableApplicationID)
+      return UpdateSelfPersistenceAdmission::rejected;
+    for (const auto& [id, name] : durable->reservedApplicationNamesByID)
+    {
+      auto it = next.reservedApplicationNamesByID.find(id);
+      if (it == next.reservedApplicationNamesByID.end() || !it->second.equals(name))
+        return UpdateSelfPersistenceAdmission::rejected;
+    }
+    for (const auto& [name, id] : durable->reservedApplicationIDsByName)
+    {
+      auto it = next.reservedApplicationIDsByName.find(name);
+      if (it == next.reservedApplicationIDsByName.end() || it->second != id)
+        return UpdateSelfPersistenceAdmission::rejected;
+    }
+    return UpdateSelfPersistenceAdmission::admitted;
+  }
+
+  bool applicationIDCandidatePending() const
+  {
+    return pendingReplicatedMasterAuthorityTransition &&
+           pendingReplicatedMasterAuthorityTransition->prepared.applicationIDs.cursor;
+  }
+
+  UpdateSelfPersistenceAdmission snapshotProjectionAdmission(
+      const ProdigyPersistentBrainSnapshot& snapshot, bool applicationIDCandidate = false) const
+  {
+    if (!authorityCommitTimeoutMs) return UpdateSelfPersistenceAdmission::admitted;
+    return applicationIDSnapshotAdmission(snapshot.masterAuthority,
+        havePersistedBrainSnapshot ? &persistedBrainSnapshot.masterAuthority : nullptr,
+        !applicationIDCandidate && applicationIDCandidatePending());
+  }
+
+  UpdateSelfPersistenceAdmission submitPersistentBrainSnapshotCandidate(
+      ProdigyPersistentBrainSnapshot snapshot, RuntimePersistenceCompletion completion,
+      bool applicationIDCandidate = false)
+  {
+    const auto projection = snapshotProjectionAdmission(snapshot, applicationIDCandidate);
+    if (projection != UpdateSelfPersistenceAdmission::admitted) return projection;
     prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
     ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
     const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
@@ -1389,8 +1436,8 @@ public:
 
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(nullptr, &candidate.brainConfig);
     prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
-    return submitPersistentBrainSnapshotCandidate(std::move(snapshot), requireConfirmedSnapshot(std::move(completion))) ==
-           UpdateSelfPersistenceAdmission::admitted;
+    return submitPersistentBrainSnapshotCandidate(std::move(snapshot), requireConfirmedSnapshot(std::move(completion)),
+                                                  candidate.version == 12) == UpdateSelfPersistenceAdmission::admitted;
   }
 
   void respinApplication(ApplicationDeployment *deployment) override
@@ -1435,6 +1482,8 @@ public:
   UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission(void) override
   {
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot();
+    const auto projection = snapshotProjectionAdmission(snapshot);
+    if (projection != UpdateSelfPersistenceAdmission::admitted) return projection;
     prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
     ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
     const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
@@ -1496,10 +1545,11 @@ public:
       return;
     }
 
-    // A full job queue cannot accept even the smallest valid snapshot. Wait
-    // for capacity before collecting the control graph and retained metrics.
+    // Avoid capturing stale maps behind an in-flight v12 candidate. Reuse
+    // the single ordinary retry below to rebuild after its Ring receipt.
     auto result = UpdateSelfPersistenceAdmission::backpressured;
-    if (persistentWriter->admission(1) != ProdigyArtifactIO::Admission::jobCapacity)
+    if (!(authorityCommitTimeoutMs && applicationIDCandidatePending()) &&
+        persistentWriter->admission(1) != ProdigyArtifactIO::Admission::jobCapacity)
     {
       result = submitPersistentBrainSnapshotCandidate(buildPersistentBrainSnapshot(), completion);
     }
@@ -1965,6 +2015,11 @@ public:
     }
 
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(&topology);
+    if (snapshotProjectionAdmission(snapshot) != UpdateSelfPersistenceAdmission::admitted)
+    {
+      if (completion) completion(false);
+      return;
+    }
     prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
     ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
     // An explicit authoritative topology, including one with no Brain peers,
