@@ -1428,6 +1428,45 @@ static inline bool prodigyApplicationIDFrontierValid(
   return true;
 }
 
+// Read-only preflight before coordinated v12 enrollment. Supply one captured
+// frontier per voter from the same cluster. The union is a proposal only,
+// never a receipt or permission to install it at an existing generation.
+static inline std::optional<ProdigyApplicationIDFrontier> prodigyPreflightApplicationIDUnion(
+    const ClusterTopology& topology, size_t expectedVoters,
+    const std::vector<std::pair<uint128_t, ProdigyApplicationIDFrontier>>& histories)
+{
+  if (!expectedVoters || histories.size() != expectedVoters) return std::nullopt;
+  bytell_hash_set<uint128_t> missing;
+  for (const auto& member : topology.machines)
+    if (member.isBrain && (!member.uuid || !missing.insert(member.uuid).second)) return std::nullopt;
+  if (missing.size() != expectedVoters) return std::nullopt;
+
+  ProdigyApplicationIDFrontier proposal;
+  std::map<uint16_t, const String *> assignments;
+  for (const auto& [voter, history] : histories)
+  {
+    if (!missing.erase(voter) || !prodigyApplicationIDFrontierValid(history)) return std::nullopt;
+    proposal.cursor = std::max(proposal.cursor, history.cursor);
+    for (const auto& [id, name] : history.entries)
+    {
+      const auto [it, added] = assignments.emplace(id, &name);
+      if (!added && !it->second->equals(name)) return std::nullopt;
+    }
+  }
+  // An explicit final ID is legal while earlier slots remain available.
+  if (proposal.cursor == UINT16_MAX && assignments.contains(UINT16_MAX)) return std::nullopt;
+  proposal.entries.reserve(assignments.size());
+  for (const auto& [id, name] : assignments)
+  {
+    auto& entry = proposal.entries.emplace_back();
+    entry.first = id;
+    entry.second.assign(*name);
+  }
+  // Also catches the same name bound to different IDs across voters.
+  if (!prodigyApplicationIDFrontierValid(proposal)) return std::nullopt;
+  return proposal;
+}
+
 // Only install a validated frontier. Neither index may borrow the frame.
 static inline void prodigyInstallApplicationIDs(const ProdigyApplicationIDFrontier& f,
     bytell_hash_map<String, uint16_t>& byName, bytell_hash_map<uint16_t, String>& byID, uint16_t& cursor)
