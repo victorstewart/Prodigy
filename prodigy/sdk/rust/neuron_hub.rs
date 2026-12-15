@@ -9,10 +9,10 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 
 pub const SDK_VERSION: &str = "1.0.0";
-pub const WIRE_SERIES: &str = "WIRE_V1";
-pub const WIRE_PROTOCOL_VERSION: u32 = 4;
+pub const WIRE_SERIES: &str = "WIRE_V2";
+pub const WIRE_PROTOCOL_VERSION: u32 = 5;
 
-const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR02";
+const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR03";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
 const CREDENTIAL_DELTA_MAGIC: &[u8; 8] = b"PRDDEL01";
 const FRAME_HEADER_SIZE: usize = 8;
@@ -1041,8 +1041,7 @@ impl Default for ContainerParameters
 
 impl ContainerParameters
 {
-   /// Decodes the compact `PRDPAR02` startup parameters. Any other magic,
-   /// `PRDPAR01` included, is rejected.
+   /// Accepts only compact `PRDPAR03` startup parameters.
    pub fn decode(bytes: &[u8]) -> io::Result<Self>
    {
       let mut reader = Reader::new(bytes);
@@ -2814,7 +2813,6 @@ mod tests {
       }
       assert_eq!(NO_SHARD_GROUP, 0xFFFF_FFFF);
       assert_eq!(MAX_APPLICATION_NAME_BYTES, 96);
-      assert_eq!(WIRE_PROTOCOL_VERSION, 4);
       assert!(application_name_valid(b"Inventory"));
       assert!(application_name_valid(b"a.b-c_9"));
       assert!(application_name_valid(&[b'x'; 96]));
@@ -3446,11 +3444,11 @@ mod tests {
       }
    }
 
-   // `PRDPAR02` written out field by field from the spec (9.2), apart from
+   // `PRDPAR03` written out field by field from the spec (9.2), apart from
    // the encoder under test, with the fixture's credential bundle or none.
    fn spec_container_parameters_with(bundle: bool) -> Vec<u8>
    {
-      let mut bytes = b"PRDPAR02".to_vec();
+      let mut bytes = b"PRDPAR03".to_vec();
       bytes.extend_from_slice(&ascending(0x80));
       bytes.extend_from_slice(&512u32.to_le_bytes());
       bytes.extend_from_slice(&1024u32.to_le_bytes());
@@ -3553,6 +3551,28 @@ mod tests {
    }
 
    #[test]
+   fn compact_startup_magic()
+   {
+      assert_eq!(SDK_VERSION, "1.0.0");
+      assert_eq!(WIRE_SERIES, "WIRE_V2");
+      assert_eq!(WIRE_PROTOCOL_VERSION, 5);
+      let params = ContainerParameters {
+         application_name: "Inventory".into(),
+         shard_group: NO_SHARD_GROUP,
+         task_attempt_number: 1,
+         ..Default::default()
+      };
+      let mut bytes = params.encode().unwrap();
+      assert_eq!(&bytes[..8], b"PRDPAR03");
+      assert_eq!(ContainerParameters::decode(&bytes).unwrap(), params);
+      for magic in [b"PRDPAR01", b"PRDPAR02", b"PRDPBF02", b"PRDPBF03"]
+      {
+         bytes[..8].copy_from_slice(magic);
+         assert!(ContainerParameters::decode(&bytes).is_err(), "accepted {magic:?}");
+      }
+   }
+
+   #[test]
    fn container_parameters_reject_malformed_startup()
    {
       let spec = spec_container_parameters();
@@ -3570,15 +3590,9 @@ mod tests {
          bytes
       };
 
-      let mut previous = spec.clone();
-      previous[..8].copy_from_slice(b"PRDPAR01");
-      let mut full_form = spec.clone();
-      full_form[..8].copy_from_slice(b"PRDPBF02");
       let mut long = spec.clone();
       long.push(0);
       let rejects = [
-         previous,
-         full_form,
          long,
          spec[..spec.len() - 1].to_vec(),
          // The tail (deployment, attempt) is required.
@@ -4180,7 +4194,7 @@ mod tests {
    fn encode_limit_container_parameters(target: &'static str, count: u32, elements: bool) -> Vec<u8>
    {
       let mut e = LimitEncoder { out: Vec::new(), collections: LIMIT_PARAMS_COLLECTIONS, target, count, elements };
-      e.out.extend_from_slice(b"PRDPAR02");
+      e.out.extend_from_slice(b"PRDPAR03");
       e.zeros(16);
       e.u32(1);
       e.u32(1);

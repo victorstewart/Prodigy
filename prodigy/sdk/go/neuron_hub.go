@@ -16,8 +16,8 @@ import (
 
 const (
 	SDKVersion          = "1.0.0"
-	WireSeries          = "WIRE_V1"
-	WireProtocolVersion = uint32(4)
+	WireSeries          = "WIRE_V2"
+	WireProtocolVersion = uint32(5)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -54,7 +54,7 @@ const (
 )
 
 var (
-	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '2'}
+	containerParametersMagic = [8]byte{'P', 'R', 'D', 'P', 'A', 'R', '0', '3'}
 	credentialBundleMagic    = [8]byte{'P', 'R', 'D', 'B', 'U', 'N', '0', '1'}
 	credentialDeltaMagic     = [8]byte{'P', 'R', 'D', 'D', 'E', 'L', '0', '1'}
 )
@@ -1056,8 +1056,7 @@ func LoadContainerParametersFromEnvOrArgs(args []string) (ContainerParameters, e
 	return ContainerParameters{}, errors.New("prodigy: missing startup parameters")
 }
 
-// DecodeContainerParameters decodes the compact PRDPAR02 startup parameters.
-// Any other magic, PRDPAR01 included, is rejected.
+// DecodeContainerParameters accepts only compact PRDPAR03 startup parameters.
 func DecodeContainerParameters(data []byte) (ContainerParameters, error) {
 	decoder := newDecoder(data)
 	if err := decoder.expectMagic(containerParametersMagic); err != nil {
