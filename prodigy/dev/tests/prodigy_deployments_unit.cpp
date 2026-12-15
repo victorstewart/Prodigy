@@ -14857,6 +14857,15 @@ int main(void)
     dprintf(STDOUT_FILENO, "storage_pool_placement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (std::getenv("PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY") != nullptr)
+  {
+    testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
+    testMixedCPUModesStepOnOneMachine(suite);
+    testDedicatedPlacementNeverOvercommitsSharedPool(suite);
+    testCPUDecreaseStopsAtTheDurableFloor(suite);
+    dprintf(STDOUT_FILENO, "shared_cpu_vertical passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector == nullptr || std::strcmp(selector, "stateful-combined-scalers") == 0)
   {
     testScalerEvaluationIntervalWire(suite);
@@ -15126,14 +15135,6 @@ int main(void)
     testStatefulSuccessorDropsThePredecessorsDeferredIntent(suite);
     testStatefulShardHandoffGraceSafety(suite);
     dprintf(STDOUT_FILENO, "stateful_horizontal passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (std::getenv("PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY") != nullptr)
-  {
-    testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
-    testMixedCPUModesStepOnOneMachine(suite);
-    testDedicatedPlacementNeverOvercommitsSharedPool(suite);
-    testCPUDecreaseStopsAtTheDurableFloor(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
