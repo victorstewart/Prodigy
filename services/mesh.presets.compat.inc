@@ -38,3 +38,15 @@ PRODIGY_MESH_ROLE(AppleNotifs, clients)
 
 PRODIGY_MESH_APPLICATION(Timezone, 9)
 PRODIGY_MESH_ROLE(Timezone, clients)
+
+// The source baseline qualifies these deployments together. Only the
+// Mothership report reader expands the site and store requirements.
+#if defined(PRODIGY_BASELINE_SITE) && defined(PRODIGY_BASELINE_STORE)
+#define PRODIGY_BASELINE_PRESENT
+PRODIGY_BASELINE_SITE(remote, vultr, "ewr", 3)
+PRODIGY_BASELINE_STORE(pulse, graph, 1, allMasters)
+PRODIGY_BASELINE_STORE(hot, kv, declaredGroups, allMasters)
+PRODIGY_BASELINE_STORE(cold, kv, declaredGroups, allMasters)
+PRODIGY_BASELINE_STORE(radar, graph, 1, allMasters)
+PRODIGY_BASELINE_STORE(truth, truth, 1, singleWriter)
+#endif
