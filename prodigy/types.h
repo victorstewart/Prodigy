@@ -7193,11 +7193,19 @@ static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineCommand&
 // Resolve this command's fixed roles from the selected manifest. Other
 // products may omit these applications without losing the shared codec.
 struct ProdigySourceBaselineApplications {
-  std::optional<uint16_t> hot = MeshRegistry::presetApplicationID("Hot"_ctv);
-  std::optional<uint16_t> cold = MeshRegistry::presetApplicationID("Cold"_ctv);
-  std::optional<uint16_t> radar = MeshRegistry::presetApplicationID("Radar"_ctv);
-  std::optional<uint16_t> pulse = MeshRegistry::presetApplicationID("Pulse"_ctv);
-  std::optional<uint16_t> truth = MeshRegistry::presetApplicationID("Truth"_ctv);
+  // The probe cannot also supply a store proof, even under another deployment version.
+  // Keep this restriction local to the baseline operation.
+  static std::optional<uint16_t> storeID(const String& name)
+  {
+    const auto id = MeshRegistry::presetApplicationID(name);
+    return id == MeshRegistry::sourceBaselineProbeID ? std::nullopt : id;
+  }
+
+  std::optional<uint16_t> hot = storeID("Hot"_ctv);
+  std::optional<uint16_t> cold = storeID("Cold"_ctv);
+  std::optional<uint16_t> radar = storeID("Radar"_ctv);
+  std::optional<uint16_t> pulse = storeID("Pulse"_ctv);
+  std::optional<uint16_t> truth = storeID("Truth"_ctv);
 };
 
 static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyStatefulStoreSourceBaselineCommand& value)
