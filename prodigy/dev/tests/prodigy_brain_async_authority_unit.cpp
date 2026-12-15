@@ -807,6 +807,24 @@ static void testConditionalHandoffDecisions(Suite& suite)
   reply.sourceEpoch = move.sourceEpoch;
   reply.predecessorUUID = 101;
   reply.successorUUID = 102;
+  BrainReplicatedContainerRuntimeState sealed = {};
+  sealed.machineUUID = 201;
+  sealed.plan.uuid = reply.predecessorUUID;
+  sealed.plan.fragment = 1;
+  const auto source = MeshNode::addressForFragment(container_network_subnet6, 7, 201, 1);
+  const auto target = MeshNode::addressForFragment(container_network_subnet6, 7, 202, 2);
+  sealed.plan.addresses.emplace_back(source, uint8_t(128));
+  reply.predecessorAddress = prodigyConditionalPlanAddress(sealed.plan);
+  reply.successorAddress = target;
+  auto uploaded = sealed.plan;
+  suite.expect(reply.predecessorAddress == source && Brain::conditionalPlacementMatches(sealed, 201, uploaded),
+               "handoff_address_preserves_ipv6_bytes");
+  suite.expect(!Brain::conditionalPlacementMatches(sealed, 202, uploaded), "handoff_reject_other_machine");
+  ++uploaded.fragment;
+  suite.expect(!Brain::conditionalPlacementMatches(sealed, 201, uploaded), "handoff_reject_other_fragment");
+  uploaded = sealed.plan;
+  uploaded.addresses.front().network.v6[13] ^= 1;
+  suite.expect(!Brain::conditionalPlacementMatches(sealed, 201, uploaded), "handoff_reject_changed_ipv6");
   reply.predecessorMachineUUID = 201;
   reply.successorMachineUUID = 202;
   reply.slot = 2;
@@ -815,8 +833,11 @@ static void testConditionalHandoffDecisions(Suite& suite)
   ProdigyConditionalHandoff command = {};
   suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_prepare_pending");
   reply.ready = true;
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_requires_standby_base");
+  reply.baseProof = String("00001111222233334444555566667777"_ctv);
   suite.expect(Brain::nextConditionalHandoff(move, command) && command.phase == Phase::fenceOld &&
-               command.recipientUUID() == reply.predecessorUUID, "handoff_prepared_fences_original");
+               command.recipientUUID() == reply.predecessorUUID && command.baseProof == reply.baseProof &&
+               command.predecessorAddress == source && command.successorAddress == target, "handoff_prepared_fences_original");
   reply.phase = Phase::fenceOld;
   suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_missing_fence_proof");
   reply.proof = String("0123456789abcdef0123456789abcdef"_ctv);
@@ -825,6 +846,15 @@ static void testConditionalHandoffDecisions(Suite& suite)
                command.recipientUUID() == reply.successorUUID && command.proof == reply.proof, "handoff_verify_same_fence");
   reply.phase = Phase::verifyReplacement;
   auto changed = reply;
+  changed.baseProof = reply.proof;
+  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_base");
+  changed = reply;
+  ++changed.predecessorAddress;
+  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_source_address");
+  changed = reply;
+  ++changed.successorAddress;
+  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_standby_address");
+  changed = reply;
   changed.proof = String("fedcba9876543210fedcba9876543210"_ctv);
   suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_fence");
   changed = reply;
@@ -852,7 +882,9 @@ static void testConditionalHandoffDecisions(Suite& suite)
   move.phase = State::none;
   suite.expect(Brain::conditionalRetirementWitness(journal, move) && Brain::nextConditionalHandoff(move, command) &&
                command.phase == Phase::activateReplacement && command.recipientUUID() == reply.successorUUID &&
-               command.proof == reply.proof, "handoff_steady_activates_verified_member");
+               command.proof == reply.proof && command.baseProof == reply.baseProof &&
+               command.predecessorAddress == source && command.successorAddress == target,
+               "handoff_steady_activates_verified_member");
   ++move.operationID;
   suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_reject_stale_grant");
   --move.operationID;

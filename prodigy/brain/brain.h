@@ -11817,6 +11817,10 @@ public:
         !statefulServingPeersCapable() || !statefulServingRecoveryReady() ||
         masterAuthorityPersistencePending != 0 || !containerRetirementAuthorityAcknowledged())
       return reject("all-masters identity requires settled current replicated authority");
+    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+      if (authority.deploymentID == deploymentID && conditionalTransfer(masterAuthorityRuntimeState, authority) &&
+          (prodigyMemberRelocationPhase(authority.phase) || !conditionalActivationSettled(authority)))
+        return reject("all-masters identity awaits confirmed handoff activation");
     ApplicationDeployment *deployment = deployed->second;
     const DeploymentPlan& plan = deployment->plan;
     if (!plan.isStateful || plan.config.type != ApplicationType::stateful ||
@@ -13266,7 +13270,8 @@ public:
         (!prodigyConditionalHandoffTransitionValid(*existing, authority) ||
          (existing->operationID != authority.operationID && !conditionalActivationSettled(*existing)))) return false;
     if (conditionalTransfer(masterAuthorityRuntimeState, authority) &&
-        (!conditionalTransferPlansPresent(authority, states) || !conditionalHandoffConfirmed(authority) ||
+        (!conditionalTransferPlansPresent(authority, states, masterAuthorityRuntimeState, brainConfig.datacenterFragment) ||
+         !conditionalHandoffConfirmed(authority) ||
          masterAuthorityGenerationExhaustedInTerm())) return false;
     if (authority.initialCohortV1)
     {
@@ -13602,8 +13607,13 @@ public:
       if (positional)
       {
         auto source = containers.find(current->relocationSourceUUID);
-        if (source == containers.end() || !source->second || !conditionalHandoffNeuronCurrent(source->second->machine) ||
-            !conditionalHandoffNeuronCurrent(container->machine)) return StatefulServingLaunchAdmission::pending;
+        if (source == containers.end() || !source->second || !deployment->containers.contains(source->second) ||
+            !conditionalHandoffNeuronCurrent(source->second->machine) || !conditionalHandoffNeuronCurrent(container->machine))
+          return StatefulServingLaunchAdmission::pending;
+        auto client = launchPlan.advertisements.find(launchPlan.statefulMeshRoles.client);
+        if (client == launchPlan.advertisements.end() || client->second.startAt != ContainerState::healthy ||
+            !prodigyConditionalRelocationStandby(*current, source->second->explicitStatefulTopology, launchPlan.statefulTopology) ||
+            !conditionalSeedCurrent(source->second, container, launchPlan)) return StatefulServingLaunchAdmission::rejected;
       }
       if (!statefulServingPeersCapable(false, true, !current->pendingRelocations.empty()) ||
           !servingResourceTargetsSealed(*current) ||
@@ -13656,18 +13666,7 @@ public:
     added.machineUUID = machineUUID;
     added.shardGroup = launchPlan.shardGroup;
     added.isSource = false;
-    added.advertiseClient = false;
-    if (relocation && positional)
-    {
-      auto source = containers.find(current->relocationSourceUUID);
-      auto client = launchPlan.advertisements.find(launchPlan.statefulMeshRoles.client);
-      if (source == containers.end() || !source->second || !deployment->containers.contains(source->second) ||
-          source->second->state != ContainerState::healthy || !source->second->runtimeReady ||
-          client == launchPlan.advertisements.end() || client->second.startAt != ContainerState::healthy ||
-          !prodigyConditionalRelocationStandby(*current, source->second->explicitStatefulTopology,
-                                               launchPlan.statefulTopology)) return StatefulServingLaunchAdmission::rejected;
-      added.advertiseClient = true;
-    }
+    added.advertiseClient = relocation && positional;
     if (!prodigyStatefulServingRuntimeDigest(admitted, added.planSHA256)) return StatefulServingLaunchAdmission::rejected;
     authority.members.push_back(std::move(added));
     sortServingMembers(authority);
@@ -13767,12 +13766,85 @@ public:
         [&](const auto& move) { return conditionalTransfer(state, move); });
   }
 
-  static bool conditionalTransferPlansPresent(const ProdigyStatefulServingAuthority& move,
-                                               const Vector<BrainReplicatedContainerRuntimeState>& states)
+  // Pairing addresses are the 16 network bytes, including the datacenter,
+  // machine and container fragments. Neither an upload nor a handoff reply
+  // may choose a new endpoint for a member already in this placement.
+  static bool conditionalPlacementMatches(const BrainReplicatedContainerRuntimeState& sealed,
+                                           uint128_t machineUUID, const ContainerPlan& plan)
   {
-    return move.pendingRelocations.empty() && std::any_of(states.begin(), states.end(), [&](const auto& state) {
-      return state.plan.config.deploymentID() == move.deploymentID && state.plan.statefulTopology.hasConditionalSlotExtension();
-    });
+    const auto& prior = sealed.plan;
+    return sealed.machineUUID == machineUUID && prior.uuid == plan.uuid &&
+           prior.config.deploymentID() == plan.config.deploymentID() && prior.shardGroup == plan.shardGroup &&
+           prior.fragment == plan.fragment && prodigyConditionalPlanAddress(prior) &&
+           prodigyConditionalPlanAddress(prior) == prodigyConditionalPlanAddress(plan);
+  }
+
+  bool conditionalTransferPlansPresent(const ProdigyStatefulServingAuthority& move,
+                                       const Vector<BrainReplicatedContainerRuntimeState>& states,
+                                       const ProdigyMasterAuthorityRuntimeState& runtime, uint8_t datacenter) const
+  {
+    if (!move.pendingRelocations.empty() || !datacenter) return false;
+    bool found = false;
+    for (const auto& state : states)
+    {
+      const auto& plan = state.plan;
+      if (plan.config.deploymentID() != move.deploymentID) continue;
+      const auto *machine = findMachineFragmentAssignment(runtime.machineFragmentAssignments, state.machineUUID);
+      if (!machine || !machine->fragment || !plan.fragment || !plan.statefulTopology.hasConditionalSlotExtension() ||
+          prodigyConditionalPlanAddress(plan) != MeshNode::addressForFragment(
+              container_network_subnet6, datacenter, machine->fragment, plan.fragment)) return false;
+      auto prior = std::find_if(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
+          [&](const auto& saved) { return saved.plan.uuid == plan.uuid; });
+      if (prior != statefulServingRuntimeStates.end())
+      {
+        if (!conditionalPlacementMatches(*prior, state.machineUUID, plan)) return false;
+        const auto& before = prior->plan.statefulTopology;
+        const auto& after = plan.statefulTopology;
+        const auto& receipt = move.conditionalHandoff;
+        if ((before.conditionalSlot != after.conditionalSlot || before.conditionalSlotRevision != after.conditionalSlotRevision) &&
+            !(move.phase == StatefulWorkerTopologyUpgradePhase::none && plan.uuid == receipt.successorUUID &&
+              !before.conditionalSlot && before.conditionalSlotRevision == receipt.standbyRevision &&
+              after.conditionalSlot == receipt.slot && after.conditionalSlotRevision == receipt.newRevision))
+          return false;
+      }
+      found = true;
+    }
+    for (const auto& prior : statefulServingRuntimeStates)
+    {
+      if (prior.plan.config.deploymentID() != move.deploymentID) continue;
+      if (move.phase == StatefulWorkerTopologyUpgradePhase::none &&
+          prior.plan.uuid == move.conditionalHandoff.predecessorUUID) continue;
+      if (std::none_of(move.members.begin(), move.members.end(),
+          [&](const auto& member) { return member.containerUUID == prior.plan.uuid; })) return false;
+    }
+    return found;
+  }
+
+  bool conditionalEndpointCurrent(const ContainerView *live, const ContainerPlan& plan) const
+  {
+    if (!live || !live->machine || live->statefulInPlaceUpdateOpen || live->inPlaceUpdateReceiptPending ||
+        live->addresses.empty() || !live->addresses.front().network.is6 || live->addresses.front().cidr != 128 ||
+        live->uuid != plan.uuid || live->deploymentID != plan.config.deploymentID() || live->shardGroup != plan.shardGroup ||
+        !plan.fragment || live->fragment != plan.fragment) return false;
+    const auto address = prodigyConditionalPlanAddress(plan);
+    return address && live->pairingAddress() == address &&
+           address == MeshNode::addressForFragment(container_network_subnet6, brainConfig.datacenterFragment,
+                                                  live->machine->fragment, plan.fragment);
+  }
+
+  bool conditionalSeedCurrent(ContainerView *source, ContainerView *standby, const ContainerPlan& launchPlan) const
+  {
+    if (!mesh || !source || !source->machine || source->state != ContainerState::healthy || !source->runtimeReady ||
+        statefulReseedRequired(source) || !conditionalEndpointCurrent(standby, launchPlan)) return false;
+    auto prior = std::find_if(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
+        [&](const auto& state) { return state.plan.uuid == source->uuid && state.machineUUID == source->machine->uuid; });
+    if (prior == statefulServingRuntimeStates.end() || !conditionalEndpointCurrent(source, prior->plan) ||
+        !prodigyConditionalSeedMatches(prior->plan, launchPlan)) return false;
+    const auto service = launchPlan.statefulMeshRoles.seeding;
+    const auto& seed = launchPlan.subscriptionPairings.map.at(service).front();
+    auto advertiser = source->advertisements.find(service);
+    return advertiser != source->advertisements.end() && advertiser->second.port == seed.port &&
+           seed.secret && mesh->pairingSecretFor(source, standby, service) == seed.secret;
   }
 
   bool conditionalHandoffNeuronCurrent(const Machine *machine) const
@@ -13811,19 +13883,24 @@ public:
         receipt.sourceEpoch != move.sourceEpoch || receipt.predecessorUUID != move.relocationSourceUUID ||
         receipt.successorUUID != move.replacementContainerUUID || receipt.successorMachineUUID != move.relocationMachineUUID)
       return false;
-    auto matches = [&](ContainerView *live, uint128_t machine, uint8_t slot, uint64_t revision) {
+    auto matches = [&](ContainerView *live, uint128_t machine, uint128_t address, uint8_t slot, uint64_t revision) {
       return live && live->machine && live->machine->uuid == machine && live->deploymentID == move.deploymentID &&
+             live->pairingAddress() == address &&
+             std::any_of(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(), [&](const auto& sealed) {
+               return sealed.machineUUID == machine && conditionalEndpointCurrent(live, sealed.plan);
+             }) &&
              live->shardGroup == receipt.shardGroup && live->explicitStatefulTopology.topologyEpoch == receipt.sourceEpoch &&
              live->explicitStatefulTopology.conditionalSlot == slot &&
              live->explicitStatefulTopology.conditionalSlotRevision == revision && conditionalHandoffNeuronCurrent(live->machine);
     };
     auto target = containers.find(receipt.successorUUID);
-    if (target == containers.end() || !matches(target->second, receipt.successorMachineUUID, 0, receipt.standbyRevision) ||
+    if (target == containers.end() || !matches(target->second, receipt.successorMachineUUID,
+                                             receipt.successorAddress, 0, receipt.standbyRevision) ||
         target->second->state != ContainerState::healthy || !target->second->runtimeReady ||
         statefulReseedRequired(target->second)) return false;
     auto *source = findContainerForDestructionReceipt(receipt.predecessorUUID);
     if (!source) return move.phase == StatefulWorkerTopologyUpgradePhase::retiringMember;
-    return matches(source, receipt.predecessorMachineUUID, receipt.slot, receipt.oldRevision) &&
+    return matches(source, receipt.predecessorMachineUUID, receipt.predecessorAddress, receipt.slot, receipt.oldRevision) &&
            (move.phase == StatefulWorkerTopologyUpgradePhase::retiringMember ||
             (source->state == ContainerState::healthy && source->runtimeReady));
   }
@@ -13905,7 +13982,9 @@ public:
     if (!conditionalHandoffConfirmed(move)) return false;
     const bool activating = move.phase == StatefulWorkerTopologyUpgradePhase::none;
     auto owner = deployments.find(move.deploymentID);
-    if (owner == deployments.end() || !owner->second || owner->second->state != DeploymentState::running) return false;
+    if (owner == deployments.end() || !owner->second || owner->second->state != DeploymentState::running ||
+        owner->second->previous || owner->second->next || owner->second->statefulWorkerTopologyUpgradePending ||
+        owner->second->deployingNewShardGroup) return false;
     auto liveMember = [&](uint128_t uuid) -> ContainerView * {
       auto it = containers.find(uuid);
       if (it == containers.end() || !it->second) return nullptr;
@@ -13917,7 +13996,7 @@ public:
           std::none_of(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(), [&](const auto& sealed) {
             const auto& position = sealed.plan.statefulTopology;
             return sealed.plan.uuid == uuid && sealed.machineUUID == machine->uuid &&
-                   sealed.plan.config.deploymentID() == move.deploymentID && sealed.plan.shardGroup == live->shardGroup &&
+                   conditionalEndpointCurrent(live, sealed.plan) &&
                    position.topologyEpoch == move.sourceEpoch && position.conditionalSlot == live->explicitStatefulTopology.conditionalSlot &&
                    position.conditionalSlotRevision == live->explicitStatefulTopology.conditionalSlotRevision;
           }) ||
@@ -13936,6 +14015,7 @@ public:
     {
       if (!nextConditionalHandoff(move, command) || !conditionalPredecessorGone(move) ||
           target->machine->uuid != command.successorMachineUUID || target->shardGroup != command.shardGroup ||
+          target->pairingAddress() != command.successorAddress ||
           standby.conditionalSlot != command.slot || standby.conditionalSlotRevision != command.newRevision) return false;
       recipient = &target->machine->neuron;
       return true;
@@ -13950,6 +14030,8 @@ public:
     command.deploymentID = move.deploymentID;
     command.shardGroup = source->shardGroup;
     command.sourceEpoch = move.sourceEpoch;
+    command.predecessorAddress = source->pairingAddress();
+    command.successorAddress = target->pairingAddress();
     command.predecessorUUID = source->uuid;
     command.predecessorMachineUUID = source->machine->uuid;
     command.successorUUID = target->uuid;
@@ -13960,6 +14042,7 @@ public:
     if (last.phase != Phase::none)
     {
       command.phase = last.phase;
+      if (last.phase != Phase::prepareStandby) command.baseProof = last.baseProof;
       if (!prodigyConditionalHandoffMatches(command, last) || !nextConditionalHandoff(move, command)) return false;
     }
     recipient = command.phase == Phase::fenceOld ? &source->machine->neuron : &target->machine->neuron;
@@ -14007,10 +14090,15 @@ public:
           !(sent->second.command == current)) return;
       auto next = move;
       next.revision = masterAuthorityRuntimeState.generation + 1;
-      next.conditionalHandoff = response;
-      String proof;
-      proof.assign(response.proof);
-      next.conditionalHandoff.proof = std::move(proof);
+      // Commit the locally derived tuple. Only the preparing standby and
+      // fencing predecessor respectively originate new proof bytes.
+      next.conditionalHandoff = std::move(current);
+      auto& receipt = next.conditionalHandoff;
+      receipt.response = receipt.ready = true;
+      if (receipt.phase == ProdigyConditionalHandoffPhase::prepareStandby)
+        receipt.baseProof.assign(response.baseProof);
+      if (receipt.phase == ProdigyConditionalHandoffPhase::fenceOld)
+        receipt.proof.assign(response.proof);
       Vector<BrainReplicatedContainerRuntimeState> states;
       for (const auto& state : statefulServingRuntimeStates)
         if (state.plan.config.deploymentID() == move.deploymentID) states.push_back(state);
@@ -14075,7 +14163,8 @@ public:
       return member.containerUUID == move.replacementContainerUUID;
     });
     const bool conditional = conditionalTransfer(masterAuthorityRuntimeState, move);
-    if (conditional && !conditionalHandoffConfirmed(move)) return false;
+    if (conditional && (deployment->previous || deployment->next || deployment->deployingNewShardGroup ||
+                        !conditionalHandoffConfirmed(move))) return false;
     if (!conditional && weAreMaster && statefulServingRecoveryReady() && masterAuthorityRuntimeState.generation < UINT64_MAX - 1 &&
         memberRelocationLost(move, admittedReplacement))
       return abortMemberRelocation(deployment, move);
@@ -14094,6 +14183,8 @@ public:
     {
       destination = findMachineByUUID(move.relocationMachineUUID);
       if (source == containers.end() || !destination || !statefulServingResourceObservationSupported(destination) ||
+          (conditional && (!source->second || !conditionalHandoffNeuronCurrent(source->second->machine) ||
+                           !conditionalHandoffNeuronCurrent(destination))) ||
           !refreshStatefulServingMachineCapacity({destination})) return false;
     }
     if (preparing)
@@ -14322,7 +14413,9 @@ public:
            (conditionalTransfer(masterAuthorityRuntimeState, authority) && confirmedApplicationIDVoters().empty())))) return false;
       auto desired = std::find_if(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(),
           [&](const auto& value) { return value.plan.uuid == plan.uuid; });
-      if (desired == statefulServingRuntimeStates.end()) return false;
+      if (desired == statefulServingRuntimeStates.end() ||
+          (conditionalTransfer(masterAuthorityRuntimeState, authority) && !conditionalPlacementMatches(*desired, machineUUID, plan)))
+        return false;
       if (sealedShardGroups != nullptr && desired->plan.nShardGroups != 0)
         *sealedShardGroups = desired->plan.nShardGroups;
       plan.config = desired->plan.config;
@@ -15760,7 +15853,8 @@ public:
     {
       if (conditionalTransfer(incoming.runtimeState, authority) &&
           (!conditionalSlotApplications.contains(authority.applicationID) ||
-           !conditionalTransferPlansPresent(authority, incoming.servingRuntimeStates))) return false;
+           !conditionalTransferPlansPresent(authority, incoming.servingRuntimeStates, incoming.runtimeState,
+                                            incoming.brainConfig.datacenterFragment))) return false;
       if (authority.phase == StatefulWorkerTopologyUpgradePhase::none && authority.conditionalHandoff.operationID &&
           !conditionalRetirementWitness(incomingRetirements, authority)) return false;
     }
