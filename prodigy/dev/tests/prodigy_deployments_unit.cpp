@@ -1137,21 +1137,26 @@ public:
   bool statefulServingRecoveryReady() const override { return false; }
 };
 
+namespace StorePrefixFixture {
+constexpr uint16_t storeID = 0x2C02;
+constexpr uint64_t storeClients = MeshServices::generateStatefulService(storeID, MeshStatefulRole::clients);
+constexpr uint64_t storeSiblings = MeshServices::generateStatefulService(storeID, MeshStatefulRole::siblings);
+} // namespace StorePrefixFixture
+
 // Contract 4(b): the Brain lists each subscription that no live deployment of
 // the subscribed application advertises: an application with no deployment, a
 // role its deployments do not advertise, an unreserved application by ID. One
 // a predecessor still advertises is paired, not listed.
 static void testUnpairedSubscriptionsReport(TestSuite& suite)
 {
+  using namespace StorePrefixFixture;
   BrainBase *saved = thisBrain;
   AuthorityBrain brain;
   thisBrain = &brain;
-  constexpr uint16_t gatewayID = 0x2C01, storeID = 0x2C02, idleID = 0x2C03, unknownID = 0x2C04;
+  constexpr uint16_t gatewayID = 0x2C01, idleID = 0x2C03, unknownID = 0x2C04;
   brain.reservedApplicationNamesByID.insert_or_assign(gatewayID, "Gateway"_ctv);
   brain.reservedApplicationNamesByID.insert_or_assign(storeID, "Store"_ctv);
   brain.reservedApplicationNamesByID.insert_or_assign(idleID, "Idle"_ctv);
-  const uint64_t storeClients = MeshServices::generateStatefulService(storeID, 1);
-  const uint64_t storeSiblings = MeshServices::generateStatefulService(storeID, 2);
   const uint64_t idleClients = MeshServices::generateStatefulService(idleID, 1);
   const uint64_t unknownClients = MeshServices::generateStatefulService(unknownID, 1);
 
@@ -28126,19 +28131,19 @@ int main(void)
                  "declared_network_runtime_validation_reports_invalid_service_pairing");
     plan.subscriptionPairings.map[resolverService][0].port = 5353;
 
-    constexpr uint64_t hotClientsPrefix = MeshRegistry::Hot::clients;
-    const uint64_t hotClientsShard = MeshServices::constrainPrefixToGroup(hotClientsPrefix, 0);
-    const uint64_t unrelatedHotShard = MeshServices::constrainPrefixToGroup(MeshRegistry::Hot::siblings, 0);
+    using namespace StorePrefixFixture;
+    const uint64_t clientsShard = MeshServices::constrainPrefixToGroup(storeClients, 0);
+    const uint64_t siblingsShard = MeshServices::constrainPrefixToGroup(storeSiblings, 0);
     plan.subscriptionPairings.clear();
     plan.advertisementPairings.clear();
     plan.advertisements.clear();
     plan.subscriptions.clear();
-    plan.subscriptions.emplace(hotClientsPrefix,
-                               Subscription(hotClientsPrefix, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
-    plan.subscriptionPairings.insert(hotClientsShard, SubscriptionPairing(11, 22, hotClientsShard, 5353));
+    plan.subscriptions.emplace(storeClients,
+                               Subscription(storeClients, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+    plan.subscriptionPairings.insert(clientsShard, SubscriptionPairing(11, 22, clientsShard, 5353));
     suite.expect(declaredNetworkAccessValid(plan), "declared_network_runtime_validation_accepts_concrete_shard_for_declared_prefix");
     plan.subscriptionPairings.clear();
-    plan.subscriptionPairings.insert(unrelatedHotShard, SubscriptionPairing(11, 22, unrelatedHotShard, 5353));
+    plan.subscriptionPairings.insert(siblingsShard, SubscriptionPairing(11, 22, siblingsShard, 5353));
     suite.expect(declaredNetworkAccessValid(plan) == false,
                  "declared_network_runtime_validation_rejects_concrete_shard_outside_declared_prefix");
     plan.subscriptionPairings.clear();
