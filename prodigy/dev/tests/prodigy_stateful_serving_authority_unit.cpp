@@ -215,8 +215,83 @@ static void testBridgeWireAndSteadyNormalization()
         "active legacy operation retains bridge and direction for recovery");
 }
 
+static void testInitialServingCohort()
+{
+  constexpr auto steady = StatefulWorkerTopologyUpgradePhase::none;
+  auto states = cohort(steady, true);
+  for (auto& state : states)
+  {
+    state.plan.state = ContainerState::scheduled;
+    state.plan.initialEmptyStoreAuthorized = true;
+    state.plan.nShardGroups = 1;
+  }
+  auto initial = authorityFor(states, steady, true);
+  initial.initialCohortV1 = true;
+  initial.sourceEpoch = initial.targetEpoch;
+  check(prodigyValidateStatefulServingAuthorities({initial}, states, 10), "initial all-writer triple");
+  check(!prodigyValidateStatefulServingAuthorities({initial}, states, 9), "future initial revision");
+  check(!prodigyStatefulServingAuthorityCoversLaunch(initial, initial.deploymentID, 0, 13), "no replacement coverage");
+  auto ordinary = initial;
+  ordinary.initialCohortV1 = false;
+  check(ordinary != initial && prodigyStatefulServingAuthorityCoversLaunch(ordinary, initial.deploymentID, 0, 13),
+        "legacy steady scope unchanged");
+  auto invalid = initial;
+  invalid.initialLaunchAcks = 8;
+  check(!prodigyValidateStatefulServingAuthority(invalid, states, 10), "invalid receipt bit");
+  invalid = initial;
+  invalid.members.pop_back();
+  auto partial = states;
+  partial.pop_back();
+  check(!prodigyValidateStatefulServingAuthority(invalid, partial, 10), "partial cohort cannot seal");
+  auto changed = states;
+  changed[1].machineUUID = changed[0].machineUUID;
+  invalid = authorityFor(changed, steady, true);
+  invalid.initialCohortV1 = true;
+  invalid.sourceEpoch = invalid.targetEpoch;
+  check(!prodigyValidateStatefulServingAuthority(invalid, changed, 10), "no repeated initial machine");
+  changed = states;
+  changed[0].plan.initialEmptyStoreAuthorized = false;
+  invalid = authorityFor(changed, steady, true);
+  invalid.initialCohortV1 = true;
+  invalid.sourceEpoch = invalid.targetEpoch;
+  check(!prodigyValidateStatefulServingAuthority(invalid, changed, 10), "no successor in genesis cohort");
+  check(prodigyInitialServingLaunchMatches(initial, states, states[0].plan, 100), "exact launch");
+  check(!prodigyInitialServingLaunchMatches(initial, states, states[0].plan, 101), "wrong machine");
+  auto altered = states[0].plan;
+  ++altered.config.memoryMB;
+  check(!prodigyInitialServingLaunchMatches(initial, states, altered, 100), "changed plan");
+  auto current = initial;
+  check(!prodigyRecordInitialLaunchAck(current, 10, 101, 11) &&
+        !prodigyRecordInitialLaunchAck(current, 13, 100, 11) &&
+        !prodigyRecordInitialLaunchAck(current, 10, 100, 10), "stale or unrelated ACK");
+  for (unsigned index : {2u, 0u, 1u})
+  {
+    const auto prior = current;
+    check(!prodigyInitialCohortSuccessor(prior, nullptr), "no premature retirement");
+    check(prodigyRecordInitialLaunchAck(current, 10 + index, 100 + index, prior.revision + 1), "new launch ACK");
+    check(!prodigyRecordInitialLaunchAck(current, 10 + index, 100 + index, prior.revision + 2), "duplicate ACK");
+    check(!prodigyInitialServingLaunchMatches(current, states, states[index].plan, 100 + index), "no second release");
+    check(prodigyInitialCohortSuccessor(prior, &current), "receipt progress");
+    auto rollback = prior;
+    rollback.revision = current.revision + 1;
+    check(!prodigyInitialCohortSuccessor(current, &rollback), "no rollback");
+    auto divergent = current;
+    ++divergent.operationID;
+    check(!prodigyInitialCohortSuccessor(prior, &divergent), "no supersession");
+    ++divergent.members[0].machineUUID;
+    divergent.operationID = prior.operationID;
+    check(!prodigyInitialCohortSuccessor(prior, &divergent), "no retargeting");
+    String encoded;
+    BitseryEngine::serialize(encoded, current);
+    ProdigyStatefulServingAuthority decoded;
+    check(BitseryEngine::deserializeSafe(encoded, decoded) && decoded == current, "initial V1 receipt round trip");
+  }
+  check(current.initialLaunchAcks == 7 && prodigyInitialCohortSuccessor(current, nullptr), "terminal receipt retires");
+}
+
 int main()
 {
+  testInitialServingCohort();
   testBridgeWireAndSteadyNormalization();
   testRetiredDataAuthorityFailsClosed();
   const auto steadyPhase = StatefulWorkerTopologyUpgradePhase::none;

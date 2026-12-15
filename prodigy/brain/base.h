@@ -108,6 +108,7 @@ public:
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
+  bool initialServingCohortV1Acknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
   bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -206,6 +207,7 @@ public:
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
+    initialServingCohortV1Acknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
     lateLaunchHealthGraceCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
@@ -1111,6 +1113,9 @@ public:
   virtual bool resizeAdoptionOutstanding(uint128_t) const { return false; }
   virtual const ProdigyResizeAdoptionRecord *resizeAdoptionRecordView(uint128_t) const { return nullptr; }
   virtual bool prepareStatefulClientChange(ApplicationDeployment *, uint32_t, uint128_t) { return false; }
+  virtual bool boundedAuthorityEffects() const { return false; }
+  virtual bool stageInitialServingCohort(ApplicationDeployment *, uint64_t, const Vector<const ContainerPlan *>&) { return false; }
+  virtual bool initialServingLaunchReady(ApplicationDeployment *, uint64_t, const ContainerPlan&, uint128_t) const { return false; }
   virtual StatefulServingLaunchAdmission prepareStatefulServingLaunch(
       ApplicationDeployment *, ContainerView *, const ContainerPlan&, uint128_t)
   {

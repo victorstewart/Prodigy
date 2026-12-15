@@ -1748,6 +1748,7 @@ private:
     bool waitingForMachineIdentity = false;
     bool persistenceInFlight = false;
     bool repersistAfterIdentityRebind = false;
+    uint64_t initialOperationID = 0;
     uint64_t deploymentID = 0;
     uint64_t authorityEpoch = 0;
   };
@@ -2024,7 +2025,7 @@ private:
           retry.containerUUID,
           retry.replaceContainerUUID,
           std::move(retry.bootstrap),
-          std::move(retry.launchPlan));
+          std::move(retry.launchPlan), retry.initialOperationID);
     }
     armDurableContainerLaunchPersistenceContinuation();
   }
@@ -7935,7 +7936,8 @@ private:
       uint128_t containerUUID,
       uint128_t replaceContainerUUID,
       String bootstrap,
-      ContainerPlan launchPlan)
+      ContainerPlan launchPlan,
+      uint64_t initialOperationID = 0)
   {
     // The Neuron can keep a launched process alive across a Brain restart.
     // Do not make that process the only copy of its launch identity: persist
@@ -7958,11 +7960,20 @@ private:
         .replaceContainerUUID = replaceContainerUUID,
         .bootstrap = std::move(bootstrap),
         .launchPlan = std::move(launchPlan),
+        .initialOperationID = initialOperationID,
         .deploymentID = deploymentID,
         .authorityEpoch = authorityEpoch};
 
     ContainerView *launchContainer = currentDurableContainerSpin(brain, deferred);
-    const auto servingAdmission = brain->prepareStatefulServingLaunch(this, launchContainer, deferred.launchPlan, machine->uuid);
+    if (initialOperationID && (!launchContainer || replaceContainerUUID ||
+        !brain->initialServingLaunchReady(this, initialOperationID, deferred.launchPlan, machine->uuid)))
+    {
+      deferred.waitingForServingAuthority = true;
+      deferDurableContainerSpinForPersistence(std::move(deferred));
+      return;
+    }
+    const auto servingAdmission = initialOperationID ? BrainBase::StatefulServingLaunchAdmission::ready
+        : brain->prepareStatefulServingLaunch(this, launchContainer, deferred.launchPlan, machine->uuid);
     if (servingAdmission == BrainBase::StatefulServingLaunchAdmission::pending)
     {
       // Authority ACK, not persistence capacity, owns this retry. Do not arm
@@ -8046,6 +8057,13 @@ private:
             deferDurableContainerSpinForPersistence(std::move(deferred));
             return;
           }
+          if (deferred.initialOperationID &&
+              !brain->initialServingLaunchReady(this, deferred.initialOperationID, deferred.launchPlan, deferred.machine->uuid))
+          {
+            deferred.waitingForServingAuthority = true;
+            deferDurableContainerSpinForPersistence(std::move(deferred));
+            return;
+          }
           // A survivor can lose its confirmed allocation while the local
           // launch record is being persisted. Reuse the same admission gate.
           if (const auto *move = deferred.launchPlan.isStateful ? brain->memberRelocation(deploymentID) : nullptr;
@@ -8103,6 +8121,11 @@ private:
           brain->replicateContainerRuntimeStateToFollowers(container);
           prodigyTraceContainerStage("brain-launch-dispatch", deferred.deploymentID, deferred.containerUUID);
           queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
+          if (deferred.initialOperationID)
+          {
+            initialDispatchEpoch = deferred.authorityEpoch;
+            initialDispatchOperation = deferred.initialOperationID;
+          }
           brain->requestContainerLaunchConfirmation(container);
         });
   }
@@ -13091,6 +13114,32 @@ public:
     retryReplacementsWithSource(container);
   }
 
+  // These only correlate a start reply on this master. The serving
+  // decision owns the immutable assignment and the durable start mask.
+  uint64_t initialDispatchEpoch = 0;
+  uint64_t initialDispatchOperation = 0;
+
+  bool hasInitialServingBatch() const
+  {
+    return std::any_of(deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
+        [](const auto& spin) { return spin.initialOperationID != 0; });
+  }
+
+  void stageInitialServingBatch()
+  {
+    if (!thisBrain || deferredDurableContainerSpins.size() != 3) return;
+    const uint64_t operation = deferredDurableContainerSpins.front().initialOperationID;
+    if (!operation || thisBrain->statefulServingDecisionExists(plan.config.deploymentID())) return;
+    Vector<const ContainerPlan *> plans;
+    for (const auto& spin : deferredDurableContainerSpins)
+    {
+      if (spin.initialOperationID != operation || spin.replaceContainerUUID ||
+          !currentDurableContainerSpin(thisBrain, spin)) return;
+      plans.push_back(&spin.launchPlan);
+    }
+    (void)thisBrain->stageInitialServingCohort(this, operation, plans);
+  }
+
   bool hasUnsentStatefulServingLaunch(uint128_t uuid, uint128_t machineUUID) const
   {
     if (thisBrain == nullptr) return false;
@@ -14004,6 +14053,21 @@ public:
       co_return; // we're already suspended processing the scheduling queue
     }
 
+    // Decide from the whole constructive queue before its first launch.
+    // A partial group, adoption or successor keeps its ordinary admission.
+    uint64_t initialOperationID = 0;
+    if (thisBrain->boundedAuthorityEffects() && plan.isStateful &&
+        plan.stateful.writerMode == StatefulWriterMode::allMasters && nShardGroups == 1 &&
+        !previous && !statefulWorkerTopologyUpgradePending && !deployingNewShardGroup &&
+        !thisBrain->deploymentMayHaveServed(plan.config.deploymentID()) &&
+        !thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) &&
+        toSchedule.size() == 3 && containers.size() == 3 && deferredDurableContainerSpins.empty() &&
+        std::all_of(toSchedule.begin(), toSchedule.end(), [](const auto *item) {
+          const auto *work = item ? std::get_if<StatefulWork>(item) : nullptr;
+          return work && work->container && !work->oldContainer && !work->prev && !work->next &&
+              prodigyStatefulConstructionAuthorizesEmptyStore(work->lifecycle, work->data);
+        }))
+      initialOperationID = generateTopologyUpgradeOperationID();
     LifecycleOp last = LifecycleOp::none;
     bool credentialLaunchFailed = false;
     // The successor paired with the last destruction, and that destruction's
@@ -14358,7 +14422,7 @@ public:
                 container->uuid,
                 replaceContainerUUID,
                 std::move(buffer),
-                bootstrap.plan);
+                bootstrap.plan, initialOperationID);
 
             if (state == DeploymentState::failed)
             {
@@ -14667,6 +14731,11 @@ public:
       relinquishDeploymentWork(workAnon);
     }
 
+    if (initialOperationID)
+    {
+      initialOperationID = 0;
+      if (!credentialLaunchFailed) stageInitialServingBatch();
+    }
     if (waitingOnContainers.size() > 0)
     {
 #if PRODIGY_DEBUG

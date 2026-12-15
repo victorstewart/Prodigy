@@ -96,6 +96,20 @@ static inline bool prodigyValidateStatefulServingAuthority(
       authority.phase == StatefulWorkerTopologyUpgradePhase::reserved3 ||
       authority.phase == StatefulWorkerTopologyUpgradePhase::reserved4 ||
       authority.phase == StatefulWorkerTopologyUpgradePhase::reserved5) return false;
+  if (authority.initialCohortV1)
+  {
+    if (authority.phase != StatefulWorkerTopologyUpgradePhase::none || !authority.allMasters ||
+        authority.sourceEpoch != authority.targetEpoch || authority.members.size() != 3 ||
+        authority.initialLaunchAcks > 7 || authority.replacementContainerUUID ||
+        authority.relocationSourceUUID || authority.relocationMachineUUID) return false;
+    bytell_hash_set<uint128_t> machines;
+    for (const auto& member : authority.members)
+      if (member.shardGroup != 0 || !machines.insert(member.machineUUID).second) return false;
+    for (const auto& state : payload)
+      if (!state.plan.initialEmptyStoreAuthorized || state.plan.nShardGroups != 1 ||
+          state.plan.state != ContainerState::scheduled) return false;
+  }
+  else if (authority.initialLaunchAcks) return false;
   // Member seed bootstrap is the only (local) seed-bootstrap phase.
   const bool bootstrap = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
   if (bootstrap) {
@@ -360,7 +374,7 @@ static inline bool prodigyNormalizeSteadyStatefulBridgeSlots(
     bool allPeersCapabilityAcknowledged,
     bool replacementMaterialized)
 {
-  if (authority.phase != StatefulWorkerTopologyUpgradePhase::none) return true;
+  if (authority.initialCohortV1 || authority.phase != StatefulWorkerTopologyUpgradePhase::none) return true;
   if (!historicalAuthorityValidated || !allPeersCapabilityAcknowledged || !replacementMaterialized ||
       payload.size() != authority.members.size()) return false;
   bytell_hash_set<uint128_t> materializedMembers;
@@ -425,6 +439,68 @@ static inline bool prodigyStatefulServingSelectClient(ProdigyStatefulServingAuth
   return prodigyValidateStatefulServingAuthority(authority, states, authority.revision);
 }
 
+// The sealed runtime row carries mutable observations. Hold those fixed
+// when checking the immutable plan retained by the launch callback.
+static inline bool prodigyInitialServingLaunchMatches(
+    const ProdigyStatefulServingAuthority& cohort,
+    const Vector<BrainReplicatedContainerRuntimeState>& states,
+    const ContainerPlan& plan, uint128_t machineUUID)
+{
+  if (!cohort.initialCohortV1 || cohort.members.size() != 3 ||
+      cohort.deploymentID != plan.config.deploymentID()) return false;
+  for (unsigned index = 0; index < 3; ++index)
+  {
+    const auto& member = cohort.members[index];
+    if (member.containerUUID != plan.uuid) continue;
+    if (member.machineUUID != machineUUID || member.shardGroup != plan.shardGroup ||
+        (cohort.initialLaunchAcks & (1u << index))) return false;
+    for (const auto& state : states)
+    {
+      if (state.plan.uuid != plan.uuid || state.machineUUID != machineUUID) continue;
+      auto observed = state;
+      observed.plan = plan;
+      String digest = {};
+      return prodigyStatefulServingRuntimeDigest(observed, digest) && member.planSHA256.equals(digest);
+    }
+    return false;
+  }
+  return false;
+}
+
+static inline bool prodigyRecordInitialLaunchAck(
+    ProdigyStatefulServingAuthority& cohort, uint128_t uuid, uint128_t machineUUID, uint64_t revision)
+{
+  if (!cohort.initialCohortV1 || cohort.members.size() != 3 || revision <= cohort.revision) return false;
+  for (unsigned index = 0; index < 3; ++index)
+  {
+    const auto& member = cohort.members[index];
+    if (member.containerUUID != uuid || member.machineUUID != machineUUID) continue;
+    const uint8_t bit = uint8_t(1u << index);
+    if (cohort.initialLaunchAcks & bit) return false;
+    cohort.initialLaunchAcks |= bit;
+    cohort.revision = revision;
+    return true;
+  }
+  return false;
+}
+
+// An initial launch is an immutable triple. Only positive start receipts
+// advance its mask. A follower must see the complete receipt before removal.
+static inline bool prodigyInitialCohortSuccessor(
+    const ProdigyStatefulServingAuthority& previous, const ProdigyStatefulServingAuthority *next)
+{
+  if (!previous.initialCohortV1) return false;
+  if (!next) return previous.initialLaunchAcks == 7;
+  if (next->revision < previous.revision ||
+      (next->initialLaunchAcks & previous.initialLaunchAcks) != previous.initialLaunchAcks ||
+      next->initialLaunchAcks > 7 ||
+      (next->revision == previous.revision && next->initialLaunchAcks != previous.initialLaunchAcks)) return false;
+  auto expected = previous;
+  expected.revision = next->revision;
+  expected.initialLaunchAcks = next->initialLaunchAcks;
+  return expected == *next;
+}
+
 static inline bool prodigyValidateStatefulServingAuthorities(
     const Vector<ProdigyStatefulServingAuthority>& authorities,
     const Vector<BrainReplicatedContainerRuntimeState>& payload,
@@ -441,6 +517,7 @@ static inline bool prodigyValidateStatefulServingAuthorities(
     const auto& authority = authorities[index];
     for (uint32_t prior = 0; prior < index; ++prior) {
       const auto& other = authorities[prior];
+      if (other.deploymentID == authority.deploymentID && (other.initialCohortV1 || authority.initialCohortV1)) return false;
       if (prodigyStatefulServingAuthoritySameScope(other, authority)) return false;
       const auto repairConflicts = [](const auto& repair, const auto& candidate) {
         return repair.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
