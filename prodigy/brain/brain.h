@@ -41834,8 +41834,8 @@ public:
     const auto deployment = deployments.find(receipt.probeDeploymentID);
     if (container == containers.end() || !container->second || !container->second->runtimeReady ||
         container->second->machine != neuron->machine || container->second->deploymentID != receipt.probeDeploymentID ||
-        container->second->applicationID != 11 || deployment == deployments.end() || !deployment->second ||
-        deployment->second->plan.config.applicationID != 11) return;
+        container->second->applicationID != MeshRegistry::sourceBaselineProbeID || deployment == deployments.end() || !deployment->second ||
+        deployment->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) return;
     auto found = std::find_if(statefulStoreSourceBaselineReceiptCaches.begin(), statefulStoreSourceBaselineReceiptCaches.end(),
         [&](const auto& value) { return value.receipt.operationUUID == receipt.operationUUID; });
     if (found != statefulStoreSourceBaselineReceiptCaches.end() &&
@@ -41858,11 +41858,11 @@ public:
         request.command.protocolVersion != request.command.singleShardVersion) return false;
     response.command = request.command;
     const auto deployment = deployments.find(request.command.probeDeploymentID);
-    if (deployment == deployments.end() || !deployment->second || deployment->second->plan.config.applicationID != 11) return false;
+    if (deployment == deployments.end() || !deployment->second || deployment->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) return false;
     ContainerView *target = nullptr;
     for (const auto& [uuid, container] : containers) {
       (void)uuid;
-      if (!container || !container->runtimeReady || container->applicationID != 11 ||
+      if (!container || !container->runtimeReady || container->applicationID != MeshRegistry::sourceBaselineProbeID ||
           container->deploymentID != request.command.probeDeploymentID) continue;
       if (target != nullptr) return false;
       target = container;
