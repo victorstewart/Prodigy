@@ -264,6 +264,141 @@ static void testConditionalSlotAssignments()
   check(!valid(), "legacy and positional members cannot mix");
 }
 
+static void testConditionalRelocation()
+{
+  using Phase = StatefulWorkerTopologyUpgradePhase;
+  using Ack = ProdigyConditionalHandoffPhase;
+  auto states = cohort(Phase::none, true);
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    auto& plan = states[i].plan;
+    plan.nShardGroups = 1;
+    plan.state = ContainerState::healthy;
+    plan.statefulTopology.conditionalSlot = i + 1;
+    plan.statefulTopology.conditionalSlotRevision = 7;
+  }
+  auto destination = states.front();
+  destination.machineUUID = 103;
+  auto& standby = destination.plan;
+  standby.uuid = 13;
+  standby.state = ContainerState::scheduled;
+  standby.statefulTopology.conditionalSlot = 0;
+  standby.statefulMeshRoles.seeding = 91;
+  standby.subscriptions.emplace(91, Subscription(91, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  standby.subscriptionPairings.emplace(91, 1, 2, 91, 3210);
+  states.push_back(std::move(destination));
+
+  auto move = [&](Phase phase) {
+    auto a = authorityFor(states, phase, true);
+    a.operationID = 9;
+    a.sourceEpoch = 22;
+    if (phase != Phase::none)
+    {
+      a.targetEpoch = 23;
+      a.relocationSourceUUID = 10;
+      a.replacementContainerUUID = 13;
+      a.relocationMachineUUID = 103;
+      for (auto& m : a.members)
+        m.isSource = phase == Phase::relocatingMember ? m.containerUUID != 13 : m.containerUUID == 10;
+      std::stable_sort(a.members.begin(), a.members.end(), [](const auto& l, const auto& r) { return l.isSource < r.isSource; });
+    }
+    return a;
+  };
+  auto valid = [&](const auto& a) { return prodigyValidateStatefulServingAuthority(a, states, a.revision); };
+  auto paired = move(Phase::relocatingMember);
+  check(valid(paired), "healthy listener pairs a seeded, slotless standby beside its predecessor");
+  auto queued = paired;
+  queued.pendingRelocations.push_back({11, 104});
+  check(!valid(queued), "no queued conditional relocation");
+  states.front().plan.state = ContainerState::scheduled;
+  check(!valid(move(Phase::relocatingMember)), "early pairing requires a live predecessor");
+  states.front().plan.state = ContainerState::healthy;
+  auto& target = states.back().plan;
+  target.statefulTopology.conditionalSlotRevision = 8;
+  check(!valid(move(Phase::relocatingMember)), "standby must inherit predecessor revision");
+  target.statefulTopology.conditionalSlotRevision = 7;
+  target.subscriptions.at(91).startAt = ContainerState::healthy;
+  check(!valid(move(Phase::relocatingMember)), "early pairing still requires scheduled donors");
+  target.subscriptions.at(91).startAt = ContainerState::scheduled;
+  for (auto& state : states) state.plan.statefulTopology.conditionalSlotRevision = state.plan.statefulTopology.conditionalSlot = 0;
+  auto legacy = move(Phase::relocatingMember);
+  check(!valid(legacy), "legacy launch cannot advertise early");
+  target.advertisements.at(99).startAt = ContainerState::none;
+  legacy = move(Phase::relocatingMember);
+  legacy.members.front().advertiseClient = false;
+  check(valid(legacy), "legacy move retains its dormant listener");
+  target.advertisements.at(99).startAt = ContainerState::healthy;
+  for (unsigned i = 0; i < states.size(); ++i)
+  {
+    states[i].plan.statefulTopology.conditionalSlot = i < 3 ? i + 1 : 0;
+    states[i].plan.statefulTopology.conditionalSlotRevision = 7;
+  }
+
+  auto fenced = paired;
+  auto& ack = fenced.conditionalHandoff;
+  ack.phase = Ack::fenceOld;
+  ack.response = ack.ready = true;
+  ack.operationID = ack.newRevision = 9;
+  ack.deploymentID = paired.deploymentID;
+  ack.sourceEpoch = 22;
+  ack.predecessorUUID = 10;
+  ack.predecessorMachineUUID = 100;
+  ack.successorUUID = 13;
+  ack.successorMachineUUID = 103;
+  ack.slot = 1;
+  ack.oldRevision = ack.standbyRevision = 7;
+  ack.proof.assign("0123456789abcdef0123456789abcdef"_ctv);
+  auto prepared = fenced;
+  prepared.conditionalHandoff.phase = Ack::prepareStandby;
+  prepared.conditionalHandoff.proof.clear();
+  check(valid(prepared) && prodigyConditionalHandoffTransitionValid(paired, prepared), "confirmed paired standby");
+  check(valid(fenced) && prodigyConditionalHandoffTransitionValid(prepared, fenced), "fence acknowledgment binds both placements");
+  auto wrong = fenced;
+  wrong.conditionalHandoff.successorMachineUUID++;
+  check(!valid(wrong) && !prodigyConditionalHandoffTransitionValid(prepared, wrong), "cannot rebind the standby");
+  wrong = fenced;
+  wrong.conditionalHandoff.ready = false;
+  check(!valid(wrong), "a pending response is not a durable confirmation");
+  String bytes;
+  BitseryEngine::serialize(bytes, fenced);
+  ProdigyStatefulServingAuthority decoded;
+  check(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == fenced, "authority retains the confirmed proof");
+  decoded.conditionalHandoff.proof[31] = 0;
+  check(decoded != fenced && !prodigyConditionalHandoffTransitionValid(fenced, decoded), "cannot change the proof");
+  check(!prodigyConditionalHandoffTransitionValid(fenced, paired), "cannot forget a fence");
+  bytes.clear();
+  BitseryEngine::serialize(bytes, legacy);
+  check(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == legacy,
+        "legacy authority has no handoff and clears previous proof");
+
+  states.front().plan.advertisements.erase(99);
+  auto retiring = move(Phase::retiringMember);
+  retiring.conditionalHandoff = ack;
+  check(!valid(retiring), "a fence alone cannot retire the predecessor");
+  retiring.conditionalHandoff.phase = Ack::verifyReplacement;
+  check(valid(retiring) && prodigyConditionalHandoffTransitionValid(fenced, retiring), "verified but still slotless");
+  states.erase(states.begin());
+  auto stale = move(Phase::none);
+  stale.conditionalHandoff = retiring.conditionalHandoff;
+  check(!valid(stale), "steady decision must seal the assignment before activation");
+  states.back().plan.statefulTopology.conditionalSlot = 1;
+  states.back().plan.statefulTopology.conditionalSlotRevision = 9;
+  auto steady = move(Phase::none);
+  steady.conditionalHandoff = retiring.conditionalHandoff;
+  check(valid(steady) && prodigyConditionalHandoffTransitionValid(retiring, steady),
+        "higher slot revision sealed with verification and predecessor absent");
+  auto missing = steady;
+  missing.conditionalHandoff = {};
+  check(!prodigyConditionalHandoffTransitionValid(steady, missing), "cannot forget a verified standby");
+  auto activated = steady;
+  activated.conditionalHandoff.phase = Ack::activateReplacement;
+  check(valid(activated) && prodigyConditionalHandoffTransitionValid(steady, activated), "activation retains the sealed slot");
+  check(!prodigyConditionalHandoffTransitionValid(activated, steady), "cannot regress an activation");
+  missing.operationID++;
+  check(prodigyConditionalHandoffTransitionValid(activated, missing) &&
+        !prodigyConditionalHandoffTransitionValid(steady, missing), "only an activated operation may yield to a newer one");
+}
+
 static void testInitialServingCohort()
 {
   constexpr auto steady = StatefulWorkerTopologyUpgradePhase::none;
@@ -347,6 +482,7 @@ static void testInitialServingCohort()
 int main()
 {
   testConditionalSlotAssignments();
+  testConditionalRelocation();
   testInitialServingCohort();
   testBridgeWireAndSteadyNormalization();
   testRetiredDataAuthorityFailsClosed();

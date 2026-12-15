@@ -5558,6 +5558,8 @@ public:
   uint128_t relocationSourceUUID = 0;
   uint128_t relocationMachineUUID = 0;
   Vector<ProdigyMemberRelocationReservation> pendingRelocations;
+  // Last confirmed response, retained through retirement and activation.
+  ProdigyConditionalHandoff conditionalHandoff = {};
   // Temporary permission for a fresh triple. Bits follow the sealed, sorted
   // member order and may only advance for that exact operation.
   bool initialCohortV1 = false;
@@ -5575,6 +5577,7 @@ public:
         deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
         revision != other.revision || phase != other.phase || sourceEpoch != other.sourceEpoch || targetEpoch != other.targetEpoch ||
         allMasters != other.allMasters || pendingRelocations != other.pendingRelocations ||
+        !(conditionalHandoff == other.conditionalHandoff) ||
         !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
         (prodigyMemberRelocationPhase(phase) &&
          (relocationSourceUUID != other.relocationSourceUUID || relocationMachineUUID != other.relocationMachineUUID ||
@@ -5623,16 +5626,26 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   // Older validators reject this phase byte. Emit only after every voter
   // negotiated the V1 purpose. Ordinary serving decisions keep their bytes.
   constexpr uint8_t initialV1 = 0x40;
+  // Preserve legacy bytes when there is no acknowledged handoff.
+  constexpr uint8_t handoff = 0x20;
   uint8_t phase = uint8_t(authority.phase) | (authority.pendingRelocations.empty() ? 0 : queued) |
-                  (authority.initialCohortV1 ? initialV1 : 0);
+                  (authority.initialCohortV1 ? initialV1 : 0) |
+                  (authority.conditionalHandoff == ProdigyConditionalHandoff{} ? 0 : handoff);
   serializer.value1b(phase);
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
   {
     authority.pendingRelocations.clear();
     authority.initialCohortV1 = (phase & initialV1) != 0;
     authority.initialLaunchAcks = 0;
-    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~(queued | initialV1));
+    authority.conditionalHandoff = {};
+    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~(queued | initialV1 | handoff));
     if (authority.initialCohortV1 && phase != initialV1)
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+    if ((phase & handoff) && ((phase & queued) || (authority.phase != StatefulWorkerTopologyUpgradePhase::none &&
+        !prodigyMemberRelocationPhase(authority.phase))))
     {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
@@ -5682,6 +5695,14 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
         serializer.value16b(move.machineUUID);
       }
     }
+  }
+  if (phase & handoff)
+  {
+    serializer.object(authority.conditionalHandoff);
+    if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+      if (!authority.conditionalHandoff.response || !authority.conditionalHandoff.ready ||
+          !prodigyConditionalHandoffValid(authority.conditionalHandoff))
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);
