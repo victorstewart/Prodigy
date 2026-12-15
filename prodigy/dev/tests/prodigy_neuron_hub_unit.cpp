@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <sys/un.h>
 #include <unistd.h>
@@ -1883,10 +1884,43 @@ static void testNeuronManagementEndpointLoopbackRemovalIsChecked(TestSuite& suit
                "neuron_management_endpoint_failed_delete_blocks_new_address_install");
 }
 
+static void testStatisticsSampledIntervals(TestSuite& suite)
+{
+  Statistics statistics;
+  statistics.installMetric<StatisticType::single>(1);
+  statistics.installMetric<StatisticType::average>(2, 1);
+  statistics.installMetric<StatisticType::sampled>(3);
+
+  using Measurements = std::multimap<uint64_t, uint64_t>;
+  auto consume = [&]() {
+    Measurements values;
+    statistics.consumeEach([&](uint64_t key, uint64_t value) {
+      values.emplace(key, value);
+    });
+    return values;
+  };
+
+  suite.expect(consume() == Measurements {{1, 0}, {2, 0}}, "statistics_omit_unset_sample");
+  statistics.collectMeasurement(1, 7);
+  statistics.collectMeasurement(2, 8);
+  statistics.collectMeasurement(3, 9);
+  statistics.collectMeasurement(3, 0);
+  suite.expect(consume() == Measurements {{1, 7}, {2, 0}, {3, 0}}, "statistics_preserve_last_sample_even_when_zero");
+
+  statistics.collectMeasurement(2, 6);
+  statistics.collectMeasurement(2, 4);
+  suite.expect(consume() == Measurements {{1, 0}, {2, 5}}, "statistics_omit_consumed_sample_and_reset_other_metrics");
+  suite.expect(consume() == Measurements {{1, 0}, {2, 0}}, "statistics_omit_sample_across_idle_intervals");
+
+  statistics.collectMeasurement(3, UINT64_MAX);
+  suite.expect(consume() == Measurements {{1, 0}, {2, 0}, {3, UINT64_MAX}}, "statistics_sample_accepts_full_range_after_idle");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
+  testStatisticsSampledIntervals(suite);
   testContainerUnixSocketRecreate(suite);
   testIsolatedCoreDefragOwnerIgnoresSharedAndRequester(suite);
   testContainerProcessIdentityTracking(suite);

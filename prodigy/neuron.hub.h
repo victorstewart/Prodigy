@@ -557,15 +557,10 @@ public:
     String payload;
     ProdigyWire::Writer writer(payload);
 
-    for (const auto& [key, stat] : statistics.stats)
-    {
-      if (!stat)
-      {
-        continue;
-      }
+    statistics.consumeEach([&](uint64_t key, uint64_t value) {
       writer.u64(key);
-      writer.u64(stat->consume());
-    }
+      writer.u64(value);
+    });
 
     (void)queuePackedFrame(ContainerTopic::statistics, payload);
   }

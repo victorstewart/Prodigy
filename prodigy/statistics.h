@@ -1,9 +1,13 @@
 #pragma once
 
+#include <optional>
+#include <utility>
+
 enum class StatisticType : uint16_t {
 
   single,
-  average
+  average,
+  sampled // Only emit the last measurement taken since the previous consumption.
 };
 
 class Statistics {
@@ -16,7 +20,7 @@ private:
 
     virtual ~Statistic() = default;
     virtual void takeMeasurement(uint64_t measurement) = 0;
-    virtual uint64_t consume(void) = 0;
+    virtual std::optional<uint64_t> consume(void) = 0;
   };
 
   class Single : public Statistic {
@@ -29,11 +33,27 @@ private:
       value = measurement;
     }
 
-    uint64_t consume(void)
+    std::optional<uint64_t> consume(void)
     {
       uint64_t copy = value;
       value = 0;
       return copy;
+    }
+  };
+
+  class Sampled : public Statistic {
+  public:
+
+    std::optional<uint64_t> value;
+
+    void takeMeasurement(uint64_t measurement) override
+    {
+      value = measurement;
+    }
+
+    std::optional<uint64_t> consume(void) override
+    {
+      return std::exchange(value, std::nullopt);
     }
   };
 
@@ -50,7 +70,7 @@ private:
       nMeasurements += 1;
     }
 
-    uint64_t consume(void) // we can configure this to calculate metrics besdies averages in the future
+    std::optional<uint64_t> consume(void) // we can configure this to calculate metrics besdies averages in the future
     {
       uint64_t avg = 0;
 
@@ -80,20 +100,31 @@ private:
   {
     uint32_t headerOffset = Message::appendHeader(buffer, ContainerTopic::statistics);
 
+    consumeEach([&](uint64_t key, uint64_t value) {
+      Message::append(buffer, key);
+      Message::append(buffer, value);
+    });
+
+    Message::finish(buffer, headerOffset);
+  }
+
+public:
+
+  template <typename Visitor>
+  void consumeEach(Visitor&& visitor)
+  {
     for (const auto& [key, stat] : stats)
     {
       if (!stat)
       {
         continue;
       }
-      Message::append(buffer, key);
-      Message::append(buffer, stat->consume());
+      if (auto value = stat->consume())
+      {
+        visitor(key, *value);
+      }
     }
-
-    Message::finish(buffer, headerOffset);
   }
-
-public:
 
   template <StatisticType type, typename... Args>
   void installMetric(uint64_t key, Args&&...args)
@@ -107,6 +138,10 @@ public:
     else if constexpr (type == StatisticType::average)
     {
       stat = new Average(std::forward<Args>(args)...);
+    }
+    else if constexpr (type == StatisticType::sampled)
+    {
+      stat = new Sampled();
     }
     else
     {
