@@ -75,6 +75,9 @@ public:
   // reported the launch, or when it was never asked. Brain-local only.
   int64_t launchConfirmationDeadlineMs = 0;
   uint64_t launchConfirmationIOGeneration = 0;
+  // Per dispatched member. A sibling's send cannot authorize this reply.
+  uint64_t initialDispatchEpoch = 0;
+  uint64_t initialDispatchOperation = 0;
   // The start deadline expired and Brain killed the UUID on its Neuron. The
   // kill echo must not tear down a task view whose terminal commit is still
   // in flight.

@@ -11629,6 +11629,19 @@ public:
     return !recoveringPersistedNeuronInventory && pendingReplicatedContainerRuntimeStates.empty();
   }
 
+  static bool hasInitialServingCohort(const ProdigyMasterAuthorityRuntimeState& state)
+  {
+    return std::any_of(state.statefulServingAuthorities.begin(), state.statefulServingAuthorities.end(),
+                       [](const auto& item) { return item.initialCohortV1; });
+  }
+
+  // Bit 32 also exists on readers that accept UUID-only launch replies.
+  bool initialServingPeerCurrent(BrainView *peer) const
+  {
+    return peer && peer->version >= ProdigyInitialLaunchReceiptMinimumVersion &&
+           peer->initialServingCohortV1Acknowledged && containerRetirementPeerCapabilityCurrent(peer);
+  }
+
   bool statefulServingPeersCapable(bool requiresDormantBridgeSlotNormalization = false,
                                     bool requiresMemberRelocation = false,
                                     bool requiresSequentialRelocation = false,
@@ -11644,7 +11657,7 @@ public:
       BrainView *peer = brainPeerForTopologyMember(member);
       if (!containerRetirementPeerCapabilityCurrent(peer) ||
           !peer->statefulServingAuthorityCapabilityAcknowledged ||
-          (requiresInitialCohort && !peer->initialServingCohortV1Acknowledged) ||
+          (requiresInitialCohort && !initialServingPeerCurrent(peer)) ||
           (requiresConditionalSlots && !peer->conditionalSlotsAcknowledged) ||
           ((requiresMemberRelocation || requiresSequentialRelocation) && !peer->memberRelocationCapabilityAcknowledged) ||
           (requiresSequentialRelocation && !peer->sequentialRelocationCapabilityAcknowledged) ||
@@ -13291,7 +13304,7 @@ public:
       if (!plan) return false;
       auto current = containers.find(plan->uuid);
       if (current == containers.end() || !current->second || current->second->state != ContainerState::scheduled ||
-          !deployment->containers.contains(current->second) || !neuronConfirmsContainerLaunches(current->second->machine)) return false;
+          !deployment->containers.contains(current->second) || !neuronConfirmsContainerLaunches(current->second->machine, operation)) return false;
       BrainReplicatedContainerRuntimeState state = {};
       if (!captureReplicatedContainerRuntimeState(current->second, state)) return false;
       state.plan = *plan;
@@ -13351,7 +13364,7 @@ public:
         !prodigyStatefulServingApplicationConfigEqual(deployment->plan.config, plan.config)) return false;
     auto live = containers.find(plan.uuid);
     if (live == containers.end() || !live->second || !live->second->machine ||
-        live->second->machine->uuid != machineUUID || !neuronConfirmsContainerLaunches(live->second->machine)) return false;
+        live->second->machine->uuid != machineUUID || !operation) return false;
     for (const auto& cohort : masterAuthorityRuntimeState.statefulServingAuthorities)
     {
       if (!cohort.initialCohortV1 || cohort.operationID != operation || cohort.deploymentID != plan.config.deploymentID()) continue;
@@ -13361,7 +13374,8 @@ public:
       {
         auto sibling = containers.find(member.containerUUID);
         if (sibling == containers.end() || !sibling->second || !deployment->containers.contains(sibling->second) ||
-            !sibling->second->machine || sibling->second->machine->uuid != member.machineUUID ||
+            !neuronConfirmsContainerLaunches(sibling->second->machine, operation) ||
+            sibling->second->machine->uuid != member.machineUUID ||
             sibling->second->deploymentID != cohort.deploymentID || sibling->second->shardGroup != member.shardGroup ||
             (sibling->second->state != ContainerState::scheduled && sibling->second->state != ContainerState::healthy)) return false;
       }
@@ -13381,29 +13395,39 @@ public:
     return false;
   }
 
-  // Only a positive start reply may retire a launch. The shared deadline
-  // cancellation also runs for errors and therefore cannot be the receipt.
-  void acknowledgeInitialServingLaunch(uint128_t uuid, const NeuronView *neuron)
+  // A start can arrive after another status has settled the ordinary
+  // deadline. Only the exact dispatched operation may advance the mask.
+  void acknowledgeContainerLaunch(const ProdigyWire::ContainerLaunched& receipt, const NeuronView *neuron)
   {
-    if (!neuron || !boundedAuthorityEffects() || !isActiveMaster()) return;
+    const uint128_t uuid = receipt.containerUUID;
     auto current = containers.find(uuid);
-    if (current == containers.end() || !current->second) return;
+    if (!neuron || current == containers.end() || !current->second) return;
     auto *container = current->second;
-    auto *machine = container->machine;
-    if (!machine || &machine->neuron != neuron || machine != neuron->machine ||
-        !neuronConfirmsContainerLaunches(machine) || container->launchConfirmationIOGeneration != neuron->ioGeneration) return;
-    auto owner = deployments.find(container->deploymentID);
-    if (owner == deployments.end() || !owner->second || owner->second->initialDispatchEpoch != masterAuthorityEpoch ||
-        owner->second->ownsDeferredDurableContainerSpin(machine, uuid)) return;
-    for (auto& cohort : masterAuthorityRuntimeState.statefulServingAuthorities)
+    if (receipt.operationID != container->initialDispatchOperation) return;
+    auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
+    auto cohort = std::find_if(authorities.begin(), authorities.end(), [&](const auto& item) {
+      return item.initialCohortV1 &&
+             prodigyStatefulServingAuthorityCoversLaunch(item, container->deploymentID, container->shardGroup, uuid);
+    });
+    if (!receipt.operationID)
     {
-      if (!cohort.initialCohortV1 || cohort.deploymentID != container->deploymentID ||
-          cohort.operationID != owner->second->initialDispatchOperation) continue;
-      if (masterAuthorityGenerationExhaustedInTerm() ||
-          !prodigyRecordInitialLaunchAck(cohort, uuid, machine->uuid, masterAuthorityRuntimeState.generation + 1)) return;
-      commitMasterAuthorityStateChangeAsync({});
+      if (cohort == authorities.end()) noteContainerLaunchSettled(uuid, neuron);
       return;
     }
+    if (cohort == authorities.end() || !boundedAuthorityEffects() || !isActiveMaster() ||
+        container->initialDispatchEpoch != masterAuthorityEpoch ||
+        container->launchConfirmationIOGeneration != neuron->ioGeneration) return;
+    auto *machine = container->machine;
+    if (!machine || &machine->neuron != neuron || machine != neuron->machine ||
+        !neuronConfirmsContainerLaunches(machine, receipt.operationID)) return;
+    auto owner = deployments.find(container->deploymentID);
+    if (owner == deployments.end() || !owner->second || !owner->second->containers.contains(container) ||
+        owner->second->ownsDeferredDurableContainerSpin(machine, uuid)) return;
+    if (cohort->operationID != receipt.operationID || masterAuthorityGenerationExhaustedInTerm() ||
+        !prodigyRecordInitialLaunchAck(*cohort, uuid, machine->uuid, receipt.operationID,
+                                      masterAuthorityRuntimeState.generation + 1)) return;
+    noteContainerLaunchSettled(uuid, neuron);
+    commitMasterAuthorityStateChangeAsync({});
   }
 
   bool resumeInitialServingCohort(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& selected)
@@ -15340,8 +15364,7 @@ public:
       if (reservation.conditionalGenesisEligible &&
           (!authorityCommitTimeoutMs || !conditionalSlotApplications.contains(reservation.applicationID))) return false;
     if (!incoming.supportedVersion() || !incomingRetirementsValid ||
-        (!authorityCommitTimeoutMs && std::any_of(incoming.runtimeState.statefulServingAuthorities.begin(),
-          incoming.runtimeState.statefulServingAuthorities.end(), [](const auto& item) { return item.initialCohortV1; })) ||
+        (!authorityCommitTimeoutMs && hasInitialServingCohort(incoming.runtimeState)) ||
         ((!incoming.runtimeState.transportCredentialEnrollments.empty() ||
           !incoming.runtimeState.transportCredentialEnrollmentOperations.empty() ||
           incoming.runtimeState.transportCredentialAuthorityRoot.authorityEpoch != 0) && incoming.version < 5) ||
@@ -15653,6 +15676,8 @@ public:
            currentPeer->boottimens == pending->peerBootTime &&
            currentPeer->ioGeneration == pending->peerGeneration &&
            currentPeer->fslot == pending->peerFileSlot &&
+           ((!hasInitialServingCohort(pending->previousRuntime) &&
+             !hasInitialServingCohort(pending->prepared.runtime.runtimeState)) || initialServingPeerCurrent(currentPeer)) &&
            (!std::any_of(pending->prepared.runtime.runtimeState.transportCredentialEnrollmentOperations.begin(),
                pending->prepared.runtime.runtimeState.transportCredentialEnrollmentOperations.end(),
                [](const auto& operation) { return operation.lifecycle(); }) ||
@@ -15709,6 +15734,7 @@ public:
           BrainView *currentPeer = findBrainViewByUUID(peerUUID);
           if (currentPeer == nullptr || currentPeer->boottimens != peerBootTime ||
               currentPeer->ioGeneration != peerGeneration || currentPeer->fslot != peerFileSlot ||
+              (hasInitialServingCohort(incoming) && !initialServingPeerCurrent(currentPeer)) ||
               peerCanReceiveMasterAuthoritySnapshot(currentPeer) == false)
           {
             return;
@@ -15728,6 +15754,8 @@ public:
     // mismatched version without an ACK prevents synchronous fallback. Local
     // transition builders still project their existing reservation indexes.
     if ((incoming.version == 12) != (authorityCommitTimeoutMs != 0)) return true;
+    if ((hasInitialServingCohort(incoming.runtimeState) || hasInitialServingCohort(masterAuthorityRuntimeState)) &&
+        !initialServingPeerCurrent(peer)) return true;
     if (prodigyHasConditionalGenesisReservations(incoming.runtimeState.deploymentVersionReservations) &&
         (!authorityCommitTimeoutMs || !peer || !peer->conditionalSlotsAcknowledged ||
          !containerRetirementPeerCapabilityCurrent(peer))) return true;
@@ -15918,7 +15946,7 @@ public:
             (containerRetirementPeerCapabilityCurrent(peer) && peer->memberSeedBootstrapCapabilityAcknowledged)) &&
            std::all_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(), masterAuthorityRuntimeState.statefulServingAuthorities.end(),
               [&](const auto& authority) {
-                if (authority.initialCohortV1) return peer->initialServingCohortV1Acknowledged;
+                if (authority.initialCohortV1) return initialServingPeerCurrent(peer);
                 return !prodigyMemberRelocationPhase(authority.phase) ||
                        (containerRetirementPeerCapabilityCurrent(peer) && peer->memberRelocationCapabilityAcknowledged &&
                         (authority.pendingRelocations.empty() || peer->sequentialRelocationCapabilityAcknowledged));
@@ -46455,10 +46483,11 @@ public:
         ProdigyMachineBudgetReceiptCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
-    const auto enabled = authorityCommitTimeoutMs ? aegisCapabilities :
-        aegisCapabilities & ~(ProdigyInitialServingCohortV1Capability | ProdigyMachineBudgetReceiptCapability);
+    const bool initial = authorityCommitTimeoutMs && bv->version >= ProdigyInitialLaunchReceiptMinimumVersion;
+    auto enabled = authorityCommitTimeoutMs ? aegisCapabilities : aegisCapabilities & ~ProdigyMachineBudgetReceiptCapability;
+    if (!initial) enabled &= ~ProdigyInitialServingCohortV1Capability;
     static_assert((ProdigyConditionalSlotCapability & (aegisCapabilities | baseCapabilities | ProdigyRetiredBrainCapabilityBits)) == 0);
-    const uint64_t slots = authorityCommitTimeoutMs && !conditionalSlotApplications.empty() ? ProdigyConditionalSlotCapability : 0;
+    const uint64_t slots = initial && !conditionalSlotApplications.empty() ? ProdigyConditionalSlotCapability : 0;
     return baseCapabilities | (bv->transportAEGISEnabled() ? (enabled | slots) : 0);
   }
 
@@ -47130,7 +47159,8 @@ public:
           {
             String serializedRuntimeState;
             String transitionDigest;
-            if ((internalTransportAEGISRequired() || !masterAuthorityRuntimeState.machineBudgetReceipts.empty() ||
+            if ((internalTransportAEGISRequired() || hasInitialServingCohort(masterAuthorityRuntimeState) ||
+                 !masterAuthorityRuntimeState.machineBudgetReceipts.empty() ||
                  prodigyHasConditionalGenesisReservations(masterAuthorityRuntimeState.deploymentVersionReservations)) &&
                 !peerCanReceiveMasterAuthorityState(bv)) break;
             if (serializeCurrentMasterAuthorityTransition(serializedRuntimeState, transitionDigest) == false)
@@ -47963,6 +47993,7 @@ public:
             bv->memberRelocationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberRelocationCapability) != 0;
             bv->initialServingCohortV1Acknowledged =
+                authorityCommitTimeoutMs && bv->version >= ProdigyInitialLaunchReceiptMinimumVersion &&
                 bv->transportAEGISEnabled() && bv->statefulServingAuthorityCapabilityAcknowledged &&
                 (capabilities & ProdigyInitialServingCohortV1Capability) != 0;
             bv->conditionalSlotsAcknowledged = bv->initialServingCohortV1Acknowledged &&
@@ -48604,30 +48635,31 @@ public:
     noteMasterAuthorityRuntimeStateChanged();
   }
 
-  // Only a Neuron registered at this Brain's binary version on its live
-  // stream understands NeuronTopic::containerLaunched (the same rule
-  // neuronsBehindBinaryVersion applies to in-place rollouts).
-  bool neuronConfirmsContainerLaunches(const Machine *machine) const
+  // Ordinary launches keep the UUID-only protocol. A cohort cannot fall
+  // back to it, even when the confirmation is repeated on a new stream.
+  bool neuronConfirmsContainerLaunches(const Machine *machine, uint64_t initialOperationID = 0) const
   {
-    return machine != nullptr && neuronControlStreamActive(machine) &&
+    const uint64_t minimum = initialOperationID ? ProdigyInitialLaunchReceiptMinimumVersion :
+                                                 ProdigyContainerLaunchConfirmationMinimumVersion;
+    return machine && neuronControlStreamActive(machine) &&
            machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration &&
-           machine->neuron.reportedBinaryVersion >= ProdigyBinaryVersion;
+           machine->neuron.reportedBinaryVersion >= minimum;
   }
 
   void requestContainerLaunchConfirmation(ContainerView *container) override
   {
-    if (container == nullptr)
-    {
-      return;
-    }
+    if (!container) return;
     Machine *machine = container->machine;
-    if (neuronConfirmsContainerLaunches(machine) == false)
+    const uint64_t operation = container->initialDispatchOperation;
+    if (!neuronConfirmsContainerLaunches(machine, operation))
     {
-      // An older Neuron cannot confirm a start; never fail it for silence.
-      container->launchConfirmationDeadlineMs = 0;
+      // Keep an identified request outstanding for a compatible registration.
+      container->launchConfirmationDeadlineMs = operation ?
+          Time::now<TimeResolution::ms>() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs) : 0;
       return;
     }
-    machine->queueSend(NeuronTopic::containerLaunched, container->uuid);
+    if (operation) machine->queueSend(NeuronTopic::containerLaunched, container->uuid, operation);
+    else machine->queueSend(NeuronTopic::containerLaunched, container->uuid);
     container->launchConfirmationIOGeneration = machine->neuron.ioGeneration;
     container->launchConfirmationDeadlineMs =
         Time::now<TimeResolution::ms>() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs);
@@ -59518,12 +59550,9 @@ public:
         }
       case NeuronTopic::containerLaunched:
         {
-          // containerUUID(16): the process of a container this Brain spun
-          // and asked about has started on that Neuron.
-          uint128_t containerUUID = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
-          acknowledgeInitialServingLaunch(containerUUID, neuron);
-          noteContainerLaunchSettled(containerUUID, neuron);
+          ProdigyWire::ContainerLaunched receipt;
+          if (ProdigyIngressValidation::decodeContainerLaunched(args, terminal, receipt))
+            acknowledgeContainerLaunch(receipt, neuron);
           break;
         }
       case NeuronTopic::containerRecoveryProgress:
