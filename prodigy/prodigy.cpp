@@ -1346,7 +1346,8 @@ public:
     // A confirmed candidate can lose its peer or epoch before live apply.
     // Keep the cached receipt as the floor until a projection reconciles it.
     if (next.runtimeState.generation < durable->runtimeState.generation ||
-        next.nextReservableApplicationID < durable->nextReservableApplicationID)
+        next.nextReservableApplicationID < durable->nextReservableApplicationID ||
+        !machineBudgetReceiptsPreserved(durable->runtimeState, next.runtimeState))
       return UpdateSelfPersistenceAdmission::rejected;
     for (const auto& [id, name] : durable->reservedApplicationNamesByID)
     {

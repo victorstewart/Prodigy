@@ -778,11 +778,11 @@ static void testMachineBudgetOperations(Suite& suite)
   suite.expect(!stage(a) && !response.success, "budget_previous_epoch_proof_cannot_release_reply");
   auto next = state;
   ++next.generation;
-  suite.expect(brain.machineBudgetReceiptsPreserved(next), "budget_later_revision_preserves_receipts");
+  suite.expect(Brain::machineBudgetReceiptsPreserved(state, next), "budget_later_revision_preserves_receipts");
   if (!next.machineBudgetReceipts.empty()) ++next.machineBudgetReceipts[0].budget;
-  suite.expect(!brain.machineBudgetReceiptsPreserved(next), "budget_later_revision_cannot_rewrite_receipt");
+  suite.expect(!Brain::machineBudgetReceiptsPreserved(state, next), "budget_later_revision_cannot_rewrite_receipt");
   next.machineBudgetReceipts.clear();
-  suite.expect(!brain.machineBudgetReceiptsPreserved(next), "budget_later_revision_cannot_drop_receipts");
+  suite.expect(!Brain::machineBudgetReceiptsPreserved(state, next), "budget_later_revision_cannot_drop_receipts");
 }
 
 static void testApplicationIDTopologyReceipts(Suite& suite)

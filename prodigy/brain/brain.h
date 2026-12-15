@@ -14360,7 +14360,7 @@ public:
       restoredRuntimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
       restoredRuntimeState.updateSelfFollowerReadyPeerKeys.clear();
     }
-    if (!machineBudgetReceiptsPreserved(restoredRuntimeState) ||
+    if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, restoredRuntimeState) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             restoredRuntimeState.pendingAddMachinesOperations,
             restoredRuntimeState.pendingAddMachinesProvisioningIntents) ||
@@ -14610,10 +14610,11 @@ public:
   }
 
   // A schema may be removed or replaced. Operation receipts outlive it.
-  bool machineBudgetReceiptsPreserved(const ProdigyMasterAuthorityRuntimeState& incoming) const
+  static bool machineBudgetReceiptsPreserved(const ProdigyMasterAuthorityRuntimeState& previous,
+                                             const ProdigyMasterAuthorityRuntimeState& incoming)
   {
     if (!prodigyMachineBudgetReceiptsValid(incoming.machineBudgetReceipts, incoming.generation)) return false;
-    for (const auto& receipt : masterAuthorityRuntimeState.machineBudgetReceipts)
+    for (const auto& receipt : previous.machineBudgetReceipts)
     {
       const auto *next = prodigyFindMachineBudgetReceipt(incoming.machineBudgetReceipts, receipt.operationID);
       if (!next || *next != receipt) return false;
@@ -14627,7 +14628,7 @@ public:
       const BrainConfig *validationConfig = nullptr)
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
-    if (!machineBudgetReceiptsPreserved(incoming) ||
+    if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, incoming) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
@@ -14854,7 +14855,7 @@ public:
     // Scheduler/view ownership can change while the candidate writer holds
     // its receipt. Revalidate before projection; a rejected apply sends no
     // authority ACK, so the existing sender will retry after work settles.
-    if (!machineBudgetReceiptsPreserved(prepared.runtimeState) ||
+    if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, prepared.runtimeState) ||
         !masterAuthorityMachineFragmentAssignmentsPreserved(
             prepared.runtimeState.machineFragmentAssignments) ||
         !machineFragmentAssignmentsMatchLiveContainers(
