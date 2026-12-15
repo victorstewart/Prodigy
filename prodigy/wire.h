@@ -1087,6 +1087,13 @@ static bool deserializeResizeAdoptionDeclaration(const uint8_t *input, uint64_t 
   return true;
 }
 
+// Both directions of NeuronTopic::containerLaunched use the same fixed
+// arguments. Zero denotes an absent operation ID and is never sent as a tail.
+struct ContainerLaunched {
+  uint128_t containerUUID = 0;
+  uint64_t operationID = 0;
+};
+
 // Brain to Neuron, NeuronTopic::advertisementPairing and ::subscriptionPairing
 // (after the containerUUID): one payload type, the topic supplies the
 // direction.  It carries Prodigy's internal service number for the Neuron's

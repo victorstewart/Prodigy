@@ -815,6 +815,39 @@ static bool decodeWorkerBundleResetReceipt(uint8_t *args, uint8_t *terminal, Wor
       extractFixed(args, terminal, receipt.applied) && receipt.applied <= 1 && args == terminal;
 }
 
+// A legacy frame ends here. Otherwise the only suffix is one aligned
+// fixed argument, outside the spin bootstrap and its length.
+static bool decodeLaunchOperationID(uint8_t *cursor, uint8_t *terminal, uint64_t& operationID)
+{
+  uint64_t id = 0;
+  if (cursor != terminal && (!extractFixed(cursor, terminal, id) || !id || cursor != terminal))
+    return false;
+  operationID = id;
+  return true;
+}
+
+static bool decodeContainerLaunched(uint8_t *cursor, uint8_t *terminal, ProdigyWire::ContainerLaunched& result)
+{
+  ProdigyWire::ContainerLaunched decoded;
+  if (!cursor || !terminal || cursor > terminal ||
+      !extractFixed(cursor, terminal, decoded.containerUUID) || !decoded.containerUUID ||
+      !decodeLaunchOperationID(cursor, terminal, decoded.operationID)) return false;
+  result = decoded;
+  return true;
+}
+
+static bool decodeSpinContainer(uint8_t *cursor, uint8_t *terminal, uint128_t& replaceContainerUUID,
+                                String& bootstrap, uint64_t& operationID)
+{
+  uint128_t replacement = 0;
+  if (!cursor || !terminal || cursor > terminal ||
+      !extractFixed(cursor, terminal, replacement) || !extractVariableStringView(cursor, terminal, bootstrap) ||
+      (replacement && cursor != terminal) || !decodeLaunchOperationID(cursor, terminal, operationID))
+    return false;
+  replaceContainerUUID = replacement;
+  return true;
+}
+
 static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -1022,9 +1055,8 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::containerLaunched:
       {
-        // containerUUID(16): the spun container's process started.
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && cursor == terminal;
+        ProdigyWire::ContainerLaunched launch;
+        return decodeContainerLaunched(cursor, terminal, launch);
       }
     case NeuronTopic::updateContainerInPlace:
       {
@@ -1382,15 +1414,9 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::spinContainer:
       {
         uint128_t replaceContainerUUID = 0;
-        if (extractFixed(cursor, terminal, replaceContainerUUID) == false)
-        {
-          return false;
-        }
-        if (consumeVariable(cursor, terminal) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        String bootstrap;
+        uint64_t operationID = 0;
+        return decodeSpinContainer(cursor, terminal, replaceContainerUUID, bootstrap, operationID);
       }
     case NeuronTopic::adjustContainerResources:
       {
@@ -1471,9 +1497,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::containerLaunched:
       {
-        // containerUUID(16): Brain asks for the launch confirmation.
-        uint128_t containerUUID = 0;
-        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && cursor == terminal;
+        ProdigyWire::ContainerLaunched launch;
+        return decodeContainerLaunched(cursor, terminal, launch);
       }
     case NeuronTopic::updateContainerInPlace:
       {
