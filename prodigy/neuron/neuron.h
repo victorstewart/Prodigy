@@ -5670,6 +5670,30 @@ public:
         transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
   }
 
+  // The startup plan establishes opt-in. A standby may since have become
+  // an owner, so Brain and the store check the current slot and revisions.
+  Container *conditionalHandoffRecipient(uint128_t uuid, const String& encoded, bool response)
+  {
+    auto *stream = brain;
+    if (!stream || !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
+        !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID)) return nullptr;
+
+    const auto live = containers.find(uuid);
+    if (live == containers.end() || !live->second || live->second->pendingDestroy ||
+        !streamIsActive(live->second)) return nullptr;
+
+    const auto& plan = live->second->plan;
+    ProdigyConditionalHandoff handoff = {};
+    if (!plan.isStateful || !plan.statefulTopology.conditionalSlotRevision ||
+        !BitseryEngine::deserializeSafe(encoded, handoff) || handoff.response != response ||
+        !prodigyConditionalHandoffValid(handoff) || handoff.recipientUUID() != uuid ||
+        handoff.deploymentID != plan.config.deploymentID() || handoff.shardGroup != plan.shardGroup) return nullptr;
+
+    const uint128_t machine = handoff.phase == ProdigyConditionalHandoffPhase::fenceOld
+        ? handoff.predecessorMachineUUID : handoff.successorMachineUUID;
+    return machine == controlTransportCredentials.self.nodeUUID ? live->second : nullptr;
+  }
+
   // Brain tells one local stateful member that another member of its
   // application is permanently retired. Neuron delivers a notice once per
   // container incarnation and stream, and only after the member's startup
@@ -7379,6 +7403,15 @@ public:
         {
           String encoded; Message::extractToStringView(args, encoded);
           (void)relayStatefulStoreReseed(container, encoded, args == terminal);
+          break;
+        }
+      case ContainerTopic::conditionalHandoff:
+        {
+          String encoded = {};
+          Message::extractToStringView(args, encoded);
+          if (args != terminal || conditionalHandoffRecipient(container->plan.uuid, encoded, true) != container) break;
+          Message::construct(brain->wBuffer, NeuronTopic::conditionalHandoff, container->plan.uuid, encoded);
+          Ring::queueSend(brain);
           break;
         }
       case ContainerTopic::statefulStoreSourceCut:
@@ -9850,6 +9883,19 @@ public:
           String member;
           BitseryEngine::serialize(member, notice);
           Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, member);
+          Ring::queueSend(local);
+          break;
+        }
+      case NeuronTopic::conditionalHandoff:
+        {
+          uint128_t uuid = 0;
+          String encoded = {};
+          Message::extractArg<ArgumentNature::fixed>(args, uuid);
+          Message::extractToStringView(args, encoded);
+          if (args != terminal) break;
+          auto *local = conditionalHandoffRecipient(uuid, encoded, false);
+          if (!local) break;
+          Message::construct(local->wBuffer, ContainerTopic::conditionalHandoff, encoded);
           Ring::queueSend(local);
           break;
         }
