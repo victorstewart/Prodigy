@@ -76,9 +76,78 @@ public:
   }
 };
 
+static void testStoragePressure(TestSuite& suite)
+{
+  MetricsStore store;
+  const uint64_t allocated = ProdigyMetrics::kvStorageAllocatedBytesKey();
+  const uint64_t grant = ProdigyMetrics::kvStorageGrantBytesKey();
+  const uint64_t reserve = ProdigyMetrics::kvStorageWriteReserveBytesKey();
+  suite.expect(allocated == 0x16d6954d6a2c74d1ULL && grant == 0xba8a4327f7fce54cULL &&
+                   reserve == 0xb259cdeb227257dfULL &&
+                   ProdigyMetrics::kvStorageUsablePressurePctKey() == ProdigyMetrics::metricKeyForName("kv.storageUsablePressurePct"),
+               "storage_pressure_metric_names_match_the_sender");
+  const Vector<MetricsStore::StorageMember> members = {{11, 0}, {12, 0}, {13, 0}, {21, 1}};
+  auto report = [&](uint128_t uuid, int64_t ms, double used, double limit = 110, double reserved = 10) {
+    store.record(7, uuid, allocated, ms, used);
+    store.record(7, uuid, grant, ms, limit);
+    store.record(7, uuid, reserve, ms, reserved);
+  };
+  auto pressure = [&](double percentile = 50, int64_t window = 500) {
+    return store.storagePressure(7, members, 2, 1000, window, 99, percentile);
+  };
+
+  report(99, 1000, 100); // no longer serving
+  report(13, 900, 99);   // exactly one period old
+  report(11, 1001, 99);  // future, before late arrivals
+  store.record(7, 11, allocated, 950, 100);
+  store.record(7, 11, grant, 950, 110);
+  store.record(7, 11, reserve, 951, 10);
+  store.record(8, 11, reserve, 950, 10);
+  suite.expect(!pressure().hasFresh, "storage_pressure_requires_one_uuid_time_and_deployment_for_all_bytes");
+
+  report(11, 901, 90);
+  auto partial = pressure();
+  suite.expect(partial.hasFresh && !partial.complete && !partial.allGroups && partial.fullestPct == 90,
+               "storage_pressure_missing_group_preserves_fullest_guard");
+  report(21, 1000, 0, 350, 50);
+  partial = pressure();
+  suite.expect(partial.allGroups && !partial.complete && partial.weightedPct == 22.5 && partial.fullestPct == 90,
+               "storage_pressure_zero_is_measured_and_stale_replica_excluded");
+  report(12, 990, 160, 240, 40); // 80 percent on 200 usable bytes
+  report(13, 1000, 0);
+  auto full = pressure();
+  suite.expect(full.complete && full.allGroups && full.weightedPct == 22.5 && full.fullestPct == 90,
+               "storage_pressure_weights_only_the_fullest_replica_once_per_group");
+
+  store.clear();
+  report(11, 500, 30);
+  report(11, 999, 120, 220, 20);
+  report(11, 999, 120, 220, 20); // identical replay contributes once
+  report(21, 1000, 20);
+  auto sustained = pressure();
+  suite.expect(sustained.fullestPct == 45 && approximatelyEqual(sustained.weightedPct, 110.0 / 3) &&
+                   pressure(100).fullestPct == 60 && pressure(50, 499).fullestPct == 60,
+               "storage_pressure_uses_member_percentile_and_latest_usable_weight");
+  report(11, 1000, 201, 220, 20);
+  auto exhausted = pressure();
+  suite.expect(exhausted.fullestPct == 100 && approximatelyEqual(exhausted.weightedPct, 140.0 / 3),
+               "storage_pressure_no_headroom_triggers_guard_before_sustained_growth");
+
+  store.clear();
+  report(11, 1000, 0, 10, 10);
+  report(21, 1000, 0, 9, 10);
+  auto noCapacity = pressure();
+  suite.expect(noCapacity.hasFresh && noCapacity.allGroups && noCapacity.fullestPct == 100 &&
+                   noCapacity.weightedPct == 100, "storage_pressure_reserve_saturates_without_underflow");
+  store.record(7, 11, allocated, 1000, 99);
+  store.record(7, 21, grant, 1000, 100);
+  suite.expect(!pressure().hasFresh, "storage_pressure_conflicting_duplicate_is_not_a_measurement");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testStoragePressure(suite);
 
   MetricsStore store;
 

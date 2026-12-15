@@ -12381,6 +12381,11 @@ public:
   constexpr static const char *runtimeContainerCpuUtilPctName = "runtime.container.cpu_util_pct";
   constexpr static const char *runtimeContainerMemoryUtilPctName = "runtime.container.memory_util_pct";
   constexpr static const char *runtimeContainerStorageUtilPctName = "runtime.container.storage_util_pct";
+  // Application measurements. Usable pressure is derived by Brain for a stateful plan.
+  constexpr static const char *kvStorageAllocatedBytesName = "kv.storageAllocatedBytes";
+  constexpr static const char *kvStorageGrantBytesName = "kv.storageGrantBytes";
+  constexpr static const char *kvStorageWriteReserveBytesName = "kv.storageWriteReserveBytes";
+  constexpr static const char *kvStorageUsablePressurePctName = "kv.storageUsablePressurePct";
   constexpr static const char *runtimeIngressQueueWaitCompositeName = "runtime.ingress.queue_wait_us.composite";
   constexpr static const char *runtimeIngressHandlerCompositeName = "runtime.ingress.handler_us.composite";
   // Reported for a container with a background child; never a scaling dimension.
@@ -12506,6 +12511,30 @@ public:
   static uint64_t runtimeContainerStorageUtilPctKey(void)
   {
     static const uint64_t key = keyForBuiltin(Builtin::runtimeContainerStorageUtilPct);
+    return key;
+  }
+
+  static uint64_t kvStorageAllocatedBytesKey(void)
+  {
+    static const uint64_t key = metricKeyForName(kvStorageAllocatedBytesName);
+    return key;
+  }
+
+  static uint64_t kvStorageGrantBytesKey(void)
+  {
+    static const uint64_t key = metricKeyForName(kvStorageGrantBytesName);
+    return key;
+  }
+
+  static uint64_t kvStorageWriteReserveBytesKey(void)
+  {
+    static const uint64_t key = metricKeyForName(kvStorageWriteReserveBytesName);
+    return key;
+  }
+
+  static uint64_t kvStorageUsablePressurePctKey(void)
+  {
+    static const uint64_t key = metricKeyForName(kvStorageUsablePressurePctName);
     return key;
   }
 
