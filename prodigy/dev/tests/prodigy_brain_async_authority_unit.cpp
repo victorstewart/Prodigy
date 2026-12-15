@@ -842,6 +842,82 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
   suite.expect(!prodigyApplicationIDFrontierValid(frontier), "application_id_duplicate_name_rejected");
 }
 
+// Use the transmitted v12 bytes for receipts. A follower's local authority
+// projection can contain its own coordinator fields and is not the receipt.
+static bool applicationIDMappingConverges(unsigned voters)
+{
+  EffectProbeBrain leader;
+  leader.nBrains = voters;
+  leader.authorityCommitTimeoutMs = 100;
+  leader.hasCompletedInitialMasterElection = true;
+  leader.brainConfig.clusterUUID = 0xB001;
+  ClusterTopology topology = {};
+  if (!leader.loadAuthoritativeClusterTopology(topology)) return false;
+  auto followers = std::make_unique<EffectProbeBrain[]>(voters - 1);
+  for (unsigned i = 0; i < voters - 1; ++i)
+  {
+    followers[i].authorityCommitTimeoutMs = 100;
+    followers[i].hasCompletedInitialMasterElection = true;
+    followers[i].brainConfig.clusterUUID = leader.brainConfig.clusterUUID;
+  }
+
+  auto& state = leader.masterAuthorityRuntimeState;
+  state.generation = 1;
+  auto confirm = [&](uint16_t cursor, size_t count) {
+    String bytes, digest;
+    if (!leader.serializeCurrentMasterAuthorityTransition(bytes, digest)) return false;
+    const auto approved = Brain::applicationIDVoters(topology, leader.selfBrainUUID(), voters, bytes, digest,
+        [&](const ClusterMachine& member, const String& required) {
+          const auto index = member.uuid - leader.selfBrainUUID() - 1;
+          if (index >= voters - 1) return false;
+          auto& follower = followers[size_t(index)];
+          ProdigyMasterAuthorityStateTransition incoming = {};
+          String receipt;
+          if (!prodigyComputeSHA256Hex(bytes, receipt) || !receipt.equals(required) ||
+              !BitseryEngine::deserializeSafe(bytes, incoming) || incoming.version != 12 ||
+              incoming.runtimeState.generation != state.generation ||
+              incoming.runtimeState.machineBudgetReceipts != state.machineBudgetReceipts ||
+              incoming.runtimeState.deploymentVersionReservations != state.deploymentVersionReservations ||
+              !follower.canInstallApplicationIDFrontier(incoming.applicationIDs)) return false;
+          prodigyInstallApplicationIDs(incoming.applicationIDs, follower.reservedApplicationIDsByName,
+                                       follower.reservedApplicationNamesByID, follower.nextReservableApplicationID);
+          ProdigyApplicationIDFrontier installed;
+          return follower.captureApplicationIDFrontier(installed) && installed.cursor == cursor &&
+                 installed.entries.size() == count && installed.entries == incoming.applicationIDs.entries;
+        });
+    return approved.size() == voters;
+  };
+  if (!confirm(1, 0)) return false;
+  const String first("firstApp"_ctv), second("secondApp"_ctv);
+  ++state.generation;
+  if (!leader.reserveApplicationIDMapping(first, 41) || !confirm(42, 1)) return false;
+  // Keep the first assignment through v46 and then v47 inside v12.
+  ++state.generation;
+  DeltaMachineBudget request = {};
+  request.schema.assign("small"_ctv);
+  request.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
+  request.delta = 3;
+  if (!prodigyInsertMachineBudgetReceipt(state.machineBudgetReceipts, request, 13, state.generation) ||
+      !confirm(42, 1)) return false;
+  ++state.generation;
+  auto& reservation = state.deploymentVersionReservations.emplace_back();
+  reservation.applicationID = 41;
+  reservation.highWaterVersionID = 1;
+  reservation.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  reservation.planSHA256.assign(reservation.artifactSHA256);
+  reservation.conditionalGenesisEligible = true;
+  if (!leader.reserveApplicationIDMapping(second, leader.takeNextReservableApplicationID()) || !confirm(43, 2)) return false;
+  ++state.generation;
+  if (!leader.reserveApplicationIDMapping(first, 41) || !confirm(43, 2)) return false;
+  for (unsigned i = 0; i < voters - 1; ++i)
+  {
+    uint16_t a = 0, b = 0;
+    if (!followers[i].resolveReservedApplicationID(first, a) || a != 41 ||
+        !followers[i].resolveReservedApplicationID(second, b) || b != 42) return false;
+  }
+  return true;
+}
+
 static void testBoundedApplicationID(Suite& suite)
 {
   EffectProbeBrain brain;
@@ -955,6 +1031,8 @@ static int runBoundedAuthorityEffects()
   thisNeuron = &neuron;
   testMachineBudgetOperations(suite);
   testApplicationIDTopologyReceipts(suite);
+  suite.expect(applicationIDMappingConverges(2), "application_id_two_voter_v12_mapping_and_receipt");
+  suite.expect(applicationIDMappingConverges(3), "application_id_three_voter_v12_mapping_and_receipt");
   testBoundedApplicationID(suite);
   {
     EffectProbeBrain brain;
