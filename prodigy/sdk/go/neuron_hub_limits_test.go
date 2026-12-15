@@ -90,7 +90,7 @@ func (encoder *limitEncoder) collection(name string) {
 
 func encodeLimitContainerParameters(target string, count uint32, elements bool) []byte {
 	encoder := newLimitEncoder(limitParamsCollections, target, count, elements)
-	encoder.out.WriteString("PRDPAR02")
+	encoder.out.WriteString("PRDPAR03")
 	encoder.zeros(16)
 	encoder.u32(1)
 	encoder.u32(1)

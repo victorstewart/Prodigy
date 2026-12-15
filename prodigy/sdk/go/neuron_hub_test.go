@@ -155,10 +155,9 @@ func specPairingPayload(activate byte, serviceShardGroup uint32, peerShardGroup 
 	return append(out, name...)
 }
 
-// specContainerParameters writes PRDPAR02 field by field from the spec, with
-// the fixture's credential bundle.
-func specContainerParameters(t *testing.T) []byte {
-	out := []byte("PRDPAR02")
+// specContainerParameters writes PRDPAR03 field by field from the spec.
+func specContainerParameters(bundle []byte) []byte {
+	out := []byte("PRDPAR03")
 	uuid := ascending(0x80)
 	out = append(out, uuid[:]...)
 	out = appendU32(out, 512)
@@ -193,8 +192,12 @@ func specContainerParameters(t *testing.T) []byte {
 	out = appendU64(out, 44)
 	out = appendU64(out, 55)
 	out = appendU64(out, 66)
-	out = append(out, 1)
-	out = append(out, fixtureBytes(t, "startup.credential_bundle.full.bin")[8:]...)
+	if bundle == nil {
+		out = append(out, 0)
+	} else {
+		out = append(out, 1)
+		out = append(out, bundle...)
+	}
 	out = appendU64(out, canonicalDeploymentID)
 	return appendU32(out, 1)
 }
@@ -220,7 +223,7 @@ func TestServiceRoleValuesMatchTheCppEnum(t *testing.T) {
 			t.Fatalf("role %d accepted", invalid)
 		}
 	}
-	if NoShardGroup != 0xFFFFFFFF || MaxApplicationNameBytes != 96 || WireProtocolVersion != 4 {
+	if NoShardGroup != 0xFFFFFFFF || MaxApplicationNameBytes != 96 {
 		t.Fatal("constants")
 	}
 	for _, name := range []string{"Inventory", "a.b-c_9", strings.Repeat("x", 96)} {
@@ -415,8 +418,25 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 	}
 }
 
+func TestCompactStartupMagic(t *testing.T) {
+	if SDKVersion != "1.0.0" || WireSeries != "WIRE_V2" || WireProtocolVersion != 5 {
+		t.Fatal("unexpected startup version")
+	}
+	spec := specContainerParameters(nil)
+	params, err := DecodeContainerParameters(spec)
+	if err != nil || params.ApplicationName != "Inventory" || params.TaskAttemptNumber != 1 {
+		t.Fatalf("PRDPAR03 decode: %v", err)
+	}
+	for _, magic := range []string{"PRDPAR01", "PRDPAR02", "PRDPBF02", "PRDPBF03"} {
+		copy(spec, magic)
+		if _, err := DecodeContainerParameters(spec); err == nil {
+			t.Fatalf("accepted startup magic %q", magic)
+		}
+	}
+}
+
 func TestFixtureContainerParametersDecode(t *testing.T) {
-	spec := specContainerParameters(t)
+	spec := specContainerParameters(fixtureBytes(t, "startup.credential_bundle.full.bin")[8:])
 	if !bytes.Equal(fixtureBytes(t, "startup.container_parameters.full.bin"), spec) {
 		t.Fatal("startup fixture differs from the spec")
 	}
@@ -475,13 +495,7 @@ func TestFixtureContainerParametersDecode(t *testing.T) {
 		out[offset] = value
 		return out
 	}
-	previous := append([]byte(nil), spec...)
-	copy(previous, "PRDPAR01")
-	fullForm := append([]byte(nil), spec...)
-	copy(fullForm, "PRDPBF02")
 	rejects := map[string][]byte{
-		"PRDPAR01":          previous,
-		"PRDPBF02":          fullForm,
 		"trailing":          append(append([]byte(nil), spec...), 0),
 		"short":             spec[:len(spec)-1],
 		"no tail":           spec[:len(spec)-12],
