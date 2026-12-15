@@ -3217,6 +3217,70 @@ static void testMetricCheckpointPersistence(TestSuite& suite)
 
 // Project into the same captured package the follower submits, without opening
 // a store or constructing a Brain. The cursor can advance past unassigned IDs.
+static void testServingRecordProjection(TestSuite& suite)
+{
+  ProdigyMasterAuthorityStateTransition source = {};
+  source.version = 2;
+  source.runtimeState.generation = 19;
+  for (ContainerState state : {ContainerState::scheduled, ContainerState::destroying})
+  {
+    BrainReplicatedContainerRuntimeState member = {};
+    member.machineUUID = 51;
+    member.plan.uuid = 100 + source.servingRuntimeStates.size();
+    member.plan.applicationName.assign("Inventory"_ctv);
+    member.plan.state = state;
+    member.plan.createdAtMs = 123456;
+    member.plan.restartOnFailure = true;
+    member.plan.taskAttemptNumber = 9;
+    member.plan.config.memoryMB = 1024;
+    member.plan.config.backgroundChildMemoryPercent = 25;
+    member.plan.config.isolatedChildMemoryMB = 256;
+    member.plan.config.isolatedChildCgroups = 1;
+    member.runtimeMemoryMB = 512;
+    source.servingRuntimeStates.push_back(std::move(member));
+  }
+
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  prodigyProjectMasterAuthorityCandidate(snapshot, source);
+  auto& current = snapshot.masterAuthority.servingRuntimeStates;
+  auto frozen = current;
+  ProdigyMasterAuthorityTransitionView view {source.runtimeState, frozen.get()};
+  view.version = source.version;
+  String owned, projected;
+  BitseryEngine::serialize(owned, source);
+  BitseryEngine::serialize(projected, view);
+  suite.expect(owned.size() && projected.equals(owned) && &current.get() == &frozen.get(),
+               "serving_projection_matches_owned_restart_and_teardown_records");
+
+  auto retained = [](const auto& states) {
+    ProdigyPersistentStateWriter::RetainedSchemaVisitor visitor;
+    visitor.frozenServingStates(states);
+    return visitor.ok() ? visitor.retained() : uint64_t(0);
+  };
+  const auto before = retained(frozen);
+  source.servingRuntimeStates.clear();
+  prodigyProjectMasterAuthorityCandidate(snapshot, source);
+  String again;
+  BitseryEngine::serialize(again, view);
+  suite.expect(current.empty() && before > retained(current) && before == retained(frozen) && again.equals(owned),
+               "serving_projection_clear_preserves_sealed_bytes_and_retained_charge");
+
+  ProdigyMasterAuthorityStateTransition restored = {};
+  const bool decoded = BitseryEngine::deserializeSafe(again, restored);
+  auto matches = [](const auto& member, uint128_t uuid, ContainerState state) {
+    const auto& plan = member.plan;
+    return plan.uuid == uuid && member.machineUUID == 51 && plan.applicationName.equals("Inventory"_ctv) &&
+        plan.state == state && plan.createdAtMs == 123456 && plan.restartOnFailure && plan.taskAttemptNumber == 9 &&
+        plan.config.memoryMB == 1024 && member.runtimeMemoryMB == 512 &&
+        plan.config.backgroundChildMemoryPercent == 25 && plan.config.isolatedChildMemoryMB == 256 &&
+        plan.config.isolatedChildCgroups == 1;
+  };
+  suite.expect(decoded && restored.servingRuntimeStates.size() == 2 &&
+                   matches(restored.servingRuntimeStates[0], 100, ContainerState::scheduled) &&
+                   matches(restored.servingRuntimeStates[1], 101, ContainerState::destroying),
+               "serving_projection_round_trip_keeps_attempt_and_distinct_observed_budget");
+}
+
 static void testApplicationIDCandidateProjection(TestSuite& suite)
 {
   ProdigyPersistentBrainSnapshot snapshot = {};
@@ -4214,11 +4278,19 @@ int main(void)
         "ordinary-snapshot-backpressure",
         "reentrant-update-persistence",
         "reservation-profile-snapshot",
+        "serving-record-projection",
         "snapshot-capture-scale",
         "stateupload-inventory-diagnostics",
         "topology-snapshot-overlap",
         "worker-carrier-rebind",
         "writer-schema-detachment"}) == false) return 2;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "serving-record-projection") == 0)
+  {
+    TestSuite suite;
+    testServingRecordProjection(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "application-id-candidate") == 0)
   {
@@ -4350,6 +4422,7 @@ int main(void)
     testLargeMetricHistoryUsesImmutableAsyncCapture(suite);
     return suite.failed == 0 ? 0 : 1;
   }
+  testServingRecordProjection(suite);
   testApplicationIDCandidateProjection(suite);
   testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactLeaseReleases(suite);
   testLocalBundleRecoveryDefersCheckpointUntilArtifactLeaseReleases(suite);

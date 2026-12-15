@@ -2309,6 +2309,66 @@ static void testSingleHolderWire(TestSuite& suite)
 // PRDPAR03 is the compact startup form: the container is told its own name,
 // roles and groups, own services and pairing tails.  PRDPBF03 prefixes the
 // full Bitsery form; each reader rejects the other's magic.
+static void testStartupChildControls03(TestSuite& suite)
+{
+  ContainerParameters parameters = {};
+  parameters.applicationName.assign("Inventory"_ctv);
+  parameters.uuid = 41;
+  parameters.deploymentID = 0x0005000000000009ULL;
+  parameters.taskAttemptNumber = 7;
+  parameters.memoryMB = 1024;
+  parameters.storageMB = 512;
+  parameters.nLogicalCores = 2;
+  parameters.neuronFD = 68;
+  parameters.backgroundChildCgroup = 67;
+  constexpr int32_t marker = 0x51525354;
+  for (int32_t fd = 3; fd < 66; ++fd) parameters.isolatedChildCgroups.push_back(fd);
+  parameters.isolatedChildCgroups.push_back(marker);
+
+  for (bool full : {false, true})
+  {
+    const auto encode = full ? ProdigyWire::serializeFullContainerParameters : ProdigyWire::serializeContainerParameters;
+    String bytes;
+    ContainerParameters decoded = {};
+    const bool encoded = encode(bytes, parameters);
+    suite.expect(encoded && bytes.size() >= 8 && !std::memcmp(bytes.data(), full ? "PRDPBF03" : "PRDPAR03", 8) &&
+                     ProdigyWire::deserializeStartupContainerParameters(bytes, decoded) &&
+                     decoded.isolatedChildCgroups == parameters.isolatedChildCgroups &&
+                     decoded.backgroundChildCgroup == 67 && decoded.neuronFD == 68 &&
+                     decoded.taskAttemptNumber == 7 && decoded.deploymentID == parameters.deploymentID,
+                 "startup_03_preserves_64_child_descriptors_and_task_identity");
+    if (!encoded) continue;
+    auto *slot = static_cast<uint8_t *>(memmem(bytes.data(), bytes.size(), &marker, sizeof(marker)));
+    suite.expect(slot != nullptr, "startup_03_last_isolated_child_present");
+    if (!slot) continue;
+    for (int32_t bad : {-2, -1, 0, 1, 2})
+    {
+      ContainerParameters invalid = parameters;
+      invalid.isolatedChildCgroups.back() = bad;
+      String rejected;
+      std::memcpy(slot, &bad, sizeof(bad));
+      suite.expect(!encode(rejected, invalid) && rejected.size() == 0,
+                   "startup_03_writers_refuse_invalid_isolated_child");
+      suite.expect(!ProdigyWire::deserializeStartupContainerParameters(bytes, decoded) &&
+                       decoded.isolatedChildCgroups == parameters.isolatedChildCgroups &&
+                       decoded.backgroundChildCgroup == 67,
+                   "startup_03_refuses_invalid_isolated_child_without_partial_publication");
+    }
+    ContainerParameters oversized = parameters;
+    oversized.isolatedChildCgroups.push_back(69);
+    suite.expect(!encode(bytes, oversized) && bytes.size() == 0, "startup_03_refuses_a_65th_child");
+
+    ContainerParameters next = parameters;
+    next.isolatedChildCgroups.clear();
+    next.backgroundChildCgroup = -1;
+    next.taskAttemptNumber = 8;
+    suite.expect(encode(bytes, next) && ProdigyWire::deserializeStartupContainerParameters(bytes, decoded) &&
+                     decoded.isolatedChildCgroups.empty() && decoded.backgroundChildCgroup == -1 &&
+                     decoded.taskAttemptNumber == 8 && decoded.uuid == parameters.uuid && decoded.neuronFD == 68,
+                 "startup_03_replaces_prior_child_controls_in_reused_output");
+  }
+}
+
 static void testStartupParametersV3(TestSuite& suite)
 {
   const String fixture = readSDKFixture("startup.container_parameters.full.bin");
@@ -2882,6 +2942,11 @@ int main(int argc, char **argv)
     testContainerLaunchedWire(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--startup-child-controls") == 0)
+  {
+    testStartupChildControls03(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--conditional-slot") == 0)
   {
     testConditionalSlotTopology(suite);
@@ -2909,6 +2974,7 @@ int main(int argc, char **argv)
   testStatefulMemberRetirementWire(suite);
   testPairingByNameWire(suite);
   testSingleHolderWire(suite);
+  testStartupChildControls03(suite);
   testStartupParametersV3(suite);
   testFullStartupPairingsAreTails(suite);
   testUnpairedSubscriptionReport(suite);
