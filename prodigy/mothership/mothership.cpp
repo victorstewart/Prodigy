@@ -21588,7 +21588,7 @@ LOCAL_RUNTIME
       request.nShardGroups = uint32_t(shardCount);
       request.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 60'000;
       valid = request.requestUUID != 0 && prodigyStatefulStoreSourceCutValid(request);
-      if (!valid) failure.assign("could not construct canonical Hot source-cut request"_ctv);
+      if (!valid) failure.assign("could not construct canonical KV source-cut request"_ctv);
     }
 
     auto release = [&]() -> bool {
@@ -33426,7 +33426,7 @@ int main(int argc, char *argv[])
     message.append("\tvalidates or reports a retained, test-only v6 legacy bootstrap source restore; a lifecycle transaction fails closed until its durable restore journal is admitted\n");
     message.append("\treplaces an idle sole test Brain through the retained provider and reconciles its exact worker cohort to the approved bundle\n");
     message.append("observeStatefulStoreSourceCut [cluster] [NAME|NAME@VERSION|kv deploymentID] [containerUUID] [operationUUID] [shardGroup] [shardCount]\n");
-    message.append("\tcaptures, checks, and releases one exact healthy Hot native source-cut proof\n");
+    message.append("\tcaptures, checks, and releases one exact healthy KV native source-cut proof\n");
     message.append("reseedStatefulStore [serialized MothershipStatefulReseedIntent path]\n");
     message.append("\tverifies a history-gap report, seeds a held replacement from one exact local member, and checks native serving readiness\n");
     message.append("stageStatefulReseedReplacement [unbound reseed intent] [bound intent output]\n");
