@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include <services/hash.h>
 #include <types/types.containers.h>
@@ -230,6 +231,14 @@ static inline bytell_hash_map<String, uint16_t> applicationIDMappings = [](void)
 #undef PRODIGY_MESH_ACTIVE_PRESETS
   return mappings;
 }();
+
+// A missing preset must never match an application, including ID zero.
+static inline std::optional<uint16_t> presetApplicationID(const String& name)
+{
+  const auto entry = applicationIDMappings.find(name);
+  if (entry == applicationIDMappings.end()) return std::nullopt;
+  return entry->second;
+}
 
 static inline bytell_hash_map<uint16_t, String> applicationNameMappings = [](void) -> auto {
   bytell_hash_map<uint16_t, String> mappings;

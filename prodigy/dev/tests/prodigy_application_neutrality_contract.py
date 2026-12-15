@@ -62,11 +62,11 @@ ALLOWED = {
     "prodigy/mothership/mothership.cluster.registry.h": 9,
     "prodigy/mothership/mothership.cpp": 20,
     "prodigy/mothership/mothership.machine.resize.h": 1,
-    "prodigy/mothership/mothership.nametag.all.masters.h": 25,
+    "prodigy/mothership/mothership.nametag.all.masters.h": 20,
     "prodigy/mothership/mothership.nametag.qualification.h": 15,
     "prodigy/neuron.hub.h": 8,
     "prodigy/neuron/neuron.h": 11,
-    "prodigy/types.h": 35,
+    "prodigy/types.h": 25,
     "services/mesh.presets.compat.inc": 1,
 }
 
