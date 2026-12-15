@@ -13445,7 +13445,14 @@ public:
     if (positional || conditionalSlotApplications.contains(launchPlan.config.applicationID) ||
         (reservation && reservation->conditionalGenesisEligible))
     {
+      // Outside genesis, startup can only replay this occupant's assignment.
+      // A stale plan cannot transfer its predecessor's slot to a new UUID.
+      const auto& assigned = container->explicitStatefulTopology;
       if (!positional || !launchPlan.statefulTopology.conditionalSlotValid() ||
+          launchPlan.uuid != container->uuid || !container->machine || container->machine->uuid != machineUUID ||
+          launchPlan.statefulTopology.conditionalSlot != assigned.conditionalSlot ||
+          launchPlan.statefulTopology.conditionalSlotRevision != assigned.conditionalSlotRevision ||
+          assigned.conditionalSlotRevision > masterAuthorityRuntimeState.generation ||
           !reservation || !reservation->initialConditionalDeploymentID ||
           !conditionalSlotApplications.contains(launchPlan.config.applicationID) ||
           deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
