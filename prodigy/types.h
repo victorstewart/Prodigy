@@ -5262,7 +5262,8 @@ enum class ProdigyConditionalHandoffPhase : uint8_t {
 };
 
 // A single request and its reply name the same two container incarnations.
-// Only the predecessor supplies a new proof. The successor echoes those bytes.
+// The standby supplies the base proof at preparation. The predecessor adds
+// the terminal proof at fencing. Both are echoed unchanged thereafter.
 struct ProdigyConditionalHandoff {
   uint8_t protocolVersion = 1;
   ProdigyConditionalHandoffPhase phase = ProdigyConditionalHandoffPhase::none;
@@ -5271,9 +5272,11 @@ struct ProdigyConditionalHandoff {
   uint32_t shardGroup = 0, sourceEpoch = 0;
   uint128_t predecessorUUID = 0, successorUUID = 0;
   uint128_t predecessorMachineUUID = 0, successorMachineUUID = 0;
+  // Same IPv6 representation as the KV peer address.
+  uint128_t predecessorAddress = 0, successorAddress = 0;
   uint8_t slot = 0;
   uint64_t oldRevision = 0, standbyRevision = 0, newRevision = 0;
-  String proof;
+  String baseProof, proof;
 
   bool operator==(const ProdigyConditionalHandoff&) const = default;
 
@@ -5289,13 +5292,15 @@ static inline bool prodigyConditionalHandoffValid(const ProdigyConditionalHandof
   if (v.protocolVersion != 1 || v.phase < Phase::prepareStandby || v.phase > Phase::activateReplacement ||
       (!v.response && v.ready) || !v.operationID || !v.deploymentID || v.shardGroup == UINT32_MAX || !v.sourceEpoch ||
       !v.predecessorUUID || !v.successorUUID || v.predecessorUUID == v.successorUUID ||
+      !v.predecessorAddress || !v.successorAddress || v.predecessorAddress == v.successorAddress ||
       !v.predecessorMachineUUID || !v.successorMachineUUID || !v.slot || v.slot > 3 ||
       !v.oldRevision || !v.standbyRevision || v.newRevision <= v.oldRevision || v.newRevision <= v.standbyRevision)
     return false;
 
+  const bool needsBase = v.phase != Phase::prepareStandby || v.ready;
   const bool needsProof = (v.phase == Phase::fenceOld && v.ready) ||
       v.phase == Phase::verifyReplacement || v.phase == Phase::activateReplacement;
-  return v.proof.size() == (needsProof ? 32u : 0u);
+  return v.baseProof.size() == (needsBase ? 32u : 0u) && v.proof.size() == (needsProof ? 32u : 0u);
 }
 
 static inline bool prodigyConditionalHandoffMatches(const ProdigyConditionalHandoff& request,
@@ -5307,6 +5312,7 @@ static inline bool prodigyConditionalHandoffMatches(const ProdigyConditionalHand
   auto expected = request;
   expected.response = true;
   expected.ready = response.ready;
+  if (request.phase == ProdigyConditionalHandoffPhase::prepareStandby) expected.baseProof = response.baseProof;
   if (request.phase == ProdigyConditionalHandoffPhase::fenceOld) expected.proof = response.proof;
   return expected == response;
 }
@@ -5320,8 +5326,10 @@ static void serialize(S&& s, ProdigyConditionalHandoff& v)
   s.value4b(v.shardGroup); s.value4b(v.sourceEpoch);
   s.value16b(v.predecessorUUID); s.value16b(v.successorUUID);
   s.value16b(v.predecessorMachineUUID); s.value16b(v.successorMachineUUID);
+  s.value16b(v.predecessorAddress); s.value16b(v.successorAddress);
   s.value1b(v.slot);
   s.value8b(v.oldRevision); s.value8b(v.standbyRevision); s.value8b(v.newRevision);
+  s.text1b(v.baseProof, 32);
   s.text1b(v.proof, 32);
   if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
   {

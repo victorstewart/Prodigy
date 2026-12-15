@@ -2713,6 +2713,8 @@ static void testConditionalHandoff(TestSuite& suite)
   request.successorUUID = 8;
   request.predecessorMachineUUID = 9;
   request.successorMachineUUID = 10;
+  request.predecessorAddress = (uint128_t(0x20010db8) << 96) | 1;
+  request.successorAddress = (uint128_t(0x20010db8) << 96) | 2;
   request.slot = 3;
   request.oldRevision = 18;
   request.standbyRevision = 21;
@@ -2730,6 +2732,23 @@ static void testConditionalHandoff(TestSuite& suite)
     reply.response = true;
     suite.expect(prodigyConditionalHandoffMatches(request, reply) && !reply.ready && roundTrips(reply),
                  "handoff_matched_pending_is_not_ready");
+    if (phase == Phase::prepareStandby)
+    {
+      reply.baseProof.assign("abcdef0123456789abcdef0123456789"_ctv);
+      reply.baseProof[0] = 0;
+      suite.expect(!prodigyConditionalHandoffValid(reply), "handoff_pending_prepare_has_no_base");
+      auto early = request;
+      early.baseProof = reply.baseProof;
+      suite.expect(!prodigyConditionalHandoffValid(early), "handoff_prepare_request_has_no_base");
+    }
+    else
+    {
+      auto changed = reply;
+      changed.baseProof[31] = 0;
+      suite.expect(!prodigyConditionalHandoffMatches(request, changed), "handoff_pending_reply_preserves_base");
+      changed.baseProof.clear();
+      suite.expect(!prodigyConditionalHandoffValid(changed), "handoff_later_phases_require_base");
+    }
     reply.ready = true;
     if (phase == Phase::fenceOld)
     {
@@ -2738,6 +2757,13 @@ static void testConditionalHandoff(TestSuite& suite)
       reply.proof[0] = 0;
     }
     suite.expect(prodigyConditionalHandoffMatches(request, reply) && roundTrips(reply), "handoff_exact_ready_reply");
+    auto altered = reply;
+    altered.baseProof[31] = 0;
+    if (phase != Phase::prepareStandby)
+      suite.expect(!prodigyConditionalHandoffMatches(request, altered), "handoff_ready_reply_preserves_base");
+    altered.baseProof.clear();
+    suite.expect(!prodigyConditionalHandoffValid(altered), "handoff_ready_reply_requires_base");
+    request.baseProof = reply.baseProof;
     request.proof = reply.proof;
     if (phase == Phase::verifyReplacement || phase == Phase::activateReplacement)
     {
@@ -2747,6 +2773,16 @@ static void testConditionalHandoff(TestSuite& suite)
   }
   auto stale = request;
   stale.response = true;
+  stale.successorAddress = 0;
+  suite.expect(!prodigyConditionalHandoffValid(stale), "handoff_requires_successor_address");
+  stale.successorAddress = stale.predecessorAddress;
+  suite.expect(!prodigyConditionalHandoffValid(stale), "handoff_distinct_peer_addresses");
+  stale.successorAddress = request.successorAddress + 1;
+  suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_binds_successor_address");
+  stale.successorAddress = request.successorAddress;
+  stale.predecessorAddress += 2;
+  suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_binds_predecessor_address");
+  stale.predecessorAddress = request.predecessorAddress;
   --stale.standbyRevision;
   suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_rejects_other_standby_revision");
   request.newRevision = request.standbyRevision;
