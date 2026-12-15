@@ -15546,6 +15546,12 @@ public:
                 const ProdigyMasterAuthorityRuntimeState appliedState = pending->prepared.runtime.runtimeState;
                 if (applyPreparedMasterAuthorityTransition(std::move(pending->prepared), false, true))
                 {
+                  // Moving the prepared transition leaves its scalar cursor
+                  // intact. The live map now matches the durable candidate.
+                  // Release only the projection barrier so a prerequisite
+                  // topology snapshot can run before the ACK. Keep the
+                  // pending owner until acknowledgement setup finishes.
+                  pending->prepared.applicationIDs = {};
                   acknowledgeAppliedMasterAuthorityTransition(currentPeer, appliedState, pending->serializedRequest);
                 }
                 pendingReplicatedMasterAuthorityTransition.reset();
