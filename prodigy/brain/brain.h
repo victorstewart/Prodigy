@@ -20205,8 +20205,16 @@ public:
            policy.versionID == requested.versionID && policy.eligibleMachineUUIDs == requested.eligibleMachineUUIDs;
   }
 
+  // Bootstrap may configure the cluster without receipts. Placement cannot
+  // fall back to untracked writes while bounded authority is unavailable.
+  bool placementPolicyAuthorityReady() const
+  {
+    return !authorityCommitTimeoutMs || (boundedAuthorityEffects() && nBrains && isActiveMaster());
+  }
+
   bool placementPolicyReadyForAdmission(const ProdigyDeploymentPlacementPolicy& policy)
   {
+    if (!placementPolicyAuthorityReady()) return false;
     auto it = pendingPlacementPolicyGenerations.find({policy.applicationID, policy.versionID});
     if (it == pendingPlacementPolicyGenerations.end()) return true;
     const uint64_t generation = it->second;
@@ -56725,7 +56733,7 @@ public:
             response.failure.assign("invalid deployment placement policy request"_ctv); reply(); break;
           }
           response.policy = request;
-          if (weAreMaster == false || ignited == false)
+          if (!weAreMaster || !ignited || !placementPolicyAuthorityReady())
           {
             response.failure.assign("deployment placement authority is not ready"_ctv); reply(); break;
           }
