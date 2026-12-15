@@ -69,6 +69,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS ON)
 
 option(PROJECT_ENABLE_TESTS "Build Prodigy dev tests" ON)
+set(PRODIGY_MESH_PRESET_MANIFEST "" CACHE FILEPATH
+    "Application mesh preset include. Empty uses the standalone compatibility export")
+if (NOT "${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
+   get_filename_component(PRODIGY_MESH_PRESET_MANIFEST "${PRODIGY_MESH_PRESET_MANIFEST}" ABSOLUTE)
+   if (NOT EXISTS "${PRODIGY_MESH_PRESET_MANIFEST}" OR IS_DIRECTORY "${PRODIGY_MESH_PRESET_MANIFEST}")
+      message(FATAL_ERROR "Missing mesh preset manifest: ${PRODIGY_MESH_PRESET_MANIFEST}")
+   endif()
+endif()
 option(PRODIGY_ENABLE_DEBUG_LOGGING "Compile diagnostic logging and eBPF tracing into Prodigy production targets" OFF)
 set(
    PRODIGY_UPGRADE_RELEASE_POLICY
@@ -664,6 +672,7 @@ add_executable(prodigy_metrics_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_me
 add_executable(prodigy_wire_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_wire_unit.cpp)
 add_executable(prodigy_sdk_c_selftest ${PRODIGY_ROOT}/prodigy/sdk/c/prodigy_neuron_hub_selftest.c)
 add_executable(prodigy_sdk_cpp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_sdk_cpp_unit.cpp)
+add_executable(prodigy_mesh_presets_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_presets_unit.cpp)
 add_executable(prodigy_mesh_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_unit.cpp)
 add_executable(prodigy_deployments_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_deployments_unit.cpp ${PRODIGY_IAAS_AWS_SOURCE})
 add_executable(prodigy_brain_config_ssh_replication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_config_ssh_replication_unit.cpp)
@@ -806,6 +815,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_wire_unit
    prodigy_sdk_cpp_unit
    prodigy_mesh_unit
+   prodigy_mesh_presets_unit
    prodigy_deployments_unit
    prodigy_brain_config_ssh_replication_unit
    prodigy_brain_replication_credentials_unit
@@ -993,6 +1003,9 @@ endif()
 
 foreach(prodigy_target IN LISTS PRODIGY_ALL_BUILD_TARGETS)
    target_include_directories(${prodigy_target} PRIVATE "${PRODIGY_ROOT}")
+   if (NOT "${PRODIGY_MESH_PRESET_MANIFEST}" STREQUAL "")
+      target_compile_definitions(${prodigy_target} PRIVATE PRODIGY_MESH_PRESET_MANIFEST="${PRODIGY_MESH_PRESET_MANIFEST}")
+   endif()
 endforeach()
 
 # The authenticated stream owns this pinned handshake implementation; Cargo
@@ -2140,6 +2153,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_shared_cpu_affinity_seccomp_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_shared_cpu_affinity_seccomp_unit
    )
+
+   add_test(NAME prodigy_dev_mesh_presets_unit COMMAND prodigy_mesh_presets_unit)
 
    add_test(
       NAME prodigy_dev_metrics_unit
