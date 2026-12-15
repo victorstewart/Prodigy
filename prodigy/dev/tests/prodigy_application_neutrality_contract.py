@@ -67,7 +67,7 @@ ALLOWED = {
     "prodigy/neuron.hub.h": 8,
     "prodigy/neuron/neuron.h": 11,
     "prodigy/types.h": 35,
-    "services/prodigy.h": 29,
+    "services/mesh.presets.compat.inc": 1,
 }
 
 

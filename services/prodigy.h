@@ -169,64 +169,31 @@ constexpr uint16_t applicationID = 1;
 constexpr uint64_t resolver = MeshServices::generateStatelessService(applicationID, 1);
 } // namespace DNS
 
-namespace Pulse {
-constexpr uint16_t applicationID = 2;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
-} // namespace Pulse
+// A supplied manifest replaces the standalone compatibility export. The
+// export is generated from the application owner's manifest. Copy it byte
+// for byte when updating the compatibility baseline. Never edit it by hand.
+// The manifest is a repeatable include without an include guard. Each
+// application precedes its roles. Only declared roles become legacy keys.
+#ifdef PRODIGY_MESH_PRESET_MANIFEST
+#define PRODIGY_MESH_ACTIVE_PRESETS PRODIGY_MESH_PRESET_MANIFEST
+#else
+#define PRODIGY_MESH_ACTIVE_PRESETS "mesh.presets.compat.inc"
+#endif
 
-namespace Truth {
-constexpr uint16_t applicationID = 10;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
-constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
-} // namespace Truth
-
-namespace Hot {
-constexpr uint16_t applicationID = 3;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
-constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
-constexpr uint64_t sharding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::sharding);
-} // namespace Hot
-
-namespace Cold {
-constexpr uint16_t applicationID = 4;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
-constexpr uint64_t cousins = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::cousins);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
-constexpr uint64_t sharding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::sharding);
-} // namespace Cold
-
-namespace Radar {
-constexpr uint16_t applicationID = 5;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::clients);
-constexpr uint64_t siblings = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::siblings);
-constexpr uint64_t seeding = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::seeding);
-} // namespace Radar
-
-namespace Nametag {
-constexpr uint16_t applicationID = 6;
-} // namespace Nametag
-
-namespace Telnyx {
-constexpr uint16_t applicationID = 7;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-} // namespace Telnyx
-
-namespace AppleNotifs {
-constexpr uint16_t applicationID = 8;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-} // namespace AppleNotifs
-
-namespace Timezone {
-constexpr uint16_t applicationID = 9;
-constexpr uint64_t clients = MeshServices::generateStatefulService(applicationID, 1);
-} // namespace Timezone
+// A repeated identifier or numeric reservation must fail at compile time,
+// before a map insertion could silently overwrite an earlier reservation.
+template <uint16_t> struct ReservedApplicationID;
+#define PRODIGY_MESH_APPLICATION(app, id) \
+  static_assert((id) > DNS::applicationID && (id) <= UINT16_MAX); \
+  template <> struct ReservedApplicationID<id> {}; \
+  namespace app { constexpr uint16_t applicationID = id; }
+#define PRODIGY_MESH_ROLE(app, role) \
+  namespace app { \
+  constexpr uint64_t role = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::role); \
+  }
+#include PRODIGY_MESH_ACTIVE_PRESETS
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
 
 static inline uint16_t getGroup(uint64_t service)
 {
@@ -243,69 +210,30 @@ static inline bytell_hash_map<String, uint64_t> serviceMappings = [](void) -> au
 
   mappings["MeshRegistry::DNS::resolver"] = DNS::resolver;
 
-  mappings["MeshRegistry::Pulse::clients"] = Pulse::clients;
-  mappings["MeshRegistry::Pulse::siblings"] = Pulse::siblings;
-  mappings["MeshRegistry::Pulse::seeding"] = Pulse::seeding;
-
-  mappings["MeshRegistry::Truth::clients"] = Truth::clients;
-  mappings["MeshRegistry::Truth::siblings"] = Truth::siblings;
-  mappings["MeshRegistry::Truth::cousins"] = Truth::cousins;
-  mappings["MeshRegistry::Truth::seeding"] = Truth::seeding;
-
-  mappings["MeshRegistry::Hot::clients"] = Hot::clients;
-  mappings["MeshRegistry::Hot::siblings"] = Hot::siblings;
-  mappings["MeshRegistry::Hot::cousins"] = Hot::cousins;
-  mappings["MeshRegistry::Hot::seeding"] = Hot::seeding;
-  mappings["MeshRegistry::Hot::sharding"] = Hot::sharding;
-
-  mappings["MeshRegistry::Cold::clients"] = Cold::clients;
-  mappings["MeshRegistry::Cold::siblings"] = Cold::siblings;
-  mappings["MeshRegistry::Cold::cousins"] = Cold::cousins;
-  mappings["MeshRegistry::Cold::seeding"] = Cold::seeding;
-  mappings["MeshRegistry::Cold::sharding"] = Cold::sharding;
-
-  mappings["MeshRegistry::Radar::clients"] = Radar::clients;
-  mappings["MeshRegistry::Radar::siblings"] = Radar::siblings;
-  mappings["MeshRegistry::Radar::seeding"] = Radar::seeding;
-
-  mappings["MeshRegistry::Telnyx::clients"] = Telnyx::clients;
-  mappings["MeshRegistry::AppleNotifs::clients"] = AppleNotifs::clients;
-  mappings["MeshRegistry::Timezone::clients"] = Timezone::clients;
+#define PRODIGY_MESH_APPLICATION(app, id)
+#define PRODIGY_MESH_ROLE(app, role) mappings["MeshRegistry::" #app "::" #role] = app::role;
+#include PRODIGY_MESH_ACTIVE_PRESETS
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
 
   return mappings;
 }();
 
 static inline bytell_hash_map<String, uint16_t> applicationIDMappings = [](void) -> auto {
   bytell_hash_map<String, uint16_t> mappings;
-
   mappings["DNS"_ctv] = DNS::applicationID;
-  mappings["Pulse"_ctv] = Pulse::applicationID;
-  mappings["Truth"_ctv] = Truth::applicationID;
-  mappings["Hot"_ctv] = Hot::applicationID;
-  mappings["Cold"_ctv] = Cold::applicationID;
-  mappings["Radar"_ctv] = Radar::applicationID;
-  mappings["Nametag"_ctv] = Nametag::applicationID;
-  mappings["Telnyx"_ctv] = Telnyx::applicationID;
-  mappings["AppleNotifs"_ctv] = AppleNotifs::applicationID;
-  mappings["Timezone"_ctv] = Timezone::applicationID;
-
+#define PRODIGY_MESH_APPLICATION(app, id) mappings[#app] = app::applicationID;
+#define PRODIGY_MESH_ROLE(app, role)
+#include PRODIGY_MESH_ACTIVE_PRESETS
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
+#undef PRODIGY_MESH_ACTIVE_PRESETS
   return mappings;
 }();
 
 static inline bytell_hash_map<uint16_t, String> applicationNameMappings = [](void) -> auto {
   bytell_hash_map<uint16_t, String> mappings;
-
-  mappings[DNS::applicationID] = "DNS"_ctv;
-  mappings[Pulse::applicationID] = "Pulse"_ctv;
-  mappings[Truth::applicationID] = "Truth"_ctv;
-  mappings[Hot::applicationID] = "Hot"_ctv;
-  mappings[Cold::applicationID] = "Cold"_ctv;
-  mappings[Radar::applicationID] = "Radar"_ctv;
-  mappings[Nametag::applicationID] = "Nametag"_ctv;
-  mappings[Telnyx::applicationID] = "Telnyx"_ctv;
-  mappings[AppleNotifs::applicationID] = "AppleNotifs"_ctv;
-  mappings[Timezone::applicationID] = "Timezone"_ctv;
-
+  for (const auto& [name, id] : applicationIDMappings) mappings.emplace(id, name);
   return mappings;
 }();
 } // namespace MeshRegistry
