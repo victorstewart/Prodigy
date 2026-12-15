@@ -10770,7 +10770,9 @@ public:
 
   // A disconnected Brain retains its seat. Only a verified transition ack
   // from its current registration can supply that seat's generation.
-  std::vector<uint64_t> authorityCommitVotes(uint64_t cancellationGeneration = 0) const
+  std::vector<uint64_t> authorityCommitVotes(uint64_t cancellationGeneration = 0,
+                                              const String *requiredDigest = nullptr,
+                                              ClusterTopology *votingTopology = nullptr) const
   {
     ClusterTopology topology = {};
     const uint128_t local = selfBrainUUID();
@@ -10791,7 +10793,8 @@ public:
       if (!peerCanReceiveMasterAuthorityState(peer)) continue;
       auto tracking = masterAuthorityReplicationByPeer.find(peer);
       if (tracking == masterAuthorityReplicationByPeer.end() || !tracking->second.matchesPeer(peer) ||
-          tracking->second.acknowledgedTransitionDigest.size() != 64) continue;
+          tracking->second.acknowledgedTransitionDigest.size() != 64 ||
+          (requiredDigest && !tracking->second.acknowledgedTransitionDigest.equals(*requiredDigest))) continue;
       if (cancellationGeneration)
       {
         auto receipt = tracking->second.cancellationReceipts.find(cancellationGeneration);
@@ -10801,6 +10804,7 @@ public:
       if (generation <= masterAuthorityRuntimeState.generation) votes.back() = generation;
     }
     if (!identities.contains(local) || votes.size() != nBrains) return {};
+    if (votingTopology) *votingTopology = std::move(topology);
     return votes;
   }
 
@@ -14356,7 +14360,8 @@ public:
       restoredRuntimeState.updateSelfFollowerTransitionIssuedPeerKeys.clear();
       restoredRuntimeState.updateSelfFollowerReadyPeerKeys.clear();
     }
-    if (!prodigyPendingAddMachinesProvisioningIntentsValid(
+    if (!machineBudgetReceiptsPreserved(restoredRuntimeState) ||
+        !prodigyPendingAddMachinesProvisioningIntentsValid(
             restoredRuntimeState.pendingAddMachinesOperations,
             restoredRuntimeState.pendingAddMachinesProvisioningIntents) ||
         !masterAuthorityMachineFragmentAssignmentsPreserved(
@@ -14604,13 +14609,26 @@ public:
     return true;
   }
 
+  // A schema may be removed or replaced. Operation receipts outlive it.
+  bool machineBudgetReceiptsPreserved(const ProdigyMasterAuthorityRuntimeState& incoming) const
+  {
+    if (!prodigyMachineBudgetReceiptsValid(incoming.machineBudgetReceipts, incoming.generation)) return false;
+    for (const auto& receipt : masterAuthorityRuntimeState.machineBudgetReceipts)
+    {
+      const auto *next = prodigyFindMachineBudgetReceipt(incoming.machineBudgetReceipts, receipt.operationID);
+      if (!next || *next != receipt) return false;
+    }
+    return true;
+  }
+
   bool prepareReplicatedMasterAuthorityRuntimeState(
       const ProdigyMasterAuthorityRuntimeState& incoming,
       PreparedMasterAuthorityRuntimeState& prepared,
       const BrainConfig *validationConfig = nullptr)
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
-    if (!prodigyPendingAddMachinesProvisioningIntentsValid(
+    if (!machineBudgetReceiptsPreserved(incoming) ||
+        !prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
         !masterAuthorityMachineFragmentAssignmentsPreserved(incoming.machineFragmentAssignments) ||
@@ -14836,7 +14854,8 @@ public:
     // Scheduler/view ownership can change while the candidate writer holds
     // its receipt. Revalidate before projection; a rejected apply sends no
     // authority ACK, so the existing sender will retry after work settles.
-    if (!masterAuthorityMachineFragmentAssignmentsPreserved(
+    if (!machineBudgetReceiptsPreserved(prepared.runtimeState) ||
+        !masterAuthorityMachineFragmentAssignmentsPreserved(
             prepared.runtimeState.machineFragmentAssignments) ||
         !machineFragmentAssignmentsMatchLiveContainers(
             prepared.runtimeState.machineFragmentAssignments,
@@ -51483,6 +51502,102 @@ public:
     if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
   }
 
+  // A later committed revision can prove a retained receipt even after the
+  // live cap changes. Count only current registrations for that exact payload.
+  bool machineBudgetOperationConfirmed(const String& operationID, uint64_t generation,
+                                       ClusterTopology *confirmedTopology = nullptr) const
+  {
+    const auto& state = masterAuthorityRuntimeState;
+    const auto *receipt = prodigyFindMachineBudgetReceipt(state.machineBudgetReceipts, operationID);
+    if (!receipt || !generation || receipt->generation != generation || generation > state.generation ||
+        !boundedAuthorityEffects() || !isActiveMaster() || !masterAuthorityRuntimeStateDurable ||
+        durableMasterAuthorityRuntimeStateGeneration != state.generation ||
+        highestWrittenMasterAuthorityGenerationEpoch != masterAuthorityEpoch ||
+        committedAuthorityGeneration != state.generation) return false;
+    String serialized, digest;
+    if (nBrains > 1 && !serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
+    ClusterTopology topology;
+    const auto votes = authorityCommitVotes(0, &digest, confirmedTopology ? &topology : nullptr);
+    const size_t required = authorityElectionRequired() ? votes.size() / 2 + 1 : votes.size();
+    if (votes.empty() || size_t(std::count(votes.begin(), votes.end(), state.generation)) < required) return false;
+    if (confirmedTopology) *confirmedTopology = std::move(topology);
+    return true;
+  }
+
+  // Return true only for a new mutation. Replays bypass the schema lookup,
+  // reconciliation, timer and supply paths, including after schema removal.
+  bool stageMachineBudgetDelta(const DeltaMachineBudget& request, DeltaMachineBudget& response,
+                               Vector<ProdigyManagedMachineSchema>& previousSchemas)
+  {
+    response.schema.assign(request.schema);
+    auto& state = masterAuthorityRuntimeState;
+    const bool identified = !request.operationID.empty();
+    if (identified)
+    {
+      response.operationID.assign(request.operationID);
+      response.delta = request.delta;
+      if (!prodigyCanonicalOperationUUID(request.operationID) || request.schema.empty() ||
+          request.schema.size() > prodigyMachineBudgetSchemaMaximumBytes)
+      {
+        response.failure.assign("invalid machine budget operation ID or schema"_ctv);
+        return false;
+      }
+      if (!boundedAuthorityEffects() || !isActiveMaster() || !ignited || !nBrains)
+      {
+        response.failure.assign("identified machine budget requires established bounded authority"_ctv);
+        return false;
+      }
+      if (const auto *receipt = prodigyFindMachineBudgetReceipt(state.machineBudgetReceipts, request.operationID))
+      {
+        if (!prodigyMachineBudgetReceiptMatches(*receipt, request))
+          response.failure.assign("machine budget operation ID conflicts with a previous request"_ctv);
+        else if (!machineBudgetOperationConfirmed(request.operationID, receipt->generation, &response.topology))
+          response.failure.assign("machine budget outcome is indeterminate. Retry with the same operation ID"_ctv);
+        else
+        {
+          response.budget = receipt->budget;
+          response.success = response.replayed = response.hasTopology = true;
+        }
+        return false;
+      }
+      if (authorityCommitVotes().empty() || masterAuthorityGenerationExhaustedInTerm())
+      {
+        response.failure.assign("machine budget authority topology or generation unavailable"_ctv);
+        return false;
+      }
+    }
+    previousSchemas = state.machineSchemas;
+    if (!prodigyDeltaManagedMachineBudget(state.machineSchemas, request.schema, request.delta,
+                                          &response.budget, &response.failure)) return false;
+    if (identified && !prodigyInsertMachineBudgetReceipt(state.machineBudgetReceipts, request,
+                                                          response.budget, state.generation + 1))
+    {
+      state.machineSchemas = std::move(previousSchemas);
+      response.failure.assign("machine budget receipt could not be reserved"_ctv);
+      return false;
+    }
+    return true;
+  }
+
+  void restoreUnsubmittedMachineSchemas(const String& operationID, uint64_t generation,
+                                         Vector<ProdigyManagedMachineSchema> previousSchemas)
+  {
+    if (!operationID.empty())
+      prodigyEraseMachineBudgetReceipt(masterAuthorityRuntimeState.machineBudgetReceipts, operationID, generation);
+    masterAuthorityRuntimeState.machineSchemas = std::move(previousSchemas);
+  }
+
+  UpdateSelfPersistenceAdmission machineSchemaMutationAdmission(const String& operationID)
+  {
+    if (operationID.empty()) return updateSelfPersistenceAdmission();
+    // Admission measures a serialized snapshot. Its revision must cover the
+    // staged receipt. Only the commit owner advances the published revision.
+    ++masterAuthorityRuntimeState.generation;
+    const auto admission = updateSelfPersistenceAdmission();
+    --masterAuthorityRuntimeState.generation;
+    return admission;
+  }
+
   bool machineBudgetReceiptMatches(const String& schema, uint32_t budget) const
   {
     // A later generation may have coalesced this write or replaced its value.
@@ -51505,12 +51620,21 @@ public:
     const uint64_t incarnation = stream->connectionIncarnation;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     const bool boundedBudget = std::is_same_v<Response, DeltaMachineBudget> && boundedAuthorityEffects();
-    std::function<bool()> matchesBudget;
+    std::function<bool()> matchesBudget, confirmedOperation;
+    String operationID;
     if constexpr (std::is_same_v<Response, DeltaMachineBudget>)
     {
+      if (!response.operationID.empty())
+      {
+        operationID.assign(response.operationID);
+        confirmedOperation = [this, operationID, generation] {
+          return machineBudgetOperationConfirmed(operationID, generation);
+        };
+      }
       if (boundedBudget)
-        matchesBudget = [this, epoch, schema = response.schema, budget = response.budget] {
-          return masterAuthorityEpoch == epoch && isActiveMaster() && machineBudgetReceiptMatches(schema, budget);
+        matchesBudget = [this, epoch, schema = response.schema, budget = response.budget, confirmedOperation] {
+          return masterAuthorityEpoch == epoch && isActiveMaster() && machineBudgetReceiptMatches(schema, budget) &&
+                 (!confirmedOperation || confirmedOperation());
         };
     }
     auto reply = [this, lifetime, epoch, stream, incarnation, topic, startedNs, boundedBudget, response = std::move(response)]
@@ -51554,7 +51678,7 @@ public:
       buildManagedMachineSchemaRequest(topology, request, work, &reason, &previousSchemas);
     if (!reason.empty())
     {
-      masterAuthorityRuntimeState.machineSchemas = std::move(previousSchemas);
+      restoreUnsubmittedMachineSchemas(operationID, generation, std::move(previousSchemas));
       reply(false, std::move(reason), {}, {});
       return;
     }
@@ -51564,11 +51688,11 @@ public:
     // No write was admitted. Restore the pre-request view before the
     // transport retry path. For a bounded delta, report this known refusal
     // explicitly because a lost reply cannot safely trigger another addition.
-    const UpdateSelfPersistenceAdmission admission = updateSelfPersistenceAdmission();
+    const UpdateSelfPersistenceAdmission admission = machineSchemaMutationAdmission(operationID);
     if (admission != UpdateSelfPersistenceAdmission::admitted)
     {
       syncManagedMachineSchemaConfigs(masterAuthorityRuntimeState.machineSchemas, previousSchemas);
-      masterAuthorityRuntimeState.machineSchemas = std::move(previousSchemas);
+      restoreUnsubmittedMachineSchemas(operationID, generation, std::move(previousSchemas));
       if (admission == UpdateSelfPersistenceAdmission::backpressured)
       {
         if (boundedBudget) reply(false, "machine budget change not admitted: persistence busy"_ctv, {}, {});
@@ -51583,12 +51707,13 @@ public:
     {
       if (boundedBudget)
       {
-        // A delta has no replay identity. Once submitted it may survive in a
-        // later snapshot even if its own write fails. Never roll it back here.
+        // After submission a later snapshot may retain the cap and receipt.
+        // Never roll either back on an indeterminate completion.
         commitMasterAuthorityStateChangeAsync({});
         if (lifetime.expired()) return;
         awaitAuthorityEffect(epoch, generation,
-            [this, epoch, lifetime, reply = std::move(reply), matchesBudget = std::move(matchesBudget)]
+            [this, epoch, lifetime, reply = std::move(reply), matchesBudget = std::move(matchesBudget),
+             identified = !operationID.empty()]
             (AuthorityCommitOutcome outcome, const String& reason) mutable {
               if (lifetime.expired()) return;
               if (outcome != AuthorityCommitOutcome::committed || !matchesBudget())
@@ -51596,26 +51721,28 @@ public:
                 String failure;
                 failure.assign(reason);
                 if (failure.empty()) failure.assign("machine budget outcome is indeterminate"_ctv);
-                failure.append(". Read back the budget before another change. Do not retry the delta"_ctv);
+                if (identified) failure.append(". Retry with the same machine budget operation ID"_ctv);
+                else failure.append(". Read back the budget before another change. Do not retry the delta"_ctv);
                 reply(false, std::move(failure), {}, {});
                 if (!lifetime.expired() && outcome != AuthorityCommitOutcome::committed)
                   withdrawIndeterminateAuthority(epoch);
                 return;
               }
-              reconcileManagedMachineSchemasAsync([this, lifetime, matchesBudget = std::move(matchesBudget), reply = std::move(reply)]
+              reconcileManagedMachineSchemasAsync([this, lifetime, identified, matchesBudget = std::move(matchesBudget), reply = std::move(reply)]
                   (bool ok, String error, ClusterTopology topology, ProdigyTimingAttribution timing) mutable {
                 if (lifetime.expired()) return;
                 if (!ok || !matchesBudget())
                 {
                   if (error.empty()) error.assign("current budget could not be verified after reconciliation"_ctv);
-                  error.append(". Budget was committed. Read back the budget and do not retry the delta"_ctv);
+                  if (identified) error.append(". Budget was committed. Retry with the same operation ID"_ctv);
+                  else error.append(". Budget was committed. Read back the budget and do not retry the delta"_ctv);
                   reply(false, std::move(error), {}, timing);
                   return;
                 }
                 reply(true, {}, std::move(topology), timing);
                 if (!lifetime.expired() && matchesBudget()) retryManagedDeploymentSupply();
               });
-            });
+            }, std::move(confirmedOperation));
         return;
       }
     }
@@ -52987,13 +53114,8 @@ public:
           }
           else
           {
-            response.schema.assign(request.schema);
-            auto previousSchemas = masterAuthorityRuntimeState.machineSchemas;
-            if (prodigyDeltaManagedMachineBudget(masterAuthorityRuntimeState.machineSchemas, request.schema, request.delta, &response.budget, &response.failure) == false)
-            {
-              response.success = false;
-            }
-            else
+            Vector<ProdigyManagedMachineSchema> previousSchemas;
+            if (stageMachineBudgetDelta(request, response, previousSchemas))
             {
               completeMachineSchemaMutation(mothership, MothershipTopic::deltaMachineBudget,
                                             std::move(response), std::move(previousSchemas));
