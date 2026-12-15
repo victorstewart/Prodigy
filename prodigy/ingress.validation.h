@@ -904,6 +904,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
+    case NeuronTopic::conditionalHandoff:
     case NeuronTopic::statefulStoreSourceCut:
       {
         uint128_t containerUUID = 0;
@@ -1349,6 +1350,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
+    case NeuronTopic::conditionalHandoff:
     case NeuronTopic::statefulStoreSourceCut:
       {
         uint128_t containerUUID = 0;
@@ -1741,6 +1743,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
+    case ContainerTopic::conditionalHandoff:
     case ContainerTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
@@ -1837,6 +1840,7 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
+    case ContainerTopic::conditionalHandoff:
     case ContainerTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
