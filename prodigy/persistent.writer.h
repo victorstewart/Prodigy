@@ -155,11 +155,29 @@ public:
     template <typename T, typename Extension> void ext(T&, Extension) {}
   };
 
+  // The local enrollment trailer lives outside the shared snapshot schema.
+  // Walk it for both ownership and memory accounting without changing the
+  // public snapshot bytes or flattening a frozen metrics generation.
+  template <typename S, typename T>
+  static void visitWriterRecord(S& visitor, T& value)
+  {
+    visitor.object(value);
+    if constexpr (std::is_same_v<T, ProdigyPersistentBrainSnapshot>)
+    {
+      if (value.authorityEnrollment.phase != ProdigyAuthorityEnrollment::Phase::inactive)
+      {
+        uint32_t tag = 0;
+        visitor.value4b(tag);
+        visitor.object(value.authorityEnrollment);
+      }
+    }
+  }
+
   template <typename T>
   static bool detach(T& value)
   {
     OwningSchemaVisitor visitor;
-    visitor.object(value);
+    visitWriterRecord(visitor, value);
     return visitor.ok();
   }
 
@@ -171,11 +189,11 @@ public:
     using Context = std::tuple<PointerLinkingContext>;
     Context context;
     bitsery::Serializer<bitsery::BasicMeasureSize<FastConfig>, Context> serializer {context};
-    serializer.object(value);
+    visitWriterRecord(serializer, value);
     serializer.adapter().flush();
     const uint64_t serialized = serializer.adapter().writtenBytesCount();
     RetainedSchemaVisitor retained;
-    retained.object(value);
+    visitWriterRecord(retained, value);
     if (serialized == 0 || !retained.ok() || retained.retained() > maximumRetainedBytes / 2 ||
         serialized > (maximumRetainedBytes - retained.retained() * 2) / 3) return 0;
     // Encoded payload, record envelope, and serialization growth may coexist.
@@ -184,6 +202,7 @@ public:
 
   static uint64_t retainedBytesFor(ProdigyPersistentBrainSnapshot& value)
   {
+    if (!value.authorityEnrollment.valid()) return 0;
     if (!value.metricCapture) return retainedBytesFor<ProdigyPersistentBrainSnapshot>(value);
     // Measure the ordinary schema with its empty flat vector, then charge the
     // immutable graph, checkpoint frame and encoded sample bytes. No

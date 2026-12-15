@@ -900,6 +900,33 @@ static bool prodigyClaimPersistentLocalClusterOwnership(uint128_t clusterUUID, S
   return true;
 }
 
+// Run before the Brain constructor normalizes old application ID cursors.
+// A torn snapshot/boot pair must be reconciled before the voter can reply.
+static bool initializeAuthorityEnrollment(uint32_t requestedTimeout, String& failure)
+{
+  const auto& prior = persistedBrainSnapshot.authorityEnrollment;
+  if (!requestedTimeout && prior.phase == ProdigyAuthorityEnrollment::Phase::inactive) return true;
+  auto marker = prior;
+  if (!havePersistedBrainSnapshot || effectiveBootstrapConfig.nodeRole != ProdigyBootstrapNodeRole::brain ||
+      persistentBootState.bootstrapConfig.nodeRole != ProdigyBootstrapNodeRole::brain ||
+      persistentLocalBrainState.ownerClusterUUID != persistedBrainSnapshot.brainConfig.clusterUUID ||
+      !prodigyStartAuthorityEnrollment(marker, persistedBrainSnapshot.masterAuthority, persistedBrainSnapshot.topology,
+          persistentLocalBrainState.ownerClusterUUID, persistentLocalBrainState.uuid, requestedTimeout,
+          persistentLocalBrainState.transportCredentials.enabled))
+  {
+    failure.assign("authority enrollment requires matching durable Brain identity, voters, timeout and application IDs"_ctv);
+    return false;
+  }
+  // The stored snapshot already proves its half of the commit on resume.
+  // Complete the boot write without rebuilding the metric checkpoint.
+  if (prior == marker) return persistentStateStore.saveBootState(persistentBootState, &failure);
+  auto snapshot = persistedBrainSnapshot;
+  snapshot.authorityEnrollment = std::move(marker);
+  return prodigyCommitBrainSnapshot(persistentStateStore, std::move(snapshot), persistentBootState,
+      persistedBrainSnapshot, persistentBootState, havePersistedBrainSnapshot, failure) ==
+      ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted;
+}
+
 class ProdigyBrain : public Brain {
   ProdigyHostControlNetwork& hostControlNetwork;
   std::shared_ptr<ProdigyPersistentStateWriter> persistentWriter;
@@ -1133,6 +1160,7 @@ public:
         size_t(brains.size()));
 
     ProdigyPersistentBrainSnapshot snapshot = {};
+    snapshot.authorityEnrollment = authorityEnrollment;
     snapshot.brainConfig = brainConfigOverride != nullptr ? *brainConfigOverride : brainConfig;
     if (topologyOverride)
     {
@@ -1321,7 +1349,7 @@ public:
     basics_log("ProdigyBrain candidate snapshot committed but boot-state follow-up failed: %s\n", result.failure.c_str());
     // The writer has already fenced later writes. Withdraw before any
     // continuation can act on this receipt. Withdrawal can retire this Brain.
-    const bool bounded = authorityCommitTimeoutMs != 0;
+    const bool bounded = authorityCommitTimeoutMs != 0 || authorityEnrollmentPending();
     fenceUnconfirmedSnapshot();
     return bounded ? RuntimePersistenceResult::indeterminate : RuntimePersistenceResult::failed;
   }
@@ -1377,7 +1405,13 @@ public:
   UpdateSelfPersistenceAdmission snapshotProjectionAdmission(
       const ProdigyPersistentBrainSnapshot& snapshot, bool applicationIDCandidate = false) const
   {
-    if (!authorityCommitTimeoutMs) return UpdateSelfPersistenceAdmission::admitted;
+    if (authorityEnrollmentPending())
+    {
+      // Keep the local history frozen until its own two-record receipt.
+      if (!enrollmentWritePending || snapshot.authorityEnrollment == authorityEnrollment)
+        return UpdateSelfPersistenceAdmission::backpressured;
+    }
+    else if (!authorityCommitTimeoutMs) return UpdateSelfPersistenceAdmission::admitted;
     return applicationIDSnapshotAdmission(snapshot.masterAuthority,
         havePersistedBrainSnapshot ? &persistedBrainSnapshot.masterAuthority : nullptr,
         !applicationIDCandidate && applicationIDCandidatePending());
@@ -1470,6 +1504,24 @@ public:
     applyPersistedTransportTLSAuthorityAsync({});
   }
 
+  const ProdigyAuthorityEnrollment *committedAuthorityEnrollment() const override
+  {
+    return havePersistedBrainSnapshot ? &persistedBrainSnapshot.authorityEnrollment : nullptr;
+  }
+
+  bool persistAuthorityEnrollment(const ProdigyAuthorityEnrollment& next,
+      const ProdigyApplicationIDFrontier& proposal, PersistenceCompletion completion) override
+  {
+    if (!enrollmentWritePending || !authorityEnrollmentPending() || !havePersistedBrainSnapshot ||
+        persistedBrainSnapshot.authorityEnrollment != authorityEnrollment || haveAdmittedAuthoritativeTopology ||
+        !ensurePersistentWriter() || persistentWriter->hasPending() || !canInstallApplicationIDFrontier(proposal) ||
+        !prodigyEnrollmentHistoryValid(next, proposal, next.generation)) return false;
+    auto snapshot = persistedBrainSnapshot;
+    prodigyProjectAuthorityEnrollment(snapshot, next, proposal);
+    return submitPersistentBrainSnapshotCandidate(std::move(snapshot),
+        requireConfirmedSnapshot(std::move(completion)), true) == UpdateSelfPersistenceAdmission::admitted;
+  }
+
   const ProdigyPersistentMasterAuthorityPackage *committedWorkerTransitionPackage(void) const override
   {
     return havePersistedBrainSnapshot ? &persistedBrainSnapshot.masterAuthority : nullptr;
@@ -1542,6 +1594,11 @@ public:
 
   void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
   {
+    if (authorityEnrollmentPending())
+    {
+      if (completion) completion(RuntimePersistenceResult::backpressured);
+      return;
+    }
     if (!ensurePersistentWriter())
     {
       std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected: persistent writer is unavailable\n");
@@ -1775,6 +1832,9 @@ public:
     if (havePersistedBrainSnapshot)
     {
       brainConfig = persistedBrainSnapshot.brainConfig;
+      authorityEnrollment = persistedBrainSnapshot.authorityEnrollment;
+      if (authorityEnrollment.phase == EnrollmentPhase::active)
+        authorityCommitTimeoutMs = authorityEnrollment.timeoutMs;
       if (applyPersistentMasterAuthorityPackage(persistedBrainSnapshot.masterAuthority) == false)
       {
         basics_log("prodigy startup rejected invalid persistent master-authority state\n");
@@ -2421,6 +2481,12 @@ int main(int argc, char *argv[])
     (void)std::fputc('\n', stdout);
     (void)std::fflush(stdout);
     return EXIT_SUCCESS;
+  }
+
+  if (!initializeAuthorityEnrollment(startupArguments.authorityCommitTimeoutMs, failure))
+  {
+    std::fprintf(stderr, "failed to initialize Prodigy authority enrollment: %s\n", failure.c_str());
+    return EXIT_FAILURE;
   }
 
   if (setgroups(0, nullptr) != 0)

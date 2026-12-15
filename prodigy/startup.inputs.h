@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cerrno>
+#include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,6 +25,7 @@ public:
   bool persistOnly = false;
   bool printBootState = false;
   bool resetBrainSnapshot = false;
+  uint32_t authorityCommitTimeoutMs = 0;
 };
 
 // Arguments that the runtime itself consumes later (for example --isolated)
@@ -31,6 +35,7 @@ static inline bool prodigyParseStartupArguments(int argc, char *argv[], ProdigyS
   arguments = {};
   failure.clear();
 
+  constexpr std::string_view timeoutOption = "--authority-commit-timeout-ms";
   for (int i = 1; i < argc; ++i)
   {
     const char *arg = argv[i];
@@ -65,6 +70,37 @@ static inline bool prodigyParseStartupArguments(int argc, char *argv[], ProdigyS
     {
       arguments.printBootState = true;
     }
+    else if (std::string_view value(arg); value.starts_with(timeoutOption))
+    {
+      if (arguments.authorityCommitTimeoutMs != 0)
+      {
+        failure.assign("--authority-commit-timeout-ms may only be specified once"_ctv);
+        return false;
+      }
+      value.remove_prefix(timeoutOption.size());
+      if (!value.starts_with('='))
+      {
+        failure.assign("expected --authority-commit-timeout-ms=<milliseconds>"_ctv);
+        return false;
+      }
+      value.remove_prefix(1);
+      uint32_t timeout = 0;
+      const auto end = value.data() + value.size();
+      const auto parsed = std::from_chars(value.data(), end, timeout);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || timeout == 0)
+      {
+        failure.assign("--authority-commit-timeout-ms requires a decimal value from 1 to 4294967295"_ctv);
+        return false;
+      }
+      arguments.authorityCommitTimeoutMs = timeout;
+    }
+  }
+
+  if (arguments.authorityCommitTimeoutMs != 0 &&
+      (arguments.persistOnly || arguments.printBootState || arguments.resetBrainSnapshot))
+  {
+    failure.assign("--authority-commit-timeout-ms conflicts with --persist-only, --print-boot-state and --reset-brain-snapshot"_ctv);
+    return false;
   }
 
   return true;

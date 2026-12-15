@@ -16,6 +16,7 @@ constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 namespace ProdigyIngressValidation {
 constexpr static uint32_t maxMetricPairsPerFrame = 1024;
 constexpr static uint32_t maxContainerMessagePayloadBytes = 1U << 20;
+constexpr static uint32_t applicationIDEnrollmentMaximumBytes = 16U << 20;
 
 template <typename T>
 static bool extractFixed(uint8_t *& cursor, uint8_t *terminal, T& value)
@@ -613,6 +614,12 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
           return false;
         }
         return (cursor == terminal);
+      }
+    case BrainTopic::enrollApplicationIDs:
+      {
+        String envelope;
+        return extractVariableStringView(cursor, terminal, envelope) && cursor == terminal &&
+               !envelope.empty() && envelope.size() <= applicationIDEnrollmentMaximumBytes;
       }
     case BrainTopic::observeAuthorityElection:
       {

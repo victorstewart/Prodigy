@@ -657,7 +657,7 @@ static int runMasterAuthorityReplicationLoad()
 
 // Keep the authority effects fixture independent of Ring, stores, sockets
 // and the process scenarios below. Stop at the final Neuron eligibility check.
-class EffectProbeBrain final : public Brain {
+class EffectProbeBrain : public Brain {
 public:
   PersistenceCompletion write;
   uint32_t writes = 0;
@@ -912,43 +912,53 @@ static void testConditionalHandoffDecisions(Suite& suite)
   suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
 }
 
-// Test-only specification for future v12 enrollment. A coordinator must
-// first prove each history is current, durable and from the same cluster.
-// The proposed union cannot authorize installation or replace a receipt.
-static inline std::optional<ProdigyApplicationIDFrontier> prodigyPreflightApplicationIDUnion(
-    const ClusterTopology& topology, size_t expectedVoters,
-    const std::vector<std::pair<uint128_t, ProdigyApplicationIDFrontier>>& histories)
+static void testPersistedApplicationIDFrontier(Suite& suite)
 {
-  if (!expectedVoters || histories.size() != expectedVoters) return std::nullopt;
-  bytell_hash_set<uint128_t> missing;
-  for (const auto& member : topology.machines)
-    if (member.isBrain && (!member.uuid || !missing.insert(member.uuid).second)) return std::nullopt;
-  if (missing.size() != expectedVoters) return std::nullopt;
+  ProdigyPersistentMasterAuthorityPackage package = {};
+  const String first("firstApp"_ctv), second("secondApp"_ctv);
+  auto& byName = package.reservedApplicationIDsByName;
+  auto& byID = package.reservedApplicationNamesByID;
+  byName.emplace(second, 42);
+  byName.emplace(first, 41);
+  byID.emplace(41, first);
+  byID.emplace(42, second);
+  package.nextReservableApplicationID = 70;
 
-  ProdigyApplicationIDFrontier proposal;
-  std::map<uint16_t, const String *> assignments;
-  for (const auto& [voter, history] : histories)
-  {
-    if (!missing.erase(voter) || !prodigyApplicationIDFrontierValid(history)) return std::nullopt;
-    proposal.cursor = std::max(proposal.cursor, history.cursor);
-    for (const auto& [id, name] : history.entries)
-    {
-      const auto [it, added] = assignments.emplace(id, &name);
-      if (!added && !it->second->equals(name)) return std::nullopt;
-    }
-  }
-  // An explicit final ID is legal while earlier slots remain available.
-  if (proposal.cursor == UINT16_MAX && assignments.contains(UINT16_MAX)) return std::nullopt;
-  proposal.entries.reserve(assignments.size());
-  for (const auto& [id, name] : assignments)
-  {
-    auto& entry = proposal.entries.emplace_back();
-    entry.first = id;
-    entry.second.assign(*name);
-  }
-  // Also catches the same name bound to different IDs across voters.
-  if (!prodigyApplicationIDFrontierValid(proposal)) return std::nullopt;
-  return proposal;
+  ProdigyApplicationIDFrontier saved;
+  suite.expect(prodigyCaptureApplicationIDFrontier(package, saved) && saved.cursor == 70 &&
+               saved.entries.size() == 2 && saved.entries[0].first == 41 && saved.entries[0].second.equals(first) &&
+               saved.entries[1].first == 42 && saved.entries[1].second.equals(second) &&
+               saved.entries[0].second.data() != byID.find(41)->second.data() &&
+               saved.entries[1].second.data() != byID.find(42)->second.data(),
+               "application_id_persisted_frontier_owns_sorted_names_and_preserves_cursor");
+
+  ProdigyApplicationIDFrontier out;
+  auto capture = [&] { return prodigyCaptureApplicationIDFrontier(package, out); };
+  package.nextReservableApplicationID = 42;
+  suite.expect(!capture(), "application_id_persisted_frontier_rejects_stale_cursor");
+  package.nextReservableApplicationID = 0;
+  suite.expect(!capture(), "application_id_persisted_frontier_rejects_missing_cursor");
+  package.nextReservableApplicationID = 70;
+  byName.erase(first);
+  suite.expect(!capture(), "application_id_persisted_frontier_requires_forward_index");
+  byName.emplace(first, 41);
+  byID.erase(42);
+  suite.expect(!capture(), "application_id_persisted_frontier_requires_reverse_index");
+  byID.emplace(42, second);
+  byName.insert_or_assign(first, uint16_t(42));
+  byName.insert_or_assign(second, uint16_t(41));
+  suite.expect(!capture(), "application_id_persisted_frontier_rejects_inverted_pairs");
+  byName.insert_or_assign(first, uint16_t(41));
+  byName.insert_or_assign(second, uint16_t(43));
+  suite.expect(!capture(), "application_id_persisted_frontier_rejects_stale_forward_index");
+  byName.insert_or_assign(second, uint16_t(42));
+  byID.insert_or_assign(42, String("previousApp"_ctv));
+  suite.expect(!capture(), "application_id_persisted_frontier_rejects_stale_reverse_index");
+  byName.erase(second);
+  const String invalid("invalid name"_ctv);
+  byName.emplace(invalid, 42);
+  byID.insert_or_assign(42, invalid);
+  suite.expect(!capture(), "application_id_persisted_frontier_rejects_malformed_name_in_both_indexes");
 }
 
 static void testApplicationIDUnionPreflight(Suite& suite)
@@ -999,7 +1009,20 @@ static void testApplicationIDUnionPreflight(Suite& suite)
                withFinalID->entries.back().first == UINT16_MAX && withFinalID->entries.back().second.equals(second),
                "application_id_union_explicit_final_id_with_space");
   histories[0].second.cursor = UINT16_MAX;
-  suite.expect(!preflight(), "application_id_union_exhausted_only_after_merge");
+  const auto exhausted = preflight();
+  suite.expect(exhausted && withFinalID && exhausted->cursor == UINT16_MAX &&
+               exhausted->entries == withFinalID->entries, "application_id_union_preserves_exhausted_history");
+  if (exhausted)
+  {
+    EffectProbeBrain brain;
+    prodigyInstallApplicationIDs(*exhausted, brain.reservedApplicationIDsByName,
+                                 brain.reservedApplicationNamesByID, brain.nextReservableApplicationID);
+    uint16_t a = 0, b = 0;
+    suite.expect(brain.takeNextReservableApplicationID() == 0 && brain.nextReservableApplicationID == UINT16_MAX &&
+                 brain.resolveReservedApplicationID(first, a) && a == 41 &&
+                 brain.resolveReservedApplicationID(second, b) && b == UINT16_MAX,
+                 "application_id_exhaustion_stops_allocation_without_losing_saved_ids");
+  }
   alternate.entries.clear();
   suite.expect(preflight().has_value(), "application_id_union_final_id_still_available");
   alternate.cursor = 0;
@@ -1279,6 +1302,12 @@ static void testBoundedApplicationID(Suite& suite)
   suite.expect(replies == 13 && !reply.success && !reply.applicationID, "application_id_topology_change_blocks_release");
 }
 
+#include "authority_enrollment_round_tests.h"
+#include "authority_enrollment_boot_tests.h"
+#include "authority_enrollment_wire_tests.h"
+#include "authority_enrollment_store_tests.h"
+#include "authority_enrollment_storage_tests.h"
+
 static int runBoundedAuthorityEffects()
 {
   Suite suite;
@@ -1288,7 +1317,15 @@ static int runBoundedAuthorityEffects()
   thisNeuron = &neuron;
   testMachineBudgetOperations(suite);
   testConditionalHandoffDecisions(suite);
+  testPersistedApplicationIDFrontier(suite);
   testApplicationIDUnionPreflight(suite);
+  testAuthorityEnrollmentRounds(suite);
+  testAuthorityEnrollmentPersistence(suite);
+  testAuthorityEnrollmentBoot(suite);
+  testAuthorityEnrollmentWire(suite);
+  testAuthorityEnrollmentStore(suite);
+  testAuthorityEnrollmentStorage(suite);
+  testWriterLocalEnrollment(suite);
   testApplicationIDTopologyReceipts(suite);
   suite.expect(applicationIDMappingConverges(2), "application_id_two_voter_v12_mapping_and_receipt");
   suite.expect(applicationIDMappingConverges(3), "application_id_three_voter_v12_mapping_and_receipt");

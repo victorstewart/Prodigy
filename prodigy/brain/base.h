@@ -116,6 +116,7 @@ public:
   bool machineBudgetReceiptCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
+  bool applicationIDEnrollmentAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
   uint64_t authorityElectionRequestEpoch = 0;
   uint64_t authorityElectionLocalGeneration = 0;
@@ -218,6 +219,7 @@ public:
     machineBudgetReceiptCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
+    applicationIDEnrollmentAcknowledged = false;
     clearAuthorityElectionObservation();
     containerRetirementCapabilityUUID = 0;
     containerRetirementCapabilityBootNs = 0;
@@ -239,6 +241,7 @@ public:
   void noteTransportActivated(void)
   {
     machineBudgetReceiptCapabilityAcknowledged = false;
+    applicationIDEnrollmentAcknowledged = false;
     int64_t nowMs = Time::msSinceBoot();
     lastReceiveMs = nowMs;
     lastMasterRegistrationAdvertiseMs = 0;

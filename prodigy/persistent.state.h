@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <cstring>
 #include <memory>
+#include <optional>
 
 #include <networking/includes.h>
 #include <types/types.containers.h>
@@ -351,6 +352,8 @@ public:
   // on the Ring. The existing persistence worker serializes this view using
   // the same flat metric vector schema as snapshots loaded from disk.
   std::shared_ptr<const MetricsStore::Snapshot> metricCapture;
+  // Only the local stored record carries this voter's enrollment.
+  ProdigyAuthorityEnrollment authorityEnrollment;
 };
 
 static inline void prodigyReplaceCachedBrainSnapshot(
@@ -2814,7 +2817,48 @@ static void serialize(S&& serializer, ProdigyPersistentStoredBrainSnapshot& reco
 {
   serializer.value8b(record.secretVersion);
   serializer.object(record.state);
+  // Legacy records go straight to PMC1. Keep that checkpoint at the very
+  // end so the metric writer can still read it without decoding the payload.
+  constexpr uint32_t enrollmentV1 = 0x31454150; // PAE1
+  constexpr bool writing = ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value;
+  auto& enrollment = record.state.authorityEnrollment;
+  uint32_t tag = enrollmentV1;
+  if constexpr (writing)
+  {
+    if (!enrollment.valid()) return;
+    if (enrollment.phase == ProdigyAuthorityEnrollment::Phase::inactive)
+    {
+      serializer.object(record.checkpoint);
+      return;
+    }
+  }
+  else enrollment = {};
+  serializer.value4b(tag);
+  if constexpr (!writing)
+  {
+    if (tag == ProdigyMetricCheckpointRef::formatV1)
+    {
+      record.checkpoint.format = tag;
+      serializer.value1b(record.checkpoint.slot);
+      serializer.value1b(record.checkpoint.frame);
+      if (!record.checkpoint.valid() || !serializer.adapter().isCompletedSuccessfully())
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+    if (tag != enrollmentV1)
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+  }
+  serializer.object(enrollment);
   serializer.object(record.checkpoint);
+  if constexpr (!writing)
+  {
+    if (enrollment.phase == ProdigyAuthorityEnrollment::Phase::inactive ||
+        !enrollment.valid() || !record.checkpoint.valid() || !serializer.adapter().isCompletedSuccessfully())
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
 }
 
 class ProdigyPersistentStoredLocalBrainState {
@@ -4886,7 +4930,8 @@ static bool prodigyPersistentBrainSnapshotsEqual(
 {
   const auto& lhsAuthority = lhs.masterAuthority;
   const auto& rhsAuthority = rhs.masterAuthority;
-  if (!prodigyPersistentMapEqual(lhs.brainConfig.configBySlug, rhs.brainConfig.configBySlug) ||
+  if (lhs.authorityEnrollment != rhs.authorityEnrollment ||
+      !prodigyPersistentMapEqual(lhs.brainConfig.configBySlug, rhs.brainConfig.configBySlug) ||
       !prodigyPersistentMapEqual(lhs.brainConfig.dnsCredential.metadata, rhs.brainConfig.dnsCredential.metadata) ||
       prodigyPersistentMapEqual(lhsAuthority.tlsVaultFactoriesByApp, rhsAuthority.tlsVaultFactoriesByApp) == false ||
       prodigyPersistentMapEqual(lhsAuthority.apiCredentialSetsByApp, rhsAuthority.apiCredentialSetsByApp) == false ||
@@ -5019,6 +5064,26 @@ private:
     }
 
     return true;
+  }
+
+  // This store's serialized writer owns the last published marker. Decode
+  // the prior public record once after open, never on every metric flush.
+  std::optional<ProdigyAuthorityEnrollment> cachedEnrollment;
+
+  static bool enrollmentPreserved(const ProdigyAuthorityEnrollment& previous,
+                                  const ProdigyAuthorityEnrollment& next)
+  {
+    using Phase = ProdigyAuthorityEnrollment::Phase;
+    if (previous == next) return true;
+    if (previous.phase == Phase::inactive) return next.phase == Phase::collecting;
+    if (next.clusterUUID != previous.clusterUUID || next.voterUUID != previous.voterUUID ||
+        next.topologyVersion != previous.topologyVersion || next.timeoutMs != previous.timeoutMs ||
+        next.voters != previous.voters) return false;
+    if (previous.phase == Phase::collecting)
+      return next.phase == Phase::prepared && previous.generation != UINT64_MAX &&
+             next.generation == previous.generation + 1;
+    return previous.phase == Phase::prepared && next.phase == Phase::active &&
+           next.generation == previous.generation && next.digest == previous.digest;
   }
 
   ProdigyMetricCheckpointRef cachedCheckpoint;
@@ -5385,6 +5450,7 @@ public:
   {
     metricCursors.clear();
     cachedCheckpoint = {};
+    cachedEnrollment.reset();
     db.close();
     secretsDb.close();
   }
@@ -5535,6 +5601,11 @@ public:
 
   bool saveBrainSnapshot(const ProdigyPersistentBrainSnapshot& snapshot, String *failure = nullptr)
   {
+    if (!snapshot.authorityEnrollment.valid())
+    {
+      if (failure) failure->assign("invalid authority enrollment"_ctv);
+      return false;
+    }
     String existingStoredRecord, loadFailure;
     ProdigyMetricCheckpointRef previous, ref;
     uint64_t previousVersion = 0;
@@ -5548,6 +5619,21 @@ public:
           !previous.valid() || !prodigyPersistentStoredRecordSecretVersion(existingStoredRecord, previousVersion))
       {
         if (failure) failure->assign("invalid or unsupported persistent brain snapshot"_ctv);
+        return false;
+      }
+      if (!cachedEnrollment)
+      {
+        ProdigyPersistentStoredBrainSnapshot prior;
+        if (!prodigyLoadPersistentStoredRecord(existingStoredRecord, prior))
+        {
+          if (failure) failure->assign("invalid prior persistent brain snapshot"_ctv);
+          return false;
+        }
+        cachedEnrollment = std::move(prior.state.authorityEnrollment);
+      }
+      if (!enrollmentPreserved(*cachedEnrollment, snapshot.authorityEnrollment))
+      {
+        if (failure) failure->assign("authority enrollment would regress or change identity"_ctv);
         return false;
       }
     }
@@ -5629,6 +5715,7 @@ public:
     {
       metricCursors = std::move(next);
       cachedCheckpoint = ref;
+      cachedEnrollment = snapshot.authorityEnrollment;
       if (failure) failure->clear();
     }
     Vault::secureClearString(serialized);
@@ -5861,6 +5948,7 @@ public:
       return false;
     }
     cachedCheckpoint = {};
+    cachedEnrollment.reset();
     metricCursors.clear();
     for (uint8_t slot : {1, 2})
       for (unsigned i = 0; i <= ProdigyMetricCheckpointRef::lastFrame; ++i)

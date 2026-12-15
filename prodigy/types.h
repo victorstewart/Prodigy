@@ -6,6 +6,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
@@ -11704,6 +11705,58 @@ constexpr static uint64_t prodigyMasterAuthorityTermLimit = (uint64_t(1) << (64 
 static inline uint64_t prodigyMasterAuthorityTerm(uint64_t generation)
 {
   return generation >> prodigyMasterAuthorityTermShift;
+}
+
+// Local evidence for this voter. It must not be projected from a peer's
+// authority package or copied into a shared topology transition.
+struct ProdigyAuthorityEnrollment {
+  enum class Phase : uint8_t { inactive, collecting, prepared, active };
+  Phase phase = Phase::inactive;
+  uint128_t clusterUUID = 0;
+  uint128_t voterUUID = 0;
+  uint64_t topologyVersion = 0;
+  uint64_t generation = 0;
+  uint32_t timeoutMs = 0;
+  std::vector<uint128_t> voters;
+  String digest;
+
+  bool operator==(const ProdigyAuthorityEnrollment&) const = default;
+
+  bool valid() const
+  {
+    if (phase == Phase::inactive) return *this == ProdigyAuthorityEnrollment{};
+    if (!clusterUUID || !voterUUID || !topologyVersion || !generation || !timeoutMs ||
+        prodigyMasterAuthorityTerm(generation) + 1 >= prodigyMasterAuthorityTermLimit ||
+        voters.empty() || voters.size() > UINT8_MAX) return false;
+    uint128_t previous = 0;
+    bool includesSelf = false;
+    for (const auto voter : voters)
+    {
+      if (voter <= previous) return false;
+      if (voter == voterUUID) includesSelf = true;
+      previous = voter;
+    }
+    if (!includesSelf) return false;
+    if (phase == Phase::collecting) return digest.empty();
+    return (phase == Phase::prepared || phase == Phase::active) && prodigyIsSHA256HexDigest(digest);
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyAuthorityEnrollment& enrollment)
+{
+  constexpr bool writing = ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value;
+  serializer.value1b(enrollment.phase);
+  serializer.value16b(enrollment.clusterUUID);
+  serializer.value16b(enrollment.voterUUID);
+  serializer.value8b(enrollment.topologyVersion);
+  serializer.value8b(enrollment.generation);
+  serializer.value4b(enrollment.timeoutMs);
+  uint8_t count = uint8_t(enrollment.voters.size());
+  serializer.value1b(count);
+  if constexpr (!writing) enrollment.voters.resize(count);
+  for (auto& voter : enrollment.voters) serializer.value16b(voter);
+  serializer.text1b(enrollment.digest, 64);
 }
 
 // One application's deployment version high-water mark. The master hands out

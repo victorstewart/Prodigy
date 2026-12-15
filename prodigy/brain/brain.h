@@ -1403,30 +1403,7 @@ public:
   String contactDigest;
 };
 
-// One ordered representation covers both reservation indexes in replication
-// and election digests. A zero cursor denotes an absent (pre-v12) frontier.
-struct ProdigyApplicationIDFrontier {
-  uint16_t cursor = 0;
-  Vector<std::pair<uint16_t, String>> entries;
-};
-
-template <typename ValidName = decltype(&prodigyApplicationNameValid)>
-static inline bool prodigyApplicationIDFrontierValid(
-    const ProdigyApplicationIDFrontier& frontier, ValidName validName = prodigyApplicationNameValid)
-{
-  if (!frontier.cursor || frontier.entries.size() > UINT16_MAX) return false;
-  uint16_t previous = 0;
-  bytell_hash_set<String> names;
-  for (const auto& [id, name] : frontier.entries)
-  {
-    // Explicit reservation of the final ID cannot advance the cursor past
-    // it. Earlier free IDs remain available until allocation reaches the end.
-    if (id <= previous || (id != UINT16_MAX && id >= frontier.cursor) ||
-        !validName(name) || !names.insert(name).second) return false;
-    previous = id;
-  }
-  return true;
-}
+#include "authority.enrollment.h"
 
 // Only install a validated frontier. Neither index may borrow the frame.
 static inline void prodigyInstallApplicationIDs(const ProdigyApplicationIDFrontier& f,
@@ -1442,6 +1419,18 @@ static inline void prodigyInstallApplicationIDs(const ProdigyApplicationIDFronti
     byID.emplace(id, std::move(owned));
   }
   cursor = f.cursor;
+}
+
+// Enrollment changes only the reservation indexes, their revision and
+// this voter's local marker. Preserve every other field on the stored copy.
+static inline void prodigyProjectAuthorityEnrollment(auto& snapshot,
+    const ProdigyAuthorityEnrollment& marker, const ProdigyApplicationIDFrontier& proposal)
+{
+  snapshot.authorityEnrollment = marker;
+  auto& package = snapshot.masterAuthority;
+  prodigyInstallApplicationIDs(proposal, package.reservedApplicationIDsByName,
+                              package.reservedApplicationNamesByID, package.nextReservableApplicationID);
+  package.runtimeState.generation = marker.generation;
 }
 
 // Retire only complete provisional pairs in the confirmed follower map.
@@ -1579,29 +1568,7 @@ static void prodigySerializeAuthorityTransition(S& serializer, Transition& trans
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     transition.applicationIDs = {};
   if (transition.version >= 12)
-  {
-    auto& frontier = transition.applicationIDs;
-    serializer.value2b(frontier.cursor);
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!frontier.cursor)
-      {
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-        return;
-      }
-    serializer.container(frontier.entries, UINT16_MAX, [](auto& nested, auto& entry) {
-      nested.value2b(entry.first);
-      if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
-        nested.text1b(entry.second, ProdigySDK::MaxApplicationNameBytes);
-      else
-      {
-        String name;
-        nested.text1b(name, ProdigySDK::MaxApplicationNameBytes);
-        entry.second.assign(name);
-      }
-    });
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!prodigyApplicationIDFrontierValid(frontier)) serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
+    serializer.object(transition.applicationIDs);
 }
 
 template <typename S>
@@ -2026,6 +1993,18 @@ public:
     uint64_t ioGeneration = 0;
     uint32_t transportEpoch = 0;
     int fileSlot = -1;
+    struct EnrollmentPoll {
+      uint64_t epoch = 0;
+      uint64_t nonce = 0;
+      int64_t sentMs = 0;
+      std::shared_ptr<ProdigyApplicationIDEnrollmentFrame> reply;
+      uint64_t requestNonce(uint64_t currentEpoch, uint64_t& nextNonce) const
+      {
+        // Retrying a slow read must still accept its first in-flight reply.
+        if (epoch == currentEpoch && nonce) return nonce;
+        return nextNonce ? nextNonce++ : 0;
+      }
+    } enrollment;
     uint64_t acknowledgedGeneration = 0;
     String acknowledgedTransitionDigest;
     // A reconnect must install the application IDs before their services.
@@ -2796,21 +2775,7 @@ public:
 
   bool captureApplicationIDFrontier(ProdigyApplicationIDFrontier& out) const
   {
-    out = {};
-    ProdigyApplicationIDFrontier captured;
-    captured.cursor = nextReservableApplicationID;
-    captured.entries.reserve(reservedApplicationNamesByID.size());
-    for (const auto& [id, name] : reservedApplicationNamesByID)
-    {
-      auto& entry = captured.entries.emplace_back();
-      entry.first = id;
-      entry.second.assign(name);
-    }
-    std::sort(captured.entries.begin(), captured.entries.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    if (!canInstallApplicationIDFrontier(captured)) return false;
-    out = std::move(captured);
-    return true;
+    return prodigyCaptureApplicationIDFrontier(*this, out);
   }
 
   bool isValidReservedServiceName(const String& serviceName) const
@@ -11012,7 +10977,8 @@ public:
   // the missing boot receipt. Only a fresh, reconciled Brain can take over.
   void fenceUnconfirmedSnapshot()
   {
-    if (!authorityCommitTimeoutMs || authorityWriterFence == AuthorityWriterFence::unconfirmedSnapshot) return;
+    if ((!authorityCommitTimeoutMs && !authorityEnrollmentPending()) ||
+        authorityWriterFence == AuthorityWriterFence::unconfirmedSnapshot) return;
     authorityWriterFence = AuthorityWriterFence::unconfirmedSnapshot;
     masterAuthorityRuntimeStateDurable = false;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
@@ -16465,6 +16431,8 @@ public:
 
   bool peerCanExchangeMasterAuthorityState(BrainView *peer) const
   {
+    if (authorityEnrollmentPending() || (authorityEnrollment.phase == EnrollmentPhase::active &&
+        (!peer || !peer->applicationIDEnrollmentAcknowledged))) return false;
     if (peer == nullptr || peer->quarantined || peer->registrationFresh == false ||
         peer->uuid == 0 || peer->boottimens == 0 || peer->isFixedFile == false ||
         peer->fslot < 0 || peerSocketActive(peer) == false)
@@ -22525,6 +22493,182 @@ public:
     return true;
   }
 
+  using EnrollmentPhase = ProdigyAuthorityEnrollment::Phase;
+  ProdigyAuthorityEnrollment authorityEnrollment;
+  bool enrollmentWritePending = false;
+
+  bool authorityEnrollmentPending() const
+  {
+    return authorityEnrollment.phase == EnrollmentPhase::collecting ||
+           authorityEnrollment.phase == EnrollmentPhase::prepared;
+  }
+
+  bool enrollmentAllowsElection() const
+  {
+    return authorityEnrollment.phase == EnrollmentPhase::inactive ||
+        (authorityEnrollment.phase == EnrollmentPhase::active && authorityCommitTimeoutMs &&
+         hasCompletedInitialMasterElection && brainConfig.clusterUUID == authorityEnrollment.clusterUUID &&
+         selfBrainUUID() == authorityEnrollment.voterUUID && (nBrains == 1 || authorityElectionRequired()));
+  }
+
+  virtual bool persistAuthorityEnrollment(const ProdigyAuthorityEnrollment&,
+      const ProdigyApplicationIDFrontier&, PersistenceCompletion) { return false; }
+
+  virtual const ProdigyAuthorityEnrollment *committedAuthorityEnrollment() const { return nullptr; }
+
+  bool enrollmentScopeCurrent(ClusterTopology& topology) const
+  {
+    return authorityEnrollment.valid() && !authorityWriterFenced() && hasCompletedInitialMasterElection &&
+           selfBrainUUID() == authorityEnrollment.voterUUID && brainConfig.clusterUUID == authorityEnrollment.clusterUUID &&
+           nBrains == authorityEnrollment.voters.size() && loadAuthoritativeClusterTopology(topology) &&
+           topology.version == authorityEnrollment.topologyVersion &&
+           prodigyEnrollmentVoters(topology) == authorityEnrollment.voters;
+  }
+
+  bool enrollmentPeerCurrent(BrainView *peer) const
+  {
+    return peer && peer->applicationIDEnrollmentAcknowledged && authorityElectionPeerCapable(peer) &&
+           brains.contains(peer) && peerEligibleForClusterQuorum(peer) &&
+           internalControlStreamCredentialCurrent(peer, ProdigyTransportCredentialNodeRole::brain);
+  }
+
+  bool savedEnrollmentHistory(ProdigyApplicationIDFrontier& saved) const
+  {
+    const auto *marker = committedAuthorityEnrollment();
+    const auto *package = committedWorkerTransitionPackage();
+    if (!marker || *marker != authorityEnrollment || !package || enrollmentWritePending ||
+        !masterAuthorityRuntimeStateDurable || masterAuthorityPersistencePending ||
+        pendingReplicatedMasterAuthorityTransition || ownsAuthorityReplication() ||
+        masterAuthorityRuntimeState.generation != authorityEnrollment.generation ||
+        durableMasterAuthorityRuntimeStateGeneration != authorityEnrollment.generation ||
+        !prodigyCaptureApplicationIDFrontier(*package, saved) ||
+        !prodigyEnrollmentHistoryValid(*marker, saved, package->runtimeState.generation)) return false;
+    return saved.cursor == nextReservableApplicationID && saved.entries.size() == reservedApplicationNamesByID.size() &&
+           canInstallApplicationIDFrontier(saved);
+  }
+
+  static bool queueEnrollmentFrame(BrainView *peer, const ProdigyApplicationIDEnrollmentFrame& frame)
+  {
+    String bytes;
+    if (!frame.valid() || !BitseryEngine::serialize(bytes, frame) || bytes.size() > ProdigyIngressValidation::applicationIDEnrollmentMaximumBytes) return false;
+    Message::construct(peer->wBuffer, BrainTopic::enrollApplicationIDs, bytes);
+    Ring::queueSend(peer);
+    return true;
+  }
+
+  void finishAuthorityEnrollmentWrite(uint64_t epoch, const ProdigyAuthorityEnrollment& expected,
+                                      const ProdigyAuthorityEnrollment& next, bool confirmed)
+  {
+    enrollmentWritePending = false;
+    if (!confirmed) return;
+    ClusterTopology topology;
+    const auto *marker = committedAuthorityEnrollment();
+    const auto *package = committedWorkerTransitionPackage();
+    ProdigyApplicationIDFrontier saved;
+    if (epoch != masterAuthorityEpoch || authorityEnrollment != expected || !enrollmentScopeCurrent(topology) ||
+        !marker || *marker != next || !package || package->runtimeState.generation != next.generation ||
+        !prodigyCaptureApplicationIDFrontier(*package, saved) || !canInstallApplicationIDFrontier(saved) ||
+        !prodigyEnrollmentHistoryValid(next, saved, next.generation))
+    {
+      fenceUnconfirmedSnapshot();
+      return;
+    }
+    prodigyInstallApplicationIDs(saved, reservedApplicationIDsByName, reservedApplicationNamesByID,
+                                 nextReservableApplicationID);
+    masterAuthorityRuntimeState.generation = next.generation;
+    durableMasterAuthorityRuntimeStateGeneration = next.generation;
+    masterAuthorityRuntimeStateDurable = true;
+    authorityEnrollment = next;
+    // A prepared receipt is never a vote from the prior collection round.
+    masterAuthorityReplicationByPeer.clear();
+    if (next.phase == EnrollmentPhase::active)
+    {
+      authorityCommitTimeoutMs = next.timeoutMs;
+      for (auto *peer : brains)
+      {
+        if (!enrollmentPeerCurrent(peer)) continue;
+        Message::construct(peer->wBuffer, BrainTopic::advertiseCapabilities, prodigyBrainSupportedCapabilities(peer));
+        Ring::queueSend(peer);
+      }
+      if (nBrains == 1) selfElectAsMaster("enrollment:single-brain");
+      else deriveMasterBrain();
+    }
+    else driveAuthorityEnrollment();
+  }
+
+  void driveAuthorityEnrollment()
+  {
+    ClusterTopology topology;
+    ProdigyApplicationIDFrontier saved;
+    if (!authorityEnrollmentPending() || enrollmentWritePending || !enrollmentScopeCurrent(topology) ||
+        !savedEnrollmentHistory(saved)) return;
+
+    std::vector<const ProdigyApplicationIDEnrollmentFrame *> replies;
+    const int64_t now = Time::msSinceBoot();
+    for (const auto& member : topology.machines)
+    {
+      if (!member.isBrain || member.uuid == selfBrainUUID()) continue;
+      auto *peer = brainPeerForTopologyMember(member);
+      if (!enrollmentPeerCurrent(peer)) continue;
+      auto& poll = authorityReplicationPeer(peer).enrollment;
+      if (poll.epoch == masterAuthorityEpoch && poll.nonce)
+      {
+        if (poll.reply)
+        {
+          replies.push_back(poll.reply.get());
+          continue;
+        }
+        if (now - poll.sentMs < int64_t(brainPeerHeartbeatIntervalMs)) continue;
+      }
+      const auto nonce = poll.requestNonce(masterAuthorityEpoch, nextAuthorityElectionNonce);
+      if (!nonce) return;
+      if (queueEnrollmentFrame(peer, {0, nonce, authorityEnrollment, {}}))
+        poll = {masterAuthorityEpoch, nonce, now, {}};
+    }
+    if (replies.size() + 1 != nBrains) return;
+    ProdigyAuthorityEnrollment next;
+    ProdigyApplicationIDFrontier proposal;
+    if (!prodigyAdvanceAuthorityEnrollment(topology, authorityEnrollment, saved, replies, next, proposal))
+    {
+      std::fprintf(stderr, "ProdigyBrain application ID enrollment blocked by incompatible saved assignments\n");
+      masterAuthorityReplicationByPeer.clear();
+      return;
+    }
+    enrollmentWritePending = true;
+    if (!persistAuthorityEnrollment(next, proposal,
+        [this, epoch = masterAuthorityEpoch, expected = authorityEnrollment, next](bool confirmed) {
+          finishAuthorityEnrollmentWrite(epoch, expected, next, confirmed);
+        })) enrollmentWritePending = false;
+  }
+
+  void observeAuthorityEnrollment(BrainView *peer, const String& bytes)
+  {
+    if (authorityEnrollment.phase == EnrollmentPhase::inactive || !enrollmentPeerCurrent(peer)) return;
+    ProdigyApplicationIDEnrollmentFrame frame;
+    ClusterTopology topology;
+    if (!BitseryEngine::deserializeSafe(bytes, frame) || frame.marker.voterUUID != peer->uuid ||
+        !prodigySameEnrollment(authorityEnrollment, frame.marker) || !enrollmentScopeCurrent(topology)) return;
+    const auto member = std::find_if(topology.machines.begin(), topology.machines.end(),
+        [peer](const auto& m) { return m.isBrain && m.uuid == peer->uuid; });
+    if (member == topology.machines.end() || brainPeerForTopologyMember(*member) != peer) return;
+    if (!frame.response)
+    {
+      const auto *marker = committedAuthorityEnrollment();
+      if (!marker || *marker != authorityEnrollment || enrollmentWritePending) return;
+      ProdigyApplicationIDEnrollmentFrame reply{1, frame.nonce, authorityEnrollment, {}};
+      if (reply.carriesHistory() && !savedEnrollmentHistory(reply.frontier)) return;
+      queueEnrollmentFrame(peer, reply);
+      return;
+    }
+    if (!authorityEnrollmentPending() || enrollmentWritePending) return;
+    auto& poll = authorityReplicationPeer(peer).enrollment;
+    if (poll.epoch != masterAuthorityEpoch || poll.nonce != frame.nonce || poll.reply) return;
+    if (authorityEnrollment.phase == EnrollmentPhase::prepared && frame.marker.phase == EnrollmentPhase::collecting)
+      return; // Ask again after the peer has had time to save the union.
+    poll.reply = std::make_shared<ProdigyApplicationIDEnrollmentFrame>(std::move(frame));
+    driveAuthorityEnrollment();
+  }
+
   uint64_t nextAuthorityElectionNonce = 1;
 
   bool authorityElectionRequired() const
@@ -22535,6 +22679,7 @@ public:
   bool authorityElectionPeerCapable(BrainView *peer) const
   {
     return peer && peer->authorityElectionCapabilityAcknowledged &&
+        (authorityEnrollment.phase == EnrollmentPhase::inactive || peer->applicationIDEnrollmentAcknowledged) &&
         containerRetirementPeerCapabilityCurrent(peer) && peer->transportAEGISEnabled() &&
         internalBrainLifecycleStreamAuthorized(peer);
   }
@@ -22552,6 +22697,7 @@ public:
 
   bool localAuthorityElectionFrontier(uint64_t& generation, String& digest) const
   {
+    if (!enrollmentAllowsElection()) return false;
     if (!masterAuthorityRuntimeStateDurable || pendingReplicatedMasterAuthorityTransition ||
         durableMasterAuthorityRuntimeStateGeneration != masterAuthorityRuntimeState.generation)
       return false;
@@ -25511,7 +25657,7 @@ public:
       queueMasterAuthorityRuntimeStateReplication(true);
       if (!brainPeerHeartbeatIntervalMs || !brainPeerHeartbeatTimeoutMs) return;
     }
-    else if (!runBrainMaintenanceTick()) return;
+    else if (!authorityEnrollmentPending() && !runBrainMaintenanceTick()) return;
 
     int64_t nowMs = Time::msSinceBoot();
     int64_t tickLagMs = 0;
@@ -25521,7 +25667,7 @@ public:
     }
     lastBrainPeerHeartbeatTickMs = nowMs;
     const bool localHeartbeatTickLagged = (tickLagMs >= int64_t(brainPeerHeartbeatTimeoutMs));
-    if (!promotionPending) retryBrainPeerWork();
+    if (!promotionPending && !authorityEnrollmentPending()) retryBrainPeerWork();
     for (BrainView *peer : brains)
     {
       auto noteMasterPeerHeartbeatEligibility = [&](uint8_t state, const char *reason) -> void {
@@ -25680,6 +25826,7 @@ public:
         peer->sendPeerHeartbeat(nowMs);
       }
     }
+    if (authorityEnrollmentPending()) { driveAuthorityEnrollment(); return; }
     if (promotionPending) return;
     reconcileUpdateSelfRolloutReceipts();
     maybeResumeInheritedUpgradeRollout();
@@ -32194,6 +32341,11 @@ public:
     }
     // Multi-brain bootstrap self-elects from brain registrations; only the elected master
     // should arm mothership listening.
+    if (authorityEnrollmentPending())
+    {
+      driveAuthorityEnrollment();
+      co_return;
+    }
     if (selfIsBrain && nBrains == 1)
     {
       basics_log("getBrains elect-self reason=single-brain-bootstrap\n");
@@ -32988,6 +33140,7 @@ public:
 
   bool selfElectAsMaster(const char *reason = "unspecified", bool replaceLiveMothershipListener = false)
   {
+    if (!enrollmentAllowsElection()) return false;
     basics_log("selfElectAsMaster begin weAreMaster=%d reason=%s\n", int(weAreMaster), reason);
     if (nBrains > 1 && brainConfig.clusterUUID == 0)
     {
@@ -33101,6 +33254,8 @@ public:
 
   bool activateElectedMaster(uint64_t openedTerm, bool replaceLiveMothershipListener)
   {
+    if (!enrollmentAllowsElection() ||
+        (authorityEnrollment.phase == EnrollmentPhase::active && (!openedTerm || !promotionPending))) return false;
     const bool promotionCommitted = promotionPending;
     promotionPending = false;
     // Set ownership before listener arm for immediate close CQE re-arm.
@@ -33512,6 +33667,8 @@ public:
 
   void electBrainToMaster(BrainView *brain)
   {
+    if (!enrollmentAllowsElection() || (authorityEnrollment.phase == EnrollmentPhase::active &&
+        !authorityElectionPeerCapable(brain))) return;
     if (authorityElectionRequired())
     {
       bool eligible = false;
@@ -33619,6 +33776,8 @@ public:
 
   void deriveMasterBrain(bool allowExistingMasterClaims = true)
   {
+    if (authorityEnrollmentPending()) { driveAuthorityEnrollment(); return; }
+    if (!enrollmentAllowsElection()) return;
     // Initial master is cluster-derived, not mothership-selected.
 
     // when we first seed a datacenter, we'll seed the first machine first brain first. provide it subnets. let it become operational.
@@ -47078,8 +47237,12 @@ public:
         ProdigyMachineBudgetReceiptCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
-    const bool initial = authorityCommitTimeoutMs && bv->version >= ProdigyInitialLaunchReceiptMinimumVersion;
-    auto enabled = authorityCommitTimeoutMs ? aegisCapabilities : aegisCapabilities & ~ProdigyMachineBudgetReceiptCapability;
+    // During enrollment both peers can already decode the active schema.
+    // Advertise reader support even when one peer finishes a round first.
+    // Effect admission and local use still require a confirmed active marker.
+    const bool reader = authorityCommitTimeoutMs || authorityEnrollmentPending();
+    const bool initial = reader && bv->version >= ProdigyInitialLaunchReceiptMinimumVersion;
+    auto enabled = reader ? aegisCapabilities : aegisCapabilities & ~ProdigyMachineBudgetReceiptCapability;
     if (!initial) enabled &= ~ProdigyInitialServingCohortV1Capability;
     static_assert((ProdigyConditionalSlotCapability & (aegisCapabilities | baseCapabilities | ProdigyRetiredBrainCapabilityBits)) == 0);
     const uint64_t slots = initial && !conditionalSlotApplications.empty() ? ProdigyConditionalSlotCapability : 0;
@@ -47087,6 +47250,9 @@ public:
         ProdigyConditionalSlotCapability | ProdigyRetiredBrainCapabilityBits)) == 0);
     const auto handoff = slots && bv->version >= ProdigyConditionalHandoffMinimumVersion ?
         ProdigyConditionalHandoffCapability : 0;
+    static_assert((ProdigyApplicationIDEnrollmentCapability & (aegisCapabilities | baseCapabilities |
+        ProdigyConditionalSlotCapability | ProdigyConditionalHandoffCapability | ProdigyRetiredBrainCapabilityBits)) == 0);
+    if (authorityEnrollment.phase != EnrollmentPhase::inactive) enabled |= ProdigyApplicationIDEnrollmentCapability;
     return baseCapabilities | (bv->transportAEGISEnabled() ? (enabled | slots | handoff) : 0);
   }
 
@@ -47139,6 +47305,10 @@ public:
         return;
       }
     }
+    if (authorityEnrollmentPending() && incomingTopic != BrainTopic::registration &&
+        incomingTopic != BrainTopic::peerAddressCandidates && incomingTopic != BrainTopic::peerHeartbeat &&
+        incomingTopic != BrainTopic::advertiseCapabilities && incomingTopic != BrainTopic::acknowledgeCapabilities &&
+        incomingTopic != BrainTopic::enrollApplicationIDs) return;
     // A follower can ask for the inventory as soon as it sees the
     // candidate's registration. Keep its latest request on this transport
     // and let the ordinary reconcileState handler answer after promotion.
@@ -47152,7 +47322,7 @@ public:
     // An elected candidate participates only in peer convergence. In
     // particular it cannot apply a different payload as a follower or
     // publish a deployment as master before the promotion is committed.
-    if (promotionPending && incomingTopic != BrainTopic::registration &&
+    if (promotionPending && incomingTopic != BrainTopic::enrollApplicationIDs && incomingTopic != BrainTopic::registration &&
         incomingTopic != BrainTopic::peerAddressCandidates && incomingTopic != BrainTopic::peerHeartbeat &&
         incomingTopic != BrainTopic::masterMissing && incomingTopic != BrainTopic::observeAuthorityElection &&
         incomingTopic != BrainTopic::advertiseCapabilities && incomingTopic != BrainTopic::acknowledgeCapabilities &&
@@ -47830,6 +48000,8 @@ public:
           bv->machineBudgetReceiptCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
+          bv->applicationIDEnrollmentAcknowledged = false;
+          if (authorityEnrollmentPending()) masterAuthorityReplicationByPeer.erase(bv);
           bv->containerRetirementCapabilityUUID = 0;
           bv->containerRetirementCapabilityBootNs = 0;
           bv->containerRetirementCapabilityIOGeneration = 0;
@@ -47872,6 +48044,7 @@ public:
           }
           synchronizeBrainUUIDToMachine(bv);
           refreshBrainPeerHandshakeWatchdog(bv, "registration");
+          if (authorityEnrollmentPending()) break;
           const bool authenticatedPeerBootChanged =
               previousPeerUUID != 0 &&
               previousPeerUUID == bv->uuid && previousPeerBootNs > 0 &&
@@ -48581,6 +48754,7 @@ public:
           bv->machineBudgetReceiptCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
+          bv->applicationIDEnrollmentAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
             bv->placementPolicyCapabilityAcknowledged = true;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(2)) != 0 &&
@@ -48612,12 +48786,23 @@ public:
                 (capabilities & ProdigyMachineBudgetReceiptCapability) != 0;
             bv->transportCredentialLifecycleCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & uint64_t(2048)) != 0;
+            bv->applicationIDEnrollmentAcknowledged = authorityEnrollment.phase != EnrollmentPhase::inactive &&
+                bv->transportAEGISEnabled() && (capabilities & ProdigyApplicationIDEnrollmentCapability) != 0;
             bv->authorityElectionCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & uint64_t(4096)) != 0;
             bv->containerRetirementCapabilityUUID = bv->uuid;
             bv->containerRetirementCapabilityBootNs = bv->boottimens;
             bv->containerRetirementCapabilityIOGeneration = bv->ioGeneration;
           }
+          if (authorityEnrollmentPending()) driveAuthorityEnrollment();
+          break;
+        }
+      case BrainTopic::enrollApplicationIDs:
+        {
+          if (!ProdigyIngressValidation::validateBrainPayload(message->topic, args, message->terminal())) break;
+          String bytes;
+          Message::extractToStringView(args, bytes);
+          observeAuthorityEnrollment(bv, bytes);
           break;
         }
       case BrainTopic::replicateMasterAuthorityState:
