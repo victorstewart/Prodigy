@@ -790,6 +790,76 @@ static void testMachineBudgetOperations(Suite& suite)
   suite.expect(!Brain::machineBudgetReceiptsPreserved(state, next), "budget_later_revision_cannot_drop_receipts");
 }
 
+static void testConditionalHandoffDecisions(Suite& suite)
+{
+  using Phase = ProdigyConditionalHandoffPhase;
+  using State = StatefulWorkerTopologyUpgradePhase;
+  ProdigyStatefulServingAuthority move = {};
+  move.phase = State::relocatingMember;
+  move.applicationID = 2;
+  move.deploymentID = 17;
+  move.operationID = 53;
+  move.sourceEpoch = 7;
+  auto& reply = move.conditionalHandoff;
+  reply.phase = Phase::prepareStandby;
+  reply.operationID = reply.newRevision = move.operationID;
+  reply.deploymentID = move.deploymentID;
+  reply.sourceEpoch = move.sourceEpoch;
+  reply.predecessorUUID = 101;
+  reply.successorUUID = 102;
+  reply.predecessorMachineUUID = 201;
+  reply.successorMachineUUID = 202;
+  reply.slot = 2;
+  reply.oldRevision = reply.standbyRevision = 41;
+  reply.response = true;
+  ProdigyConditionalHandoff command = {};
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_prepare_pending");
+  reply.ready = true;
+  suite.expect(Brain::nextConditionalHandoff(move, command) && command.phase == Phase::fenceOld &&
+               command.recipientUUID() == reply.predecessorUUID, "handoff_prepared_fences_original");
+  reply.phase = Phase::fenceOld;
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_missing_fence_proof");
+  reply.proof = String("0123456789abcdef0123456789abcdef"_ctv);
+  suite.expect(prodigyConditionalHandoffMatches(command, reply), "handoff_originates_proof");
+  suite.expect(Brain::nextConditionalHandoff(move, command) && command.phase == Phase::verifyReplacement &&
+               command.recipientUUID() == reply.successorUUID && command.proof == reply.proof, "handoff_verify_same_fence");
+  reply.phase = Phase::verifyReplacement;
+  auto changed = reply;
+  changed.proof = String("fedcba9876543210fedcba9876543210"_ctv);
+  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_fence");
+  changed = reply;
+  ++changed.successorUUID;
+  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_standby");
+  suite.expect(prodigyConditionalHandoffMatches(command, reply) && !Brain::nextConditionalHandoff(move, command),
+               "handoff_verified_waits_for_cutover");
+  move.phase = State::retiringMember;
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_retiring_cannot_activate");
+  ProdigyContainerRetirementJournal journal = {};
+  ProdigyContainerRetirementIntent intent = {};
+  intent.applicationID = move.applicationID;
+  intent.deploymentID = move.deploymentID;
+  intent.topologyOperationID = move.operationID;
+  intent.sourceEpoch = move.sourceEpoch;
+  intent.targetEpoch = move.sourceEpoch + 1;
+  intent.machineUUID = reply.predecessorMachineUUID;
+  intent.containerUUID = reply.predecessorUUID;
+  journal.intents.push_back(intent);
+  suite.expect(!Brain::conditionalRetirementWitness(journal, move), "handoff_requires_physical_receipt");
+  journal.intents.front().killAcked = true;
+  ++journal.intents.front().topologyOperationID;
+  suite.expect(!Brain::conditionalRetirementWitness(journal, move), "handoff_reject_other_retirement");
+  journal.intents.front().topologyOperationID = move.operationID;
+  move.phase = State::none;
+  suite.expect(Brain::conditionalRetirementWitness(journal, move) && Brain::nextConditionalHandoff(move, command) &&
+               command.phase == Phase::activateReplacement && command.recipientUUID() == reply.successorUUID &&
+               command.proof == reply.proof, "handoff_steady_activates_verified_member");
+  ++move.operationID;
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_reject_stale_grant");
+  --move.operationID;
+  reply.phase = Phase::activateReplacement;
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
+}
+
 static void testApplicationIDTopologyReceipts(Suite& suite)
 {
   ClusterTopology topology = {};
@@ -1033,6 +1103,7 @@ static int runBoundedAuthorityEffects()
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
   testMachineBudgetOperations(suite);
+  testConditionalHandoffDecisions(suite);
   testApplicationIDTopologyReceipts(suite);
   suite.expect(applicationIDMappingConverges(2), "application_id_two_voter_v12_mapping_and_receipt");
   suite.expect(applicationIDMappingConverges(3), "application_id_three_voter_v12_mapping_and_receipt");
