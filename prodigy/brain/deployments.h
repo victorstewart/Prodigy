@@ -7131,7 +7131,8 @@ public:
       clearDeferredStatefulScaleIntent();
       return false;
     }
-    if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled()) return false;
+    if (thisBrain == nullptr || !thisBrain->statefulTopologyRetirementActivationEnabled() ||
+        !thisBrain->statefulScaleTargetSettled(live)) return false;
     auto target = live;
     target.nLogicalCores = cores;
     target.memoryMB = statefulVerticalTarget(ScalingDimension::memory, live.memoryMB, 0, deferredStatefulTargetMemoryMB);
@@ -7259,6 +7260,7 @@ public:
 
   bool spinNextStatefulShardGroup(bool *shortfall = nullptr)
   {
+    if (!thisBrain || !thisBrain->statefulScaleTargetSettled(plan.config)) return false;
     if (heldMemberBlocks(std::string_view("shard growth"))) return false;
     ShardPlacements selected = {};
     bool ignored = false;
@@ -8734,8 +8736,10 @@ private:
     reportInertScalers();
     // The serving authority heartbeat owns a pending constructive move, and a
     // growing group owns the cohort until its sharding pairings are culled.
-    // Never open a second growth operation on a partially changed cohort.
-    if (plan.isStateful && (deployingNewShardGroup || thisBrain->memberRelocation(plan.config.deploymentID()))) co_return;
+    // Retirement can finish before slot activation. Keep the timer live but
+    // do not consume a scaler interval or change the target during that gap.
+    if (plan.isStateful && (deployingNewShardGroup || thisBrain->memberRelocation(plan.config.deploymentID()) ||
+                            !thisBrain->statefulScaleTargetSettled(plan.config))) co_return;
 
     auto reapResponses = [&]<typename Scaler, typename Consumer>(const Vector<Scaler>& scalers,
         Vector<int64_t>& lastEvaluationsMs, int64_t effectiveResizeMs, Consumer&& consumer) -> bool {
