@@ -110,6 +110,7 @@ public:
   bool memberRelocationCapabilityAcknowledged = false;
   bool initialServingCohortV1Acknowledged = false;
   bool conditionalSlotsAcknowledged = false;
+  bool conditionalHandoffAcknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
   bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool machineBudgetReceiptCapabilityAcknowledged = false;
@@ -211,6 +212,7 @@ public:
     memberRelocationCapabilityAcknowledged = false;
     initialServingCohortV1Acknowledged = false;
     conditionalSlotsAcknowledged = false;
+    conditionalHandoffAcknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
     lateLaunchHealthGraceCapabilityAcknowledged = false;
     machineBudgetReceiptCapabilityAcknowledged = false;

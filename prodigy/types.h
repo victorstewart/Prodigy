@@ -5157,6 +5157,8 @@ static constexpr uint64_t ProdigyLateLaunchHealthGraceCapability = uint64_t(1) <
 static constexpr uint64_t ProdigyConditionalSlotCapability = uint64_t(1) << 33;
 // The bounded reader accepts v46 machine budget receipts in the authority snapshot.
 static constexpr uint64_t ProdigyMachineBudgetReceiptCapability = uint64_t(1) << 34;
+// A slot-aware reader may predate conditional moves and their retained proof.
+static constexpr uint64_t ProdigyConditionalHandoffCapability = uint64_t(1) << 35;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
