@@ -2419,6 +2419,10 @@ struct ProdigyDeploymentTargetTestAccess {
     member.advertisements.emplace(7, Advertisement(7, ContainerState::healthy, ContainerState::destroying, 200));
     auto serving = [&] { return ApplicationDeployment::servingStorageMember(member, owner, 1); };
     suite.expect(serving(), "storage_pressure_accepts_healthy_serving_owner");
+    member.explicitStatefulTopology.conditionalSlotRevision = 7;
+    suite.expect(!serving(), "storage_pressure_excludes_healthy_advertising_standby");
+    member.explicitStatefulTopology.conditionalSlot = 3;
+    suite.expect(serving(), "storage_pressure_accepts_active_conditional_owner");
     member.runtimeReady = false;
     suite.expect(!serving(), "storage_pressure_excludes_unready_member");
     member.runtimeReady = true;
