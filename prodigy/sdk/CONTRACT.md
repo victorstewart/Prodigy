@@ -24,8 +24,8 @@ Bootstrap loading precedence:
 
 Startup payload type:
 
-- packed `PRDPAR02` `ContainerParameters`, which names the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`
-- current runtimes should reject older bootstrap encodings, including `PRDPAR01`, instead of silently falling back
+- packed `PRDPAR03` `ContainerParameters`, which names the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`
+- runtimes must reject both retired startup tags, `PRDPAR01` and `PRDPAR02`
 
 Before processing live control frames, runtimes should seed local state from startup pairings and initial parameters.
 

@@ -7,9 +7,8 @@ Use this file together with [`INTERFACES.md`](./INTERFACES.md), [`WIRE.md`](./WI
 ## Status
 
 - Document version: `1`
-- Wire series: `WIRE_V1`
-- Protocol version: `1`
-- Fixture corpus version: `3`
+- Wire series: `WIRE_V2`
+- [Wire protocol and fixture versions](./versioning.json)
 
 ## Scope
 

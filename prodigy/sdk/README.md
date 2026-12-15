@@ -22,11 +22,18 @@ does not accept. The [HTTP example](../../examples/hello-prodigy/README.md) uses
 the matching native runtime implementation. Check the [startup writer
 boundary](WIRE.md#containerparameters) before choosing an integration path.
 
+## Startup compatibility
+
+Build the launcher and every container with the same [wire definitions](./versioning.json).
+This tree uses `WIRE_V2`, protocol 5, fixture corpus 7 and C ABI 11.
+Public SDKs read `PRDPAR03`. The native full format is `PRDPBF03`.
+Replace older binaries together. Earlier startup records are rejected.
+
 ## Use an SDK in an application
 
 The shared lifecycle is short:
 
-1. Load packed `PRDPAR02` `ContainerParameters`, preferring `PRODIGY_PARAMS_FD`, then `argv[1]`.
+1. Load packed `PRDPAR03` `ContainerParameters`, preferring `PRODIGY_PARAMS_FD`, then `argv[1]`.
 2. Seed local state from initial pairings before consuming live control frames.
 3. Incrementally decode the shared framed control stream.
 4. Apply pairing, resource, and credentials callbacks; acknowledge updates according to the contract.

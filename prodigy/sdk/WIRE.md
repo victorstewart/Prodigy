@@ -2,7 +2,7 @@
 
 Document version: `5`
 
-Wire series: `WIRE_V1`
+Wire series: `WIRE_V2`
 
 This document defines the packed wire format native C, C++, Rust, Go, Python, and TypeScript runtimes should target.
 
@@ -51,10 +51,13 @@ Decoder limits (identical in every SDK, exported as `MaxMessageFrameBytes` /
 
 ### `ContainerParameters`
 
-Magic: `PRDPAR02`
+Magic: `PRDPAR03`
 
-Readers must reject any startup payload whose magic is not `PRDPAR02`, including the retired
-`PRDPAR01`.
+Public SDKs accept only `PRDPAR03`. The native full serializer uses `PRDPBF03`.
+Both forms include the signed background child descriptor before the Neuron
+descriptor. Readers reject earlier tags, including the ambiguous private
+`PRDPAR02` and `PRDPBF02` layouts. Upgrade each launcher and its consumers
+together. Rebuild C consumers against ABI 11.
 
 `low_cpu` and `high_cpu` are the cores a dedicated-CPU container launched on, or -1 for a shared-CPU container. The Neuron may move a dedicated container's cores while it runs: a defrag shifts them, and an in-place step extends them. The Neuron moves each pinned thread to the same index in the new range. A container that pins a thread later reads its current cores from the kernel at that moment, never from these launch values. It does this with a short-lived thread that asks for every CPU and reads back the affinity the kernel grants, which is the container's cpuset. It then pins, reads the range again, and pins again if the range changed. Prodigy's C++ hub exposes this as `NeuronHub::currentCPURange` and `NeuronHub::pinThisThreadToCPUIndex` (`prodigy/container.cpu.range.h`). The SDKs expose the same pair on Linux: C `prodigy_container_current_cpu_range` and `prodigy_pin_this_thread_to_container_cpu_index`; C++ `ProdigySDK::NeuronHub::currentCPURange` and `pinThisThreadToCPUIndex`; Rust `container_current_cpu_range` and `pin_this_thread_to_container_cpu_index`; Go `CurrentContainerCPURange` and `PinThisThreadToContainerCPUIndex` (after `runtime.LockOSThread`); Python `current_container_cpu_range` and `pin_this_thread_to_container_cpu_index`. Node.js has no thread-affinity interface, so the TypeScript SDK offers neither.
 
@@ -104,9 +107,9 @@ Bootstrap pairing rules:
 
 Current writer boundary:
 
-- The compact startup path is serialized as `PRDPAR02`.
-- The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer, prefixed with `PRDPBF02`, when wormholes, whiteholes, or full stateful topology are present. The public SDK `PRDPAR02` readers reject that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
-- In `PRDPBF02` each pairing element is exactly the startup pairing above (53 + n bytes, `reserved` = 0, then n name bytes); the native reader rejects a nonzero `reserved` byte and a name length of 0 or above 96.
+- The compact startup path is serialized as `PRDPAR03`.
+- The current [runtime startup writer](../neuron/containers.h) uses the full Bitsery serializer, prefixed with `PRDPBF03`, when wormholes, whiteholes, or full stateful topology are present. The public SDK `PRDPAR03` readers reject that payload. The [HTTP evaluation example](../../examples/hello-prodigy/README.md) uses the existing native runtime hub for this path; these formats must not be treated as interchangeable.
+- In `PRDPBF03` each pairing element is exactly the startup pairing above (53 + n bytes, `reserved` = 0, then n name bytes); the native reader rejects a nonzero `reserved` byte and a name length of 0 or above 96.
 - Both forms carry at most 16384 own services and 16384 pairings in each direction. The Neuron refuses a pairing activation that would give a container more, and reports the refusal to the Brain, so a container's startup parameters can always be written.
 
 Compatibility note:
@@ -478,7 +481,7 @@ These checks should be enforced even in high-performance implementations.
 - `advertisementPairing` and `subscriptionPairing` payloads must be exactly 55 + n bytes with
   `version == 1`, `activate` of `0` or `1`, a `role` of `1`-`5`, `reserved == 0`, and a name of
   1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit; startup pairing tails follow the same rules
-- `ContainerParameters` must start with `PRDPAR02`, carry at most 64 isolated child cgroup FDs of at
+- `ContainerParameters` must start with `PRDPAR03`, carry at most 64 isolated child cgroup FDs of at
   least 3, a `background_child_cgroup` of `-1` or at least 3, a valid `application_name`, `own_roles` with bits 0, 6 and 7 clear, own service roles of
   `1`-`5`, and end exactly after `task_attempt_number`
 - `singleHolder` payload length must be exactly 16 bytes, with `version == 2`, a `role` of `1`-`5`, `is_holder` of `0` or `1`, `reserved == 0`, and a nonzero `generation`

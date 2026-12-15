@@ -3,12 +3,12 @@
 Transport-neutral Python SDK for the Prodigy neuron/container control protocol.
 
 - SDK version: `1.0.0`
-- Wire series: `WIRE_V1`
-- Wire protocol version: `4`
+- Wire series: `WIRE_V2`
+- Wire protocol version: `5`
 
 The package is intentionally runtime-neutral. Applications keep ownership of the socket and feed bytes into the decoder from their own `asyncio`, selector, thread, or process model.
 
-Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceRole.CLIENTS`, `SIBLINGS`, `COUSINS`, `SEEDING` or `SHARDING`), `service_shard_group`, `peer_shard_group` (`NO_SHARD_GROUP` when stateless), `port`, `secret`, `address`, `pairing_token` and `peer_application_name`. Identify a peer by `(peer_application_name, role, service_shard_group)`, or one pairing by its `secret`. `pairing_token` is transitional and opaque: pass the record to `AegisSession` and never read the token. Startup parameters (`PRDPAR02`) expose the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`. `single_holder_state(role, shard_group)` reads the latest single-holder notice.
+Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceRole.CLIENTS`, `SIBLINGS`, `COUSINS`, `SEEDING` or `SHARDING`), `service_shard_group`, `peer_shard_group` (`NO_SHARD_GROUP` when stateless), `port`, `secret`, `address`, `pairing_token` and `peer_application_name`. Identify a peer by `(peer_application_name, role, service_shard_group)`, or one pairing by its `secret`. `pairing_token` is transitional and opaque: pass the record to `AegisSession` and never read the token. Startup parameters (`PRDPAR03`) expose the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`. `single_holder_state(role, shard_group)` reads the latest single-holder notice.
 
 For ergonomic `asyncio` integration, the package now also includes:
 

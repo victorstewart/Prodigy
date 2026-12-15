@@ -5,7 +5,7 @@ Canonical SDK contract and implementer guide for writing Prodigy runtimes in any
 ## Status
 
 - Document version: `4`
-- Wire series: `WIRE_V1`
+- Wire series: `WIRE_V2`
 - [Wire protocol version](./versioning.json) (`wireProtocolVersion`)
 
 Latest writer and launcher references:
@@ -165,7 +165,7 @@ Field order:
 
 ### `ContainerParameters`
 
-Magic: `PRDPAR02`. Readers reject any other magic, including the retired `PRDPAR01`.
+Magic: `PRDPAR03`. Readers reject all other tags, including `PRDPAR01` and `PRDPAR02`.
 
 Bootstrap acquisition precedence:
 
@@ -220,7 +220,7 @@ Startup state rules:
 
 Current scope note:
 
-- Startup payloads with `wormholes`, `whiteholes`, or full stateful topology currently use the runtime’s full serializer (prefixed `PRDPBF02`), rather than the public SDK’s compact startup format. See the [writer compatibility boundary](WIRE.md#containerparameters).
+- Startup payloads with `wormholes`, `whiteholes`, or full stateful topology currently use the runtime’s full serializer (prefixed `PRDPBF03`), rather than the public SDK’s compact startup format. See the [writer compatibility boundary](WIRE.md#containerparameters).
 
 Compatibility note:
 
@@ -560,7 +560,7 @@ This is the intended order for a clean-room SDK implementation.
 1. Implement the primitive readers and writers from [`WIRE.md`](./WIRE.md).
 2. Implement the `ServiceRole` enum (`clients = 1` through `sharding = 5`), `NoShardGroup = 0xFFFFFFFF`, and the application-name check (1-96 bytes of `[A-Za-z0-9_.-]`, the first not a digit).
 3. Implement the strict pairing-body decoder and its tail form, producing one pairing record for both directions.
-4. Implement `PRDPAR02` `ContainerParameters` and `CredentialBundle` decoding, reusing the pairing tail decoder for both startup pairing arrays. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
+4. Implement `PRDPAR03` `ContainerParameters` and `CredentialBundle` decoding, reusing the pairing tail decoder for both startup pairing arrays. Implement `CredentialDelta` decoding only if the SDK exposes typed refresh callbacks.
 5. Implement startup loading with the exact precedence:
    - `PRODIGY_PARAMS_FD`
    - `argv[1]`

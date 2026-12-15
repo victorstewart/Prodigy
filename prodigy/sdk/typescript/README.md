@@ -3,14 +3,14 @@
 Transport-neutral TypeScript SDK for the Prodigy neuron/container control protocol.
 
 - SDK version: `1.0.0`
-- Wire series: `WIRE_V1`
-- Wire protocol version: `4`
+- Wire series: `WIRE_V2`
+- Wire protocol version: `5`
 
 The package does not impose a runtime framework. Consumers keep stream ownership and can integrate the decoder and frame builders into their own event loop, worker, or socket abstraction.
 
 For a concise Node async shape, use `Reactor` plus `AsyncNeuron`. For paired services, use `AegisSession` to turn `subscriptionPairing` / `advertisementPairing` secrets into transport-neutral pairing hashes, TFO bytes, and encrypted frames.
 
-Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceRole.Clients`, `Siblings`, `Cousins`, `Seeding` or `Sharding`), `serviceShardGroup`, `peerShardGroup` (`NO_SHARD_GROUP` when stateless), `port`, `secret`, `address`, `pairingToken` and `peerApplicationName`. Identify a peer by `(peerApplicationName, role, serviceShardGroup)`, or one pairing by its `secret`. `pairingToken` is transitional and opaque: pass the record to `AegisSession` and never read the token. Startup parameters (`PRDPAR02`) expose the container's own `applicationName`, `ownRoles`, `shardGroup`, `shardGroups` and `ownServices`. `singleHolderState(role, shardGroup)` reads the latest single-holder notice.
+Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceRole.Clients`, `Siblings`, `Cousins`, `Seeding` or `Sharding`), `serviceShardGroup`, `peerShardGroup` (`NO_SHARD_GROUP` when stateless), `port`, `secret`, `address`, `pairingToken` and `peerApplicationName`. Identify a peer by `(peerApplicationName, role, serviceShardGroup)`, or one pairing by its `secret`. `pairingToken` is transitional and opaque: pass the record to `AegisSession` and never read the token. Startup parameters (`PRDPAR03`) expose the container's own `applicationName`, `ownRoles`, `shardGroup`, `shardGroups` and `ownServices`. `singleHolderState(role, shardGroup)` reads the latest single-holder notice.
 
 The mesh pingpong example uses the neuron socket as one reactor source and pairings as the trigger for the application’s own IPv6 server/client work:
 

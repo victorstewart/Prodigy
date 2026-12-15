@@ -18,7 +18,7 @@ The corpus currently includes:
 - control-topic payloads
 - full outer frames with deterministic zero-filled padding
 - deterministic Aegis vectors for paired-service SDK layers
-- `malformed/*.bin`: invalid pairing payloads, `PRDPAR02` startup records, single-holder notices and stateful-member-retired notices, each derived from a valid fixture with one defect; every SDK's tests iterate the manifest's `malformed` list and assert the named decoder (`pairingPayload`, `containerParameters`, `singleHolderNotice` or `statefulMemberRetiredNotice`) rejects each file
+- `malformed/*.bin`: invalid pairing payloads, `PRDPAR03` startup records, single-holder notices and stateful-member-retired notices, each derived from a valid fixture with one defect; every SDK's tests iterate the manifest's `malformed` list and assert the named decoder (`pairingPayload`, `containerParameters`, `singleHolderNotice` or `statefulMemberRetiredNotice`) rejects each file
 
 ## Canonical Values
 
@@ -29,7 +29,7 @@ Every SDK checks these values for the wire protocol version in [the fixture mani
   - advertisement: `peer_shard_group = 0xFFFFFFFF`, peer `"Gateway"` (62-byte payload)
 - `payload.single_holder.holder.bin` (16 bytes): `version = 2`, role `clients`, `is_holder = 1`, `shard_group = 2`, `generation = 7`
 - `payload.stateful_member_retired.notice.bin` (77 bytes): `version = 2`, `sequence = 9`, `container_uuid` bytes `0x40..0x4f`, `address` bytes `0x50..0x5f`, `shard_group = 2`, `replacement_container_uuid` bytes `0x60..0x6f`, `replacement_address` bytes `0x70..0x7f`; the 25-byte ack fixture echoes `sequence = 9` and `container_uuid`
-- `startup.container_parameters.full.bin` (`PRDPAR02`): `uuid` bytes `0x80..0x8f`, `memory_mb = 512`, `storage_mb = 1024`, `logical_cores = 2`, `isolated_child_cgroups = [7]`, `background_child_cgroup = 8`, `neuron_fd = 3`, `low_cpu = 4`, `high_cpu = 5`, `application_name = "Inventory"`, `own_roles = 0x16`, `shard_group = 2`, `shard_groups = 4`, `own_services = [{clients, 2, 3210}, {siblings, 2, 3211}]`, one subscription pairing and one advertisement pairing equal to the two pairing fixtures (tail form, `activate` implied), `private6 = fd42::/64`, `just_crashed = 0`, `datacenter_unique_tag = 23`, `flags = [44, 55, 66]`, the credential bundle of `startup.credential_bundle.full.bin`, `deployment_id = 0x0005000000000009`, `task_attempt_number = 1`
+- `startup.container_parameters.full.bin` (`PRDPAR03`): `uuid` bytes `0x80..0x8f`, `memory_mb = 512`, `storage_mb = 1024`, `logical_cores = 2`, `isolated_child_cgroups = [7]`, `background_child_cgroup = 8`, `neuron_fd = 3`, `low_cpu = 4`, `high_cpu = 5`, `application_name = "Inventory"`, `own_roles = 0x16`, `shard_group = 2`, `shard_groups = 4`, `own_services = [{clients, 2, 3210}, {siblings, 2, 3211}]`, one subscription pairing and one advertisement pairing equal to the two pairing fixtures (tail form, `activate` implied), `private6 = fd42::/64`, `just_crashed = 0`, `datacenter_unique_tag = 23`, `flags = [44, 55, 66]`, the credential bundle of `startup.credential_bundle.full.bin`, `deployment_id = 0x0005000000000009`, `task_attempt_number = 1`
 
 The pairing bodies match the C++ reference encoder in [`../../pairing.wire.h`](../../pairing.wire.h) byte for byte.
 
