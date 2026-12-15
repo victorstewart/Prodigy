@@ -33113,7 +33113,7 @@ private:
     // Exact bounded schema: no environment fallback and no hidden authority.
     simdjson::dom::parser parser; simdjson::dom::element document;
     valid = valid && parser.parse(bytes.data(), bytes.size()).get(document) == simdjson::SUCCESS && document.type() == simdjson::dom::element_type::OBJECT;
-    const auto reject = [&]() { valid = false; failure.assign("invalid source baseline input: require exact mothership.nametag-source-baseline.v1 fields"_ctv); };
+    const auto reject = [&]() { valid = false; failure.assign("invalid source baseline input: use the exact mothership.nametag-source-baseline.v2 fields for new operations or the original JSON for retries"_ctv); };
     if (valid) {
       constexpr std::string_view fields[] = {"schema", "operationUUID", "clusterName", "clusterUUID", "probeDeploymentID", "hotDeploymentID", "coldDeploymentID", "radarDeploymentID", "pulseDeploymentID", "truthDeploymentID", "deadlineSeconds"};
       uint32_t seen = 0;
@@ -33159,7 +33159,7 @@ private:
         command = recordedIntent.command;
         valid = recordedIntent.ewrClusterName.equal(suppliedName) && recordedIntent.deadlineSeconds == deadlineSeconds &&
             prodigyStatefulStoreSourceBaselineCommandSameInput(suppliedCommand, command);
-        if (!valid) failure.assign("source baseline retry conflicts with its immutable EWR tuple"_ctv);
+        if (!valid) failure.assign("source baseline retry conflicts with the recorded operation input"_ctv);
       }
       if (valid && !intentFound) { command.action = ProdigyStatefulStoreSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
     }
@@ -33169,12 +33169,10 @@ private:
       valid = registry.getClusterByIdentity(suppliedName, ewr, &failure) &&
           ewr.clusterUUID == command.ewrClusterUUID &&
           mothershipNametagAllMastersPreparedSiteMatches(suppliedName, ewr);
-      if (!valid && failure.empty()) failure.assign("source baseline requires the registered EWR Vultr three-Brain cluster"_ctv);
+      if (!valid && failure.empty()) failure.assign("source baseline requires a registered cluster matching the requested identity and the preset site policy"_ctv);
     }
-    // Source population happens before its native content/watermark receipts
-    // exist.  Admit only the current EWR deployment/cohort shape here; the
-    // Probe readback remains an application proof and cannot be substituted
-    // for the later native source receipt owner.
+    // Source population precedes native watermark receipts. Check the
+    // preset's deployment requirements here and keep probe readback separate.
     if (valid && !found) {
       namespace policy = MothershipBaselinePolicy;
       policy::Site sourceSite = {};
@@ -33188,7 +33186,7 @@ private:
         reports[i] = &storage[i];
       }
       if (valid) valid = policy::ready(sourceSite, reports, command.hotColdShardGroups());
-      if (!valid && failure.empty()) failure.assign("source baseline requires ready EWR Hot/Cold/graph cohorts and the exact Truth writer"_ctv);
+      if (!valid && failure.empty()) failure.assign("source baseline requires ready store cohorts with exactly one serving writer in the single-writer group"_ctv);
     }
     MothershipStatefulStoreSourceBaselineExchange request = {}; request.command = command;
     if (valid && !found && command.protocolVersion == command.singleShardVersion) {
@@ -33204,7 +33202,7 @@ private:
       request.command.action = ProdigyStatefulStoreSourceBaselineAction::query;
       for (;;) { String queryFailure = {}; response = {};
         if (configureControlTarget(ewr.name.c_str(), &queryFailure) && requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, response, queryFailure) && mothershipStatefulStoreSourceBaselineExchangeResponseValid(request, response)) break;
-        if (Time::now<TimeResolution::ms>() >= command.deadlineAtMilliseconds) { valid = false; failure.assign("source baseline lacks an exact authenticated App11 readback before deadline"_ctv); break; }
+        if (Time::now<TimeResolution::ms>() >= command.deadlineAtMilliseconds) { valid = false; failure.assign("source baseline did not receive an exact authenticated probe readback before the deadline"_ctv); break; }
         ::usleep(100000);
       }
     }
@@ -33527,8 +33525,10 @@ int main(int argc, char *argv[])
     message.append("\truns a bounded application traffic probe through the Mothership-owned test provider\n");
     message.append("probeTestClusterTraffic [name|clusterUUID] [address] [port] [payload] [expected] [requestTimeoutMs] [sourceMachineIndex] [clients] [requestsPerClient] [intervalMs]\n");
     message.append("\truns a bounded persistent TCP workload and prints one JSON receipt per planned request\n");
-    message.append("nametagSourceBaseline [mothership.nametag-source-baseline.v1 JSON path]\n");
-    message.append("\tpersists and dispatches one EWR-only App11 source-population command from an exact bounded input; it is not a qualification row or native watermark substitute\n");
+    message.append("nametagSourceBaseline [mothership.nametag-source-baseline.v2 JSON path]\n");
+    message.append("\tStart a single-shard source baseline on a registered cluster matching the preset.\n");
+    message.append("\tRetry with the original JSON bytes. v1 is readback-only for previously recorded operations.\n");
+    message.append("\tThe probe receipt does not establish qualification or replace native watermarks.\n");
     message.append("registerLocalVMBoundary [cluster] [machineUUID] [boundaryUUID] [taskID] [hostAddress] [hostPort] [hostUser] [hostPrivateKey] [hostPublicKey] [statePath]\n");
     message.append("\tregisters the exact pinned external KVM owner for one VM member of a three-Brain deploymentMode=local cluster; Mothership owns and seals the launcher bytes\n");
     message.append("inspectLocalVMBoundaries [cluster]\n");
