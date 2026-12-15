@@ -7189,20 +7189,34 @@ static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineCommand&
   serializer.value8b(value.hotDeploymentID); serializer.value8b(value.coldDeploymentID); serializer.value8b(value.radarDeploymentID);
   serializer.value8b(value.pulseDeploymentID); serializer.value8b(value.truthDeploymentID);
   serializer.text1b(value.fixtureManifestSHA256, 64); serializer.value8b(value.deadlineAtMilliseconds); }
+
+// Resolve this command's fixed roles from the selected manifest. Other
+// products may omit these applications without losing the shared codec.
+struct ProdigySourceBaselineApplications {
+  std::optional<uint16_t> hot = MeshRegistry::presetApplicationID("Hot"_ctv);
+  std::optional<uint16_t> cold = MeshRegistry::presetApplicationID("Cold"_ctv);
+  std::optional<uint16_t> radar = MeshRegistry::presetApplicationID("Radar"_ctv);
+  std::optional<uint16_t> pulse = MeshRegistry::presetApplicationID("Pulse"_ctv);
+  std::optional<uint16_t> truth = MeshRegistry::presetApplicationID("Truth"_ctv);
+};
+
 static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyStatefulStoreSourceBaselineCommand& value)
-{ return (value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::version ||
+{
+  const ProdigySourceBaselineApplications apps = {};
+  return (value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::version ||
           value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) &&
       (value.action == ProdigyNametagSourceBaselineAction::execute || value.action == ProdigyNametagSourceBaselineAction::query) &&
       value.operationUUID != 0 && value.ewrClusterUUID != 0 && value.probeDeploymentID != 0 &&
       value.hotDeploymentID != 0 && value.coldDeploymentID != 0 && value.radarDeploymentID != 0 &&
       value.pulseDeploymentID != 0 && value.truthDeploymentID != 0 &&
       ApplicationConfig::extractApplicationID(value.probeDeploymentID) == 11 &&
-      ApplicationConfig::extractApplicationID(value.hotDeploymentID) == MeshRegistry::Hot::applicationID &&
-      ApplicationConfig::extractApplicationID(value.coldDeploymentID) == MeshRegistry::Cold::applicationID &&
-      ApplicationConfig::extractApplicationID(value.radarDeploymentID) == MeshRegistry::Radar::applicationID &&
-      ApplicationConfig::extractApplicationID(value.pulseDeploymentID) == MeshRegistry::Pulse::applicationID &&
-      ApplicationConfig::extractApplicationID(value.truthDeploymentID) == MeshRegistry::Truth::applicationID &&
-      prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && value.deadlineAtMilliseconds > 0; }
+      ApplicationConfig::extractApplicationID(value.hotDeploymentID) == apps.hot &&
+      ApplicationConfig::extractApplicationID(value.coldDeploymentID) == apps.cold &&
+      ApplicationConfig::extractApplicationID(value.radarDeploymentID) == apps.radar &&
+      ApplicationConfig::extractApplicationID(value.pulseDeploymentID) == apps.pulse &&
+      ApplicationConfig::extractApplicationID(value.truthDeploymentID) == apps.truth &&
+      prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && value.deadlineAtMilliseconds > 0;
+}
 
 class ProdigyStatefulStoreSourceBaselineStoreDigest {
 public:
@@ -7220,11 +7234,12 @@ static inline bool prodigyStatefulStoreSourceBaselineStoreDigestsValid(
       protocolVersion != ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) return false;
   const uint32_t groups = protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion ? 1u : 3u;
   if (values.size() != 3 + 2 * groups) return false;
+  const ProdigySourceBaselineApplications apps = {};
   for (const auto& value : values) {
-    const bool expected = ((value.applicationID == MeshRegistry::Hot::applicationID ||
-                            value.applicationID == MeshRegistry::Cold::applicationID) && value.shardGroup < groups) ||
-        ((value.applicationID == MeshRegistry::Pulse::applicationID || value.applicationID == MeshRegistry::Radar::applicationID ||
-          value.applicationID == MeshRegistry::Truth::applicationID) && value.shardGroup == 0);
+    const bool expected =
+        ((value.applicationID == apps.hot || value.applicationID == apps.cold) && value.shardGroup < groups) ||
+        ((value.applicationID == apps.pulse || value.applicationID == apps.radar ||
+          value.applicationID == apps.truth) && value.shardGroup == 0);
     if (!expected || !prodigyIsSHA256HexDigest(value.digest)) return false;
     for (const auto& prior : values)
       if (&prior != &value && prior.applicationID == value.applicationID && prior.shardGroup == value.shardGroup) return false;

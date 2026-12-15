@@ -10,9 +10,8 @@ int main()
 {
   using namespace MeshRegistry;
   auto matchesApplication = [](const String& name, uint16_t id) {
-    const auto forward = applicationIDMappings.find(name);
     const auto reverse = applicationNameMappings.find(id);
-    return forward != applicationIDMappings.end() && forward->second == id &&
+    return presetApplicationID(name) == id &&
            reverse != applicationNameMappings.end() && reverse->second.equals(name);
   };
   auto matchesService = [](const String& name, uint64_t value) {
@@ -21,6 +20,8 @@ int main()
   };
   if (!matchesApplication("DNS"_ctv, 1) || !matchesService("MeshRegistry::DNS::resolver"_ctv, MeshRegistry::DNS::resolver))
     return 1;
+
+  if (presetApplicationID("missing.preset"_ctv).has_value()) return 5;
 
   unsigned applications = 1;
   unsigned services = 1;

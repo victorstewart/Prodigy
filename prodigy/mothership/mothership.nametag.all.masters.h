@@ -54,7 +54,7 @@ static inline bool mothershipNametagDatabasePlanReportsAuthentic(const Deploymen
 }
 
 static inline bool mothershipNametagAllMastersDeploymentReadyForSeedSelection(const DeploymentIdentityReport& report,
-    uint128_t clusterUUID, uint64_t deploymentID, uint16_t applicationID, uint32_t groups,
+    uint128_t clusterUUID, uint64_t deploymentID, std::optional<uint16_t> applicationID, uint32_t groups,
     DeploymentIdentityStoreKind kind)
 {
   if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 4) || !report.found || !report.live || !report.isStateful ||
@@ -82,7 +82,7 @@ static inline uint128_t mothershipNametagTruthWriterContainerObserved(const Depl
   // its current runtime advertisement.
   if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 4) || !report.found || !report.live || !report.isStateful ||
       report.clusterUUID != site.clusterUUID || report.deploymentID != site.truthDeploymentID ||
-      report.applicationID != MeshRegistry::Truth::applicationID || report.nShardGroups != 1 ||
+      report.applicationID != ProdigySourceBaselineApplications{}.truth || report.nShardGroups != 1 ||
       report.nTarget != 3 || report.nDeployed != 3 || report.nHealthy != 3 ||
       report.statefulRuntimeCohort.size() != 3) return 0;
   uint128_t writer = 0;
@@ -113,15 +113,16 @@ static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const Mo
     const DeploymentIdentityReport& cold, const DeploymentIdentityReport& radar,
     const DeploymentIdentityReport *truth, uint32_t hotColdGroups)
 {
+  const ProdigySourceBaselineApplications apps = {};
   return (hotColdGroups != 1 || mothershipNametagDatabasePlanReportsAuthentic(pulse, hot, cold, radar, truth)) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(pulse, site.clusterUUID, site.pulseDeploymentID,
-             MeshRegistry::Pulse::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
+             apps.pulse, 1, DeploymentIdentityStoreKind::graph) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(hot, site.clusterUUID, site.hotDeploymentID,
-             MeshRegistry::Hot::applicationID, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
+             apps.hot, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(cold, site.clusterUUID, site.coldDeploymentID,
-             MeshRegistry::Cold::applicationID, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
+             apps.cold, hotColdGroups, DeploymentIdentityStoreKind::kv) &&
       mothershipNametagAllMastersDeploymentReadyForSeedSelection(radar, site.clusterUUID, site.radarDeploymentID,
-             MeshRegistry::Radar::applicationID, 1, DeploymentIdentityStoreKind::graph) &&
+             apps.radar, 1, DeploymentIdentityStoreKind::graph) &&
       ((site.truthDeploymentID == 0 && truth == nullptr) || (site.truthDeploymentID != 0 && truth != nullptr &&
        mothershipNametagTruthWriterObserved(*truth, site)));
 }
