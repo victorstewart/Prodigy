@@ -7408,16 +7408,23 @@ static inline bool prodigyStatefulStoreSourceBaselineReceiptEmpty(const ProdigyS
       value.deadlineAtMilliseconds == 0 && value.observedAtMilliseconds == 0 && value.storeDigests.empty();
 }
 
-// Execute and query differ only in the direction they travel.  The operation
-// tuple itself must match exactly at every replay/cache boundary.
-static inline bool prodigyStatefulStoreSourceBaselineCommandSameOperation(
+// Retries supply the same input before admission assigns an absolute deadline.
+// Execute and query carry the same input regardless of their direction.
+static inline bool prodigyStatefulStoreSourceBaselineCommandSameInput(
     const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right)
 {
   return left.protocolVersion == right.protocolVersion && left.operationUUID == right.operationUUID &&
       left.ewrClusterUUID == right.ewrClusterUUID && left.probeDeploymentID == right.probeDeploymentID &&
       left.hotDeploymentID == right.hotDeploymentID && left.coldDeploymentID == right.coldDeploymentID &&
       left.radarDeploymentID == right.radarDeploymentID && left.pulseDeploymentID == right.pulseDeploymentID &&
-      left.truthDeploymentID == right.truthDeploymentID && left.fixtureManifestSHA256 == right.fixtureManifestSHA256 &&
+      left.truthDeploymentID == right.truthDeploymentID && left.fixtureManifestSHA256 == right.fixtureManifestSHA256;
+}
+
+// Once admitted, every replay and cache lookup must also match the frozen deadline.
+static inline bool prodigyStatefulStoreSourceBaselineCommandSameOperation(
+    const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right)
+{
+  return prodigyStatefulStoreSourceBaselineCommandSameInput(left, right) &&
       left.deadlineAtMilliseconds == right.deadlineAtMilliseconds;
 }
 

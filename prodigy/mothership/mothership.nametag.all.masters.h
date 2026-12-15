@@ -40,6 +40,7 @@ namespace MothershipBaselinePolicy {
   using Site = MothershipNametagAllMastersSite;
   struct Role : Store {
     uint64_t Site::*deployment;
+    uint64_t ProdigyStatefulStoreSourceBaselineCommand::*commandDeployment;
     std::optional<uint16_t> ProdigySourceBaselineApplications::*application;
   };
 
@@ -55,7 +56,8 @@ namespace MothershipBaselinePolicy {
   inline constexpr uint32_t brains = count;
 #define PRODIGY_BASELINE_STORE(role, kind, groups, writer) \
   inline constexpr Role role{{DeploymentIdentityStoreKind::kind, groups, Writer::writer}, \
-      &Site::role##DeploymentID, &ProdigySourceBaselineApplications::role};
+      &Site::role##DeploymentID, &ProdigyStatefulStoreSourceBaselineCommand::role##DeploymentID, \
+      &ProdigySourceBaselineApplications::role};
 #ifdef PRODIGY_MESH_PRESET_MANIFEST
 #include PRODIGY_MESH_PRESET_MANIFEST
 #endif
