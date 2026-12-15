@@ -566,12 +566,10 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   {
     tracking.acknowledgedGeneration = acknowledgement.generation;
     tracking.acknowledgedTransitionDigest.assign(acknowledgement.transitionDigest);
-    if (tracking.servicesAwaitingApplicationIDs && authorityCommitTimeoutMs && applicationIDFrontierReady() &&
-        acknowledgement.generation == masterAuthorityRuntimeState.generation)
+    if (tracking.servicesAwaitingApplicationIDs)
     {
-      tracking.servicesAwaitingApplicationIDs = false;
       const auto before = peer->wBuffer.size();
-      appendReservedApplicationServices(peer);
+      appendConfirmedApplicationServices(peer, tracking);
       if (peer->wBuffer.size() > before && peerSocketActive(peer)) Ring::queueSend(peer);
     }
   }
