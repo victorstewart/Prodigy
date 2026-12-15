@@ -12169,13 +12169,18 @@ private:
     // one. Never repeat the addition, even if the transport calls it retryable.
     if (requestTopicRoundTrip(MothershipTopic::deltaMachineBudget, request, response, failure))
     {
-      if (response.schema.equals(request.schema) && response.hasTopology && response.budget <= INT32_MAX)
+      if (response.schema.equals(request.schema) && response.hasTopology && response.budget <= INT32_MAX &&
+          response.operationID.equals(request.operationID) &&
+          (request.operationID.empty() ? !response.replayed : response.delta == request.delta))
         return true;
       failure.assign("invalid deltaMachineBudget receipt"_ctv);
     }
     if (!mothershipFailureIsNonRetryable(failure))
     {
-      failure.append(". Budget outcome is indeterminate. Read back the budget and do not retry the delta"_ctv);
+      if (request.operationID.empty())
+        failure.append(". Budget outcome is indeterminate. Read back the budget and do not retry the delta"_ctv);
+      else
+        failure.append(". Budget outcome is indeterminate. Keep the original operationID, schema and delta. Do not issue a new change"_ctv);
       mothershipMarkFailureNonRetryable(failure);
     }
     return false;
@@ -22195,6 +22200,7 @@ LOCAL_RUNTIME
     }
 
     String schema = {};
+    String operationID = {};
     int64_t delta = 0;
     bool sawSchema = false;
     bool sawDelta = false;
@@ -22205,18 +22211,34 @@ LOCAL_RUNTIME
 
       if (key.equal("schema"_ctv))
       {
-        if (field.value.type() != simdjson::dom::element_type::STRING)
+        std::string_view text;
+        if (sawSchema || field.value.get(text) != simdjson::SUCCESS || text.empty() || text.find('\0') != std::string_view::npos)
         {
-          basics_log("deltaMachineBudget.schema requires string\n");
+          basics_log("deltaMachineBudget.schema requires one non-empty string\n");
           exit(EXIT_FAILURE);
         }
 
-        schema.assign(field.value.get_c_str());
+        schema.assign(text);
         sawSchema = true;
+      }
+      else if (key.equal("operationID"_ctv))
+      {
+        std::string_view text;
+        if (!operationID.empty() || field.value.get(text) != simdjson::SUCCESS)
+        {
+          basics_log("deltaMachineBudget.operationID requires one UUID string\n");
+          exit(EXIT_FAILURE);
+        }
+        operationID.assign(text);
+        if (!prodigyCanonicalOperationUUID(operationID))
+        {
+          basics_log("deltaMachineBudget.operationID requires a canonical lowercase UUID\n");
+          exit(EXIT_FAILURE);
+        }
       }
       else if (key.equal("delta"_ctv))
       {
-        if (field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(delta) != simdjson::SUCCESS)
+        if (sawDelta || field.value.type() != simdjson::dom::element_type::INT64 || field.value.get(delta) != simdjson::SUCCESS)
         {
           basics_log("deltaMachineBudget.delta invalid\n");
           exit(EXIT_FAILURE);
@@ -22237,11 +22259,23 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    MothershipProdigyCluster desiredCluster = controlCluster;
-    if (mothershipDeltaClusterMachineBudget(desiredCluster.machineSchemas, schema, delta, nullptr, &failure) == false)
+    if (!operationID.empty() && schema.size() > prodigyMachineBudgetSchemaMaximumBytes)
     {
-      basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
+      basics_log("deltaMachineBudget.schema too long for identified request\n");
       exit(EXIT_FAILURE);
+    }
+
+    MothershipProdigyCluster desiredCluster = controlCluster;
+    if (!mothershipDeltaClusterMachineBudget(desiredCluster.machineSchemas, schema, delta, nullptr, &failure))
+    {
+      if (operationID.empty())
+      {
+        basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      // A prior reduction or deletion can make this local calculation invalid.
+      // Brain checks its receipt first and validates fresh deltas against its own cap.
+      failure.clear();
     }
 
     MothershipProviderCredential referencedCredential = {};
@@ -22260,19 +22294,37 @@ LOCAL_RUNTIME
     DeltaMachineBudget request = {};
     request.schema = schema;
     request.delta = delta;
+    request.operationID = operationID;
 
     DeltaMachineBudget response = {};
     if (requestDeltaMachineBudget(request, response, failure) == false)
     {
       MothershipProdigyCluster refreshCluster = controlCluster;
       persistClusterRefreshFailure(refreshCluster, failure);
-      basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
+      basics_log("deltaMachineBudget success=0 name=%s operationID=%s failure=%s\n",
+                 controlCluster.name.c_str(), operationID.empty() ? "legacy" : operationID.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
+    }
+
+    // A receipt describes the original operation, even if the row has since
+    // changed or disappeared. It must never replace the current registry.
+    if (response.replayed)
+    {
+      basics_log("deltaMachineBudget success=1 name=%s schema=%s operationID=%s replayed=1 budget=%u changed=0\n",
+                 controlCluster.name.c_str(), schema.c_str(), response.operationID.c_str(), unsigned(response.budget));
+      return;
     }
 
     // The local preflight can be stale. Persist and display the cap confirmed
     // by the Brain, including zero, without applying the delta a second time.
-    mothershipFindClusterMachineSchema(desiredCluster.machineSchemas, schema)->budget = response.budget;
+    auto *row = mothershipFindClusterMachineSchema(desiredCluster.machineSchemas, schema);
+    if (!row)
+    {
+      basics_log("deltaMachineBudget success=0 name=%s operationID=%s budget=%u confirmed but local schema missing. Refresh the registry and do not retry the delta.\n",
+                 controlCluster.name.c_str(), operationID.c_str(), unsigned(response.budget));
+      exit(EXIT_FAILURE);
+    }
+    row->budget = response.budget;
     const bool changed = !mothershipEqualClusterMachineSchemas(controlCluster.machineSchemas, desiredCluster.machineSchemas);
     desiredCluster.topology = response.topology;
     desiredCluster.lastRefreshMs = Time::now<TimeResolution::ms>();
@@ -22282,19 +22334,20 @@ LOCAL_RUNTIME
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
       if (clusterRegistry.upsertCluster(desiredCluster, &desiredCluster, &failure) == false)
       {
-        basics_log("deltaMachineBudget success=0 name=%s budget=%u confirmed but registry update failed. Read back the budget and do not retry the delta. failure=%s\n",
-                   controlCluster.name.c_str(), unsigned(response.budget), failure.c_str());
+        basics_log("deltaMachineBudget success=0 name=%s operationID=%s budget=%u confirmed but registry update failed. Read back the budget and do not retry the delta. failure=%s\n",
+                   controlCluster.name.c_str(), operationID.empty() ? "legacy" : operationID.c_str(), unsigned(response.budget), failure.c_str());
         exit(EXIT_FAILURE);
       }
     }
 
-    basics_log("deltaMachineBudget success=1 name=%s schema=%s budget=%u changed=%d topologyVersion=%llu topologyMachines=%u\n",
+    basics_log("deltaMachineBudget success=1 name=%s schema=%s budget=%u changed=%d topologyVersion=%llu topologyMachines=%u operationID=%s replayed=0\n",
                desiredCluster.name.c_str(),
                schema.c_str(),
                unsigned(response.budget),
                int(changed),
                (unsigned long long)desiredCluster.topology.version,
-               unsigned(desiredCluster.topology.machines.size()));
+               unsigned(desiredCluster.topology.machines.size()),
+               response.operationID.empty() ? "legacy" : response.operationID.c_str());
     printManagedCluster(desiredCluster);
   }
 
@@ -33481,7 +33534,9 @@ int main(int argc, char *argv[])
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
     message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
-    message.append("\tremote clusters only; requires an existing schema row, adds a signed delta to its budget, rejects a reduction below zero, and reconciles\n");
+    message.append("\tremote clusters only. Supply schema and signed delta to update an existing budget and reconcile. Reductions below zero are rejected.\n");
+    message.append("\tOn enabled clusters, add operationID (canonical lowercase UUID) to identify one change. Omit it for legacy behavior.\n");
+    message.append("\tReuse the ID only with the original schema and delta. replayed=1 reports the original budget, not the current cap.\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
     message.append("removeCluster [name|clusterUUID]\n");
