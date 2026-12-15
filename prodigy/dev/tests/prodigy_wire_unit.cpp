@@ -2304,7 +2304,7 @@ static void testStartupParametersV2(TestSuite& suite)
   // backgroundChildCgroup is -1 or an FD of at least 3 in both startup
   // forms: each writer refuses, and each reader rejects, anything else.
   {
-    bool compactRefuses = true, fullRefuses = true, compactRejects = true, fullRejects = true, absentRoundTrips = false;
+    bool compactRefuses = true, fullRefuses = true, compactRejects = true, fullRejects = true;
     for (int32_t invalid : {-2, 0, 1, 2})
     {
       ContainerParameters bad = decoded;
@@ -2340,16 +2340,25 @@ static void testStartupParametersV2(TestSuite& suite)
       }
       else compactRejects = fullRejects = false;
     }
-    ContainerParameters absent = decoded, absentBack = {}, absentFullBack = {};
-    absent.backgroundChildCgroup = -1;
-    String absentCompact = {}, absentFull = {};
-    absentRoundTrips = ProdigyWire::serializeContainerParameters(absentCompact, absent) &&
-        ProdigyWire::deserializeContainerParameters(absentCompact, absentBack) && absentBack.backgroundChildCgroup == -1 &&
-        ProdigyWire::serializeFullContainerParameters(absentFull, absent) &&
-        ProdigyWire::deserializeFullContainerParameters(absentFull, absentFullBack) && absentFullBack.backgroundChildCgroup == -1;
+    auto roundTrips = [&](int32_t fd) {
+      ContainerParameters expected = decoded;
+      expected.backgroundChildCgroup = fd;
+      expected.neuronFD = 11; // The original fixture's neuronFD is also the minimum valid child FD.
+      auto matches = [&](const ContainerParameters& result) {
+        return result.isolatedChildCgroups == expected.isolatedChildCgroups &&
+               result.backgroundChildCgroup == fd && result.neuronFD == expected.neuronFD;
+      };
+      String compact = {}, full = {};
+      ContainerParameters compactBack = {}, fullBack = {};
+      return ProdigyWire::serializeContainerParameters(compact, expected) &&
+          ProdigyWire::deserializeContainerParameters(compact, compactBack) && matches(compactBack) &&
+          ProdigyWire::serializeFullContainerParameters(full, expected) &&
+          ProdigyWire::deserializeFullContainerParameters(full, fullBack) && matches(fullBack);
+    };
     suite.expect(compactRefuses && fullRefuses, "startup_writers_refuse_a_background_child_cgroup_below_3_other_than_minus_1");
     suite.expect(compactRejects && fullRejects, "startup_readers_reject_a_background_child_cgroup_below_3_other_than_minus_1");
-    suite.expect(absentRoundTrips && ContainerParameters {}.backgroundChildCgroup == -1,
+    suite.expect(roundTrips(3), "startup_forms_carry_the_minimum_background_child_descriptor");
+    suite.expect(roundTrips(-1) && ContainerParameters {}.backgroundChildCgroup == -1,
                  "startup_forms_carry_an_absent_background_child_as_minus_1");
   }
   // Every byte this layout owns re-encodes exactly.  The embedded credential
