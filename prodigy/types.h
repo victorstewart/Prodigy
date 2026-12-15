@@ -11530,10 +11530,18 @@ public:
   uint64_t highWaterVersionID = 0;
   String artifactSHA256;
   String planSHA256;
+  // Unlike the high-water hashes, the first conditional assignment belongs
+  // to the application forever. Only a new reservation may opt in.
+  bool conditionalGenesisEligible = false;
+  uint64_t initialConditionalDeploymentID = 0;
+  uint64_t initialConditionalOperationID = 0;
 
   bool operator==(const ProdigyDeploymentVersionReservation& other) const
   {
     return applicationID == other.applicationID && highWaterVersionID == other.highWaterVersionID &&
+        conditionalGenesisEligible == other.conditionalGenesisEligible &&
+        initialConditionalDeploymentID == other.initialConditionalDeploymentID &&
+        initialConditionalOperationID == other.initialConditionalOperationID &&
         artifactSHA256.equals(other.artifactSHA256) && planSHA256.equals(other.planSHA256);
   }
   bool operator!=(const ProdigyDeploymentVersionReservation& other) const { return !(*this == other); }
@@ -11542,6 +11550,14 @@ public:
 template <typename S>
 static void serialize(S&& serializer, ProdigyDeploymentVersionReservation& reservation)
 {
+  // v36 stays positional. Clear any reused reader storage before reading
+  // the optional v47 tail in the enclosing authority record.
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    reservation.conditionalGenesisEligible = false;
+    reservation.initialConditionalDeploymentID = 0;
+    reservation.initialConditionalOperationID = 0;
+  }
   serializer.value2b(reservation.applicationID);
   serializer.value8b(reservation.highWaterVersionID);
   serializer.text1b(reservation.artifactSHA256, 64);
@@ -11550,6 +11566,11 @@ static void serialize(S&& serializer, ProdigyDeploymentVersionReservation& reser
 
 static inline bool prodigyDeploymentVersionReservationValid(const ProdigyDeploymentVersionReservation& reservation)
 {
+  if (reservation.initialConditionalDeploymentID || reservation.initialConditionalOperationID)
+  {
+    if (!reservation.conditionalGenesisEligible || !reservation.initialConditionalOperationID ||
+        reservation.initialConditionalDeploymentID != ((uint64_t(reservation.applicationID) << 48) | 1)) return false;
+  }
   return reservation.applicationID != 0 && reservation.highWaterVersionID != 0 &&
       reservation.highWaterVersionID <= prodigyDeploymentVersionMaximumID &&
       prodigyIsSHA256HexDigest(reservation.artifactSHA256) && prodigyIsSHA256HexDigest(reservation.planSHA256);
@@ -11565,6 +11586,61 @@ static inline bool prodigyDeploymentVersionReservationsValid(const Vector<Prodig
         (index && reservations[index - 1].applicationID >= reservations[index].applicationID)) return false;
   }
   return true;
+}
+
+static inline bool prodigyHasConditionalGenesisReservations(const Vector<ProdigyDeploymentVersionReservation>& reservations)
+{
+  return std::any_of(reservations.begin(), reservations.end(),
+      [](const auto& reservation) { return reservation.conditionalGenesisEligible; });
+}
+
+// Both vectors are canonical by application ID. A later snapshot may skip
+// versions, but cannot retrofit legacy eligibility or reuse a bound slot.
+static inline bool prodigyDeploymentVersionReservationsPreserved(
+    const Vector<ProdigyDeploymentVersionReservation>& previous,
+    const Vector<ProdigyDeploymentVersionReservation>& incoming)
+{
+  if (!prodigyDeploymentVersionReservationsValid(previous) || !prodigyDeploymentVersionReservationsValid(incoming))
+    return false;
+  auto next = incoming.begin();
+  for (const auto& prior : previous)
+  {
+    while (next != incoming.end() && next->applicationID < prior.applicationID) ++next;
+    if (next == incoming.end() || next->applicationID != prior.applicationID ||
+        next->highWaterVersionID < prior.highWaterVersionID ||
+        next->conditionalGenesisEligible != prior.conditionalGenesisEligible) return false;
+    if (next->highWaterVersionID == prior.highWaterVersionID &&
+        (!next->artifactSHA256.equals(prior.artifactSHA256) || !next->planSHA256.equals(prior.planSHA256))) return false;
+    if ((prior.initialConditionalDeploymentID || prior.highWaterVersionID != 1) &&
+        (next->initialConditionalDeploymentID != prior.initialConditionalDeploymentID ||
+         next->initialConditionalOperationID != prior.initialConditionalOperationID)) return false;
+    ++next;
+  }
+  return true;
+}
+
+// v47 has exactly one tag per v36 row. Only a bound assignment carries
+// the extra IDs. No second application index or separately ordered list.
+template <typename S, typename Reservations>
+static inline bool prodigyConditionalGenesisTail(S& serializer, Reservations& reservations)
+{
+  bool present = false;
+  for (auto& reservation : reservations)
+  {
+    uint8_t tag = !reservation.conditionalGenesisEligible ? 0 : reservation.initialConditionalDeploymentID ? 2 : 1;
+    serializer.value1b(tag);
+    if (tag > 2) return false;
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      reservation.conditionalGenesisEligible = tag != 0;
+    if (tag == 2)
+    {
+      serializer.value8b(reservation.initialConditionalDeploymentID);
+      serializer.value8b(reservation.initialConditionalOperationID);
+      if (!reservation.initialConditionalDeploymentID || !prodigyDeploymentVersionReservationValid(reservation)) return false;
+    }
+    present |= tag != 0;
+  }
+  return present;
 }
 
 // Records are canonical by strictly increasing sequence, every sequence was
@@ -13343,7 +13419,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t resizeAdoptionVersion = 45;
   // Version 46 appends the ID-sorted receipts to the cumulative v45 layout.
   constexpr uint64_t machineBudgetReceiptVersion = 46;
-  constexpr uint64_t explicitVersion = machineBudgetReceiptVersion;
+  constexpr uint64_t conditionalGenesisVersion = 47;
+  constexpr uint64_t explicitVersion = conditionalGenesisVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -13454,10 +13531,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
-    if (!state.machineBudgetReceipts.empty())
+    const bool conditionalGenesis = prodigyHasConditionalGenesisReservations(state.deploymentVersionReservations);
+    if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
+    if (conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = machineBudgetReceiptVersion;
+      version = conditionalGenesis ? conditionalGenesisVersion : machineBudgetReceiptVersion;
       applyVersionLayout(version);
     }
     else if (!state.resizeAdoptions.empty() || state.nextResizeDeltaID != 1)
@@ -14127,6 +14206,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.machineBudgetReceipts.clear();
+  if (version >= conditionalGenesisVersion &&
+      !prodigyConditionalGenesisTail(serializer, state.deploymentVersionReservations))
+  {
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    return;
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

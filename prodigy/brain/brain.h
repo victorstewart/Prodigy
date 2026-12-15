@@ -14510,6 +14510,8 @@ public:
       restoredRuntimeState.updateSelfFollowerReadyPeerKeys.clear();
     }
     if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, restoredRuntimeState) ||
+        !prodigyDeploymentVersionReservationsPreserved(masterAuthorityRuntimeState.deploymentVersionReservations,
+                                                      restoredRuntimeState.deploymentVersionReservations) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             restoredRuntimeState.pendingAddMachinesOperations,
             restoredRuntimeState.pendingAddMachinesProvisioningIntents) ||
@@ -14778,6 +14780,8 @@ public:
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
     if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, incoming) ||
+        !prodigyDeploymentVersionReservationsPreserved(masterAuthorityRuntimeState.deploymentVersionReservations,
+                                                      incoming.deploymentVersionReservations) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
@@ -15005,6 +15009,8 @@ public:
     // its receipt. Revalidate before projection; a rejected apply sends no
     // authority ACK, so the existing sender will retry after work settles.
     if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, prepared.runtimeState) ||
+        !prodigyDeploymentVersionReservationsPreserved(masterAuthorityRuntimeState.deploymentVersionReservations,
+                                                      prepared.runtimeState.deploymentVersionReservations) ||
         !masterAuthorityMachineFragmentAssignmentsPreserved(
             prepared.runtimeState.machineFragmentAssignments) ||
         !machineFragmentAssignmentsMatchLiveContainers(
