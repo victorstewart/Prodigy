@@ -323,6 +323,7 @@ static bool equalWormhole(const Wormhole& lhs, const Wormhole& rhs)
 static bool equalContainerParameters(const ContainerParameters& lhs, const ContainerParameters& rhs)
 {
   if (lhs.uuid != rhs.uuid ||
+      lhs.statefulTopology != rhs.statefulTopology ||
       lhs.deploymentID != rhs.deploymentID ||
       lhs.taskAttemptNumber != rhs.taskAttemptNumber ||
       lhs.memoryMB != rhs.memoryMB ||
@@ -2654,9 +2655,73 @@ static void testMachineBudgetReceipts(TestSuite& suite)
                "machine_budget_at_capacity_refuses_new_without_eviction");
 }
 
+static void testConditionalSlotTopology(TestSuite& suite)
+{
+  StatefulTopology topology = {};
+  topology.shardGroup = 1;
+  topology.workerCount = 8;
+  topology.topologyEpoch = 11;
+  topology.sourceEpoch = 10;
+  topology.targetEpoch = 11;
+  topology.bridgeMode = StatefulTopologyBridgeMode::bidirectional;
+  topology.servingMode = StatefulTopologyServingMode::serve;
+  String legacy = {};
+  suite.expect(BitseryEngine::serialize(legacy, topology) && legacy.size() == 30 && legacy.data()[29] == 3,
+               "conditional_slot_legacy_bridge_unchanged");
+
+  topology.conditionalSlotRevision = 19;
+  StatefulTopology decoded = {};
+  for (uint8_t slot = 0; slot <= 3; ++slot)
+  {
+    topology.conditionalSlot = slot;
+    String bytes = {};
+    suite.expect(BitseryEngine::serialize(bytes, topology) && bytes.size() == 40 && bytes.data()[29] == 0x83 &&
+                     bytes.data()[30] == 1 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == topology,
+                 "conditional_slot_standby_and_owners_preserve_worker_topology");
+  }
+  suite.expect(BitseryEngine::deserializeSafe(legacy, decoded) && !decoded.hasConditionalSlotExtension(),
+               "conditional_slot_legacy_decode_clears_assignment");
+  String malformed = {};
+  if (!BitseryEngine::serialize(malformed, topology) || malformed.size() != 40)
+  {
+    suite.expect(false, "conditional_slot_fixture_encodes");
+    return;
+  }
+  malformed.data()[30] = 2;
+  suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "conditional_slot_unknown_version");
+  malformed.data()[30] = 1;
+  malformed.data()[31] = 4;
+  suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "conditional_slot_fourth_owner_refused");
+  malformed.data()[31] = 0;
+  std::memset(malformed.data() + 32, 0, 8);
+  suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "conditional_slot_zero_revision_refused");
+
+  ContainerParameters startup = {}, received = {};
+  startup.applicationName.assign("Inventory"_ctv);
+  startup.shardGroups = 2;
+  startup.shardGroup = topology.shardGroup;
+  startup.statefulTopology = topology;
+  String output = {};
+  suite.expect(!ProdigyWire::serializeContainerParameters(output, startup) && output.size() == 0 &&
+                   ProdigyWire::serializeFullContainerParameters(output, startup) &&
+                   ProdigyWire::deserializeStartupContainerParameters(output, received) &&
+                   received.statefulTopology == topology,
+               "conditional_slot_only_full_startup_carries_assignment");
+  startup.shardGroup = 0;
+  suite.expect(!ProdigyWire::serializeFullContainerParameters(output, startup), "conditional_slot_wrong_group_refused");
+  startup.shardGroup = topology.shardGroup;
+  startup.statefulTopology.conditionalSlotRevision = 0;
+  suite.expect(!ProdigyWire::serializeFullContainerParameters(output, startup), "conditional_slot_owner_needs_revision");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
+  if (argc == 2 && std::strcmp(argv[1], "--conditional-slot") == 0)
+  {
+    testConditionalSlotTopology(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--machine-budget-receipts") == 0)
   {
     testMachineBudgetReceipts(suite);
@@ -2668,6 +2733,7 @@ int main(int argc, char **argv)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   testMachineBudgetReceipts(suite);
+  testConditionalSlotTopology(suite);
   testResizeAdoptionDecisions(suite);
   testResizeAdoptionWaitsForTheReadyFrame(suite);
   suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),

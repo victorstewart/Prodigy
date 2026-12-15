@@ -1352,7 +1352,8 @@ static bool extractStartupPairings(Reader& reader, Vector<ProdigyPairingFrame>& 
 static bool serializeContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();
-  if (parameters.ownServices.size() > maxWireCollectionElements ||
+  if (parameters.statefulTopology.hasConditionalSlotExtension() ||
+      parameters.ownServices.size() > maxWireCollectionElements ||
       parameters.subscriptionPairings.size() > maxWireCollectionElements ||
       parameters.advertisementPairings.size() > maxWireCollectionElements ||
       parameters.flags.size() > std::numeric_limits<uint32_t>::max() ||
@@ -1564,11 +1565,20 @@ static bool containerParametersUsesFullHeader(const String& input)
          std::memcmp(input.data(), fullContainerParametersMagic, sizeof(fullContainerParametersMagic)) == 0;
 }
 
+static bool startupConditionalSlotValid(const ContainerParameters& parameters)
+{
+  const StatefulTopology& topology = parameters.statefulTopology;
+  return !topology.hasConditionalSlotExtension() ||
+      (topology.conditionalSlotValid() && parameters.shardGroup < parameters.shardGroups &&
+       topology.shardGroup == parameters.shardGroup);
+}
+
 // PRDPBF02 then the Bitsery ContainerParameters.
 static bool serializeFullContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();
-  if (parameters.ownServices.size() > prodigyContainerPairingsMax ||
+  if (!startupConditionalSlotValid(parameters) ||
+      parameters.ownServices.size() > prodigyContainerPairingsMax ||
       parameters.subscriptionPairings.size() > prodigyContainerPairingsMax ||
       parameters.advertisementPairings.size() > prodigyContainerPairingsMax ||
       prodigyBackgroundChildCgroupValid(parameters.backgroundChildCgroup) == false ||
@@ -1600,7 +1610,7 @@ static bool deserializeFullContainerParameters(const String& input, ContainerPar
   }
   for (ProdigyPairingFrame& pairing : decoded.subscriptionPairings) pairing.activate = true;
   for (ProdigyPairingFrame& pairing : decoded.advertisementPairings) pairing.activate = true;
-  if (prodigyContainerParametersIdentityValid(decoded) == false)
+  if (!startupConditionalSlotValid(decoded) || prodigyContainerParametersIdentityValid(decoded) == false)
   {
     return false;
   }
