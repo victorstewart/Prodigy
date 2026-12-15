@@ -1,6 +1,8 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
+#include <networking/includes.h>
+#include <services/debug.h>
 #include <services/prodigy.h>
 #include <prodigy/sdk/cpp/prodigy_service_role.h>
 
@@ -17,7 +19,7 @@ int main()
     const auto entry = serviceMappings.find(name);
     return entry != serviceMappings.end() && entry->second == value;
   };
-  if (!matchesApplication("DNS"_ctv, 1) || !matchesService("MeshRegistry::DNS::resolver"_ctv, DNS::resolver))
+  if (!matchesApplication("DNS"_ctv, 1) || !matchesService("MeshRegistry::DNS::resolver"_ctv, MeshRegistry::DNS::resolver))
     return 1;
 
   unsigned applications = 1;
@@ -28,7 +30,7 @@ int main()
   ++applications;
 #define PRODIGY_MESH_ROLE(app, role) \
   static_assert(MeshRegistry::app::role == MeshServices::generateStatefulService( \
-      MeshRegistry::app::applicationID, uint8_t(ProdigySDK::ServiceRole::role))); \
+      MeshRegistry::app::applicationID, std::uint8_t(ProdigySDK::ServiceRole::role))); \
   if (!matchesService("MeshRegistry::" #app "::" #role, MeshRegistry::app::role)) return 3; \
   ++services;
 #ifdef PRODIGY_MESH_PRESET_MANIFEST
