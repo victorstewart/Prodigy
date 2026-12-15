@@ -3149,7 +3149,10 @@ public:
   {
     for (uint32_t candidate = nextReservableApplicationID; candidate <= UINT16_MAX; candidate += 1)
     {
-      if (candidate == 0)
+      // The source probe has a deployment ID but no public mesh name.
+      // Leave that number available for an explicit reservation.
+      if (candidate == 0 ||
+          (MeshRegistry::sourceBaselineProbeDeclared && candidate == MeshRegistry::sourceBaselineProbeID))
       {
         continue;
       }

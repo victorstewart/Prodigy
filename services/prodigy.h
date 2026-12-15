@@ -200,7 +200,12 @@ template <uint16_t> struct ReservedApplicationID;
 #include PRODIGY_MESH_ACTIVE_PRESETS
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
-#ifndef PRODIGY_BASELINE_PROBE_PRESENT
+// A mesh-only manifest inherits the codec's fallback ID without setting
+// aside an application number in its own allocation space.
+#ifdef PRODIGY_BASELINE_PROBE_PRESENT
+constexpr bool sourceBaselineProbeDeclared = true;
+#else
+constexpr bool sourceBaselineProbeDeclared = false;
 #define PRODIGY_MESH_APPLICATION(app, id)
 #define PRODIGY_MESH_ROLE(app, role)
 #include "mesh.presets.compat.inc"

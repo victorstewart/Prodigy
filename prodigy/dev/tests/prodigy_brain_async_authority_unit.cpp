@@ -1154,6 +1154,27 @@ static bool applicationIDMappingConverges(unsigned voters)
   return true;
 }
 
+static void testAutomaticApplicationID(Suite& suite)
+{
+  EffectProbeBrain brain;
+  constexpr uint16_t probe = MeshRegistry::sourceBaselineProbeID;
+  // A saved cursor can still point at a free probe ID after a preset upgrade.
+  brain.reservedApplicationNamesByID.clear();
+  brain.reservedApplicationIDsByName.clear();
+  brain.nextReservableApplicationID = probe;
+  const auto automatic = brain.takeNextReservableApplicationID();
+  const uint16_t expected = MeshRegistry::sourceBaselineProbeDeclared ? uint16_t(probe + 1) : probe;
+  suite.expect(automatic == expected,
+               "application_id_automatic_skips_only_declared_probe");
+  const String name = "explicitProbe"_ctv;
+  uint16_t resolved = 0;
+  suite.expect(brain.reserveApplicationIDMapping(name, probe) &&
+                   brain.resolveReservedApplicationID(name, resolved) && resolved == probe &&
+                   brain.takeNextReservableApplicationID() != probe &&
+                   brain.resolveReservedApplicationID(name, resolved) && resolved == probe,
+               "application_id_explicit_probe_binding_remains_stable");
+}
+
 static void testBoundedApplicationID(Suite& suite)
 {
   EffectProbeBrain brain;
@@ -1271,6 +1292,7 @@ static int runBoundedAuthorityEffects()
   testApplicationIDTopologyReceipts(suite);
   suite.expect(applicationIDMappingConverges(2), "application_id_two_voter_v12_mapping_and_receipt");
   suite.expect(applicationIDMappingConverges(3), "application_id_three_voter_v12_mapping_and_receipt");
+  testAutomaticApplicationID(suite);
   testBoundedApplicationID(suite);
   {
     EffectProbeBrain brain;
