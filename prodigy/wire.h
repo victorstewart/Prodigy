@@ -13,11 +13,11 @@
 #include <services/memfd.h>
 
 namespace ProdigyWire {
-// Compact startup parameters (PRDPAR01 is a rejected earlier form).
-constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '2'};
+// Startup 03 requires the background child descriptor in both forms.
+constexpr static uint8_t containerParametersMagic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
 // The full (Bitsery) startup parameters, for wormholes, whiteholes and
 // stateful topology.  Each reader rejects the other's magic.
-constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '2'};
+constexpr static uint8_t fullContainerParametersMagic[8] = {'P', 'R', 'D', 'P', 'B', 'F', '0', '3'};
 constexpr static uint8_t credentialBundleMagic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static uint8_t credentialDeltaMagic[8] = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
 constexpr static uint8_t tlsResumptionApplyAckMagic[8] = {'P', 'R', 'D', 'A', 'C', 'K', '0', '1'};
@@ -1355,7 +1355,7 @@ static bool extractStartupPairings(Reader& reader, Vector<ProdigyPairingFrame>& 
   return true;
 }
 
-// PRDPAR02, field by field as the SDK contract (WIRE.md) lists it.
+// PRDPAR03, field by field as the SDK contract (WIRE.md) lists it.
 static bool serializeContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();
@@ -1580,7 +1580,7 @@ static bool startupConditionalSlotValid(const ContainerParameters& parameters)
        topology.shardGroup == parameters.shardGroup);
 }
 
-// PRDPBF02 then the Bitsery ContainerParameters.
+// PRDPBF03 then the Bitsery ContainerParameters.
 static bool serializeFullContainerParameters(String& output, const ContainerParameters& parameters)
 {
   output.clear();

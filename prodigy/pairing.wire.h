@@ -41,7 +41,7 @@ constexpr static uint32_t prodigyPairingFrameMaxBytes =
 // The body without version and activate, as the startup parameters carry it.
 constexpr static uint32_t prodigyStartupPairingFixedBytes = prodigyPairingFrameFixedBytes - 2;
 // The most pairings a container holds in each direction, and the most own
-// services it declares: the startup forms (PRDPAR02 and PRDPBF02) refuse a
+// services it declares: the startup forms (PRDPAR03 and PRDPBF03) refuse a
 // longer array, and the Neuron refuses an activation that would pass it.
 // Equal to the SDKs' MaxWireCollectionElements.
 constexpr static uint32_t prodigyContainerPairingsMax = 16u * 1024u;

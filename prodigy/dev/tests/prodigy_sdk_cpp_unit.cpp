@@ -350,7 +350,7 @@ static ProdigySDK::Bytes encodeLimitContainerParameters(const char *target, std:
   e.target = target;
   e.count = count;
   e.elements = elements;
-  e.text("PRDPAR02");
+  e.text("PRDPAR03");
   e.zeros(16);
   e.u32(1);        // memoryMB
   e.u32(1);        // storageMB
@@ -765,14 +765,20 @@ static void testStartupVersions(TestSuite& suite)
 {
   ProdigySDK::Bytes startup = readFixture("startup.container_parameters.full.bin");
   ProdigySDK::ContainerParameters parameters;
+  suite.expect(startup.size() >= 8 && std::memcmp(startup.data(), "PRDPAR03", 8) == 0,
+               "PRDPAR03 startup fixture");
+  if (startup.size() < 8) return;
   ProdigySDK::Bytes legacy = startup;
   legacy[7] = '1';
+  suite.expect(ProdigySDK::decodeContainerParameters(legacy, parameters) == ProdigySDK::Result::protocol,
+               "PRDPAR01 startup rejected");
+  legacy[7] = '2';
+  suite.expect(ProdigySDK::decodeContainerParameters(legacy, parameters) == ProdigySDK::Result::protocol,
+               "PRDPAR02 startup rejected");
   ProdigySDK::Bytes trailing = startup;
   trailing.push_back(0);
   ProdigySDK::Bytes missingTask = startup;
   missingTask.resize(missingTask.size() - 4);
-  suite.expect(ProdigySDK::decodeContainerParameters(legacy, parameters) == ProdigySDK::Result::protocol,
-               "PRDPAR01 startup rejected");
   suite.expect(ProdigySDK::decodeContainerParameters(trailing, parameters) == ProdigySDK::Result::protocol,
                "startup trailing byte rejected");
   suite.expect(ProdigySDK::decodeContainerParameters(missingTask, parameters) == ProdigySDK::Result::protocol,
