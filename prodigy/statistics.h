@@ -20,7 +20,13 @@ private:
 
     virtual ~Statistic() = default;
     virtual void takeMeasurement(uint64_t measurement) = 0;
-    virtual std::optional<uint64_t> consume(void) = 0;
+    virtual std::optional<uint64_t> consumeMeasurement(void) = 0;
+
+    // Older NeuronHub writers emit every installed key and require an integer.
+    uint64_t consume(void)
+    {
+      return consumeMeasurement().value_or(0);
+    }
   };
 
   class Single : public Statistic {
@@ -33,7 +39,7 @@ private:
       value = measurement;
     }
 
-    std::optional<uint64_t> consume(void)
+    std::optional<uint64_t> consumeMeasurement(void)
     {
       uint64_t copy = value;
       value = 0;
@@ -51,7 +57,7 @@ private:
       value = measurement;
     }
 
-    std::optional<uint64_t> consume(void) override
+    std::optional<uint64_t> consumeMeasurement(void) override
     {
       return std::exchange(value, std::nullopt);
     }
@@ -70,7 +76,7 @@ private:
       nMeasurements += 1;
     }
 
-    std::optional<uint64_t> consume(void) // we can configure this to calculate metrics besdies averages in the future
+    std::optional<uint64_t> consumeMeasurement(void) // we can configure this to calculate metrics besdies averages in the future
     {
       uint64_t avg = 0;
 
@@ -119,7 +125,7 @@ public:
       {
         continue;
       }
-      if (auto value = stat->consume())
+      if (auto value = stat->consumeMeasurement())
       {
         visitor(key, *value);
       }
