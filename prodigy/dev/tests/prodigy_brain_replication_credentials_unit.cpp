@@ -48243,12 +48243,9 @@ static void testBrainIgnitionAssignsFragmentBeforeHealthyTransition(TestSuite& s
 
 static void testBrainNeuronHandlerClosesOnInvalidMachineHardwareProfile(TestSuite& suite)
 {
-  bool createdRing = false;
-  if (Ring::getRingFD() <= 0)
-  {
-    Ring::createRing(8, 8, 32, 32, -1, -1, 0);
-    createdRing = true;
-  }
+  // This synthetic close has no completion. Retire it before another fixture
+  // can reuse the same stack address for its Neuron.
+  ScopedFreshRing ring = {};
 
   ResumableAddMachinesBrain brain = {};
   NoopBrainIaaS iaas = {};
@@ -48286,11 +48283,6 @@ static void testBrainNeuronHandlerClosesOnInvalidMachineHardwareProfile(TestSuit
 
   suite.expect(machine.hardware.inventoryComplete == false, "brain_neuron_invalid_hardware_keeps_inventory_incomplete");
   suite.expect(Ring::socketIsClosing(&machine.neuron), "brain_neuron_invalid_hardware_closes_stream");
-
-  if (createdRing)
-  {
-    Ring::shutdownForExec();
-  }
 }
 
 static void testBrainNeuronHandlerKeepsStreamOnIncompleteMachineHardwareProfile(TestSuite& suite)
@@ -48329,6 +48321,8 @@ static void testBrainNeuronHandlerKeepsStreamOnIncompleteMachineHardwareProfile(
   brain.machines.insert(&machine);
   brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
   brain.neurons.insert(&machine.neuron);
+
+  suite.expect(Ring::socketIsClosing(&machine.neuron) == false, "brain_neuron_incomplete_hardware_starts_with_open_stream");
 
   MachineHardwareProfile hardware = {};
   hardware.inventoryComplete = false;
