@@ -55169,7 +55169,7 @@ public:
           MothershipStatefulStoreSourceBaselineExchange request = {}, response = {};
           if (args != message->terminal() || !BitseryEngine::deserializeSafe(encoded, request) ||
               !mothershipStatefulStoreSourceBaselineResponse(request, response))
-            response.failure.assign("source baseline request has no current authenticated EWR App11 receipt"_ctv);
+            response.failure.assign("source baseline request is invalid or cannot be served by the configured EWR probe"_ctv);
           String reply = {}; BitseryEngine::serialize(reply, response);
           Message::construct(mothership->wBuffer, MothershipTopic::statefulStoreSourceBaseline, reply);
           break;
