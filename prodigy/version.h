@@ -9,15 +9,14 @@
 // wip/multi-cluster-federation line numbered its binaries up to 129; when it
 // resumes, renumber its binary version and gates above main's.
 // Version 71 is reserved for exact operation IDs on opt-in cohort starts.
-constexpr inline uint64_t ProdigyBinaryVersion = 71;
+// Version 72 adds conditional handoff topics and retained serving proof.
+constexpr inline uint64_t ProdigyBinaryVersion = 72;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
 constexpr inline uint64_t ProdigyContainerLaunchConfirmationMinimumVersion = 70;
 constexpr inline uint64_t ProdigyInitialLaunchReceiptMinimumVersion = 71;
-// Earlier private builds also report 71. Handoff additionally requires the
-// Brain capability and an exact current-stream Neuron bundle match.
-constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 71;
+constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 72;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is
