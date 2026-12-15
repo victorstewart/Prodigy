@@ -48,7 +48,7 @@ typedef struct prodigy_reader {
   const uint8_t *terminal;
 } prodigy_reader;
 
-static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '2'};
+static const uint8_t prodigy_container_parameters_magic[8] = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
 static const uint8_t prodigy_credential_bundle_magic[8] = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 
 /* Smallest wire encoding of one element of each decoded collection. */

@@ -7,6 +7,7 @@
 #include "../neuron_hub.h"
 
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -26,6 +27,43 @@ std::vector<std::uint8_t> readFixture(const std::string& name)
   return std::vector<std::uint8_t>(
       std::istreambuf_iterator<char>(input),
       std::istreambuf_iterator<char>());
+}
+
+// Change only the header of a valid compact startup. An invalid body would
+// also be rejected by a decoder that accepted a retired or native header.
+bool compactStartupHeaders()
+{
+  using namespace ProdigySDK;
+  Bytes bytes = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
+  bytes.insert(bytes.end(), 16, 0); // UUID
+  Detail::appendU32LE(bytes, 1024);
+  Detail::appendU32LE(bytes, 2048);
+  Detail::appendU16LE(bytes, 1);
+  Detail::appendU8(bytes, 0); // isolated child cgroups
+  Detail::appendU32LE(bytes, UINT32_MAX); // no background child
+  Detail::appendU32LE(bytes, 9);
+  Detail::appendU32LE(bytes, 0);
+  Detail::appendU32LE(bytes, 0);
+  bytes.insert(bytes.end(), {3, 'A', 'p', 'p', 0}); // name, roles
+  Detail::appendU32LE(bytes, NoShardGroup);
+  Detail::appendU32LE(bytes, 0);
+  bytes.insert(bytes.end(), 12, 0); // own services and both pairing counts
+  bytes.insert(bytes.end(), 16, 0);
+  bytes.insert(bytes.end(), {1, 64, 0, 17}); // IPv6 prefix, crash flag, site
+  Detail::appendU32LE(bytes, 0); // flags
+  Detail::appendU8(bytes, 0); // no bundle
+  Detail::appendU64LE(bytes, 1);
+  Detail::appendU32LE(bytes, 2);
+
+  ContainerParameters parameters;
+  if (decodeContainerParameters(bytes, parameters) != Result::ok || parameters.taskAttemptNumber != 2)
+    return false;
+  for (const char *magic : {"PRDPAR01", "PRDPAR02", "PRDPBF01", "PRDPBF02", "PRDPBF03"})
+  {
+    std::memcpy(bytes.data(), magic, 8);
+    if (decodeContainerParameters(bytes, parameters) != Result::protocol) return false;
+  }
+  return true;
 }
 
 // The string value of the next `"key": "value"` at or after `cursor`.
@@ -81,6 +119,11 @@ ProdigySDK::Result decodeWith(const std::string& decoder, const ProdigySDK::Byte
 
 int main()
 {
+  if (!compactStartupHeaders())
+  {
+    std::cerr << "FAIL: compact startup header selection\n";
+    return 1;
+  }
   const std::vector<std::uint8_t> manifestBytes = readFixture("manifest.json");
   const std::string manifest(manifestBytes.begin(), manifestBytes.end());
   std::size_t cursor = manifest.find("\"malformed\"");

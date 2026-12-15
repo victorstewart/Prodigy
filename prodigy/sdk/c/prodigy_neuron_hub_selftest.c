@@ -793,7 +793,7 @@ static limit_buffer encode_limit_container_parameters(const char *target, uint32
   static const uint8_t bundle_present = 1u;
   limit_buffer buffer = {NULL, 0u, 0u};
 
-  limit_append(&buffer, "PRDPAR02", 8u);
+  limit_append(&buffer, "PRDPAR03", 8u);
   limit_zeros(&buffer, 16u);
   limit_append(&buffer, scalars, sizeof(scalars));
   limit_append(&buffer, identity, sizeof(identity));
@@ -1123,7 +1123,7 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   char fd_text[32];
   char *argv[] = {(char *)"prodigy_neuron_hub_selftest", NULL};
 
-  append_magic(&parameters, "PRDPAR02");
+  append_magic(&parameters, "PRDPAR03");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
@@ -1566,9 +1566,9 @@ static void test_single_holder(void)
       fixture_payload_size,
       "single holder frame payload mismatch");
 
-  /* PRDPAR02 startup parameters advertising group 2's `clients` and
+  /* PRDPAR03 startup parameters advertising group 2's `clients` and
    * `siblings`. */
-  append_magic(&parameters, "PRDPAR02");
+  append_magic(&parameters, "PRDPAR03");
   append_sequence(&parameters, 0);
   append_u32(&parameters, 1024);
   append_u32(&parameters, 2048);
@@ -2069,7 +2069,7 @@ int main(void)
   append_u32(&credential_delta, 0);
 
   /* A stateless member with one service and one pairing each way. */
-  append_magic(&bootstrap, "PRDPAR02");
+  append_magic(&bootstrap, "PRDPAR03");
   append_sequence(&bootstrap, 0);
   append_u32(&bootstrap, 1024);
   append_u32(&bootstrap, 2048);
@@ -2149,17 +2149,23 @@ int main(void)
   expect_true(decoded.task_attempt_number == 2u, "unexpected task identity");
   prodigy_container_parameters_free(&decoded);
 
-  /* A trailing byte and the retired PRDPAR01 magic are rejected. */
+  /* Reject trailing bytes and any retired or native startup header. */
   append_u8(&bootstrap, 0);
   expect_true(
       prodigy_decode_container_parameters(bootstrap.bytes, bootstrap.size, &decoded) == PRODIGY_RESULT_PROTOCOL,
       "container parameters with a trailing byte accepted");
   bootstrap.size -= 1u;
-  bootstrap.bytes[7] = '1';
-  expect_true(
-      prodigy_decode_container_parameters(bootstrap.bytes, bootstrap.size, &decoded) == PRODIGY_RESULT_PROTOCOL,
-      "PRDPAR01 container parameters accepted");
-  bootstrap.bytes[7] = '2';
+  {
+    static const char *const rejected[] = {"PRDPAR01", "PRDPAR02", "PRDPBF01", "PRDPBF02", "PRDPBF03"};
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i)
+    {
+      memcpy(bootstrap.bytes, rejected[i], 8u);
+      expect_true(
+          prodigy_decode_container_parameters(bootstrap.bytes, bootstrap.size, &decoded) == PRODIGY_RESULT_PROTOCOL,
+          "retired or native container parameters accepted");
+    }
+    memcpy(bootstrap.bytes, "PRDPAR03", 8u);
+  }
 
   expect_true(
       prodigy_decode_container_parameters(

@@ -25,8 +25,8 @@
 
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "1.0.0";
-constexpr inline char WireSeries[] = "WIRE_V1";
-constexpr inline std::uint32_t WireProtocolVersion = 4;
+constexpr inline char WireSeries[] = "WIRE_V2";
+constexpr inline std::uint32_t WireProtocolVersion = 5;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -615,7 +615,7 @@ static inline bool validMessageFrameSize(std::uint32_t frameSize)
          frameSize <= MaxMessageFrameBytes &&
          (frameSize % frameAlignment) == 0;
 }
-constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '2'};
+constexpr static std::array<std::uint8_t, 8> containerParametersMagic = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
 constexpr static std::array<std::uint8_t, 8> credentialBundleMagic = {'P', 'R', 'D', 'B', 'U', 'N', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> credentialDeltaMagic = {'P', 'R', 'D', 'D', 'E', 'L', '0', '1'};
 constexpr static std::array<std::uint8_t, 8> tlsResumptionApplyAckMagic = {'P', 'R', 'D', 'A', 'C', 'K', '0', '1'};
