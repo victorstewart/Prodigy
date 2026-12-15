@@ -845,6 +845,26 @@ static void testConditionalHandoffDecisions(Suite& suite)
   suite.expect(Brain::nextConditionalHandoff(move, command) && command.phase == Phase::verifyReplacement &&
                command.recipientUUID() == reply.successorUUID && command.proof == reply.proof, "handoff_verify_same_fence");
   reply.phase = Phase::verifyReplacement;
+  Brain::ConditionalHandoffSend sent{77, 100, command};
+  auto pending = reply;
+  pending.ready = false;
+  suite.expect(prodigyConditionalHandoffMatches(command, pending) &&
+               !sent.accepts(77, reply.successorUUID, pending) && sent.command == command &&
+               sent.sentAtMs == 100 && !sent.resumeOperation, "handoff_pending_keeps_verification_open");
+  suite.expect(!sent.accepts(78, reply.successorUUID, reply) && !sent.accepts(77, reply.predecessorUUID, reply),
+               "handoff_late_reply_requires_original_stream_and_recipient");
+  suite.expect(sent.accepts(77, reply.successorUUID, reply), "handoff_asynchronous_manifest_success_without_resend");
+  move.revision = 67;
+  sent = {};
+  sent.resumeOperation = move.operationID;
+  sent.resumeRevision = move.revision;
+  suite.expect(sent.resumes(move) && !sent.accepts(77, reply.successorUUID, reply), "handoff_decision_consumes_one_reply");
+  ++move.revision;
+  suite.expect(!sent.resumes(move), "handoff_cannot_resume_stale_revision");
+  --move.revision;
+  ++move.operationID;
+  suite.expect(!sent.resumes(move), "handoff_cannot_resume_stale_operation");
+  --move.operationID;
   auto changed = reply;
   changed.baseProof = reply.proof;
   suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_base");
@@ -889,7 +909,7 @@ static void testConditionalHandoffDecisions(Suite& suite)
   suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_reject_stale_grant");
   --move.operationID;
   reply.phase = Phase::activateReplacement;
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
+  suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
 }
 
 static void testApplicationIDTopologyReceipts(Suite& suite)
