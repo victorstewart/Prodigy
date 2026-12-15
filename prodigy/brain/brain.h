@@ -22516,13 +22516,23 @@ public:
 
   virtual const ProdigyAuthorityEnrollment *committedAuthorityEnrollment() const { return nullptr; }
 
-  bool enrollmentScopeCurrent(ClusterTopology& topology) const
+  bool enrollmentScopeCurrent(ClusterTopology& topology,
+                              const ProdigyApplicationIDEnrollmentFrame *frame = nullptr) const
   {
-    return authorityEnrollment.valid() && !authorityWriterFenced() && hasCompletedInitialMasterElection &&
-           selfBrainUUID() == authorityEnrollment.voterUUID && brainConfig.clusterUUID == authorityEnrollment.clusterUUID &&
-           nBrains == authorityEnrollment.voters.size() && loadAuthoritativeClusterTopology(topology) &&
-           topology.version == authorityEnrollment.topologyVersion &&
-           prodigyEnrollmentVoters(topology) == authorityEnrollment.voters;
+    if (!authorityEnrollment.valid() || authorityWriterFenced() || !hasCompletedInitialMasterElection ||
+        selfBrainUUID() != authorityEnrollment.voterUUID || brainConfig.clusterUUID != authorityEnrollment.clusterUUID ||
+        nBrains != authorityEnrollment.voters.size() || !loadAuthoritativeClusterTopology(topology) ||
+        prodigyEnrollmentVoters(topology) != authorityEnrollment.voters) return false;
+
+    if (frame && !prodigySameEnrollment(authorityEnrollment, frame->marker)) return false;
+    if (topology.version == authorityEnrollment.topologyVersion) return true;
+
+    // Only replay the frozen confirmation to a voter that prepared this
+    // exact union. Metadata can advance after a majority becomes active.
+    // Collection, local writes and activation still require the original view.
+    return topology.version > authorityEnrollment.topologyVersion && authorityEnrollment.phase == EnrollmentPhase::active &&
+           frame && !frame->response && frame->marker.phase == EnrollmentPhase::prepared &&
+           authorityEnrollment.digest.equals(frame->marker.digest);
   }
 
   bool enrollmentPeerCurrent(BrainView *peer) const
@@ -22647,7 +22657,7 @@ public:
     ProdigyApplicationIDEnrollmentFrame frame;
     ClusterTopology topology;
     if (!BitseryEngine::deserializeSafe(bytes, frame) || frame.marker.voterUUID != peer->uuid ||
-        !prodigySameEnrollment(authorityEnrollment, frame.marker) || !enrollmentScopeCurrent(topology)) return;
+        !enrollmentScopeCurrent(topology, &frame)) return;
     const auto member = std::find_if(topology.machines.begin(), topology.machines.end(),
         [peer](const auto& m) { return m.isBrain && m.uuid == peer->uuid; });
     if (member == topology.machines.end() || brainPeerForTopologyMember(*member) != peer) return;

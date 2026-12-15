@@ -123,6 +123,9 @@ static void testAuthorityEnrollmentPersistence(Suite& suite)
     ProdigyPersistentMasterAuthorityPackage saved, staged;
     ProdigyAuthorityEnrollment marker, candidate;
 
+    uint64_t liveVersion = 11;
+    bool replaced = false;
+
     Voter()
     {
       nBrains = 1;
@@ -139,7 +142,8 @@ static void testAuthorityEnrollmentPersistence(Suite& suite)
     bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
     {
       EffectProbeBrain::loadAuthoritativeClusterTopology(topology);
-      topology.version = 11;
+      topology.version = liveVersion;
+      if (replaced) ++topology.machines.back().uuid;
       return true;
     }
     const ProdigyPersistentMasterAuthorityPackage *committedWorkerTransitionPackage() const override { return &saved; }
@@ -209,6 +213,34 @@ static void testAuthorityEnrollmentPersistence(Suite& suite)
   suite.expect(active.authorityEnrollment.phase == Phase::active && active.authorityCommitTimeoutMs == 1500 &&
                !active.enrollmentAllowsElection() && !active.selfElectAsMaster() && !active.weAreMaster,
                "enrollment_confirmed_activation_rejects_legacy_promotion");
+  // The final prepared voter can still need the original confirmation after
+  // a metadata update changed the active peer's topology revision.
+  ClusterTopology current;
+  ProdigyApplicationIDEnrollmentFrame request{0, 19, active.marker, {}};
+  request.marker.phase = Phase::prepared;
+  request.marker.voterUUID = id + 1;
+  ++active.liveVersion;
+  suite.expect(request.valid() && active.enrollmentScopeCurrent(current, &request),
+               "enrollment_active_can_confirm_after_metadata_update");
+  auto other = request;
+  other.marker.digest = String(std::string(64, 'a').c_str());
+  suite.expect(other.valid() && !active.enrollmentScopeCurrent(current, &other),
+               "enrollment_active_rejects_different_preparation_after_update");
+  other = request;
+  ++other.marker.topologyVersion;
+  suite.expect(other.valid() && !active.enrollmentScopeCurrent(current, &other),
+               "enrollment_active_rejects_different_enrollment_after_update");
+  suite.expect(!active.enrollmentScopeCurrent(current),
+               "enrollment_metadata_exception_cannot_advance_local_round");
+  active.replaced = true;
+  suite.expect(!active.enrollmentScopeCurrent(current, &request),
+               "enrollment_active_cannot_confirm_after_voter_replacement");
+  active.replaced = false;
+  active.liveVersion = 10;
+  suite.expect(!active.enrollmentScopeCurrent(current, &request),
+               "enrollment_active_cannot_confirm_before_enrolled_revision");
+  active.liveVersion = 11;
+
   BrainView peer;
   peer.authorityElectionCapabilityAcknowledged = true;
   suite.expect(!active.authorityElectionPeerCapable(&peer) && !active.enrollmentPeerCurrent(&peer),
