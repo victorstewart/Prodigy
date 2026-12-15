@@ -3921,18 +3921,155 @@ public:
   bool hasTopology = false;
   ClusterTopology topology;
   String failure;
+  String operationID;
+  bool replayed = false;
 };
+
+constexpr inline uint32_t prodigyMachineBudgetSchemaMaximumBytes = ListMachinePurchases::textLimit;
+constexpr inline uint32_t prodigyMachineBudgetReceiptMaximumRecords = 4096;
 
 template <typename S>
 static void serialize(S&& serializer, DeltaMachineBudget& payload)
 {
-  serializer.text1b(payload.schema, UINT32_MAX);
-  serializer.value8b(payload.delta);
+  constexpr bool writing = ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value;
+  bool identified = false;
+  if constexpr (writing)
+  {
+    identified = !payload.operationID.empty();
+    if (identified && (!prodigyCanonicalOperationUUID(payload.operationID) || payload.schema.empty() ||
+                       payload.schema.size() > prodigyMachineBudgetSchemaMaximumBytes)) return;
+    if (!identified && payload.replayed) return;
+  }
+  // Older readers reject the trailing fields. Even a prefix-only reader sees
+  // an empty schema and a reduction larger than any representable budget.
+  String empty;
+  int64_t sentinel = INT64_MIN;
+  serializer.text1b(identified ? empty : payload.schema, UINT32_MAX);
+  serializer.value8b(identified ? sentinel : payload.delta);
   serializer.value4b(payload.budget);
   serializer.value1b(payload.success);
   serializer.value1b(payload.hasTopology);
   serializer.object(payload.topology);
   serializer.text1b(payload.failure, UINT32_MAX);
+  if constexpr (!writing)
+  {
+    identified = payload.schema.empty() && payload.delta == INT64_MIN;
+    payload.operationID.clear();
+    payload.replayed = false;
+  }
+  if (!identified) return;
+  uint8_t version = 1;
+  uint8_t replayed = payload.replayed;
+  serializer.value1b(version);
+  serializer.text1b(payload.operationID, 36);
+  serializer.text1b(payload.schema, prodigyMachineBudgetSchemaMaximumBytes);
+  serializer.value8b(payload.delta);
+  serializer.value1b(replayed);
+  if constexpr (!writing)
+  {
+    if (version != 1 || !prodigyCanonicalOperationUUID(payload.operationID) || payload.schema.empty() || replayed > 1)
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    payload.replayed = replayed == 1;
+  }
+}
+
+// Keep receipts outside machineSchemas. Deleting or replacing a schema must
+// never make a previously accepted additive command available again.
+struct ProdigyMachineBudgetReceipt {
+  String operationID;
+  String schema;
+  int64_t delta = 0;
+  uint32_t budget = 0;
+  uint64_t generation = 0;
+
+  bool operator==(const ProdigyMachineBudgetReceipt& other) const
+  {
+    return operationID.equals(other.operationID) && schema.equals(other.schema) &&
+           delta == other.delta && budget == other.budget && generation == other.generation;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyMachineBudgetReceipt& receipt)
+{
+  serializer.text1b(receipt.operationID, 36);
+  serializer.text1b(receipt.schema, prodigyMachineBudgetSchemaMaximumBytes);
+  serializer.value8b(receipt.delta);
+  serializer.value4b(receipt.budget);
+  serializer.value8b(receipt.generation);
+}
+
+static inline bool prodigyMachineBudgetReceiptMatches(
+    const ProdigyMachineBudgetReceipt& receipt, const DeltaMachineBudget& request)
+{
+  return receipt.operationID.equals(request.operationID) && receipt.schema.equals(request.schema) &&
+         receipt.delta == request.delta;
+}
+
+static inline bool prodigyMachineBudgetReceiptValid(const ProdigyMachineBudgetReceipt& receipt)
+{
+  return prodigyCanonicalOperationUUID(receipt.operationID) && !receipt.schema.empty() &&
+         receipt.schema.size() <= prodigyMachineBudgetSchemaMaximumBytes && receipt.budget <= INT32_MAX &&
+         receipt.generation && receipt.generation != UINT64_MAX;
+}
+
+static inline bool prodigyMachineBudgetReceiptsValid(
+    const Vector<ProdigyMachineBudgetReceipt>& receipts, uint64_t generation)
+{
+  if (receipts.size() > prodigyMachineBudgetReceiptMaximumRecords) return false;
+  for (size_t i = 0; i < receipts.size(); ++i)
+  {
+    const auto& receipt = receipts[i];
+    if (!prodigyMachineBudgetReceiptValid(receipt) || receipt.generation > generation ||
+        (i && std::memcmp(receipts[i - 1].operationID.data(), receipt.operationID.data(), 36) >= 0)) return false;
+  }
+  return true;
+}
+
+static inline auto prodigyMachineBudgetReceiptPosition(auto& receipts, const String& operationID)
+{
+  return std::lower_bound(receipts.begin(), receipts.end(), operationID,
+      [](const auto& receipt, const String& id) {
+        return std::lexicographical_compare(receipt.operationID.data(), receipt.operationID.data() + receipt.operationID.size(),
+                                            id.data(), id.data() + id.size());
+      });
+}
+
+static inline const ProdigyMachineBudgetReceipt *prodigyFindMachineBudgetReceipt(
+    const Vector<ProdigyMachineBudgetReceipt>& receipts, const String& operationID)
+{
+  if (!prodigyCanonicalOperationUUID(operationID)) return nullptr;
+  auto it = prodigyMachineBudgetReceiptPosition(receipts, operationID);
+  return it != receipts.end() && it->operationID.equals(operationID) ? &*it : nullptr;
+}
+
+static inline bool prodigyInsertMachineBudgetReceipt(
+    Vector<ProdigyMachineBudgetReceipt>& receipts, const DeltaMachineBudget& request,
+    uint32_t budget, uint64_t generation)
+{
+  if (receipts.size() >= prodigyMachineBudgetReceiptMaximumRecords) return false;
+  ProdigyMachineBudgetReceipt receipt;
+  receipt.operationID.assign(request.operationID);
+  receipt.schema.assign(request.schema);
+  receipt.delta = request.delta;
+  receipt.budget = budget;
+  receipt.generation = generation;
+  if (!prodigyMachineBudgetReceiptValid(receipt)) return false;
+  auto it = prodigyMachineBudgetReceiptPosition(receipts, receipt.operationID);
+  if (it != receipts.end() && it->operationID.equals(receipt.operationID)) return false;
+  receipts.insert(it, std::move(receipt));
+  return true;
+}
+
+// Only a pre-submission rollback may release a staged identifier.
+static inline bool prodigyEraseMachineBudgetReceipt(
+    Vector<ProdigyMachineBudgetReceipt>& receipts, const String& operationID, uint64_t generation)
+{
+  if (!prodigyCanonicalOperationUUID(operationID)) return false;
+  auto it = prodigyMachineBudgetReceiptPosition(receipts, operationID);
+  if (it == receipts.end() || !it->operationID.equals(operationID) || it->generation != generation) return false;
+  receipts.erase(it);
+  return true;
 }
 
 class DeleteMachineSchema {
@@ -11736,6 +11873,8 @@ public:
   Vector<uint64_t> servedDeployments;
   bool servedDeploymentHistoryKnown = false;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
+  // Version 46, strictly ordered by operation UUID.
+  Vector<ProdigyMachineBudgetReceipt> machineBudgetReceipts;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
   Vector<PublicTlsCertificateState> publicTlsCertificates;
@@ -11781,6 +11920,7 @@ public:
         upgradeRolloutCoordinator != other.upgradeRolloutCoordinator ||
         nextResizeDeltaID != other.nextResizeDeltaID || resizeAdoptions != other.resizeAdoptions ||
         deploymentVersionReservations != other.deploymentVersionReservations ||
+        machineBudgetReceipts != other.machineBudgetReceipts ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -13178,7 +13318,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // A writer emits it only when that tail is not empty, so other records
   // keep their earlier bytes. A pre-v45 binary fails closed on it.
   constexpr uint64_t resizeAdoptionVersion = 45;
-  constexpr uint64_t explicitVersion = resizeAdoptionVersion;
+  // Version 46 appends the ID-sorted receipts to the cumulative v45 layout.
+  constexpr uint64_t machineBudgetReceiptVersion = 46;
+  constexpr uint64_t explicitVersion = machineBudgetReceiptVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -13289,7 +13431,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
-    if (!state.resizeAdoptions.empty() || state.nextResizeDeltaID != 1)
+    if (!state.machineBudgetReceipts.empty())
+    {
+      if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
+      version = machineBudgetReceiptVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.resizeAdoptions.empty() || state.nextResizeDeltaID != 1)
     {
       version = resizeAdoptionVersion;
       applyVersionLayout(version);
@@ -13930,7 +14078,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         [](auto& nested, ProdigyResizeAdoptionRecord& record) { nested.object(record); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       // A v45 record exists only to carry this tail.
-      if ((state.resizeAdoptions.empty() && state.nextResizeDeltaID == 1) ||
+      if ((version == resizeAdoptionVersion && state.resizeAdoptions.empty() && state.nextResizeDeltaID == 1) ||
           !prodigyResizeAdoptionRecordsValid(state.resizeAdoptions, state.nextResizeDeltaID))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
@@ -13942,9 +14090,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.nextResizeDeltaID = 1;
     state.resizeAdoptions.clear();
   }
+  if (version >= machineBudgetReceiptVersion)
+  {
+    serializer.container(state.machineBudgetReceipts, prodigyMachineBudgetReceiptMaximumRecords,
+        [](auto& nested, auto& receipt) { nested.object(receipt); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if ((version == machineBudgetReceiptVersion && state.machineBudgetReceipts.empty()) ||
+          !prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.machineBudgetReceipts.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    // v45 carries purchase attempts and confirmations only when present.
+    // v45 and later carry purchase attempts and confirmations only when present.
     if (((version == purchaseAttemptsVersion || version == confirmedCloudIDsVersion) && !hasAttempts) ||
         (version == confirmedCloudIDsVersion && !hasConfirmed) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
