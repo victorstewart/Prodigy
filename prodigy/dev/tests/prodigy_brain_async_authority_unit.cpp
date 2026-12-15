@@ -846,20 +846,19 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
 // projection can contain its own coordinator fields and is not the receipt.
 static bool applicationIDMappingConverges(unsigned voters)
 {
+  auto configure = [voters](EffectProbeBrain& brain) {
+    brain.nBrains = voters;
+    brain.authorityCommitTimeoutMs = 100;
+    brain.hasCompletedInitialMasterElection = true;
+    brain.brainConfig.clusterUUID = 0xB001;
+    brain.conditionalSlotApplications.insert(41);
+  };
   EffectProbeBrain leader;
-  leader.nBrains = voters;
-  leader.authorityCommitTimeoutMs = 100;
-  leader.hasCompletedInitialMasterElection = true;
-  leader.brainConfig.clusterUUID = 0xB001;
+  configure(leader);
   ClusterTopology topology = {};
   if (!leader.loadAuthoritativeClusterTopology(topology)) return false;
   auto followers = std::make_unique<EffectProbeBrain[]>(voters - 1);
-  for (unsigned i = 0; i < voters - 1; ++i)
-  {
-    followers[i].authorityCommitTimeoutMs = 100;
-    followers[i].hasCompletedInitialMasterElection = true;
-    followers[i].brainConfig.clusterUUID = leader.brainConfig.clusterUUID;
-  }
+  for (unsigned i = 0; i < voters - 1; ++i) configure(followers[i]);
 
   auto& state = leader.masterAuthorityRuntimeState;
   state.generation = 1;
@@ -872,14 +871,18 @@ static bool applicationIDMappingConverges(unsigned voters)
           if (index >= voters - 1) return false;
           auto& follower = followers[size_t(index)];
           ProdigyMasterAuthorityStateTransition incoming = {};
+          Brain::PreparedMasterAuthorityTransition prepared;
           String receipt;
           if (!prodigyComputeSHA256Hex(bytes, receipt) || !receipt.equals(required) ||
               !BitseryEngine::deserializeSafe(bytes, incoming) || incoming.version != 12 ||
               incoming.runtimeState.generation != state.generation ||
               incoming.runtimeState.machineBudgetReceipts != state.machineBudgetReceipts ||
               incoming.runtimeState.deploymentVersionReservations != state.deploymentVersionReservations ||
-              !follower.canInstallApplicationIDFrontier(incoming.applicationIDs)) return false;
-          prodigyInstallApplicationIDs(incoming.applicationIDs, follower.reservedApplicationIDsByName,
+              !follower.prepareReplicatedMasterAuthorityTransition(incoming, prepared) ||
+              !prepared.runtime.shouldApply || !prepared.applicationIDsUnchanged(follower)) return false;
+          // Carry the prepared values to the next revision without running apply hooks.
+          follower.masterAuthorityRuntimeState = std::move(prepared.runtime.runtimeState);
+          prodigyInstallApplicationIDs(prepared.applicationIDs, follower.reservedApplicationIDsByName,
                                        follower.reservedApplicationNamesByID, follower.nextReservableApplicationID);
           ProdigyApplicationIDFrontier installed;
           return follower.captureApplicationIDFrontier(installed) && installed.cursor == cursor &&
