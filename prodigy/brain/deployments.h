@@ -8693,12 +8693,11 @@ private:
         double value = 0;
         bool hasValue = evaluateScaler(scaler, effectiveResizeMs, value);
 
-        lastScalerStates.emplace_back(scaler.name, value, queryTimeMs);
-
         if (hasValue == false)
         {
           continue;
         }
+        lastScalerStates.emplace_back(scaler.name, value, queryTimeMs);
         lastEvaluationsMs[i] = queryTimeMs;
         if (scaler.threshold > 0 && value < scaler.threshold)
           if (auto *pressure = pressureFor(scaler)) ++pressure->below;
