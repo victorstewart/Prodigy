@@ -307,9 +307,13 @@ private:
   struct Block {
     std::array<int64_t, samplesPerBlock> timestamps = {};
     std::array<float, samplesPerBlock> values = {};
-    // Allocated only for blocks with out-of-order arrivals. The search and
-    // checkpoint cursors keep their existing sorted timestamp semantics.
+    // Search uses monotonic timestamps. Queries and exports also need the
+    // original measurement time when reports arrive out of order.
     std::vector<int64_t> sampleTimes;
+    int64_t measuredAt(size_t slot) const
+    {
+      return sampleTimes.empty() ? timestamps[slot] : sampleTimes[slot];
+    }
   };
   std::vector<std::shared_ptr<Block>> blocks;
   uint32_t slotsMask = 0;
@@ -400,12 +404,6 @@ private:
     return block->timestamps[index & (samplesPerBlock - 1)];
   }
 
-  float valueAt(uint64_t index) const
-  {
-    const auto& block = blocks[blockSlot(index)];
-    return block->values[index & (samplesPerBlock - 1)];
-  }
-
   Block& writableBlock(uint64_t index)
   {
     auto& block = blocks[blockSlot(index)];
@@ -483,8 +481,8 @@ public:
       for (uint64_t current = index; current < tailIndex; ++current)
       {
         const auto& block = blocks[blockSlot(current)];
-        handler(block->timestamps[current & (samplesPerBlock - 1)],
-                block->values[current & (samplesPerBlock - 1)]);
+        const size_t slot = current & (samplesPerBlock - 1);
+        handler(block->measuredAt(slot), block->values[slot]);
       }
       return true;
     }
@@ -651,7 +649,7 @@ public:
     {
       const Block& block = *blocks[blockSlot(index)];
       const size_t slot = index & (samplesPerBlock - 1);
-      const int64_t ms = block.sampleTimes.empty() ? block.timestamps[slot] : block.sampleTimes[slot];
+      const int64_t ms = block.measuredAt(slot);
       if (ms >= cutoffMs && ms <= nowMs) handler(ms, block.values[slot]);
     }
   }
@@ -661,7 +659,9 @@ public:
   {
     for (uint64_t index = headIndex; index < tailIndex; ++index)
     {
-      handler(timestampAt(index), valueAt(index));
+      const auto& block = blocks[blockSlot(index)];
+      const size_t slot = index & (samplesPerBlock - 1);
+      handler(block->measuredAt(slot), block->values[slot]);
     }
   }
 

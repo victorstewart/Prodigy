@@ -51,6 +51,10 @@ using ProdigyMetricSeriesKey = std::tuple<uint64_t, uint128_t, uint64_t>;
 struct ProdigyMetricCheckpointCursor {
   uint64_t incarnation, head, tail;
   size_t position;
+  // Process-local only. A sorted checkpoint may have a different prefix
+  // from the arrival ring when the latter is trimmed.
+  int64_t newestMs = std::numeric_limits<int64_t>::min();
+  bool reordered = false;
   bool operator==(const ProdigyMetricCheckpointCursor&) const = default;
 };
 using ProdigyMetricCheckpointCursors = std::map<ProdigyMetricSeriesKey, ProdigyMetricCheckpointCursor>;
@@ -71,8 +75,7 @@ inline bool prodigyBuildMetricCheckpoint(const MetricsStore::Snapshot& snapshot,
   {
     const auto& ring = *view.ring;
     ProdigyMetricSeriesKey key{view.deploymentID, view.containerUUID, view.metricKey};
-    const ProdigyMetricCheckpointCursor current{ring.incarnation(), ring.head(), ring.tail(), frame.rows.size()};
-    next.emplace(key, current);
+    ProdigyMetricCheckpointCursor current{ring.incarnation(), ring.head(), ring.tail(), frame.rows.size()};
     uint64_t from = current.head;
     if (previous)
     {
@@ -81,9 +84,15 @@ inline bool prodigyBuildMetricCheckpoint(const MetricsStore::Snapshot& snapshot,
       else
       {
         const auto& prior = old->second;
-        if (current != prior) changed = true;
         if (prior.incarnation == current.incarnation && prior.head <= current.head &&
-            current.head <= prior.tail && prior.tail <= current.tail) from = prior.tail;
+            current.head < prior.tail && prior.tail <= current.tail &&
+            (!prior.reordered || prior.head == current.head))
+        {
+          from = prior.tail;
+          current.newestMs = prior.newestMs;
+          current.reordered = prior.reordered;
+        }
+        if (current != prior) changed = true;
       }
     }
     auto& row = frame.rows.emplace_back();
@@ -92,9 +101,29 @@ inline bool prodigyBuildMetricCheckpoint(const MetricsStore::Snapshot& snapshot,
     row.metricKey = view.metricKey;
     row.keep = uint32_t(from - current.head);
     row.appended.reserve(current.tail - from);
-    if (!ring.forEachSampleFrom(from, [&](int64_t ms, float value) {
-          row.appended.push_back({ms, value});
-        })) return false;
+    bool late = false;
+    auto append = [&](int64_t ms, float value) {
+      if (ms < current.newestMs) late = true;
+      else current.newestMs = ms;
+      row.appended.push_back({ms, value});
+    };
+    if (!ring.forEachSampleFrom(from, append)) return false;
+    if (late)
+    {
+      // A late point can precede retained values. Replace just this series
+      // in the existing ordered format and resume suffix writes afterwards.
+      if (row.keep)
+      {
+        row.keep = 0;
+        row.appended.clear();
+        row.appended.reserve(ring.sampleCount());
+        ring.forEachSample(append);
+      }
+      std::stable_sort(row.appended.begin(), row.appended.end(),
+                       [](const auto& a, const auto& b) { return a.ms < b.ms; });
+      current.reordered = true;
+    }
+    next.emplace(key, current);
   }
   return true;
 }
