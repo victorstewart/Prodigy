@@ -117,6 +117,55 @@ static inline void prodigyPreserveConditionalSlot(
   target.conditionalSlotRevision = previous.conditionalSlotRevision;
 }
 
+// A revisioned standby can accept client connections while its predecessor
+// still owns the position. Pairing does not assign or advance the slot.
+static inline bool prodigyConditionalRelocationStandby(
+    const ProdigyStatefulServingAuthority& move, const StatefulTopology& source,
+    const StatefulTopology& standby)
+{
+  return prodigyMemberRelocationPhase(move.phase) && move.allMasters && move.pendingRelocations.empty() &&
+      source.shardGroup == standby.shardGroup && source.conditionalSlot && source.conditionalSlotValid() &&
+      source.conditionalSlotRevision < move.operationID && move.operationID <= move.revision && !standby.conditionalSlot &&
+      standby.conditionalSlotRevision == source.conditionalSlotRevision;
+}
+
+// Followers may skip acknowledged phases but cannot replace the operation
+// tuple or the proof returned by the old member. Both records are validated
+// against their respective sealed plans separately.
+static inline bool prodigyConditionalHandoffTransitionValid(
+    const ProdigyStatefulServingAuthority& previous, const ProdigyStatefulServingAuthority& next)
+{
+  using Phase = ProdigyConditionalHandoffPhase;
+  const auto& prior = previous.conditionalHandoff;
+  const auto& receipt = next.conditionalHandoff;
+  if (prior.phase == Phase::none)
+  {
+    if (previous.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember) return true;
+    auto paired = [](const auto& move) {
+      return std::any_of(move.members.begin(), move.members.end(), [&](const auto& member) {
+        return member.containerUUID == move.replacementContainerUUID && member.advertiseClient;
+      });
+    };
+    if (!paired(previous)) return true;
+    if (next.operationID != previous.operationID) return false;
+    if (receipt.phase == Phase::none)
+      return next.phase == previous.phase && next.replacementContainerUUID == previous.replacementContainerUUID && paired(next);
+    return receipt.predecessorUUID == previous.relocationSourceUUID &&
+           receipt.successorUUID == previous.replacementContainerUUID &&
+           receipt.successorMachineUUID == previous.relocationMachineUUID && receipt.sourceEpoch == previous.sourceEpoch;
+  }
+  if (next.operationID != previous.operationID)
+    return prior.phase == Phase::activateReplacement && next.operationID > previous.operationID;
+  if (receipt.phase < prior.phase ||
+      (previous.phase == StatefulWorkerTopologyUpgradePhase::none && next.phase != previous.phase) ||
+      (previous.phase == StatefulWorkerTopologyUpgradePhase::retiringMember &&
+       next.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember)) return false;
+  auto expected = prior;
+  expected.phase = receipt.phase;
+  if (prior.phase == Phase::prepareStandby) expected.proof = receipt.proof;
+  return expected == receipt;
+}
+
 static inline bool prodigyValidateStatefulServingAuthority(
     const ProdigyStatefulServingAuthority& authority,
     const Vector<BrainReplicatedContainerRuntimeState>& payload,
@@ -169,11 +218,39 @@ static inline bool prodigyValidateStatefulServingAuthority(
       (!relocating || authority.pendingRelocations.size() >= 4096 ||
        authority.pendingRelocations.size() >= authority.members.size())) return false;
   if (payload.size() != authority.members.size()) return false;
-  if (authority.members.empty()) return bootstrap;
+  if (authority.members.empty()) return bootstrap && authority.conditionalHandoff == ProdigyConditionalHandoff{};
 
   const bool retiring = authority.phase == StatefulWorkerTopologyUpgradePhase::retiringMember;
+  using Phase = ProdigyConditionalHandoffPhase;
+  const auto& receipt = authority.conditionalHandoff;
+  const bool confirmed = receipt.phase != Phase::none;
+  const bool positional = payload.front().plan.statefulTopology.hasConditionalSlotExtension();
+  if (positional && !authority.pendingRelocations.empty()) return false;
+  if (!confirmed)
+  {
+    if (!(receipt == ProdigyConditionalHandoff{}) || (retiring && positional)) return false;
+  }
+  else
+  {
+    if (!positional || !authority.allMasters || authority.initialCohortV1 ||
+        !prodigyConditionalHandoffValid(receipt) || !receipt.response || !receipt.ready ||
+        receipt.deploymentID != authority.deploymentID || receipt.operationID != authority.operationID ||
+        receipt.sourceEpoch != authority.sourceEpoch || receipt.newRevision != authority.operationID ||
+        receipt.newRevision > authority.revision || receipt.oldRevision != receipt.standbyRevision ||
+        receipt.predecessorMachineUUID == receipt.successorMachineUUID) return false;
+    if (relocating)
+    {
+      if (receipt.predecessorUUID != authority.relocationSourceUUID ||
+          receipt.successorUUID != authority.replacementContainerUUID ||
+          receipt.successorMachineUUID != authority.relocationMachineUUID ||
+          (retiring ? receipt.phase != Phase::verifyReplacement : receipt.phase > Phase::verifyReplacement)) return false;
+    }
+    else if (authority.phase != StatefulWorkerTopologyUpgradePhase::none || authority.targetEpoch != authority.sourceEpoch ||
+             (receipt.phase != Phase::verifyReplacement && receipt.phase != Phase::activateReplacement)) return false;
+  }
   uint32_t movingShard = UINT32_MAX;
   bytell_hash_map<uint128_t, uint128_t> reservations;
+  const ContainerPlan *predecessorPlan = nullptr;
   const ApplicationConfig *original = nullptr;
   if (relocating)
   {
@@ -190,13 +267,14 @@ static inline bool prodigyValidateStatefulServingAuthority(
           move.sourceUUID == authority.replacementContainerUUID ||
           !reservations.emplace(move.sourceUUID, move.machineUUID).second) return false;
     }
+    auto before = std::find_if(payload.begin(), payload.end(), [&](const auto& state) {
+      return state.plan.uuid == authority.relocationSourceUUID;
+    });
+    if (before == payload.end()) return false;
+    predecessorPlan = &before->plan;
     if (!reservations.empty())
     {
-      auto before = std::find_if(payload.begin(), payload.end(), [&](const auto& state) {
-        return state.plan.uuid == authority.relocationSourceUUID;
-      });
-      if (before == payload.end()) return false;
-      original = &before->plan.config;
+      original = &predecessorPlan->config;
       if (original->memoryMB > authority.targetConfig.memoryMB || original->storageMB > authority.targetConfig.storageMB ||
           (original->memoryMB == authority.targetConfig.memoryMB && original->storageMB == authority.targetConfig.storageMB) ||
           original->nLogicalCores != authority.targetConfig.nLogicalCores) return false;
@@ -234,7 +312,8 @@ static inline bool prodigyValidateStatefulServingAuthority(
       const bool destination = member.containerUUID == authority.replacementContainerUUID;
       const bool predecessor = member.containerUUID == authority.relocationSourceUUID;
       if (member.isSource != (retiring ? predecessor : !destination) ||
-          member.advertiseClient != (retiring ? !predecessor : !destination) ||
+          (retiring && member.advertiseClient == predecessor) ||
+          (!retiring && !destination && !member.advertiseClient) ||
           (destination && member.shardGroup != movingShard) ||
           (member.shardGroup == movingShard && destination != (member.machineUUID == authority.relocationMachineUUID)))
         return false;
@@ -248,7 +327,8 @@ static inline bool prodigyValidateStatefulServingAuthority(
   for (const auto& move : authority.pendingRelocations)
     if (!memberUUIDs.contains(move.sourceUUID)) return false;
 
-  const bool positional = payload.front().plan.statefulTopology.hasConditionalSlotExtension();
+  if (confirmed && (!memberUUIDs.contains(receipt.successorUUID) ||
+      memberUUIDs.contains(receipt.predecessorUUID) != relocating)) return false;
   uint8_t occupiedSlots = 0;
   for (const BrainReplicatedContainerRuntimeState& state : payload)
   {
@@ -274,6 +354,17 @@ static inline bool prodigyValidateStatefulServingAuthority(
           (position.conditionalSlot != 1 + (member - authority.members.begin()) ||
            position.conditionalSlotRevision != payload.front().plan.statefulTopology.conditionalSlotRevision))
         return false;
+      if (confirmed && plan.uuid == receipt.predecessorUUID &&
+          (state.machineUUID != receipt.predecessorMachineUUID || plan.shardGroup != receipt.shardGroup ||
+           position.conditionalSlot != receipt.slot || position.conditionalSlotRevision != receipt.oldRevision)) return false;
+      if (confirmed && plan.uuid == receipt.successorUUID)
+      {
+        // The steady decision seals the assignment after retirement. The
+        // application still needs its separately confirmed activation.
+        if (!member->advertiseClient || state.machineUUID != receipt.successorMachineUUID ||
+            plan.shardGroup != receipt.shardGroup || position.conditionalSlot != (relocating ? 0 : receipt.slot) ||
+            position.conditionalSlotRevision != (relocating ? receipt.standbyRevision : receipt.newRevision)) return false;
+      }
       if (position.conditionalSlot)
       {
         const auto bit = uint8_t(1u << (position.conditionalSlot - 1));
@@ -285,10 +376,14 @@ static inline bool prodigyValidateStatefulServingAuthority(
     if (!prodigyStatefulServingRuntimeDigest(state, digest) || digest.equals(member->planSHA256) == false) return false;
     const bool advertised = plan.statefulMeshRoles.client != 0 &&
                             plan.advertisements.find(plan.statefulMeshRoles.client) != plan.advertisements.end();
-    // The destination must bind its real client listener at startup. A
-    // dormant start state keeps the service out of the mesh until cutover.
-    const bool heldListener = relocating && !retiring && plan.uuid == authority.replacementContainerUUID;
-    if (advertised != (member->advertiseClient || heldListener)) return false;
+    // Both dormant and paired destinations must bind their real listener
+    // and retain their scheduled seed donors until cutover.
+    const bool staging = relocating && !retiring && plan.uuid == authority.replacementContainerUUID;
+    if (staging && member->advertiseClient &&
+        (predecessorPlan->state != ContainerState::healthy ||
+         !prodigyConditionalRelocationStandby(authority, predecessorPlan->statefulTopology, position))) return false;
+    const bool heldListener = staging && !member->advertiseClient;
+    if (advertised != (member->advertiseClient || staging)) return false;
     if (relocating && advertised &&
         (plan.advertisements.at(plan.statefulMeshRoles.client).startAt !=
              (heldListener ? ContainerState::none : ContainerState::healthy) ||
@@ -322,7 +417,7 @@ static inline bool prodigyValidateStatefulServingAuthority(
         applicationApplyCPUCoreTarget(permitted, authority.targetConfig.nLogicalCores);
         if (!prodigyStatefulServingApplicationConfigEqual(permitted, authority.targetConfig)) return false;
       }
-      if (heldListener)
+      if (staging)
       {
         const auto service = plan.statefulMeshRoles.seeding;
         auto subscription = plan.subscriptions.find(service);

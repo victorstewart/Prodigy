@@ -8074,9 +8074,11 @@ private:
             return;
           }
           // A survivor can lose its confirmed allocation while the local
-          // launch record is being persisted. Reuse the same admission gate.
+          // launch record is being persisted. A positional predecessor can
+          // also have been fenced in that interval, even if the move ended.
           if (const auto *move = deferred.launchPlan.isStateful ? brain->memberRelocation(deploymentID) : nullptr;
-              move && move->replacementContainerUUID == containerUUID &&
+              ((move && move->replacementContainerUUID == containerUUID) ||
+               (!deferred.initialOperationID && deferred.launchPlan.statefulTopology.hasConditionalSlotExtension())) &&
               brain->prepareStatefulServingLaunch(this, container, deferred.launchPlan, deferred.machine->uuid) !=
                   BrainBase::StatefulServingLaunchAdmission::ready)
           {
@@ -14485,10 +14487,20 @@ public:
             if (const auto *move = thisBrain->memberRelocation(container->deploymentID);
                 move && move->replacementContainerUUID == container->uuid)
             {
-              // The listener must exist in the launch plan, but health alone
-              // cannot publish it before the replicated placement cutover.
+              // Keep ordinary moves dormant. An enrolled replacement can pair
+              // at health without taking its live predecessor's slot.
               auto client = container->advertisements.find(container->effectiveStatefulMeshRoles(plan).client);
-              if (client != container->advertisements.end()) client->second.startAt = ContainerState::none;
+              if (client != container->advertisements.end())
+              {
+                auto found = thisBrain->containers.find(move->relocationSourceUUID);
+                auto *source = found == thisBrain->containers.end() ? nullptr : found->second;
+                const bool standby = move->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
+                    thisBrain->conditionalSlotApplications.contains(plan.config.applicationID) &&
+                    thisBrain->conditionalStandbyRevision(plan.config.applicationID) && source && containers.contains(source) &&
+                    source->state == ContainerState::healthy && source->runtimeReady && source->shardGroup == container->shardGroup &&
+                    prodigyConditionalRelocationStandby(*move, source->explicitStatefulTopology, container->explicitStatefulTopology);
+                client->second.startAt = standby ? ContainerState::healthy : ContainerState::none;
+              }
             }
 
             ApplicationConfig containerConfig = resourceConfigForContainer(container);
