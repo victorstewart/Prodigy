@@ -10678,7 +10678,7 @@ public:
         }
       case NeuronTopic::spinContainer:
         {
-          // replaceContainerUUID(16) bootstrap{4}, optional retained source{4}.
+          // The optional initial operation belongs to the spin, outside the bootstrap.
 
           String inventoryFailure;
           if (!liveContainerInventoryComplete(inventoryFailure))
@@ -10688,12 +10688,10 @@ public:
             break;
           }
 
-          uint128_t replaceContainerUUID;
-          Message::extractArg<ArgumentNature::fixed>(args, replaceContainerUUID);
-
+          uint128_t replaceContainerUUID = 0;
+          uint64_t operationID = 0;
           String buffer;
-          Message::extractToStringView(args, buffer);
-          if (buffer.data() > terminal || buffer.size() > uint64_t(terminal - buffer.data()))
+          if (!ProdigyIngressValidation::decodeSpinContainer(args, terminal, replaceContainerUUID, buffer, operationID))
           {
             basics_log("neuron spinContainer malformed plan payload\n");
             break;
@@ -10707,7 +10705,7 @@ public:
             plan = std::move(bootstrap.plan);
             metricPolicy = bootstrap.metricPolicy;
           }
-          else if (BitseryEngine::deserializeSafe(buffer, plan) == false)
+          else if (operationID || BitseryEngine::deserializeSafe(buffer, plan) == false)
           {
             basics_log("neuron spinContainer plan deserialize failed\n");
             break;
@@ -10720,11 +10718,13 @@ public:
                        plan.config.containerBlobSHA256.c_str());
           PRODIGY_DEBUG_FLUSH();
 
-          if (args != terminal)
+          if (operationID && (!plan.uuid || !plan.isStateful || !plan.initialEmptyStoreAuthorized ||
+                              plan.statefulTopology.operationID))
           {
-            basics_log("neuron spinContainer carries an unsupported trailing argument\n");
+            basics_log("neuron spinContainer initial operation requires a fresh stateful member\n");
             break;
           }
+          plan.initialLaunchOperationID = operationID;
           launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy);
           // Replacement is asynchronous and can reject before stopping the old
           // owner. Its destruction finalizer, not dispatch, acknowledges removal.
@@ -10733,10 +10733,9 @@ public:
         }
       case NeuronTopic::containerLaunched:
         {
-          // containerUUID(16): confirm this spun container's process started.
-          uint128_t containerUUID = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
-          requestContainerLaunchConfirmation(containerUUID);
+          ProdigyWire::ContainerLaunched request = {};
+          if (ProdigyIngressValidation::decodeContainerLaunched(args, terminal, request))
+            requestContainerLaunchConfirmation(request.containerUUID, request.operationID);
           break;
         }
       case NeuronTopic::taskAttemptTerminalAck:
@@ -12780,13 +12779,16 @@ public:
     }
   }
 
-  void reportContainerLaunched(uint128_t containerUUID) override
+  void reportContainerLaunched(uint128_t containerUUID, uint64_t operationID = 0) override
   {
     if (brain == nullptr)
     {
       return;
     }
-    Message::construct(brain->wBuffer, NeuronTopic::containerLaunched, containerUUID);
+    if (operationID)
+      Message::construct(brain->wBuffer, NeuronTopic::containerLaunched, containerUUID, operationID);
+    else
+      Message::construct(brain->wBuffer, NeuronTopic::containerLaunched, containerUUID);
     if (streamIsActive(brain))
     {
       Ring::queueSend(brain);
@@ -12796,22 +12798,25 @@ public:
   // Brain -> Neuron NeuronTopic::containerLaunched: answer now when the
   // process already runs, or when the pending launch starts it. A UUID with
   // neither has no launch here; Brain's own start deadline names that.
-  void requestContainerLaunchConfirmation(uint128_t containerUUID)
+  void requestContainerLaunchConfirmation(uint128_t containerUUID, uint64_t operationID = 0)
   {
-    if (containerUUID == 0)
+    if (!containerUUID) return;
+    if (auto it = containers.find(containerUUID); it != containers.end())
     {
-      return;
+      const auto *container = it->second;
+      if (!container || container->pendingDestroy || container->plan.initialLaunchOperationID != operationID) return;
+      // Publication can precede startup completion. The pending spin owns its receipt until then.
+      if (!operationID || !isPendingContainerLaunch(containerUUID))
+      {
+        reportContainerLaunched(containerUUID, container->plan.initialLaunchOperationID);
+        return;
+      }
     }
-    if (auto it = containers.find(containerUUID);
-        it != containers.end() && it->second != nullptr && it->second->pendingDestroy == false)
-    {
-      reportContainerLaunched(containerUUID);
-      return;
-    }
-    if (isPendingContainerLaunch(containerUUID) && isContainerLaunchRetired(containerUUID) == false)
-    {
-      containerLaunchConfirmationRequests.insert(containerUUID);
-    }
+    auto pending = pendingContainerLaunchPlans.find(containerUUID);
+    if (pending == pendingContainerLaunchPlans.end() || pending->second.initialLaunchOperationID != operationID) return;
+    if (operationID ? pendingContainerLaunchIsCurrent(containerUUID, containerLaunchControlGeneration)
+                    : !isContainerLaunchRetired(containerUUID))
+      containerLaunchConfirmationRequests.insert_or_assign(containerUUID, operationID);
   }
 
   void reportTaskAttemptTerminal(uint64_t deploymentID, uint32_t attemptNumber, uint128_t containerUUID, const TaskTermination& termination) override
