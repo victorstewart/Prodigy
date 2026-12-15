@@ -3246,16 +3246,38 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
   }
 
   auto ordinary = package;
-  candidate.version = 12;
-  candidate.runtimeState.generation = 12;
-  candidate.applicationIDs.cursor = 140;
-  candidate.applicationIDs.entries.emplace_back(31, "Inventory"_ctv);
-  candidate.applicationIDs.entries.emplace_back(91, "Archive"_ctv);
-  prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
-  suite.expect(package.runtimeState.generation == 12 && package.nextReservableApplicationID == 140 &&
-                   package.reservedApplicationIDsByName.size() == 2 && package.reservedApplicationNamesByID.size() == 2 &&
-                   hasReservation(31, "Inventory"_ctv) && hasReservation(91, "Archive"_ctv),
-               "v12_candidate_projects_both_application_id_indexes_and_exact_cursor");
+  // Use the production writer view and the owned reader. Reuse the same
+  // destination on duplicate delivery so an appended or stale row is visible.
+  ProdigyMasterAuthorityStateTransition source = {};
+  ProdigyMasterAuthorityTransitionView view {source.runtimeState, source.servingRuntimeStates};
+  auto projectFrame = [&](const String& bytes) {
+    if (!BitseryEngine::deserializeSafe(bytes, candidate) || candidate.version != 12 ||
+        candidate.applicationIDs.cursor != view.applicationIDs.cursor ||
+        candidate.applicationIDs.entries != view.applicationIDs.entries) return false;
+    prodigyProjectMasterAuthorityCandidate(snapshot, candidate);
+    return package.runtimeState.generation == source.runtimeState.generation &&
+           package.nextReservableApplicationID == view.applicationIDs.cursor &&
+           package.reservedApplicationIDsByName.size() == view.applicationIDs.entries.size() &&
+           package.reservedApplicationNamesByID.size() == view.applicationIDs.entries.size();
+  };
+  source.runtimeState.generation = 11;
+  view.applicationIDs.cursor = 70;
+  view.applicationIDs.entries.emplace_back(31, "Inventory"_ctv);
+  String first;
+  BitseryEngine::serialize(first, view);
+  suite.expect(projectFrame(first) && hasReservation(31, "Inventory"_ctv),
+               "v12_single_application_id_wire_round_trip");
+
+  source.runtimeState.generation = 12;
+  view.applicationIDs.cursor = 140;
+  view.applicationIDs.entries.emplace_back(91, "Archive"_ctv);
+  String both;
+  BitseryEngine::serialize(both, view);
+  auto projectBoth = [&] {
+    return projectFrame(both) && hasReservation(31, "Inventory"_ctv) && hasReservation(91, "Archive"_ctv);
+  };
+  suite.expect(projectBoth(), "v12_candidate_projects_both_application_id_indexes_and_exact_cursor");
+  suite.expect(projectBoth(), "v12_duplicate_frame_preserves_application_id_indexes_and_cursor");
 
   bytell_hash_set<String> pendingNames;
   bytell_hash_set<uint16_t> pendingIDs;
