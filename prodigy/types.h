@@ -5251,6 +5251,86 @@ static void serialize(S&& serializer, StatefulTopology& topology)
   }
 }
 
+enum class ProdigyConditionalHandoffPhase : uint8_t {
+  none = 0,
+  prepareStandby = 1,
+  fenceOld = 2,
+  verifyReplacement = 3,
+  activateReplacement = 4
+};
+
+// A single request and its reply name the same two container incarnations.
+// Only the predecessor supplies a new proof. The successor echoes those bytes.
+struct ProdigyConditionalHandoff {
+  uint8_t protocolVersion = 1;
+  ProdigyConditionalHandoffPhase phase = ProdigyConditionalHandoffPhase::none;
+  bool response = false, ready = false;
+  uint64_t operationID = 0, deploymentID = 0;
+  uint32_t shardGroup = 0, sourceEpoch = 0;
+  uint128_t predecessorUUID = 0, successorUUID = 0;
+  uint128_t predecessorMachineUUID = 0, successorMachineUUID = 0;
+  uint8_t slot = 0;
+  uint64_t oldRevision = 0, standbyRevision = 0, newRevision = 0;
+  String proof;
+
+  bool operator==(const ProdigyConditionalHandoff&) const = default;
+
+  uint128_t recipientUUID() const
+  {
+    return phase == ProdigyConditionalHandoffPhase::fenceOld ? predecessorUUID : successorUUID;
+  }
+};
+
+static inline bool prodigyConditionalHandoffValid(const ProdigyConditionalHandoff& v)
+{
+  using Phase = ProdigyConditionalHandoffPhase;
+  if (v.protocolVersion != 1 || v.phase < Phase::prepareStandby || v.phase > Phase::activateReplacement ||
+      (!v.response && v.ready) || !v.operationID || !v.deploymentID || v.shardGroup == UINT32_MAX || !v.sourceEpoch ||
+      !v.predecessorUUID || !v.successorUUID || v.predecessorUUID == v.successorUUID ||
+      !v.predecessorMachineUUID || !v.successorMachineUUID || !v.slot || v.slot > 3 ||
+      !v.oldRevision || !v.standbyRevision || v.newRevision <= v.oldRevision || v.newRevision <= v.standbyRevision)
+    return false;
+
+  const bool needsProof = (v.phase == Phase::fenceOld && v.ready) ||
+      v.phase == Phase::verifyReplacement || v.phase == Phase::activateReplacement;
+  return v.proof.size() == (needsProof ? 32u : 0u);
+}
+
+static inline bool prodigyConditionalHandoffMatches(const ProdigyConditionalHandoff& request,
+                                                   const ProdigyConditionalHandoff& response)
+{
+  if (request.response || !response.response || !prodigyConditionalHandoffValid(request) ||
+      !prodigyConditionalHandoffValid(response)) return false;
+
+  auto expected = request;
+  expected.response = true;
+  expected.ready = response.ready;
+  if (request.phase == ProdigyConditionalHandoffPhase::fenceOld) expected.proof = response.proof;
+  return expected == response;
+}
+
+template <typename S>
+static void serialize(S&& s, ProdigyConditionalHandoff& v)
+{
+  uint8_t flags = uint8_t(v.response) | (uint8_t(v.ready) << 1);
+  s.value1b(v.protocolVersion); s.value1b(v.phase); s.value1b(flags);
+  s.value8b(v.operationID); s.value8b(v.deploymentID);
+  s.value4b(v.shardGroup); s.value4b(v.sourceEpoch);
+  s.value16b(v.predecessorUUID); s.value16b(v.successorUUID);
+  s.value16b(v.predecessorMachineUUID); s.value16b(v.successorMachineUUID);
+  s.value1b(v.slot);
+  s.value8b(v.oldRevision); s.value8b(v.standbyRevision); s.value8b(v.newRevision);
+  s.text1b(v.proof, 32);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    v.response = (flags & 1) != 0;
+    v.ready = (flags & 2) != 0;
+    // Only an exact default value may represent absence in an enclosing authority.
+    if (flags > 3 || (!prodigyConditionalHandoffValid(v) && v != ProdigyConditionalHandoff{}))
+      s.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+}
+
 // Only the local member seed bootstrap remains: source and target cluster are
 // the same cluster.
 static inline bool prodigyStatefulTopologyIsAllMastersSeedBootstrap(const StatefulTopology& topology)

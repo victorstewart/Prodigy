@@ -526,7 +526,9 @@ enum class NeuronTopic : uint16_t {
   // Neuron -> Brain only: containerUUID(16) service(8) advertisement(1). The
   // Neuron refused this pairing activation because the container cannot be
   // told the peer (prodigy/sdk/WIRE.md pairing frame). No reply.
-  pairingActivationRefused = 91
+  pairingActivationRefused = 91,
+  // Recipient container UUID followed by one encoded ProdigyConditionalHandoff in either direction.
+  conditionalHandoff = 92
 };
 
 enum class ContainerTopic : uint16_t {
@@ -596,7 +598,9 @@ enum class ContainerTopic : uint16_t {
   // phase u8, value u64, total u64, reasonLength u16, reason }. A health
   // deadline then bounds a lack of progress, not the recovery's total time.
   // Phase held (200) reports "held, needs an operator". No reply.
-  recoveryProgress = 40
+  recoveryProgress = 40,
+  // One encoded ProdigyConditionalHandoff in either direction.
+  conditionalHandoff = 41
 };
 
 enum class PulseTopic : uint16_t {
