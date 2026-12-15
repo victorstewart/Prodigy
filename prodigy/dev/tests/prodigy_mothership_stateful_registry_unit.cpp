@@ -118,6 +118,29 @@ static void plansTakeGenericAdmission()
   subscriber.subscriptions.emplace_back(MeshServices::constrainPrefixToGroup(secondClients, 0),
       ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any);
   assert(mothershipDeploymentPlanReportAuthentic(planReport(subscriber, 1)));
+}
+
+static void testBaselineReports()
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name.assign("source"_ctv);
+  cluster.clusterUUID = 0x100;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.provider = MothershipClusterProvider::vultr;
+  cluster.providerScope.assign("ewr"_ctv);
+  cluster.nBrains = 3;
+  cluster.topology.machines.resize(3);
+  const String expected = cluster.name;
+  auto matches = [&] { return mothershipNametagAllMastersPreparedSiteMatches(expected, cluster); };
+  assert(matches());
+  cluster.providerScope.assign("other"_ctv);
+  assert(!matches());
+  cluster.providerScope.assign("ewr"_ctv);
+  cluster.provider = MothershipClusterProvider::unknown;
+  assert(!matches());
+  cluster.provider = MothershipClusterProvider::vultr;
+  cluster.topology.machines.pop_back();
+  assert(!matches());
 
   // A source baseline accepts whatever plans the stores were deployed from.
   MothershipNametagAllMastersSite site = {};
@@ -149,11 +172,50 @@ static void plansTakeGenericAdmission()
   site.hotDeploymentID = reports[1].deploymentID;
   site.coldDeploymentID = reports[2].deploymentID;
   site.radarDeploymentID = reports[3].deploymentID;
-  assert(mothershipNametagAllMastersSiteReadyForSeedSelection(site, reports[0], reports[1], reports[2], reports[3],
-      nullptr, 1));
+  auto ready = [&](const DeploymentIdentityReport *writer) {
+    return mothershipNametagAllMastersSiteReadyForSeedSelection(
+        site, reports[0], reports[1], reports[2], reports[3], writer, 1);
+  };
+  assert(ready(nullptr));
+  const auto original = reports[3].canonicalPlanSHA256;
   reports[3].canonicalPlanSHA256 = digest('0');
-  assert(!mothershipNametagAllMastersSiteReadyForSeedSelection(site, reports[0], reports[1], reports[2], reports[3],
-      nullptr, 1));
+  assert(!ready(nullptr));
+  reports[3].canonicalPlanSHA256 = original;
+
+  DeploymentPlan plan = {};
+  plan.isStateful = plan.stateful.neverShard = true;
+  plan.config.type = ApplicationType::stateful;
+  plan.config.applicationID = ProdigySourceBaselineApplications{}.truth.value();
+  plan.config.versionID = 1;
+  plan.config.nLogicalCores = 1;
+  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  setStatefulRoles(plan);
+  auto writer = planReport(plan, 1);
+  for (auto& member : writer.statefulRuntimeCohort) {
+    member.storeKind = DeploymentIdentityStoreKind::truth;
+    member.allMasters = member.clientServing = false;
+  }
+  auto& members = writer.statefulRuntimeCohort;
+  members[1].clientServing = true;
+  assert(!ready(&writer));
+  site.truthDeploymentID = writer.deploymentID;
+  assert(!ready(nullptr) && ready(&writer));
+  assert(mothershipSingleWriterContainerObserved(writer, site.clusterUUID, site.truthDeploymentID,
+      writer.applicationID, DeploymentIdentityStoreKind::truth) == members[1].containerUUID);
+  reports[0].statefulRuntimeCohort[0].storeKind = DeploymentIdentityStoreKind::kv;
+  assert(!ready(&writer));
+  reports[0].statefulRuntimeCohort[0].storeKind = DeploymentIdentityStoreKind::graph;
+  members[1].clientServing = false;
+  assert(!ready(&writer));
+  members[0].clientServing = members[1].clientServing = true;
+  assert(!ready(&writer));
+  members[0].clientServing = false;
+  const auto machine = members[2].machineUUID;
+  members[2].machineUUID = members[0].machineUUID;
+  assert(!ready(&writer));
+  members[2].machineUUID = machine;
+  members[2].replicaUUID = members[2].containerUUID = members[0].containerUUID;
+  assert(!ready(&writer));
 }
 
 static int testStatefulReseedRegistry(const char *mothership = nullptr)
@@ -713,6 +775,7 @@ int main(int argc, char **argv)
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
     return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
   plansTakeGenericAdmission();
+  testBaselineReports();
   testSourceBaseline();
   std::puts("PASS: stateful registry");
   return 0;
