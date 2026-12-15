@@ -912,6 +912,45 @@ static void testConditionalHandoffDecisions(Suite& suite)
   suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
 }
 
+// Test-only specification for future v12 enrollment. A coordinator must
+// first prove each history is current, durable and from the same cluster.
+// The proposed union cannot authorize installation or replace a receipt.
+static inline std::optional<ProdigyApplicationIDFrontier> prodigyPreflightApplicationIDUnion(
+    const ClusterTopology& topology, size_t expectedVoters,
+    const std::vector<std::pair<uint128_t, ProdigyApplicationIDFrontier>>& histories)
+{
+  if (!expectedVoters || histories.size() != expectedVoters) return std::nullopt;
+  bytell_hash_set<uint128_t> missing;
+  for (const auto& member : topology.machines)
+    if (member.isBrain && (!member.uuid || !missing.insert(member.uuid).second)) return std::nullopt;
+  if (missing.size() != expectedVoters) return std::nullopt;
+
+  ProdigyApplicationIDFrontier proposal;
+  std::map<uint16_t, const String *> assignments;
+  for (const auto& [voter, history] : histories)
+  {
+    if (!missing.erase(voter) || !prodigyApplicationIDFrontierValid(history)) return std::nullopt;
+    proposal.cursor = std::max(proposal.cursor, history.cursor);
+    for (const auto& [id, name] : history.entries)
+    {
+      const auto [it, added] = assignments.emplace(id, &name);
+      if (!added && !it->second->equals(name)) return std::nullopt;
+    }
+  }
+  // An explicit final ID is legal while earlier slots remain available.
+  if (proposal.cursor == UINT16_MAX && assignments.contains(UINT16_MAX)) return std::nullopt;
+  proposal.entries.reserve(assignments.size());
+  for (const auto& [id, name] : assignments)
+  {
+    auto& entry = proposal.entries.emplace_back();
+    entry.first = id;
+    entry.second.assign(*name);
+  }
+  // Also catches the same name bound to different IDs across voters.
+  if (!prodigyApplicationIDFrontierValid(proposal)) return std::nullopt;
+  return proposal;
+}
+
 static void testApplicationIDUnionPreflight(Suite& suite)
 {
   ClusterTopology topology = {};
