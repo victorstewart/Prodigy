@@ -45,7 +45,7 @@ ALLOWED = {
     "prodigy/dev/tests/assert_harness_application_id_contract.cmake": 4,
     "prodigy/dev/tests/fixtures/nametag_database_plans": 1,
     "prodigy/dev/tests/prodigy_brain_replication_credentials_unit.cpp": 88,
-    "prodigy/dev/tests/prodigy_deployments_unit.cpp": 27,
+    "prodigy/dev/tests/prodigy_deployments_unit.cpp": 23,
     "prodigy/dev/tests/prodigy_dev_stateful_reseed_qualification.sh": 6,
     "prodigy/dev/tests/prodigy_dev_stateful_topology_upgrade_matrix.sh": 2,
     "prodigy/dev/tests/prodigy_dev_test_cluster.sh": 1,

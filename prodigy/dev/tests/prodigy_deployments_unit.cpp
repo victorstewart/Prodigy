@@ -7927,9 +7927,9 @@ static void testDrainMachineIndex(TestSuite& suite)
 // A three-member, one-shard stateful predecessor on three racks, with a
 // version successor linked to it, plus optional empty machines on their own
 // racks. Deployments and predecessor views live on the heap because the
-// ordinary retirement path deletes them. Nametag's Hot/Cold/Radar/Pulse
-// (allMasters) and Truth (localSingleWriter) database plans all set both
-// moveConstructively and stateful.allowUpdateInPlace.
+// ordinary retirement path deletes them. These fixtures exercise both
+// writer modes (allMasters and localSingleWriter) with moveConstructively
+// and stateful.allowUpdateInPlace enabled.
 struct RoutineStatefulVersionFixture {
   TestBrain brain = {};
   BrainBase *savedBrain = nullptr;
@@ -8304,13 +8304,13 @@ static ContainerView *routineStatefulPendingInPlaceMember(ApplicationDeployment 
   return pending;
 }
 
-// allowUpdateInPlace (with moveConstructively, as Nametag's plans set both):
-// each member keeps its own container: same view, UUID, fragment, mesh
-// address, machine and storage.  The Brain never spins a new container, never
-// names a replaceContainerUUID and never kills the member; it tells the
-// member's Neuron to replace the binary in place, one member at a time, and
-// takes the next member only after this one is healthy and runtime-ready in
-// its new binary.  A vertical resize that still fits stays in place.
+// With allowUpdateInPlace and moveConstructively set, each member keeps
+// its container, view, UUID, fragment, mesh address, machine and storage.
+// The Brain neither spins a new container nor kills the member. It leaves
+// replaceContainerUUID unset and asks the member's Neuron to replace the
+// binary in place. It waits for the member to become healthy and runtime-ready
+// on the new binary before updating the next member. A vertical resize that
+// still fits stays in place.
 static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -10821,11 +10821,11 @@ static void testRoutineStatefulInPlaceDeadlinesFireOnTheRing(TestSuite& suite)
 }
 
 
-// moveConstructively, all-masters, with Nametag's flags (in place is allowed
-// but impossible: the resized successor outgrows its predecessors' full
-// machines): every successor seeds from its surviving peers on another
-// machine, and each predecessor retires only after its own successor is
-// healthy and runtime-ready. Healthy members never drop below three.
+// This allMasters plan allows in-place updates and sets moveConstructively.
+// The resized successor no longer fits on its predecessor's machine, so it
+// seeds from surviving peers on another machine. Each predecessor retires
+// only after its own successor is healthy and runtime-ready. At least three
+// members stay healthy throughout the move.
 static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -11098,8 +11098,8 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   source.plan.config.type = ApplicationType::stateful;
   source.plan.config.containerBlobSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
   source.plan.config.containerBlobBytes = 101;
-  // Nametag's stores allow in-place updates. The policy follows that plan,
-  // but never from a predecessor it has not observed healthy.
+  // An in-place update requires both plan permission and an observation
+  // that the predecessor is healthy.
   source.plan.stateful.allowUpdateInPlace = true;
   source.plan.moveConstructively = false;
   source.state = DeploymentState::running;
