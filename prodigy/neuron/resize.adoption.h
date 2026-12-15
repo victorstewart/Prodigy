@@ -91,7 +91,8 @@ public:
   // declarationKnown: the container has sent a ready frame, so declaration
   // is its own. Otherwise the resize waits for containerReady().
   Action begin(const ProdigyWire::ResourceDelta& delta, const ProdigyResizeGrant& current,
-               const ProdigyWire::ResizeAdoptionDeclaration& declaration, bool declarationKnown = true)
+               const ProdigyWire::ResizeAdoptionDeclaration& declaration, bool declarationKnown = true,
+               uint32_t backgroundChildMemoryPercent = 0)
   {
     request = delta;
     request.phase = ProdigyWire::ResourceDeltaPhase::request;
@@ -100,6 +101,23 @@ public:
     previous = current;
     timerRunning = deferred = granted = answered = false;
     adopted = {};
+    // The delta carries the parent budget only. Check the retained share
+    // before asking the container to shrink or changing any resource.
+    if (backgroundChildMemoryPercent)
+    {
+      ApplicationConfig targetConfig = {};
+      targetConfig.memoryMB = request.memoryMB;
+      targetConfig.backgroundChildMemoryPercent = backgroundChildMemoryPercent;
+      if (!prodigyApplicationBackgroundChildValid(targetConfig))
+      {
+        stage = Stage::finished;
+        Action action = {};
+        action.reply = action.finished = true;
+        action.outcome = ProdigyResizeOutcome::failed;
+        action.reason.assign("invalid background child cgroup bounds"_ctv);
+        return action;
+      }
+    }
     if (!declarationKnown)
     {
       stage = Stage::awaitingReady;

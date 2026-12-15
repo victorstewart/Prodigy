@@ -7132,7 +7132,7 @@ public:
         {
           performContainerResizeAction(container,
               container->resize.current.begin(request, currentResizeGrant(container), container->resizeDeclaration,
-                                             container->resizeDeclarationSeen));
+                                             container->resizeDeclarationSeen, container->plan.config.backgroundChildMemoryPercent));
           break;
         }
       case ProdigyResizeAdoptionQueue::Admission::coalesced:
@@ -7229,7 +7229,7 @@ public:
       if (container->resize.finish(action, next))
         performContainerResizeAction(container,
             container->resize.current.begin(next.request, currentResizeGrant(container), container->resizeDeclaration,
-                                             container->resizeDeclarationSeen));
+                                             container->resizeDeclarationSeen, container->plan.config.backgroundChildMemoryPercent));
     }
   }
 
