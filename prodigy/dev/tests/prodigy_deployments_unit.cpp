@@ -4570,6 +4570,20 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
   suite.expect(evaluate(0) == 2 && evaluate(59'999) == 0 && evaluate(60'000) == 1 &&
                    evaluate(120'000) == 2 && deployment.nTargetBase == 1,
                "g5_horizontal_rules_keep_independent_intervals_and_check_the_equal_boundary");
+
+  // Both windows have expired. A missing reading must leave its rule eligible
+  // for the next tick, even when the new sample is exactly zero.
+  const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
+  brain.metrics.record(deploymentID, 17, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), now + 301'000, 42.);
+  suite.expect(evaluate(301'000) == 1 && states.front().name.equals(deployment.plan.horizontalScalers[0].name) &&
+                   states.front().value == 42.,
+               "scaler_report_omits_empty_storage_window_and_keeps_cpu_reading");
+  brain.metrics.record(deploymentID, 17, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now + 302'000, 0.);
+  suite.expect(evaluate(302'000) == 1 && states.front().name.equals(deployment.plan.horizontalScalers[1].name) &&
+                   states.front().value == 0. && states.front().queryTimeMs == now + 302'000,
+               "scaler_report_keeps_measured_zero_after_empty_window");
+  suite.expect(evaluate(303'000) == 0 && deployment.nTargetBase == 1,
+               "scaler_measured_zero_starts_its_evaluation_interval");
   ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
   thisBrain = savedBrain;
 }
