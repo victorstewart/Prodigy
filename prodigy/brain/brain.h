@@ -11105,9 +11105,16 @@ public:
                                    ? result : RuntimePersistenceResult::failed);
     if (lifetime.expired()) return;
     settleMasterAuthorityGenerationWaiters();
-    if (masterAuthorityEpoch == epoch) flushProvisioningAcknowledgements();
+    if (lifetime.expired() || masterAuthorityEpoch != epoch) return;
+    flushProvisioningAcknowledgements();
     if (!lifetime.expired() && masterAuthorityEpoch == epoch && result == RuntimePersistenceResult::durable)
       observeAuthorityCommits();
+    // A superseded ticket can be the last pending write after the current
+    // revision already has every required receipt. No further ACK is owed.
+    if (!lifetime.expired() && masterAuthorityEpoch == epoch && !deferredResizeObservations.empty() &&
+        generation < masterAuthorityRuntimeState.generation && boundedAuthorityEffects() &&
+        weAreMaster && recoveryAuthoritySnapshotDurable())
+      applyDeferredResizeObservations();
   }
 
   void noteMasterAuthorityGenerationWritten(uint64_t epoch, uint64_t generation)
