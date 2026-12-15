@@ -674,9 +674,22 @@ function writeMalformedFixtures(
 {
    const startupTailOffset = containerParametersBytes.indexOf(encodePairingTail(SUBSCRIPTION_PAIRING_FIXTURE))
    assert.ok(startupTailOffset > 0)
-   // magic(8) uuid(16) memory_mb(4) storage_mb(4) logical_cores(2) count(1) fd 7(4)
-   const backgroundChildOffset = 39
-   assert.equal(containerParametersBytes.readInt32LE(backgroundChildOffset), 8)
+   // Keep the complete startup tail, so a count of 65 cannot fail on truncation.
+   const countOffset = 8 + 16 + 4 + 4 + 2
+   const withChildren = (isolated: number[], background = 8, neuronFD = 3): Buffer => {
+      const writer = new Writer()
+      writer.raw(containerParametersBytes.subarray(0, countOffset))
+      writer.u8(isolated.length)
+      for (const fd of isolated) writer.i32(fd)
+      writer.i32(background)
+      writer.i32(neuronFD)
+      // Replace the original count, single isolated FD, background FD and neuron FD.
+      writer.raw(containerParametersBytes.subarray(countOffset + 1 + 3 * 4))
+      return writer.finish()
+   }
+   assert.deepEqual(withChildren([7]), containerParametersBytes)
+   const atLimit = Array.from({ length: 64 }, (_, index) => index + 3)
+   assert.deepEqual(decodeContainerParameters(withChildren(atLimit, 68, 69)).isolatedChildCgroups, atLimit)
    const renamed = (peerApplicationName: string): Buffer =>
       encodePairingPayload({ ...SUBSCRIPTION_PAIRING_FIXTURE, peerApplicationName })
    const defects: Array<[string, MalformedDecoder, string, Buffer]> = [
@@ -692,7 +705,11 @@ function writeMalformedFixtures(
       ["pairing.truncated", "pairingPayload", "one byte short of 55 + n", subscriptionPairingPayload.subarray(0, subscriptionPairingPayload.length - 1)],
       ["pairing.trailing_byte", "pairingPayload", "one byte follows the name", Buffer.concat([subscriptionPairingPayload, Buffer.from([0])])],
       ["startup.magic_prdpar01", "containerParameters", "retired PRDPAR01 magic", Buffer.concat([Buffer.from("PRDPAR01", "ascii"), containerParametersBytes.subarray(8)])],
-      ["startup.background_child_cgroup_2", "containerParameters", "background_child_cgroup is 2, neither -1 nor at least 3", withByte(containerParametersBytes, backgroundChildOffset, 2)],
+      ["startup.isolated_child_cgroups_65", "containerParameters", "65 complete isolated child descriptors exceed the limit of 64", withChildren([...atLimit, 67], 68, 69)],
+      ["startup.isolated_child_cgroup_2", "containerParameters", "isolated child descriptor is below 3", withChildren([2])],
+      ["startup.isolated_child_cgroup_minus_1", "containerParameters", "isolated child descriptor cannot use the background sentinel", withChildren([-1])],
+      ["startup.background_child_cgroup_minus_2", "containerParameters", "background child descriptor is below -1", withChildren([7], -2)],
+      ["startup.background_child_cgroup_2", "containerParameters", "background_child_cgroup is 2, neither -1 nor at least 3", withChildren([7], 2)],
       ["startup.pairing_role_6", "containerParameters", "subscription pairing tail role is 6", withByte(containerParametersBytes, startupTailOffset, 6)],
       ["startup.truncated", "containerParameters", "one byte short of task_attempt_number", containerParametersBytes.subarray(0, containerParametersBytes.length - 1)],
       ["startup.trailing_byte", "containerParameters", "one byte follows task_attempt_number", Buffer.concat([containerParametersBytes, Buffer.from([0])])],
