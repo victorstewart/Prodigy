@@ -8602,9 +8602,18 @@ private:
           window.nScalersForWindow = 1;
         }
 
+        // A missed storage period leaves older readings in the fleet window.
+        // Require one fresh measurement, then retain the full percentile history.
+        int64_t freshnessMs = lookbackMs;
+        if (metricKey == ProdigyMetrics::runtimeContainerStorageUtilPctKey())
+          freshnessMs = std::min(lookbackMs, int64_t(configuredAutoscalePeriodSeconds()) * 1000 - 1);
+
         Vector<float> samples;
-        thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true,
-                                       samples, true);
+        thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, freshnessMs, true,
+                                         samples, true);
+        if (freshnessMs < lookbackMs && !samples.empty())
+          thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, lookbackMs, true,
+                                           samples, true);
         if (samples.size() > 0)
         {
           window.hasSamples = true;
