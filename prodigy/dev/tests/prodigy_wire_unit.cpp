@@ -2696,6 +2696,63 @@ static void testMachineBudgetReceipts(TestSuite& suite)
                "machine_budget_at_capacity_refuses_new_without_eviction");
 }
 
+static void testConditionalHandoff(TestSuite& suite)
+{
+  using Phase = ProdigyConditionalHandoffPhase;
+  ProdigyConditionalHandoff request = {}, decoded = {};
+  String bytes = {};
+  auto roundTrips = [&](ProdigyConditionalHandoff& value) {
+    return BitseryEngine::serialize(bytes, value) && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == value;
+  };
+  suite.expect(roundTrips(request) && !prodigyConditionalHandoffValid(request), "handoff_absent_only_in_authority");
+  request.operationID = 23;
+  request.deploymentID = 17;
+  request.shardGroup = 2;
+  request.sourceEpoch = 3;
+  request.predecessorUUID = (uint128_t(1) << 100) | 7;
+  request.successorUUID = 8;
+  request.predecessorMachineUUID = 9;
+  request.successorMachineUUID = 10;
+  request.slot = 3;
+  request.oldRevision = 18;
+  request.standbyRevision = 21;
+  request.newRevision = 23;
+  suite.expect(BitseryEngine::serialize(bytes, request) && !BitseryEngine::deserializeSafe(bytes, decoded),
+               "handoff_inactive_requires_exact_default");
+
+  for (auto phase : {Phase::prepareStandby, Phase::fenceOld, Phase::verifyReplacement, Phase::activateReplacement})
+  {
+    request.phase = phase;
+    suite.expect(prodigyConditionalHandoffValid(request) && roundTrips(request) &&
+                     request.recipientUUID() == (phase == Phase::fenceOld ? request.predecessorUUID : request.successorUUID),
+                 "handoff_request_routes_by_phase");
+    auto reply = request;
+    reply.response = true;
+    suite.expect(prodigyConditionalHandoffMatches(request, reply) && !reply.ready && roundTrips(reply),
+                 "handoff_matched_pending_is_not_ready");
+    reply.ready = true;
+    if (phase == Phase::fenceOld)
+    {
+      suite.expect(!prodigyConditionalHandoffMatches(request, reply), "handoff_fence_needs_exact_proof");
+      reply.proof.assign("0123456789abcdef0123456789abcdef"_ctv);
+      reply.proof[0] = 0;
+    }
+    suite.expect(prodigyConditionalHandoffMatches(request, reply) && roundTrips(reply), "handoff_exact_ready_reply");
+    request.proof = reply.proof;
+    if (phase == Phase::verifyReplacement || phase == Phase::activateReplacement)
+    {
+      reply.proof[31] = 0;
+      suite.expect(!prodigyConditionalHandoffMatches(request, reply), "handoff_proof_must_match_after_embedded_zero");
+    }
+  }
+  auto stale = request;
+  stale.response = true;
+  --stale.standbyRevision;
+  suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_rejects_other_standby_revision");
+  request.newRevision = request.standbyRevision;
+  suite.expect(!prodigyConditionalHandoffValid(request), "handoff_must_advance_both_revisions");
+}
+
 static void testConditionalSlotTopology(TestSuite& suite)
 {
   StatefulTopology topology = {};
@@ -2766,6 +2823,7 @@ int main(int argc, char **argv)
   if (argc == 2 && std::strcmp(argv[1], "--conditional-slot") == 0)
   {
     testConditionalSlotTopology(suite);
+    testConditionalHandoff(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (argc == 2 && std::strcmp(argv[1], "--machine-budget-receipts") == 0)
@@ -2780,6 +2838,7 @@ int main(int argc, char **argv)
   }
   testMachineBudgetReceipts(suite);
   testConditionalSlotTopology(suite);
+  testConditionalHandoff(suite);
   testResizeAdoptionDecisions(suite);
   testResizeAdoptionWaitsForTheReadyFrame(suite);
   suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),
