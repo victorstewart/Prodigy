@@ -8239,8 +8239,12 @@ private:
     if (!member.uuid || !member.isStateful || member.deploymentID != owner.config.deploymentID() ||
         member.shardGroup >= groups || member.lifetime != ApplicationLifetime::base ||
         member.state != ContainerState::healthy || !member.runtimeReady || member.processLost ||
-        member.recoveryHeld || member.inPlaceUpdateReceiptPending ||
-        !prodigyStatefulTopologyServesClients(member.effectiveStatefulTopology(owner))) return false;
+        member.recoveryHeld || member.inPlaceUpdateReceiptPending) return false;
+
+    // A constructive standby can already advertise while it waits for a slot.
+    const auto topology = member.effectiveStatefulTopology(owner);
+    if (!prodigyStatefulTopologyServesClients(topology) || !topology.conditionalSlotValid() ||
+        (topology.conditionalSlotRevision && !topology.conditionalSlot)) return false;
 
     const uint64_t client = member.effectiveStatefulMeshRoles(owner).client;
     auto declaration = member.advertisements.find(client);
