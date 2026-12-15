@@ -1,4 +1,4 @@
-#include <prodigy/brain/metrics.h>
+#include <prodigy/brain/metric.checkpoint.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/overload.metrics.h>
 #include <services/debug.h>
@@ -76,6 +76,65 @@ public:
   }
 };
 
+static void testMeasuredTimeExports(TestSuite& suite)
+{
+  MetricsStore store, restored;
+  auto report = [&](int64_t ms, int allocated) {
+    store.record(1, 2, ProdigyMetrics::kvStorageAllocatedBytesKey(), ms, allocated);
+    store.record(1, 2, ProdigyMetrics::kvStorageGrantBytesKey(), ms, 100);
+    store.record(1, 2, ProdigyMetrics::kvStorageWriteReserveBytesKey(), ms, 0);
+  };
+  auto pressure = [](const MetricsStore& source) {
+    return source.storagePressure(1, {{2, 0}}, 1, 100000, 4999, 2999, 50);
+  };
+  Vector<ProdigyMetricSample> samples;
+  ProdigyMetricCheckpointReplay replay;
+  ProdigyMetricCheckpointCursors cursors;
+  auto checkpoint = [&](bool base, size_t keep, size_t appended) {
+    ProdigyMetricCheckpointFrame frame;
+    ProdigyMetricCheckpointCursors next;
+    bool changed = false;
+    if (!prodigyBuildMetricCheckpoint(*store.captureSnapshot(), base ? nullptr : &cursors, frame, next, changed) ||
+        !changed || !replay.apply(frame, base)) return false;
+    cursors.swap(next);
+    replay.exportSamples(samples);
+    restored.importSamples(samples);
+    for (const auto& row : frame.rows)
+      if (row.keep != keep || row.appended.size() != appended) return false;
+    return frame.rows.size() == 3;
+  };
+
+  report(98000, 100);
+  report(99000, 0);
+  suite.expect(checkpoint(true, 0, 2), "metric_measured_ordered_base");
+  report(90000, 100); // Delayed pre-resize report after a fresh zero.
+  auto samePressure = [&] {
+    auto p = pressure(restored);
+    return p.complete && p.weightedPct == 50 && p.fullestPct == 50;
+  };
+  store.exportSamples(samples);
+  restored.importSamples(samples);
+  suite.expect(pressure(store).fullestPct == 50 && samePressure(), "metric_measured_peer_export");
+  store.captureSnapshot()->exportSamples(samples);
+  restored.importSamples(samples);
+  suite.expect(samePressure(), "metric_measured_frozen_export");
+  suite.expect(checkpoint(false, 0, 3) && samePressure(), "metric_measured_late_delta_reorders_row");
+  suite.expect(checkpoint(true, 0, 3) && samePressure(), "metric_measured_late_base");
+  report(100000, 0);
+  suite.expect(checkpoint(false, 3, 1), "metric_measured_ordered_append_after_reorder");
+  // The sorted row starts at 90000, but trimming the arrival ring removes 98000.
+  store.trimRetention(100000, 1000);
+  suite.expect(checkpoint(false, 0, 3) && samples.front().ms == 90000 && pressure(restored).fullestPct == 0,
+               "metric_measured_reordered_trim_does_not_keep_wrong_suffix");
+  store.trimRetention(100000, 500);
+  suite.expect(checkpoint(false, 0, 1), "metric_measured_trim_past_reorder");
+  report(101000, 40);
+  suite.expect(checkpoint(false, 1, 1), "metric_measured_resume_ordered_delta");
+  report(99999, 100);
+  suite.expect(checkpoint(false, 0, 3) && pressure(restored).complete &&
+                   pressure(restored).weightedPct == 50, "metric_measured_future_does_not_hide_due_sample");
+}
+
 static void testStoragePressure(TestSuite& suite)
 {
   MetricsStore store;
@@ -147,6 +206,7 @@ static void testStoragePressure(TestSuite& suite)
 int main(void)
 {
   TestSuite suite;
+  testMeasuredTimeExports(suite);
   testStoragePressure(suite);
 
   MetricsStore store;
