@@ -1,10 +1,10 @@
 {
    "sdkVersion": "1.0.0",
-   "wireSeries": "WIRE_V1",
-   "wireProtocolVersion": 4,
+   "wireSeries": "WIRE_V2",
+   "wireProtocolVersion": 5,
    "fixtureManifestVersion": 2,
-   "fixtureCorpusVersion": 6,
-   "containerParametersMagic": "PRDPAR02",
+   "fixtureCorpusVersion": 7,
+   "containerParametersMagic": "PRDPAR03",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
    "policy": {
