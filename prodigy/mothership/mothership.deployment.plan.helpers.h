@@ -438,28 +438,6 @@ static inline void mothershipDeriveDeploymentPlanApiCredentialsApplication(Deplo
   if (plan.hasApiCredentialPolicy) plan.apiCredentialPolicy.applicationID = plan.config.applicationID;
 }
 
-// A plan never carries config.versionID. The master Brain assigns it per
-// release (MothershipTopic::reserveDeploymentVersionID): Mothership names the
-// release by its artifact digest and the digest of its plan serialized with
-// no version or artifact identity, so an exact resubmission of the
-// application's latest release names the same release and keeps its ID.
-static inline bool mothershipDeploymentPlanReleaseSHA256(const DeploymentPlan& plan, String& planSHA256,
-                                                         String *failure = nullptr)
-{
-  DeploymentPlan release = plan;
-  release.config.versionID = 0;
-  release.config.containerBlobSHA256.clear();
-  release.config.containerBlobBytes = 0;
-  String serialized = {};
-  BitseryEngine::serialize(serialized, release);
-  if (serialized.empty())
-  {
-    if (failure) failure->assign("deployment plan could not be serialized for its release digest"_ctv);
-    return false;
-  }
-  return prodigyComputeSHA256Hex(serialized, planSHA256, failure);
-}
-
 static inline bool mothershipAcceptDeploymentVersionReservation(
     const DeploymentVersionReserveRequest& request,
     const DeploymentVersionReserveResponse& response,

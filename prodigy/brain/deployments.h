@@ -8,6 +8,7 @@
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/stateful.shard.groups.h>
+#include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <algorithm>
 #include <cstdio>
@@ -6052,7 +6053,9 @@ private:
     }
 
     container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(container->shardGroup);
-    container->explicitStatefulTopology = statefulWorkerTopologyUpgradeSourceTopology(container->shardGroup);
+    auto topology = statefulWorkerTopologyUpgradeSourceTopology(container->shardGroup);
+    prodigyPreserveConditionalSlot(topology, container->explicitStatefulTopology, true);
+    container->explicitStatefulTopology = topology;
   }
 
   void configureStatefulWorkerTopologyUpgradeTarget(ContainerView *container)
@@ -6063,7 +6066,9 @@ private:
     }
 
     container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(container->shardGroup);
-    container->explicitStatefulTopology = statefulWorkerTopologyUpgradeTargetTopology(container->shardGroup);
+    auto topology = statefulWorkerTopologyUpgradeTargetTopology(container->shardGroup);
+    prodigyPreserveConditionalSlot(topology, container->explicitStatefulTopology, true);
+    container->explicitStatefulTopology = topology;
   }
 
 public:
@@ -6090,10 +6095,12 @@ public:
         return false;
       }
       candidate.statefulMeshRoles = statefulMeshRolesForShardGroup(candidate.shardGroup);
-      candidate.statefulTopology = phase == StatefulWorkerTopologyUpgradePhase::none
+      auto topology = phase == StatefulWorkerTopologyUpgradePhase::none
           ? statefulWorkerTopologyUpgradeSteadyTargetTopology(candidate.shardGroup)
           : (source ? statefulWorkerTopologyUpgradeSourceTopology(candidate.shardGroup)
                     : statefulWorkerTopologyUpgradeTargetTopology(candidate.shardGroup));
+      prodigyPreserveConditionalSlot(topology, candidate.statefulTopology, true);
+      candidate.statefulTopology = topology;
       if (!source) candidate.config = statefulWorkerTopologyUpgradeTargetConfig();
     }
     statefulWorkerTopologyUpgradePhase = previousPhase;
@@ -7972,6 +7979,8 @@ private:
       deferDurableContainerSpinForPersistence(std::move(deferred));
       return;
     }
+    if (initialOperationID && deferred.launchPlan.statefulTopology.hasConditionalSlotExtension())
+      prodigyPreserveConditionalSlot(launchContainer->explicitStatefulTopology, deferred.launchPlan.statefulTopology, true);
     const auto servingAdmission = initialOperationID ? BrainBase::StatefulServingLaunchAdmission::ready
         : brain->prepareStatefulServingLaunch(this, launchContainer, deferred.launchPlan, machine->uuid);
     if (servingAdmission == BrainBase::StatefulServingLaunchAdmission::pending)
@@ -10340,12 +10349,19 @@ public:
     return work;
   }
 
+  void configureGraphCatchupTopology(ContainerView *container)
+  {
+    StatefulTopology topology = {};
+    prodigyPopulateDefaultStatefulTopology(topology, 0, plan.config);
+    topology.servingMode = StatefulTopologyServingMode::catchupOnly;
+    prodigyPreserveConditionalSlot(topology, container->explicitStatefulTopology, true);
+    container->explicitStatefulTopology = topology;
+  }
+
   DeploymentWork *planStatefulConstruction(Machine *machine, ContainerView *container, DataStrategy dataStrategy)
   {
     if (prodigyGraphDeploymentPlanCanonical(plan, true)) {
-      container->explicitStatefulTopology = {};
-      prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
-      container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+      configureGraphCatchupTopology(container);
     }
     if (statefulWorkerTopologyUpgradeLocksShardGroup(container->shardGroup) && container->explicitStatefulTopology.configured() == false)
     {
@@ -13125,6 +13141,35 @@ public:
         [](const auto& spin) { return spin.initialOperationID != 0; });
   }
 
+  // The launch callback and the authority digest must see the same plans.
+  // Stage every byte before publishing any of the three private copies.
+  bool stageInitialConditionalSlots(uint64_t operation,
+                                   const Vector<BrainReplicatedContainerRuntimeState>& states)
+  {
+    if (!operation || states.size() != 3 || deferredDurableContainerSpins.size() != 3) return false;
+    std::array<String, 3> encoded;
+    for (unsigned i = 0; i < encoded.size(); ++i)
+    {
+      const auto& spin = deferredDurableContainerSpins[i];
+      const auto& state = states[i];
+      if (spin.initialOperationID != operation || spin.containerUUID != state.plan.uuid ||
+          spin.replaceContainerUUID || !spin.waitingForServingAuthority || spin.persistenceInFlight ||
+          !currentDurableContainerSpin(thisBrain, spin) || spin.machine->uuid != state.machineUUID) return false;
+      NeuronContainerBootstrap bootstrap = {};
+      if (!BitseryEngine::deserializeSafe(spin.bootstrap, bootstrap) ||
+          bootstrap.plan.uuid != spin.containerUUID) return false;
+      bootstrap.plan = state.plan;
+      if (!BitseryEngine::serialize(encoded[i], bootstrap)) return false;
+    }
+    for (unsigned i = 0; i < encoded.size(); ++i)
+    {
+      auto& spin = deferredDurableContainerSpins[i];
+      spin.launchPlan = states[i].plan;
+      spin.bootstrap = std::move(encoded[i]);
+    }
+    return true;
+  }
+
   void stageInitialServingBatch()
   {
     if (!thisBrain || deferredDurableContainerSpins.size() != 3) return;
@@ -14165,9 +14210,7 @@ public:
               container->networkAccess = plan.networkAccess;
               if (prodigyGraphDeploymentPlanCanonical(plan, true))
               {
-                container->explicitStatefulTopology = {};
-                prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
-                container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+                configureGraphCatchupTopology(container);
               }
               deferServiceActivation = true;
               setupContainerServices(container);
@@ -14373,9 +14416,7 @@ public:
             if constexpr (std::is_same_v<T, StatefulWork>)
             {
               if (prodigyGraphDeploymentPlanCanonical(plan, true)) {
-                container->explicitStatefulTopology = {};
-                prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, 0, plan.config);
-                container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+                configureGraphCatchupTopology(container);
               }
               // Only a member built from nothing may start empty, and only
               // until it first reports healthy.
@@ -14397,6 +14438,10 @@ public:
             container->runtime_memoryMB = containerConfig.totalMemoryMB();
             container->runtime_storageMB = containerConfig.totalStorageMB();
             pinStatefulLaunchTopology(container, containerConfig);
+            if (container->isStateful && !initialOperationID &&
+                !container->explicitStatefulTopology.hasConditionalSlotExtension())
+              container->explicitStatefulTopology.conditionalSlotRevision =
+                  thisBrain->conditionalStandbyRevision(plan.config.applicationID);
             ContainerPlan containerPlan = container->generatePlan(plan, nShardGroups, &containerConfig);
             if (containerPlan.isStateful)
             {
@@ -18000,6 +18045,7 @@ public:
     if (!container) return false;
     container->shardGroup = source->shardGroup;
     container->explicitStatefulTopology = source->effectiveStatefulTopology(plan);
+    container->explicitStatefulTopology.conditionalSlot = 0;
     containersByShardGroup.insert(container->shardGroup, container);
     ++nDeployedBase;
     ++countPerMachine[destination];
@@ -18024,6 +18070,7 @@ public:
     if (!container) return false;
     container->shardGroup = binding.shardGroup;
     prodigyPopulateDefaultStatefulTopology(container->explicitStatefulTopology, binding.shardGroup, plan.config);
+    prodigyPreserveConditionalSlot(container->explicitStatefulTopology, stale->explicitStatefulTopology, false);
     container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     container->explicitStatefulTopology.allMastersSeedBootstrap = binding;
     containersByShardGroup.insert(binding.shardGroup, container);

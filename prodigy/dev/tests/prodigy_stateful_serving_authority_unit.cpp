@@ -215,6 +215,55 @@ static void testBridgeWireAndSteadyNormalization()
         "active legacy operation retains bridge and direction for recovery");
 }
 
+static void testConditionalSlotAssignments()
+{
+  constexpr auto steady = StatefulWorkerTopologyUpgradePhase::none;
+  auto states = cohort(steady, true);
+  for (auto& state : states)
+  {
+    state.plan.state = ContainerState::scheduled;
+    state.plan.initialEmptyStoreAuthorized = true;
+    state.plan.nShardGroups = 1;
+  }
+  auto& a = states[0].plan;
+  auto& b = states[1].plan;
+  auto& c = states[2].plan;
+  check(!prodigyAssignInitialConditionalSlots({&a, &a, &b}, 10) &&
+        !prodigyAssignInitialConditionalSlots({&c, nullptr, &b}, 10) &&
+        !prodigyAssignInitialConditionalSlots({&c, &a, &b}, 0), "no partial, repeated or unversioned assignment");
+  c.initialEmptyStoreAuthorized = false;
+  check(!prodigyAssignInitialConditionalSlots({&a, &b, &c}, 10), "all three require empty-store admission");
+  c.initialEmptyStoreAuthorized = true;
+  check(prodigyAssignInitialConditionalSlots({&c, &a, &b}, 10), "complete cohort seals atomically");
+  for (unsigned i = 0; i < states.size(); ++i)
+    check(states[i].plan.statefulTopology.conditionalSlot == i + 1 &&
+          states[i].plan.statefulTopology.conditionalSlotRevision == 10, "stable UUID rank and authority revision");
+  check(!prodigyAssignInitialConditionalSlots({&a, &b, &c}, 11), "refresh cannot renumber an existing cohort");
+  StatefulTopology refreshed, standby;
+  prodigyPreserveConditionalSlot(refreshed, b.statefulTopology, true);
+  prodigyPreserveConditionalSlot(standby, b.statefulTopology, false);
+  check(refreshed.conditionalSlot == 2 && refreshed.conditionalSlotRevision == 10 &&
+        !standby.conditionalSlot && standby.conditionalSlotRevision == 10, "only the same occupant retains its slot");
+
+  auto valid = [&] {
+    auto initial = authorityFor(states, steady, true);
+    initial.initialCohortV1 = true;
+    initial.sourceEpoch = initial.targetEpoch;
+    return prodigyValidateStatefulServingAuthority(initial, states, 10);
+  };
+  check(valid(), "canonical positional triple");
+  b.statefulTopology.conditionalSlot = 1;
+  check(!valid(), "duplicate position rejected with fresh member digests");
+  a.statefulTopology.conditionalSlot = 2;
+  check(!valid(), "permuted positions rejected at genesis");
+  a.statefulTopology.conditionalSlot = 1;
+  b.statefulTopology.conditionalSlot = 2;
+  b.statefulTopology.conditionalSlotRevision = 9;
+  check(!valid(), "mixed initial revisions rejected");
+  b.statefulTopology.conditionalSlot = b.statefulTopology.conditionalSlotRevision = 0;
+  check(!valid(), "legacy and positional members cannot mix");
+}
+
 static void testInitialServingCohort()
 {
   constexpr auto steady = StatefulWorkerTopologyUpgradePhase::none;
@@ -291,6 +340,7 @@ static void testInitialServingCohort()
 
 int main()
 {
+  testConditionalSlotAssignments();
   testInitialServingCohort();
   testBridgeWireAndSteadyNormalization();
   testRetiredDataAuthorityFailsClosed();

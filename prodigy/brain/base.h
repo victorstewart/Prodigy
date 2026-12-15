@@ -109,6 +109,7 @@ public:
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
   bool initialServingCohortV1Acknowledged = false;
+  bool conditionalSlotsAcknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
   bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool machineBudgetReceiptCapabilityAcknowledged = false;
@@ -209,6 +210,7 @@ public:
     memberSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
     initialServingCohortV1Acknowledged = false;
+    conditionalSlotsAcknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
     lateLaunchHealthGraceCapabilityAcknowledged = false;
     machineBudgetReceiptCapabilityAcknowledged = false;
@@ -1116,6 +1118,9 @@ public:
   virtual bool resizeAdoptionOutstanding(uint128_t) const { return false; }
   virtual const ProdigyResizeAdoptionRecord *resizeAdoptionRecordView(uint128_t) const { return nullptr; }
   virtual bool prepareStatefulClientChange(ApplicationDeployment *, uint32_t, uint128_t) { return false; }
+  // Empty until a verified all-writer store explicitly opts in across all voters.
+  bytell_hash_set<uint16_t> conditionalSlotApplications;
+  virtual uint64_t conditionalStandbyRevision(uint16_t) { return 0; }
   virtual bool boundedAuthorityEffects() const { return false; }
   virtual bool stageInitialServingCohort(ApplicationDeployment *, uint64_t, const Vector<const ContainerPlan *>&) { return false; }
   virtual bool initialServingLaunchReady(ApplicationDeployment *, uint64_t, const ContainerPlan&, uint128_t) const { return false; }
