@@ -1157,26 +1157,51 @@ static ContainerInPlaceUpdateResult completeInPlaceUpdateInline(InPlaceFakeSteps
   return settled ? result : ContainerInPlaceUpdateResult::stopping;
 }
 
-// Brain asks a same-version Neuron to confirm a spun container's start;
-// the Neuron answers with the same one-UUID frame. Both directions reject a
-// missing identity or trailing bytes.
+// The question and answer use identical arguments. A legacy UUID is still
+// readable, but only the extended form identifies an initial operation.
 static void testContainerLaunchedWire(TestSuite& suite)
 {
   using namespace ProdigyIngressValidation;
-  static_assert(uint16_t(NeuronTopic::containerLaunched) == 85); // 82 statefulMemberRetired; 83, 84 claimed
+  static_assert(uint16_t(NeuronTopic::containerLaunched) == 85);
+  constexpr uint128_t uuid = (uint128_t(1) << 100) + 7;
+  constexpr uint64_t operation = (uint64_t(1) << 55) + 9;
   String frame;
-  auto validate = [&](bool toBrain, uint128_t uuid, bool trailing) {
+  ProdigyWire::ContainerLaunched launch;
+  auto check = [&](bool valid, uint128_t id, auto... tail) {
     frame.clear();
-    if (trailing) Message::construct(frame, NeuronTopic::containerLaunched, uuid, uint8_t(1));
-    else Message::construct(frame, NeuronTopic::containerLaunched, uuid);
+    Message::construct(frame, NeuronTopic::containerLaunched, id, tail...);
     auto *message = reinterpret_cast<Message *>(frame.data());
-    return toBrain ? validateNeuronPayloadForBrain(message->topic, message->args, message->terminal())
-                   : validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    return validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) == valid &&
+           validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) == valid &&
+           decodeContainerLaunched(message->args, message->terminal(), launch) == valid;
   };
-  suite.expect(validate(true, 7, false) && validate(false, 7, false), "container_launched_wire_names_one_container");
-  suite.expect(!validate(true, 0, false) && !validate(false, 0, false) &&
-                   !validate(true, 7, true) && !validate(false, 7, true),
+  suite.expect(check(true, uuid, operation) && launch.containerUUID == uuid && launch.operationID == operation &&
+                   check(true, uuid, operation + 1) && launch.operationID == operation + 1,
+               "container_launched_wire_distinguishes_operations_on_one_uuid");
+  suite.expect(check(true, uuid) && launch.containerUUID == uuid && !launch.operationID,
+               "container_launched_wire_names_one_container");
+  suite.expect(check(false, 0) && check(false, 0, operation) && check(false, uuid, uint8_t(1)) &&
+                   check(false, uuid, uint64_t(0)) && check(false, uuid, operation, uint8_t(1)),
                "container_launched_wire_rejects_missing_identity_or_trailing_bytes");
+
+  String bootstrap("bootstrap"_ctv); // unaligned end, followed by fixed argument padding
+  uint128_t replacement = 0;
+  uint64_t decodedOperation = 0;
+  String view;
+  auto spin = [&](bool valid, uint128_t replace, auto... tail) {
+    frame.clear();
+    Message::construct(frame, NeuronTopic::spinContainer, replace, bootstrap, tail...);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()) == valid &&
+           decodeSpinContainer(message->args, message->terminal(), replacement, view, decodedOperation) == valid &&
+           (!valid || (replacement == replace && view.equals(bootstrap)));
+  };
+  suite.expect(spin(true, 0, operation) && decodedOperation == operation &&
+                   spin(true, 0) && !decodedOperation && spin(true, uuid) && !decodedOperation,
+               "spin_wire_optional_aligned_operation_preserves_bootstrap_and_legacy_replacement");
+  suite.expect(spin(false, uuid, operation) && spin(false, 0, uint64_t(0)) &&
+                   spin(false, 0, uint32_t(1)) && spin(false, 0, operation, uint8_t(1)),
+               "spin_wire_rejects_extended_replacement_zero_short_and_trailing_operation");
 }
 
 // The master tells its own machine's Neuron which management endpoint to
@@ -2717,6 +2742,11 @@ static void testConditionalSlotTopology(TestSuite& suite)
 int main(int argc, char **argv)
 {
   TestSuite suite;
+  if (argc == 2 && std::strcmp(argv[1], "--launch-receipts") == 0)
+  {
+    testContainerLaunchedWire(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--conditional-slot") == 0)
   {
     testConditionalSlotTopology(suite);
