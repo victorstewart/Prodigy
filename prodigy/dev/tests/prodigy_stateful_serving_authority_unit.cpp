@@ -283,9 +283,15 @@ static void testConditionalRelocation()
   standby.uuid = 13;
   standby.state = ContainerState::scheduled;
   standby.statefulTopology.conditionalSlot = 0;
-  standby.statefulMeshRoles.seeding = 91;
-  standby.subscriptions.emplace(91, Subscription(91, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
-  standby.subscriptionPairings.emplace(91, 1, 2, 91, 3210);
+  constexpr uint64_t seed = 1025;
+  auto& predecessor = states.front().plan;
+  predecessor.statefulMeshRoles.seeding = standby.statefulMeshRoles.seeding = seed;
+  predecessor.addresses.emplace_back(uint128_t(101), uint8_t(128));
+  standby.addresses.emplace_back(uint128_t(104), uint8_t(128));
+  const auto from = prodigyConditionalPlanAddress(predecessor), to = prodigyConditionalPlanAddress(standby);
+  predecessor.advertisements.emplace(seed, Advertisement(seed, ContainerState::healthy, ContainerState::destroying, 3210));
+  standby.subscriptions.emplace(seed, Subscription(seed, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  standby.subscriptionPairings.emplace(seed, 1, from, seed, 3210, 0, String{});
   states.push_back(std::move(destination));
 
   auto move = [&](Phase phase) {
@@ -314,12 +320,25 @@ static void testConditionalRelocation()
   check(!valid(move(Phase::relocatingMember)), "early pairing requires a live predecessor");
   states.front().plan.state = ContainerState::healthy;
   auto& target = states.back().plan;
+  auto& feeders = target.subscriptionPairings.map.at(seed);
+  feeders.front().address = 102;
+  check(!valid(move(Phase::relocatingMember)), "a sibling cannot supply the standby base");
+  feeders.front().address = from;
+  feeders.front().secret = 0;
+  check(!valid(move(Phase::relocatingMember)), "a seed edge must be authenticated");
+  feeders.front().secret = 1;
+  ++feeders.front().port;
+  check(!valid(move(Phase::relocatingMember)), "seed must use the predecessor listener");
+  --feeders.front().port;
+  feeders.emplace_back(2, 102, seed, 3211);
+  check(!valid(move(Phase::relocatingMember)), "the predecessor must be the only feeder");
+  feeders.pop_back();
   target.statefulTopology.conditionalSlotRevision = 8;
   check(!valid(move(Phase::relocatingMember)), "standby must inherit predecessor revision");
   target.statefulTopology.conditionalSlotRevision = 7;
-  target.subscriptions.at(91).startAt = ContainerState::healthy;
+  target.subscriptions.at(seed).startAt = ContainerState::healthy;
   check(!valid(move(Phase::relocatingMember)), "early pairing still requires scheduled donors");
-  target.subscriptions.at(91).startAt = ContainerState::scheduled;
+  target.subscriptions.at(seed).startAt = ContainerState::scheduled;
   for (auto& state : states) state.plan.statefulTopology.conditionalSlotRevision = state.plan.statefulTopology.conditionalSlot = 0;
   auto legacy = move(Phase::relocatingMember);
   check(!valid(legacy), "legacy launch cannot advertise early");
@@ -345,6 +364,9 @@ static void testConditionalRelocation()
   ack.predecessorMachineUUID = 100;
   ack.successorUUID = 13;
   ack.successorMachineUUID = 103;
+  ack.predecessorAddress = from;
+  ack.successorAddress = to;
+  ack.baseProof.assign("abcdef0123456789abcdef0123456789"_ctv);
   ack.slot = 1;
   ack.oldRevision = ack.standbyRevision = 7;
   ack.proof.assign("0123456789abcdef0123456789abcdef"_ctv);
@@ -354,6 +376,15 @@ static void testConditionalRelocation()
   check(valid(prepared) && prodigyConditionalHandoffTransitionValid(paired, prepared), "confirmed paired standby");
   check(valid(fenced) && prodigyConditionalHandoffTransitionValid(prepared, fenced), "fence acknowledgment binds both placements");
   auto wrong = fenced;
+  wrong.conditionalHandoff.baseProof[31] = 0;
+  check(!prodigyConditionalHandoffTransitionValid(prepared, wrong), "the fence must echo the prepared base");
+  wrong = fenced;
+  wrong.conditionalHandoff.predecessorAddress++;
+  check(!valid(wrong), "proof must name the predecessor endpoint");
+  wrong = fenced;
+  wrong.conditionalHandoff.successorAddress++;
+  check(!valid(wrong), "proof must name the standby endpoint");
+  wrong = fenced;
   wrong.conditionalHandoff.successorMachineUUID++;
   check(!valid(wrong) && !prodigyConditionalHandoffTransitionValid(prepared, wrong), "cannot rebind the standby");
   wrong = fenced;
@@ -393,6 +424,9 @@ static void testConditionalRelocation()
   auto activated = steady;
   activated.conditionalHandoff.phase = Ack::activateReplacement;
   check(valid(activated) && prodigyConditionalHandoffTransitionValid(steady, activated), "activation retains the sealed slot");
+  wrong = activated;
+  wrong.conditionalHandoff.baseProof[31] = 0;
+  check(!prodigyConditionalHandoffTransitionValid(steady, wrong), "activation must retain the prepared base");
   check(!prodigyConditionalHandoffTransitionValid(activated, steady), "cannot regress an activation");
   missing.operationID++;
   check(prodigyConditionalHandoffTransitionValid(activated, missing) &&

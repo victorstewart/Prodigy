@@ -6215,6 +6215,17 @@ public:
         container->advertisingOnPorts.insert(advertisement.port);
       const bool client = candidate.advertisements.contains(candidate.statefulMeshRoles.client);
       reconcileLiveStatefulTopologyServices(container, true, client ? 1 : 0);
+      // Complete the ordinary all-feeder subscription after the confirmed
+      // activation. Existing edges remain paired through repeated projection.
+      if (authority.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::activateReplacement &&
+          authority.conditionalHandoff.successorUUID == container->uuid)
+      {
+        const auto seeding = candidate.statefulMeshRoles.seeding;
+        auto subscription = container->subscriptions.find(seeding);
+        if (subscription != container->subscriptions.end() &&
+            serviceBlueprintActiveAtContainerState(subscription->second, container->state))
+          thisBrain->mesh->subscribe(seeding, container, subscription->second.nature, true);
+      }
       if (phaseChanged) clearStatefulWorkerTopologyCutoverBarrier(container);
     }
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none && statefulWorkerTopologyUpgradePending)
@@ -18120,6 +18131,8 @@ public:
     container->shardGroup = source->shardGroup;
     container->explicitStatefulTopology = source->effectiveStatefulTopology(plan);
     container->explicitStatefulTopology.conditionalSlot = 0;
+    if (container->explicitStatefulTopology.conditionalSlotRevision)
+      container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(container->shardGroup);
     containersByShardGroup.insert(container->shardGroup, container);
     ++nDeployedBase;
     ++countPerMachine[destination];
