@@ -523,9 +523,11 @@ static inline bool prodigyInitialServingLaunchMatches(
 }
 
 static inline bool prodigyRecordInitialLaunchAck(
-    ProdigyStatefulServingAuthority& cohort, uint128_t uuid, uint128_t machineUUID, uint64_t revision)
+    ProdigyStatefulServingAuthority& cohort, uint128_t uuid, uint128_t machineUUID,
+    uint64_t operationID, uint64_t revision)
 {
-  if (!cohort.initialCohortV1 || cohort.members.size() != 3 || revision <= cohort.revision) return false;
+  if (!cohort.initialCohortV1 || cohort.members.size() != 3 || !operationID ||
+      operationID != cohort.operationID || revision <= cohort.revision) return false;
   for (unsigned index = 0; index < 3; ++index)
   {
     const auto& member = cohort.members[index];

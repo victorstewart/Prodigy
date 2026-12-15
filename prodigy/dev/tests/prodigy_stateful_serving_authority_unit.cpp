@@ -310,15 +310,21 @@ static void testInitialServingCohort()
   ++altered.config.memoryMB;
   check(!prodigyInitialServingLaunchMatches(initial, states, altered, 100), "changed plan");
   auto current = initial;
-  check(!prodigyRecordInitialLaunchAck(current, 10, 101, 11) &&
-        !prodigyRecordInitialLaunchAck(current, 13, 100, 11) &&
-        !prodigyRecordInitialLaunchAck(current, 10, 100, 10), "stale or unrelated ACK");
+  check(!prodigyRecordInitialLaunchAck(current, 10, 100, 0, 11) &&
+        !prodigyRecordInitialLaunchAck(current, 10, 100, current.operationID - 1, 11) &&
+        !prodigyRecordInitialLaunchAck(current, 10, 100, current.operationID + 1, 11) &&
+        current == initial, "only the admitted operation can advance the initial receipt");
+  check(!prodigyRecordInitialLaunchAck(current, 10, 101, current.operationID, 11) &&
+        !prodigyRecordInitialLaunchAck(current, 13, 100, current.operationID, 11) &&
+        !prodigyRecordInitialLaunchAck(current, 10, 100, current.operationID, 10), "stale or unrelated ACK");
   for (unsigned index : {2u, 0u, 1u})
   {
     const auto prior = current;
     check(!prodigyInitialCohortSuccessor(prior, nullptr), "no premature retirement");
-    check(prodigyRecordInitialLaunchAck(current, 10 + index, 100 + index, prior.revision + 1), "new launch ACK");
-    check(!prodigyRecordInitialLaunchAck(current, 10 + index, 100 + index, prior.revision + 2), "duplicate ACK");
+    check(prodigyRecordInitialLaunchAck(current, 10 + index, 100 + index, current.operationID,
+                                        prior.revision + 1), "new launch ACK");
+    check(!prodigyRecordInitialLaunchAck(current, 10 + index, 100 + index, current.operationID,
+                                        prior.revision + 2), "duplicate ACK");
     check(!prodigyInitialServingLaunchMatches(current, states, states[index].plan, 100 + index), "no second release");
     check(prodigyInitialCohortSuccessor(prior, &current), "receipt progress");
     auto rollback = prior;

@@ -8129,12 +8129,13 @@ private:
           }
           brain->replicateContainerRuntimeStateToFollowers(container);
           prodigyTraceContainerStage("brain-launch-dispatch", deferred.deploymentID, deferred.containerUUID);
-          queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
+          container->initialDispatchOperation = deferred.initialOperationID;
+          container->initialDispatchEpoch = deferred.initialOperationID ? deferred.authorityEpoch : 0;
           if (deferred.initialOperationID)
-          {
-            initialDispatchEpoch = deferred.authorityEpoch;
-            initialDispatchOperation = deferred.initialOperationID;
-          }
+            queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID,
+                      deferred.bootstrap, deferred.initialOperationID);
+          else
+            queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
           brain->requestContainerLaunchConfirmation(container);
         });
   }
@@ -13137,11 +13138,6 @@ public:
     }
     retryReplacementsWithSource(container);
   }
-
-  // These only correlate a start reply on this master. The serving
-  // decision owns the immutable assignment and the durable start mask.
-  uint64_t initialDispatchEpoch = 0;
-  uint64_t initialDispatchOperation = 0;
 
   bool hasInitialServingBatch() const
   {
