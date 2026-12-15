@@ -111,6 +111,7 @@ public:
   bool initialServingCohortV1Acknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
   bool lateLaunchHealthGraceCapabilityAcknowledged = false;
+  bool machineBudgetReceiptCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -210,6 +211,7 @@ public:
     initialServingCohortV1Acknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
     lateLaunchHealthGraceCapabilityAcknowledged = false;
+    machineBudgetReceiptCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -232,6 +234,7 @@ public:
 
   void noteTransportActivated(void)
   {
+    machineBudgetReceiptCapabilityAcknowledged = false;
     int64_t nowMs = Time::msSinceBoot();
     lastReceiveMs = nowMs;
     lastMasterRegistrationAdvertiseMs = 0;
