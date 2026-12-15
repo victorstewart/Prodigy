@@ -737,6 +737,11 @@ static void testMachineBudgetOperations(Suite& suite)
   brain.hasCompletedInitialMasterElection = false;
   suite.expect(!stage(a) && !response.success, "budget_identified_requires_established_authority");
   brain.hasCompletedInitialMasterElection = true;
+  brain.nBrains = 2;
+  suite.expect(!stage(a) && !response.success && !response.failure.empty() &&
+                   state.machineSchemas[0].budget == 10 && state.machineBudgetReceipts.empty() &&
+                   state.generation == 5 && !brain.writes, "budget_first_receipt_requires_every_reader_before_mutation");
+  brain.nBrains = 1;
   suite.expect(stage(a) && state.machineBudgetReceipts.size() == 1 &&
                    state.machineBudgetReceipts[0].generation == 6 && state.machineSchemas[0].budget == 13,
                "budget_cap_and_receipt_staged_together");

@@ -15796,9 +15796,16 @@ public:
            peer->transportEpoch == source.transportEpoch && masterAuthorityEpoch == source.authorityEpoch;
   }
 
+  bool machineBudgetReaderCurrent(BrainView *peer) const
+  {
+    return peer && peer->machineBudgetReceiptCapabilityAcknowledged && peer->transportAEGISEnabled() &&
+           containerRetirementPeerCapabilityCurrent(peer);
+  }
+
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
+           (masterAuthorityRuntimeState.machineBudgetReceipts.empty() || machineBudgetReaderCurrent(peer)) &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->statefulServingAuthorityCapabilityAcknowledged)) &&
@@ -46326,10 +46333,12 @@ public:
   {
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) | ProdigyInitialServingCohortV1Capability |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
-        ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability;
+        ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability |
+        ProdigyMachineBudgetReceiptCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
-    const auto enabled = authorityCommitTimeoutMs ? aegisCapabilities : aegisCapabilities & ~ProdigyInitialServingCohortV1Capability;
+    const auto enabled = authorityCommitTimeoutMs ? aegisCapabilities :
+        aegisCapabilities & ~(ProdigyInitialServingCohortV1Capability | ProdigyMachineBudgetReceiptCapability);
     return baseCapabilities | (bv->transportAEGISEnabled() ? enabled : 0);
   }
 
@@ -47001,7 +47010,8 @@ public:
           {
             String serializedRuntimeState;
             String transitionDigest;
-            if (internalTransportAEGISRequired() && !peerCanReceiveMasterAuthorityState(bv)) break;
+            if ((internalTransportAEGISRequired() || !masterAuthorityRuntimeState.machineBudgetReceipts.empty()) &&
+                !peerCanReceiveMasterAuthorityState(bv)) break;
             if (serializeCurrentMasterAuthorityTransition(serializedRuntimeState, transitionDigest) == false)
             {
               break;
@@ -47065,6 +47075,7 @@ public:
           bv->initialServingCohortV1Acknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
+          bv->machineBudgetReceiptCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityUUID = 0;
@@ -47813,6 +47824,7 @@ public:
           bv->initialServingCohortV1Acknowledged = false;
           bv->sequentialRelocationCapabilityAcknowledged = false;
           bv->lateLaunchHealthGraceCapabilityAcknowledged = false;
+          bv->machineBudgetReceiptCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
@@ -47836,6 +47848,9 @@ public:
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberSeedBootstrapCapability) != 0;
             bv->lateLaunchHealthGraceCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyLateLaunchHealthGraceCapability) != 0;
+            bv->machineBudgetReceiptCapabilityAcknowledged =
+                authorityCommitTimeoutMs && bv->transportAEGISEnabled() &&
+                (capabilities & ProdigyMachineBudgetReceiptCapability) != 0;
             bv->transportCredentialLifecycleCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & uint64_t(2048)) != 0;
             bv->authorityElectionCapabilityAcknowledged =
@@ -51726,10 +51741,25 @@ public:
         }
         return false;
       }
-      if (authorityCommitVotes().empty() || masterAuthorityGenerationExhaustedInTerm())
+      ClusterTopology topology;
+      if (authorityCommitVotes(0, nullptr, &topology).empty() || masterAuthorityGenerationExhaustedInTerm())
       {
         response.failure.assign("machine budget authority topology or generation unavailable"_ctv);
         return false;
+      }
+      // The first receipt permanently selects v46. Before changing the cap,
+      // require every configured voter in the validated topology to read it.
+      // Once selected, ordinary quorum rules apply to retained receipts.
+      if (state.machineBudgetReceipts.empty())
+      {
+        for (const auto& member : topology.machines)
+        {
+          if (!member.isBrain || member.uuid == selfBrainUUID()) continue;
+          BrainView *peer = brainPeerForTopologyMember(member);
+          if (machineBudgetReaderCurrent(peer) && peerCanReceiveMasterAuthorityState(peer)) continue;
+          response.failure.assign("all Brain voters must acknowledge machine budget receipt support"_ctv);
+          return false;
+        }
       }
     }
     previousSchemas = state.machineSchemas;

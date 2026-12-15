@@ -5154,6 +5154,8 @@ static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) <<
 // The peer decodes the v38 authority slot, which carries the management
 // endpoint and late-launch holds together.
 static constexpr uint64_t ProdigyLateLaunchHealthGraceCapability = uint64_t(1) << 31;
+// The bounded reader accepts v46 machine budget receipts in the authority snapshot.
+static constexpr uint64_t ProdigyMachineBudgetReceiptCapability = uint64_t(1) << 34;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
