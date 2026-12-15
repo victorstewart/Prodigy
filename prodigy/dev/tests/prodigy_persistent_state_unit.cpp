@@ -3097,6 +3097,117 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                    decodes(v36Bytes, &v36State) && decodes(v34Bytes, &v34State),
                "deployment_version_v36_is_the_v34_bytes_an_empty_single_holder_slot_and_the_tail");
 
+  // The original v36 entries keep their bytes. v47 appends a positional
+  // tag per application after the cumulative v46 budget receipts.
+  auto unbound = v36State;
+  unbound.deploymentVersionReservations[1].conditionalGenesisEligible = true;
+  const auto unboundBytes = encode(unbound);
+  auto materialized = unbound;
+  auto& bound = materialized.deploymentVersionReservations[1];
+  bound.initialConditionalDeploymentID = (uint64_t(second.applicationID) << 48) | 1;
+  bound.initialConditionalOperationID = 91;
+  const auto boundBytes = encode(materialized);
+  suite.expect(masterAuthorityRecordVersion(unboundBytes) == 47 && masterAuthorityRecordVersion(boundBytes) == 47 &&
+                   decodes(unboundBytes, &unbound) && decodes(boundBytes, &materialized) &&
+                   boundBytes.size() == unboundBytes.size() + 16 &&
+                   uint8_t(unboundBytes[unboundBytes.size() - 2]) == 0 && uint8_t(unboundBytes[unboundBytes.size() - 1]) == 1 &&
+                   uint8_t(boundBytes[boundBytes.size() - 17]) == 2,
+               "conditional_v47_mixed_legacy_eligible_and_bound_without_budget");
+  auto advanced = materialized;
+  auto& latest = advanced.deploymentVersionReservations[1];
+  latest.highWaterVersionID = 2;
+  latest.planSHA256 = digest('e');
+  auto preserved = [](const auto& prior, const auto& next) {
+    return prodigyDeploymentVersionReservationsPreserved(prior.deploymentVersionReservations, next.deploymentVersionReservations);
+  };
+  suite.expect(preserved(unbound, materialized) && preserved(materialized, advanced) && preserved(unbound, advanced) &&
+                   !preserved(advanced, materialized) && !preserved(materialized, unbound) &&
+                   !preserved(v36State, unbound) && !preserved(unbound, v36State) && !preserved(advanced, v34State),
+               "conditional_preserves_first_binding_across_version_changes_only");
+  auto altered = advanced;
+  ++altered.deploymentVersionReservations[1].initialConditionalOperationID;
+  auto stale = unbound;
+  stale.deploymentVersionReservations[1].highWaterVersionID = 2;
+  suite.expect(!preserved(materialized, altered) && !preserved(stale, advanced),
+               "conditional_no_rebinding_or_late_first_assignment");
+  auto invalidWitness = [&](uint64_t deploymentID, uint64_t operationID) {
+    auto row = bound;
+    row.initialConditionalDeploymentID = deploymentID;
+    row.initialConditionalOperationID = operationID;
+    return !prodigyDeploymentVersionReservationValid(row);
+  };
+  suite.expect(invalidWitness(0, 91) && invalidWitness(bound.initialConditionalDeploymentID, 0) &&
+                   invalidWitness(bound.initialConditionalDeploymentID + 1, 91) &&
+                   invalidWitness((uint64_t(first.applicationID) << 48) | 1, 91),
+               "conditional_first_assignment_requires_matching_app_version_one_and_operation");
+  if (unboundBytes.size() < 18 || boundBytes.size() < 33) return;
+  String noWitness = {};
+  noWitness.assign(unboundBytes.data(), unboundBytes.size() - 2);
+  suite.expect(!decodes(withVersion(noWitness, 46)), "conditional_v46_without_budget_still_rejected");
+  auto tagRejected = [&](uint8_t tag) {
+    String bytes = {};
+    bytes.assign(unboundBytes.data(), unboundBytes.size() - 1);
+    bytes.append(&tag, 1);
+    return !decodes(bytes);
+  };
+  suite.expect(tagRejected(0) && tagRejected(2) && tagRejected(3) && !decodes(withVersion(boundBytes, 46)),
+               "conditional_rejects_empty_truncated_unknown_or_downgraded_tail");
+  auto budget = v36State;
+  auto& receipt = budget.machineBudgetReceipts.emplace_back();
+  receipt.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
+  receipt.schema.assign("small"_ctv);
+  receipt.generation = 1;
+  receipt.budget = 3;
+  receipt.delta = 1;
+  const auto budgetBytes = encode(budget);
+  budget.deploymentVersionReservations = advanced.deploymentVersionReservations;
+  auto legacyBudget = budget;
+  legacyBudget.deploymentVersionReservations[1].conditionalGenesisEligible = false;
+  legacyBudget.deploymentVersionReservations[1].initialConditionalDeploymentID = 0;
+  legacyBudget.deploymentVersionReservations[1].initialConditionalOperationID = 0;
+  const auto priorBytes = encode(legacyBudget);
+  const auto combinedBytes = encode(budget);
+  suite.expect(masterAuthorityRecordVersion(budgetBytes) == 46 && masterAuthorityRecordVersion(combinedBytes) == 47 &&
+                   combinedBytes.size() == priorBytes.size() + 18 &&
+                   std::memcmp(combinedBytes.data() + 16, priorBytes.data() + 16, priorBytes.size() - 16) == 0 &&
+                   decodes(combinedBytes, &budget) && !decodes(withVersion(budgetBytes, 47)),
+               "conditional_v47_extends_v46_budget_tail_exactly");
+  ProdigyMasterAuthorityRuntimeState reused = materialized;
+  suite.expect(BitseryEngine::deserializeSafe(v36Bytes, reused) && reused == v36State && encode(reused).equals(v36Bytes),
+               "conditional_legacy_decode_clears_reused_witness");
+
+  // Validate only the join between reservations and serving payloads here.
+  // The serving validator separately owns topology and member digests.
+  auto paired = advanced;
+  auto& initial = paired.statefulServingAuthorities.emplace_back();
+  initial.initialCohortV1 = true;
+  initial.applicationID = second.applicationID;
+  initial.deploymentID = bound.initialConditionalDeploymentID;
+  initial.operationID = bound.initialConditionalOperationID;
+  Vector<BrainReplicatedContainerRuntimeState> members;
+  for (uint8_t slot = 1; slot <= 3; ++slot)
+  {
+    auto& plan = members.emplace_back().plan;
+    plan.config.applicationID = second.applicationID;
+    plan.config.versionID = 1;
+    plan.statefulTopology.conditionalSlot = slot;
+    plan.statefulTopology.conditionalSlotRevision = 11;
+  }
+  suite.expect(prodigyInitialConditionalCohortsValid(paired, members), "conditional_exact_initial_cohort_witness");
+  ++initial.operationID;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_different_operation");
+  --initial.operationID;
+  paired.deploymentVersionReservations = unbound.deploymentVersionReservations;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_unbound_initial_cohort");
+  paired.deploymentVersionReservations = v36State.deploymentVersionReservations;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_legacy_slot_retrofit");
+  for (auto& member : members) member.plan.statefulTopology = {};
+  suite.expect(prodigyInitialConditionalCohortsValid(paired, members), "conditional_ordinary_cohort_unchanged");
+  paired.deploymentVersionReservations = advanced.deploymentVersionReservations;
+  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members) &&
+                   prodigyInitialConditionalCohortsValid(advanced, {}),
+               "conditional_no_slot_downgrade_and_witness_outlives_temporary_authority");
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

@@ -1341,13 +1341,17 @@ public:
     // Worker commits are FIFO, but live indexes change only on the Ring
     // receipt. A later detached snapshot must not carry the old projection.
     if (competing) return UpdateSelfPersistenceAdmission::backpressured;
+    if (!prodigyInitialConditionalCohortsValid(next.runtimeState, next.servingRuntimeStates))
+      return UpdateSelfPersistenceAdmission::rejected;
     if (!durable) return UpdateSelfPersistenceAdmission::admitted;
 
     // A confirmed candidate can lose its peer or epoch before live apply.
     // Keep the cached receipt as the floor until a projection reconciles it.
     if (next.runtimeState.generation < durable->runtimeState.generation ||
         next.nextReservableApplicationID < durable->nextReservableApplicationID ||
-        !machineBudgetReceiptsPreserved(durable->runtimeState, next.runtimeState))
+        !machineBudgetReceiptsPreserved(durable->runtimeState, next.runtimeState) ||
+        !prodigyDeploymentVersionReservationsPreserved(durable->runtimeState.deploymentVersionReservations,
+                                                      next.runtimeState.deploymentVersionReservations))
       return UpdateSelfPersistenceAdmission::rejected;
     for (const auto& [id, name] : durable->reservedApplicationNamesByID)
     {

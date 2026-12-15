@@ -10505,6 +10505,7 @@ public:
     }
     if (!prodigyValidateStatefulServingAuthorities(transition.runtimeState.statefulServingAuthorities,
           transition.servingRuntimeStates, transition.runtimeState.generation) ||
+        !prodigyInitialConditionalCohortsValid(transition.runtimeState, transition.servingRuntimeStates) ||
         !prodigyStatefulRetirementTombstonesWitnessed(transition.runtimeState)) return false;
     if (transportCredentialLifecycleOperationsPresent()) transition.version = 9;
     if (authorityCommitTimeoutMs && !captureApplicationIDFrontier(transition.applicationIDs)) return false;
@@ -14510,6 +14511,8 @@ public:
       restoredRuntimeState.updateSelfFollowerReadyPeerKeys.clear();
     }
     if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, restoredRuntimeState) ||
+        !prodigyDeploymentVersionReservationsPreserved(masterAuthorityRuntimeState.deploymentVersionReservations,
+                                                      restoredRuntimeState.deploymentVersionReservations) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             restoredRuntimeState.pendingAddMachinesOperations,
             restoredRuntimeState.pendingAddMachinesProvisioningIntents) ||
@@ -14528,6 +14531,7 @@ public:
             brainConfig.datacenterFragment)) return false;
     if (!prodigyValidateStatefulServingAuthorities(restoredRuntimeState.statefulServingAuthorities,
           package.servingRuntimeStates, restoredRuntimeState.generation) ||
+        !prodigyInitialConditionalCohortsValid(restoredRuntimeState, package.servingRuntimeStates) ||
         !prodigyStatefulRetirementTombstonesWitnessed(restoredRuntimeState)) return false;
     ProdigyMachineRetirementJournal retirementJournal = {};
     if (decodeMachineRetirementJournal(restoredRuntimeState, retirementJournal) == false)
@@ -14778,6 +14782,8 @@ public:
   {
     const BrainConfig& credentialConfig = validationConfig != nullptr ? *validationConfig : brainConfig;
     if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, incoming) ||
+        !prodigyDeploymentVersionReservationsPreserved(masterAuthorityRuntimeState.deploymentVersionReservations,
+                                                      incoming.deploymentVersionReservations) ||
         !prodigyPendingAddMachinesProvisioningIntentsValid(
             incoming.pendingAddMachinesOperations,
             incoming.pendingAddMachinesProvisioningIntents) ||
@@ -15005,6 +15011,8 @@ public:
     // its receipt. Revalidate before projection; a rejected apply sends no
     // authority ACK, so the existing sender will retry after work settles.
     if (!machineBudgetReceiptsPreserved(masterAuthorityRuntimeState, prepared.runtimeState) ||
+        !prodigyDeploymentVersionReservationsPreserved(masterAuthorityRuntimeState.deploymentVersionReservations,
+                                                      prepared.runtimeState.deploymentVersionReservations) ||
         !masterAuthorityMachineFragmentAssignmentsPreserved(
             prepared.runtimeState.machineFragmentAssignments) ||
         !machineFragmentAssignmentsMatchLiveContainers(
@@ -15263,6 +15271,7 @@ public:
             incoming.brainConfig.datacenterFragment) ||
         !prodigyValidateStatefulServingAuthorities(incoming.runtimeState.statefulServingAuthorities,
               incoming.servingRuntimeStates, incoming.runtimeState.generation) ||
+        !prodigyInitialConditionalCohortsValid(incoming.runtimeState, incoming.servingRuntimeStates) ||
         !prodigyStatefulRetirementTombstonesWitnessed(incoming.runtimeState) ||
         validatePendingElasticAddressOperations(incoming.runtimeState, &incoming.brainConfig) == false ||
         elasticAddressSagaFencesRuntimeEnvironment(incoming.brainConfig.runtimeEnvironment) ||
@@ -15406,7 +15415,8 @@ public:
   bool applyPreparedMasterAuthorityTransition(
       PreparedMasterAuthorityTransition prepared, bool persist, bool alreadyDurable = false)
   {
-    if (!prepared.applicationIDsUnchanged(*this)) return false;
+    if (!prepared.applicationIDsUnchanged(*this) ||
+        !prodigyInitialConditionalCohortsValid(prepared.runtime.runtimeState, prepared.servingRuntimeStates)) return false;
     // Asynchronous ownership persistence belongs to the candidate commit.
     // This legacy claim remains solely on the synchronous compatibility path.
     if (!alreadyDurable)
