@@ -16861,7 +16861,7 @@ public:
     if (thisNeuron != nullptr)
     {
       thisNeuron->noteTaskAttemptRunning(plan);
-      thisNeuron->noteContainerLaunched(plan.uuid);
+      thisNeuron->noteContainerLaunched(container->plan.uuid, container->plan.initialLaunchOperationID);
     }
   }
 

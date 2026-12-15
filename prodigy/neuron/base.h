@@ -267,7 +267,8 @@ public:
   // A request that arrives while the launch is still pending is answered by
   // the launch itself; a failed launch answers through its failure report.
   // Requests belong to one Brain control generation: a new stream re-asks.
-  bytell_hash_set<uint128_t> containerLaunchConfirmationRequests;
+  // Zero is the ordinary UUID-only form. A question never assigns launch identity.
+  bytell_hash_map<uint128_t, uint64_t> containerLaunchConfirmationRequests;
 
   virtual void reportPairingActivationRefused(uint128_t containerUUID, uint64_t service, bool advertisement)
   {
@@ -276,18 +277,19 @@ public:
     (void)advertisement;
   }
 
-  virtual void reportContainerLaunched(uint128_t containerUUID)
+  virtual void reportContainerLaunched(uint128_t containerUUID, uint64_t operationID = 0)
   {
     (void)containerUUID;
+    (void)operationID;
   }
 
-  // The container's process is running: answer a pending request.
-  void noteContainerLaunched(uint128_t containerUUID)
+  // A restored UUID alone cannot attest to an initial spin.
+  void noteContainerLaunched(uint128_t containerUUID, uint64_t operationID = 0)
   {
-    if (containerLaunchConfirmationRequests.erase(containerUUID) > 0)
-    {
-      reportContainerLaunched(containerUUID);
-    }
+    auto request = containerLaunchConfirmationRequests.find(containerUUID);
+    if (request == containerLaunchConfirmationRequests.end() || request->second != operationID) return;
+    containerLaunchConfirmationRequests.erase(request);
+    reportContainerLaunched(containerUUID, operationID);
   }
 
   void forgetContainerLaunchConfirmation(uint128_t containerUUID)

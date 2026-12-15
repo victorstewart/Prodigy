@@ -12888,6 +12888,9 @@ public:
   String recoveryHeldReason;
   int64_t recoveryHeldSinceMs = 0;
 
+  // Local to the admitted Neuron spin. Never part of the serialized plan or its digest.
+  uint64_t initialLaunchOperationID = 0;
+
   template <typename T>
   static bool extractFixedArgBounded(uint8_t *& cursor, uint8_t *terminal, T& value)
   {
