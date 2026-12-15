@@ -1973,6 +1973,16 @@ static void testResizeAdoptionDecisions(TestSuite& suite)
     auto action = unused.timedOut(previous.memoryMB - ProdigyResizeAdoption::revertMarginMB(previous.memoryMB));
     suite.expect(action.revert && action.reply && action.finished && !action.granted && action.outcome == Outcome::timedOut,
                  "resize_upscale_timeout_reverts_below_previous_grant");
+    for (const uint64_t charge : {uint64_t(previous.memoryMB) - ProdigyResizeAdoption::revertMarginMB(previous.memoryMB) + 1,
+                                  uint64_t(previous.memoryMB), uint64_t(UINT64_MAX)})
+    {
+      ProdigyResizeAdoption uncertain;
+      (void)uncertain.begin(request(8, 4, 2048, false), previous, declared);
+      (void)uncertain.applied(true);
+      action = uncertain.timedOut(charge);
+      suite.expect(!action.revert && action.reply && action.finished && action.granted && action.outcome == Outcome::timedOut,
+                   "resize_timeout_keeps_grant_without_verified_margin");
+    }
     ProdigyResizeAdoption used;
     (void)used.begin(request(9, 4, 2048, false), previous, declared);
     (void)used.applied(true);

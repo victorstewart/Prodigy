@@ -25,6 +25,16 @@ inline bool prodigyParseCgroupUnsigned(std::string_view text, uint64_t& value)
   return !text.empty() && parsed.ec == std::errc() && parsed.ptr == end;
 }
 
+// A timeout can only reclaim an unused grant when the full margin is
+// available. Round the charge up so a partial MiB never counts as free.
+inline uint64_t prodigyContainerMemoryCurrentMiB(std::string_view current)
+{
+  uint64_t bytes = 0;
+  if (current.empty() || !prodigyParseCgroupUnsigned(current, bytes)) return UINT64_MAX;
+  constexpr uint64_t MiB = 1024 * 1024;
+  return bytes / MiB + (bytes % MiB != 0);
+}
+
 inline bool prodigyMemoryStatValue(std::string_view memoryStat, std::string_view key, uint64_t& value)
 {
   while (!memoryStat.empty())

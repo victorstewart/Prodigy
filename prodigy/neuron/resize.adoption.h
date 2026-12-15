@@ -225,7 +225,8 @@ public:
     Action action = {};
     if (stage != Stage::asking || !timerRunning) return action;
     timerRunning = false;
-    if (granted && memoryCurrentMB + revertMarginMB(previous.memoryMB) <= previous.memoryMB)
+    if (granted && memoryCurrentMB <= previous.memoryMB &&
+        previous.memoryMB - memoryCurrentMB >= revertMarginMB(previous.memoryMB))
     {
       action.revert = true;
       granted = false;

@@ -14975,12 +14975,7 @@ public:
     String text;
     Filesystem::openReadAtClose(sliceFD, "memory.current"_ctv, text);
     close(sliceFD);
-    if (text.size() == 0) return UINT64_MAX;
-    char *end = nullptr;
-    errno = 0;
-    const unsigned long long bytes = std::strtoull(text.c_str(), &end, 10);
-    if (errno != 0 || end == text.c_str()) return UINT64_MAX;
-    return uint64_t(bytes) / (1024ULL * 1024ULL);
+    return prodigyContainerMemoryCurrentMiB(std::string_view(reinterpret_cast<const char *>(text.data()), text.size()));
   }
 
   // A state upload recovers the leaf fd of a surviving workload. On its
