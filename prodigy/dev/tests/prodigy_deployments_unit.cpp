@@ -2401,6 +2401,54 @@ static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachin
                                        uint32_t shardGroup = 0);
 
 struct ProdigyDeploymentTargetTestAccess {
+  static void testUsableStoragePressure(TestSuite& suite)
+  {
+    DeploymentPlan owner = {};
+    owner.isStateful = true;
+    owner.config.applicationID = 17;
+    owner.config.versionID = 1;
+    ContainerView member = {};
+    member.uuid = 42;
+    member.isStateful = true;
+    member.deploymentID = owner.config.deploymentID();
+    member.lifetime = ApplicationLifetime::base;
+    member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+    member.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::serve;
+    member.explicitStatefulMeshRoles.client = 7;
+    member.advertisements.emplace(7, Advertisement(7, ContainerState::healthy, ContainerState::destroying, 200));
+    auto serving = [&] { return ApplicationDeployment::servingStorageMember(member, owner, 1); };
+    suite.expect(serving(), "storage_pressure_accepts_healthy_serving_owner");
+    member.runtimeReady = false;
+    suite.expect(!serving(), "storage_pressure_excludes_unready_member");
+    member.runtimeReady = true;
+    member.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+    suite.expect(!serving(), "storage_pressure_excludes_catchup_member");
+    member.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::serve;
+    member.advertisements.find(7)->second.startAt = ContainerState::none;
+    suite.expect(!serving(), "storage_pressure_excludes_held_client");
+    member.advertisements.find(7)->second.startAt = ContainerState::healthy;
+    owner.config.versionID = 2;
+    suite.expect(!serving(), "storage_pressure_excludes_previous_deployment");
+
+    MetricsStore::StoragePressure pressure = {};
+    double value = -1;
+    auto evaluate = [&] { return ApplicationDeployment::storagePressureValue(pressure, 80, value); };
+    suite.expect(!evaluate() && value == -1, "storage_pressure_no_reports_is_unknown");
+    pressure.hasFresh = true;
+    pressure.fullestPct = 80;
+    suite.expect(evaluate() && value == 80, "storage_pressure_partial_group_at_threshold_grows");
+    pressure.fullestPct = 76;
+    suite.expect(!evaluate(), "storage_pressure_missing_group_cannot_clear");
+    pressure.allGroups = true;
+    pressure.weightedPct = 42;
+    suite.expect(!evaluate(), "storage_pressure_missing_replica_cannot_clear");
+    pressure.complete = true;
+    suite.expect(evaluate() && value == 42, "storage_pressure_complete_reports_use_weighted_value");
+    pressure.fullestPct = 100;
+    suite.expect(evaluate() && value == 100, "storage_pressure_exhaustion_overrides_weighted_value");
+  }
+
   static bool green(const ApplicationDeployment& deployment, const ContainerView *container)
   {
     return deployment.statefulWorkerTopologyUpgradeOperationID != 0 &&
@@ -14809,6 +14857,7 @@ int main(void)
   {
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
+    ProdigyDeploymentTargetTestAccess::testUsableStoragePressure(suite);
     testStorageScalerFreshness(suite);
     testApprovedVerticalMaximum(suite);
     testMachineBudgetReceipt(suite);

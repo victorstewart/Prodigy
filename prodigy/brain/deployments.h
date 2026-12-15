@@ -8234,6 +8234,34 @@ private:
   }
 
 
+  static bool servingStorageMember(const ContainerView& member, const DeploymentPlan& owner, uint32_t groups)
+  {
+    if (!member.uuid || !member.isStateful || member.deploymentID != owner.config.deploymentID() ||
+        member.shardGroup >= groups || member.lifetime != ApplicationLifetime::base ||
+        member.state != ContainerState::healthy || !member.runtimeReady || member.processLost ||
+        member.recoveryHeld || member.inPlaceUpdateReceiptPending ||
+        !prodigyStatefulTopologyServesClients(member.effectiveStatefulTopology(owner))) return false;
+
+    const uint64_t client = member.effectiveStatefulMeshRoles(owner).client;
+    auto declaration = member.advertisements.find(client);
+    return client && declaration != member.advertisements.end() &&
+           serviceBlueprintActiveAtContainerState(declaration->second, member.state);
+  }
+
+  static bool storagePressureValue(const MetricsStore::StoragePressure& pressure, double threshold, double& value)
+  {
+    if (!pressure.hasFresh) return false;
+    // One full group can require growth even when siblings have no report.
+    // Only a complete low reading can clear demand or start a quiet interval.
+    if (pressure.fullestPct >= threshold)
+      value = pressure.fullestPct;
+    else if (pressure.allGroups && (pressure.complete || pressure.weightedPct >= threshold))
+      value = pressure.weightedPct;
+    else
+      return false;
+    return true;
+  }
+
   // A stateful store decides growth only from a steady cohort: running, every
   // member healthy, nothing waiting or queued. A replacement returns the
   // deployment to deploying while the timer keeps firing.
@@ -8508,7 +8536,7 @@ private:
     };
 
     // later we can add long term predictions if we want to, so that we can reserve excess reserved capacity ahead of time
-    auto evaluateScaler = [&](const Scaler& scaler, int64_t effectiveResizeMs, double& value) -> bool {
+    auto evaluateScaler = [&]<typename T>(const T& scaler, int64_t effectiveResizeMs, double& value) -> bool {
       const uint64_t deploymentID = plan.config.deploymentID();
       const uint64_t metricKey = thisBrain->metricKeyFromName(scaler.name);
       const int64_t configuredLookbackMs = int64_t(scaler.lookbackSeconds) * 1000;
@@ -8528,6 +8556,28 @@ private:
                    (unsigned long long)deploymentID);
         value = 0;
         return false;
+      }
+
+      const auto storageFreshnessMs = [&] {
+        return std::min(lookbackMs, int64_t(configuredAutoscalePeriodSeconds()) * 1000 - 1);
+      };
+      if (metricKey == ProdigyMetrics::kvStorageUsablePressurePctKey())
+      {
+        if constexpr (!std::is_same_v<T, VerticalScaler>) return false;
+        else if (!plan.isStateful || scaler.resource != ScalingDimension::storage ||
+                 scaler.direction != Scaler::Direction::upscale) return false;
+
+        Vector<MetricsStore::StorageMember> members;
+        for (const ContainerView *member : containers)
+        {
+          if (!member || !servingStorageMember(*member, plan, nShardGroups)) continue;
+          auto current = thisBrain->containers.find(member->uuid);
+          if (current != thisBrain->containers.end() && current->second == member)
+            members.push_back({member->uuid, member->shardGroup});
+        }
+        const auto pressure = thisBrain->metrics.storagePressure(deploymentID, members, nShardGroups,
+            queryTimeMs, lookbackMs, storageFreshnessMs(), scaler.percentile);
+        return storagePressureValue(pressure, scaler.threshold, value);
       }
 
       const IngressLatencyDimension ingressDimension = ingressDimensionForMetricKey(metricKey);
@@ -8607,7 +8657,7 @@ private:
         // Require one fresh measurement, then retain the full percentile history.
         int64_t freshnessMs = lookbackMs;
         if (metricKey == ProdigyMetrics::runtimeContainerStorageUtilPctKey())
-          freshnessMs = std::min(lookbackMs, int64_t(configuredAutoscalePeriodSeconds()) * 1000 - 1);
+          freshnessMs = storageFreshnessMs();
 
         Vector<float> samples;
         thisBrain->metrics.collectValues(deploymentID, nullptr, metricKey, queryTimeMs, freshnessMs, true,
