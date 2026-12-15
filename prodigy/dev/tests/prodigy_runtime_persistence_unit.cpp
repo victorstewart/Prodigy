@@ -3320,6 +3320,25 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
   suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
                "v12_newer_snapshot_retains_forward_index");
 
+  // A durable follower snapshot can precede live apply. A newer ordinary
+  // projection must retain the receipt at every subsequent generation.
+  DeltaMachineBudget budget = {};
+  budget.operationID.assign("123e4567-e89b-42d3-a456-426614174001"_ctv);
+  budget.schema.assign("small"_ctv);
+  budget.delta = 3;
+  ordinary = package;
+  ++ordinary.runtimeState.generation;
+  suite.expect(prodigyInsertMachineBudgetReceipt(package.runtimeState.machineBudgetReceipts, budget, 13,
+                                                package.runtimeState.generation), "budget_snapshot_receipt_staged");
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "budget_snapshot_cannot_drop_cached_receipt");
+  ordinary.runtimeState.machineBudgetReceipts = package.runtimeState.machineBudgetReceipts;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::admitted,
+               "budget_snapshot_retains_cached_receipt");
+  if (!ordinary.runtimeState.machineBudgetReceipts.empty()) ++ordinary.runtimeState.machineBudgetReceipts[0].budget;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
+               "budget_snapshot_cannot_rewrite_cached_result");
+
   candidate.runtimeState.generation = 13;
   candidate.applicationIDs.cursor = UINT16_MAX;
   // A projected snapshot must own both indexes even if its input is a view.
