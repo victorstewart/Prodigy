@@ -4536,6 +4536,48 @@ static void testScalerEvaluationIntervalWire(TestSuite& suite)
   }
 }
 
+static void testStorageScalerFreshness(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.brainConfig.autoscaleIntervalSeconds = 60;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, false);
+  deployment.plan.stateless.nBase = 1;
+  deployment.state = DeploymentState::running;
+  deployment.nTargetBase = 1;
+  HorizontalScaler rule = {};
+  rule.name.assign(ProdigyMetrics::runtimeContainerStorageUtilPctName);
+  rule.lookbackSeconds = 300;
+  rule.minEvaluationIntervalSeconds = 120;
+  rule.percentile = 95.;
+  rule.threshold = 100.;
+  rule.lifetime = ApplicationLifetime::base;
+  deployment.plan.horizontalScalers.push_back(rule);
+
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const uint64_t key = ProdigyMetrics::runtimeContainerStorageUtilPctKey();
+  const int64_t now = Time::now<TimeResolution::ms>();
+  for (int64_t age = 300'000; age >= 60'000; age -= 5'000)
+    brain.metrics.record(id, 17, key, now - age, 99.);
+  brain.metrics.record(id, 17, key, now + 1, 99.);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+  const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
+  suite.expect(states.size() == 1 && states[0].value == 0.,
+               "storage_scaler_rejects_period_boundary_and_future_readings");
+
+  // A late arrival inside the period suffices. Missing data did not start
+  // cooldown, and the fresh low point must not replace the older high values.
+  brain.metrics.record(id, 18, key, now - 59'999, 10.);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
+  suite.expect(states.size() == 1 && states[0].value == 99.,
+               "storage_scaler_one_fresh_fleet_point_keeps_the_full_percentile");
+  ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
+  thisBrain = savedBrain;
+}
+
 static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -14763,6 +14805,7 @@ int main(void)
   {
     testScalerEvaluationIntervalWire(suite);
     testHorizontalScalerEvaluationIntervals(suite);
+    testStorageScalerFreshness(suite);
     testApprovedVerticalMaximum(suite);
     testMachineBudgetReceipt(suite);
     testConcurrentStatefulBudgetHolds(suite);
