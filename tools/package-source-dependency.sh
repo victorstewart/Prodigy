@@ -91,6 +91,12 @@ for public_root in prodigy switchboard macros enums services; do
     cp "${source_file}" "${destination}"
   done < <(find "${repo_root}/${public_root}" -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.clang' \) -not -path '*/target/*' -print0)
 done
+
+# The registry includes this fallback by relative path. STAGE_TREE already
+# installs it with services, so it needs no separate STAGE_FILE.
+mesh_preset_export=services/mesh.presets.compat.inc
+cp "${repo_root}/${mesh_preset_export}" "${source_root}/${mesh_preset_export}"
+
 public_files=(pinger.h ebpf/common/structs.h networking/bgp.h)
 for public_file in "${public_files[@]}"; do
   mkdir -p "$(dirname "${source_root}/${public_file}")"
@@ -147,9 +153,9 @@ if ! grep -q '^source-root/prodigy/crypto/noise/vendor/registry/' "${archive_mem
   echo "package-source-dependency: archive is missing the locked Noise registry closure." >&2
   exit 1
 fi
-for public_file in "${public_files[@]}"; do
-  grep -Fxq "source-root/${public_file}" "${archive_members}" || {
-    echo "package-source-dependency: archive is missing ${public_file}." >&2
+for public_file in "${public_files[@]}" "${mesh_preset_export}"; do
+  [[ "$(grep -Fxc "source-root/${public_file}" "${archive_members}")" == 1 ]] || {
+    echo "package-source-dependency: archive must contain exactly one ${public_file}." >&2
     exit 1
   }
 done
