@@ -7525,18 +7525,18 @@ public:
           Ring::queueSend(stream);
           break;
         }
-      case ContainerTopic::nametagSourceBaseline:
+      case ContainerTopic::statefulStoreSourceBaseline:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyNametagSourceBaselineEnvelope envelope = {}; NeuronBrainControlStream *stream = brain;
+          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {}; NeuronBrainControlStream *stream = brain;
           if (args != terminal || !stream || !BitseryEngine::deserializeSafe(encoded, envelope) ||
               !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-              envelope.direction != ProdigyNametagSourceBaselineDirection::receipt ||
+              envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::receipt ||
               envelope.receipt.localContainerUUID != container->plan.uuid ||
               envelope.receipt.probeDeploymentID != container->plan.config.deploymentID() ||
               envelope.receipt.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
               container->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) break;
-          Message::construct(stream->wBuffer, NeuronTopic::nametagSourceBaseline, encoded);
+          Message::construct(stream->wBuffer, NeuronTopic::statefulStoreSourceBaseline, encoded);
           if (streamIsActive(stream)) Ring::queueSend(stream);
           break;
         }
@@ -9844,19 +9844,19 @@ public:
           receiveTransportCredentialPeerProjection(nonce, projection);
           break;
         }
-      case NeuronTopic::nametagSourceBaseline:
+      case NeuronTopic::statefulStoreSourceBaseline:
         {
           uint128_t containerUUID = 0; String encoded = {};
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID); Message::extractToStringView(args, encoded);
-          ProdigyNametagSourceBaselineEnvelope envelope = {}; auto live = containers.find(containerUUID);
+          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {}; auto live = containers.find(containerUUID);
           if (args != terminal || live == containers.end() || live->second == nullptr || live->second->pendingDestroy ||
               !live->second->plan.runtimeReady || !BitseryEngine::deserializeSafe(encoded, envelope) ||
               !prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-              (envelope.direction != ProdigyNametagSourceBaselineDirection::execute && envelope.direction != ProdigyNametagSourceBaselineDirection::query) ||
+              (envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::execute && envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::query) ||
               envelope.command.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
               envelope.command.probeDeploymentID != live->second->plan.config.deploymentID() ||
               live->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) { if (brain) queueCloseIfActive(brain); break; }
-          Message::construct(live->second->wBuffer, ContainerTopic::nametagSourceBaseline, encoded);
+          Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreSourceBaseline, encoded);
           if (streamIsActive(live->second)) Ring::queueSend(live->second);
           break;
         }

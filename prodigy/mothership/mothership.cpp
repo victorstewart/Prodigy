@@ -33154,7 +33154,7 @@ private:
     if (valid && !found) {
       bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure);
       if (valid && intentFound) { resumed = true; command = recordedIntent.command; valid = recordedIntent.ewrClusterName.equal(suppliedName) && recordedIntent.deadlineSeconds == deadlineSeconds && sameInput(suppliedCommand, command); if (!valid) failure.assign("source baseline retry conflicts with its immutable EWR tuple"_ctv); }
-      if (valid && !intentFound) { command.action = ProdigyNametagSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
+      if (valid && !intentFound) { command.action = ProdigyStatefulStoreSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
     }
     MothershipProdigyCluster ewr = {};
     if (valid) {
@@ -33166,7 +33166,7 @@ private:
     }
     // Source population happens before its native content/watermark receipts
     // exist.  Admit only the current EWR deployment/cohort shape here; the
-    // App11 readback remains an application proof and cannot be substituted
+    // Probe readback remains an application proof and cannot be substituted
     // for the later native source receipt owner.
     if (valid && !found) {
       DeploymentIdentityReport pulse = {}, hot = {}, cold = {}, radar = {}, truth = {};
@@ -33181,20 +33181,20 @@ private:
           mothershipNametagAllMastersSiteReadyForSeedSelection(sourceSite, pulse, hot, cold, radar, &truth, command.hotColdShardGroups());
       if (!valid && failure.empty()) failure.assign("source baseline requires ready EWR Hot/Cold/graph cohorts and the exact Truth writer"_ctv);
     }
-    MothershipNametagSourceBaselineExchange request = {}; request.command = command;
+    MothershipStatefulStoreSourceBaselineExchange request = {}; request.command = command;
     if (valid && !found && command.protocolVersion == command.singleShardVersion) {
-      MothershipNametagSourceBaselineExchange accepted = {};
+      MothershipStatefulStoreSourceBaselineExchange accepted = {};
       valid = configureControlTarget(ewr.name.c_str(), &failure) &&
           requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, accepted, failure) &&
-          mothershipNametagSourceBaselineExchangeResponseValid(request, accepted);
+          mothershipStatefulStoreSourceBaselineExchangeResponseValid(request, accepted);
     }
     // Reissue/query is idempotent: the application cache is keyed by the
     // immutable command.  Query must return its exact authenticated readback.
-    MothershipNametagSourceBaselineExchange response = {};
+    MothershipStatefulStoreSourceBaselineExchange response = {};
     if (valid && !found) {
-      request.command.action = ProdigyNametagSourceBaselineAction::query;
+      request.command.action = ProdigyStatefulStoreSourceBaselineAction::query;
       for (;;) { String queryFailure = {}; response = {};
-        if (configureControlTarget(ewr.name.c_str(), &queryFailure) && requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, response, queryFailure) && mothershipNametagSourceBaselineExchangeResponseValid(request, response)) break;
+        if (configureControlTarget(ewr.name.c_str(), &queryFailure) && requestTopicRoundTrip(MothershipTopic::statefulStoreSourceBaseline, request, response, queryFailure) && mothershipStatefulStoreSourceBaselineExchangeResponseValid(request, response)) break;
         if (Time::now<TimeResolution::ms>() >= command.deadlineAtMilliseconds) { valid = false; failure.assign("source baseline lacks an exact authenticated App11 readback before deadline"_ctv); break; }
         ::usleep(100000);
       }

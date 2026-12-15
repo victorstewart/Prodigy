@@ -3068,7 +3068,7 @@ int main(int argc, char **argv)
     static_assert(uint16_t(MothershipTopic::statefulStoreSourceBaseline) == 64);
     static_assert(uint16_t(NeuronTopic::reserved63) == 63);
     static_assert(uint16_t(NeuronTopic::reserved64) == 64);
-    static_assert(uint16_t(NeuronTopic::nametagSourceBaseline) == 66);
+    static_assert(uint16_t(NeuronTopic::statefulStoreSourceBaseline) == 66);
     static_assert(uint16_t(NeuronTopic::reserved69) == 69);
     static_assert(uint16_t(NeuronTopic::reserved70) == 70);
     static_assert(uint16_t(NeuronTopic::reserved72) == 72);
@@ -3077,7 +3077,7 @@ int main(int argc, char **argv)
     static_assert(uint16_t(NeuronTopic::reserved75) == 75);
     static_assert(uint16_t(ContainerTopic::reserved24) == 24);
     static_assert(uint16_t(ContainerTopic::reserved25) == 25);
-    static_assert(uint16_t(ContainerTopic::nametagSourceBaseline) == 26);
+    static_assert(uint16_t(ContainerTopic::statefulStoreSourceBaseline) == 26);
     static_assert(uint16_t(ContainerTopic::reserved29) == 29);
     static_assert(uint16_t(ContainerTopic::reserved30) == 30);
     static_assert(uint16_t(ContainerTopic::reserved31) == 31);

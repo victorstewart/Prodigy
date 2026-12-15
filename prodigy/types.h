@@ -7273,19 +7273,19 @@ static inline bool prodigyStatefulStoreProofRecoveryValid(const ProdigyStatefulS
       prodigyStatefulStoreReceiptMatchesSourceCutAuthority(value.expected, value.authority);
 }
 
-// This is a single-site source-population control operation.  The App11
+// This is a single-site source-population control operation. The probe
 // namespace is derived from the operation and immutable manifest digest; the
 // caller never supplies one.
-enum class ProdigyNametagSourceBaselineAction : uint8_t { execute = 1, query = 2 };
+enum class ProdigyStatefulStoreSourceBaselineAction : uint8_t { execute = 1, query = 2 };
 class ProdigyStatefulStoreSourceBaselineCommand {
 public:
   static constexpr uint32_t version = 1;
   static constexpr uint32_t singleShardVersion = 2;
   uint32_t protocolVersion = version;
   constexpr uint32_t hotColdShardGroups() const { return protocolVersion == singleShardVersion ? 1u : 3u; }
-  ProdigyNametagSourceBaselineAction action = ProdigyNametagSourceBaselineAction::execute;
+  ProdigyStatefulStoreSourceBaselineAction action = ProdigyStatefulStoreSourceBaselineAction::execute;
   uint128_t operationUUID = 0, ewrClusterUUID = 0;
-  // The entire EWR input tuple is carried through the App11 operation.  This
+  // The entire EWR input tuple is carried through the probe operation.  This
   // is deliberately independent of the later all-masters record: source
   // population is the prerequisite that creates its source data.
   uint64_t probeDeploymentID = 0, hotDeploymentID = 0, coldDeploymentID = 0;
@@ -7324,7 +7324,7 @@ static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyS
   const ProdigySourceBaselineApplications apps = {};
   return (value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::version ||
           value.protocolVersion == ProdigyStatefulStoreSourceBaselineCommand::singleShardVersion) &&
-      (value.action == ProdigyNametagSourceBaselineAction::execute || value.action == ProdigyNametagSourceBaselineAction::query) &&
+      (value.action == ProdigyStatefulStoreSourceBaselineAction::execute || value.action == ProdigyStatefulStoreSourceBaselineAction::query) &&
       value.operationUUID != 0 && value.ewrClusterUUID != 0 && value.probeDeploymentID != 0 &&
       value.hotDeploymentID != 0 && value.coldDeploymentID != 0 && value.radarDeploymentID != 0 &&
       value.pulseDeploymentID != 0 && value.truthDeploymentID != 0 &&
@@ -7410,7 +7410,7 @@ static inline bool prodigyStatefulStoreSourceBaselineReceiptEmpty(const ProdigyS
 
 // Execute and query differ only in the direction they travel.  The operation
 // tuple itself must match exactly at every replay/cache boundary.
-static inline bool prodigyNametagSourceBaselineCommandSameOperation(
+static inline bool prodigyStatefulStoreSourceBaselineCommandSameOperation(
     const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right)
 {
   return left.protocolVersion == right.protocolVersion && left.operationUUID == right.operationUUID &&
@@ -7423,33 +7423,41 @@ static inline bool prodigyNametagSourceBaselineCommandSameOperation(
 
 // One topic and one payload serve both directions.  Direction is the role;
 // splitting command and receipt topics would create a second control plane.
-enum class ProdigyNametagSourceBaselineDirection : uint8_t { execute = 1, query = 2, receipt = 3 };
-class ProdigyNametagSourceBaselineEnvelope {
+enum class ProdigyStatefulStoreSourceBaselineDirection : uint8_t { execute = 1, query = 2, receipt = 3 };
+class ProdigyStatefulStoreSourceBaselineEnvelope {
 public:
   static constexpr uint32_t version = 1;
   uint32_t protocolVersion = version;
-  ProdigyNametagSourceBaselineDirection direction = ProdigyNametagSourceBaselineDirection::execute;
+  ProdigyStatefulStoreSourceBaselineDirection direction = ProdigyStatefulStoreSourceBaselineDirection::execute;
   ProdigyStatefulStoreSourceBaselineCommand command;
   ProdigyStatefulStoreSourceBaselineReceipt receipt;
 };
 template <typename S>
-static void serialize(S&& serializer, ProdigyNametagSourceBaselineEnvelope& value)
+static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineEnvelope& value)
 { serializer.value4b(value.protocolVersion); serializer.value1b(value.direction); serializer.object(value.command); serializer.object(value.receipt); }
-static inline bool prodigyStatefulStoreSourceBaselineEnvelopeValid(const ProdigyNametagSourceBaselineEnvelope& value)
+static inline bool prodigyStatefulStoreSourceBaselineEnvelopeValid(const ProdigyStatefulStoreSourceBaselineEnvelope& value)
 {
-  if (value.protocolVersion != ProdigyNametagSourceBaselineEnvelope::version) return false;
-  if (value.direction == ProdigyNametagSourceBaselineDirection::execute)
+  if (value.protocolVersion != ProdigyStatefulStoreSourceBaselineEnvelope::version) return false;
+  if (value.direction == ProdigyStatefulStoreSourceBaselineDirection::execute)
     return prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
-        value.command.action == ProdigyNametagSourceBaselineAction::execute &&
+        value.command.action == ProdigyStatefulStoreSourceBaselineAction::execute &&
         prodigyStatefulStoreSourceBaselineReceiptEmpty(value.receipt);
-  if (value.direction == ProdigyNametagSourceBaselineDirection::query)
+  if (value.direction == ProdigyStatefulStoreSourceBaselineDirection::query)
     return prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
-        value.command.action == ProdigyNametagSourceBaselineAction::query &&
+        value.command.action == ProdigyStatefulStoreSourceBaselineAction::query &&
         prodigyStatefulStoreSourceBaselineReceiptEmpty(value.receipt);
-  return value.direction == ProdigyNametagSourceBaselineDirection::receipt &&
+  return value.direction == ProdigyStatefulStoreSourceBaselineDirection::receipt &&
       prodigyStatefulStoreSourceBaselineCommandValid(value.command) &&
       prodigyStatefulStoreSourceBaselineReceiptMatches(value.command, value.receipt);
 }
+
+// Source compatibility for existing baseline callers. The aliases use the
+// same types, serializers and operation comparison as the native protocol.
+using ProdigyNametagSourceBaselineAction = ProdigyStatefulStoreSourceBaselineAction;
+using ProdigyNametagSourceBaselineDirection = ProdigyStatefulStoreSourceBaselineDirection;
+using ProdigyNametagSourceBaselineEnvelope = ProdigyStatefulStoreSourceBaselineEnvelope;
+[[maybe_unused]] static constexpr auto& prodigyNametagSourceBaselineCommandSameOperation =
+    prodigyStatefulStoreSourceBaselineCommandSameOperation;
 
 // A bounded, live projection of one stateful member.  This deliberately
 // references existing seed and catch-up evidence rather than creating an

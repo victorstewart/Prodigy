@@ -921,7 +921,7 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::statefulStoreReceipt:
     case NeuronTopic::statefulStoreProofRecovery:
-    case NeuronTopic::nametagSourceBaseline:
+    case NeuronTopic::statefulStoreSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case NeuronTopic::registration:
       {
@@ -1279,7 +1279,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
-    case NeuronTopic::nametagSourceBaseline:
+    case NeuronTopic::statefulStoreSourceBaseline:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
@@ -1751,7 +1751,7 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
-    case ContainerTopic::nametagSourceBaseline:
+    case ContainerTopic::statefulStoreSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::ping:
     case ContainerTopic::pong:
@@ -1847,7 +1847,7 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
     case ContainerTopic::statefulStoreProofRecovery:
-    case ContainerTopic::nametagSourceBaseline:
+    case ContainerTopic::statefulStoreSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::statefulShardGroups:
       return validateShardGroups(cursor, terminal, false);

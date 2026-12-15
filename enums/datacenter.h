@@ -467,7 +467,8 @@ enum class NeuronTopic : uint16_t {
   reserved63,
   reserved64,
   reserved65,
-  nametagSourceBaseline,
+  statefulStoreSourceBaseline,
+  nametagSourceBaseline = statefulStoreSourceBaseline, // Legacy spelling of the same wire slot.
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   reserved69,
@@ -566,7 +567,8 @@ enum class ContainerTopic : uint16_t {
   // (never reuse or renumber); ingress rejects them.
   reserved24,
   reserved25,
-  nametagSourceBaseline,
+  statefulStoreSourceBaseline,
+  nametagSourceBaseline = statefulStoreSourceBaseline, // Legacy spelling of the same wire slot.
   statefulStoreSourceCut,
   statefulStoreProofRecovery,
   reserved29,

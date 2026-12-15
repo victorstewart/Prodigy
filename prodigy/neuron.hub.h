@@ -45,7 +45,7 @@ public:
   virtual void numericSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t pairingToken, uint16_t port, bool activate) {}
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
-  virtual bool statefulStoreSourceBaseline(const ProdigyNametagSourceBaselineEnvelope&) { return false; }
+  virtual bool statefulStoreSourceBaseline(const ProdigyStatefulStoreSourceBaselineEnvelope&) { return false; }
   // Another member of this application is permanently retired. Return true
   // once it is durably applied and the hub acknowledges it; otherwise call
   // NeuronHub::acknowledgeStatefulMemberRetirement later.
@@ -713,15 +713,15 @@ public:
     (void)queueStatisticsFrame(metricPairs);
   }
 
-  bool publishStatefulStoreSourceBaselineReceipt(const ProdigyNametagSourceBaselineEnvelope& envelope)
+  bool publishStatefulStoreSourceBaselineReceipt(const ProdigyStatefulStoreSourceBaselineEnvelope& envelope)
   {
     if (!prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) ||
-        envelope.direction != ProdigyNametagSourceBaselineDirection::receipt ||
+        envelope.direction != ProdigyStatefulStoreSourceBaselineDirection::receipt ||
         envelope.receipt.localContainerUUID != parameters.uuid ||
         envelope.receipt.probeDeploymentID != parameters.deploymentID) return false;
     String encoded = {};
     return BitseryEngine::serialize(encoded, envelope) && encoded.size() <= 4096 &&
-        queuePackedFrame(ContainerTopic::nametagSourceBaseline, encoded);
+        queuePackedFrame(ContainerTopic::statefulStoreSourceBaseline, encoded);
   }
 
   // ContainerTopic::recoveryProgress: a forward-only recovery value. While it
@@ -928,14 +928,14 @@ public:
 
           break;
         }
-      case ContainerTopic::nametagSourceBaseline:
+      case ContainerTopic::statefulStoreSourceBaseline:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
-          ProdigyNametagSourceBaselineEnvelope envelope = {};
+          ProdigyStatefulStoreSourceBaselineEnvelope envelope = {};
           if (args == terminal && BitseryEngine::deserializeSafe(encoded, envelope) &&
               prodigyStatefulStoreSourceBaselineEnvelopeValid(envelope) &&
-              (envelope.direction == ProdigyNametagSourceBaselineDirection::execute ||
-               envelope.direction == ProdigyNametagSourceBaselineDirection::query) &&
+              (envelope.direction == ProdigyStatefulStoreSourceBaselineDirection::execute ||
+               envelope.direction == ProdigyStatefulStoreSourceBaselineDirection::query) &&
               envelope.command.probeDeploymentID == parameters.deploymentID)
             (void)target->statefulStoreSourceBaseline(envelope);
           break;
