@@ -33140,20 +33140,27 @@ private:
       if (valid) valid = prodigyComputeSHA256Hex(bytes, command.fixtureManifestSHA256, &failure);
     }
     if (valid) command.ewrClusterUUID = suppliedUUID;
-    const auto sameInput = [](const ProdigyStatefulStoreSourceBaselineCommand& left, const ProdigyStatefulStoreSourceBaselineCommand& right) {
-      return left.protocolVersion == right.protocolVersion &&
-          left.operationUUID == right.operationUUID && left.ewrClusterUUID == right.ewrClusterUUID &&
-          left.probeDeploymentID == right.probeDeploymentID && left.hotDeploymentID == right.hotDeploymentID &&
-          left.coldDeploymentID == right.coldDeploymentID && left.radarDeploymentID == right.radarDeploymentID &&
-          left.pulseDeploymentID == right.pulseDeploymentID && left.truthDeploymentID == right.truthDeploymentID &&
-          left.fixtureManifestSHA256 == right.fixtureManifestSHA256;
-    };
     const ProdigyStatefulStoreSourceBaselineCommand suppliedCommand = command;
     if (valid) { auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaseline(command.operationUUID, completed, found, &failure); }
-    if (valid && found) { bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure) && intentFound && recordedIntent.deadlineSeconds == deadlineSeconds && sameInput(command, completed.command); command = completed.command; resumed = true; if (!valid) failure.assign("source baseline completed receipt conflicts with immutable caller input"_ctv); }
+    if (valid && found) {
+      bool intentFound = false;
+      auto registry = openClusterRegistry();
+      valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure) &&
+          intentFound && recordedIntent.deadlineSeconds == deadlineSeconds &&
+          prodigyStatefulStoreSourceBaselineCommandSameInput(command, completed.command);
+      command = completed.command;
+      resumed = true;
+      if (!valid) failure.assign("source baseline completed receipt conflicts with immutable caller input"_ctv);
+    }
     if (valid && !found) {
       bool intentFound = false; auto registry = openClusterRegistry(); valid = registry.loadStatefulStoreSourceBaselineIntent(command.operationUUID, recordedIntent, intentFound, &failure);
-      if (valid && intentFound) { resumed = true; command = recordedIntent.command; valid = recordedIntent.ewrClusterName.equal(suppliedName) && recordedIntent.deadlineSeconds == deadlineSeconds && sameInput(suppliedCommand, command); if (!valid) failure.assign("source baseline retry conflicts with its immutable EWR tuple"_ctv); }
+      if (valid && intentFound) {
+        resumed = true;
+        command = recordedIntent.command;
+        valid = recordedIntent.ewrClusterName.equal(suppliedName) && recordedIntent.deadlineSeconds == deadlineSeconds &&
+            prodigyStatefulStoreSourceBaselineCommandSameInput(suppliedCommand, command);
+        if (!valid) failure.assign("source baseline retry conflicts with its immutable EWR tuple"_ctv);
+      }
       if (valid && !intentFound) { command.action = ProdigyStatefulStoreSourceBaselineAction::execute; command.ewrClusterUUID = suppliedUUID; const int64_t now = Time::now<TimeResolution::ms>(); command.deadlineAtMilliseconds = now > 0 && deadlineSeconds <= uint64_t(INT64_MAX - now) / 1000 ? now + int64_t(deadlineSeconds) * 1000 : 0; baselineIntent.ewrClusterName = suppliedName; baselineIntent.deadlineSeconds = deadlineSeconds; baselineIntent.command = command; valid = registry.persistStatefulStoreSourceBaselineIntent(baselineIntent, recordedIntent, resumed, &failure); if (valid) command = recordedIntent.command; }
     }
     MothershipProdigyCluster ewr = {};
@@ -33172,15 +33179,12 @@ private:
       namespace policy = MothershipBaselinePolicy;
       policy::Site sourceSite = {};
       sourceSite.clusterUUID = command.ewrClusterUUID;
-      sourceSite.pulseDeploymentID = command.pulseDeploymentID;
-      sourceSite.hotDeploymentID = command.hotDeploymentID;
-      sourceSite.coldDeploymentID = command.coldDeploymentID;
-      sourceSite.radarDeploymentID = command.radarDeploymentID;
-      sourceSite.truthDeploymentID = command.truthDeploymentID;
       DeploymentIdentityReport storage[std::size(policy::roles)] = {};
       policy::Reports reports = {};
       for (size_t i = 0; valid && i < reports.size(); ++i) {
-        valid = readDeploymentIdentity(ewr, sourceSite.*policy::roles[i].deployment, storage[i], failure);
+        const auto& role = policy::roles[i];
+        sourceSite.*role.deployment = command.*role.commandDeployment;
+        valid = readDeploymentIdentity(ewr, sourceSite.*role.deployment, storage[i], failure);
         reports[i] = &storage[i];
       }
       if (valid) valid = policy::ready(sourceSite, reports, command.hotColdShardGroups());
