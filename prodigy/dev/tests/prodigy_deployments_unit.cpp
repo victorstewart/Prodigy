@@ -4570,8 +4570,7 @@ static void testStorageScalerFreshness(TestSuite& suite)
   brain.metrics.record(id, 17, key, now + 1, 99.);
   ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
   const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
-  suite.expect(states.size() == 1 && states[0].value == 0.,
-               "storage_scaler_rejects_period_boundary_and_future_readings");
+  suite.expect(states.empty(), "storage_scaler_rejects_period_boundary_and_future_readings");
 
   // A late arrival inside the period suffices. Missing data did not start
   // cooldown, and the fresh low point must not replace the older high values.
