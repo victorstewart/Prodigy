@@ -39,7 +39,7 @@ FIXED_APPLICATION_ID = re.compile(
 ALLOWED = {
     "AGENTS.md": 1,
     "enums/datacenter.h": 4,
-    "prodigy/brain/brain.h": 4,
+    "prodigy/brain/brain.h": 3,
     "prodigy/dev/tests/assert_graceful_drain_contract.cmake": 3,
     "prodigy/dev/tests/assert_harness_application_id_contract.cmake": 4,
     "prodigy/dev/tests/prodigy_brain_replication_credentials_unit.cpp": 88,
@@ -55,7 +55,7 @@ ALLOWED = {
     "prodigy/dev/tests/prodigy_stateful_member_identity_contract.py": 1,
     "prodigy/dev/tests/stateful_serving_resource_tests.h": 6,
     "prodigy/mothership/mothership.cluster.registry.h": 9,
-    "prodigy/mothership/mothership.cpp": 10,
+    "prodigy/mothership/mothership.cpp": 8,
     "prodigy/mothership/mothership.machine.resize.h": 1,
     "prodigy/mothership/mothership.nametag.all.masters.h": 11,
     "prodigy/mothership/mothership.nametag.qualification.h": 4,

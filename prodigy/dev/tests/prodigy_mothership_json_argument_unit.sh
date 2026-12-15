@@ -383,20 +383,23 @@ PYTEST
 
 [[ "${help}" == *'checkClusterProviderPlan [json|-|@path]'* ]]
 
+baseline_command=nametagSourceBaseline
+[[ "${help}" == *"${baseline_command} [mothership.nametag-source-baseline.v2 JSON path]"* ]]
+[[ "${help}" == *'v1 is readback-only'* ]]
+
 # A new baseline intent must persist and resume before missing-cluster
 # admission fails. This catches a second registry open while the first holds
 # the database lock, without contacting a control plane or provider.
-python3 - "${mothership_bin}" "${workdir}" <<'PYBASELINE'
+python3 - "${mothership_bin}" "${workdir}" "${baseline_command}" <<'PYBASELINE'
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-binary, directory = sys.argv[1:]
+binary, directory, command = sys.argv[1:]
 directory = Path(directory)
 request = {
-    'schema': 'mothership.nametag-source-baseline.v1',
     'operationUUID': '0x11',
     'clusterName': 'missing-baseline-cluster',
     'clusterUUID': '0x12',
@@ -409,7 +412,6 @@ request = {
     'deadlineSeconds': 900,
 }
 path = directory / 'source-baseline.json'
-path.write_text(json.dumps(request))
 env = dict(os.environ, PRODIGY_MOTHERSHIP_TIDESDB_PATH=str(directory / 'baseline.tidesdb'))
 for schema, resumes, expected in (
     ('mothership.nametag-source-baseline.v1', (False, False), 'new Nametag source baseline requires the single-shard protocol'),
@@ -418,7 +420,7 @@ for schema, resumes, expected in (
     request['schema'] = schema
     path.write_text(json.dumps(request))
     for resumed in resumes:
-        result = subprocess.run([binary, 'nametagSourceBaseline', str(path)], env=env,
+        result = subprocess.run([binary, command, str(path)], env=env,
                                 capture_output=True, text=True, timeout=15)
         output = result.stdout + result.stderr
         assert result.returncode != 0, output
