@@ -5153,6 +5153,7 @@ static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) <<
 // The peer decodes the v38 authority slot, which carries the management
 // endpoint and late-launch holds together.
 static constexpr uint64_t ProdigyLateLaunchHealthGraceCapability = uint64_t(1) << 31;
+static constexpr uint64_t ProdigyConditionalSlotCapability = uint64_t(1) << 33;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -5171,9 +5172,26 @@ public:
   StatefulTopologyBridgeMode bridgeMode = StatefulTopologyBridgeMode::none;
   ProdigyAllMastersSeedBootstrap allMastersSeedBootstrap;
 
+  // Revision zero is legacy. With a revision, zero is a standby and
+  // slots 1..3 identify conditional owners independently of worker count.
+  uint8_t conditionalSlot = 0;
+  uint64_t conditionalSlotRevision = 0;
+
+  bool operator==(const StatefulTopology&) const = default;
+
+  bool hasConditionalSlotExtension() const
+  {
+    return conditionalSlot != 0 || conditionalSlotRevision != 0;
+  }
+
+  bool conditionalSlotValid() const
+  {
+    return conditionalSlot <= 3 && (conditionalSlot == 0 || conditionalSlotRevision != 0);
+  }
+
   bool configured(void) const
   {
-    return (operationID != 0 || topologyEpoch != 0 || workerCount != 0 || servingMode != StatefulTopologyServingMode::none || sourceEpoch != 0 || targetEpoch != 0 || bridgeMode != StatefulTopologyBridgeMode::none);
+    return (hasConditionalSlotExtension() || operationID != 0 || topologyEpoch != 0 || workerCount != 0 || servingMode != StatefulTopologyServingMode::none || sourceEpoch != 0 || targetEpoch != 0 || bridgeMode != StatefulTopologyBridgeMode::none);
   }
 };
 
@@ -5187,16 +5205,28 @@ static void serialize(S&& serializer, StatefulTopology& topology)
   serializer.value1b(topology.servingMode);
   serializer.value4b(topology.sourceEpoch);
   serializer.value4b(topology.targetEpoch);
-  // Keep this byte before the serving-mode-specific tails.
-  serializer.value1b(topology.bridgeMode);
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (uint8_t(topology.bridgeMode) > uint8_t(StatefulTopologyBridgeMode::bidirectional))
+  // Legacy readers reject bridge values above bidirectional before
+  // consuming either tail. Only negotiated plans carry the high bit.
+  constexpr bool writing = ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value;
+  constexpr uint8_t slotTag = 0x80;
+  uint8_t bridge = 0;
+  if constexpr (writing)
+  {
+    bridge = uint8_t(topology.bridgeMode);
+    if (bridge > uint8_t(StatefulTopologyBridgeMode::bidirectional)) bridge = 0x7f;
+    if (topology.hasConditionalSlotExtension()) bridge |= slotTag;
+  }
+  serializer.value1b(bridge);
+  if constexpr (!writing)
+  {
+    topology.bridgeMode = StatefulTopologyBridgeMode(bridge & ~slotTag);
+    topology.conditionalSlot = 0;
+    topology.conditionalSlotRevision = 0;
+    // The retired cross-cluster data-authority mode carried an incompatible tail.
+    if (uint8_t(topology.bridgeMode) > uint8_t(StatefulTopologyBridgeMode::bidirectional) ||
+        topology.servingMode == StatefulTopologyServingMode::reserved4)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  // The retired cross-cluster data-authority mode carried a tail this build
-  // cannot interpret, so such a topology fails closed.
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (topology.servingMode == StatefulTopologyServingMode::reserved4)
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
   if (topology.servingMode == StatefulTopologyServingMode::allMastersSeedBootstrap)
   {
     serializer.object(topology.allMastersSeedBootstrap);
@@ -5204,6 +5234,16 @@ static void serialize(S&& serializer, StatefulTopology& topology)
     // bootstrap; it fails closed.
     if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
       if (topology.allMastersSeedBootstrap.sourceClusterUUID != topology.allMastersSeedBootstrap.targetClusterUUID)
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+  if (bridge & slotTag)
+  {
+    uint8_t version = 1;
+    serializer.value1b(version);
+    serializer.value1b(topology.conditionalSlot);
+    serializer.value8b(topology.conditionalSlotRevision);
+    if constexpr (!writing)
+      if (version != 1 || !topology.conditionalSlotRevision || !topology.conditionalSlotValid())
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
 }
