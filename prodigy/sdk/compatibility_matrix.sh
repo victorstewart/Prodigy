@@ -463,15 +463,120 @@ run_check consumer-cmake \
    -lc \
    "consumer_dir='${TMP_DIR}/cmake-consumer' && mkdir -p \"\${consumer_dir}\" && printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(ProdigySDKConsumer LANGUAGES CXX)' 'find_package(ProdigySDK REQUIRED CONFIG)' 'add_executable(consumer main.cpp)' 'target_link_libraries(consumer PRIVATE Prodigy::SdkCpp)' > \"\${consumer_dir}/CMakeLists.txt\" && printf '%s\n' '#include <prodigy/aegis_session.h>' '#include <prodigy/neuron_hub.h>' '#include <array>' '#include <cstdint>' 'int main()' '{' '   ProdigySDK::SubscriptionPairing pairing{};' '   pairing.secret = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};' '   pairing.pairingToken = 0x2233000000001001ULL;' '   auto session = ProdigySDK::AegisSession::fromSubscription(pairing);' '   ProdigySDK::Bytes frame;' '   const ProdigySDK::U128 nonce = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f};' '   if (session.encryptWithNonceInto(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(\"frame-one\"), sizeof(\"frame-one\") - 1), nonce, frame) != ProdigySDK::Result::ok)' '   {' '      return 1;' '   }' '   return frame.empty() ? 1 : 0;' '}' > \"\${consumer_dir}/main.cpp\" && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=26 -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
 
+consumer_dir="${TMP_DIR}/cmake-consumer-c"
+mkdir -p "${consumer_dir}"
+cat > "${consumer_dir}/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.18)
+project(ProdigySDKCConsumer LANGUAGES C)
+find_package(ProdigySDKC REQUIRED CONFIG)
+add_executable(consumer main.c)
+target_link_libraries(consumer PRIVATE Prodigy::SdkC)
+CMAKE
+cat > "${consumer_dir}/main.c" <<'SOURCE'
+#include <prodigy/c/neuron_hub.h>
+#include <string.h>
+static int check_readiness(void)
+{
+   static const uint8_t expected[][4] = {{1, 0, 30, 0}, {1, 1, 1, 0}, {1, 1, 88, 2}};
+   static const prodigy_resize_adoption_declaration declarations[] = {{0, 30}, {1, 1}, {1, 600}};
+   prodigy_bytes bytes = {0};
+   prodigy_message_frame frame = {0};
+   int ok = prodigy_build_runtime_ready_frame(&bytes) == PRODIGY_RESULT_OK &&
+            prodigy_parse_message_frame(bytes.data, bytes.size, &frame) == PRODIGY_RESULT_OK &&
+            frame.topic == 14 && frame.payload.size == 0;
+   prodigy_message_frame_free(&frame);
+   prodigy_bytes_free(&bytes);
+   for (size_t i = 0; ok && i < sizeof(declarations) / sizeof(declarations[0]); ++i)
+   {
+      prodigy_resize_adoption_declaration decoded = {0};
+      ok = prodigy_build_ready_frame(i == 0 ? NULL : &declarations[i], &bytes) == PRODIGY_RESULT_OK &&
+           prodigy_parse_message_frame(bytes.data, bytes.size, &frame) == PRODIGY_RESULT_OK &&
+           frame.topic == 6 && frame.payload.size == sizeof(expected[i]) &&
+           memcmp(frame.payload.data, expected[i], sizeof(expected[i])) == 0 &&
+           prodigy_decode_resize_adoption_declaration(frame.payload.data, frame.payload.size, &decoded) == PRODIGY_RESULT_OK &&
+           decoded.acknowledges_resize == declarations[i].acknowledges_resize &&
+           decoded.adoption_timeout_seconds == declarations[i].adoption_timeout_seconds;
+      prodigy_message_frame_free(&frame);
+      prodigy_bytes_free(&bytes);
+   }
+   return ok;
+}
+
+int main(void)
+{
+   static const uint8_t secret[16] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+   static const uint8_t nonce_bytes[16] = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f};
+   prodigy_subscription_pairing pairing = {0};
+   prodigy_aegis_session session;
+   prodigy_u128 nonce;
+   prodigy_bytes frame = {0};
+   memcpy(pairing.secret.bytes, secret, sizeof(secret));
+   pairing.pairing_token = 0x2233000000001001ULL;
+   session = prodigy_aegis_session_from_subscription(&pairing);
+   memcpy(nonce.bytes, nonce_bytes, sizeof(nonce_bytes));
+   if (prodigy_aegis_encrypt_with_nonce(&session, (const uint8_t *)"frame-one", sizeof("frame-one") - 1, &nonce, &frame) != PRODIGY_RESULT_OK)
+   {
+      return 1;
+   }
+   prodigy_bytes_free(&frame);
+   return check_readiness() ? 0 : 2;
+}
+SOURCE
 run_check consumer-cmake-c \
    bash \
    -lc \
-   "consumer_dir='${TMP_DIR}/cmake-consumer-c' && mkdir -p \"\${consumer_dir}\" && printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(ProdigySDKCConsumer LANGUAGES C)' 'find_package(ProdigySDKC REQUIRED CONFIG)' 'add_executable(consumer main.c)' 'target_link_libraries(consumer PRIVATE Prodigy::SdkC)' > \"\${consumer_dir}/CMakeLists.txt\" && printf '%s\n' '#include <prodigy/c/neuron_hub.h>' '#include <string.h>' 'int main(void)' '{' '   static const uint8_t secret[16] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};' '   static const uint8_t nonce_bytes[16] = {0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f};' '   prodigy_subscription_pairing pairing = {0};' '   prodigy_aegis_session session;' '   prodigy_u128 nonce;' '   prodigy_bytes frame = {0};' '   memcpy(pairing.secret.bytes, secret, sizeof(secret));' '   pairing.pairing_token = 0x2233000000001001ULL;' '   session = prodigy_aegis_session_from_subscription(&pairing);' '   memcpy(nonce.bytes, nonce_bytes, sizeof(nonce_bytes));' '   if (prodigy_aegis_encrypt_with_nonce(&session, (const uint8_t *)\"frame-one\", sizeof(\"frame-one\") - 1, &nonce, &frame) != PRODIGY_RESULT_OK)' '   {' '      return 1;' '   }' '   prodigy_bytes_free(&frame);' '   return 0;' '}' > \"\${consumer_dir}/main.c\" && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_C_COMPILER=clang -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
+   "consumer_dir='${TMP_DIR}/cmake-consumer-c' && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_C_COMPILER=clang -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
 
+consumer_dir="${TMP_DIR}/cmake-consumer-opinionated"
+mkdir -p "${consumer_dir}"
+cat > "${consumer_dir}/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.18)
+project(ProdigySDKOpinionatedConsumer LANGUAGES CXX)
+find_package(ProdigySDK REQUIRED CONFIG)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE Prodigy::SdkCppOpinionated)
+CMAKE
+cat > "${consumer_dir}/main.cpp" <<'SOURCE'
+#include <prodigy/opinionated/aegis_stream.h>
+#include <prodigy/opinionated/pairings.h>
+#include <prodigy/neuron_hub.h>
+#include <iterator>
+
+static bool checkReadiness()
+{
+   using namespace ProdigySDK;
+   Bytes bytes;
+   MessageFrame frame;
+   if (buildRuntimeReadyFrame(bytes) != Result::ok || parseMessageFrame(bytes, frame) != Result::ok ||
+       static_cast<unsigned>(frame.topic) != 14 || !frame.payload.empty())
+      return false;
+
+   const ResizeAdoptionDeclaration declarations[] = {{}, {true, 1}, {true, 600}};
+   const Bytes expected[] = {{1, 0, 30, 0}, {1, 1, 1, 0}, {1, 1, 88, 2}};
+   for (std::size_t i = 0; i < std::size(declarations); ++i)
+   {
+      ResizeAdoptionDeclaration decoded;
+      if (buildReadyFrame(bytes, declarations[i]) != Result::ok || parseMessageFrame(bytes, frame) != Result::ok ||
+          static_cast<unsigned>(frame.topic) != 6 || frame.payload != expected[i] ||
+          decodeResizeAdoptionDeclarationPayload(frame.payload, decoded) != Result::ok || decoded != declarations[i])
+         return false;
+   }
+   return true;
+}
+
+int main()
+{
+   ProdigySDK::ContainerParameters params{};
+   ProdigySDK::Opinionated::PairingBook book;
+   auto actions = book.seedFromParameters(params);
+   if (!actions.empty()) return 1;
+   return checkReadiness() ? 0 : 2;
+}
+SOURCE
 run_check consumer-cmake-opinionated \
    bash \
    -lc \
-   "consumer_dir='${TMP_DIR}/cmake-consumer-opinionated' && mkdir -p \"\${consumer_dir}\" && printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(ProdigySDKOpinionatedConsumer LANGUAGES CXX)' 'find_package(ProdigySDK REQUIRED CONFIG)' 'add_executable(consumer main.cpp)' 'target_link_libraries(consumer PRIVATE Prodigy::SdkCppOpinionated)' > \"\${consumer_dir}/CMakeLists.txt\" && printf '%s\n' '#include <prodigy/opinionated/aegis_stream.h>' '#include <prodigy/opinionated/pairings.h>' 'int main()' '{' '   ProdigySDK::ContainerParameters params{};' '   ProdigySDK::Opinionated::PairingBook book;' '   auto actions = book.seedFromParameters(params);' '   return actions.empty() ? 0 : 1;' '}' > \"\${consumer_dir}/main.cpp\" && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=26 -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
+   "consumer_dir='${TMP_DIR}/cmake-consumer-opinionated' && cmake -S \"\${consumer_dir}\" -B \"\${consumer_dir}/build\" -G Ninja -DCMAKE_PREFIX_PATH='${INSTALL_PREFIX}' -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=26 -DDEPOS_ROOT='${ROOT_DIR}/.depos/.root' && cmake --build \"\${consumer_dir}/build\" -j$(nproc) && \"\${consumer_dir}/build/consumer\""
 
 run_check rust-test \
    env \
