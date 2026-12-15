@@ -34,29 +34,10 @@ std::vector<std::uint8_t> readFixture(const std::string& name)
 bool compactStartupHeaders()
 {
   using namespace ProdigySDK;
-  Bytes bytes = {'P', 'R', 'D', 'P', 'A', 'R', '0', '3'};
-  bytes.insert(bytes.end(), 16, 0); // UUID
-  Detail::appendU32LE(bytes, 1024);
-  Detail::appendU32LE(bytes, 2048);
-  Detail::appendU16LE(bytes, 1);
-  Detail::appendU8(bytes, 0); // isolated child cgroups
-  Detail::appendU32LE(bytes, UINT32_MAX); // no background child
-  Detail::appendU32LE(bytes, 9);
-  Detail::appendU32LE(bytes, 0);
-  Detail::appendU32LE(bytes, 0);
-  bytes.insert(bytes.end(), {3, 'A', 'p', 'p', 0}); // name, roles
-  Detail::appendU32LE(bytes, NoShardGroup);
-  Detail::appendU32LE(bytes, 0);
-  bytes.insert(bytes.end(), 12, 0); // own services and both pairing counts
-  bytes.insert(bytes.end(), 16, 0);
-  bytes.insert(bytes.end(), {1, 64, 0, 17}); // IPv6 prefix, crash flag, site
-  Detail::appendU32LE(bytes, 0); // flags
-  Detail::appendU8(bytes, 0); // no bundle
-  Detail::appendU64LE(bytes, 1);
-  Detail::appendU32LE(bytes, 2);
-
+  Bytes bytes = readFixture("startup.container_parameters.full.bin");
   ContainerParameters parameters;
-  if (decodeContainerParameters(bytes, parameters) != Result::ok || parameters.taskAttemptNumber != 2)
+  if (bytes.size() < 8 || decodeContainerParameters(bytes, parameters) != Result::ok ||
+      parameters.backgroundChildCgroup != 8)
     return false;
   for (const char *magic : {"PRDPAR01", "PRDPAR02", "PRDPBF01", "PRDPBF02", "PRDPBF03"})
   {
