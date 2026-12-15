@@ -2517,14 +2517,157 @@ static void testUnpairedSubscriptionReport(TestSuite& suite)
                "application_report_prints_unpaired_subscriptions");
 }
 
+// The previous reader must never apply an identified command as a plain delta.
+struct LegacyMachineBudgetWire {
+  String schema;
+  int64_t delta = 0;
+  uint32_t budget = 0;
+  bool success = false;
+  bool hasTopology = false;
+  ClusterTopology topology;
+  String failure;
+};
+
+template <typename S>
+static void serialize(S&& serializer, LegacyMachineBudgetWire& value)
+{
+  serializer.text1b(value.schema, UINT32_MAX);
+  serializer.value8b(value.delta);
+  serializer.value4b(value.budget);
+  serializer.value1b(value.success);
+  serializer.value1b(value.hasTopology);
+  serializer.object(value.topology);
+  serializer.text1b(value.failure, UINT32_MAX);
+}
+
+static void testMachineBudgetReceipts(TestSuite& suite)
+{
+  DeltaMachineBudget request, decoded;
+  request.schema.assign("workers"_ctv);
+  request.delta = -3;
+  LegacyMachineBudgetWire legacy;
+  legacy.schema.assign(request.schema);
+  legacy.delta = request.delta;
+  String previous, plain;
+  BitseryEngine::serialize(previous, legacy);
+  BitseryEngine::serialize(plain, request);
+  suite.expect(!plain.empty() && plain.equals(previous), "machine_budget_legacy_wire_unchanged");
+
+  request.operationID.assign("00000000-0000-4000-8000-000000000002"_ctv);
+  String identified;
+  BitseryEngine::serialize(identified, request);
+  suite.expect(BitseryEngine::deserializeSafe(identified, decoded) && decoded.schema.equals(request.schema) &&
+                   decoded.delta == request.delta && decoded.operationID.equals(request.operationID) && !decoded.replayed &&
+                   !BitseryEngine::deserializeSafe(identified, legacy) && legacy.schema.empty() && legacy.delta == INT64_MIN,
+               "machine_budget_identified_command_refused_by_legacy_reader");
+  request.success = true;
+  request.hasTopology = true;
+  request.budget = 7;
+  request.replayed = true;
+  String response;
+  BitseryEngine::serialize(response, request);
+  suite.expect(BitseryEngine::deserializeSafe(response, decoded) && decoded.replayed && decoded.success &&
+                   decoded.hasTopology && decoded.budget == 7 && decoded.operationID.equals(request.operationID) &&
+                   decoded.schema.equals(request.schema) && decoded.delta == request.delta,
+               "machine_budget_replay_echoes_exact_receipt");
+  suite.expect(BitseryEngine::deserializeSafe(plain, decoded) && decoded.operationID.empty() && !decoded.replayed,
+               "machine_budget_legacy_decode_clears_identity");
+  response[response.size() - 1] = 2;
+  suite.expect(!BitseryEngine::deserializeSafe(response, decoded), "machine_budget_rejects_invalid_replay_marker");
+  identified.resize(identified.size() - 1);
+  suite.expect(!BitseryEngine::deserializeSafe(identified, decoded), "machine_budget_rejects_truncated_identity");
+
+  ProdigyMasterAuthorityRuntimeState state, restored;
+  state.generation = 20;
+  auto& receipts = state.machineBudgetReceipts;
+  request.success = request.hasTopology = request.replayed = false;
+  request.budget = 0;
+  suite.expect(prodigyInsertMachineBudgetReceipt(receipts, request, 7, 19) &&
+                   !prodigyInsertMachineBudgetReceipt(receipts, request, 4, 20),
+               "machine_budget_duplicate_uuid_cannot_replace_receipt");
+  const auto *found = prodigyFindMachineBudgetReceipt(receipts, request.operationID);
+  const bool exact = found && prodigyMachineBudgetReceiptMatches(*found, request);
+  ++request.delta;
+  const bool wrongDelta = found && !prodigyMachineBudgetReceiptMatches(*found, request);
+  --request.delta;
+  request.schema.assign("other"_ctv);
+  suite.expect(exact && wrongDelta && found && !prodigyMachineBudgetReceiptMatches(*found, request),
+               "machine_budget_identity_binds_schema_and_signed_delta");
+  request.operationID.assign("00000000-0000-4000-8000-000000000001"_ctv);
+  suite.expect(prodigyInsertMachineBudgetReceipt(receipts, request, 0, 20) &&
+                   receipts.front().operationID.equals(request.operationID) &&
+                   !prodigyMachineBudgetReceiptsValid(receipts, 19) && prodigyMachineBudgetReceiptsValid(receipts, 20),
+               "machine_budget_canonical_uuid_order_and_generation_bound");
+  String bytes;
+  BitseryEngine::serialize(bytes, state);
+  suite.expect(bytes.size() > 16 && bytes[8] == 46 && BitseryEngine::deserializeSafe(bytes, restored) &&
+                   restored.machineBudgetReceipts == receipts && restored.machineSchemas.empty() &&
+                   restored.resizeAdoptions.empty() && restored.nextResizeDeltaID == 1,
+               "machine_budget_v46_survives_schema_removal_without_resize_state");
+  if (bytes.size() > 16)
+  {
+    String badGeneration;
+    badGeneration.assign(bytes);
+    // The final field in the final receipt is its little-endian generation.
+    badGeneration[badGeneration.size() - 8] = 21;
+    suite.expect(!BitseryEngine::deserializeSafe(badGeneration, restored),
+                 "machine_budget_rejects_receipt_from_future_revision");
+  }
+  state.nextResizeDeltaID = 2;
+  BitseryEngine::serialize(bytes, state);
+  suite.expect(bytes.size() > 16 && bytes[8] == 46 && BitseryEngine::deserializeSafe(bytes, restored) &&
+                   restored.machineBudgetReceipts == receipts && restored.nextResizeDeltaID == 2,
+               "machine_budget_v46_preserves_resize_tail");
+  suite.expect(!prodigyEraseMachineBudgetReceipt(receipts, request.operationID, 19) &&
+                   prodigyEraseMachineBudgetReceipt(receipts, request.operationID, 20) && receipts.size() == 1,
+               "machine_budget_rollback_requires_exact_generation");
+  receipts.clear();
+  BitseryEngine::serialize(bytes, state);
+  suite.expect(bytes.size() > 16 && bytes[8] == 45 && BitseryEngine::deserializeSafe(bytes, restored) &&
+                   restored.machineBudgetReceipts.empty() && restored.nextResizeDeltaID == 2,
+               "machine_budget_v45_resets_old_receipts");
+  if (bytes.size() > 16)
+  {
+    // v45 ends with nextResizeDeltaID and an empty resize vector.
+    String noncanonical;
+    noncanonical.assign(bytes);
+    noncanonical[noncanonical.size() - 9] = 1;
+    suite.expect(!BitseryEngine::deserializeSafe(noncanonical, restored),
+                 "machine_budget_preserves_v45_nonempty_rule");
+    bytes[8] = 46;
+    bytes.append(uint8_t(0));
+    suite.expect(!BitseryEngine::deserializeSafe(bytes, restored), "machine_budget_v46_rejects_empty_receipt_tail");
+  }
+
+  bool inserted = true;
+  for (uint32_t n = 1; n <= prodigyMachineBudgetReceiptMaximumRecords; ++n)
+  {
+    char uuid[37];
+    std::snprintf(uuid, sizeof(uuid), "00000000-0000-4000-8000-%012u", unsigned(n));
+    request.operationID.assign(String(reinterpret_cast<uint8_t *>(uuid), 36, Copy::no, 36));
+    inserted &= prodigyInsertMachineBudgetReceipt(receipts, request, n, n);
+  }
+  request.operationID.assign("ffffffff-ffff-4fff-8fff-ffffffffffff"_ctv);
+  suite.expect(inserted && !prodigyInsertMachineBudgetReceipt(receipts, request, 3, 5000) &&
+                   receipts.size() == prodigyMachineBudgetReceiptMaximumRecords &&
+                   prodigyMachineBudgetReceiptsValid(receipts, 5000) && receipts.front().budget == 1,
+               "machine_budget_at_capacity_refuses_new_without_eviction");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
+  if (argc == 2 && std::strcmp(argv[1], "--machine-budget-receipts") == 0)
+  {
+    testMachineBudgetReceipts(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 2)
   {
     testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  testMachineBudgetReceipts(suite);
   testResizeAdoptionDecisions(suite);
   testResizeAdoptionWaitsForTheReadyFrame(suite);
   suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),
