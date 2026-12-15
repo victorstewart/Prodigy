@@ -1013,6 +1013,24 @@ static int runBoundedAuthorityEffects()
     prior.versionID = 7;
     prior.operationID.assign("123e4567-e89b-42d3-a456-426614174001"_ctv);
     brain.masterAuthorityRuntimeState.deploymentPlacementPolicies.push_back(prior);
+    const auto cluster = brain.brainConfig.clusterUUID;
+    brain.brainConfig.clusterUUID = 0;
+    suite.expect(!brain.placementPolicyAuthorityReady() && !brain.placementPolicyReadyForAdmission(prior),
+                 "placement_missing_cluster_blocks_update_and_admission");
+    const auto timeout = brain.authorityCommitTimeoutMs;
+    brain.authorityCommitTimeoutMs = 0;
+    suite.expect(brain.placementPolicyAuthorityReady() && brain.placementPolicyReadyForAdmission(prior),
+                 "placement_legacy_bootstrap_behavior_unchanged");
+    brain.authorityCommitTimeoutMs = timeout;
+    brain.brainConfig.clusterUUID = cluster;
+    brain.hasCompletedInitialMasterElection = false;
+    suite.expect(!brain.placementPolicyAuthorityReady() && !brain.placementPolicyReadyForAdmission(prior),
+                 "placement_unestablished_authority_cannot_replay");
+    brain.hasCompletedInitialMasterElection = true;
+    brain.nBrains = 0;
+    suite.expect(!brain.placementPolicyAuthorityReady() && !brain.placementPolicyReadyForAdmission(prior),
+                 "placement_requires_a_configured_voter");
+    brain.nBrains = voters;
     const auto beforePolicy = brain.writes;
     unsigned accepted = 0, unresolved = 0;
     auto answer = [&](Brain::AuthorityCommitOutcome outcome, const String&) {
