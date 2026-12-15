@@ -15,6 +15,9 @@ constexpr inline uint64_t ProdigyBinaryVersion = 71;
 // initial cohort needs the operation ID in the launch receipt.
 constexpr inline uint64_t ProdigyContainerLaunchConfirmationMinimumVersion = 70;
 constexpr inline uint64_t ProdigyInitialLaunchReceiptMinimumVersion = 71;
+// Earlier private builds also report 71. Handoff additionally requires the
+// Brain capability and an exact current-stream Neuron bundle match.
+constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 71;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is
