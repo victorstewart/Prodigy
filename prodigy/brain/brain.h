@@ -120,7 +120,8 @@ enum class BrainTimeoutFlags : uint64_t {
   wormholeRuntimeAckDeadline,
   operatorCancellationContinuation,
   deploymentRecoveryRecheck,
-  singleHolderRecheck
+  singleHolderRecheck,
+  conditionalHandoffProgress
 };
 
 static inline bool brainAddCertificateSubjectAltNames(X509 *cert, const Vector<String>& dnsSans, const Vector<IPAddress>& ipSans)
@@ -11113,7 +11114,10 @@ public:
     if (lifetime.expired() || masterAuthorityEpoch != epoch) return;
     flushProvisioningAcknowledgements();
     if (!lifetime.expired() && masterAuthorityEpoch == epoch && result == RuntimePersistenceResult::durable)
+    {
       observeAuthorityCommits();
+      if (!lifetime.expired() && masterAuthorityEpoch == epoch) wakeConfirmedConditionalHandoffs();
+    }
     // A superseded ticket can be the last pending write after the current
     // revision already has every required receipt. No further ACK is owed.
     if (!lifetime.expired() && masterAuthorityEpoch == epoch && !deferredResizeObservations.empty() &&
@@ -13291,6 +13295,7 @@ public:
         reservation->initialConditionalOperationID = authority.operationID;
       }
     }
+    noteConditionalHandoffProgress(authority);
     if (existing == authorities.end()) authorities.push_back(std::move(authority));
     else *existing = std::move(authority);
     std::sort(authorities.begin(), authorities.end(), [](const auto& lhs, const auto& rhs) {
@@ -14053,8 +14058,94 @@ public:
     uint64_t ioGeneration = 0;
     int64_t sentAtMs = 0;
     ProdigyConditionalHandoff command;
+    uint64_t resumeOperation = 0;
+    uint64_t resumeRevision = 0;
+
+    // A pending verification can be followed by an asynchronous positive
+    // response to this same command once the standby receives the manifest.
+    bool accepts(uint64_t generation, uint128_t uuid, const ProdigyConditionalHandoff& response) const
+    {
+      return !resumeOperation && response.ready && generation == ioGeneration && response.recipientUUID() == uuid &&
+             prodigyConditionalHandoffMatches(command, response);
+    }
+
+    bool resumes(const ProdigyStatefulServingAuthority& move) const
+    {
+      return resumeOperation && resumeOperation == move.operationID && resumeRevision == move.revision &&
+             (move.conditionalHandoff.operationID == resumeOperation ||
+              (move.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember && !move.conditionalHandoff.operationID)) &&
+             move.conditionalHandoff.phase != ProdigyConditionalHandoffPhase::activateReplacement;
+    }
   };
   bytell_hash_map<uint64_t, ConditionalHandoffSend> conditionalHandoffSends;
+  TimeoutPacket conditionalHandoffProgress;
+  bool conditionalHandoffProgressInstalled = false;
+  uint64_t conditionalHandoffProgressEpoch = 0;
+
+  // Reuse the single per-deployment send slot while a decision is waiting
+  // for persistence and peer confirmation. A pending reply is not a decision.
+  void noteConditionalHandoffProgress(const ProdigyStatefulServingAuthority& move)
+  {
+    if (!conditionalTransfer(masterAuthorityRuntimeState, move) ||
+        move.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::activateReplacement) return;
+    auto& pending = conditionalHandoffSends[move.deploymentID];
+    pending = {};
+    pending.resumeOperation = move.operationID;
+    pending.resumeRevision = move.revision;
+  }
+
+  void wakeConfirmedConditionalHandoffs()
+  {
+    if (conditionalHandoffProgressEpoch || !weAreMaster || promotionPending ||
+        std::none_of(conditionalHandoffSends.begin(), conditionalHandoffSends.end(),
+            [](const auto& entry) { return entry.second.resumeOperation != 0; }) ||
+        !conditionalSlotVotersReady() || !statefulTopologyRetirementActivationEnabled() ||
+        RingDispatcher::dispatcher == nullptr || Ring::getRingFD() <= 0) return;
+    // Leave the persistence/peer callback before re-entering its deployment.
+    // This one-shot is never armed for a pending response or a resend.
+    if (!conditionalHandoffProgressInstalled)
+    {
+      conditionalHandoffProgress.flags = uint64_t(BrainTimeoutFlags::conditionalHandoffProgress);
+      conditionalHandoffProgress.dispatcher = this;
+      RingDispatcher::installMultiplexee(&conditionalHandoffProgress, this);
+      conditionalHandoffProgressInstalled = true;
+    }
+    conditionalHandoffProgressEpoch = masterAuthorityEpoch;
+    conditionalHandoffProgress.setTimeoutMs(1);
+    Ring::queueTimeout(&conditionalHandoffProgress);
+  }
+
+  void resumeConfirmedConditionalHandoffs()
+  {
+    const auto epoch = conditionalHandoffProgressEpoch;
+    conditionalHandoffProgressEpoch = 0;
+    if (epoch != masterAuthorityEpoch)
+    {
+      wakeConfirmedConditionalHandoffs();
+      return;
+    }
+    Vector<uint64_t> owners;
+    for (const auto& [id, sent] : conditionalHandoffSends)
+      if (sent.resumeOperation) owners.push_back(id);
+    for (auto id : owners)
+    {
+      if (epoch != masterAuthorityEpoch || !weAreMaster || promotionPending ||
+          !conditionalSlotVotersReady() || !statefulTopologyRetirementActivationEnabled()) return;
+      auto pending = conditionalHandoffSends.find(id);
+      if (pending == conditionalHandoffSends.end() || !pending->second.resumeOperation) continue;
+      auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
+      auto move = std::find_if(authorities.begin(), authorities.end(), [&](const auto& value) {
+        return value.deploymentID == id && pending->second.resumes(value);
+      });
+      conditionalHandoffSends.erase(pending);
+      if (move == authorities.end() || !conditionalHandoffConfirmed(*move)) continue;
+      if (move->phase == StatefulWorkerTopologyUpgradePhase::retiringMember)
+        (void)reconcileContainerRetirements(id);
+      auto owner = deployments.find(id);
+      if (masterAuthorityEpoch == epoch && owner != deployments.end() && owner->second)
+        owner->second->resumeStatefulTopologyRetirement();
+    }
+  }
 
   void sendConditionalHandoff(const ProdigyStatefulServingAuthority& move)
   {
@@ -14078,9 +14169,8 @@ public:
   void acknowledgeConditionalHandoff(NeuronView *neuron, uint128_t uuid, const ProdigyConditionalHandoff& response)
   {
     auto sent = conditionalHandoffSends.find(response.deploymentID);
-    if (!neuron || sent == conditionalHandoffSends.end() || !response.ready || response.recipientUUID() != uuid ||
-        sent->second.ioGeneration != neuron->ioGeneration ||
-        !prodigyConditionalHandoffMatches(sent->second.command, response)) return;
+    if (!neuron || sent == conditionalHandoffSends.end() ||
+        !sent->second.accepts(neuron->ioGeneration, uuid, response)) return;
     for (const auto& move : masterAuthorityRuntimeState.statefulServingAuthorities)
     {
       if (move.deploymentID != response.deploymentID || move.operationID != response.operationID) continue;
@@ -14708,6 +14798,7 @@ public:
                                size_t(journal.intents.size()), (unsigned long long)(masterAuthorityRuntimeState.generation + 1));
       // Failure retains the intent and closes the destructive gate. The
       // existing heartbeat persistence owner retries this exact authority.
+      if (move) noteConditionalHandoffProgress(*move);
       commitMasterAuthorityStateChangeAsync({});
       return false;
     }
@@ -14739,13 +14830,15 @@ public:
       if (intent.containerUUID == containerUUID) { intent.killAcked = true; intent.bootstrap.clear(); break; }
     if (!prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions,
           journal, Time::now<TimeResolution::ms>())) return false;
+    if (const auto *move = memberRelocation(existing->deploymentID);
+        move && move->operationID == existing->topologyOperationID) noteConditionalHandoffProgress(*move);
     commitMasterAuthorityStateChangeAsync({});
     return true;
   }
 
   // Reuse the normal authority heartbeat and inventory recovery owner. No
   // timer, sidecar, or harness may independently complete a retirement.
-  bool reconcileContainerRetirements()
+  bool reconcileContainerRetirements(uint64_t onlyDeployment = 0)
   {
     ProdigyContainerRetirementJournal journal = {};
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return false;
@@ -14753,6 +14846,7 @@ public:
     bool settled = true;
     for (const auto& intent : journal.intents)
     {
+      if (onlyDeployment && intent.deploymentID != onlyDeployment) continue;
       if (!conditionalRetirementAllowed(intent)) { settled = false; continue; }
       ContainerView *container = findContainerForDestructionReceipt(intent.containerUUID);
       if (container != nullptr && (container->deploymentID != intent.deploymentID ||
@@ -31522,6 +31616,15 @@ public:
         container->recoveryProgressReported = false;
         deployment->clearRecoveryHeld(container);
         deployment->containerIsHealthy(container);
+        // The first healthy standby can become eligible after the admission
+        // receipt. Repeated health must never replace an outstanding request.
+        if (const auto *move = memberRelocation(container->deploymentID);
+            move && move->replacementContainerUUID == containerUUID && !move->conditionalHandoff.operationID &&
+            conditionalTransfer(masterAuthorityRuntimeState, *move) && !conditionalHandoffSends.contains(move->deploymentID))
+        {
+          noteConditionalHandoffProgress(*move);
+          wakeConfirmedConditionalHandoffs();
+        }
         (void)advanceTlsResumptionLifecycleForDeployment(deployment->plan, Time::now<TimeResolution::ms>(), false);
         replicateContainerRuntimeStateToFollowers(container);
         PRODIGY_DEBUG_LOG(
@@ -36657,6 +36760,11 @@ public:
         {
           RingDispatcher::eraseMultiplexee(packet);
           delete packet;
+          break;
+        }
+      case BrainTimeoutFlags::conditionalHandoffProgress:
+        {
+          resumeConfirmedConditionalHandoffs();
           break;
         }
       case BrainTimeoutFlags::singleHolderRecheck:
@@ -48529,6 +48637,7 @@ public:
             {
               acknowledgeMasterAuthorityTransition(bv, acknowledgement);
               if (!weAreMaster) break;
+              wakeConfirmedConditionalHandoffs();
               flushProvisioningAcknowledgements();
               flushLateLaunchHealthGraceProgress();
               // A follower's ready checkpoint is fenced by this exact
