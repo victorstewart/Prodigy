@@ -3,6 +3,7 @@
 // The selected preset supplies the source site's policy. Report checks
 // only observe existing deployments and never change their serving roles.
 
+#include <array>
 #include <prodigy/types.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/persistent.state.h>
@@ -36,6 +37,12 @@ namespace MothershipBaselinePolicy {
     }
   };
 
+  using Site = MothershipNametagAllMastersSite;
+  struct Role : Store {
+    uint64_t Site::*deployment;
+    std::optional<uint16_t> ProdigySourceBaselineApplications::*application;
+  };
+
   // The typed rows below are referenced by their required command fields.
   // Missing or duplicate rows are compile errors. A mesh-only manifest keeps
   // the standalone policy and resolves its application IDs from that mesh.
@@ -47,7 +54,8 @@ namespace MothershipBaselinePolicy {
   inline constexpr auto scope = region##_ctv; \
   inline constexpr uint32_t brains = count;
 #define PRODIGY_BASELINE_STORE(role, kind, groups, writer) \
-  inline constexpr Store role{DeploymentIdentityStoreKind::kind, groups, Writer::writer};
+  inline constexpr Role role{{DeploymentIdentityStoreKind::kind, groups, Writer::writer}, \
+      &Site::role##DeploymentID, &ProdigySourceBaselineApplications::role};
 #ifdef PRODIGY_MESH_PRESET_MANIFEST
 #include PRODIGY_MESH_PRESET_MANIFEST
 #endif
@@ -67,6 +75,10 @@ namespace MothershipBaselinePolicy {
   static_assert(pulse.matches(1, Writer::allMasters) && radar.matches(1, Writer::allMasters));
   static_assert(hot.matches(declaredGroups, Writer::allMasters) && cold.matches(declaredGroups, Writer::allMasters));
   static_assert(truth.matches(1, Writer::singleWriter));
+
+  // Keep the report order of the public call independent of manifest order.
+  inline constexpr Role roles[] = {pulse, hot, cold, radar, truth};
+  using Reports = std::array<const DeploymentIdentityReport *, std::size(roles)>;
 }
 
 // A name alone cannot establish cluster identity or placement.
@@ -91,23 +103,39 @@ static inline bool mothershipDeploymentPlanReportAuthentic(const DeploymentIdent
       report.nShardGroups >= 1;
 }
 
+namespace MothershipBaselinePolicy {
+  static inline bool plansAuthentic(const Reports& reports)
+  {
+    for (size_t i = 0; i < reports.size(); ++i)
+      if (reports[i] ? !mothershipDeploymentPlanReportAuthentic(*reports[i]) :
+          roles[i].writer != Writer::singleWriter) return false;
+    return true;
+  }
+
+  static inline bool cohortReady(const DeploymentIdentityReport& report, uint128_t clusterUUID,
+      uint64_t deploymentID, std::optional<uint16_t> applicationID, uint32_t groups)
+  {
+    const auto members = groups * 3;
+    return prodigyDeploymentIdentityReportVersionSupported(report.version, 4) &&
+        report.found && report.live && report.isStateful && report.clusterUUID == clusterUUID &&
+        report.deploymentID == deploymentID && report.applicationID == applicationID &&
+        report.nShardGroups == groups && report.nTarget == members && report.nDeployed == members &&
+        report.nHealthy == members && report.statefulRuntimeCohort.size() == members;
+  }
+}
+
 static inline bool mothershipNametagDatabasePlanReportsAuthentic(const DeploymentIdentityReport& pulse,
     const DeploymentIdentityReport& hot, const DeploymentIdentityReport& cold,
     const DeploymentIdentityReport& radar, const DeploymentIdentityReport *truth)
 {
-  return mothershipDeploymentPlanReportAuthentic(pulse) && mothershipDeploymentPlanReportAuthentic(hot) &&
-      mothershipDeploymentPlanReportAuthentic(cold) && mothershipDeploymentPlanReportAuthentic(radar) &&
-      (!truth || mothershipDeploymentPlanReportAuthentic(*truth));
+  return MothershipBaselinePolicy::plansAuthentic({&pulse, &hot, &cold, &radar, truth});
 }
 
 static inline bool mothershipNametagAllMastersDeploymentReadyForSeedSelection(const DeploymentIdentityReport& report,
     uint128_t clusterUUID, uint64_t deploymentID, std::optional<uint16_t> applicationID, uint32_t groups,
     DeploymentIdentityStoreKind kind)
 {
-  if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 4) || !report.found || !report.live || !report.isStateful ||
-      report.clusterUUID != clusterUUID || report.deploymentID != deploymentID || report.applicationID != applicationID ||
-      report.nShardGroups != groups || report.nTarget != groups * 3 || report.nDeployed != groups * 3 ||
-      report.nHealthy != groups * 3 || report.statefulRuntimeCohort.size() != groups * 3) return false;
+  if (!MothershipBaselinePolicy::cohortReady(report, clusterUUID, deploymentID, applicationID, groups)) return false;
   for (uint32_t group = 0; group < groups; ++group) {
     uint32_t replicas = 0;
     for (const auto& member : report.statefulRuntimeCohort) {
@@ -127,11 +155,7 @@ static inline uint128_t mothershipSingleWriterContainerObserved(const Deployment
     uint128_t clusterUUID, uint64_t deploymentID, std::optional<uint16_t> applicationID,
     DeploymentIdentityStoreKind kind)
 {
-  if (!prodigyDeploymentIdentityReportVersionSupported(report.version, 4) || !report.found || !report.live || !report.isStateful ||
-      report.clusterUUID != clusterUUID || report.deploymentID != deploymentID ||
-      report.applicationID != applicationID || report.nShardGroups != 1 ||
-      report.nTarget != 3 || report.nDeployed != 3 || report.nHealthy != 3 ||
-      report.statefulRuntimeCohort.size() != 3) return 0;
+  if (!MothershipBaselinePolicy::cohortReady(report, clusterUUID, deploymentID, applicationID, 1)) return 0;
   uint128_t writer = 0;
   for (size_t index = 0; index < report.statefulRuntimeCohort.size(); ++index) {
     const auto& member = report.statefulRuntimeCohort[index];
@@ -150,39 +174,46 @@ static inline uint128_t mothershipSingleWriterContainerObserved(const Deployment
 }
 
 static inline uint128_t mothershipNametagTruthWriterContainerObserved(const DeploymentIdentityReport& report,
-    const MothershipNametagAllMastersSite& site)
+    const MothershipBaselinePolicy::Site& site)
 {
   return mothershipSingleWriterContainerObserved(report, site.clusterUUID, site.truthDeploymentID,
       ProdigySourceBaselineApplications{}.truth, MothershipBaselinePolicy::truth.kind);
 }
 
 static inline bool mothershipNametagTruthWriterObserved(const DeploymentIdentityReport& report,
-    const MothershipNametagAllMastersSite& site)
+    const MothershipBaselinePolicy::Site& site)
 {
   return mothershipNametagTruthWriterContainerObserved(report, site) != 0;
 }
 
-static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const MothershipNametagAllMastersSite& site,
+namespace MothershipBaselinePolicy {
+  static inline bool ready(const Site& site, const Reports& reports, uint32_t groups)
+  {
+    if (groups == 1 && !plansAuthentic(reports)) return false;
+    const ProdigySourceBaselineApplications apps = {};
+    for (size_t i = 0; i < reports.size(); ++i) {
+      const auto& role = roles[i];
+      const auto deployment = site.*role.deployment;
+      const auto application = apps.*role.application;
+      const auto count = role.groups.value_or(groups);
+      const auto *report = reports[i];
+      if (role.writer == Writer::singleWriter) {
+        // The legacy four-report interface omits both the deployment and its report.
+        if (!deployment && !report) continue;
+        if (!deployment || !report || count != 1 ||
+            !mothershipSingleWriterContainerObserved(*report, site.clusterUUID, deployment, application, role.kind))
+          return false;
+      } else if (!report || !mothershipNametagAllMastersDeploymentReadyForSeedSelection(
+          *report, site.clusterUUID, deployment, application, count, role.kind)) return false;
+    }
+    return true;
+  }
+}
+
+static inline bool mothershipNametagAllMastersSiteReadyForSeedSelection(const MothershipBaselinePolicy::Site& site,
     const DeploymentIdentityReport& pulse, const DeploymentIdentityReport& hot,
     const DeploymentIdentityReport& cold, const DeploymentIdentityReport& radar,
     const DeploymentIdentityReport *truth, uint32_t hotColdGroups)
 {
-  namespace policy = MothershipBaselinePolicy;
-  const ProdigySourceBaselineApplications apps = {};
-  auto ready = [&](const DeploymentIdentityReport& report, uint64_t deploymentID,
-                   std::optional<uint16_t> applicationID, policy::Store rule) {
-    const auto groups = rule.groups.value_or(hotColdGroups);
-    if (rule.writer == policy::Writer::singleWriter)
-      return groups == 1 &&
-          mothershipSingleWriterContainerObserved(report, site.clusterUUID, deploymentID, applicationID, rule.kind) != 0;
-    return mothershipNametagAllMastersDeploymentReadyForSeedSelection(
-        report, site.clusterUUID, deploymentID, applicationID, groups, rule.kind);
-  };
-  return (hotColdGroups != 1 || mothershipNametagDatabasePlanReportsAuthentic(pulse, hot, cold, radar, truth)) &&
-      ready(pulse, site.pulseDeploymentID, apps.pulse, policy::pulse) &&
-      ready(hot, site.hotDeploymentID, apps.hot, policy::hot) &&
-      ready(cold, site.coldDeploymentID, apps.cold, policy::cold) &&
-      ready(radar, site.radarDeploymentID, apps.radar, policy::radar) &&
-      ((site.truthDeploymentID == 0 && truth == nullptr) || (site.truthDeploymentID != 0 && truth != nullptr &&
-       ready(*truth, site.truthDeploymentID, apps.truth, policy::truth)));
+  return MothershipBaselinePolicy::ready(site, {&pulse, &hot, &cold, &radar, truth}, hotColdGroups);
 }
