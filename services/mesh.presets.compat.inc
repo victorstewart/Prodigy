@@ -50,3 +50,9 @@ PRODIGY_BASELINE_STORE(cold, kv, declaredGroups, allMasters)
 PRODIGY_BASELINE_STORE(radar, graph, 1, allMasters)
 PRODIGY_BASELINE_STORE(truth, truth, 1, singleWriter)
 #endif
+
+// The source probe has an identity but publishes no mesh service.
+#ifdef PRODIGY_BASELINE_PROBE
+#define PRODIGY_BASELINE_PROBE_PRESENT
+PRODIGY_BASELINE_PROBE(11)
+#endif

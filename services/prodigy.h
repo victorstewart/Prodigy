@@ -192,9 +192,23 @@ template <uint16_t> struct ReservedApplicationID;
   namespace app { \
   constexpr uint64_t role = MeshServices::generateStatefulService(applicationID, MeshStatefulRole::role); \
   }
+// The baseline probe is an operation identity. It does not reserve a mesh
+// name or publish a service. Mesh-only manifests inherit the standalone ID.
+#define PRODIGY_BASELINE_PROBE(id) \
+  static_assert((id) > DNS::applicationID && (id) <= UINT16_MAX); \
+  constexpr uint16_t sourceBaselineProbeID{id};
 #include PRODIGY_MESH_ACTIVE_PRESETS
 #undef PRODIGY_MESH_ROLE
 #undef PRODIGY_MESH_APPLICATION
+#ifndef PRODIGY_BASELINE_PROBE_PRESENT
+#define PRODIGY_MESH_APPLICATION(app, id)
+#define PRODIGY_MESH_ROLE(app, role)
+#include "mesh.presets.compat.inc"
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
+#endif
+#undef PRODIGY_BASELINE_PROBE_PRESENT
+#undef PRODIGY_BASELINE_PROBE
 
 static inline uint16_t getGroup(uint64_t service)
 {

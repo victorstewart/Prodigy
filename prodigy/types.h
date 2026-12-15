@@ -7209,7 +7209,7 @@ static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyS
       value.operationUUID != 0 && value.ewrClusterUUID != 0 && value.probeDeploymentID != 0 &&
       value.hotDeploymentID != 0 && value.coldDeploymentID != 0 && value.radarDeploymentID != 0 &&
       value.pulseDeploymentID != 0 && value.truthDeploymentID != 0 &&
-      ApplicationConfig::extractApplicationID(value.probeDeploymentID) == 11 &&
+      ApplicationConfig::extractApplicationID(value.probeDeploymentID) == MeshRegistry::sourceBaselineProbeID &&
       ApplicationConfig::extractApplicationID(value.hotDeploymentID) == apps.hot &&
       ApplicationConfig::extractApplicationID(value.coldDeploymentID) == apps.cold &&
       ApplicationConfig::extractApplicationID(value.radarDeploymentID) == apps.radar &&
@@ -7266,7 +7266,7 @@ static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineReceipt&
 static inline bool prodigyStatefulStoreSourceBaselineReceiptValid(const ProdigyStatefulStoreSourceBaselineReceipt& value)
 { return value.operationUUID != 0 &&
       value.ewrClusterUUID != 0 && value.localContainerUUID != 0 && value.probeDeploymentID != 0 &&
-      ApplicationConfig::extractApplicationID(value.probeDeploymentID) == 11 &&
+      ApplicationConfig::extractApplicationID(value.probeDeploymentID) == MeshRegistry::sourceBaselineProbeID &&
       prodigyIsSHA256HexDigest(value.fixtureManifestSHA256) && prodigyIsSHA256HexDigest(value.canonicalReadbackDigest) &&
       value.deadlineAtMilliseconds > 0 && value.observedAtMilliseconds > 0 &&
       value.observedAtMilliseconds <= value.deadlineAtMilliseconds &&

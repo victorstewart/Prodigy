@@ -7502,7 +7502,7 @@ public:
               envelope.receipt.localContainerUUID != container->plan.uuid ||
               envelope.receipt.probeDeploymentID != container->plan.config.deploymentID() ||
               envelope.receipt.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
-              container->plan.config.applicationID != 11) break;
+              container->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) break;
           Message::construct(stream->wBuffer, NeuronTopic::nametagSourceBaseline, encoded);
           if (streamIsActive(stream)) Ring::queueSend(stream);
           break;
@@ -9822,7 +9822,7 @@ public:
               (envelope.direction != ProdigyNametagSourceBaselineDirection::execute && envelope.direction != ProdigyNametagSourceBaselineDirection::query) ||
               envelope.command.ewrClusterUUID != controlTransportCredentials.self.clusterUUID ||
               envelope.command.probeDeploymentID != live->second->plan.config.deploymentID() ||
-              live->second->plan.config.applicationID != 11) { if (brain) queueCloseIfActive(brain); break; }
+              live->second->plan.config.applicationID != MeshRegistry::sourceBaselineProbeID) { if (brain) queueCloseIfActive(brain); break; }
           Message::construct(live->second->wBuffer, ContainerTopic::nametagSourceBaseline, encoded);
           if (streamIsActive(live->second)) Ring::queueSend(live->second);
           break;
