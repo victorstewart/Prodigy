@@ -709,8 +709,8 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
   const String prior("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   const String current("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
   String second = prior, third = prior;
-  auto voters = [&](const String& transition, const String& digest) {
-    return Brain::applicationIDVoters(topology, 1, 3, transition, digest,
+  auto voters = [&](const String& transition, const String& digest, uint128_t local = 1) {
+    return Brain::applicationIDVoters(topology, local, 3, transition, digest,
         [&](const ClusterMachine& member, const String& required) {
           return member.uuid == 2 ? second.equals(required) : third.equals(required);
         });
@@ -723,6 +723,10 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
   suite.expect(voters(modern, current).empty(), "application_id_majority_cannot_replace_last_digest");
   third = current;
   suite.expect(voters(modern, current) == approved, "application_id_all_new_digests_confirm_same_membership");
+  std::swap(topology.machines[0].uuid, topology.machines[1].uuid);
+  suite.expect(voters(modern, current) == approved, "application_id_reordered_members_retain_approval");
+  suite.expect(voters(modern, current, 0).empty(), "application_id_unknown_local_identity_blocks_approval");
+  std::swap(topology.machines[0].uuid, topology.machines[1].uuid);
   topology.machines[0].uuid = 4;
   suite.expect(voters(modern, current) != approved, "application_id_member_replacement_invalidates_approval");
   topology.machines[0].uuid = 2;
@@ -730,6 +734,17 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
   topology.machines[0].uuid = 3;
   topology.machines[1].uuid = 4;
   suite.expect(voters(modern, current).empty(), "application_id_missing_local_voter_blocks_approval");
+
+  ProdigyApplicationIDFrontier frontier = {};
+  frontier.cursor = 3;
+  frontier.entries.emplace_back(1, String("firstApp"_ctv));
+  frontier.entries.emplace_back(2, String("secondApp"_ctv));
+  suite.expect(prodigyApplicationIDFrontierValid(frontier), "application_id_distinct_mapping_valid");
+  frontier.entries[1].first = 1;
+  suite.expect(!prodigyApplicationIDFrontierValid(frontier), "application_id_duplicate_id_rejected");
+  frontier.entries[1].first = 2;
+  frontier.entries[1].second.assign("firstApp"_ctv);
+  suite.expect(!prodigyApplicationIDFrontierValid(frontier), "application_id_duplicate_name_rejected");
 }
 
 static void testBoundedApplicationID(Suite& suite)
