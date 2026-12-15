@@ -1,9 +1,9 @@
 {
    "manifestVersion": 2,
-   "wireSeries": "WIRE_V1",
-   "wireProtocolVersion": 4,
-   "fixtureCorpusVersion": 6,
-   "containerParametersMagic": "PRDPAR02",
+   "wireSeries": "WIRE_V2",
+   "wireProtocolVersion": 5,
+   "fixtureCorpusVersion": 7,
+   "containerParametersMagic": "PRDPAR03",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
    "policy": {
@@ -333,7 +333,7 @@
          "file": "startup.container_parameters.full.bin",
          "kind": "startup",
          "name": "startup.container_parameters.full",
-         "sha256": "aa60b98964fb054a8a8a62c6f1fffed20402a091afdc0abb4270368349d965dd",
+         "sha256": "9fd7ef1c03a27b35053229807adb2e84d0bddd2fe84b4f2cc71d0d78c6da673f",
          "size": 852
       },
       {
@@ -463,7 +463,7 @@
          "file": "malformed/startup.background_child_cgroup_2.bin",
          "name": "startup.background_child_cgroup_2",
          "reason": "background_child_cgroup is 2, neither -1 nor at least 3",
-         "sha256": "5256701ec0d72d70c6fa1b754b3789d597ea0ef217fc82cd733690de5cdfc43a",
+         "sha256": "5cd6f1a3f6bbe7f8acbf48b6f68330ec84367968df35554d067affbfa3de2a82",
          "size": 852
       },
       {
@@ -479,7 +479,7 @@
          "file": "malformed/startup.pairing_role_6.bin",
          "name": "startup.pairing_role_6",
          "reason": "subscription pairing tail role is 6",
-         "sha256": "37cf4e4236480272b6c7ea2ea0fd4535e7d1ba7981b039e314eb21f389ca3277",
+         "sha256": "b4ac7b34d735b729907b0fae1b459f3b84a7440560aafdb9fc16dc2fa31006ab",
          "size": 852
       },
       {
@@ -487,7 +487,7 @@
          "file": "malformed/startup.trailing_byte.bin",
          "name": "startup.trailing_byte",
          "reason": "one byte follows task_attempt_number",
-         "sha256": "a28016ea93e7e111f85bf5cbb34110238db96bd037becb45f1f12527326ad6ee",
+         "sha256": "522cc538ae5d9d2608f1079c534d19db022a766d1b4b4a96aeff37b5187cf10e",
          "size": 853
       },
       {
@@ -495,7 +495,7 @@
          "file": "malformed/startup.truncated.bin",
          "name": "startup.truncated",
          "reason": "one byte short of task_attempt_number",
-         "sha256": "c4b9b8fe4735ab0ead75f91fad009f67bb55445f530411b4477e0c8f950702fa",
+         "sha256": "14918439f8f5a2fa53c2821cc3439d2bcac52bece6af57e67bb4fb887c964b9b",
          "size": 851
       },
       {
