@@ -912,6 +912,67 @@ static void testConditionalHandoffDecisions(Suite& suite)
   suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
 }
 
+static void testApplicationIDUnionPreflight(Suite& suite)
+{
+  ClusterTopology topology = {};
+  std::vector<std::pair<uint128_t, ProdigyApplicationIDFrontier>> histories;
+  for (uint128_t id : {1u, 2u, 3u})
+  {
+    auto& member = topology.machines.emplace_back();
+    member.isBrain = true;
+    member.uuid = id;
+    histories.emplace_back(id, ProdigyApplicationIDFrontier{});
+  }
+  auto preflight = [&] { return prodigyPreflightApplicationIDUnion(topology, 3, histories); };
+  const String first("firstApp"_ctv), second("secondApp"_ctv);
+  histories[0].second.cursor = 42;
+  histories[0].second.entries.emplace_back(41, first);
+  histories[1].second.cursor = 43;
+  histories[1].second.entries.emplace_back(42, second);
+  histories[2].second.cursor = 70;
+  histories[2].second.entries.emplace_back(41, first);
+  const auto proposal = preflight();
+  suite.expect(proposal && proposal->cursor == 70 && proposal->entries.size() == 2 &&
+               proposal->entries[0] == histories[0].second.entries[0] &&
+               proposal->entries[1] == histories[1].second.entries[0] &&
+               histories[0].second.cursor == 42 && histories[1].second.entries.size() == 1,
+               "application_id_union_preserves_exact_pairs_and_highest_cursor");
+  std::swap(histories[0], histories[1]);
+  const auto reversed = preflight();
+  suite.expect(proposal && reversed && reversed->entries == proposal->entries && reversed->cursor == proposal->cursor,
+               "application_id_union_order_independent");
+
+  std::swap(histories[0], histories[1]);
+  auto& alternate = histories[1].second;
+  alternate.entries[0].first = 41;
+  suite.expect(!preflight(), "application_id_union_rejects_id_collision");
+  alternate.entries[0].first = 42;
+  alternate.entries[0].second.assign(first);
+  suite.expect(!preflight(), "application_id_union_rejects_name_collision");
+  alternate.entries[0].second.assign(second);
+  alternate.cursor = 42;
+  suite.expect(!preflight(), "application_id_union_rejects_invalid_input_even_if_max_cursor_covers_it");
+  alternate.entries[0].first = UINT16_MAX;
+  suite.expect(preflight().has_value(), "application_id_union_explicit_final_id_with_space");
+  histories[0].second.cursor = UINT16_MAX;
+  suite.expect(!preflight(), "application_id_union_exhausted_only_after_merge");
+  alternate.entries.clear();
+  suite.expect(preflight().has_value(), "application_id_union_final_id_still_available");
+  alternate.cursor = 0;
+  suite.expect(!preflight(), "application_id_union_missing_cursor");
+  alternate.cursor = 1;
+  histories[1].first = 1;
+  suite.expect(!preflight(), "application_id_union_duplicate_voter");
+  histories[1].first = 4;
+  suite.expect(!preflight(), "application_id_union_wrong_voter");
+  histories[1].first = 2;
+  topology.machines[1].uuid = 1;
+  suite.expect(!preflight(), "application_id_union_duplicate_topology_identity");
+  topology.machines[1].uuid = 2;
+  histories.pop_back();
+  suite.expect(!preflight(), "application_id_union_missing_history");
+}
+
 static void testApplicationIDTopologyReceipts(Suite& suite)
 {
   ClusterTopology topology = {};
@@ -1156,6 +1217,7 @@ static int runBoundedAuthorityEffects()
   thisNeuron = &neuron;
   testMachineBudgetOperations(suite);
   testConditionalHandoffDecisions(suite);
+  testApplicationIDUnionPreflight(suite);
   testApplicationIDTopologyReceipts(suite);
   suite.expect(applicationIDMappingConverges(2), "application_id_two_voter_v12_mapping_and_receipt");
   suite.expect(applicationIDMappingConverges(3), "application_id_three_voter_v12_mapping_and_receipt");
