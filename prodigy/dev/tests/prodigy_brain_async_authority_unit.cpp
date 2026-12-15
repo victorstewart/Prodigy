@@ -678,6 +678,12 @@ public:
     }
     return true;
   }
+  UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission() override
+  {
+    const auto& state = masterAuthorityRuntimeState;
+    return prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation) ?
+        UpdateSelfPersistenceAdmission::admitted : UpdateSelfPersistenceAdmission::rejected;
+  }
   void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
   {
     ++writes;
@@ -694,6 +700,90 @@ public:
     return false;
   }
 };
+
+static void testMachineBudgetOperations(Suite& suite)
+{
+  EffectProbeBrain brain;
+  brain.masterAuthorityEpoch = 3;
+  brain.nBrains = 1;
+  brain.weAreMaster = brain.hasCompletedInitialMasterElection = brain.ignited = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.clusterUUID = 0xB001;
+  auto& state = brain.masterAuthorityRuntimeState;
+  state.generation = 5;
+  auto& schema = state.machineSchemas.emplace_back();
+  schema.schema.assign("small"_ctv);
+  schema.budget = 10;
+  DeltaMachineBudget a = {}, b = {}, response = {};
+  a.schema.assign("small"_ctv);
+  a.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
+  a.delta = 3;
+  b.schema.assign(a.schema);
+  b.operationID.assign("123e4567-e89b-42d3-a456-426614174001"_ctv);
+  b.delta = -1;
+  Vector<ProdigyManagedMachineSchema> previous;
+  auto stage = [&](const DeltaMachineBudget& request) {
+    response = {};
+    return brain.stageMachineBudgetDelta(request, response, previous);
+  };
+  auto confirm = [&] {
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.highestWrittenMasterAuthorityGenerationEpoch = brain.masterAuthorityEpoch;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.committedAuthorityGeneration = state.generation;
+  };
+  suite.expect(!stage(a) && !response.success && state.machineSchemas[0].budget == 10 &&
+                   state.machineBudgetReceipts.empty(), "budget_identified_requires_opt_in");
+  brain.authorityCommitTimeoutMs = 100;
+  brain.hasCompletedInitialMasterElection = false;
+  suite.expect(!stage(a) && !response.success, "budget_identified_requires_established_authority");
+  brain.hasCompletedInitialMasterElection = true;
+  suite.expect(stage(a) && state.machineBudgetReceipts.size() == 1 &&
+                   state.machineBudgetReceipts[0].generation == 6 && state.machineSchemas[0].budget == 13,
+               "budget_cap_and_receipt_staged_together");
+  suite.expect(brain.machineSchemaMutationAdmission(a.operationID) == EffectProbeBrain::UpdateSelfPersistenceAdmission::admitted &&
+                   state.generation == 5, "budget_preflight_measures_candidate_without_publishing");
+  brain.restoreUnsubmittedMachineSchemas(a.operationID, 6, std::move(previous));
+  suite.expect(state.machineSchemas[0].budget == 10 && state.machineBudgetReceipts.empty(),
+               "budget_refusal_restores_cap_and_id");
+  suite.expect(stage(a), "budget_unsubmitted_identity_reusable");
+  ++state.generation;
+  suite.expect(!stage(a) && !response.success && !response.failure.empty() && state.machineSchemas[0].budget == 13,
+               "budget_uncertain_repeat_cannot_add_or_succeed");
+  confirm();
+  brain.nBrains = 2;
+  suite.expect(!stage(a) && !response.success, "budget_cached_commit_cannot_replace_current_topology");
+  brain.nBrains = 1;
+  suite.expect(stage(b) && response.budget == 12, "budget_second_signed_delta");
+  ++state.generation;
+  suite.expect(!stage(a) && !response.success, "budget_older_receipt_requires_confirmed_projection");
+  confirm();
+  auto replay = [&] {
+    return !stage(a) && response.success && response.replayed && response.budget == 13 &&
+           response.operationID.equals(a.operationID) && response.schema.equals(a.schema) &&
+           response.delta == 3 && response.hasTopology && response.topology.machines.size() == 1;
+  };
+  suite.expect(replay() && state.machineSchemas[0].budget == 12 && state.machineBudgetReceipts.size() == 2 &&
+                   state.generation == 7 && !brain.writes, "budget_a_b_a_returns_first_result_without_another_write");
+  ++a.delta;
+  suite.expect(!stage(a) && !response.success && !response.replayed, "budget_operation_conflicting_delta");
+  --a.delta;
+  a.schema.assign("other"_ctv);
+  suite.expect(!stage(a) && !response.success && !response.replayed, "budget_operation_conflicting_schema");
+  a.schema.assign("small"_ctv);
+  state.machineSchemas.clear();
+  ++state.generation;
+  confirm();
+  suite.expect(replay() && state.machineSchemas.empty(), "budget_replay_survives_schema_removal");
+  ++brain.masterAuthorityEpoch;
+  suite.expect(!stage(a) && !response.success, "budget_previous_epoch_proof_cannot_release_reply");
+  auto next = state;
+  ++next.generation;
+  suite.expect(brain.machineBudgetReceiptsPreserved(next), "budget_later_revision_preserves_receipts");
+  if (!next.machineBudgetReceipts.empty()) ++next.machineBudgetReceipts[0].budget;
+  suite.expect(!brain.machineBudgetReceiptsPreserved(next), "budget_later_revision_cannot_rewrite_receipt");
+  next.machineBudgetReceipts.clear();
+  suite.expect(!brain.machineBudgetReceiptsPreserved(next), "budget_later_revision_cannot_drop_receipts");
+}
 
 static void testApplicationIDTopologyReceipts(Suite& suite)
 {
@@ -858,6 +948,7 @@ static int runBoundedAuthorityEffects()
   neuron.uuid = 0xB011;
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
+  testMachineBudgetOperations(suite);
   testApplicationIDTopologyReceipts(suite);
   testBoundedApplicationID(suite);
   {
