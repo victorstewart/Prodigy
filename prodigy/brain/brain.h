@@ -46116,6 +46116,21 @@ public:
     }
   }
 
+  // One outstanding service replay per registration. Reconciliation may
+  // follow its receipt or precede it, including when artifact work defers.
+  void appendConfirmedApplicationServices(BrainView *peer, MasterAuthorityReplicationPeerState& tracking) const
+  {
+    if (!tracking.servicesAwaitingApplicationIDs || !authorityCommitTimeoutMs || !isActiveMaster() ||
+        !applicationIDFrontierReady() || tracking.acknowledgedGeneration != masterAuthorityRuntimeState.generation ||
+        !authoritativeTopologyContainsRemoteBrainUUID(peer->uuid)) return;
+    String transition, digest;
+    if (!serializeCurrentMasterAuthorityTransition(transition, digest) || transition.empty() ||
+        reinterpret_cast<const uint8_t *>(transition.data())[0] != 12 || digest.size() != 64 ||
+        !peerHasAcknowledgedCurrentMasterAuthority(peer, digest)) return;
+    tracking.servicesAwaitingApplicationIDs = false;
+    appendReservedApplicationServices(peer);
+  }
+
   void brainHandler(BrainView *bv, Message *message)
   {
     const BrainTopic incomingTopic = BrainTopic(message->topic);
@@ -46662,7 +46677,9 @@ public:
           String serializedRequest = {};
           Message::extractToStringView(args, serializedRequest);
           BrainReconcileStateRequest request = {};
-          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
+          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false ||
+              (authorityCommitTimeoutMs && (args != message->terminal() || !isActiveMaster() ||
+               !brains.contains(bv) || !peerCanExchangeMasterAuthorityState(bv) || bv->isMasterBrain)))
           {
             break;
           }
@@ -46680,6 +46697,13 @@ public:
             String serializedTopology;
             BitseryEngine::serialize(serializedTopology, authoritativeTopology);
             Message::construct(bv->wBuffer, BrainTopic::replicateClusterTopology, serializedTopology);
+          }
+
+          if (authorityCommitTimeoutMs && !reservedApplicationServicesByID.empty())
+          {
+            auto& tracking = authorityReplicationPeer(bv);
+            tracking.servicesAwaitingApplicationIDs = true;
+            appendConfirmedApplicationServices(bv, tracking);
           }
 
           bool abortedDeploymentReplication = false;
@@ -46711,6 +46735,10 @@ public:
 
           if (abortedDeploymentReplication)
           {
+            // Do not leave a confirmed replay or topology frame buffered.
+            // The heartbeat retries missing authority only on a drained stream.
+            if (authorityCommitTimeoutMs && bv->wBuffer.size() > before && peerSocketActive(bv))
+              Ring::queueSend(bv);
             break;
           }
 
@@ -46719,13 +46747,7 @@ public:
             Message::construct(bv->wBuffer, BrainTopic::cullDeployment, deploymentID);
           }
           refreshMasterAuthorityRuntimeStateFromLiveFields();
-          if (authorityCommitTimeoutMs)
-          {
-            // The v12 transition carries both indexes and the cursor. Its
-            // asynchronous install must finish before replaying services.
-            authorityReplicationPeer(bv).servicesAwaitingApplicationIDs = !reservedApplicationServicesByID.empty();
-          }
-          else
+          if (!authorityCommitTimeoutMs)
           {
             for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)
               Message::construct(bv->wBuffer, BrainTopic::replicateApplicationIDReservation, applicationID, applicationName);
