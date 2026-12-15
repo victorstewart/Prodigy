@@ -1927,6 +1927,22 @@ static void testResizeAdoptionDecisions(TestSuite& suite)
   };
 
   {
+    ProdigyResizeAdoption resize;
+    auto action = resize.begin(request(32, 2, 255, true), previous, declared, true, 25);
+    suite.expect(action.reply && action.finished && !action.granted && !action.apply && !action.send &&
+                     !action.armTimer && action.outcome == Outcome::failed && action.reason.size() &&
+                     resize.stage == ProdigyResizeAdoption::Stage::finished,
+                 "resize_refuses_a_63_mib_child_before_asking_for_shrink");
+    action = resize.begin(request(33, 2, 256, true), previous, declared, true, 25);
+    suite.expect(action.send && action.armTimer && !action.apply, "resize_accepts_exact_child_floor");
+    action = resize.begin(request(34, 2, 255, true), previous, undeclared, true, 0);
+    suite.expect(action.apply && !action.send, "resize_without_background_share_has_no_child_floor");
+    action = resize.begin(request(35, 2, 2048, false), previous, undeclared, true, 51);
+    suite.expect(action.finished && action.outcome == Outcome::failed && !action.apply && !action.send,
+                 "resize_refuses_invalid_child_percentage_before_growth");
+  }
+
+  {
     // Undeclared: apply, then complete on the Neuron's own step.
     ProdigyResizeAdoption resize;
     auto action = resize.begin(request(5, 4, 2048, false), previous, undeclared);
@@ -1973,6 +1989,16 @@ static void testResizeAdoptionDecisions(TestSuite& suite)
     auto action = unused.timedOut(previous.memoryMB - ProdigyResizeAdoption::revertMarginMB(previous.memoryMB));
     suite.expect(action.revert && action.reply && action.finished && !action.granted && action.outcome == Outcome::timedOut,
                  "resize_upscale_timeout_reverts_below_previous_grant");
+    for (const uint64_t charge : {uint64_t(previous.memoryMB) - ProdigyResizeAdoption::revertMarginMB(previous.memoryMB) + 1,
+                                  uint64_t(previous.memoryMB), uint64_t(UINT64_MAX)})
+    {
+      ProdigyResizeAdoption uncertain;
+      (void)uncertain.begin(request(8, 4, 2048, false), previous, declared);
+      (void)uncertain.applied(true);
+      action = uncertain.timedOut(charge);
+      suite.expect(!action.revert && action.reply && action.finished && action.granted && action.outcome == Outcome::timedOut,
+                   "resize_timeout_keeps_grant_without_verified_margin");
+    }
     ProdigyResizeAdoption used;
     (void)used.begin(request(9, 4, 2048, false), previous, declared);
     (void)used.applied(true);

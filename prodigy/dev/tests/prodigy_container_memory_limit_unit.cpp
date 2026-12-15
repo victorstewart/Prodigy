@@ -30,6 +30,16 @@ int main()
     ++failures;
   };
 
+  expect(prodigyContainerMemoryCurrentMiB("0") == 0 &&
+             prodigyContainerMemoryCurrentMiB("503316480\n") == 480 &&
+             prodigyContainerMemoryCurrentMiB("503316481") == 481 &&
+             prodigyContainerMemoryCurrentMiB("18446744073709551615") == (uint64_t(1) << 44),
+         "resize rollback rounds charged bytes up without overflow");
+  expect(prodigyContainerMemoryCurrentMiB("") == UINT64_MAX &&
+             prodigyContainerMemoryCurrentMiB("0x") == UINT64_MAX &&
+             prodigyContainerMemoryCurrentMiB("18446744073709551616") == UINT64_MAX,
+         "resize rollback rejects missing or malformed charges");
+
   set("memory.low", "268435456");
   set("memory.high", "268435456");
   set("memory.max", "268435456");
