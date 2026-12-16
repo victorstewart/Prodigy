@@ -1229,8 +1229,14 @@ upgrade_ingress_machine_uuid()
    awk '
       /^[[:space:]]*Machine: / { worker = ($0 ~ / role=worker /); next }
       worker && /^[[:space:]]*identity uuid=/ {
-         if (match($0, /uuid=(0x[0-9a-fA-F]+)/, id) && match($0, /rackUUID=([0-9]+)/, rack) &&
-             (best == "" || rack[1] + 0 < bestRack)) { best = id[1]; bestRack = rack[1] + 0 }
+         for (i = 3; i <= NF; ++i) {
+            if ($i !~ /^rackUUID=[0-9]+$/) continue
+            rack = substr($i, length("rackUUID=") + 1) + 0
+            if ($2 ~ /^uuid=0x[0-9a-fA-F]+$/ && (best == "" || rack < bestRack)) {
+               best = substr($2, length("uuid=") + 1); bestRack = rack
+            }
+            break
+         }
          worker = 0
       }
       END { if (best == "") exit 1; print best }

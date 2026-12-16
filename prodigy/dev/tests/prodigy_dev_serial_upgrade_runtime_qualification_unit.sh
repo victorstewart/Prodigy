@@ -112,9 +112,12 @@ cat > "${work}/ingress-report" <<'EOF'
 	Machine: state=healthy role=brain privateAddresses=10.0.0.11/24 via 10.0.0.1
 		identity uuid=0xa2 source=created rackUUID=2 sshAddress=10.0.0.11 sshPort=22
 EOF
-[[ "$(upgrade_ingress_machine_uuid "${work}/ingress-report")" == 0xb4 ]]
+ingress_uuid="$(upgrade_ingress_machine_uuid "${work}/ingress-report")" || exit 1
+[[ "${ingress_uuid}" == 0xb4 ]] || { echo "unexpected ingress worker: ${ingress_uuid}" >&2; exit 1; }
 grep -v 'role=worker\|uuid=0xb' "${work}/ingress-report" > "${work}/brains-only-report"
-if upgrade_ingress_machine_uuid "${work}/brains-only-report" >/dev/null; then exit 1; fi
+ingress_status=0
+upgrade_ingress_machine_uuid "${work}/brains-only-report" >/dev/null || ingress_status=$?
+[[ "${ingress_status}" == 1 ]] || { echo "unexpected brains-only status: ${ingress_status}" >&2; exit 1; }
 echo 'PASS: serial upgrade endpoint is a single-machine prefix bound to the lowest-rack worker'
 # A successful stage ACK can precede the executable change on every worker.
 # Exercise the same report predicate that ends the admission driver's probes.
