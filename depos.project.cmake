@@ -224,21 +224,21 @@ set(
 )
 set(
   PRODIGY_BASICS_RELEASE_VERSION
-  "0.4.14-rc.5"
+  "0.4.14-rc.8"
   CACHE STRING
   "Pinned Basics release version consumed through the published detached DepoFile asset"
   FORCE
 )
 set(
   PRODIGY_BASICS_RELEASE_DEPOFILE_URL
-  "https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.5/basics.DepoFile"
+  "https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.8/basics.DepoFile"
   CACHE STRING
   "Published Basics detached DepoFile asset URL"
   FORCE
 )
 set(
   PRODIGY_BASICS_RELEASE_DEPOFILE_SHA256
-  "0ee234242c236b5bddc8e0da7b5024b5f2b5c65aa2e7cd5ac0f1eba9b8db50a2"
+  "661915c6a71bfe9d7ad69d25268610482c1c0d6333bb74f75d48f355dd8b3125"
   CACHE STRING
   "SHA256 for the published Basics detached DepoFile asset"
   FORCE

@@ -9281,8 +9281,16 @@ public:
 
   ~ApplicationDeployment()
   {
-    cancelLateLaunchHealthDeadline();
-    cancelServedReplacementBackoff();
+    // A successor can retire this deployment before the previous rollout's
+    // health deadline fires. Detach even expirations already queued on the Ring.
+    Ring::abandonTimeout(&canaryTimer);
+    Ring::abandonTimeout(&shardTimer);
+    Ring::abandonTimeout(&autoscaleTimer);
+    Ring::abandonTimeout(&statefulWorkerTopologyRollbackTimer);
+    Ring::abandonTimeout(&inPlaceUpdateOutcomeTimer);
+    Ring::abandonTimeout(&inPlaceHealthTimer);
+    Ring::abandonTimeout(&lateLaunchHealthTimer);
+    Ring::abandonTimeout(&servedReplacementTimer);
     if (thisBrain == nullptr)
     {
       return;

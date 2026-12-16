@@ -10855,6 +10855,92 @@ public:
   }
 };
 
+// Let a second serial upgrade retire the owner before either short v2
+// deadline. Count completions at the Ring boundary without dereferencing
+// a retired packet. The independent guard must still expire normally.
+static void testRoutineInPlaceRetirement(TestSuite& suite)
+{
+  struct Observer final : RingInterface {
+    TimeoutPacket guard = {};
+    uintptr_t health = 0, outcome = 0;
+    unsigned healthCallbacks = 0, outcomeCallbacks = 0;
+    bool finished = false;
+
+    void timeoutHandler(TimeoutPacket *packet, int result) override
+    {
+      if (packet == &guard)
+      {
+        finished = result == -ETIME;
+        Ring::exit = true;
+      }
+      else if (reinterpret_cast<uintptr_t>(packet) == health) ++healthCallbacks;
+      else if (reinterpret_cast<uintptr_t>(packet) == outcome) ++outcomeCallbacks;
+    }
+  } observer;
+
+  Ring::interfacer = &observer;
+  Ring::lifecycler = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    auto advance = [&](ApplicationDeployment *deployment) {
+      deployment->deploy();
+      for (int step = 0; step < 3; ++step)
+      {
+        ContainerView *member = routineStatefulPendingInPlaceMember(deployment);
+        if (!member) return false;
+        deployment->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        deployment->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+        deployment->containerIsHealthy(member);
+        deployment->containerIsRuntimeReady(member);
+      }
+      return deployment->state == DeploymentState::running && deployment->previous == nullptr &&
+             deployment->nHealthy() == 3 && !fixture.brain.failureCount;
+    };
+
+    auto *v2 = fixture.successor;
+    ApplicationDeployment::inPlaceHealthDeadlineOverrideMs = 100;
+    ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 150;
+    const bool complete = fixture.ready && advance(v2);
+    ApplicationDeployment::inPlaceHealthDeadlineOverrideMs = 0;
+    ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
+    suite.expect(complete, "routine_retirement_v2_serving");
+    if (complete)
+    {
+      fixture.source = nullptr;
+      suite.expect(v2->inPlaceHealthTimer.isLive() && v2->inPlaceUpdateOutcomeTimer.isLive(),
+                   "routine_retirement_both_deadlines_armed");
+      observer.health = reinterpret_cast<uintptr_t>(&v2->inPlaceHealthTimer);
+      observer.outcome = reinterpret_cast<uintptr_t>(&v2->inPlaceUpdateOutcomeTimer);
+      Ring::submitPending();
+
+      auto *v3 = new ApplicationDeployment();
+      v3->plan = v2->plan;
+      v3->plan.config.versionID = 3;
+      v3->previous = v2;
+      v2->next = v3;
+      v3->state = DeploymentState::waitingToDeploy;
+      fixture.brain.deployments.insert_or_assign(v3->plan.config.deploymentID(), v3);
+      fixture.brain.deploymentsByApp.insert_or_assign(v3->plan.config.applicationID, v3);
+      const uint64_t priorID = v2->plan.config.deploymentID();
+      const bool replaced = advance(v3);
+      fixture.successor = v3;
+      suite.expect(replaced && !fixture.brain.deployments.contains(priorID), "routine_retirement_v3_retired_v2");
+      observer.guard.setTimeoutMs(250);
+      Ring::queueTimeout(&observer.guard);
+      Ring::start();
+      suite.expect(observer.finished, "routine_retirement_independent_guard_expired");
+      suite.expect(observer.healthCallbacks == 0, "routine_retirement_no_health_callback");
+      suite.expect(observer.outcomeCallbacks == 0, "routine_retirement_no_outcome_callback");
+    }
+  }
+  Ring::interfacer = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+}
+
 // The in-place deadlines are real ring timers.  Neither may depend on a test
 // calling its expiry: armed by `applied` (health) or by the command (outcome),
 // each must fire from the ring, and the outcome deadline must fire a second
@@ -14779,6 +14865,7 @@ int main(void)
         "retained-hot-chain",
         "retained-store-failure",
         "routed-registered-wormhole-placement",
+        "routine-inplace-retirement",
         "routine-stateful-rollout",
         "runtime-ready-advertisement",
         "shard-group-machine-separation",
@@ -14940,6 +15027,12 @@ int main(void)
     dprintf(STDOUT_FILENO, "late_health_promotion passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (selector != nullptr && std::strcmp(selector, "routine-inplace-retirement") == 0)
+  {
+    testRoutineInPlaceRetirement(suite);
+    dprintf(STDOUT_FILENO, "routine_inplace_retirement passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (selector != nullptr && std::strcmp(selector, "routine-stateful-rollout") == 0)
   {
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
@@ -14967,6 +15060,7 @@ int main(void)
     testRoutineStatefulInPlaceFailoverReconciles(suite);
     testRoutineStatefulInPlaceOutcomeDeadline(suite);
     testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
+    testRoutineInPlaceRetirement(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
     testRoutineStatefulUnsafeReplacementsRefused(suite);
     testRoutineStatefulMemoryOnlyDownsizeRelaunchesByPlanFlags(suite);
@@ -27084,6 +27178,7 @@ int main(void)
   testRoutineStatefulInPlaceReconnectReconciles(suite);
   testRoutineStatefulInPlaceFailoverReconciles(suite);
   testRoutineStatefulInPlaceOutcomeDeadline(suite);
+  testRoutineInPlaceRetirement(suite);
   testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
   testRoutineStatefulUnsafeReplacementsRefused(suite);
