@@ -7305,19 +7305,39 @@ static void serialize(S&& serializer, ProdigyStatefulStoreSourceBaselineCommand&
 // Resolve this command's fixed roles from the selected manifest. Other
 // products may omit these applications without losing the shared codec.
 struct ProdigySourceBaselineApplications {
-  // The probe cannot also supply a store proof, even under another deployment version.
+  // Neither the platform resolver nor the probe can supply a store proof.
   // Keep this restriction local to the baseline operation.
   static std::optional<uint16_t> storeID(const String& name)
   {
     const auto id = MeshRegistry::presetApplicationID(name);
-    return id == MeshRegistry::sourceBaselineProbeID ? std::nullopt : id;
+    if (id == MeshRegistry::DNS::applicationID || id == MeshRegistry::sourceBaselineProbeID) return std::nullopt;
+    return id;
   }
 
-  std::optional<uint16_t> hot = storeID("Hot"_ctv);
-  std::optional<uint16_t> cold = storeID("Cold"_ctv);
-  std::optional<uint16_t> radar = storeID("Radar"_ctv);
-  std::optional<uint16_t> pulse = storeID("Pulse"_ctv);
-  std::optional<uint16_t> truth = storeID("Truth"_ctv);
+  // Older manifests supply only mesh rows or site policy. Inherit the
+  // compatibility names in that case, never the compatibility IDs.
+  // Repeated application names or repeated command fields fail to compile.
+#define PRODIGY_MESH_APPLICATION(app, id)
+#define PRODIGY_MESH_ROLE(app, role)
+#define PRODIGY_BASELINE_APPLICATION(role, app) \
+  struct Bound##app {}; \
+  static constexpr auto role##Name = #app ""_ctv;
+#ifdef PRODIGY_MESH_PRESET_MANIFEST
+#include PRODIGY_MESH_PRESET_MANIFEST
+#endif
+#ifndef PRODIGY_BASELINE_APPLICATIONS_PRESENT
+#include <services/mesh.presets.compat.inc>
+#endif
+#undef PRODIGY_BASELINE_APPLICATIONS_PRESENT
+#undef PRODIGY_BASELINE_APPLICATION
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
+
+  std::optional<uint16_t> hot = storeID(hotName);
+  std::optional<uint16_t> cold = storeID(coldName);
+  std::optional<uint16_t> radar = storeID(radarName);
+  std::optional<uint16_t> pulse = storeID(pulseName);
+  std::optional<uint16_t> truth = storeID(truthName);
 };
 
 static inline bool prodigyStatefulStoreSourceBaselineCommandValid(const ProdigyStatefulStoreSourceBaselineCommand& value)

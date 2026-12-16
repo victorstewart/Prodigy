@@ -203,6 +203,9 @@ template <uint16_t> struct ReservedApplicationID;
 // A mesh-only manifest inherits the codec's fallback ID without setting
 // aside an application number in its own allocation space.
 #ifdef PRODIGY_BASELINE_PROBE_PRESENT
+// Only an explicitly selected probe must be disjoint from mesh presets.
+// Reuse the manifest's duplicate-ID check without publishing a probe name.
+template <> struct ReservedApplicationID<sourceBaselineProbeID> {};
 constexpr bool sourceBaselineProbeDeclared = true;
 #else
 constexpr bool sourceBaselineProbeDeclared = false;

@@ -50,7 +50,7 @@ ALLOWED = {
     "prodigy/dev/tests/prodigy_dev_test_cluster_darwin_route_unit.sh": 3,
     "prodigy/dev/tests/prodigy_mothership_cluster_remove_unit.cpp": 1,
     "prodigy/dev/tests/prodigy_mothership_json_argument_unit.sh": 5,
-    "prodigy/dev/tests/prodigy_mothership_stateful_registry_unit.cpp": 16,
+    "prodigy/dev/tests/prodigy_mothership_stateful_registry_unit.cpp": 5,
     "prodigy/dev/tests/prodigy_source_regression_contract.py": 7,
     "prodigy/dev/tests/prodigy_stateful_member_identity_contract.py": 1,
     "prodigy/dev/tests/stateful_serving_resource_tests.h": 6,

@@ -51,6 +51,17 @@ PRODIGY_BASELINE_STORE(radar, graph, 1, allMasters)
 PRODIGY_BASELINE_STORE(truth, truth, 1, singleWriter)
 #endif
 
+// Bind the fixed command fields to this product's application names.
+// A mesh-only manifest inherits these names but resolves its own IDs.
+#ifdef PRODIGY_BASELINE_APPLICATION
+#define PRODIGY_BASELINE_APPLICATIONS_PRESENT
+PRODIGY_BASELINE_APPLICATION(hot, Hot)
+PRODIGY_BASELINE_APPLICATION(cold, Cold)
+PRODIGY_BASELINE_APPLICATION(radar, Radar)
+PRODIGY_BASELINE_APPLICATION(pulse, Pulse)
+PRODIGY_BASELINE_APPLICATION(truth, Truth)
+#endif
+
 // The source probe has an identity but publishes no mesh service.
 #ifdef PRODIGY_BASELINE_PROBE
 #define PRODIGY_BASELINE_PROBE_PRESENT

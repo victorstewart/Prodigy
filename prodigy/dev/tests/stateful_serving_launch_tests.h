@@ -8,7 +8,9 @@ static void testGreenClientListenerCutover(TestSuite& suite)
   using Phase = StatefulWorkerTopologyUpgradePhase;
   ApplicationDeployment deployment = {};
   auto& plan = deployment.plan;
-  plan = makeDeploymentPlan(MeshRegistry::Cold::applicationID, 9);
+  const ProdigySourceBaselineApplications apps = {};
+  if (!suite.require(apps.cold && apps.radar, "green_launch_has_store_and_subscriber")) return;
+  plan = makeDeploymentPlan(*apps.cold, 9);
   plan.config.type = ApplicationType::stateful;
   plan.isStateful = true;
   plan.moveConstructively = true;
@@ -85,7 +87,7 @@ static void testGreenClientListenerCutover(TestSuite& suite)
   deployment.containers.insert(&target);
   PairingTrackingContainerView subscriber = {};
   subscriber.uuid = 0x77113003;
-  subscriber.applicationID = uint16_t(target.applicationID + 1);
+  subscriber.applicationID = *apps.radar;
   subscriber.state = ContainerState::healthy;
   subscriber.runtimeReady = true;
   subscriber.meshAddress = uint128_t(0x77113004);

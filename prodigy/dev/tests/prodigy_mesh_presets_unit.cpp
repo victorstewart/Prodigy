@@ -42,6 +42,13 @@ int main()
 #else
 #include <services/mesh.presets.compat.inc>
 #endif
+#ifdef PRODIGY_BASELINE_PROBE_PRESENT
+  static_assert(sourceBaselineProbeDeclared);
+  static_assert(sizeof(ReservedApplicationID<sourceBaselineProbeID>) > 0);
+  if (applicationNameMappings.find(sourceBaselineProbeID) != applicationNameMappings.end()) return 6;
+#else
+  static_assert(!sourceBaselineProbeDeclared);
+#endif
 #if !defined(PRODIGY_MESH_PRESET_MANIFEST) || !defined(PRODIGY_BASELINE_PROBE_PRESENT)
   static_assert(MeshRegistry::sourceBaselineProbeID == 11);
 #endif

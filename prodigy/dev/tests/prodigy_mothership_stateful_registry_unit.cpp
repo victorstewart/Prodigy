@@ -645,7 +645,22 @@ static void testSourceBaseline()
   // Source population is deliberately outside the row matrix.  It admits an
   // empty-but-ready EWR cohort, then persists only the authenticated probe
   // readback under its immutable operation tuple.
-  const auto sourceApp = ProdigySourceBaselineApplications{}.hot.value();
+  const ProdigySourceBaselineApplications apps = {};
+  assert(!ProdigySourceBaselineApplications::storeID("DNS"_ctv));
+  // Compare each selected field with the independent mesh declaration.
+#define PRODIGY_MESH_APPLICATION(app, id)
+#define PRODIGY_MESH_ROLE(app, role)
+#define PRODIGY_BASELINE_APPLICATION(role, app) assert(apps.role == MeshRegistry::app::applicationID);
+#ifdef PRODIGY_MESH_PRESET_MANIFEST
+#include PRODIGY_MESH_PRESET_MANIFEST
+#else
+#include <services/mesh.presets.compat.inc>
+#endif
+#undef PRODIGY_BASELINE_APPLICATIONS_PRESENT
+#undef PRODIGY_BASELINE_APPLICATION
+#undef PRODIGY_MESH_ROLE
+#undef PRODIGY_MESH_APPLICATION
+  const auto sourceApp = apps.hot.value();
   auto emptySource = allMastersReceipt(0x100, (uint64_t(sourceApp) << 48) | 1,
       sourceApp, 3, MothershipBaselinePolicy::hot.kind);
   emptySource.version = 4;
@@ -660,17 +675,20 @@ static void testSourceBaseline()
   ProdigyStatefulStoreSourceBaselineCommand baseline = {};
   baseline.operationUUID = 0xba51; baseline.ewrClusterUUID = 0x100;
   baseline.probeDeploymentID = (uint64_t(MeshRegistry::sourceBaselineProbeID) << 48) | 1;
-  baseline.hotDeploymentID = (uint64_t(MeshRegistry::Hot::applicationID) << 48) | 2;
-  baseline.coldDeploymentID = (uint64_t(MeshRegistry::Cold::applicationID) << 48) | 3;
-  baseline.radarDeploymentID = (uint64_t(MeshRegistry::Radar::applicationID) << 48) | 4;
-  baseline.pulseDeploymentID = (uint64_t(MeshRegistry::Pulse::applicationID) << 48) | 5;
-  baseline.truthDeploymentID = (uint64_t(MeshRegistry::Truth::applicationID) << 48) | 6;
+  baseline.hotDeploymentID = (uint64_t(apps.hot.value()) << 48) | 2;
+  baseline.coldDeploymentID = (uint64_t(apps.cold.value()) << 48) | 3;
+  baseline.radarDeploymentID = (uint64_t(apps.radar.value()) << 48) | 4;
+  baseline.pulseDeploymentID = (uint64_t(apps.pulse.value()) << 48) | 5;
+  baseline.truthDeploymentID = (uint64_t(apps.truth.value()) << 48) | 6;
   // Source-baseline fields are SHA-256 hex digests, not arbitrary fixtures.
   baseline.fixtureManifestSHA256 = digest('a'); baseline.deadlineAtMilliseconds = 100;
   assert(prodigyStatefulStoreSourceBaselineCommandValid(baseline));
   auto wrongAppBaseline = baseline;
-  wrongAppBaseline.probeDeploymentID = (uint64_t(MeshRegistry::Nametag::applicationID) << 48) | 1;
+  wrongAppBaseline.probeDeploymentID = baseline.hotDeploymentID;
   assert(!prodigyStatefulStoreSourceBaselineCommandValid(wrongAppBaseline));
+  auto swappedStores = baseline;
+  std::swap(swappedStores.hotDeploymentID, swappedStores.coldDeploymentID);
+  assert(!prodigyStatefulStoreSourceBaselineCommandValid(swappedStores));
   auto malformedBaseline = baseline; malformedBaseline.fixtureManifestSHA256.clear();
   assert(!prodigyStatefulStoreSourceBaselineCommandValid(malformedBaseline));
   MothershipStatefulStoreSourceBaselineExchange baselineRequest = {}; baselineRequest.command = baseline;
@@ -698,9 +716,9 @@ static void testSourceBaseline()
   baselineReceipt.localContainerUUID = 0xc001; baselineReceipt.probeDeploymentID = baseline.probeDeploymentID;
   baselineReceipt.fixtureManifestSHA256 = baseline.fixtureManifestSHA256; baselineReceipt.canonicalReadbackDigest = digest('b');
   baselineReceipt.deadlineAtMilliseconds = baseline.deadlineAtMilliseconds; baselineReceipt.observedAtMilliseconds = 99;
-  for (uint16_t applicationID : {uint16_t(MeshRegistry::Hot::applicationID), uint16_t(MeshRegistry::Cold::applicationID)})
+  for (uint16_t applicationID : {apps.hot.value(), apps.cold.value()})
     for (uint32_t group = 0; group < 3; ++group) baselineReceipt.storeDigests.push_back({applicationID, group, digest('c')});
-  for (uint16_t applicationID : {uint16_t(MeshRegistry::Pulse::applicationID), uint16_t(MeshRegistry::Radar::applicationID), uint16_t(MeshRegistry::Truth::applicationID)})
+  for (uint16_t applicationID : {apps.pulse.value(), apps.radar.value(), apps.truth.value()})
     baselineReceipt.storeDigests.push_back({applicationID, 0, digest('c')});
   assert(prodigyStatefulStoreSourceBaselineReceiptValid(baselineReceipt));
   auto duplicateGroup = baselineReceipt; duplicateGroup.storeDigests[1].shardGroup = 0;
