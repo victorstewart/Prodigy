@@ -594,7 +594,41 @@ int main()
     if (io && root.path.size() > 0)
     {
       ProdigyPersistentStateWriter writer(store, *io);
-      suite.expect(writer.submitSnapshot(std::move(snapshot), bootState("async-writer"), snapshotRequestBytes, [&](auto&& completed) {
+      // The Ring detaches both indexes. Preparation must still find every
+      // committed pair on the worker and return usable indexes to the Ring.
+      auto& authority = snapshot.masterAuthority;
+      authority.runtimeState.generation = 11;
+      authority.runtimeState.hasCompletedInitialMasterElection = true;
+      snapshot.topology.version = 1;
+      auto& voter = snapshot.topology.machines.emplace_back();
+      voter.isBrain = true;
+      voter.uuid = 1;
+      for (const char *name : {"Resolver", "Catalog", "Archive", "Indexer", "Metrics", "Gateway"})
+      {
+        const uint16_t id = authority.nextReservableApplicationID++;
+        authority.reservedApplicationIDsByName.emplace(String(name), id);
+        authority.reservedApplicationNamesByID.emplace(id, String(name));
+      }
+      auto& marker = snapshot.authorityEnrollment;
+      ProdigyApplicationIDFrontier saved, proposal;
+      ProdigyAuthorityEnrollment prepared;
+      suite.expect(prodigyStartAuthorityEnrollment(marker, authority, snapshot.topology,
+                       snapshot.brainConfig.clusterUUID, voter.uuid, 5000, true) &&
+                       store.saveBrainSnapshot(snapshot) && prodigyCaptureApplicationIDFrontier(authority, saved) &&
+                       prodigyAdvanceAuthorityEnrollment(snapshot.topology, marker, saved, {}, prepared, proposal),
+                   "async_persistence_collects_enrollment_before_worker_handoff");
+      marker = prepared;
+      authority.runtimeState.generation = prepared.generation;
+      auto matches = [&](const ProdigyPersistentBrainSnapshot& candidate) {
+        ProdigyApplicationIDFrontier actual;
+        return prepared.phase == ProdigyAuthorityEnrollment::Phase::prepared &&
+               candidate.authorityEnrollment == prepared && candidate.masterAuthority.runtimeState.generation == prepared.generation &&
+               prodigyCaptureApplicationIDFrontier(candidate.masterAuthority, actual) &&
+               actual.cursor == saved.cursor && actual.entries == saved.entries;
+      };
+      suite.expect(writer.submitSnapshotReturningRecords(std::move(snapshot), bootState("async-writer"),
+                   snapshotRequestBytes, [&](auto&& completed, auto&& written, auto&&) {
+                     suite.expect(matches(written), "async_persistence_returns_enrollment_indexes_to_ring");
                      result = std::move(completed);
                      releasedBudgetInsideCompletion = writer.submitBootState(
                          bootState("reentrant-budget"), ProdigyPersistentStateWriter::maximumRetainedBytes,
@@ -606,12 +640,14 @@ int main()
                    "async_persistence_admits_real_snapshot");
       ring.armDeadline(1000);
       Ring::start();
+      if (complete) store.close();
       ProdigyPersistentBrainSnapshot loadedSnapshot = {};
       ProdigyPersistentBootState loadedBoot = {};
       String failure = {};
       suite.expect(!ring.timedOut && complete && result.durable && result.snapshotDurable && result.bootStateDurable &&
                        store.loadBrainSnapshot(loadedSnapshot, &failure) && store.loadBootState(loadedBoot, &failure) &&
-                       loadedSnapshot.brainConfig.clusterUUID == 0xA51CULL && loadedBoot.bootstrapSshUser.equals("async-writer"_ctv),
+                       matches(loadedSnapshot) && loadedSnapshot.brainConfig.clusterUUID == 0xA51CULL &&
+                       loadedBoot.bootstrapSshUser.equals("async-writer"_ctv),
                    "async_persistence_completion_follows_durable_tidesdb_readback");
       suite.expect(!drainedInsideCompletion && writer.drainForExec(),
                    "async_persistence_writer_drains_only_after_completion_returns");

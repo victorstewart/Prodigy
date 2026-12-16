@@ -280,7 +280,12 @@ public:
       std::lock_guard lock(mutex);
       workerExited = false;
     }
-    worker = std::thread([this] { workerMain(); });
+    // Detached snapshots cross this boundary in both directions. Their
+    // thread_shared hash maps must use the Ring's seed for every lookup.
+    worker = std::thread([this, seed = Hasher::threadSeed()] {
+      Hasher::setThreadSeed(seed);
+      workerMain();
+    });
     armWakePoll();
     if (wakePoll != Ring::invalidRawPollTicket) return true;
     stop();
