@@ -118,6 +118,23 @@ static inline void prodigyPreserveConditionalSlot(
   target.conditionalSlotRevision = previous.conditionalSlotRevision;
 }
 
+static inline bool prodigyStatefulGreenClientReserved(const ContainerPlan& plan)
+{
+  const auto service = plan.statefulMeshRoles.client;
+  auto listener = plan.advertisements.find(service);
+  auto pairings = plan.advertisementPairings.map.find(service);
+  return service && listener != plan.advertisements.end() && listener->second.service == service &&
+      listener->second.startAt == ContainerState::none && listener->second.stopAt == ContainerState::destroying &&
+      listener->second.port >= 1024 && (pairings == plan.advertisementPairings.map.end() || pairings->second.empty());
+}
+
+static inline bool prodigyStatefulClientDeclaredForServing(const ContainerPlan& plan)
+{
+  const auto service = plan.statefulMeshRoles.client;
+  auto listener = plan.advertisements.find(service);
+  return service && listener != plan.advertisements.end() && listener->second.startAt != ContainerState::none;
+}
+
 // A revisioned standby can accept client connections while its predecessor
 // still owns the position. Pairing does not assign or advance the slot.
 static inline bool prodigyConditionalRelocationStandby(
@@ -414,7 +431,13 @@ static inline bool prodigyValidateStatefulServingAuthority(
         (predecessorPlan->state != ContainerState::healthy ||
          !prodigyConditionalRelocationStandby(authority, predecessorPlan->statefulTopology, position))) return false;
     const bool heldListener = staging && !member->advertiseClient;
-    if (advertised != (member->advertiseClient || staging)) return false;
+    const bool green = authority.allMasters && !member->isSource &&
+        authority.phase == StatefulWorkerTopologyUpgradePhase::greenBootstrap;
+    if (green && (member->advertiseClient || !prodigyStatefulGreenClientReserved(plan))) return false;
+    if (advertised != (member->advertiseClient || staging || green)) return false;
+    if (authority.allMasters && !member->isSource && authority.phase == StatefulWorkerTopologyUpgradePhase::blueDraining &&
+        (!advertised || plan.advertisements.at(plan.statefulMeshRoles.client).startAt != ContainerState::healthy ||
+         plan.advertisements.at(plan.statefulMeshRoles.client).port < 1024)) return false;
     if (relocating && advertised &&
         (plan.advertisements.at(plan.statefulMeshRoles.client).startAt !=
              (heldListener ? ContainerState::none : ContainerState::healthy) ||

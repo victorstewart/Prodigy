@@ -3,6 +3,121 @@
 // Included after the concrete Brain fixtures and serving-authority helpers.
 static void testStatefulServingSnapshotFiltersOnlyUnsentReservations(TestSuite& suite);
 
+static void testGreenClientListenerCutover(TestSuite& suite)
+{
+  using Phase = StatefulWorkerTopologyUpgradePhase;
+  ApplicationDeployment deployment = {};
+  auto& plan = deployment.plan;
+  plan = makeDeploymentPlan(MeshRegistry::Cold::applicationID, 9);
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.moveConstructively = true;
+  plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
+  deployment.nShardGroups = 1;
+  deployment.statefulWorkerTopologyUpgradePending = true;
+  deployment.statefulWorkerTopologyUpgradePhase = Phase::greenBootstrap;
+  deployment.statefulWorkerTopologyUpgradeOperationID = 77;
+  deployment.statefulWorkerTopologyUpgradeSourceEpoch = 11;
+  deployment.statefulWorkerTopologyUpgradeTargetEpoch = 22;
+  deployment.statefulWorkerTopologyUpgradeTargetWorkerCount = 4;
+  deployment.statefulWorkerTopologyLockedShardGroups.insert(0);
+
+  struct Listener : ContainerView
+  {
+    uint32_t activations = 0, withdrawals = 0;
+    void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool active) override
+    {
+      if (active) ++activations;
+      else ++withdrawals;
+    }
+  } target = {};
+  target.uuid = 0x77113000;
+  target.isStateful = true;
+  target.state = ContainerState::scheduled;
+  target.applicationID = plan.config.applicationID;
+  target.deploymentID = plan.config.deploymentID();
+  auto& topology = target.explicitStatefulTopology;
+  topology.operationID = 77;
+  topology.sourceEpoch = 11;
+  topology.topologyEpoch = topology.targetEpoch = 22;
+  topology.workerCount = 4;
+  topology.servingMode = StatefulTopologyServingMode::catchupOnly;
+  topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+  deployment.declareContainerServices(&target, true, DataStrategy::none, false, {});
+  Vector<BrainReplicatedContainerRuntimeState> states;
+  auto& candidate = states.emplace_back().plan;
+  candidate = target.generatePlan(plan, 1);
+  const auto client = candidate.statefulMeshRoles.client;
+  if (!suite.require(client && candidate.advertisements.contains(client), "green_launch_reserves_client_role")) return;
+  const auto port = candidate.advertisements.at(client).port;
+  auto listener = [&](ContainerState start) {
+    auto it = candidate.advertisements.find(client);
+    return it != candidate.advertisements.end() && it->second.port == port && port >= 1024 &&
+        it->second.startAt == start && it->second.stopAt == ContainerState::destroying &&
+        serviceBlueprintActiveAtContainerState(it->second, ContainerState::healthy) == (start == ContainerState::healthy);
+  };
+  suite.expect(listener(ContainerState::none) && !candidate.advertisementPairings.map.contains(client),
+               "green_launch_client_is_dormant_and_unpaired");
+  candidate.state = ContainerState::healthy;
+  suite.expect(deployment.projectStatefulServingPlans(Phase::greenBootstrap, states) &&
+                   listener(ContainerState::none) && !candidate.advertisementPairings.map.contains(client),
+               "healthy_green_catchup_keeps_reserved_client_inactive");
+  auto missing = states;
+  missing.front().plan.advertisements.erase(client);
+  suite.expect(!deployment.projectStatefulServingPlans(Phase::blueDraining, missing),
+               "green_cutover_cannot_invent_a_listener");
+  suite.expect(deployment.projectStatefulServingPlans(Phase::blueDraining, states) &&
+                   listener(ContainerState::healthy), "green_cutover_activates_original_launch_port");
+
+  // The healthy successor gets no second startup notification. Exercise
+  // live publication with a subscriber that was present before promotion.
+  Mesh mesh = {};
+  auto *savedMesh = thisBrain->mesh;
+  thisBrain->mesh = &mesh;
+  Machine machine = {};
+  machine.uuid = 0x77113001;
+  target.machine = &machine;
+  target.state = ContainerState::healthy;
+  target.runtimeReady = true;
+  target.remainingSubscriberCapacity = 64;
+  target.meshAddress = uint128_t(0x77113002);
+  deployment.containers.insert(&target);
+  PairingTrackingContainerView subscriber = {};
+  subscriber.uuid = 0x77113003;
+  subscriber.applicationID = uint16_t(target.applicationID + 1);
+  subscriber.state = ContainerState::healthy;
+  subscriber.runtimeReady = true;
+  subscriber.meshAddress = uint128_t(0x77113004);
+  subscriber.subscriptions.emplace(client, Subscription(client, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  mesh.subscribe(client, &subscriber, SubscriptionNature::all, false);
+  ProdigyStatefulServingAuthority authority = {};
+  authority.deploymentID = target.deploymentID;
+  authority.applicationID = target.applicationID;
+  authority.operationID = 77;
+  authority.allMasters = true;
+  authority.phase = deployment.statefulWorkerTopologyUpgradePhase = Phase::blueDraining;
+  auto& member = authority.members.emplace_back();
+  member.containerUUID = target.uuid;
+  member.machineUUID = machine.uuid;
+  member.advertiseClient = true;
+  suite.expect(deployment.applyStatefulServingPlans(authority, states) &&
+                   deployment.applyStatefulServingPlans(authority, states) &&
+                   target.activations == 1 && subscriber.subscriptionActivateCalls == 1 &&
+                   subscriber.lastSubscriptionPort == port, "green_cutover_pairs_both_endpoints_exactly_once");
+  candidate.advertisementPairings.emplace(client, uint128_t(330), uint128_t(430), client);
+  suite.expect(deployment.projectStatefulServingPlans(Phase::greenBootstrap, states) &&
+                   listener(ContainerState::none) && !candidate.advertisementPairings.map.contains(client),
+               "green_rollback_holds_original_port_without_advertising");
+  authority.phase = deployment.statefulWorkerTopologyUpgradePhase = Phase::greenBootstrap;
+  member.advertiseClient = false;
+  suite.expect(deployment.applyStatefulServingPlans(authority, states) &&
+                   target.withdrawals == 1 && subscriber.subscriptionDeactivateCalls == 1,
+               "green_rollback_withdraws_both_endpoints");
+  deployment.containers.erase(&target);
+  thisBrain->mesh = savedMesh;
+}
+
 static void testStatefulServingLaunchAdmission(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
@@ -14,6 +129,7 @@ static void testStatefulServingLaunchAdmission(TestSuite& suite)
   StreamingTestBrain brain = {};
   thisBrain = &brain;
   brain.weAreMaster = true;
+  testGreenClientListenerCutover(suite);
   brain.nBrains = 1;
   brain.hasAuthoritativeTopology = true;
   ClusterMachine self = {}; self.uuid = local.uuid; self.isBrain = true;

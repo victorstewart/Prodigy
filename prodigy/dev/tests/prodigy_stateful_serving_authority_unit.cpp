@@ -40,6 +40,8 @@ static Vector<BrainReplicatedContainerRuntimeState> cohort(StatefulWorkerTopolog
     const bool serving = topology.servingMode == StatefulTopologyServingMode::serve;
     if (serving && (allMasters || index % 3 == 0))
       plan.advertisements.emplace(99, Advertisement(99, ContainerState::healthy, ContainerState::destroying, 1234 + index));
+    else if (allMasters && topology.servingMode == StatefulTopologyServingMode::catchupOnly)
+      plan.advertisements.emplace(99, Advertisement(99, ContainerState::none, ContainerState::destroying, 1234 + index));
     states.push_back(std::move(state));
   }
   return states;
@@ -65,7 +67,7 @@ static ProdigyStatefulServingAuthority authorityFor(const Vector<BrainReplicated
     member.machineUUID = state.machineUUID;
     member.shardGroup = state.plan.shardGroup;
     member.isSource = state.plan.statefulTopology.topologyEpoch == 11;
-    member.advertiseClient = state.plan.advertisements.contains(99);
+    member.advertiseClient = prodigyStatefulClientDeclaredForServing(state.plan);
     check(prodigyStatefulServingRuntimeDigest(state, member.planSHA256), "construct member digest");
     authority.members.push_back(std::move(member));
   }
@@ -555,6 +557,29 @@ int main()
       check(!prodigyValidateStatefulServingAuthority(authorityFor(wrongBridge, phase, allMasters), wrongBridge, 10),
             "rehashing cannot authorize contradictory bridge mode");
     }
+  }
+
+  // Rehash each changed plan. A dormant listener must remain unreachable
+  // even if an otherwise consistent green decision contains it.
+  {
+    auto green = cohort(greenPhase, true);
+    auto valid = [&] {
+      return prodigyValidateStatefulServingAuthority(authorityFor(green, greenPhase, true), green, 10);
+    };
+    auto& plan = green.front().plan;
+    auto& listener = plan.advertisements.at(99);
+    listener.startAt = ContainerState::healthy;
+    check(!valid(), "all-writer catch-up cannot grant its reserved client listener");
+    listener.startAt = ContainerState::none;
+    listener.port = 0;
+    check(!valid(), "all-writer catch-up requires a bound client port");
+    listener.port = 1234;
+    plan.advertisementPairings.emplace(99, uint128_t(330), uint128_t(430), uint64_t(99));
+    check(!valid(), "all-writer catch-up cannot pair its reserved client listener");
+    plan.advertisementPairings.map.erase(99);
+    check(valid(), "all-writer catch-up accepts an unpaired dormant listener");
+    plan.advertisements.erase(99);
+    check(!valid(), "all-writer catch-up cannot omit the launch listener");
   }
 
   auto sourceOnly = cohort(greenPhase);

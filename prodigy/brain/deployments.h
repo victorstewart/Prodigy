@@ -6095,6 +6095,14 @@ public:
         return false;
       }
       candidate.statefulMeshRoles = statefulMeshRolesForShardGroup(candidate.shardGroup);
+      // Never invent a port at cutover for a process that launched without it.
+      if (!source && plan.stateful.writerMode == StatefulWriterMode::allMasters &&
+          candidate.statefulTopology.servingMode == StatefulTopologyServingMode::catchupOnly &&
+          !prodigyStatefulGreenClientReserved(candidate))
+      {
+        statefulWorkerTopologyUpgradePhase = previousPhase;
+        return false;
+      }
       auto topology = phase == StatefulWorkerTopologyUpgradePhase::none
           ? statefulWorkerTopologyUpgradeSteadyTargetTopology(candidate.shardGroup)
           : (source ? statefulWorkerTopologyUpgradeSourceTopology(candidate.shardGroup)
@@ -6141,6 +6149,9 @@ public:
       candidate.subscriptions = std::move(detached.subscriptions);
       // Pairings in the captured plan are historical. Revocation of live
       // routes follows publication of the new durable serving decision.
+      if (prodigyStatefulGreenClientReservation(plan.stateful.writerMode == StatefulWriterMode::allMasters,
+                                                 candidate.statefulTopology))
+        candidate.advertisementPairings.map.erase(candidate.statefulMeshRoles.client);
       const uint64_t bridge = candidate.statefulMeshRoles.topologyBridge;
       if (bridge != 0 && !candidate.advertisements.contains(bridge))
         candidate.advertisementPairings.map.erase(bridge);
@@ -6200,8 +6211,10 @@ public:
       for (const auto& [service, advertisement] : container->advertisements)
       {
         auto wanted = candidate.advertisements.find(service);
-        if (wanted == candidate.advertisements.end() || wanted->second.port != advertisement.port)
-          thisBrain->mesh->stopAdvertisement(service, container, false);
+        if (wanted == candidate.advertisements.end() || wanted->second.port != advertisement.port ||
+            (service == candidate.statefulMeshRoles.client && advertisement.startAt != ContainerState::none &&
+             prodigyStatefulGreenClientReservation(authority.allMasters, candidate.statefulTopology)))
+          thisBrain->mesh->stopAdvertisement(service, container, service == candidate.statefulMeshRoles.client);
       }
       for (const auto& [service, subscription] : container->subscriptions)
         if (!candidate.subscriptions.contains(service))
@@ -7713,7 +7726,9 @@ private:
       }
       else if (startAt == ContainerState::healthy && container->state == ContainerState::healthy)
       {
-        if (publish) thisBrain->mesh->advertise(service, container, it->second.port, false);
+        // A promoted listener is already healthy. No later startup event
+        // will deliver the advertiser half of a new all-member pairing.
+        if (publish) thisBrain->mesh->advertise(service, container, it->second.port, service == roles.client);
       }
       // A single-holder advertisement may need its first holder.  Only a
       // newly declared one is a member change that earns its own notice; a
@@ -7736,7 +7751,7 @@ private:
 
       container->advertisingOnPorts.erase(it->second.port);
       const bool singleHolder = prodigyPlanAdvertisementIsSingleHolder(plan, service);
-      if (publish) thisBrain->mesh->stopAdvertisement(service, container, false);
+      if (publish) thisBrain->mesh->stopAdvertisement(service, container, service == roles.client);
       container->advertisements.erase(it);
       // A member that no longer declares the role cannot keep holding it.
       if (publish && singleHolder) thisBrain->reconcileSingleHolderService(service);
@@ -7795,7 +7810,16 @@ private:
       eraseSubscription(roles.topologyBridge);
     }
 
-    if (prodigyStatefulTopologyServesClients(topology) == false)
+    if (prodigyStatefulGreenClientReservation(plan.stateful.writerMode == StatefulWriterMode::allMasters, topology))
+    {
+      auto client = container->advertisements.find(roles.client);
+      if (client != container->advertisements.end() && client->second.startAt != ContainerState::none)
+      {
+        if (publish) thisBrain->mesh->stopAdvertisement(roles.client, container, true);
+        client->second.startAt = ContainerState::none;
+      }
+    }
+    else if (prodigyStatefulTopologyServesClients(topology) == false)
     {
       eraseAdvertisement(roles.client);
     }
@@ -7809,6 +7833,11 @@ private:
 
       if (shouldAdvertiseClient)
       {
+        auto client = container->advertisements.find(roles.client);
+        if (plan.stateful.writerMode == StatefulWriterMode::allMasters && topology.operationID &&
+            topology.topologyEpoch == topology.targetEpoch && client != container->advertisements.end() &&
+            client->second.startAt == ContainerState::none)
+          client->second.startAt = ContainerState::healthy;
         ensureAdvertisement(roles.client, ContainerState::healthy, ContainerState::destroying);
       }
       else

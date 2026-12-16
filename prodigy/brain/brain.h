@@ -11855,8 +11855,7 @@ public:
       member.machineUUID = container->machine->uuid;
       member.shardGroup = 0;
       member.isSource = true;
-      member.advertiseClient = state.plan.statefulMeshRoles.client != 0 &&
-          state.plan.advertisements.contains(state.plan.statefulMeshRoles.client);
+      member.advertiseClient = prodigyStatefulClientDeclaredForServing(state.plan);
       if (!member.advertiseClient || !prodigyStatefulServingRuntimeDigest(state, member.planSHA256))
         return reject("all-masters identity member is not client-serving");
       ++clients;
@@ -13222,7 +13221,7 @@ public:
       member.shardGroup = state.plan.shardGroup;
       member.isSource = phase != StatefulWorkerTopologyUpgradePhase::none &&
                         state.plan.statefulTopology.topologyEpoch == authority.sourceEpoch;
-      member.advertiseClient = state.plan.advertisements.contains(state.plan.statefulMeshRoles.client);
+      member.advertiseClient = prodigyStatefulClientDeclaredForServing(state.plan);
       if (!member.isSource) authority.targetConfig = state.plan.config;
       if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
       authority.members.push_back(std::move(member));
@@ -13626,7 +13625,8 @@ public:
              launchPlan.statefulTopology.operationID != current->operationID ||
              launchPlan.statefulTopology.servingMode != StatefulTopologyServingMode::catchupOnly ||
              launchPlan.statefulTopology.bridgeMode != StatefulTopologyBridgeMode::sourceToTarget ||
-             launchPlan.advertisements.contains(launchPlan.statefulMeshRoles.client))
+             (current->allMasters ? !prodigyStatefulGreenClientReserved(launchPlan)
+                                  : launchPlan.advertisements.contains(launchPlan.statefulMeshRoles.client)))
       return StatefulServingLaunchAdmission::rejected;
     if (!statefulServingRecoveryReady()) return StatefulServingLaunchAdmission::pending;
     auto member = std::find_if(current->members.begin(), current->members.end(), [&](const auto& value) {
@@ -14511,6 +14511,8 @@ public:
       plan.subscriptions = desired->plan.subscriptions;
       for (auto it = plan.advertisementPairings.map.begin(); it != plan.advertisementPairings.map.end();)
         if (!plan.advertisements.contains(it->first)) it = plan.advertisementPairings.map.erase(it); else ++it;
+      if (prodigyStatefulGreenClientReservation(authority.allMasters, plan.statefulTopology))
+        plan.advertisementPairings.map.erase(plan.statefulMeshRoles.client);
       for (auto it = plan.subscriptionPairings.map.begin(); it != plan.subscriptionPairings.map.end();)
         if (!plan.subscriptions.contains(it->first)) it = plan.subscriptionPairings.map.erase(it); else ++it;
       return true;
@@ -16924,9 +16926,9 @@ public:
 
       for (const auto& [service, advertisement] : container->advertisements)
       {
-        mesh->logAdvertisement(container,
-                               advertisement.service,
-                               recoveringPersistedNeuronInventory);
+        if (service != plan.statefulMeshRoles.client || !prodigyStatefulGreenClientReservation(
+                deployment->plan.stateful.writerMode == StatefulWriterMode::allMasters, plan.statefulTopology))
+          mesh->logAdvertisement(container, advertisement.service, recoveringPersistedNeuronInventory);
         container->advertisingOnPorts.insert(advertisement.port);
       }
 
@@ -55308,8 +55310,7 @@ public:
                   // plan, unlike native seed/watermark evidence below.  The
                   // source-baseline admission needs this role before any
                   // cross-site store receipt exists.
-                  member.clientServing = runtime.plan.statefulMeshRoles.client != 0 &&
-                      runtime.plan.advertisements.contains(runtime.plan.statefulMeshRoles.client);
+                  member.clientServing = prodigyStatefulClientDeclaredForServing(runtime.plan);
                   if (requestedVersion >= 7 && member.clientServing) member.clientMeshAddress = container->meshAddress;
                   // Do not reconstruct seed/session evidence from desired
                   // topology.  Only an authenticated store receipt from this

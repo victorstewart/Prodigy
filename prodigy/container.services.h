@@ -107,6 +107,15 @@ static inline NeuronContainerMetricPolicy prodigyNeuronMetricPolicyForDeployment
   return policy;
 }
 
+// A constructive target must bind its final port at launch. Only the
+// serving decision may make that listener discoverable on the mesh.
+static inline bool prodigyStatefulGreenClientReservation(bool allMasters, const StatefulTopology& topology)
+{
+  return allMasters && topology.operationID && topology.targetEpoch && topology.topologyEpoch == topology.targetEpoch &&
+      topology.servingMode == StatefulTopologyServingMode::catchupOnly &&
+      topology.bridgeMode == StatefulTopologyBridgeMode::sourceToTarget;
+}
+
 static inline bool prodigyBuildContainerServiceDefinitions(
     const DeploymentPlan& deployment,
     const ProdigyContainerServiceDefinitionContext& context,
@@ -181,6 +190,9 @@ static inline bool prodigyBuildContainerServiceDefinitions(
     addAdvertisement(context.roles.topologyBridge, ContainerState::scheduled);
   if (context.advertiseClient && prodigyStatefulTopologyServesClients(context.topology))
     addAdvertisement(context.roles.client, ContainerState::healthy);
+  else if (context.advertiseClient && prodigyStatefulGreenClientReservation(
+               deployment.stateful.writerMode == StatefulWriterMode::allMasters, context.topology))
+    addAdvertisement(context.roles.client, ContainerState::none);
   if (!deployment.stateful.neverShard) {
     if (context.roles.cousin != 0 && !materializedProtectedCousin)
       addAdvertisement(context.roles.cousin, ContainerState::scheduled);
